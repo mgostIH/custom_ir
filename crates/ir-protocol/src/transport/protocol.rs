@@ -1,9 +1,9 @@
-//! # IRPB v7 wire format
+//! # IRPB v8 wire format
 //!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
-//! `7`, `5` message tag, `6..8` flags (`u16`, zero in v7), `8..12` body size
+//! `8`, `5` message tag, `6..8` flags (`u16`, zero in v8), `8..12` body size
 //! (`u32`, at most 16 MiB), then exactly that many body bytes. The message tag
 //! is not repeated in the body. `Error` ends the exchange, not the session;
 //! malformed framing closes the stream. Unknown tags/flags are rejected.
@@ -85,7 +85,7 @@
 //!   `StateQuery` = vector of `RegId`, vector of `MemSpanQuery`.
 //! - `ProbeSpec` = trigger, vector of projections, mode. `RuntimeEvent` =
 //!   epoch, probe id, event payload. `StopReport` = location (`TargetAddr`), epoch, reason,
-//!   steps `u64`. Memory access widths are **bytes**, not bits.
+//!   steps `u64`, events_truncated `bool`. Memory access widths are **bytes**, not bits.
 //!
 //! - PointerChase = reg, vector of signed i64 displacements, ChaseMode, node_len:u32,
 //!   width, endian, final offset:i64, final len:u32. Stop at null; each link
@@ -125,7 +125,7 @@ use crate::event::MAX_SNAPSHOT_TEXT_BYTES;
 pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -245,7 +245,7 @@ structure!(ImageContract { target, sha1, placement });
 structure!(Placement { static_base, runtime_base, mapping_spans });
 structure!(StateDelta { regs, mem, inputs });
 structure!(WriteDelta { old_bytes, new_bytes });
-structure!(StopReport { location, epoch, reason, steps });
+structure!(StopReport { location, epoch, reason, steps, events_truncated });
 
 fn validate_location(arch: MachineTarget, location: TargetAddr, regs: &std::collections::BTreeMap<ir_core::ast::RegId, ir_core::ast::Bits>, placement: Option<&Placement>) -> Result<()> {
     match location {
@@ -647,7 +647,7 @@ union!(Boundary, invalid, { 0 => ExternalCall(target), 1 => ExternalJump(target)
 union!(ProjectionFailure, invalid, { 0 => MissingRegister(reg), 1 => MissingMemorySpan(span), 2 => InvalidAddress(addr), 3 => CaptureTooLarge });
 union!(TraceLoss, invalid, { 0 => ExternalVptrWithoutSample, 1 => MipsSnapshot });
 union!(StopReason, invalid, {
-    0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span), 7 => Interrupted,
+    0 => StepLimit, 1 => ProbeHit(id), 2 => Returned(coord), 3 => Exited(code), 4 => Fault(kind), 5 => ExternalBoundary(coord), 6 => MissingMemorySpan(span), 7 => Interrupted, 8 => SignalStop(number),
 });
 union!(ObservedVptr, invalid, { 0 => Module(addr), 1 => External(addr) });
 union!(EventPayload, invalid, {

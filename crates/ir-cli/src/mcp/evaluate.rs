@@ -7,10 +7,36 @@ use super::{ToolContext, ToolResult, invalid, parse};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadImageBytes {
-    address: ImageAddress,
+    #[serde(default)]
+    address: Option<ImageAddress>,
+    #[serde(default)]
+    addr: Option<ImageAddress>,
     length: usize,
     #[serde(default)]
     words: Option<image_bytes::WordFormat>,
+}
+
+fn resolve_addr_alias(
+    address: Option<ImageAddress>,
+    addr: Option<ImageAddress>,
+) -> Result<u64, super::InvalidParams> {
+    let parse_one = |a: ImageAddress| match a {
+        ImageAddress::Number(n) => Ok(n),
+        ImageAddress::Hex(s) => image_bytes::parse_address(&s).ok_or_else(|| invalid("invalid guest address")),
+    };
+    match (address, addr) {
+        (Some(a), None) => parse_one(a),
+        (None, Some(b)) => parse_one(b),
+        (Some(a), Some(b)) => {
+            let pa = parse_one(a)?;
+            let pb = parse_one(b)?;
+            if pa != pb {
+                return Err(invalid("conflicting 'address' and 'addr' arguments"));
+            }
+            Ok(pa)
+        }
+        (None, None) => Err(invalid("requires 'address' (or alias 'addr')")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -21,11 +47,8 @@ pub(super) fn read_image_bytes(mut arguments: Value, context: &mut ToolContext<'
     let rev_id = super::patch::peel_revision_id(&mut arguments)?;
     let ToolContext { out, bound, spec, revisions, patch_meta, .. } = context;
     let image = bound.map(|bound| bound.image);
-    let ReadImageBytes { address, length, words } = parse(arguments)?;
-    let address = match address {
-        ImageAddress::Number(address) => address,
-        ImageAddress::Hex(text) => image_bytes::parse_address(&text).ok_or_else(|| invalid("invalid guest address"))?,
-    };
+    let ReadImageBytes { address, addr, length, words } = parse(arguments)?;
+    let address = resolve_addr_alias(address, addr)?;
     image_bytes::check_length(length).map_err(invalid)?;
     let base_image = match spec.target(image) { Ok(image) => image, Err(message) => return Ok(Err(message.into())) };
     let stored = match rev_id.as_deref().map(|id| revisions.resolve(id)).transpose() {
@@ -48,7 +71,85 @@ pub(super) fn read_image_bytes(mut arguments: Value, context: &mut ToolContext<'
     }
 }
 
-pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        #[serde(default)]
+        address: Option<ImageAddress>,
+        #[serde(default)]
+        addr: Option<ImageAddress>,
+        #[serde(default)]
+        context: Option<u32>,
+        #[serde(default)]
+        before: Option<usize>,
+        #[serde(default)]
+        after: Option<usize>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+        #[serde(default)]
+        include_l0: bool,
+        #[serde(default)]
+        format: crate::format::TextFormat,
+    }
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let ToolContext { active, out, bound, spec, revisions, index_metadata, patch_meta, .. } = context;
+    let r: Request = parse(arguments)?;
+    let (pc, parsed_ctx) = match (r.address, r.addr) {
+        (Some(ImageAddress::Hex(ref s)), None) | (None, Some(ImageAddress::Hex(ref s))) => {
+            let sel = ir_index::overlay::PcSelector::parse(s)
+                .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+            (sel.pc, sel.context)
+        }
+        (Some(ImageAddress::Hex(ref s)), Some(ImageAddress::Hex(ref t))) => {
+            let sa = ir_index::overlay::PcSelector::parse(s)
+                .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+            let sb = ir_index::overlay::PcSelector::parse(t)
+                .ok_or_else(|| invalid(format!("invalid address selector {t:?}; expected 0xPC[/ctxN]")))?;
+            if sa != sb {
+                return Err(invalid("conflicting 'address' and 'addr' arguments"));
+            }
+            (sa.pc, sa.context)
+        }
+        (a, b) => (resolve_addr_alias(a, b)?, None),
+    };
+    if let (Some(c1), Some(c2)) = (parsed_ctx, r.context)
+        && c1 != c2
+    {
+        return Err(invalid("conflicting context in address selector and context field"));
+    }
+    let base_image = match spec.target(bound.map(|b| b.image)) {
+        Ok(img) => img,
+        Err(msg) => return Ok(Err(msg.into())),
+    };
+    let image = if let Some(raw_rev) = rev_id.as_deref()
+        && let Some(stored) = match revisions.resolve(raw_rev) {
+            Ok(s) => s,
+            Err(msg) => return Ok(Err(msg)),
+        }
+    {
+        *index_metadata = false;
+        let note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta);
+        *patch_meta = Some(stored.meta.json(note.as_deref()));
+        &stored.image
+    } else {
+        base_image
+    };
+    let req = crate::disasm::DisasmRequest {
+        selector: ir_index::overlay::PcSelector {
+            pc,
+            context: r.context.or(parsed_ctx),
+        },
+        before: r.before.unwrap_or(crate::disasm::DEFAULT_BEFORE),
+        after: r.after.unwrap_or(crate::disasm::DEFAULT_AFTER),
+        max_bytes: r.max_bytes.unwrap_or(crate::disasm::DEFAULT_MAX_BYTES),
+        include_l0: r.include_l0,
+    };
+    Ok(crate::disasm::disasm_around(image, &req)
+        .and_then(|report| crate::disasm::write_report(out, &report, r.format == crate::format::TextFormat::Json)))
+}
+
+pub(super) fn search_image(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
@@ -73,7 +174,8 @@ pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '
         #[serde(default)]
         format: crate::format::TextFormat,
     }
-    let ToolContext { active, out, bound, spec, .. } = context;
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let ToolContext { active, out, bound, spec, revisions, index_metadata, patch_meta, .. } = context;
     let image = bound.map(|bound| bound.image);
     let r: Request = parse(arguments)?;
     let mode = match (r.text, r.bytes, r.pointer) {
@@ -113,10 +215,27 @@ pub(super) fn search_image(arguments: Value, context: &mut ToolContext<'_, '_, '
         result_offset: r.result_offset.unwrap_or(0),
     };
     let json = r.format == crate::format::TextFormat::Json;
-    let image = match spec.target(image) {
+    let _base = match spec.target(image) {
         Ok(image) => image,
         Err(message) => return Ok(Err(message.into())),
     };
+    if let Some(raw_rev) = rev_id.as_deref()
+        && let Some(stored) = match revisions.resolve(raw_rev) {
+            Ok(s) => s,
+            Err(msg) => return Ok(Err(msg)),
+        }
+    {
+        if req.referenced_only {
+            let note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta)
+                .unwrap_or_else(|| stored.meta.unavailable_note("base"));
+            return Ok(Err(note));
+        }
+        *index_metadata = false;
+        let note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta);
+        *patch_meta = Some(stored.meta.json(note.as_deref()));
+        return Ok(crate::search_image::search_bound(&stored.image, None, req, json, out));
+    }
+    let image = _base;
     let is_bound = active.as_ref().is_some_and(super::Active::is_bound);
     let result = if is_bound {
         match active.as_mut().expect("bound active index").with_bound_session(|session| {

@@ -2,7 +2,7 @@
 //! memory translation remain host events. Unsupported encodings trap before architectural writes.
 use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::Builder;
-use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Mnemonic as M, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, IntelFormatter, Mnemonic as M, OpKind};
 use ir_core::{ast::*, provenance::*};
 mod build;
 mod float;
@@ -115,12 +115,30 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 /// Ordered input for an architecturally undefined integer result.
 pub const UNDEFINED_RESULT: u32 = 1;
 
+fn format_instruction_x86(w: Window<'_>) -> Option<(usize, String)> {
+    if w.address.context != LONG || !canonical(w.address.pc) || w.bytes.is_empty() {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, w.bytes, w.address.pc, DecoderOptions::NONE);
+    let inst = decoder.decode();
+    if inst.is_invalid() || !canonical(w.address.pc.wrapping_add(inst.len() as u64 - 1)) {
+        return None;
+    }
+    let mut formatter = IntelFormatter::new();
+    let mut text = String::new();
+    formatter.format(&inst, &mut text);
+    Some((inst.len(), text))
+}
+
 impl Lifter for X86 {
     fn is_ordinary_near_return(&self, bytes: &[u8]) -> bool {
         is_ordinary_near_ret_encoding(bytes)
     }
     fn register(&self, id: RegId) -> Option<RegDesc> {
         BANK.register(id)
+    }
+    fn format_instruction(&self, w: Window<'_>) -> Option<(usize, String)> {
+        format_instruction_x86(w)
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         AnalysisView::LOSSLESS.lift(w)
@@ -142,6 +160,10 @@ impl Lifter for AnalysisView {
 
     fn register(&self, id: RegId) -> Option<RegDesc> {
         X86.register(id)
+    }
+
+    fn format_instruction(&self, w: Window<'_>) -> Option<(usize, String)> {
+        format_instruction_x86(w)
     }
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {

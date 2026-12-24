@@ -467,6 +467,7 @@ enum SymbolKind { Function, Global }
 #[serde(deny_unknown_fields)]
 struct Annotate {
     kind: SymbolKind,
+    #[serde(alias = "selector")]
     target: String,
     name: Option<String>,
     comment: Option<String>,

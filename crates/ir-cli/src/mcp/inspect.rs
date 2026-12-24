@@ -64,6 +64,8 @@ struct Slice {
     radius_blocks: Option<usize>,
     #[serde(default, deserialize_with = "present_number")]
     limit_blocks: Option<usize>,
+    #[serde(default, deserialize_with = "present_string")]
+    revision_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +93,8 @@ struct Specialize {
     strict: bool,
     #[serde(default)]
     verbose: bool,
+    #[serde(default, deserialize_with = "present_string")]
+    revision_id: Option<String>,
 }
 
 
@@ -102,18 +106,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
         args.remove(key).map(serde_json::from_value).transpose().map_err(|e| invalid(format!("{key}: {e}")))
     }
     let args = arguments.as_object_mut().ok_or_else(|| invalid("expected an object"))?;
-    if matches!(kind, Kind::Slice | Kind::Specialize) && args.contains_key("revision_id") {
-        let tool_name = match kind {
-            Kind::Slice => "slice_function",
-            Kind::Specialize => "specialize_function",
-            Kind::Decompile | Kind::Export => unreachable!(),
-        };
-        return Err(invalid(format!(
-            "revision_id is not supported by {tool_name}; use decompile_pseudo, export_ir, eval_function, check_*, or proof_compare"
-        )));
-    }
-    if matches!(kind, Kind::Decompile | Kind::Export)
-        && let Some(raw) = args.get("revision_id")
+    if let Some(raw) = args.get("revision_id")
         && raw.as_str().is_none_or(str::is_empty)
     {
         return Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)"));
@@ -139,8 +132,8 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             if limit_blocks == Some(0) {
                 return Err(invalid("limit_blocks must be positive"));
             }
-            if limit_blocks.is_some() && around_pc.is_none() && blocks.is_none() {
-                return Err(invalid("limit_blocks requires around_pc or blocks"));
+            if radius_blocks.is_some() && around_pc.is_none() {
+                return Err(invalid("radius_blocks requires around_pc"));
             }
             let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, assume_aligned_loads);
             options.pseudo_strict = strict;
@@ -173,7 +166,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads), revision_id)
         }
         Kind::Slice => {
-            let Slice { target, direction, seed, format, strict_flat_memory, full_memory, radius_blocks, limit_blocks } = parse(arguments)?;
+            let Slice { target, direction, seed, format, strict_flat_memory, full_memory, radius_blocks, limit_blocks, revision_id } = parse(arguments)?;
             selector(&seed)?;
             if mem2reg && (strict_flat_memory || full_memory) {
                 return Err(invalid("mem2reg requires ABI-private locals and normal memory"));
@@ -196,11 +189,11 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             options.direction_slice = Some(query);
             options.window_radius = radius_blocks;
             options.window_limit = limit_blocks;
-            (target, options, None)
+            (target, options, revision_id)
         }
         Kind::Specialize => {
             let Specialize { target, regs, format, include_initial_data, verbose, strict, closed_image,
-                inline_leaves, saturate, probe, smt_prune } = parse(arguments)?;
+                inline_leaves, saturate, probe, smt_prune, revision_id } = parse(arguments)?;
             if strict && (!matches!(format, IrFormat::Pseudo) || smt_prune) {
                 return Err(invalid("strict requires pseudo format without smt_prune"));
             }
@@ -224,7 +217,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
                 selector(&literal)?;
                 options.specialize.add_owned(reg, literal).map_err(invalid)?;
             }
-            (target, options, None)
+            (target, options, revision_id)
         }
     };
     if rev_id.as_deref() == Some("") {
@@ -250,11 +243,35 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
             && let Some(stored) = revisions.resolve(raw_rev)?
         {
             let index_note = super::patch::index_unavailable_note(active.as_ref(), &stored.meta);
-            let rebound = super::patch::rebind_overlay_for_meta(overlay.value.as_ref(), image, &stored.meta)?;
+            let target_bounds = ir_index::overlay::PcSelector::parse(&target)
+                .map(|sel| sel.pc)
+                .or_else(|| {
+                    image.symbols().functions().iter().find_map(|(addr, (name, _))| {
+                        (name == &target).then_some(addr.pc)
+                    })
+                })
+                .and_then(|pc| {
+                    image
+                        .executable()
+                        .scopes()
+                        .iter()
+                        .filter(|&&(_, s, e)| e > s && pc >= s && pc < e)
+                        .map(|&(_, s, e)| (s, e))
+                        .min_by_key(|&(s, e)| e - s)
+                        .or_else(|| {
+                            image.symbols().functions().iter().find_map(|(addr, (_, sz))| {
+                                let e = addr.pc.saturating_add(*sz);
+                                (*sz > 0 && pc >= addr.pc && pc < e).then_some((addr.pc, e))
+                            })
+                        })
+                });
+            let rebound = super::patch::rebind_overlay_for_meta(overlay.value.as_ref(), image, &stored.meta, target_bounds)?;
             let mut meta_json = stored.meta.json(index_note.as_deref());
             if let Some(r) = &rebound {
                 meta_json["overlay_dirty_functions"] = serde_json::json!(r.patched_functions);
                 meta_json["overlay_dirty_sites"] = serde_json::json!(r.patched_sites);
+                meta_json["overlay_dirty_globals"] = serde_json::json!(r.patched_globals);
+                meta_json["overlay_body_coverage"] = serde_json::json!(if target_bounds.is_some() { "bounded" } else { "unknown" });
             }
             *index_metadata = false;
             *patch_meta = Some(meta_json);

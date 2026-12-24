@@ -166,7 +166,7 @@ fn mgba_adapter_binary_satisfies_irpb_reversible_conformance() {
     };
     let stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
-    let mut client = TransportMachine::connect(stdout, stdin, &contract).expect("connect IRPB v7");
+    let mut client = TransportMachine::connect(stdout, stdin, &contract).expect("connect IRPB v8");
     check_gba_reversible_contract(&mut client);
     drop(client);
     let status = child.wait().expect("wait adapter");

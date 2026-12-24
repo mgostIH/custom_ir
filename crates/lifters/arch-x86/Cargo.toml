@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 arch-common = { path = "../arch-common" }
 ir-core = { path = "../../ir-core" }
-iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
 
 [dev-dependencies]
 ir-eval = { path = "../../ir-eval" }

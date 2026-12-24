@@ -440,7 +440,8 @@ fn attestation_rejects_mismatched_remote_bytes_and_accepts_relocated_qoffsets() 
     assert!(events.iter().any(|e| matches!(e.payload, EventPayload::Transfer { .. })), "{events:?}");
     drop(machine);
     let _ = h_ok.join();
-    assert!(st_ok.lock().expect("lock").detached);
+    // Inferior already confirmed Exited(0) (`W00`); adapter must not require `D` on a dead target.
+    assert!(!st_ok.lock().expect("lock").detached);
     let _ = std::fs::remove_file(&img_path);
 }
 
@@ -1389,15 +1390,33 @@ fn overlapping_watchpoints_unknown_threads_and_partial_reg_write_abort() {
     assert_eq!(unmatched.len(), 2);
     assert!(unmatched.iter().all(|t| !t.current), "unmatched current_thread must not lie: {unmatched:?}");
 
-    // 2. Overlapping Z2 (Stream) + Z4 (Break): watch emits both & stops on Break; awatch attributes strictly to Z4.
+    // 2. Overlapping Z2 + Z4 is rejected so GNU gdbserver `watch:` reads cannot fabricate writes;
+    //    separate Z2 and Z4 installs dispatch `watch` and `awatch` cleanly.
     let wp_w = m.install(ProbeSpec {
         trigger: Trigger::MemAccess {
             span: ir_protocol::AddrSpan::new(0x7000_0100, 4).expect("span"),
             access: ir_protocol::AccessKind::Write,
         },
         projections: vec![],
-        mode: ProbeMode::Stream,
+        mode: ProbeMode::Break,
     }).expect("Z2");
+    let overlap_err = m.install(ProbeSpec {
+        trigger: Trigger::MemAccess {
+            span: ir_protocol::AddrSpan::new(0x7000_0100, 4).expect("span"),
+            access: ir_protocol::AccessKind::ReadWrite,
+        },
+        projections: vec![],
+        mode: ProbeMode::Break,
+    }).expect_err("overlapping Z2+Z4 must be refused");
+    assert!(matches!(overlap_err, RuntimeError::Trace(_)), "{overlap_err:?}");
+
+    let s1 = m.run(RunUntil::Exit).expect("watch hit");
+    assert_eq!(s1.reason, StopReason::ProbeHit(wp_w));
+    let e1 = m.drain_events().expect("e1");
+    let ids1: Vec<_> = e1.iter().map(|e| e.probe_id).collect();
+    assert_eq!(ids1, vec![wp_w, ir_protocol::ProbeId(0)], "{e1:?}");
+
+    m.remove(wp_w).expect("remove Z2");
     let wp_rw = m.install(ProbeSpec {
         trigger: Trigger::MemAccess {
             span: ir_protocol::AddrSpan::new(0x7000_0100, 4).expect("span"),
@@ -1405,18 +1424,12 @@ fn overlapping_watchpoints_unknown_threads_and_partial_reg_write_abort() {
         },
         projections: vec![],
         mode: ProbeMode::Break,
-    }).expect("Z4");
-    let s1 = m.run(RunUntil::Exit).expect("watch hit");
-    assert_eq!(s1.reason, StopReason::ProbeHit(wp_rw), "Stream Z2 must not suppress Break Z4");
-    let e1 = m.drain_events().expect("e1");
-    let ids1: Vec<_> = e1.iter().map(|e| e.probe_id).collect();
-    assert_eq!(ids1, vec![wp_w, wp_rw, ir_protocol::ProbeId(0)], "{e1:?}");
-
+    }).expect("Z4 after removing Z2");
     let s2 = m.run(RunUntil::Exit).expect("awatch hit");
     assert_eq!(s2.reason, StopReason::ProbeHit(wp_rw));
     let e2 = m.drain_events().expect("e2");
     let ids2: Vec<_> = e2.iter().map(|e| e.probe_id).collect();
-    assert_eq!(ids2, vec![wp_rw, ir_protocol::ProbeId(0)], "awatch must not misattribute to Z2: {e2:?}");
+    assert_eq!(ids2, vec![wp_rw, ir_protocol::ProbeId(0)], "{e2:?}");
 
     // 3. Partial P write followed by refused G fallback (no desync) marks Diverged and closes transport.
     {
@@ -1436,6 +1449,181 @@ fn overlapping_watchpoints_unknown_threads_and_partial_reg_write_abort() {
         m.snapshot(&StateQuery { regs: vec![ir_protocol::RegId(0)], mem_spans: vec![] }),
         Err(RuntimeError::RemoteIo)
     ), "transport must be closed after partial register write failure");
+    assert!(
+        m.shutdown_report().is_err(),
+        "shutdown_report must report Err after abort_transport()"
+    );
+
+    drop(m);
+    let _ = h.join();
+}
+
+#[test]
+fn write_regs_xx_prefix_fallback_and_max_threads_page_termination() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    struct State {
+        g_reply: String,
+        last_g_write: Option<String>,
+        thread_page: usize,
+    }
+    let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
+    let mut regs = vec![0u8; layout.packet_bytes];
+    let base = 0x7000_0000u64;
+    let code = [0x90u8, 0x90, 0xc3];
+    layout
+        .encode_single(&mut regs, registers::x86::RIP, &Bits::from_u64(Width::B64, base))
+        .expect("rip");
+    // Pick `r15` (strictly before `rip` so snapshot/read_state keeps concrete `rip`).
+    let max_slot = layout
+        .slots
+        .iter()
+        .find(|s| s.name == "r15")
+        .expect("r15 slot");
+    let mut g_reply = hex_encode(&regs);
+    // Replace the last slot's bytes with `xx` while keeping earlier registers concrete.
+    let xx_start = max_slot.offset * 2;
+    let xx_end = (max_slot.offset + max_slot.byte_len) * 2;
+    g_reply.replace_range(xx_start..xx_end, &"x".repeat(xx_end - xx_start));
+    let expected_prefix_hex_len = layout
+        .slots
+        .iter()
+        .filter(|s| s.offset + s.byte_len <= max_slot.offset)
+        .map(|s| (s.offset + s.byte_len) * 2)
+        .max()
+        .expect("prefix len");
+    let xx_reg = max_slot.ir_reg.expect("ir_reg");
+
+    let st = Arc::new(Mutex::new(State {
+        g_reply,
+        last_g_write: None,
+        thread_page: 0,
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let st_srv = Arc::clone(&st);
+    let h = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut b = [0u8; 1];
+            match stream.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if b[0] == b'$' => {}
+                Ok(_) => continue,
+            }
+            let mut len = 0;
+            loop {
+                let mut ch = [0u8; 1];
+                if stream.read_exact(&mut ch).is_err() {
+                    return;
+                }
+                if ch[0] == b'#' {
+                    break;
+                }
+                buf[len] = ch[0];
+                len += 1;
+            }
+            let mut csum = [0u8; 2];
+            if stream.read_exact(&mut csum).is_err() {
+                return;
+            }
+            let cmd = String::from_utf8_lossy(&buf[..len]).to_string();
+            let _ = stream.write_all(b"+");
+            let mut s = st_srv.lock().expect("lock");
+            let reply = if cmd.starts_with("qSupported") {
+                "PacketSize=4000".to_string()
+            } else if cmd == "vCont?" || cmd == "qOffsets" || cmd.starts_with("qXfer:") {
+                String::new()
+            } else if cmd == "qC" {
+                "QC1".to_string()
+            } else if cmd == "qfThreadInfo" {
+                s.thread_page = 1;
+                "m1".to_string()
+            } else if cmd == "qsThreadInfo" {
+                if s.thread_page < ir_protocol::MAX_THREADS {
+                    s.thread_page += 1;
+                    format!("m{:x}", s.thread_page)
+                } else {
+                    "l".to_string()
+                }
+            } else if cmd == "g" {
+                s.g_reply.clone()
+            } else if cmd.starts_with('P') {
+                // Refuse P so G fallback is exercised.
+                String::new()
+            } else if let Some(rest) = cmd.strip_prefix('G') {
+                s.last_g_write = Some(rest.to_string());
+                "OK".to_string()
+            } else if let Some(rest) = cmd.strip_prefix('m') {
+                let (a_s, l_s) = rest.split_once(',').unwrap_or(("0", "0"));
+                let a = u64::from_str_radix(a_s, 16).unwrap_or(0);
+                let l = usize::from_str_radix(l_s, 16).unwrap_or(0);
+                if a >= base && a + l as u64 <= base + code.len() as u64 {
+                    hex_encode(&code[(a - base) as usize..(a - base) as usize + l])
+                } else {
+                    "E0e".into()
+                }
+            } else if cmd == "D" {
+                "OK".into()
+            } else {
+                String::new()
+            };
+            let sum = reply.bytes().fold(0u8, u8::wrapping_add);
+            let _ = stream.write_all(format!("${reply}#{sum:02x}").as_bytes());
+        }
+    });
+
+    let img = temp_image(&code);
+    let client = RspClient::connect(&addr, Duration::from_secs(2)).expect("connect");
+    let mut m = GdbMachine::new(client, GdbConfig {
+        contract: ImageContract {
+            target: MachineTarget::X86_SYSV,
+            sha1: ImageDigest(image_sha1(&code)),
+            placement: ir_protocol::Placement {
+                static_base: base,
+                runtime_base: base,
+                mapping_spans: vec![ir_protocol::AddrSpan::new(base, code.len() as u64).expect("span")],
+            },
+        },
+        objects: vec![],
+        exec_spans: vec![ir_protocol::AddrSpan::new(base, code.len() as u64).expect("span")],
+        probe_spans: vec![],
+        reverify_spans: vec![(ir_protocol::AddrSpan::new(base, code.len() as u64).expect("span"), code.to_vec())],
+        attestation: ir_protocol::AttestationReport::verified_at_stop(code.len() as u64),
+        layout,
+        max_events: 16,
+        close_mode: CloseMode::Detach,
+    });
+    let _ = std::fs::remove_file(&img);
+
+    // 1. Refuse write overlapping unavailable `xx` slot cleanly without poisoning.
+    let mut bad_regs = BTreeMap::new();
+    bad_regs.insert(xx_reg, Bits::from_u64(Width::B64, 0x42));
+    let err = m
+        .apply(&StateDelta { regs: bad_regs, mem: vec![], inputs: BTreeMap::new() })
+        .expect_err("write to xx slot must be refused");
+    assert!(matches!(err, RuntimeError::Trace(_)), "{err:?}");
+    assert_eq!(m.attestation().evidence_level, ir_protocol::EvidenceLevel::VerifiedAtStop);
+    assert!(
+        m.snapshot(&StateQuery { regs: vec![ir_protocol::RegId(0)], mem_spans: vec![] }).is_ok(),
+        "recoverable Trace refusal must not close or poison transport"
+    );
+
+    // 2. Writing RAX before `xx` slot uses truncated slot-aligned G prefix with zero `x` chars.
+    let mut ok_regs = BTreeMap::new();
+    ok_regs.insert(ir_protocol::RegId(0), Bits::from_u64(Width::B64, 0x1234));
+    m.apply(&StateDelta { regs: ok_regs, mem: vec![], inputs: BTreeMap::new() })
+        .expect("truncated G prefix fallback should succeed");
+    let g_written = st.lock().expect("lock").last_g_write.clone().expect("G sent");
+    assert_eq!(g_written.len(), expected_prefix_hex_len, "{g_written}");
+    assert!(!g_written.contains('x') && !g_written.contains('X'), "must never send literal xx");
+
+    // 3. Exactly MAX_THREADS threads delivered one per page + terminating `l` succeeds.
+    let threads = m.list_threads().expect("256 threads accepted");
+    assert_eq!(threads.len(), ir_protocol::MAX_THREADS);
+    assert_eq!(m.shutdown_report(), Ok(()));
 
     drop(m);
     let _ = h.join();

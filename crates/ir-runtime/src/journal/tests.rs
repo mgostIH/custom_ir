@@ -19,7 +19,7 @@ fn stop(epoch: u64) -> RuntimeEvent {
     event(epoch, 0, EventPayload::Stop { location: SITE.into(), reason: StopReason::Exited(0) })
 }
 fn report(epoch: u64) -> StopReport {
-    StopReport { location: SITE.into(), reason: StopReason::Exited(0), steps: 1, epoch: Epoch(epoch) }
+    StopReport { location: SITE.into(), reason: StopReason::Exited(0), steps: 1, epoch: Epoch(epoch), events_truncated: false }
 }
 fn capture(j: &mut EventJournal) -> SnapshotId {
     let mut mem = MemoryMap::default();

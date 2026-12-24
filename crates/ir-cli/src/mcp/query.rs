@@ -86,6 +86,7 @@ struct Query {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fields {
+    #[serde(alias = "target")]
     selector: String,
     #[serde(default, deserialize_with = "present_string")]
     offset: Option<String>,
@@ -100,6 +101,7 @@ struct Fields {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
+    #[serde(alias = "target")]
     selector: String,
     #[serde(default)]
     format: Format,
@@ -118,6 +120,7 @@ struct Touches {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FieldDeps {
+    #[serde(alias = "target")]
     selector: String,
     #[serde(default, deserialize_with = "present_string")]
     offset: Option<String>,

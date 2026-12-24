@@ -4,7 +4,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from cert_round import INDEX_VERSION, b1_waves, inventory, left_jobs_for, soundness
+from cert_round import (
+    INDEX_VERSION, b1_waves, inventory, left_jobs_for,
+    load_baseline_cache, sha256, soundness, write_baseline_cache,
+)
 
 
 class SiteSoundness(unittest.TestCase):
@@ -247,6 +250,39 @@ class SiteSoundness(unittest.TestCase):
                 baseline_version=33, candidate_version=34,
             )
             self.assertEqual(res_none['v34_captured_linked_import_sites'], 1)
+
+    def test_soundness_sha256_short_circuit_and_baseline_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            arch = self.archive(root / 'a.index', [(1, [[0, 200]])], count=2, returns=[[0, 110]])
+            digest = sha256(arch)
+            states = inventory(arch)[0]
+            res = soundness(arch, arch, baseline_sha=digest, candidate_sha=digest, cached_states=states)
+            self.assertTrue(res.get('byte_identical'))
+            self.assertEqual(res['candidate']['exhaustive'], 1)
+            cache = root / 'cache'
+            write_baseline_cache(cache, 'bin1', INDEX_VERSION, 'inp1', {'t': (arch, {'sha256': digest, 'seconds': 0.1}, states)})
+            hit = load_baseline_cache(cache, 'bin1', INDEX_VERSION, 'inp1', ['t'])
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit['t'][1]['sha256'], digest)
+            # Mismatched binary, inputs, or schema version must miss cleanly.
+            self.assertIsNone(load_baseline_cache(cache, 'bin2', INDEX_VERSION, 'inp1', ['t']))
+            self.assertIsNone(load_baseline_cache(cache, 'bin1', INDEX_VERSION, 'inp2', ['t']))
+            self.assertIsNone(load_baseline_cache(cache, 'bin1', INDEX_VERSION + 1, 'inp1', ['t']))
+            # Inconsistent meta sha256 must miss (never short-circuit on unvalidated digest).
+            manifest_path = cache / 'manifest.json'
+            bad = json.loads(manifest_path.read_text(encoding='utf-8'))
+            bad['targets']['t']['meta']['sha256'] = '00' * 32
+            manifest_path.write_text(json.dumps(bad), encoding='utf-8')
+            self.assertIsNone(load_baseline_cache(cache, 'bin1', INDEX_VERSION, 'inp1', ['t']))
+            # Unowned nonempty directory must be refused without deleting its contents.
+            unrelated = root / 'unrelated'
+            unrelated.mkdir()
+            sentinel = unrelated / 'keep.txt'
+            sentinel.write_text('keep', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'refusing to modify nonempty directory'):
+                write_baseline_cache(unrelated, 'bin1', INDEX_VERSION, 'inp1', {'t': (arch, {'sha256': digest}, states)})
+            self.assertEqual(sentinel.read_text(encoding='utf-8'), 'keep')
 
 
 class FastModeScheduling(unittest.TestCase):

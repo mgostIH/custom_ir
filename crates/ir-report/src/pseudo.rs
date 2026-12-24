@@ -186,6 +186,9 @@ pub struct FunctionProofs {
 /// and accounting the full [`PseudoPlan`]. Window omissions are never semantic elisions.
 #[derive(Clone, Debug)]
 pub enum PseudoWindow {
+    Head {
+        limit_blocks: usize,
+    },
     Blocks {
         blocks: BTreeSet<usize>,
         limit_blocks: Option<usize>,

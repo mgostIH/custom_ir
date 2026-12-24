@@ -412,24 +412,24 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let directional = options.direction_slice.is_some();
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;
-    let has_window = options.around_pc.is_some() || options.window_blocks.is_some();
+    let has_window = options.around_pc.is_some() || options.window_blocks.is_some() || options.window_limit.is_some();
     if options.around_pc.is_some() && options.window_blocks.is_some() {
         return Err("--around-pc and --blocks are mutually exclusive".into());
     }
-    if (has_window || options.window_radius.is_some() || options.window_limit.is_some())
+    if (has_window || options.window_radius.is_some())
         && options.format != Format::Pseudo
         && source.as_deref() != Some("--help")
     {
         return Err("--around-pc, --blocks, --radius-blocks, and --limit-blocks require --format pseudo".into());
     }
-    if has_window && (directional || special || options.index.index_out.is_some()) {
-        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from, --specialize, or indexing".into());
+    if has_window && (special || options.index.index_out.is_some()) {
+        return Err("--around-pc, --blocks, and --limit-blocks cannot be combined with --specialize or indexing".into());
+    }
+    if (options.around_pc.is_some() || options.window_blocks.is_some()) && directional {
+        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from".into());
     }
     if options.window_radius.is_some() && options.around_pc.is_none() && !directional {
         return Err("--radius-blocks requires --around-pc, --slice-to, or --slice-from".into());
-    }
-    if options.window_limit.is_some() && !has_window && !directional {
-        return Err("--limit-blocks requires --around-pc, --blocks, --slice-to, or --slice-from".into());
     }
     if options.directional_or_specialized() && (options.export_ir.is_some() || !options.slices.is_empty()
         || directional && options.smt_prune || options.trace_path.is_some()

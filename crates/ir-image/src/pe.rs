@@ -868,6 +868,15 @@ impl Executable {
     /// lengths (`1..=8`) of validated DIR64 relocation slots overlapping
     /// `[static_va, static_va + len)`, including slots straddling zero-fill.
     pub fn dir64_relocs_in(&self, static_va: u64, len: u64) -> Vec<(u64, u64, u8)> {
+        self.dir64_relocs_inner(static_va, len, false)
+    }
+
+    /// Like [`Self::dir64_relocs_in`], returning guest virtual addresses `(slot_va, orig_word, backed_avail)`.
+    pub fn dir64_va_relocs_in(&self, static_va: u64, len: u64) -> Vec<(u64, u64, u8)> {
+        self.dir64_relocs_inner(static_va, len, true)
+    }
+
+    fn dir64_relocs_inner(&self, static_va: u64, len: u64, return_va: bool) -> Vec<(u64, u64, u8)> {
         let Some(end_va) = static_va.checked_add(len) else { return Vec::new(); };
         let mut relocs = Vec::new();
         for &rva in &self.dir64_rvas {
@@ -884,7 +893,12 @@ impl Executable {
                     let src_start = delta as usize;
                     word[..backed_avail].copy_from_slice(&sec.bytes[src_start..src_start + backed_avail]);
                     let orig_word = u64::from_le_bytes(word);
-                    relocs.push((u64::from(sec.offset) + u64::from(delta), orig_word, backed_avail as u8));
+                    let loc = if return_va { slot_va } else { u64::from(sec.offset) + u64::from(delta) };
+                    relocs.push((loc, orig_word, backed_avail as u8));
+                } else if return_va {
+                    // Zero-fill mapped DIR64 slots have no backed file bytes, yet are still
+                    // loader-owned at runtime and must never be overwritten from static bytes.
+                    relocs.push((slot_va, 0, 0));
                 }
             }
         }

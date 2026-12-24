@@ -381,7 +381,9 @@ fn inspect(
             limit_blocks: output.window_limit,
         })
     } else {
-        None
+        output
+            .window_limit
+            .map(|limit| ir_report::pseudo::PseudoWindow::Head { limit_blocks: limit })
     };
     let mut prepared = prepare_module(&d, &O32, frame, view)?;
     if let Some(path) = &output.export_ir {
@@ -675,23 +677,23 @@ pub fn run(
     let special = output.specialize.enabled();
     let transform = directional || special;
     crate::inspect::options::validate_analysis_formats(output.format, directional, &output.specialize, index.index_out.is_some(), strict)?;
-    let has_window = output.around_pc.is_some() || output.window_blocks.is_some();
+    let has_window = output.around_pc.is_some() || output.window_blocks.is_some() || output.window_limit.is_some();
     if output.around_pc.is_some() && output.window_blocks.is_some() {
         return Err("--around-pc and --blocks are mutually exclusive".into());
     }
-    if (has_window || output.window_radius.is_some() || output.window_limit.is_some())
+    if (has_window || output.window_radius.is_some())
         && output.format != Format::Pseudo
     {
         return Err("--around-pc, --blocks, --radius-blocks, and --limit-blocks require --format pseudo".into());
     }
-    if has_window && (directional || special || index.index_out.is_some()) {
-        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from, --specialize, or indexing".into());
+    if has_window && (special || index.index_out.is_some()) {
+        return Err("--around-pc, --blocks, and --limit-blocks cannot be combined with --specialize or indexing".into());
+    }
+    if (output.around_pc.is_some() || output.window_blocks.is_some()) && directional {
+        return Err("--around-pc and --blocks cannot be combined with --slice-to/--slice-from".into());
     }
     if output.window_radius.is_some() && output.around_pc.is_none() && !directional {
         return Err("--radius-blocks requires --around-pc, --slice-to, or --slice-from".into());
-    }
-    if output.window_limit.is_some() && !has_window && !directional {
-        return Err("--limit-blocks requires --around-pc, --blocks, --slice-to, or --slice-from".into());
     }
     if transform && (output.export_ir.is_some() || !output.slices.is_empty() || directional && smt_prune
         || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)

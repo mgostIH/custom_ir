@@ -211,6 +211,9 @@ pub trait Lifter: Sync {
     /// (excluding `RET imm16`, even when the immediate is zero).
     fn is_ordinary_near_return(&self, _bytes: &[u8]) -> bool { false }
     fn register(&self, id: RegId) -> Option<RegDesc>;
+    /// Optional human-readable disassembly of one instruction at `window`,
+    /// returning `(byte_len, text)`.
+    fn format_instruction(&self, _window: Window<'_>) -> Option<(usize, String)> { None }
     fn lift(&self, window: Window<'_>) -> Result<Lifted, String>;
 }
 

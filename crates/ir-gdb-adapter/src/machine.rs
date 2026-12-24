@@ -77,10 +77,11 @@ pub struct GdbMachine {
     close_mode: CloseMode,
     /// Only set for truly terminal stops (`W`/`X`), never live signals (`S`/`T`).
     exited: Option<StopReport>,
-    /// Tracks a probe stop that has already been dispatched at the current PC/ctx
+    /// Tracks a probe stop that has already been dispatched at the current (thread, probe, PC, ctx)
     /// so we only step past handled hits and never skip a newly installed probe.
-    last_handled_probe: Option<(ProbeId, u64, u32)>,
+    last_handled_probe: Option<(Option<String>, ProbeId, u64, u32)>,
     closed: bool,
+    aborted: bool,
 }
 
 type RawState = (BTreeMap<RegId, Bits>, Option<u64>, TargetAddr);
@@ -141,6 +142,7 @@ impl GdbMachine {
             exited: None,
             last_handled_probe: None,
             closed: false,
+            aborted: false,
         }
     }
 
@@ -223,10 +225,11 @@ impl GdbMachine {
             self.downgrade_unverified("no retained expected bytes for stop-time reverification");
             return Ok(());
         }
-        let spans = self.reverify_spans.clone();
-        for (span, expected) in spans {
+        let spans = std::mem::take(&mut self.reverify_spans);
+        let mut outcome: Result<(), RuntimeError> = Ok(());
+        for (span, expected) in &spans {
             match self.client.read_memory_classified(span.start, expected.len()) {
-                Ok(actual) if actual == expected => {}
+                Ok(actual) if actual == *expected => {}
                 Ok(_) => {
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
                     self.attestation.verified_bytes = 0;
@@ -235,7 +238,7 @@ impl GdbMachine {
                         span.start,
                         span.start.saturating_add(span.len)
                     )));
-                    return Ok(());
+                    break;
                 }
                 Err(crate::rsp::ReadMemError::StubError(err)) => {
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
@@ -244,7 +247,7 @@ impl GdbMachine {
                         "stop-time executable reverification failed at {:#x}: {err}",
                         span.start
                     )));
-                    return Ok(());
+                    break;
                 }
                 Err(crate::rsp::ReadMemError::Transport(err)) => {
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
@@ -254,11 +257,13 @@ impl GdbMachine {
                         span.start
                     )));
                     self.abort_transport();
-                    return Err(RuntimeError::RemoteIo);
+                    outcome = Err(RuntimeError::RemoteIo);
+                    break;
                 }
             }
         }
-        Ok(())
+        self.reverify_spans = spans;
+        outcome
     }
 
     fn push_event(&mut self, probe_id: ProbeId, payload: EventPayload) -> Result<(), RuntimeError> {
@@ -367,9 +372,11 @@ impl GdbMachine {
                         }
                     }
                 }
-                self.push_event(probe_id, EventPayload::Hit { coord, regs: captured })?;
+                // Record handled execution-probe identity before fallible event enqueue
+                // so event-cap overflow never dispatches the same breakpoint twice.
                 let (rt, ctx) = self.loc_runtime(loc);
-                self.last_handled_probe = Some((probe_id, rt, ctx));
+                self.last_handled_probe = Some((self.client.current_thread.clone(), probe_id, rt, ctx));
+                self.push_event(probe_id, EventPayload::Hit { coord, regs: captured })?;
             }
             Trigger::Transfer { at, kind } => {
                 if let Some(limit) = step_budget && *steps >= limit {
@@ -432,7 +439,8 @@ impl GdbMachine {
                         let (_, _, dst) = self.read_state()?;
                         after_loc = dst;
                         self.last_handled_probe = None;
-                        self.push_event(
+                        let mut overflow = false;
+                        match self.push_event(
                             probe_id,
                             EventPayload::Transfer {
                                 src: *at,
@@ -442,24 +450,60 @@ impl GdbMachine {
                                 vptr_offset,
                                 owner: None,
                             },
-                        )?;
-                        let (after_regs, _, _) = self.read_state()?;
-                        self.emit_extra_projections(probe_id, spec, dst, &after_regs)?;
+                        ) {
+                            Ok(()) => {}
+                            Err(RuntimeError::EventQueueFull) => overflow = true,
+                            Err(e) => return Err(e),
+                        }
+                        if !overflow {
+                            let (after_regs, _, _) = self.read_state()?;
+                            match self.emit_extra_projections(probe_id, spec, dst, &after_regs) {
+                                Ok(()) => {}
+                                Err(RuntimeError::EventQueueFull) => overflow = true,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        // Resolve any confirmed watch stop on the stepped destination independently
+                        // of event-queue retention before deciding the fallback overflow stop.
                         if let Some(r_str) = reason.as_deref()
                             && matches!(r_str, "watch" | "rwatch" | "awatch")
-                            && let Some(wid) = self.handle_watch_stop(r_str, watch_addr, dst, target_probe)?.stop_id
                         {
-                            return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, StopReason::ProbeHit(wid), *steps, false)?));
+                            match self.handle_watch_stop(r_str, watch_addr, dst, target_probe) {
+                                Ok(dispatch) => {
+                                    if let Some(wid) = dispatch.stop_id {
+                                        return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, StopReason::ProbeHit(wid), *steps, false)?));
+                                    }
+                                }
+                                Err(RuntimeError::EventQueueFull) => overflow = true,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if overflow {
+                            let stop_reason = if target_probe == Some(probe_id) || spec.mode == ProbeMode::Break {
+                                StopReason::ProbeHit(probe_id)
+                            } else {
+                                StopReason::StepLimit
+                            };
+                            return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, stop_reason, *steps, false)?));
                         }
                     }
                     StepEvent::Exited(code) => {
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps, true)?));
                     }
                     StepEvent::Signal { signal: sig, terminal, .. } => {
-                        let (_, _, cur) = self.read_state().unwrap_or((BTreeMap::new(), None, loc));
+                        let cur = if terminal {
+                            loc
+                        } else {
+                            self.read_state().unwrap_or((BTreeMap::new(), None, loc)).2
+                        };
+                        let stop_reason = if terminal {
+                            StopReason::Fault(FaultKind::Signal(u32::from(sig)))
+                        } else {
+                            StopReason::SignalStop(u32::from(sig))
+                        };
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(
                             cur,
-                            StopReason::Fault(FaultKind::Signal(u32::from(sig))),
+                            stop_reason,
                             *steps,
                             terminal,
                         )?));
@@ -500,7 +544,8 @@ impl GdbMachine {
                         let (_, _, dst) = self.read_state()?;
                         after_loc = dst;
                         self.last_handled_probe = None;
-                        self.push_event(
+                        let mut overflow = false;
+                        match self.push_event(
                             probe_id,
                             EventPayload::CallSample {
                                 site: *at,
@@ -509,22 +554,59 @@ impl GdbMachine {
                                 return_reg: None,
                                 owner: None,
                             },
-                        )?;
+                        ) {
+                            Ok(()) => {}
+                            Err(RuntimeError::EventQueueFull) => overflow = true,
+                            Err(e) => return Err(e),
+                        }
+                        if !overflow {
+                            match self.emit_extra_projections(probe_id, spec, loc, regs) {
+                                Ok(()) => {}
+                                Err(RuntimeError::EventQueueFull) => overflow = true,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        // Resolve any confirmed watch stop on the stepped destination independently
+                        // of event-queue retention before deciding the fallback overflow stop.
                         if let Some(r_str) = reason.as_deref()
                             && matches!(r_str, "watch" | "rwatch" | "awatch")
-                            && let Some(wid) = self.handle_watch_stop(r_str, watch_addr, dst, target_probe)?.stop_id
                         {
-                            return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, StopReason::ProbeHit(wid), *steps, false)?));
+                            match self.handle_watch_stop(r_str, watch_addr, dst, target_probe) {
+                                Ok(dispatch) => {
+                                    if let Some(wid) = dispatch.stop_id {
+                                        return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, StopReason::ProbeHit(wid), *steps, false)?));
+                                    }
+                                }
+                                Err(RuntimeError::EventQueueFull) => overflow = true,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        if overflow {
+                            let stop_reason = if target_probe == Some(probe_id) || spec.mode == ProbeMode::Break {
+                                StopReason::ProbeHit(probe_id)
+                            } else {
+                                StopReason::StepLimit
+                            };
+                            return Ok(ProbeOutcome::Stopped(self.finish_stop(dst, stop_reason, *steps, false)?));
                         }
                     }
                     StepEvent::Exited(code) => {
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(loc, StopReason::Exited(code), *steps, true)?));
                     }
                     StepEvent::Signal { signal: sig, terminal, .. } => {
-                        let (_, _, cur) = self.read_state().unwrap_or((BTreeMap::new(), None, loc));
+                        let cur = if terminal {
+                            loc
+                        } else {
+                            self.read_state().unwrap_or((BTreeMap::new(), None, loc)).2
+                        };
+                        let stop_reason = if terminal {
+                            StopReason::Fault(FaultKind::Signal(u32::from(sig)))
+                        } else {
+                            StopReason::SignalStop(u32::from(sig))
+                        };
                         return Ok(ProbeOutcome::Stopped(self.finish_stop(
                             cur,
-                            StopReason::Fault(FaultKind::Signal(u32::from(sig))),
+                            stop_reason,
                             *steps,
                             terminal,
                         )?));
@@ -535,7 +617,7 @@ impl GdbMachine {
                 return Err(RuntimeError::UnsupportedCapability(Capability::HardwareWatchpoint));
             }
         }
-        if !matches!(spec.trigger, Trigger::Transfer { .. }) {
+        if !matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_)) {
             self.emit_extra_projections(probe_id, spec, loc, regs)?;
         }
         Ok(ProbeOutcome::Continued(after_loc, after_thread))
@@ -607,8 +689,12 @@ impl GdbMachine {
             self.abort_transport();
             return Err(RuntimeError::RemoteIo);
         }
-        let rearm = self.client.set_breakpoint(bp_type, rt_addr, bp_kind);
-        if rearm.is_err() && !matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+        let rearm = if matches!(step_reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+            Ok(())
+        } else {
+            self.client.set_breakpoint(bp_type, rt_addr, bp_kind)
+        };
+        if rearm.is_err() {
             self.abort_transport();
             return Err(RuntimeError::RemoteIo);
         }
@@ -736,15 +822,37 @@ impl GdbMachine {
         }
         let mut target_hit = None;
         let mut break_hit = None;
+        let mut overflow = false;
         for id in ids {
-            let mode = self.emit_watch_event(id, stop_loc)?;
+            let mode = match self.emit_watch_event(id, stop_loc) {
+                Ok(m) => m,
+                Err(RuntimeError::EventQueueFull) => {
+                    overflow = true;
+                    if let Some(m) = self.probes.get(&id.0).map(|p| p.spec.mode) {
+                        if target_probe == Some(id) {
+                            target_hit = Some(id);
+                        } else if break_hit.is_none() && m == ProbeMode::Break {
+                            break_hit = Some(id);
+                        }
+                        continue;
+                    }
+                    return Err(RuntimeError::EventQueueFull);
+                }
+                Err(e) => return Err(e),
+            };
             if target_probe == Some(id) {
                 target_hit = Some(id);
             } else if break_hit.is_none() && mode == ProbeMode::Break {
                 break_hit = Some(id);
             }
         }
-        Ok(WatchDispatch { matched: true, stop_id: target_hit.or(break_hit) })
+        if let Some(stop_id) = target_hit.or(break_hit) {
+            return Ok(WatchDispatch { matched: true, stop_id: Some(stop_id) });
+        }
+        if overflow {
+            return Err(RuntimeError::EventQueueFull);
+        }
+        Ok(WatchDispatch { matched: true, stop_id: None })
     }
 
     fn emit_watch_event(&mut self, id: ProbeId, stop_loc: TargetAddr) -> Result<ProbeMode, RuntimeError> {
@@ -765,16 +873,22 @@ impl GdbMachine {
         Ok(mode)
     }
 
+    fn matches_handled_probe(&self, runtime_pc: u64, context: u32) -> bool {
+        self.last_handled_probe.as_ref().is_some_and(|(t, _, h_pc, h_ctx)| {
+            *t == self.client.current_thread && *h_pc == runtime_pc && *h_ctx == context
+        })
+    }
+
     fn step_past_handled_probe(
         &mut self,
         runtime_pc: u64,
         context: u32,
         steps: &mut u64,
     ) -> Result<Option<StopReply>, RuntimeError> {
-        let Some((handled_id, h_pc, h_ctx)) = self.last_handled_probe else {
+        let Some((ref h_thread, handled_id, h_pc, h_ctx)) = self.last_handled_probe else {
             return Ok(None);
         };
-        if h_pc != runtime_pc || h_ctx != context {
+        if *h_thread != self.client.current_thread || h_pc != runtime_pc || h_ctx != context {
             self.last_handled_probe = None;
             return Ok(None);
         }
@@ -795,8 +909,12 @@ impl GdbMachine {
             self.abort_transport();
             return Err(RuntimeError::RemoteIo);
         }
-        let rearm = self.client.set_breakpoint(bp_type, runtime_pc, bp_kind);
-        if rearm.is_err() && !matches!(reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+        let rearm = if matches!(reply, Ok(StopReply::Exited(_) | StopReply::Terminated(_))) {
+            Ok(())
+        } else {
+            self.client.set_breakpoint(bp_type, runtime_pc, bp_kind)
+        };
+        if rearm.is_err() {
             self.abort_transport();
             return Err(RuntimeError::RemoteIo);
         }
@@ -811,40 +929,115 @@ impl GdbMachine {
         steps: u64,
         terminal: bool,
     ) -> Result<StopReport, RuntimeError> {
+        // Preserve the true stop reason even if the event queue is already full.
+        let _ = self.push_event(ProbeId(0), EventPayload::Stop { location: loc, reason });
         let report = StopReport {
             location: loc,
             epoch: self.epoch,
             reason,
             steps,
+            events_truncated: self.capped,
         };
         if terminal {
             self.exited = Some(report);
         }
-        self.push_event(ProbeId(0), EventPayload::Stop { location: loc, reason })?;
         Ok(report)
     }
 
     fn abort_transport(&mut self) {
         self.closed = true;
+        self.aborted = true;
         self.client.abort_close();
     }
 
-    fn shutdown(&mut self) {
+    /// Cleanly detach or kill the target, removing every owned breakpoint/watchpoint
+    /// under one shared bounded deadline before sending `D`.
+    pub fn shutdown_report(&mut self) -> Result<(), String> {
         if self.closed {
-            return;
+            return if self.aborted {
+                Err("GDB RSP transport aborted before confirmed detach".into())
+            } else {
+                Ok(())
+            };
         }
         self.closed = true;
         if self.client.is_desynced() {
             self.client.abort_close();
-            return;
+            return Err("GDB RSP transport desynchronized; closed without detach".into());
+        }
+        // A confirmed terminal reply (`W`/`X`) means no inferior remains to detach;
+        // stubs like GNU gdbserver/QEMU may immediately close the socket.
+        if self.exited.is_some() {
+            self.client.abort_close();
+            return Ok(());
         }
         match self.close_mode {
             CloseMode::Detach => {
-                let _ = self.client.detach();
+                let mut errors = Vec::new();
+                let now = std::time::Instant::now();
+                let total_deadline = now + std::time::Duration::from_millis(500);
+                // Reserve at least 150 ms of the shared 500 ms budget for `D` so a slow
+                // stub or large probe table cannot exhaust the parent close grace window.
+                let probe_deadline = now + std::time::Duration::from_millis(350);
+                self.client.set_deadline(Some(probe_deadline));
+                let owned: Vec<(u64, u8, u64, u32)> = self
+                    .probes
+                    .values()
+                    .map(|p| (p.id.0, p.bp_type, p.runtime_addr, p.bp_kind))
+                    .collect();
+                for (id, bp_type, rt_addr, bp_kind) in owned {
+                    if self.client.is_desynced() {
+                        errors.push(format!("transport desynced before removing probe {id}"));
+                        break;
+                    }
+                    let rem = probe_deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        errors.push(format!("probe removal deadline exceeded before removing probe {id}"));
+                        break;
+                    }
+                    let res = if bp_type >= 2 {
+                        self.client.remove_watchpoint(bp_type, rt_addr, bp_kind)
+                    } else {
+                        self.client.remove_breakpoint(bp_type, rt_addr, bp_kind)
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.probes.remove(&id);
+                        }
+                        Err(e) => {
+                            errors.push(format!("failed removing probe {id} at {rt_addr:#x}: {e}"));
+                        }
+                    }
+                }
+                if !self.client.is_desynced() {
+                    self.client.set_deadline(Some(total_deadline));
+                    let d_rem = total_deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .max(std::time::Duration::from_millis(10));
+                    if let Err(e) = self.client.detach_within(d_rem) {
+                        errors.push(format!("detach failed: {e}"));
+                    }
+                } else {
+                    self.client.abort_close();
+                }
+                self.client.set_deadline(None);
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors.join("; "))
+                }
             }
             CloseMode::Kill => {
-                let _ = self.client.kill();
+                let res = self.client.kill_within(std::time::Duration::from_millis(500));
+                self.client.set_deadline(None);
+                res
             }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Err(err) = self.shutdown_report() {
+            eprintln!("ir-gdb-adapter: shutdown warning: {err}");
         }
     }
 }
@@ -909,6 +1102,19 @@ impl ObservableMachine for GdbMachine {
                 };
                 if self.probes.values().any(|p| p.bp_type == wp_type && p.runtime_addr == span.start && p.bp_kind == len) {
                     return Err(RuntimeError::InvalidProbe);
+                }
+                // GNU gdbserver emits `watch:` (not `awatch:`) for reads on Z4, so overlapping
+                // Z2 (write-only) and Z4 (read-write) watchpoints cannot be disambiguated honestly.
+                if matches!(wp_type, 2 | 4)
+                    && self.probes.values().any(|p| {
+                        matches!((wp_type, p.bp_type), (2, 4) | (4, 2))
+                            && matches!(p.spec.trigger, Trigger::MemAccess { span: existing, .. }
+                                if existing.overlaps(span))
+                    })
+                {
+                    return Err(RuntimeError::Trace(
+                        "overlapping write-only (Z2) and access (Z4) GDB watchpoints cannot be disambiguated".into(),
+                    ));
                 }
                 match self.client.set_watchpoint(wp_type, span.start, len) {
                     Ok(true) => (span.start, 0, len, wp_type),
@@ -989,7 +1195,7 @@ impl ObservableMachine for GdbMachine {
             return Err(RuntimeError::RemoteIo);
         }
         self.probes.remove(&id.0);
-        if self.last_handled_probe.is_some_and(|(pid, _, _)| pid == id) {
+        if self.last_handled_probe.as_ref().is_some_and(|(_, pid, _, _)| *pid == id) {
             self.last_handled_probe = None;
         }
         Ok(())
@@ -1008,7 +1214,27 @@ impl ObservableMachine for GdbMachine {
             return Ok(done);
         }
         self.capped = false;
+        let prev_dl = self.client.deadline();
+        let prev_read = self.client.read_timeout();
+        let prev_write = self.client.write_timeout();
+        // Establish one absolute run deadline across streamed probes, stepping, and
+        // continuations, reserving 2.5 s so Ctrl-C + stop reply completes before parent timeout.
+        let run_dl = prev_read.map(|d| {
+            let reserve = std::time::Duration::from_millis(2500);
+            let budget = if d >= std::time::Duration::from_secs(3) {
+                d - reserve
+            } else {
+                d
+            };
+            std::time::Instant::now() + budget
+        });
+        let effective_dl = match (prev_dl, run_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.client.set_deadline(effective_dl);
         let mut steps = 0u64;
+        let setup_and_run = (|| -> Result<(Option<ReturnWatch>, Result<StopReport, RuntimeError>), RuntimeError> {
         let return_watch = match until {
             RunUntil::Return(goal) => {
                 let (regs, _, loc) = self.read_state()?;
@@ -1141,7 +1367,7 @@ impl ObservableMachine for GdbMachine {
                         let (reply, did_step, is_remote_stop) = if pending_probe_stop {
                             pending_probe_stop = false;
                             (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()), watch_addr: None }, true, false)
-                        } else if self.last_handled_probe.is_none()
+                        } else if !self.matches_handled_probe(pc_rt, ctx)
                             && self.find_probe_at(pc_rt, ctx).is_some()
                         {
                             (StopReply::Signal { signal: 5, thread: None, reason: Some("swbreak".into()), watch_addr: None }, false, false)
@@ -1172,7 +1398,7 @@ impl ObservableMachine for GdbMachine {
                                 );
                             }
                             StopReply::Signal { signal, thread, reason, watch_addr } => {
-                                self.select_stop_thread(thread, run_thread.as_deref(), is_remote_stop)?;
+                                let stop_thread = self.select_stop_thread(thread, run_thread.as_deref(), is_remote_stop)?;
                                 if did_step {
                                     self.epoch.advance()?;
                                 }
@@ -1180,7 +1406,7 @@ impl ObservableMachine for GdbMachine {
                                     let (_, _, cur_loc) = self.read_state()?;
                                     return self.finish_stop(
                                         cur_loc,
-                                        StopReason::Fault(FaultKind::Signal(u32::from(signal))),
+                                        StopReason::SignalStop(u32::from(signal)),
                                         steps,
                                         false,
                                     );
@@ -1201,7 +1427,14 @@ impl ObservableMachine for GdbMachine {
                                     self.reverify_at_stop()?;
                                     let spec = self.probes[&id.0].spec.clone();
                                     let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
-                                    match self.emit_probe_events(id, &spec, cur_loc, &cur_regs, &mut steps, Some(limit), None, run_thread.as_deref())? {
+                                    let outcome = match self.emit_probe_events(id, &spec, cur_loc, &cur_regs, &mut steps, Some(limit), None, stop_thread.as_deref()) {
+                                        Ok(o) => o,
+                                        Err(RuntimeError::EventQueueFull) if spec.mode == ProbeMode::Break => {
+                                            return self.finish_stop(cur_loc, StopReason::ProbeHit(id), steps, false);
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
+                                    match outcome {
                                         ProbeOutcome::Stopped(stop) => return Ok(stop),
                                         ProbeOutcome::Continued(after, _) if spec.mode == ProbeMode::Break => {
                                             return self.finish_stop(after, StopReason::ProbeHit(id), steps, false);
@@ -1245,7 +1478,7 @@ impl ObservableMachine for GdbMachine {
                                 StepEvent::Signal { signal: s, terminal: true, .. } => (StopReply::Terminated(s), true, false, false, true),
                                 StepEvent::Signal { thread, signal: s, terminal: false } => (StopReply::Signal { signal: s, thread, reason: None, watch_addr: None }, true, false, false, true),
                             }
-                        } else if self.last_handled_probe.is_none()
+                        } else if !self.matches_handled_probe(cur_rt, cur_ctx)
                             && self.find_probe_at(cur_rt, cur_ctx).is_some()
                         {
                             // Dispatch an unhandled probe already located at the current PC.
@@ -1259,6 +1492,12 @@ impl ObservableMachine for GdbMachine {
                                 }
                                 RuntimeError::RemoteIo
                             })?;
+                            if interrupted {
+                                // Restore pre-run deadline and socket timeouts so post-interrupt
+                                // stop inspection (`Hg` / `g` / `m`) is not killed by the expired budget.
+                                self.client.set_deadline(prev_dl);
+                                self.client.restore_timeouts(prev_read, prev_write);
+                            }
                             (r, false, false, interrupted, false)
                         };
                         match reply {
@@ -1290,18 +1529,15 @@ impl ObservableMachine for GdbMachine {
                                 } else {
                                     self.read_state()?
                                 };
-                                if was_interrupted {
-                                    // `run()` executes `reverify_at_stop()` once before returning `Ok(report)`.
-                                    return self.finish_stop(stop_loc, StopReason::Interrupted, steps, false);
-                                }
-                                // Handle non-trap signals before return/probe address matching.
+                                // Handle non-trap signals before return/probe address matching;
+                                // never swallow a real non-SIGINT signal into a timed-out interrupt.
                                 if signal != 5 {
-                                    return self.finish_stop(
-                                        stop_loc,
-                                        StopReason::Fault(FaultKind::Signal(u32::from(signal))),
-                                        steps,
-                                        false,
-                                    );
+                                    let stop_reason = if was_interrupted && signal == 2 {
+                                        StopReason::Interrupted
+                                    } else {
+                                        StopReason::SignalStop(u32::from(signal))
+                                    };
+                                    return self.finish_stop(stop_loc, stop_reason, steps, false);
                                 }
                                 if let Some(r_str) = reason.as_deref()
                                     && matches!(r_str, "watch" | "rwatch" | "awatch")
@@ -1310,6 +1546,9 @@ impl ObservableMachine for GdbMachine {
                                     if dispatch.matched {
                                         if let Some(id) = dispatch.stop_id {
                                             return self.finish_stop(stop_loc, StopReason::ProbeHit(id), steps, false);
+                                        }
+                                        if was_interrupted {
+                                            return self.finish_stop(stop_loc, StopReason::Interrupted, steps, false);
                                         }
                                         // Note: on fault-before-access stubs, continuing in Stream mode
                                         // can re-hit the same watchpoint; Break mode is preferred there.
@@ -1334,6 +1573,9 @@ impl ObservableMachine for GdbMachine {
                                         return self.finish_stop(stop_loc, StopReason::Returned(stop_loc), steps, false);
                                     }
                                     if w.owns_bp && self.find_probe_at(stop_rt, stop_ctx).is_none() {
+                                        if was_interrupted {
+                                            return self.finish_stop(stop_loc, StopReason::Interrupted, steps, false);
+                                        }
                                         step_past_ret = true;
                                         continue;
                                     }
@@ -1342,7 +1584,20 @@ impl ObservableMachine for GdbMachine {
                                     self.reverify_at_stop()?;
                                     let spec = self.probes[&id.0].spec.clone();
                                     let is_stepped = matches!(spec.trigger, Trigger::Transfer { .. } | Trigger::CallBoundary(_));
-                                    match self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps, None, target_probe, run_thread.as_deref())? {
+                                    // Never single-step a Transfer/CallBoundary probe once Ctrl-C was sent.
+                                    if was_interrupted && is_stepped {
+                                        return self.finish_stop(stop_loc, StopReason::Interrupted, steps, false);
+                                    }
+                                    let outcome = match self.emit_probe_events(id, &spec, stop_loc, &regs, &mut steps, None, target_probe, last_confirmed_thread.as_deref()) {
+                                        Ok(o) => o,
+                                        Err(RuntimeError::EventQueueFull)
+                                            if target_probe == Some(id) || spec.mode == ProbeMode::Break =>
+                                        {
+                                            return self.finish_stop(stop_loc, StopReason::ProbeHit(id), steps, false);
+                                        }
+                                        Err(e) => return Err(e),
+                                    };
+                                    match outcome {
                                         ProbeOutcome::Stopped(stop) => return Ok(stop),
                                         ProbeOutcome::Continued(after, _)
                                             if target_probe == Some(id) || spec.mode == ProbeMode::Break =>
@@ -1350,6 +1605,9 @@ impl ObservableMachine for GdbMachine {
                                             return self.finish_stop(after, StopReason::ProbeHit(id), steps, false);
                                         }
                                         ProbeOutcome::Continued(after, post_thread) => {
+                                            if was_interrupted {
+                                                return self.finish_stop(after, StopReason::Interrupted, steps, false);
+                                            }
                                             if is_stepped {
                                                 let (after_rt, after_ctx) = self.loc_runtime(after);
                                                 if return_watch.as_ref().is_some_and(|w| after_rt == w.pc && after_ctx == w.ctx)
@@ -1366,9 +1624,12 @@ impl ObservableMachine for GdbMachine {
                                 if did_step {
                                     continue;
                                 }
+                                if was_interrupted {
+                                    return self.finish_stop(stop_loc, StopReason::Interrupted, steps, false);
+                                }
                                 return self.finish_stop(
                                     stop_loc,
-                                    StopReason::Fault(FaultKind::Trap(ir_protocol::TrapReason::Arch(u32::from(signal)))),
+                                    StopReason::SignalStop(u32::from(signal)),
                                     steps,
                                     false,
                                 );
@@ -1378,6 +1639,14 @@ impl ObservableMachine for GdbMachine {
                 }
             }
         })();
+        Ok((return_watch, result))
+        })();
+        self.client.set_deadline(prev_dl);
+        self.client.restore_timeouts(prev_read, prev_write);
+        let (return_watch, result) = match setup_and_run {
+            Ok((rw, res)) => (rw, res),
+            Err(e) => (None, Err(e)),
+        };
 
         let terminal_stop = matches!(
             result,
@@ -1405,6 +1674,7 @@ impl ObservableMachine for GdbMachine {
                     epoch: self.epoch,
                     reason: StopReason::StepLimit,
                     steps,
+                    events_truncated: true,
                 })
             }
             Ok(report) => {
@@ -1432,8 +1702,12 @@ impl ObservableMachine for GdbMachine {
         } else {
             self.read_state().ok().map(|(_, _, loc)| loc)
         };
-        match self.client.list_threads() {
-            Ok(Some(tids)) if !tids.is_empty() => {
+        match self.client.list_threads_checked() {
+            Ok(Some((_, true))) => Err(RuntimeError::Trace(format!(
+                "GDB thread list truncated at {} threads",
+                ir_protocol::MAX_THREADS
+            ))),
+            Ok(Some((tids, false))) if !tids.is_empty() => {
                 let active = self.client.current_thread.clone();
                 let out: Vec<ThreadInfo> = tids
                     .into_iter()
@@ -1473,8 +1747,8 @@ impl ObservableMachine for GdbMachine {
         if self.closed || self.client.is_desynced() {
             return Err(RuntimeError::RemoteIo);
         }
-        match self.client.list_threads() {
-            Ok(Some(tids)) if !tids.is_empty() && !tids.iter().any(|t| t == thread_id) => {
+        match self.client.list_threads_checked() {
+            Ok(Some((tids, false))) if !tids.is_empty() && !tids.iter().any(|t| t == thread_id) => {
                 return Err(RuntimeError::Trace(format!("unknown thread {thread_id:?}")));
             }
             Ok(_) => {}
@@ -1485,13 +1759,16 @@ impl ObservableMachine for GdbMachine {
                 return Err(RuntimeError::RemoteIo);
             }
         }
+        let prev_thread = self.client.current_thread.clone();
         if self.client.select_thread(thread_id).is_err() {
             if self.client.is_desynced() {
                 self.abort_transport();
             }
             return Err(RuntimeError::RemoteIo);
         }
-        self.last_handled_probe = None;
+        if prev_thread.as_deref() != Some(thread_id) {
+            self.last_handled_probe = None;
+        }
         Ok(())
     }
 
@@ -1509,6 +1786,7 @@ impl ObservableMachine for GdbMachine {
             epoch: self.epoch,
             reason: StopReason::Interrupted,
             steps: 0,
+            events_truncated: self.capped,
         })
     }
 }
@@ -1562,16 +1840,18 @@ impl MutableMachine for GdbMachine {
             RuntimeError::RemoteIo
         })?;
         let mut writes = Vec::with_capacity(delta.regs.len());
+        let mut modified_end = 0usize;
         // Preflight every register write before mutating the target.
         for (&reg, value) in &delta.regs {
-            let Some((gdb_num, enc)) = self
+            let Some(write) = self
                 .layout
-                .encode_single_slots(&mut raw_slots, reg, value)
+                .encode_single_slots_range(&mut raw_slots, reg, value)
                 .map_err(RuntimeError::Trace)?
             else {
                 return Err(RuntimeError::MissingRegister(reg));
             };
-            writes.push((gdb_num, enc));
+            modified_end = modified_end.max(write.end);
+            writes.push((write.gdb_regnum, write.bytes));
         }
         let mut need_full_g = false;
         let mut wrote_any_reg = false;
@@ -1595,31 +1875,53 @@ impl MutableMachine for GdbMachine {
             }
         }
         if need_full_g {
-            let full: Vec<u8> = match raw_slots.into_iter().collect::<Option<Vec<u8>>>() {
-                Some(bytes) => bytes,
-                None => {
-                    if wrote_any_reg {
-                        self.last_handled_probe = None;
-                        self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
-                        self.attestation.verified_bytes = 0;
-                        self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(
-                            "register write fallback G unavailable after partial write".into(),
-                        ));
-                        self.abort_transport();
-                    }
-                    return Err(RuntimeError::RemoteIo);
-                }
+            // Replay the full register packet when every byte is available (preserving
+            // unmodeled trailing bytes on XML-less exact-length MIPS stubs). Only when
+            // `xx` (`None`) appears do we send a slot-aligned prefix; never emit literal
+            // `xx` (GNU gdbserver 18.1 partially mutates rax before E01) or zero-fill.
+            let first_none = raw_slots.iter().position(Option::is_none).unwrap_or(raw_slots.len());
+            let prefix_len = if first_none == raw_slots.len() {
+                raw_slots.len()
+            } else {
+                self.layout
+                    .slots
+                    .iter()
+                    .filter(|s| s.offset + s.byte_len <= first_none)
+                    .map(|s| s.offset + s.byte_len)
+                    .max()
+                    .unwrap_or(0)
+                    .min(first_none)
             };
-            if self.client.write_regs_raw(&full).is_err() {
+            if modified_end > prefix_len || prefix_len == 0 {
                 if wrote_any_reg || self.client.is_desynced() {
                     self.last_handled_probe = None;
                     self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
                     self.attestation.verified_bytes = 0;
                     self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(
-                        "register write fallback G failed (state uncertain)".into(),
+                        "register write fallback G unavailable after partial write".into(),
                     ));
                     self.abort_transport();
+                    return Err(RuntimeError::RemoteIo);
                 }
+                return Err(RuntimeError::Trace(
+                    "GDB target does not support P write and modified register overlaps or follows an unavailable register slot".into(),
+                ));
+            }
+            let prefix: Vec<u8> = raw_slots[..prefix_len]
+                .iter()
+                .map(|b| b.expect("prefix slots verified available"))
+                .collect();
+            if let Err(err) = self.client.write_regs_raw(&prefix) {
+                // Once a `G` packet is transmitted, even a synchronous error reply cannot
+                // prove atomic rejection (e.g. GNU gdbserver mutates rax before returning E01).
+                let _ = err;
+                self.last_handled_probe = None;
+                self.attestation.evidence_level = ir_protocol::EvidenceLevel::Diverged;
+                self.attestation.verified_bytes = 0;
+                self.attestation.detail = Some(ir_protocol::truncate_attestation_detail(
+                    "register write fallback G failed (state uncertain)".into(),
+                ));
+                self.abort_transport();
                 return Err(RuntimeError::RemoteIo);
             }
             wrote_any_reg = true;
@@ -1705,7 +2007,22 @@ impl MutableMachine for GdbMachine {
             return Err(RuntimeError::RemoteIo);
         }
         if !delta.regs.is_empty() || !delta.mem.is_empty() {
-            self.last_handled_probe = None;
+            let pc_reg = self.contract.target.bank().pc;
+            let pc_or_ctx_changed = delta.regs.keys().any(|r| {
+                *r == pc_reg
+                    || (self.contract.target.profile().isa() == ir_protocol::Isa::Gba
+                        && *r == ir_protocol::registers::gba::T)
+            });
+            let mem_overlaps_handled = self.last_handled_probe.as_ref().is_some_and(|(_, _, h_pc, _)| {
+                delta.mem.iter().any(|(addr, bytes)| {
+                    !bytes.is_empty()
+                        && *addr < h_pc.saturating_add(16)
+                        && addr.saturating_add(bytes.len() as u64) > *h_pc
+                })
+            });
+            if pc_or_ctx_changed || mem_overlaps_handled {
+                self.last_handled_probe = None;
+            }
             self.epoch.advance()?;
         }
         Ok(())

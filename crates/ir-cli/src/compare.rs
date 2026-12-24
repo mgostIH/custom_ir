@@ -299,6 +299,18 @@ pub(crate) fn run_base_vs_patch(
         receipts: None,
         project_data: None,
     };
+    let is_gba = matches!(base.image.bytes(), ImageBytes::Gba { .. })
+        || matches!(patched.bytes(), ImageBytes::Gba { .. });
+    if (left_mode.is_some() || right_mode.is_some()) && !is_gba {
+        return Err("mode applies only to paired GBA ELF/ROM images".into());
+    }
+    if base.image.target_identity() != patched.target_identity() {
+        let (p_isa, p_abi) = patched.target_identity();
+        let (b_isa, b_abi) = base.image.target_identity();
+        return Err(format!(
+            "patched image target ({p_isa}/{p_abi}) does not match base image ({b_isa}/{b_abi})"
+        ));
+    }
     let mut options = opts_req.into_options();
     options.format = TextFormat::Json;
     if matches!(patched.bytes(), ImageBytes::Gba { .. }) {
@@ -570,10 +582,11 @@ impl<'b, 'e> Source<'b, 'e> {
                     Some(cart) => resolve_gba_root(cart, &target, mode)?,
                     None => target.root(bound.image)?,
                 };
-                let settings = if bound.cartridge.is_some() {
-                    settings()
-                } else {
+                let is_x86 = matches!(bound.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
+                let settings = if is_x86 {
                     BoundOptions { mxcsr, include_exceptions: !contract.canonical_48, ..settings() }
+                } else {
+                    settings()
                 };
                 bound.with_subject(root, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();

@@ -218,24 +218,24 @@ fn patch_apply_inline_list_drop_inspect_and_revision_id_diagnostics() {
             .is_some_and(|m| m.contains("revision_id must be a nonempty string")),
         "{bad_rev_empty}"
     );
-    let slice_rev = mcp.request(
-        "tools/call",
-        json!({"name": "slice_function", "arguments": {"target": "answer", "direction": "backward", "seed": "return:0", "revision_id": r1_id}}),
+    let slice_rev = mcp.tool(
+        "slice_function",
+        json!({"target": "answer", "direction": "backward", "seed": "return", "revision_id": r1_id}),
+        false,
     );
+    assert_eq!(slice_rev["patch"]["revision_id"], r1_id, "{slice_rev}");
     assert!(
-        slice_rev["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("revision_id is not supported by slice_function")),
+        slice_rev["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")),
         "{slice_rev}"
     );
-    let spec_rev = mcp.request(
-        "tools/call",
-        json!({"name": "specialize_function", "arguments": {"target": "answer", "revision_id": r1_id}}),
+    let spec_rev = mcp.tool(
+        "specialize_function",
+        json!({"target": "answer", "revision_id": r1_id}),
+        false,
     );
+    assert_eq!(spec_rev["patch"]["revision_id"], r1_id, "{spec_rev}");
     assert!(
-        spec_rev["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("revision_id is not supported by specialize_function")),
+        spec_rev["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")),
         "{spec_rev}"
     );
 

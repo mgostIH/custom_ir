@@ -8,7 +8,7 @@ use ir_protocol::{
 
 use crate::{
     rsp::{Offsets, ReadMemError, RspClient},
-    xml::{XmlLibrary, parse_libraries_xml},
+    xml::{XmlLibrary, parse_libraries_svr4_xml, parse_libraries_xml},
 };
 
 pub const MAX_ATTEST_SAMPLE_BYTES: usize = 4096;
@@ -420,6 +420,100 @@ pub fn attest_remote_bytes_with_relocs(
     )
 }
 
+struct Elf64PieHeader {
+    big_endian: bool,
+    e_entry: u64,
+    pt_phdr_vaddr: Option<u64>,
+}
+
+fn parse_x86_64_pie_header(bytes: &[u8]) -> Option<Elf64PieHeader> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 {
+        return None;
+    }
+    let big_endian = match bytes[5] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let rd16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(if big_endian { u16::from_be_bytes(s) } else { u16::from_le_bytes(s) })
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(if big_endian { u32::from_be_bytes(s) } else { u32::from_le_bytes(s) })
+    };
+    let rd64 = |off: usize| -> Option<u64> {
+        let s: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(if big_endian { u64::from_be_bytes(s) } else { u64::from_le_bytes(s) })
+    };
+    let e_type = rd16(16)?;
+    let e_machine = rd16(18)?;
+    if e_type != 3 || e_machine != 62 {
+        return None;
+    }
+    let e_entry = rd64(24)?;
+    let e_phoff = rd64(32)?;
+    let e_phentsize = usize::from(rd16(54)?);
+    let e_phnum = usize::from(rd16(56)?);
+    let mut pt_phdr_vaddr = None;
+    if e_phentsize >= 56 && e_phoff != 0 {
+        for i in 0..e_phnum.min(128) {
+            let off = usize::try_from(e_phoff).ok()?.checked_add(i.checked_mul(e_phentsize)?)?;
+            if off.checked_add(56)? > bytes.len() {
+                break;
+            }
+            if rd32(off)? == 6 {
+                pt_phdr_vaddr = rd64(off + 16);
+                break;
+            }
+        }
+    }
+    Some(Elf64PieHeader {
+        big_endian,
+        e_entry,
+        pt_phdr_vaddr,
+    })
+}
+
+fn pie_slide_from_auxv(hdr: &Elf64PieHeader, auxv_bytes: &[u8]) -> Option<u64> {
+    const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_ENTRY: u64 = 9;
+    let rd64 = |off: usize| -> Option<u64> {
+        let s: [u8; 8] = auxv_bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(if hdr.big_endian { u64::from_be_bytes(s) } else { u64::from_le_bytes(s) })
+    };
+    let mut at_entry = None;
+    let mut at_phdr = None;
+    let mut off = 0usize;
+    while off + 16 <= auxv_bytes.len() {
+        let tag = rd64(off)?;
+        let val = rd64(off + 8)?;
+        off += 16;
+        if tag == AT_NULL {
+            break;
+        }
+        if tag == AT_ENTRY {
+            at_entry = Some(val);
+        } else if tag == AT_PHDR {
+            at_phdr = Some(val);
+        }
+    }
+    if hdr.e_entry != 0
+        && let Some(entry_rt) = at_entry
+        && let Some(slide) = entry_rt.checked_sub(hdr.e_entry)
+    {
+        return Some(slide);
+    }
+    if let (Some(phdr_vaddr), Some(phdr_rt)) = (hdr.pt_phdr_vaddr, at_phdr)
+        && let Some(slide) = phdr_rt.checked_sub(phdr_vaddr)
+    {
+        return Some(slide);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn attest_remote_bytes_with_overlays(
     client: &mut RspClient,
@@ -483,6 +577,19 @@ pub fn attest_remote_bytes_with_overlays(
             libraries.push(lib);
         }
     }
+    // Also gather SVR4 shared-library inventory strictly as unverified metadata
+    // (never inserted into attested `objects: Vec<LoadedObject>`).
+    if client.features.has_libraries_svr4
+        && let Ok(Some(raw_xml)) = client.read_libraries_svr4()
+        && let Ok(text) = std::str::from_utf8(&raw_xml)
+        && let Ok(libs) = parse_libraries_svr4_xml(text)
+    {
+        for lib in libs {
+            if !libraries.iter().any(|existing| existing == &lib) {
+                libraries.push(lib);
+            }
+        }
+    }
     let qoffset_base = if explicit_runtime_base.is_none() {
         match client.qoffsets()? {
             Some(Offsets::Reloc { text: Some(off), .. }) => static_base.checked_add(off),
@@ -496,11 +603,31 @@ pub fn attest_remote_bytes_with_overlays(
     } else {
         None
     };
-    // Prefer explicit base, then qOffsets, then libraries.xml basename match.
-    let runtime_base = explicit_runtime_base
+    let pie_header = parse_x86_64_pie_header(image_bytes);
+    let auxv_base = if explicit_runtime_base.is_none()
+        && qoffset_base.is_none()
+        && let Some(ref hdr) = pie_header
+        && client.features.has_auxv
+    {
+        match client.read_auxv_raw()? {
+            Some(auxv_bytes) => pie_slide_from_auxv(hdr, &auxv_bytes).and_then(|slide| static_base.checked_add(slide)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    // Prefer explicit base, then qOffsets, then auxv (PIE), then libraries.xml basename match.
+    let runtime_base = match explicit_runtime_base
         .or(qoffset_base)
+        .or(auxv_base)
         .or(lib_base)
-        .unwrap_or(static_base);
+    {
+        Some(base) => base,
+        None if pie_header.is_some() => {
+            return Err("PIE runtime placement unknown; pass --runtime-base".into());
+        }
+        None => static_base,
+    };
     let slide = runtime_base.wrapping_sub(static_base);
 
     let mut exec_spans_runtime = Vec::with_capacity(exec_spans.len());
@@ -657,7 +784,7 @@ pub fn attest_remote_bytes_with_overlays(
     placement.validate().map_err(|e| e.to_string())?;
     let (evidence_level, detail) = if let Some(diag) = mismatch_detail {
         reverify_spans.clear();
-        (EvidenceLevel::Unverified, Some(truncate_attestation_detail(diag)))
+        (EvidenceLevel::Unverified, Some(diag))
     } else if verified_bytes == total_exec_bytes {
         let note = if keep_reverify {
             format!("verified all {verified_bytes}/{total_exec_bytes} executable bytes at attach")
@@ -673,6 +800,12 @@ pub fn attest_remote_bytes_with_overlays(
             Some(format!("sampled {verified_bytes}/{total_exec_bytes} executable bytes at attach")),
         )
     };
+    let detail = detail.map(|mut d| {
+        if !libraries.is_empty() {
+            d.push_str(&format!("; unverified_libraries={}", libraries.len()));
+        }
+        truncate_attestation_detail(d)
+    });
     let attestation = AttestationReport {
         evidence_level,
         code_generation: CodeGeneration::INITIAL,

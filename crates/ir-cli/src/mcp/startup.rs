@@ -130,22 +130,23 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     if writable_patches && project.is_none() && overlay_path.is_none() {
         return Err("--writable-patches requires --project DIR or --overlay PATH".into());
     }
-    let persist_patches_dir = if writable_patches || (writable_overlay && project.is_some()) {
-        project
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                overlay_path.as_deref().map(|p| {
-                    match Path::new(p).parent() {
-                        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-                        _ => std::path::PathBuf::from("."),
-                    }
-                })
+    let workspace_patches_dir = project
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            overlay_path.as_deref().map(|p| {
+                match Path::new(p).parent() {
+                    Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+                    _ => std::path::PathBuf::from("."),
+                }
             })
+        });
+    let persist_patches_dir = if writable_patches || (writable_overlay && project.is_some()) {
+        workspace_patches_dir.clone()
     } else {
         None
     };
-    let mut revisions = super::patch::RevisionStore::new(persist_patches_dir);
+    let mut revisions = super::patch::RevisionStore::new(workspace_patches_dir, persist_patches_dir);
     let project = project.as_deref().map(Path::new);
     let (gba_rom, gdb_extra_kind) = if allow_live_runtime && live_path.is_none() {
         if !cfg!(unix) {
@@ -313,6 +314,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 base,
             })
         });
+        if let Some(img) = image {
+            revisions.load_matching_workspace_patches(img);
+        }
         let mut serve = |bound: Option<&BoundImage<'_, '_>>| serve_requests(&mut input, &mut out, generation.id(),
             &mut active, bound, project, &mut overlay, trace, live, gba, extra, &mut revisions, cap);
         match image {

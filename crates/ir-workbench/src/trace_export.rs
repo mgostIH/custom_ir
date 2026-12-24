@@ -310,7 +310,7 @@ mod tests {
     use ir_protocol::{AccessKind, AttestationReport, Epoch, ImageDigest, MemoryMap, PartialState, Placement, ProbeId, RuntimeEvent, StopReason, StopReport, TruncationReason};
 
     fn recording(contract: &ImageContract, events: &[RuntimeEvent]) -> Recording {
-        let stop = StopReport { location: events[0].payload.location(), epoch: Epoch(99), reason: StopReason::Exited(0), steps: 1 };
+        let stop = StopReport { location: events[0].payload.location(), epoch: Epoch(99), reason: StopReason::Exited(0), steps: 1, events_truncated: false };
         Recording::with_attestation(contract.clone(), AttestationReport::verified_interval(0), vec![], events.to_vec(), stop, TruncationReason::EventLimit)
     }
 
@@ -358,7 +358,7 @@ mod tests {
         let event = RuntimeEvent { epoch: Epoch(1), probe_id: ProbeId(1), payload: EventPayload::WatchHit {
             stop_location: location, watched: AddrSpan { start: 0x5030, len: 8 }, trigger: AccessKind::ReadWrite, delta: None,
         } };
-        let stop = StopReport { location, epoch: Epoch(2), reason: StopReason::StepLimit, steps: 1 };
+        let stop = StopReport { location, epoch: Epoch(2), reason: StopReason::StepLimit, steps: 1, events_truncated: false };
         let recording = Recording::with_attestation(contract, AttestationReport::verified_interval(0), vec![], vec![event], stop, TruncationReason::EventLimit);
         let text = to_ir_trace_v2_json(&recording).expect("export");
         let doc: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -493,7 +493,7 @@ mod journal_tests {
         assert_eq!(journal.contract(), &contract);
         assert!(journal.events().eq(&events));
         let recording = Recording::with_attestation(contract, AttestationReport::verified_interval(0), vec![], events, StopReport {
-            location: SITE.into(), epoch: Epoch(6), reason: StopReason::Exited(0), steps: 6,
+            location: SITE.into(), epoch: Epoch(6), reason: StopReason::Exited(0), steps: 6, events_truncated: false,
         }, TruncationReason::EventLimit);
         assert_eq!(text, to_ir_trace_v2_json(&recording).expect("existing exporter"));
     }
@@ -502,7 +502,7 @@ mod journal_tests {
     fn projection_preserves_both_recording_truncation_reasons() {
         for reason in [TruncationReason::StepLimit, TruncationReason::EventLimit] {
             let recording = Recording::with_attestation(contract(), AttestationReport::verified_interval(0), vec![], vec![], StopReport {
-                location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6,
+                location: SITE.into(), epoch: Epoch(6), reason: StopReason::StepLimit, steps: 6, events_truncated: false,
             }, reason);
             let expected = to_ir_trace_v2_json(&recording).expect("direct projection");
             let journal = EventJournal::from_recording(recording).expect("journal");

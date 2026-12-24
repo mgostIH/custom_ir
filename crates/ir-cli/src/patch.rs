@@ -9,7 +9,7 @@ use std::{
 use ir_image::{AdmittedImage, AdmissionPolicy, ImageRevision, ImageSource, PatchEdit, PatchSet, PlacementRequest, RevisionId};
 use ir_workbench::workspace::patches::{
     self, PATCH_SET_VERSION, PatchEditFile, PatchSetFile, ReboundOverlay, decode_hex_bytes,
-    export_patched_bytes, list_workspace_patches, parse_hex_u64, read_patch_file,
+    export_patched_bytes, list_workspace_patches_tolerant, parse_hex_u64, read_patch_file,
     rebind_overlay_for_revision,
 };
 use serde_json::json;
@@ -17,13 +17,13 @@ use serde_json::json;
 use crate::{format::TextFormat, image_bytes::Image};
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir patch init --file PATCH.json <IMAGE> [--base HEX] [--name NAME]
-       custom-ir patch add --file PATCH.json <IMAGE> [--base HEX] --addr HEX --original HEX --replacement HEX [--label TEXT]
-       custom-ir patch remove --file PATCH.json <IMAGE> [--base HEX] --addr HEX
+Usage: custom-ir patch init (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] [--name NAME]
+       custom-ir patch add (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --addr HEX --original HEX --replacement HEX [--label TEXT]
+       custom-ir patch remove (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --addr HEX
        custom-ir patch list --workspace DIR [--format text|json]  (scans <DIR>/patches/*.json)
-       custom-ir patch show --file PATCH.json [--format text|json]
-       custom-ir patch verify --file PATCH.json <IMAGE> [--base HEX] [--format text|json]
-       custom-ir patch export --file PATCH.json <IMAGE> [--base HEX] --out NEW_BINARY
+       custom-ir patch show (--file PATCH.json | --workspace DIR --name NAME) [--format text|json]
+       custom-ir patch verify (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] [--format text|json]
+       custom-ir patch export (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --out NEW_BINARY
 
 <IMAGE> is one of: --elf PATH | --pe PATH | --n64 PATH | --rom PATH | --real [DIR] [--checkout DIR].
 Patches are canonical fixed-length ImageRevision overlays (format [patch_set] version = 1),
@@ -77,14 +77,23 @@ impl PatchMeta {
     }
 }
 
-pub(crate) fn affected_symbols(base: &AdmittedImage, patches: &PatchSet) -> Vec<String> {
+pub(crate) struct AffectedSymbols {
+    pub shown: Vec<String>,
+    pub total: usize,
+    pub omitted: usize,
+}
+
+pub(crate) fn affected_symbols_summary(base: &AdmittedImage, patches: &PatchSet) -> AffectedSymbols {
     let mut names = BTreeSet::new();
     for (addr, (name, size)) in base.symbols().functions() {
         if patches.overlaps(addr.pc, (*size).max(1)) {
             names.insert(name.clone());
         }
     }
-    names.into_iter().take(64).collect()
+    let total = names.len();
+    let shown: Vec<String> = names.into_iter().take(64).collect();
+    let omitted = total.saturating_sub(shown.len());
+    AffectedSymbols { shown, total, omitted }
 }
 
 pub(crate) fn load_and_bind(patch_path: &Path, base: &AdmittedImage) -> Result<ImageRevision, String> {
@@ -282,9 +291,21 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         )
     };
 
+    let resolve_patch_path = |cmd: &str| -> Result<PathBuf, String> {
+        match (&file, &workspace, &name) {
+            (Some(p), None, _) => Ok(p.clone()),
+            (None, Some(ws), Some(n)) => {
+                patches::validate_patch_name(n)?;
+                Ok(ws.join(patches::PATCHES_DIR).join(format!("{n}.json")))
+            }
+            (Some(_), Some(_), _) => Err(format!("patch {cmd}: pass --file or --workspace/--name, not both")),
+            _ => Err(format!("patch {cmd} requires --file PATCH.json or --workspace DIR --name NAME")),
+        }
+    };
+
     match sub.as_str() {
         "init" => {
-            let patch_path = file.ok_or("patch init requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("init")?;
             if patch_path.file_name().and_then(|n| n.to_str()) == Some(patches::PATCH_LOCK_FILE) {
                 return Err(format!("refusing reserved lock filename {}", patches::PATCH_LOCK_FILE));
             }
@@ -297,19 +318,24 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             {
                 return Err("refusing to overwrite the original input binary".into());
             }
-            let ps = PatchSetFile::new_empty(name, &raw.image);
-            patches::write_patch_file_exclusive(&patch_path, &ps)?;
+            let ps = PatchSetFile::new_empty(name.clone(), &raw.image);
+            let written_path = if let (None, Some(ws), Some(n)) = (&file, &workspace, &name) {
+                patches::save_workspace_patch_mode(ws, n, &ps, false)?
+            } else {
+                patches::write_patch_file_exclusive(&patch_path, &ps)?;
+                patch_path
+            };
             writeln!(
                 out,
                 "Initialized patch set {} (base={}, target={}, format_version={PATCH_SET_VERSION})",
-                patch_path.display(),
+                written_path.display(),
                 ps.base_sha1,
                 ps.target
             )
             .map_err(|e| e.to_string())
         }
         "add" => {
-            let patch_path = file.ok_or("patch add requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("add")?;
             let addr = addr.ok_or("patch add requires --addr HEX")?;
             let orig_hex = orig.ok_or("patch add requires --original HEX")?;
             let repl_hex = repl.ok_or("patch add requires --replacement HEX")?;
@@ -342,7 +368,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             .map_err(|e| e.to_string())
         }
         "remove" => {
-            let patch_path = file.ok_or("patch remove requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("remove")?;
             let addr = addr.ok_or("patch remove requires --addr HEX")?;
             let raw = load_img()?;
             let next_rev = patches::with_patch_file_lock(&patch_path, |lock| {
@@ -375,7 +401,8 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         }
         "list" => {
             let ws = workspace.ok_or("patch list requires --workspace DIR")?;
-            let entries = list_workspace_patches(&ws)?;
+            let list = list_workspace_patches_tolerant(&ws)?;
+            let (entries, skipped) = (list.entries, list.skipped);
             if format == TextFormat::Json {
                 let items: Vec<_> = entries
                     .iter()
@@ -390,24 +417,32 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                         })
                     })
                     .collect();
+                let skipped_json: Vec<_> = skipped
+                    .iter()
+                    .map(|(file, reason)| json!({"file": file, "reason": reason}))
+                    .collect();
                 let text = serde_json::to_string_pretty(&json!({
                     "format_version": PATCH_SET_VERSION,
                     "patches": items,
+                    "skipped": skipped_json,
                 }))
                 .map_err(|e| e.to_string())?;
                 return writeln!(out, "{text}").map_err(|e| e.to_string());
             }
-            if entries.is_empty() {
+            if entries.is_empty() && skipped.is_empty() {
                 return writeln!(out, "(no patch sets)").map_err(|e| e.to_string());
             }
             for (n, f) in entries {
                 writeln!(out, "{n}\t{}\t{}\t{} edit(s)", &f.revision_id[..f.revision_id.len().min(12)], f.target, f.edits.len())
                     .map_err(|e| e.to_string())?;
             }
+            for (file, reason) in skipped {
+                writeln!(out, "skipped\t{file}\t{reason}").map_err(|e| e.to_string())?;
+            }
             Ok(())
         }
         "show" => {
-            let patch_path = file.ok_or("patch show requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("show")?;
             let parsed = read_patch_file(&patch_path)?;
             if format == TextFormat::Json {
                 let text = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
@@ -425,16 +460,19 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             Ok(())
         }
         "verify" => {
-            let patch_path = file.ok_or("patch verify requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("verify")?;
             let raw = load_img()?;
             let parsed = read_patch_file(&patch_path)?;
             let rev = parsed.bind_and_apply(&raw.image)?;
             let meta = PatchMeta::from_revision(&rev);
+            let sym = affected_symbols_summary(&raw.image, &meta.patches);
             if format == TextFormat::Json {
                 let text = serde_json::to_string_pretty(&json!({
                     "verified": true,
                     "patch": meta.json(None),
-                    "affected_symbols": affected_symbols(&raw.image, &meta.patches),
+                    "affected_symbols": sym.shown,
+                    "affected_symbols_total": sym.total,
+                    "affected_symbols_omitted": sym.omitted,
                     "edits": parsed.edits,
                 }))
                 .map_err(|e| e.to_string())?;
@@ -452,7 +490,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             .map_err(|e| e.to_string())
         }
         "export" => {
-            let patch_path = file.ok_or("patch export requires --file PATCH.json")?;
+            let patch_path = resolve_patch_path("export")?;
             let dst = out_path.ok_or("patch export requires --out NEW_BINARY")?;
             let raw = load_img()?;
             if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&raw.source_file), std::fs::canonicalize(&dst))

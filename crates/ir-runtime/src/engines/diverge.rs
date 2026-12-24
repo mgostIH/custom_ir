@@ -97,7 +97,7 @@ fn compare_stop(pa: &Placement, oa: &[LoadedObject], a: StopReason, pb: &Placeme
         | (S::Fault(FaultKind::MisalignedMemory(a)), S::Fault(FaultKind::MisalignedMemory(b))) =>
             (!same_span(pa, a, pb, b)).then_some(DivergenceKind::EventKind),
         (S::Returned(a), S::Returned(b)) => (norm_target(oa, a) != norm_target(ob, b)).then_some(DivergenceKind::ControlTarget),
-        (S::StepLimit | S::ProbeHit(_) | S::Returned(_) | S::Exited(_) | S::Fault(_) | S::ExternalBoundary(_) | S::MissingMemorySpan(_) | S::Interrupted, _) =>
+        (S::StepLimit | S::ProbeHit(_) | S::Returned(_) | S::Exited(_) | S::Fault(_) | S::ExternalBoundary(_) | S::MissingMemorySpan(_) | S::Interrupted | S::SignalStop(_), _) =>
             (a != b).then_some(DivergenceKind::EventKind),
     }
 }
@@ -350,7 +350,7 @@ mod tests {
 
     fn recorded(events: Vec<RuntimeEvent>, reason: StopReason) -> Recording {
         let contract = ImageContract { target: MachineTarget::X86_SYSV, sha1: ImageDigest([5; 20]), placement: Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] } };
-        let stop = StopReport { location: Coord { context: 0, addr: 9 }.into(), epoch: Epoch(8), reason, steps: 4 };
+        let stop = StopReport { location: Coord { context: 0, addr: 9 }.into(), epoch: Epoch(8), reason, steps: 4, events_truncated: false };
         Recording::new(contract, events, stop, TruncationReason::EventLimit)
     }
 

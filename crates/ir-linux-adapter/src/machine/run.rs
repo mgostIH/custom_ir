@@ -28,6 +28,7 @@ struct Run {
     until: RunUntil,
     hit: Option<ProbeId>,
     steps: u64,
+    hit_event_limit: bool,
 }
 
 impl Run {
@@ -122,19 +123,21 @@ impl LinuxPtraceMachine {
     }
 
     pub(super) fn execute(&mut self, until: RunUntil) -> Result<StopReport> {
-        let mut run = Run { until, hit: None, steps: 0 };
+        let mut run = Run { until, hit: None, steps: 0, hit_event_limit: false };
         let result = if let Some(reason) = self.terminal {
             Ok(reason)
         } else {
             self.events.capped = false;
             self.run_with_goal(&mut run)
         };
-        let reason = match result {
-            Err(RuntimeError::EventQueueFull) if self.events.capped => StopReason::StepLimit,
-            Err(RuntimeError::MissingMemorySpan(span)) => StopReason::MissingMemorySpan(span),
-            other => other?,
+        let (reason, events_truncated) = match result {
+            Err(RuntimeError::EventQueueFull) if self.events.capped => (StopReason::StepLimit, true),
+            Err(RuntimeError::MissingMemorySpan(span)) => {
+                (StopReason::MissingMemorySpan(span), self.events.capped || run.hit_event_limit)
+            }
+            other => (other?, self.events.capped || run.hit_event_limit),
         };
-        Ok(StopReport { location: self.location(), epoch: self.epoch, reason, steps: run.steps })
+        Ok(StopReport { location: self.location(), epoch: self.epoch, reason, steps: run.steps, events_truncated })
     }
 
     fn run_with_goal(&mut self, run: &mut Run) -> Result<StopReason> {
@@ -162,7 +165,6 @@ impl LinuxPtraceMachine {
         loop {
             if let Some(reason) = self.terminal { return Ok(reason); }
             if let Some(id) = run.hit { return Ok(StopReason::ProbeHit(id)); }
-            if self.events.at_limit() { return Ok(StopReason::StepLimit); }
             if matches!(run.until, RunUntil::Return(_)) && self.pending_signal != 0 {
                 // Never deliver a signal into a guest handler during synchronous `RunUntil::Return`.
                 return Ok(StopReason::ExternalBoundary(Boundary::Interrupt(self.location())));
@@ -177,6 +179,10 @@ impl LinuxPtraceMachine {
                 return Ok(StopReason::Returned(loc));
             }
             if run.until == RunUntil::Steps(run.steps) { return Ok(StopReason::StepLimit); }
+            if self.events.at_limit() {
+                run.hit_event_limit = true;
+                return Ok(StopReason::StepLimit);
+            }
 
             let pc = self.regs.gp.rip;
             let displaced = self.pending_signal == 0 && self.memory.armed(pc);

@@ -462,7 +462,7 @@ fn emerald_headless_irpb_scheduled_keys_and_rom_immutability() {
             },
         };
         let mut wire = TransportMachine::connect(stdout, stdin, &contract)
-            .expect("connect irpb v7");
+            .expect("connect irpb v8");
 
         let bp = wire
             .install(ir_protocol::ProbeSpec {
@@ -483,7 +483,7 @@ fn emerald_headless_irpb_scheduled_keys_and_rom_immutability() {
                 mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(sym_gmain, 64).expect("gMain span"))],
             })
             .expect("snap");
-        // Verify ROM stays strictly read-only even directly over IRPB v7.
+        // Verify ROM stays strictly read-only even directly over IRPB v8.
         assert!(matches!(
             wire.apply(&StateDelta {
                 mem: vec![(GBA_ROM_BASE, vec![0x00])],

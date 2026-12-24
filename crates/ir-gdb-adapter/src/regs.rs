@@ -1,9 +1,17 @@
-//! Architecture register layout mapping between GDB RSP packets and IRPB v7.
+//! Architecture register layout mapping between GDB RSP packets and IRPB v8.
 use std::collections::BTreeMap;
 
 use ir_protocol::{Bits, Endian, Isa, MachineTarget, RegId, Width, registers, validate_regs};
 
 use crate::xml::XmlReg;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncodedSlotWrite {
+    pub gdb_regnum: usize,
+    pub offset: usize,
+    pub end: usize,
+    pub bytes: Vec<u8>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegSlot {
@@ -272,6 +280,19 @@ impl RegLayout {
     /// Encode a single register write into a slot slice, refusing unavailable (`None`) base bytes
     /// on read-modify-write flag/CPSR registers so unavailable slots are never zero-clobbered.
     pub fn encode_single_slots(&self, raw: &mut [Option<u8>], reg: RegId, value: &Bits) -> Result<Option<(usize, Vec<u8>)>, String> {
+        Ok(self
+            .encode_single_slots_range(raw, reg, value)?
+            .map(|w| (w.gdb_regnum, w.bytes)))
+    }
+
+    /// Like [`Self::encode_single_slots`], also returning the modified byte range `[offset, end)`
+    /// inside `raw` so callers can safely decide whether a truncated-prefix `G` packet covers it.
+    pub fn encode_single_slots_range(
+        &self,
+        raw: &mut [Option<u8>],
+        reg: RegId,
+        value: &Bits,
+    ) -> Result<Option<EncodedSlotWrite>, String> {
         let isa = self.target.profile().isa();
         let read_cur = |slots: &[Option<u8>], start: usize, len: usize| -> Result<Vec<u8>, String> {
             let slice = slots.get(start..start + len).ok_or("GDB register packet truncated")?;
@@ -297,10 +318,11 @@ impl RegLayout {
                 }
             }
             let enc = encode_u64(flags, slot.byte_len, self.endian);
-            for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+            let end = slot.offset + slot.byte_len;
+            for (dst, &b) in raw[slot.offset..end].iter_mut().zip(&enc) {
                 *dst = Some(b);
             }
-            return Ok(Some((slot.gdb_regnum, enc)));
+            return Ok(Some(EncodedSlotWrite { gdb_regnum: slot.gdb_regnum, offset: slot.offset, end, bytes: enc }));
         }
         if isa == Isa::Gba && matches!(reg.0, 16..=20) {
             let Some(slot) = self.slot_for_name("cpsr") else {
@@ -322,20 +344,22 @@ impl RegLayout {
                 cpsr &= !(1u64 << bit);
             }
             let enc = encode_u64(cpsr, slot.byte_len, self.endian);
-            for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+            let end = slot.offset + slot.byte_len;
+            for (dst, &b) in raw[slot.offset..end].iter_mut().zip(&enc) {
                 *dst = Some(b);
             }
-            return Ok(Some((slot.gdb_regnum, enc)));
+            return Ok(Some(EncodedSlotWrite { gdb_regnum: slot.gdb_regnum, offset: slot.offset, end, bytes: enc }));
         }
         let Some(slot) = self.slot_for_ir(reg) else {
             return Ok(None);
         };
         let _ = read_cur(raw, slot.offset, slot.byte_len)?;
         let enc = encode_bits(isa, slot, value, self.endian)?;
-        for (dst, &b) in raw[slot.offset..slot.offset + slot.byte_len].iter_mut().zip(&enc) {
+        let end = slot.offset + slot.byte_len;
+        for (dst, &b) in raw[slot.offset..end].iter_mut().zip(&enc) {
             *dst = Some(b);
         }
-        Ok(Some((slot.gdb_regnum, enc)))
+        Ok(Some(EncodedSlotWrite { gdb_regnum: slot.gdb_regnum, offset: slot.offset, end, bytes: enc }))
     }
 
     pub fn encode_single(&self, raw: &mut [u8], reg: RegId, value: &Bits) -> Result<Option<(usize, Vec<u8>)>, String> {

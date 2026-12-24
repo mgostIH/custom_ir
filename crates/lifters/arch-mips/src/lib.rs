@@ -215,6 +215,25 @@ impl Lifter for Vr4300 {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         BANK.register(id)
     }
+    fn format_instruction(&self, w: Window<'_>) -> Option<(usize, String)> {
+        if !matches!(w.address.context, MIPS | MIPS_FR1) || w.bytes.len() < 4 {
+            return None;
+        }
+        let raw = word(w.bytes).ok()?;
+        if w.address.pc & 3 != 0 {
+            return Some((4, format!("word {raw:#010x} (unaligned)")));
+        }
+        if let Some(ctrl) = Control::decode(w.address.pc, raw) {
+            let slot_note = if ctrl.likely { "delay-slot likely" } else { "delay-slot" };
+            if w.bytes.len() >= 8
+                && let Ok(slot) = word(&w.bytes[4..])
+            {
+                return Some((4, format!("word {raw:#010x} (branch/jump; next {slot_note} word {slot:#010x})")));
+            }
+            return Some((4, format!("word {raw:#010x} (branch/jump; {slot_note} truncated)")));
+        }
+        Some((4, format!("word {raw:#010x}")))
+    }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         self.lift_with_load_contract(w, false)
     }

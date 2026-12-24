@@ -14,6 +14,7 @@ mod challenge;
 pub mod check;
 mod compare;
 mod diff;
+mod disasm;
 mod emit;
 mod eval;
 mod eval_lift;
@@ -44,6 +45,24 @@ pub mod verify;
 mod why;
 mod workspace;
 
+/// Shared bounded register lookup across CLI/MCP parsers.
+pub(crate) fn find_lifter_register(
+    lifter: &dyn arch_common::Lifter,
+    name: &str,
+    fold_case_and_dollar: bool,
+) -> Option<arch_common::RegDesc> {
+    let needle = if fold_case_and_dollar { name.trim_start_matches('$') } else { name };
+    (0..=u16::MAX)
+        .filter_map(|id| lifter.register(ir_core::ast::RegId(id)))
+        .find(|reg| {
+            if fold_case_and_dollar {
+                reg.name.trim_start_matches('$').eq_ignore_ascii_case(needle)
+            } else {
+                reg.name == needle
+            }
+        })
+}
+
 use output::CliOutput;
 
 pub const USAGE: &str = "\
@@ -59,6 +78,7 @@ Commands:
            (the same as custom-ir inspect --query-index INDEX ...)
   audit    Check indexed caller consistency or prove dead conditional edges
   read-bytes  Read a bounded byte preview from a supplied guest image
+  disasm      Disassemble concrete mapped executable bytes around an address
   search-image  Search immutable or initial mapped bytes for text, hex bytes, or ABI pointers
   eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
   opt      Verify and optionally optimize a standalone L1 IR function
@@ -139,6 +159,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("audit"), _)) => finish("audit", strings(rest).and_then(|args| stdout(|out| audit::run(args, out)))),
         Some((Some("read-bytes"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
+        Some((Some("disasm"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
+        Some((Some("disasm"), _)) => finish("disasm", strings(rest).and_then(|args| stdout(|out| disasm::run(args, out)))),
         Some((Some("search-image"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
         Some((Some("search-image"), _)) => finish("search-image", strings(rest).and_then(|args| stdout(|out| search_image::run(args, out)))),
         Some((Some("eval"), _)) if rest.first().is_none_or(|arg| arg == "--help" || arg == "-h") => help(command.as_ref()),
@@ -260,6 +282,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         }
         Some((Some("audit"), _)) => audit::USAGE,
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
+        Some((Some("disasm"), _)) => disasm::USAGE,
         Some((Some("search-image"), _)) => search_image::USAGE,
         Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("opt"), _)) => opt::USAGE,

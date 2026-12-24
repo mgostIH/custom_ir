@@ -13,16 +13,18 @@ use std::{
 use ir_image::{ImageRevision, PatchEdit, PatchSet, RevisionId};
 use ir_workbench::workspace::patches::{
     PATCH_SET_VERSION, PatchEditFile, PatchSetFile, decode_hex_bytes, diff_patch_sets,
-    parse_hex_u64, save_workspace_patch, validate_patch_name,
+    list_workspace_patches_tolerant, load_workspace_patch, parse_hex_u64, save_workspace_patch_mode,
+    validate_patch_name,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{image_bytes::Image, patch::{PatchMeta, affected_symbols}};
+use crate::{image_bytes::Image, patch::{PatchMeta, affected_symbols_summary}};
 
 use super::{Active, InvalidParams, ToolContext, ToolResult, invalid, parse};
 
 pub(super) const MAX_REVISIONS: usize = 16;
+const MAX_GDB_ARGV_EDIT_BYTES: usize = 16 * 1024;
 
 pub(super) struct StoredRevision {
     pub image: Image,
@@ -32,12 +34,52 @@ pub(super) struct StoredRevision {
 #[derive(Default)]
 pub(super) struct RevisionStore {
     revisions: BTreeMap<String, StoredRevision>,
+    workspace_dir: Option<PathBuf>,
     persist_workspace: Option<PathBuf>,
+    pub(super) startup_skipped: Vec<(String, String)>,
 }
 
 impl RevisionStore {
-    pub(super) fn new(persist_workspace: Option<PathBuf>) -> Self {
-        Self { revisions: BTreeMap::new(), persist_workspace }
+    pub(super) fn new(workspace_dir: Option<PathBuf>, persist_workspace: Option<PathBuf>) -> Self {
+        Self {
+            revisions: BTreeMap::new(),
+            workspace_dir,
+            persist_workspace,
+            startup_skipped: Vec::new(),
+        }
+    }
+
+    pub(super) fn load_matching_workspace_patches(&mut self, base: &Image) {
+        let Some(ws) = self.workspace_dir.clone() else {
+            return;
+        };
+        let list = match list_workspace_patches_tolerant(&ws) {
+            Ok(l) => l,
+            Err(err) => {
+                self.startup_skipped.push(("<workspace>/patches".into(), err));
+                return;
+            }
+        };
+        let (entries, skipped) = (list.entries, list.skipped);
+        self.startup_skipped.extend(skipped);
+        for (name, file) in entries {
+            if self.revisions.len() >= MAX_REVISIONS {
+                self.startup_skipped.push((
+                    format!("{name}.json"),
+                    format!("skipped at startup: in-memory revision limit ({MAX_REVISIONS}) reached"),
+                ));
+                continue;
+            }
+            match file.bind_and_apply(base) {
+                Ok(rev) if !rev.revision_id().is_base() => {
+                    let _ = self.insert(base.path.clone(), rev);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.startup_skipped.push((format!("{name}.json"), err));
+                }
+            }
+        }
     }
 
     pub(super) fn can_persist(&self) -> bool {
@@ -117,11 +159,12 @@ pub(super) fn rebind_overlay_for_meta(
     overlay: Option<&ir_index::overlay::Overlay>,
     base: &Image,
     meta: &PatchMeta,
+    func_bounds: Option<(u64, u64)>,
 ) -> Result<Option<ir_workbench::workspace::patches::ReboundOverlay>, String> {
     let Some(ov) = overlay else {
         return Ok(None);
     };
-    crate::patch::rebind_overlay(ov, base, meta, None).map(Some)
+    crate::patch::rebind_overlay(ov, base, meta, func_bounds).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -140,6 +183,8 @@ struct CreateArgs {
     edits: Vec<InlineEdit>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +195,23 @@ struct ApplyArgs {
     edits: Vec<InlineEdit>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadArgs {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    revision_id: String,
+    name: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -202,6 +264,7 @@ fn persist_revision(
     target: Option<(PathBuf, String)>,
     base: &Image,
     patches: &PatchSet,
+    overwrite: bool,
 ) -> Result<bool, String> {
     let Some((ws, name)) = target else {
         return Ok(false);
@@ -216,8 +279,79 @@ fn persist_revision(
         return Err("refusing to overwrite the bound input image with a persisted patch file".into());
     }
     let file = PatchSetFile::from_patch_set(Some(name.clone()), base, patches);
-    save_workspace_patch(&ws, &name, &file)?;
+    save_workspace_patch_mode(&ws, &name, &file, overwrite)?;
     Ok(true)
+}
+
+fn gdb_eligibility(base: &Image, patches: &PatchSet) -> (bool, String) {
+    if let ir_image::ImageBytes::N64(n64) = base.bytes()
+        && n64.order != ir_image::n64::ByteOrder::Z64
+    {
+        return (
+            false,
+            format!("GDB N64 attestation requires big-endian .z64 byte order (got {})", n64.order),
+        );
+    }
+    if let Some(edit) = patches.edits().iter().find(|e| e.len() > MAX_GDB_ARGV_EDIT_BYTES) {
+        return (
+            false,
+            format!(
+                "edit at {:#x} ({}B) exceeds GDB CLI overlay limit ({MAX_GDB_ARGV_EDIT_BYTES}B)",
+                edit.addr(),
+                edit.len()
+            ),
+        );
+    }
+    let exec_spans = base.executable().ranges();
+    for edit in patches.edits() {
+        let addr = edit.addr();
+        let len = edit.len() as u64;
+        let Some(end) = addr.checked_add(len) else {
+            return (false, format!("edit at {addr:#x} overflows address range"));
+        };
+        let in_code = exec_spans.iter().any(|r| addr >= r.start && end <= r.end);
+        if !in_code {
+            return (
+                false,
+                format!(
+                    "edit at {addr:#x} ({len}B) touches non-executable/data span (apply via apply_revision on a live session instead of GDB re-attach overlay)"
+                ),
+            );
+        }
+        let file_backed = match base.bytes() {
+            ir_image::ImageBytes::Pe(pe) => {
+                let in_single_section = pe
+                    .section_spans()
+                    .into_iter()
+                    .any(|(va, sz)| addr >= va && end <= va.saturating_add(sz));
+                in_single_section
+                    && pe
+                        .file_offset_of(arch_common::StaticVa(addr))
+                        .zip(pe.file_offset_of(arch_common::StaticVa(end - 1)))
+                        .is_some_and(|(s, e)| e.0.checked_sub(s.0) == Some(len - 1))
+            }
+            ir_image::ImageBytes::Elf(elf) => elf
+                .mappings()
+                .into_iter()
+                .any(|m| addr >= m.guest.pc && end <= m.guest.pc.saturating_add(m.len)),
+            ir_image::ImageBytes::Gba { rom, .. } => {
+                addr >= gba_image::ROM && end <= gba_image::ROM.saturating_add(rom.len() as u64)
+            }
+            ir_image::ImageBytes::N64(n64) => {
+                let kr = n64.kernel_range();
+                addr >= kr.start && end <= kr.end
+            }
+        };
+        if !file_backed {
+            return (
+                false,
+                format!(
+                    "edit at {addr:#x} ({len}B) does not lie inside a single file-backed executable segment for GDB overlay"
+                ),
+            );
+        }
+    }
+    (true, "all edits fit within file-backed executable spans and GDB CLI overlay limit".into())
 }
 
 fn emit(context: &mut ToolContext<'_, '_, '_>, value: Value) -> Result<(), String> {
@@ -230,19 +364,21 @@ pub(super) fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
     };
-    let CreateArgs { edits, name } = parse(arguments)?;
+    let CreateArgs { edits, name, overwrite } = parse(arguments)?;
     let res = (|| {
         let persist_target = validate_persist_target(context.revisions, name.as_deref())?;
         let ps = decode_edits(edits)?;
         let rev = bound.image.with_patch_set(ps).map_err(|e| e.to_string())?;
         context.revisions.ensure_can_insert(&rev)?;
-        let affected = affected_symbols(bound.image, rev.patches());
-        let persisted = persist_revision(persist_target, bound.image, rev.patches())?;
+        let sym = affected_symbols_summary(bound.image, rev.patches());
+        let persisted = persist_revision(persist_target, bound.image, rev.patches(), overwrite)?;
         let base_path = bound.image.path.clone();
         let stored = context.revisions.insert(base_path, rev)?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
-        obj["affected_symbols"] = json!(affected);
+        obj["affected_symbols"] = json!(sym.shown);
+        obj["affected_symbols_total"] = json!(sym.total);
+        obj["affected_symbols_omitted"] = json!(sym.omitted);
         obj["persisted"] = json!(persisted);
         emit(context, obj)
     })();
@@ -254,7 +390,7 @@ pub(super) fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_,
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
     };
-    let ApplyArgs { base_revision_id, edits, name } = parse(arguments)?;
+    let ApplyArgs { base_revision_id, edits, name, overwrite } = parse(arguments)?;
     let res = (|| {
         let persist_target = validate_persist_target(context.revisions, name.as_deref())?;
         let parent_patches = match base_revision_id.as_deref() {
@@ -270,16 +406,70 @@ pub(super) fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_,
         let merged = parent_patches.compose(&delta).map_err(|e| e.to_string())?;
         let rev = bound.image.with_patch_set(merged).map_err(|e| e.to_string())?;
         context.revisions.ensure_can_insert(&rev)?;
-        let affected = affected_symbols(bound.image, rev.patches());
-        let persisted = persist_revision(persist_target, bound.image, rev.patches())?;
+        let sym = affected_symbols_summary(bound.image, rev.patches());
+        let persisted = persist_revision(persist_target, bound.image, rev.patches(), overwrite)?;
         let base_path = bound.image.path.clone();
         let stored = context.revisions.insert(base_path, rev)?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
         obj["parent_revision_id"] = json!(base_revision_id.unwrap_or_else(|| "base".into()));
-        obj["affected_symbols"] = json!(affected);
+        obj["affected_symbols"] = json!(sym.shown);
+        obj["affected_symbols_total"] = json!(sym.total);
+        obj["affected_symbols_omitted"] = json!(sym.omitted);
         obj["persisted"] = json!(persisted);
         emit(context, obj)
+    })();
+    Ok(res)
+}
+
+pub(super) fn patch_load(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let bound = match context.spec.target(context.bound) {
+        Ok(b) => b,
+        Err(msg) => return Ok(Err(msg.into())),
+    };
+    let LoadArgs { name } = parse(arguments)?;
+    let res = (|| {
+        validate_patch_name(&name)?;
+        let Some(ws) = context.revisions.workspace_dir.clone() else {
+            return Err("patch_load requires --project DIR or --overlay PATH at MCP startup".into());
+        };
+        let file = load_workspace_patch(&ws, &name)?;
+        let rev = file.bind_and_apply(bound.image)?;
+        context.revisions.ensure_can_insert(&rev)?;
+        let sym = affected_symbols_summary(bound.image, rev.patches());
+        let base_path = bound.image.path.clone();
+        let stored = context.revisions.insert(base_path, rev)?;
+        let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
+        obj["format_version"] = json!(PATCH_SET_VERSION);
+        obj["name"] = json!(name);
+        obj["affected_symbols"] = json!(sym.shown);
+        obj["affected_symbols_total"] = json!(sym.total);
+        obj["affected_symbols_omitted"] = json!(sym.omitted);
+        obj["loaded"] = json!(true);
+        emit(context, obj)
+    })();
+    Ok(res)
+}
+
+pub(super) fn patch_export(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let bound = match context.spec.target(context.bound) {
+        Ok(b) => b,
+        Err(msg) => return Ok(Err(msg.into())),
+    };
+    let ExportArgs { revision_id, name, overwrite } = parse(arguments)?;
+    let res = (|| {
+        let persist_target = validate_persist_target(context.revisions, Some(&name))?;
+        let Some(stored) = context.revisions.resolve(&revision_id)? else {
+            return Err("cannot export base revision as a patch file".into());
+        };
+        let patches = stored.meta.patches.clone();
+        let persisted = persist_revision(persist_target, bound.image, &patches, overwrite)?;
+        emit(context, json!({
+            "format_version": PATCH_SET_VERSION,
+            "revision_id": stored.meta.revision_id.to_id_string(),
+            "name": name,
+            "persisted": persisted,
+        }))
     })();
     Ok(res)
 }
@@ -296,12 +486,19 @@ pub(super) fn patch_list(arguments: Value, context: &mut ToolContext<'_, '_, '_>
         .values()
         .map(|stored| stored.meta.json(None))
         .collect();
+    let skipped: Vec<Value> = context
+        .revisions
+        .startup_skipped
+        .iter()
+        .map(|(file, reason)| json!({"file": file, "reason": reason}))
+        .collect();
     let payload = json!({
         "format_version": PATCH_SET_VERSION,
         "max_revisions": MAX_REVISIONS,
         "max_total_bytes": ir_image::MAX_PATCH_TOTAL_BYTES,
         "persist_enabled": context.revisions.can_persist(),
         "revisions": items,
+        "startup_skipped": skipped,
     });
     Ok(emit(context, payload))
 }
@@ -322,14 +519,21 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
         };
         let Some(target_rev) = context.revisions.resolve(&revision_id)? else {
             let diff = diff_patch_sets(&before, &PatchSet::empty());
+            let (gdb_ok, gdb_reason) = gdb_eligibility(bound.image, &PatchSet::empty());
             return emit(context, json!({
                 "revision_id": "base",
                 "patched": false,
+                "managed_revision_active": false,
                 "base_sha1": bound.image.digest(),
                 "effective_sha1": bound.image.digest(),
                 "edits": [],
                 "diff": diff,
                 "affected_symbols": [],
+                "affected_symbols_total": 0,
+                "affected_symbols_omitted": 0,
+                "gdb_reattach_eligible": gdb_ok,
+                "max_gdb_argv_edit_bytes": MAX_GDB_ARGV_EDIT_BYTES,
+                "gdb_eligibility_reason": gdb_reason,
             }));
         };
         let edits: Vec<PatchEditFile> = target_rev
@@ -340,11 +544,18 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
             .map(PatchEditFile::from_edit)
             .collect();
         let diff = diff_patch_sets(&before, &target_rev.meta.patches);
-        let affected = affected_symbols(bound.image, &target_rev.meta.patches);
+        let sym = affected_symbols_summary(bound.image, &target_rev.meta.patches);
+        let (gdb_ok, gdb_reason) = gdb_eligibility(bound.image, &target_rev.meta.patches);
         let mut obj = target_rev.meta.json(index_unavailable_note(context.active.as_ref(), &target_rev.meta).as_deref());
+        obj["managed_revision_active"] = json!(true);
         obj["edits"] = json!(edits);
         obj["diff"] = json!(diff);
-        obj["affected_symbols"] = json!(affected);
+        obj["affected_symbols"] = json!(sym.shown);
+        obj["affected_symbols_total"] = json!(sym.total);
+        obj["affected_symbols_omitted"] = json!(sym.omitted);
+        obj["gdb_reattach_eligible"] = json!(gdb_ok);
+        obj["max_gdb_argv_edit_bytes"] = json!(MAX_GDB_ARGV_EDIT_BYTES);
+        obj["gdb_eligibility_reason"] = json!(gdb_reason);
         emit(context, obj)
     })();
     Ok(res)

@@ -11,7 +11,7 @@ pub(crate) const MAX_LENGTH: usize = 4096;
 const IMAGE_CONFLICT: &str = "--pe, --elf, --real and --n64 are mutually exclusive";
 pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
 pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes ((--pe|--elf|--n64) PATH | --real [PATH]) --address ADDR \
-[--length N] [--words u64|u32] [--format text|json] [--base HEX]\n\
+[--length N] [--words u64|u32] [--patch FILE.json] [--format text|json] [--base HEX]\n\
 Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.\n\
 --real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).\n\
 --words u64|u32 decodes complete aligned-to-start words in target endianness (trailing partial bytes remain explicit).";
@@ -414,7 +414,7 @@ pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Resu
 }
 
 pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) -> Result<(), String> {
-    let (mut options, mut address, mut length, mut words, mut json) = (Options::default(), None, None, None, None);
+    let (mut options, mut address, mut length, mut words, mut json, mut patch) = (Options::default(), None, None, None, None, None);
     let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         if options.take(&flag, &mut args)? { continue; }
@@ -422,6 +422,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
             ("--address", text) if address.is_none() => address = Some(parse_address(&text).ok_or("--address expects a hexadecimal guest address")?),
             ("--length", text) if length.is_none() => length = Some(text.parse().map_err(|_| "--length expects a decimal byte count")?),
             ("--words", text) if words.is_none() => words = Some(WordFormat::parse(&text)?),
+            ("--patch", path) if patch.is_none() => patch = Some(PathBuf::from(path)),
             ("--format", format) if json.is_none() => json = Some(match format.as_str() {
                 "text" => false, "json" => true, _ => return Err("--format expects text or json".into()),
             }),
@@ -431,14 +432,35 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
     let address = address.ok_or("read-bytes requires --address ADDR")?;
     let length = length.unwrap_or(DEFAULT_LENGTH);
     check_length(length)?;
-    let image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;
+    let base_image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;
+    let (image, patch_meta) = match patch.as_deref() {
+        Some(path) => {
+            let (patched, meta) = crate::patch::apply_to_image(base_image, path)?;
+            (patched, Some(meta))
+        }
+        None => (base_image, None),
+    };
     let addr = image.data_address(address)?;
     let as_json = json.unwrap_or(false);
+    let mut buf = Vec::new();
     if let Some(format) = words {
-        write_words_preview(out, &image.read_words(addr, length, format)?, as_json).map_err(|e| e.to_string())
+        write_words_preview(&mut buf, &image.read_words(addr, length, format)?, as_json).map_err(|e| e.to_string())?;
     } else {
-        write_preview(out, &image.read(addr, length)?, as_json).map_err(|e| e.to_string())
+        write_preview(&mut buf, &image.read(addr, length)?, as_json).map_err(|e| e.to_string())?;
     }
+    if let Some(meta) = patch_meta.as_ref().filter(|m| m.is_patched()) {
+        if as_json {
+            let mut val: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("revision_id".into(), serde_json::json!(meta.revision_id.to_id_string()));
+                obj.insert("patched".into(), serde_json::json!(true));
+            }
+            serde_json::to_writer(&mut *out, &val).map_err(|e| e.to_string())?;
+            return writeln!(out).map_err(|e| e.to_string());
+        }
+        writeln!(out, "# image_revision: {} (patched=true)", meta.revision_id.short()).map_err(|e| e.to_string())?;
+    }
+    out.write_all(&buf).map_err(|e| e.to_string())
 }
 
 pub(crate) fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {

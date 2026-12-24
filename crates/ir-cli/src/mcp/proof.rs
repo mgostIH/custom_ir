@@ -42,7 +42,8 @@ pub(super) fn proof_compare(mut arguments: Value, context: &mut ToolContext<'_, 
         }
     {
         context.index_metadata = false;
-        context.patch_meta = Some(stored.meta.json(None));
+        let note = super::patch::index_unavailable_note(context.active.as_ref(), &stored.meta);
+        context.patch_meta = Some(stored.meta.json(note.as_deref()));
         return Ok(compare::run_base_vs_patch(
             bound,
             &stored.image,

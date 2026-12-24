@@ -450,6 +450,18 @@ pub(super) fn window(
     let mut seed_block_omitted = 0usize;
     let mut default_capped = false;
     let shown: BTreeSet<usize> = match window {
+        super::PseudoWindow::Head { limit_blocks } => {
+            if *limit_blocks == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--limit-blocks must be positive"));
+            }
+            let shown = bfs_window_blocks(&[0], None, Some(*limit_blocks), None, listing.body, &listing.cfg);
+            let omitted_head = total.saturating_sub(shown.len());
+            header_lines.push(format!(
+                "head window: showing {} of {total} block(s) ({omitted_head} omitted by limit_blocks)",
+                shown.len()
+            ));
+            shown
+        }
         super::PseudoWindow::Blocks { blocks, limit_blocks } => {
             if blocks.is_empty() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--blocks requires at least one block"));
@@ -462,11 +474,20 @@ pub(super) fn window(
                     ));
                 }
             }
-            if let Some(cap) = limit_blocks {
+            let shown: BTreeSet<usize> = if let Some(cap) = limit_blocks {
                 blocks.iter().copied().take(*cap).collect()
             } else {
                 blocks.clone()
+            };
+            let omitted_req = blocks.len().saturating_sub(shown.len());
+            if omitted_req > 0 {
+                header_lines.push(format!(
+                    "note: showing {} of {} requested block(s) ({omitted_req} omitted by limit_blocks)",
+                    shown.len(),
+                    blocks.len()
+                ));
             }
+            shown
         }
         super::PseudoWindow::AroundPc { pc, context, radius_blocks, limit_blocks } => {
             let Some(provenance) = listing.annotations.provenance else {
@@ -475,6 +496,7 @@ pub(super) fn window(
                     "no PC provenance available for --around-pc",
                 ));
             };
+            let suffix = context.map_or_else(String::new, |ctx| format!("/ctx{}", ctx.0));
             let mut seed_blocks = BTreeSet::new();
             for (&site, bundle) in provenance {
                 let block = site_block_idx(site);
@@ -486,21 +508,58 @@ pub(super) fn window(
                     seed_blocks.insert(block);
                 }
             }
+            let mut fallback_note = None;
             if seed_blocks.is_empty() {
-                let suffix = context.map_or_else(String::new, |ctx| format!("/ctx{}", ctx.0));
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("no L1 site has PC provenance for {pc:#x}{suffix} in this function"),
-                ));
+                // Keep exact L1 provenance primary. Only snap when `pc` matches the
+                // entry or lies inside a surviving source instruction owned by this
+                // function in the requested context — never infer folding from a hull.
+                let entry_ctx_ok = context.is_none_or(|ctx| listing.entry.context == ctx);
+                let entry_match = entry_ctx_ok && listing.entry.pc == *pc;
+                if entry_match && total > 0 {
+                    seed_blocks.insert(0);
+                    fallback_note = Some(format!(
+                        "note: exact PC {pc:#x}{suffix} folded in L1; anchored at entry (bb0)"
+                    ));
+                } else {
+                    let mut best: Option<(u64, usize)> = None;
+                    for (&site, bundle) in provenance {
+                        let block = site_block_idx(site);
+                        if block >= total {
+                            continue;
+                        }
+                        for src in bundle.iter() {
+                            if context.is_some_and(|ctx| src.address.context != ctx) {
+                                continue;
+                            }
+                            let src_end = src.address.pc.saturating_add(src.bytes.len() as u64);
+                            if *pc >= src.address.pc && *pc < src_end {
+                                let cand = (src.address.pc, block);
+                                if best.is_none_or(|b| cand < b) {
+                                    best = Some(cand);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((anchor_pc, anchor_blk)) = best {
+                        seed_blocks.insert(anchor_blk);
+                        fallback_note = Some(format!(
+                            "note: PC {pc:#x}{suffix} lies inside instruction at {anchor_pc:#x} (bb{anchor_blk})"
+                        ));
+                    } else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("no L1 site has PC provenance for {pc:#x}{suffix} in this function"),
+                        ));
+                    }
+                }
             }
             let seeds: Vec<_> = seed_blocks.iter().copied().collect();
             let shown = bfs_window_blocks(&seeds, Some(*radius_blocks), *limit_blocks, None, listing.body, &listing.cfg);
             seed_block_omitted = seeds.iter().filter(|b| !shown.contains(b)).count();
-            header_lines.push(format!(
-                "around {pc:#x}{} (radius={} blocks)",
-                context.map_or_else(String::new, |ctx| format!("/ctx{}", ctx.0)),
-                radius_blocks
-            ));
+            header_lines.push(format!("around {pc:#x}{suffix} (radius={radius_blocks} blocks)"));
+            if let Some(note) = fallback_note {
+                header_lines.push(note);
+            }
             shown
         }
         super::PseudoWindow::Slice {

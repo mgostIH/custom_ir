@@ -5,150 +5,25 @@
 //! diverged-session metadata suppression, and observation-extraction refusal.
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, Instant},
+    path::Path,
+    process::{Command, Stdio},
 };
 
 use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
+#[path = "support/live_gdb.rs"]
+mod live_gdb;
+use live_gdb::{ChildGuard, McpClient, ensure_gdb_adapter, free_port, hex, wait_child_owns_port};
 
-struct TempDir(PathBuf);
+struct TempDir(live_gdb::TempDir);
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "ir-cli-qemu-patch-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).expect("mkdir");
-        Self(p)
+        Self(live_gdb::TempDir::new("ir-cli-qemu-patch", tag))
     }
-    fn join(&self, name: &str) -> PathBuf {
+    fn join(&self, name: &str) -> std::path::PathBuf {
         self.0.join(name)
     }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-struct McpClient {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
-    finished: bool,
-}
-impl McpClient {
-    fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-            .arg("mcp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn custom-ir mcp");
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().expect("stdout"));
-        Self { child, input, output, finished: false }
-    }
-    fn tool(&mut self, name: &str, arguments: Value, expect_err: bool) -> Value {
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
-        let input = self.input.as_mut().expect("stdin");
-        writeln!(input, "{msg}").expect("write");
-        input.flush().expect("flush");
-        let mut line = String::new();
-        assert_ne!(self.output.read_line(&mut line).expect("read"), 0, "unexpected EOF");
-        let resp: Value = serde_json::from_str(&line).expect("json-rpc");
-        assert_eq!(resp["result"]["isError"], expect_err, "{name}: {resp}");
-        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("payload")
-    }
-    fn finish(mut self) {
-        self.finished = true;
-        drop(self.input.take());
-        let status = self.child.wait().expect("wait mcp");
-        assert!(status.success(), "mcp exited with {status}");
-    }
-}
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        if !self.finished {
-            drop(self.input.take());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
-fn child_socket_inodes(pid: u32) -> std::collections::BTreeSet<String> {
-    let mut inodes = std::collections::BTreeSet::new();
-    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return inodes;
-    };
-    for entry in entries.flatten() {
-        if let Ok(target) = fs::read_link(entry.path())
-            && let Some(s) = target.to_str()
-            && let Some(rest) = s.strip_prefix("socket:[")
-            && let Some(inode) = rest.strip_suffix(']')
-        {
-            inodes.insert(inode.to_owned());
-        }
-    }
-    inodes
-}
-
-fn proc_tcp_owns_port(path: &str, port: u16, inodes: &std::collections::BTreeSet<String>) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let port_suffix = format!(":{port:04X}");
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 10
-            && cols[1].ends_with(&port_suffix)
-            && cols[3] == "0A"
-            && inodes.contains(cols[9])
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn spawn_qemu_listening(bin: &Path) -> (ChildGuard, u16) {
@@ -164,57 +39,13 @@ fn spawn_qemu_listening(bin: &Path) -> (ChildGuard, u16) {
                 .spawn()
                 .expect("spawn qemu-x86_64"),
         );
-        let pid = guard.0.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let ready = loop {
-            if let Ok(Some(status)) = guard.0.try_wait() {
-                last_err = format!("qemu-x86_64 exited early ({status}) on port {port}");
-                break false;
-            }
-            let inodes = child_socket_inodes(pid);
-            if !inodes.is_empty()
-                && (proc_tcp_owns_port("/proc/net/tcp", port, &inodes)
-                    || proc_tcp_owns_port("/proc/net/tcp6", port, &inodes))
-            {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                last_err = format!("qemu-x86_64 pid {pid} did not own LISTEN port {port} within 5s");
-                break false;
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        if ready {
-            return (guard, port);
+        match wait_child_owns_port(&mut guard, port, "qemu-x86_64") {
+            Ok(()) => return (guard, port),
+            Err(e) => last_err = e,
         }
         drop(guard);
     }
     panic!("failed starting qemu-x86_64 with owned GDB listener: {last_err}");
-}
-
-fn ensure_gdb_adapter() -> bool {
-    if let Some(path) = std::env::var_os("CUSTOM_IR_GDB_ADAPTER") {
-        return PathBuf::from(path).is_file();
-    }
-    let bin = Path::new(env!("CARGO_BIN_EXE_custom-ir"));
-    let profile_dir = bin.parent().expect("bin dir");
-    let sibling = profile_dir.join("ir-gdb-adapter");
-    if sibling.is_file() {
-        return true;
-    }
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "--locked", "--offline", "-p", "ir-gdb-adapter"]);
-    if let Some(target_dir) = profile_dir.parent() {
-        cmd.arg("--target-dir").arg(target_dir);
-    }
-    if profile_dir.ends_with("release") {
-        cmd.arg("--release");
-    }
-    cmd.status().is_ok_and(|s| s.success()) && sibling.is_file()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]

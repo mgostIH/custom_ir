@@ -51,9 +51,60 @@ pub(super) fn runtime_diverge(arguments: Value, context: &mut ToolContext<'_, '_
     Ok(result.and_then(|r| runtime::write_divergence(&r, image.elf, Format::Json, &mut context.out)))
 }
 
+fn trim_value_to_cap(mut value: Value, cap: usize) -> Result<Value, String> {
+    // Reserve 1 byte for the trailing newline appended by emit_json.
+    let fits = |v: &Value| serde_json::to_vec(v).is_ok_and(|bytes| bytes.len() < cap);
+    if fits(&value) {
+        return Ok(value);
+    }
+    let mut trimmed = false;
+    for key in [
+        "events", "diffs", "revision_history", "named_registers", "registers",
+        "memory", "objects", "gba_scope", "attestation", "address_space",
+        "stop_detail", "threads", "base_sha1", "effective_sha1", "revision_id",
+        "previous_revision_id", "requested_revision_id", "cleanup_error",
+    ] {
+        if fits(&value) {
+            break;
+        }
+        if let Some(obj) = value.as_object_mut()
+            && obj.remove(key).is_some()
+        {
+            trimmed = true;
+        }
+    }
+    if trimmed && let Some(obj) = value.as_object_mut() {
+        obj.insert("truncated".into(), Value::Bool(true));
+    }
+    if fits(&value) {
+        return Ok(value);
+    }
+    let sid = value.get("session_id").cloned();
+    let act = value.get("action").or_else(|| value.get("state")).cloned();
+    let mut minimal = serde_json::Map::new();
+    if let Some(id) = sid {
+        minimal.insert("session_id".into(), id);
+    }
+    if let Some(a) = act {
+        minimal.insert("action".into(), a);
+    }
+    minimal.insert("truncated".into(), Value::Bool(true));
+    let min_val = Value::Object(minimal);
+    if fits(&min_val) {
+        return Ok(min_val);
+    }
+    let sentinel = serde_json::json!({"truncated": true});
+    if fits(&sentinel) {
+        return Ok(sentinel);
+    }
+    Err("runtime output exceeds --max-output-bytes".into())
+}
+
 fn emit_json(result: Result<Value, String>, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let cap = context.cap;
     Ok(result.and_then(|value| {
-        serde_json::to_writer(&mut context.out, &value)
+        let fitted = trim_value_to_cap(value, cap)?;
+        serde_json::to_writer(&mut context.out, &fitted)
             .and_then(|()| std::io::Write::write_all(&mut context.out, b"\n").map_err(serde_json::Error::io))
             .map_err(|e| e.to_string())
     }))
@@ -95,7 +146,7 @@ pub(super) fn runtime_session_start(arguments: Value, context: &mut ToolContext<
         }
         let backend = value.get("backend").cloned();
         let mut trimmed = false;
-        for key in ["gba_scope", "attestation", "evidence_level", "code_generation", "objects", "base_sha1", "effective_sha1"] {
+        for key in ["gba_scope", "attestation", "address_space", "evidence_level", "code_generation", "objects", "base_sha1", "effective_sha1"] {
             let fits = serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() < context.cap);
             if fits {
                 break;

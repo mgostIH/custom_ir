@@ -1,4 +1,4 @@
-//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v7 on stdio.
+//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v8 on stdio.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -250,37 +250,53 @@ fn run() -> Result<(), String> {
     }
 
     let mut client = RspClient::connect(&connect, Duration::from_millis(timeout_ms))?;
-    let xml_regs = fetch_target_xml(&mut client)?;
-    let has_xml = xml_regs.as_ref().is_some_and(|r| !r.is_empty());
-    let base_layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
-    let layout = if !has_xml && target.profile().isa() == Isa::MipsO32 {
-        let probe_slots = client.read_regs_slots()?;
-        base_layout.for_packet_len(false, probe_slots.len())?
-    } else {
-        base_layout
+    let setup = (|| -> Result<(RegLayout, ir_gdb_adapter::attest::RemotePlacement, Vec<AddrSpan>), String> {
+        let xml_regs = fetch_target_xml(&mut client)?;
+        let has_xml = xml_regs.as_ref().is_some_and(|r| !r.is_empty());
+        let base_layout = RegLayout::from_target_and_xml(target, xml_regs.as_deref())?;
+        let layout = if !has_xml && target.profile().isa() == Isa::MipsO32 {
+            let probe_slots = client.read_regs_slots()?;
+            base_layout.for_packet_len(false, probe_slots.len())?
+        } else {
+            base_layout
+        };
+        // Remote executable-byte attestation against the exact SHA-1-checked (and
+        // optionally patch-overlaid) in-memory buffer BEFORE IRPB Hello.
+        let remote = attest_remote_bytes_with_overlays(
+            &mut client,
+            &image_bytes,
+            &image,
+            effective_sha1,
+            static_base,
+            runtime_base,
+            &spans,
+            &map_spans,
+            &reloc_specs,
+            &patch_overlays,
+            patch_static_base,
+            allow_unverified,
+        )?;
+        let slide = remote.placement.runtime_base.wrapping_sub(static_base);
+        let probe_spans_runtime = probe_spans
+            .into_iter()
+            .map(|s| AddrSpan::new(s.start.wrapping_add(slide), s.len).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((layout, remote, probe_spans_runtime))
+    })();
+    let (layout, remote, probe_spans_runtime) = match setup {
+        Ok(ok) => ok,
+        Err(err) => {
+            if !client.is_desynced() {
+                // Never send `k` before target identity verification succeeds.
+                if let Err(cerr) = client.detach_within(Duration::from_millis(500)) {
+                    return Err(format!("{err}; cleanup error: {cerr}"));
+                }
+            } else {
+                client.abort_close();
+            }
+            return Err(err);
+        }
     };
-
-    // Remote executable-byte attestation against the exact SHA-1-checked (and
-    // optionally patch-overlaid) in-memory buffer BEFORE IRPB Hello.
-    let remote = attest_remote_bytes_with_overlays(
-        &mut client,
-        &image_bytes,
-        &image,
-        effective_sha1,
-        static_base,
-        runtime_base,
-        &spans,
-        &map_spans,
-        &reloc_specs,
-        &patch_overlays,
-        patch_static_base,
-        allow_unverified,
-    )?;
-    let slide = remote.placement.runtime_base.wrapping_sub(static_base);
-    let probe_spans_runtime = probe_spans
-        .into_iter()
-        .map(|s| AddrSpan::new(s.start.wrapping_add(slide), s.len).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
     let contract = ImageContract {
         target,
         sha1: effective_sha1,
@@ -306,7 +322,14 @@ fn run() -> Result<(), String> {
     .map_err(|e| ir_protocol::RuntimeError::from(e).to_string())?;
     let reader = BufReader::new(stdin().lock());
     let writer = BufWriter::new(stdout().lock());
-    serve_mutable(reader, writer, &mut machine, caps).map_err(|e| e.to_string())
+    let serve_res = serve_mutable(reader, writer, &mut machine, caps).map_err(|e| e.to_string());
+    let close_res = machine.shutdown_report();
+    match (serve_res, close_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), Err(c)) => Err(c),
+        (Err(e), Err(c)) => Err(format!("{e}; cleanup error: {c}")),
+    }
 }
 
 fn main() -> ExitCode {

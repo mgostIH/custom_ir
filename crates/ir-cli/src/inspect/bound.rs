@@ -49,8 +49,11 @@ pub(crate) fn render_with_audit(out: &mut impl Write, image: &Image, session: Op
         let contract = &index.header().semantic_contract;
         if x86 {
             ir_workbench::workspace::Identity::image(image).check_executable(contract, executable::mxcsr(mxcsr))?;
-        } else if matches!(image.bytes(), ImageBytes::N64(_)) {
-            crate::n64::check_index_contracts(contract.placement, placement)?;
+        } else {
+            ir_workbench::workspace::Identity::image(image).check_index(contract)?;
+            if matches!(image.bytes(), ImageBytes::N64(_)) {
+                crate::n64::check_index_contracts(contract.placement, placement)?;
+            }
         }
     }
     let elf = cartridge_elf(image)?;

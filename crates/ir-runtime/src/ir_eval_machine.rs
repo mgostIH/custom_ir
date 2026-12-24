@@ -596,7 +596,7 @@ impl<'a, P: IrProgram<'a>> IrEvalMachine<'a, P> {
             }
             return Err(error);
         }
-        Ok(StopReport { epoch, location, reason, steps })
+        Ok(StopReport { epoch, location, reason, steps, events_truncated: false })
     }
 
     fn take_frame(&mut self) -> Result<Frame<'a>, RuntimeError> {

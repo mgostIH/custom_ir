@@ -213,6 +213,7 @@ impl Context<'_> {
             BoundaryKind::Exited(code) => write!(f, "exit {code}"),
             BoundaryKind::ProbeHit(id) => write!(f, "hit probe {}", id.0),
             BoundaryKind::Interrupted => f.write_str("interrupted"),
+            BoundaryKind::SignalStop(signal) => write!(f, "gdb_signal:{signal}"),
         })
     }
 

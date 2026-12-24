@@ -831,7 +831,7 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     let blocked = mcp.tool("runtime_session_extract_observations", json!({"session_id": sid}), true);
     assert!(blocked["output"].as_str().expect("err").contains("apply_revision"), "{blocked}");
 
-    // Scenario 10c: No-op switching to distinct RevisionId with identical effective bytes reports actual active revision.
+    // Scenario 10c: Switching to distinct RevisionId with identical effective bytes transitions metadata cleanly.
     let split_created: Value = serde_json::from_str(
         mcp.tool("patch_create", json!({"edits": [{"addr": "0x08000100", "original_hex": "01", "replacement_hex": "02"}]}), false)["output"].as_str().expect("out")
     ).expect("split json");
@@ -840,8 +840,10 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     let noop_applied: Value = serde_json::from_str(
         mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "apply_revision", "revision_id": split_rev_id}), false)["output"].as_str().expect("out")
     ).expect("noop json");
-    assert_eq!(noop_applied["no_op"], true, "{noop_applied}");
-    assert_eq!(noop_applied["revision_id"], rev_id, "no-op must report actual active revision_id: {noop_applied}");
+    assert_eq!(noop_applied["no_op"], false, "{noop_applied}");
+    assert_eq!(noop_applied["changed_bytes"], 0, "{noop_applied}");
+    assert_eq!(noop_applied["previous_revision_id"], rev_id, "{noop_applied}");
+    assert_eq!(noop_applied["revision_id"], split_rev_id, "equivalent-byte transition must adopt target revision_id: {noop_applied}");
     assert_eq!(noop_applied["requested_revision_id"], split_rev_id, "{noop_applied}");
 
     // Scenario 10d: Shared-byte corruption across active ∪ target revisions fails preflight without writing disjoint edit

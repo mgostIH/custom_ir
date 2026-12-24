@@ -1,4 +1,4 @@
-//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v7`).
+//! GBA runtime orchestration over the out-of-process `ir-mgba-adapter` (`IRPB v8`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;

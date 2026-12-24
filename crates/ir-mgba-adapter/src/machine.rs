@@ -598,7 +598,7 @@ impl ObservableMachine for MgbaMachine {
                 let location = cpu_to_target(&self.contract.placement, &cpu);
                 let reason = StopReason::StepLimit;
                 let epoch = self.epoch;
-                return Ok(StopReport { location, epoch, reason, steps });
+                return Ok(StopReport { location, epoch, reason, steps, events_truncated: false });
             }
 
             if !self.keys_overridden && !self.key_schedule.is_empty() {
@@ -657,7 +657,7 @@ impl ObservableMachine for MgbaMachine {
                         probe_id: hit_id,
                         payload: EventPayload::Stop { location: before_loc, reason: StopReason::ProbeHit(hit_id) },
                     })?;
-                    return Ok(StopReport { location: before_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps });
+                    return Ok(StopReport { location: before_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps, events_truncated: false });
                 }
             }
 
@@ -749,7 +749,7 @@ impl ObservableMachine for MgbaMachine {
                     probe_id: ProbeId(0),
                     payload: EventPayload::Stop { location: after_loc, reason },
                 })?;
-                return Ok(StopReport { location: after_loc, epoch, reason, steps });
+                return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated: false });
             }
 
             if let Some(xfer) = decoded_transfer
@@ -797,7 +797,7 @@ impl ObservableMachine for MgbaMachine {
                     probe_id: hit_id,
                     payload: EventPayload::Stop { location: after_loc, reason: StopReason::ProbeHit(hit_id) },
                 })?;
-                return Ok(StopReport { location: after_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps });
+                return Ok(StopReport { location: after_loc, epoch, reason: StopReason::ProbeHit(hit_id), steps, events_truncated: false });
             }
 
             if let Some(target_coord) = return_target {
@@ -815,7 +815,7 @@ impl ObservableMachine for MgbaMachine {
                         probe_id: ProbeId(0),
                         payload: EventPayload::Stop { location: after_loc, reason },
                     })?;
-                    return Ok(StopReport { location: after_loc, epoch, reason, steps });
+                    return Ok(StopReport { location: after_loc, epoch, reason, steps, events_truncated: false });
                 }
             }
         }

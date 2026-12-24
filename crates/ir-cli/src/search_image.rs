@@ -30,7 +30,7 @@ pub(crate) const MAX_WITNESSES_PER_HIT: usize = 5;
 pub(crate) const MAX_STRIDED_POINT_CHECKS: usize = 1_000_000;
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir search-image ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX]
+Usage: custom-ir search-image ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] [--patch FILE.json]
     (--text PATTERN | --bytes HEX | --pointer ADDR)
     [--encoding all|utf8|utf16le|utf16be] [--ignore-case]
     [--scope readonly|initial] [--index INDEX [--referenced]]
@@ -1121,6 +1121,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut args = args.into_iter().peekable();
     let mut image_opts = ImageOptions::default();
     let mut index_path: Option<String> = None;
+    let mut patch_path: Option<std::path::PathBuf> = None;
     let mut text: Option<String> = None;
     let mut hex: Option<String> = None;
     let mut pointer: Option<String> = None;
@@ -1137,6 +1138,10 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--index" => {
                 let v = args.next().ok_or("--index requires a path")?;
                 if index_path.replace(v).is_some() { return Err("repeated --index".into()); }
+            }
+            "--patch" => {
+                let v = args.next().ok_or("--patch requires a path")?;
+                if patch_path.replace(std::path::PathBuf::from(v)).is_some() { return Err("repeated --patch".into()); }
             }
             "--text" => {
                 let v = args.next().ok_or("--text requires a pattern")?;
@@ -1185,7 +1190,14 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             other => return Err(format!("unknown option {other}")),
         }
     }
-    let image = image_opts.load()?.ok_or("search-image requires --pe, --elf, --n64, or --real")?;
+    let base_image = image_opts.load()?.ok_or("search-image requires --pe, --elf, --n64, or --real")?;
+    let (image, patch_meta) = match patch_path.as_deref() {
+        Some(path) => {
+            let (patched, meta) = crate::patch::apply_to_image(base_image, path)?;
+            (patched, Some(meta))
+        }
+        None => (base_image, None),
+    };
     let mode = match (text, hex, pointer) {
         (Some(pattern), None, None) => SearchMode::Text {
             pattern,
@@ -1212,7 +1224,12 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         (None, None, None) => return Err("search-image requires one of --text, --bytes, or --pointer".into()),
         _ => return Err("--text, --bytes, and --pointer are mutually exclusive".into()),
     };
-    let mut session = if let Some(path) = index_path.as_deref() {
+    let mut session = if let Some(meta) = patch_meta.as_ref().filter(|m| m.is_patched()) {
+        if referenced_only {
+            return Err(meta.unavailable_note("base"));
+        }
+        None
+    } else if let Some(path) = index_path.as_deref() {
         let s = WorkspaceSession::open(path)?;
         ir_workbench::workspace::Identity::image(&image).check_index(&s.header().semantic_contract)?;
         Some(s)
@@ -1226,5 +1243,20 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         limit,
         result_offset: result_offset.unwrap_or(0),
     };
-    search_bound(&image, session.as_mut(), req, json.unwrap_or(false), out)
+    let as_json = json.unwrap_or(false);
+    let mut buf = Vec::new();
+    search_bound(&image, session.as_mut(), req, as_json, &mut buf)?;
+    if let Some(meta) = patch_meta.as_ref().filter(|m| m.is_patched()) {
+        if as_json {
+            let mut val: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("revision_id".into(), serde_json::json!(meta.revision_id.to_id_string()));
+                obj.insert("patched".into(), serde_json::json!(true));
+            }
+            serde_json::to_writer(&mut *out, &val).map_err(|e| e.to_string())?;
+            return writeln!(out).map_err(|e| e.to_string());
+        }
+        writeln!(out, "# image_revision: {} (patched=true)", meta.revision_id.short()).map_err(|e| e.to_string())?;
+    }
+    out.write_all(&buf).map_err(|e| e.to_string())
 }

@@ -443,7 +443,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
             StopReason::Exited(code) => BoundaryKind::Exited(code),
             StopReason::Fault(fault) => BoundaryKind::Fault(fault),
             StopReason::StepLimit => BoundaryKind::StepLimit,
-            StopReason::ProbeHit(_) | StopReason::Returned(_) | StopReason::ExternalBoundary(_) | StopReason::MissingMemorySpan(_) | StopReason::Interrupted =>
+            StopReason::ProbeHit(_) | StopReason::Returned(_) | StopReason::ExternalBoundary(_) | StopReason::MissingMemorySpan(_) | StopReason::Interrupted | StopReason::SignalStop(_) =>
                 return Err(format!("did not reach entry {addr:#x}: {:?}", stop.reason)),
         };
         let report = DifferentialReport::StoppedAtBoundary { side: DiffSide::Live, kind };

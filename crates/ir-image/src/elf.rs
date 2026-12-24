@@ -1394,6 +1394,10 @@ impl Executable {
         Some(crate::Span { name, start, end, bytes: &bytes[..(end - address) as usize] })
     }
 
+    pub fn relocation_spans(&self) -> &[(u64, u64)] {
+        &self.relocation_spans
+    }
+
     pub fn overlaps_unverified_bytes(&self, address: u64, len: usize) -> bool {
         address.checked_add(len as u64).is_none_or(|end|
             self.unverified_ranges.get(self.unverified_ranges.partition_point(|&(_, end)| end <= address))

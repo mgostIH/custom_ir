@@ -111,6 +111,8 @@ pub enum StopReason {
     ExternalBoundary(Boundary),
     MissingMemorySpan(AddrSpan),
     Interrupted,
+    /// Resumable stop on a live target signal (distinct from terminal `Fault(Signal(_))`).
+    SignalStop(u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +123,9 @@ pub struct StopReport {
     /// Backend work units: IR operations, or explicit native single-steps
     /// (including breakpoint rearming). Native continuation is not counted.
     pub steps: u64,
+    /// True when the adapter hit its event-queue cap during this run.
+    /// Allows preserving the real terminal/probe `reason` without losing truncation honesty.
+    pub events_truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,7 +165,9 @@ impl Recording {
         stop: StopReport,
         on_limit: TruncationReason,
     ) -> Self {
-        let completeness = if matches!(stop.reason, StopReason::StepLimit | StopReason::Interrupted) {
+        let completeness = if stop.events_truncated {
+            Completeness::Truncated(TruncationReason::EventLimit)
+        } else if matches!(stop.reason, StopReason::StepLimit | StopReason::Interrupted) {
             Completeness::Truncated(on_limit)
         } else {
             Completeness::Complete

@@ -1,4 +1,4 @@
-use std::{env, fs, io::{self, BufReader, BufWriter, Read, Write}, net::Shutdown, os::{fd::OwnedFd, unix::net::UnixStream}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{env, fs, io::{self, BufReader, BufWriter, Read, Write}, net::Shutdown, os::{fd::OwnedFd, unix::net::UnixStream}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 use ir_protocol::{ImageContract, RuntimeError, transport::TransportMachine};
 
@@ -9,6 +9,7 @@ const MAX_POST_STDERR_BYTES: usize = 64 * 1024;
 struct StderrCapture {
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     buffer: Arc<Mutex<Vec<u8>>>,
     post_buffer: Arc<Mutex<Vec<u8>>>,
 }
@@ -17,10 +18,12 @@ fn spawn_stderr_drain(stderr: UnixStream) -> StderrCapture {
     let _ = stderr.set_read_timeout(Some(Duration::from_millis(50)));
     let connected = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let post_buffer = Arc::new(Mutex::new(Vec::new()));
     let conn = Arc::clone(&connected);
     let stop_flag = Arc::clone(&stop);
+    let done_flag = Arc::clone(&done);
     let buf_shared = Arc::clone(&buffer);
     let post_shared = Arc::clone(&post_buffer);
     thread::spawn(move || {
@@ -70,8 +73,12 @@ fn spawn_stderr_drain(stderr: UnixStream) -> StderrCapture {
                 Err(_) => break,
             }
         }
+        if let Ok(mut finished) = done_flag.0.lock() {
+            *finished = true;
+            done_flag.1.notify_all();
+        }
     });
-    StderrCapture { connected, stop, buffer, post_buffer }
+    StderrCapture { connected, stop, done, buffer, post_buffer }
 }
 
 impl StderrCapture {
@@ -96,11 +103,21 @@ impl StderrCapture {
         format_stderr_snippet(&guard)
     }
 
-    fn stop_after_close(&self, forward: bool) {
+    fn stop_after_close(&self, forward: bool) -> Option<String> {
         self.mark_connected();
-        if forward {
-            // Give the drain thread a short window to pick up the exited child's final write.
-            thread::sleep(Duration::from_millis(25));
+        // Wait for EOF / drain completion (bounded so an inherited stderr fd cannot hang close).
+        if let Ok(mut finished) = self.done.0.lock() {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while !*finished {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match self.done.1.wait_timeout(finished, rem) {
+                    Ok((guard, _)) => finished = guard,
+                    Err(_) => break,
+                }
+            }
         }
         self.stop.store(true, Ordering::Release);
         let bytes = self.post_buffer.lock().ok().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
@@ -108,6 +125,7 @@ impl StderrCapture {
             let _ = io::stderr().write_all(&bytes);
             let _ = io::stderr().flush();
         }
+        format_stderr_snippet(&bytes)
     }
 }
 
@@ -257,28 +275,29 @@ impl AdapterProcess {
         }
     }
 
-    pub(super) fn close_and_reap(mut self) -> bool {
+    /// Close stdin to trigger graceful adapter shutdown (including GDB `z*` + `D`),
+    /// returning `(reaped, exited_cleanly, stderr_tail)`.
+    pub(super) fn close_and_reap_report(mut self) -> (bool, bool, Option<String>) {
         if let Some(machine) = self.machine.take() {
             let (reader, writer) = machine.into_streams();
             let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
             drop((writer, reader));
         }
-        let deadline = Instant::now() + Duration::from_millis(650);
-        let reaped = loop {
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let (reaped, exited_ok) = loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => break true,
+                Ok(Some(status)) => break (true, status.success()),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
                 Ok(None) => {
                     let _ = self.child.kill();
-                    break self.child.wait().is_ok();
+                    let waited = self.child.wait().is_ok();
+                    break (waited, false);
                 }
-                Err(_) => break false,
+                Err(_) => break (false, false),
             }
         };
-        if let Some(cap) = self.stderr.take() {
-            cap.stop_after_close(self.forward_stderr);
-        }
-        reaped
+        let stderr_tail = self.stderr.take().and_then(|cap| cap.stop_after_close(self.forward_stderr));
+        (reaped, exited_ok, stderr_tail)
     }
 }
 impl Drop for AdapterProcess {
@@ -288,7 +307,7 @@ impl Drop for AdapterProcess {
             let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
             drop((writer, reader));
         }
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + Duration::from_millis(700);
         while Instant::now() < deadline {
             match self.child.try_wait() {
                 Ok(Some(_)) => {

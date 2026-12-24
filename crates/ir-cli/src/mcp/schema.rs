@@ -254,11 +254,31 @@ pub(super) fn query_call_sites(name: &str) -> Value {
 }
 
 pub(super) fn read_image_bytes(name: &str) -> Value {
-    tool(name, "Read initial bytes from the guest image bound at startup (or an active in-memory revision_id); optional words decodes complete target-endian u64/u32 words while keeping raw bytes and qualifications. Never reads a request-supplied path.",
+    let mut def = tool(name, "Read initial bytes from the guest image bound at startup (or an active in-memory revision_id); optional words decodes complete target-endian u64/u32 words while keeping raw bytes and qualifications. Never reads a request-supplied path. Accepts 'address' or alias 'addr'.",
         json!({"address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
+            "addr": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
             "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH},
             "words": {"type": "string", "enum": ["u32", "u64"]},
-            "revision_id": string()}), &["address", "length"])
+            "revision_id": string()}), &["length"]);
+    def["inputSchema"]["anyOf"] = json!([{"required": ["address"]}, {"required": ["addr"]}]);
+    def
+}
+
+pub(super) fn disasm_around_pc(name: &str) -> Value {
+    let mut def = tool(name, "Disassemble concrete mapped executable bytes around an address (zero new crates; uses iced-x86 Intel formatter, unarm, and MIPS BE word/delay-slot formatter). On x86-64, backward context anchors strictly at a containing function start; otherwise decodes forward only with a warning. Accepts 'address' or alias 'addr'.",
+        json!({
+            "address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
+            "addr": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
+            "context": {"type": "integer", "minimum": 0, "maximum": 1},
+            "before": {"type": "integer", "minimum": 0, "maximum": crate::disasm::MAX_BEFORE},
+            "after": {"type": "integer", "minimum": 0, "maximum": crate::disasm::MAX_AFTER},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": crate::disasm::MAX_BYTES_CAP},
+            "include_l0": boolean(),
+            "format": text_format(),
+            "revision_id": string()
+        }), &[]);
+    def["inputSchema"]["anyOf"] = json!([{"required": ["address"]}, {"required": ["addr"]}]);
+    def
 }
 
 pub(super) fn search_image(name: &str) -> Value {
@@ -273,7 +293,8 @@ pub(super) fn search_image(name: &str) -> Value {
             "referenced": boolean(),
             "limit": {"type": "integer", "minimum": 0},
             "result_offset": {"type": "integer", "minimum": 0},
-            "format": text_format()
+            "format": text_format(),
+            "revision_id": string()
         }), &[])
 }
 
@@ -323,14 +344,16 @@ pub(super) fn slice_function(name: &str) -> Value {
             "format": {"type": "string", "enum": ["text", "json", "pseudo"]},
             "strict_flat_memory": boolean(), "full_memory": boolean(),
             "radius_blocks": {"type": "integer", "minimum": 0, "description": "BFS radius inside retained blocks for format='pseudo'."},
-            "limit_blocks": {"type": "integer", "minimum": 1, "description": "Maximum retained blocks shown for format='pseudo'."}}), &["direction", "seed"], true)
+            "limit_blocks": {"type": "integer", "minimum": 1, "description": "Maximum retained blocks shown for format='pseudo'."},
+            "revision_id": string()}), &["direction", "seed"], true)
 }
 
 pub(super) fn specialize_function(name: &str) -> Value {
-    inspection_tool(name, "Specialize one canonical L1 root from the startup-bound image.",
+    inspection_tool(name, "Specialize one canonical L1 root from the startup-bound image (or an in-memory revision_id).",
         json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal()},
             "format": ir_format(), "include_initial_data": boolean(), "verbose": boolean(), "strict": boolean(),
-            "closed_image": boolean(), "inline_leaves": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean()}), &[], false)
+            "closed_image": boolean(), "inline_leaves": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean(),
+            "revision_id": string()}), &[], false)
 }
 
 pub(super) fn opt_ir(name: &str) -> Value {
@@ -342,7 +365,7 @@ pub(super) fn opt_ir(name: &str) -> Value {
 pub(super) fn eval_ir(name: &str) -> Value {
     tool(name, "Evaluate inline L1 in scratch memory, or with entry in the startup-bound guest image sandbox.",
         json!({"ir": inline_ir(), "abi": abi_schema(), "args": regs(), "regs": regs(), "buffers": buffers(),
-            "entry": literal(), "inputs": regs(), "include_initial_data": boolean(), "assume_default_mxcsr": boolean(),
+            "entry": literal(), "inputs": {"type": "object", "propertyNames": {"pattern": "^[0-9]+$"}, "additionalProperties": literal()}, "include_initial_data": boolean(), "assume_default_mxcsr": boolean(),
             "inspect_mem": inspections(), "max_steps": count(eval::MAX_STEPS), "format": text_format()}), &["ir"])
 }
 
@@ -704,20 +727,34 @@ fn patch_edit_schema() -> Value {
 
 pub(super) fn patch_create(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Create a bounded in-memory ImageRevision (max 16 revisions, max 64 KiB total patch bytes) over the startup-bound image without modifying disk binaries. Omit `name` for memory-only revisions; supplying `name` persists under patches/<name>.json and requires --writable-patches (with --project or --overlay) or --project + --writable-overlay at startup.",
-        json!({"edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name}),
+    tool(name, "Create a bounded in-memory ImageRevision (max 16 revisions, max 64 KiB total patch bytes) over the startup-bound image without modifying disk binaries. Omit `name` for memory-only revisions; supplying `name` persists exclusively under patches/<name>.json (pass overwrite=true to replace an existing patch) and requires --writable-patches (with --project or --overlay) or --project + --writable-overlay at startup.",
+        json!({"edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name, "overwrite": boolean()}),
         &["edits"])
 }
 
 pub(super) fn patch_apply_inline(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Compose additional inline edits onto base_revision_id (or 'base') to derive a new immutable in-memory ImageRevision. Omit `name` for memory-only revisions; supplying `name` persists under patches/<name>.json and requires writable patch flags at startup.",
-        json!({"base_revision_id": string(), "edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name}),
+    tool(name, "Compose additional inline edits onto base_revision_id (or 'base') to derive a new immutable in-memory ImageRevision. Omit `name` for memory-only revisions; supplying `name` persists exclusively under patches/<name>.json (pass overwrite=true to replace) and requires writable patch flags at startup.",
+        json!({"base_revision_id": string(), "edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name, "overwrite": boolean()}),
         &["edits"])
 }
 
+pub(super) fn patch_load(name: &str) -> Value {
+    let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
+    tool(name, "Load a named patch set from the bound workspace's patches/<name>.json into the in-memory RevisionStore (verifying base SHA-1 and target). Never accepts arbitrary paths.",
+        json!({"name": patch_name}),
+        &["name"])
+}
+
+pub(super) fn patch_export(name: &str) -> Value {
+    let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
+    tool(name, "Persist an in-memory ImageRevision to patches/<name>.json inside the startup workspace (requires --writable-patches or --project + --writable-overlay; refuses overwrite unless overwrite=true; never modifies original input binaries).",
+        json!({"revision_id": string(), "name": patch_name, "overwrite": boolean()}),
+        &["revision_id", "name"])
+}
+
 pub(super) fn patch_list(name: &str) -> Value {
-    tool(name, "List active in-memory ImageRevisions and limits.", json!({}), &[])
+    tool(name, "List active in-memory ImageRevisions, limits, and any skipped startup patch files.", json!({}), &[])
 }
 
 pub(super) fn patch_inspect(name: &str) -> Value {
@@ -733,7 +770,7 @@ pub(super) fn patch_drop(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v7 using the startup-bound executable (--elf for linux/gdb, --rom/--real for gba/gdb, --pe/--n64 for gdb) and default colocated adapter. The gdb backend accepts loopback endpoints (127.0.0.1:<port> / [::1]:<port>) only, and optionally attests against an in-memory revision_id.",
+    let mut def = tool(name, "Start a persistent interactive runtime session over IRPB v8 using the startup-bound executable (--elf for linux/gdb, --rom/--real for gba/gdb, --pe/--n64 for gdb) and default colocated adapter. The gdb backend accepts loopback endpoints (127.0.0.1:<port> / [::1]:<port>) only, and optionally attests against an in-memory revision_id.",
         json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
@@ -745,15 +782,57 @@ pub(super) fn runtime_session_start(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_inspect(name: &str) -> Value {
-    tool(name, "Read registers, memory slices, loaded objects, epochs, or drained events from a live runtime session.",
-        json!({"session_id":{"type":"integer","minimum":1},"registers":strings(64),"memory":strings(64),"include_objects":{"type":"boolean"},"include_events":{"type":"boolean"}}),
+    let mem_item = json!({"anyOf": [
+        {"type": "string", "description": "Address range in ADDR:LEN form (e.g. '0x401000:16')."},
+        {"type": "object", "additionalProperties": false, "required": ["addr", "len"],
+         "properties": {"addr": string(), "len": {"type": "integer", "minimum": 1, "maximum": 65536}}}
+    ]});
+    tool(name, "Read registers (both r<N> and canonical named_registers), memory slices ('ADDR:LEN' or {addr, len}), address_space, revision_history, loaded objects, epochs, or drained events from a live runtime session. On GDB, writable=false is accompanied by permissions='unknown'.",
+        json!({"session_id":{"type":"integer","minimum":1},"registers":strings(64),"memory":{"type":"array","maxItems":64,"items":mem_item},"include_objects":{"type":"boolean"},"include_events":{"type":"boolean"}}),
         &["session_id"])
 }
 
 pub(super) fn runtime_session_control(name: &str) -> Value {
-    tool(name, "Control a live runtime session: install/remove exec, transfer, or watch probes; step; continue to PC/return/exit; checkpoint/restore/release; write memory or registers; apply a revision; list/select threads; interrupt; or set GBA keys.",
-        json!({"session_id":{"type":"integer","minimum":1},"action":{"type":"string","enum":["install_probe","install_transfer_probe","install_watch","remove_probe","step","continue_to_pc","continue_to_return","continue_to_exit","checkpoint","restore","release_checkpoint","set_keys","write_memory","write_regs","apply_revision","list_threads","select_thread","interrupt"]},"addr":string(),"context":{"type":"integer"},"kind":{"type":"string","enum":["indirect_call","indirect_jump","direct_call"]},"regs":strings(64),"mode":{"type":"string"},"len":{"type":"integer"},"access":{"type":"string","enum":["r","read","w","write","rw","read_write"]},"probe_id":{"type":"integer"},"steps":count(MAX_STEPS),"sentinel_lr":string(),"checkpoint_id":{"type":"integer"},"mask":string(),"hex":string(),"registers":{"type":"object","additionalProperties":string()},"thread_id":string(),"revision_id":string()}),
-        &["session_id", "action"])
+    let mut def = tool(name, "Control a live runtime session: install/remove exec, transfer, or watch probes; step; continue to PC/return/exit; checkpoint/restore/release; write memory or registers; diff live executable bytes vs base (diff_live, strictly read-only); apply a revision (with optional expected_live_revision_id or from_observed recovery); list/select threads; interrupt (synchronous stop-state query on stopped adapter; async Ctrl-C happens automatically when a run hits timeout_ms); or set GBA keys.",
+        json!({
+            "session_id": {"type": "integer", "minimum": 1},
+            "action": {"type": "string", "enum": ["install_probe", "install_transfer_probe", "install_watch", "remove_probe", "step", "continue_to_pc", "continue_to_return", "continue_to_exit", "checkpoint", "restore", "release_checkpoint", "set_keys", "write_memory", "write_regs", "diff_live", "apply_revision", "list_threads", "select_thread", "interrupt"]},
+            "addr": {"type": "string", "description": "Hexadecimal guest address (module coordinates for probes/continue_to_pc; runtime address for write_memory/watch)."},
+            "context": {"type": "integer", "minimum": 0, "maximum": 1},
+            "kind": {"type": "string", "enum": ["indirect_call", "indirect_jump", "direct_call"]},
+            "regs": strings(64),
+            "mode": {"type": "string", "enum": ["stream", "record", "break", "stop"]},
+            "len": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "access": {"type": "string", "enum": ["r", "read", "w", "write", "rw", "read_write"]},
+            "probe_id": {"type": "integer", "minimum": 1},
+            "steps": count(MAX_STEPS),
+            "sentinel_lr": string(),
+            "checkpoint_id": {"type": "integer", "minimum": 1},
+            "mask": string(),
+            "hex": string(),
+            "registers": {"type": "object", "additionalProperties": string()},
+            "thread_id": string(),
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "revision_id": string(),
+            "expected_live_revision_id": string(),
+            "from_observed": {"type": "boolean"}
+        }),
+        &["session_id", "action"]);
+    def["inputSchema"]["allOf"] = json!([
+        {"if": {"properties": {"action": {"const": "install_probe"}}}, "then": {"required": ["addr"]}},
+        {"if": {"properties": {"action": {"const": "install_transfer_probe"}}}, "then": {"required": ["addr"]}},
+        {"if": {"properties": {"action": {"const": "install_watch"}}}, "then": {"required": ["addr", "len"]}},
+        {"if": {"properties": {"action": {"const": "remove_probe"}}}, "then": {"required": ["probe_id"]}},
+        {"if": {"properties": {"action": {"const": "continue_to_pc"}}}, "then": {"required": ["addr"]}},
+        {"if": {"properties": {"action": {"const": "restore"}}}, "then": {"required": ["checkpoint_id"]}},
+        {"if": {"properties": {"action": {"const": "release_checkpoint"}}}, "then": {"required": ["checkpoint_id"]}},
+        {"if": {"properties": {"action": {"const": "set_keys"}}}, "then": {"required": ["mask"]}},
+        {"if": {"properties": {"action": {"const": "write_memory"}}}, "then": {"required": ["addr", "hex"]}},
+        {"if": {"properties": {"action": {"const": "write_regs"}}}, "then": {"required": ["registers"]}},
+        {"if": {"properties": {"action": {"const": "apply_revision"}}}, "then": {"required": ["revision_id"]}},
+        {"if": {"properties": {"action": {"const": "select_thread"}}}, "then": {"required": ["thread_id"]}}
+    ]);
+    def
 }
 
 pub(super) fn runtime_session_close(name: &str) -> Value {

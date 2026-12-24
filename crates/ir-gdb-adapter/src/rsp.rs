@@ -2,7 +2,7 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const MAX_PACKET_BYTES: usize = 1 << 20;
@@ -22,6 +22,8 @@ pub struct StubFeatures {
     pub vcont_cont_tid: bool,
     pub has_target_xml: bool,
     pub has_libraries: bool,
+    pub has_libraries_svr4: bool,
+    pub has_auxv: bool,
     pub swbreak: bool,
     pub hwbreak: bool,
 }
@@ -64,6 +66,7 @@ pub struct RspClient {
     writer: TcpStream,
     no_ack: bool,
     desynced: bool,
+    io_deadline: Option<Instant>,
     pub current_thread: Option<String>,
     pub features: StubFeatures,
 }
@@ -295,6 +298,7 @@ impl RspClient {
             writer,
             no_ack: false,
             desynced: false,
+            io_deadline: None,
             current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
@@ -321,6 +325,7 @@ impl RspClient {
             writer,
             no_ack: false,
             desynced: false,
+            io_deadline: None,
             current_thread: None,
             features: StubFeatures {
                 packet_size: DEFAULT_PACKET_SIZE,
@@ -350,6 +355,10 @@ impl RspClient {
                 feats.has_target_xml = true;
             } else if item == "qXfer:libraries:read+" {
                 feats.has_libraries = true;
+            } else if item == "qXfer:libraries-svr4:read+" {
+                feats.has_libraries_svr4 = true;
+            } else if item == "qXfer:auxv:read+" {
+                feats.has_auxv = true;
             } else if item == "swbreak+" {
                 feats.swbreak = true;
             } else if item == "hwbreak+" {
@@ -420,19 +429,61 @@ impl RspClient {
             .map_err(|e| format!("set_write_timeout: {e}"))
     }
 
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.reader.get_ref().read_timeout().ok().flatten()
+    }
+
+    pub fn write_timeout(&self) -> Option<Duration> {
+        self.writer.write_timeout().ok().flatten()
+    }
+
+    pub fn restore_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) {
+        let _ = self.reader.get_ref().set_read_timeout(read);
+        let _ = self.writer.set_write_timeout(write);
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.io_deadline
+    }
+
+    /// Set an absolute wall-clock deadline enforced before every RSP read/write
+    /// step (including ACK waits, fragmented packet reads, and stop-reply loops).
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.io_deadline = deadline;
+    }
+
+    fn apply_io_deadline(&mut self) -> Result<(), String> {
+        if let Some(dl) = self.io_deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err("RSP deadline exceeded".into());
+            }
+            let _ = self.set_timeout(rem);
+        }
+        Ok(())
+    }
+
     fn read_byte(&mut self) -> io::Result<u8> {
         let mut b = [0u8; 1];
         self.reader.read_exact(&mut b)?;
         Ok(b[0])
     }
 
+    fn read_checksum_bytes(&mut self, context: &str) -> Result<[u8; 2], String> {
+        let mut sum_hex = [0u8; 2];
+        for byte in &mut sum_hex {
+            self.apply_io_deadline()?;
+            *byte = self
+                .read_byte()
+                .map_err(|e| format!("{context}: {e}"))?;
+        }
+        Ok(sum_hex)
+    }
+
     fn drain_notification(&mut self) -> Result<(), String> {
         // Async notification packet (%...#xx): drain payload and 2-byte checksum without ACK.
         let _ = self.read_until_checksum()?;
-        let mut sum_hex = [0u8; 2];
-        self.reader
-            .read_exact(&mut sum_hex)
-            .map_err(|e| format!("RSP notification checksum read failed: {e}"))?;
+        let _ = self.read_checksum_bytes("RSP notification checksum read failed")?;
         Ok(())
     }
 
@@ -454,6 +505,7 @@ impl RspClient {
     fn send_raw_inner(&mut self, payload: &[u8]) -> Result<(), String> {
         let frame = frame_packet(payload);
         for _ in 0..MAX_RETRIES {
+            self.apply_io_deadline()?;
             self.writer
                 .write_all(&frame)
                 .map_err(|e| format!("RSP write failed: {e}"))?;
@@ -464,6 +516,7 @@ impl RspClient {
                 return Ok(());
             }
             loop {
+                self.apply_io_deadline()?;
                 let b = self
                     .read_byte()
                     .map_err(|e| format!("RSP ack read failed: {e}"))?;
@@ -517,6 +570,13 @@ impl RspClient {
         for _ in 0..MAX_RETRIES {
             // Skip stray acks/newlines/notifications before packet start '$'.
             loop {
+                if let Err(e) = self.apply_io_deadline() {
+                    return Err(if allow_start_timeout {
+                        RecvError::Timeout
+                    } else {
+                        RecvError::Fatal(e)
+                    });
+                }
                 let b = match self.read_byte() {
                     Ok(byte) => byte,
                     Err(e)
@@ -540,16 +600,16 @@ impl RspClient {
                 return Err(RecvError::Fatal(format!("unexpected byte {b:#04x} before RSP packet start")));
             }
             let payload = self.read_until_checksum().map_err(RecvError::Fatal)?;
-            let mut sum_hex = [0u8; 2];
-            self.reader
-                .read_exact(&mut sum_hex)
-                .map_err(|e| RecvError::Fatal(format!("RSP checksum read failed: {e}")))?;
+            let sum_hex = self
+                .read_checksum_bytes("RSP checksum read failed")
+                .map_err(RecvError::Fatal)?;
             let expected = hex_nibble(sum_hex[0])
                 .and_then(|hi| Ok((hi << 4) | hex_nibble(sum_hex[1])?))
                 .ok();
             let actual = checksum(&payload);
             if expected == Some(actual) {
                 if !self.no_ack {
+                    self.apply_io_deadline().map_err(RecvError::Fatal)?;
                     self.writer
                         .write_all(b"+")
                         .and_then(|()| self.writer.flush())
@@ -557,12 +617,14 @@ impl RspClient {
                 }
                 return Ok(payload);
             }
-            if !self.no_ack {
-                self.writer
-                    .write_all(b"-")
-                    .and_then(|()| self.writer.flush())
-                    .map_err(|e| RecvError::Fatal(format!("RSP nak write failed: {e}")))?;
+            if self.no_ack {
+                return Err(RecvError::Fatal("RSP checksum mismatch in no-ack mode".into()));
             }
+            self.apply_io_deadline().map_err(RecvError::Fatal)?;
+            self.writer
+                .write_all(b"-")
+                .and_then(|()| self.writer.flush())
+                .map_err(|e| RecvError::Fatal(format!("RSP nak write failed: {e}")))?;
         }
         Err(RecvError::Fatal("RSP checksum mismatch retry limit exceeded".into()))
     }
@@ -570,6 +632,7 @@ impl RspClient {
     fn read_until_checksum(&mut self) -> Result<Vec<u8>, String> {
         let mut payload = Vec::new();
         loop {
+            self.apply_io_deadline()?;
             let chunk = self
                 .reader
                 .fill_buf()
@@ -791,9 +854,17 @@ impl RspClient {
     /// Enumerate threads via bounded `qfThreadInfo`/`qsThreadInfo`.
     /// Returns `Ok(None)` when the stub does not support thread enumeration.
     pub fn list_threads(&mut self) -> Result<Option<Vec<String>>, String> {
+        Ok(self.list_threads_checked()?.map(|(threads, _)| threads))
+    }
+
+    /// Like [`Self::list_threads`], also returning whether enumeration was truncated at
+    /// `ir_protocol::MAX_THREADS`.
+    pub fn list_threads_checked(&mut self) -> Result<Option<(Vec<String>, bool)>, String> {
         let mut threads = Vec::new();
+        let mut truncated = false;
         let mut first = true;
-        for _ in 0..ir_protocol::MAX_THREADS {
+        // Allow one extra round so MAX_THREADS IDs sent one per page can read the terminating `l`.
+        for _ in 0..=ir_protocol::MAX_THREADS {
             let cmd = if first { "qfThreadInfo" } else { "qsThreadInfo" };
             let reply = self.query(cmd)?;
             if reply.is_empty() || parse_error_reply(&reply).is_some() {
@@ -804,7 +875,7 @@ impl RspClient {
                 };
             }
             if reply == "l" {
-                return Ok(Some(threads));
+                return Ok(Some((threads, truncated)));
             }
             let Some(rest) = reply.strip_prefix('m') else {
                 return if first {
@@ -816,14 +887,17 @@ impl RspClient {
             for tok in rest.split(',').filter(|t| !t.is_empty()) {
                 if is_valid_rsp_thread_id(tok)
                     && !threads.iter().any(|existing: &String| existing == tok)
-                    && threads.len() < ir_protocol::MAX_THREADS
                 {
-                    threads.push(tok.to_string());
+                    if threads.len() < ir_protocol::MAX_THREADS {
+                        threads.push(tok.to_string());
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
             first = false;
         }
-        Ok(Some(threads))
+        Ok(Some((threads, true)))
     }
 
     pub fn select_thread(&mut self, tid: &str) -> Result<(), String> {
@@ -851,25 +925,48 @@ impl RspClient {
         Ok(())
     }
 
+    fn is_console_output_packet(expanded: &[u8]) -> bool {
+        expanded.first() == Some(&b'O')
+            && expanded.len() >= 3
+            && !expanded.len().is_multiple_of(2)
+            && expanded[1..].iter().all(u8::is_ascii_hexdigit)
+    }
+
     fn recv_stop_reply(&mut self) -> Result<StopReply, String> {
-        for _ in 0..MAX_XFER_CHUNKS {
-            let raw = self.recv_raw()?;
-            // Skip standard O<hex> console output packets so stdout stays strictly IRPB.
-            if raw.first() == Some(&b'O')
-                && raw.len() >= 3
-                && !raw.len().is_multiple_of(2)
-                && raw[1..].iter().all(u8::is_ascii_hexdigit)
-            {
-                continue;
+        let prev_read = self.reader.get_ref().read_timeout().ok().flatten();
+        let prev_write = self.writer.write_timeout().ok().flatten();
+        let prev_dl = self.io_deadline;
+        let deadline = match (prev_dl, prev_read.map(|d| Instant::now() + d)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.io_deadline = deadline;
+        let result = (|| -> Result<StopReply, String> {
+            for _ in 0..MAX_XFER_CHUNKS {
+                if let Some(dl) = deadline
+                    && dl.saturating_duration_since(Instant::now()).is_zero()
+                {
+                    self.desynced = true;
+                    return Err("timed out waiting for RSP stop reply across console output packets".into());
+                }
+                let raw = self.recv_raw()?;
+                let expanded = expand_rle(&raw)?;
+                // Skip standard O<hex> console output packets (after RLE expansion) so stdout stays strictly IRPB.
+                if Self::is_console_output_packet(&expanded) {
+                    continue;
+                }
+                let reply = String::from_utf8(expanded)
+                    .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
+                let parsed = parse_stop_reply(&reply)?;
+                return Ok(parsed);
             }
-            let expanded = expand_rle(&raw)?;
-            let reply = String::from_utf8(expanded)
-                .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
-            let parsed = parse_stop_reply(&reply)?;
-            return Ok(parsed);
-        }
-        self.desynced = true;
-        Err("exceeded maximum console output packets waiting for RSP stop reply".into())
+            self.desynced = true;
+            Err("exceeded maximum console output packets waiting for RSP stop reply".into())
+        })();
+        self.io_deadline = prev_dl;
+        let _ = self.reader.get_ref().set_read_timeout(prev_read);
+        let _ = self.writer.set_write_timeout(prev_write);
+        result
     }
 
     pub fn single_step(&mut self) -> Result<StopReply, String> {
@@ -919,15 +1016,41 @@ impl RspClient {
         self.send_raw(cmd.as_bytes())?;
         let prev_read = self.reader.get_ref().read_timeout().ok().flatten();
         let prev_write = self.writer.write_timeout().ok().flatten();
+        let prev_dl = self.io_deadline;
+        let mut deadline = match (prev_dl, prev_read.map(|d| Instant::now() + d)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.io_deadline = deadline;
         let mut interrupted = false;
         let result = (|| -> Result<(StopReply, bool), String> {
             for _ in 0..MAX_XFER_CHUNKS {
+                if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        if !interrupted {
+                            interrupted = true;
+                            self.io_deadline = None;
+                            self.send_interrupt()?;
+                            let int_dl = Instant::now() + Duration::from_secs(2);
+                            deadline = Some(int_dl);
+                            self.io_deadline = Some(int_dl);
+                            continue;
+                        }
+                        self.desynced = true;
+                        return Err("timed out waiting for stop reply after Ctrl-C interrupt".into());
+                    }
+                    let _ = self.set_timeout(rem);
+                }
                 let raw = match self.recv_raw_allow_timeout() {
                     Ok(bytes) => bytes,
                     Err(RecvError::Timeout) if !interrupted => {
                         interrupted = true;
+                        self.io_deadline = None;
                         self.send_interrupt()?;
-                        let _ = self.set_timeout(Duration::from_secs(2));
+                        let int_dl = Instant::now() + Duration::from_secs(2);
+                        deadline = Some(int_dl);
+                        self.io_deadline = Some(int_dl);
                         continue;
                     }
                     Err(RecvError::Timeout) => {
@@ -936,14 +1059,10 @@ impl RspClient {
                     }
                     Err(RecvError::Fatal(e)) => return Err(e),
                 };
-                if raw.first() == Some(&b'O')
-                    && raw.len() >= 3
-                    && !raw.len().is_multiple_of(2)
-                    && raw[1..].iter().all(u8::is_ascii_hexdigit)
-                {
+                let expanded = expand_rle(&raw)?;
+                if Self::is_console_output_packet(&expanded) {
                     continue;
                 }
-                let expanded = expand_rle(&raw)?;
                 let reply = String::from_utf8(expanded)
                     .map_err(|e| format!("non-UTF8 RSP stop reply: {e}"))?;
                 let parsed = parse_stop_reply(&reply)?;
@@ -952,6 +1071,7 @@ impl RspClient {
             self.desynced = true;
             Err("exceeded maximum console output packets waiting for RSP stop reply".into())
         })();
+        self.io_deadline = prev_dl;
         let _ = self.reader.get_ref().set_read_timeout(prev_read);
         let _ = self.writer.set_write_timeout(prev_write);
         result
@@ -1028,14 +1148,47 @@ impl RspClient {
         Err(format!("qXfer:{object}:{annex} exceeded {MAX_XFER_CHUNKS} chunks"))
     }
 
-    pub fn detach(&mut self) -> Result<(), String> {
-        let _ = self.set_timeout(Duration::from_millis(500));
-        let reply = self.query_checked("D")?;
-        if reply == "OK" || reply.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("detach reply unexpected: {reply:?}"))
+    pub fn read_auxv_raw(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if !self.features.has_auxv {
+            return Ok(None);
         }
+        self.qxfer_read("auxv", "")
+    }
+
+    pub fn read_libraries_svr4(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if !self.features.has_libraries_svr4 {
+            return Ok(None);
+        }
+        self.qxfer_read("libraries-svr4", "")
+    }
+
+    pub fn detach(&mut self) -> Result<(), String> {
+        self.detach_within(Duration::from_millis(500))
+    }
+
+    pub fn detach_within(&mut self, timeout: Duration) -> Result<(), String> {
+        let prev_dl = self.io_deadline;
+        let dl = Instant::now() + timeout;
+        self.io_deadline = Some(prev_dl.map_or(dl, |d| d.min(dl)));
+        let res = (|| -> Result<(), String> {
+            let reply = self.query_checked("D")?;
+            if reply == "OK" {
+                Ok(())
+            } else {
+                Err(format!("detach not confirmed (expected OK, got {reply:?})"))
+            }
+        })();
+        self.io_deadline = prev_dl;
+        res
+    }
+
+    pub fn kill_within(&mut self, timeout: Duration) -> Result<(), String> {
+        let prev_dl = self.io_deadline;
+        let dl = Instant::now() + timeout;
+        self.io_deadline = Some(prev_dl.map_or(dl, |d| d.min(dl)));
+        let res = self.send_raw(b"k");
+        self.io_deadline = prev_dl;
+        res
     }
 
     pub fn kill(&mut self) -> Result<(), String> {

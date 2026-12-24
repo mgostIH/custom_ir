@@ -1,4 +1,4 @@
-//! GDB RSP runtime orchestration over the out-of-process `ir-gdb-adapter` (`IRPB v7`).
+//! GDB RSP runtime orchestration over the out-of-process `ir-gdb-adapter` (`IRPB v8`).
 
 use std::{
     collections::BTreeMap,
@@ -78,7 +78,34 @@ pub(super) struct GdbTarget {
     pub reloc_dir64_specs: Vec<(u64, u64, u8)>,
     pub elf: Option<elf::Executable>,
     pub pe_exports: BTreeMap<String, u64>,
+    /// `(context, start_addr, size, name)`; `size == 0` requires an exact entry match.
+    pub symbol_names: Vec<(u32, u64, u64, String)>,
     pub raw_bytes: Vec<u8>,
+}
+
+fn collect_elf_symbol_names(obj: &object::File<'_>, isa: Isa) -> Vec<(u32, u64, u64, String)> {
+    let mut out = Vec::new();
+    for sym in obj.symbols().chain(obj.dynamic_symbols()) {
+        if !sym.is_definition() || sym.kind() != object::SymbolKind::Text {
+            continue;
+        }
+        let Ok(name) = sym.name() else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let raw_addr = sym.address();
+        let (ctx, addr) = match isa {
+            Isa::MipsO32 => (0, sign_extend_mips_selector(raw_addr)),
+            Isa::Gba if (raw_addr & 1) != 0 => (1, raw_addr & !1),
+            Isa::X86_64 | Isa::Gba => (0, raw_addr),
+        };
+        out.push((ctx, addr, sym.size(), name.to_string()));
+    }
+    out.sort_by_key(|(ctx, addr, _, _)| (*ctx, *addr));
+    out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+    out
 }
 
 pub(super) fn is_loopback_endpoint(endpoint: &str) -> bool {
@@ -185,6 +212,7 @@ impl GdbTarget {
         } else {
             map_spans.iter().map(|s| s.start).min().unwrap_or(exec_spans[0].static_va)
         };
+        let symbol_names = collect_elf_symbol_names(&obj, target.profile().isa());
         Ok(Self {
             image_path: path.to_path_buf(),
             target,
@@ -203,6 +231,7 @@ impl GdbTarget {
             reloc_dir64_specs: Vec::new(),
             elf: elf_opt,
             pe_exports: BTreeMap::new(),
+            symbol_names,
             raw_bytes: bytes,
         })
     }
@@ -245,13 +274,24 @@ impl GdbTarget {
             return Err(format!("{}: PE has no executable file-backed sections for attestation", path.display()));
         }
         let mut pe_exports = BTreeMap::new();
+        let mut symbol_names = Vec::new();
         for exp in &parsed.exports {
             if let Some(name) = &exp.name
                 && let pe::ExportTarget::Address(addr) = exp.target
             {
                 pe_exports.insert(name.clone(), addr);
+                // Attribute only exports inside executable mappings as `stop_function`
+                // (data exports stay in `pe_exports` for watch/address resolution only).
+                let is_exec = exec_spans
+                    .iter()
+                    .any(|s| addr >= s.static_va && addr < s.static_va.saturating_add(s.len));
+                if is_exec {
+                    symbol_names.push((0, addr, 0, name.clone()));
+                }
             }
         }
+        symbol_names.sort_by_key(|(ctx, addr, _, _)| (*ctx, *addr));
+        symbol_names.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         Ok(Self {
             image_path: path.to_path_buf(),
             target: MachineTarget::X86_WIN64,
@@ -270,6 +310,7 @@ impl GdbTarget {
             reloc_dir64_specs,
             elf: None,
             pe_exports,
+            symbol_names,
             raw_bytes: bytes,
         })
     }
@@ -317,11 +358,12 @@ impl GdbTarget {
             exec_spans,
             map_spans: vec![map_span],
             // Allow probing valid code inside the excluded 0x0800_00c0..0x0800_0100 window
-            // (installing there downgrades `VerifiedAtStop` to `Sampled`).
+            // (installing there downgrades `VerifiedAtStop` to `Unverified`).
             probe_spans: vec![map_span],
             reloc_dir64_specs: Vec::new(),
             elf: None,
             pe_exports: BTreeMap::new(),
+            symbol_names: Vec::new(),
             raw_bytes: bytes,
         })
     }
@@ -365,11 +407,33 @@ impl GdbTarget {
             reloc_dir64_specs: Vec::new(),
             elf: None,
             pe_exports: BTreeMap::new(),
+            symbol_names: Vec::new(),
             raw_bytes: bytes,
         })
     }
 
-    pub(super) fn resolve_patch_file_offset(&self, addr: u64, len: u64) -> Result<u64, String> {
+    pub(super) fn symbolize_coord(&self, at: Coord) -> Option<(String, u64)> {
+        for (ctx, addr, size, name) in &self.symbol_names {
+            if *ctx != at.context {
+                continue;
+            }
+            if *size == 0 {
+                if at.addr == *addr {
+                    return Some((name.clone(), 0));
+                }
+            } else if at.addr >= *addr && at.addr < addr.saturating_add(*size) {
+                return Some((name.clone(), at.addr - *addr));
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_patch_file_offset(
+        &self,
+        addr: u64,
+        len: u64,
+        pe_parsed: Option<&pe::Executable>,
+    ) -> Result<u64, String> {
         let end = addr
             .checked_add(len)
             .ok_or_else(|| format!("patch address {addr:#x} ({len}B) overflows"))?;
@@ -405,15 +469,29 @@ impl GdbTarget {
                     return Err(format!("PE patch at {addr:#x} must be non-empty"));
                 }
                 // `object` is built without the `pe` feature; resolve contiguous file-backed
-                // PE section offsets via `ir_image::pe::Executable`.
-                let parsed = pe::Executable::load(&self.raw_bytes, Some(self.static_base))?;
+                // PE section offsets via `ir_image::pe::Executable` (reused across edit loop).
+                let owned;
+                let parsed = match pe_parsed {
+                    Some(p) => p,
+                    None => {
+                        owned = pe::Executable::load(&self.raw_bytes, Some(self.static_base))?;
+                        &owned
+                    }
+                };
+                let pe_addr = addr
+                    .checked_sub(self.static_base)
+                    .and_then(|rva| rva.checked_add(parsed.base()))
+                    .ok_or_else(|| format!("PE patch VA {addr:#x} outside parsed base {:#x}", parsed.base()))?;
+                let pe_end = pe_addr
+                    .checked_add(len)
+                    .ok_or_else(|| format!("PE patch VA overflows at {pe_addr:#x}"))?;
                 let in_single_section = parsed
                     .section_spans()
                     .into_iter()
-                    .any(|(va, sz)| addr >= va && end <= va.saturating_add(sz));
+                    .any(|(va, sz)| pe_addr >= va && pe_end <= va.saturating_add(sz));
                 if in_single_section
-                    && let Some(start_off) = parsed.file_offset_of(arch_common::StaticVa(addr))
-                    && let Some(last_off) = parsed.file_offset_of(arch_common::StaticVa(end - 1))
+                    && let Some(start_off) = parsed.file_offset_of(arch_common::StaticVa(pe_addr))
+                    && let Some(last_off) = parsed.file_offset_of(arch_common::StaticVa(pe_end - 1))
                     && last_off.0.checked_sub(start_off.0) == Some(len - 1)
                 {
                     return Ok(start_off.0);
@@ -484,7 +562,7 @@ impl GdbTarget {
             let span_end_va = span_va
                 .checked_add(edit.len() as u64)
                 .ok_or_else(|| format!("patch edit translated VA overflows at {span_va:#x}"))?;
-            let file_offset = self.resolve_patch_file_offset(span_va, edit.len() as u64)?;
+            let file_offset = self.resolve_patch_file_offset(span_va, edit.len() as u64, pe_parsed.as_ref())?;
             let file_end = file_offset + edit.len() as u64;
             if let Some(pe) = pe_parsed.as_ref()
                 && !pe.dir64_relocs_in(edit.addr(), edit.len() as u64).is_empty()
@@ -674,6 +752,12 @@ impl GdbTarget {
                 c.isa, c.abi
             ));
         }
+        if self.format_flag == "n64"
+            && let ImagePlacement::MappedBoot { memory, .. } = c.placement
+            && memory != ir_index::BootMemory::ImmutablePayload
+        {
+            return Err("GDB N64 --index requires an ImmutablePayload boot contract (Mutable boot memory is not attested)".into());
+        }
         Ok(())
     }
 
@@ -691,7 +775,7 @@ impl GdbTarget {
         if let Some(&addr) = self.pe_exports.get(selector) {
             return Ok(Coord { context: 0, addr });
         }
-        if let Ok(obj) = object::File::parse(&*self.raw_bytes) {
+        if self.format_flag != "pe" && let Ok(obj) = object::File::parse(&*self.raw_bytes) {
             for sym in obj.symbols().chain(obj.dynamic_symbols()) {
                 if sym.is_definition() && sym.name().ok() == Some(selector) {
                     let addr = if self.target.profile().isa() == Isa::MipsO32 {
@@ -727,6 +811,11 @@ impl GdbTarget {
         runtime_base: Option<u64>,
         index: Option<&mut WorkspaceSession>,
     ) -> Result<(ProbeSpec, bool), String> {
+        let (s, mode) = if let Some(rest) = s.strip_suffix(":break") {
+            (rest, ProbeMode::Break)
+        } else {
+            (s, ProbeMode::Stream)
+        };
         let (s, access) = if let Some(rest) = s.strip_suffix(":rw") {
             (rest, AccessKind::ReadWrite)
         } else if let Some(rest) = s.strip_suffix(":r") {
@@ -750,16 +839,12 @@ impl GdbTarget {
             coord.addr = coord.addr.wrapping_add(slide);
         }
         let span = AddrSpan::new(coord.addr, u64::from(len)).map_err(|e| e.to_string())?;
-        let projections = if access.writes() {
-            vec![Projection::WriteDelta]
-        } else {
-            Vec::new()
-        };
+        // GDB RSP watchpoints do not expose decoded written bytes (`Projection::WriteDelta`).
         Ok((
             ProbeSpec {
                 trigger: Trigger::MemAccess { span, access },
-                projections,
-                mode: ProbeMode::Stream,
+                projections: Vec::new(),
+                mode,
             },
             relocatable,
         ))
@@ -782,10 +867,12 @@ impl GdbTarget {
         let mut coord = self.resolve_coord(selector, index)?;
         let mut projections = Vec::new();
         let mut transfer_kind = TransferKind::IndirectCall;
+        let mut mode = ProbeMode::Stream;
         for modifier in parts {
             match modifier {
                 "arm" if self.target.profile().isa() == Isa::Gba => coord.context = 0,
                 "thumb" if self.target.profile().isa() == Isa::Gba => coord.context = 1,
+                "break" => mode = ProbeMode::Break,
                 "jump" if kind == "transfer" => transfer_kind = TransferKind::IndirectJump,
                 "direct" if kind == "transfer" => transfer_kind = TransferKind::DirectCall,
                 "call" if kind == "transfer" => transfer_kind = TransferKind::IndirectCall,
@@ -820,7 +907,7 @@ impl GdbTarget {
             ProbeSpec {
                 trigger,
                 projections,
-                mode: ProbeMode::Stream,
+                mode,
             },
             false,
         ))
@@ -895,7 +982,13 @@ pub(super) fn run_probe(
     let contract = proc.machine().contract().clone();
     let attestation = proc.machine().attestation();
     let objects = proc.machine().loaded_objects().to_vec();
-    let _ = proc.close_and_reap();
+    let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
+    if !reaped || !exit_ok {
+        return Err(format!(
+            "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+            stderr_tail.as_deref().unwrap_or("unknown error")
+        ));
+    }
     let recording = Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit);
     if let Some(path) = trace_out {
         let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
@@ -909,7 +1002,7 @@ pub(super) fn run_probe(
     if let Some(elf) = target.elf.as_ref() {
         render::write_probe(&recording, elf, format, out)
     } else {
-        render::write_probe_with(&recording, &|_| None, format, out)
+        render::write_probe_with(&recording, &|at| target.symbolize_coord(at), format, out)
     }
 }
 
@@ -954,7 +1047,13 @@ pub(super) fn run_diverge(
         let contract = proc.machine().contract().clone();
         let attestation = proc.machine().attestation();
         let objects = proc.machine().loaded_objects().to_vec();
-        let _ = proc.close_and_reap();
+        let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
+        if !reaped || !exit_ok {
+            return Err(format!(
+                "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+                stderr_tail.as_deref().unwrap_or("unknown error")
+            ));
+        }
         Ok(Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit))
     };
     let rec_a = collect(&gdb.endpoint)?;
@@ -982,7 +1081,7 @@ pub(super) fn run_diverge(
     if let Some(elf) = target.elf.as_ref() {
         render::write_divergence(&run, elf, format, out)
     } else {
-        render::write_divergence_with(&run, &|_| None, format, out)
+        render::write_divergence_with(&run, &|at| target.symbolize_coord(at), format, out)
     }
 }
 
@@ -1037,12 +1136,18 @@ pub(super) fn run_return_check(
     let hit = proc.machine().run(RunUntil::Trigger(id)).map_err(|e| e.to_string())?;
     let _ = proc.machine().remove(id);
     if hit.reason != StopReason::ProbeHit(id) {
-        let _ = proc.close_and_reap();
+        let _ = proc.close_and_reap_report();
         return Err(format!("did not reach entry {:#x}: {:?}", entry.addr, hit.reason));
     }
     proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
     let ret_stop = proc.machine().run(RunUntil::Return(ReturnGoal::Abi)).map_err(|e| e.to_string())?;
-    let _ = proc.close_and_reap();
+    let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
+    if !reaped || !exit_ok {
+        return Err(format!(
+            "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+            stderr_tail.as_deref().unwrap_or("unknown error")
+        ));
+    }
     let status = match ret_stop.reason {
         StopReason::Returned(_) => "Returned",
         StopReason::StepLimit
@@ -1051,13 +1156,15 @@ pub(super) fn run_return_check(
         | StopReason::Fault(_)
         | StopReason::ExternalBoundary(_)
         | StopReason::MissingMemorySpan(_)
-        | StopReason::Interrupted => "StoppedAtBoundary",
+        | StopReason::Interrupted
+        | StopReason::SignalStop(_) => "StoppedAtBoundary",
     };
     if format == Format::Json {
         writeln!(
             out,
             "{}",
             serde_json::json!({
+                "mode": "return_boundary_only",
                 "status": status,
                 "entry": format!("{:#x}", entry.addr),
                 "context": entry.context,
@@ -1066,7 +1173,7 @@ pub(super) fn run_return_check(
         )
         .map_err(|e| e.to_string())?;
     } else {
-        writeln!(out, "GDB {status} for {:#x}", entry.addr).map_err(|e| e.to_string())?;
+        writeln!(out, "GDB return_boundary_only {status} for {:#x}", entry.addr).map_err(|e| e.to_string())?;
     }
     Ok(if status == "Returned" {
         std::process::ExitCode::SUCCESS

@@ -75,13 +75,20 @@ pub(crate) struct StartRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum MemorySpanArg {
+    Text(String),
+    Structured { addr: String, len: u32 },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InspectRequest {
     pub session_id: u64,
     #[serde(default)]
     pub registers: Vec<String>,
     #[serde(default)]
-    pub memory: Vec<String>,
+    pub memory: Vec<MemorySpanArg>,
     #[serde(default)]
     pub include_objects: bool,
     #[serde(default)]
@@ -150,8 +157,11 @@ Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--incl
              (--symbol NAME | --entry HEX) [--patch FILE.json] [--runtime-base HEX] [--timeout-ms N]
              [--on-close detach|kill] [--allow-unverified] [--adapter PATH] [--format text|json]
 
-Probe forms: exec:SELECTOR[:regs=REG,REG], transfer:SELECTOR[:call|jump|direct][:vptr=REG+OFF],
-call:SELECTOR[:regs=REG,REG], and watch:ADDR_OR_SYMBOL[+OFF]:LEN[:r|w|rw].
+Probe forms: exec:SELECTOR[:arm|thumb][:break][:regs=REG,REG],
+transfer:SELECTOR[:arm|thumb][:call|jump|direct][:break][:regs=REG,REG],
+call:SELECTOR[:arm|thumb][:break][:regs=REG,REG], and watch:ADDR_OR_SYMBOL:LEN[:r|w|rw][:break].
+(On Linux/mGBA, transfer also accepts :vptr=REG+OFF; GDB rejects :vptr= and reports watchpoints
+without WriteDelta. `diff-exec --gdb` runs a return-boundary check only, not lifted replay.)
 Plan uses only the index and reports semantic sites in index coordinates, without running a process.
 Live probes infer the machine transfer kind, including indirect tail jumps, and skip planned returns.
 GDB run-to-exit downgrades to unverified on W/X because RSP cannot re-read target memory after exit;

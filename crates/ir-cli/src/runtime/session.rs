@@ -1,5 +1,5 @@
 //! Persistent interactive runtime sessions for MCP (Linux `ir-linux-adapter`,
-//! GBA `ir-mgba-adapter`, and GDB `ir-gdb-adapter`) over `IRPB v7`.
+//! GBA `ir-mgba-adapter`, and GDB `ir-gdb-adapter`) over `IRPB v8`.
 //!
 //! Every session owns its `AdapterProcess` (`Option<AdapterProcess>`). On close,
 //! terminal exit/fault, fatal transport error, or `SessionManager` drop, the
@@ -116,12 +116,19 @@ impl Backend {
 }
 
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REVISION_HISTORY: usize = 32;
 const MAX_PREFLIGHT_SPANS_PER_BATCH: usize = 256;
 const MAX_WRITE_RUNS_PER_BATCH: usize = 256;
 pub(crate) type RevisionEntry = (RevisionId, PatchSet, String, u64);
 pub(crate) type RevisionLookup<'a> = &'a dyn Fn(&str) -> Result<RevisionEntry, String>;
 type PatchTransitionRun = (u64, Vec<u8>, Vec<u8>);
 pub(crate) use super::{CloseRequest, ExtractRequest, InspectRequest, StartRequest};
+
+enum SessionProbe {
+    Exec(Coord),
+    Transfer(Coord),
+    Watch,
+}
 
 struct LiveSession {
     backend: Backend,
@@ -136,7 +143,7 @@ struct LiveSession {
     checkpoint_revisions: BTreeMap<u64, (RevisionId, PatchSet)>,
     journal: EventJournal,
     retained: usize,
-    probes: BTreeMap<u64, Option<Coord>>,
+    probes: BTreeMap<u64, SessionProbe>,
     active_thread: Option<String>,
     thread_epoch: u64,
     snapshot_threads: BTreeMap<u64, (Option<String>, u64)>,
@@ -144,7 +151,18 @@ struct LiveSession {
     /// before journal retention checks, so metadata stays suppressed even if
     /// journal publication fails or the adapter is reaped.
     diverged_or_mutated_code: bool,
+    /// Retained `(reaped, detach_ok, cleanup_error)` if automatic termination already
+    /// closed and reaped the adapter before an explicit `runtime_session_close`.
+    cleanup_result: Option<(bool, bool, Option<String>)>,
+    /// Bounded ring recording attempted/acknowledged/failed `apply_revision` transitions.
+    revision_history: std::collections::VecDeque<Value>,
+    /// Static executable spans touched by raw `write_memory` calls so `apply_revision`
+    /// never silently treats a raw-mutated session as a no-op.
+    raw_code_mutations: Vec<(u64, u64)>,
+    raw_code_mutations_overflow: bool,
 }
+
+const MAX_RAW_CODE_MUTATION_SPANS: usize = 64;
 
 fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
     let scope = crate::proof::GbaScope {
@@ -175,10 +193,76 @@ fn target_addr_json(loc: TargetAddr) -> Value {
 }
 
 impl LiveSession {
+    fn record_revision_event(&mut self, entry: Value) {
+        if self.revision_history.len() >= MAX_REVISION_HISTORY {
+            self.revision_history.pop_front();
+        }
+        self.revision_history.push_back(entry);
+    }
+
     fn note_attestation(&mut self, att: &AttestationReport) {
         if att.evidence_level == EvidenceLevel::Diverged || att.code_generation.0 > 0 {
             self.diverged_or_mutated_code = true;
         }
+    }
+
+    fn record_raw_code_mutation(&mut self, rt_start: u64, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(rt_end) = rt_start.checked_add(len as u64) else {
+            self.raw_code_mutations_overflow = true;
+            return true;
+        };
+        let placement = self.journal.contract().placement.clone();
+        let base_load_base = self.base_image.load_base();
+        let is_cart_or_boot = matches!(
+            self.base_image.bytes(),
+            ir_image::ImageBytes::Gba { .. } | ir_image::ImageBytes::N64(_)
+        );
+        let to_runtime_static = |static_addr: u64| -> Option<u64> {
+            let gdb_static = if is_cart_or_boot {
+                static_addr
+            } else {
+                static_addr
+                    .checked_sub(base_load_base)?
+                    .checked_add(placement.static_base)?
+            };
+            placement.static_to_runtime(gdb_static)
+        };
+        let mut overlapped_exec = false;
+        for (seg_start, seg_bytes) in base_exec_slices(&self.base_image) {
+            let Some(seg_rt_start) = to_runtime_static(seg_start) else {
+                continue;
+            };
+            let seg_rt_end = seg_rt_start.saturating_add(seg_bytes.len() as u64);
+            let ov_rt_start = rt_start.max(seg_rt_start);
+            let ov_rt_end = rt_end.min(seg_rt_end);
+            if ov_rt_end <= ov_rt_start {
+                continue;
+            }
+            let ov_start = seg_start + (ov_rt_start - seg_rt_start);
+            let ov_end = seg_start + (ov_rt_end - seg_rt_start);
+            overlapped_exec = true;
+            let mut merged = (ov_start, ov_end);
+            let mut retained = Vec::with_capacity(self.raw_code_mutations.len() + 1);
+            for &(s, l) in &self.raw_code_mutations {
+                let e = s.saturating_add(l);
+                if e >= merged.0 && s <= merged.1 {
+                    merged = (merged.0.min(s), merged.1.max(e));
+                } else {
+                    retained.push((s, l));
+                }
+            }
+            retained.push((merged.0, merged.1 - merged.0));
+            retained.sort_unstable();
+            if retained.len() > MAX_RAW_CODE_MUTATION_SPANS {
+                self.raw_code_mutations_overflow = true;
+                retained.truncate(MAX_RAW_CODE_MUTATION_SPANS);
+            }
+            self.raw_code_mutations = retained;
+        }
+        overlapped_exec
     }
 
     fn machine(&mut self, id: u64) -> Result<&mut AdapterProcess, String> {
@@ -192,12 +276,15 @@ impl LiveSession {
 
     fn terminate(&mut self, reason: String) {
         self.terminal_reason = Some(reason);
-        // Capture cached transport attestation before dropping the adapter so metadata
-        // stays suppressed even if a lost reply marked the transport Diverged.
+        // Capture cached transport attestation and cleanup outcome before reaping
+        // the adapter so metadata stays suppressed and close() reports honestly.
         if let Some(mut proc) = self.process.take() {
             let att = proc.machine().attestation();
             self.note_attestation(&att);
             let _ = self.journal.record_attestation(&att);
+            let (r, ok, tail) = proc.close_and_reap_report();
+            let err = if r && ok { None } else { tail.or_else(|| Some("adapter exited abnormally during close/detach".into())) };
+            self.cleanup_result = Some((r, ok, err));
         }
         self.probes.clear();
     }
@@ -234,14 +321,11 @@ impl LiveSession {
             format!("session {id} drain failed (terminated): {e}")
         })?;
         let completeness = match run {
-            Some((until, report)) if report.reason == StopReason::StepLimit => {
-                // IRPB reports a rolled-back projection batch or GDB event-queue
-                // exhaustion as StepLimit, even when the requested steps ran.
-                let reason = if matches!(self.backend, Backend::Linux | Backend::Gdb)
-                    && (!self.probes.is_empty() || !matches!(until, RunUntil::Steps(n) if n == report.steps)) {
-                    TruncationReason::EventLimit
-                } else { TruncationReason::StepLimit };
-                Completeness::Truncated(reason)
+            Some((_, report)) if report.events_truncated => {
+                Completeness::Truncated(TruncationReason::EventLimit)
+            }
+            Some((_, report)) if report.reason == StopReason::StepLimit => {
+                Completeness::Truncated(TruncationReason::StepLimit)
             }
             Some((_, report)) if report.reason == StopReason::Interrupted => {
                 Completeness::Truncated(TruncationReason::EventLimit)
@@ -688,8 +772,17 @@ impl SessionManager {
                 snapshot_threads: BTreeMap::new(),
                 diverged_or_mutated_code: attestation.evidence_level == EvidenceLevel::Diverged
                     || attestation.code_generation.0 > 0,
+                cleanup_result: None,
+                revision_history: std::collections::VecDeque::new(),
+                raw_code_mutations: Vec::new(),
+                raw_code_mutations_overflow: false,
             },
         );
+        let address_space = json!({
+            "static_base": format!("{:#x}", contract.placement.static_base),
+            "runtime_base": format!("{:#x}", contract.placement.runtime_base),
+            "module_coord_base": format!("{:#x}", contract.placement.static_base),
+        });
         let mut resp = json!({
             "session_id": id,
             "backend": backend.as_str(),
@@ -697,9 +790,11 @@ impl SessionManager {
             "arch": super::render::arch_json(contract.target),
             "sha1": contract.sha1.to_string(),
             "revision_id": active_revision.to_id_string(),
+            "managed_revision_active": !active_revision.is_base(),
             "patched": !active_revision.is_base(),
             "base_sha1": base_sha1,
             "effective_sha1": effective_sha1,
+            "address_space": address_space,
             "evidence_level": attestation.evidence_level.as_str(),
             "code_generation": attestation.code_generation.0,
             "attestation": {
@@ -729,14 +824,25 @@ impl SessionManager {
         let regs = request.registers.iter().map(|name| parse_reg(arch, name)).collect::<Result<Vec<_>, _>>()?;
         let mut mem_spans = Vec::new();
         for spec in &request.memory {
-            let (addr_s, len_s) = spec
-                .rsplit_once(':')
-                .ok_or_else(|| format!("memory slice expects ADDR:LEN, got {spec:?}"))?;
-            let addr = parse_u64(addr_s, "memory addr")?;
-            let len = u32::try_from(parse_u64(len_s, "memory len")?)
-                .ok()
-                .filter(|&n| n > 0 && n <= MAX_MEM_READ_BYTES)
-                .ok_or_else(|| format!("memory length must be in 1..={MAX_MEM_READ_BYTES}"))?;
+            let (addr, len) = match spec {
+                super::MemorySpanArg::Text(s) => {
+                    let (addr_s, len_s) = s
+                        .rsplit_once(':')
+                        .ok_or_else(|| format!("memory slice expects ADDR:LEN, got {s:?}"))?;
+                    let addr = parse_u64(addr_s, "memory addr")?;
+                    let len = u32::try_from(parse_u64(len_s, "memory len")?)
+                        .ok()
+                        .filter(|&n| n > 0 && n <= MAX_MEM_READ_BYTES)
+                        .ok_or_else(|| format!("memory length must be in 1..={MAX_MEM_READ_BYTES}"))?;
+                    (addr, len)
+                }
+                super::MemorySpanArg::Structured { addr: addr_s, len } => {
+                    if *len == 0 || *len > MAX_MEM_READ_BYTES {
+                        return Err(format!("memory length must be in 1..={MAX_MEM_READ_BYTES}"));
+                    }
+                    (parse_u64(addr_s, "memory addr")?, *len)
+                }
+            };
             mem_spans.push(MemSpanQuery::Absolute(
                 AddrSpan::new(addr, u64::from(len)).map_err(|e| e.to_string())?,
             ));
@@ -758,16 +864,29 @@ impl SessionManager {
             .iter()
             .map(|(r, v)| (format!("r{}", r.0), v.to_string()))
             .collect();
+        let named_regs_json: BTreeMap<String, String> = snap
+            .regs
+            .iter()
+            .map(|(r, v)| {
+                let name = arch.bank().name(*r).map_or_else(|| format!("r{}", r.0), str::to_string);
+                (name, v.to_string())
+            })
+            .collect();
+        let is_gdb = session.backend == Backend::Gdb;
         let mem_json: Vec<Value> = snap
             .mem
             .segments()
             .map(|(start, seg)| {
-                json!({
+                let mut entry = json!({
                     "addr": format!("{start:#x}"),
                     "len": seg.bytes.len(),
                     "writable": seg.writable,
                     "hex": hex_bytes(&seg.bytes),
-                })
+                });
+                if is_gdb && !seg.writable {
+                    entry["permissions"] = Value::String("unknown".into());
+                }
+                entry
             })
             .collect();
         let loc_json = target_addr_json(snap.location);
@@ -782,16 +901,27 @@ impl SessionManager {
                 .insert(snapshot_id.get(), (session.active_thread.clone(), session.thread_epoch));
         }
         let attestation = session.journal.attestation();
+        let placement = &session.journal.contract().placement;
+        let address_space = json!({
+            "static_base": format!("{:#x}", placement.static_base),
+            "runtime_base": format!("{:#x}", placement.runtime_base),
+            "module_coord_base": format!("{:#x}", placement.static_base),
+        });
+        let revision_history: Vec<Value> = session.revision_history.iter().cloned().collect();
         let mut out = json!({
             "session_id": id,
             "backend": session.backend.as_str(),
             "revision_id": session.active_revision.to_id_string(),
+            "managed_revision_active": !session.active_revision.is_base(),
             "patched": !session.active_revision.is_base(),
+            "address_space": address_space,
+            "revision_history": revision_history,
             "location": loc_json,
             "epoch": epoch,
             "evidence_level": attestation.evidence_level.as_str(),
             "code_generation": attestation.code_generation.0,
             "registers": regs_json,
+            "named_registers": named_regs_json,
             "memory": mem_json,
             "snapshot_id": snapshot_id.get(),
             "branch": session.journal.cursor().branch.get(),
@@ -882,7 +1012,7 @@ impl SessionManager {
                         return Err(format!("session {id} install probe failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0, Some(Coord { context: ctx, addr: pc }));
+                session.probes.insert(pid.0, SessionProbe::Exec(Coord { context: ctx, addr: pc }));
                 Ok(json!({"session_id": id, "action": "install_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx}))
             }
             ControlAction::InstallTransferProbe { addr, context, kind } => {
@@ -907,13 +1037,13 @@ impl SessionManager {
                         return Err(format!("session {id} install transfer probe failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0, Some(Coord { context: ctx, addr: pc }));
+                session.probes.insert(pid.0, SessionProbe::Transfer(Coord { context: ctx, addr: pc }));
                 let transfer_label = match transfer_kind {
                     TransferKind::DirectCall => "direct_call",
                     TransferKind::IndirectCall => "indirect_call",
                     TransferKind::IndirectJump => "indirect_jump",
                 };
-                Ok(json!({"session_id": id, "action": "install_transfer_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx, "transfer_kind": transfer_label}))
+                Ok(json!({"session_id": id, "action": "install_transfer_probe", "probe_id": pid.0, "pc": format!("{pc:#x}"), "context": ctx, "transfer_kind": transfer_label, "extraction_note": "transfer observations remain unpromoted unless attested and unmutated"}))
             }
             ControlAction::InstallWatch { addr, len, access } => {
                 if session.probes.len() >= MAX_PROBES {
@@ -927,9 +1057,10 @@ impl SessionManager {
                     "r" | "read" => AccessKind::Read,
                     "w" | "write" => AccessKind::Write,
                     "rw" | "read_write" => AccessKind::ReadWrite,
-                    other => return Err(format!("unknown watch access {other:?}; expected r, w, or rw")),
+                    other => return Err(format!("unknown watch access {other:?}; expected r/read, w/write, or rw/read_write")),
                 };
-                let projections = if kind.writes() {
+                let write_delta_supported = session.backend != Backend::Gdb;
+                let projections = if kind.writes() && write_delta_supported {
                     vec![Projection::WriteDelta]
                 } else {
                     Vec::new()
@@ -951,8 +1082,15 @@ impl SessionManager {
                         return Err(format!("session {id} install watch failed: {e}"));
                     }
                 };
-                session.probes.insert(pid.0, None);
-                Ok(json!({"session_id": id, "action": "install_watch", "probe_id": pid.0, "addr": format!("{start:#x}"), "len": len}))
+                session.probes.insert(pid.0, SessionProbe::Watch);
+                Ok(json!({
+                    "session_id": id,
+                    "action": "install_watch",
+                    "probe_id": pid.0,
+                    "addr": format!("{start:#x}"),
+                    "len": len,
+                    "write_delta_supported": write_delta_supported,
+                }))
             }
             ControlAction::RemoveProbe { probe_id } => {
                 if let Err(e) = session.machine(id)?.machine().remove(ProbeId(probe_id)) {
@@ -975,8 +1113,21 @@ impl SessionManager {
                 let pc = parse_u64(&addr, "target pc")?;
                 let ctx = context.unwrap_or_else(|| default_context(arch));
                 let target = Coord { context: ctx, addr: pc };
-                if let Some((&existing_id, _)) = session.probes.iter().find(|(_, coord)| **coord == Some(target)) {
+                if let Some((&existing_id, _)) = session
+                    .probes
+                    .iter()
+                    .find(|(_, probe)| matches!(probe, SessionProbe::Exec(c) if *c == target))
+                {
                     return run_and_report(id, session, RunUntil::Trigger(ProbeId(existing_id)));
+                }
+                if let Some((&xfer_id, _)) = session
+                    .probes
+                    .iter()
+                    .find(|(_, probe)| matches!(probe, SessionProbe::Transfer(c) if *c == target))
+                {
+                    return Err(format!(
+                        "cannot continue_to_pc to {pc:#x}: transfer probe {xfer_id} already occupies that address; remove it first or step to it"
+                    ));
                 }
                 let spec = ProbeSpec {
                     trigger: Trigger::Exec(target),
@@ -989,7 +1140,16 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error installing temp breakpoint: {e}"));
                         }
-                        return Err(format!("session {id} install temp breakpoint failed: {e}"));
+                        let pl = &session.journal.contract().placement;
+                        let hint = if pl.runtime_base != pl.static_base {
+                            format!(
+                                " (coordinate hint: continue_to_pc uses module coordinates relative to static_base {:#x}; runtime_base is {:#x})",
+                                pl.static_base, pl.runtime_base
+                            )
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!("session {id} install temp breakpoint failed: {e}{hint}"));
                     }
                 };
                 let res = run_and_report(id, session, RunUntil::Trigger(pid));
@@ -1103,6 +1263,9 @@ impl SessionManager {
                 let prev_adapter_gen = session.machine(id)?.machine().attestation().code_generation;
                 let prev_journal_gen = session.journal.attestation().code_generation;
                 if let Err(e) = session.machine(id)?.machine().apply(&delta) {
+                    if session.record_raw_code_mutation(start, len) {
+                        session.diverged_or_mutated_code = true;
+                    }
                     if let Some(proc) = session.process.as_mut() {
                         let att = proc.machine().attestation();
                         session.note_attestation(&att);
@@ -1118,12 +1281,17 @@ impl SessionManager {
                         att.code_generation.0
                     ));
                 }
+                let overlapped_exec = session.record_raw_code_mutation(start, len);
                 let mut att = session.machine(id)?.machine().attestation();
                 session.note_attestation(&att);
-                let scope = if att.code_generation != prev_adapter_gen {
+                let scope = if att.code_generation != prev_adapter_gen || overlapped_exec {
                     session.diverged_or_mutated_code = true;
                     let new_gen = att.code_generation.max(prev_journal_gen.next().map_err(|e| e.to_string())?);
                     att.code_generation = new_gen;
+                    if att.evidence_level != EvidenceLevel::Diverged {
+                        att.evidence_level = EvidenceLevel::Diverged;
+                        att.verified_bytes = 0;
+                    }
                     MutationScope::Code { new_generation: new_gen }
                 } else {
                     MutationScope::DataOnly
@@ -1208,9 +1376,291 @@ impl SessionManager {
                     "code_generation": session.journal.attestation().code_generation.0,
                 }))
             }
-            ControlAction::ApplyRevision { revision_id } => {
+            ControlAction::DiffLive { max_bytes } => {
+                if !matches!(session.backend, Backend::Gdb | Backend::Linux) {
+                    return Err("diff_live supports gdb and linux runtime sessions".into());
+                }
+                let budget = max_bytes.unwrap_or(MAX_MEM_READ_BYTES as usize);
+                if budget == 0 || budget > MAX_MEM_READ_BYTES as usize {
+                    return Err(format!("max_bytes must be in 1..={MAX_MEM_READ_BYTES}"));
+                }
+                let placement = session.journal.contract().placement.clone();
+                let base_load_base = session.base_image.load_base();
+                let is_cart_or_boot = matches!(
+                    session.base_image.bytes(),
+                    ir_image::ImageBytes::Gba { .. } | ir_image::ImageBytes::N64(_)
+                );
+                let to_runtime = |static_addr: u64| -> Result<u64, String> {
+                    let gdb_static = if is_cart_or_boot {
+                        static_addr
+                    } else {
+                        static_addr
+                            .checked_sub(base_load_base)
+                            .and_then(|rva| rva.checked_add(placement.static_base))
+                            .ok_or_else(|| format!("address {static_addr:#x} outside session static base {base_load_base:#x}"))?
+                    };
+                    placement
+                        .static_to_runtime(gdb_static)
+                        .ok_or_else(|| format!("address {static_addr:#x} lies outside session placement"))
+                };
+                // Gather bounded (static_addr, base_bytes) windows prioritizing:
+                //   (1) active managed patch edits,
+                //   (2) tracked raw code mutations (deduplicated against (1)),
+                //   (3) remaining executable base bytes subtracted against (1) U (2).
+                let exec_slices = base_exec_slices(&session.base_image);
+                let mut windows: Vec<(u64, Vec<u8>)> = Vec::new();
+                let mut covered: Vec<(u64, u64)> = Vec::new();
+                let mut used = 0usize;
+                let mut omitted_tracked_bytes = 0usize;
+                for edit in session.active_patches.edits() {
+                    let s = edit.addr();
+                    let len = edit.original().len();
+                    let avail = budget.saturating_sub(used);
+                    if avail == 0 {
+                        omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(len);
+                        continue;
+                    }
+                    let take = len.min(avail);
+                    if take < len {
+                        omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(len - take);
+                    }
+                    windows.push((s, edit.original()[..take].to_vec()));
+                    covered.push((s, s.saturating_add(take as u64)));
+                    used += take;
+                }
+                covered.sort_unstable();
+                let mut push_subtracted = |seg_start: u64, seg_bytes: &[u8], is_tracked: bool| {
+                    let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+                    let mut cur = seg_start;
+                    let mut added = Vec::new();
+                    for &(cs, ce) in &covered {
+                        if ce <= cur || cs >= seg_end {
+                            continue;
+                        }
+                        if cs > cur {
+                            let piece_len = (cs - cur) as usize;
+                            let avail = budget.saturating_sub(used);
+                            if avail == 0 {
+                                if is_tracked {
+                                    omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(piece_len);
+                                }
+                            } else {
+                                let take = piece_len.min(avail);
+                                if is_tracked && take < piece_len {
+                                    omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(piece_len - take);
+                                }
+                                let off = (cur - seg_start) as usize;
+                                windows.push((cur, seg_bytes[off..off + take].to_vec()));
+                                added.push((cur, cur.saturating_add(take as u64)));
+                                used += take;
+                            }
+                        }
+                        cur = cur.max(ce);
+                        if cur >= seg_end {
+                            break;
+                        }
+                    }
+                    if cur < seg_end {
+                        let piece_len = (seg_end - cur) as usize;
+                        let avail = budget.saturating_sub(used);
+                        if avail == 0 {
+                            if is_tracked {
+                                omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(piece_len);
+                            }
+                        } else {
+                            let take = piece_len.min(avail);
+                            if is_tracked && take < piece_len {
+                                omitted_tracked_bytes = omitted_tracked_bytes.saturating_add(piece_len - take);
+                            }
+                            let off = (cur - seg_start) as usize;
+                            windows.push((cur, seg_bytes[off..off + take].to_vec()));
+                            added.push((cur, cur.saturating_add(take as u64)));
+                            used += take;
+                        }
+                    }
+                    if !added.is_empty() {
+                        covered.extend(added);
+                        covered.sort_unstable();
+                    }
+                };
+                for &(mut_start, mut_len) in &session.raw_code_mutations {
+                    let mut_end = mut_start.saturating_add(mut_len);
+                    for &(seg_start, seg_bytes) in &exec_slices {
+                        let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+                        let ov_start = mut_start.max(seg_start);
+                        let ov_end = mut_end.min(seg_end);
+                        if ov_end <= ov_start {
+                            continue;
+                        }
+                        let off = (ov_start - seg_start) as usize;
+                        let len = (ov_end - ov_start) as usize;
+                        push_subtracted(ov_start, &seg_bytes[off..off + len], true);
+                    }
+                }
+                for &(seg_start, seg_bytes) in &exec_slices {
+                    push_subtracted(seg_start, seg_bytes, false);
+                }
+                let active_map = active_patch_byte_map(&session.active_patches);
+                session.drain(id, None)?;
+                let mut diffs: Vec<Value> = Vec::new();
+                let mut scanned_bytes = 0usize;
+                let mut skipped_spans = 0usize;
+                let mut observed_drift_addr: Option<u64> = None;
+                for (static_start, base_bytes) in windows {
+                    let Ok(rt_start) = to_runtime(static_start) else {
+                        skipped_spans += 1;
+                        continue;
+                    };
+                    let Ok(span) = AddrSpan::new(rt_start, base_bytes.len() as u64) else {
+                        skipped_spans += 1;
+                        continue;
+                    };
+                    let query = StateQuery {
+                        regs: Vec::new(),
+                        mem_spans: vec![MemSpanQuery::Absolute(span)],
+                    };
+                    let snap = match session.machine(id)?.machine().snapshot(&query) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if is_fatal_transport_error(&e) {
+                                session.poison(format!("transport error during diff_live: {e}"));
+                            }
+                            return Err(format!("diff_live read failed at {rt_start:#x}: {e}"));
+                        }
+                    };
+                    let live: Vec<u8> = match snap.mem.segments().find_map(|(s, seg)| {
+                        let off = usize::try_from(rt_start.checked_sub(s)?).ok()?;
+                        seg.bytes.get(off..off + base_bytes.len()).map(<[u8]>::to_vec)
+                    }) {
+                        Some(b) => b,
+                        None => {
+                            skipped_spans += 1;
+                            continue;
+                        }
+                    };
+                    scanned_bytes += base_bytes.len();
+                    let expected_bytes = runtime_exec_expected_bytes(&session.base_image, static_start, &base_bytes, &placement);
+                    let mut i = 0usize;
+                    while i < base_bytes.len() {
+                        let Some(base_exp) = expected_bytes[i] else {
+                            skipped_spans += 1;
+                            while i < base_bytes.len() && expected_bytes[i].is_none() {
+                                i += 1;
+                            }
+                            continue;
+                        };
+                        let s_addr = static_start + i as u64;
+                        let active_exp = active_map.get(&s_addr).copied().unwrap_or(base_exp);
+                        if live[i] == base_exp && live[i] == active_exp {
+                            i += 1;
+                            continue;
+                        }
+                        let classify = |idx: usize, base_b: u8| -> &'static str {
+                            let sa = static_start + idx as u64;
+                            let act_b = active_map.get(&sa).copied().unwrap_or(base_b);
+                            if live[idx] != act_b {
+                                if active_map.contains_key(&sa) && live[idx] == base_b {
+                                    "reverted_active_patch"
+                                } else {
+                                    "unknown"
+                                }
+                            } else {
+                                "matches_active_patch"
+                            }
+                        };
+                        let run_start = i;
+                        let cls = classify(i, base_exp);
+                        if cls != "matches_active_patch" && observed_drift_addr.is_none() {
+                            observed_drift_addr = Some(s_addr);
+                            let prev_att = session.journal.attestation();
+                            let diverged = AttestationReport {
+                                evidence_level: EvidenceLevel::Diverged,
+                                code_generation: prev_att.code_generation,
+                                verified_bytes: 0,
+                                total_exec_bytes: prev_att.total_exec_bytes,
+                                detail: Some(truncate_attestation_detail(format!(
+                                    "diff_live observed drift from active revision at {s_addr:#x}"
+                                ))),
+                            };
+                            let _ = session.journal.record_attestation(&diverged);
+                            session.diverged_or_mutated_code = true;
+                        }
+                        i += 1;
+                        while i < base_bytes.len() {
+                            let Some(nb) = expected_bytes[i] else { break; };
+                            let na = active_map.get(&(static_start + i as u64)).copied().unwrap_or(nb);
+                            if live[i] == nb && live[i] == na {
+                                break;
+                            }
+                            let ncls = classify(i, nb);
+                            if ncls != cls {
+                                break;
+                            }
+                            if ncls != "matches_active_patch" && observed_drift_addr.is_none() {
+                                let drift_sa = static_start + i as u64;
+                                observed_drift_addr = Some(drift_sa);
+                                let prev_att = session.journal.attestation();
+                                let diverged = AttestationReport {
+                                    evidence_level: EvidenceLevel::Diverged,
+                                    code_generation: prev_att.code_generation,
+                                    verified_bytes: 0,
+                                    total_exec_bytes: prev_att.total_exec_bytes,
+                                    detail: Some(truncate_attestation_detail(format!(
+                                        "diff_live observed drift from active revision at {drift_sa:#x}"
+                                    ))),
+                                };
+                                let _ = session.journal.record_attestation(&diverged);
+                                session.diverged_or_mutated_code = true;
+                            }
+                            i += 1;
+                        }
+                        let run_sa = static_start + run_start as u64;
+                        let run_ra = rt_start + run_start as u64;
+                        let base_hex = hex_bytes(
+                            &expected_bytes[run_start..i]
+                                .iter()
+                                .map(|b| b.expect("checked Some"))
+                                .collect::<Vec<u8>>(),
+                        );
+                        diffs.push(json!({
+                            "static_addr": format!("{run_sa:#x}"),
+                            "runtime_addr": format!("{run_ra:#x}"),
+                            "len": i - run_start,
+                            "base_hex": base_hex,
+                            "live_hex": hex_bytes(&live[run_start..i]),
+                            "classification": cls,
+                        }));
+                    }
+                }
+                let att = session.journal.attestation();
+                Ok(json!({
+                    "session_id": id,
+                    "action": "diff_live",
+                    "read_only": true,
+                    "revision_id": session.active_revision.to_id_string(),
+                    "managed_revision_active": !session.active_revision.is_base(),
+                    "evidence_level": att.evidence_level.as_str(),
+                    "code_generation": att.code_generation.0,
+                    "scanned_bytes": scanned_bytes,
+                    "skipped_spans": skipped_spans,
+                    "omitted_tracked_bytes": omitted_tracked_bytes,
+                    "diff_count": diffs.len(),
+                    "diffs": diffs,
+                }))
+            }
+            ControlAction::ApplyRevision { revision_id, expected_live_revision_id, from_observed } => {
                 if session.backend != Backend::Gdb {
                     return Err("apply_revision applies only to GDB runtime sessions".into());
+                }
+                if let Some(exp_raw) = expected_live_revision_id.as_deref() {
+                    let exp_id = RevisionId::from_str_id(exp_raw).map_err(|e| e.to_string())?;
+                    if exp_id != session.active_revision {
+                        return Err(format!(
+                            "expected_live_revision_id mismatch: expected {}, session active revision is {}",
+                            exp_id.short(),
+                            session.active_revision.short()
+                        ));
+                    }
                 }
                 let (target_rev_id, target_patches, rev_base_sha1, rev_static_base) = lookup(&revision_id)?;
                 if !target_rev_id.is_base() && rev_base_sha1 != session.base_image.digest() {
@@ -1238,9 +1688,17 @@ impl SessionManager {
                         validated.revision_id().short()
                     ));
                 }
-                let (preflight_runs, write_runs) =
-                    compute_patch_transition_runs(&session.active_patches, &target_patches)?;
+                if session.raw_code_mutations_overflow {
+                    return Err("raw code mutation tracking limit exceeded; restart session to guarantee complete code recovery".into());
+                }
                 let placement = session.journal.contract().placement.clone();
+                let (preflight_runs, mut write_runs) = compute_patch_transition_runs_with_raw(
+                    &session.active_patches,
+                    &target_patches,
+                    &session.raw_code_mutations,
+                    &session.base_image,
+                    &placement,
+                )?;
                 let base_load_base = session.base_image.load_base();
                 let is_cart_or_boot = matches!(
                     session.base_image.bytes(),
@@ -1259,27 +1717,48 @@ impl SessionManager {
                         .static_to_runtime(gdb_static)
                         .ok_or_else(|| format!("patch address {static_addr:#x} lies outside session placement"))
                 };
+                // Split every span at MAX_MEM_READ_BYTES so merged writes never exceed IRPB limits.
+                let max_chunk_bytes = MAX_MEM_READ_BYTES as usize;
                 let mut rt_preflight = Vec::with_capacity(preflight_runs.len());
-                for (static_addr, expected_cur, _) in preflight_runs {
-                    let rt_addr = to_runtime(static_addr)?;
-                    let span = AddrSpan::new(rt_addr, expected_cur.len() as u64).map_err(|e| e.to_string())?;
-                    rt_preflight.push((rt_addr, static_addr, expected_cur, span));
-                }
-                let mut rt_writes = Vec::with_capacity(write_runs.len());
-                let mut total_changed = 0usize;
-                for (static_addr, _, next_bytes) in write_runs {
-                    let rt_addr = to_runtime(static_addr)?;
-                    let _ = AddrSpan::new(rt_addr, next_bytes.len() as u64).map_err(|e| e.to_string())?;
-                    total_changed += next_bytes.len();
-                    rt_writes.push((rt_addr, next_bytes));
+                for (static_addr, expected_cur, target_bytes) in preflight_runs {
+                    let mut off = 0usize;
+                    while off < expected_cur.len() {
+                        let take = (expected_cur.len() - off).min(max_chunk_bytes);
+                        let chunk_sa = static_addr + off as u64;
+                        let rt_addr = to_runtime(chunk_sa)?;
+                        let span = AddrSpan::new(rt_addr, take as u64).map_err(|e| e.to_string())?;
+                        rt_preflight.push((
+                            rt_addr,
+                            chunk_sa,
+                            expected_cur[off..off + take].to_vec(),
+                            target_bytes[off..off + take].to_vec(),
+                            span,
+                        ));
+                        off += take;
+                    }
                 }
                 session.drain(id, None)?;
-                // Verify the full union of active and target patch ranges in bounded
+                // Verify the full union of active, target, and raw-mutated ranges in span- and byte-bounded
                 // batches BEFORE mutating any remote memory (including no-op requests).
-                for chunk in rt_preflight.chunks(MAX_PREFLIGHT_SPANS_PER_BATCH) {
+                let mut observed_writes: Vec<PatchTransitionRun> = Vec::new();
+                let mut saw_observed_mismatch = false;
+                let mut batch_start = 0usize;
+                while batch_start < rt_preflight.len() {
+                    let mut batch_bytes = 0usize;
+                    let mut batch_end = batch_start;
+                    while batch_end < rt_preflight.len() && (batch_end - batch_start) < MAX_PREFLIGHT_SPANS_PER_BATCH {
+                        let sz = rt_preflight[batch_end].2.len();
+                        if batch_end > batch_start && batch_bytes.saturating_add(sz) > max_chunk_bytes {
+                            break;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(sz);
+                        batch_end += 1;
+                    }
+                    let chunk = &rt_preflight[batch_start..batch_end];
+                    batch_start = batch_end;
                     let query = StateQuery {
                         regs: Vec::new(),
-                        mem_spans: chunk.iter().map(|(_, _, _, span)| MemSpanQuery::Absolute(*span)).collect(),
+                        mem_spans: chunk.iter().map(|(_, _, _, _, span)| MemSpanQuery::Absolute(*span)).collect(),
                     };
                     let snap = match session.machine(id)?.machine().snapshot(&query) {
                         Ok(s) => s,
@@ -1290,7 +1769,8 @@ impl SessionManager {
                             return Err(format!("apply_revision preflight read failed: {e}"));
                         }
                     };
-                    for &(rt_addr, static_addr, ref expected_cur, _) in chunk {
+                    for &(rt_addr, static_addr, ref expected_cur, ref target_bytes, _) in chunk {
+                        let mut obs_run = Vec::with_capacity(expected_cur.len());
                         for (off, &exp_byte) in expected_cur.iter().enumerate() {
                             let target_addr = rt_addr.wrapping_add(off as u64);
                             let got = snap
@@ -1301,39 +1781,126 @@ impl SessionManager {
                                     seg.bytes.get(idx).copied()
                                 })
                                 .ok_or_else(|| format!("apply_revision preflight missing byte at {rt_addr:#x}+{off:#x}"))?;
+                            obs_run.push(got);
                             if got != exp_byte {
-                                let prev_att = session.journal.attestation();
-                                let diverged = AttestationReport {
-                                    evidence_level: EvidenceLevel::Diverged,
-                                    code_generation: prev_att.code_generation,
-                                    verified_bytes: 0,
-                                    total_exec_bytes: prev_att.total_exec_bytes,
-                                    detail: Some(truncate_attestation_detail(format!(
-                                        "apply_revision preflight mismatch at {static_addr:#x}+{off:#x}"
-                                    ))),
-                                };
-                                let _ = session.journal.record_attestation(&diverged);
-                                session.diverged_or_mutated_code = true;
-                                let att = session.journal.attestation();
-                                return Err(format!(
-                                    "apply_revision preflight original byte mismatch at {static_addr:#x}+{off:#x} (runtime {target_addr:#x}): expected {exp_byte:#04x}, remote {got:#04x} (evidence_level={}, code_generation={})",
-                                    att.evidence_level.as_str(),
-                                    att.code_generation.0
+                                // Latch Diverged immediately on the first mismatch so a later
+                                // recoverable read failure can never leave stale verified evidence.
+                                if !saw_observed_mismatch {
+                                    saw_observed_mismatch = true;
+                                    let prev_att = session.journal.attestation();
+                                    let diverged = AttestationReport {
+                                        evidence_level: EvidenceLevel::Diverged,
+                                        code_generation: prev_att.code_generation,
+                                        verified_bytes: 0,
+                                        total_exec_bytes: prev_att.total_exec_bytes,
+                                        detail: Some(truncate_attestation_detail(format!(
+                                            "apply_revision preflight mismatch at {static_addr:#x}+{off:#x}"
+                                        ))),
+                                    };
+                                    let _ = session.journal.record_attestation(&diverged);
+                                    session.diverged_or_mutated_code = true;
+                                }
+                                if !from_observed {
+                                    let prev_rev = session.active_revision;
+                                    session.record_revision_event(json!({
+                                        "requested_revision_id": target_rev_id.to_id_string(),
+                                        "previous_revision_id": prev_rev.to_id_string(),
+                                        "from_observed": false,
+                                        "status": "preflight_mismatch",
+                                        "addr": format!("{static_addr:#x}+{off:#x}"),
+                                    }));
+                                    let att = session.journal.attestation();
+                                    return Err(format!(
+                                        "apply_revision preflight original byte mismatch at {static_addr:#x}+{off:#x} (runtime {target_addr:#x}): expected {exp_byte:#04x}, remote {got:#04x} (evidence_level={}, code_generation={})",
+                                        att.evidence_level.as_str(),
+                                        att.code_generation.0
+                                    ));
+                                }
+                            }
+                        }
+                        if from_observed {
+                            let mut i = 0usize;
+                            while i < target_bytes.len() {
+                                if obs_run[i] == target_bytes[i] {
+                                    i += 1;
+                                    continue;
+                                }
+                                let start_i = i;
+                                while i < target_bytes.len() && obs_run[i] != target_bytes[i] {
+                                    i += 1;
+                                }
+                                observed_writes.push((
+                                    static_addr + start_i as u64,
+                                    obs_run[start_i..i].to_vec(),
+                                    target_bytes[start_i..i].to_vec(),
                                 ));
                             }
                         }
                     }
                 }
+                if from_observed {
+                    write_runs = observed_writes;
+                }
+                let mut rt_writes = Vec::with_capacity(write_runs.len());
+                let mut total_changed = 0usize;
+                for (static_addr, _, next_bytes) in write_runs {
+                    let mut off = 0usize;
+                    while off < next_bytes.len() {
+                        let take = (next_bytes.len() - off).min(max_chunk_bytes);
+                        let rt_addr = to_runtime(static_addr + off as u64)?;
+                        let _ = AddrSpan::new(rt_addr, take as u64).map_err(|e| e.to_string())?;
+                        total_changed += take;
+                        rt_writes.push((rt_addr, next_bytes[off..off + take].to_vec()));
+                        off += take;
+                    }
+                }
                 if rt_writes.is_empty() {
+                    let prev_rev = session.active_revision;
+                    if prev_rev != target_rev_id {
+                        let prev_gen = session.journal.attestation().code_generation;
+                        let new_gen = prev_gen.next().map_err(|e| e.to_string())?;
+                        let prev_att = session.journal.attestation();
+                        let att = AttestationReport {
+                            evidence_level: EvidenceLevel::Diverged,
+                            code_generation: new_gen,
+                            verified_bytes: 0,
+                            total_exec_bytes: prev_att.total_exec_bytes,
+                            detail: Some(truncate_attestation_detail(format!(
+                                "apply_revision transitioned session metadata to {} without byte writes",
+                                target_rev_id.short()
+                            ))),
+                        };
+                        let next_rev_bytes = (!target_rev_id.is_base()).then_some(*target_rev_id.as_bytes());
+                        session.retain(512, None)?;
+                        session
+                            .journal
+                            .apply_revision_scoped(StateDelta::default(), new_gen, next_rev_bytes, &att)
+                            .map_err(|e| e.to_string())?;
+                        session.diverged_or_mutated_code = true;
+                        session.active_revision = target_rev_id;
+                        session.active_patches = target_patches;
+                    }
+                    if !session.raw_code_mutations_overflow {
+                        session.raw_code_mutations.clear();
+                    }
+                    let is_noop = prev_rev == target_rev_id;
+                    session.record_revision_event(json!({
+                        "requested_revision_id": target_rev_id.to_id_string(),
+                        "previous_revision_id": prev_rev.to_id_string(),
+                        "from_observed": from_observed,
+                        "status": if is_noop { "no_op" } else { "metadata_transition" },
+                        "changed_bytes": 0,
+                    }));
                     let att = session.journal.attestation();
                     return Ok(json!({
                         "session_id": id,
                         "action": "apply_revision",
                         "revision_id": session.active_revision.to_id_string(),
                         "requested_revision_id": target_rev_id.to_id_string(),
-                        "previous_revision_id": session.active_revision.to_id_string(),
+                        "previous_revision_id": prev_rev.to_id_string(),
+                        "from_observed": from_observed,
                         "changed_bytes": 0,
-                        "no_op": true,
+                        "no_op": is_noop,
                         "patched": !session.active_revision.is_base(),
                         "evidence_level": att.evidence_level.as_str(),
                         "code_generation": att.code_generation.0,
@@ -1346,7 +1913,20 @@ impl SessionManager {
                 let mut applied_delta = StateDelta::default();
                 let mut max_seen_gen = prev_gen;
                 let mut write_err = None;
-                for chunk in rt_writes.chunks(MAX_WRITE_RUNS_PER_BATCH) {
+                let mut w_start = 0usize;
+                while w_start < rt_writes.len() {
+                    let mut w_bytes = 0usize;
+                    let mut w_end = w_start;
+                    while w_end < rt_writes.len() && (w_end - w_start) < MAX_WRITE_RUNS_PER_BATCH {
+                        let sz = rt_writes[w_end].1.len();
+                        if w_end > w_start && w_bytes.saturating_add(sz) > max_chunk_bytes {
+                            break;
+                        }
+                        w_bytes = w_bytes.saturating_add(sz);
+                        w_end += 1;
+                    }
+                    let chunk = &rt_writes[w_start..w_end];
+                    w_start = w_end;
                     let mut chunk_delta = StateDelta::default();
                     for (rt_addr, next_bytes) in chunk {
                         chunk_delta.mem.push((*rt_addr, next_bytes.clone()));
@@ -1367,9 +1947,10 @@ impl SessionManager {
                     }
                 }
                 if let Some(e) = write_err {
+                    let applied_runs = applied_delta.mem.len();
                     if let Some(proc) = session.process.as_mut() {
                         let mut att = proc.machine().attestation();
-                        if !applied_delta.mem.is_empty() {
+                        if applied_runs > 0 {
                             let partial_gen = max_seen_gen
                                 .max(att.code_generation);
                             let partial_gen = if partial_gen > prev_gen {
@@ -1383,8 +1964,7 @@ impl SessionManager {
                                 verified_bytes: 0,
                                 total_exec_bytes: att.total_exec_bytes,
                                 detail: Some(truncate_attestation_detail(format!(
-                                    "partial apply_revision failure after {} run(s): {e}",
-                                    applied_delta.mem.len()
+                                    "partial apply_revision failure after {applied_runs} run(s): {e}"
                                 ))),
                             };
                             let _ = session.journal.apply_scoped(
@@ -1396,6 +1976,15 @@ impl SessionManager {
                             let _ = session.journal.record_attestation(&att);
                         }
                     }
+                    let prev_rev = session.active_revision;
+                    session.record_revision_event(json!({
+                        "requested_revision_id": target_rev_id.to_id_string(),
+                        "previous_revision_id": prev_rev.to_id_string(),
+                        "from_observed": from_observed,
+                        "status": if applied_runs > 0 { "partial" } else { "failed" },
+                        "applied_runs": applied_runs,
+                        "error": e.to_string(),
+                    }));
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error applying revision: {e}"));
                     }
@@ -1440,13 +2029,26 @@ impl SessionManager {
                 };
                 session.active_revision = target_rev_id;
                 session.active_patches = target_patches;
+                if !session.raw_code_mutations_overflow {
+                    session.raw_code_mutations.clear();
+                }
+                session.record_revision_event(json!({
+                    "requested_revision_id": target_rev_id.to_id_string(),
+                    "previous_revision_id": prev_rev_id.to_id_string(),
+                    "from_observed": from_observed,
+                    "status": "applied",
+                    "changed_bytes": total_changed,
+                    "runs": run_count,
+                }));
                 Ok(json!({
                     "session_id": id,
                     "action": "apply_revision",
                     "revision_id": target_rev_id.to_id_string(),
                     "previous_revision_id": prev_rev_id.to_id_string(),
+                    "from_observed": from_observed,
                     "changed_bytes": total_changed,
                     "runs": run_count,
+                    "managed_revision_active": !target_rev_id.is_base(),
                     "patched": !target_rev_id.is_base(),
                     "branch": cursor.branch.get(),
                     "sequence": cursor.sequence.get(),
@@ -1545,8 +2147,24 @@ impl SessionManager {
         let Some(mut session) = self.sessions.remove(&session_id) else {
             return Err(format!("unknown runtime session {session_id}"));
         };
-        let reaped = session.process.take().is_none_or(AdapterProcess::close_and_reap);
-        Ok(json!({"session_id": session_id, "closed": true, "reaped": reaped}))
+        let (reaped, detach_ok, cleanup_error) = match session.process.take() {
+            None => session.cleanup_result.unwrap_or((true, true, None)),
+            Some(proc) => {
+                let (r, ok, tail) = proc.close_and_reap_report();
+                let err = if r && ok { None } else { tail.or_else(|| Some("adapter exited abnormally during close/detach".into())) };
+                (r, ok, err)
+            }
+        };
+        let mut obj = json!({
+            "session_id": session_id,
+            "closed": true,
+            "reaped": reaped,
+            "detach_ok": detach_ok && reaped,
+        });
+        if let Some(err) = cleanup_error {
+            obj["cleanup_error"] = Value::String(err);
+        }
+        Ok(obj)
     }
 
     pub(crate) fn extract_observations(&mut self, req: ExtractRequest) -> Result<Value, String> {
@@ -1633,6 +2251,7 @@ fn run_and_report(id: u64, session: &mut LiveSession, until: RunUntil) -> Result
         "location": loc,
         "epoch": report.epoch.0,
         "steps": report.steps,
+        "events_truncated": report.events_truncated,
         "terminated": terminal,
         "evidence_level": att.evidence_level.as_str(),
         "code_generation": att.code_generation.0,
@@ -1669,16 +2288,163 @@ fn parse_reg(arch: MachineTarget, name: &str) -> Result<RegId, String> {
         .ok_or_else(|| format!("unknown {} register {name:?}", arch.profile().isa()))
 }
 
-fn compute_patch_transition_runs(
+fn active_patch_byte_map(patches: &PatchSet) -> BTreeMap<u64, u8> {
+    let mut map = BTreeMap::new();
+    for edit in patches.edits() {
+        for (i, &b) in edit.replacement().iter().enumerate() {
+            map.insert(edit.addr() + i as u64, b);
+        }
+    }
+    map
+}
+
+fn base_exec_slices(image: &AdmittedImage) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    match image.bytes() {
+        ir_image::ImageBytes::Elf(elf) => {
+            for (start, bytes) in elf.executable_bytes() {
+                out.push((start, bytes));
+            }
+        }
+        ir_image::ImageBytes::Pe(pe) => {
+            for (start, bytes) in pe.executable_bytes() {
+                out.push((start, bytes));
+            }
+        }
+        ir_image::ImageBytes::Gba { rom, .. } => {
+            // Exclude the Game Pak GPIO/RTC MMIO window (0x0800_00c0..0x0800_0100),
+            // matching `runtime/gdb.rs` so diff_live/recovery never write ROM bytes to GPIO.
+            let header_cap = (gba_image::HEADER_END - gba_image::ROM) as usize;
+            let foldable_off = (gba_image::FOLDABLE_START - gba_image::ROM) as usize;
+            out.push((GBA_ROM_BASE, &rom[..rom.len().min(header_cap)]));
+            if rom.len() > foldable_off {
+                out.push((gba_image::FOLDABLE_START, &rom[foldable_off..]));
+            }
+        }
+        ir_image::ImageBytes::N64(n64) => {
+            let range = n64.kernel_range();
+            let start = ir_image::n64::BOOT_START;
+            let len = (range.end.saturating_sub(range.start) as usize).min(n64.normalized.len().saturating_sub(start));
+            out.push((n64.entry.pc, &n64.normalized[start..start + len]));
+        }
+    }
+    out
+}
+
+fn runtime_exec_expected_bytes(
+    image: &AdmittedImage,
+    static_start: u64,
+    slice: &[u8],
+    placement: &ir_protocol::Placement,
+) -> Vec<Option<u8>> {
+    let mut out: Vec<Option<u8>> = slice.iter().map(|&b| Some(b)).collect();
+    let len = slice.len() as u64;
+    let end = static_start.saturating_add(len);
+    match image.bytes() {
+        ir_image::ImageBytes::Pe(pe) => {
+            // Loader-owned IAT slots inside `.text` have no deterministic static byte baseline.
+            if pe.overlaps_import_slot(static_start, slice.len()) {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    if pe.overlaps_import_slot(static_start + i as u64, 1) {
+                        *slot = None;
+                    }
+                }
+            }
+            // PE relocation words stored in `pe` are already rebased to `pe.base()`,
+            // not `placement.static_base`.
+            let delta = placement.runtime_base.wrapping_sub(pe.base());
+            for (slot_va, orig_word, backed_avail) in pe.dir64_va_relocs_in(static_start, len) {
+                let Some(slot_end) = slot_va.checked_add(8) else { continue; };
+                let ov_start = slot_va.max(static_start);
+                let ov_end = slot_end.min(end);
+                if backed_avail < 8 {
+                    for va in ov_start..ov_end {
+                        out[(va - static_start) as usize] = None;
+                    }
+                    continue;
+                }
+                if delta != 0 {
+                    let rebased = orig_word.wrapping_add(delta).to_le_bytes();
+                    for va in ov_start..ov_end {
+                        out[(va - static_start) as usize] = Some(rebased[(va - slot_va) as usize]);
+                    }
+                }
+            }
+        }
+        ir_image::ImageBytes::Elf(elf) => {
+            // Executable ELF/PIE relocation slots and unverified loader ranges (`DT_DEBUG`,
+            // reserved lazy-binding GOT words, etc.) have no static runtime baseline.
+            for &(lo, hi) in elf.relocation_spans() {
+                if lo >= end || hi <= static_start {
+                    continue;
+                }
+                let ov_start = lo.max(static_start);
+                let ov_end = hi.min(end);
+                for va in ov_start..ov_end {
+                    out[(va - static_start) as usize] = None;
+                }
+            }
+            if elf.overlaps_unverified_bytes(static_start, slice.len()) {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    if slot.is_some() && elf.overlaps_unverified_bytes(static_start + i as u64, 1) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        ir_image::ImageBytes::Gba { .. } | ir_image::ImageBytes::N64(_) => {}
+    }
+    out
+}
+
+fn compute_patch_transition_runs_with_raw(
     current: &PatchSet,
     target: &PatchSet,
+    raw_mutations: &[(u64, u64)],
+    base_image: &AdmittedImage,
+    placement: &ir_protocol::Placement,
 ) -> Result<(Vec<PatchTransitionRun>, Vec<PatchTransitionRun>), String> {
     // Map static_addr -> (base_byte, Option<cur_byte>, Option<next_byte>).
     let mut map: BTreeMap<u64, (u8, Option<u8>, Option<u8>)> = BTreeMap::new();
+    if !raw_mutations.is_empty() {
+        let exec = base_exec_slices(base_image);
+        for &(mut_start, mut_len) in raw_mutations {
+            let mut_end = mut_start.saturating_add(mut_len);
+            for &(seg_start, seg_bytes) in &exec {
+                let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+                let ov_start = mut_start.max(seg_start);
+                let ov_end = mut_end.min(seg_end);
+                if ov_end <= ov_start {
+                    continue;
+                }
+                let sub_off = (ov_start - seg_start) as usize;
+                let sub_len = (ov_end - ov_start) as usize;
+                let rt_expected = runtime_exec_expected_bytes(
+                    base_image,
+                    ov_start,
+                    &seg_bytes[sub_off..sub_off + sub_len],
+                    placement,
+                );
+                for (i, b_opt) in rt_expected.into_iter().enumerate() {
+                    let addr = ov_start + i as u64;
+                    let Some(b) = b_opt else {
+                        return Err(format!(
+                            "cannot reconcile raw write over loader-owned/relocated byte at {addr:#x} without a live baseline"
+                        ));
+                    };
+                    map.entry(addr).or_insert((b, None, None));
+                }
+            }
+        }
+    }
     for edit in current.edits() {
         for (i, (&orig, &repl)) in edit.original().iter().zip(edit.replacement()).enumerate() {
             let addr = edit.addr() + i as u64;
-            map.insert(addr, (orig, Some(repl), None));
+            let entry = map.entry(addr).or_insert((orig, None, None));
+            if entry.0 != orig {
+                return Err(format!("inconsistent base byte at {addr:#x} between image and active revision"));
+            }
+            entry.1 = Some(repl);
         }
     }
     for edit in target.edits() {
@@ -1758,7 +2524,14 @@ pub(crate) enum ControlAction {
     SetKeys { mask: String },
     WriteMemory { addr: String, hex: String },
     WriteRegs { registers: BTreeMap<String, String> },
-    ApplyRevision { revision_id: String },
+    DiffLive { #[serde(default)] max_bytes: Option<usize> },
+    ApplyRevision {
+        revision_id: String,
+        #[serde(default)]
+        expected_live_revision_id: Option<String>,
+        #[serde(default)]
+        from_observed: bool,
+    },
     ListThreads,
     SelectThread { thread_id: String },
     Interrupt,

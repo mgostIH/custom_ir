@@ -253,6 +253,35 @@ pub fn parse_libraries_xml(xml: &str) -> Result<Vec<XmlLibrary>, String> {
     Ok(libs)
 }
 
+pub fn parse_libraries_svr4_xml(xml: &str) -> Result<Vec<XmlLibrary>, String> {
+    if xml.len() > MAX_XML_BYTES {
+        return Err("libraries-svr4.xml exceeds size limit".into());
+    }
+    let mut libs = Vec::new();
+    for tag in iter_tags(xml) {
+        if let Some(rest) = tag.strip_prefix("library")
+            && rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace)
+            && let Some(name) = find_attr(rest, "name")
+            && let Some(addr_str) = find_attr(rest, "l_addr")
+        {
+            let digits = addr_str
+                .strip_prefix("0x")
+                .or_else(|| addr_str.strip_prefix("0X"))
+                .unwrap_or(addr_str);
+            if let Ok(segment_base) = u64::from_str_radix(digits, 16) {
+                if libs.len() >= MAX_LIBRARIES {
+                    return Err("libraries-svr4.xml exceeds maximum library count".into());
+                }
+                libs.push(XmlLibrary {
+                    name: name.to_string(),
+                    segment_base,
+                });
+            }
+        }
+    }
+    Ok(libs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -295,11 +295,25 @@ def _validate_v33_to_v34_change(key, old_entry, new_entry, candidate):
     raise ValueError(f'{candidate}: changed indirect_sites at {key}')
 
 
-def soundness(baseline, candidate, baseline_version=None, candidate_version=None):
-    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, baseline_version)
-    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(
-        candidate, INDEX_VERSION if candidate_version is None else candidate_version
-    )
+def soundness(baseline, candidate, baseline_version=None, candidate_version=None, *,
+              baseline_sha=None, candidate_sha=None, cached_states=None):
+    want_base = INDEX_VERSION if baseline_version is None else baseline_version
+    want_cand = INDEX_VERSION if candidate_version is None else candidate_version
+    if baseline_sha is None:
+        baseline_sha = sha256(baseline)
+    if candidate_sha is None:
+        candidate_sha = sha256(candidate)
+    if baseline_sha == candidate_sha and want_base == want_cand:
+        if cached_states is not None:
+            require(cached_states.get('version') == want_cand,
+                    f'{candidate}: cached baseline version {cached_states.get("version")!r} != V{want_cand}')
+            states = dict(cached_states)
+        else:
+            states = inventory(candidate, want_cand)[0]
+        return {'baseline': states, 'candidate': states, 'lost_exhaustive': 0, 'open_to_exhaustive': 0,
+                'lost_machine_return_sites': 0, 'lost_machine_returns': 0, 'byte_identical': True}
+    old, before, old_returns, old_counts, old_failed, old_trunc = inventory(baseline, want_base)
+    new, after, new_returns, new_counts, new_failed, new_trunc = inventory(candidate, want_cand)
     require(old['image_sha1'] == new['image_sha1'], 'paired indexes describe different images')
     if old['version'] == 32 and new['version'] == 33:
         before = {k: (state, targets, _normalize_v32_installed(details)) for k, (state, targets, details) in before.items()}
@@ -344,6 +358,128 @@ def soundness(baseline, candidate, baseline_version=None, candidate_version=None
     return {'baseline': old, 'candidate': new, **result}
 
 
+def input_fingerprint(args, sm64_info):
+    """Identify the exact benchmark inputs and matrix options so cached baseline V34 archives never go stale."""
+    entries = {
+        'matrix_version': 1,
+        'dry_run': bool(args.dry_run),
+        'jobs': int(args.jobs),
+        'sm64_entries_sha256': sm64_info['entries_sha256'],
+        'sm64_sha1': sm64_info['sha1'],
+    }
+    paths = []
+    for name in TINY if args.dry_run else ELFS:
+        paths.append(('elf:' + name, args.elf_dir / f'{name}.elf'))
+    if not args.dry_run:
+        paths.append(('emerald:rom', args.emerald / 'pokeemerald.gba'))
+        paths.append(('emerald:elf', args.emerald / 'pokeemerald.elf'))
+        for name in ('zlib1', 'sqlite3', 'fmod', 'libcocos2d', 'libExtensions'):
+            paths.append(('pe:' + name, args.pe_dir / f'{name}.dll'))
+        paths.append(('pe:GeometryDash', args.pe_dir / 'GeometryDash.exe'))
+    for key, path in paths:
+        if path.is_file():
+            entries[key] = sha256(path)
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+CACHE_OWNER_MARKER = 'cert_round_cache_v1'
+
+
+def _read_cache_manifest(cache_dir):
+    manifest_path = cache_dir / 'manifest.json'
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get('format') != CACHE_OWNER_MARKER:
+        return None
+    return manifest
+
+
+def _validate_cache_dir_ownership(cache_dir):
+    if not cache_dir.exists():
+        return
+    require(cache_dir.is_dir(), f'cache path {cache_dir} exists and is not a directory')
+    if not any(cache_dir.iterdir()):
+        return
+    require(_read_cache_manifest(cache_dir) is not None,
+            f'refusing to modify nonempty directory {cache_dir} without a {CACHE_OWNER_MARKER} manifest')
+
+
+def load_baseline_cache(cache_dir, binary_sha, version, inputs_sha, target_names):
+    manifest = _read_cache_manifest(cache_dir)
+    if (manifest is None
+            or manifest.get('binary_sha256') != binary_sha
+            or manifest.get('index_version') != version
+            or manifest.get('inputs_sha256') != inputs_sha):
+        return None
+    gen_name = manifest.get('generation')
+    if not isinstance(gen_name, str) or not gen_name or '/' in gen_name or '\\' in gen_name or gen_name in ('.', '..'):
+        return None
+    gen_dir = cache_dir / 'generations' / gen_name
+    targets = manifest.get('targets')
+    if not isinstance(targets, dict) or not gen_dir.is_dir():
+        return None
+    loaded = {}
+    for name in target_names:
+        entry = targets.get(name)
+        if not isinstance(entry, dict):
+            return None
+        meta = entry.get('meta')
+        states = entry.get('states')
+        if not isinstance(meta, dict) or not isinstance(states, dict) or states.get('version') != version:
+            return None
+        path = gen_dir / f'{name}.index'
+        if not path.is_file():
+            return None
+        actual_sha = sha256(path)
+        expected_sha = entry.get('sha256')
+        if actual_sha != expected_sha or meta.get('sha256') != actual_sha:
+            return None
+        meta_copy = dict(meta)
+        meta_copy['sha256'] = actual_sha
+        loaded[name] = (path, meta_copy, dict(states))
+    return loaded
+
+
+def write_baseline_cache(cache_dir, binary_sha, version, inputs_sha, entries):
+    """Publish an immutable cache generation behind an atomically replaced manifest."""
+    _validate_cache_dir_ownership(cache_dir)
+    generations_dir = cache_dir / 'generations'
+    generations_dir.mkdir(parents=True, exist_ok=True)
+    gen_name = f'{binary_sha[:12]}-{inputs_sha[:12]}-{os.getpid()}-{int(time.time() * 1000)}'
+    gen_dir = generations_dir / gen_name
+    require(not gen_dir.exists(), f'cache generation {gen_dir} already exists')
+    gen_dir.mkdir(parents=True, exist_ok=False)
+    tmp_manifest = cache_dir / f'.manifest.tmp-{os.getpid()}'
+    try:
+        targets = {}
+        for name, (src_path, meta, states) in entries.items():
+            dst = gen_dir / f'{name}.index'
+            shutil.copyfile(src_path, dst)
+            actual_sha = sha256(dst)
+            meta_copy = dict(meta)
+            meta_copy['sha256'] = actual_sha
+            targets[name] = {'sha256': actual_sha, 'meta': meta_copy, 'states': dict(states)}
+        manifest = {
+            'format': CACHE_OWNER_MARKER,
+            'generation': gen_name,
+            'binary_sha256': binary_sha,
+            'index_version': version,
+            'inputs_sha256': inputs_sha,
+            'targets': targets,
+        }
+        tmp_manifest.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        os.replace(tmp_manifest, cache_dir / 'manifest.json')
+    except BaseException:
+        if tmp_manifest.exists():
+            tmp_manifest.unlink()
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
+
+
 def trace_audit(args, name, index):
     folder = args.out / 'trace' / name
     folder.mkdir(parents=True)
@@ -383,10 +519,18 @@ def save(out, summary):
               ((name, [r.get('left_jobs', 1), r.get('left', r.get('j1'))['seconds'], r['j12']['seconds'],
                        r.get('left', r.get('j1'))['bytes'], r.get('left', r.get('j1'))['sha256'][:12]])
                for name, r in summary['b1'].items()))
+    lines.extend(['', f"B.2 flags: reuse_b1_j12={summary.get('reuse_b1_j12', False)}; "
+                  f"baseline_cache_hit={summary.get('baseline_cache_hit', False)}; "
+                  f"skip_cold_warm={summary.get('skip_cold_warm', False)}."])
+    def b2_row(r):
+        if r.get('cold') is None or r.get('warm') is None:
+            return [r['baseline']['seconds'], r['candidate']['seconds'], r['baseline']['bytes'],
+                    r['candidate']['bytes'], 'n/a', 'n/a', 'n/a', 'n/a']
+        return [r['baseline']['seconds'], r['candidate']['seconds'], r['baseline']['bytes'], r['candidate']['bytes'],
+                r['cold']['seconds'], r['warm']['seconds'], r['warm']['reused_sccs'], r['warm']['misses']]
+
     table('B.2 Paired runs and byte-identical replay', 'Baseline s | Candidate s | Baseline B | Candidate B | Cold s | Warm s | Reused | Misses',
-          ((name, [r['baseline']['seconds'], r['candidate']['seconds'], r['baseline']['bytes'], r['candidate']['bytes'],
-                   r['cold']['seconds'], r['warm']['seconds'], r['warm']['reused_sccs'], r['warm']['misses']])
-           for name, r in summary['b2'].items()))
+          ((name, b2_row(r)) for name, r in summary['b2'].items()))
     table('B.2 Per-site soundness (baseline → candidate)', 'Open | Corroborated | Exhaustive | MachineReturn | Lost exhaustive | Open → exhaustive | Lost return PCs | Lost returns',
           ((name, [*(f"{s['baseline'][k]} → {s['candidate'][k]}" for k in ('open', 'corroborated', 'exhaustive', 'machine_returns')),
                    s['lost_exhaustive'], s['open_to_exhaustive'], s['lost_machine_return_sites'], s['lost_machine_returns']])
@@ -411,14 +555,31 @@ def certify(args):
         args.nonpe_out.mkdir(parents=True, exist_ok=True)
         require(not any(args.nonpe_out.iterdir()), f'refusing nonempty export directory {args.nonpe_out}')
     project = out / 'sm64.project'
+    sm64_info = sm64_project(args.sm64, project)
+    inputs_sha = input_fingerprint(args, sm64_info) if (args.baseline_cache or args.save_candidate_cache) else None
     b1_mode = 'full-serial (j1==j12 all)' if args.full_serial else 'fast (j4==j12 giants, parallel waves)'
-    summary = dict(status='running', mode='dry-run' if args.dry_run else 'full', jobs=args.jobs,
-                   skip_b1=args.skip_b1, full_serial=args.full_serial, b1_mode=b1_mode,
-                   sm64=sm64_project(args.sm64, project),
-                   baseline_sha256=sha256(args.baseline), candidate_sha256=sha256(args.candidate), b1={}, b2={}, b3={})
+    baseline_sha256 = sha256(args.baseline)
+    candidate_sha256 = sha256(args.candidate)
     targets = list(matrix(args, project))
+    if args.baseline_cache:
+        _validate_cache_dir_ownership(args.baseline_cache)
+    if args.save_candidate_cache:
+        _validate_cache_dir_ownership(args.save_candidate_cache)
+    cached_baseline = (load_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version,
+                                           inputs_sha, [t[0] for t in targets])
+                       if args.baseline_cache else None)
+    summary = dict(status='running', mode='dry-run' if args.dry_run else 'full', jobs=args.jobs,
+                   skip_b1=args.skip_b1, skip_cold_warm=args.skip_cold_warm,
+                   reuse_b1_j12=(not args.skip_b1 and args.jobs == 12),
+                   baseline_cache_hit=(cached_baseline is not None),
+                   full_serial=args.full_serial, b1_mode=b1_mode,
+                   sm64=sm64_info,
+                   baseline_sha256=baseline_sha256, candidate_sha256=candidate_sha256, b1={}, b2={}, b3={})
     save(out, summary)
     baseline, candidate, serial = {}, {}, {}
+    b1_j12 = {}
+    baseline_cache_entries = {}
+    candidate_cache_entries = {}
     try:
         if not args.skip_b1:
             b1_start = time.perf_counter()
@@ -428,9 +589,10 @@ def certify(args):
                     left_j = left_jobs_for(name, True)
                     print(f'B.1 {name} (j{left_j}==j12)', flush=True)
                     first, left = build(args.candidate, target, out / f'j{left_j}', left_j, serial)
-                    _, j12 = build(args.candidate, target, out / 'j12', 12, serial)
+                    second, j12 = build(args.candidate, target, out / 'j12', 12, serial)
                     require(left['sha256'] == j12['sha256'], f'{name}: j{left_j} != j12')
                     serial[name] = first
+                    b1_j12[name] = (second, j12)
                     if args.nonpe_out and flags[0] != 'pe':
                         shutil.copyfile(first, args.nonpe_out / f'{name}.index')
                     summary['b1'][name] = dict(left_jobs=left_j, j1=left, left=left, j12=j12, identical=True)
@@ -441,9 +603,9 @@ def certify(args):
                     left_j = left_jobs_for(name, False)
                     print(f'B.1 {name} (j{left_j}==j12)', flush=True)
                     first, left = build(args.candidate, target, out / f'j{left_j}', left_j, dep_links)
-                    _, j12 = build(args.candidate, target, out / 'j12', 12, dep_links)
+                    second, j12 = build(args.candidate, target, out / 'j12', 12, dep_links)
                     require(left['sha256'] == j12['sha256'], f'{name}: j{left_j} != j12')
-                    return name, flags[0], first, dict(left_jobs=left_j, left=left, j12=j12, identical=True)
+                    return name, flags[0], first, second, dict(left_jobs=left_j, left=left, j12=j12, identical=True)
 
                 for wave in b1_waves(targets):
                     dep_snapshot = dict(serial)
@@ -456,8 +618,9 @@ def certify(args):
                             results.append(fut.result())
                         # Commit exports and summary rows together in matrix order.
                         order = {t[0]: i for i, t in enumerate(wave)}
-                        for name, kind, first, record in sorted(results, key=lambda item: order[item[0]]):
+                        for name, kind, first, second, record in sorted(results, key=lambda item: order[item[0]]):
                             serial[name] = first
+                            b1_j12[name] = (second, record['j12'])
                             if args.nonpe_out and kind != 'pe':
                                 shutil.copyfile(first, args.nonpe_out / f'{name}.index')
                             summary['b1'][name] = record
@@ -467,15 +630,33 @@ def certify(args):
         for target in targets:
             name = target[0]
             print('B.2', name, flush=True)
-            baseline[name], a = build(args.baseline, target, out / 'baseline', args.jobs, baseline)
-            candidate[name], b = build(args.candidate, target, out / 'candidate', args.jobs, candidate)
-            check = soundness(baseline[name], candidate[name], args.baseline_version)
-            archive, cold = build(args.candidate, target, out / 'cold', args.jobs, candidate, reusable=True)
-            _, warm = build(args.candidate, target, out / 'warm', args.jobs, candidate, reusable=True, reuse=archive)
-            require(cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
-                    and warm['misses'] == warm['reanalyzed_sccs'] == 0, f'{name}: incomplete replay: {warm}')
-            require(cold['sha256'] == warm['sha256'], f'{name}: cold != warm')
-            summary['b2'][name] = dict(baseline=a, candidate=b, cold=cold, warm=warm, identical=True, soundness=check)
+            cached_states = None
+            if cached_baseline is not None:
+                baseline[name], a, cached_states = cached_baseline[name]
+            else:
+                baseline[name], a = build(args.baseline, target, out / 'baseline', args.jobs, baseline)
+            if name in b1_j12 and args.jobs == 12:
+                candidate[name], b = b1_j12[name]
+            else:
+                candidate[name], b = build(args.candidate, target, out / 'candidate', args.jobs, candidate)
+            check = soundness(
+                baseline[name], candidate[name], args.baseline_version,
+                baseline_sha=a['sha256'], candidate_sha=b['sha256'], cached_states=cached_states,
+            )
+            if args.baseline_cache and cached_baseline is None:
+                baseline_cache_entries[name] = (baseline[name], a, check['baseline'])
+            if args.save_candidate_cache:
+                candidate_cache_entries[name] = (candidate[name], b, check['candidate'])
+            if args.skip_cold_warm:
+                cold, warm = None, None
+            else:
+                archive, cold = build(args.candidate, target, out / 'cold', args.jobs, candidate, reusable=True)
+                _, warm = build(args.candidate, target, out / 'warm', args.jobs, candidate, reusable=True, reuse=archive)
+                require(cold['reused_sccs'] == 0 and warm['reused_sccs'] == cold['reanalyzed_sccs'] > 0
+                        and warm['misses'] == warm['reanalyzed_sccs'] == 0, f'{name}: incomplete replay: {warm}')
+                require(cold['sha256'] == warm['sha256'], f'{name}: cold != warm')
+            replay_identical = None if args.skip_cold_warm else True
+            summary['b2'][name] = dict(baseline=a, candidate=b, cold=cold, warm=warm, identical=replay_identical, soundness=check)
             save(out, summary)
         for name in TINY if args.dry_run else TRACE:
             print('B.3', name, flush=True)
@@ -485,6 +666,10 @@ def certify(args):
         summary.update(status='failed', error=str(error))
         save(out, summary)
         raise
+    if args.baseline_cache and cached_baseline is None:
+        write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
+    if args.save_candidate_cache:
+        write_baseline_cache(args.save_candidate_cache, candidate_sha256, INDEX_VERSION, inputs_sha, candidate_cache_entries)
     summary['status'] = 'passed'
     save(out, summary)
     print(out / 'cert_b_summary.md')
@@ -497,6 +682,9 @@ def main():
         parser.add_argument('--' + flag, type=Path, required=True)
     parser.add_argument('--dry-run', action='store_true', help='real tiny sweep of two ELFs plus SM64 project validation')
     parser.add_argument('--skip-b1', action='store_true', help='skip candidate j1/j12 determinism')
+    parser.add_argument('--skip-cold-warm', action='store_true', help='skip B.2 cold/warm SCC replay (Tier 1 runtime/CLI rounds)')
+    parser.add_argument('--baseline-cache', type=Path, help='reuse/populate verified baseline V34 archive cache directory')
+    parser.add_argument('--save-candidate-cache', type=Path, help='save passed candidate V34 archives as baseline cache for the next round')
     parser.add_argument('--full-serial', action='store_true', help='run sequential j1==j12 on every target including giants (release mode)')
     parser.add_argument('--jobs', type=int, default=12, help='parallelism within each serial B.2 invocation')
     parser.add_argument('--baseline-version', type=int, default=INDEX_VERSION,

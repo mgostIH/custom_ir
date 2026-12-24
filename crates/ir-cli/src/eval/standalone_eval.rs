@@ -7,10 +7,9 @@ use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 use crate::{format::TextFormat, learn::wire::Abi as GuestAbi, standalone};
 
 fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
-    if let Some(reg) = abi.and_then(|abi| {
-        (0..=u16::from(u8::MAX)).filter_map(|id| abi.lifter().register(RegId(id)))
-            .find(|r| r.name.trim_start_matches('$').eq_ignore_ascii_case(name.trim_start_matches('$')))
-    }) { return Ok(reg.id); }
+    if let Some(reg) = abi.and_then(|abi| crate::find_lifter_register(abi.lifter(), name, true)) {
+        return Ok(reg.id);
+    }
     name.strip_prefix('r').unwrap_or(name).parse().map(RegId).map_err(|_| {
         if abi.is_some() { format!("unknown register {name:?}") }
         else { format!("register {name:?} needs a numeric ID or --abi") }

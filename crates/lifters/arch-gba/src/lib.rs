@@ -245,9 +245,43 @@ fn svc(b: &mut Builder, ins: &Ins) -> bool {
     }
 }
 
+fn format_instruction_gba(w: Window<'_>) -> Option<(usize, String)> {
+    let thumb = match w.address.context {
+        ARM => false,
+        THUMB => true,
+        _ => return None,
+    };
+    let pc = u32::try_from(w.address.pc).ok()?;
+    let unit = if thumb { 2 } else { 4 };
+    if !(pc as usize).is_multiple_of(unit) || w.bytes.len() < unit {
+        return None;
+    }
+    let options = Options {
+        version: Version::V4T,
+        extensions: unarm::Extensions::none(),
+        ual: false,
+        ..Options::default()
+    };
+    let (ins, len) = if thumb {
+        let first = u16::from_le_bytes([w.bytes[0], w.bytes[1]]);
+        let second = w.bytes.get(2..4).map(|p| u16::from_le_bytes([p[0], p[1]]));
+        let pair = first & 0xf800 == 0xf000 && second.is_some_and(|s| s & 0xf800 == 0xf800);
+        let raw = u32::from(first) | if pair { u32::from(second.unwrap_or(0)) << 16 } else { 0 };
+        let (ins, _) = unarm::parse_thumb(raw, pc, &options);
+        (ins, if pair { 4 } else { 2 })
+    } else {
+        let raw = u32::from_le_bytes([w.bytes[0], w.bytes[1], w.bytes[2], w.bytes[3]]);
+        (unarm::parse_arm(raw, pc, &options), 4)
+    };
+    Some((len, ins.display(&options).to_string()))
+}
+
 impl Lifter for Gba {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         BANK.register(id)
+    }
+    fn format_instruction(&self, w: Window<'_>) -> Option<(usize, String)> {
+        format_instruction_gba(w)
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         GbaLifter { load_alignment: LoadAlignment::Lossless }.lift(w)
@@ -257,6 +291,10 @@ impl Lifter for Gba {
 impl Lifter for GbaLifter {
     fn register(&self, id: RegId) -> Option<RegDesc> {
         Gba.register(id)
+    }
+
+    fn format_instruction(&self, w: Window<'_>) -> Option<(usize, String)> {
+        format_instruction_gba(w)
     }
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {

@@ -65,6 +65,7 @@ pub struct ReboundOverlay {
     pub overlay: Overlay,
     pub patched_functions: BTreeSet<String>,
     pub patched_sites: BTreeSet<String>,
+    pub patched_globals: BTreeSet<String>,
 }
 
 pub fn parse_target_tag(text: &str) -> Result<MachineTarget, String> {
@@ -553,7 +554,7 @@ impl PatchFileLock {
     }
 
     pub fn write(&self, file: &PatchSetFile) -> Result<(), String> {
-        write_patch_in_dir(Some(&self.dir_fd), &self.dir_display, &self.file_name, file)
+        write_patch_in_dir(Some(&self.dir_fd), &self.dir_display, &self.file_name, file, true)
     }
 }
 
@@ -629,7 +630,13 @@ fn read_patch_from_path(path: &Path, label: &Path) -> Result<PatchSetFile, Strin
     Ok(parsed)
 }
 
-fn write_patch_in_dir(dir_handle: Option<&File>, dir_display: &Path, file_name: &str, file: &PatchSetFile) -> Result<(), String> {
+fn write_patch_in_dir(
+    dir_handle: Option<&File>,
+    dir_display: &Path,
+    file_name: &str,
+    file: &PatchSetFile,
+    overwrite: bool,
+) -> Result<(), String> {
     let _ = file.validate_and_decode()?;
     let mut encoded = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
     encoded.push(b'\n');
@@ -664,7 +671,16 @@ fn write_patch_in_dir(dir_handle: Option<&File>, dir_display: &Path, file_name: 
         f.sync_all().map_err(|e| format!("{}: {e}", display_dst.display()))?;
         drop(f);
         reject_symlink(&dst_path)?;
-        fs::rename(&tmp_path, &dst_path).map_err(|e| format!("{}: {e}", display_dst.display()))?;
+        if overwrite {
+            fs::rename(&tmp_path, &dst_path).map_err(|e| format!("{}: {e}", display_dst.display()))?;
+        } else {
+            // Atomic no-clobber publication: fails with EEXIST if another writer won the race.
+            let link_res = fs::hard_link(&tmp_path, &dst_path)
+                .map_err(|e| format!("{}: {e}", display_dst.display()));
+            let _ = fs::remove_file(&tmp_path);
+            link_res?;
+            created = false;
+        }
         if let Some(h) = dir_handle {
             let _ = h.sync_all();
         } else {
@@ -707,7 +723,7 @@ pub fn write_patch_file(path: &Path, file: &PatchSetFile) -> Result<(), String> 
             .ok_or_else(|| format!("{}: invalid or reserved patch filename", path.display()))?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let dir = pin_dir_chain(parent, true)?;
-        write_patch_in_dir(Some(&dir), parent, file_name, file)
+        write_patch_in_dir(Some(&dir), parent, file_name, file, true)
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
     {
@@ -822,6 +838,15 @@ fn count_existing_patch_files(read_target: &Path, display_dir: &Path) -> Result<
 }
 
 pub fn save_workspace_patch_locked(lock: &PatchesLock, name: &str, file: &PatchSetFile) -> Result<PathBuf, String> {
+    save_workspace_patch_mode_locked(lock, name, file, true)
+}
+
+pub fn save_workspace_patch_mode_locked(
+    lock: &PatchesLock,
+    name: &str,
+    file: &PatchSetFile,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
     validate_patch_name(name)?;
     if let Some(declared) = &file.name
         && declared != name
@@ -839,6 +864,9 @@ pub fn save_workspace_patch_locked(lock: &PatchesLock, name: &str, file: &PatchS
             return Err(format!("{}: not a regular file", display_path.display()));
         }
         Ok(_) => {
+            if !overwrite {
+                return Err(format!("patch {name:?} already exists in patches/; pass overwrite=true to replace it"));
+            }
             // Never overwrite an existing non-patch file (e.g. a bound input binary or overlay).
             let _ = read_patch_from_path(&target, &display_path)?;
             true
@@ -859,12 +887,21 @@ pub fn save_workspace_patch_locked(lock: &PatchesLock, name: &str, file: &PatchS
     if !replacing && count_existing_patch_files(&read_target, &lock.dir)? >= MAX_PATCH_FILES {
         return Err(format!("workspace exceeds maximum patch count ({MAX_PATCH_FILES})"));
     }
-    write_patch_in_dir(lock.dir_handle.as_ref(), &lock.dir, &file_name, file)?;
+    write_patch_in_dir(lock.dir_handle.as_ref(), &lock.dir, &file_name, file, overwrite)?;
     Ok(display_path)
 }
 
 pub fn save_workspace_patch(workspace_dir: &Path, name: &str, file: &PatchSetFile) -> Result<PathBuf, String> {
     with_patches_lock(workspace_dir, |lock| save_workspace_patch_locked(lock, name, file))
+}
+
+pub fn save_workspace_patch_mode(
+    workspace_dir: &Path,
+    name: &str,
+    file: &PatchSetFile,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
+    with_patches_lock(workspace_dir, |lock| save_workspace_patch_mode_locked(lock, name, file, overwrite))
 }
 
 pub fn load_workspace_patch(workspace_dir: &Path, name: &str) -> Result<PatchSetFile, String> {
@@ -908,7 +945,23 @@ pub fn remove_workspace_patch(workspace_dir: &Path, name: &str) -> Result<bool, 
     with_patches_lock(workspace_dir, |lock| remove_workspace_patch_locked(lock, name))
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct WorkspacePatchList {
+    pub entries: Vec<(String, PatchSetFile)>,
+    pub skipped: Vec<(String, String)>,
+}
+
 pub fn list_workspace_patches(workspace_dir: &Path) -> Result<Vec<(String, PatchSetFile)>, String> {
+    let list = list_workspace_patches_tolerant(workspace_dir)?;
+    if let Some((name, err)) = list.skipped.first() {
+        return Err(format!("{name}: {err}"));
+    }
+    Ok(list.entries)
+}
+
+/// List valid patch files under `<workspace_dir>/patches/*.json`, skipping and
+/// reporting malformed, non-patch, or invalid-name `.json` entries instead of aborting.
+pub fn list_workspace_patches_tolerant(workspace_dir: &Path) -> Result<WorkspacePatchList, String> {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
     {
         let dir = workspace_dir.join(PATCHES_DIR);
@@ -923,12 +976,13 @@ pub fn list_workspace_patches(workspace_dir: &Path) -> Result<Vec<(String, Patch
                 if matches!(fs::symlink_metadata(&dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
                     && reject_symlink_chain(workspace_dir).is_ok()
                 {
-                    return Ok(Vec::new());
+                    return Ok(WorkspacePatchList::default());
                 }
                 return Err(msg);
             }
         };
         let mut entries = Vec::new();
+        let mut skipped = Vec::new();
         let mut scanned = 0usize;
         for entry in fs::read_dir(&read_target).map_err(|e| format!("{}: {e}", dir.display()))? {
             scanned += 1;
@@ -945,13 +999,19 @@ pub fn list_workspace_patches(workspace_dir: &Path) -> Result<Vec<(String, Patch
             if entries.len() >= MAX_PATCH_FILES {
                 return Err(format!("workspace exceeds maximum patch count ({MAX_PATCH_FILES})"));
             }
-            validate_patch_name(stem)?;
+            if let Err(err) = validate_patch_name(stem) {
+                skipped.push((file_name.to_owned(), err));
+                continue;
+            }
             let target = pinned_child(&pinned, file_name);
-            let file = read_patch_from_path(&target, &dir.join(file_name))?;
-            entries.push((stem.to_owned(), file));
+            match read_patch_from_path(&target, &dir.join(file_name)) {
+                Ok(file) => entries.push((stem.to_owned(), file)),
+                Err(err) => skipped.push((file_name.to_owned(), err)),
+            }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(entries)
+        skipped.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(WorkspacePatchList { entries, skipped })
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
     {
@@ -1147,8 +1207,9 @@ pub fn rebind_overlay_for_revision(
     let mut out = overlay.clone();
     let mut patched_functions = BTreeSet::new();
     let mut patched_sites = BTreeSet::new();
+    let mut patched_globals = BTreeSet::new();
     if !rev.is_patched() {
-        return ReboundOverlay { overlay: out, patched_functions, patched_sites };
+        return ReboundOverlay { overlay: out, patched_functions, patched_sites, patched_globals };
     }
     let is_arm = matches!(base.target().identity().0, "gba" | "arm");
     let base_funcs = base.symbols().functions();
@@ -1185,7 +1246,12 @@ pub fn rebind_overlay_for_revision(
             {
                 return rev.is_symbol_patched(sel.pc, *size);
             }
-            let len = base_inst_span_len(base, sel, 0);
+            let len = if is_arm && sel.context.is_none() {
+                // Bare GBA function keys may decode in either ARM (ctx 0) or Thumb (ctx 1).
+                base_inst_span_len(base, sel, 0).max(base_inst_span_len(base, sel, 1))
+            } else {
+                base_inst_span_len(base, sel, 0)
+            };
             rev.patches().overlaps(sel.pc, len)
                 || patched_site_pcs.contains(&(sel.context, sel.pc))
                 || patched_site_pcs.contains(&(None, sel.pc))
@@ -1193,6 +1259,25 @@ pub fn rebind_overlay_for_revision(
         if is_dirty {
             patched_functions.insert(key.clone());
             append_marker(&mut note.comment);
+        }
+    }
+    for (key, note) in &mut out.globals {
+        let addr_opt = PcSelector::parse(key)
+            .map(|s| s.pc)
+            .or_else(|| parse_hex_u64(key, "global addr").ok());
+        if let Some(addr) = addr_opt {
+            let span_len = base
+                .symbols()
+                .objects()
+                .iter()
+                .filter(|obj| !obj.import && obj.base == addr && obj.size > 0)
+                .map(|obj| obj.size)
+                .max()
+                .unwrap_or(1);
+            if rev.patches().overlaps(addr, span_len) {
+                patched_globals.insert(key.clone());
+                append_marker(&mut note.comment);
+            }
         }
     }
     for (key, note) in &mut out.site_notes {
@@ -1218,7 +1303,7 @@ pub fn rebind_overlay_for_revision(
             append_marker(&mut note.comment);
         }
     }
-    ReboundOverlay { overlay: out, patched_functions, patched_sites }
+    ReboundOverlay { overlay: out, patched_functions, patched_sites, patched_globals }
 }
 
 fn append_marker(slot: &mut Option<Stamped<String>>) {

@@ -6,7 +6,7 @@ use ir_analysis::{
     discover::Discovery, frame::{self, FrameContract}, project::{MemoryKind, Project},
     slice::{MemoryPolicy, Seed, Slice, SliceGraph}, view::IrView,
 };
-use ir_core::{MemoryContract, ast::{BlockId, Function, Op, Operand, RegId, Term, ValueId}, provenance::{Address, Provenance, Site}};
+use ir_core::{MemoryContract, ast::{BlockId, Function, Op, Operand, Term, ValueId}, provenance::{Address, Provenance, Site}};
 use ir_report::dossier::RegNameFn;
 use serde::{Deserialize, Serialize};
 use ir_index::{GuestSite, overlay::PcSelector};
@@ -72,7 +72,7 @@ pub(crate) fn register_token(s: &str) -> bool {
 
 pub(crate) fn register(lifter: &dyn Lifter, name: &str) -> Result<RegDesc, String> {
     // RegId is a small closed ID domain; do not assume target banks are dense.
-    (0..=u16::MAX).filter_map(|id| lifter.register(RegId(id))).find(|reg| reg.name == name)
+    crate::find_lifter_register(lifter, name, false)
         .ok_or_else(|| format!("unknown architectural register {name:?}"))
 }
 

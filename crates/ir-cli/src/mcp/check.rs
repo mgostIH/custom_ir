@@ -188,7 +188,7 @@ fn check_image(
             receipts: None,
             project_data: None,
         };
-        let request = request.validate_image(&patched_bound, ProofPolicy::Local)?;
+        let request = request.validate_image(&patched_bound, ProofPolicy::Bounded)?;
         return BoundImage::check(&mut context.out, target.into(), request, None);
     }
     let bound = context.bound.ok_or("no guest image was bound at MCP startup")?;

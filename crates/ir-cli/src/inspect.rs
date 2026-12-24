@@ -431,6 +431,11 @@ fn report_discovery(
             blocks: blocks.clone(),
             limit_blocks: options.window_limit,
         })
+    } else if let Some(limit) = options.window_limit {
+        if roots.len() != 1 {
+            return Err("--limit-blocks requires exactly one root".into());
+        }
+        Some(ir_report::pseudo::PseudoWindow::Head { limit_blocks: limit })
     } else {
         None
     };

@@ -240,7 +240,7 @@ impl AxiomSpec {
                     "id": id,
                     "site": site,
                     "targets": targets.iter().copied().map(Coordinate::from).collect::<Vec<_>>(),
-                    "epistemic_note": "Restricts indirect dispatch to the listed dynamically witnessed targets; proof is strictly Conditional."
+                    "epistemic_note": "Restricts indirect dispatch to the listed declared targets; proof is strictly Conditional."
                 });
                 let ax = Axiom::ConditionalDispatch(DispatchRestriction {
                     id: SymbolId::new(*domain, *id), site: (*site).into(), targets: targets.into_iter().collect(),

@@ -2,9 +2,12 @@
 //! All memory ownership, error conversion, and safety invariants are encapsulated
 //! behind the safe `MgbaCore` RAII wrapper.
 
+#[cfg(has_mgba)]
 use std::ffi::{CStr, CString};
+#[cfg(has_mgba)]
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
+#[cfg(has_mgba)]
 use std::ptr::NonNull;
 
 use ir_protocol::RuntimeError;
@@ -355,6 +358,7 @@ impl MgbaCore {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn open(
         _rom_path: &Path,
         _save_path: Option<&Path>,
@@ -377,6 +381,7 @@ impl MgbaCore {
     pub fn run_frame(&mut self) {}
     pub fn is_halted(&self) -> bool { false }
     pub fn frame_counter(&self) -> u32 { 0 }
+    #[allow(dead_code)]
     pub fn state_size(&self) -> usize { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn load_state_aligned(&mut self, _data: &[u64], _size: usize) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
