@@ -19,7 +19,7 @@ use ir_core::{
     provenance::Address,
 };
 use ir_sat::{
-    compare::{self, Contract, Observe, Verdict},
+    compare::{self, Contract, Observe, Proof, Verdict},
     equiv::RamLimits,
 };
 
@@ -27,6 +27,8 @@ const CRC32C_POLY: u32 = 0x82f6_3b78;
 const WRONG_POLY: u32 = 0xedb8_8320;
 const REG_RAX: RegId = RegId(0);
 const REG_RSI: RegId = RegId(6);
+const CRC32_R32_R8: &[u8] = &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]; // crc32 eax, sil
+const CRC32_R32_R16: &[u8] = &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0xc6]; // crc32 eax, si
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_custom-ir")
@@ -260,11 +262,335 @@ fn lifted_x86_crc32c_compare_and_wrong_poly_negative_control() {
     }
 
     // Wrong-polynomial negative control (IEEE CRC32 0xedb8_8320 vs CRC32C 0x82f6_3b78).
-    let lifted = lift_crc32("crc32_r32_r8", &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]);
+    let lifted = lift_crc32("crc32_r32_r8", CRC32_R32_R8);
     let wrong_ref = build_linear_ref("crc32_r32_r8_wrong", 1, WRONG_POLY);
     let (code, report, elapsed) = run_cli_compare(&lifted, &wrong_ref, "wrong_poly");
     eprintln!("[crc32c_compare] wrong_poly: cli_code={code} verdict={} ({elapsed:?})", report["verdict"]);
     assert_eq!(code, 1, "wrong_poly report={report}");
     assert_eq!(report["verdict"], "Divergent", "wrong_poly report={report}");
     assert_eq!(report["counterexample_kind"], "ReplayedCounterexample", "wrong_poly report={report}");
+}
+
+struct IrBuilder {
+    next_val: u32,
+}
+
+impl IrBuilder {
+    fn new(first_val: u32) -> Self {
+        Self { next_val: first_val }
+    }
+
+    fn val(&mut self, width: Width) -> Binding {
+        let id = ValueId(self.next_val);
+        self.next_val += 1;
+        Binding { id, width }
+    }
+
+    fn emit(&mut self, insts: &mut Vec<Inst>, width: Option<Width>, op: Op, args: Vec<Operand>) -> Option<Operand> {
+        let results: Vec<Binding> = width.map(|w| self.val(w)).into_iter().collect();
+        let out = results.first().map(|b| Operand::Value(b.id));
+        insts.push(Inst { results, op, args });
+        out
+    }
+
+    /// Lift one x86 `crc32` instruction verbatim and splice its IR into `insts`
+    /// with freshly offset `ValueId`s (optionally replacing the polynomial immediate
+    /// for negative controls).
+    fn splice_crc32(&mut self, insts: &mut Vec<Inst>, bytes: &[u8], replace_poly: Option<u32>) {
+        let lifted = arch_x86::X86
+            .lift(Window {
+                address: Address { context: LONG, pc: 0x401000 },
+                bytes,
+            })
+            .expect("lift x86 crc32");
+        assert_eq!(lifted.len, bytes.len(), "decoded length mismatch");
+        assert_eq!(lifted.function.blocks.len(), 1, "expected single block");
+        let block = &lifted.function.blocks[0];
+        assert!(matches!(block.term, Term::IndirectJump { .. }));
+        let mut remap = std::collections::HashMap::<ValueId, ValueId>::new();
+        let mut replaced = 0usize;
+        let map_op = |op: &Operand, remap: &std::collections::HashMap<ValueId, ValueId>, replaced: &mut usize| -> Operand {
+            match op {
+                Operand::Value(id) => Operand::Value(remap[id]),
+                Operand::Imm(bits) => {
+                    if let Some(poly) = replace_poly && bits.width() == Width::B32 && bits.low_u64() == u64::from(CRC32C_POLY) {
+                        *replaced += 1;
+                        Operand::Imm(Bits::from_u64(Width::B32, u64::from(poly)))
+                    } else {
+                        Operand::Imm(bits.clone())
+                    }
+                }
+            }
+        };
+        for inst in &block.insts {
+            let args = inst.args.iter().map(|a| map_op(a, &remap, &mut replaced)).collect();
+            let op = if let Op::Const(bits) = &inst.op
+                && let Some(poly) = replace_poly
+                && bits.width() == Width::B32
+                && bits.low_u64() == u64::from(CRC32C_POLY)
+            {
+                replaced += 1;
+                Op::Const(Bits::from_u64(Width::B32, u64::from(poly)))
+            } else {
+                inst.op.clone()
+            };
+            let results: Vec<Binding> = inst
+                .results
+                .iter()
+                .map(|b| {
+                    let fresh = self.val(b.width);
+                    remap.insert(b.id, fresh.id);
+                    fresh
+                })
+                .collect();
+            insts.push(Inst { results, op, args });
+        }
+        if replace_poly.is_some() {
+            assert!(replaced > 0, "expected CRC32C polynomial constant in lifted IR");
+        }
+    }
+}
+
+fn byte_access() -> ir_core::ast::Access {
+    ir_core::ast::Access {
+        width: Width::B8,
+        endian: ir_core::ast::Endian::Little,
+        align: 1,
+    }
+}
+
+fn build_crc32c_1b_loop(name: &str) -> Function {
+    let mut b = IrBuilder::new(0);
+    let ptr = b.val(Width::B64);
+    let len = b.val(Width::B64);
+    let init = b.val(Width::B32);
+    let p_phi = b.val(Width::B64);
+    let r_phi = b.val(Width::B64);
+
+    let mut entry = Vec::new();
+    let init64 = b.emit(&mut entry, Some(Width::B64), Op::ZExt(Width::B64), vec![Operand::Value(init.id)]).expect("zext");
+    b.emit(&mut entry, None, Op::WriteReg(REG_RAX, Width::B64), vec![init64]);
+
+    let mut header = Vec::new();
+    let done = b.emit(&mut header, Some(Width::B1), Op::Binary(Binary::Eq), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 0))]).expect("eq");
+
+    let mut body = Vec::new();
+    let byte = b.emit(&mut body, Some(Width::B8), Op::ReadMem(byte_access()), vec![Operand::Value(p_phi.id)]).expect("read byte");
+    let byte64 = b.emit(&mut body, Some(Width::B64), Op::ZExt(Width::B64), vec![byte]).expect("zext");
+    b.emit(&mut body, None, Op::WriteReg(REG_RSI, Width::B64), vec![byte64]);
+    b.splice_crc32(&mut body, CRC32_R32_R8, None);
+    let next_p = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(p_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("add");
+    let next_r = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Sub), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("sub");
+
+    let mut exit = Vec::new();
+    let rax = b.emit(&mut exit, Some(Width::B64), Op::ReadReg(REG_RAX, Width::B64), vec![]).expect("rax");
+    let res = b.emit(&mut exit, Some(Width::B32), Op::Trunc(Width::B32), vec![rax]).expect("trunc");
+
+    let edge = |blk, args| ir_core::ast::Edge { block: ir_core::ast::BlockId(blk), args };
+    let func = Function {
+        name: name.into(),
+        params: vec![ptr, len, init],
+        returns: vec![Width::B32],
+        blocks: vec![
+            Block { params: vec![], insts: entry, term: Term::Jump(edge(1, vec![Operand::Value(ptr.id), Operand::Value(len.id)])) },
+            Block { params: vec![p_phi, r_phi], insts: header, term: Term::BranchIf { cond: done, yes: edge(3, vec![]), no: edge(2, vec![]) } },
+            Block { params: vec![], insts: body, term: Term::Jump(edge(1, vec![next_p, next_r])) },
+            Block { params: vec![], insts: exit, term: Term::Return(vec![res]) },
+        ],
+    };
+    ir_core::verify::verify(&func).expect("verified 1B crc32c loop");
+    func
+}
+
+#[derive(Default)]
+struct TwoByteCfg {
+    wrong_poly: bool,
+    mutate_second_byte: bool,
+    corrupt_tail: bool,
+    missing_tail: bool,
+}
+
+fn build_crc32c_2b_loop(name: &str, cfg: TwoByteCfg) -> Function {
+    let mut b = IrBuilder::new(0);
+    let ptr = b.val(Width::B64);
+    let len = b.val(Width::B64);
+    let init = b.val(Width::B32);
+    let p_phi = b.val(Width::B64);
+    let r_phi = b.val(Width::B64);
+
+    let mut entry = Vec::new();
+    let init64 = b.emit(&mut entry, Some(Width::B64), Op::ZExt(Width::B64), vec![Operand::Value(init.id)]).expect("zext");
+    b.emit(&mut entry, None, Op::WriteReg(REG_RAX, Width::B64), vec![init64]);
+
+    let mut header = Vec::new();
+    let two = b.emit(&mut header, Some(Width::B1), Op::Binary(Binary::ULe), vec![Operand::Imm(Bits::from_u64(Width::B64, 2)), Operand::Value(r_phi.id)]).expect("ule");
+
+    let mut body = Vec::new();
+    let b0 = b.emit(&mut body, Some(Width::B8), Op::ReadMem(byte_access()), vec![Operand::Value(p_phi.id)]).expect("b0");
+    let p1 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(p_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("p1");
+    let mut b1 = b.emit(&mut body, Some(Width::B8), Op::ReadMem(byte_access()), vec![p1]).expect("b1");
+    if cfg.mutate_second_byte {
+        b1 = b.emit(&mut body, Some(Width::B8), Op::Binary(Binary::Xor), vec![b1, Operand::Imm(Bits::from_u64(Width::B8, 1))]).expect("xor b1");
+    }
+    let word16 = b.emit(&mut body, Some(Width::B16), Op::Concat, vec![b1, b0]).expect("concat le");
+    let word64 = b.emit(&mut body, Some(Width::B64), Op::ZExt(Width::B64), vec![word16]).expect("zext");
+    b.emit(&mut body, None, Op::WriteReg(REG_RSI, Width::B64), vec![word64]);
+    b.splice_crc32(&mut body, CRC32_R32_R16, cfg.wrong_poly.then_some(WRONG_POLY));
+    let p2 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(p_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 2))]).expect("p2");
+    let r2 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Sub), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 2))]).expect("r2");
+
+    let mut check_odd = Vec::new();
+    let is_odd = b.emit(&mut check_odd, Some(Width::B1), Op::Binary(Binary::Eq), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("odd");
+
+    let mut tail = Vec::new();
+    if !cfg.missing_tail {
+        let mut bt = b.emit(&mut tail, Some(Width::B8), Op::ReadMem(byte_access()), vec![Operand::Value(p_phi.id)]).expect("bt");
+        if cfg.corrupt_tail {
+            bt = b.emit(&mut tail, Some(Width::B8), Op::Binary(Binary::Xor), vec![bt, Operand::Imm(Bits::from_u64(Width::B8, 1))]).expect("xor bt");
+        }
+        let bt64 = b.emit(&mut tail, Some(Width::B64), Op::ZExt(Width::B64), vec![bt]).expect("zext");
+        b.emit(&mut tail, None, Op::WriteReg(REG_RSI, Width::B64), vec![bt64]);
+        b.splice_crc32(&mut tail, CRC32_R32_R8, None);
+    }
+
+    let mut exit = Vec::new();
+    let rax = b.emit(&mut exit, Some(Width::B64), Op::ReadReg(REG_RAX, Width::B64), vec![]).expect("rax");
+    let res = b.emit(&mut exit, Some(Width::B32), Op::Trunc(Width::B32), vec![rax]).expect("trunc");
+
+    let edge = |blk, args| ir_core::ast::Edge { block: ir_core::ast::BlockId(blk), args };
+    let func = Function {
+        name: name.into(),
+        params: vec![ptr, len, init],
+        returns: vec![Width::B32],
+        blocks: vec![
+            Block { params: vec![], insts: entry, term: Term::Jump(edge(1, vec![Operand::Value(ptr.id), Operand::Value(len.id)])) },
+            Block { params: vec![p_phi, r_phi], insts: header, term: Term::BranchIf { cond: two, yes: edge(2, vec![]), no: edge(3, vec![]) } },
+            Block { params: vec![], insts: body, term: Term::Jump(edge(1, vec![p2, r2])) },
+            Block { params: vec![], insts: check_odd, term: Term::BranchIf { cond: is_odd, yes: edge(4, vec![]), no: edge(5, vec![]) } },
+            Block { params: vec![], insts: tail, term: Term::Jump(edge(5, vec![])) },
+            Block { params: vec![], insts: exit, term: Term::Return(vec![res]) },
+        ],
+    };
+    ir_core::verify::verify(&func).expect("verified 2B crc32c loop");
+    func
+}
+
+fn build_crc32c_prologue_peeled_2b_loop(name: &str) -> Function {
+    let mut b = IrBuilder::new(0);
+    let ptr = b.val(Width::B64);
+    let len = b.val(Width::B64);
+    let init = b.val(Width::B32);
+    let p_phi = b.val(Width::B64);
+    let r_phi = b.val(Width::B64);
+
+    let mut entry = Vec::new();
+    let init64 = b.emit(&mut entry, Some(Width::B64), Op::ZExt(Width::B64), vec![Operand::Value(init.id)]).expect("zext");
+    b.emit(&mut entry, None, Op::WriteReg(REG_RAX, Width::B64), vec![init64]);
+    let odd_bit = b.emit(&mut entry, Some(Width::B64), Op::Binary(Binary::And), vec![Operand::Value(len.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("and");
+    let is_odd = b.emit(&mut entry, Some(Width::B1), Op::Binary(Binary::Ne), vec![odd_bit, Operand::Imm(Bits::from_u64(Width::B64, 0))]).expect("ne");
+
+    let mut peel = Vec::new();
+    let bp = b.emit(&mut peel, Some(Width::B8), Op::ReadMem(byte_access()), vec![Operand::Value(ptr.id)]).expect("bp");
+    let bp64 = b.emit(&mut peel, Some(Width::B64), Op::ZExt(Width::B64), vec![bp]).expect("zext");
+    b.emit(&mut peel, None, Op::WriteReg(REG_RSI, Width::B64), vec![bp64]);
+    b.splice_crc32(&mut peel, CRC32_R32_R8, None);
+    let peel_p = b.emit(&mut peel, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(ptr.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("peel_p");
+    let peel_r = b.emit(&mut peel, Some(Width::B64), Op::Binary(Binary::Sub), vec![Operand::Value(len.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("peel_r");
+
+    let mut header = Vec::new();
+    let done = b.emit(&mut header, Some(Width::B1), Op::Binary(Binary::Eq), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 0))]).expect("eq");
+
+    let mut body = Vec::new();
+    let b0 = b.emit(&mut body, Some(Width::B8), Op::ReadMem(byte_access()), vec![Operand::Value(p_phi.id)]).expect("b0");
+    let p1 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(p_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 1))]).expect("p1");
+    let b1 = b.emit(&mut body, Some(Width::B8), Op::ReadMem(byte_access()), vec![p1]).expect("b1");
+    let word16 = b.emit(&mut body, Some(Width::B16), Op::Concat, vec![b1, b0]).expect("concat le");
+    let word64 = b.emit(&mut body, Some(Width::B64), Op::ZExt(Width::B64), vec![word16]).expect("zext");
+    b.emit(&mut body, None, Op::WriteReg(REG_RSI, Width::B64), vec![word64]);
+    b.splice_crc32(&mut body, CRC32_R32_R16, None);
+    let p2 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Add), vec![Operand::Value(p_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 2))]).expect("p2");
+    let r2 = b.emit(&mut body, Some(Width::B64), Op::Binary(Binary::Sub), vec![Operand::Value(r_phi.id), Operand::Imm(Bits::from_u64(Width::B64, 2))]).expect("r2");
+
+    let mut exit = Vec::new();
+    let rax = b.emit(&mut exit, Some(Width::B64), Op::ReadReg(REG_RAX, Width::B64), vec![]).expect("rax");
+    let res = b.emit(&mut exit, Some(Width::B32), Op::Trunc(Width::B32), vec![rax]).expect("trunc");
+
+    let edge = |blk, args| ir_core::ast::Edge { block: ir_core::ast::BlockId(blk), args };
+    let func = Function {
+        name: name.into(),
+        params: vec![ptr, len, init],
+        returns: vec![Width::B32],
+        blocks: vec![
+            Block { params: vec![], insts: entry, term: Term::BranchIf { cond: is_odd, yes: edge(1, vec![]), no: edge(2, vec![Operand::Value(ptr.id), Operand::Value(len.id)]) } },
+            Block { params: vec![], insts: peel, term: Term::Jump(edge(2, vec![peel_p, peel_r])) },
+            Block { params: vec![p_phi, r_phi], insts: header, term: Term::BranchIf { cond: done, yes: edge(4, vec![]), no: edge(3, vec![]) } },
+            Block { params: vec![], insts: body, term: Term::Jump(edge(2, vec![p2, r2])) },
+            Block { params: vec![], insts: exit, term: Term::Return(vec![res]) },
+        ],
+    };
+    ir_core::verify::verify(&func).expect("verified prologue-peeled 2B crc32c loop");
+    func
+}
+
+#[test]
+fn phased_lifted_x86_crc32c_loops_and_negative_controls() {
+    let scalar = build_crc32c_1b_loop("crc32c_1b");
+    let two_byte = build_crc32c_2b_loop("crc32c_2b", TwoByteCfg::default());
+    let peeled = build_crc32c_prologue_peeled_2b_loop("crc32c_2b_peeled");
+    let contract = Contract::default();
+    let limits = RamLimits::default();
+
+    for (label, left, right, expected_strides) in [
+        ("top_2_1", &scalar, &two_byte, [2, 1]),
+        ("top_1_2", &two_byte, &scalar, [1, 2]),
+        ("peeled_2_1", &scalar, &peeled, [2, 1]),
+        ("peeled_1_2", &peeled, &scalar, [1, 2]),
+    ] {
+        let t0 = Instant::now();
+        let verdict = compare::compare(left, right, &contract, limits);
+        let elapsed = t0.elapsed();
+        eprintln!("[crc32c_phased] {label}: {verdict:?} ({elapsed:?})");
+        assert!(
+            matches!(verdict, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected_strides),
+            "{label}: unexpected verdict {verdict:?}"
+        );
+    }
+
+    // End-to-end CLI JSON output for phased_lockstep_induction.
+    let (code, report, cli_elapsed) = run_cli_compare(&scalar, &two_byte, "phased_crc32c");
+    eprintln!("[crc32c_phased] cli top_2_1: code={code} proof={} ({cli_elapsed:?})", report["proof"]);
+    assert_eq!(code, 0, "report={report}");
+    assert_eq!(report["verdict"], "Equivalent", "report={report}");
+    assert_eq!(report["proof"]["method"], "phased_lockstep_induction", "report={report}");
+    assert_eq!(report["proof"]["strides"], serde_json::json!([2, 1]), "report={report}");
+    assert!(
+        report["contract"]["exit"].as_str().is_some_and(|s| s.contains("no termination")),
+        "missing non-termination caveat: {report}"
+    );
+
+    // Negative controls: all must return Divergent with a replayed counterexample
+    // under a bounded unroll horizon that reaches len=0..=3 without expanding 128+
+    // CRC32C iterations in the fallback entry query.
+    let neg_limits = RamLimits { max_blocks: 12, ..RamLimits::default() };
+    let neg_cases = [
+        ("wrong_poly_2b", TwoByteCfg { wrong_poly: true, ..TwoByteCfg::default() }),
+        ("mutated_second_byte", TwoByteCfg { mutate_second_byte: true, ..TwoByteCfg::default() }),
+        ("corrupted_odd_tail", TwoByteCfg { corrupt_tail: true, ..TwoByteCfg::default() }),
+        ("missing_odd_tail", TwoByteCfg { missing_tail: true, ..TwoByteCfg::default() }),
+    ];
+    for (label, cfg) in neg_cases {
+        let bad = build_crc32c_2b_loop(label, cfg);
+        let t0 = Instant::now();
+        let verdict = compare::compare(&scalar, &bad, &contract, neg_limits);
+        let elapsed = t0.elapsed();
+        eprintln!("[crc32c_phased] neg {label}: verdict={} ({elapsed:?})", match &verdict {
+            Verdict::Equivalent(_) => "Equivalent",
+            Verdict::Divergent(_) => "Divergent",
+            Verdict::Unknown { .. } => "Unknown",
+        });
+        let Verdict::Divergent(d) = verdict else {
+            panic!("{label}: expected Divergent, got {verdict:?}");
+        };
+        assert_eq!(d.first, "return[0]", "{label}: {d:?}");
+    }
 }

@@ -227,6 +227,9 @@ pub enum Proof {
     /// Complete paths after finite expansion; `None` denotes an unchanged side.
     Specialized { residual_blocks: [Option<usize>; 2] },
     Lockstep { headers: [usize; 2], equalities: usize },
+    /// Multi-rate induction stepping `headers[0]` by `strides[0]` and
+    /// `headers[1]` by `strides[1]` per cut (e.g. `[2, 1]` or `[1, 2]`).
+    PhasedLockstep { headers: [usize; 2], strides: [usize; 2], equalities: usize },
 }
 
 #[derive(Debug)]
@@ -324,8 +327,8 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
     let mut why = None;
     if !matches!(cuts, [Ok(None), Ok(None)]) {
         if let [Ok(Some(a)), Ok(Some(b))] = cuts {
-            match relational::induct(functions, [a, b], contract, limits) {
-                Ok(equalities) => return Verdict::Equivalent(Proof::Lockstep { headers: [a, b], equalities }),
+            match relational::induct_phased(functions, [a, b], contract, limits) {
+                Ok(proof) => return Verdict::Equivalent(proof),
                 Err(reason) => why = Some(reason),
             }
         } else {

@@ -276,3 +276,61 @@ fn unbounded_lockstep_and_nearby_loop_mutations() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn phased_lockstep_and_nearby_tail_mutation() -> Result<(), String> {
+    let scalar = "fn @sum1(%n:bv32) -> bv32 {
+        entry:
+          jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %next_acc:bv32 = add %acc, 5:bv32
+          %next_rem:bv32 = sub %rem, 1:bv32
+          jump header(%next_rem, %next_acc)
+        exit:
+          ret %acc
+    }";
+    let unrolled = |tail_add: u32| format!("fn @sum2(%n:bv32) -> bv32 {{
+        entry:
+          jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %next_acc:bv32 = add %acc, 10:bv32
+          %next_rem:bv32 = sub %rem, 2:bv32
+          jump header(%next_rem, %next_acc)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %tail_acc:bv32 = add %acc, {tail_add}:bv32
+          ret %tail_acc
+        exit:
+          ret %acc
+    }}");
+    let contract = Contract::default();
+    let good = unrolled(5);
+    let forward = compare_ir(scalar, &good, &contract)?;
+    assert!(matches!(forward, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{forward:?}");
+    let reverse = compare_ir(&good, scalar, &contract)?;
+    assert!(matches!(reverse, Verdict::Equivalent(Proof::PhasedLockstep { strides: [1, 2], .. })), "{reverse:?}");
+    for len in [0u64, 1, 2, 3, 17] {
+        let args = [Bits::from_u64(Width::B32, len)];
+        let left = execute(&parse(scalar)?, Host::default(), &args)?;
+        let right = execute(&parse(&good)?, Host::default(), &args)?;
+        assert_eq!(left, right, "concrete mismatch at len={len}");
+        assert_eq!(left.0, Exit::Return(vec![Bits::from_u64(Width::B32, len * 5)]));
+    }
+    let bad = unrolled(4);
+    let v = compare_ir(scalar, &bad, &contract)?;
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    assert_eq!(d.first, "return[0]");
+    for (f, out) in [(scalar, &d.replay.left), (bad.as_str(), &d.replay.right)] {
+        let Exit::Return(values) = execute(&parse(f)?, Host::default(), &d.replay.inputs)?.0 else { panic!("expected return") };
+        assert_eq!(RamExit::Return(values), out.exit);
+    }
+    Ok(())
+}

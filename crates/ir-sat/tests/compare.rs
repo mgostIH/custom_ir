@@ -732,3 +732,457 @@ fn private_stack_nonzero_residue_enforces_congruence_and_rejects_invalid() -> Re
         "unexpected verdict: {res:?}");
     Ok(())
 }
+
+#[derive(Clone, Default)]
+struct TestHost {
+    bytes: std::collections::BTreeMap<u64, u8>,
+    registers: std::collections::BTreeMap<RegId, ir_core::ast::Bits>,
+}
+
+impl ir_eval::MachineEnv for TestHost {
+    fn event(&mut self, event: ir_eval::Event<'_>) -> Result<Option<ir_core::ast::Bits>, String> {
+        Ok(match event {
+            ir_eval::Event::ReadReg(id, _) => self.registers.get(&id).cloned(),
+            ir_eval::Event::WriteReg(id, v) => { self.registers.insert(id, v.clone()); None }
+            ir_eval::Event::ReadMem(at, a) if a.width == Width::B8 => {
+                Some(ir_core::ast::Bits::from_u64(Width::B8, u64::from(self.bytes.get(&at).copied().unwrap_or(0))))
+            }
+            ir_eval::Event::WriteMem(at, a, v) if a.width == Width::B8 => {
+                self.bytes.insert(at, v.low_u64() as u8);
+                None
+            }
+            other @ (ir_eval::Event::ReadMem(..)
+            | ir_eval::Event::WriteMem(..)
+            | ir_eval::Event::ReadInput(..)
+            | ir_eval::Event::Trap(_)
+            | ir_eval::Event::Barrier(_)
+            | ir_eval::Event::DeviceRead(..)
+            | ir_eval::Event::DeviceWrite(..)) => return Err(format!("unexpected event {other:?}")),
+        })
+    }
+}
+
+fn xor_1b_ir(bits: u32) -> String {
+    format!("fn @xor1(%ptr:bv{bits}, %len:bv{bits}) -> () {{
+        entry:
+          jump header(%ptr, %len)
+        header(%p:bv{bits}, %rem:bv{bits}):
+          %done:bv1 = eq %rem, 0:bv{bits}
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_mem[bv8, le, align=1] %p
+          %v:bv8 = xor %b, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p, %v
+          %p1:bv{bits} = add %p, 1:bv{bits}
+          %r1:bv{bits} = sub %rem, 1:bv{bits}
+          jump header(%p1, %r1)
+        exit:
+          ret
+    }}")
+}
+
+fn xor_2b_ir(bits: u32, tail_cond: &str, rem_step: u32, ptr_step: u32, reverse_writes: bool) -> String {
+    let writes = if reverse_writes {
+        "write_mem[bv8, le, align=1] %p1, %v1\n          write_mem[bv8, le, align=1] %p, %v0"
+    } else {
+        "write_mem[bv8, le, align=1] %p, %v0\n          write_mem[bv8, le, align=1] %p1, %v1"
+    };
+    format!("fn @xor2(%ptr:bv{bits}, %len:bv{bits}) -> () {{
+        entry:
+          jump header(%ptr, %len)
+        header(%p:bv{bits}, %rem:bv{bits}):
+          %two:bv1 = {tail_cond} 2:bv{bits}, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_mem[bv8, le, align=1] %p
+          %p1:bv{bits} = add %p, 1:bv{bits}
+          %b1:bv8 = read_mem[bv8, le, align=1] %p1
+          %v0:bv8 = xor %b0, 0x5a:bv8
+          %v1:bv8 = xor %b1, 0x5a:bv8
+          {writes}
+          %p2:bv{bits} = add %p, {ptr_step}:bv{bits}
+          %r2:bv{bits} = sub %rem, {rem_step}:bv{bits}
+          jump header(%p2, %r2)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv{bits}
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_mem[bv8, le, align=1] %p
+          %vt:bv8 = xor %bt, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p, %vt
+          ret
+        exit:
+          ret
+    }}")
+}
+
+#[test]
+fn phased_ram_transforms_both_directions_and_concrete_oracle() -> Result<(), String> {
+    let c = Contract { observe: Observe::Ram, ..Contract::default() };
+    let limits = RamLimits { max_blocks: 16, ..RamLimits::default() };
+    for bits in [32u32, 64u32] {
+        let one = parse(&xor_1b_ir(bits))?;
+        let two = parse(&xor_2b_ir(bits, "ule", 2, 2, false))?;
+        let fwd = compare(&one, &two, &c, limits);
+        assert!(matches!(fwd, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "bv{bits}: {fwd:?}");
+        let rev = compare(&two, &one, &c, limits);
+        assert!(matches!(rev, Verdict::Equivalent(Proof::PhasedLockstep { strides: [1, 2], .. })), "bv{bits}: {rev:?}");
+
+        // Concrete oracle cross-check at 0, 1, 2, 3 and odd length 17 (beyond max_blocks=16).
+        let w = Width::new(bits as u16).expect("width");
+        for len in [0u64, 1, 2, 3, 17] {
+            let base = 0x2000u64;
+            let mut host_l = TestHost::default();
+            for i in 0..len {
+                host_l.bytes.insert(base + i, (i as u8).wrapping_mul(17).wrapping_add(3));
+            }
+            let mut host_r = host_l.clone();
+            let args = [ir_core::ast::Bits::from_u64(w, base), ir_core::ast::Bits::from_u64(w, len)];
+            let el = ir_eval::Executable::new(&one)?.start(&args)?.run(&mut host_l, 1024)?;
+            let er = ir_eval::Executable::new(&two)?.start(&args)?.run(&mut host_r, 1024)?;
+            assert_eq!(el, ir_eval::Exit::Return(vec![]));
+            assert_eq!(er, ir_eval::Exit::Return(vec![]));
+            assert_eq!(host_l.bytes, host_r.bytes, "bv{bits} len={len}");
+            for i in 0..len {
+                let want = (i as u8).wrapping_mul(17).wrapping_add(3) ^ 0x5a;
+                assert_eq!(host_l.bytes[&(base + i)], want);
+            }
+        }
+    }
+
+    // Bottom-tested 2-byte loop (entry exits early on len < 2) exercises ExitAlign.
+    let one64 = parse(&xor_1b_ir(64))?;
+    let bottom2 = parse("fn @xor2_bottom(%ptr:bv64, %len:bv64) -> () {
+        entry:
+          %two:bv1 = ule 2:bv64, %len
+          br_if %two, header(%ptr, %len), check_odd
+        header(%p:bv64, %rem:bv64):
+          %b0:bv8 = read_mem[bv8, le, align=1] %p
+          %p1:bv64 = add %p, 1:bv64
+          %b1:bv8 = read_mem[bv8, le, align=1] %p1
+          %v0:bv8 = xor %b0, 0x5a:bv8
+          %v1:bv8 = xor %b1, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p, %v0
+          write_mem[bv8, le, align=1] %p1, %v1
+          %p2:bv64 = add %p, 2:bv64
+          %r2:bv64 = sub %rem, 2:bv64
+          %more:bv1 = ule 2:bv64, %r2
+          br_if %more, header(%p2, %r2), check_tail
+        check_tail:
+          %odd:bv1 = eq %r2, 1:bv64
+          br_if %odd, tail(%p2), exit
+        check_odd:
+          %entry_odd:bv1 = eq %len, 1:bv64
+          br_if %entry_odd, tail(%ptr), exit
+        tail(%tp:bv64):
+          %bt:bv8 = read_mem[bv8, le, align=1] %tp
+          %vt:bv8 = xor %bt, 0x5a:bv8
+          write_mem[bv8, le, align=1] %tp, %vt
+          ret
+        exit:
+          ret
+    }")?;
+    let v_bottom = compare(&one64, &bottom2, &c, limits);
+    assert!(matches!(v_bottom, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v_bottom:?}");
+
+    // Prologue-peeled 2-byte RAM transform exercises ParityPeel with RAM writes in entry.
+    let peeled2 = parse("fn @xor2_peeled(%ptr:bv64, %len:bv64) -> () {
+        entry:
+          %bit:bv64 = and %len, 1:bv64
+          %odd:bv1 = ne %bit, 0:bv64
+          br_if %odd, peel, header(%ptr, %len)
+        peel:
+          %bp:bv8 = read_mem[bv8, le, align=1] %ptr
+          %vp:bv8 = xor %bp, 0x5a:bv8
+          write_mem[bv8, le, align=1] %ptr, %vp
+          %pp:bv64 = add %ptr, 1:bv64
+          %rp:bv64 = sub %len, 1:bv64
+          jump header(%pp, %rp)
+        header(%p:bv64, %rem:bv64):
+          %done:bv1 = eq %rem, 0:bv64
+          br_if %done, exit, body
+        body:
+          %b0:bv8 = read_mem[bv8, le, align=1] %p
+          %p1:bv64 = add %p, 1:bv64
+          %b1:bv8 = read_mem[bv8, le, align=1] %p1
+          %v0:bv8 = xor %b0, 0x5a:bv8
+          %v1:bv8 = xor %b1, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p, %v0
+          write_mem[bv8, le, align=1] %p1, %v1
+          %p2:bv64 = add %p, 2:bv64
+          %r2:bv64 = sub %rem, 2:bv64
+          jump header(%p2, %r2)
+        exit:
+          ret
+    }")?;
+    let v_peeled = compare(&one64, &peeled2, &c, limits);
+    assert!(matches!(v_peeled, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v_peeled:?}");
+    Ok(())
+}
+
+#[test]
+fn phased_host_event_order_matches_and_swapped_order_diverges() -> Result<(), String> {
+    let one = parse("fn @ev1(%n:bv32) -> bv32 {
+        entry: jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b
+          %bw:bv32 = zext[bv32] %b
+          %acc1:bv32 = add %acc, %bw
+          %r1:bv32 = sub %rem, 1:bv32
+          jump header(%r1, %acc1)
+        exit: ret %acc
+    }")?;
+    let two_good = parse("fn @ev2(%n:bv32) -> bv32 {
+        entry: jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b0
+          %b1:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b1
+          %w0:bv32 = zext[bv32] %b0
+          %w1:bv32 = zext[bv32] %b1
+          %t:bv32 = add %acc, %w0
+          %acc2:bv32 = add %t, %w1
+          %r2:bv32 = sub %rem, 2:bv32
+          jump header(%r2, %acc2)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %bt
+          %wt:bv32 = zext[bv32] %bt
+          %acct:bv32 = add %acc, %wt
+          ret %acct
+        exit: ret %acc
+    }")?;
+    let two_swapped = parse("fn @ev2_swap(%n:bv32) -> bv32 {
+        entry: jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_input[1, bv8]
+          %b1:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b0
+          device_write[2, bv8] %b1
+          %w0:bv32 = zext[bv32] %b0
+          %w1:bv32 = zext[bv32] %b1
+          %t:bv32 = add %acc, %w0
+          %acc2:bv32 = add %t, %w1
+          %r2:bv32 = sub %rem, 2:bv32
+          jump header(%r2, %acc2)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %bt
+          %wt:bv32 = zext[bv32] %bt
+          %acct:bv32 = add %acc, %wt
+          ret %acct
+        exit: ret %acc
+    }")?;
+    let c = Contract { observe: Observe::Events, ..Contract::default() };
+    let limits = RamLimits { max_blocks: 16, ..RamLimits::default() };
+    let fwd = compare(&one, &two_good, &c, limits);
+    assert!(matches!(fwd, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{fwd:?}");
+    let rev = compare(&two_good, &one, &c, limits);
+    assert!(matches!(rev, Verdict::Equivalent(Proof::PhasedLockstep { strides: [1, 2], .. })), "{rev:?}");
+    let swap = compare(&one, &two_swapped, &c, limits);
+    let Verdict::Divergent(d) = swap else { panic!("expected Divergent, got {swap:?}") };
+    assert_eq!(d.first, "event[1]");
+    Ok(())
+}
+
+#[test]
+fn phased_negative_controls_and_hidden_frame_aliasing() -> Result<(), String> {
+    let limits = RamLimits { max_blocks: 24, ..RamLimits::default() };
+    let c_ram = Contract { observe: Observe::Ram, ..Contract::default() };
+    let one64 = parse(&xor_1b_ir(64))?;
+
+    // Off-by-one bound (`ult 2, %rem`, i.e. `rem > 2`) skips the 2-byte fast path at len == 2.
+    let off_by_one = parse(&xor_2b_ir(64, "ult", 2, 2, false))?;
+    assert!(matches!(compare(&one64, &off_by_one, &c_ram, limits), Verdict::Divergent(_)), "off-by-one must diverge");
+
+    // Skipped iteration (rem decremented by 3 instead of 2).
+    let skipped_iter = parse(&xor_2b_ir(64, "ule", 3, 2, false))?;
+    assert!(matches!(compare(&one64, &skipped_iter, &c_ram, limits), Verdict::Divergent(_)), "skipped iter must diverge");
+
+    // Altered stride (ptr incremented by 3 instead of 2).
+    let altered_stride = parse(&xor_2b_ir(64, "ule", 2, 3, false))?;
+    assert!(matches!(compare(&one64, &altered_stride, &c_ram, limits), Verdict::Divergent(_)), "altered stride must diverge");
+
+    // Overlapping stores: 1-at-a-time writes dst[0] before reading src[1]; 2-at-a-time reads both first.
+    let copy1 = parse("fn @copy1(%src:bv64, %dst:bv64, %len:bv64) -> () {
+        entry: jump header(%src, %dst, %len)
+        header(%s:bv64, %d:bv64, %rem:bv64):
+          %done:bv1 = eq %rem, 0:bv64
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_mem[bv8, le, align=1] %s
+          write_mem[bv8, le, align=1] %d, %b
+          %s1:bv64 = add %s, 1:bv64
+          %d1:bv64 = add %d, 1:bv64
+          %r1:bv64 = sub %rem, 1:bv64
+          jump header(%s1, %d1, %r1)
+        exit: ret
+    }")?;
+    let copy2 = parse("fn @copy2(%src:bv64, %dst:bv64, %len:bv64) -> () {
+        entry: jump header(%src, %dst, %len)
+        header(%s:bv64, %d:bv64, %rem:bv64):
+          %two:bv1 = ule 2:bv64, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_mem[bv8, le, align=1] %s
+          %s1:bv64 = add %s, 1:bv64
+          %b1:bv8 = read_mem[bv8, le, align=1] %s1
+          write_mem[bv8, le, align=1] %d, %b0
+          %d1:bv64 = add %d, 1:bv64
+          write_mem[bv8, le, align=1] %d1, %b1
+          %s2:bv64 = add %s, 2:bv64
+          %d2:bv64 = add %d, 2:bv64
+          %r2:bv64 = sub %rem, 2:bv64
+          jump header(%s2, %d2, %r2)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv64
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_mem[bv8, le, align=1] %s
+          write_mem[bv8, le, align=1] %d, %bt
+          ret
+        exit: ret
+    }")?;
+    let Verdict::Divergent(d_ov) = compare(&copy1, &copy2, &c_ram, limits) else { panic!("overlapping copy must diverge") };
+    assert!(d_ov.first.starts_with("exit.ram"), "{d_ov:?}");
+
+    // Differing first fault: immutable table at 0x1000..=0x1001, reverse write order hits 0x1001 first
+    // (under Observe::Return so equal-address partial-write divergence at 0x1001 doesn't mask it).
+    let c_fault_ret = Contract {
+        observe: Observe::Return,
+        sides: [
+            Side { table: Some(Table { base: 0x1000, bytes: vec![0, 0] }), ..Side::default() },
+            Side { table: Some(Table { base: 0x1000, bytes: vec![0, 0] }), ..Side::default() },
+        ],
+        ..Contract::default()
+    };
+    let rev_writes = parse(&xor_2b_ir(64, "ule", 2, 2, true))?;
+    let Verdict::Divergent(d_fault) = compare(&one64, &rev_writes, &c_fault_ret, limits) else {
+        panic!("differing first fault must diverge");
+    };
+    assert_eq!(d_fault.first, "exit.fault", "{d_fault:?}");
+    assert_ne!(d_fault.faults[0].expect("left fault").address, d_fault.faults[1].expect("right fault").address);
+
+    // Same program under Observe::Ram also catches partial committed write before an equal-address fault.
+    let c_fault_ram = Contract {
+        observe: Observe::Ram,
+        sides: [
+            Side { table: Some(Table { base: 0x1000, bytes: vec![0, 0] }), ..Side::default() },
+            Side { table: Some(Table { base: 0x1000, bytes: vec![0, 0] }), ..Side::default() },
+        ],
+        ..Contract::default()
+    };
+    let Verdict::Divergent(d_partial) = compare(&one64, &rev_writes, &c_fault_ram, limits) else {
+        panic!("partial write before fault must diverge");
+    };
+    assert!(d_partial.first.starts_with("exit.ram") || d_partial.first == "exit.fault", "{d_partial:?}");
+
+    // Hidden-frame aliasing: callee loop header is block 1 (same index as root loop header).
+    // Its backedges must NOT decrement cuts_remaining.
+    {
+        use ir_core::{ast::ContextId, provenance::Address};
+        use ir_sat::receipt::{MachineKind, Program, RamPlan};
+        let bind = |step_val: u32| -> Result<RamPlan, String> {
+            let prog = |pc, text: &str| {
+                Program::supplied(Address { context: ContextId(1), pc }, MachineKind::GbaAapcs, &arch_common::abi::AAPCS, parse(text)?)
+                    .map_err(|e| e.to_string())
+            };
+            let root = prog(0, "fn @root(%n:bv32) -> () {
+                entry:
+                  write_reg[7, bv32] 0:bv32
+                  jump header(%n)
+                header(%rem:bv32):
+                  %done:bv1 = eq %rem, 0:bv32
+                  br_if %done, exit, body
+                body:
+                  call 1:bv32, 32:bv32, back
+                back:
+                  %next:bv32 = sub %rem, 1:bv32
+                  jump header(%next)
+                exit: ret
+            }")?;
+            let callee = prog(32, &format!("fn @callee() -> () {{
+                entry: jump head(2:bv32)
+                head(%k:bv32):
+                  %done:bv1 = eq %k, 0:bv32
+                  br_if %done, exit, step
+                step:
+                  %x:bv32 = read_reg[7, bv32]
+                  %y:bv32 = add %x, {step_val}:bv32
+                  write_reg[7, bv32] %y
+                  %nk:bv32 = sub %k, 1:bv32
+                  jump head(%nk)
+                exit: ret
+            }}"))?;
+            RamPlan::originals(root, [callee]).map_err(|e| e.to_string())
+        };
+        let bind_two = |step_val: u32| -> Result<RamPlan, String> {
+            let prog = |pc, text: &str| {
+                Program::supplied(Address { context: ContextId(1), pc }, MachineKind::GbaAapcs, &arch_common::abi::AAPCS, parse(text)?)
+                    .map_err(|e| e.to_string())
+            };
+            let root = prog(0, "fn @root2(%n:bv32) -> () {
+                entry:
+                  write_reg[7, bv32] 0:bv32
+                  jump header(%n)
+                header(%rem:bv32):
+                  %two:bv1 = ule 2:bv32, %rem
+                  br_if %two, body, check_odd
+                body:
+                  call 1:bv32, 32:bv32, mid
+                mid:
+                  call 1:bv32, 32:bv32, back
+                back:
+                  %next:bv32 = sub %rem, 2:bv32
+                  jump header(%next)
+                check_odd:
+                  %odd:bv1 = eq %rem, 1:bv32
+                  br_if %odd, tail, exit
+                tail:
+                  call 1:bv32, 32:bv32, exit
+                exit: ret
+            }")?;
+            let callee = prog(32, &format!("fn @callee() -> () {{
+                entry: jump head(2:bv32)
+                head(%k:bv32):
+                  %done:bv1 = eq %k, 0:bv32
+                  br_if %done, exit, step
+                step:
+                  %x:bv32 = read_reg[7, bv32]
+                  %y:bv32 = add %x, {step_val}:bv32
+                  write_reg[7, bv32] %y
+                  %nk:bv32 = sub %k, 1:bv32
+                  jump head(%nk)
+                exit: ret
+            }}"))?;
+            RamPlan::originals(root, [callee]).map_err(|e| e.to_string())
+        };
+        let a = bind(1)?;
+        let b_ok = bind_two(1)?;
+        let b_bad = bind_two(2)?;
+        let c_ok = Contract { calls: [Some(&a), Some(&b_ok)], registers: std::collections::BTreeSet::from([RegId(7)]), ..Contract::default() };
+        let v_ok = compare(a.original(), b_ok.original(), &c_ok, RamLimits { max_blocks: 48, ..RamLimits::default() });
+        assert!(matches!(v_ok, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v_ok:?}");
+        let c_bad = Contract { calls: [Some(&a), Some(&b_bad)], registers: std::collections::BTreeSet::from([RegId(7)]), ..Contract::default() };
+        let v_bad = compare(a.original(), b_bad.original(), &c_bad, RamLimits { max_blocks: 48, ..RamLimits::default() });
+        assert!(matches!(v_bad, Verdict::Divergent(_)), "{v_bad:?}");
+    }
+    Ok(())
+}
