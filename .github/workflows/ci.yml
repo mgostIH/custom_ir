@@ -98,6 +98,9 @@ jobs:
             curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          tc="$(tr -d '\r\n' < custom_ir/crates/ir-lean/lean-toolchain)"
+          "$HOME/.elan/bin/elan" toolchain install "$tc"
+          "$HOME/.elan/bin/elan" default "$tc"
       - name: Install the z3 CLI
         run: sudo apt-get update && sudo apt-get install -y z3
       - uses: astral-sh/setup-uv@v5
