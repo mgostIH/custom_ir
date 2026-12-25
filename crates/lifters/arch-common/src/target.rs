@@ -7,6 +7,9 @@ use ir_core::ast::{ContextId, Endian, Width};
 use ir_core::provenance::Address;
 use crate::{Abi, abi, coord::CoordError, registers};
 
+mod coordinates;
+pub use coordinates::{CodeSelectorError, DataAddressRule, DataSpanError, PointerLayout};
+
 macro_rules! identity {
     ($name:ident, $error:literal, $($variant:ident => $text:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -192,12 +195,7 @@ impl MachineTarget {
     pub const MIPS_O32: Self = Self { profile: TargetProfile::mips_o32_n64(), abi: AbiId::O32 };
 
     pub fn bind(profile: TargetProfile, abi: AbiId) -> Result<Self, TargetError> {
-        let concrete = match abi {
-            AbiId::SysV => Self::X86_SYSV,
-            AbiId::Win64 => Self::X86_WIN64,
-            AbiId::Aapcs => Self::GBA,
-            AbiId::O32 => Self::MIPS_O32,
-        };
+        let concrete = Self::from_abi_id(abi);
         if profile == concrete.profile || (profile.format == BinaryFormat::Raw && profile.isa == concrete.profile.isa) {
             Ok(Self { profile, abi })
         } else {

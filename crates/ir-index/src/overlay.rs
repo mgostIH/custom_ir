@@ -326,32 +326,72 @@ impl PcSelector {
         Self::parse(coord).map(Some).ok_or_else(|| format!("invalid function coordinate {value:?}; expected hex PC[/ctxN]"))
     }
 
+    fn target_profile(isa: &str) -> Option<arch_common::TargetProfile> {
+        let isa: arch_common::Isa = isa.parse().ok()?;
+        arch_common::TargetProfile::for_format(isa, arch_common::BinaryFormat::Raw)
+    }
+
     pub fn instruction(self, isa: &str) -> Result<Self, String> {
-        if matches!(isa, "gba" | "arm") && let Some(ctx) = self.context
-            && (self.pc & 1 != 0 || ctx != arch_common::registers::gba::ARM.0 && ctx != arch_common::registers::gba::THUMB.0) {
+        let Some(profile) = Self::target_profile(isa) else {
+            return Ok(self);
+        };
+        if matches!(profile.isa(), arch_common::Isa::Gba)
+            && let Some(ctx) = self.context
+            && (self.pc & 1 != 0
+                || (ctx != arch_common::registers::gba::ARM.0
+                    && ctx != arch_common::registers::gba::THUMB.0))
+        {
             return Err(format!("invalid or conflicting instruction context at {self}"));
         }
-        self.normalize(isa)
+        self.normalize_for(profile)
     }
 
     pub fn resolve(self, default: u32) -> Pc { Pc(self.context.unwrap_or(default), self.pc) }
 
+    /// Normalize an untagged abstract Thumb bit tag without enforcing machine-domain
+    /// bounds. Checked machine decoding uses [`TargetProfile::decode_code_pointer`].
     pub fn arm(self) -> Self {
         if self.context.is_none() && self.pc & 1 != 0 {
             Self { pc: self.pc & !1, context: Some(arch_common::registers::gba::THUMB.0) }
-        } else { self }
+        } else {
+            self
+        }
     }
 
     pub fn mips(self) -> Result<Self, String> {
-        let pc = self.pc as i32 as i64 as u64;
-        if u32::try_from(self.pc).is_err() && pc != self.pc {
-            return Err(format!("non-canonical MIPS PC {:#x}", self.pc));
-        }
+        let pc = arch_common::TargetProfile::mips_o32_n64()
+            .canonicalize_data(self.pc)
+            .map_err(|_| format!("non-canonical MIPS PC {:#x}", self.pc))?;
         Ok(Self { pc, ..self })
     }
 
+    fn normalize_for(self, profile: arch_common::TargetProfile) -> Result<Self, String> {
+        match profile.isa() {
+            arch_common::Isa::Gba => {
+                if self.context.is_none() && self.pc & 1 != 0 {
+                    let (ctx, pc) = profile
+                        .decode_code_pointer(self.pc)
+                        .map_err(|_| format!("invalid or conflicting instruction context at {self}"))?;
+                    Ok(Self { pc, context: Some(ctx.0) })
+                } else {
+                    Ok(self)
+                }
+            }
+            arch_common::Isa::MipsO32 => {
+                let pc = profile
+                    .canonicalize_data(self.pc)
+                    .map_err(|_| format!("non-canonical MIPS PC {:#x}", self.pc))?;
+                Ok(Self { pc, ..self })
+            }
+            arch_common::Isa::X86_64 => Ok(self),
+        }
+    }
+
     pub fn normalize(self, isa: &str) -> Result<Self, String> {
-        match isa { "gba" | "arm" => Ok(self.arm()), "mips" => self.mips(), _ => Ok(self) }
+        match Self::target_profile(isa) {
+            Some(profile) => self.normalize_for(profile),
+            None => Ok(self),
+        }
     }
 }
 

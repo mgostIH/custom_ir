@@ -1210,10 +1210,14 @@ impl PublishedSummary {
         if !self.covers_local_accesses(&semantic.memory_regions) {
             return Err(format!("incomplete direct global footprint in {}", self.entry));
         }
-        let (word, native) = audit::pointer_widths(&semantic.isa);
-        if self.joined().indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()
-            && audit::load_witness(self, site, word, native).is_none()) {
-            return Err(format!("unbound or ambiguous indirect load witness in {}", self.entry));
+        if self.joined().indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()) {
+            let Some((word, native)) = header.target().map(|t| t.profile().pointer_layout().widths()) else {
+                return Err(format!("indirect load witness in {} without a supported target identity", self.entry));
+            };
+            if self.joined().indirect_sites.iter().flatten().any(|site| site.evidence.load_source.is_some()
+                && audit::load_witness(self, site, word, native).is_none()) {
+                return Err(format!("unbound or ambiguous indirect load witness in {}", self.entry));
+            }
         }
         Ok(())
     }
@@ -1411,16 +1415,13 @@ impl Index {
 
     pub(super) fn validate_aliases(&self, windows: &LinkedWindows, indexed: impl Fn(Pc) -> bool) -> Result<(), String> {
         let contract = &self.header.semantic_contract;
+        let profile = self.header.target().map(|t| t.profile());
         for &(_, entry @ Pc(context, pc)) in &self.function_aliases {
             windows.validate_entry(entry)?;
-            let valid = match contract.isa.as_str() {
-                "x86" => context == arch_common::registers::x86::LONG.0,
-                "gba" | "arm" => (context == arch_common::registers::gba::ARM.0 && pc.is_multiple_of(4)
-                    || context == arch_common::registers::gba::THUMB.0 && pc.is_multiple_of(2)) && u32::try_from(pc).is_ok(),
-                "mips" => (context == arch_common::registers::mips::MIPS.0 || context == arch_common::registers::mips::MIPS_FR1.0)
-                    && pc.is_multiple_of(4) && pc as i32 as i64 as u64 == pc,
-                _ => false,
-            };
+            let valid = profile.is_some_and(|p| {
+                p.canonicalize_pc(ir_core::ast::ContextId(context), pc).is_ok()
+                    && p.pointer_layout().is_canonical_address(pc)
+            });
             // Partial indexes can omit the body, but not the executable range.
             let ranges = &contract.code_ranges;
             let i = ranges.partition_point(|&(_, end)| end <= pc);

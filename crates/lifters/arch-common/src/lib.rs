@@ -18,7 +18,10 @@ pub use coord::{
     RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
 };
 pub use fingerprint::{Sha1, image_sha1};
-pub use target::{AbiId, BinaryFormat, Isa, MachineTarget, ProjectPolicy, TargetProfile};
+pub use target::{
+    AbiId, BinaryFormat, CodeSelectorError, DataAddressRule, DataSpanError, Isa, MachineTarget,
+    PointerLayout, ProjectPolicy, TargetProfile,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InteriorFacts {
@@ -329,13 +332,7 @@ pub enum CodePointerKind {
 
 impl CodePointerKind {
     pub fn decode(self, value: u64) -> Option<Address> {
-        let profile = match self {
-            Self::None => return None,
-            Self::X86Long => TargetProfile::for_format(Isa::X86_64, BinaryFormat::Raw)?,
-            Self::GbaInterwork => TargetProfile::gba_rom(),
-            Self::MipsO32 => TargetProfile::mips_o32_n64(),
-        };
-        profile.decode_code_pointer(value).ok().map(|(context, pc)| Address { context, pc })
+        self.target_profile()?.decode_code_pointer(value).ok().map(|(context, pc)| Address { context, pc })
     }
 }
 

@@ -66,7 +66,14 @@ pub(super) fn at(item: &Collected, block: BlockId) -> Option<(DispatchReceiver, 
 pub(in crate::whole) fn record_scopes(catalog: &mut [crate::whole::JoinedEntry], indices: &BTreeMap<Address,usize>,
     collected: &BTreeMap<Address,Collected>, joined: &mut super::Joined, abi: &arch_common::Abi<'_>, image: &ReadOnlyImage<'_>) {
     use ir_core::provenance::Site;
-    let (bits,big) = crate::dispatch::word_format(abi);
+    let Some((bits, big)) = crate::dispatch::checked_word_format(abi) else {
+        for sites in joined.records.values_mut() {
+            for site in sites.iter_mut() {
+                site.clear_receiver_scan();
+            }
+        }
+        return;
+    };
     let step = u64::from(bits/8);
     let mut needed = BTreeSet::new();
     for (&owner,sites) in &joined.records {
@@ -298,8 +305,7 @@ pub(in crate::whole) fn corroborate_secondary_rtti(
 ) {
     use ir_core::provenance::Site;
     let Some(&this) = abi.args.first() else { return };
-    let (bits, big) = crate::dispatch::word_format(abi);
-    if big || bits != 64 { return; }
+    let Some((bits @ 64, false)) = crate::dispatch::checked_word_format(abi) else { return; };
     let step = u64::from(bits / 8);
     // (displacement -> sorted Vec<(secondary_table, Pair)>)
     #[derive(Clone, Copy)]
@@ -1158,6 +1164,14 @@ mod tests {
             if scoped {
                 assert_eq!(catalog[0].analysis.joined().receiver_scopes[0].words,[(table,owner.into())]);
                 assert_eq!(catalog[0].analysis.joined().receiver_stores[0].table,table);
+                let spoofed = arch_common::Abi { name: "o32", ..*abi };
+                let mut spoofed_catalog = [crate::whole::JoinedEntry::fixture(owner, "dispatch".into())];
+                spoofed_catalog[0].analysis.edit_identity().blocks = 2;
+                spoofed_catalog[0].analysis.edit_identity().ops = 10;
+                spoofed_catalog[0].analysis.edit_joined().method_slots.push((table, 0));
+                record_scopes(&mut spoofed_catalog, &BTreeMap::from([(owner, 0)]), &collected, &mut joined, &spoofed, &image);
+                assert_eq!(joined.records[&owner][0].evidence.receiver_scan, None);
+                assert!(spoofed_catalog[0].analysis.joined().receiver_scopes.is_empty());
             }
         }
         Ok(())

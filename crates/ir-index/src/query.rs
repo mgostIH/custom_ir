@@ -916,11 +916,9 @@ impl Index {
         hex_address(value).map(|raw| self.reference_address(names, raw).map(Selector::Address)).transpose()
     }
 
-    fn ambiguous_data_literal(&self, raw: u64) -> Option<&'static Abi<'static>> {
-        let abi = self.header.guest_abi()?;
-        let arch_common::PointerDisplacement::SignExtended(word) = abi.pointer_displacement else { return None };
-        let half = 1u64 << (word.bits() - 1);
-        (half..half.wrapping_neg()).contains(&raw).then_some(abi)
+    fn ambiguous_data_literal(&self, raw: u64) -> Option<arch_common::MachineTarget> {
+        let target = self.header.target()?;
+        target.profile().pointer_layout().is_ambiguous_sign_extended_literal(raw).then_some(target)
     }
 
     pub(crate) fn needs_data_evidence(&self, selector: &str) -> bool {
@@ -932,9 +930,9 @@ impl Index {
         // An archived address can be a native arithmetic result, including
         // bytes outside the ABI pointer domain. Only interpret a guest
         // literal when no material evidence gives the raw spelling meaning.
-        let Some(abi) = self.ambiguous_data_literal(raw) else { return Ok(raw) };
+        let Some(target) = self.ambiguous_data_literal(raw) else { return Ok(raw) };
         if self.known_reference_address(names, raw) { return Ok(raw); }
-        crate::GuestDataAddr::resolve(abi, raw).map(crate::GuestDataAddr::get)
+        crate::GuestDataAddr::resolve_target(target, raw).map(crate::GuestDataAddr::get)
     }
 
     fn resolve_named_global(&self, names: &Names<'_>, value: &str) -> Result<Option<Selector>, String> {
@@ -1030,11 +1028,14 @@ fn select_entry(
     let matches = if !exact.is_empty() {
         exact
     } else if let Some(selector) = shaped.or_else(|| crate::overlay::PcSelector::parse(coordinate)) {
-        let normalized = match header.guest_abi() {
-            Some(abi) if header.semantic_contract.placement != crate::ImagePlacement::Unmapped =>
-                crate::GuestSite::resolve(abi, selector)?.selector(),
-            // Abstract snapshots may deliberately index non-machine contexts.
-            _ => selector.instruction(&header.semantic_contract.isa)?,
+        let target = header.target();
+        let normalized = match target {
+            Some(target) if header.semantic_contract.placement != crate::ImagePlacement::Unmapped =>
+                crate::GuestSite::resolve_target(target, selector)?.selector(),
+            // Abstract snapshots may deliberately index non-machine contexts,
+            // and unsupported target identities never invent machine normalization.
+            Some(target) => selector.instruction(target.profile().isa().as_str())?,
+            None => selector,
         };
         let context = normalized.context;
         let qualified = qualifier.map(named);
@@ -1044,8 +1045,10 @@ fn select_entry(
                 && qualified.as_ref().is_none_or(|names| names.contains(pc)));
             available
         };
-        // A short MIPS address can also be a literal indexed identity.
-        if header.semantic_contract.isa == "mips" && normalized.pc != selector.pc {
+        // A short sign-extended address can also be a literal indexed identity.
+        if target.is_some_and(|t| t.profile().pointer_layout().is_sign_extended_word())
+            && normalized.pc != selector.pc
+        {
             let raw = matches_at(selector.pc);
             if raw.is_empty() { matches_at(normalized.pc) } else if raw.iter().copied().any(&material) { raw } else {
                 // A candidate-only target must not hide a material identity.
@@ -1068,16 +1071,18 @@ fn select_entry(
     }
 }
 
-// Both archive admission and in-memory replay must use the same widths.
-const REGISTER_MODELS: &[(&str, &dyn Lifter, &Abi<'_>)] = &[
-    ("gba", &arch_gba::Gba, &arch_common::abi::AAPCS),
-    ("mips", &arch_mips::Vr4300, &arch_common::abi::O32),
-    ("x86", &arch_x86::X86, &arch_common::abi::SYSV),
-    ("x86", &arch_x86::X86, &arch_common::abi::WIN64),
-];
+// Both archive admission and in-memory replay must select lifters through
+// the single target-owned authority in `arch-common`.
+fn target_lifter(target: arch_common::MachineTarget) -> &'static dyn Lifter {
+    match target.profile().isa() {
+        arch_common::Isa::Gba => &arch_gba::Gba,
+        arch_common::Isa::MipsO32 => &arch_mips::Vr4300,
+        arch_common::Isa::X86_64 => &arch_x86::X86,
+    }
+}
+
 pub(super) fn abi_lifter(abi: &Abi<'_>) -> Option<&'static dyn Lifter> {
-    REGISTER_MODELS.iter().find_map(|&(_, lifter, model)|
-        (model.name == abi.name && model.pointer_width == abi.pointer_width).then_some(lifter))
+    arch_common::MachineTarget::for_abi(abi).map(target_lifter)
 }
 
 /// The register names and ABI of the image an index was built for.
@@ -1086,8 +1091,8 @@ pub(super) fn register_model(header: &Header) -> Option<(&'static dyn Lifter, &'
 }
 
 pub(super) fn contract_model(contract: &crate::SemanticContract) -> Option<(&'static dyn Lifter, &'static Abi<'static>)> {
-    REGISTER_MODELS.iter().find_map(|&(isa, lifter, abi)|
-        (isa == contract.isa && abi.name == contract.abi).then_some((lifter, abi)))
+    let target = arch_common::MachineTarget::from_identity(&contract.isa, &contract.abi)?;
+    Some((target_lifter(target), target.abi()))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

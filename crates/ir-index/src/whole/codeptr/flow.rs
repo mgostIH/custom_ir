@@ -1919,7 +1919,7 @@ pub(in crate::whole) fn resolve(catalog: &[JoinedEntry], collected: &BTreeMap<Ad
         .map(|item| (Address::from(item.analysis.entry), item.flow_rejection)).collect();
     let tables: BTreeSet<_> = collected.values().flat_map(|item| item.facts.table_stores.iter().map(|&(_, table)| table)).collect();
     if loader.is_none() && abi.pointer_displacement.word_width(abi.pointer_width) == abi.pointer_width
-        && !crate::dispatch::word_format(abi).1 {
+        && matches!(crate::dispatch::checked_word_format(abi), Some((_, false))) {
         let bytes = abi.pointer_width.bits()/8;
         let access = Access {width:abi.pointer_width,endian:Endian::Little,align:bytes};
         for &table in tables.iter().take(crate::dispatch::MAX_TABLES) {

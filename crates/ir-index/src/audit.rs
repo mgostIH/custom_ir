@@ -76,18 +76,32 @@ pub fn outlier_callers(index: &Index, min_callers: usize, min_majority: f64, lim
     let functions = &index.functions;
     let model = crate::query::register_model(&index.header);
     let semantic = &index.header.semantic_contract;
+    let profile = index.header.target().map(|t| t.profile());
     let entries: BTreeSet<_> = functions.iter().filter(|f| f.failure().is_none() && f.blocks != 0 && !f.joined().declared_here)
         .map(|f| f.entry.1).collect();
     let pointer = |v: u64| {
-        let pc = match semantic.isa.as_str() {
-            "gba" => v & !1,
-            "mips" if v <= u64::from(u32::MAX) => v as i32 as i64 as u64,
-            _ => v,
+        let code_pc = match profile {
+            Some(p) => p.decode_code_pointer(v).ok().map(|(_, pc)| pc),
+            None => Some(v),
         };
-        let i = semantic.code_ranges.partition_point(|&(start, _)| start <= pc);
-        if entries.contains(&pc) || i > 0 && pc < semantic.code_ranges[i - 1].1 { 1 }
-        else if pc != 0 && crate::GlobalRegion::containing(&semantic.memory_regions, pc).is_some() { 2 }
-        else { 0 }
+        let data_addr = match profile {
+            Some(p) => p.pointer_layout().normalize_data(v),
+            None => Some(v),
+        };
+        if let Some(pc) = code_pc {
+            let i = semantic.code_ranges.partition_point(|&(start, _)| start <= pc);
+            if entries.contains(&pc) || i > 0 && pc < semantic.code_ranges[i - 1].1 {
+                return 1;
+            }
+        }
+        if let Some(addr) = data_addr
+            && addr != 0
+            && crate::GlobalRegion::containing(&semantic.memory_regions, addr).is_some()
+        {
+            2
+        } else {
+            0
+        }
     };
     let mut incoming = BTreeMap::<Pc, Vec<(Pc, &CallEdge)>>::new();
     for f in functions {
@@ -202,10 +216,6 @@ fn matches_table_location(a: &Access, coord: u64, table_base: u64) -> Option<u64
     None
 }
 
-pub(crate) fn pointer_widths(isa: &str) -> (u16, u16) {
-    match isa { "mips" => (32, 64), "gba" | "arm" => (32, 32), _ => (64, 64) }
-}
-
 /// The transfer PC is not a producer witness. A bundled instruction may
 /// produce multiple reads; a PC alone cannot select one of them.
 pub(crate) fn load_witness<'a>(row: &'a crate::PublishedSummary, site: &crate::IndirectRecord, word: u16, native: u16)
@@ -241,10 +251,12 @@ fn find_matching_table_read<'a>(
 /// Caller bounds require matching numeric assumptions and image admission;
 /// the table geometry and raw probes remain available without them.
 pub fn rom_table_candidates(index: &Index, selected: &BTreeSet<Pc>, numeric: Option<crate::AdmittedNumeric<'_>>) -> Vec<RomTableCandidate> {
-    let isa = index.header.semantic_contract.isa.as_str();
-    let (default_bits, native_bits) = pointer_widths(isa);
-    let default_be = isa == "mips";
-    let default_stride = u64::from(default_bits / 8);
+    let Some(layout) = index.header.target().map(|t| t.profile().pointer_layout()) else {
+        return Vec::new();
+    };
+    let (default_bits, native_bits) = layout.widths();
+    let default_be = layout.is_big_endian();
+    let default_stride = u64::from(layout.storage_bytes);
     // Every producer must exclude an index before we call it locally
     // guarded. Missing evidence dominates, otherwise the weakest bound wins.
     let mut candidates = BTreeMap::new();
@@ -1176,6 +1188,7 @@ mod tests {
         index.header.semantic_contract.memory_regions.push(crate::GlobalRegion { start: 90, end: 100 });
         assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "data_pointer");
         index.header.semantic_contract.isa = "mips".into();
+        index.header.semantic_contract.abi = "o32".into();
         let pc = 0xffff_ffff_8000_4200;
         index.header.semantic_contract.memory_regions = vec![crate::GlobalRegion { start: pc, end: pc + 0x100 }];
         index.functions.push({
@@ -1186,6 +1199,27 @@ mod tests {
         });
         for e in &mut index.functions[4].edit_joined().calls { e.args[0].value = CallArgValue::Const { v: 0x8000_4200 }; }
         assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "code_pointer");
+        index.header.semantic_contract.code_ranges = vec![
+            (0x1_8000_4200, 0x1_8000_4204),
+            (0xffff_ffff_8000_4200, 0xffff_ffff_8000_4210),
+        ];
+        for (v, expected) in [(0x8000_4202, "data_pointer"), (0x1_8000_4200, "scalar")] {
+            for e in &mut index.functions[4].edit_joined().calls { e.args[0].value = CallArgValue::Const { v }; }
+            assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, expected, "{v:#x}");
+        }
+        index.header.semantic_contract.isa = "gba".into();
+        index.header.semantic_contract.abi = arch_common::abi::AAPCS.name.into();
+        index.header.semantic_contract.code_ranges = vec![(0x0800_0000, 0x0800_0100)];
+        index.header.semantic_contract.memory_regions.clear();
+        for (v, expected) in [(0x0800_0003, "code_pointer"), (0x0800_0002, "scalar")] {
+            for e in &mut index.functions[4].edit_joined().calls { e.args[0].value = CallArgValue::Const { v }; }
+            assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, expected, "{v:#x}");
+        }
+        index.header.semantic_contract.isa = "x86".into();
+        index.header.semantic_contract.abi = arch_common::abi::SYSV.name.into();
+        index.header.semantic_contract.code_ranges = vec![(0x0000_8000_0000_0000, 0x0000_8000_0000_0100)];
+        for e in &mut index.functions[4].edit_joined().calls { e.args[0].value = CallArgValue::Const { v: 0x0000_8000_0000_0000 }; }
+        assert_eq!(outlier_callers(&index, 4, 0.75, 1, false)?.outliers[0].argument_group, "scalar");
         index.functions[1].edit_joined().calls[0].args[0].value = CallArgValue::Frame { off: 1 };
         assert_eq!(outlier_callers(&index, 4, 0.85, 1, false)?.groups_with_majority, 0);
         Ok(())
@@ -1363,6 +1397,10 @@ mod tests {
             bounds, write, cell: false, source: Some(source), ..Default::default()
         };
         let index = Index {
+            header: crate::Header {
+                semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "gba", arch_common::abi::AAPCS.name, Default::default()),
+                ..Default::default()
+            },
             objects: vec![
                 ObjectName { base: 0x0200_0000, size: 16, name: "gTable".into(), ..Default::default() },
                 ObjectName { base: 0x0200_0004, size: 4, name: "gGapUntouched".into(), ..Default::default() },
@@ -1529,6 +1567,10 @@ mod tests {
         // Nonzero lower bound (B+8*i, i=1..=2 recorded at location B+8) recovers base B and bounds (1, 2);
         // location-less closed jump with an unrelated untyped array read MUST NOT emit a ROM table candidate.
         let rom_idx = Index {
+            header: crate::Header {
+                semantic_contract: crate::SemanticContract::new(&"a".repeat(40), "x86", arch_common::abi::SYSV.name, Default::default()),
+                ..Default::default()
+            },
             functions: vec![
                 {
                     let mut fixture = PublishedSummary::fixture();
@@ -1572,6 +1614,8 @@ mod tests {
         let rom_cands = rom_table_candidates(&rom_idx, &BTreeSet::new(), None);
         assert_eq!(rom_cands.len(), 1, "{rom_cands:?}");
         assert_eq!((rom_cands[0].table_base, rom_cands[0].in_bounds_range), (0x402000, Some((1, 2))));
+        let unsupported = Index { header: crate::Header::default(), ..rom_idx };
+        assert!(rom_table_candidates(&unsupported, &BTreeSet::new(), None).is_empty());
         Ok(())
     }
 }

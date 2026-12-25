@@ -7,10 +7,17 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_TABLES: usize = 4096;
 pub(crate) const MAX_WORDS: usize = 512;
 
-/// Table words follow the ABI's stored pointer format, not the register
-/// width. The supported O32 target stores big-endian 32-bit pointers.
+/// Table words follow the target's stored pointer format, not the register width.
 pub fn word_format(abi: &arch_common::Abi<'_>) -> (u16, bool) {
-    (abi.pointer_displacement.word_width(abi.pointer_width).bits(), abi.name == arch_common::abi::O32.name)
+    checked_word_format(abi)
+        .unwrap_or_else(|| (abi.pointer_displacement.word_width(abi.pointer_width).bits(), false))
+}
+
+/// Checked table word format, returning `None` when `abi` does not match a
+/// recognized canonical target contract.
+pub(crate) fn checked_word_format(abi: &arch_common::Abi<'_>) -> Option<(u16, bool)> {
+    arch_common::MachineTarget::for_abi(abi)
+        .map(|target| target.profile().pointer_layout().word_format())
 }
 /// A bounded prefix of an immutable dispatch table. Offsets are implicit:
 /// target `i` is at `base + i * (bits / 8)`. This is not a size claim.
@@ -94,9 +101,17 @@ pub(crate) fn export(
     linked: &BTreeMap<u64, DispatchTable>,
     seen: impl Iterator<Item = u64>,
 ) -> Vec<DispatchTable> {
+    let Some(expected_format) = arch_common::MachineTarget::for_abi(abi)
+        .map(|target| target.profile().pointer_layout().word_format())
+    else {
+        for summary in summaries.values_mut() {
+            summary.bind_dispatch_tables(|_, _, _, _| false);
+        }
+        return Vec::new();
+    };
     let mut candidates = BTreeMap::new();
     for (base, bits, endian, relocated) in summaries.values().flat_map(|summary| summary.dispatch_candidates()) {
-        if (bits, endian) != word_format(abi) { continue; }
+        if (bits, endian) != expected_format { continue; }
         let format = (bits, endian);
         let slot = candidates.entry((base, relocated)).or_insert(Some(format));
         if *slot != Some(format) { *slot = None; }
