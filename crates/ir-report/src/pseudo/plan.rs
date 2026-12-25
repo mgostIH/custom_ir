@@ -899,7 +899,7 @@ impl<'a> PseudoPlan<'a> {
             // read or witnessed before exit/clobber in non-strict pseudo.
             if self.input.isa == "x86"
                 && let Op::WriteReg(reg, _) = inst.op
-                && (48..=63).contains(&reg.0)
+                && arch_common::registers::x86::is_ymm_high(reg)
                 && !abi.callee_saved.contains(&reg)
                 && matches!(
                     inst.args.first(),

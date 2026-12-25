@@ -414,7 +414,19 @@ impl Executable {
             return base_end;
         };
         let next_frag = self.ranges.range(frag_end..).next().map(|(&start, _)| at(self.base, start).pc);
-        let limit = next_frag.map_or(code_limit, |next| code_limit.min(next));
+        let next_export = self
+            .exports
+            .iter()
+            .filter_map(|e| match e.target {
+                ExportTarget::Address(s) if s >= base_end => Some(s),
+                ExportTarget::Address(_) | ExportTarget::Forwarder(_) => None,
+            })
+            .min();
+        let next_fn = match (next_frag, next_export) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let limit = next_fn.map_or(code_limit, |next| code_limit.min(next));
         end.min(limit).max(base_end)
     }
 

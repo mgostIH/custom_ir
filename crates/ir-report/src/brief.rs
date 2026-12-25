@@ -48,7 +48,12 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         .chain(effects.iter().flat_map(|map| map.values().flat_map(|e| e.transitive_callees.iter().copied()))).collect();
     let omitted = input.supplements.write_declared_contracts_among(out, "  Contract: ", (!verbose).then_some(&used))?;
     if omitted != 0 {
-        writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
+        let reason = if effects.is_some() {
+            "neither analyzed nor called here"
+        } else {
+            "not analyzed here (callers unavailable: effect summary work budget exceeded)"
+        };
+        writeln!(out, "  Contract: {omitted} more declared bodies of the project, {reason} (all with --verbose)")?;
     }
     indexed::write_contracts(out, input, verbose, true)?;
     discovery::write(out, input)?;

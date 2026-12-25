@@ -227,7 +227,7 @@ impl<'a> Mechanics<'a> {
                         // nothing in the function signature witnesses that companion.
                         if elide
                             && abi.is_result_companion(reg)
-                            && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
+                            && !observed.is_some_and(|regs| regs.contains_key(&reg))
                             && matches!(
                                 &block.insts[i].args[0],
                                 Operand::Imm(b)

@@ -317,8 +317,12 @@ fn apply_registers(
 
 fn parse_ymm_index(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
+    let lower = lower.strip_prefix('$').unwrap_or(&lower);
     let rest = lower.strip_prefix("ymm")?;
     if rest.is_empty() || rest.ends_with('h') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 1 && rest.starts_with('0') {
         return None;
     }
     let idx: u8 = rest.parse().ok()?;

@@ -901,11 +901,12 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
         || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if matches!(b.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))));
     if (o.canonical_inputs || o.assume_default_mxcsr)
         && (property.is_some()
-            || ((left_ax.is_some() || right_ax.is_some()) && !o.assume_default_mxcsr)
-            || (o.canonical_inputs && (left_ax.is_some() || right_ax.is_some()))
+            || left_ax.is_some()
+            || right_ax.is_some()
+            || (o.canonical_inputs && (!o.ram.is_empty() || !o.init_reg.is_empty()))
             || !x86_machine)
     {
-        return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
+        return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms (and --canonical-inputs is not supported with --ram/--init-reg)".into());
     }
     if o.canonical_inputs && sources.iter().any(|s| match s {
         Source::Machine(_, _, Some(_), _) => true,
@@ -1011,7 +1012,7 @@ fn compare_with_axioms_cli(
     let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
     type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>, ir_sat::receipt::Program);
     let [left_src, right_src] = sources;
-    let mxcsr = !has_axioms && o.assume_default_mxcsr;
+    let mxcsr = o.assume_default_mxcsr;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
             return Err(format!("{mode_label} in compare requires x86-64 ELF64 sides"));
@@ -1169,6 +1170,12 @@ fn compare_with_axioms_cli(
         }
         if base <= stack_last && stack_base <= end {
             return Err(format!("--ram region {spec} overlaps private stack {stack_base:#x}..={stack_last:#x}"));
+        }
+        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_len)| {
+            let p_end = p_base + p_len as u64 - 1;
+            base <= p_end && p_base <= end
+        }) {
+            return Err(format!("--ram region {spec} overlaps another --ram span"));
         }
         total_mapped_bytes = next_total;
         parsed_ram.push((base, len));
@@ -1415,7 +1422,7 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
             }
             Verdict::Unknown { kind, reason } => {
                 let mut report = unknown(kind, &reason);
-                if reason.contains("synthetic lift exit") {
+                if abi.is_some_and(|a| a != "aapcs") && reason.contains("synthetic lift exit") {
                     report["hint"] = "inspect the reported PC with `custom-ir disasm --address 0xPC`; if an SSE/AVX instruction requires default MXCSR controls, pass --assume-default-mxcsr".into();
                 }
                 (claim::CompareVerdict::Unknown, report)

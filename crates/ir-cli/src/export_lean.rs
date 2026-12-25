@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::{
     check::{BoundImage, BoundOptions, BoundRoot, ElfRoot},
-    image_bytes::{self, Options as ImageOptions},
+    image_bytes::Options as ImageOptions,
     inspect::target::rule_packs,
 };
 
@@ -34,7 +34,7 @@ pub(crate) struct ExportLeanSide {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LeanView {
     #[default]
@@ -122,8 +122,34 @@ pub(crate) fn render_bound(
     } else {
         "exportedFunction"
     };
+    let left_ident = left.name.as_deref().unwrap_or(default_left);
+    if let Some((_, right_side)) = right {
+        let right_ident = right_side.name.as_deref().unwrap_or("rightFunction");
+        if left_ident == right_ident {
+            return Err(format!("duplicate Lean definition name {left_ident:?}; pass distinct --name and --right-name"));
+        }
+    }
     let left_def = lift_one(left_bound, left, default_left, opts)?;
-    let mut source = String::with_capacity(PRELUDE.len() + left_def.len() + 64);
+    let mut source = String::with_capacity(PRELUDE.len() + left_def.len() + 128);
+    let mut notes = Vec::new();
+    let effective_view = if opts.mem2reg { LeanView::Clean } else { opts.view };
+    if effective_view == LeanView::Clean {
+        notes.push("view=clean");
+    }
+    if opts.mem2reg {
+        notes.push("mem2reg=true (AbiPrivateLocals)");
+    }
+    if opts.assume_default_mxcsr {
+        notes.push("assume_default_mxcsr=true");
+    }
+    if left_bound.image.is_patched() || right.is_some_and(|(b, _)| b.image.is_patched()) {
+        notes.push("patched=true");
+    }
+    if !notes.is_empty() {
+        source.push_str("-- custom-ir export-lean premises: ");
+        source.push_str(&notes.join(", "));
+        source.push('\n');
+    }
     source.push_str(PRELUDE);
     source.push_str(&left_def);
     if let Some((right_bound, right_side)) = right {
@@ -248,7 +274,6 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             other => return Err(format!("unknown option {other:?}\n\n{USAGE}")),
         }
     }
-    let _ = image_bytes::SELECTOR_BYTES;
     let left_base = left_opts.load()?.ok_or("export-lean requires --elf, --pe, --n64, or --real")?;
     let right_base_opt = if has_right && right_opts.is_set() {
         Some(right_opts.load()?.ok_or("export-lean right side requires --right-elf, --right-pe, --right-n64, or --right-real")?)
