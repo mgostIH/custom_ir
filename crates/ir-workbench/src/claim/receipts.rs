@@ -18,7 +18,7 @@ pub fn elf_decode(
     at: Address,
     lifter: &dyn Lifter,
 ) -> Result<Option<Lifted>, String> {
-    let end = image.extent(root).map(|length| root.pc.saturating_add(length));
+    let end = image.decode_extent(root).map(|length| root.pc.saturating_add(length));
     if end.is_some() && at.pc < root.pc {
         return Ok(None);
     }

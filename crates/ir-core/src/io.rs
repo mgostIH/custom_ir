@@ -377,7 +377,6 @@ impl PinnedOutput {
             if result.is_err() {
                 let _ = fs::remove_file(&tmp);
             }
-            drop(stage_fd);
             let proc_gid = fs::metadata("/proc/self").ok().map(|m| m.gid());
             let parent_trusted = self.parent_dir.metadata().is_ok_and(|dm| {
                 let mode = dm.mode();
@@ -386,11 +385,23 @@ impl PinnedOutput {
                 let group_w = (mode & 0o020) != 0;
                 sticky || (!other_w && (!group_w || (dm.uid() == proc_uid && proc_gid == Some(dm.gid()))))
             });
-            if parent_trusted
-                && let Ok(meta) = fs::symlink_metadata(&stage_path)
-                && meta.dev() == stage_meta.dev()
-                && meta.ino() == stage_meta.ino()
-            {
+            // Keep stage_fd alive through unlinkat/verify so inode identity stays pinned even in
+            // non-sticky shared directories (0777 / foreign-gid 0775). We never unlink a replaced
+            // directory or follow a symlink, and remove_dir refuses non-empty directories.
+            let should_unlink = if parent_trusted {
+                fs::symlink_metadata(&stage_path)
+                    .is_ok_and(|meta| meta.dev() == stage_meta.dev() && meta.ino() == stage_meta.ino())
+            } else {
+                fs::symlink_metadata(&stage_path).is_ok_and(|meta| {
+                    meta.is_dir()
+                        && meta.dev() == stage_meta.dev()
+                        && meta.ino() == stage_meta.ino()
+                        && meta.uid() == proc_uid
+                        && (meta.mode() & 0o777) == 0o700
+                }) && fs::read_dir(&stage_path).is_ok_and(|mut it| it.next().is_none())
+            };
+            drop(stage_fd);
+            if should_unlink {
                 let _ = fs::remove_dir(&stage_path);
             }
             result.map_err(|e| format!("{}: {e}", self.display.display()))

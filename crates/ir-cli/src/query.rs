@@ -10,10 +10,17 @@ use crate::overlay::Options as OverlayOptions;
 
 pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter().peekable();
-    let source = args.next().filter(|path| !path.starts_with('-'))
-        .ok_or("usage: custom-ir query INDEX QUERY... (see custom-ir help query)")?;
+    let source = if args.peek().is_some_and(|s| s == "--index") {
+        let _ = args.next();
+        args.next().filter(|path| !path.is_empty() && !path.starts_with("--"))
+            .ok_or("--index requires an index path")?
+    } else {
+        args.next().filter(|path| !path.starts_with('-'))
+            .ok_or("usage: custom-ir query INDEX QUERY... (see custom-ir help query)")?
+    };
     let (mut cache, mut output, mut batch) = (None, None, false);
     let (mut keep_going, mut batch_format) = (false, None);
+    let mut unmodeled = false;
     let mut image = ImageOptions::default();
     let mut overlay = OverlayOptions::default();
     let mut project = None;
@@ -27,6 +34,9 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         if image.take(&arg, &mut args)? { continue; }
         if overlay.take(&arg, &mut args)? { continue; }
         match arg.as_str() {
+            "--unmodeled" => {
+                if std::mem::replace(&mut unmodeled, true) { return Err("repeated --unmodeled".into()); }
+            }
             "--include-local-displacements" => {
                 if std::mem::replace(&mut local_displacements, true) {
                     return Err("repeated --include-local-displacements".into());
@@ -72,6 +82,55 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             }
             _ => flags.push(arg),
         }
+    }
+    if unmodeled {
+        if batch || local_displacements || image.is_set() || output.is_some() || trace_path.is_some()
+            || snapshot.is_some() || project.is_some() || overlay.path.is_some()
+        {
+            return Err("--unmodeled accepts only --format text|json and --cache".into());
+        }
+        let mut json = false;
+        let mut it = flags.into_iter();
+        while let Some(flag) = it.next() {
+            match flag.as_str() {
+                "--format" => match it.next().as_deref() {
+                    Some("json") => json = true,
+                    Some("text") => json = false,
+                    _ => return Err("--format expects text or json".into()),
+                },
+                other => return Err(format!("unexpected option {other:?} with --unmodeled")),
+            }
+        }
+        let mut session = open(&source, cache.as_deref())?;
+        let index = session.report_snapshot()?;
+        let mut rows: Vec<_> = index
+            .functions
+            .iter()
+            .filter(|f| f.local().unmodeled_here)
+            .collect();
+        rows.sort_unstable_by_key(|f| (f.entry.1, f.entry.0));
+        if json {
+            let items: Vec<_> = rows
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "entry": f.entry.to_string(),
+                        "name": f.name,
+                        "unmodeled_here": true,
+                        "blocks": f.blocks,
+                        "ops": f.ops,
+                    })
+                })
+                .collect();
+            let doc = serde_json::json!({"count": items.len(), "functions": items});
+            serde_json::to_writer(&mut *out, &doc).map_err(|e| e.to_string())?;
+            return writeln!(out).map_err(|e| e.to_string());
+        }
+        writeln!(out, "Functions with unmodeled instructions ({}):", rows.len()).map_err(|e| e.to_string())?;
+        for f in rows {
+            writeln!(out, "  {} {} (blocks={}, ops={})", f.entry, f.name, f.blocks, f.ops).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
     }
     if local_displacements {
         if batch {

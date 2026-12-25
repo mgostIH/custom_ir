@@ -10,7 +10,7 @@ pub(super) fn lifter(target: MachineTarget) -> &'static dyn Lifter {
     }
 }
 
-pub(super) fn rule_packs(target: MachineTarget) -> RulePacks {
+pub(crate) fn rule_packs(target: MachineTarget) -> RulePacks {
     match target.profile().isa() {
         Isa::Gba => RulePacks::for_gba(),
         Isa::X86_64 => RulePacks::for_x86(),

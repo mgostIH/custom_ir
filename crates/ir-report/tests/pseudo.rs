@@ -4817,7 +4817,7 @@ join(%r: bv64):
         MemoryContract::Normal, None, None,
     );
     assert!(blocks_text.contains("Window: shown 1/4 blocks; omitted 3 blocks (window omission, not semantic elision)."), "{blocks_text}");
-    assert!(blocks_text.contains("omitted incoming: bb1, bb2"), "{blocks_text}");
+    assert!(blocks_text.contains("omitted incoming: bb1 @ 0x1010, bb2"), "{blocks_text}");
     assert!(!blocks_text.contains("if ("), "{blocks_text}");
 
     let around_win = PseudoWindow::AroundPc {

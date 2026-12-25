@@ -20,6 +20,7 @@ ir-core = { path = "../ir-core" }
 ir-eval = { path = "../ir-eval" }
 ir-image = { path = "../ir-image" }
 ir-index = { path = "../ir-index" }
+ir-lean = { path = "../ir-lean" }
 ir-passes = { path = "../ir-passes" }
 ir-protocol = { path = "../ir-protocol" }
 ir-report = { path = "../ir-report" }

@@ -18,6 +18,7 @@ mod disasm;
 mod emit;
 mod eval;
 mod eval_lift;
+mod export_lean;
 use ir_workbench::eval_status;
 pub mod format;
 mod guest;
@@ -79,6 +80,7 @@ Commands:
   audit    Check indexed caller consistency or prove dead conditional edges
   read-bytes  Read a bounded byte preview from a supplied guest image
   disasm      Disassemble concrete mapped executable bytes around an address
+  export-lean Export verified Lean 4 source for one or two lifted guest functions
   search-image  Search immutable or initial mapped bytes for text, hex bytes, or ABI pointers
   eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
   opt      Verify and optionally optimize a standalone L1 IR function
@@ -204,6 +206,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("read-bytes"), _)) => finish("read-bytes", strings(rest).and_then(|args| stdout(|out| image_bytes::run(args, out)))),
         Some((Some("disasm"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("disasm"), _)) => finish("disasm", strings(rest).and_then(|args| stdout(|out| disasm::run(args, out)))),
+        Some((Some("export-lean"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
+        Some((Some("export-lean"), _)) => finish("export-lean", strings(rest).and_then(|args| stdout(|out| export_lean::run(args, out)))),
         Some((Some("search-image"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
         Some((Some("search-image"), _)) => finish("search-image", strings(rest).and_then(|args| stdout(|out| search_image::run(args, out)))),
         Some((Some("eval"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
@@ -320,7 +324,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 fn help(command: Option<&OsString>) -> ExitCode {
     let text = match command.map(|c| (c.to_str(), c)) {
-        None => USAGE,
+        None | Some((Some("help" | "--help" | "-h"), _)) => USAGE,
         Some((Some("inspect" | "elf" | "pe"), _)) => {
             return finish("help", stdout(|out| inspect::run_to(["--help".to_owned()].into_iter(), out)));
         }
@@ -332,6 +336,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("audit"), _)) => audit::USAGE,
         Some((Some("read-bytes"), _)) => image_bytes::USAGE,
         Some((Some("disasm"), _)) => disasm::USAGE,
+        Some((Some("export-lean"), _)) => export_lean::USAGE,
         Some((Some("search-image"), _)) => search_image::USAGE,
         Some((Some("eval"), _)) => eval::USAGE,
         Some((Some("opt"), _)) => opt::USAGE,

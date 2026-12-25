@@ -135,9 +135,6 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             if limit_blocks == Some(0) {
                 return Err(invalid("limit_blocks must be positive"));
             }
-            if radius_blocks.is_some() && around_pc.is_none() {
-                return Err(invalid("radius_blocks requires around_pc"));
-            }
             let mut options = InspectOptions::bound(InspectFormat::Pseudo, assume_default_mxcsr, assume_aligned_loads);
             options.pseudo_strict = strict;
             options.verbose = verbose;

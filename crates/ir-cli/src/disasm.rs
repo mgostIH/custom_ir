@@ -20,8 +20,12 @@ pub(crate) const MAX_AFTER: usize = 256;
 pub(crate) const MAX_BYTES_CAP: usize = 4096;
 const MAX_ANCHOR_SWEEP_INSTS: usize = 65_536;
 
+pub(crate) fn resolve_disasm_symbol(image: &AdmittedImage, symbol: &str) -> Result<PcSelector, String> {
+    resolve_symbol_address(image, symbol)
+}
+
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir disasm ((--pe|--elf|--n64) PATH | --real [PATH]) --address 0xPC[/ctxN]
+Usage: custom-ir disasm ((--pe|--elf|--n64) PATH | --real [PATH]) (--address 0xPC[/ctxN] | --symbol NAME)
     [--before N] [--after N] [--max-bytes N] [--include-l0] [--patch FILE.json]
     [--base HEX] [--format text|json]
 
@@ -141,16 +145,65 @@ fn find_x86_function_start(image: &AdmittedImage, seg_start: u64, seg_end: u64, 
             best = Some(best.map_or(start, |b| b.max(start)));
         }
     }
+    // Anchor exact-match PE leaf exports (size == 0, absent from .pdata).
+    if best.is_none()
+        && let ImageBytes::Pe(pe) = image.bytes()
+    {
+        for export in &pe.exports {
+            if let ir_image::pe::ExportTarget::Address(s) = export.target
+                && s == addr
+                && s >= seg_start
+                && s < seg_end
+            {
+                best = Some(s);
+                break;
+            }
+        }
+    }
     best
 }
 
+fn resolve_symbol_address(image: &AdmittedImage, symbol: &str) -> Result<PcSelector, String> {
+    let addr = match image.bytes() {
+        ImageBytes::Elf(elf) => crate::inspect::executable::elf_symbol(elf, symbol)?,
+        ImageBytes::Pe(pe) => crate::inspect::executable::pe_symbol(pe, symbol)?,
+        ImageBytes::N64(_) | ImageBytes::Gba { .. } => {
+            return Err("--symbol requires an ELF or PE image; use --address 0xPC".into());
+        }
+    };
+    Ok(PcSelector {
+        pc: addr.pc,
+        context: Some(addr.context.0),
+    })
+}
+
 fn format_l0_ops(lifter: &dyn Lifter, window: Window<'_>) -> Vec<String> {
+    let reg_name = |id: ir_core::ast::RegId| {
+        lifter
+            .register(id)
+            .map_or_else(|| format!("r{}", id.0), |r| r.name.to_owned())
+    };
     match lifter.lift(window) {
         Ok(unit) => {
             let mut ops = Vec::new();
             for bb in &unit.function.blocks {
                 for inst in &bb.insts {
-                    ops.push(inst.to_string());
+                    let line = if let ir_core::ast::Op::ReadReg(reg, width) = &inst.op {
+                        if let Some(dst) = inst.results.first() {
+                            format!("%{}:{} = read_reg {}:{}", dst.id.0, dst.width, reg_name(*reg), width)
+                        } else {
+                            format!("read_reg {}:{}", reg_name(*reg), width)
+                        }
+                    } else if let ir_core::ast::Op::WriteReg(reg, width) = &inst.op {
+                        if let Some(val) = inst.args.first() {
+                            format!("write_reg {}:{}, {val}", reg_name(*reg), width)
+                        } else {
+                            format!("write_reg {}:{}", reg_name(*reg), width)
+                        }
+                    } else {
+                        inst.to_string()
+                    };
+                    ops.push(line);
                 }
                 ops.push(format!("term: {}", bb.term));
             }
@@ -643,6 +696,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut it = args.into_iter().peekable();
     let mut image_opts = ImageOptions::default();
     let mut address: Option<PcSelector> = None;
+    let mut symbol: Option<String> = None;
     let mut before = DEFAULT_BEFORE;
     let mut after = DEFAULT_AFTER;
     let mut max_bytes = DEFAULT_MAX_BYTES;
@@ -661,6 +715,12 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     .ok_or_else(|| format!("invalid address selector {val:?}; expected 0xPC[/ctxN]"))?;
                 if address.replace(parsed).is_some() {
                     return Err("repeated --address/--addr".into());
+                }
+            }
+            "--symbol" => {
+                let val = it.next().ok_or("--symbol requires a name")?;
+                if symbol.replace(val).is_some() {
+                    return Err("repeated --symbol".into());
                 }
             }
             "--before" => {
@@ -693,11 +753,21 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             other => return Err(format!("unknown option {other:?}\n\n{USAGE}")),
         }
     }
-    let selector = address.ok_or("disasm requires --address 0xPC[/ctxN]")?;
+    if address.is_some() && symbol.is_some() {
+        return Err("--address and --symbol are mutually exclusive".into());
+    }
+    if address.is_none() && symbol.is_none() {
+        return Err("disasm requires --address 0xPC[/ctxN] or --symbol NAME".into());
+    }
     let base_image = image_opts.load()?.ok_or("disasm requires --pe, --elf, --n64, or --real")?;
     let image = match patch_path.as_deref() {
         Some(path) => crate::patch::apply_to_image(base_image, path)?.0,
         None => base_image,
+    };
+    let selector = match (address, symbol) {
+        (Some(sel), None) => sel,
+        (None, Some(sym)) => resolve_symbol_address(&image, &sym)?,
+        _ => unreachable!("checked above"),
     };
     let report = disasm_around(&image, &DisasmRequest { selector, before, after, max_bytes, include_l0 })?;
     write_report(out, &report, format == TextFormat::Json)

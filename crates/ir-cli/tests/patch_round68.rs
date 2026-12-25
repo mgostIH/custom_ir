@@ -5,10 +5,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -66,48 +66,9 @@ fn run_cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output().expect("run custom-ir")
 }
 
-struct McpClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
-}
-
-impl McpClient {
-    fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-            .arg("mcp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn custom-ir mcp");
-        let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        Self { child, stdin, stdout, next_id: 1 }
-    }
-
-    fn tool(&mut self, name: &str, arguments: Value, expect_error: bool) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
-        let input = self.stdin.as_mut().expect("stdin");
-        writeln!(input, "{req}").expect("write request");
-        input.flush().expect("flush");
-        let mut line = String::new();
-        assert_ne!(self.stdout.read_line(&mut line).expect("read response"), 0, "unexpected EOF");
-        let resp: Value = serde_json::from_str(&line).expect("json-rpc response");
-        assert_eq!(resp["id"], id);
-        let result = &resp["result"];
-        assert_eq!(result["isError"], expect_error, "tool {name}: {resp}");
-        serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).expect("envelope")
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        assert!(self.child.wait().expect("wait mcp").success());
-    }
-}
+#[path = "support/mcp_client.rs"]
+mod mcp_client;
+use mcp_client::McpClient;
 
 fn hex_enc(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

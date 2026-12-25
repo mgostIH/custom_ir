@@ -77,7 +77,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         return Err("--cache requires --index".into());
     }
     let cap = cap.as_deref().map_or(Ok(DEFAULT_OUTPUT), str::parse::<usize>)
-        .map_err(|_| "--max-output-bytes expects a nonnegative byte count")?.min(MAX_OUTPUT);
+        .map_err(|_| "--max-output-bytes expects a positive byte count")?.min(MAX_OUTPUT);
+    if cap == 0 {
+        return Err("--max-output-bytes must be positive".into());
+    }
     let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace_path.is_some())?;
     if trace_base.is_some() && (image.is_set() || index.is_none()) {
         return Err("--trace-base requires index-only startup with --trace".into());

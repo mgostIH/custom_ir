@@ -1,6 +1,30 @@
 use ir_image::ImageBytes;
 use super::*;
 
+fn x86_subregister_hint(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let parent = match lower.as_str() {
+        "eax" | "ax" | "al" | "ah" => "rax",
+        "ebx" | "bx" | "bl" | "bh" => "rbx",
+        "ecx" | "cx" | "cl" | "ch" => "rcx",
+        "edx" | "dx" | "dl" | "dh" => "rdx",
+        "esi" | "si" | "sil" => "rsi",
+        "edi" | "di" | "dil" => "rdi",
+        "ebp" | "bp" | "bpl" => "rbp",
+        "esp" | "sp" | "spl" => "rsp",
+        "r8d" | "r8w" | "r8b" => "r8",
+        "r9d" | "r9w" | "r9b" => "r9",
+        "r10d" | "r10w" | "r10b" => "r10",
+        "r11d" | "r11w" | "r11b" => "r11",
+        "r12d" | "r12w" | "r12b" => "r12",
+        "r13d" | "r13w" | "r13b" => "r13",
+        "r14d" | "r14w" | "r14b" => "r14",
+        "r15d" | "r15w" | "r15b" => "r15",
+        _ => return None,
+    };
+    Some(format!("subregister alias; use full architectural register {parent}"))
+}
+
 pub(crate) struct Guest<'a, 'e> {
     pub(super) image: &'a Image,
     pub(crate) cartridge: Option<gba_image::ExecutableRom<'e, 'a>>,
@@ -26,10 +50,19 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     pub(super) fn register(&self, text: &str) -> Result<RegDesc, String> {
-        (0..=u16::from(u8::MAX))
+        let needle = text.trim_start_matches('$');
+        if let Some(reg) = (0..=u16::from(u8::MAX))
             .filter_map(|id| self.lifter.register(RegId(id)))
-            .find(|r| r.name.trim_start_matches('$').eq_ignore_ascii_case(text.trim_start_matches('$')))
-            .ok_or_else(|| format!("unknown architectural register {text:?}"))
+            .find(|r| r.name.trim_start_matches('$').eq_ignore_ascii_case(needle))
+        {
+            return Ok(reg);
+        }
+        if self.x86()
+            && let Some(hint) = x86_subregister_hint(needle)
+        {
+            return Err(format!("unknown architectural register {text:?} ({hint})"));
+        }
+        Err(format!("unknown architectural register {text:?}"))
     }
 
     pub(super) fn reg_name(&self, id: RegId) -> Result<&'static str, String> {

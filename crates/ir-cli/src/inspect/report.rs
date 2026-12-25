@@ -983,7 +983,11 @@ fn show_module(
         analysis,
         layout: Layout::build(analysis)?,
     };
-    let effects = effects::summarize(report.module.functions, analysis, abi)?;
+    let (effects, effects_err) = match effects::summarize(report.module.functions, analysis, abi) {
+        Ok(map) => (Some(map), None),
+        Err(err) if err.contains("effect summary work budget exceeded") => (None, Some(err)),
+        Err(err) => return Err(err),
+    };
     let io_err = |error: io::Error| error.to_string();
     writeln!(out, "\n=== {label} — L2 module inspection ===").map_err(io_err)?;
     report.graph(out).map_err(io_err)?;
@@ -993,14 +997,20 @@ fn show_module(
             report.function_label(function),
             body.blocks.len()
         ).map_err(io_err)?;
-        input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
+        if let Some(effects) = &effects {
+            input.write_declared_dependencies(out, function, &effects[&function]).map_err(io_err)?;
+        }
         if compare_saturation {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(body.clone(), super::target::rule_packs(target))?;
             writeln!(out, "  ISA + compiler-idiom packs, definition facts only: {} ops",
                 packed.blocks.iter().map(|b| b.insts.len()).sum::<usize>()).map_err(io_err)?;
         }
-        show_effects(out, target, &effects[&function]).map_err(io_err)?;
+        if let Some(effects) = &effects {
+            show_effects(out, target, &effects[&function]).map_err(io_err)?;
+        } else if let Some(err) = &effects_err {
+            writeln!(out, "  effects unavailable: {err}").map_err(io_err)?;
+        }
         report.signature(out, function).map_err(io_err)?;
         report.frame(out, function).map_err(io_err)?;
         report.ranges(out, function).map_err(io_err)?;
@@ -1011,10 +1021,14 @@ fn show_module(
         report.hardware_constants(out).map_err(io_err)?;
     }
     report.immutable_literals(out).map_err(io_err)?;
-    report.globals(out, &globals::aggregate(
-        analysis,
-        report.module.functions,
-        &effects,
-    )).map_err(io_err)?;
+    if let Some(effects) = &effects {
+        report.globals(out, &globals::aggregate(
+            analysis,
+            report.module.functions,
+            effects,
+        )).map_err(io_err)?;
+    } else if let Some(err) = &effects_err {
+        writeln!(out, "Globals unavailable: {err}").map_err(io_err)?;
+    }
     report.shapes(out).map_err(io_err)
 }

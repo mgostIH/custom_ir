@@ -894,6 +894,23 @@ impl<'a> PseudoPlan<'a> {
                 && !abi.callee_saved.contains(&reg) && reg != abi.stack_pointer
                 && scratch(self.input, reg)
             { regs.insert(reg); }
+            // Upper YMM halves (ymm0h..15h) are volatile on both SysV and Win64;
+            // elide constant-zero writes (vzeroupper / scalar VEX.128) when never
+            // read or witnessed before exit/clobber in non-strict pseudo.
+            if self.input.isa == "x86"
+                && let Op::WriteReg(reg, _) = inst.op
+                && (48..=63).contains(&reg.0)
+                && !abi.callee_saved.contains(&reg)
+                && matches!(
+                    inst.args.first(),
+                    Some(Operand::Imm(b))
+                        if b.as_biguint().map_or(
+                            b.low_u64() == 0,
+                            |v| v.iter_u64_digits().all(|d| d == 0)
+                        )
+                )
+                && !observed.is_some_and(|o| o.contains_key(&reg))
+            { regs.insert(reg); }
         }
         regs.extend(abi.program_counter.filter(|_| matches!(self.input.isa, "x86" | "mips")));
         self.elide_writes(regs, omitted, observed);

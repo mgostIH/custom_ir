@@ -222,6 +222,29 @@ impl<'a> Mechanics<'a> {
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
                         { continue; }
+                        // In non-strict mode, omit a constant-zero companion high-half
+                        // return (e.g. vzeroupper / scalar VEX.128 clearing ymm0h) when
+                        // nothing in the function signature witnesses that companion.
+                        if elide
+                            && abi.is_result_companion(reg)
+                            && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
+                            && matches!(
+                                &block.insts[i].args[0],
+                                Operand::Imm(b)
+                                    if b.as_biguint().map_or(
+                                        b.low_u64() == 0,
+                                        |v| v.iter_u64_digits().all(|d| d == 0)
+                                    )
+                            )
+                        {
+                            if block.insts[i + 1..].iter().all(|other| {
+                                !matches!(other.op, Op::ReadReg(r, _) if r == reg)
+                                    && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
+                            }) {
+                                dead[n][i] = true;
+                            }
+                            continue;
+                        }
                         results.push(ReturnValue::Expr(&block.insts[i].args[0]));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)

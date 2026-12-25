@@ -725,6 +725,9 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
         let rest: Vec<String> = iter.map(str::to_owned).collect();
         return crate::compare::run_to(&rest, out);
     }
+    if !matches!(sub, "lemma" | "frame" | "propose") {
+        return Err(format!("unknown proof subcommand {sub:?}; expected lemma, frame, propose, or compare"));
+    }
     let mut input: Option<&str> = None;
     let mut json_mode = false;
     while let Some(flag) = iter.next() {
@@ -751,7 +754,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
         "lemma" => run_lemma(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?,
         "frame" => run_frame(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?,
         "propose" => run_propose(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?,
-        other => return Err(format!("unknown proof subcommand {other:?}; expected lemma, frame, propose, or compare")),
+        _ => unreachable!("subcommand validated above"),
     };
     let code = match value["verdict"].as_str() {
         Some("proved" | "checked") => 0,

@@ -13,13 +13,16 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
+
+#[path = "support/mcp_client.rs"]
+mod mcp_client;
+use mcp_client::McpClient;
 
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -363,60 +366,7 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
             .expect("ws refresh"),
     );
 
-    struct McpClient {
-        child: Child,
-        stdin: ChildStdin,
-        stdout: BufReader<ChildStdout>,
-        next_id: u64,
-    }
-    impl McpClient {
-        fn start(args: &[&str]) -> Self {
-            let mut child = Command::new(CLI)
-                .arg("mcp")
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn mcp");
-            let stdin = child.stdin.take().unwrap();
-            let stdout = BufReader::new(child.stdout.take().unwrap());
-            let mut c = Self { child, stdin, stdout, next_id: 1 };
-            let _ = c.call(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-11-25",
-                    "capabilities": {},
-                    "clientInfo": {"name": "r71-test", "version": "1.0"}
-                }),
-            );
-            c
-        }
-        fn call(&mut self, method: &str, params: Value) -> Value {
-            let id = self.next_id;
-            self.next_id += 1;
-            let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            writeln!(self.stdin, "{req}").expect("write mcp");
-            self.stdin.flush().expect("flush mcp");
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).expect("read mcp");
-            if n == 0 {
-                let mut err = String::new();
-                if let Some(mut se) = self.child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut se, &mut err);
-                }
-                panic!("mcp closed stdout unexpectedly; stderr={err}");
-            }
-            serde_json::from_str(&line).expect("parse mcp json")
-        }
-        fn tool(&mut self, name: &str, arguments: Value) -> Value {
-            self.call("tools/call", json!({"name": name, "arguments": arguments}))
-        }
-        fn finish(mut self) {
-            drop(self.stdin);
-            let _ = self.child.wait();
-        }
-    }
+
 
     let elf_s = elf.to_str().unwrap();
     let idx_s = idx.to_str().unwrap();
@@ -438,14 +388,14 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
         })
         .expect("f file offset");
     let orig_hex = format!("{:02x}", elf_bytes[f_off]);
-    let mut mcp = McpClient::start(&["--elf", elf_s, "--index", idx_s, "--project", ws_s, "--writable-patches"]);
+    let mut mcp = McpClient::start_initialized(CLI, &["--elf", elf_s, "--index", idx_s, "--project", ws_s, "--writable-patches"]);
 
     // Dual target + selector wording.
     for (tool, args) in [
         ("slice_function", json!({"target": "f", "selector": "f", "direction": "backward", "seed": "return"})),
         ("specialize_function", json!({"target": "f", "selector": "f", "regs": {"rdi": 1}})),
     ] {
-        let resp = mcp.tool(tool, args);
+        let resp = mcp.tool_raw(tool, args);
         let msg = resp["error"]["message"].as_str().unwrap_or("");
         assert!(
             msg.contains("pass either 'target' or 'selector', not both"),
@@ -454,7 +404,7 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
     }
 
     // Named patch -> patch_list includes `name`, patch_inspect accepts 8-char `short_id`.
-    let applied = mcp.tool(
+    let applied = mcp.tool_raw(
         "patch_apply_inline",
         json!({
             "name": "r71_nop",
@@ -485,7 +435,7 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
     let short_id = applied_json["short_id"].as_str().unwrap_or(&full_id[..8]).to_owned();
     assert!(short_id.len() >= 8);
 
-    let listed = mcp.tool("patch_list", json!({}));
+    let listed = mcp.tool_raw("patch_list", json!({}));
     let list_json = parse_tool_json(&listed);
     let named_entry = list_json["revisions"]
         .as_array()
@@ -495,19 +445,19 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
         .expect("applied revision in patch_list");
     assert_eq!(named_entry["name"].as_str(), Some("r71_nop"), "patch_list must include name: {list_json}");
 
-    let inspected = mcp.tool("patch_inspect", json!({"revision_id": short_id}));
+    let inspected = mcp.tool_raw("patch_inspect", json!({"revision_id": short_id}));
     assert_ne!(inspected["result"]["isError"], json!(true), "patch_inspect must accept short_id: {inspected}");
     mcp.finish();
 
     // runtime_session_start at --max-output-bytes 256: inner & outer `truncated` must agree!
-    let mut mcp_small = McpClient::start(&[
+    let mut mcp_small = McpClient::start_initialized(CLI, &[
         "--elf",
         elf_s,
         "--allow-live-runtime",
         "--max-output-bytes",
         "256",
     ]);
-    let started = mcp_small.tool("runtime_session_start", json!({}));
+    let started = mcp_small.tool_raw("runtime_session_start", json!({}));
     assert_ne!(started["result"]["isError"], json!(true), "runtime_session_start failed: {started}");
     let env_text = started["result"]["content"][0]["text"].as_str().expect("env text");
     let env: Value = serde_json::from_str(env_text).expect("env json");

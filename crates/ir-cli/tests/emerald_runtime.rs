@@ -5,12 +5,10 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::OnceLock,
-    thread,
-    time::{Duration, Instant},
 };
 
 use arch_common::MachineTarget;
@@ -46,64 +44,9 @@ impl Drop for ChildGuard {
     }
 }
 
-struct McpClient {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
-    finished: bool,
-}
-impl McpClient {
-    fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-            .arg("mcp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn custom-ir mcp");
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().expect("stdout"));
-        Self { child, input, output, finished: false }
-    }
-    fn tool(&mut self, name: &str, arguments: Value, expect_err: bool) -> Value {
-        let msg = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
-        let input = self.input.as_mut().expect("stdin");
-        writeln!(input, "{msg}").expect("write");
-        input.flush().expect("flush");
-        let mut line = String::new();
-        assert_ne!(self.output.read_line(&mut line).expect("read"), 0, "unexpected EOF");
-        let resp: Value = serde_json::from_str(&line).expect("json-rpc");
-        assert_eq!(resp["result"]["isError"], expect_err, "{name}: {resp}");
-        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("payload")
-    }
-    fn finish(mut self) {
-        self.finished = true;
-        drop(self.input.take());
-        let status = self.child.wait().expect("wait mcp");
-        assert!(status.success(), "mcp exited with {status}");
-    }
-}
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        if !self.finished {
-            drop(self.input.take());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
+#[path = "support/mcp_client.rs"]
+mod mcp_client;
+use mcp_client::McpClient;
 
 fn require_live() -> bool {
     std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")

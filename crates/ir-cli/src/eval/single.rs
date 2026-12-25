@@ -239,31 +239,42 @@ fn apply_registers(
     used: &mut BTreeSet<RegId>,
 ) -> Result<(), String> {
     let mut rflags_seen = false;
+    let mut rflags_entry: Option<&Literal> = None;
+    let mut deferred_flags: Vec<(RegDesc, &Literal)> = Vec::new();
     for (name, value) in &opts.regs {
         if guest.x86() && name.eq_ignore_ascii_case("rflags") {
             if rflags_seen {
                 return Err("duplicate --reg rflags".into());
             }
             rflags_seen = true;
-            let flags = match value {
-                Literal::Text(text) => Bits::parse(ir_core::ast::Width::B64, text)?.low_u64(),
-                Literal::Number(word) => *word,
+            rflags_entry = Some(value);
+            continue;
+        }
+        if guest.x86()
+            && let Some(idx) = parse_ymm_index(name)
+        {
+            let lo = guest.register(&format!("xmm{idx}"))?;
+            let hi = guest.register(&format!("ymm{idx}h"))?;
+            bind(cfg, used, lo)?;
+            bind(cfg, used, hi)?;
+            let width = ir_core::ast::Width::new(256).expect("256-bit ymm");
+            let bits = match value {
+                Literal::Text(text) => Bits::parse(width, text)?,
+                Literal::Number(word) => Bits::from_u64(width, *word),
             };
-            if (flags & !0x0cd5) != 0x0202 {
-                return Err(format!(
-                    "unsupported RFLAGS value {flags:#x}: expected (flags & !0x0cd5) == 0x0202 (only CF/PF/AF/ZF/SF/DF/OF may vary; reserved bit 1 and IF=0x200 must match)"
-                ));
-            }
-            for (flag_id, bit) in arch_common::registers::x86::FLAGS {
-                if !used.insert(flag_id) {
-                    let flag_name = guest.reg_name(flag_id)?;
-                    return Err(format!("--reg rflags conflicts with explicit --reg {flag_name}"));
-                }
-                cfg.initial_regs.insert(flag_id, Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1));
-            }
+            let bytes = bits.to_le_bytes();
+            let half = ir_core::ast::Width::new(128).expect("128-bit xmm/ymm half");
+            let lo_bits = Bits::from_le_bytes(half, &bytes[..16]);
+            let hi_bits = Bits::from_le_bytes(half, &bytes[16..32]);
+            cfg.initial_regs.insert(lo.id, lo_bits);
+            cfg.initial_regs.insert(hi.id, hi_bits);
             continue;
         }
         let reg = guest.register(name)?;
+        if guest.x86() && arch_common::registers::x86::FLAGS.iter().any(|&(id, _)| id == reg.id) {
+            deferred_flags.push((reg, value));
+            continue;
+        }
         bind(cfg, used, reg)?;
         let bits = match value {
             Literal::Text(text) => Bits::parse(reg.width, text)?,
@@ -271,7 +282,47 @@ fn apply_registers(
         };
         cfg.initial_regs.insert(reg.id, bits);
     }
+    if let Some(value) = rflags_entry {
+        if let Some((flag_reg, _)) = deferred_flags.first() {
+            return Err(format!("--reg rflags conflicts with explicit --reg {}", flag_reg.name));
+        }
+        let flags = match value {
+            Literal::Text(text) => Bits::parse(ir_core::ast::Width::B64, text)?.low_u64(),
+            Literal::Number(word) => *word,
+        };
+        if (flags & !0x0cd5) != 0x0202 {
+            return Err(format!(
+                "unsupported RFLAGS value {flags:#x}: expected (flags & !0x0cd5) == 0x0202 (only CF/PF/AF/ZF/SF/DF/OF may vary; reserved bit 1 and IF=0x200 must match)"
+            ));
+        }
+        for (flag_id, bit) in arch_common::registers::x86::FLAGS {
+            if !used.insert(flag_id) {
+                let flag_name = guest.reg_name(flag_id)?;
+                return Err(format!("--reg rflags conflicts with explicit --reg {flag_name}"));
+            }
+            cfg.initial_regs.insert(flag_id, Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1));
+        }
+    } else {
+        for (reg, value) in deferred_flags {
+            bind(cfg, used, reg)?;
+            let bits = match value {
+                Literal::Text(text) => Bits::parse(reg.width, text)?,
+                Literal::Number(word) => number(reg, *word)?,
+            };
+            cfg.initial_regs.insert(reg.id, bits);
+        }
+    }
     Ok(())
+}
+
+fn parse_ymm_index(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("ymm")?;
+    if rest.is_empty() || rest.ends_with('h') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u8 = rest.parse().ok()?;
+    (idx < 16).then_some(idx)
 }
 
 fn configure_control(

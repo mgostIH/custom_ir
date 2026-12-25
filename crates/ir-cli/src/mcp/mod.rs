@@ -402,14 +402,19 @@ fn normalize_options(options: Options, arguments: &mut Value) -> Result<(), Inva
             if let Some(value) = fields.remove(key) { args.insert(key.into(), value); }
         }
         for (key, value) in fields {
-            if options.insert(key, value).is_some() { return Err(invalid("duplicate comparison option")); }
+            if options.insert(key.clone(), value).is_some() {
+                return Err(invalid(format!("duplicate comparison option {key:?}")));
+            }
         }
         args.insert("options".into(), Value::Object(options));
     } else if options == Options::Grouped && let Some(options) = args.remove("options") {
         let Value::Object(fields) = options else { return Err(invalid("options must be an object")); };
         for (key, value) in fields {
-            if !option_field(&key) || args.insert(key, value).is_some() {
-                return Err(invalid("invalid or duplicate option"));
+            if !option_field(&key) {
+                return Err(invalid(format!("invalid grouped option {key:?}")));
+            }
+            if args.insert(key.clone(), value).is_some() {
+                return Err(invalid(format!("duplicate option {key:?}")));
             }
         }
     }

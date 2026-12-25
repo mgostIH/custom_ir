@@ -137,6 +137,7 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(proof_lemma, proof::proof_lemma).metadata(Metadata::None),
         tool!(proof_propose, proof::proof_propose).metadata(Metadata::None),
         tool!(proof_compare, proof::proof_compare).requires(&[RequiresTarget]).metadata(Metadata::None),
+        tool!(export_lean, proof::export_lean).requires(&[RequiresTarget]).metadata(Metadata::None),
         tool!(index_stats, query::index_stats).requires(&[RequiresIndex]).metadata(Metadata::Full),
         tool!(trace_audit, audit::trace_audit).requires(&[RequiresIndex]),
         tool!(trace_diff, audit::trace_diff),

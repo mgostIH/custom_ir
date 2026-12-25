@@ -856,7 +856,11 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
         return run(sources, o, out);
     }
     let [mut l, mut r] = inputs;
-    let any_ax = o.left_axioms.is_some() || o.right_axioms.is_some() || o.axioms.is_some();
+    let any_ax = o.left_axioms.is_some()
+        || o.right_axioms.is_some()
+        || o.axioms.is_some()
+        || !o.ram.is_empty()
+        || !o.init_reg.is_empty();
     l.keep_raw = any_ax;
     r.keep_raw = any_ax;
     run([l.load()?, r.load()?], o, out)
@@ -896,7 +900,10 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     let x86_machine = matches!(sources, [Source::Machine(..), Source::Machine(..)])
         || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if matches!(b.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))));
     if (o.canonical_inputs || o.assume_default_mxcsr)
-        && (property.is_some() || left_ax.is_some() || right_ax.is_some() || !x86_machine)
+        && (property.is_some()
+            || ((left_ax.is_some() || right_ax.is_some()) && !o.assume_default_mxcsr)
+            || (o.canonical_inputs && (left_ax.is_some() || right_ax.is_some()))
+            || !x86_machine)
     {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
     }
@@ -907,14 +914,16 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     }) {
         return Err("receipt packages require exception-inclusive comparison".into());
     }
-    if o.check_callee_saved && (left_ax.is_some() || right_ax.is_some()) {
-        return Err("--check-callee-saved is not supported with --axioms".into());
+    if o.check_callee_saved && (left_ax.is_some() || right_ax.is_some() || !o.ram.is_empty() || !o.init_reg.is_empty()) {
+        return Err("--check-callee-saved is not supported with --axioms/--ram/--init-reg".into());
     }
+    let has_axioms = left_ax.is_some() || right_ax.is_some();
+    let has_pinned_ram = !o.ram.is_empty() || !o.init_reg.is_empty();
     let comparison = if !matched {
         claim::Comparison::new(claim::CompareVerdict::Unknown, unknown("contract", "subject kind, ABI or signature mismatch"))
     } else if let Some((kind, expression)) = property {
         property_report(sources, kind, expression)
-    } else if left_ax.is_some() || right_ax.is_some() {
+    } else if has_axioms || has_pinned_ram {
         compare_with_axioms_cli(sources, &o, left_ax, right_ax)?
     } else {
         behavioral(sources, &o)?
@@ -992,20 +1001,25 @@ fn compare_with_axioms_cli(
     left_ax: Option<&str>,
     right_ax: Option<&str>,
 ) -> Result<claim::Comparison, String> {
-    use ir_core::ast::{Bits, Width};
+    use ir_core::ast::{Bits, Endian, Width};
     use ir_sat::spec::{
-        BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, Output, Region, RegionKind, WordInit,
+        BinaryExit, Bus, Byte, Contract as SpecContract, ExactLimits, MemoryWord,
+        Output, Region, RegionKind, WordInit,
+        axioms::{AxiomVerdict, compare_with_axioms},
     };
-    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>);
+    let has_axioms = left_ax.is_some() || right_ax.is_some();
+    let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
+    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>, ir_sat::receipt::Program);
     let [left_src, right_src] = sources;
+    let mxcsr = !has_axioms && o.assume_default_mxcsr;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, _, raw_opt) = src else {
-            return Err("--axioms in compare requires x86-64 ELF64 sides".into());
+            return Err(format!("{mode_label} in compare requires x86-64 ELF64 sides"));
         };
         let ImageBytes::Elf(elf_img) = img.bytes() else {
-            return Err("--axioms in compare currently requires x86-64 ELF64 sides".into());
+            return Err(format!("{mode_label} in compare currently requires x86-64 ELF64 sides"));
         };
-        let raw = raw_opt.ok_or("missing ELF64 image bytes for axiom binding")?;
+        let raw = raw_opt.ok_or("missing ELF64 image bytes for comparison binding")?;
         let ro: Vec<(u64, Vec<u8>)> = img.numeric().into_spans()
             .into_iter()
             .filter(|&(base, bytes)| !bytes.is_empty() && bytes.len() <= 65536 && base.checked_add(bytes.len() as u64 - 1).is_some())
@@ -1015,18 +1029,18 @@ fn compare_with_axioms_cli(
             Target::Symbol(name) => crate::inspect::executable::elf_symbol(elf_img, &name)?,
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
         };
-        let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, false, 4096);
+        let lift = |pc| crate::verify::x86_program(elf_img, &raw, pc, mxcsr, 4096);
+        let root_prog = lift(at).map_err(|e| e.to_string())?;
         let plan = if let Some(p) = ax_path {
-            let root_prog = lift(at).map_err(|e| e.to_string())?;
             Some(crate::proof::load_site_axioms(Path::new(p), &root_prog, elf_img, lift)?.0)
         } else {
             None
         };
         let program = claim::AxiomSubject::elf(img.into_admitted(), raw, at)?;
-        Ok((program, plan, ro))
+        Ok((program, plan, ro, root_prog))
     };
-    let (l_prog, l_plan, l_ro) = load_side(left_src, left_ax)?;
-    let (r_prog, r_plan, r_ro) = load_side(right_src, right_ax)?;
+    let (l_prog, l_plan, l_ro, l_mxcsr_prog) = load_side(left_src, left_ax)?;
+    let (r_prog, r_plan, r_ro, r_mxcsr_prog) = load_side(right_src, right_ax)?;
     let abi = &arch_common::abi::SYSV;
     let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
     let mut registers = std::collections::BTreeMap::new();
@@ -1036,23 +1050,30 @@ fn compare_with_axioms_cli(
             registers.insert(*r, WordInit::Full(w));
         }
     }
-    if !matches!(o.observe.as_deref(), None | Some("return")) {
+    let observe_mode = o.observe.as_deref().unwrap_or("return");
+    if has_axioms && observe_mode != "return" {
         return Err("--axioms in compare currently supports --observe return only".into());
     }
+    if !matches!(observe_mode, "return" | "ram") {
+        return Err(format!("{mode_label} in compare supports --observe return or ram, got {observe_mode:?}"));
+    }
     if !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() {
-        return Err("--axioms in compare does not support --zero-extend or --left-table/--right-table yet".into());
+        return Err(format!("{mode_label} in compare does not support --zero-extend or --left-table/--right-table yet"));
     }
     if o.check_callee_saved {
-        return Err("--check-callee-saved is not supported with --axioms".into());
+        return Err(format!("--check-callee-saved is not supported with {mode_label}"));
     }
-    let limits = ExactLimits { max_blocks: o.max_blocks.unwrap_or(64), ..ExactLimits::default() };
+    let limits = ExactLimits {
+        max_blocks: o.max_blocks.unwrap_or(if has_axioms { 64 } else { ExactLimits::default().max_blocks }),
+        ..ExactLimits::default()
+    };
     let stack_base = 0x7000_0000_u64;
     let (raw_stack_size, align_check) = if let Some(spec) = o.private_stack.as_deref() {
         let mut parts = spec.split(':');
         let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
         let sp = check::register(sp_name, Some(lifter))?;
         if sp != arch_common::registers::x86::RSP {
-            return Err("--axioms in compare currently requires rsp as the --private-stack register".into());
+            return Err(format!("{mode_label} in compare currently requires rsp as the --private-stack register"));
         }
         let bytes = parts.next().and_then(|v| v.parse::<usize>().ok()).ok_or("invalid --private-stack frame size")?;
         let align = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("invalid --private-stack alignment")?;
@@ -1066,47 +1087,48 @@ fn compare_with_axioms_cli(
         if !align.is_power_of_two() || residue >= align {
             return Err("invalid --private-stack alignment or residue".into());
         }
-        // The fixed SysV layout places entry_rsp at `8 mod 16`; reject incompatible requests.
         if (align < 16 && (8 % align) != residue) || (align >= 16 && (residue & 15) != 8) {
-            return Err("--axioms in compare uses SysV entry_rsp % 16 == 8; incompatible --private-stack congruence".into());
+            return Err(format!("{mode_label} in compare uses SysV entry_rsp % 16 == 8; incompatible --private-stack congruence"));
         }
         (bytes, Some((align, residue)))
     } else {
         (256, None)
     };
     if raw_stack_size < 16 {
-        return Err("--axioms stack size must be at least 16 bytes".into());
+        return Err(format!("{mode_label} stack size must be at least 16 bytes"));
     }
-    // Round up to a multiple of 16 so `sp_entry = stack_base + stack_size - 8`
-    // always satisfies SysV x86-64 `entry_rsp % 16 == 8`.
     let stack_size = raw_stack_size
         .checked_next_multiple_of(16)
-        .ok_or("--axioms --private-stack size overflows")?;
+        .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
     if stack_size > limits.max_bytes {
         return Err(format!(
-            "--axioms stack size {stack_size} exceeds mapped byte limit {}",
+            "{mode_label} stack size {stack_size} exceeds mapped byte limit {}",
             limits.max_bytes
         ));
     }
     let stack_end = stack_base
         .checked_add(stack_size as u64)
-        .ok_or("--axioms stack address overflows")?;
+        .ok_or_else(|| format!("{mode_label} stack address overflows"))?;
     let sp_entry = stack_end
         .checked_sub(8)
-        .ok_or("--axioms stack entry pointer underflows")?;
+        .ok_or_else(|| format!("{mode_label} stack entry pointer underflows"))?;
     if let Some((align, residue)) = align_check
         && (sp_entry % align) != residue
     {
-        return Err("--axioms in compare uses fixed stack_base + stack_size - 8; incompatible --private-stack congruence".into());
+        return Err(format!("{mode_label} in compare uses fixed stack_base + stack_size - 8; incompatible --private-stack congruence"));
     }
-    // Must be a valid 48-bit canonical address (bit 47 == 0).
     let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+    let mut init_reg_records = Vec::with_capacity(o.init_reg.len());
+    let mut seen_init_regs = BTreeSet::new();
     for spec in &o.init_reg {
         let (name, val_str) = spec.split_once(':').ok_or("expected REG:HEX for --init-reg")?;
         let reg = check::register(name, Some(lifter))?;
         if reg == arch_common::registers::x86::RSP {
-            return Err("--init-reg cannot override rsp under --axioms (return token is bound to entry rsp)".into());
+            return Err(format!("--init-reg cannot override rsp under {mode_label} (return token is bound to entry rsp)"));
+        }
+        if !seen_init_regs.insert(reg) {
+            return Err(format!("duplicate --init-reg for {name}"));
         }
         let w = lifter.register(reg).ok_or_else(|| format!("unknown register width for {name}"))?.width;
         if w.bits() > 64 {
@@ -1119,6 +1141,7 @@ fn compare_with_axioms_cli(
             return Err(format!("--init-reg {name} value {val:#x} exceeds {w} bits"));
         }
         registers.insert(reg, WordInit::Fixed(Bits::from_u64(w, val)));
+        init_reg_records.push(json!({"reg": name, "value": format!("{val:#x}")}));
     }
     let canonical_half = |lo: u64, hi: u64| {
         const LOW_MAX: u64 = 0x0000_7fff_ffff_ffff;
@@ -1127,6 +1150,7 @@ fn compare_with_axioms_cli(
     };
     let mut total_mapped_bytes = stack_size;
     let mut parsed_ram = Vec::with_capacity(o.ram.len());
+    let stack_last = stack_end - 1;
     for spec in &o.ram {
         let (addr_str, len_str) = spec.split_once(':').ok_or("expected ADDR:BYTES for --ram")?;
         let hex = addr_str.strip_prefix("0x").or_else(|| addr_str.strip_prefix("0X")).unwrap_or(addr_str);
@@ -1138,23 +1162,27 @@ fn compare_with_axioms_cli(
         let next_total = total_mapped_bytes
             .checked_add(len)
             .filter(|&sum| sum <= limits.max_bytes)
-            .ok_or_else(|| format!("--axioms mapped bytes exceed limit {}", limits.max_bytes))?;
+            .ok_or_else(|| format!("{mode_label} mapped bytes exceed limit {}", limits.max_bytes))?;
         let end = base.checked_add(len as u64 - 1).ok_or_else(|| format!("--ram region {spec} wraps"))?;
         if !canonical_half(base, end) {
             return Err(format!("--ram region {spec} crosses or lies in the noncanonical 48-bit hole"));
         }
+        if base <= stack_last && stack_base <= end {
+            return Err(format!("--ram region {spec} overlaps private stack {stack_base:#x}..={stack_last:#x}"));
+        }
         total_mapped_bytes = next_total;
         parsed_ram.push((base, len));
+    }
+    if observe_mode == "ram" && parsed_ram.is_empty() {
+        return Err("--observe ram with --init-reg requires at least one --ram ADDR:BYTES span".into());
     }
     let mut stack_bytes = vec![Byte::ANY; stack_size];
     stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
     let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
-    for (base, len) in parsed_ram {
-        regions.push(Region::absolute(base, vec![Byte::ANY; len], RegionKind::ObservedRam)?);
+    let ram_kind = if has_axioms { RegionKind::ObservedRam } else { RegionKind::Ram };
+    for &(base, len) in &parsed_ram {
+        regions.push(Region::absolute(base, vec![Byte::ANY; len], ram_kind)?);
     }
-    // Map matching immutable read-only spans individually within both the
-    // dedicated auto-RO ceiling and remaining `limits.max_bytes`, using
-    // inclusive endpoints to avoid overflow at `u64::MAX`.
     const MAX_AUTO_RO_BYTES: usize = 32_768;
     let auto_ro_budget = MAX_AUTO_RO_BYTES.min(limits.max_bytes.saturating_sub(total_mapped_bytes));
     let mut auto_ro_used = 0usize;
@@ -1181,10 +1209,25 @@ fn compare_with_axioms_cli(
     for name in &o.registers {
         obs_regs.insert(check::register(name, Some(lifter))?);
     }
-    if obs_regs.is_empty() {
+    if obs_regs.is_empty() && observe_mode == "return" {
         obs_regs.extend(abi.results.first().copied());
     }
-    let outputs = obs_regs.into_iter().map(|r| (Output::Register(r), Output::Register(r))).collect();
+    let mut outputs: Vec<(Output, Output)> = obs_regs
+        .into_iter()
+        .map(|r| (Output::Register(r), Output::Register(r)))
+        .collect();
+    if observe_mode == "ram" {
+        for &(base, len) in &parsed_ram {
+            let mut off = 0usize;
+            while off < len {
+                let rem = len - off;
+                let (w, step) = if rem >= 8 { (Width::B64, 8) } else { (Width::B8, 1) };
+                let word = MemoryWord::absolute(base + off as u64, w, Endian::Little)?;
+                outputs.push((Output::Memory(word), Output::Memory(word)));
+                off += step;
+            }
+        }
+    }
     let contract = SpecContract {
         registers,
         regions,
@@ -1196,7 +1239,92 @@ fn compare_with_axioms_cli(
         symbolic_undefined_flags: true,
         ..SpecContract::default()
     };
-    claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits)
+    if has_axioms {
+        return claim::compare_axioms(&l_prog, &r_prog, &contract, r_plan, limits);
+    }
+    let ram_records: Vec<Value> = parsed_ram
+        .iter()
+        .map(|&(base, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
+        .collect();
+    let mut premises = vec![
+        format!("private_stack: {stack_base:#x}..={stack_last:#x} (entry rsp={sp_entry:#x})"),
+    ];
+    if mxcsr {
+        premises.push("assume_default_mxcsr".to_owned());
+    }
+    for r in &init_reg_records {
+        premises.push(format!("init_reg: {}={}", r["reg"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or("")));
+    }
+    for &(base, len) in &parsed_ram {
+        premises.push(format!("ram: {base:#x}:{len}"));
+    }
+    let contract_json = json!({
+        "scope": "machine_pinned_ram",
+        "observe": observe_mode,
+        "ram_spans": ram_records,
+        "init_regs": init_reg_records,
+        "private_stack": {"base": format!("{stack_base:#x}"), "bytes": stack_size, "entry_rsp": format!("{sp_entry:#x}")},
+        "assume_default_mxcsr": mxcsr,
+        "premises": premises,
+        "limits": {"blocks": limits.max_blocks, "bytes": limits.max_bytes},
+    });
+    match compare_with_axioms(
+        l_mxcsr_prog.original().function(),
+        r_mxcsr_prog.original().function(),
+        &contract,
+        None,
+        limits,
+    )? {
+        AxiomVerdict::ProvedConditional { certificate, .. } => Ok(claim::Comparison::new(
+            claim::CompareVerdict::Equivalent,
+            json!({
+                "verdict": "Equivalent",
+                "trust": "Conditional",
+                "status": "conditional",
+                "scope": "machine_pinned_ram",
+                "premises": premises,
+                "contract": contract_json,
+                "certificate": format!("{certificate:?}"),
+            }),
+        )),
+        AxiomVerdict::ReplayedCounterexample(cex) => Ok(claim::Comparison::new(
+            claim::CompareVerdict::Divergent,
+            json!({
+                "verdict": "Divergent",
+                "status": "witnessed",
+                "scope": "original_body_replay",
+                "witness_provenance": "ReplayedOriginalBodies",
+                "failure_kind": "ReplayedCounterexample",
+                "binary_outputs": format!("{:?}", cex.binary_outputs),
+                "spec_outputs": format!("{:?}", cex.spec_outputs),
+                "contract": contract_json,
+            }),
+        )),
+        AxiomVerdict::AbstractCountermodel {
+            reasons,
+            assignments,
+            dispatched_target,
+        } => Ok(claim::Comparison::new(
+            claim::CompareVerdict::Unknown,
+            json!({
+                "verdict": "Unknown",
+                "status": "unknown",
+                "scope": "machine_pinned_ram",
+                "witness_provenance": "Abstract",
+                "failure_kind": "AbstractCountermodel",
+                "reasons": reasons.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>(),
+                "assignments": assignments.into_iter().map(|(k, v)| {
+                    let text = match v.as_biguint() {
+                        Some(u) => format!("0x{u:x}"),
+                        None => format!("{:#x}", v.low_u64()),
+                    };
+                    (k, json!(text))
+                }).collect::<serde_json::Map<_, _>>(),
+                "dispatched_target": dispatched_target.map(|t| format!("{:#x}", t.pc)),
+                "contract": contract_json,
+            }),
+        )),
+    }
 }
 
 fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Comparison, String> {
@@ -1272,11 +1400,26 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
                 let proof = describe(proof);
                 (claim::CompareVerdict::Equivalent, json!({"verdict":"Equivalent","proof":proof}))
             }
-            Verdict::Divergent(w) => (
-                claim::CompareVerdict::Divergent,
-                divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter })),
-            ),
-            Verdict::Unknown { kind, reason } => (claim::CompareVerdict::Unknown, unknown(kind, &reason)),
+            Verdict::Divergent(w) => {
+                let mut report = divergence(&w, abi.map(|a| if a == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter }));
+                if c.canonical_stack && !c.canonical_48 {
+                    let has_trap = matches!(w.replay.left.exit, RamExit::Trap(_))
+                        || matches!(w.replay.right.exit, RamExit::Trap(_))
+                        || w.replay.left.events.iter().any(|(k, _)| format!("{k:?}").contains("Trap"))
+                        || w.replay.right.events.iter().any(|(k, _)| format!("{k:?}").contains("Trap"));
+                    if has_trap {
+                        report["hint"] = "default x86-64 comparison is exception-inclusive (non-canonical rsp and undefined-flag traps retained); pass --canonical-inputs to compare under canonical inputs".into();
+                    }
+                }
+                (claim::CompareVerdict::Divergent, report)
+            }
+            Verdict::Unknown { kind, reason } => {
+                let mut report = unknown(kind, &reason);
+                if reason.contains("synthetic lift exit") {
+                    report["hint"] = "inspect the reported PC with `custom-ir disasm --address 0xPC`; if an SSE/AVX instruction requires default MXCSR controls, pass --assume-default-mxcsr".into();
+                }
+                (claim::CompareVerdict::Unknown, report)
+            }
     };
     report["subjects"] = subjects.into();
     report["contract"] = json!({

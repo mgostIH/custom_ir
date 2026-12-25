@@ -80,6 +80,8 @@ pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'
         #[serde(default)]
         addr: Option<ImageAddress>,
         #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default)]
         context: Option<u32>,
         #[serde(default)]
         before: Option<usize>,
@@ -95,28 +97,8 @@ pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'
     let rev_id = super::patch::peel_revision_id(&mut arguments)?;
     let ToolContext { active, out, bound, spec, revisions, index_metadata, patch_meta, .. } = context;
     let r: Request = parse(arguments)?;
-    let (pc, parsed_ctx) = match (r.address, r.addr) {
-        (Some(ImageAddress::Hex(ref s)), None) | (None, Some(ImageAddress::Hex(ref s))) => {
-            let sel = ir_index::overlay::PcSelector::parse(s)
-                .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
-            (sel.pc, sel.context)
-        }
-        (Some(ImageAddress::Hex(ref s)), Some(ImageAddress::Hex(ref t))) => {
-            let sa = ir_index::overlay::PcSelector::parse(s)
-                .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
-            let sb = ir_index::overlay::PcSelector::parse(t)
-                .ok_or_else(|| invalid(format!("invalid address selector {t:?}; expected 0xPC[/ctxN]")))?;
-            if sa != sb {
-                return Err(invalid("conflicting 'address' and 'addr' arguments"));
-            }
-            (sa.pc, sa.context)
-        }
-        (a, b) => (resolve_addr_alias(a, b)?, None),
-    };
-    if let (Some(c1), Some(c2)) = (parsed_ctx, r.context)
-        && c1 != c2
-    {
-        return Err(invalid("conflicting context in address selector and context field"));
+    if r.symbol.is_some() && (r.address.is_some() || r.addr.is_some()) {
+        return Err(invalid("symbol is mutually exclusive with address/addr"));
     }
     let base_image = match spec.target(bound.map(|b| b.image)) {
         Ok(img) => img,
@@ -135,6 +117,37 @@ pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'
     } else {
         base_image
     };
+    let (pc, parsed_ctx) = if let Some(sym) = r.symbol.as_deref() {
+        let sel = match crate::disasm::resolve_disasm_symbol(image, sym) {
+            Ok(s) => s,
+            Err(msg) => return Ok(Err(msg)),
+        };
+        (sel.pc, sel.context)
+    } else {
+        match (r.address, r.addr) {
+            (Some(ImageAddress::Hex(ref s)), None) | (None, Some(ImageAddress::Hex(ref s))) => {
+                let sel = ir_index::overlay::PcSelector::parse(s)
+                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+                (sel.pc, sel.context)
+            }
+            (Some(ImageAddress::Hex(ref s)), Some(ImageAddress::Hex(ref t))) => {
+                let sa = ir_index::overlay::PcSelector::parse(s)
+                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+                let sb = ir_index::overlay::PcSelector::parse(t)
+                    .ok_or_else(|| invalid(format!("invalid address selector {t:?}; expected 0xPC[/ctxN]")))?;
+                if sa != sb {
+                    return Err(invalid("conflicting 'address' and 'addr' arguments"));
+                }
+                (sa.pc, sa.context)
+            }
+            (a, b) => (resolve_addr_alias(a, b)?, None),
+        }
+    };
+    if let (Some(c1), Some(c2)) = (parsed_ctx, r.context)
+        && c1 != c2
+    {
+        return Err(invalid("conflicting context in address/symbol selector and context field"));
+    }
     let req = crate::disasm::DisasmRequest {
         selector: ir_index::overlay::PcSelector {
             pc,

@@ -163,6 +163,8 @@ pub struct Executable {
     pub guard_dispatch: Option<u64>,
     /// Structural header/directory/relocation spans (guest VAs) refused by `ImageRevision` patching.
     structural_spans: Vec<(u64, u64, &'static str)>,
+    /// Merged, sorted `[lo, hi)` byte spans written by `clone_with_patches` (empty when unpatched).
+    patch_spans: Vec<(u64, u64)>,
 }
 
 
@@ -207,6 +209,7 @@ impl Executable {
             decoded_code: Default::default(),
             initial_data: Vec::new(),
             structural_spans: Vec::new(),
+            patch_spans: Vec::new(),
         };
         let mut dirs = [None; 16];
         let mut directory_spans = BTreeMap::new();
@@ -392,12 +395,56 @@ impl Executable {
             || self.decode_scoped(root, address, lifter), crate::reject_unverified)
     }
 
+    fn patched_limit(&self, frag_start: Rva, frag_end: Rva, addr: u64) -> u64 {
+        let base_start = at(self.base, frag_start).pc;
+        let base_end = at(self.base, frag_end).pc;
+        if self.patch_spans.is_empty() {
+            return base_end;
+        }
+        let mut end = base_end;
+        for &(lo, hi) in &self.patch_spans {
+            if lo >= base_start && lo < end && hi > end {
+                end = hi;
+            }
+        }
+        if end == base_end {
+            return base_end;
+        }
+        let Some(code_limit) = self.code_end(addr) else {
+            return base_end;
+        };
+        let next_frag = self.ranges.range(frag_end..).next().map(|(&start, _)| at(self.base, start).pc);
+        let limit = next_frag.map_or(code_limit, |next| code_limit.min(next));
+        end.min(limit).max(base_end)
+    }
+
     pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
         let owner = va_to_rva(self.base, VAddr(root.pc)).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
         let rva = va_to_rva(self.base, VAddr(address.pc));
         let range = rva.and_then(|rva| self.function_range(rva));
         match (owner, range) {
-            (Some(owner), Some((end, actual))) if owner == actual => self.decode(address, Some(at(self.base, end).pc), lifter),
+            (Some(owner), Some((end, actual))) if owner == actual => {
+                let frag_start = rva
+                    .and_then(|r| self.ranges.range(..=r).next_back().map(|(&s, _)| s))
+                    .unwrap_or(Rva(0));
+                let limit = self.patched_limit(frag_start, end, address.pc);
+                self.decode(address, Some(limit), lifter)
+            }
+            (Some(owner), None) if !self.patch_spans.is_empty() => {
+                let Some(addr_rva) = rva else { return Ok(None); };
+                let Some((&frag_start, &(frag_end, frag_owner))) = self.ranges.range(..=addr_rva).next_back() else {
+                    return Ok(None);
+                };
+                if frag_owner != owner {
+                    return Ok(None);
+                }
+                let limit = self.patched_limit(frag_start, frag_end, at(self.base, frag_start).pc);
+                if address.pc < limit {
+                    self.decode(address, Some(limit), lifter)
+                } else {
+                    Ok(None)
+                }
+            }
             // A leaf not represented in pdata must not swallow a known body.
             (None, None) => {
                 let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
@@ -569,12 +616,25 @@ impl Executable {
 
     pub(crate) fn clone_with_patches(&self, edits: &[(u64, &[u8])], effective_digest: String) -> Self {
         let mut sections = self.sections.clone();
+        let mut raw_spans: Vec<(u64, u64)> = Vec::with_capacity(edits.len());
         for &(addr, bytes) in edits {
             let rva = va_to_rva(self.base, VAddr(addr)).expect("validated PE patch edit RVA");
             let idx = sections.partition_point(|s| s.start <= rva) - 1;
             let section = &mut sections[idx];
             let off = (rva - section.start) as usize;
             section.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            if !bytes.is_empty() {
+                raw_spans.push((addr, addr.saturating_add(bytes.len() as u64)));
+            }
+        }
+        raw_spans.sort_unstable();
+        let mut patch_spans: Vec<(u64, u64)> = Vec::with_capacity(raw_spans.len());
+        for (lo, hi) in raw_spans {
+            if let Some(last) = patch_spans.last_mut().filter(|last| lo <= last.1) {
+                last.1 = last.1.max(hi);
+            } else {
+                patch_spans.push((lo, hi));
+            }
         }
         Self {
             digest: effective_digest,
@@ -600,6 +660,7 @@ impl Executable {
             config_slots: self.config_slots,
             guard_dispatch: self.guard_dispatch,
             structural_spans: self.structural_spans.clone(),
+            patch_spans,
         }
     }
 

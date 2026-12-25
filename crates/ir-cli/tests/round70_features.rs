@@ -217,7 +217,7 @@ fn around_pc_folded_fallback_and_standalone_limit_blocks() {
     let lim = run_cli(&["inspect", "--elf", elf_s, "--entry", "0x401000", "--format", "pseudo", "--limit-blocks", "1"]);
     assert!(lim.status.success(), "{}", String::from_utf8_lossy(&lim.stderr));
     let lim_txt = String::from_utf8_lossy(&lim.stdout);
-    assert!(lim_txt.contains("head window: showing 1 of"), "{lim_txt}");
+    assert!(lim_txt.contains("Window: head; shown 1/"), "{lim_txt}");
 
     // --blocks with --limit-blocks reports omitted requested block count!
     let blk = run_cli(&["inspect", "--elf", elf_s, "--entry", "0x401000", "--format", "pseudo", "--blocks", "bb0,bb1", "--limit-blocks", "1"]);

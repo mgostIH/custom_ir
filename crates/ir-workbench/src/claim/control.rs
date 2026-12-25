@@ -203,9 +203,17 @@ pub(super) fn assess_control<'a>(s: &'a MachineSubject<'_>) -> ControlAssessment
     use OpenControlReason::*;
     let blocks = &s.prepared.function().blocks;
     let issue = |kind, block: Option<BlockId>, call: Option<DirectCallSite>| {
-        let source = call
-            .map(|c| c.source)
-            .or_else(|| block.and_then(|id| s.provenance.get(&Site::Term(id))?.last().map(|inst| inst.address)));
+        let source = call.map(|c| c.source).or_else(|| {
+            let id = block?;
+            s.provenance
+                .get(&Site::Term(id))
+                .and_then(|b| b.last())
+                .or_else(|| {
+                    let last = blocks.get(id.0 as usize)?.insts.len().checked_sub(1)?;
+                    s.provenance.get(&Site::Inst(id, last)).and_then(|b| b.last())
+                })
+                .map(|inst| inst.address)
+        });
         Open(ControlIssue {
             kind,
             block,

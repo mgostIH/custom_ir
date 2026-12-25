@@ -134,27 +134,27 @@ impl fmt::Display for RuntimeError {
             Self::MissingMemorySpan(span) => write!(f, "missing memory span {:#x}..{:#x}", span.start, span.start.saturating_add(span.len)),
             Self::UnsupportedCapability(cap) => write!(f, "unsupported adapter capability: {cap:?}"),
             Self::Trace(msg) => f.write_str(msg),
-            Self::InvalidDigest
-            | Self::ArchitectureMismatch { .. }
-            | Self::DigestMismatch { .. }
-            | Self::StaticPlacementMismatch { .. }
-            | Self::RuntimePlacementMismatch { .. }
-            | Self::InvalidSpan(_)
-            | Self::ReadOnlyMemory(_)
-            | Self::MisalignedMemory(_)
-            | Self::ExternalBoundary(_)
-            | Self::RegisterWidth { .. }
-            | Self::UnknownRegister(_)
-            | Self::ContradictoryFlags(_)
-            | Self::UnsupportedInputPort(_)
-            | Self::InvalidProbe
-            | Self::EpochExhausted
-            | Self::IdExhausted
-            | Self::InvalidProgram(..)
-            | Self::UnexportableEvent { .. }
-            | Self::FrameTooLarge(_)
-            | Self::StepBudgetExceeded { .. }
-            | Self::InconsistentPosition(_) => write!(f, "{self:?}"),
+            Self::InvalidDigest => f.write_str("invalid digest format"),
+            Self::ArchitectureMismatch { expected, actual } => write!(f, "architecture mismatch: expected {expected:?}, got {actual:?}"),
+            Self::DigestMismatch { expected, actual } => write!(f, "image digest mismatch: expected {expected:?}, got {actual:?}"),
+            Self::StaticPlacementMismatch { expected, actual } => write!(f, "static placement mismatch: expected {expected:#x}, got {actual:#x}"),
+            Self::RuntimePlacementMismatch { expected, actual } => write!(f, "runtime placement mismatch: expected {expected:#x}, got {actual:#x}"),
+            Self::InvalidSpan(span) => write!(f, "invalid memory span {:#x}..{:#x}", span.start, span.start.saturating_add(span.len)),
+            Self::ReadOnlyMemory(span) => write!(f, "memory span {:#x}..{:#x} is read-only", span.start, span.start.saturating_add(span.len)),
+            Self::MisalignedMemory(span) => write!(f, "memory span {:#x}..{:#x} is misaligned", span.start, span.start.saturating_add(span.len)),
+            Self::ExternalBoundary(boundary) => write!(f, "external boundary reached: {boundary:?}"),
+            Self::RegisterWidth { reg, expected, actual } => write!(f, "register r{} width mismatch: expected {expected} bits, got {actual}", reg.0),
+            Self::UnknownRegister(reg) => write!(f, "unknown register r{}", reg.0),
+            Self::ContradictoryFlags(reg) => write!(f, "contradictory flags on register r{}", reg.0),
+            Self::UnsupportedInputPort(port) => write!(f, "unsupported input port {port:#x}"),
+            Self::InvalidProbe => f.write_str("invalid probe specification"),
+            Self::EpochExhausted => f.write_str("event epoch counter exhausted"),
+            Self::IdExhausted => f.write_str("runtime object id counter exhausted"),
+            Self::InvalidProgram(coord, msg) => write!(f, "invalid runtime program at {:#x}/ctx{}: {msg}", coord.addr, coord.context),
+            Self::UnexportableEvent { epoch, reason } => write!(f, "unexportable runtime event at epoch {}: {reason:?}", epoch.0),
+            Self::FrameTooLarge(len) => write!(f, "runtime frame size {len} bytes exceeds limit"),
+            Self::StepBudgetExceeded { requested, max_steps } => write!(f, "step budget exceeded: requested {requested}, max {max_steps}"),
+            Self::InconsistentPosition(coord) => write!(f, "inconsistent runtime position at {:#x}/ctx{}", coord.addr, coord.context),
         }
     }
 }

@@ -30,30 +30,40 @@ pub fn write(out: &mut impl Write, input: &Input<'_>) -> io::Result<()> {
 pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<()> {
     indexed::validate(input)?;
     let focus = compute_focus(input, None);
-    let effects = effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory)
-        .map_err(io::Error::other)?;
+    let (effects, effects_err) = match effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory) {
+        Ok(map) => (Some(map), None),
+        Err(err) if err.contains("effect summary work budget exceeded") => (None, Some(err)),
+        Err(err) => return Err(io::Error::other(err)),
+    };
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
-    let globals = globals::aggregate(input.analysis, input.functions, &effects);
+    let globals = effects.as_ref().map(|map| globals::aggregate(input.analysis, input.functions, map));
     header(out, input, verbose)?;
     if let Some(notice) = input.supplements.type_notice { writeln!(out, "  Notice: {notice}")?; }
     input.write_mxcsr_guards(out)?;
+    if let Some(err) = &effects_err {
+        writeln!(out, "  effects unavailable: {err}")?;
+    }
     // A compact brief names the declared bodies this module analyzes or calls.
     let used: BTreeSet<Address> = input.functions.keys().copied()
-        .chain(effects.values().flat_map(|e| e.transitive_callees.iter().copied())).collect();
+        .chain(effects.iter().flat_map(|map| map.values().flat_map(|e| e.transitive_callees.iter().copied()))).collect();
     let omitted = input.supplements.write_declared_contracts_among(out, "  Contract: ", (!verbose).then_some(&used))?;
     if omitted != 0 {
         writeln!(out, "  Contract: {omitted} more declared bodies of the project, neither analyzed nor called here (all with --verbose)")?;
     }
     indexed::write_contracts(out, input, verbose, true)?;
     discovery::write(out, input)?;
-    if input.supplements.report_roots.is_none() {
-        objects::write(out, input, &layout, &globals)?;
-    }
-    if let Some(project) = input.supplements.project {
-        // What the analyzed functions are, branch from or transfer to.
-        let related: BTreeSet<Address> = input.functions.keys().copied()
-            .chain(input.discovery.edges().iter().flat_map(|edge| [edge.source, edge.target])).collect();
-        crate::render::write_brief(out, project, &globals, input.analysis, (!verbose).then_some(&related))?;
+    if let Some(globals) = &globals {
+        if input.supplements.report_roots.is_none() {
+            objects::write(out, input, &layout, globals)?;
+        }
+        if let Some(project) = input.supplements.project {
+            // What the analyzed functions are, branch from or transfer to.
+            let related: BTreeSet<Address> = input.functions.keys().copied()
+                .chain(input.discovery.edges().iter().flat_map(|edge| [edge.source, edge.target])).collect();
+            crate::render::write_brief(out, project, globals, input.analysis, (!verbose).then_some(&related))?;
+        }
+    } else if let Some(err) = &effects_err {
+        writeln!(out, "Globals unavailable: {err}")?;
     }
     let mode = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {
@@ -62,8 +72,11 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
         if mode == SliceOnly::Excerpts && marks.is_none() { continue; }
         writeln!(out)?;
         ir::header(out, input, function, body)?;
-        input.write_declared_dependencies(out, function, &effects[&function])?;
-        function_summary(out, input, &layout, function, &effects[&function])?;
+        let fn_effects = effects.as_ref().map(|map| &map[&function]);
+        if let Some(e) = fn_effects {
+            input.write_declared_dependencies(out, function, e)?;
+        }
+        function_summary(out, input, &layout, function, fn_effects, effects_err.as_deref())?;
         if input.supplements.report_roots.is_some() {
             let unsupported = input.discovery.graph.diagnostics.iter().filter(|d| d.function == function
                 && d.kind == ir_analysis::discover::DiagnosticKind::UnsupportedInstruction).count();
@@ -75,7 +88,7 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
             continue;
         }
         ir::body(out, input, function, body, &layout, ir::Listing {
-            marks: marks.as_ref(), restricted: mode == SliceOnly::Excerpts, clean_effects: Some(&effects),
+            marks: marks.as_ref(), restricted: mode == SliceOnly::Excerpts, clean_effects: effects.as_ref(),
         })?;
     }
     write_focus_results(out, input, &focus)
@@ -314,7 +327,14 @@ fn header(out: &mut impl Write, input: &Input<'_>, verbose: bool) -> io::Result<
 }
 
 
-fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>, function: Address, e: &Effects) -> io::Result<()> {
+fn function_summary(
+    out: &mut impl Write,
+    input: &Input<'_>,
+    layout: &Layout<'_>,
+    function: Address,
+    effects: Option<&Effects>,
+    effects_err: Option<&str>,
+) -> io::Result<()> {
     if let Some(signature) = input.analysis.signatures.get(&function) {
         write!(out, "  ABI inputs (")?;
         list(out, signature.inputs.iter().filter(|&(reg, _)| input.abi.is_arg_register(*reg)), ", ", |out, (&reg, &node)| {
@@ -345,66 +365,70 @@ fn function_summary(out: &mut impl Write, input: &Input<'_>, layout: &Layout<'_>
             writeln!(out, ")")?;
         }
     }
-    write!(out, "  May effects (incl. modeled calls): read [")?;
-    regs(out, input, e.register_inputs.iter().copied())?;
-    write!(out, "] write [")?;
-    regs(out, input, e.register_outputs.iter().copied())?;
-    write!(out, "]; preserved at normal exits [")?;
-    regs(out, input, e.preserved_registers.iter().copied())?;
-    write!(out, "]")?;
-    // A trap that ends the modeled execution is neither a register nor a
-    // memory effect on a path that continues; one whose notification the
-    // code runs on from is a handler nothing here analyzed. Device accesses
-    // and barriers are opaque host steps, and so is an instruction the lifter
-    // did not model: the machine goes on past it, and nothing after it is in
-    // these effects.
-    let unmodeled = input.analysis.unmodeled.contains(&function);
-    let opaque = e.device_read || e.device_write || e.barrier || e.trap_resumes || unmodeled;
-    let unknown = e.unknown_call || e.unresolved_indirect || opaque;
-    for (text, present) in [("device-read", e.device_read), ("device-write", e.device_write),
-        ("trap", e.trap), ("trap handler that returns", e.trap_resumes), ("barrier", e.barrier), ("input", e.read_input),
-        ("unknown-call", e.unknown_call),
-        ("unresolved-indirect", e.unresolved_indirect),
-        ("unmodeled instruction here or below a call (the row lists modeled instructions only)", unmodeled),
-        ("unknown regs", unknown),
-        ("unknown memory reads", unknown || e.unknown_memory_read),
-        ("unknown memory writes", unknown || e.unknown_memory_write)] {
-        if present { write!(out, "; {text}")?; }
-    }
-    if !e.immutable_reads.is_empty() { write!(out, "; {} ordered immutable reads", e.immutable_reads.len())?; }
-    writeln!(out)?;
-    for (tag, regions) in [("R", &e.memory_reads), ("W", &e.memory_writes)] {
-        if !regions.is_empty() {
-            write!(out, "    {tag} ")?;
-            list(out, regions, ", ", |out, region| memory_region(out, input, region))?;
-            writeln!(out)?;
+    if let Some(e) = effects {
+        write!(out, "  May effects (incl. modeled calls): read [")?;
+        regs(out, input, e.register_inputs.iter().copied())?;
+        write!(out, "] write [")?;
+        regs(out, input, e.register_outputs.iter().copied())?;
+        write!(out, "]; preserved at normal exits [")?;
+        regs(out, input, e.preserved_registers.iter().copied())?;
+        write!(out, "]")?;
+        // A trap that ends the modeled execution is neither a register nor a
+        // memory effect on a path that continues; one whose notification the
+        // code runs on from is a handler nothing here analyzed. Device accesses
+        // and barriers are opaque host steps, and so is an instruction the lifter
+        // did not model: the machine goes on past it, and nothing after it is in
+        // these effects.
+        let unmodeled = input.analysis.unmodeled.contains(&function);
+        let opaque = e.device_read || e.device_write || e.barrier || e.trap_resumes || unmodeled;
+        let unknown = e.unknown_call || e.unresolved_indirect || opaque;
+        for (text, present) in [("device-read", e.device_read), ("device-write", e.device_write),
+            ("trap", e.trap), ("trap handler that returns", e.trap_resumes), ("barrier", e.barrier), ("input", e.read_input),
+            ("unknown-call", e.unknown_call),
+            ("unresolved-indirect", e.unresolved_indirect),
+            ("unmodeled instruction here or below a call (the row lists modeled instructions only)", unmodeled),
+            ("unknown regs", unknown),
+            ("unknown memory reads", unknown || e.unknown_memory_read),
+            ("unknown memory writes", unknown || e.unknown_memory_write)] {
+            if present { write!(out, "; {text}")?; }
         }
-    }
-    if !e.out_writes.is_empty() {
-        write!(out, "  Out-writes (proved at every modeled return")?;
-        if let Some(bit) = e.out_write_mode() {
-            write!(out, ", only for calls whose link write establishes mode bit {}", u8::from(bit))?;
-        } else {
-            write!(out, ", for any caller")?;
-        }
-        if e.guarded { write!(out, "; under the private-stack value contract")?; }
-        writeln!(out, "; each where its address is a multiple of its size in plain RAM, one address per byte keeping what is written):")?;
-        for field in &e.out_writes {
-            write!(out, "    [entry {} {:+#x}]:{} {}", Reg(input.supplements.reg_names, field.register), field.offset,
-                field.access.width, if field.access.endian == ir_core::ast::Endian::Big { "be" } else { "le" })?;
-            if let Some(value) = field.value { write!(out, " {}", Fact(value))?; }
-            if !field.origins.is_empty() {
-                write!(out, " payload at ")?;
-                list(out, &field.origins, " or ", |out, region| memory_region(out, input, region))?;
-            }
-            writeln!(out)?;
-        }
-    }
-    let indirect_callees = e.transitive_callees.difference(&e.direct_callees);
-    if indirect_callees.clone().next().is_some() {
-        write!(out, "    via modeled calls: ")?;
-        list(out, indirect_callees, ", ", |out, &callee| write!(out, "{}", Addr(callee)))?;
+        if !e.immutable_reads.is_empty() { write!(out, "; {} ordered immutable reads", e.immutable_reads.len())?; }
         writeln!(out)?;
+        for (tag, regions) in [("R", &e.memory_reads), ("W", &e.memory_writes)] {
+            if !regions.is_empty() {
+                write!(out, "    {tag} ")?;
+                list(out, regions, ", ", |out, region| memory_region(out, input, region))?;
+                writeln!(out)?;
+            }
+        }
+        if !e.out_writes.is_empty() {
+            write!(out, "  Out-writes (proved at every modeled return")?;
+            if let Some(bit) = e.out_write_mode() {
+                write!(out, ", only for calls whose link write establishes mode bit {}", u8::from(bit))?;
+            } else {
+                write!(out, ", for any caller")?;
+            }
+            if e.guarded { write!(out, "; under the private-stack value contract")?; }
+            writeln!(out, "; each where its address is a multiple of its size in plain RAM, one address per byte keeping what is written):")?;
+            for field in &e.out_writes {
+                write!(out, "    [entry {} {:+#x}]:{} {}", Reg(input.supplements.reg_names, field.register), field.offset,
+                    field.access.width, if field.access.endian == ir_core::ast::Endian::Big { "be" } else { "le" })?;
+                if let Some(value) = field.value { write!(out, " {}", Fact(value))?; }
+                if !field.origins.is_empty() {
+                    write!(out, " payload at ")?;
+                    list(out, &field.origins, " or ", |out, region| memory_region(out, input, region))?;
+                }
+                writeln!(out)?;
+            }
+        }
+        let indirect_callees = e.transitive_callees.difference(&e.direct_callees);
+        if indirect_callees.clone().next().is_some() {
+            write!(out, "    via modeled calls: ")?;
+            list(out, indirect_callees, ", ", |out, &callee| write!(out, "{}", Addr(callee)))?;
+            writeln!(out)?;
+        }
+    } else if let Some(err) = effects_err {
+        writeln!(out, "  effects unavailable: {err}")?;
     }
     if let Some(counts) = input.supplements.saturation.and_then(|results| results.get(&function)) {
         writeln!(out, "  L1 ops (before terminators): {} canonical -> {} unconditional / {} guided",

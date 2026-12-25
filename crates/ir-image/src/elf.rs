@@ -117,6 +117,8 @@ pub struct Executable {
     structural_spans: Vec<(u64, u64, &'static str)>,
     /// Whole-image patch refusal reason when loader metadata could not be bounded.
     unbounded_patch_metadata: Option<&'static str>,
+    /// Merged, sorted `[lo, hi)` byte spans written by `clone_with_patches` (empty when unpatched).
+    patch_spans: Vec<(u64, u64)>,
 }
 
 /// Bytes of one `Elf64_Rela` and one `Elf64_Sym`.
@@ -443,6 +445,7 @@ impl Executable {
             rtti_import_vptrs: BTreeMap::new(),
             structural_spans: Vec::new(),
             unbounded_patch_metadata: None,
+            patch_spans: Vec::new(),
         };
         for &(span, file_off) in &image.file_backed {
             let seg_start = span.start().get();
@@ -1231,11 +1234,24 @@ impl Executable {
 
     pub(crate) fn clone_with_patches(&self, edits: &[(u64, &[u8])], effective_digest: String) -> Self {
         let mut memory = self.memory.clone();
+        let mut raw_spans: Vec<(u64, u64)> = Vec::with_capacity(edits.len());
         for &(addr, bytes) in edits {
             let i = memory.partition_point(|(at, _)| at.0 <= addr) - 1;
             let (VAddr(seg_start), seg_bytes) = &mut memory[i];
             let off = (addr - *seg_start) as usize;
             seg_bytes[off..off + bytes.len()].copy_from_slice(bytes);
+            if !bytes.is_empty() {
+                raw_spans.push((addr, addr.saturating_add(bytes.len() as u64)));
+            }
+        }
+        raw_spans.sort_unstable();
+        let mut patch_spans: Vec<(u64, u64)> = Vec::with_capacity(raw_spans.len());
+        for (lo, hi) in raw_spans {
+            if let Some(last) = patch_spans.last_mut().filter(|last| lo <= last.1) {
+                last.1 = last.1.max(hi);
+            } else {
+                patch_spans.push((lo, hi));
+            }
         }
         Self {
             digest: effective_digest,
@@ -1270,6 +1286,7 @@ impl Executable {
             unresolved: self.unresolved,
             structural_spans: self.structural_spans.clone(),
             unbounded_patch_metadata: self.unbounded_patch_metadata,
+            patch_spans,
         }
     }
 
@@ -1609,6 +1626,39 @@ impl Executable {
             .or_else(|| self.unwind.get(&entry.pc).copied().filter(|&length| length != 0))
     }
 
+    /// Decode extent for `entry`. Matches [`Self::extent`] verbatim on unpatched
+    /// images; on patched images, extends through contiguous patch spans that
+    /// overlap `[entry, entry + extent)` into trailing mapped code padding without
+    /// crossing the executable mapping end or the next distinct function start.
+    pub fn decode_extent(&self, entry: Address) -> Option<u64> {
+        let base_len = self.extent(entry)?;
+        if self.patch_spans.is_empty() {
+            return Some(base_len);
+        }
+        let base_end = entry.pc.saturating_add(base_len);
+        let mut end = base_end;
+        for &(lo, hi) in &self.patch_spans {
+            if lo < end && hi > end {
+                end = hi;
+            }
+        }
+        if end == base_end {
+            return Some(base_len);
+        }
+        let Some(code_limit) = self.code_end(entry.pc) else {
+            return Some(base_len);
+        };
+        let next_fn = self
+            .functions
+            .keys()
+            .filter(|a| a.context == entry.context && a.pc > entry.pc)
+            .map(|a| a.pc)
+            .chain(self.unwind.keys().copied().filter(|&pc| entry.context == LONG && pc > entry.pc))
+            .min();
+        let limit = next_fn.map_or(code_limit, |next| code_limit.min(next));
+        Some(end.min(limit).max(base_end) - entry.pc)
+    }
+
     pub fn decode_ranges(&self) -> Vec<ir_analysis::project::CodeRange> {
         self.code.iter().map(|&(VAddr(start), VAddr(end), _)| ir_analysis::project::CodeRange { context: LONG.0, start, end }).collect()
     }
@@ -1931,6 +1981,7 @@ mod tests {
             rtti_import_vptrs: BTreeMap::new(),
             structural_spans: Vec::new(),
             unbounded_patch_metadata: None,
+            patch_spans: Vec::new(),
         }
     }
 

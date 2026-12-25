@@ -455,11 +455,7 @@ pub(super) fn window(
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "--limit-blocks must be positive"));
             }
             let shown = bfs_window_blocks(&[0], None, Some(*limit_blocks), None, listing.body, &listing.cfg);
-            let omitted_head = total.saturating_sub(shown.len());
-            header_lines.push(format!(
-                "head window: showing {} of {total} block(s) ({omitted_head} omitted by limit_blocks)",
-                shown.len()
-            ));
+            header_lines.push("window: head".to_owned());
             shown
         }
         super::PseudoWindow::Blocks { blocks, limit_blocks } => {
@@ -543,7 +539,7 @@ pub(super) fn window(
                     if let Some((anchor_pc, anchor_blk)) = best {
                         seed_blocks.insert(anchor_blk);
                         fallback_note = Some(format!(
-                            "note: PC {pc:#x}{suffix} lies inside instruction at {anchor_pc:#x} (bb{anchor_blk})"
+                            "warning: mid-instruction PC {pc:#x}{suffix} lies inside instruction at {anchor_pc:#x} (bb{anchor_blk})"
                         ));
                     } else {
                         return Err(io::Error::new(
@@ -655,13 +651,21 @@ pub(super) fn window(
             writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
         }
     }
+    let window_prefix = if let Some(first) = header_lines.first().filter(|h| h.starts_with("window: ") || h.starts_with("around ")) {
+        let rest = first.strip_prefix("window: ").unwrap_or(first);
+        let p = format!("{rest}; ");
+        header_lines.remove(0);
+        p
+    } else {
+        String::new()
+    };
     for line in header_lines {
         writeln!(out, "  // {}", note_text(&line))?;
     }
     if slice_retained_owners.is_some() {
         writeln!(
             out,
-            "  // Window: shown {}/{} blocks ({omitted} omitted; {}/{slice_total_retained} retained slice blocks shown, {slice_omitted_retained} retained omitted; window omission, not semantic elision).",
+            "  // Window: {window_prefix}shown {}/{} blocks ({omitted} omitted; {}/{slice_total_retained} retained slice blocks shown, {slice_omitted_retained} retained omitted; window omission, not semantic elision).",
             shown.len(),
             total,
             shown.len()
@@ -669,7 +673,7 @@ pub(super) fn window(
     } else {
         writeln!(
             out,
-            "  // Window: shown {}/{} blocks; omitted {omitted} blocks (window omission, not semantic elision).",
+            "  // Window: {window_prefix}shown {}/{} blocks; omitted {omitted} blocks (window omission, not semantic elision).",
             shown.len(),
             total
         )?;
@@ -743,6 +747,9 @@ pub(super) fn window(
             for (i, pred) in omitted_preds.iter().take(8).enumerate() {
                 if i != 0 { write!(out, ", ")?; }
                 write!(out, "bb{pred}")?;
+                if let Some(pc) = block_entry_pc(listing.annotations.provenance, *pred) {
+                    write!(out, " @ {pc:#x}")?;
+                }
             }
             if omitted_preds.len() > 8 {
                 write!(out, ", ... ({} total)", omitted_preds.len())?;
@@ -828,6 +835,9 @@ pub(super) fn window(
             for (i, succ) in omitted_succs.iter().take(8).enumerate() {
                 if i != 0 { write!(out, ", ")?; }
                 write!(out, "bb{succ}")?;
+                if let Some(pc) = block_entry_pc(listing.annotations.provenance, *succ) {
+                    write!(out, " @ {pc:#x}")?;
+                }
             }
             if omitted_succs.len() > 8 {
                 write!(out, ", ... ({} total)", omitted_succs.len())?;
@@ -2787,6 +2797,15 @@ fn indent(out: &mut impl Write, depth: usize) -> io::Result<()> {
         write!(out, "  ")?;
     }
     Ok(())
+}
+
+fn block_entry_pc(provenance: Option<&ir_core::provenance::Provenance>, block: usize) -> Option<u64> {
+    let prov = provenance?;
+    let id = BlockId(block as u32);
+    prov.get(&Site::Inst(id, 0))
+        .or_else(|| prov.get(&Site::Term(id)))
+        .and_then(|bundle| bundle.first())
+        .map(|src| src.address.pc)
 }
 
 pub(super) fn note_text(text: &str) -> Cow<'_, str> {
