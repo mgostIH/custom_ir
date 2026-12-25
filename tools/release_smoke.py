@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -277,6 +278,184 @@ def build_smoke_elf(work_dir: Path, env: dict[str, str]) -> Path:
     return elf
 
 
+def build_proof_smoke_elf(work_dir: Path, env: dict[str, str]) -> Path:
+    src = work_dir / 'proof_smoke.s'
+    elf = work_dir / 'proof_smoke.elf'
+    src.write_text(
+        '.text\n'
+        '.globl scalar_add8\n'
+        '.type scalar_add8, @function\n'
+        'scalar_add8:\n'
+        '  xorl %ecx, %ecx\n'
+        '.Lloop:\n'
+        '  movl (%rdi, %rcx, 4), %eax\n'
+        '  addl (%rsi, %rcx, 4), %eax\n'
+        '  movl %eax, (%rdx, %rcx, 4)\n'
+        '  addl $1, %ecx\n'
+        '  cmpl $8, %ecx\n'
+        '  jne .Lloop\n'
+        '  xorl %eax, %eax\n'
+        '  ret\n'
+        '.size scalar_add8, .-scalar_add8\n'
+        '.globl avx2_add8\n'
+        '.type avx2_add8, @function\n'
+        'avx2_add8:\n'
+        '  vmovdqu (%rdi), %ymm0\n'
+        '  vpaddd (%rsi), %ymm0, %ymm0\n'
+        '  vmovdqu %ymm0, (%rdx)\n'
+        '  vzeroupper\n'
+        '  xorl %eax, %eax\n'
+        '  ret\n'
+        '.size avx2_add8, .-avx2_add8\n'
+        '.globl avx2_add8_buggy\n'
+        '.type avx2_add8_buggy, @function\n'
+        'avx2_add8_buggy:\n'
+        '  vmovdqu (%rdi), %ymm0\n'
+        '  vpaddd (%rsi), %ymm0, %ymm0\n'
+        '  vmovdqu %ymm0, (%rdx)\n'
+        '  xorb $1, 31(%rdx)\n'
+        '  vzeroupper\n'
+        '  xorl %eax, %eax\n'
+        '  ret\n'
+        '.size avx2_add8_buggy, .-avx2_add8_buggy\n'
+        '.globl int_mix\n'
+        '.type int_mix, @function\n'
+        'int_mix:\n'
+        '  leal (%rdi, %rsi, 2), %eax\n'
+        '  leal 7(%rax, %rdi, 4), %eax\n'
+        '  ret\n'
+        '.size int_mix, .-int_mix\n',
+        encoding='utf-8',
+    )
+    cc = subprocess.run(
+        ['cc', '-nostdlib', '-no-pie', '-e', 'int_mix', str(src), '-o', str(elf)],
+        cwd=work_dir, env=env, capture_output=True, text=True, check=False,
+    )
+    if cc.returncode != 0:
+        raise ValueError(f'cc failed building proof smoke ELF: {cc.stderr}')
+    return elf
+
+
+def check_proof_workflows(
+    cli: Path,
+    elf: Path,
+    cwd: Path,
+    work_dir: Path,
+    env: dict[str, str],
+    *,
+    lean_bin: str | None = None,
+) -> dict:
+    ram_args = [
+        '--ram', '0x100000:32', '--ram', '0x200000:32', '--ram', '0x300000:32',
+        '--init-reg', 'rdi:0x100000', '--init-reg', 'rsi:0x200000', '--init-reg', 'rdx:0x300000',
+        '--init-reg', 'mxcsr:0x1f80', '--assume-default-mxcsr', '--observe', 'ram',
+        '--format', 'json',
+    ]
+    pos = subprocess.run(
+        [str(cli), 'compare', '--left-elf', str(elf), '--left-symbol', 'scalar_add8',
+         '--right-elf', str(elf), '--right-symbol', 'avx2_add8', *ram_args],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    if pos.returncode != 0:
+        raise ValueError(f'compare --ram positive failed ({pos.returncode}): {pos.stderr or pos.stdout}')
+    pos_doc = json.loads(pos.stdout)
+    if pos_doc.get('verdict') != 'Equivalent' or not pos_doc.get('contract', {}).get('premises'):
+        raise ValueError(f'unexpected compare --ram positive output: {pos_doc}')
+
+    neg = subprocess.run(
+        [str(cli), 'compare', '--left-elf', str(elf), '--left-symbol', 'scalar_add8',
+         '--right-elf', str(elf), '--right-symbol', 'avx2_add8_buggy', *ram_args],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    if neg.returncode != 1:
+        raise ValueError(f'compare --ram negative expected exit 1, got {neg.returncode}: {neg.stderr or neg.stdout}')
+    neg_doc = json.loads(neg.stdout)
+    if neg_doc.get('verdict') != 'Divergent' or neg_doc.get('failure_kind') != 'ReplayedCounterexample':
+        raise ValueError(f'unexpected compare --ram negative output: {neg_doc}')
+
+    lean_out = work_dir / 'int_mix.lean'
+    exp = subprocess.run(
+        [str(cli), 'export-lean', '--elf', str(elf), '--symbol', 'int_mix',
+         '--name', 'intMix', '--with-semantics', '--out', str(lean_out)],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    if exp.returncode != 0 or not lean_out.is_file():
+        raise ValueError(f'export-lean failed ({exp.returncode}): {exp.stderr or exp.stdout}')
+    cli_lean = lean_out.read_text(encoding='utf-8')
+    if 'def intMix : Function' not in cli_lean or 'def runFunction' not in cli_lean:
+        raise ValueError('export-lean --with-semantics output missing intMix or runFunction')
+
+    # Verify MCP export_lean returns the exact same Lean text as the CLI.
+    requests = [
+        {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+            'protocolVersion': '2025-11-25',
+            'capabilities': {},
+            'clientInfo': {'name': 'release-smoke-proof', 'version': '0.1'},
+        }},
+        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+        {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
+            'name': 'export_lean',
+            'arguments': {'symbol': 'int_mix', 'name': 'intMix', 'with_semantics': True},
+        }},
+    ]
+    payload = ''.join(json.dumps(r) + '\n' for r in requests)
+    mcp = subprocess.run(
+        [str(cli), 'mcp', '--elf', str(elf)],
+        input=payload, cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    if mcp.returncode != 0:
+        raise ValueError(f'mcp export_lean exited {mcp.returncode}: {mcp.stderr}')
+    replies = [json.loads(line) for line in mcp.stdout.splitlines() if line.strip()]
+    if len(replies) != 2 or replies[1].get('id') != 2 or replies[1]['result'].get('isError'):
+        raise ValueError(f'unexpected mcp export_lean reply: {replies}')
+    mcp_payload = json.loads(replies[1]['result']['content'][0]['text'])
+    if mcp_payload.get('output') != cli_lean:
+        raise ValueError('MCP export_lean output differs from CLI export-lean --with-semantics')
+
+    lean_status = 'export_only'
+    if lean_bin:
+        theorem = (
+            '\nopen CustomIR in\n'
+            'theorem intMix_exec_some :\n'
+            '    ((runFunction intMix\n'
+            '      (fun _ _ w => Word.ofNat w 0)\n'
+            '      8 []\n'
+            '      [(0, Word.ofNat 64 0), (4, Word.ofNat 64 0x70000008),\n'
+            '       (6, Word.ofNat 64 3), (7, Word.ofNat 64 10), (16, Word.ofNat 64 0)]\n'
+            '      [(0x70000008, [0x00, 0x90, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])]).map\n'
+            '      (fun f => (f.exit, f.regs.lookup 0, f.regs.lookup 4, f.traps)))\n'
+            '    = some (.indirectJump 0 0x409000, some (Word.ofNat 64 63), some (Word.ofNat 64 0x70000010), []) := by\n'
+            '  decide\n'
+        )
+        ok_path = work_dir / 'int_mix_ok.lean'
+        bad_path = work_dir / 'int_mix_bad.lean'
+        # Keep `custom-ir` under the scrubbed env; pass ELAN_HOME only to optional Lean kernel verification.
+        lean_env = dict(env)
+        elan_home = os.environ.get('ELAN_HOME')
+        if not elan_home:
+            default_elan = Path.home() / '.elan'
+            if default_elan.is_dir():
+                elan_home = str(default_elan)
+        if elan_home:
+            lean_env['ELAN_HOME'] = elan_home
+        ok_path.write_text(cli_lean + theorem, encoding='utf-8')
+        ok_res = subprocess.run([lean_bin, str(ok_path)], cwd=cwd, env=lean_env, capture_output=True, text=True, timeout=120, check=False)
+        if ok_res.returncode != 0:
+            raise ValueError(f'Lean kernel check failed ({ok_res.returncode}): {ok_res.stdout or ok_res.stderr}')
+        bad_path.write_text(cli_lean + theorem.replace('Word.ofNat 64 63', 'Word.ofNat 64 64'), encoding='utf-8')
+        bad_res = subprocess.run([lean_bin, str(bad_path)], cwd=cwd, env=lean_env, capture_output=True, text=True, timeout=120, check=False)
+        if bad_res.returncode == 0:
+            raise ValueError('Lean negative-control theorem unexpectedly type-checked')
+        lean_status = 'kernel_verified'
+
+    return {
+        'compare_ram_positive': 'Equivalent',
+        'compare_ram_negative': 'Divergent_exit_1_replayed',
+        'export_lean': lean_status,
+        'mcp_export_lean_parity': True,
+    }
+
+
 def check_linux_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> dict:
     proc = subprocess.run(
         [str(cli), 'runtime', 'diff-exec', '--elf', str(elf), '--symbol', 'smoke_fn', '--format', 'json'],
@@ -531,7 +710,13 @@ def check_mgba_adapter(
     return {'status': 'live_linkage_only'}
 
 
-def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rpath: bool = False) -> dict:
+def smoke(
+    archive: Path,
+    *,
+    expect_live_mgba: bool = False,
+    allow_nonportable_rpath: bool = False,
+    lean_bin: str | None = None,
+) -> dict:
     archive = archive.resolve()
     with tempfile.TemporaryDirectory(prefix='custom-ir-smoke-') as td:
         base = Path(td)
@@ -579,6 +764,8 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)
         mcp_res = check_mcp_stdio(cli, empty_cwd, env)
         elf = build_smoke_elf(build_dir, env)
+        proof_elf = build_proof_smoke_elf(build_dir, env)
+        proof_res = check_proof_workflows(cli, proof_elf, empty_cwd, build_dir, env, lean_bin=lean_bin)
         linux_res = check_linux_adapter(cli, elf, empty_cwd, env)
         gdb_res = check_gdb_adapter(cli, elf, empty_cwd, env)
         mgba_res = check_mgba_adapter(
@@ -591,6 +778,7 @@ def smoke(archive: Path, *, expect_live_mgba: bool = False, allow_nonportable_rp
             'archive': str(archive),
             'version': ver_line,
             'mcp': mcp_res,
+            'proof_workflows': proof_res,
             'ir-linux-adapter': linux_res,
             'ir-gdb-adapter': gdb_res,
             'ir-mgba-adapter': mgba_res,
@@ -602,12 +790,15 @@ def main() -> None:
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--expect-live-mgba', action='store_true')
     parser.add_argument('--allow-nonportable-rpath', action='store_true')
+    parser.add_argument('--lean-bin', default=None, help='optional path to lean binary for kernel-checking export-lean output')
     args = parser.parse_args()
+    lean_bin = args.lean_bin or shutil.which('lean')
     try:
         result = smoke(
             args.archive,
             expect_live_mgba=args.expect_live_mgba,
             allow_nonportable_rpath=args.allow_nonportable_rpath,
+            lean_bin=lean_bin,
         )
         print(json.dumps(result, indent=2, sort_keys=True))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.TimeoutExpired) as exc:

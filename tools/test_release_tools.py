@@ -8,7 +8,7 @@ from release_package import (
     classify_mgba_adapter, find_forbidden_paths, parse_dynamic_tags,
     validate_archive_name, verify_elf_x86_64, verify_source_layout, write_deterministic_tar_gz,
 )
-from release_smoke import extract_archive, verify_checksums
+from release_smoke import check_proof_workflows, extract_archive, verify_checksums
 
 
 class ReleasePackageTests(unittest.TestCase):
@@ -173,3 +173,55 @@ class ReleasePackageTests(unittest.TestCase):
             (alt / 'Cargo.toml').write_text('[package]\nname = "sat"\n', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'canonical sibling'):
                 verify_source_layout(repo, alt, require_canonical_solver=True)
+
+    def test_check_proof_workflows_distinguishes_export_only_and_lean_verified(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fake_cli = root / 'fake-cli'
+            fake_cli.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, sys\n'
+                'from pathlib import Path\n'
+                'args = sys.argv[1:]\n'
+                'lean_src = "def intMix : Function := {}\\ndef runFunction := ()\\n"\n'
+                'if args[0] == "compare":\n'
+                '    if "avx2_add8_buggy" in args:\n'
+                '        print(json.dumps({"verdict": "Divergent", "failure_kind": "ReplayedCounterexample"}))\n'
+                '        sys.exit(1)\n'
+                '    print(json.dumps({"verdict": "Equivalent", "contract": {"premises": ["ram:0x100000:32"]}}))\n'
+                '    sys.exit(0)\n'
+                'if args[0] == "export-lean":\n'
+                '    Path(args[args.index("--out") + 1]).write_text(lean_src, encoding="utf-8")\n'
+                '    sys.exit(0)\n'
+                'if args[0] == "mcp":\n'
+                '    for line in sys.stdin:\n'
+                '        req = json.loads(line)\n'
+                '        if "id" not in req: continue\n'
+                '        if req["method"] == "initialize":\n'
+                '            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}))\n'
+                '        else:\n'
+                '            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"isError": False, "content": [{"text": json.dumps({"output": lean_src})}]}}))\n',
+                encoding='utf-8',
+            )
+            fake_cli.chmod(0o755)
+            fake_lean = root / 'fake-lean'
+            fake_lean.write_text(
+                '#!/usr/bin/env python3\n'
+                'import sys\n'
+                'from pathlib import Path\n'
+                'txt = Path(sys.argv[1]).read_text(encoding="utf-8")\n'
+                'sys.exit(0 if "Word.ofNat 64 63" in txt else 1)\n',
+                encoding='utf-8',
+            )
+            fake_lean.chmod(0o755)
+            dummy_elf = root / 'dummy.elf'
+            dummy_elf.write_bytes(b'')
+            env = {'PATH': '/usr/bin:/bin'}
+
+            export_only = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=None)
+            self.assertEqual(export_only['export_lean'], 'export_only')
+            self.assertTrue(export_only['mcp_export_lean_parity'])
+
+            verified = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=str(fake_lean))
+            self.assertEqual(verified['export_lean'], 'kernel_verified')
+            self.assertEqual(verified['compare_ram_negative'], 'Divergent_exit_1_replayed')

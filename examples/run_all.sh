@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Run all 7 zero-copyright showcase demos end-to-end.
+# Run all 9 zero-copyright showcase demos end-to-end.
 set -euo pipefail
 
 REQUIRE_ALL="${REQUIRE_ALL:-0}"
@@ -30,7 +30,7 @@ fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/custom-ir-examples.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
-PASSED=3
+PASSED=0
 SKIPPED=0
 
 echo "=== Demo 01: Incremental RE (import-c + apply-batch + undo + pseudo-json) ==="
@@ -58,6 +58,7 @@ assert doc["functions"] and doc["functions"][0]["accounting_verified"] is True
 assert doc["functions"][0]["blocks"], "expected blocks in pseudo-json"
 print("  demo01 OK: format_version=1 blocks=", len(doc["functions"][0]["blocks"]))
 ' "$TMP/demo01.pseudo.json"
+PASSED=$((PASSED + 1))
 
 echo "=== Demo 02: MBA Verification (SMT PROVED + mutant counterexample) ==="
 cc -O1 -no-pie -g0 "$ROOT/examples/02_mba_verify/demo.c" -o "$TMP/demo02.elf"
@@ -107,6 +108,7 @@ if [[ "$BAD_RC" -eq 0 ]]; then
 fi
 grep -qi "counterexample" "$TMP/demo02.bad.txt"
 echo "  demo02 OK: PROVED + mutant counterexample (rc=$BAD_RC)"
+PASSED=$((PASSED + 1))
 
 echo "=== Demo 03: Compositional Receipts (verify helper -> eliminate in caller -> pseudo-json) ==="
 cc -O2 -fno-omit-frame-pointer -no-pie -g0 "$ROOT/examples/03_compositional_receipts/demo.c" -o "$TMP/demo03.elf"
@@ -193,6 +195,7 @@ blocks_by_id = {b["id"]: b for b in fn["blocks"]}
 assert all(blocks_by_id[a["call_block"]]["term"]["receipt_annotations"] for a in anns), anns
 print("  demo03 OK: helper PROVED, caller eliminated=", tel["eliminated_callee_activations"], "sites=", len(distinct))
 ' "$TMP/demo03.helper.json" "$TMP/demo03.caller.json" "$TMP/demo03.json"
+PASSED=$((PASSED + 1))
 
 echo "=== Demo 04: Live Dynamic Loop (ir-linux-adapter probe -> trace-audit) ==="
 cc -O0 -no-pie -g0 "$ROOT/examples/04_live_dynamic_loop/demo.c" -o "$TMP/demo04.elf"
@@ -255,34 +258,62 @@ fi
 
 echo "=== Demo 06: Scripted MCP Agent Loop ==="
 python3 - "$BIN" "$TMP/demo01.elf" "$TMP/demo01.index.gz" "$TMP/demo01.overlay.json" <<'PY'
-import json, subprocess, sys
+import json, os, select, subprocess, sys, time
 bin_path, elf, idx, ov = sys.argv[1:]
 proc = subprocess.Popen(
     [bin_path, "mcp", "--elf", elf, "--index", idx, "--overlay", ov, "--writable-overlay"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
 )
-def rpc(req):
-    proc.stdin.write(json.dumps(req) + "\n")
+rx_buf = bytearray()
+def read_line(timeout_s=30.0):
+    deadline = time.monotonic() + timeout_s
+    fd = proc.stdout.fileno()
+    while True:
+        nl = rx_buf.find(b"\n")
+        if nl != -1:
+            line = bytes(rx_buf[:nl])
+            del rx_buf[:nl + 1]
+            return line.decode("utf-8")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
+        ready, _, _ = select.select([fd], [], [], rem)
+        if not ready:
+            raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise EOFError("MCP stdout closed before reply")
+        rx_buf.extend(chunk)
+def notify(msg):
+    proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
     proc.stdin.flush()
-    return json.loads(proc.stdout.readline())
+def rpc(req):
+    notify(req)
+    return json.loads(read_line())
 
-init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "demo06", "version": "1"}}})
-assert "result" in init, init
-tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-names = {t["name"] for t in tools["result"]["tools"]}
-for required in ("find_symbols", "query_function", "decompile_pseudo", "overlay_apply_batch", "assumption_add", "assumption_list"):
-    assert required in names, f"missing MCP tool {required}"
-decp = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "decompile_pseudo", "arguments": {"target": "sum_items"}}})
-assert not decp["result"].get("isError", False), decp
-add = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "assumption_add", "arguments": {"id": "a1", "statement": "items != NULL", "rationale": "caller contract"}}})
-assert not add["result"].get("isError", False), add
-lst = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "assumption_list", "arguments": {}}})
-assert "a1" in lst["result"]["content"][0]["text"], lst
-batch = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "overlay_apply_batch", "arguments": {"ops": [{"op": "set-enum", "name": "McpMode", "def": {"width": 32, "members": {"0": {"value": "ZERO", "provenance": "agent"}}}}], "policy": "fail"}}})
-assert not batch["result"].get("isError", False), batch
-proc.stdin.close()
-proc.wait(timeout=10)
-print("  demo06 OK: MCP tools=", len(names))
+try:
+    init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "demo06", "version": "1"}}})
+    assert "result" in init, init
+    notify({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    names = {t["name"] for t in tools["result"]["tools"]}
+    for required in ("find_symbols", "query_function", "decompile_pseudo", "overlay_apply_batch", "assumption_add", "assumption_list"):
+        assert required in names, f"missing MCP tool {required}"
+    decp = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "decompile_pseudo", "arguments": {"target": "sum_items"}}})
+    assert not decp["result"].get("isError", False), decp
+    add = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "assumption_add", "arguments": {"id": "a1", "statement": "items != NULL", "rationale": "caller contract"}}})
+    assert not add["result"].get("isError", False), add
+    lst = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "assumption_list", "arguments": {}}})
+    assert "a1" in lst["result"]["content"][0]["text"], lst
+    batch = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "overlay_apply_batch", "arguments": {"ops": [{"op": "set-enum", "name": "McpMode", "def": {"width": 32, "members": {"0": {"value": "ZERO", "provenance": "agent"}}}}], "policy": "fail"}}})
+    assert not batch["result"].get("isError", False), batch
+    proc.stdin.close()
+    assert proc.wait(timeout=10) == 0
+    print("  demo06 OK: MCP tools=", len(names))
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
 PY
 PASSED=$((PASSED + 1))
 
@@ -291,7 +322,7 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     cc -O0 -no-pie -g0 "$ROOT/examples/07_patch_revision_loop/demo.c" -o "$TMP/demo07.elf"
     "$BIN" elf "$TMP/demo07.elf" --index-all --index-out "$TMP/demo07.index.gz"
     python3 - "$BIN" "$GDB_ADAPTER" "$TMP/demo07.elf" "$TMP/demo07.index.gz" "$TMP/demo07.patch.json" <<'PY'
-import hashlib, json, os, socket, struct, subprocess, sys, time
+import hashlib, json, os, select, socket, struct, subprocess, sys, time
 
 bin_path, gdb_adapter, elf_path, idx_path, patch_path = sys.argv[1:]
 orig_bytes = open(elf_path, "rb").read()
@@ -415,14 +446,42 @@ try:
     try:
         mcp = subprocess.Popen(
             [bin_path, "mcp", "--elf", elf_path, "--index", idx_path, "--allow-live-runtime"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=env,
         )
-        def call(cid, name, args, expect_err=False):
-            mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
+        rx_buf = bytearray()
+        def read_line(timeout_s=30.0):
+            deadline = time.monotonic() + timeout_s
+            fd = mcp.stdout.fileno()
+            while True:
+                nl = rx_buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(rx_buf[:nl])
+                    del rx_buf[:nl + 1]
+                    return line.decode("utf-8")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    raise EOFError("MCP stdout closed before reply")
+                rx_buf.extend(chunk)
+        def notify(msg):
+            mcp.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
             mcp.stdin.flush()
-            resp = json.loads(mcp.stdout.readline())
+        def rpc(req):
+            notify(req)
+            return json.loads(read_line())
+        def call(cid, name, args, expect_err=False):
+            resp = rpc({"jsonrpc": "2.0", "id": cid, "method": "tools/call", "params": {"name": name, "arguments": args}})
             assert resp["result"]["isError"] is expect_err, (name, resp)
             return json.loads(resp["result"]["content"][0]["text"])
+
+        init = rpc({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "demo07", "version": "1"}}})
+        assert "result" in init, init
+        notify({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         c1 = call(1, "patch_create", {"edits": [{"addr": hex(patch_va), "original_hex": "b829000000", "replacement_hex": "b82a000000"}]})
         rev1 = json.loads(c1["output"])
@@ -490,10 +549,97 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
+echo "=== Demo 08: Scalar vs AVX2 Equivalence and Modeled x86 NaN Propagation ==="
+cc -nostdlib -no-pie -e scalar_add8 "$ROOT/examples/08_simd_equivalence/kernels.s" -o "$TMP/demo08.elf"
+python3 - "$BIN" "$TMP/demo08.elf" <<'PY'
+import json, subprocess, sys
+bin_path, elf = sys.argv[1:]
+
+def run_cmp(left, right, extra, expect_rc):
+    proc = subprocess.run(
+        [bin_path, "compare", "--left-elf", elf, "--left-symbol", left,
+         "--right-elf", elf, "--right-symbol", right, *extra, "--format", "json"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == expect_rc, (left, right, proc.returncode, proc.stderr, proc.stdout)
+    return json.loads(proc.stdout)
+
+ram_args = [
+    "--ram", "0x100000:32", "--ram", "0x200000:32", "--ram", "0x300000:32",
+    "--init-reg", "rdi:0x100000", "--init-reg", "rsi:0x200000", "--init-reg", "rdx:0x300000",
+    "--init-reg", "mxcsr:0x1f80", "--assume-default-mxcsr", "--observe", "ram",
+]
+eq_add = run_cmp("scalar_add8", "avx2_add8", ram_args, 0)
+assert eq_add["verdict"] == "Equivalent" and eq_add["contract"]["premises"], eq_add
+
+zero_args = [
+    "--ram", "0x100000:32", "--init-reg", "rdi:0x100000",
+    "--init-reg", "mxcsr:0x1f80", "--assume-default-mxcsr", "--observe", "ram",
+]
+eq_zero = run_cmp("scalar_zero32", "avx2_zero32", zero_args, 0)
+assert eq_zero["verdict"] == "Equivalent", eq_zero
+
+bug = run_cmp("scalar_add8", "avx2_add8_buggy", ram_args, 1)
+assert bug["verdict"] == "Divergent" and bug["failure_kind"] == "ReplayedCounterexample", bug
+
+nan = run_cmp(
+    "snan_addss_lr", "snan_addss_rl",
+    ["--observe", "return", "--register", "rax", "--assume-default-mxcsr", "--init-reg", "mxcsr:0x1f80"],
+    1,
+)
+assert nan["verdict"] == "Divergent" and nan["failure_kind"] == "ReplayedCounterexample", nan
+assert "2143289345" in nan["binary_outputs"] and "2143289347" in nan["spec_outputs"], nan
+print("  demo08 OK: scalar=AVX2 Equivalent (add8+zero32), buggy=Divergent(rc=1), x86 sNaN 0x7fc00001 vs 0x7fc00003 Divergent(rc=1)")
+PY
+PASSED=$((PASSED + 1))
+
+echo "=== Demo 09: Verified Lean 4 Export (export-lean --with-semantics) ==="
+cc -nostdlib -no-pie -e int_mix "$ROOT/examples/09_lean_export/kernel.s" -o "$TMP/demo09.elf"
+"$BIN" export-lean --elf "$TMP/demo09.elf" --symbol int_mix --name intMix --with-semantics --out "$TMP/demo09.lean"
+grep -q "def intMix : Function" "$TMP/demo09.lean"
+grep -q "def runFunction" "$TMP/demo09.lean"
+if command -v lean >/dev/null 2>&1; then
+    python3 - "$TMP/demo09.lean" "$TMP/demo09_ok.lean" "$TMP/demo09_bad.lean" <<'PY'
+import subprocess, sys
+src_path, ok_path, bad_path = sys.argv[1:]
+src = open(src_path, encoding="utf-8").read()
+theorem = """
+open CustomIR in
+theorem intMix_exec_some :
+    ((runFunction intMix
+      (fun _ _ w => Word.ofNat w 0)
+      8
+      []
+      [
+        (0, Word.ofNat 64 0),
+        (4, Word.ofNat 64 0x70000008),
+        (6, Word.ofNat 64 3),
+        (7, Word.ofNat 64 10),
+        (16, Word.ofNat 64 0)
+      ]
+      [(0x70000008, [0x00, 0x90, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])]).map
+      (fun f => (f.exit, f.regs.lookup 0, f.regs.lookup 4, f.traps)))
+    = some (.indirectJump 0 0x409000, some (Word.ofNat 64 63), some (Word.ofNat 64 0x70000010), []) := by
+  decide
+"""
+open(ok_path, "w", encoding="utf-8").write(src + theorem)
+ok = subprocess.run(["lean", ok_path], capture_output=True, text=True, timeout=120)
+assert ok.returncode == 0, f"lean proof failed ({ok.returncode}): {ok.stdout}\n{ok.stderr}"
+open(bad_path, "w", encoding="utf-8").write(src + theorem.replace("Word.ofNat 64 63", "Word.ofNat 64 64"))
+bad = subprocess.run(["lean", bad_path], capture_output=True, text=True, timeout=120)
+assert bad.returncode != 0, "expected negative-control Lean theorem to fail type-checking"
+print("  demo09 OK: Lean kernel proved non-vacuous some execution + rejected wrong result (rc=", bad.returncode, ")")
+PY
+    PASSED=$((PASSED + 1))
+else
+    echo "  demo09 EXPORT-ONLY (lean not on PATH; kernel check skipped)"
+    SKIPPED=$((SKIPPED + 1))
+fi
+
 if [[ "$SKIPPED" -eq 0 ]]; then
     echo "All $PASSED showcase demos PASSED."
 else
-    echo "$PASSED passed, $SKIPPED skipped (build missing adapters to run all 7)."
+    echo "$PASSED passed, $SKIPPED skipped (build missing adapters or install lean to run all 9)."
     if [[ "$REQUIRE_ALL" -eq 1 ]]; then
         echo "error: --require-all / REQUIRE_ALL=1 rejected $SKIPPED skipped demo(s)" >&2
         exit 1
