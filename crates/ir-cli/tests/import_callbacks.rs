@@ -53,6 +53,7 @@ const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
 
 const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
 const STT_FUNC: u8 = 2;
 const STT_GNU_IFUNC: u8 = 10;
 const SHN_UNDEF: u16 = 0;
@@ -822,14 +823,20 @@ fn negative_controls_elf() -> Result<()> {
         assert!(row_at(&read(&out)?, cb).is_none(), "static ELF / IRELATIVE must not discover cb");
     }
 
-    // 4. Mutable uncertified GLOB_DAT slot (no PT_GNU_RELRO) and 5. Dynamic IFUNC and 6. Overlapping reloc.
-    for (name, relro, sym_info, kind, overlap) in [
-        ("mutable-got", false, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_GLOB_DAT, false),
-        ("dynamic-ifunc", true, (STB_GLOBAL << 4) | STT_GNU_IFUNC, R_X86_64_JUMP_SLOT, false),
-        ("overlap-reloc", true, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, true),
+    // 4. Mutable uncertified GLOB_DAT slot (no PT_GNU_RELRO), weak import,
+    // unprotected/lazy JUMP_SLOT variants, dynamic IFUNC, and overlapping reloc.
+    for (name, interp, relro, bind_now, slot_off, sym_info, kind, overlap) in [
+        ("mutable-got", true, false, false, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_GLOB_DAT, false),
+        ("weak-import", true, true, true, RW_OFF + 0x18, (STB_WEAK << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-no-relro", true, false, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-outside-relro", true, true, true, DATA_OFF, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-lazy", true, true, false, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-no-interp", false, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("dynamic-ifunc", true, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_GNU_IFUNC, R_X86_64_JUMP_SLOT, false),
+        ("overlap-reloc", true, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, true),
     ] {
         let base = EXEC_BASE;
-        let slot = base + RW_OFF + 0x18;
+        let slot = base + slot_off;
         let cb = base + TEXT_OFF + 0xa0;
         let mut code = CodeBuf::new(base + TEXT_OFF);
         let main_pc = code.pc();
@@ -849,7 +856,7 @@ fn negative_controls_elf() -> Result<()> {
             rela_dyn.push(ElfRel { offset: slot + 4, sym: 0, kind: R_X86_64_RELATIVE, addend: 0 });
         }
         let elf = ElfSpec {
-            pie: false, interp: true, relro, bind_now: relro, dynamic: true,
+            pie: false, interp, relro, bind_now, dynamic: true,
             entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
             dynsyms: vec![ElfSym { name: "qsort", info: sym_info, shndx: SHN_UNDEF, value: 0 }],
             rela_dyn, rela_plt, static_irelative_slots: Vec::new(), plt_range: None,
@@ -858,7 +865,12 @@ fn negative_controls_elf() -> Result<()> {
         let out = scratch.path(&format!("{name}.index"));
         fs::write(&path, elf)?;
         custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
-        assert!(row_at(&read(&out)?, cb).is_none(), "{name} must be rejected");
+        let idx = read(&out)?;
+        assert!(row_at(&idx, cb).is_none(), "{name} must be rejected");
+        assert!(
+            idx.functions.iter().all(|row| callback_notes(row).is_empty()),
+            "{name} must not emit callback witnesses"
+        );
     }
 
     // 7. Wrong argument ordinal (RDI instead of RCX), 8. mixed branch + mutable .data load,
@@ -1041,10 +1053,11 @@ fn negative_controls_pe() -> Result<()> {
     let wrong_dll_slot = base + u64::from(NAMED_IAT_RVA);
     let missing_ext_slot = base + u64::from(NAMED_IAT_RVA + 0x10);
     let evil_dll_slot = base + u64::from(NAMED_IAT_RVA + 0x20);
-    let mismatch_sym_slot = base + u64::from(NAMED_IAT_RVA + 0x30);
-    let ordinal_slot = base + u64::from(NAMED_IAT_RVA + 0x40);
+    let suffix_dll_slot = base + u64::from(NAMED_IAT_RVA + 0x30);
+    let mismatch_sym_slot = base + u64::from(NAMED_IAT_RVA + 0x40);
+    let ordinal_slot = base + u64::from(NAMED_IAT_RVA + 0x50);
     let delay_slot = base + u64::from(pe_fixture::DELAY_IAT_RVA);
-    let real_enum_slot = base + u64::from(NAMED_IAT_RVA + 0x50);
+    let real_enum_slot = base + u64::from(NAMED_IAT_RVA + 0x60);
     let mut rejected = BTreeSet::new();
 
     let mut code = CodeBuf::new(base + 0x1000);
@@ -1053,6 +1066,7 @@ fn negative_controls_pe() -> Result<()> {
         (wrong_dll_slot, 0x1200u32),
         (missing_ext_slot, 0x1220u32),
         (evil_dll_slot, 0x1240u32),
+        (suffix_dll_slot, 0x1250u32),
         (mismatch_sym_slot, 0x1260u32),
         (ordinal_slot, 0x1280u32),
         (delay_slot, 0x12a0u32),
@@ -1090,6 +1104,7 @@ fn negative_controls_pe() -> Result<()> {
         ImportModule { name: "other.dll", symbols: &[ImportSymbol::Name("EnumWindows")] },
         ImportModule { name: "user32", symbols: &[ImportSymbol::Name("EnumWindows")] },
         ImportModule { name: "evil_user32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] },
+        ImportModule { name: "user32.dll.evil", symbols: &[ImportSymbol::Name("EnumWindows")] },
         ImportModule { name: "user32.dll", symbols: &[ImportSymbol::Name("CreateThread")] },
         ImportModule { name: "user32.dll", symbols: &[ImportSymbol::Ordinal(1)] },
         ImportModule { name: "user32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] },
@@ -1112,6 +1127,60 @@ fn negative_controls_pe() -> Result<()> {
     let idx = read(&out)?;
     for cb in rejected {
         assert!(row_at(&idx, cb).is_none(), "PE negative control {cb:#x} must be rejected");
+    }
+    assert!(
+        idx.functions.iter().all(|row| callback_notes(row).is_empty()),
+        "PE negative controls must not emit callback witnesses"
+    );
+
+    // Writable (.data WRITE) and RWX (WRITE | EXECUTE) IAT sections must be rejected.
+    let set_rdata_flags = |bytes: &mut [u8], flags: u32| {
+        let pe_off = u32::from_le_bytes(bytes[0x3c..0x40].try_into().expect("e_lfanew")) as usize;
+        let sections = u16::from_le_bytes(bytes[pe_off + 6..pe_off + 8].try_into().expect("num sections")) as usize;
+        let opt_size = u16::from_le_bytes(bytes[pe_off + 20..pe_off + 22].try_into().expect("opt size")) as usize;
+        let table = pe_off + 24 + opt_size;
+        let mut updated = false;
+        for i in 0..sections {
+            let hdr = table + i * 40;
+            if &bytes[hdr..hdr + 8] == b".rdata\0\0" {
+                bytes[hdr + 36..hdr + 40].copy_from_slice(&flags.to_le_bytes());
+                updated = true;
+            }
+        }
+        assert!(updated, ".rdata section header found");
+    };
+    let iat_slot = base + u64::from(NAMED_IAT_RVA);
+    let iat_cb = base + 0x1100;
+    let mut iat_code = CodeBuf::new(base + 0x1000);
+    iat_code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    iat_code.lea_rcx(iat_cb);
+    iat_code.call_mem(iat_slot);
+    iat_code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let iat_entry_end = (iat_code.pc() - base) as u32;
+    while iat_code.pc() < iat_cb { iat_code.bytes.push(0x90); }
+    iat_code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    let mut iat_pe = PeBuilder::new(false);
+    iat_pe.entry = 0x1000;
+    iat_pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
+    iat_pe.runtime_functions = vec![RuntimeFunction { code: 0x1000..iat_entry_end, unwind: Unwind::Info(&[1, 0, 0, 0]) }];
+    iat_pe.section(".text", 0x1000, 0x1000, CODE, iat_code.bytes);
+    let iat_bytes = iat_pe.build();
+    for (label, flags) in [
+        ("writable-data-iat", READ_WRITE),
+        ("rwx-iat", CODE | READ_WRITE),
+    ] {
+        let mut patched = iat_bytes.clone();
+        set_rdata_flags(&mut patched, flags);
+        let path = scratch.path(&format!("{label}.exe"));
+        let out = scratch.path(&format!("{label}.index"));
+        fs::write(&path, patched)?;
+        custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+        let idx = read(&out)?;
+        assert!(row_at(&idx, iat_cb).is_none(), "{label} must be rejected");
+        assert!(
+            idx.functions.iter().all(|row| callback_notes(row).is_empty()),
+            "{label} must not emit callback witnesses"
+        );
     }
     Ok(())
 }

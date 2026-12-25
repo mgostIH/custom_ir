@@ -19,7 +19,7 @@ use ir_analysis::{
     project::{CodeRange, Project},
 };
 use ir_core::{
-    ast::{BlockId, Op, Operand, RegId, Term},
+    ast::{BlockId, RegId, Term},
     provenance::{Address, Site},
 };
 use ir_image::LoadedExecutable;
@@ -474,7 +474,6 @@ where
                     &redirects,
                     plt_stubs,
                     &prepared.by_synthetic,
-                    block,
                 ) else {
                     continue;
                 };
@@ -560,7 +559,11 @@ pub(super) fn prepare_import_callbacks(
     match executable {
         Some(LoadedExecutable::Elf(elf)) => {
             for (&slot, &synthetic) in &elf.import_words {
-                if synthetic.context != LONG || declared.contains_key(&synthetic) || !span_in_readonly(&ro, slot, 8) {
+                if synthetic.context != LONG
+                    || declared.contains_key(&synthetic)
+                    || !span_in_readonly(&ro, slot, 8)
+                    || !elf_slot_is_bound_relro(elf, slot)
+                {
                     continue;
                 }
                 let Some(name) = elf.imports.get(&synthetic.pc) else {
@@ -594,7 +597,10 @@ pub(super) fn prepare_import_callbacks(
                     context: LONG,
                     pc: import.address,
                 };
-                if declared.contains_key(&synthetic) || !span_in_readonly(&ro, import.slot, 8) {
+                if declared.contains_key(&synthetic)
+                    || !span_in_readonly(&ro, import.slot, 8)
+                    || !pe_slot_is_readonly(pe, import.slot)
+                {
                     continue;
                 }
                 let Some((role, arg_reg)) = registrations::lookup(abi, Some(&import.dll), symbol) else {
@@ -620,6 +626,28 @@ pub(super) fn prepare_import_callbacks(
         by_synthetic,
         replay_input,
     })
+}
+
+fn elf_slot_is_bound_relro(elf: &ir_image::elf::Executable, slot: u64) -> bool {
+    let Some(slot_end) = slot.checked_add(8) else {
+        return false;
+    };
+    let Some((relro_lo, relro_hi)) = elf.eval_relro else {
+        return false;
+    };
+    relro_lo <= slot
+        && slot_end <= relro_hi
+        && elf.writable_ram_region(slot).is_none()
+        && elf.writable_ram_region(slot_end - 1).is_none()
+}
+
+fn pe_slot_is_readonly(pe: &ir_image::pe::Executable, slot: u64) -> bool {
+    let Some(slot_end) = slot.checked_add(8) else {
+        return false;
+    };
+    pe.writable_ram_region(slot).is_none()
+        && pe.writable_ram_region(slot_end - 1).is_none()
+        && pe.code_bytes(Address { context: LONG, pc: slot }, 8).is_none()
 }
 
 fn span_in_readonly(ro: &ReadOnlyImage<'_>, addr: u64, len: u64) -> bool {
@@ -729,7 +757,6 @@ fn match_authenticated_call<'a>(
     redirects: &BTreeMap<(Address, Address), Address>,
     plt_stubs: &'a BTreeMap<Address, AuthenticatedImport>,
     by_synthetic: &'a BTreeMap<Address, Vec<AuthenticatedImport>>,
-    block: &ir_core::ast::Block,
 ) -> Option<&'a AuthenticatedImport> {
     if let Some(imp) = plt_stubs.get(&callee) {
         return Some(imp);
@@ -749,20 +776,6 @@ fn match_authenticated_call<'a>(
         && let Some(imp) = candidates.iter().find(|imp| imp.slot == slot)
     {
         return Some(imp);
-    }
-    // 3. Exact pointer-width ReadMem of an authenticated slot feeding this call target.
-    if let Term::Call { target: Operand::Value(target_id), .. } = block.term {
-        for inst in &block.insts {
-            if let Op::ReadMem(access) = inst.op
-                && access.width.bits() == 64
-                && inst.results.first().is_some_and(|r| r.id == target_id)
-                && let [Operand::Imm(bits)] = inst.args.as_slice()
-                && bits.width().bits() == 64
-                && let Some(imp) = candidates.iter().find(|imp| imp.slot == bits.low_u64())
-            {
-                return Some(imp);
-            }
-        }
     }
     None
 }
