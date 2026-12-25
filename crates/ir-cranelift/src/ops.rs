@@ -31,15 +31,11 @@ impl SimdCaps {
         }
         match isa.name() {
             "x64" => {
-                // SSE2 is baseline on x86-64; `pshufb` (inline `swizzle` without `X86Pshufb` libcall)
-                // requires SSSE3.
-                let has_ssse3 = isa
-                    .isa_flags()
-                    .into_iter()
-                    .any(|flag| flag.name == "has_ssse3" && flag.as_bool() == Some(true));
+                // SSE2 is baseline on x86-64; inline `swizzle` without `X86Pshufb` libcall
+                // requires SSSE3 (`has_x86_pshufb_lowering`).
                 Self {
                     vec128: true,
-                    swizzle: has_ssse3,
+                    swizzle: isa.has_x86_pshufb_lowering(),
                 }
             }
             // NEON `vec_tbl` is baseline on AArch64 and zeroes all indices >= 16.

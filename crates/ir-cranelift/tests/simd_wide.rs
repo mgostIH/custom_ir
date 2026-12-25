@@ -606,10 +606,22 @@ fn block_param_limit_accounts_for_hidden_fuel_param() {
             },
         ],
     };
-    // `lower.rs` reserves one slot for the hidden fuel parameter, so `u16::MAX` IR params
-    // must be rejected cleanly with an error rather than exceeding u16::MAX total params.
-    let Err(err) = Native::compile(&f) else {
-        panic!("u16::MAX IR params must leave room for fuel");
+    // `u16::MAX` visible limbs leave index `u16::MAX` for the hidden fuel parameter (accepted).
+    assert!(
+        Native::compile(&f).is_ok(),
+        "u16::MAX visible limbs + fuel at index u16::MAX must compile"
+    );
+    // `u16::MAX + 1` visible limbs must be rejected cleanly.
+    let mut too_many = f;
+    too_many.blocks[1].params.push(Binding {
+        id: ValueId(u16::MAX as u32),
+        width: Width::B64,
+    });
+    if let Term::Jump(edge) = &mut too_many.blocks[0].term {
+        edge.args.push(Operand::Imm(Bits::from_u64(Width::B64, 0)));
+    }
+    let Err(err) = Native::compile(&too_many) else {
+        panic!("u16::MAX + 1 visible limbs must be rejected");
     };
     assert!(err.contains("too many block parameter limbs"), "{err}");
 }

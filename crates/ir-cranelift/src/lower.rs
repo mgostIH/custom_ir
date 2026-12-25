@@ -58,8 +58,9 @@ pub(crate) fn lower(
             .iter()
             .map(|param| limbs(param.width))
             .sum::<usize>();
-        // Reserve one slot for the hidden fuel parameter appended below.
-        if count >= usize::from(u16::MAX) {
+        // Cranelift checks the 0-based parameter index (`<= u16::MAX`), so up to
+        // `u16::MAX` visible limbs leave index `u16::MAX` for the hidden fuel parameter.
+        if count > usize::from(u16::MAX) {
             return Err(format!(
                 "bb{index} has too many block parameter limbs for Cranelift"
             ));
