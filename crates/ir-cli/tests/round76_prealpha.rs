@@ -380,3 +380,101 @@ xor_add_buggy:
         assert!(chk.status.success(), "lean rejected exported file: {}", String::from_utf8_lossy(&chk.stderr));
     }
 }
+
+#[test]
+fn standalone_compare_ram_errata_and_export_lean_safety() {
+    let dir = TempDir::new("ram_errata");
+    let src = r#"
+.text
+.globl main_entry
+main_entry:
+    ret
+.globl one_byte_ok
+.type one_byte_ok, @function
+one_byte_ok:
+    movl (%rsi), %eax
+    movl %eax, (%rdi)
+    xor %eax, %eax
+    ret
+.size one_byte_ok, .-one_byte_ok
+
+.globl one_byte_bad
+.type one_byte_bad, @function
+one_byte_bad:
+    movl (%rsi), %eax
+    xorl $0x01000000, %eax
+    movl %eax, (%rdi)
+    xor %eax, %eax
+    ret
+.size one_byte_bad, .-one_byte_bad
+
+.globl copy_fwd_scalar
+.type copy_fwd_scalar, @function
+copy_fwd_scalar:
+    xor %ecx, %ecx
+.Lcf:
+    movzbl (%rsi, %rcx, 1), %eax
+    movb %al, (%rdi, %rcx, 1)
+    inc %rcx
+    cmp $8, %rcx
+    jne .Lcf
+    xor %eax, %eax
+    ret
+.size copy_fwd_scalar, .-copy_fwd_scalar
+
+.globl copy_qword
+.type copy_qword, @function
+copy_qword:
+    movq (%rsi), %rax
+    movq %rax, (%rdi)
+    xor %eax, %eax
+    ret
+.size copy_qword, .-copy_qword
+"#;
+    let elf = compile_elf(dir.path(), "errata", src);
+    let elf_s = elf.to_str().unwrap();
+
+    // (b) Same return reg (rax=0) + 1 wrong output byte -> Divergent exit 1 with replay.
+    let one_bad = run(&[
+        "compare",
+        "--left-elf", elf_s, "--left-symbol", "one_byte_ok",
+        "--right-elf", elf_s, "--right-symbol", "one_byte_bad",
+        "--init-reg", "rdi:0x100000", "--init-reg", "rsi:0x200000",
+        "--ram", "0x100000:4", "--ram", "0x200000:4",
+        "--observe", "ram", "--format", "json",
+    ]);
+    assert_eq!(one_bad.status.code(), Some(1), "{}", String::from_utf8_lossy(&one_bad.stderr));
+    let one_doc: Value = serde_json::from_slice(&one_bad.stdout).unwrap();
+    assert_eq!(one_doc["failure_kind"], "ReplayedCounterexample", "{one_doc}");
+    assert_eq!(one_doc["contract"]["observed_registers"], json!([]));
+
+    // (c) Overlapping src/dst pointers inside one span must NOT be assumed disjoint.
+    let ov = run(&[
+        "compare",
+        "--left-elf", elf_s, "--left-symbol", "copy_fwd_scalar",
+        "--right-elf", elf_s, "--right-symbol", "copy_qword",
+        "--init-reg", "rsi:0x100000", "--init-reg", "rdi:0x100004",
+        "--ram", "0x100000:12",
+        "--observe", "ram", "--format", "json",
+    ]);
+    assert_eq!(ov.status.code(), Some(1), "overlapping pointers must diverge: stdout={} stderr={}",
+        String::from_utf8_lossy(&ov.stdout), String::from_utf8_lossy(&ov.stderr));
+    let ov_doc: Value = serde_json::from_slice(&ov.stdout).unwrap();
+    assert_eq!(ov_doc["failure_kind"], "ReplayedCounterexample", "{ov_doc}");
+
+    // (d) Empty, duplicate, overlapping, and conflicting premises rejected (never vacuously Equivalent).
+    for bad_args in [
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:0"][..],
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:1", "--init-reg", "rdi:2"][..],
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:16", "--ram", "0x100008:16"][..],
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:0x100000", "--observe", "ram"][..],
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:4", "--canonical-inputs"][..],
+        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x401000:16"][..],
+        &["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--out", elf_s][..],
+        &["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--name", "dup", "--right-symbol", "one_byte_bad", "--right-name", "dup"][..],
+    ] {
+        let r = run(bad_args);
+        assert!(!r.status.success() && r.status.code() != Some(0), "expected rejection for {bad_args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+    }
+}
