@@ -52,7 +52,7 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
     let components = directory.components();
     let BuildOptions { frame_contract, private_stack_values, max_region_nodes, declared, declared_allocators,
         linked, linked_sources, delegation, all_image_roots, leaf_vtables, layout_loader,
-        elf_imports, guard_dispatch, data_ranges, object_bases, exports, .. } = options;
+        elf_imports, guard_dispatch, data_ranges, object_bases, exports, import_callbacks, .. } = options;
     let coverage = (all_image_roots,catalog_coverage);
     let max_region_nodes = max_region_nodes.unwrap_or(MAX_REGION_NODES);
     let linked_source = |entry: Address| linked_sources.and_then(|sources| sources.get(&entry)).map(String::as_str);
@@ -71,6 +71,9 @@ pub(in crate::whole) fn digests(context: DigestContext<'_, '_, '_>) -> Result<Di
     }
     global.field("loader", (leaf_vtables.is_some(), layout_loader.is_some(), elf_imports, guard_dispatch,
         data_ranges, object_bases.filter(|bases| !bases.is_empty()), linked_tables));
+    if let Some(registrations) = import_callbacks {
+        global.field("import_callbacks", registrations);
+    }
     for (tag, ranges) in [("image", image), ("initial", initial_data), ("numeric", numeric)] {
         global.field(tag, (ranges.is_some(), ranges.and_then(|r| arch_common::sha256::readonly_spans(r.ranges().iter().copied()))));
     }

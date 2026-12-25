@@ -155,6 +155,11 @@ Index builds and saved queries
   setting --max-functions disables that pass.
   --index-sat-indirect         Try bounded SAT on unresolved local transfers. Requires a
                                complete projection; results can include infeasible targets.
+  --index-import-callbacks     ELF/PE: recover unnamed callback targets passed to curated
+                               authenticated imports (SysV qsort/pthread_create; Win64
+                               user32.dll!EnumWindows/kernel32.dll!CreateThread) in one
+                               bounded secondary partition (default off; adds non-exhaustive
+                               import-callback notes and opens whole-image coverage).
   --index-exports              ELF/PE: save export summaries and dispatch tables for --link.
                                Export names alone are recorded by default.
   --link NAME=INDEX            Repeat to bind imports to summaries built with --index-exports.
@@ -229,6 +234,7 @@ pub(crate) struct Options {
     pub root_only: bool,
     pub index: ir_index::driver::IndexOptions,
     pub index_sat_indirect: bool,
+    pub index_import_callbacks: bool,
     pub observed_vptr_stability: bool,
     pub workspace_premises: Option<std::collections::BTreeSet<ir_workbench::workspace::refresh::AcceptedPremise>>,
     pub index_file: Option<PathBuf>,
@@ -519,6 +525,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--assume-default-mxcsr" => options.assume_default_mxcsr = true,
             "--use-index-assumptions" => options.use_index_assumptions = true,
             "--index-sat-indirect" => options.index_sat_indirect = true,
+            "--index-import-callbacks" => options.index_import_callbacks = true,
             "--observed-vptr-stability" => options.observed_vptr_stability = true,
             "--index-exports" => options.index_exports = true,
             "--link" => {
@@ -559,6 +566,9 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     }
     if options.index_sat_indirect && options.index.index_out.is_none() {
         return Err("--index-sat-indirect requires --index-all/--index-out".into());
+    }
+    if options.index_import_callbacks && (options.index.index_out.is_none() || !matches!(source.as_deref(), Some("--elf" | "--pe"))) {
+        return Err("--index-import-callbacks requires --elf or --pe with --index-all --index-out FILE".into());
     }
     if options.slice_only && (options.format != Format::Brief || options.slices.is_empty()) {
         return Err("--slice-only requires --format brief and an explicit --slice".into());
