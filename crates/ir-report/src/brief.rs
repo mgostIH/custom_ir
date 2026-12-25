@@ -57,18 +57,20 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     }
     indexed::write_contracts(out, input, verbose, true)?;
     discovery::write(out, input)?;
-    if let Some(globals) = &globals {
-        if input.supplements.report_roots.is_none() {
-            objects::write(out, input, &layout, globals)?;
-        }
-        if let Some(project) = input.supplements.project {
-            // What the analyzed functions are, branch from or transfer to.
-            let related: BTreeSet<Address> = input.functions.keys().copied()
-                .chain(input.discovery.edges().iter().flat_map(|edge| [edge.source, edge.target])).collect();
-            crate::render::write_brief(out, project, globals, input.analysis, (!verbose).then_some(&related))?;
-        }
-    } else if let Some(err) = &effects_err {
+    if let Some(globals) = &globals
+        && input.supplements.report_roots.is_none()
+    {
+        objects::write(out, input, &layout, globals)?;
+    } else if globals.is_none()
+        && let Some(err) = &effects_err
+    {
         writeln!(out, "Globals unavailable: {err}")?;
+    }
+    if let Some(project) = input.supplements.project {
+        // What the analyzed functions are, branch from or transfer to.
+        let related: BTreeSet<Address> = input.functions.keys().copied()
+            .chain(input.discovery.edges().iter().flat_map(|edge| [edge.source, edge.target])).collect();
+        crate::render::write_brief(out, project, globals.as_ref(), input.analysis, (!verbose).then_some(&related))?;
     }
     let mode = slice_only(out, input, &focus)?;
     for (&function, body) in input.functions {

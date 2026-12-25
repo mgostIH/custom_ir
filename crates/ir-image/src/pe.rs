@@ -639,15 +639,10 @@ impl Executable {
                 raw_spans.push((addr, addr.saturating_add(bytes.len() as u64)));
             }
         }
+        // Keep individual sorted edit spans unmerged so an edit ending exactly at a
+        // function entry cannot absorb a distinct edit starting inside the function.
         raw_spans.sort_unstable();
-        let mut patch_spans: Vec<(u64, u64)> = Vec::with_capacity(raw_spans.len());
-        for (lo, hi) in raw_spans {
-            if let Some(last) = patch_spans.last_mut().filter(|last| lo <= last.1) {
-                last.1 = last.1.max(hi);
-            } else {
-                patch_spans.push((lo, hi));
-            }
-        }
+        let patch_spans = raw_spans;
         Self {
             digest: effective_digest,
             base: self.base,

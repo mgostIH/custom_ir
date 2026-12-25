@@ -85,6 +85,7 @@ fn lift_one(
     let ident = side.name.as_deref().unwrap_or(default_name);
     let settings = BoundOptions {
         mxcsr: opts.assume_default_mxcsr,
+        include_exceptions: true,
         ..BoundOptions::default()
     };
     bound.with_subject(root, settings, CommitPoint::Exit, |subject, _, _| {
@@ -165,8 +166,22 @@ pub(crate) fn render_bound(
     Ok(source)
 }
 
-fn render_out(out_path: Option<&str>, lean: &str, out: &mut impl Write) -> Result<(), String> {
+fn check_out_no_alias(out_path: &str, inputs: &[&Path]) -> Result<(), String> {
+    let out_id = ir_core::io::path_identity(Path::new(out_path))
+        .map_err(|e| format!("{out_path}: {e}"))?;
+    for input in inputs {
+        if let Ok(in_id) = ir_core::io::path_identity(input)
+            && in_id == out_id
+        {
+            return Err(format!("--out {out_path} aliases input file {}", input.display()));
+        }
+    }
+    Ok(())
+}
+
+fn render_out(out_path: Option<&str>, lean: &str, inputs: &[&Path], out: &mut impl Write) -> Result<(), String> {
     if let Some(path) = out_path {
+        check_out_no_alias(path, inputs)?;
         ir_core::io::write_atomic_bytes(
             Path::new(path),
             ir_core::io::WritePolicy::Replace,
@@ -284,38 +299,43 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         Some(path) => crate::patch::apply_to_image(left_base, Path::new(path))?.0,
         None => left_base,
     };
-    let left_bound = BoundImage {
-        image: &left_img,
-        cartridge: None,
-        receipts: None,
-        project_data: None,
-    };
     let opts = ExportOptions {
         view,
         mem2reg,
         assume_default_mxcsr,
         with_semantics,
     };
+    let mut input_paths: Vec<std::path::PathBuf> = vec![left_img.path.clone()];
+    if let Some(p) = &left_patch {
+        input_paths.push(std::path::PathBuf::from(p));
+    }
+    if let Some(p) = &right_patch {
+        input_paths.push(std::path::PathBuf::from(p));
+    }
     let lean = if has_right {
         if let Some(right_base) = right_base_opt {
             let right_img = match right_patch.as_deref() {
                 Some(path) => crate::patch::apply_to_image(right_base, Path::new(path))?.0,
                 None => right_base,
             };
-            let right_bound = BoundImage {
-                image: &right_img,
-                cartridge: None,
-                receipts: None,
-                project_data: None,
-            };
-            render_bound(&left_bound, &left_side, Some((&right_bound, &right_side)), opts)?
+            input_paths.push(right_img.path.clone());
+            crate::guest::with_bound(&left_img, None, None, |left_bound| {
+                crate::guest::with_bound(&right_img, None, None, |right_bound| {
+                    render_bound(left_bound, &left_side, Some((right_bound, &right_side)), opts)
+                })
+            })?
         } else if right_patch.is_some() && right_patch != left_patch {
             return Err("--right-patch with a different patch than --patch requires specifying --right-elf/--right-pe".into());
         } else {
-            render_bound(&left_bound, &left_side, Some((&left_bound, &right_side)), opts)?
+            crate::guest::with_bound(&left_img, None, None, |left_bound| {
+                render_bound(left_bound, &left_side, Some((left_bound, &right_side)), opts)
+            })?
         }
     } else {
-        render_bound(&left_bound, &left_side, None, opts)?
+        crate::guest::with_bound(&left_img, None, None, |left_bound| {
+            render_bound(left_bound, &left_side, None, opts)
+        })?
     };
-    render_out(out_path.as_deref(), &lean, out)
+    let refs: Vec<&Path> = input_paths.iter().map(std::path::PathBuf::as_path).collect();
+    render_out(out_path.as_deref(), &lean, &refs, out)
 }

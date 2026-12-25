@@ -260,6 +260,10 @@ pub(super) fn disasm_around_pc(name: &str) -> Value {
             "revision_id": string()
         }), &[]);
     def["inputSchema"]["anyOf"] = json!([{"required": ["address"]}, {"required": ["addr"]}, {"required": ["symbol"]}]);
+    def["inputSchema"]["allOf"] = json!([
+        {"not": {"required": ["symbol", "address"]}},
+        {"not": {"required": ["symbol", "addr"]}}
+    ]);
     def
 }
 

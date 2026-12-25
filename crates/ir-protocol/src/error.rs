@@ -152,7 +152,7 @@ impl fmt::Display for RuntimeError {
             Self::IdExhausted => f.write_str("runtime object id counter exhausted"),
             Self::InvalidProgram(coord, msg) => write!(f, "invalid runtime program at {:#x}/ctx{}: {msg}", coord.addr, coord.context),
             Self::UnexportableEvent { epoch, reason } => write!(f, "unexportable runtime event at epoch {}: {reason:?}", epoch.0),
-            Self::FrameTooLarge(len) => write!(f, "runtime frame size {len} bytes exceeds limit"),
+            Self::FrameTooLarge(len) => write!(f, "runtime frame limit exceeded ({len})"),
             Self::StepBudgetExceeded { requested, max_steps } => write!(f, "step budget exceeded: requested {requested}, max {max_steps}"),
             Self::InconsistentPosition(coord) => write!(f, "inconsistent runtime position at {:#x}/ctx{}", coord.addr, coord.context),
         }

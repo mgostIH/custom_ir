@@ -84,7 +84,7 @@ fn conflicts(fields: &[FieldAnnotation], globals: &Globals, analysis: &Analysis)
 /// an address in that set: the ones the analyzed module holds or refers to.
 /// The rest of the project is counted, not listed.
 pub(crate) fn write_brief(
-    out: &mut impl Write, project: &Project, globals: &Globals, analysis: &Analysis, related: Option<&BTreeSet<Address>>,
+    out: &mut impl Write, project: &Project, globals: Option<&Globals>, analysis: &Analysis, related: Option<&BTreeSet<Address>>,
 ) -> io::Result<()> {
     let manifest = &project.manifest;
     writeln!(out, "\nProject {} / {} SHA-1 {}; declared contracts={:?}; rule packs={:?}",
@@ -123,7 +123,7 @@ pub(crate) fn write_brief(
     for structure in &anns.structs {
         writeln!(out, "  human struct for {} {:#x} {:?}", object_kind(structure.kind), structure.base, structure.name)?;
     }
-    let conflicts = conflicts(&anns.fields, globals, analysis);
+    let conflicts = globals.map(|g| conflicts(&anns.fields, g, analysis)).unwrap_or_default();
     for (id, field) in anns.fields.iter().enumerate() {
         write!(out, "  human field for {} {:#x}{:+} {:?}", object_kind(field.kind), field.base, field.offset, field.name)?;
         if let Some(width) = field.width { write!(out, " width={width}b")?; }

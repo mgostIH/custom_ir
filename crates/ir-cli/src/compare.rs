@@ -40,6 +40,8 @@ Stage 2: relational behavior
   --observe return|events|ram     Cumulative: exit including target, returned values,
       trap notifications, selected registers and first memory fault; then ordered host events with public
       snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
+      With standalone --ram/--init-reg, --observe ram checks final RAM (plus any explicit --register)
+      so scalar and vector kernels may differ in scratch return registers.
   --register REG                 Repeatable; defaults to first ABI result for binaries,
       no registers for standalone IR. Use regN or an architectural name for binaries.
   --check-callee-saved           With --base-vs-patch only: also observe the target ABI's
@@ -1014,9 +1016,12 @@ fn compare_with_axioms_cli(
     let [left_src, right_src] = sources;
     let mxcsr = o.assume_default_mxcsr;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
-        let Source::Machine(img, target, _, raw_opt) = src else {
+        let Source::Machine(img, target, receipts, raw_opt) = src else {
             return Err(format!("{mode_label} in compare requires x86-64 ELF64 sides"));
         };
+        if receipts.is_some() {
+            return Err(format!("{mode_label} in compare does not support --left-receipts/--right-receipts yet"));
+        }
         let ImageBytes::Elf(elf_img) = img.bytes() else {
             return Err(format!("{mode_label} in compare currently requires x86-64 ELF64 sides"));
         };
@@ -1171,14 +1176,32 @@ fn compare_with_axioms_cli(
         if base <= stack_last && stack_base <= end {
             return Err(format!("--ram region {spec} overlaps private stack {stack_base:#x}..={stack_last:#x}"));
         }
-        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_len)| {
-            let p_end = p_base + p_len as u64 - 1;
-            base <= p_end && p_base <= end
-        }) {
+        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_end, _)| base <= p_end && p_base <= end) {
             return Err(format!("--ram region {spec} overlaps another --ram span"));
         }
         total_mapped_bytes = next_total;
-        parsed_ram.push((base, len));
+        parsed_ram.push((base, end, len));
+    }
+    if !has_axioms {
+        // Never allow user-supplied mutable RAM (or the synthetic stack) to shadow immutable
+        // loader bytes on either side, which could hide differing `.rodata` bytes.
+        for (side_name, ro_spans) in [("left", &l_ro), ("right", &r_ro)] {
+            for &(ro_base, ref ro_bytes) in ro_spans {
+                let Some(ro_end) = ro_base.checked_add(ro_bytes.len() as u64 - 1) else { continue };
+                if ro_base <= stack_last && stack_base <= ro_end {
+                    return Err(format!(
+                        "private stack {stack_base:#x}..={stack_last:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
+                    ));
+                }
+                for &(r_base, r_end, _) in &parsed_ram {
+                    if ro_base <= r_end && r_base <= ro_end {
+                        return Err(format!(
+                            "--ram region {r_base:#x}..={r_end:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
+                        ));
+                    }
+                }
+            }
+        }
     }
     if observe_mode == "ram" && parsed_ram.is_empty() {
         return Err("--observe ram with --init-reg requires at least one --ram ADDR:BYTES span".into());
@@ -1187,7 +1210,7 @@ fn compare_with_axioms_cli(
     stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
     let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
     let ram_kind = if has_axioms { RegionKind::ObservedRam } else { RegionKind::Ram };
-    for &(base, len) in &parsed_ram {
+    for &(base, _, len) in &parsed_ram {
         regions.push(Region::absolute(base, vec![Byte::ANY; len], ram_kind)?);
     }
     const MAX_AUTO_RO_BYTES: usize = 32_768;
@@ -1219,12 +1242,16 @@ fn compare_with_axioms_cli(
     if obs_regs.is_empty() && observe_mode == "return" {
         obs_regs.extend(abi.results.first().copied());
     }
+    let observed_reg_names: Vec<String> = obs_regs
+        .iter()
+        .map(|&r| lifter.register(r).map_or_else(|| format!("r{}", r.0), |d| d.name.to_owned()))
+        .collect();
     let mut outputs: Vec<(Output, Output)> = obs_regs
         .into_iter()
         .map(|r| (Output::Register(r), Output::Register(r)))
         .collect();
     if observe_mode == "ram" {
-        for &(base, len) in &parsed_ram {
+        for &(base, _, len) in &parsed_ram {
             let mut off = 0usize;
             while off < len {
                 let rem = len - off;
@@ -1251,7 +1278,7 @@ fn compare_with_axioms_cli(
     }
     let ram_records: Vec<Value> = parsed_ram
         .iter()
-        .map(|&(base, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
+        .map(|&(base, _, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
         .collect();
     let mut premises = vec![
         format!("private_stack: {stack_base:#x}..={stack_last:#x} (entry rsp={sp_entry:#x})"),
@@ -1262,12 +1289,13 @@ fn compare_with_axioms_cli(
     for r in &init_reg_records {
         premises.push(format!("init_reg: {}={}", r["reg"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or("")));
     }
-    for &(base, len) in &parsed_ram {
+    for &(base, _, len) in &parsed_ram {
         premises.push(format!("ram: {base:#x}:{len}"));
     }
     let contract_json = json!({
         "scope": "machine_pinned_ram",
         "observe": observe_mode,
+        "observed_registers": observed_reg_names,
         "ram_spans": ram_records,
         "init_regs": init_reg_records,
         "private_stack": {"base": format!("{stack_base:#x}"), "bytes": stack_size, "entry_rsp": format!("{sp_entry:#x}")},

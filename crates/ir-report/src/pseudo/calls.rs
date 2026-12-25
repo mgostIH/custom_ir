@@ -295,6 +295,7 @@ impl CallArgs {
         let abi = input.abi;
         self.observation.retains_state() || self.extra_reads.contains(&reg) || self.regs.iter().any(|arg| arg.reg == reg)
             || !self.known && (abi.is_arg_register(reg)
+                || abi.is_arg_companion(reg)
                 // SysV AMD64 passes the variadic vector-register count in AL.
                 || input.isa == "x86" && abi.name == "sysv" && abi.pointer_width == Width::B64
                     && abi.results.first() == Some(&reg))

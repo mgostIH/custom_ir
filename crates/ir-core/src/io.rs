@@ -385,9 +385,10 @@ impl PinnedOutput {
                 let group_w = (mode & 0o020) != 0;
                 sticky || (!other_w && (!group_w || (dm.uid() == proc_uid && proc_gid == Some(dm.gid()))))
             });
-            // Verify the directory is still our exact staging directory (pinned by `stage_fd`)
-            // and empty via `/proc/self/fd` before removing it. In a non-sticky shared directory
-            // `rmdir` still cannot follow symlinks or remove a non-empty directory.
+            // Verify the directory matches our pinned `stage_fd` (`dev`/`ino`/`uid`/mode `0700`)
+            // and is empty via `/proc/self/fd` before removing it. `rmdir` cannot follow symlinks
+            // or delete non-empty dirs; residual POSIX caveat: in a non-sticky `0777` parent a
+            // concurrent rename could substitute a different empty directory name between verify and rmdir.
             let fd_dir = format!("/proc/self/fd/{}", stage_fd.as_raw_fd());
             let should_unlink = if parent_trusted {
                 fs::symlink_metadata(&stage_path)
