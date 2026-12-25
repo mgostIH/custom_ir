@@ -198,8 +198,11 @@ pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) 
         if created && res.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
-        drop(stage_fd);
-        // Skip pathname rmdir in non-sticky world-writable or shared group-writable parents.
+        // Verify the directory matches our pinned `stage_fd` (`dev`/`ino`, plus `uid`/mode `0700`
+        // and empty check via `/proc/self/fd` in untrusted parents) before removing it. `rmdir`
+        // cannot follow symlinks or delete non-empty dirs; residual POSIX caveat: wherever
+        // another principal can rename entries, a concurrent rename could substitute a different
+        // empty directory name between verify and rmdir.
         let proc_gid = std::fs::metadata("/proc/self").ok().map(|m| m.gid());
         let parent_trusted = dir_fd.metadata().is_ok_and(|dm| {
             let mode = dm.mode();
@@ -208,18 +211,67 @@ pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) 
             let group_w = (mode & 0o020) != 0;
             sticky || (!other_w && (!group_w || (dm.uid() == proc_uid && proc_gid == Some(dm.gid()))))
         });
-        if parent_trusted
-            && let Ok(meta) = std::fs::symlink_metadata(&stage_path)
-            && meta.dev() == stage_meta.dev()
-            && meta.ino() == stage_meta.ino()
-        {
+        let fd_dir = format!("/proc/self/fd/{}", stage_fd.as_raw_fd());
+        let should_unlink = if parent_trusted {
+            std::fs::symlink_metadata(&stage_path)
+                .is_ok_and(|meta| meta.dev() == stage_meta.dev() && meta.ino() == stage_meta.ino())
+        } else {
+            std::fs::symlink_metadata(&stage_path).is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta.dev() == stage_meta.dev()
+                    && meta.ino() == stage_meta.ino()
+                    && meta.uid() == proc_uid
+                    && (meta.mode() & 0o777) == 0o700
+            }) && std::fs::read_dir(&fd_dir).is_ok_and(|mut it| it.next().is_none())
+        };
+        if should_unlink {
             let _ = std::fs::remove_dir(&stage_path);
         }
+        drop(stage_fd);
         res
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86"))))]
     {
         let _ = (path, body, leaf, parent);
         Err("safe IR export requires Linux x86/x86_64 directory-fd pinning".into())
+    }
+}
+
+#[cfg(all(test, target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn export_cleans_stage_dir_in_non_sticky_0777_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "custom_ir_emit_0777_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).expect("create 0777 test dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+        let addr = Address { context: ir_core::ast::ContextId(0), pc: 0x401000 };
+        let func = ir_core::text::parse("fn @t() -> bv64 {\nbb0:\n  ret 0:bv64\n}\n").expect("parse test IR");
+        let mut bodies = ir_analysis::body::BodyMap::new();
+        bodies.insert(
+            addr,
+            std::sync::Arc::new(ir_analysis::body::CanonicalBody::declared(addr, func).expect("declared body")),
+        );
+        let prepared = PreparedModule { bodies: std::borrow::Cow::Owned(bodies) };
+        let out_path = dir.join("out.ir");
+        let res = export(&out_path, addr, &prepared);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read test dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".stage."))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        res.expect("emit::export in 0777 dir");
+        assert!(leftovers.is_empty(), "leftover stage dirs in non-sticky 0777 dir: {leftovers:?}");
     }
 }

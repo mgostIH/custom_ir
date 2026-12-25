@@ -484,3 +484,137 @@ copy_qword:
         assert!(stderr.contains(expect_msg), "expected {expect_msg:?} for {bad_args:?}, got stderr={stderr}");
     }
 }
+
+#[test]
+fn qa_fixes_compare_ram_unsimplified_read_regs_and_0777_stage_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("qa_fixes");
+    let src = r#"
+.text
+.globl vpxor_zero
+.type vpxor_zero, @function
+vpxor_zero:
+    vpxor %ymm1, %ymm1, %ymm1
+    vmovdqu %ymm1, (%rdi)
+    vzeroupper
+    ret
+.size vpxor_zero, .-vpxor_zero
+
+.globl scalar_zero
+.type scalar_zero, @function
+scalar_zero:
+    xor %eax, %eax
+    mov %rax, (%rdi)
+    mov %rax, 8(%rdi)
+    mov %rax, 16(%rdi)
+    mov %rax, 24(%rdi)
+    ret
+.size scalar_zero, .-scalar_zero
+
+.globl vpcmpeqd_ones
+.type vpcmpeqd_ones, @function
+vpcmpeqd_ones:
+    vpcmpeqd %ymm1, %ymm1, %ymm1
+    vmovdqu %ymm1, (%rdi)
+    vzeroupper
+    ret
+.size vpcmpeqd_ones, .-vpcmpeqd_ones
+
+.globl scalar_ones
+.type scalar_ones, @function
+scalar_ones:
+    mov $-1, %rax
+    mov %rax, (%rdi)
+    mov %rax, 8(%rdi)
+    mov %rax, 16(%rdi)
+    mov %rax, 24(%rdi)
+    ret
+.size scalar_ones, .-scalar_ones
+
+.globl store_ymm0
+.type store_ymm0, @function
+store_ymm0:
+    vmovdqu %ymm0, (%rdi)
+    ret
+.size store_ymm0, .-store_ymm0
+
+.globl xor_r10_zero
+.type xor_r10_zero, @function
+xor_r10_zero:
+    xor %r10d, %r10d
+    mov %r10, (%rdi)
+    mov %r10, 8(%rdi)
+    mov %r10, 16(%rdi)
+    mov %r10, 24(%rdi)
+    ret
+.size xor_r10_zero, .-xor_r10_zero
+"#;
+    let elf = compile_elf(dir.path(), "simd_idioms", src);
+    let elf_s = elf.to_str().unwrap();
+
+    for (left, right) in [
+        ("vpxor_zero", "scalar_zero"),
+        ("vpcmpeqd_ones", "scalar_ones"),
+        ("xor_r10_zero", "scalar_zero"),
+    ] {
+        let out = run(&[
+            "compare",
+            "--left-elf", elf_s, "--left-symbol", left,
+            "--right-elf", elf_s, "--right-symbol", right,
+            "--init-reg", "rdi:0x500000",
+            "--init-reg", "mxcsr:0x1f80",
+            "--ram", "0x500000:32",
+            "--observe", "ram",
+            "--assume-default-mxcsr",
+            "--format", "json",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{left} vs {right}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["verdict"], "Equivalent", "{left} vs {right}: {doc}");
+    }
+
+    // Unconstrained ymm0 must diverge from zeroed ymm1 with a replayed witness.
+    let div = run(&[
+        "compare",
+        "--left-elf", elf_s, "--left-symbol", "store_ymm0",
+        "--right-elf", elf_s, "--right-symbol", "vpxor_zero",
+        "--init-reg", "rdi:0x500000",
+        "--init-reg", "mxcsr:0x1f80",
+        "--ram", "0x500000:32",
+        "--observe", "ram",
+        "--assume-default-mxcsr",
+        "--format", "json",
+    ]);
+    assert_eq!(div.status.code(), Some(1), "store_ymm0 vs vpxor_zero: stdout={} stderr={}",
+        String::from_utf8_lossy(&div.stdout), String::from_utf8_lossy(&div.stderr));
+    let div_doc: Value = serde_json::from_slice(&div.stdout).unwrap();
+    assert_eq!(div_doc["failure_kind"], "ReplayedCounterexample", "{div_doc}");
+
+    // Non-sticky 0777 dir must leave zero `.stage.*` dirs after patch init and IR export.
+    let open_dir = dir.path().join("world_open");
+    fs::create_dir(&open_dir).unwrap();
+    fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let patch_path = open_dir.join("p.json");
+    let p_init = run(&[
+        "patch", "init",
+        "--file", patch_path.to_str().unwrap(),
+        "--elf", elf_s,
+    ]);
+    assert_eq!(p_init.status.code(), Some(0), "patch init: stderr={}", String::from_utf8_lossy(&p_init.stderr));
+    let ir_path = open_dir.join("scalar_zero.ir");
+    let exp = run(&[
+        "elf", elf_s,
+        "--symbol", "scalar_zero",
+        "--export-ir", ir_path.to_str().unwrap(),
+    ]);
+    assert_eq!(exp.status.code(), Some(0), "export-ir: stderr={}", String::from_utf8_lossy(&exp.stderr));
+    let leftovers: Vec<String> = fs::read_dir(&open_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".stage."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover stage dirs in non-sticky 0777 dir: {leftovers:?}");
+}

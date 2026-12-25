@@ -494,12 +494,15 @@ pub fn write_new_file_safe(dst: &Path, bytes: &[u8]) -> Result<(), String> {
             let _ = dir_fd.sync_all();
             Ok(())
         })();
-        // Always clean up via the retained `stage_fd`; only remove `stage_path` if its inode still matches.
+        // Always clean up via the retained `stage_fd`; verify `stage_path` matches our pinned
+        // `stage_fd` (`dev`/`ino`, plus `uid`/mode `0700` and empty check via `/proc/self/fd` in
+        // untrusted parents) before removing it. `rmdir` cannot follow symlinks or delete
+        // non-empty dirs; residual POSIX caveat: wherever another principal can rename entries,
+        // a concurrent rename could substitute a different empty directory name between verify
+        // and rmdir.
         if created_payload {
             let _ = fs::remove_file(&tmp_path);
         }
-        drop(stage_fd);
-        // Skip pathname rmdir in non-sticky world-writable or shared group-writable parents.
         let proc_gid = fs::metadata("/proc/self").ok().map(|m| m.gid());
         let parent_trusted = dir_fd.metadata().is_ok_and(|dm| {
             let mode = dm.mode();
@@ -508,13 +511,24 @@ pub fn write_new_file_safe(dst: &Path, bytes: &[u8]) -> Result<(), String> {
             let group_w = (mode & 0o020) != 0;
             sticky || (!other_w && (!group_w || (dm.uid() == proc_uid && proc_gid == Some(dm.gid()))))
         });
-        if parent_trusted
-            && let Ok(meta) = fs::symlink_metadata(&stage_path)
-            && meta.dev() == stage_meta.dev()
-            && meta.ino() == stage_meta.ino()
-        {
+        use std::os::fd::AsRawFd;
+        let fd_dir = format!("/proc/self/fd/{}", stage_fd.as_raw_fd());
+        let should_unlink = if parent_trusted {
+            fs::symlink_metadata(&stage_path)
+                .is_ok_and(|meta| meta.dev() == stage_meta.dev() && meta.ino() == stage_meta.ino())
+        } else {
+            fs::symlink_metadata(&stage_path).is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta.dev() == stage_meta.dev()
+                    && meta.ino() == stage_meta.ino()
+                    && meta.uid() == proc_uid
+                    && (meta.mode() & 0o777) == 0o700
+            }) && fs::read_dir(&fd_dir).is_ok_and(|mut it| it.next().is_none())
+        };
+        if should_unlink {
             let _ = fs::remove_dir(&stage_path);
         }
+        drop(stage_fd);
         res
     }
 }

@@ -1065,6 +1065,36 @@ fn compare_with_axioms_cli(
             registers.insert(*r, WordInit::Full(w));
         }
     }
+    // Seed any other architectural register read by the unsimplified lifted IR
+    // (such as r10/r11, xmm*, ymm*h, flags) as a shared unconstrained entry value so
+    // idioms like `vpxor ymm1, ymm1, ymm1` or `xor r10d, r10d` do not cut the path.
+    let mut seed_reads = |func: &ir_core::ast::Function| {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let ir_core::ast::Op::ReadReg(r, _) = inst.op
+                    && r != arch_common::registers::x86::RIP
+                    && !registers.contains_key(&r)
+                    && let Some(desc) = lifter.register(r)
+                {
+                    registers.insert(r, WordInit::Full(desc.width));
+                }
+            }
+        }
+    };
+    seed_reads(l_mxcsr_prog.original().function());
+    seed_reads(r_mxcsr_prog.original().function());
+    for plan in [l_plan.as_deref(), r_plan.as_deref()].into_iter().flatten() {
+        for body in plan.callee_bodies.values() {
+            seed_reads(body);
+        }
+        for site in plan.sites.values() {
+            if let ir_sat::spec::SiteAxiom::ConditionalDispatch { targets, .. } = site {
+                for (_, body) in targets {
+                    seed_reads(body);
+                }
+            }
+        }
+    }
     let observe_mode = o.observe.as_deref().unwrap_or("return");
     if has_axioms && observe_mode != "return" {
         return Err("--axioms in compare currently supports --observe return only".into());
