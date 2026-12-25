@@ -18,12 +18,11 @@ Start in this repository. Use Git, a native linker and Rust 1.100.0
 called `../sat_solver` even for the CLI. The solver runs in process; installing
 Z3 or a `sat-solver` executable does not satisfy the path dependencies.
 
-If the sibling is missing, set `SAT_SOLVER_REPOSITORY` to the URL of a mirror
-that contains the [pinned commit](sat_solver.rev) and run these two commands
-**only for a new checkout**:
+If the sibling is missing, clone it beside this checkout at the
+[pinned commit](sat_solver.rev) (**only for a new checkout**):
 
 ```sh
-git clone "$SAT_SOLVER_REPOSITORY" ../sat_solver
+git clone "${SAT_SOLVER_REPOSITORY:-https://github.com/mgostIH/sat_solver.git}" ../sat_solver
 git -C ../sat_solver checkout --detach "$(sh tools/check_solver_pin.sh --print)"
 ```
 
@@ -172,3 +171,4 @@ runs the separate Lean checks. Z3 is an optional independent cross-check.
 - [Project state, source references and known errors](docs/round78_project_state.md)
 - [Offline wiki](docs/wiki/index.html) and [Linux alpha packaging and smoke tests](docs/wiki/readme-blueprint.html)
 - [Format versions](versions.toml), [historical reports](REPORT.md), [measurements](PROFILE.md) and [milestones](docs/HISTORY.md)
+- Licensed under [Apache-2.0](LICENSE) (see [NOTICE](NOTICE)).
