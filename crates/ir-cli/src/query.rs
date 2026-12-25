@@ -86,7 +86,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     if unmodeled {
         if batch || keep_going || batch_format.is_some() || local_displacements || image.is_set()
             || output.is_some() || trace_path.is_some() || trace_base.is_some()
-            || snapshot.is_some() || project.is_some() || overlay.path.is_some()
+            || snapshot.is_some() || project.is_some() || overlay.path.is_some() || overlay.allow_mismatch
         {
             return Err("--unmodeled accepts only --format text|json and --cache".into());
         }

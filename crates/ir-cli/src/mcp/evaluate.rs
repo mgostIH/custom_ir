@@ -100,6 +100,35 @@ pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'
     if r.symbol.is_some() && (r.address.is_some() || r.addr.is_some()) {
         return Err(invalid("symbol is mutually exclusive with address/addr"));
     }
+    // Validate image-independent address selector syntax before acquiring the bound image.
+    let parsed_addr = if r.symbol.is_none() {
+        Some(match (r.address, r.addr) {
+            (Some(ImageAddress::Hex(ref s)), None) | (None, Some(ImageAddress::Hex(ref s))) => {
+                let sel = ir_index::overlay::PcSelector::parse(s)
+                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+                (sel.pc, sel.context)
+            }
+            (Some(ImageAddress::Hex(ref s)), Some(ImageAddress::Hex(ref t))) => {
+                let sa = ir_index::overlay::PcSelector::parse(s)
+                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
+                let sb = ir_index::overlay::PcSelector::parse(t)
+                    .ok_or_else(|| invalid(format!("invalid address selector {t:?}; expected 0xPC[/ctxN]")))?;
+                if sa != sb {
+                    return Err(invalid("conflicting 'address' and 'addr' arguments"));
+                }
+                (sa.pc, sa.context)
+            }
+            (a, b) => (resolve_addr_alias(a, b)?, None),
+        })
+    } else {
+        None
+    };
+    if let Some((_, Some(c1))) = parsed_addr
+        && let Some(c2) = r.context
+        && c1 != c2
+    {
+        return Err(invalid("conflicting context in address/symbol selector and context field"));
+    }
     let base_image = match spec.target(bound.map(|b| b.image)) {
         Ok(img) => img,
         Err(msg) => return Ok(Err(msg.into())),
@@ -124,24 +153,7 @@ pub(super) fn disasm_around_pc(mut arguments: Value, context: &mut ToolContext<'
         };
         (sel.pc, sel.context)
     } else {
-        match (r.address, r.addr) {
-            (Some(ImageAddress::Hex(ref s)), None) | (None, Some(ImageAddress::Hex(ref s))) => {
-                let sel = ir_index::overlay::PcSelector::parse(s)
-                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
-                (sel.pc, sel.context)
-            }
-            (Some(ImageAddress::Hex(ref s)), Some(ImageAddress::Hex(ref t))) => {
-                let sa = ir_index::overlay::PcSelector::parse(s)
-                    .ok_or_else(|| invalid(format!("invalid address selector {s:?}; expected 0xPC[/ctxN]")))?;
-                let sb = ir_index::overlay::PcSelector::parse(t)
-                    .ok_or_else(|| invalid(format!("invalid address selector {t:?}; expected 0xPC[/ctxN]")))?;
-                if sa != sb {
-                    return Err(invalid("conflicting 'address' and 'addr' arguments"));
-                }
-                (sa.pc, sa.context)
-            }
-            (a, b) => (resolve_addr_alias(a, b)?, None),
-        }
+        parsed_addr.expect("validated non-symbol address selector")
     };
     if let (Some(c1), Some(c2)) = (parsed_ctx, r.context)
         && c1 != c2

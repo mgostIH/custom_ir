@@ -29,7 +29,7 @@ fn record<P>(result: &mut BTreeMap<usize, BTreeSet<Conflict>>, id: usize, ann: &
     }
 }
 
-fn conflicts(fields: &[FieldAnnotation], globals: &Globals, analysis: &Analysis) -> BTreeMap<usize, BTreeSet<Conflict>> {
+fn conflicts(fields: &[FieldAnnotation], globals: Option<&Globals>, analysis: &Analysis) -> BTreeMap<usize, BTreeSet<Conflict>> {
     let mut result = BTreeMap::<usize, BTreeSet<Conflict>>::new();
     if fields.is_empty() { return result; }
     let mut absolute = BTreeMap::<u64, Vec<usize>>::new();
@@ -49,6 +49,9 @@ fn conflicts(fields: &[FieldAnnotation], globals: &Globals, analysis: &Analysis)
             }
         }
     }
+    let Some(globals) = globals else {
+        return result;
+    };
     for cluster in &globals.clusters {
         for (&(addr, width), access) in &cluster.direct {
             if let Some(matches) = absolute.get(&addr) {
@@ -123,7 +126,7 @@ pub(crate) fn write_brief(
     for structure in &anns.structs {
         writeln!(out, "  human struct for {} {:#x} {:?}", object_kind(structure.kind), structure.base, structure.name)?;
     }
-    let conflicts = globals.map(|g| conflicts(&anns.fields, g, analysis)).unwrap_or_default();
+    let conflicts = conflicts(&anns.fields, globals, analysis);
     for (id, field) in anns.fields.iter().enumerate() {
         write!(out, "  human field for {} {:#x}{:+} {:?}", object_kind(field.kind), field.base, field.offset, field.name)?;
         if let Some(width) = field.width { write!(out, " width={width}b")?; }
@@ -162,7 +165,7 @@ pub(crate) fn write_dossier(out: &mut impl Write, project: &Project, globals: &G
             "kind": "project_annotation", "type": "struct", "origin": "human", "object": object_kind(ann.kind), "base": hex(ann.base), "name": ann.name,
         }))?;
     }
-    let conflicts = conflicts(&anns.fields, globals, analysis);
+    let conflicts = conflicts(&anns.fields, Some(globals), analysis);
     for (id, ann) in anns.fields.iter().enumerate() {
         let evidence = conflicts.get(&id).into_iter().flatten().map(|&(bits, write)| {
             json!({"origin": "analyzed_ir", "width_bits": bits, "direction": if write { "write" } else { "read" }})

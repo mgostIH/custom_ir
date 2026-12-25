@@ -1012,7 +1012,7 @@ fn compare_with_axioms_cli(
     };
     let has_axioms = left_ax.is_some() || right_ax.is_some();
     let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
-    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>, ir_sat::receipt::Program);
+    type LoadedAxiomSide = (claim::AxiomSubject, Option<std::sync::Arc<ir_sat::spec::SiteAxiomPlan>>, Vec<(u64, Vec<u8>)>, Vec<(u64, u64)>, ir_sat::receipt::Program);
     let [left_src, right_src] = sources;
     let mxcsr = o.assume_default_mxcsr;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
@@ -1026,11 +1026,20 @@ fn compare_with_axioms_cli(
             return Err(format!("{mode_label} in compare currently requires x86-64 ELF64 sides"));
         };
         let raw = raw_opt.ok_or("missing ELF64 image bytes for comparison binding")?;
-        let ro: Vec<(u64, Vec<u8>)> = img.numeric().into_spans()
-            .into_iter()
-            .filter(|&(base, bytes)| !bytes.is_empty() && bytes.len() <= 65536 && base.checked_add(bytes.len() as u64 - 1).is_some())
-            .map(|(base, bytes)| (base, bytes.to_vec()))
-            .collect();
+        let mut all_ro_ranges = Vec::new();
+        let mut ro = Vec::new();
+        for (base, bytes) in img.numeric().into_spans() {
+            if bytes.is_empty() {
+                continue;
+            }
+            let Some(end) = base.checked_add(bytes.len() as u64 - 1) else {
+                continue;
+            };
+            all_ro_ranges.push((base, end));
+            if bytes.len() <= 65536 {
+                ro.push((base, bytes.to_vec()));
+            }
+        }
         let at = match target {
             Target::Symbol(name) => crate::inspect::executable::elf_symbol(elf_img, &name)?,
             Target::Entry(sel) => ir_index::GuestSite::resolve(bound(&img).abi(), sel)?.code().address(),
@@ -1043,10 +1052,10 @@ fn compare_with_axioms_cli(
             None
         };
         let program = claim::AxiomSubject::elf(img.into_admitted(), raw, at)?;
-        Ok((program, plan, ro, root_prog))
+        Ok((program, plan, ro, all_ro_ranges, root_prog))
     };
-    let (l_prog, l_plan, l_ro, l_mxcsr_prog) = load_side(left_src, left_ax)?;
-    let (r_prog, r_plan, r_ro, r_mxcsr_prog) = load_side(right_src, right_ax)?;
+    let (l_prog, l_plan, l_ro, l_ro_ranges, l_mxcsr_prog) = load_side(left_src, left_ax)?;
+    let (r_prog, r_plan, r_ro, r_ro_ranges, r_mxcsr_prog) = load_side(right_src, right_ax)?;
     let abi = &arch_common::abi::SYSV;
     let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
     let mut registers = std::collections::BTreeMap::new();
@@ -1073,7 +1082,9 @@ fn compare_with_axioms_cli(
         max_blocks: o.max_blocks.unwrap_or(if has_axioms { 64 } else { ExactLimits::default().max_blocks }),
         ..ExactLimits::default()
     };
-    let stack_base = 0x7000_0000_u64;
+    // Align stack_base to 8 mod 16 so `frame_bytes` bytes lie strictly below `sp_entry`
+    // while keeping SysV `sp_entry % 16 == 8` and reserving the 8-byte return slot separately.
+    let stack_base = 0x7000_0008_u64;
     let (raw_stack_size, align_check) = if let Some(spec) = o.private_stack.as_deref() {
         let mut parts = spec.split(':');
         let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
@@ -1103,25 +1114,28 @@ fn compare_with_axioms_cli(
     if raw_stack_size < 16 {
         return Err(format!("{mode_label} stack size must be at least 16 bytes"));
     }
-    let stack_size = raw_stack_size
+    let frame_bytes = raw_stack_size
         .checked_next_multiple_of(16)
+        .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
+    let stack_size = frame_bytes
+        .checked_add(8)
         .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
     if stack_size > limits.max_bytes {
         return Err(format!(
-            "{mode_label} stack size {stack_size} exceeds mapped byte limit {}",
+            "{mode_label} stack size {stack_size} (frame {frame_bytes} + 8 return slot) exceeds mapped byte limit {}",
             limits.max_bytes
         ));
     }
     let stack_end = stack_base
         .checked_add(stack_size as u64)
         .ok_or_else(|| format!("{mode_label} stack address overflows"))?;
-    let sp_entry = stack_end
-        .checked_sub(8)
-        .ok_or_else(|| format!("{mode_label} stack entry pointer underflows"))?;
+    let sp_entry = stack_base
+        .checked_add(frame_bytes as u64)
+        .ok_or_else(|| format!("{mode_label} stack entry pointer overflows"))?;
     if let Some((align, residue)) = align_check
         && (sp_entry % align) != residue
     {
-        return Err(format!("{mode_label} in compare uses fixed stack_base + stack_size - 8; incompatible --private-stack congruence"));
+        return Err(format!("{mode_label} in compare uses fixed stack_base + frame_bytes; incompatible --private-stack congruence"));
     }
     let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
@@ -1184,10 +1198,9 @@ fn compare_with_axioms_cli(
     }
     if !has_axioms {
         // Never allow user-supplied mutable RAM (or the synthetic stack) to shadow immutable
-        // loader bytes on either side, which could hide differing `.rodata` bytes.
-        for (side_name, ro_spans) in [("left", &l_ro), ("right", &r_ro)] {
-            for &(ro_base, ref ro_bytes) in ro_spans {
-                let Some(ro_end) = ro_base.checked_add(ro_bytes.len() as u64 - 1) else { continue };
+        // loader bytes on either side (regardless of span size), which could hide differing bytes.
+        for (side_name, ro_ranges) in [("left", &l_ro_ranges), ("right", &r_ro_ranges)] {
+            for &(ro_base, ro_end) in ro_ranges {
                 if ro_base <= stack_last && stack_base <= ro_end {
                     return Err(format!(
                         "private stack {stack_base:#x}..={stack_last:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
@@ -1281,7 +1294,8 @@ fn compare_with_axioms_cli(
         .map(|&(base, _, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
         .collect();
     let mut premises = vec![
-        format!("private_stack: {stack_base:#x}..={stack_last:#x} (entry rsp={sp_entry:#x})"),
+        format!("private_stack: {stack_base:#x}..={stack_last:#x} (frame={frame_bytes}B below entry rsp={sp_entry:#x})"),
+        format!("return_slot: [{sp_entry:#x}]={token:#x} (required exit ctx=0 pc={token:#x})"),
     ];
     if mxcsr {
         premises.push("assume_default_mxcsr".to_owned());
@@ -1298,7 +1312,8 @@ fn compare_with_axioms_cli(
         "observed_registers": observed_reg_names,
         "ram_spans": ram_records,
         "init_regs": init_reg_records,
-        "private_stack": {"base": format!("{stack_base:#x}"), "bytes": stack_size, "entry_rsp": format!("{sp_entry:#x}")},
+        "private_stack": {"base": format!("{stack_base:#x}"), "frame_bytes": frame_bytes, "bytes": stack_size, "entry_rsp": format!("{sp_entry:#x}")},
+        "return_slot": {"addr": format!("{sp_entry:#x}"), "value": format!("{token:#x}"), "exit_context": 0, "exit_pc": format!("{token:#x}")},
         "assume_default_mxcsr": mxcsr,
         "premises": premises,
         "limits": {"blocks": limits.max_blocks, "bytes": limits.max_bytes},

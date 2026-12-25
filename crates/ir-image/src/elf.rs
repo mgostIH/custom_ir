@@ -1633,7 +1633,7 @@ impl Executable {
         let base_end = entry.pc.saturating_add(base_len);
         let mut end = base_end;
         for &(lo, hi) in &self.patch_spans {
-            if lo >= entry.pc && lo < end && hi > end {
+            if lo >= entry.pc && (lo < end || (end > base_end && lo == end)) && hi > end {
                 end = hi;
             }
         }

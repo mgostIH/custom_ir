@@ -166,27 +166,38 @@ pub(crate) fn render_bound(
     Ok(source)
 }
 
-fn check_out_no_alias(out_path: &str, inputs: &[&Path]) -> Result<(), String> {
-    let out_id = ir_core::io::path_identity(Path::new(out_path))
-        .map_err(|e| format!("{out_path}: {e}"))?;
-    for input in inputs {
-        if let Ok(in_id) = ir_core::io::path_identity(input)
-            && in_id == out_id
-        {
-            return Err(format!("--out {out_path} aliases input file {}", input.display()));
+fn push_input_paths(out: &mut Vec<(&'static str, std::path::PathBuf)>, role: &'static str, path: &Path) {
+    if path.is_dir() {
+        for name in ["pokeemerald.elf", "pokeemerald.gba"] {
+            let child = path.join(name);
+            if let Ok(canon) = std::fs::canonicalize(&child) {
+                out.push((role, canon));
+            } else {
+                out.push((role, child));
+            }
         }
+        return;
     }
-    Ok(())
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        out.push((role, canon));
+    }
+    out.push((role, path.to_path_buf()));
 }
 
-fn render_out(out_path: Option<&str>, lean: &str, inputs: &[&Path], out: &mut impl Write) -> Result<(), String> {
+fn render_out(
+    out_path: Option<&str>,
+    lean: &str,
+    inputs: &[(&str, std::path::PathBuf)],
+    out: &mut impl Write,
+) -> Result<(), String> {
     if let Some(path) = out_path {
-        check_out_no_alias(path, inputs)?;
-        ir_core::io::write_atomic_bytes(
-            Path::new(path),
-            ir_core::io::WritePolicy::Replace,
-            lean.as_bytes(),
+        let in_refs: Vec<(&str, &Path)> = inputs.iter().map(|(r, p)| (*r, p.as_path())).collect();
+        let mut pins = ir_core::io::prepare_outputs(
+            &[("lean output", Path::new(path), ir_core::io::WritePolicy::Replace)],
+            &in_refs,
         )?;
+        let pin = pins.pop().expect("one prepared output");
+        pin.write_atomic_bytes(lean.as_bytes())?;
         writeln!(out, "wrote {} bytes to {path}", lean.len()).map_err(|e| e.to_string())
     } else {
         out.write_all(lean.as_bytes()).map_err(|e| e.to_string())
@@ -305,12 +316,13 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         assume_default_mxcsr,
         with_semantics,
     };
-    let mut input_paths: Vec<std::path::PathBuf> = vec![left_img.path.clone()];
+    let mut input_paths: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+    push_input_paths(&mut input_paths, "left input", &left_img.path);
     if let Some(p) = &left_patch {
-        input_paths.push(std::path::PathBuf::from(p));
+        push_input_paths(&mut input_paths, "left patch", Path::new(p));
     }
     if let Some(p) = &right_patch {
-        input_paths.push(std::path::PathBuf::from(p));
+        push_input_paths(&mut input_paths, "right patch", Path::new(p));
     }
     let lean = if has_right {
         if let Some(right_base) = right_base_opt {
@@ -318,7 +330,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 Some(path) => crate::patch::apply_to_image(right_base, Path::new(path))?.0,
                 None => right_base,
             };
-            input_paths.push(right_img.path.clone());
+            push_input_paths(&mut input_paths, "right input", &right_img.path);
             crate::guest::with_bound(&left_img, None, None, |left_bound| {
                 crate::guest::with_bound(&right_img, None, None, |right_bound| {
                     render_bound(left_bound, &left_side, Some((right_bound, &right_side)), opts)
@@ -336,6 +348,5 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             render_bound(left_bound, &left_side, None, opts)
         })?
     };
-    let refs: Vec<&Path> = input_paths.iter().map(std::path::PathBuf::as_path).collect();
-    render_out(out_path.as_deref(), &lean, &refs, out)
+    render_out(out_path.as_deref(), &lean, &input_paths, out)
 }

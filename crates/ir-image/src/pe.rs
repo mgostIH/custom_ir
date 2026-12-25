@@ -403,7 +403,7 @@ impl Executable {
         }
         let mut end = base_end;
         for &(lo, hi) in &self.patch_spans {
-            if lo >= base_start && lo < end && hi > end {
+            if lo >= base_start && (lo < end || (end > base_end && lo == end)) && hi > end {
                 end = hi;
             }
         }
