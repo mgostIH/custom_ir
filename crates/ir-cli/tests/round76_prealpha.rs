@@ -463,18 +463,24 @@ copy_qword:
     assert_eq!(ov_doc["failure_kind"], "ReplayedCounterexample", "{ov_doc}");
 
     // (d) Empty, duplicate, overlapping, and conflicting premises rejected (never vacuously Equivalent).
-    for bad_args in [
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:0"][..],
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:1", "--init-reg", "rdi:2"][..],
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:16", "--ram", "0x100008:16"][..],
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:0x100000", "--observe", "ram"][..],
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:4", "--canonical-inputs"][..],
-        &["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x401000:16"][..],
-        &["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--out", elf_s][..],
-        &["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--name", "dup", "--right-symbol", "one_byte_bad", "--right-name", "dup"][..],
+    let (code_addr, _, _) = find_sym(&fs::read(&elf).unwrap(), "one_byte_ok");
+    let code_span = format!("{code_addr:#x}:16");
+    for (bad_args, expect_code, expect_msg) in [
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:0"][..], 2, "must be in"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:1", "--init-reg", "rdi:2"][..], 2, "duplicate --init-reg"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:16", "--ram", "0x100008:16"][..], 2, "overlaps another --ram"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:0x100000", "--observe", "ram"][..], 2, "requires at least one --ram"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:4", "--canonical-inputs"][..], 2, "--canonical-inputs"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--init-reg", "rdi:0x100000", "--init-reg", "rsi:0x200000", "--ram", &code_span][..], 2, "overlaps left immutable span"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:4", "--assume-default-mxcsr", "--init-reg", "mxcsr:0"][..], 2, "conflicts with --assume-default-mxcsr"),
+        (&["compare", "--left-elf", elf_s, "--left-symbol", "one_byte_ok", "--right-elf", elf_s, "--right-symbol", "one_byte_ok", "--ram", "0x100000:4", "--assume-default-mxcsr"][..], 2, "requires an explicit --init-reg mxcsr"),
+        (&["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--out", elf_s][..], 1, "refusing to overwrite"),
+        (&["export-lean", "--elf", elf_s, "--symbol", "one_byte_ok", "--name", "dup", "--right-symbol", "one_byte_bad", "--right-name", "dup"][..], 1, "duplicate Lean definition name"),
     ] {
         let r = run(bad_args);
-        assert!(!r.status.success() && r.status.code() != Some(0), "expected rejection for {bad_args:?}: stdout={} stderr={}",
-            String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+        let stderr = String::from_utf8_lossy(&r.stderr);
+        assert_eq!(r.status.code(), Some(expect_code), "bad exit for {bad_args:?}: stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&r.stdout));
+        assert!(stderr.contains(expect_msg), "expected {expect_msg:?} for {bad_args:?}, got stderr={stderr}");
     }
 }

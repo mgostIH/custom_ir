@@ -1141,6 +1141,7 @@ fn compare_with_axioms_cli(
     registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
     let mut init_reg_records = Vec::with_capacity(o.init_reg.len());
     let mut seen_init_regs = BTreeSet::new();
+    let mut saw_mxcsr = false;
     for spec in &o.init_reg {
         let (name, val_str) = spec.split_once(':').ok_or("expected REG:HEX for --init-reg")?;
         let reg = check::register(name, Some(lifter))?;
@@ -1160,8 +1161,21 @@ fn compare_with_axioms_cli(
         if val > max {
             return Err(format!("--init-reg {name} value {val:#x} exceeds {w} bits"));
         }
+        if reg == arch_common::registers::x86::MXCSR {
+            if mxcsr && (val & !0x603f) != 0x1f80 {
+                return Err(format!(
+                    "--init-reg mxcsr:{val:#x} conflicts with --assume-default-mxcsr (expected MXCSR & !0x603f == 0x1f80)"
+                ));
+            }
+            saw_mxcsr = true;
+        }
         registers.insert(reg, WordInit::Fixed(Bits::from_u64(w, val)));
         init_reg_records.push(json!({"reg": name, "value": format!("{val:#x}")}));
+    }
+    if mxcsr && !saw_mxcsr {
+        return Err(
+            "--assume-default-mxcsr with --ram/--init-reg requires an explicit --init-reg mxcsr:HEX matching MXCSR & !0x603f == 0x1f80 (e.g. mxcsr:0x1f80)".into(),
+        );
     }
     let canonical_half = |lo: u64, hi: u64| {
         const LOW_MAX: u64 = 0x0000_7fff_ffff_ffff;
