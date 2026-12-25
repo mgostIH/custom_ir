@@ -1,12 +1,61 @@
-use cranelift_codegen::ir::{
-    InstBuilder, MemFlagsData, Type, Value,
-    condcodes::IntCC,
-    types::{I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
+use cranelift_codegen::{
+    ir::{
+        InstBuilder, MemFlagsData, Type, Value,
+        condcodes::IntCC,
+        types::{I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
+    },
+    isa::TargetIsa,
 };
 use cranelift_frontend::FunctionBuilder;
 use ir_core::ast::{Binary, Binding, Op, Unary, Width};
 
 const MAX_WIDE_BITS: u16 = 256;
+
+/// Target-ISA vector capabilities used to keep `LaneMap` and `ByteSelect` sound
+/// and relocation-free across `x64` (SSE2 vs SSSE3), `aarch64`, and scalar/RV64 hosts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SimdCaps {
+    /// Emit 128-bit integer vector ops (`I8X16`/`I16X8`/`I32X4`/`I64X2`) directly.
+    pub vec128: bool,
+    /// Emit `i8x16.swizzle` inline with no libcall and zeroing for all index bytes `>= 16`.
+    pub swizzle: bool,
+}
+
+impl SimdCaps {
+    pub(crate) fn for_isa(isa: &dyn TargetIsa) -> Self {
+        if !cfg!(target_endian = "little") {
+            return Self {
+                vec128: false,
+                swizzle: false,
+            };
+        }
+        match isa.name() {
+            "x64" => {
+                // SSE2 is baseline on x86-64; `pshufb` (inline `swizzle` without `X86Pshufb` libcall)
+                // requires SSSE3.
+                let has_ssse3 = isa
+                    .isa_flags()
+                    .into_iter()
+                    .any(|flag| flag.name == "has_ssse3" && flag.as_bool() == Some(true));
+                Self {
+                    vec128: true,
+                    swizzle: has_ssse3,
+                }
+            }
+            // NEON `vec_tbl` is baseline on AArch64 and zeroes all indices >= 16.
+            "aarch64" => Self {
+                vec128: true,
+                swizzle: true,
+            },
+            // On RV64, Cranelift lowers `swizzle` to unmasked `vrgather` (wrong for indices 16..VLMAX),
+            // and scalar-only RV64 lacks vector types; keep `LaneMap` scalar and `ByteSelect` callback.
+            _ => Self {
+                vec128: false,
+                swizzle: false,
+            },
+        }
+    }
+}
 
 fn limbs(width: Width) -> usize {
     usize::from(width.bits().div_ceil(64))
@@ -14,7 +63,7 @@ fn limbs(width: Width) -> usize {
 
 /// Whether a verified operation can be lowered directly onto zero-normalized I64 limbs
 /// (including arbitrary-width `<= 256`-bit dataflow, `LaneMap`, and 128-bit `ByteSelect`).
-pub(crate) fn native(op: &Op, args: &[Width], results: &[Binding]) -> bool {
+pub(crate) fn native(op: &Op, args: &[Width], results: &[Binding], caps: SimdCaps) -> bool {
     if args.iter().any(|w| w.bits() > MAX_WIDE_BITS)
         || results.iter().any(|r| r.width.bits() > MAX_WIDE_BITS)
     {
@@ -67,7 +116,7 @@ pub(crate) fn native(op: &Op, args: &[Width], results: &[Binding]) -> bool {
                 && (args[0].bits() <= 64 || matches!(args[0].bits(), 128 | 256))
         }
         Op::ByteSelect => {
-            cfg!(target_endian = "little")
+            caps.swizzle
                 && args.len() == 2
                 && args[0].bits() == 128
                 && args[1].bits() == 128
@@ -96,6 +145,7 @@ pub(crate) fn emit(
     op: &Op,
     args: &[Value],
     widths: &[Width],
+    caps: SimdCaps,
     out: &mut Vec<Value>,
 ) {
     let bits = |i: usize| i64::from(widths[i].bits());
@@ -214,7 +264,7 @@ pub(crate) fn emit(
             }
         }
         Op::LaneMap { lane, op: bop } => {
-            emit_lane_map(b, *bop, *lane, slice_arg(0), slice_arg(1), widths[0].bits(), out);
+            emit_lane_map(b, *bop, *lane, (slice_arg(0), slice_arg(1)), widths[0].bits(), caps, out);
         }
         Op::ByteSelect => {
             emit_byte_select_128(b, slice_arg(0), slice_arg(1), out);
@@ -545,9 +595,9 @@ fn emit_lane_map(
     b: &mut FunctionBuilder<'_>,
     op: Binary,
     lane: Width,
-    a: &[Value],
-    rhs: &[Value],
+    (a, rhs): (&[Value], &[Value]),
     total_bits: u16,
+    caps: SimdCaps,
     out: &mut Vec<Value>,
 ) {
     use Binary::*;
@@ -559,13 +609,9 @@ fn emit_lane_map(
         64 => I64X2,
         _ => unreachable!("unsupported lane width"),
     };
-    let use_simd = cfg!(target_endian = "little")
+    let use_simd = caps.vec128
         && matches!(total_bits, 128 | 256)
-        && matches!(op, Add | Sub | And | Or | Xor)
-        || (cfg!(target_endian = "little")
-            && matches!(total_bits, 128 | 256)
-            && op == Mul
-            && lane_bits != 8);
+        && (matches!(op, Add | Sub | And | Or | Xor) || (op == Mul && lane_bits != 8));
     if use_simd {
         let chunks = total_bits / 128;
         for chunk in 0..usize::from(chunks) {
@@ -888,6 +934,7 @@ mod tests {
 
     #[test]
     fn classifier_accepts_wide_dataflow_up_to_256_and_rejects_above() {
+        let caps = SimdCaps { vec128: true, swizzle: true };
         let width256 = Width::new(256).expect("positive width");
         let width257 = Width::new(257).expect("positive width");
         let narrow = [Binding {
@@ -902,16 +949,20 @@ mod tests {
             id: ValueId(0),
             width: width257,
         }];
-        assert!(native(&Op::Trunc(Width::B64), &[width256], &narrow));
-        assert!(native(&Op::ZExt(width256), &[Width::B64], &wide256));
-        assert!(native(&Op::Const(Bits::from_u64(width256, 0)), &[], &wide256));
-        assert!(!native(&Op::Const(Bits::from_u64(width257, 0)), &[], &wide257));
-        assert!(!native(&Op::Trunc(Width::B64), &[width257], &narrow));
-        assert!(!native(&Op::ZExt(width257), &[Width::B64], &wide257));
+        assert!(native(&Op::Trunc(Width::B64), &[width256], &narrow, caps));
+        assert!(native(&Op::ZExt(width256), &[Width::B64], &wide256, caps));
+        assert!(native(&Op::Select, &[Width::B1, width256, width256], &wide256, caps));
+        assert!(native(&Op::Const(Bits::from_u64(width256, 0)), &[], &wide256, caps));
+        assert!(!native(&Op::Const(Bits::from_u64(width257, 0)), &[], &wide257, caps));
+        assert!(!native(&Op::Trunc(Width::B64), &[width257], &narrow, caps));
+        assert!(!native(&Op::ZExt(width257), &[Width::B64], &wide257, caps));
     }
 
     #[test]
     fn simd_ops_are_native_and_fp_stays_callback() {
+        let full = SimdCaps { vec128: true, swizzle: true };
+        let sse2_only = SimdCaps { vec128: true, swizzle: false };
+        let scalar_only = SimdCaps { vec128: false, swizzle: false };
         let w128 = Width::new(128).expect("128");
         let res128 = [Binding {
             id: ValueId(0),
@@ -930,6 +981,7 @@ mod tests {
             },
             &pair64,
             &res64,
+            scalar_only,
         ));
         assert!(native(
             &Op::LaneMap {
@@ -938,17 +990,26 @@ mod tests {
             },
             &pair128,
             &res128,
+            full,
         ));
-        assert!(!native(&Op::ByteSelect, &pair64, &res64));
-        assert_eq!(
-            native(&Op::ByteSelect, &pair128, &res128),
-            cfg!(target_endian = "little")
-        );
+        assert!(!native(&Op::ByteSelect, &pair64, &res64, full));
+        assert!(native(&Op::ByteSelect, &pair128, &res128, full));
+        assert!(!native(&Op::ByteSelect, &pair128, &res128, sse2_only));
+        assert!(!native(&Op::ByteSelect, &pair128, &res128, scalar_only));
+        assert!(!native(
+            &Op::LaneMap {
+                lane: Width::B32,
+                op: Binary::Eq,
+            },
+            &pair128,
+            &res128,
+            full,
+        ));
         let fp = Op::Fp(FpInst {
             kind: FpKind::Add,
             format: FpFormat::F64,
             policy: FpPolicy::default(),
         });
-        assert!(!native(&fp, &[Width::B64, Width::B64, Width::B3], &res64));
+        assert!(!native(&fp, &[Width::B64, Width::B64, Width::B3], &res64, full));
     }
 }

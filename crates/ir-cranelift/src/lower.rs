@@ -58,7 +58,8 @@ pub(crate) fn lower(
             .iter()
             .map(|param| limbs(param.width))
             .sum::<usize>();
-        if count > usize::from(u16::MAX) {
+        // Reserve one slot for the hidden fuel parameter appended below.
+        if count >= usize::from(u16::MAX) {
             return Err(format!(
                 "bb{index} has too many block parameter limbs for Cranelift"
             ));
@@ -76,6 +77,7 @@ pub(crate) fn lower(
         descriptors.and_then(|ptr| FastMemory::load(&mut b, f, isa, ptr, options.fast_regions));
     let frame = Frame { layout, cells };
     let initial_fuel = frame.load(&mut b, 0);
+    let simd = ops::SimdCaps::for_isa(isa);
     let uses = using_blocks(f);
     let mut cache = Cache::default();
     let has_calls = f
@@ -118,7 +120,7 @@ pub(crate) fn lower(
                         Operand::Imm(bits) => bits.width(),
                         Operand::Value(id) => layout.width(*id),
                     }));
-                    if !ops::native(&inst.op, &arg_widths, &inst.results) {
+                    if !ops::native(&inst.op, &arg_widths, &inst.results, simd) {
                         // Callback results are written directly to `frame` by the callback.
                         continue;
                     }
@@ -138,6 +140,7 @@ pub(crate) fn lower(
         failed,
         exhausted,
         blocks,
+        simd,
         uses,
         cache,
         widths: Vec::new(),
@@ -407,6 +410,7 @@ struct Lowering<'a, 'f> {
     failed: Block,
     exhausted: Block,
     blocks: Vec<Block>,
+    simd: ops::SimdCaps,
     uses: HashMap<ValueId, usize>,
     cache: Cache,
     widths: Vec<Width>,
@@ -535,7 +539,7 @@ impl Lowering<'_, '_> {
             Operand::Imm(bits) => bits.width(),
             Operand::Value(id) => self.frame.layout.width(*id),
         }));
-        if ops::native(&inst.op, &self.widths, &inst.results) {
+        if ops::native(&inst.op, &self.widths, &inst.results, self.simd) {
             self.cache
                 .operands(b, &self.frame, &inst.args, &mut self.inputs);
             let mut first = self.cache.words.len();
@@ -544,6 +548,7 @@ impl Lowering<'_, '_> {
                 &inst.op,
                 &self.inputs,
                 &self.widths,
+                self.simd,
                 &mut self.cache.words,
             );
             for result in &inst.results {

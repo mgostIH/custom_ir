@@ -104,10 +104,12 @@ fn check_pure_parity(f: &Function, args: &[Bits], label: &str) {
         .run(&mut nh, 1024)
         .unwrap_or_else(|e| panic!("{label}: native run: {e}"));
     assert_eq!(actual, expected, "{label}: mismatch for args={args:?}");
+    // Pure callback fallbacks do not emit `MachineEnv::event`; native-classification
+    // coverage is enforced by `ops::tests`.
     assert_eq!(
         nh.callbacks.load(Ordering::Relaxed),
         0,
-        "{label}: expected 0 callbacks for native pure/SIMD op"
+        "{label}: expected 0 host events for pure/SIMD op"
     );
 }
 
@@ -223,6 +225,52 @@ fn wide_extract_concat_and_odd_widths_match_interpreter() {
         };
         check_pure_parity(&f_not, std::slice::from_ref(&a), &format!("not_{w}"));
 
+        // Select on wide values (true and false arms).
+        let f_sel = Function {
+            name: format!("sel_{w}"),
+            params: vec![
+                Binding { id: ValueId(0), width: Width::B1 },
+                Binding { id: ValueId(1), width: wt },
+                Binding { id: ValueId(2), width: wt },
+            ],
+            returns: vec![wt],
+            blocks: vec![Block {
+                params: vec![],
+                insts: vec![Inst {
+                    results: vec![Binding { id: ValueId(3), width: wt }],
+                    op: Op::Select,
+                    args: vec![
+                        Operand::Value(ValueId(0)),
+                        Operand::Value(ValueId(1)),
+                        Operand::Value(ValueId(2)),
+                    ],
+                }],
+                term: Term::Return(vec![Operand::Value(ValueId(3))]),
+            }],
+        };
+        check_pure_parity(&f_sel, &[Bits::from_u64(Width::B1, 1), a.clone(), b.clone()], &format!("sel_t_{w}"));
+        check_pure_parity(&f_sel, &[Bits::from_u64(Width::B1, 0), a.clone(), b.clone()], &format!("sel_f_{w}"));
+
+        // Trunc from w down to w - 9 and to 32.
+        for &tw in &[w - 9, 32] {
+            let tt = Width::new(tw).expect("trunc width");
+            let f_tr = Function {
+                name: format!("trunc_{w}_{tw}"),
+                params: vec![Binding { id: ValueId(0), width: wt }],
+                returns: vec![tt],
+                blocks: vec![Block {
+                    params: vec![],
+                    insts: vec![Inst {
+                        results: vec![Binding { id: ValueId(1), width: tt }],
+                        op: Op::Trunc(tt),
+                        args: vec![Operand::Value(ValueId(0))],
+                    }],
+                    term: Term::Return(vec![Operand::Value(ValueId(1))]),
+                }],
+            };
+            check_pure_parity(&f_tr, std::slice::from_ref(&a), &format!("trunc_{w}_{tw}"));
+        }
+
         // Shifts including exact oversized counts (count == w - 1, w, 64, 128, > u64::MAX).
         for shift_op in [Binary::Shl, Binary::LShr, Binary::AShr] {
             let f_sh = Function {
@@ -289,12 +337,18 @@ fn lane_map_and_byte_select_all_256_indices_match_interpreter() {
         Binary::Add,
         Binary::Sub,
         Binary::Mul,
+        Binary::UDiv,
+        Binary::URem,
+        Binary::SDiv,
+        Binary::SRem,
         Binary::And,
         Binary::Or,
         Binary::Xor,
         Binary::Shl,
         Binary::LShr,
         Binary::AShr,
+        Binary::Rol,
+        Binary::Ror,
     ];
     let va_words = [
         0x807f_0100_fffe_1234,
@@ -308,11 +362,15 @@ fn lane_map_and_byte_select_all_256_indices_match_interpreter() {
         0x0001_0002_0007_0040,
         0x0000_003f_0000_0040,
     ];
-    for &total in &[64u16, 128, 256] {
+    // Include sub-64-bit multi-lane width (bv24 with bv8 lanes).
+    for &total in &[24u16, 64, 128, 256] {
         let wt = Width::new(total).expect("wt");
         let va = make_bits(total, &va_words);
         let vb = make_bits(total, &vb_words);
         for &lane in &[8u16, 16, 32, 64] {
+            if !total.is_multiple_of(lane) {
+                continue;
+            }
             let lt = Width::new(lane).expect("lane");
             for op in ops {
                 let f = Function {
@@ -548,7 +606,10 @@ fn block_param_limit_accounts_for_hidden_fuel_param() {
             },
         ],
     };
-    // Verify Cranelift accepts or cleanly rejects `u16::MAX` IR params + 1 fuel param (no panic).
-    let res = Native::compile(&f);
-    assert!(res.is_ok() || res.is_err());
+    // `lower.rs` reserves one slot for the hidden fuel parameter, so `u16::MAX` IR params
+    // must be rejected cleanly with an error rather than exceeding u16::MAX total params.
+    let Err(err) = Native::compile(&f) else {
+        panic!("u16::MAX IR params must leave room for fuel");
+    };
+    assert!(err.contains("too many block parameter limbs"), "{err}");
 }

@@ -299,6 +299,7 @@ fn invoke<H: MachineEnv>(
         *const Descriptor,
     ) -> u32;
     let code = &native.code;
+    dynasmrt::cache_control::prepare_for_execution(code);
     // SAFETY: private code is generated from verified IR by lower::lower with
     // exactly the C signature selected by the same immutable compile options.
     // Code, context, callback, frame and descriptor array live through this call.

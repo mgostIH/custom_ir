@@ -8,7 +8,7 @@ use cranelift_codegen::{
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use dynasmrt::{
-    cache_control::{prepare_for_execution, synchronize_icache},
+    cache_control::synchronize_icache,
     mmap::{ExecutableBuffer, MutableBuffer},
 };
 use ir_core::ast::Function;
@@ -64,7 +64,6 @@ pub(crate) fn jit(
     buffer.copy_from_slice(bytes);
     synchronize_icache(&buffer);
     let exec = buffer.make_exec().map_err(|e| e.to_string())?;
-    prepare_for_execution(&exec);
     Ok(exec)
 }
 

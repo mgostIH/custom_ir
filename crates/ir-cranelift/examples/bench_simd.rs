@@ -289,8 +289,10 @@ where
     let fast_ns = t_f.elapsed().as_nanos() / u128::from(iters);
     let ops: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
     let counts = callback_op_breakdown(f);
+    // Note: `code.rs` caches `OwnedTargetIsa` in a `OnceLock`, so only the first benchmark's
+    // `cold_us` includes ISA construction; later rows measure compile latency with cached ISA.
     println!(
-        "{name:22} ops={ops:4} frame={:4} obj={code_bytes:6}B cold={cold_us:6}us warm={warm_us:6}us | \
+        "{name:22} ops={ops:4} frame={:4} obj={code_bytes:6}B c1={cold_us:6}us c2={warm_us:6}us | \
          interp={interp_ns:7}ns slow={slow_ns:6}ns(cb={slow_cb:4}) fast={fast_ns:6}ns(cb={fast_cb:4},mem_cb={fast_mem_cb:3}) | \
          hist={counts:?}",
         layout.words()
