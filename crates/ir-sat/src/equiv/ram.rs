@@ -447,10 +447,16 @@ struct Cursor {
     /// Block entries along each path the state stands for.
     depths: Depths,
     epoch: usize,
+    /// Root-header crossings remaining before joining into `summary.cut`
+    /// (`0` when running without a relational cut).
+    cuts_remaining: usize,
+    /// True only for the initial cursor starting at a resumed loop header.
+    entering: bool,
 }
 
-/// `(epoch, rank, events)`: see [`crate::frontier`].
-type Key = (usize, usize, usize, usize);
+/// `(epoch, rank, Reverse(cuts_remaining), events, draws)`: see [`crate::frontier`].
+/// Higher remaining quotas drain first so phases never merge.
+type Key = (usize, usize, std::cmp::Reverse<usize>, usize, usize);
 
 struct Paths {
     frontier: Frontier<Key, Cursor>,
@@ -468,7 +474,15 @@ struct Paths {
 impl Paths {
     /// Follows `edge` out of block `from` (in `epoch`, with the block counts `depths`),
     /// one more block entry on each path, and queues the state.
-    fn enter(&mut self, s: &mut Terms, f: &Function, (from, epoch, mut depths): (usize, usize, Depths), mut state: State, edge: &Edge) {
+    fn enter(
+        &mut self,
+        s: &mut Terms,
+        f: &Function,
+        (from, epoch, mut depths): (usize, usize, Depths),
+        mut state: State,
+        edge: &Edge,
+        cuts_remaining: usize,
+    ) {
         if is_false(s, state.path) {
             return;
         }
@@ -478,7 +492,7 @@ impl Paths {
         state.values.extend(f.blocks[block].params.iter().map(|p| p.id).zip(args));
         let epoch = epoch + usize::from(state.frame.is_none() && back_edge(&self.rank, from, block));
         depths.step();
-        self.push(s, Cursor { state, depths, block, epoch });
+        self.push(s, Cursor { state, depths, block, epoch, cuts_remaining, entering: false });
     }
 
     /// Queues `cursor`, merged into a waiting state at the same point if allowed and
@@ -490,7 +504,13 @@ impl Paths {
         let nested = cursor.state.frame.is_some();
         // Never join an incoming root cursor with a suspended invocation.
         let rank = if nested { usize::MAX } else { self.rank[cursor.block] };
-        let key = (cursor.epoch, rank, cursor.state.events.len(), cursor.state.draws);
+        let key = (
+            cursor.epoch,
+            rank,
+            std::cmp::Reverse(cursor.cuts_remaining),
+            cursor.state.events.len(),
+            cursor.state.draws,
+        );
         if nested || !self.merge {
             self.frontier.push_unmerged(key, cursor);
             return;
@@ -506,7 +526,15 @@ impl Paths {
         });
     }
 
-    fn resume(&mut self, s: &mut Terms, root: &Function, plan: &RamPlan, epoch: usize, depths: Depths, mut state: State) {
+    fn resume(
+        &mut self,
+        s: &mut Terms,
+        root: &Function,
+        plan: &RamPlan,
+        (epoch, depths): (usize, Depths),
+        mut state: State,
+        cuts_remaining: usize,
+    ) {
         let frame = state.frame.take().expect("callee activation");
         let from = frame.call.block.0 as usize;
         let caller = frame.parent.as_ref().map_or(root, |parent|plan.function(&parent.call));
@@ -515,7 +543,7 @@ impl Paths {
             Ok(frame) => { state.values = frame.values; state.frame = frame.parent; }
             Err(frame) => { state.values.clone_from(&frame.values); state.frame.clone_from(&frame.parent); }
         }
-        self.enter(s,caller,(from,epoch,depths),state,continuation);
+        self.enter(s, caller, (from, epoch, depths), state, continuation, cuts_remaining);
     }
 
     /// The next state to expand; past the state budget, waiting states are clipped.
@@ -789,9 +817,16 @@ impl<'a> Engine<'a> {
         Ok(fault)
     }
 
-    fn segment(&mut self, f: &Function, limits: RamLimits, header: Option<usize>, resume: Option<State>,
+    fn segment(&mut self, f: &Function, limits: RamLimits, cut: Option<(usize, usize)>, resume: Option<State>,
         comparison: Option<&'a Side<'a>>, plan: Option<&RamPlan>,
     ) -> Result<Summary, String> {
+        let (header, stride) = match cut {
+            Some((header, stride)) => {
+                debug_assert!(stride >= 1);
+                (Some(header), stride)
+            }
+            None => (None, 0),
+        };
         let s = &mut self.s;
         let none = s.ff();
         let zero2 = s.bv_u64(RETURN, 2);
@@ -800,8 +835,8 @@ impl<'a> Engine<'a> {
             covered: none, clipped: none, kind: zero2, returns: Vec::new(), context: s.bv_zero(32), target: s.bv_zero(64),
             registers: self.initial.values().copied().collect(), memory: self.memory, events: Vec::new(),
         };
-        let mut stepping = resume.is_some();
-        let first = if stepping { header.expect("resume at cut") } else { 0 };
+        let entering = resume.is_some();
+        let first = if entering { header.expect("resume at cut") } else { 0 };
         let start = resume.unwrap_or_else(|| State {
             path: s.tt(), registers: self.initial.clone(), memory: self.memory, events: Vec::new(), sp_branched: false,
             draws: 0, frame: None,
@@ -812,24 +847,27 @@ impl<'a> Engine<'a> {
             remaining: limits.max_states, merge: self.deps.is_none(),
         };
         let depths = Depths::new(s, 1);
-        paths.push(s, Cursor { state: start, block: first, depths, epoch: 0 });
+        paths.push(s, Cursor { state: start, block: first, depths, epoch: 0, cuts_remaining: stride, entering });
         let mut roms = ReadTables::default();
         let mut work = 0usize;
         let root = f;
-        'path: while let Some(Cursor { mut state, block, mut depths, epoch }) = paths.pop(&mut self.s) {
+        'path: while let Some(Cursor { mut state, block, mut depths, epoch, mut cuts_remaining, entering }) = paths.pop(&mut self.s) {
             let f = state.frame.as_ref().map_or(root,|frame|plan.expect("bound callee").function(&frame.call));
-            if state.frame.is_none() && header == Some(block) && !stepping {
-                if let Some(cut) = &mut summary.cut {
-                    if !cut.can_join(&state) {
-                        return Err("non-lockstep paths to cut".into());
-                    }
-                    cut.join(&mut self.s, state);
+            if state.frame.is_none() && header == Some(block) && !entering {
+                if cuts_remaining > 1 {
+                    cuts_remaining -= 1;
                 } else {
-                    summary.cut = Some(state);
+                    if let Some(cut) = &mut summary.cut {
+                        if !cut.can_join(&state) {
+                            return Err("non-lockstep paths to cut".into());
+                        }
+                        cut.join(&mut self.s, state);
+                    } else {
+                        summary.cut = Some(state);
+                    }
+                    continue;
                 }
-                continue;
             }
-            stepping = false;
             let body = &f.blocks[block];
             if comparison.is_some() {
                 work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
@@ -991,7 +1029,7 @@ impl<'a> Engine<'a> {
             }
             let s = &mut self.s;
             match &body.term {
-                ast::Term::Jump(edge) => paths.enter(s, f, (block, epoch, depths), state, edge),
+                ast::Term::Jump(edge) => paths.enter(s, f, (block, epoch, depths), state, edge, cuts_remaining),
                 ast::Term::BranchIf { cond, yes, no } => {
                     let cond = state.operand(s, cond);
                     let cond = is_set(s, cond);
@@ -1001,13 +1039,13 @@ impl<'a> Engine<'a> {
                     let mut other = state.clone();
                     other.path = s.and2(state.path, not_cond);
                     state.path = s.and2(state.path, cond);
-                    paths.enter(s, f, (block, epoch, depths.clone()), other, no);
-                    paths.enter(s, f, (block, epoch, depths), state, yes);
+                    paths.enter(s, f, (block, epoch, depths.clone()), other, no, cuts_remaining);
+                    paths.enter(s, f, (block, epoch, depths), state, yes, cuts_remaining);
                 }
                 ast::Term::Return(values) => {
                     if let Some(frame) = &state.frame {
                         if frame.call.machine() || !values.is_empty() { return Err("invalid bare machine return".into()); }
-                        paths.resume(s,root,plan.expect("bound callee"),epoch,depths,state);
+                        paths.resume(s, root, plan.expect("bound callee"), (epoch, depths), state, cuts_remaining);
                         continue;
                     }
                     let values: Vec<Term> = values.iter().map(|v| state.operand(s, v)).collect();
@@ -1048,7 +1086,7 @@ impl<'a> Engine<'a> {
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path,invalid);
                         if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid return token, slot or SP")?; }
-                        paths.resume(&mut self.s,root,plan,epoch,depths,state);
+                        paths.resume(&mut self.s, root, plan, (epoch, depths), state, cuts_remaining);
                         continue;
                     }
                     if let (Some(side), Some(sp)) = (comparison, plan.and_then(RamPlan::root_stack)) {
@@ -1126,14 +1164,14 @@ impl<'a> Engine<'a> {
                             let s = &mut self.s;
                             if comparison.is_none() && self.window.is_none() && !self.canonical_48
                                 && plan.project(&call, s, state.path, &mut state.registers, &mut state.memory)? {
-                                paths.enter(s, f, (block, epoch, depths), state, continuation);
+                                paths.enter(s, f, (block, epoch, depths), state, continuation, cuts_remaining);
                                 continue;
                             }
                             let depth = state.frame.as_ref().map_or(1,|f|f.depth+1);
                             if depth > receipt::wire::MAX_DEPTH { return Err("RAM equivalence incomplete: call depth".into()); }
                             state.frame = Some(Rc::new(Suspended { call, values: std::mem::take(&mut state.values), parent:state.frame, depth }));
                             depths.step();
-                            paths.push(s,Cursor { state,depths,block:0,epoch });
+                            paths.push(s, Cursor { state, depths, block: 0, epoch, cuts_remaining, entering: false });
                             continue;
                         }
                         if !matches!((context,target),(Operand::Imm(_),Operand::Imm(_))) {
@@ -1147,7 +1185,7 @@ impl<'a> Engine<'a> {
                     };
                     let (context,target) = (state.operand(s,context),state.operand(s,target));
                     if self.external_call(&mut state,context,target,external)? {
-                        paths.enter(&mut self.s, f, (block, epoch, depths), state, continuation);
+                        paths.enter(&mut self.s, f, (block, epoch, depths), state, continuation, cuts_remaining);
                     }
                 }
                 ast::Term::TrapExit(TrapReason::Arch(code)) => {

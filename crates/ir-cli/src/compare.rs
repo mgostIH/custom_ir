@@ -60,7 +60,7 @@ Behavior (default):
       DATA is contiguous hex byte pairs for IR, a decimal byte count within one
       read-only span for images. Symbolic reads are limited by the segment budget.
   --max-blocks N      Block entries per path or induction segment (1..256, default 64).
-      Lockstep proofs do not establish termination or multi-iteration trace existence.
+      Lockstep and phased lockstep proofs do not establish termination or multi-iteration trace existence.
 
 Fixed inputs or call assumptions (two unpatched x86-64 ELF files only):
   --ram, --init-reg or call-site axioms select a Conditional contract. No receipts,
@@ -1525,6 +1525,7 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
                         Proof::Complete => json!({"method":"complete_paths"}),
                         Proof::Specialized { residual_blocks } => json!({"method":"specialized_complete_paths","residual_blocks":residual_blocks}),
                         Proof::Lockstep { headers, equalities } => json!({"method":"lockstep_induction","headers":headers,"equalities":equalities}),
+                        Proof::PhasedLockstep { headers, strides, equalities } => json!({"method":"phased_lockstep_induction","headers":headers,"strides":strides,"equalities":equalities}),
                         Proof::Conditional { premise, proof } => {
                             let mut value = describe(*proof);
                             value["premises"] = "Conditional".into();
@@ -1571,7 +1572,7 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
         "inputs":"shared parameters by position, registers by id, mutable RAM by address, host reads by ordinal and width; devices/barriers replace registers by ordinal",
         "parameter_widths":l.body.function().params.iter().map(|p|p.width).collect::<Vec<_>>(),
         "return_widths":l.body.function().returns, "registers":c.registers.iter().map(|r|r.0).collect::<Vec<_>>(),
-        "exit":"kind, trap reason, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep proofs",
+        "exit":"kind, trap reason, control target, returned values, selected nonfault registers, first fault address and access; no termination or multi-iteration canonical-trace existence claim for lockstep or phased lockstep proofs",
         "events":if c.observe == Observe::Return { "trap notifications at host ordinals" } else { "ordered notifications/inputs/devices/barriers with public RAM; devices/barriers also see all registers" },
         "memory":"flat 64-bit byte RAM; misalignment, wrapped accesses and writes overlapping side-local immutable overlays fault",
         "final_public_ram":c.observe == Observe::Ram,
