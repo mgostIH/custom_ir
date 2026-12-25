@@ -1303,3 +1303,87 @@ fn fp_completion_mutant_controls() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn simd_wide_and_fp_three_oracle_parity() -> Result<(), String> {
+    let programs = [
+        // Wide extract + concat + odd width + lane_map + byte_select + align=1 16B mem.
+        ir_core::text::parse(
+            "fn @wide_simd(%ptr: bv64, %idx: bv128) -> bv128 {
+            entry:
+                %raw: bv128 = read_mem[bv128, le, align=1] %ptr
+                %lo: bv64 = extract[0, bv64] %raw
+                %hi: bv64 = extract[64, bv64] %raw
+                %mix: bv128 = concat %lo, %hi
+                %added: bv128 = lane_map[bv32, add] %raw, %mix
+                %shuf: bv128 = byte_select %added, %idx
+                %slice: bv96 = extract[13, bv96] %shuf
+                %top: bv32 = extract[96, bv32] %shuf
+                %rebuilt: bv128 = concat %top, %slice
+                write_mem[bv128, le, align=1] %ptr, %rebuilt
+                ret %rebuilt
+            }",
+        )?,
+        // AVX2 256-bit unaligned load/xor/store.
+        ir_core::text::parse(
+            "fn @wide_avx2(%ptr: bv64, %k: bv256) -> bv256 {
+            entry:
+                %raw: bv256 = read_mem[bv256, le, align=1] %ptr
+                %sum: bv256 = lane_map[bv64, add] %raw, %k
+                %xr: bv256 = xor %sum, %raw
+                write_mem[bv256, le, align=1] %ptr, %xr
+                ret %xr
+            }",
+        )?,
+        // FP FMA + add with dynamic rounding mode.
+        ir_core::text::parse(
+            "fn @fp_fma(%a: bv32, %b: bv32, %c: bv32, %mode: bv3) -> (bv32, bv5) {
+            entry:
+                %p: bv32, %f1: bv5 = ffma[f32, daz=off, ftz=off, nan=first, tininess=after, trap_subnormal=off] %a, %b, %c, %mode
+                %s: bv32, %f2: bv5 = fadd[f32, daz=off, ftz=off, nan=first, tininess=after, trap_subnormal=off] %p, %a, %mode
+                %flags: bv5 = or %f1, %f2
+                ret %s, %flags
+            }",
+        )?,
+    ];
+    let base_case = generate(OFFLINE_SEED, 0);
+    for (idx, func) in programs.iter().enumerate() {
+        let interp = Executable::new(func)?;
+        let jit_cb = Native::compile(func)?;
+        let jit_fast = Native::compile_with(func, CompileOptions { fast_regions: 1 })?;
+        for seed in 0..8u64 {
+            let mut input = base_case.inputs[0].clone();
+            input.args = match idx {
+                0 => vec![
+                    Bits::from_u64(Width::B64, FAST_BASE + (seed % 7)),
+                    Bits::from_le_bytes(
+                        Width::new(128).expect("128"),
+                        &(0..16u8).map(|i| i.wrapping_mul(17).wrapping_add(seed as u8)).collect::<Vec<_>>(),
+                    ),
+                ],
+                1 => vec![
+                    Bits::from_u64(Width::B64, FAST_BASE + (seed % 5)),
+                    Bits::from_le_bytes(
+                        Width::new(256).expect("256"),
+                        &(0..32u8).map(|i| i.wrapping_mul(13).wrapping_add(seed as u8)).collect::<Vec<_>>(),
+                    ),
+                ],
+                _ => vec![
+                    Bits::from_u64(Width::B32, 0x3f80_0000_u64.wrapping_add(seed * 0x0010_0001)),
+                    Bits::from_u64(Width::B32, 0x4000_0000_u64.wrapping_add(seed * 0x0007_0003)),
+                    Bits::from_u64(Width::B32, 0xbf80_0000_u64 ^ (seed * 0x0001_2345)),
+                    Bits::from_u64(Width::B3, seed & 3),
+                ],
+            };
+            let expected = drive(&input, Window::Callbacks, |h| interp.start(&input.args)?.run(h, BLOCK_BUDGET as usize));
+            let cb = drive(&input, Window::Callbacks, |h| jit_cb.start(&input.args)?.run(h, BLOCK_BUDGET));
+            let fast = drive(&input, Window::Direct, |h| jit_fast.start(&input.args)?.run_fast(h, BLOCK_BUDGET));
+            assert_eq!(cb.trace, expected.trace, "program {idx} seed {seed}: cb != interp");
+            assert_eq!(fast.trace, expected.trace, "program {idx} seed {seed}: fast != interp");
+            if idx < 2 {
+                assert_eq!(fast.fast_callbacks, 0, "program {idx} seed {seed}: expected 0 fast callbacks");
+            }
+        }
+    }
+    Ok(())
+}

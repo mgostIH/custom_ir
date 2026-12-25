@@ -16,9 +16,13 @@ use crate::{
     memory::{Descriptor, NATURAL, WRITABLE},
 };
 
+const WIDTH_CLASSES: usize = 6; // 8, 16, 32, 64, 128, 256 bits
+
 #[derive(Clone, Copy)]
 pub(super) struct FastAccess {
     ty: Type,
+    bytes: u32,
+    pub(super) limbs: usize,
     align: u16,
     endian: Endianness,
     pub(super) write: bool,
@@ -33,11 +37,13 @@ impl FastAccess {
         } else {
             return None;
         };
-        let ty = match access.width.bits() {
-            8 => I8,
-            16 => I16,
-            32 => I32,
-            64 => I64,
+        let (ty, bytes, limbs) = match access.width.bits() {
+            8 => (I8, 1, 1),
+            16 => (I16, 2, 1),
+            32 => (I32, 4, 1),
+            64 => (I64, 8, 1),
+            128 => (I64, 16, 2),
+            256 => (I64, 32, 4),
             _ => return None,
         };
         let endian = match access.endian {
@@ -46,6 +52,8 @@ impl FastAccess {
         };
         Some(Self {
             ty,
+            bytes,
+            limbs,
             align: access.align,
             endian,
             write,
@@ -53,11 +61,11 @@ impl FastAccess {
     }
 
     fn width_index(self) -> usize {
-        self.ty.bytes().trailing_zeros() as usize
+        self.bytes.trailing_zeros() as usize
     }
 
     fn needs_natural_check(self) -> bool {
-        u32::from(self.align) < self.ty.bytes()
+        u32::from(self.align) < self.bytes
     }
 }
 
@@ -65,7 +73,7 @@ impl FastAccess {
 struct Region {
     guest_base: Value,
     host_ptr: Value,
-    limits: [Option<Value>; 4],
+    limits: [Option<Value>; WIDTH_CLASSES],
     writable: Option<Value>,
     allow_unnatural: Option<Value>,
 }
@@ -84,7 +92,7 @@ impl FastMemory {
         descriptors: Value,
         count: usize,
     ) -> Option<Self> {
-        let mut widths = [false; 4];
+        let mut widths = [false; WIDTH_CLASSES];
         let mut has_writes = false;
         let mut needs_natural = false;
         for access in f
@@ -128,7 +136,8 @@ impl FastMemory {
                     if extra == 0 {
                         byte_len
                     } else {
-                        // Saturate byte_len - (N - 1) so short windows never match.
+                        // Saturate byte_len - (N - 1) so short windows never match
+                        // and whole 16/32-byte spans are validated before touching memory.
                         let enough =
                             b.ins()
                                 .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, extra);
@@ -168,7 +177,7 @@ impl FastMemory {
         }
         let natural = access
             .needs_natural_check()
-            .then(|| aligned(b, address, i64::from(access.ty.bytes())));
+            .then(|| aligned(b, address, i64::from(access.bytes)));
         let hit = b.create_block();
         let host_ptr = b.append_block_param(hit, self.pointer);
         let hit_offset = b.append_block_param(hit, I64);
@@ -220,16 +229,34 @@ impl FastMemory {
         b: &mut FunctionBuilder<'_>,
         access: FastAccess,
         addr: Value,
-    ) -> Value {
-        // Guest alignment does not imply host pointer alignment.
-        let value = b
-            .ins()
-            .load(access.ty, MemFlagsData::new().with_notrap(), addr, 0);
-        let value = self.convert_endian(b, access, value);
-        if access.ty == I64 {
-            value
-        } else {
-            b.ins().uextend(I64, value)
+        out: &mut Vec<Value>,
+    ) {
+        let flags = MemFlagsData::new().with_notrap();
+        if access.bytes <= 8 {
+            // Guest alignment does not imply host pointer alignment.
+            let value = b.ins().load(access.ty, flags, addr, 0);
+            let value = self.convert_endian(b, access, value);
+            let value = if access.ty == I64 {
+                value
+            } else {
+                b.ins().uextend(I64, value)
+            };
+            out.push(value);
+            return;
+        }
+        for limb in 0..access.limbs {
+            let slot = if access.endian == Endianness::Big {
+                access.limbs - 1 - limb
+            } else {
+                limb
+            };
+            let word = b.ins().load(I64, flags, addr, (slot * 8) as i32);
+            let word = if access.endian != self.endian {
+                b.ins().bswap(word)
+            } else {
+                word
+            };
+            out.push(word);
         }
     }
 
@@ -238,16 +265,33 @@ impl FastMemory {
         b: &mut FunctionBuilder<'_>,
         access: FastAccess,
         addr: Value,
-        value: Value,
+        values: &[Value],
     ) {
-        let value = if access.ty == I64 {
-            value
-        } else {
-            b.ins().ireduce(access.ty, value)
-        };
-        let value = self.convert_endian(b, access, value);
-        b.ins()
-            .store(MemFlagsData::new().with_notrap(), value, addr, 0);
+        let flags = MemFlagsData::new().with_notrap();
+        if access.bytes <= 8 {
+            let value = if access.ty == I64 {
+                values[0]
+            } else {
+                b.ins().ireduce(access.ty, values[0])
+            };
+            let value = self.convert_endian(b, access, value);
+            b.ins().store(flags, value, addr, 0);
+            return;
+        }
+        debug_assert_eq!(values.len(), access.limbs);
+        for (limb, &raw) in values.iter().enumerate() {
+            let slot = if access.endian == Endianness::Big {
+                access.limbs - 1 - limb
+            } else {
+                limb
+            };
+            let word = if access.endian != self.endian {
+                b.ins().bswap(raw)
+            } else {
+                raw
+            };
+            b.ins().store(flags, word, addr, (slot * 8) as i32);
+        }
     }
 
     fn convert_endian(

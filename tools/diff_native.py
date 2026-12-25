@@ -54,7 +54,7 @@ ARM_GPRS = (*(f"r{i}" for i in range(13)), "sp", "lr", "pc")
 X86_GPRS = (
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", *(f"r{i}" for i in range(8, 16)), "rip",
 )
-X86_REGS = (*X86_GPRS, "mxcsr", *(f"xmm{i}" for i in range(16)))
+X86_REGS = (*X86_GPRS, "mxcsr", "fs_base", "gs_base", *(f"xmm{i}" for i in range(16)))
 MIPS_GPRS = (
     "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4",
     "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9",
@@ -62,7 +62,7 @@ MIPS_GPRS = (
 )
 KSEG0_PHYS_MASK = 0x1FFFFFFF
 ARM_FLAGS = dict(n=31, z=30, c=29, v=28, t=5)
-X86_FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, of=11)
+X86_FLAGS = dict(cf=0, pf=2, af=4, zf=6, sf=7, df=10, of=11)
 Access = tuple[str, int, int, int]
 
 
@@ -116,8 +116,8 @@ def compare_guest(case, *, fault=False):
         uc = Uc(UC_ARCH_X86, UC_MODE_64)
         reg_ids = {name: getattr(x86_const, f"UC_X86_REG_{name.upper()}") for name in X86_REGS}
         flags_reg, flag_bits = x86_const.UC_X86_REG_EFLAGS, X86_FLAGS
-        # Bit 1 is fixed, DF is deliberately set and preserved by the fixture.
-        fixed_flags, start, pc_name = 2 | (1 << 10), case.entry, "rip"
+        # Bit 1 is fixed; DF comes from the modeled register state.
+        fixed_flags, start, pc_name = 2, case.entry, "rip"
         pointer = "rdi"
     elif case.isa in ("arm", "thumb"):
         uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)

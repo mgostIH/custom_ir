@@ -7,7 +7,7 @@ use cranelift_codegen::{
     },
     isa::TargetIsa,
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use ir_core::ast::{
     Binding, Bits, Block as IrBlock, Function, Inst, Op, Operand, Term, ValueId, Width,
 };
@@ -76,6 +76,59 @@ pub(crate) fn lower(
         descriptors.and_then(|ptr| FastMemory::load(&mut b, f, isa, ptr, options.fast_regions));
     let frame = Frame { layout, cells };
     let initial_fuel = frame.load(&mut b, 0);
+    let uses = using_blocks(f);
+    let mut cache = Cache::default();
+    let has_calls = f
+        .blocks
+        .iter()
+        .any(|block| matches!(block.term, Term::Call { .. }));
+    let small_params = f
+        .blocks
+        .iter()
+        .all(|block| block.params.iter().map(|p| limbs(p.width)).sum::<usize>() < 1024);
+    if !has_calls && small_params && all_reachable(f) {
+        const MAX_SSA_LIMBS: usize = 512;
+        let mut arg_widths = Vec::new();
+        for (index, block) in f.blocks.iter().enumerate() {
+            let mut promote = |id: ValueId, width: Width| {
+                let escapes = uses.get(&id).is_some_and(|&u| u != index);
+                let count = limbs(width);
+                if escapes
+                    && layout.constant(id).is_none()
+                    && cache.ssa_pool.len() + count <= MAX_SSA_LIMBS
+                {
+                    let start = cache.ssa_pool.len();
+                    for _ in 0..count {
+                        cache.ssa_pool.push(b.declare_var(I64));
+                    }
+                    cache.ssa_vars.insert(id, start..cache.ssa_pool.len());
+                }
+            };
+            for param in &block.params {
+                promote(param.id, param.width);
+            }
+            for inst in &block.insts {
+                if matches!(&inst.op, Op::Const(_)) {
+                    continue;
+                }
+                let is_fast = fast.is_some() && FastAccess::of(&inst.op).is_some();
+                if !is_fast {
+                    arg_widths.clear();
+                    arg_widths.extend(inst.args.iter().map(|arg| match arg {
+                        Operand::Imm(bits) => bits.width(),
+                        Operand::Value(id) => layout.width(*id),
+                    }));
+                    if !ops::native(&inst.op, &arg_widths, &inst.results) {
+                        // Callback results are written directly to `frame` by the callback.
+                        continue;
+                    }
+                }
+                for result in &inst.results {
+                    promote(result.id, result.width);
+                }
+            }
+        }
+    }
     let mut lowering = Lowering {
         frame,
         fast,
@@ -85,8 +138,8 @@ pub(crate) fn lower(
         failed,
         exhausted,
         blocks,
-        uses: using_blocks(f),
-        cache: Cache::default(),
+        uses,
+        cache,
         widths: Vec::new(),
         inputs: Vec::new(),
         yes: Vec::new(),
@@ -120,6 +173,38 @@ fn code_value(b: &mut FunctionBuilder<'_>, code: u32) -> Value {
 fn return_code(b: &mut FunctionBuilder<'_>, code: u32) {
     let code = code_value(b, code);
     b.ins().return_(&[code]);
+}
+
+// True iff every IR block is reachable from entry block 0. Required before
+// promoting cross-block values to Cranelift Variables so `ir-core`'s dominance
+// invariant holds for every `use_var` emitted.
+fn all_reachable(f: &Function) -> bool {
+    if f.blocks.is_empty() {
+        return true;
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(idx) = stack.pop() {
+        let mut push = |target: usize| {
+            if let Some(flag) = seen.get_mut(target)
+                && !*flag
+            {
+                *flag = true;
+                stack.push(target);
+            }
+        };
+        match &f.blocks[idx].term {
+            Term::Jump(edge) => push(edge.block.0 as usize),
+            Term::BranchIf { yes, no, .. } => {
+                push(yes.block.0 as usize);
+                push(no.block.0 as usize);
+            }
+            Term::Call { continuation, .. } => push(continuation.block.0 as usize),
+            Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {}
+        }
+    }
+    seen.into_iter().all(|v| v)
 }
 
 // Track the sole using block, or the sentinel for uses in multiple blocks. If a
@@ -189,10 +274,14 @@ impl Frame<'_, '_> {
 
 // CLIF values cached for one IR block (which may span several CLIF blocks). A
 // cached frame load, callback result, or rematerialized literal needs no spill.
+// In call-free functions with all blocks reachable, escaping values live in
+// Cranelift `Variable`s (`ssa_vars`) instead of spilling eagerly to the frame.
 #[derive(Default)]
 struct Cache {
     words: Vec<Value>,
     locals: HashMap<ValueId, Local>,
+    ssa_vars: HashMap<ValueId, Range<usize>>,
+    ssa_pool: Vec<Variable>,
 }
 
 struct Local {
@@ -207,16 +296,30 @@ impl Cache {
         frame: &Frame<'_, '_>,
         id: ValueId,
     ) -> &'a [Value] {
+        let ssa_vars = &self.ssa_vars;
+        let ssa_pool = &self.ssa_pool;
         let local = self.locals.entry(id).or_insert_with(|| {
             let first = self.words.len();
             if let Some(bits) = frame.layout.constant(id) {
                 literal(b, bits, &mut self.words);
+                Local {
+                    words: first..self.words.len(),
+                    needs_spill: false,
+                }
+            } else if let Some(range) = ssa_vars.get(&id) {
+                for i in range.clone() {
+                    self.words.push(b.use_var(ssa_pool[i]));
+                }
+                Local {
+                    words: first..self.words.len(),
+                    needs_spill: true,
+                }
             } else {
                 frame.load_binding(b, id, frame.layout.width(id), &mut self.words);
-            }
-            Local {
-                words: first..self.words.len(),
-                needs_spill: false,
+                Local {
+                    words: first..self.words.len(),
+                    needs_spill: false,
+                }
             }
         });
         &self.words[local.words.clone()]
@@ -229,13 +332,21 @@ impl Cache {
         id: ValueId,
         always: bool,
     ) {
-        if let Some(local) = self.locals.get_mut(&id)
-            && local.needs_spill
-        {
-            frame.store_binding(b, id, &self.words[local.words.clone()]);
-            // A cold-only spill does not initialize the frame on the hit path.
-            if always {
-                local.needs_spill = false;
+        if let Some(local) = self.locals.get_mut(&id) {
+            if local.needs_spill {
+                frame.store_binding(b, id, &self.words[local.words.clone()]);
+                // A cold-only spill does not initialize the frame on the hit path.
+                if always {
+                    local.needs_spill = false;
+                }
+            }
+        } else if let Some(range) = self.ssa_vars.get(&id) {
+            // First use of a cross-block SSA value is a callback arg or return;
+            // materialize directly to frame without polluting `locals` on cold paths.
+            let first = frame.layout.slot(id);
+            for (limb, i) in range.clone().enumerate() {
+                let value = b.use_var(self.ssa_pool[i]);
+                frame.store(b, first + limb, value);
             }
         }
     }
@@ -356,6 +467,13 @@ impl Lowering<'_, '_> {
         id: ValueId,
         words: Range<usize>,
     ) {
+        if let Some(range) = self.cache.ssa_vars.get(&id) {
+            for (var_idx, word_idx) in range.clone().zip(words.clone()) {
+                b.def_var(self.cache.ssa_pool[var_idx], self.cache.words[word_idx]);
+            }
+            self.cache.remember(id, words, true);
+            return;
+        }
         let escapes = self.escapes(index, id);
         if escapes {
             self.frame
@@ -488,16 +606,26 @@ impl Lowering<'_, '_> {
         // Populate the shared cache before branching; entries defined on only
         // one of the paths would not dominate later uses.
         let address = self.cache.scalar(b, &self.frame, &inst.args[0]);
-        let payload = access
-            .write
-            .then(|| self.cache.scalar(b, &self.frame, &inst.args[1]));
+        let payload: Option<Vec<Value>> = access.write.then(|| {
+            match &inst.args[1] {
+                Operand::Imm(bits) => {
+                    let mut v = Vec::with_capacity(access.limbs);
+                    literal(b, bits, &mut v);
+                    v
+                }
+                Operand::Value(id) => self.cache.read(b, &self.frame, *id).to_vec(),
+            }
+        });
         let miss = b.create_block();
         b.set_cold_block(miss);
         let join = b.create_block();
         let next_fuel = b.append_block_param(join, I64);
         let result = inst.results.first().map(|result| {
-            let word = b.append_block_param(join, I64);
-            (result.id, word, self.escapes(block, result.id))
+            let mut words = Vec::with_capacity(access.limbs);
+            for _ in 0..access.limbs {
+                words.push(b.append_block_param(join, I64));
+            }
+            (result.id, words, self.escapes(block, result.id))
         });
 
         let memory = self
@@ -505,30 +633,46 @@ impl Lowering<'_, '_> {
             .as_ref()
             .expect("fast accesses require descriptors");
         let host = memory.guard(b, access, address, miss);
-        if let Some(payload) = payload {
+        if let Some(payload) = payload.as_deref() {
             memory.write(b, access, host, payload);
             b.ins().jump(join, &[remaining.into()]);
         } else {
-            let value = memory.read(b, access, host);
-            let (id, _, escapes) = result.expect("a memory read has a result");
-            if escapes {
-                self.frame.store(b, self.frame.layout.slot(id), value);
+            let mut loaded = Vec::with_capacity(access.limbs);
+            memory.read(b, access, host, &mut loaded);
+            let (id, _, escapes) = result.as_ref().expect("a memory read has a result");
+            if *escapes && !self.cache.ssa_vars.contains_key(id) {
+                self.frame.store_binding(b, *id, &loaded);
             }
-            b.ins().jump(join, &[remaining.into(), value.into()]);
+            self.yes.clear();
+            self.yes.push(remaining.into());
+            self.yes.extend(loaded.iter().copied().map(BlockArg::from));
+            b.ins().jump(join, &self.yes);
         }
 
         b.switch_to_block(miss);
         let remaining = self.emit_callback(b, block, ip, inst, remaining, true);
-        if let Some((id, word, escapes)) = result {
-            let value = self.frame.load(b, self.frame.layout.slot(id));
-            b.ins().jump(join, &[remaining.into(), value.into()]);
+        if let Some((id, words, escapes)) = result {
+            self.no.clear();
+            self.no.push(remaining.into());
+            self.frame
+                .load_binding(b, id, self.frame.layout.width(id), &mut self.no);
+            b.ins().jump(join, &self.no);
+            b.switch_to_block(join);
             let first = self.cache.words.len();
-            self.cache.words.push(word);
-            self.cache.remember(id, first..first + 1, !escapes);
+            self.cache.words.extend_from_slice(&words);
+            let range = first..first + words.len();
+            if let Some(ssa_range) = self.cache.ssa_vars.get(&id) {
+                for (var_idx, word_idx) in ssa_range.clone().zip(range.clone()) {
+                    b.def_var(self.cache.ssa_pool[var_idx], self.cache.words[word_idx]);
+                }
+                self.cache.remember(id, range, true);
+            } else {
+                self.cache.remember(id, range, !escapes);
+            }
         } else {
             b.ins().jump(join, &[remaining.into()]);
+            b.switch_to_block(join);
         }
-        b.switch_to_block(join);
         next_fuel
     }
 

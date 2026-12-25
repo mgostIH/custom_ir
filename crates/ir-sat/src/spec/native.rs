@@ -1113,7 +1113,7 @@ fn window_count(function: &Function, bus: Bus, c: &Contract) -> usize {
             if bus.physical(0, access).is_err() {
                 return 0;
             }
-            eligible |= matches!(access.width.bits(), 8 | 16 | 32 | 64);
+            eligible |= matches!(access.width.bits(), 8 | 16 | 32 | 64 | 128 | 256);
         }
     }
     if !eligible {

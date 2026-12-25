@@ -173,8 +173,67 @@ struct Callback<'a, H> {
     caught_panic: Option<Box<dyn std::any::Any + Send>>,
 }
 impl<H: MachineEnv> Callback<'_, H> {
+    fn execute_fp(&mut self, inst: &Inst) -> Result<ControlFlow<TrapReason>, String> {
+        let mut raw: [Option<Bits>; 4] = [const { None }; 4];
+        for (arg, slot) in inst.args.iter().zip(&mut raw) {
+            *slot = Some(match arg {
+                Operand::Imm(v) => Bits::from_u64(v.width(), v.low_u64()),
+                Operand::Value(id) => match self.layout.constant(*id) {
+                    Some(v) => Bits::from_u64(v.width(), v.low_u64()),
+                    None => {
+                        let width = self.layout.width(*id);
+                        Bits::from_u64(width, self.frame[self.layout.slot(*id)].get())
+                    }
+                },
+            });
+        }
+        let arg = |i: usize| raw[i].as_ref().expect("verified FP callback arity");
+        let args: &[&Bits] = match inst.args.len() {
+            2 => &[arg(0), arg(1)],
+            3 => &[arg(0), arg(1), arg(2)],
+            4 => &[arg(0), arg(1), arg(2), arg(3)],
+            _ => return Err("unsupported FP callback arity".into()),
+        };
+        self.scratch.clear();
+        let outcome = ir_eval::pure::eval_pure(&inst.op, args, self.scratch);
+        match outcome {
+            Ok(()) => {
+                if self.scratch.len() != inst.results.len() {
+                    self.scratch.clear();
+                    return Err("native FP callback result count mismatch".into());
+                }
+                for (binding, value) in inst.results.iter().zip(self.scratch.drain(..)) {
+                    self.frame[self.layout.slot(binding.id)].set(value.low_u64());
+                }
+                Ok(ControlFlow::Continue(()))
+            }
+            Err(ir_eval::pure::PureError::Trap(reason)) => {
+                self.scratch.clear();
+                if self.host.event(ir_eval::Event::Trap(reason))?.is_some() {
+                    return Err("trap handler returned an unexpected value".into());
+                }
+                Ok(ControlFlow::Break(reason))
+            }
+            Err(ir_eval::pure::PureError::Invalid(message)) => {
+                self.scratch.clear();
+                Err(message)
+            }
+        }
+    }
+
     fn execute(&mut self, block: u32, index: u32) -> Result<ControlFlow<TrapReason>, String> {
         let inst = &self.f.blocks[block as usize].insts[index as usize];
+        if matches!(inst.op, Op::Fp(_))
+            && inst.args.len() <= 4
+            && inst.results.len() <= 2
+            && inst.results.iter().all(|r| r.width.bits() <= 64)
+            && inst.args.iter().all(|a| match a {
+                Operand::Imm(v) => v.width().bits() <= 64,
+                Operand::Value(id) => self.layout.width(*id).bits() <= 64,
+            })
+        {
+            return self.execute_fp(inst);
+        }
         // Borrow constants and immediates directly; only mutable frame slots
         // need decoding into an owned `Bits` for the duration of a callback.
         use std::borrow::Cow;
@@ -240,7 +299,6 @@ fn invoke<H: MachineEnv>(
         *const Descriptor,
     ) -> u32;
     let code = &native.code;
-    dynasmrt::cache_control::prepare_for_execution(code);
     // SAFETY: private code is generated from verified IR by lower::lower with
     // exactly the C signature selected by the same immutable compile options.
     // Code, context, callback, frame and descriptor array live through this call.

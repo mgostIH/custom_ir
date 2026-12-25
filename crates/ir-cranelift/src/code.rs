@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use cranelift_codegen::{
     Context,
     control::ControlPlane,
@@ -7,7 +8,7 @@ use cranelift_codegen::{
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use dynasmrt::{
-    cache_control::synchronize_icache,
+    cache_control::{prepare_for_execution, synchronize_icache},
     mmap::{ExecutableBuffer, MutableBuffer},
 };
 use ir_core::ast::Function;
@@ -15,23 +16,28 @@ use ir_core::ast::Function;
 use crate::{CompileOptions, Layout, lower::lower};
 
 fn host() -> Result<OwnedTargetIsa, String> {
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
-    flags
-        .set("enable_verifier", "true")
-        .map_err(|e| e.to_string())?;
-    // Large native frames touch every guard page in order; inline probes keep
-    // the JIT body free of a `__cranelift_probestack` relocation.
-    flags
-        .set("enable_probestack", "true")
-        .map_err(|e| e.to_string())?;
-    flags
-        .set("probestack_strategy", "inline")
-        .map_err(|e| e.to_string())?;
-    cranelift_native::builder()
-        .map_err(str::to_owned)?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| e.to_string())
+    static HOST_ISA: OnceLock<Result<OwnedTargetIsa, String>> = OnceLock::new();
+    HOST_ISA
+        .get_or_init(|| {
+            let mut flags = settings::builder();
+            flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+            flags
+                .set("enable_verifier", "true")
+                .map_err(|e| e.to_string())?;
+            // Large native frames touch every guard page in order; inline probes keep
+            // the JIT body free of a `__cranelift_probestack` relocation.
+            flags
+                .set("enable_probestack", "true")
+                .map_err(|e| e.to_string())?;
+            flags
+                .set("probestack_strategy", "inline")
+                .map_err(|e| e.to_string())?;
+            cranelift_native::builder()
+                .map_err(str::to_owned)?
+                .finish(settings::Flags::new(flags))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
 }
 
 pub(crate) fn jit(
@@ -57,7 +63,9 @@ pub(crate) fn jit(
     buffer.set_len(bytes.len());
     buffer.copy_from_slice(bytes);
     synchronize_icache(&buffer);
-    buffer.make_exec().map_err(|e| e.to_string())
+    let exec = buffer.make_exec().map_err(|e| e.to_string())?;
+    prepare_for_execution(&exec);
+    Ok(exec)
 }
 
 /// Emit a relocatable host object exporting `ir_entry` with C ABI:

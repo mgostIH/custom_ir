@@ -1,31 +1,80 @@
 use cranelift_codegen::ir::{
-    InstBuilder, Value,
+    InstBuilder, MemFlagsData, Type, Value,
     condcodes::IntCC,
-    types::{I8, I16, I32, I64},
+    types::{I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2},
 };
 use cranelift_frontend::FunctionBuilder;
 use ir_core::ast::{Binary, Binding, Op, Unary, Width};
 
-/// Whether a verified operation can use only zero-normalized I64 carriers.
+const MAX_WIDE_BITS: u16 = 256;
+
+fn limbs(width: Width) -> usize {
+    usize::from(width.bits().div_ceil(64))
+}
+
+/// Whether a verified operation can be lowered directly onto zero-normalized I64 limbs
+/// (including arbitrary-width `<= 256`-bit dataflow, `LaneMap`, and 128-bit `ByteSelect`).
 pub(crate) fn native(op: &Op, args: &[Width], results: &[Binding]) -> bool {
-    if args.iter().any(|w| w.bits() > 64) || results.iter().any(|r| r.width.bits() > 64) {
+    if args.iter().any(|w| w.bits() > MAX_WIDE_BITS)
+        || results.iter().any(|r| r.width.bits() > MAX_WIDE_BITS)
+    {
         return false;
     }
+    let all_narrow =
+        args.iter().all(|w| w.bits() <= 64) && results.iter().all(|r| r.width.bits() <= 64);
     match op {
-        Op::Const(value) => value.width().bits() <= 64,
-        Op::Unary(_)
-        | Op::Binary(_)
-        | Op::Adc
-        | Op::Sbb
-        | Op::Select
-        | Op::Extract { .. }
+        Op::Const(value) => value.width().bits() <= MAX_WIDE_BITS,
+        Op::Extract { .. }
         | Op::Concat
         | Op::ZExt(_)
         | Op::SExt(_)
-        | Op::Trunc(_) => true,
-        Op::LaneMap { .. }
-        | Op::ByteSelect
-        | Op::Fp(_)
+        | Op::Trunc(_)
+        | Op::Select => true,
+        Op::Unary(Unary::Not) => true,
+        Op::Unary(Unary::Neg | Unary::Clz | Unary::Ctz | Unary::Popcnt) => all_narrow,
+        Op::Binary(
+            Binary::And
+            | Binary::Or
+            | Binary::Xor
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::Shl
+            | Binary::LShr
+            | Binary::AShr
+            | Binary::Add
+            | Binary::Sub,
+        ) => true,
+        Op::Binary(
+            Binary::Mul
+            | Binary::UDiv
+            | Binary::URem
+            | Binary::SDiv
+            | Binary::SRem
+            | Binary::Rol
+            | Binary::Ror
+            | Binary::ULt
+            | Binary::ULe
+            | Binary::SLt
+            | Binary::SLe,
+        ) => all_narrow,
+        Op::Adc | Op::Sbb => all_narrow,
+        Op::LaneMap { lane, op: bop } => {
+            !bop.is_comparison()
+                && matches!(lane.bits(), 8 | 16 | 32 | 64)
+                && args.len() == 2
+                && args[0] == args[1]
+                && args[0].bits().is_multiple_of(lane.bits())
+                && (args[0].bits() <= 64 || matches!(args[0].bits(), 128 | 256))
+        }
+        Op::ByteSelect => {
+            cfg!(target_endian = "little")
+                && args.len() == 2
+                && args[0].bits() == 128
+                && args[1].bits() == 128
+                && results.len() == 1
+                && results[0].width.bits() == 128
+        }
+        Op::Fp(_)
         | Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)
@@ -40,7 +89,8 @@ pub(crate) fn native(op: &Op, args: &[Width], results: &[Binding]) -> bool {
     }
 }
 
-/// Lower a verified native operation on normalized inputs, appending its normalized results.
+/// Lower a verified native operation on zero-normalized I64 limb inputs,
+/// appending its zero-normalized I64 limb results.
 pub(crate) fn emit(
     b: &mut FunctionBuilder<'_>,
     op: &Op,
@@ -49,10 +99,38 @@ pub(crate) fn emit(
     out: &mut Vec<Value>,
 ) {
     let bits = |i: usize| i64::from(widths[i].bits());
-    let result = match op {
-        Op::Const(value) => b.ins().iconst(I64, value.low_u64() as i64),
-        Op::Unary(op) => unary(b, *op, args[0], bits(0)),
-        Op::Binary(op) => binary(b, *op, args[0], args[1], bits(0)),
+    let slice_arg = |i: usize| -> &[Value] {
+        let start: usize = widths[..i].iter().map(|w| limbs(*w)).sum();
+        let count = limbs(widths[i]);
+        &args[start..start + count]
+    };
+    let narrow = widths.iter().all(|w| w.bits() <= 64);
+    match op {
+        Op::Const(value) => {
+            if let Some(big) = value.as_biguint() {
+                let mut digits = big.iter_u64_digits();
+                for _ in 0..limbs(value.width()) {
+                    out.push(b.ins().iconst(I64, digits.next().unwrap_or(0) as i64));
+                }
+            } else {
+                out.push(b.ins().iconst(I64, value.low_u64() as i64));
+            }
+        }
+        Op::Unary(uop) => {
+            if narrow {
+                out.push(unary(b, *uop, args[0], bits(0)));
+            } else {
+                debug_assert_eq!(*uop, Unary::Not);
+                wide_not(b, slice_arg(0), widths[0].bits(), out);
+            }
+        }
+        Op::Binary(bop) => {
+            if narrow {
+                out.push(binary(b, *bop, args[0], args[1], bits(0)));
+            } else {
+                wide_binary(b, *bop, slice_arg(0), slice_arg(1), widths[0].bits(), widths[1].bits(), out);
+            }
+        }
         Op::Adc | Op::Sbb => {
             out.extend(carry_arithmetic(
                 b,
@@ -62,48 +140,86 @@ pub(crate) fn emit(
                 args[2],
                 bits(0),
             ));
-            return;
         }
-        Op::Select => b.ins().select(args[0], args[1], args[2]),
+        Op::Select => {
+            let cond = slice_arg(0)[0];
+            let yes = slice_arg(1);
+            let no = slice_arg(2);
+            for (&y, &n) in yes.iter().zip(no) {
+                out.push(b.ins().select(cond, y, n));
+            }
+        }
         Op::Extract { lo, width } => {
-            let lo = i64::from(*lo);
-            let value = if lo == 0 {
-                args[0]
+            if narrow {
+                let lo = i64::from(*lo);
+                let value = if lo == 0 {
+                    args[0]
+                } else {
+                    b.ins().ushr_imm_u(args[0], lo)
+                };
+                let size = i64::from(width.bits());
+                let res = if lo + size == bits(0) {
+                    value
+                } else {
+                    normalize(b, value, size)
+                };
+                out.push(res);
             } else {
-                b.ins().ushr_imm_u(args[0], lo)
-            };
-            let size = i64::from(width.bits());
-            if lo + size == bits(0) {
-                value
-            } else {
-                normalize(b, value, size)
+                wide_extract(b, slice_arg(0), *lo, *width, out);
             }
         }
         Op::Concat => {
-            let high = b.ins().ishl_imm_u(args[0], bits(1));
-            b.ins().bor(high, args[1])
-        }
-        Op::ZExt(_) => args[0],
-        Op::SExt(width) => {
-            let size = i64::from(width.bits());
-            if bits(0) == size {
-                args[0]
+            let res_w = widths[0].bits() + widths[1].bits();
+            if res_w <= 64 {
+                let high = b.ins().ishl_imm_u(args[0], bits(1));
+                out.push(b.ins().bor(high, args[1]));
             } else {
-                let value = sign_extend(b, args[0], bits(0));
-                normalize(b, value, size)
+                wide_concat(b, slice_arg(0), widths[0].bits(), slice_arg(1), widths[1].bits(), out);
+            }
+        }
+        Op::ZExt(width) => {
+            let src = slice_arg(0);
+            out.extend_from_slice(src);
+            let dst_limbs = limbs(*width);
+            for _ in src.len()..dst_limbs {
+                out.push(b.ins().iconst(I64, 0));
+            }
+        }
+        Op::SExt(width) => {
+            let dst_limbs = limbs(*width);
+            if narrow && dst_limbs == 1 {
+                let size = i64::from(width.bits());
+                let res = if bits(0) == size {
+                    args[0]
+                } else {
+                    let value = sign_extend(b, args[0], bits(0));
+                    normalize(b, value, size)
+                };
+                out.push(res);
+            } else {
+                wide_sext(b, slice_arg(0), widths[0].bits(), width.bits(), out);
             }
         }
         Op::Trunc(width) => {
-            let size = i64::from(width.bits());
-            if bits(0) == size {
-                args[0]
+            if narrow {
+                let size = i64::from(width.bits());
+                let res = if bits(0) == size {
+                    args[0]
+                } else {
+                    normalize(b, args[0], size)
+                };
+                out.push(res);
             } else {
-                normalize(b, args[0], size)
+                wide_extract(b, slice_arg(0), 0, *width, out);
             }
         }
-        Op::LaneMap { .. }
-        | Op::ByteSelect
-        | Op::Fp(_)
+        Op::LaneMap { lane, op: bop } => {
+            emit_lane_map(b, *bop, *lane, slice_arg(0), slice_arg(1), widths[0].bits(), out);
+        }
+        Op::ByteSelect => {
+            emit_byte_select_128(b, slice_arg(0), slice_arg(1), out);
+        }
+        Op::Fp(_)
         | Op::ReadReg(..)
         | Op::WriteReg(..)
         | Op::ReadMem(_)
@@ -114,13 +230,21 @@ pub(crate) fn emit(
         | Op::Trap(_)
         | Op::Barrier(_)
         | Op::DeviceRead(..)
-        | Op::DeviceWrite(..) => unreachable!("non-native operation passed to scalar emitter"),
-    };
-    out.push(result);
+        | Op::DeviceWrite(..) => unreachable!("non-native operation passed to scalar/vector emitter"),
+    }
+}
+
+fn limb_bits(total_bits: u16, limb: usize) -> i64 {
+    let rem = usize::from(total_bits) - limb * 64;
+    rem.min(64) as i64
 }
 
 fn mask(bits: i64) -> i64 {
-    (u64::MAX >> (64 - bits)) as i64
+    if bits >= 64 {
+        -1
+    } else {
+        (u64::MAX >> (64 - bits)) as i64
+    }
 }
 
 fn normalize(b: &mut FunctionBuilder<'_>, value: Value, bits: i64) -> Value {
@@ -146,6 +270,377 @@ fn sign_extend(b: &mut FunctionBuilder<'_>, value: Value, bits: i64) -> Value {
         let aligned = align_sign(b, value, bits);
         b.ins().sshr_imm_u(aligned, 64 - bits)
     }
+}
+
+fn wide_not(b: &mut FunctionBuilder<'_>, src: &[Value], total_bits: u16, out: &mut Vec<Value>) {
+    for (i, &word) in src.iter().enumerate() {
+        let m = mask(limb_bits(total_bits, i));
+        out.push(b.ins().bxor_imm_s(word, m));
+    }
+}
+
+fn wide_extract(
+    b: &mut FunctionBuilder<'_>,
+    src: &[Value],
+    lo: u16,
+    width: Width,
+    out: &mut Vec<Value>,
+) {
+    let out_limbs = limbs(width);
+    let out_bits = width.bits();
+    for r in 0..out_limbs {
+        let bit = usize::from(lo) + r * 64;
+        let idx = bit / 64;
+        let sh = (bit % 64) as i64;
+        let combined = if sh == 0 {
+            src[idx]
+        } else {
+            let low = b.ins().ushr_imm_u(src[idx], sh);
+            if idx + 1 < src.len() {
+                let high = b.ins().ishl_imm_u(src[idx + 1], 64 - sh);
+                b.ins().bor(low, high)
+            } else {
+                low
+            }
+        };
+        let valid = limb_bits(out_bits, r);
+        out.push(normalize(b, combined, valid));
+    }
+}
+
+fn wide_concat(
+    b: &mut FunctionBuilder<'_>,
+    high: &[Value],
+    high_bits: u16,
+    low: &[Value],
+    low_bits: u16,
+    out: &mut Vec<Value>,
+) {
+    let total_bits = high_bits + low_bits;
+    let out_limbs = usize::from(total_bits.div_ceil(64));
+    let base = usize::from(low_bits) / 64;
+    let sh = (usize::from(low_bits) % 64) as i64;
+    for r in 0..out_limbs {
+        let mut acc: Option<Value> = low.get(r).copied();
+        if r >= base {
+            let hi_idx = r - base;
+            if let Some(&h) = high.get(hi_idx) {
+                let part = if sh == 0 {
+                    h
+                } else {
+                    b.ins().ishl_imm_u(h, sh)
+                };
+                acc = Some(match acc {
+                    Some(prev) => b.ins().bor(prev, part),
+                    None => part,
+                });
+            }
+        }
+        if sh != 0 && r > base {
+            let prev_idx = r - base - 1;
+            if let Some(&h) = high.get(prev_idx) {
+                let part = b.ins().ushr_imm_u(h, 64 - sh);
+                acc = Some(match acc {
+                    Some(prev) => b.ins().bor(prev, part),
+                    None => part,
+                });
+            }
+        }
+        let val = acc.unwrap_or_else(|| b.ins().iconst(I64, 0));
+        let valid = limb_bits(total_bits, r);
+        out.push(normalize(b, val, valid));
+    }
+}
+
+fn wide_sext(
+    b: &mut FunctionBuilder<'_>,
+    src: &[Value],
+    src_bits: u16,
+    dst_bits: u16,
+    out: &mut Vec<Value>,
+) {
+    let src_limbs = src.len();
+    let dst_limbs = usize::from(dst_bits.div_ceil(64));
+    let top_bits = limb_bits(src_bits, src_limbs - 1);
+    let sext_top = sign_extend(b, src[src_limbs - 1], top_bits);
+    let fill = b.ins().sshr_imm_u(sext_top, 63);
+    for (i, item) in (0..dst_limbs).map(|idx| (idx, src.get(idx).copied())) {
+        let raw = if i + 1 < src_limbs {
+            item.expect("within src_limbs")
+        } else if i + 1 == src_limbs {
+            sext_top
+        } else {
+            fill
+        };
+        let valid = limb_bits(dst_bits, i);
+        out.push(normalize(b, raw, valid));
+    }
+}
+
+fn wide_binary(
+    b: &mut FunctionBuilder<'_>,
+    op: Binary,
+    a: &[Value],
+    rhs: &[Value],
+    a_bits: u16,
+    _rhs_bits: u16,
+    out: &mut Vec<Value>,
+) {
+    use Binary::*;
+    let n = a.len();
+    match op {
+        And => {
+            for (&x, &y) in a.iter().zip(rhs) {
+                out.push(b.ins().band(x, y));
+            }
+        }
+        Or => {
+            for (&x, &y) in a.iter().zip(rhs) {
+                out.push(b.ins().bor(x, y));
+            }
+        }
+        Xor => {
+            for (&x, &y) in a.iter().zip(rhs) {
+                out.push(b.ins().bxor(x, y));
+            }
+        }
+        Eq | Ne => {
+            let mut acc = b.ins().bxor(a[0], rhs[0]);
+            for (&x, &y) in a[1..].iter().zip(&rhs[1..]) {
+                let d = b.ins().bxor(x, y);
+                acc = b.ins().bor(acc, d);
+            }
+            let cc = if op == Eq {
+                IntCC::Equal
+            } else {
+                IntCC::NotEqual
+            };
+            let truth = b.ins().icmp_imm_u(cc, acc, 0);
+            out.push(b.ins().uextend(I64, truth));
+        }
+        Add | Sub => {
+            let subtract = op == Sub;
+            let mut carry = b.ins().iconst(I64, 0);
+            for i in 0..n {
+                let x = a[i];
+                let y = rhs[i];
+                let (res, next_carry) = if subtract {
+                    let d1 = b.ins().isub(x, y);
+                    let b1 = compare(b, IntCC::UnsignedLessThan, x, y);
+                    let d2 = b.ins().isub(d1, carry);
+                    let b2 = compare(b, IntCC::UnsignedLessThan, d1, carry);
+                    (d2, b.ins().bor(b1, b2))
+                } else {
+                    let s1 = b.ins().iadd(x, y);
+                    let c1 = compare(b, IntCC::UnsignedLessThan, s1, x);
+                    let s2 = b.ins().iadd(s1, carry);
+                    let c2 = compare(b, IntCC::UnsignedLessThan, s2, s1);
+                    (s2, b.ins().bor(c1, c2))
+                };
+                let valid = limb_bits(a_bits, i);
+                out.push(normalize(b, res, valid));
+                carry = next_carry;
+            }
+        }
+        Shl | LShr | AShr => {
+            wide_shift(b, op, a, rhs, a_bits, out);
+        }
+        Mul | UDiv | URem | SDiv | SRem | Rol | Ror | ULt | ULe | SLt | SLe => {
+            unreachable!("unsupported wide binary op passed to wide emitter")
+        }
+    }
+}
+
+fn wide_shift(
+    b: &mut FunctionBuilder<'_>,
+    op: Binary,
+    a: &[Value],
+    count: &[Value],
+    a_bits: u16,
+    out: &mut Vec<Value>,
+) {
+    let n = a.len();
+    let is_ashr = op == Binary::AShr;
+    let is_shl = op == Binary::Shl;
+    let zero = b.ins().iconst(I64, 0);
+    let mut hi_nonzero = zero;
+    for &c in &count[1..] {
+        hi_nonzero = b.ins().bor(hi_nonzero, c);
+    }
+    let hi_bad = b.ins().icmp_imm_u(IntCC::NotEqual, hi_nonzero, 0);
+    let too_big = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, count[0], i64::from(a_bits));
+    let oversized = b.ins().bor(hi_bad, too_big);
+    let c = b.ins().select(oversized, zero, count[0]);
+    let word_shift = b.ins().ushr_imm_u(c, 6);
+    let bit_shift = b.ins().band_imm_s(c, 63);
+    let bit_zero = b.ins().icmp_imm_u(IntCC::Equal, bit_shift, 0);
+    let sixty_four = b.ins().iconst(I64, 64);
+    let inv_shift = b.ins().isub(sixty_four, bit_shift);
+    let inv_shift_safe = b.ins().select(bit_zero, zero, inv_shift);
+
+    // Pre-sign-extend top limb for AShr so both carry-in bits and fill limbs carry the sign.
+    let mut src = Vec::with_capacity(n);
+    src.extend_from_slice(a);
+    let fill = if is_ashr {
+        let top_bits = limb_bits(a_bits, n - 1);
+        let sext_top = sign_extend(b, src[n - 1], top_bits);
+        src[n - 1] = sext_top;
+        b.ins().sshr_imm_u(sext_top, 63)
+    } else {
+        zero
+    };
+
+    for r in 0..n {
+        let mut limb_val = fill;
+        for w in 0..n {
+            let matches_w = b
+                .ins()
+                .icmp_imm_u(IntCC::Equal, word_shift, w as i64);
+            let shifted = if is_shl {
+                if r < w {
+                    zero
+                } else {
+                    let lo = b.ins().ishl(src[r - w], bit_shift);
+                    if r > w {
+                        let raw_hi = b.ins().ushr(src[r - w - 1], inv_shift_safe);
+                        let hi = b.ins().select(bit_zero, zero, raw_hi);
+                        b.ins().bor(lo, hi)
+                    } else {
+                        lo
+                    }
+                }
+            } else {
+                let idx = r + w;
+                if idx >= n {
+                    fill
+                } else {
+                    let lo = if is_ashr && idx == n - 1 {
+                        b.ins().sshr(src[idx], bit_shift)
+                    } else {
+                        b.ins().ushr(src[idx], bit_shift)
+                    };
+                    let hi = if idx + 1 < n {
+                        let raw_hi = b.ins().ishl(src[idx + 1], inv_shift_safe);
+                        b.ins().select(bit_zero, zero, raw_hi)
+                    } else if is_ashr {
+                        let raw_hi = b.ins().ishl(fill, inv_shift_safe);
+                        b.ins().select(bit_zero, zero, raw_hi)
+                    } else {
+                        zero
+                    };
+                    b.ins().bor(lo, hi)
+                }
+            };
+            limb_val = b.ins().select(matches_w, shifted, limb_val);
+        }
+        let final_val = b.ins().select(oversized, fill, limb_val);
+        let valid = limb_bits(a_bits, r);
+        out.push(normalize(b, final_val, valid));
+    }
+}
+
+fn emit_lane_map(
+    b: &mut FunctionBuilder<'_>,
+    op: Binary,
+    lane: Width,
+    a: &[Value],
+    rhs: &[Value],
+    total_bits: u16,
+    out: &mut Vec<Value>,
+) {
+    use Binary::*;
+    let lane_bits = lane.bits();
+    let vec_ty = match lane_bits {
+        8 => I8X16,
+        16 => I16X8,
+        32 => I32X4,
+        64 => I64X2,
+        _ => unreachable!("unsupported lane width"),
+    };
+    let use_simd = cfg!(target_endian = "little")
+        && matches!(total_bits, 128 | 256)
+        && matches!(op, Add | Sub | And | Or | Xor)
+        || (cfg!(target_endian = "little")
+            && matches!(total_bits, 128 | 256)
+            && op == Mul
+            && lane_bits != 8);
+    if use_simd {
+        let chunks = total_bits / 128;
+        for chunk in 0..usize::from(chunks) {
+            let base = chunk * 2;
+            let va = pack_i128(b, a[base], a[base + 1], vec_ty);
+            let vb = pack_i128(b, rhs[base], rhs[base + 1], vec_ty);
+            let vr = match op {
+                Add => b.ins().iadd(va, vb),
+                Sub => b.ins().isub(va, vb),
+                Mul => b.ins().imul(va, vb),
+                And => b.ins().band(va, vb),
+                Or => b.ins().bor(va, vb),
+                Xor => b.ins().bxor(va, vb),
+                UDiv | SDiv | URem | SRem | Shl | LShr | AShr | Rol | Ror | Eq | Ne | ULt | ULe
+                | SLt | SLe => unreachable!("guarded by use_simd"),
+            };
+            let (lo, hi) = unpack_i128(b, vr);
+            out.push(lo);
+            out.push(hi);
+        }
+        return;
+    }
+
+    // Per-lane scalar lowering (zero callbacks; exact oversized-shift, div0, and rotate semantics).
+    let lane_i64 = i64::from(lane_bits);
+    let lanes_per_word = 64 / lane_bits;
+    for (w_idx, (&wa, &wb)) in a.iter().zip(rhs).enumerate() {
+        let word_valid = limb_bits(total_bits, w_idx) as u16;
+        let count = word_valid / lane_bits;
+        let mut acc = b.ins().iconst(I64, 0);
+        for l in 0..count.min(lanes_per_word) {
+            let sh = i64::from(l * lane_bits);
+            let la = if sh == 0 { wa } else { b.ins().ushr_imm_u(wa, sh) };
+            let lb = if sh == 0 { wb } else { b.ins().ushr_imm_u(wb, sh) };
+            let la = normalize(b, la, lane_i64);
+            let lb = normalize(b, lb, lane_i64);
+            let r = binary(b, op, la, lb, lane_i64);
+            let shifted = if sh == 0 { r } else { b.ins().ishl_imm_u(r, sh) };
+            acc = b.ins().bor(acc, shifted);
+        }
+        out.push(acc);
+    }
+}
+
+fn pack_i128(b: &mut FunctionBuilder<'_>, lo: Value, hi: Value, vec_ty: Type) -> Value {
+    let v0 = b.ins().scalar_to_vector(I64X2, lo);
+    let v1 = b.ins().insertlane(v0, hi, 1);
+    if vec_ty == I64X2 {
+        v1
+    } else {
+        b.ins()
+            .bitcast(vec_ty, MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little), v1)
+    }
+}
+
+fn unpack_i128(b: &mut FunctionBuilder<'_>, v: Value) -> (Value, Value) {
+    let v64 = b
+        .ins()
+        .bitcast(I64X2, MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little), v);
+    (b.ins().extractlane(v64, 0), b.ins().extractlane(v64, 1))
+}
+
+fn emit_byte_select_128(
+    b: &mut FunctionBuilder<'_>,
+    table: &[Value],
+    indices: &[Value],
+    out: &mut Vec<Value>,
+) {
+    let vt = pack_i128(b, table[0], table[1], I8X16);
+    let vi = pack_i128(b, indices[0], indices[1], I8X16);
+    // Cranelift's swizzle follows Wasm i8x16.swizzle: every index byte >= 16 (0x10..=0xff) yields 0.
+    let vr = b.ins().swizzle(vt, vi);
+    let (lo, hi) = unpack_i128(b, vr);
+    out.push(lo);
+    out.push(hi);
 }
 
 fn unary(b: &mut FunctionBuilder<'_>, op: Unary, a: Value, bits: i64) -> Value {
@@ -283,8 +778,6 @@ fn rotate(b: &mut FunctionBuilder<'_>, a: Value, count: Value, bits: i64, left: 
     };
     let width = b.ins().iconst(I64, bits);
     let other = b.ins().isub(width, shift);
-    // At shift zero the complementary shift is the IR width. It is still
-    // below 64, so that contribution vanishes in the normalized result.
     let (left_shift, right_shift) = if left { (shift, other) } else { (other, shift) };
     let high = b.ins().ishl(a, left_shift);
     let low = b.ins().ushr(a, right_shift);
@@ -301,9 +794,6 @@ fn division(b: &mut FunctionBuilder<'_>, op: Binary, a: Value, rhs: Value, bits:
         (a, rhs)
     };
     let zero = b.ins().icmp_imm_u(IntCC::Equal, rhs, 0);
-    // Guard the divisor itself: selecting the result would not prevent a CLIF trap.
-    // Only I64 signed division can overflow; dividing MIN by 1 already gives
-    // the required wrapped value. CLIF signed remainder handles MIN % -1.
     let invalid = if signed && !remainder && bits == 64 {
         let min = b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
         let minus_one = b.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
@@ -348,9 +838,6 @@ fn carry_arithmetic(
     bits: i64,
 ) -> [Value; 3] {
     let (value, carry) = if bits == 64 {
-        // Cranelift does not implement carry-in/borrow-in instructions on
-        // every target. Compare the operands before the second wrapped step.
-        // For ADD, carry iff a > !rhs (or equal with carry-in).
         let (partial, threshold, cc) = if subtract {
             (b.ins().isub(a, rhs), rhs, IntCC::UnsignedLessThan)
         } else {
@@ -372,7 +859,6 @@ fn carry_arithmetic(
     } else if subtract {
         let diff = b.ins().isub(a, rhs);
         let value = b.ins().isub(diff, input);
-        // The unwrapped difference fits in i64, so its sign is the borrow.
         (value, b.ins().ushr_imm_u(value, 63))
     } else {
         let sum = b.ins().iadd(a, rhs);
@@ -382,8 +868,6 @@ fn carry_arithmetic(
     let value = normalize(b, value, bits);
     let changed = b.ins().bxor(a, value);
     let unlike = b.ins().bxor(a, rhs);
-    // Overflow requires a changed sign, with matching input signs for add
-    // or opposite input signs for subtract (including carry/borrow in).
     let overflow_bits = if subtract {
         b.ins().band(changed, unlike)
     } else {
@@ -403,51 +887,68 @@ mod tests {
     use ir_core::ast::{Bits, FpFormat, FpInst, FpKind, FpPolicy, ValueId};
 
     #[test]
-    fn classifier_checks_immediate_operand_and_binding_widths() {
-        let width65 = Width::new(65).expect("positive width");
+    fn classifier_accepts_wide_dataflow_up_to_256_and_rejects_above() {
+        let width256 = Width::new(256).expect("positive width");
+        let width257 = Width::new(257).expect("positive width");
         let narrow = [Binding {
             id: ValueId(0),
             width: Width::B64,
         }];
-        let wide = [Binding {
+        let wide256 = [Binding {
             id: ValueId(0),
-            width: width65,
+            width: width256,
         }];
-        assert!(native(
-            &Op::Const(Bits::from_u64(Width::B64, u64::MAX)),
-            &[],
-            &narrow,
-        ));
-        assert!(!native(
-            &Op::Const(Bits::from_u64(width65, 0)),
-            &[],
-            &narrow
-        ));
-        assert!(!native(&Op::Trunc(Width::B64), &[width65], &narrow));
-        assert!(!native(&Op::ZExt(width65), &[Width::B64], &wide));
+        let wide257 = [Binding {
+            id: ValueId(0),
+            width: width257,
+        }];
+        assert!(native(&Op::Trunc(Width::B64), &[width256], &narrow));
+        assert!(native(&Op::ZExt(width256), &[Width::B64], &wide256));
+        assert!(native(&Op::Const(Bits::from_u64(width256, 0)), &[], &wide256));
+        assert!(!native(&Op::Const(Bits::from_u64(width257, 0)), &[], &wide257));
+        assert!(!native(&Op::Trunc(Width::B64), &[width257], &narrow));
+        assert!(!native(&Op::ZExt(width257), &[Width::B64], &wide257));
     }
 
     #[test]
-    fn narrow_non_scalar_operations_are_not_native() {
-        let results = [Binding {
+    fn simd_ops_are_native_and_fp_stays_callback() {
+        let w128 = Width::new(128).expect("128");
+        let res128 = [Binding {
+            id: ValueId(0),
+            width: w128,
+        }];
+        let res64 = [Binding {
             id: ValueId(0),
             width: Width::B64,
         }];
-        let pair = [Width::B64; 2];
-        assert!(!native(
+        let pair64 = [Width::B64; 2];
+        let pair128 = [w128; 2];
+        assert!(native(
             &Op::LaneMap {
                 lane: Width::B8,
                 op: Binary::Add,
             },
-            &pair,
-            &results,
+            &pair64,
+            &res64,
         ));
-        assert!(!native(&Op::ByteSelect, &pair, &results));
+        assert!(native(
+            &Op::LaneMap {
+                lane: Width::B32,
+                op: Binary::Add,
+            },
+            &pair128,
+            &res128,
+        ));
+        assert!(!native(&Op::ByteSelect, &pair64, &res64));
+        assert_eq!(
+            native(&Op::ByteSelect, &pair128, &res128),
+            cfg!(target_endian = "little")
+        );
         let fp = Op::Fp(FpInst {
             kind: FpKind::Add,
             format: FpFormat::F64,
             policy: FpPolicy::default(),
         });
-        assert!(!native(&fp, &[Width::B64, Width::B64, Width::B3], &results));
+        assert!(!native(&fp, &[Width::B64, Width::B64, Width::B3], &res64));
     }
 }

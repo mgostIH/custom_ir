@@ -66,11 +66,15 @@ impl<'mem> FastRegion<'mem> {
 
 /// Explicit host contract for bypassing memory callbacks. Only expose ranges
 /// where matching reads and writes have exactly the semantics of accessing the
-/// supplied bytes. They must use the same backing on slow paths. Do not expose
-/// MMIO, save buses, watchpoints, logging, protected pages, or device overlays.
-/// Return no regions while recording; `Machine::run` always disables windows.
-/// The descriptors may change *between* invocations, not within an invocation.
-/// A shorter slice leaves the remaining compiled slots disabled.
+/// supplied bytes, AND where `MachineEnv::memory_address` is the identity map
+/// on every guest address matching those windows (fast hits bypass
+/// `memory_address`, so non-identity translation such as MIPS sign-extension
+/// must not expose fast regions). They must use the same backing on slow paths.
+/// Do not expose MMIO, save buses, watchpoints, logging, protected pages, or
+/// device overlays. Return no regions while recording; `Machine::run` always
+/// disables windows. The descriptors may change *between* invocations, not
+/// within an invocation. A shorter slice leaves the remaining compiled slots
+/// disabled.
 pub trait FastMemoryEnv<'mem>: MachineEnv {
     fn fast_regions(&self) -> &[FastRegion<'mem>];
 }
