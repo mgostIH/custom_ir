@@ -689,6 +689,33 @@ class UnsignedValues:
         raise NotInAlgebra
 
 
+def weighted_bit(bits: IndexedBits, term, i):
+    """Linear combination of same-width bitwise expressions at bit index i.
+
+    Because sum_{i=0}^{w-1} bit(e, i) * 2**i = u(e) mod 2**w, equality of the
+    weighted integer sums at every 0 <= i < w implies equality modulo 2**w.
+    """
+    match term.op:
+        case "Add" | "KAdd":
+            return sum(weighted_bit(bits, a, i) for a in term.args)
+        case "Sub":
+            return weighted_bit(bits, term.args[0], i) - weighted_bit(bits, term.args[1], i)
+        case "Neg":
+            return -weighted_bit(bits, term.args[0], i)
+        case "Mul" if term.args[0].op == "K":
+            return term.args[0].payload * weighted_bit(bits, term.args[1], i)
+        case "Mul" if term.args[1].op == "K":
+            return weighted_bit(bits, term.args[0], i) * term.args[1].payload
+        case "Shl" | "KShl" if term.args[1].op == "K":
+            a, b = term.args
+            k = b.payload
+            if z3.is_int_value(k) and 0 <= k.as_long() <= 64:
+                return z3.If(k < term.width, weighted_bit(bits, a, i) * z3.IntVal(1 << k.as_long()), z3.IntVal(0))
+            raise NotInAlgebra
+        case _:
+            return z3.If(bits.bit(term, i), z3.IntVal(1), z3.IntVal(0))
+
+
 def parametric(model):
     # A BV equality is a zero test on the difference of its operands in the
     # same modulo ring, including when those operands wrap. Compare differences
@@ -727,9 +754,20 @@ def parametric(model):
     try:
         left, right = values.value(model.left), values.value(model.right)
     except NotInAlgebra:
+        pass
+    else:
+        query = solver_for(model.match, *values.constraints, left != right)
+        if query.check() == z3.unsat:
+            return "symbolic powers and unsigned values"
+    weighted = IndexedBits()
+    i = z3.Int("weighted-bit-index")
+    try:
+        left, right = weighted_bit(weighted, model.left, i), weighted_bit(weighted, model.right, i)
+    except NotInAlgebra:
         return None
-    query = solver_for(model.match, *values.constraints, left != right)
-    return "symbolic powers and unsigned values" if query.check() == z3.unsat else None
+    guards = [fact.indexed(weighted) for fact in model.facts]
+    query = solver_for(model.match, i >= 0, i < model.left.width, *weighted.constraints, *guards, left != right)
+    return "weighted bit decomposition modulo 2^w" if query.check() == z3.unsat else None
 
 
 def check_instance(model, replacements, premise, algebra, *, finite_indices=False):
@@ -864,6 +902,12 @@ def controls():
         (rewrite (Sdiv 8 (K 8 128) (K 8 0)) (K 8 1))
         ; rule: fixed-signed-divide-overflow
         (rewrite (Sdiv 8 (K 8 128) (K 8 255)) (K 8 128))
+        ; rule: wrong-carry-coeff
+        (rewrite (Add w (Xor w a b) (Mul w (And w a b) (K w 3))) (Add w a b) :when ((< 2 w)))
+        ; rule: wrong-carry-mask
+        (rewrite (Add w (Xor w a b) (Mul w (Or w a b) (K w 2))) (Add w a b) :when ((< 1 w)))
+        ; rule: wrong-carry-shift
+        (rewrite (Add w (Xor w a b) (Shl w (And w a b) (K w 2))) (Add w a b) :when ((< 2 w)))
         ; rule: generic-division-not-sampled
         (rewrite (Sdiv w a (K w 1)) a :when ((< 1 w)))
     """, fragment=True)
