@@ -1186,3 +1186,178 @@ fn phased_negative_controls_and_hidden_frame_aliasing() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
+    use std::fmt::Write;
+    // Build >64 predicates where each selector value `sel = 1..=96` falsifies
+    // a single distinct `Parity` or `GeTwo` predicate on its own register.
+    // On a divergent pair guarded by `r_j == 1` (unreachable if false `GeTwo`
+    // survives iteration 64), base Houdini must fail closed rather than fall through.
+    let build = |right_side: bool| -> Result<ir_core::ast::Function, String> {
+        let mut src = String::from("fn @sel_loop(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
+        let base_off = if right_side { 200u32 } else { 0u32 };
+        let sel_off = if right_side { 48u32 } else { 0u32 };
+        let mut any_one = None;
+        for j in 0..24u32 {
+            let reg = 10 + j;
+            let odd_val = 3 + 4 * j + base_off;
+            let even_val = 2 + 4 * j + base_off;
+            let p_sel = 1 + sel_off + j;
+            let g_sel = 25 + sel_off + j;
+            writeln!(src, "  %cp{j}:bv1 = eq %sel, {p_sel}:bv32").expect("fmt");
+            writeln!(src, "  %vp{j}:bv32 = select %cp{j}, {even_val}:bv32, {odd_val}:bv32").expect("fmt");
+            writeln!(src, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
+            writeln!(src, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
+            writeln!(src, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
+            if right_side {
+                writeln!(src, "  %is1_{j}:bv1 = eq %vr{j}, 1:bv32").expect("fmt");
+                any_one = Some(match any_one {
+                    None => format!("%is1_{j}"),
+                    Some(prev) => {
+                        writeln!(src, "  %any{j}:bv1 = or {prev}, %is1_{j}").expect("fmt");
+                        format!("%any{j}")
+                    }
+                });
+            }
+        }
+        src.push_str("  jump header(%n)\n");
+        if right_side {
+            let flag = any_one.expect("flag");
+            src.push_str("header(%rem:bv32):\n");
+            src.push_str("  %two:bv1 = ule 2:bv32, %rem\n");
+            src.push_str("  br_if %two, body, check_odd\n");
+            src.push_str("body:\n");
+            src.push_str("  %r2:bv32 = sub %rem, 2:bv32\n");
+            src.push_str("  jump header(%r2)\n");
+            src.push_str("check_odd:\n");
+            src.push_str("  %odd:bv1 = eq %rem, 1:bv32\n");
+            src.push_str("  br_if %odd, exit, exit\n");
+            src.push_str("exit:\n");
+            writeln!(src, "  %out:bv32 = select {flag}, 99:bv32, 0:bv32").expect("fmt");
+            src.push_str("  ret %out\n}\n");
+        } else {
+            src.push_str("header(%rem:bv32):\n");
+            src.push_str("  %done:bv1 = eq %rem, 0:bv32\n");
+            src.push_str("  br_if %done, exit, body\n");
+            src.push_str("body:\n");
+            src.push_str("  %r1:bv32 = sub %rem, 1:bv32\n");
+            src.push_str("  jump header(%r1)\n");
+            src.push_str("exit:\n");
+            src.push_str("  ret 0:bv32\n}\n");
+        }
+        parse(&src)
+    };
+    let left = build(false)?;
+    let right = build(true)?;
+    // Use a tight block limit so a sound refusal surfaces as Divergent or Unknown,
+    // never Equivalent (even if base Houdini exhausts its 64-iteration cap).
+    let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+    assert!(!matches!(v, Verdict::Equivalent(_)), "unsound base Houdini fallthrough: {v:?}");
+    // Also test a pair where the divergence only triggers after >max_blocks so
+    // base Houdini exhaustion directly surfaces as Unknown with exhaustion reason.
+    let left_eq = build(false)?;
+    let right_eq = parse(&{
+        let mut s = String::from("fn @sel_loop_r(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
+        for j in 0..24u32 {
+            let reg = 10 + j;
+            let odd_val = 3 + 4 * j + 200;
+            let even_val = 2 + 4 * j + 200;
+            let p_sel = 49 + j;
+            let g_sel = 73 + j;
+            writeln!(s, "  %cp{j}:bv1 = eq %sel, {p_sel}:bv32").expect("fmt");
+            writeln!(s, "  %vp{j}:bv32 = select %cp{j}, {even_val}:bv32, {odd_val}:bv32").expect("fmt");
+            writeln!(s, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
+            writeln!(s, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
+            writeln!(s, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
+        }
+        s.push_str(
+            "  jump header(%n)\n\
+             header(%rem:bv32):\n\
+               %two:bv1 = ule 2:bv32, %rem\n\
+               br_if %two, body, check_odd\n\
+             body:\n\
+               %r2:bv32 = sub %rem, 2:bv32\n\
+               jump header(%r2)\n\
+             check_odd:\n\
+               %odd:bv1 = eq %rem, 1:bv32\n\
+               br_if %odd, tail, exit\n\
+             tail:\n\
+               ret 0:bv32\n\
+             exit:\n\
+               ret 0:bv32\n}\n",
+        );
+        s
+    })?;
+    let v_eq = compare(&left_eq, &right_eq, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+    assert!(
+        matches!(v_eq, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("entry candidate refinement budget exhausted")),
+        "expected honest exhaustion Unknown, got {v_eq:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn transient_post_ssa_temp_cannot_mask_step_divergence() -> Result<(), String> {
+    // Regression test for step Houdini pruning predicates missing from `post`
+    // on EVERY coupling rebuild: `%len` is forced odd so `ParityPeel`'s `stay`
+    // path is empty and `seeds[0]` retains body-local `%tmp` from `s1`.
+    // `pair_run = 1` has `k == 1` (so only `s1` runs and `%tmp` stays in `post`),
+    // then `s1` writes `k = 2` dropping `k == 1`; `pair_run = 2` exposes `s2`,
+    // which drops `%tmp` via `State::join` and sets `r0 = 1`.
+    let left = parse("fn @transient_left(%n:bv32) -> bv32 {
+        entry:
+          %len:bv32 = or %n, 1:bv32
+          write_reg[0, bv32] 0:bv32
+          write_reg[1, bv32] 0:bv32
+          jump header(%len)
+        header(%rem:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, dispatch
+        dispatch:
+          %k:bv32 = read_reg[1, bv32]
+          %low:bv1 = ule %k, 2:bv32
+          br_if %low, s1, s2
+        s1:
+          %tmp:bv32 = add 0:bv32, 0:bv32
+          %nk:bv32 = add %k, 1:bv32
+          write_reg[1, bv32] %nk
+          write_reg[0, bv32] %tmp
+          %n1:bv32 = sub %rem, 1:bv32
+          jump header(%n1)
+        s2:
+          write_reg[0, bv32] 1:bv32
+          %n2:bv32 = sub %rem, 1:bv32
+          jump header(%n2)
+        exit:
+          %out:bv32 = read_reg[0, bv32]
+          ret %out
+    }")?;
+    let right = parse("fn @transient_right(%n:bv32) -> bv32 {
+        entry:
+          %len:bv32 = or %n, 1:bv32
+          write_reg[0, bv32] 0:bv32
+          write_reg[1, bv32] 0:bv32
+          %b:bv32 = and %len, 1:bv32
+          %odd:bv1 = ne %b, 0:bv32
+          br_if %odd, peel, header(%len)
+        peel:
+          write_reg[1, bv32] 1:bv32
+          %p1:bv32 = sub %len, 1:bv32
+          jump header(%p1)
+        header(%rem:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          write_reg[0, bv32] 0:bv32
+          %n2:bv32 = sub %rem, 2:bv32
+          jump header(%n2)
+        exit:
+          %out:bv32 = read_reg[0, bv32]
+          ret %out
+    }")?;
+    let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 24, ..RamLimits::default() });
+    assert!(!matches!(v, Verdict::Equivalent(_)), "transient temp must not mask divergence: {v:?}");
+    assert!(matches!(v, Verdict::Divergent(_)), "expected replayed Divergent, got {v:?}");
+    Ok(())
+}

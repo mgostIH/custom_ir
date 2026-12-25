@@ -736,6 +736,8 @@ fn hard_induction_error(reason: &str) -> bool {
         || reason.contains("gate limit")
         || reason.contains("tick limit")
         || reason.contains("term limit")
+        || reason.contains("refinement limit")
+        || reason.contains("internal error")
         || reason.contains("empty paired step domain")
         || reason.contains("empty stack domain")
         || reason.contains("no joint canonical execution")
@@ -829,31 +831,32 @@ fn induct_aligned<'a>(
     let seeds = [a.clone(), b.clone()];
     let mut facts = candidates(&e.s, [a, b], (strides != [1, 1]).then_some(&sample));
     // Prove every candidate predicate on all aligned entry-cut executions first.
+    facts.retain(|p| p.fails(&mut e.s, &seeds).is_some());
+    let mut base_proved = false;
     for _ in 0..64 {
         let base_fails: Vec<(usize, Term)> = facts.iter().enumerate()
             .filter_map(|(i, p)| p.fails(&mut e.s, &seeds).map(|t| (i, t)))
             .collect();
-        let kept_count = base_fails.len();
-        if kept_count != facts.len() {
-            let valid: HashSet<usize> = base_fails.iter().map(|&(i, _)| i).collect();
-            let mut idx = 0usize;
-            facts.retain(|_| { let keep = valid.contains(&idx); idx += 1; keep });
-        }
+        debug_assert_eq!(base_fails.len(), facts.len());
         let any_fail = e.s.or(&base_fails.iter().map(|&(_, t)| t).collect::<Vec<_>>());
         let Some(model) = solve(&mut e.s, &[entry_domain, any_fail])? else {
+            base_proved = true;
             break;
         };
         let before = facts.len();
         let fail_map: HashMap<usize, Term> = base_fails.into_iter().collect();
         let mut idx = 0usize;
         facts.retain(|_| {
-            let f = fail_map[&idx];
+            let keep = fail_map.get(&idx).is_some_and(|&f| model.eval_bool(&e.s, f) == Some(false));
             idx += 1;
-            model.eval_bool(&e.s, f) == Some(false)
+            keep
         });
         if facts.len() == before {
             return Err("entry candidate refinement stalled".into());
         }
+    }
+    if !base_proved {
+        return Err("entry candidate refinement budget exhausted".into());
     }
 
     let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
@@ -866,7 +869,6 @@ fn induct_aligned<'a>(
     let mut prev_subst: Option<Vec<(Term, Term)>> = None;
     let mut pair_runs = 0usize;
     let mut cached: Option<StepCache> = None;
-    let mut pruned_post = false;
     // Houdini with sound equality coupling: surviving same-width `Eq`/`Const`
     // predicates share one canonical `Term` across both sides so GF(2)-linear
     // recurrences cancel directly, while every equality stays in `fails` and
@@ -949,8 +951,7 @@ fn induct_aligned<'a>(
             };
             prev_subst = Some(subst);
             cached = Some(StepCache { domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts });
-            if !pruned_post && let Some(StepCache { post: Some(post), .. }) = &cached {
-                pruned_post = true;
+            if let Some(StepCache { post: Some(post), .. }) = &cached {
                 let before = facts.len();
                 facts.retain(|p| p.holds(&mut e.s, post).is_some());
                 if facts.len() != before {
@@ -965,9 +966,29 @@ fn induct_aligned<'a>(
             .collect();
         let hypothesis = e.s.and(&hyp_terms);
         let fail_terms: Vec<(usize, Term)> = if let Some(post) = post_cuts {
-            facts.iter().enumerate()
-                .filter_map(|(i, p)| p.fails(&mut e.s, post).map(|t| (i, t)))
-                .collect()
+            let before = facts.len();
+            let mut out = Vec::with_capacity(before);
+            let mut missing = false;
+            for (i, p) in facts.iter().enumerate() {
+                if let Some(t) = p.fails(&mut e.s, post) {
+                    out.push((i, t));
+                } else {
+                    missing = true;
+                }
+            }
+            if missing {
+                let valid: HashSet<usize> = out.iter().map(|&(i, _)| i).collect();
+                let mut idx = 0usize;
+                facts.retain(|_| {
+                    let keep = valid.contains(&idx);
+                    idx += 1;
+                    keep
+                });
+                debug_assert!(facts.len() < before);
+                continue;
+            }
+            debug_assert_eq!(out.len(), facts.len());
+            out
         } else {
             Vec::new()
         };
@@ -995,7 +1016,7 @@ fn induct_aligned<'a>(
         let fail_map: HashMap<usize, Term> = fail_terms.into_iter().collect();
         let mut idx = 0usize;
         facts.retain(|_| {
-            let keep = fail_map.get(&idx).is_none_or(|&f| model.eval_bool(&e.s, f) == Some(false));
+            let keep = fail_map.get(&idx).is_some_and(|&f| model.eval_bool(&e.s, f) == Some(false));
             idx += 1;
             keep
         });
@@ -1027,16 +1048,23 @@ pub(crate) fn induct_phased(
                 if hard_induction_error(&reason)
                     && (reason.contains("gate limit")
                         || reason.contains("tick limit")
-                        || reason.contains("term limit"))
+                        || reason.contains("term limit")
+                        || reason.contains("refinement limit")
+                        || reason.contains("internal error"))
                 {
-                    return Err(first_err.unwrap_or(reason));
+                    return Err(match first_err {
+                        Some(first) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
+                        None => reason,
+                    });
                 }
                 if first_err.is_none() {
                     first_err = Some(reason);
                 } else {
                     extra_errs.push(format!("{}:{}: {reason}", strides[0], strides[1]));
                 }
-                if limits.max_ticks > 0 && remaining.max_ticks == 0 {
+                if (limits.max_ticks > 0 && remaining.max_ticks == 0)
+                    || (limits.max_gates > 0 && remaining.max_gates == 0)
+                {
                     break;
                 }
             }

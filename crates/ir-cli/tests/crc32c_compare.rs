@@ -532,6 +532,55 @@ fn build_crc32c_prologue_peeled_2b_loop(name: &str) -> Function {
     func
 }
 
+#[derive(Clone, Default)]
+struct CrcHost {
+    bytes: std::collections::BTreeMap<u64, u8>,
+    registers: std::collections::BTreeMap<RegId, Bits>,
+}
+
+impl ir_eval::MachineEnv for CrcHost {
+    fn event(&mut self, event: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
+        Ok(match event {
+            ir_eval::Event::ReadReg(id, width) => {
+                Some(self.registers.get(&id).cloned().unwrap_or_else(|| Bits::from_u64(width, 0)))
+            }
+            ir_eval::Event::WriteReg(id, v) => {
+                self.registers.insert(id, v.clone());
+                None
+            }
+            ir_eval::Event::ReadMem(at, a) if a.width == Width::B8 => {
+                Some(Bits::from_u64(Width::B8, u64::from(self.bytes.get(&at).copied().unwrap_or(0))))
+            }
+            other @ (ir_eval::Event::ReadMem(..)
+            | ir_eval::Event::WriteMem(..)
+            | ir_eval::Event::ReadInput(..)
+            | ir_eval::Event::Trap(_)
+            | ir_eval::Event::Barrier(_)
+            | ir_eval::Event::DeviceRead(..)
+            | ir_eval::Event::DeviceWrite(..)) => return Err(format!("unexpected event {other:?}")),
+        })
+    }
+}
+
+fn eval_crc_loop(func: &Function, base: u64, data: &[u8], init: u32) -> u32 {
+    let mut host = CrcHost::default();
+    for (i, &byte) in data.iter().enumerate() {
+        host.bytes.insert(base + i as u64, byte);
+    }
+    let args = [
+        Bits::from_u64(Width::B64, base),
+        Bits::from_u64(Width::B64, data.len() as u64),
+        Bits::from_u64(Width::B32, u64::from(init)),
+    ];
+    let exec = ir_eval::Executable::new(func).expect("executable");
+    match exec.start(&args).expect("start").run(&mut host, 8192).expect("run") {
+        ir_eval::Exit::Return(vals) => vals[0].low_u64() as u32,
+        other @ (ir_eval::Exit::IndirectJump(_) | ir_eval::Exit::Call(_) | ir_eval::Exit::Trap(_)) => {
+            panic!("unexpected exit {other:?}")
+        }
+    }
+}
+
 #[test]
 fn phased_lifted_x86_crc32c_loops_and_negative_controls() {
     let scalar = build_crc32c_1b_loop("crc32c_1b");
@@ -539,6 +588,19 @@ fn phased_lifted_x86_crc32c_loops_and_negative_controls() {
     let peeled = build_crc32c_prologue_peeled_2b_loop("crc32c_2b_peeled");
     let contract = Contract::default();
     let limits = RamLimits::default();
+
+    // Cross-check all three loop forms against the independent scalar CRC32C oracle
+    // at lengths 0, 1, 2, 3 and an odd length (17).
+    let base = 0x2000u64;
+    let init = 0xffff_ffffu32;
+    for len in [0usize, 1, 2, 3, 17] {
+        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+        let expected = data.iter().fold(init, |acc, &b| crc_step(acc, u64::from(b), 1, CRC32C_POLY));
+        for (label, func) in [("1b", &scalar), ("2b", &two_byte), ("peeled", &peeled)] {
+            let got = eval_crc_loop(func, base, &data, init);
+            assert_eq!(got, expected, "{label} concrete CRC32C mismatch at len={len}");
+        }
+    }
 
     for (label, left, right, expected_strides) in [
         ("top_2_1", &scalar, &two_byte, [2, 1]),
@@ -592,5 +654,29 @@ fn phased_lifted_x86_crc32c_loops_and_negative_controls() {
             panic!("{label}: expected Divergent, got {verdict:?}");
         };
         assert_eq!(d.first, "return[0]", "{label}: {d:?}");
+        // Re-verify the concrete counterexample inputs directly in `ir-eval`.
+        let r = &d.replay;
+        let ptr = r.inputs[0].low_u64();
+        let len = r.inputs[1].low_u64() as usize;
+        let mut buf = vec![r.default_byte; len];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            if let Some(&b) = r.memory.get(&ptr.wrapping_add(i as u64)) {
+                *slot = b;
+            }
+        }
+        let seed = r.inputs[2].low_u64() as u32;
+        let l_val = eval_crc_loop(&scalar, ptr, &buf, seed);
+        let r_val = eval_crc_loop(&bad, ptr, &buf, seed);
+        assert_ne!(l_val, r_val, "{label}: counterexample did not diverge in ir-eval");
+        assert_eq!(
+            r.left.exit,
+            ir_sat::equiv::RamExit::Return(vec![Bits::from_u64(Width::B32, u64::from(l_val))]),
+            "{label}: left replay mismatch"
+        );
+        assert_eq!(
+            r.right.exit,
+            ir_sat::equiv::RamExit::Return(vec![Bits::from_u64(Width::B32, u64::from(r_val))]),
+            "{label}: right replay mismatch"
+        );
     }
 }
