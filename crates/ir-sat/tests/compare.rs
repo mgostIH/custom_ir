@@ -1080,7 +1080,50 @@ fn phased_negative_controls_and_hidden_frame_aliasing() -> Result<(), String> {
     assert_eq!(d_fault.first, "exit.fault", "{d_fault:?}");
     assert_ne!(d_fault.faults[0].expect("left fault").address, d_fault.faults[1].expect("right fault").address);
 
-    // Same program under Observe::Ram also catches partial committed write before an equal-address fault.
+    // Same program under Observe::Ram constrained to ptr=0xfff, len=2 catches
+    // the committed write at 0xfff before both sides fault at 0x1000.
+    let one_fff = parse("fn @xor1_fff(%ptr:bv64, %len:bv64) -> () {
+        entry:
+          %p0:bv1 = eq %ptr, 0xfff:bv64
+          %l0:bv1 = eq %len, 2:bv64
+          %go:bv1 = and %p0, %l0
+          br_if %go, header(%ptr, %len), exit
+        header(%p:bv64, %rem:bv64):
+          %done:bv1 = eq %rem, 0:bv64
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_mem[bv8, le, align=1] %p
+          %v:bv8 = xor %b, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p, %v
+          %p1:bv64 = add %p, 1:bv64
+          %r1:bv64 = sub %rem, 1:bv64
+          jump header(%p1, %r1)
+        exit:
+          ret
+    }")?;
+    let rev_fff = parse("fn @xor2_rev_fff(%ptr:bv64, %len:bv64) -> () {
+        entry:
+          %p0:bv1 = eq %ptr, 0xfff:bv64
+          %l0:bv1 = eq %len, 2:bv64
+          %go:bv1 = and %p0, %l0
+          br_if %go, header(%ptr, %len), exit
+        header(%p:bv64, %rem:bv64):
+          %two:bv1 = ule 2:bv64, %rem
+          br_if %two, body, exit
+        body:
+          %b0:bv8 = read_mem[bv8, le, align=1] %p
+          %p1:bv64 = add %p, 1:bv64
+          %b1:bv8 = read_mem[bv8, le, align=1] %p1
+          %v0:bv8 = xor %b0, 0x5a:bv8
+          %v1:bv8 = xor %b1, 0x5a:bv8
+          write_mem[bv8, le, align=1] %p1, %v1
+          write_mem[bv8, le, align=1] %p, %v0
+          %p2:bv64 = add %p, 2:bv64
+          %r2:bv64 = sub %rem, 2:bv64
+          jump header(%p2, %r2)
+        exit:
+          ret
+    }")?;
     let c_fault_ram = Contract {
         observe: Observe::Ram,
         sides: [
@@ -1089,10 +1132,12 @@ fn phased_negative_controls_and_hidden_frame_aliasing() -> Result<(), String> {
         ],
         ..Contract::default()
     };
-    let Verdict::Divergent(d_partial) = compare(&one64, &rev_writes, &c_fault_ram, limits) else {
+    let Verdict::Divergent(d_partial) = compare(&one_fff, &rev_fff, &c_fault_ram, limits) else {
         panic!("partial write before fault must diverge");
     };
-    assert!(d_partial.first.starts_with("exit.ram") || d_partial.first == "exit.fault", "{d_partial:?}");
+    assert!(d_partial.faults[0].is_some_and(|f| f.address == 0x1000 && f.write), "{d_partial:?}");
+    assert_eq!(d_partial.faults[0], d_partial.faults[1], "{d_partial:?}");
+    assert_eq!(d_partial.first, "exit.ram[0xfff]", "{d_partial:?}");
 
     // Hidden-frame aliasing: callee loop header is block 1 (same index as root loop header).
     // Its backedges must NOT decrement cuts_remaining.
@@ -1299,12 +1344,12 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
 
 #[test]
 fn transient_post_ssa_temp_cannot_mask_step_divergence() -> Result<(), String> {
-    // Regression test for step Houdini pruning predicates missing from `post`
-    // on EVERY coupling rebuild: `%len` is forced odd so `ParityPeel`'s `stay`
-    // path is empty and `seeds[0]` retains body-local `%tmp` from `s1`.
-    // `pair_run = 1` has `k == 1` (so only `s1` runs and `%tmp` stays in `post`),
-    // then `s1` writes `k = 2` dropping `k == 1`; `pair_run = 2` exposes `s2`,
-    // which drops `%tmp` via `State::join` and sets `r0 = 1`.
+    // With `%len` forced odd, `ParityPeel`'s `stay` path is empty so `seeds[0]`
+    // holds body-local `%tmp` from `s1`. Note that `fresh()` installs every key
+    // of `seeds[0]` in `pre[0]`, so when `pair_run = 2` exposes `s2`, `State::join`
+    // retains `%tmp` as `ite(s1, 0, cut0_tmp)` rather than dropping it; the
+    // unconditional `post` prune + `is_some_and` in `induct_aligned` acts as
+    // defense-in-depth if any future path drops a key from `post`.
     let left = parse("fn @transient_left(%n:bv32) -> bv32 {
         entry:
           %len:bv32 = or %n, 1:bv32
@@ -1359,5 +1404,96 @@ fn transient_post_ssa_temp_cannot_mask_step_divergence() -> Result<(), String> {
     let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 24, ..RamLimits::default() });
     assert!(!matches!(v, Verdict::Equivalent(_)), "transient temp must not mask divergence: {v:?}");
     assert!(matches!(v, Verdict::Divergent(_)), "expected replayed Divergent, got {v:?}");
+    Ok(())
+}
+
+#[test]
+fn speculative_peel_error_preserves_direct_phased_alignment() -> Result<(), String> {
+    // `right` computes an unused even term `n - (n & 1)` that triggers a
+    // speculative `ParityPeel` guard on `n`; peeling `left` creates a
+    // 1-event cut vs 0-event stay (`Err("non-lockstep paths to cut")`).
+    // `align_entries` must ignore that speculative failure and keep `direct_ok`.
+    let left = parse("fn @ev1_spec(%n:bv32) -> bv32 {
+        entry: jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_input[1, bv8]
+          %w:bv32 = zext[bv32] %b
+          %acc1:bv32 = add %acc, %w
+          %r1:bv32 = sub %rem, 1:bv32
+          jump header(%r1, %acc1)
+        exit: ret %acc
+    }")?;
+    let right = parse("fn @ev2_spec(%n:bv32) -> bv32 {
+        entry:
+          %low:bv32 = and %n, 1:bv32
+          %unused_even:bv32 = sub %n, %low
+          jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_input[1, bv8]
+          %b1:bv8 = read_input[1, bv8]
+          %w0:bv32 = zext[bv32] %b0
+          %w1:bv32 = zext[bv32] %b1
+          %t:bv32 = add %acc, %w0
+          %acc2:bv32 = add %t, %w1
+          %r2:bv32 = sub %rem, 2:bv32
+          jump header(%r2, %acc2)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_input[1, bv8]
+          %wt:bv32 = zext[bv32] %bt
+          %acct:bv32 = add %acc, %wt
+          ret %acct
+        exit: ret %acc
+    }")?;
+    let c = Contract { observe: Observe::Events, ..Contract::default() };
+    let v = compare(&left, &right, &c, RamLimits { max_blocks: 16, ..RamLimits::default() });
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn parity_peel_survives_decoy_constant_before_real_guard() -> Result<(), String> {
+    // `right` places an even decoy constant `4:bv32` in `reg9` (scanned before
+    // SSA values by `parity_terms`). Testing `two_term` (`%n`) against the decoy
+    // must not mark `(%n, 0)` seen before `%rem` (`%n - (%n & 1)`) is reached.
+    let left = parse("fn @acc1_decoy(%n:bv32) -> bv32 {
+        entry: jump header(%n, 0:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %acc1:bv32 = add %acc, 3:bv32
+          %r1:bv32 = sub %rem, 1:bv32
+          jump header(%r1, %acc1)
+        exit: ret %acc
+    }")?;
+    let right = parse("fn @acc2_decoy(%n:bv32) -> bv32 {
+        entry:
+          write_reg[9, bv32] 4:bv32
+          %bit:bv32 = and %n, 1:bv32
+          %odd:bv1 = ne %bit, 0:bv32
+          br_if %odd, peel, header(%n, 0:bv32)
+        peel:
+          %p_rem:bv32 = sub %n, 1:bv32
+          jump header(%p_rem, 3:bv32)
+        header(%rem:bv32, %acc:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %acc2:bv32 = add %acc, 6:bv32
+          %r2:bv32 = sub %rem, 2:bv32
+          jump header(%r2, %acc2)
+        exit: ret %acc
+    }")?;
+    let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 16, ..RamLimits::default() });
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
     Ok(())
 }

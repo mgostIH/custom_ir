@@ -565,7 +565,7 @@ impl ir_eval::MachineEnv for CrcHost {
 fn eval_crc_loop(func: &Function, base: u64, data: &[u8], init: u32) -> u32 {
     let mut host = CrcHost::default();
     for (i, &byte) in data.iter().enumerate() {
-        host.bytes.insert(base + i as u64, byte);
+        host.bytes.insert(base.wrapping_add(i as u64), byte);
     }
     let args = [
         Bits::from_u64(Width::B64, base),

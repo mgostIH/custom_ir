@@ -592,7 +592,7 @@ fn parity_peel_guards(
             let mut matched: Vec<_> = two_vars.iter().copied().filter(|&(_, _, w)| w == one_w).collect();
             matched.sort_by_key(|&(slot, _, _)| !same_slot(slot, one_slot));
             for (_, two_term, _) in matched {
-                if !seen.insert((two_term, parity)) { continue; }
+                if seen.contains(&(two_term, parity)) { continue; }
                 let two_bad = parity_mismatch(&mut e.s, two_term, parity);
                 if solve(&mut e.s, &[pre_align_domain, two_cut.path, two_bad])?.is_none() {
                     continue;
@@ -600,6 +600,7 @@ fn parity_peel_guards(
                 let two_ok = parity_match(&mut e.s, two_term, parity);
                 let diff = unequal(&mut e.s, two_term, one_term);
                 if solve(&mut e.s, &[pre_align_domain, two_cut.path, one_cut.path, two_ok, diff])?.is_none() {
+                    seen.insert((two_term, parity));
                     guards.push(two_bad);
                     if guards.len() >= 4 { return Ok(guards); }
                 }
@@ -701,16 +702,23 @@ fn align_entries<'a>(
     let one = 1 - two;
     let has_one_exit = !is_false(&e.s, entry[one].covered);
     let mut out = Vec::new();
-    if !direct_ok && entry[two].cut.is_some() && has_one_exit
-        && let Some(aligned) = try_align_entry(e, ctx, &entry, pre_align_domain, two, true, None)?
-    {
-        out.push((e.domain, aligned));
+    let mut last_align_err = None;
+    if !direct_ok && entry[two].cut.is_some() && has_one_exit {
+        match try_align_entry(e, ctx, &entry, pre_align_domain, two, true, None) {
+            Ok(Some(aligned)) => out.push((e.domain, aligned)),
+            Ok(None) => {}
+            Err(why) if hard_induction_error(&why) => return Err(why),
+            Err(why) => last_align_err = Some(why),
+        }
     }
     if let (Some(two_cut), Some(one_cut)) = (&entry[two].cut, &entry[one].cut) {
         let guards = parity_peel_guards(e, pre_align_domain, two_cut, one_cut)?;
         for guard in guards {
-            if let Some(aligned) = try_align_entry(e, ctx, &entry, pre_align_domain, two, has_one_exit, Some(guard))? {
-                out.push((e.domain, aligned));
+            match try_align_entry(e, ctx, &entry, pre_align_domain, two, has_one_exit, Some(guard)) {
+                Ok(Some(aligned)) => out.push((e.domain, aligned)),
+                Ok(None) => {}
+                Err(why) if hard_induction_error(&why) => return Err(why),
+                Err(why) => last_align_err = Some(why),
             }
         }
     }
@@ -720,7 +728,7 @@ fn align_entries<'a>(
         out.push((pre_align_domain, entry));
     }
     if out.is_empty() {
-        return Err("entry segments did not align".into());
+        return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));
     }
     Ok(out)
 }
@@ -751,7 +759,12 @@ fn induct_schedule(
     limits: RamLimits,
 ) -> Result<Proof, (String, u64, u64)> {
     let mut e = engine(fs, c, limits).map_err(|why| (why, 0, 0))?;
-    let charge = |e: &Engine<'_>, why: String| (why, e.s.stats().cdcl_ticks, e.s.stats().gates);
+    let charge = |e: &Engine<'_>, why: String| {
+        // Match `sat-smt`'s per-query tick unit (`cdcl_ticks + 4 * gates`).
+        let stats = e.s.stats();
+        let used_ticks = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
+        (why, used_ticks, stats.gates)
+    };
     let cuts = [(headers[0], 1), (headers[1], 1)];
     let entry = e.pair(fs, c, limits, Some(cuts), [None, None]).map_err(|why| charge(&e, why))?;
     let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits };
@@ -1027,6 +1040,9 @@ fn induct_aligned<'a>(
     Err("induction refinement budget exhausted".into())
 }
 
+/// Try `[(1, 1), (2, 1), (1, 2)]` under a shared aggregate budget. `sat-smt`
+/// enforces `max_ticks` per query using `cdcl_ticks + 4 * gates`; this loop
+/// additionally deducts that same cumulative unit (and `gates`) between schedules.
 pub(crate) fn induct_phased(
     fs: [&Function; 2],
     headers: [usize; 2],
