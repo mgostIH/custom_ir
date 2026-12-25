@@ -1353,6 +1353,8 @@ fn simd_wide_and_fp_three_oracle_parity() -> Result<(), String> {
         let jit_fast = Native::compile_with(func, CompileOptions { fast_regions: 1 })?;
         for seed in 0..8u64 {
             let mut input = base_case.inputs[0].clone();
+            // Ensure unaligned 256-bit accesses (offset 0..5 + 32B) fit strictly inside the fast window.
+            input.fast.resize(40, 0x5a);
             input.args = match idx {
                 0 => vec![
                     Bits::from_u64(Width::B64, FAST_BASE + (seed % 7)),
@@ -1380,6 +1382,11 @@ fn simd_wide_and_fp_three_oracle_parity() -> Result<(), String> {
             let fast = drive(&input, Window::Direct, |h| jit_fast.start(&input.args)?.run_fast(h, BLOCK_BUDGET));
             assert_eq!(cb.trace, expected.trace, "program {idx} seed {seed}: cb != interp");
             assert_eq!(fast.trace, expected.trace, "program {idx} seed {seed}: fast != interp");
+            assert!(
+                fast.trace.iter().all(|snap| matches!(snap.exit, Ok(Exit::Return(_)))),
+                "program {idx} seed {seed}: expected successful return, got {:?}",
+                fast.trace
+            );
             if idx < 2 {
                 assert_eq!(fast.fast_callbacks, 0, "program {idx} seed {seed}: expected 0 fast callbacks");
             }

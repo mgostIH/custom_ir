@@ -327,7 +327,8 @@ fn init_elf_regs(sp: u64, rdi: u64, rsi: u64, rdx: u64, rcx: u64, r8: u64) -> BT
 }
 
 fn main() -> Result<(), String> {
-    let base_dir = Path::new("/home/dennis/Desktop/Coding/ir_benchmarks/x64_modern/bin");
+    let bench_root = std::env::var_os("IR_BENCHMARKS_DIR").map(std::path::PathBuf::from);
+    let base_dir = bench_root.as_deref().map(|r| r.join("x64_modern/bin"));
 
     // 1. Scalar 64-iteration loop
     let scalar = parse(
@@ -458,32 +459,36 @@ fn main() -> Result<(), String> {
     let in_b = leak_bytes(fp32_bytes);
     let out_slab = leak_cells(vec![0u8; 128]);
 
-    for (elf_name, sym) in [
-        ("x64_sse2_v2.elf", "sse2_packed_fp32"),
-        ("x64_sse2_v2.elf", "sse2_packed_int_nt"),
-        ("x64_avx2_fma.elf", "avx2_int_lanes"),
-        ("x64_avx2_fma.elf", "avx2_fp_fma"),
-    ] {
-        let (f, ro_base, ro_data) = lift_elf_fn(&base_dir.join(elf_name), sym)?;
-        let ro_slab = leak_bytes(ro_data);
-        let (rdx, rcx, r8) = (out_base, out_base + 32, out_base + 64);
-        bench_case(
-            sym,
-            &f,
-            &[],
-            200,
-            20,
-            || {
-                let slabs = vec![
-                    Slab { base: in_a_base, bytes: SlabBacking::Readonly(in_a) },
-                    Slab { base: in_b_base, bytes: SlabBacking::Readonly(in_b) },
-                    Slab { base: out_base, bytes: SlabBacking::Writable(out_slab) },
-                    Slab { base: ro_base, bytes: SlabBacking::Readonly(ro_slab) },
-                    Slab { base: sp_base, bytes: SlabBacking::Writable(stack) },
-                ];
-                BenchHost::new(slabs, init_elf_regs(sp_base + 4096 - 8, in_a_base, in_b_base, rdx, rcx, r8))
-            },
-        )?;
+    if let Some(base_dir) = base_dir.as_deref().filter(|p| p.is_dir()) {
+        for (elf_name, sym) in [
+            ("x64_sse2_v2.elf", "sse2_packed_fp32"),
+            ("x64_sse2_v2.elf", "sse2_packed_int_nt"),
+            ("x64_avx2_fma.elf", "avx2_int_lanes"),
+            ("x64_avx2_fma.elf", "avx2_fp_fma"),
+        ] {
+            let (f, ro_base, ro_data) = lift_elf_fn(&base_dir.join(elf_name), sym)?;
+            let ro_slab = leak_bytes(ro_data);
+            let (rdx, rcx, r8) = (out_base, out_base + 32, out_base + 64);
+            bench_case(
+                sym,
+                &f,
+                &[],
+                200,
+                20,
+                || {
+                    let slabs = vec![
+                        Slab { base: in_a_base, bytes: SlabBacking::Readonly(in_a) },
+                        Slab { base: in_b_base, bytes: SlabBacking::Readonly(in_b) },
+                        Slab { base: out_base, bytes: SlabBacking::Writable(out_slab) },
+                        Slab { base: ro_base, bytes: SlabBacking::Readonly(ro_slab) },
+                        Slab { base: sp_base, bytes: SlabBacking::Writable(stack) },
+                    ];
+                    BenchHost::new(slabs, init_elf_regs(sp_base + 4096 - 8, in_a_base, in_b_base, rdx, rcx, r8))
+                },
+            )?;
+        }
+    } else {
+        eprintln!("note: set IR_BENCHMARKS_DIR to run real x64_modern ELF benchmarks");
     }
     Ok(())
 }

@@ -60,7 +60,7 @@ impl<'f> Native<'f> {
             native: self,
             frame,
             next: Some(BlockId(0)),
-            scratch: Vec::new(),
+            scratch: Vec::with_capacity(2),
         })
     }
 }
