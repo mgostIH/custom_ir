@@ -1,4 +1,4 @@
-//! Versioned workspace `patches/<name>.json` store (`[patch_set] version = 1`)
+//! Workspace patch files (`patches/<name>.json`, JSON `format_version: 1`)
 //! and read-only `Overlay v2` anchor re-binding across `ImageRevision`s.
 //!
 //! Patches are semantic `ImageRevision` inputs and NEVER live inside `Overlay v2`.
@@ -879,7 +879,7 @@ pub fn save_workspace_patch_mode_locked(
         }
         Ok(_) => {
             if !overwrite {
-                return Err(format!("patch {name:?} already exists in patches/; pass overwrite=true to replace it"));
+                return Err(format!("patch {name:?} already exists in patches/; choose a different patch name"));
             }
             // Never overwrite an existing non-patch file (e.g. a bound input binary or overlay).
             let _ = read_patch_from_path(&target, &display_path)?;

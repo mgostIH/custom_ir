@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>sat_solver (Pure-Rust CDCL & SMT) — custom_ir Encyclopedia</title>
+  <title>How custom_ir uses sat_solver | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html" class="active">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html" class="active">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,33 +51,20 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">sat_solver (Pure-Rust CDCL & SMT)</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">Companion article: <a href="verification-smt.html">Verification, Receipts &amp; Lean 4</a>.</div>
-      
-<table class="infobox">
-  <caption>sat_solver</caption>
-  <tbody>
-    <tr><th>Pinned commit</th><td><code>654294b6df8c...</code></td></tr>
-    <tr><th>Crates</th><td><strong>7</strong></td></tr>
-    <tr><th>Rust <code>src/</code> LOC</th><td><strong>32,228</strong></td></tr>
-    <tr><th>Rust <code>tests/</code> LOC</th><td><strong>9,134</strong></td></tr>
-    <tr><th>SMT crate safety</th><td><code>#![forbid(unsafe_code)]</code></td></tr>
-    <tr><th>Logics</th><td><code>QF_AUFBV</code>, <code>QF_FP</code>, <code>QF_BVFP</code>, <code>QF_ABVFP</code>, <code>QF_AUFBVFP</code></td></tr>
-    <tr><th>Proofs</th><td>DRAT (binary/text) on CDCL; bounded DRAT checker</td></tr>
-    <tr><th>External deps</th><td>None required in-process</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">How custom_ir uses sat_solver</h1>
 
-<p><strong><code>sat_solver</code></strong> is an exploratory pure-Rust SAT and word-level SMT engine linked offline as a sibling checkout of <code>custom_ir</code>. It lets <code>custom_ir</code> run every verification, receipt, and path query in-process with deterministic tick/gate budgets — eliminating Z3 as a build or runtime dependency while beating Z3 4.15.3 by roughly <strong>9.6× geomean</strong> on <code>custom_ir</code>'s own 1,096-query corpus.</p>
+<p>Cargo expects <code>custom_ir</code> and <code>sat_solver</code> side by side. The <a href="../../sat_solver.rev">pinned commit</a> is <code>654294b6df8c20b06e9b47a5ca0f4b84568e3b1e</code>. Run <code>sh tools/check_solver_pin.sh</code> from the main checkout. A successful check prints nothing. Installing a solver executable cannot replace this checkout.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#overview">Overview &amp; architecture</a></li><li><a href="#cdcl">sat-cdcl: Kissat-style CDCL core</a></li><li><a href="#smt">sat-smt: Word-level QF_AUFBV &amp; QF_FP</a></li><li><a href="#round6">Round 6 benchmarks vs. Z3 4.15.3</a></li><li><a href="#diff">Differential testing &amp; Emerald proofs</a></li><li><a href="#crates">Supporting crates (types, ipasir, testkit, bench)</a></li><li><a href="#limits">Honest limitations &amp; open items</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#overview">Where the solver runs</a></li><li><a href="#cdcl">Boolean clauses</a></li><li><a href="#smt">Bit vectors, arrays and floating point</a></li><li><a href="#crates">Other sibling crates</a></li><li><a href="#limits">What the timings cover</a></li><li><a href="#round6">Round 6 benchmarks vs. Z3 4.15.3</a></li><li><a href="#diff">Differential testing &amp; Emerald proofs</a></li></ol></nav>
 
-<h2 id="overview">Overview &amp; architecture</h2>
+<h2 id="overview">Where the solver runs</h2>
+<p><a href="../../crates/ir-sat/Cargo.toml">ir-sat</a> imports <code>sat-types</code>, <code>sat-cdcl</code>, <code>sat-smt</code> and <code>sat-testkit</code> by path. It can ask whether a violating input exists for a specific IR observation. <code>ir-index</code> has no solver dependency. The workbench coordinates optional solver-assisted analysis outside that crate.</p>
 <div class="diagram-box">
   <svg viewBox="0 0 820 205" width="100%" role="img" aria-label="sat_solver internal architecture" xmlns="http://www.w3.org/2000/svg">
   <defs>
@@ -91,16 +78,16 @@
   <text x="85" y="76" text-anchor="middle" font-size="10" fill="#54595d">SMT-LIB2 / DIMACS</text>
 
   <rect x="190" y="20" width="212" height="72" rx="4" fill="#e8f5ee" stroke="#14866d" stroke-width="1.4"/>
-  <text x="296" y="42" text-anchor="middle" font-size="12" font-weight="700">sat-smt (14.7k, forbid unsafe)</text>
+  <text x="296" y="42" text-anchor="middle" font-size="12" font-weight="700">sat-smt (forbid unsafe)</text>
   <text x="296" y="58" text-anchor="middle" font-size="10" fill="#54595d">Hash-consed terms, known bits, ROMs</text>
-  <text x="296" y="72" text-anchor="middle" font-size="10" fill="#54595d">SymFPU circuits, shared borrow, prop probe</text>
+  <text x="296" y="72" text-anchor="middle" font-size="10" fill="#54595d">Bit-vector and FP encodings</text>
   <text x="296" y="85" text-anchor="middle" font-size="9.5" fill="#0e5a47">Exhaustive WordEvaluator (small domains)</text>
 
   <rect x="432" y="20" width="206" height="72" rx="4" fill="#eae8fc" stroke="#5a3696" stroke-width="1.4"/>
-  <text x="535" y="42" text-anchor="middle" font-size="12" font-weight="700">sat-cdcl (11.6k)</text>
-  <text x="535" y="58" text-anchor="middle" font-size="10" fill="#54595d">2WL, 1UIP, VMTF/VSIDS, 3-tier LBD</text>
-  <text x="535" y="72" text-anchor="middle" font-size="10" fill="#54595d">Gate congruence, BVE, BVA, cut-sweep</text>
-  <text x="535" y="85" text-anchor="middle" font-size="9.5" fill="#3a2d8f">DRAT proofs + IPASIR assumptions</text>
+  <text x="535" y="42" text-anchor="middle" font-size="12" font-weight="700">sat-cdcl</text>
+  <text x="535" y="58" text-anchor="middle" font-size="10" fill="#54595d">Propagation and clause learning</text>
+  <text x="535" y="72" text-anchor="middle" font-size="10" fill="#54595d">Inprocessing and elimination</text>
+  <text x="535" y="85" text-anchor="middle" font-size="9.5" fill="#3a2d8f">DRAT and temporary assumptions</text>
 
   <rect x="668" y="20" width="140" height="72" rx="4" fill="#f8f9fa" stroke="#a2a9b1" stroke-width="1.3"/>
   <text x="738" y="45" text-anchor="middle" font-size="12" font-weight="700">Outputs</text>
@@ -112,48 +99,40 @@
   <line x1="638" y1="56" x2="666" y2="56" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr2)"/>
 
   <rect x="190" y="122" width="140" height="58" rx="4" fill="#fff" stroke="#a2a9b1"/>
-  <text x="260" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-types (0.8k)</text>
+  <text x="260" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-types</text>
   <text x="260" y="162" text-anchor="middle" font-size="10" fill="#54595d">Literals, CNF, DIMACS</text>
 
   <rect x="350" y="122" width="145" height="58" rx="4" fill="#fff" stroke="#a2a9b1"/>
-  <text x="422" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-testkit (0.9k)</text>
+  <text x="422" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-testkit</text>
   <text x="422" y="162" text-anchor="middle" font-size="10" fill="#54595d">sat-gen, bounded DRAT</text>
 
   <rect x="515" y="122" width="145" height="58" rx="4" fill="#fff" stroke="#a2a9b1"/>
-  <text x="587" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-bench (2.9k)</text>
-  <text x="587" y="162" text-anchor="middle" font-size="10" fill="#54595d">Races, proof check, PAR-2</text>
+  <text x="587" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-bench</text>
+  <text x="587" y="162" text-anchor="middle" font-size="10" fill="#54595d">External solver comparisons</text>
 
   <rect x="680" y="122" width="128" height="58" rx="4" fill="#fef6e7" stroke="#ac6600"/>
-  <text x="744" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-ipasir (0.3k)</text>
+  <text x="744" y="146" text-anchor="middle" font-size="11" font-weight="700">sat-ipasir</text>
   <text x="744" y="162" text-anchor="middle" font-size="10" fill="#54595d">C ABI (ipasir.h)</text>
 
   <line x1="296" y1="92" x2="260" y2="120" stroke="#a2a9b1" stroke-dasharray="3,3"/>
   <line x1="535" y1="92" x2="422" y2="120" stroke="#a2a9b1" stroke-dasharray="3,3"/>
   <line x1="535" y1="92" x2="744" y2="120" stroke="#a2a9b1" stroke-dasharray="3,3"/>
 </svg>
-  <div class="diagram-caption"><strong>Figure 3.</strong> Internal layout of the sibling <code>sat_solver</code> workspace (pinned at <code>654294b6</code>). <code>custom_ir</code> calls <code>sat-smt</code> and <code>sat-cdcl</code> in-process.</div>
+  <div class="diagram-caption">The IR checker uses libraries in process. The sibling also ships its own front ends and benchmark tools.</div>
 </div>
-
-<h2 id="cdcl"><code>sat-cdcl</code>: Kissat-style CDCL core</h2>
-<p>At 11,600 <code>src/</code> lines, <code>sat-cdcl</code> implements modern CDCL search and inprocessing with SAT-Competition output conventions (exit 10 SAT / 20 UNSAT / 0 unknown), DRAT proof logging (binary default or text), and IPASIR-style incremental assumptions with failed-assumption cores:</p>
-<ul>
-  <li><strong>Search:</strong> 2-watched literals with blocking literals &amp; binary watches, 1UIP learning + block-UIP shrinking + recursive minimization, VMTF in focused mode &amp; VSIDS in stable mode, reason-side bumping, target/best phases, ProbSAT-walk rephasing, Kissat-style focused restarts with trail reuse &amp; reluctant doubling in stable mode, three-tier LBD reduction (five-bit use counter, <code>1,000·√n</code> conflict interval, 50%→90% reduction growth), bounded lucky phases.</li>
-  <li><strong>Inprocessing:</strong> Subsumption/strengthening, eager subsumption of recent learnts, vivification, failed-literal probing, equivalent-literal substitution, gate congruence closure (AND/XOR/ITE), bounded variable elimination (BVE), structured bounded variable addition (factoring), and default <code>auto</code> proof-producing three-input AND <code>cut-sweep</code>.</li>
-  <li><strong>Opt-in experiments:</strong> <code>--randec</code>, <code>--sweep</code>, <code>--watch-saved-position</code>, <code>--retain-satisfied-watch</code>, <code>--binary-minimize</code>, focused phase cycles.</li>
-</ul>
-
-<h2 id="smt"><code>sat-smt</code>: Word-level <code>QF_AUFBV</code> &amp; <code>QF_FP</code></h2>
-<p>At 14,703 <code>src/</code> lines with explicit <code>#![forbid(unsafe_code)]</code> (<code>crates/sat-smt/src/lib.rs:18</code>), <code>sat-smt</code> lowers word-level SMT problems onto <code>sat-cdcl</code>:</p>
-<ul>
-  <li><strong>Hash-consed terms:</strong> Bool, arbitrary bitvectors (1 to 65,535 bits), arrays, IEEE-754 floats (up to 30 exponent / 16,381 significand bits), and rounding modes, simplified with SMT-LIB2 total semantics, known bits/intervals, static read-over-write, and ROM folding.</li>
-  <li><strong>First-class ROM tables:</strong> Direct support for immutable binary data/tables without exploding arrays into giant ite chains.</li>
-  <li><strong>Bit-blasting &amp; lazy theories:</strong> Gate-level bit-blasting with lazy arrays, extensionality, uninterpreted functions, lazy wide dividers (congruence lemmas first), SymFPU-style FP circuits with an exact soft-float evaluator and special-value domain, and a bounded propagation probe (<code>--prop-steps 64</code>; never answers <code>unsat</code>).</li>
-  <li><strong>Round 6 shared borrow:</strong> When <code>bvsub(a, b)</code> exists in the term store, <code>bvult(a, b)</code> reuses the complemented carry-out of <code>a + ~b + 1</code> instead of emitting an unshared comparison chain — cutting CDCL conflicts on division mutant search from 449,018 down to under 1 G ticks.</li>
-  <li><strong>Honest budgets:</strong> Deterministic tick and gate limits answer <code>unknown</code>; answers distinguish <code>UnsatCert</code> kinds and return validated models.</li>
-</ul>
-
+<h2 id="cdcl">Boolean clauses</h2>
+<p>The <a href="../../crates/ir-sat/src/solver.rs">CDCL adapter</a> converts signed DIMACS literals to typed solver literals. Some checks use temporary assumptions. A satisfying result must supply a value for each variable. Proof-logging searches install a text DRAT sink before adding clauses and use permanent clauses rather than temporary assumptions. A work-tick limit is not a wall-clock timeout.</p>
+<h2 id="smt">Bit vectors, arrays and floating point</h2>
+<p><code>sat-smt</code> builds shared terms, simplifies them and can exhaust small input domains. The general path translates bit-vector operations to Boolean circuits and refines array and function constraints. It checks a candidate model against the original assertions and assumptions. A missed budget gives <code>Unknown</code>, not <code>Unsat</code>. Exhausting just the propagation probe can instead continue into bit-blasting.</p>
+<p>To interpret a result, distinguish a solver model from an execution of the original guest. <a href="verification-smt.html#replay-fix">Replay</a> matters when the model used abstract calls or other premises. The SAT proof path and an SMT UNSAT result have different evidence.</p>
+<h2 id="crates">Other sibling crates</h2>
+<ul><li><code>sat-types</code> defines variables, literals, formulas and DIMACS I/O. <code>sat-testkit</code> supplies small test generators and bounded proof checking.</li>
+<li><code>sat-cli</code> builds <code>sat-solver</code>. Its DIMACS exit codes are 10 for SAT, 20 for UNSAT, 0 for UNKNOWN and 1 for an error. Do not apply those codes to <code>custom-ir</code>. The <code>smt</code> subcommand reads SMT-LIB.</li>
+<li><code>sat-ipasir</code> exposes an incremental C interface. <code>sat-bench</code> runs external tools and checks models and optional proofs.</li></ul>
+<h2 id="limits">What the timings cover</h2>
+<p>The tables below are historical measurements from the sibling workspace, not a comparison of the current pinned build. They apply to those inputs, versions, resource limits and host. Z3 is optional for differential checks; normal CLI verification does not spawn it.</p>
 <h2 id="round6">Round 6 benchmarks vs. Z3 4.15.3</h2>
-<p>Measured in <code>docs/experiments/2026-12-06-sat-smt-round6.md</code> on Ryzen 9 9950X (Linux 7.3, Z3 4.15.3, <code>sat-solver</code> at <code>5905a17</code>, minimum wall time across repeats, process startup included):</p>
+<p>Measured in <code>../sat_solver/docs/experiments/2026-12-06-sat-smt-round6.md</code> on Ryzen 9 9950X (Linux 7.3, Z3 4.15.3, <code>sat-solver</code> at <code>5905a17</code>, minimum wall time across repeats, process startup included):</p>
 <div class="table-scroll">
 <table class="wikitable">
   <caption>Round 6 timed comparison (100% agreement on every decided query)</caption>
@@ -186,33 +165,10 @@
 </table>
 </div>
 <p>End-to-end through <code>custom-ir</code> (8 GiB cap, Round 6): <code>__udivsi3 --mutant</code> found the counterexample in <strong>5.62 s</strong> (955 M ticks; previously inconclusive at 1 G ticks), <code>__divsi3 --inductive</code> proved in <strong>41.29 s</strong> (down from 51.33 s), and multiplicative invariants proved in <strong>0.20 s / 0.50 s</strong>.</p>
-
-<h2 id="crates">Supporting crates</h2>
-<ul>
-  <li><strong><code>sat-types</code> (828 LOC):</strong> Literals, CNF, strict/relaxed DIMACS I/O, competition output parser, independent model checker.</li>
-  <li><strong><code>sat-cli</code> (953 LOC):</strong> <code>sat-solver</code> DIMACS CLI and <code>sat-solver smt</code> SMT-LIB2 front end.</li>
-  <li><strong><code>sat-ipasir</code> (291 LOC):</strong> IPASIR v1 C ABI (<code>ipasir.h</code>) and <code>ipasir-replay</code> for <code>.icnf</code> incremental streams.</li>
-  <li><strong><code>sat-testkit</code> (913 LOC):</strong> <code>sat-gen</code> generators, brute-force oracle, naive DRUP checker, and Round 6's work-bounded <code>check_drat_bounded</code>.</li>
-  <li><strong><code>sat-bench</code> (2,940 LOC):</strong> Supervised runs, paired races, proof checking (rejecting raw <code>drat-trim</code> mismatch traps), PAR-2 JSONL summaries.</li>
-</ul>
-
-<h2 id="limits">Honest limitations &amp; open items</h2>
-<ul>
-  <li>Benchmarks reflect <code>custom_ir</code>'s emitted query corpus and synthetic sets — <strong>not</strong> a claim about general SMT-COMP performance.</li>
-  <li><code>sat-solver smt</code> UNSAT answers carry no checked end-to-end SMT proof (unlike <code>sat-cdcl</code>'s DRAT certificates).</li>
-  <li>No <code>fp.rem</code> or real-valued FP conversions; 3 of 30 <code>QF_FP</code> benchmark queries time out on both <code>sat-smt</code> and Z3.</li>
-  <li>One corpus query (<code>fuzz_tv_s7_154</code>) runs slower than Z3 (37.8 ms vs 8.2 ms) because the exhaustive evaluator is not charged to <code>sat-smt</code>'s tick limit.</li>
-  <li>On general SAT races (<code>dev-race</code> 20 s), <code>sat-cdcl</code> solves roughly as many instances as CaDiCaL 3.1.0 and fewer than Kissat 4.0.4; GPU experiments have not started.</li>
-  <li>Pre-existing minor <code>cargo</code> manifest warnings (missing <code>[lints]</code> inheritance) exist in the pinned checkout and are left untouched.</li>
-</ul>
-
-      <div class="catlinks"><strong>Categories:</strong> SAT | SMT | CDCL | QF_AUFBV | QF_FP | Z3 | DRAT</div>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

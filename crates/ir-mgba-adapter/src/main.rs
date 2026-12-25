@@ -12,6 +12,29 @@ use ir_protocol::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REV
 const DEFAULT_MAX_CHECKPOINTS: usize = 32;
 const DEFAULT_MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 
+const USAGE: &str = "\
+Run a GBA cartridge in mGBA for an IRPB client on stdin/stdout.
+Usage: ir-mgba-adapter --rom FILE [OPTIONS]
+Example via the client: custom-ir runtime probe --rom game.gba --probe exec:0x08000000
+
+  --rom FILE                 Required GBA ROM (up to 32 MiB).
+  --save FILE                Load a private save copy (up to 1 MiB); no write-back.
+  --state FILE               Restore an emulator state after loading the save.
+  --no-skip-bios             Do not skip the BIOS. By default mGBA skips it.
+  --boot-frames N            Advance N frames before serving requests (default 0).
+  --keys SPEC                Hold buttons or schedule them by emulator frame.
+                             Example: 10:Start,20-24:A+B. Ranges include both ends;
+                             overlapping masks combine. A bare mask applies to all frames.
+                             Use None, 0x0..0x3ff or join A, B, Start, Select, Up, Down,
+                             Left, Right, L and R with +. Default: no schedule.
+  --max-checkpoints N        Limit stored checkpoints (default 32).
+  --max-checkpoint-bytes N   Limit total checkpoint storage in bytes (default 67108864).
+  --max-steps N              Limit steps per run, excluding boot frames (default 2000000).
+  -h, --help                 Show this help.
+
+Requires an adapter built with libmgba. The client can set inputs, modify emulated
+registers and memory, and restore checkpoints. Closing the adapter discards its state.";
+
 fn arg_utf8(arg: OsString, flag: &str) -> Result<String, String> {
     arg.into_string()
         .map_err(|_| format!("{flag} requires valid UTF-8"))
@@ -50,7 +73,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
             }
             Some("--keys") => {
                 let val = arg_utf8(iter.next().ok_or("missing spec for --keys")?, "--keys")?;
-                key_schedule = parse_key_schedule(&val)?;
+                key_schedule = parse_key_schedule(&val).map_err(|e| format!("invalid --keys schedule: {e}; use a mask or FRAME[-END]:MASK entries separated by commas"))?;
             }
             Some("--max-checkpoints") => {
                 let val = arg_utf8(iter.next().ok_or("missing count for --max-checkpoints")?, "--max-checkpoints")?;
@@ -65,9 +88,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
                 max_steps = val.parse::<u64>().map_err(|_| format!("invalid --max-steps `{val}`"))?;
             }
             Some("--help" | "-h") => {
-                return Err("usage: ir-mgba-adapter --rom FILE [--save FILE] [--state FILE] [--boot-frames N] [--keys SPEC] [--no-skip-bios] [--max-checkpoints N] [--max-checkpoint-bytes N] [--max-steps N]".into());
+                return Err(USAGE.into());
             }
-            _ => return Err(format!("unknown argument `{}`", arg.to_string_lossy())),
+            _ => return Err(format!("unknown argument `{}`; use ir-mgba-adapter --help for options", arg.to_string_lossy())),
         }
     }
 
@@ -88,7 +111,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
 
 fn run() -> Result<(), (u8, String)> {
     let config = parse_args(std::env::args_os().skip(1)).map_err(|msg| (2u8, msg))?;
-    let mut machine = MgbaMachine::open(&config).map_err(|err| (1u8, err.to_string()))?;
+    let mut machine = MgbaMachine::open(&config).map_err(|err| (1u8, format!("cannot start mGBA with --rom {}: {err}", config.rom_path.display())))?;
 
     let caps = Capabilities::from_bits(
         CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE | CAP_HW_WATCHPOINT,

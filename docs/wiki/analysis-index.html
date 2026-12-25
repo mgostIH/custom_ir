@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>L2 Analysis & Whole-Program Index — custom_ir Encyclopedia</title>
+  <title>What an index can tell you | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html" class="active">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html" class="active">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,67 +51,47 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">L2 Analysis & Whole-Program Index</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">See also: <a href="formats-versions.html">Formats &amp; Wire Versions</a> for V34 cutover rules and <a href="evidence-history.html">Evidence &amp; Limitations</a> for benchmark measurements.</div>
-      
-<table class="infobox">
-  <caption>Analysis &amp; Index</caption>
-  <tbody>
-    <tr><th>Analysis crate</th><td><code>ir-analysis</code> (57,807 src LOC)</td></tr>
-    <tr><th>Index crate</th><td><code>ir-index</code> (67,356 src LOC)</td></tr>
-    <tr><th>Index schema</th><td><strong>V34</strong> (Round 64; cutover from V33)</td></tr>
-    <tr><th>Query cache</th><td><strong>QIDX v15</strong> (<code>IRQIDX\x0f\0</code>, frozen)</td></tr>
-    <tr><th>Determinism</th><td><code>BTreeMap</code>/<code>BTreeSet</code> policy in <code>whole/</code></td></tr>
-    <tr><th>SCC reuse</th><td>Pre-join sealed inputs; <code>0</code> warm misses</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">What an index can tell you</h1>
 
-<p>The largest share of <code>custom_ir</code> (over 125,000 lines across <code>ir-analysis</code> and <code>ir-index</code>) computes scalable, deterministic whole-program evidence: value ranges, stack frames, effects, Retypd types, global layouts, indirect dispatch resolution, and cross-DLL linking — all persisted into a compact gzipped NDJSON archive that can be queried without re-lifting.</p>
+<p>Build an index to ask questions across functions without lifting the whole image again. Use a query cache for repeated lookups. A reusable index speeds a future build; a query cache speeds reads of one existing build.</p>
+<pre><code>ir=./target/release/custom-ir
+work=$(mktemp -d)
+"$ir" inspect --fixture thumb --index-all --index-reusable --index-out "$work/thumb.gz"
+"$ir" query "$work/thumb.gz" --stats
+"$ir" query "$work/thumb.gz" --unmodeled --format json</code></pre>
+<p>The first command that runs <code>custom-ir</code> reports a function count and byte count. The last lists local unmodeled instructions by function. It does not report every unresolved callee.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#retypd">Retypd SCC-condensed type solver</a></li><li><a href="#whole">Streaming whole-program index</a></li><li><a href="#qidx">QIDX v15 typed query cache</a></li><li><a href="#r63-captured">Round 63 Track 63.1: CapturedTarget witness</a></li><li><a href="#r63-rtti">Round 63 Track 63.2: Secondary RTTI corroboration</a></li><li><a href="#closed-api">Closed query API &amp; open breakdown</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#retypd">What the summaries mean</a></li><li><a href="#whole">Builds, linking and reuse</a></li><li><a href="#qidx">QIDX v15</a></li><li><a href="#r63-captured">A captured target is not a stable vptr</a></li><li><a href="#r63-rtti">Secondary tables</a></li><li><a href="#closed-api">CLI and agent queries</a></li></ol></nav>
 
-<h2 id="retypd">Retypd SCC-condensed type solver</h2>
-<p><code>ir-analysis</code> implements a pure-Rust, SCC-condensed, label-keyed delta Retypd solver (eliminating any direct <code>egglog</code> dependency inside <code>ir-analysis</code>). Historically, condensing mutual-subtype cycles cut variance closure on the full GBA benchmark from 51.185 s down to 4.325 s while matching a seeded six-rule oracle and Lean 4 quotient proofs (<code>docs/HISTORY.md</code>).</p>
-
-<h2 id="whole">Streaming whole-program index</h2>
-<ul>
-  <li>Processes strongly connected components (SCCs) in parallel (<code>--jobs N</code>), retaining only compact summaries rather than keeping every lifted CFG in RAM.</li>
-  <li>Supports cross-binary <code>--link DLL=INDEX</code> so library exports supply dispatch table prefixes, receiver stamps, and return stamps to callers.</li>
-  <li>Warm rebuilds (<code>--reuse-index</code>) reuse sealed pre-join SCC summaries; certification requires <code>cold == warm</code> byte-for-byte with <strong>0</strong> warm misses.</li>
-</ul>
-
-<h2 id="qidx">QIDX v15 typed query cache</h2>
-<p>For multi-megabyte indexes, <code>custom-ir query INDEX --write-query-cache OUT</code> builds a typed sidecar cache (magic <code>IRQIDX\x0f\0</code>) storing pre-indexed statistics and lazy-decoded function/proof entries. Because Schema V34 kept QIDX directory layouts and cached statistics unchanged, <strong>QIDX v15 remains frozen</strong> while <code>session/snapshot.rs</code> validates the index schema independently.</p>
-
-<h2 id="r63-captured">Round 63 Track 63.1: <code>CapturedTarget</code> witness</h2>
-<p>Previously, if a caller loaded a vptr from a factory result into a register, called a modeled direct helper that could overwrite the object's vptr, and then dispatched through the <em>already-captured</em> register, the live-epoch lane demanded object vptr stability and failed to persist the witness. Schema V33 splits <code>InstalledMode</code> into two mutually exclusive tagged variants:</p>
-<ul>
-  <li><strong><code>LiveEpoch &#123; crossings &#125;</code>:</strong> Existing V32 semantics (<code>observed_vptr_stability == !crossings.is_empty()</code>).</li>
-  <li><strong><code>CapturedTarget &#123; slot_load, transfer, path, crossings &#125;</code>:</strong> Emits distinct <code>IndirectReason::InstalledTargetCaptured</code> (<code>"installed_target_captured"</code>), <strong>never</strong> sets <code>observed_vptr_stability</code>, requires an exact <code>Base::Load(At)</code> feeding the dispatch demand, enforces strict pre-capture checks, and after capture permits independently modeled non-retiring local direct calls (<code>CapturedCrossing::Direct</code>) or replay-bound modeled linked imports (<code>CapturedCrossing::LinkedImport</code>, added in Round 64 Schema V34 with <code>SemanticContract::linked_captured_helpers</code>). Activated on <strong>363</strong> real-world <code>GeometryDash.linked</code> sites (default mode without <code>--observed-vptr-stability</code>), all 363 upgrading cleanly to <code>LiveEpoch</code> under <code>+optin</code>.</li>
-</ul>
-<p><code>validate_installations</code> independently replays both modes against <code>links</code>/facts, and <code>ownership/proof.rs</code> retains both post-capture <em>and</em> pre-capture direct callee dependencies so QIDX v15 lazy decoding succeeds. SCC reuse seals only pre-join inputs; <code>captured_reads</code> is emitted post-join.</p>
-
-<h2 id="r63-rtti">Round 63 Track 63.2: Secondary RTTI corroboration</h2>
-<p>Multiple-inheritance C++ objects store secondary vtable pointers at positive displacements (<code>+0x08</code>, etc.) inside the object. Track 63.2 added sorted <code>secondary_receiver_stores</code> in <code>ir-analysis::codeptr</code>, validated in <code>whole/codeptr.rs</code>, and corroborated against MSVC RTTI Complete Object Locators. Round 64 Track 64.2 (Schema V34) activated this path on real secondary-subobject dispatch (<code>slot.vptr == Some(-disp)</code>, bounded <code>reaching_vptr_clean</code>, post-install member constructor calls allowed, dead positive-<code>vptr</code> branch pruned), promoting <strong>19 distinct real-world sites (69 witnesses)</strong> from <code>Open</code> to <code>Corroborated</code>: <strong>1</strong> in <code>libcocos2d</code> (8 witnesses), <strong>14</strong> in <code>libExtensions</code> (54 witnesses), and <strong>4</strong> in <code>GeometryDash.linked</code> (7 witnesses, including <code>0x14003fd10</code> with both <code>0x14003fd70</code> and <code>0x140144a40</code>).</p>
-<div class="mbox warn">
-  <strong>Strict non-exclusion invariant:</strong> <code>family_bases</code> keeps rejecting every secondary membership (<code>!next.primary</code>). Secondary RTTI witnesses never feed <code>Scope::Family</code>, <code>ReceiverScan::Scoped</code>, completeness promotion, or negative <code>trace-audit</code> conclusions — they are strictly additive <code>Corroborated</code> evidence executed outside <code>whole/codeptr/join/slots/scan.rs</code>.
-</div>
-
-<h2 id="closed-api">Closed query API &amp; open breakdown</h2>
-<p>Every open indirect site is partitioned into seven mutually exclusive evidence buckets via <code>--open-breakdown</code> (optionally <code>--by-loss</code> by transfer shape, blocker, receiver kind, frontier ownership, and exhausted budget). CLI and MCP output match byte-for-byte when untruncated. <code>why INDEX --site 0xPC</code> prints the recorded first rejection alongside the loss frontier.</p>
-
-      <div class="catlinks"><strong>Categories:</strong> Analysis | Retypd | Schema V34 | QIDX v15 | RTTI</div>
+<h2 id="retypd">What the summaries mean</h2>
+<p>Discovery starts from admitted roots and follows supported transfers under resource limits. L2 records value ranges, frame offsets, memory effects and call evidence. Retypd-style constraints connect arguments, results and loads or stores at offsets. They describe uses, not the original C types. Compare the observed access widths and directions before naming a field.</p>
+<p>For indirect sites, <code>Open</code> leaves targets unresolved. <code>Corroborated</code> supplies candidates without excluding others. <code>Exhaustive</code> excludes unlisted targets under the recorded contract. Read the site reason and assumptions before drawing a conclusion about a missing edge.</p>
+<h2 id="whole">Builds, linking and reuse</h2>
+<p>The builder keeps a call catalog, groups mutually recursive functions into strongly connected components (SCCs) and analyzes callees before callers. <code>--jobs N</code> controls workers (default 1; 0 uses available parallelism). <code>--index-reusable</code> retains component records. <code>--reuse-index FILE</code> can replay matching components and reanalyze others.</p>
+<pre><code>"$ir" inspect --fixture thumb --index-all --reuse-index "$work/thumb.gz"   --jobs 2 --index-out "$work/rebuilt.gz"</code></pre>
+<p>V34 stores newline-delimited JSON. A <code>.jsonl</code> output is plain text; other suffixes use gzip. With ELF or PE, build a dependency with <code>--index-exports</code>, then supply <code>--link NAME=INDEX</code> on the importing image. This binds recorded exports, not an arbitrary runtime load address.</p>
+<div class="mbox warn">Choose a fresh output directory. An index can be replaced before a separate profile write fails. A file-backed build in a directory with <code>workspace.build.json</code> or <code>accepted_premises.json</code> can also replace the destination before a staging error. See the <a href="../round78_project_state.md#errors-mismatches-and-blind-spots-discovered">publication issue</a>.</div>
+<h2 id="qidx">QIDX v15</h2>
+<pre><code>"$ir" query "$work/thumb.gz" --write-query-cache "$work/thumb.qidx"
+"$ir" query "$work/thumb.gz" --cache "$work/thumb.qidx" --list-functions --format json</code></pre>
+<p>Use a new cache path. The reader checks the cache directory, schema and SHA-256 of the exact source archive. It verifies a requested body before decoding it. A successful statistics query need not have read every body. The checks detect corruption; they do not authenticate the producer. Keep the source archive.</p>
+<h2 id="r63-captured">A captured target is not a stable vptr</h2>
+<p>Suppose a caller loads a dispatch slot, calls a helper that can change the object, then jumps through the previously loaded value. <code>LiveEpoch</code> tracks assumptions about storage across calls. <code>CapturedTarget</code> records the load, transfer, path and crossings that retain a captured target. Its reason is <code>installed_target_captured</code>. Do not infer that the object’s current table still holds that value.</p>
+<h2 id="r63-rtti">Secondary tables</h2>
+<p>A C++ object can hold a secondary table pointer at a nonzero offset. Matching receiver stores and MSVC runtime type information can corroborate an indirect call. Secondary membership cannot close the receiver family or by itself make a new runtime target a discrepancy.</p>
+<h2 id="closed-api">CLI and agent queries</h2>
+<p>Use <code>query INDEX --function SELECTOR</code>, <code>--callers</code>, <code>--callees</code>, <code>--indirect-sites</code> or <code>--open-breakdown</code> as appropriate. For image-backed scans, use standalone <code>query</code> rather than <code>inspect --query-index</code>. With a trace and an unplaced index, use <code>--trace-base HEX</code> for the static base.</p>
+<p>The Rust <code>QueryRequest</code> variants do not select files. MCP binds resources at startup. The typed query service limits touch searches to 16 landmarks and 16 hops. Do not rely on the CLI to enforce the same limits. See <a href="../../crates/ir-index/src/query/service.rs">the request types</a> and <code>custom-ir help query</code>.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

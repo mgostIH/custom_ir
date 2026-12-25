@@ -25,21 +25,44 @@ use ir_sat::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub(super) const USAGE: &str = "\
+pub(super) const USAGE: &str = r#"Check equations or memory bounds, validate a proposal, or compare functions.
 Usage: custom-ir proof <lemma|frame|propose> --input FILE.json [--format text|json]
        custom-ir proof compare [compare options]
 
-Subcommands:
-  lemma    Prove universal equations over typed Axiom/EntropySource premises
-           via ir_sat::theorem::prove_lemma (preserves Conditional trust and
-           exact premise_ids; surfaces AbstractCountermodel on failure).
-  frame    Run a transient ByteFrame crossing check against an immutable PE32+
-           or x86-64 SysV ELF64 image and an admitted v5 receipt package
-           (never mutates persisted indexes).
-  propose  Convert untrusted learn output or trace observations into editable
-           candidate spec / contract / Conditional dispatch axiom JSON
-           (always stamped UntrustedProposal; never promotes to Closed).
-  compare  Alias for `custom-ir compare` (same typed core and JSON output).";
+Example: custom-ir proof lemma --input lemma.json --format json
+Contents of lemma.json:
+  {"lemmas":[{"name":"id","lhs":{"var":{"name":"x","width":8}},
+                          "rhs":{"var":{"name":"x","width":8}}}]}
+
+--input reads one JSON request (up to 4 MiB). Text summarizes the result
+by default. Use --format json for the full report or validated proposal.
+
+  lemma    Prove each lhs = rhs for all inputs. Expressions use var, const,
+           apply_pure, sample_entropy, then or eq. Optional assumptions name
+           labels in the request's axioms; dependencies name earlier proved
+           lemmas. Additional injectivity premises go in additional.
+           Closed means no premises; Conditional includes inherited premises.
+           An AbstractCountermodel is not a replayed binary counterexample.
+
+  frame    Check bounded writes using v5 receipts. Supply receipts_dir, an
+           x86-64 elf or pe path (64 MiB limit; optional base for ELF), entries
+           (PCs as numbers or 0x strings) and bounds. Each bound needs entry,
+           base_reg (numeric ID), len (positive bytes) and optionally displacement
+           (signed bytes, default 0). No index changes. checked does not mean
+           every site resolved: inspect completeness and remaining_blocker.
+
+  propose  Validate custom-ir-proof-propose-v2 JSON, not raw trace or learn
+           output. Supply candidate_spec_ir or a runtime proposal with image,
+           lineage and coverage. Validation checks IR and proposal structure,
+           not equivalence. The result remains untrusted_proposal.
+
+  compare  Alias for custom-ir compare. See custom-ir help compare for its
+           inputs, observations, assumptions and exit codes.
+
+For lemma, frame and propose: exit 0 for proved (including Conditional),
+checked or untrusted_proposal; 1 for not_proved (countermodel or inconclusive);
+2 for errors. To replay a saved verification counterexample, use custom-ir
+verify with the original inputs and --replay FILE. See custom-ir help verify."#;
 
 const LEMMA_FORMAT: &str = "custom-ir-proof-lemma-v1";
 const FRAME_FORMAT: &str = "custom-ir-proof-frame-v1";
@@ -334,7 +357,7 @@ pub(crate) struct LemmaRequest {
 
 pub(crate) fn run_lemma(request: LemmaRequest) -> Result<Value, String> {
     if request.lemmas.is_empty() {
-        return Err("proof lemma requires at least one lemma".into());
+        return Err("proof lemma: `lemmas` must contain at least one equation with name, lhs and rhs".into());
     }
     let mut axioms = BTreeMap::<String, (Axiom, receipt::PremiseId, Value)>::new();
     for spec in &request.axioms {
@@ -537,10 +560,10 @@ pub fn resolve_pe_frames(
 
 pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {
     if request.entries.is_empty() {
-        return Err("proof frame requires at least one entry".into());
+        return Err("proof frame: list at least one executable PC in `entries`".into());
     }
     if request.bounds.is_empty() {
-        return Err("proof frame requires at least one ByteFrame bound".into());
+        return Err("proof frame: add at least one write bound with entry, base_reg and len to `bounds`".into());
     }
     let (is_elf, image_path) = match (&request.pe, &request.elf) {
         (Some(pe), None) => {
@@ -726,7 +749,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
         return crate::compare::run_to(&rest, out);
     }
     if !matches!(sub, "lemma" | "frame" | "propose") {
-        return Err(format!("unknown proof subcommand {sub:?}; expected lemma, frame, propose, or compare"));
+        return Err(format!("unknown proof subcommand {sub:?}; expected lemma, frame, propose, or compare; see `custom-ir help proof`"));
     }
     let mut input: Option<&str> = None;
     let mut json_mode = false;
@@ -747,7 +770,7 @@ pub(super) fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<
             other => return Err(format!("unknown option {other:?}; try `custom-ir proof --help`")),
         }
     }
-    let path = input.ok_or("--input FILE.json is required")?;
+    let path = input.ok_or_else(|| format!("proof {sub} requires --input FILE.json; see `custom-ir help proof`"))?;
     let bytes = ir_core::io::read_file(Path::new(path), 4 * 1024 * 1024)
         .map_err(|e| format!("{path}: {e}"))?;
     let value = match sub {
@@ -842,8 +865,8 @@ fn call_source(provenance: &ir_core::provenance::Provenance, id: BlockId) -> Res
 
 fn unique_site<T>(matches: impl Iterator<Item = T>, label: &str) -> Result<T, String> {
     let mut matches = matches;
-    let found = matches.next().ok_or_else(|| format!("axiom binding {label:?} matched no call site"))?;
-    if matches.next().is_some() { return Err(format!("ambiguous call site for {label:?}")); }
+    let found = matches.next().ok_or_else(|| format!("axiom binding {label:?} matched no call site; check the selected function, address and context"))?;
+    if matches.next().is_some() { return Err(format!("ambiguous call site for {label:?}; specify the exact call instruction in `call` instead of `target`")); }
     Ok(found)
 }
 

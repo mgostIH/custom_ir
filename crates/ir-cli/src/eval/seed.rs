@@ -39,8 +39,8 @@ pub(super) fn replay_seed(
     max_steps: usize,
 ) -> Result<Value, String> {
     bounded("max_steps", max_steps, MAX_STEPS)?;
-    let data = ir_core::io::read_file(path.as_ref(), 16 << 20).map_err(|e| e.to_string())?;
-    let seed: Seed = serde_json::from_slice(&data).map_err(|e| format!("invalid reach seed: {e}"))?;
+    let data = ir_core::io::read_file(path.as_ref(), 16 << 20).map_err(|e| format!("{path}: {e}"))?;
+    let seed: Seed = serde_json::from_slice(&data).map_err(|e| format!("{path}: invalid reach seed: {e}"))?;
     if seed.seed_version != 1
         || seed.provenance != crate::check::SEED_PROVENANCE
         || !seed.replayed
@@ -49,19 +49,19 @@ pub(super) fn replay_seed(
         || seed.memory.len() > 1 << 20
         || seed.inputs.len() > MAX_STEPS
     {
-        return Err("unsupported or oversized reach seed".into());
+        return Err(format!("{path}: unsupported or oversized reach seed; use a replayed version 1 witness from check"));
     }
     let pc = image_bytes::parse_address(&seed.entry).ok_or("invalid seed entry")?;
     let base = image_bytes::parse_address(&seed.image_base).ok_or("invalid seed base")?;
     if image.base().is_some_and(|b| b != base) {
-        return Err("seed load base mismatch".into());
+        return Err(format!("{path}: seed load base mismatch; omit --base to use the recorded base {base:#x}"));
     }
     let image = image
         .load_bound(
             false,
             Some(&mut |digest| {
                 if digest != seed.image_sha1 {
-                    return Err("seed image_sha1 mismatch".into());
+                    return Err(format!("{path}: seed image_sha1 mismatch; use the original image with SHA-1 {}", seed.image_sha1));
                 }
                 Ok(base)
             }),
@@ -74,7 +74,7 @@ pub(super) fn replay_seed(
         let guest = Guest::new(&image, None)?;
         let (raw, context) = coordinate(selector)?;
         if guest.code_pc(raw, context)? != guest.code_pc(pc, None)? {
-            return Err("seed entry mismatch".into());
+            return Err(format!("{path}: seed entry mismatch; omit --entry to use the recorded PC {pc:#x}"));
         }
     }
     crate::guest::with_image(&image, None, None, |bound| {

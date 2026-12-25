@@ -22,7 +22,7 @@ fn resolve_addr_alias(
 ) -> Result<u64, super::InvalidParams> {
     let parse_one = |a: ImageAddress| match a {
         ImageAddress::Number(n) => Ok(n),
-        ImageAddress::Hex(s) => image_bytes::parse_address(&s).ok_or_else(|| invalid("invalid guest address")),
+        ImageAddress::Hex(s) => image_bytes::parse_address(&s).ok_or_else(|| invalid("invalid guest address; use a nonnegative integer or a hex string such as '0x1000'")),
     };
     match (address, addr) {
         (Some(a), None) => parse_one(a),
@@ -225,7 +225,7 @@ pub(super) fn search_image(mut arguments: Value, context: &mut ToolContext<'_, '
             let parsed = match addr {
                 ImageAddress::Number(n) => n,
                 ImageAddress::Hex(s) => image_bytes::parse_address(&s)
-                    .ok_or_else(|| invalid("invalid pointer address"))?,
+                    .ok_or_else(|| invalid("invalid pointer address; use a nonnegative integer or a hex string such as '0x1000'"))?,
             };
             crate::search_image::SearchMode::Pointer { address: parsed }
         }
@@ -310,7 +310,7 @@ pub(super) fn eval_snapshot(arguments: Value, context: &mut ToolContext<'_, '_, 
             None => request.evaluate(image, None, trace.trace),
         }
             .and_then(|result| eval::write_json(out, &result)),
-        _ => Err("no trace and guest image were bound at MCP startup".into()),
+        _ => Err("eval_snapshot requires both --trace FILE and a matching guest image at MCP startup".into()),
     })
 }
 

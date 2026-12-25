@@ -139,7 +139,7 @@ fn execute(
         writeln!(out, "Conditional premise: {}", evidence::DEFAULT_MXCSR)?;
     }
     if proof_dir.is_some() && options.aligned {
-        return Err("machine proof packages require the lossless lift".into());
+        return Err("--proof-dir requires the lossless GBA lift; omit --assume-aligned-loads".into());
     }
     let view = if options.aligned {
         "assume-aligned-loads (dynamic specialized word/halfword CPU addresses must be naturally aligned)"
@@ -187,7 +187,7 @@ fn execute(
                         .map(|dir| export::prepare(&cartridge, at, dir, options.lift_budget))
                         .transpose()?;
                     if aligned && (machine || prepared.is_some()) {
-                        return Err("machine return requires the lossless lift".into());
+                        return Err("machine returns and entry_sp require the lossless GBA lift; omit --assume-aligned-loads".into());
                     }
                     let binary = match &prepared {
                         Some(p) => p.program.original().function().clone(),
@@ -269,7 +269,7 @@ fn execute(
                     let contract = contract::read(contract, None, options.max_bytes, abi)?;
                     writeln!(out, "View: {layer}{view}")?;
                     if abi.is_some() && needs_live_gba(&contract) {
-                        if aligned { return Err("machine return requires the lossless lift".into()); }
+                        if aligned { return Err("machine returns and entry_sp require the lossless GBA lift; omit --assume-aligned-loads".into()); }
                         let program = load::raw_program(guest, options.lift_budget)?;
                         let binary = program.original().function().clone();
                         (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None, false)
@@ -447,7 +447,7 @@ fn execute(
     }
     if let Some(axioms_path) = options.axioms {
         let Some(prepared) = &summary else {
-            return Err("--axioms requires a machine ELF entry".into());
+            return Err("--axioms requires an x86-64 ELF function; use --elf FILE with --symbol NAME or --entry ADDR".into());
         };
         let (plan, descriptors) = match &axiom_lift_ctx {
             Some((raw, image)) => {
@@ -455,7 +455,7 @@ fn execute(
                 crate::proof::load_site_axioms(axioms_path, &prepared.program, image, lift)?
             }
             None => {
-                return Err("--axioms currently requires an x86-64 ELF64 target (--elf FILE --symbol/--entry)".into());
+                return Err("--axioms requires an x86-64 ELF function; use --elf FILE with --symbol NAME or --entry ADDR".into());
             }
         };
         contract.site_axioms = Some(plan);
@@ -478,7 +478,7 @@ fn execute(
                 *decision = evidence::VerificationResult::Total((&certificate).into(), premises);
                 writeln!(
                     out,
-                    "PROVED (Conditional): exact UNSAT under declared axioms\nCertificate: {}",
+                    "PROVED (Conditional): the contract holds under the declared axioms\nCertificate: {}",
                     proofs::describe(&certificate)
                 )?;
                 return Ok(Outcome::Success);
@@ -703,7 +703,7 @@ fn execute(
                 evidence::VerificationResult::Partial((&certificate).into(), premises)
             };
             let detail = if total {
-                "exact UNSAT for the declared contract and selected view"
+                "both sides complete and satisfy the declared observations in the selected view"
             } else {
                 "every completing input matches; termination is not proved"
             };
@@ -780,7 +780,7 @@ fn execute(
             *decision = evidence::VerificationResult::Counterexample;
             writeln!(
                 out,
-                "{}: concrete observations differ; replay with --replay FILE and the same guest, spec, contract and view",
+                "{}: concrete observations differ; use the witness JSON below as --replay FILE with the same guest, spec, contract and view",
                 decision.heading()
             )?;
             out.write_all(&witness)?;

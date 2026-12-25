@@ -268,7 +268,7 @@ impl LiveSession {
     fn machine(&mut self, id: u64) -> Result<&mut AdapterProcess, String> {
         let Some(proc) = self.process.as_mut() else {
             let reason = self.terminal_reason.as_deref().unwrap_or("exited or poisoned");
-            return Err(format!("runtime session {id} is no longer live ({reason}); close it or extract observations"));
+            return Err(format!("runtime session {id} is no longer live ({reason}); extract any eligible observations before closing the session"));
         };
         proc.set_deadline(Instant::now() + self.op_timeout);
         Ok(proc)
@@ -298,7 +298,7 @@ impl LiveSession {
         if bytes > MAX_HISTORY_BYTES - self.retained {
             self.journal.close_gap(Gap::RetentionLimit, stop);
             self.terminate("journal retention limit".into());
-            return Err("session terminated: journal retention limit".into());
+            return Err("runtime session terminated at the 64 MiB journal limit; the last operation may have taken effect without a complete record".into());
         }
         self.retained += bytes;
         Ok(())
@@ -455,7 +455,7 @@ impl SessionManager {
                     return Err("gdb_endpoint/runtime_base apply only to the gdb backend".into());
                 }
                 if request.max_steps.is_some() {
-                    return Err("max_steps does not apply to Linux runtime sessions; use step/continue limits".into());
+                    return Err("max_steps does not apply to Linux runtime sessions; use the step action with steps, or set timeout_ms to bound each operation".into());
                 }
                 if request.boot_frames.is_some() {
                     return Err("boot_frames applies only to GBA runtime sessions".into());
@@ -575,7 +575,7 @@ impl SessionManager {
                     return Err("args does not apply to GDB runtime sessions; launch the target under your GDB stub with its arguments".into());
                 }
                 if request.max_steps.is_some() {
-                    return Err("max_steps does not apply to GDB runtime sessions; use step/continue limits".into());
+                    return Err("max_steps does not apply to GDB runtime sessions; use the step action with steps, or set timeout_ms to bound each operation".into());
                 }
                 if request.boot_frames.is_some() {
                     return Err("boot_frames does not apply to GDB runtime sessions".into());
@@ -1009,7 +1009,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error installing probe: {e}"));
                         }
-                        return Err(format!("session {id} install probe failed: {e}"));
+                        return Err(format!("session {id} could not install execution probe at {ctx}:{pc:#x}: {e}"));
                     }
                 };
                 session.probes.insert(pid.0, SessionProbe::Exec(Coord { context: ctx, addr: pc }));
@@ -1034,7 +1034,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error installing transfer probe: {e}"));
                         }
-                        return Err(format!("session {id} install transfer probe failed: {e}"));
+                        return Err(format!("session {id} could not install transfer probe at {ctx}:{pc:#x}: {e}"));
                     }
                 };
                 session.probes.insert(pid.0, SessionProbe::Transfer(Coord { context: ctx, addr: pc }));
@@ -1079,7 +1079,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error installing watch: {e}"));
                         }
-                        return Err(format!("session {id} install watch failed: {e}"));
+                        return Err(format!("session {id} could not watch {len} bytes at {start:#x}: {e}"));
                     }
                 };
                 session.probes.insert(pid.0, SessionProbe::Watch);
@@ -1097,7 +1097,7 @@ impl SessionManager {
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error removing probe: {e}"));
                     }
-                    return Err(format!("remove probe {probe_id}: {e}"));
+                    return Err(format!("session {id} could not remove probe {probe_id}: {e}"));
                 }
                 session.probes.remove(&probe_id);
                 Ok(json!({"session_id": id, "action": "remove_probe", "probe_id": probe_id, "removed": true}))
@@ -1157,7 +1157,7 @@ impl SessionManager {
                     && let Err(e) = session.machine(id)?.machine().remove(pid)
                 {
                     session.terminate(format!("failed to remove temp breakpoint {}: {e}", pid.0));
-                    return Err(format!("session {id} cleanup failed (terminated): {e}"));
+                    return Err(format!("session {id} terminated after continue_to_pc: could not remove temporary breakpoint {} at {pc:#x}: {e}", pid.0));
                 }
                 res
             }
@@ -1183,7 +1183,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error checkpointing: {e}"));
                         }
-                        return Err(format!("checkpoint failed: {e}"));
+                        return Err(format!("session {id} checkpoint failed: {e}"));
                     }
                 };
                 session.publish(|j| j.checkpoint(ck))?;
@@ -1201,7 +1201,7 @@ impl SessionManager {
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error restoring: {e}"));
                     }
-                    return Err(format!("restore failed: {e}"));
+                    return Err(format!("session {id} could not restore checkpoint {checkpoint_id}: {e}"));
                 }
                 session.retain(256, None)?;
                 let cursor = session.publish(|j| j.restore(CheckpointId(checkpoint_id)))?;
@@ -1222,7 +1222,7 @@ impl SessionManager {
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error releasing checkpoint: {e}"));
                     }
-                    return Err(format!("release failed: {e}"));
+                    return Err(format!("session {id} could not release checkpoint {checkpoint_id}: {e}"));
                 }
                 session.publish(|j| j.release(CheckpointId(checkpoint_id)))?;
                 session.checkpoint_revisions.remove(&checkpoint_id);
@@ -1243,7 +1243,7 @@ impl SessionManager {
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error setting keys: {e}"));
                     }
-                    return Err(format!("set_keys failed: {e}"));
+                    return Err(format!("session {id} set_keys failed for mask {val:#x}: {e}"));
                 }
                 session.retain(512, None)?;
                 let cursor = session.publish(|j| j.apply(delta))?;
@@ -1276,7 +1276,7 @@ impl SessionManager {
                     }
                     let att = session.journal.attestation();
                     return Err(format!(
-                        "write_memory failed: {e} (evidence_level={}, code_generation={})",
+                        "session {id} write_memory failed for {len} bytes at {start:#x}: {e} (evidence_level={}, code_generation={}); check live memory before retrying, as some bytes may have changed",
                         att.evidence_level.as_str(),
                         att.code_generation.0
                     ));
@@ -1337,7 +1337,7 @@ impl SessionManager {
                     }
                     let att = session.journal.attestation();
                     return Err(format!(
-                        "write_regs failed: {e} (evidence_level={}, code_generation={})",
+                        "session {id} write_regs failed for {count} registers: {e} (evidence_level={}, code_generation={}); check live registers before retrying, as some values may have changed",
                         att.evidence_level.as_str(),
                         att.code_generation.0
                     ));
@@ -1677,7 +1677,7 @@ impl SessionManager {
                     ));
                 }
                 if session.raw_code_mutations_overflow {
-                    return Err("raw code mutation tracking limit exceeded; restart session to guarantee complete code recovery".into());
+                    return Err("cannot apply_revision: too many code writes to track every change; restore a known target image before starting a new session".into());
                 }
                 let placement = session.journal.contract().placement.clone();
                 let (preflight_runs, mut write_runs) = compute_patch_transition_runs_with_raw(
@@ -1754,7 +1754,7 @@ impl SessionManager {
                             if is_fatal_transport_error(&e) {
                                 session.poison(format!("transport error during apply_revision preflight: {e}"));
                             }
-                            return Err(format!("apply_revision preflight read failed: {e}"));
+                            return Err(format!("session {id} apply_revision preflight read failed: {e}; no patch bytes were written"));
                         }
                     };
                     for &(rt_addr, static_addr, ref expected_cur, ref target_bytes, _) in chunk {
@@ -1799,7 +1799,7 @@ impl SessionManager {
                                     }));
                                     let att = session.journal.attestation();
                                     return Err(format!(
-                                        "apply_revision preflight original byte mismatch at {static_addr:#x}+{off:#x} (runtime {target_addr:#x}): expected {exp_byte:#04x}, remote {got:#04x} (evidence_level={}, code_generation={})",
+                                        "session {id} apply_revision preflight original byte mismatch at {static_addr:#x}+{off:#x} (runtime {target_addr:#x}): expected {exp_byte:#04x}, remote {got:#04x} (evidence_level={}, code_generation={}); no patch bytes were written. Check diff_live before retrying",
                                         att.evidence_level.as_str(),
                                         att.code_generation.0
                                     ));
@@ -1978,7 +1978,7 @@ impl SessionManager {
                     }
                     let att = session.journal.attestation();
                     return Err(format!(
-                        "apply_revision failed: {e} (evidence_level={}, code_generation={})",
+                        "session {id} apply_revision failed after {applied_runs} confirmed write ranges: {e} (evidence_level={}, code_generation={}); the failed batch may also have changed bytes. Verify the target before resuming",
                         att.evidence_level.as_str(),
                         att.code_generation.0
                     ));
@@ -2051,7 +2051,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error listing threads: {e}"));
                         }
-                        return Err(format!("list_threads failed: {e}"));
+                        return Err(format!("session {id} list_threads failed: {e}"));
                     }
                 };
                 let items: Vec<Value> = threads
@@ -2080,7 +2080,7 @@ impl SessionManager {
                     if is_fatal_transport_error(&e) {
                         session.poison(format!("transport error selecting thread: {e}"));
                     }
-                    return Err(format!("select_thread failed: {e}"));
+                    return Err(format!("session {id} select_thread failed for {thread_id:?}: {e}"));
                 }
                 let att = session.machine(id)?.machine().attestation();
                 if session.backend == Backend::Gdb && session.active_thread.as_deref() != Some(thread_id.as_str()) {
@@ -2106,7 +2106,7 @@ impl SessionManager {
                         if is_fatal_transport_error(&e) {
                             session.poison(format!("transport error interrupting session: {e}"));
                         }
-                        return Err(format!("interrupt failed: {e}"));
+                        return Err(format!("session {id} interrupt failed: {e}; check whether the target is still running"));
                     }
                 };
                 let att = session.machine(id)?.machine().attestation();

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Architecture & Safety Boundaries — custom_ir Encyclopedia</title>
+  <title>Architecture and safety boundaries | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html" class="active">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html" class="active">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,48 +51,31 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Architecture & Safety Boundaries</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">See also: <a href="crates.html">Crate Encyclopedia</a> for individual module roles and <a href="sat-solver.html">sat_solver</a> for the sibling workspace.</div>
-      
-<table class="infobox">
-  <caption>Architecture policy</caption>
-  <tbody>
-    <tr><th>Enforcer</th><td><code>tools/check_workspace_policy.py</code> (959 lines)</td></tr>
-    <tr><th>Rust edition</th><td>2024 (resolver 3)</td></tr>
-    <tr><th>Workspace lints</th><td><code>unsafe_code = "forbid"</code><br><code>clippy::unwrap_used = "warn"</code><br><code>clippy::wildcard_enum_match_arm = "deny"</code></td></tr>
-    <tr><th>Audited crates</th><td><strong>3</strong> (<code>ir-cranelift</code>, <code>ir-linux-adapter</code>, <code>ir-mgba-adapter</code>)</td></tr>
-    <tr><th>Pure-Rust adapters</th><td><code>ir-gdb-adapter</code> (no unsafe)</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">Architecture and safety boundaries</h1>
 
-<p>The workspace is partitioned not merely by functional concern, but by <strong>authority and soundness boundaries</strong> enforced mechanically by <code>tools/check_workspace_policy.py</code> (without even needing to compile Rust). That prevents convenient shortcuts — such as pulling a SAT solver into the read-only query library or introducing <code>HashMap</code> iteration order into parallel index construction — from creeping in over time.</p>
+<p>To query an existing index from Rust, use <code>ir-index</code>. To present it, add <code>ir-report</code>. Neither depends on the SAT solver or JIT. Building the <code>custom-ir</code> executable still requires the solver because the same executable also checks proofs.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#principles">Design principles</a></li><li><a href="#dag">Workspace dependency & isolation DAG</a></li><li><a href="#unsafe">Unsafe-code boundary policy</a></li><li><a href="#determinism">Determinism rules in whole/</a></li><li><a href="#pin">Sibling sat_solver pin contract</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#principles">Where claims enter</a></li><li><a href="#dag">Dependency rules</a></li><li><a href="#unsafe">Where unsafe Rust is allowed</a></li><li><a href="#jit">What the Cranelift JIT compiles</a></li><li><a href="#determinism">Parallel indexing</a></li><li><a href="#pin">The solver checkout</a></li></ol></nav>
 
-<h2 id="principles">Design principles</h2>
-<ul>
-  <li><strong>Lossless core, additive metadata:</strong> L2 analysis and L3 summaries live in side tables and separate projections; they never alter L0/L1 semantics.</li>
-  <li><strong>Explicit ignorance:</strong> Exhausted budgets, unmodeled imports, aliasing writes, and unknown indirect targets emit <code>Open</code>, <code>Unknown</code>, or explicit errors — never fabricated empty summaries.</li>
-  <li><strong>Deterministic parallelism:</strong> Multi-threaded whole-program indexing must yield byte-for-byte identical archives across thread counts (<code>j1 == j12</code> or <code>j4 == j12</code> on giant targets).</li>
-  <li><strong>Sealed capability boundaries:</strong> Byte admission, SMT solving, JIT execution, writable overlays, and live target control each sit behind explicit types and startup flags.</li>
-</ul>
-
-<h2 id="dag">Workspace dependency &amp; isolation DAG</h2>
+<h2 id="principles">Where claims enter</h2>
+<p><code>ir-image</code> checks image mappings before a lifter reads instructions. <code>ir-analysis</code> discovers functions and records facts about them. <code>ir-index</code> persists those facts. The CLI passes specific subjects and contracts to <code>ir-workbench</code> and <code>ir-sat</code> for checking. A name from an overlay or a hit in a trace cannot stand in for a checked call summary.</p>
+<h2 id="dag">Dependency rules</h2>
 <div class="diagram-box">
   <svg viewBox="0 0 820 330" width="100%" role="img" aria-label="Workspace dependency and isolation boundaries" xmlns="http://www.w3.org/2000/svg">
   <rect x="10" y="10" width="520" height="310" rx="6" fill="#f8f9fa" stroke="#a2a9b1" stroke-dasharray="5,3"/>
-  <text x="22" y="29" font-size="11" font-weight="700" fill="#54595d">Query / Index Closure (forbids ir-sat, sat-smt, sat-cdcl, ir-cranelift)</text>
+  <text x="22" y="29" font-size="11" font-weight="700" fill="#54595d">IR, images, analysis, runtime clients and front ends</text>
 
   <rect x="546" y="10" width="264" height="150" rx="6" fill="#f2f0fc" stroke="#5a3696" stroke-dasharray="5,3"/>
-  <text x="558" y="29" font-size="11" font-weight="700" fill="#3a2d8f">Solver &amp; Proof Stack</text>
+  <text x="558" y="29" font-size="11" font-weight="700" fill="#3a2d8f">Solvers and proof tools</text>
 
   <rect x="546" y="174" width="264" height="146" rx="6" fill="#fef6e7" stroke="#ac6600" stroke-dasharray="5,3"/>
-  <text x="558" y="193" font-size="11" font-weight="700" fill="#7a4b00">Audited Unsafe Boundaries (3 only)</text>
+  <text x="558" y="193" font-size="11" font-weight="700" fill="#7a4b00">Audited Rust boundaries</text>
 
   <!-- Core boxes -->
   <rect x="28" y="48" width="96" height="34" rx="3" fill="#fff" stroke="#3366cc"/><text x="76" y="69" text-anchor="middle" font-size="11" font-weight="600">ir-core</text>
@@ -105,9 +88,9 @@
   <rect x="300" y="106" width="108" height="34" rx="3" fill="#fff" stroke="#3366cc"/><text x="354" y="127" text-anchor="middle" font-size="11" font-weight="600">ir-protocol</text>
   <rect x="424" y="106" width="90" height="34" rx="3" fill="#fff" stroke="#14866d"/><text x="469" y="127" text-anchor="middle" font-size="11" font-weight="600">ir-gdb-adapter</text>
 
-  <rect x="28" y="166" width="132" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="94" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-analysis (57.8k)</text>
-  <rect x="184" y="166" width="138" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="253" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-index (67.4k)</text>
-  <rect x="346" y="166" width="166" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="429" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-report (18.3k)</text>
+  <rect x="28" y="166" width="132" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="94" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-analysis</text>
+  <rect x="184" y="166" width="138" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="253" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-index</text>
+  <rect x="346" y="166" width="166" height="38" rx="3" fill="#e8f5ee" stroke="#14866d" stroke-width="1.3"/><text x="429" y="189" text-anchor="middle" font-size="11" font-weight="700">ir-report</text>
 
   <rect x="28" y="228" width="132" height="34" rx="3" fill="#fff" stroke="#3366cc"/><text x="94" y="249" text-anchor="middle" font-size="11" font-weight="600">ir-runtime</text>
   <rect x="184" y="228" width="138" height="34" rx="3" fill="#fff" stroke="#3366cc"/><text x="253" y="249" text-anchor="middle" font-size="11" font-weight="600">ir-workbench</text>
@@ -117,61 +100,51 @@
 
   <!-- Solver boxes -->
   <rect x="562" y="44" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="617" y="65" text-anchor="middle" font-size="11" font-weight="600">sat-types</text>
-  <rect x="684" y="44" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="739" y="65" text-anchor="middle" font-size="11" font-weight="600">sat-cdcl (11.6k)</text>
-  <rect x="562" y="88" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="617" y="109" text-anchor="middle" font-size="11" font-weight="600">sat-smt (14.7k)</text>
-  <rect x="684" y="88" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="739" y="109" text-anchor="middle" font-size="11" font-weight="600">ir-sat (41.6k)</text>
-  <text x="562" y="146" font-size="10" fill="#3a2d8f">Plus ir-lean (1.3k), sat-cli, sat-ipasir, sat-bench, sat-testkit</text>
+  <rect x="684" y="44" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="739" y="65" text-anchor="middle" font-size="11" font-weight="600">sat-cdcl</text>
+  <rect x="562" y="88" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="617" y="109" text-anchor="middle" font-size="11" font-weight="600">sat-smt</text>
+  <rect x="684" y="88" width="110" height="34" rx="3" fill="#fff" stroke="#5a3696"/><text x="739" y="109" text-anchor="middle" font-size="11" font-weight="600">ir-sat</text>
+  <text x="562" y="146" font-size="10" fill="#3a2d8f">Plus ir-lean, sat-cli, sat-ipasir, sat-bench, sat-testkit</text>
 
   <!-- Unsafe boxes -->
-  <rect x="562" y="208" width="232" height="29" rx="3" fill="#fff" stroke="#ac6600"/><text x="678" y="226" text-anchor="middle" font-size="10.5" font-weight="600">ir-cranelift (JIT/AOT invoke boundary)</text>
+  <rect x="562" y="208" width="232" height="29" rx="3" fill="#fff" stroke="#ac6600"/><text x="678" y="226" text-anchor="middle" font-size="10.5" font-weight="600">ir-cranelift (call generated code)</text>
   <rect x="562" y="244" width="232" height="29" rx="3" fill="#fff" stroke="#ac6600"/><text x="678" y="262" text-anchor="middle" font-size="10.5" font-weight="600">ir-linux-adapter (ptrace in sys.rs)</text>
   <rect x="562" y="280" width="232" height="29" rx="3" fill="#fff" stroke="#ac6600"/><text x="678" y="298" text-anchor="middle" font-size="10.5" font-weight="600">ir-mgba-adapter (C FFI + mgba_shim.c)</text>
 </svg>
-  <div class="diagram-caption"><strong>Figure 2.</strong> Enforced workspace boundaries. The query/report/index crates cannot depend (even transitively) on <code>ir-sat</code>, <code>sat-smt</code>, <code>sat-cdcl</code>, or <code>ir-cranelift</code>.</div>
+  <div class="diagram-caption">These boxes group crates by role. The CLI links both analysis and proof code. The policy below applies to individual dependency trees.</div>
 </div>
-
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>Enforced dependency rules (<code>check_workspace_policy.py</code>)</caption>
-  <thead><tr><th>Crate / closure</th><th>Restriction</th><th>Why it exists</th></tr></thead>
-  <tbody>
-    <tr><td><code>ir-protocol</code></td><td>Only <code>arch-common</code>, <code>ir-core</code></td><td>Minimal, stable wire contract for target adapters</td></tr>
-    <tr><td><code>ir-linux-adapter</code>, <code>ir-mgba-adapter</code>, <code>ir-gdb-adapter</code></td><td>Direct normal dep: <code>ir-protocol</code> only</td><td>Adapters cannot touch analysis, solvers, or CLI state</td></tr>
-    <tr><td>Query / index / report closure</td><td>Forbids <code>ir-sat</code>, <code>sat-smt</code>, <code>sat-cdcl</code>, <code>ir-cranelift</code></td><td>Reading/querying an index stays fast, pure, and solver-free</td></tr>
-    <tr><td><code>ir-image</code></td><td>Forbids <code>ir-index</code>, <code>ir-report</code>, <code>ir-sat</code>, <code>ir-cli</code>, <code>ir-workbench</code></td><td>Binary admission stays independent of analysis and policy</td></tr>
-    <tr><td><code>ir-sat</code></td><td>Forbids <code>ir-workbench</code></td><td>Prover primitives stay decoupled from workflow orchestration</td></tr>
-    <tr><td><code>ir-workbench</code></td><td>Forbids <code>ir-cli</code>, <code>ir-report</code></td><td>Proof/frame orchestration stays UI-independent</td></tr>
-  </tbody>
+<thead><tr><th>Crate</th><th>Normal dependencies constrained by <a href="../../tools/check_workspace_policy.py">workspace policy</a></th></tr></thead>
+<tbody>
+  <tr><td><code>ir-protocol</code></td><td>Only <code>arch-common</code> and <code>ir-core</code> as direct workspace dependencies.</td></tr>
+  <tr><td>The three adapters</td><td>Only <code>ir-protocol</code> directly. Their workspace dependency trees may also contain its two dependencies.</td></tr>
+  <tr><td><code>ir-index</code>, <code>ir-report</code></td><td>No <code>ir-sat</code>, <code>sat-smt</code>, <code>sat-cdcl</code> or <code>ir-cranelift</code>, even transitively.</td></tr>
+  <tr><td><code>ir-analysis</code></td><td>Does not pull in the x86 lifter. A caller supplies the architecture.</td></tr>
+  <tr><td><code>ir-image</code></td><td>Uses analysis types, but cannot pull in the index, report, SAT, CLI or workbench crates.</td></tr>
+  <tr><td><code>ir-sat</code>, <code>ir-workbench</code></td><td>SAT cannot depend on the workbench. The workbench cannot depend on the CLI or report crate.</td></tr>
+</tbody>
 </table>
 </div>
-
-<h2 id="unsafe">Unsafe-code boundary policy</h2>
-<p><code>Cargo.toml</code> sets <code>unsafe_code = "forbid"</code> workspace-wide. Only <strong>three</strong> crates are allowlisted in <code>AUDITED_CRATES</code>:</p>
-<ol>
-  <li><strong><code>ir-cranelift</code></strong> — isolates invoking JIT/AOT machine code generated from verified IR (<code>src/lib.rs</code>).</li>
-  <li><strong><code>ir-linux-adapter</code></strong> — isolates Linux <code>ptrace</code> and OS syscalls inside <code>src/sys.rs</code>.</li>
-  <li><strong><code>ir-mgba-adapter</code></strong> — isolates the C FFI bridge to mGBA inside <code>src/ffi.rs</code> and <code>c/mgba_shim.&#123;h,c&#125;</code>.</li>
-</ol>
-<p>Every other crate — including <code>ir-gdb-adapter</code>, <code>ir-index</code>, <code>ir-analysis</code>, <code>ir-sat</code>, and sibling <code>sat-smt</code> — forbids <code>unsafe</code> completely. <code>clippy::wildcard_enum_match_arm = "deny"</code> further ensures new enum variants (such as Round 63's <code>InstalledMode::CapturedTarget</code>) force explicit review at every consumer site.</p>
-
-<h2 id="determinism">Determinism rules in <code>whole/</code></h2>
-<p>Inside <code>crates/ir-index/src/whole/</code>, <code>check_workspace_policy.py</code> bans <code>HashMap</code>, <code>HashSet</code>, <code>Instant</code>, <code>SystemTime</code>, and atomic primitives except on two tight allowlists:</p>
+<h2 id="unsafe">Where unsafe Rust is allowed</h2>
+<p>The workspace forbids unsafe code by default. Three crates use a narrower policy. The checker limits unsafe Rust to <code>ir-cranelift/src/lib.rs</code> for generated code and callbacks, <code>ir-linux-adapter/src/sys.rs</code> for OS calls and <code>ir-mgba-adapter/src/ffi.rs</code> for the C bridge. The mGBA build also compiles a C shim. This policy does not cover every dependency or make executing a guest safe.</p>
+<h2 id="jit">What the Cranelift JIT compiles</h2>
+<p><code>ir-cranelift</code> consumes verified IR, not machine instructions. Compilation produces executable code. A run spends fuel on blocks and can suspend at a call for the host to dispatch. Lowering falls back to the interpreter for operations outside its native cases.</p>
 <ul>
-  <li><strong>Coordinator/cache/pool only:</strong> <code>catalog.rs</code>, <code>cache.rs</code>, <code>schedule.rs</code>.</li>
-  <li><strong>Timing &amp; refcount atomics only:</strong> <code>worklist.rs</code>, <code>planning.rs</code>, <code>analysis.rs</code>, <code>build.rs</code>, <code>publication.rs</code>, <code>memory.rs</code>.</li>
+<li><strong>Wide integers.</strong> Selected bitwise operations, addition, subtraction, shifts, comparisons and extracts work on 64-bit limbs through 256 bits. Wide multiplication, division and rotates do not all have native lowerings.</li>
+<li><strong>SIMD.</strong> Selected <code>LaneMap</code> operations on 8-, 16-, 32- and 64-bit lanes can use 128-bit host vectors. The 128-bit <code>ByteSelect</code> fast path uses a swizzle with out-of-range indices zeroed on eligible hosts. A guest YMM instruction need not become one native 256-bit instruction.</li>
+<li><strong>SSA.</strong> In call-free functions with all blocks reachable and fewer than 1,024 block-parameter limbs per block, the lowerer can keep up to 512 eligible limbs live across blocks. Callbacks still need materialized values. A separate limit of 65,535 visible parameter limbs leaves space for fuel.</li>
+<li><strong>Memory.</strong> <code>run_fast</code> can borrow up to four disjoint, nonwrapping <code>FastMemory</code> regions. Direct accesses require a supported width, a full in-range span, the required alignment and write permission for stores. Use callbacks for MMIO, watchpoints, logging or address translation. A failed fast-path guard sends the access to the host.</li>
+<li><strong>Floating point.</strong> The dedicated callback uses <code>ir_eval::pure::eval_pure</code>, including its software rounding and trap behavior. It does not substitute the host’s current floating-point settings.</li>
 </ul>
-<p>All semantic collections use ordered <code>BTreeMap</code>/<code>BTreeSet</code> keys, which is why parallel certification routinely confirms byte-identical archives across worker counts.</p>
-
-<h2 id="pin">Sibling <code>sat_solver</code> pin contract</h2>
-<p>Rather than vendoring solver code or depending on a network registry, <code>custom_ir</code> resolves its SMT backend via a local path dependency to <code>../sat_solver</code>. The exact commit SHA lives in <code>sat_solver.rev</code> (<code>654294b6df8c20b06e9b47a5ca0f4b84568e3b1e</code>), verified by <code>sh tools/check_solver_pin.sh</code> (which rejects dirty checkouts and mismatched HEADs). See <a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a> for solver internals.</p>
-
-      <div class="catlinks"><strong>Categories:</strong> Architecture | Safety | Policy | Determinism</div>
+<p>See <a href="../../crates/ir-cranelift/src/ops.rs">operation selection</a>, <a href="../../crates/ir-cranelift/src/lower.rs">SSA lowering</a> and <a href="../../crates/ir-cranelift/src/memory.rs">the region contract</a>.</p>
+<h2 id="determinism">Parallel indexing</h2>
+<p>The builder schedules call components after their callees and publishes records in stable order. Within <code>ir-index/src/whole/</code> the policy checker limits hash collections, clocks and atomics to named coordination and measurement code. Scheduling can change timings. If parallel workers exhaust the shared trampoline budget, the builder can fall back to a serial run.</p>
+<h2 id="pin">The solver checkout</h2>
+<p><code>sh tools/check_solver_pin.sh</code> checks both the revision and the working tree of <code>../sat_solver</code>. <code>--print</code> only prints the expected SHA. See the <a href="sat-solver.html">solver interface</a> and the <a href="readme-blueprint.html">build guide</a>.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

@@ -76,7 +76,7 @@ pub(super) fn retire(input: Option<&Path>, outputs: [Option<&Path>; 2]) -> Resul
     for dir in outputs.into_iter().flatten() {
         let result = (|| -> Result<()> {
             let key = directory_key(dir)?;
-            if input.as_ref() == Some(&key) { return Err("input and output proof directories must differ".into()); }
+            if input.as_ref() == Some(&key) { return Err("--callee-summary is an input; choose a different directory for --proof-dir or --export-summary".into()); }
             if seen.insert(key) { receipt::invalidate(dir)?; }
             Ok(())
         })();

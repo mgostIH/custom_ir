@@ -16,33 +16,83 @@ use crate::image_bytes::Options as ImageOptions;
 mod c_header;
 mod dwarf;
 
-pub(crate) const USAGE: &str = "Usage: custom-ir overlay init --output PATH (--pe|--elf|--real|--n64) IMAGE\n\
-  custom-ir overlay migrate --overlay PATH\n\
-  custom-ir overlay undo --overlay PATH [--revision N]\n\
-  custom-ir overlay set-fn --overlay PATH --entry PC[/ctxN] [--name NAME] [--comment TEXT]\n\
-      [--param REG=NAME]... [--param-type REG=TYPE]... [--frame-local OFFSET:WIDTH=NAME]...\n\
-      [--abi-local REG=NAME]... [--return-name NAME] [--return-type TYPE] [--return-enum ENUM]\n\
-      [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay delete-fn --overlay PATH --entry PC[/ctxN] [--revision N] [--dry-run]\n\
-  custom-ir overlay set-global --overlay PATH --addr HEX [--name NAME] [--type TYPE]\n\
-      [--comment TEXT] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay delete-global --overlay PATH --addr HEX [--revision N] [--dry-run]\n\
-  custom-ir overlay delete-struct --overlay PATH --name NAME [--revision N] [--dry-run]\n\
-  custom-ir overlay set-enum --overlay PATH --name NAME --width 8|16|32|64 [--bitflags]\n\
-      --member HEX=LABEL... [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay delete-enum --overlay PATH --name NAME [--revision N] [--dry-run]\n\
-  custom-ir overlay set-site-note --overlay PATH --entry PC[/ctxN] --pc PC[/ctxN] --comment TEXT\n\
-      [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay delete-site-note --overlay PATH --entry PC[/ctxN] --pc PC[/ctxN] [--revision N] [--dry-run]\n\
-  custom-ir overlay import-c --header PATH --overlay PATH [--abi win64|sysv|aapcs|o32] [--ptr-bits 64|32]\n\
-      [--image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay import-dwarf --elf PATH --overlay PATH [--base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay import-trace --trace FILE --overlay PATH [--index INDEX | --image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
-      [--base HEX] [--overlay-base HEX] [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-  custom-ir overlay search --overlay PATH [--pattern TEXT] [--provenance PROV] [--kind all|fn|global|struct|enum|site] [--limit N] [--format text|json]
-  custom-ir overlay apply-batch --batch FILE --overlay PATH [--image-sha1 SHA1 | (--pe|--elf|--real|--n64) IMAGE]\n\
-      [--revision N] [--conflict fail|skip|merge|replace] [--dry-run]\n\
-Overlay v2 data is presentation-only; hypotheses live in hypotheses.jsonl and never supply proof premises.";
+pub(crate) const USAGE: &str = r#"Usage: custom-ir overlay init --output PATH IMAGE
+       custom-ir overlay migrate --overlay PATH
+       custom-ir overlay undo --overlay PATH [--revision N]
+       custom-ir overlay search --overlay PATH [--pattern TEXT] [--provenance SOURCE]
+           [--kind all|fn|global|struct|enum|site] [--limit N] [--format text|json]
+
+Name functions and data, import types or record observations without changing
+the image, index or proof premises.
+Example: custom-ir overlay init --output work/overlay.json --elf app.elf
+
+  init     Create a new Overlay v2 file bound to the image and its placement.
+           Keep one overlay per directory: the journal and side files are shared.
+  migrate  Upgrade v1 in place and move embedded hypotheses to hypotheses.jsonl.
+           Back up v1 first: migration is not an undoable edit.
+  undo     Reverse the latest journaled change, including affected side files.
+           The revision advances. Undoing creation leaves an empty overlay.
+  search   Match field values by case-insensitive substring, not by address.
+           Default: all kinds and sources, no result limit, text output.
+           --limit counts fields. SOURCE: analyst, agent, imported, debug-info,
+           evaluated-constant, rtti or observed-hypothesis.
+
+Edits: custom-ir overlay COMMAND --overlay PATH [--revision N] [--dry-run]
+  set-fn --entry PC [--name NAME] [--comment TEXT]
+      [--param REG=NAME]... [--param-type REG=TYPE]... [--abi-local REG=NAME]...
+      [--frame-local OFFSET:WIDTH=NAME]... [--return-name NAME]
+      [--return-type TYPE] [--return-enum ENUM]
+  delete-fn --entry PC
+  set-global --addr HEX [--name NAME] [--type TYPE] [--comment TEXT]
+  delete-global --addr HEX
+  delete-struct --name NAME
+  set-enum --name NAME --width 8|16|32|64 [--bitflags] [--member HEX=LABEL]...
+  delete-enum --name NAME
+  set-site-note --entry PC --pc PC --comment TEXT
+  delete-site-note --entry PC --pc PC
+
+  PC is hex with optional /ctxN. --entry selects a function (default ctx0);
+  --pc selects a site (default: entry context). --addr is a hex data address.
+  Use --param and --param-type for argument labels and types. --abi-local names
+  a local by argument register. --frame-local uses a signed byte offset from
+  entry SP (decimal or 0x) and a positive bit width divisible by 8.
+  Return name, type and enum form one hint; replacing it clears omitted parts.
+  Enum values must fit --width bits. --bitflags marks a set of combinable flags.
+  delete-fn leaves site notes intact. delete-site-note also removes evaluated data.
+
+Imports and batches use the same edit syntax:
+  import-c --header FILE [--abi win64|sysv|aapcs|o32] [--ptr-bits 32|64]
+      [--image-sha1 HEX | IMAGE]
+  import-dwarf --elf FILE [--base HEX]
+  import-trace --trace FILE [--index INDEX | --image-sha1 HEX | IMAGE]
+      [--base HEX] [--overlay-base HEX]
+  apply-batch --batch FILE [--image-sha1 HEX | IMAGE]
+
+  IMAGE: --elf FILE | --pe FILE | --n64 ROM | --real [ROM|DIR] | --real --checkout DIR
+  --real takes a GBA ROM or matched ELF/ROM directory (default: configured checkout).
+  For init, import-c and apply-batch, --base HEX places a PIE or PE image
+  (defaults: 0x555555554000 for PIE, preferred base for PE). For a new overlay
+  supply image identity via an image, trace index or 40-digit --image-sha1.
+
+  import-c reads named structs and simple enums from UTF-8 C (1 MiB, no macro
+  expansion). --abi determines layout, inferred from IMAGE if given. Without
+  either, --ptr-bits defaults to 64 and long fields require an ABI.
+  import-dwarf reads struct, function and parameter hints from ELF (256 MiB).
+  --base sets the PIE relocation bias (x86-64 default: 0x555555554000).
+  import-trace saves non-null and register range observations in hypotheses.jsonl.
+  --base converts trace RVAs, not image placement. --overlay-base checks the
+  overlay bias. If the image or index cannot supply both, specify both (GBA:
+  --base 0x08000000 --overlay-base 0; PIE: use its load base for both).
+  apply-batch takes one JSON transaction (16 MiB, 1 to 4096 operations), e.g.
+  {"format_version":1,"ops":[{"op":"delete-global","key":"0x402000"}]}
+
+  --revision N requires the current decimal revision, not an undo destination.
+  --dry-run prints a JSON preview instead of committing. Otherwise edits update
+  the overlay and undo journal, plus hypotheses.jsonl or assumptions.jsonl as needed.
+  For set-*, imports and batches, --conflict fail|skip|merge|replace controls
+  conflicts: fail aborts, skip leaves conflicting items alone, merge fills
+  vacant properties, replace overwrites. Structs and enums are whole definitions.
+  Defaults: replace for set-*, merge for C and DWARF, fail for trace and batch."#;
 
 #[derive(Default)]
 pub(crate) struct Options {
@@ -125,11 +175,11 @@ fn parse_frame_local(text: &str) -> Result<AnchoredLocal, String> {
         .split_once(':')
         .ok_or_else(|| format!("--frame-local expects OFFSET:WIDTH=NAME, got {text:?}"))?;
     let entry_sp_offset: i64 = parse_signed_coord(off_s)
-        .ok_or_else(|| format!("invalid --frame-local offset {off_s:?}"))?;
+        .ok_or_else(|| format!("invalid --frame-local offset {off_s:?}; use a signed byte offset such as -16 or -0x10"))?;
     let width_bits: u16 = width_s
         .trim()
         .parse()
-        .map_err(|_| format!("invalid --frame-local width {width_s:?}"))?;
+        .map_err(|_| format!("invalid --frame-local width {width_s:?}; use a decimal bit count such as 32"))?;
     Ok(AnchoredLocal {
         body_id: None,
         anchor: LocalAnchor::Frame(FrameSlotAnchor {
@@ -164,12 +214,12 @@ fn read_existing_overlay(path: &Path, dry_run: bool) -> Result<Overlay, String> 
     } else {
         tx::read_consistent(path, None, None)?
     };
-    ov.ok_or_else(|| format!("{}: overlay does not exist", path.display()))
+    ov.ok_or_else(|| format!("{}: overlay does not exist; check --overlay or create it with custom-ir overlay init", path.display()))
 }
 
 fn parse_site_pc(entry: ir_analysis::Pc, raw: &str) -> Result<ir_analysis::Pc, String> {
     let mut selector = ir_index::overlay::PcSelector::parse(raw)
-        .ok_or_else(|| format!("invalid --pc {raw:?}"))?;
+        .ok_or_else(|| format!("invalid --pc {raw:?}; expected a hexadecimal site PC with optional /ctxN"))?;
     if selector.context.is_none() {
         selector.context = Some(entry.0);
     }
@@ -329,19 +379,21 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "migrate" => {
             let path = PathBuf::from(path.ok_or("overlay migrate requires --overlay")?);
             let (hyp_count, rev) = tx::migrate_v1_to_v2(&path)?;
-            writeln!(out, "migrated {} to Overlay v{} ({} hypothesis record(s), revision {})",
+            writeln!(out, "{} is now Overlay v{} ({} hypothesis record(s) migrated, revision {})",
                 path.display(), ir_index::overlay::OVERLAY_VERSION, hyp_count, rev.get())
                 .map_err(|e| e.to_string())
         }
         "undo" => {
             let path = PathBuf::from(path.ok_or("overlay undo requires --overlay")?);
             let next = tx::undo(&path, expected_rev)?;
-            writeln!(out, "undone to revision {}", next.get()).map_err(|e| e.to_string())
+            writeln!(out, "undid the latest edit (new revision {})", next.get()).map_err(|e| e.to_string())
         }
         "init" => {
             let output = PathBuf::from(output.ok_or("overlay init requires --output")?);
-            let image = image.load()?.ok_or("overlay init requires a guest image")?;
-            if Overlay::read_optional(&output)?.is_some() { return Err("overlay already exists".into()); }
+            let image = image.load()?.ok_or("overlay init requires --elf, --pe, --real or --n64")?;
+            if Overlay::read_optional(&output)?.is_some() {
+                return Err(format!("{}: overlay already exists; edit it with --overlay or choose a new --output path", output.display()));
+            }
             let res = tx::commit(
                 &output,
                 image.digest(),
@@ -356,7 +408,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "set-fn" => {
             let path = PathBuf::from(path.ok_or("overlay set-fn requires --overlay")?);
             let entry_raw = entry_arg.ok_or("overlay set-fn requires --entry")?;
-            let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
+            let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}; expected a hexadecimal PC with optional /ctxN"))?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let mut param_map = BTreeMap::new();
@@ -405,7 +457,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "delete-fn" => {
             let path = PathBuf::from(path.ok_or("overlay delete-fn requires --overlay")?);
             let entry_raw = entry_arg.ok_or("overlay delete-fn requires --entry")?;
-            let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
+            let pc = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}; expected a hexadecimal PC with optional /ctxN"))?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteFunction { key: pc_key(pc).to_string() };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
@@ -418,7 +470,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "set-global" => {
             let path = PathBuf::from(path.ok_or("overlay set-global requires --overlay")?);
             let addr_raw = addr_arg.ok_or("overlay set-global requires --addr")?;
-            let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}"))?;
+            let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}; expected a hexadecimal data address"))?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
             let op = EditOp::SetGlobal {
@@ -437,7 +489,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "delete-global" => {
             let path = PathBuf::from(path.ok_or("overlay delete-global requires --overlay")?);
             let addr_raw = addr_arg.ok_or("overlay delete-global requires --addr")?;
-            let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}"))?;
+            let addr = parse_address(&addr_raw).ok_or_else(|| format!("invalid --addr {addr_raw:?}; expected a hexadecimal data address"))?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let op = EditOp::DeleteGlobal { key: format!("{addr:#x}") };
             let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
@@ -470,7 +522,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let mut map = BTreeMap::new();
             for kv in members {
                 let (k, v) = parse_kv(&kv, "--member")?;
-                let val = parse_address(&k).ok_or_else(|| format!("invalid enum member value {k:?}"))?;
+                let val = parse_address(&k).ok_or_else(|| format!("invalid --member value {k:?}; expected HEX=LABEL"))?;
                 if map.insert(val, Stamped::new(v, OverlayProvenance::Analyst)).is_some() {
                     return Err(format!("duplicate enum member key {val:#x} ({k:?})"));
                 }
@@ -502,7 +554,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let entry_raw = entry_arg.ok_or("overlay set-site-note requires --entry")?;
             let pc_raw = pc_arg.ok_or("overlay set-site-note requires --pc")?;
             let comment = comment_arg.ok_or("overlay set-site-note requires --comment")?;
-            let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
+            let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}; expected a hexadecimal PC with optional /ctxN"))?;
             let source = parse_site_pc(entry, &pc_raw)?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
@@ -523,7 +575,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let path = PathBuf::from(path.ok_or("overlay delete-site-note requires --overlay")?);
             let entry_raw = entry_arg.ok_or("overlay delete-site-note requires --entry")?;
             let pc_raw = pc_arg.ok_or("overlay delete-site-note requires --pc")?;
-            let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}"))?;
+            let entry = parse_pc(&entry_raw).ok_or_else(|| format!("invalid --entry {entry_raw:?}; expected a hexadecimal PC with optional /ctxN"))?;
             let source = parse_site_pc(entry, &pc_raw)?;
             let existing = read_existing_overlay(&path, dry_run)?;
             let key = site_key(entry, source).to_string();
@@ -548,7 +600,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let overlay = update_recovered(&path, sha1.as_deref().or(header.map(|h| h.semantic_contract.sha1.as_str())).or(image.as_ref().map(|image| image.digest())), dry_run)?;
             let inferred = header.and_then(crate::trace_audit::index_base).or(image.as_ref().map(crate::trace_audit::image_base));
             if let (Some(a), Some(b)) = (explicit, inferred) && a != b {
-                return Err(format!("--base {a:#x} disagrees with index image base {b:#x}"));
+                return Err(format!("--base {a:#x} disagrees with the inferred trace base {b:#x}; check the image or index and omit --base to use its value"));
             }
             let overlay_base = overlay_base.as_deref().map(|text| ir_index::overlay::parse_address(text)
                 .ok_or("--overlay-base requires a hexadecimal address")).transpose()?;
@@ -562,7 +614,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let trace_base = inferred.or(explicit)
                 .ok_or("overlay import-trace requires --index, a guest image or --base for RVA normalization")?;
             if bound_placement.is_none() && placement != trace_base && overlay_base != Some(0) {
-                return Err(format!("trace --base {trace_base:#x} conflicts with overlay image_base {placement:#x}"));
+                return Err(format!("trace --base {trace_base:#x} conflicts with --overlay-base {placement:#x}; use the same placement or zero overlay bias for a cartridge"));
             }
             overlay.check_base(Some(placement))?;
             let trace = ir_index::trace::Trace::load(&source, &overlay.image_sha1, trace_base)?;
@@ -602,7 +654,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             if explicit.zip(inferred).is_some_and(|(a, b)| a != b) { return Err("--abi conflicts with guest image".into()); }
             let layout = explicit.or(inferred);
             if layout.zip(ptr_bytes).is_some_and(|(abi, ptr)| abi.ptr() != ptr) {
-                return Err("--ptr-bits conflicts with target ABI".into());
+                return Err("--ptr-bits conflicts with target ABI; omit --ptr-bits to use the ABI's pointer width".into());
             }
             let ptr_bytes = ptr_bytes.or(layout.map(Abi::ptr)).unwrap_or(8);
             let digest = image.as_ref().map(|image| image.digest()).or(sha1.as_deref());
@@ -659,7 +711,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 return Err(format!("{}: unsupported batch format_version {v}; expected 1", batch_file.display()));
             }
             if batch.ops.is_empty() {
-                return Err(format!("{}: batch ops array is empty", batch_file.display()));
+                return Err(format!("{}: batch ops array is empty; provide at least one operation", batch_file.display()));
             }
             if batch.ops.len() > MAX_BATCH_OPS {
                 return Err(format!("{}: batch exceeds {MAX_BATCH_OPS} ops", batch_file.display()));

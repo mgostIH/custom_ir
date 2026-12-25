@@ -8,73 +8,117 @@ use super::demo::Style;
 use super::load::{DEFAULT_LIFT_BUDGET, ElfEntry};
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]\n\
-       custom-ir verify --demo NAME [--real [DIR]] [--mutant] [--inductive [--invariant STYLE]] [--houdini] [--entry-range rN=LO:HI] [OPTIONS]\n\
-\n\
-Choose one source:\n\
-  --guest-ir GUEST.ir                      already lifted mnemonic IR\n\
-  --elf GAME.elf --rom GAME.gba (--symbol NAME | --entry ADDRESS) [--mode arm|thumb]\n\
-                                           independently checked ELF/ROM pair\n\
-  --elf FILE (--symbol NAME | --entry ADDR) x86-64 ELF64 target (supports --export-summary, --assume-default-mxcsr)\n\
-  --pe FILE (--symbol NAME | --entry ADDR) Win64 PE32+ receipt target\n\
-  --n64 FILE --entry ADDRESS               N64 O32 ROM receipt target\n\
-  --rom GAME.gba --entry ADDRESS --mode arm|thumb\n\
-                                           raw GBA ROM, absolute Game Pak address\n\
-  --fixture                                built-in Thumb adds r0,#1; bx lr\n\
-  --demo NAME                              GetCameraCoords, SetCameraCoords,\n\
-                                           CalculateChecksum, GetBackgroundEventAtPosition,\n\
-                                           __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect\n\
-\n\
-Options:\n\
-  --format text|json                       versioned machine-readable evidence; text is the default\n\
-  --require exact-total|exact-total-conditional\n\
-                                           exact-total exits 2 unless unconditional (Closed) total equivalence;\n\
-                                           exact-total-conditional also accepts Conditional total proofs\n\
-  --scaffold-contract                      print editable AAPCS, SysV, Win64 (--pe), or O32 (--n64) starter JSON (no proof)\n\
-                                           --real [DIR] --symbol NAME, --elf/--pe/--n64 entry, or --demo\n\
-  --sat (default)                          exact sat-smt proof under the explicit interface\n\
-  --force-original                         force original callee bodies (disable elimination; baseline A)\n\
-  --assume-default-mxcsr                   ELF/PE only: conditional on masked exceptions, DAZ/FTZ off at each modeled SSE operation\n\
-                                           (conservatively stamps proofs Conditional; rejected by --require exact-total)\n\
-  --max-blocks N --max-states N --max-gates N --max-ticks N --max-bytes N\n\
-                                           (--max-bytes also bounds a contract's region bytes\n\
-                                           for every check, default 65536)\n\
-  --proof-dir DIR                          publish a checked v5 proof DAG, with bounded DRAT checking\n\
-  --inductive                              demo loop proof from built-in invariants at cut points\n\
-                                           (division helpers) instead of unrolling\n\
-  --invariant quotient|multiplicative      real division helpers' quotient-bit invariant: division-free\n\
-                                           q*d + r = n (default for real __udivsi3/__divsi3 without --houdini)\n\
-                                           or udiv/urem of the processed bits\n\
-  --houdini                                synthesize loop invariant clauses from concrete runs and keep\n\
-                                           the inductive ones: at the contract's annotated cut points\n\
-                                           (with --demo --inductive: the built-in loops' core relation,\n\
-                                           for the real helpers phase 3's in --invariant's style),\n\
-                                           otherwise at every loop header\n\
-  --trace-obligations                      print the 10 slowest inductive obligation queries\n\
-  --entry-range rN=LO:HI                   narrow a demo's entry register rN (0..=12) to LO..HI\n\
-  --extra-results                          division helpers: also prove (and export) the further result\n\
-                                           register this image's helper defines exactly (real __udivsi3 /\n\
-                                           __divsi3: r2, the quotient's magnitude; the fixture's: r1, the\n\
-                                           remainder's magnitude)\n\
-  --fuzz                                   seeded differential testing (not proof)\n\
-  --seed N --cases N                       default seed 0x5eedcafe, 10000 cases\n\
-  --callee-summary DIR                     reopen and admit v5 callee proofs against the live image\n\
-  --axioms FILE.json                       bind typed Axiom/ConditionalDispatch premises to call sites\n\
-                                           (stamps proof strictly Conditional with premise_ids)\n\
-  --export-summary DIR                     publish a v5 receipt DAG, or an empirical-only fuzz report\n\
-  --guarded-return rOUT:rIN:MIN            export a proved bound: on normal exit, rOUT < entry(rIN)\n\
-                                           under entry(rIN) >= MIN. Supply a true (1) spec, matching\n\
-                                           unsigned domain and register result observation.\n\
-  --counterexample FILE                    save a mismatch as replayable JSON\n\
-  --replay FILE                            run that concrete case, not a proof\n\
-  --block-budget N                         differential/replay fuel (default 8192)\n\
-  --lift-budget N                          maximum decoded windows (default 4096)\n\
-  --assume-aligned-loads                   GBA view requiring naturally aligned dynamic loads\n\
-  --real [DIR]                             use the matched cartridge ELF and ROM (default: configured checkout)\n\
-  --checkout DIR                           alternate spelling of the directory with --real\n\
-  --help                                   show usage and interface JSON format\n\
-\n\
-Real checksum example: --demo CalculateChecksum --real --fuzz";
+Check a guest function against an IR spec on the inputs and observations in a contract.
+Usage: custom-ir verify SOURCE --spec SPEC.ir --contract INTERFACE.json [OPTIONS]
+       custom-ir verify --demo NAME [--real [DIR]] [OPTIONS]
+       custom-ir verify --scaffold-contract TARGET
+
+Example: custom-ir verify --demo GetCameraCoords --require exact-total
+
+Choose one SOURCE. --spec supplies the reference function; --contract maps
+inputs, exits and observations (JSON example below). IR and JSON files: 16 MiB each.
+  --guest-ir GUEST.ir                      Already lifted IR, no lift options
+  --elf FILE SELECTOR                      x86-64 SysV ELF
+  --pe FILE SELECTOR                       x86-64 Win64 PE
+  --n64 FILE --entry ADDR                  N64 O32 ROM
+  --elf FILE --rom GAME.gba SELECTOR [--mode arm|thumb]   Matched GBA ELF/ROM
+  --rom GAME.gba --entry ADDR --mode arm|thumb            Raw GBA ROM
+  --fixture                                Built-in Thumb adds r0,#1; bx lr
+SELECTOR is --symbol NAME or --entry ADDR (decimal or 0x address, optional
+/ctxN). For GBA use a Game Pak address; --mode must agree with any Thumb tag.
+
+--scaffold-contract prints editable starter JSON, not a proof. Use a machine
+source above except raw ROM, --real [DIR] --symbol NAME, or --demo NAME
+[--real [DIR]]. Omit --spec, --contract and checking options.
+
+Results:
+  --format text|json   Text by default; JSON includes verdict, termination and evidence.
+  Exit 0 includes total and partial proofs, Conditional proofs, passing tests
+  and replay matches. Exit 1 means a concrete mismatch. Exit 2 means error,
+  inconclusive, failed invariant or an unmet proof requirement.
+  --require exact-total              Accept only Closed total proofs.
+  --require exact-total-conditional  Also accept total proofs under premises.
+  Both change only an otherwise successful exit to 2, not reports or file writes.
+
+Choose one check:
+  --sat (default)       Prove the contract exactly. Partial means matching
+                        observations on completion, not guaranteed termination.
+  --fuzz                Test sampled inputs, not a proof. Set --seed N (0x5eedcafe)
+                        and --cases N (10000) to control the sample.
+  --replay FILE         Run one saved witness against the current guest and
+                        spec, not the saved outputs. Match the input layout,
+                        load view and any call bindings. Not a proof.
+  --counterexample FILE Save a concrete mismatch, replacing FILE. For --sat
+                        or --fuzz only. Replay this file or the witness object
+                        from a JSON report, not the entire report.
+  --block-budget N      Interpreter block budget for fuzz/replay (8192).
+Example mismatch (exit 1), then replay:
+  custom-ir verify --demo GetCameraCoords --mutant --counterexample mismatch.json
+  custom-ir verify --demo GetCameraCoords --mutant --replay mismatch.json
+
+Limits (positive counts, defaults in parentheses):
+  --lift-budget N       Decoded windows when lifting (4096).
+  --max-bytes N         Total bytes in contract regions for any check (65536).
+  Exact checks: --max-blocks N block visits per path (512), --max-states N
+  states per side (4096), --max-gates N gates (1000000), --max-ticks N
+  deterministic solver work units (1000000000). Induction checks segments.
+
+Assumptions and exact proof options:
+  --assume-aligned-loads GBA: assume natural alignment for specialized dynamic
+                        word/halfword loads. Not for machine returns, entry_sp
+                        or proof packages. The search demo switches from one
+                        odd-address case to aligned tables of 0 to 3 rows.
+  --assume-default-mxcsr x86-64 ELF/PE: assume masked SSE exceptions, DAZ/FTZ
+                        off and reserved bits clear. Rounding mode and sticky
+                        flags remain dynamic. Proofs are Conditional.
+  --axioms FILE.json    x86-64 ELF, --sat or --replay. Bind pure, entropy or
+                        conditional dispatch premises to calls using axioms
+                        and sites or a matching runtime proposal (4 MiB).
+                        Conditional only. No proof export, --houdini or
+                        --force-original. Abstract countermodels are not replays.
+  --houdini             Infer and check loop clauses at contract cut points
+                        or, if absent, loop headers. With --inductive, start
+                        from the demo's core relations. No --callee-summary.
+  --trace-obligations   Show inductive queries (10 slowest in text, all in
+                        JSON). Not for --houdini or the axiom solver.
+
+Receipts and outputs:
+  --proof-dir DIR       Request checked v5 proofs with DRAT checking (--sat).
+  --export-summary DIR  Publish a v5 receipt DAG (--sat) or an empirical sample
+                        only (--fuzz). Use a non-mutant --real demo, paired GBA
+                        --symbol, x86-64 ELF/PE or N64 entry.
+  Use fresh output directories. Both options invalidate any old proof manifest
+  before reading inputs, even if the run fails. Keep --callee-summary separate.
+  --callee-summary DIR  Recheck v5 receipts against the live image for calls.
+                        Use paired GBA --symbol, x86-64 ELF/PE, N64 or a
+                        --real demo without --inductive.
+  --force-original      Disable callee elimination (--sat, not --houdini).
+  --guarded-return rOUT:rIN:MIN
+                        With --sat --export-summary on x86-64 ELF or paired
+                        GBA --symbol, replace output equality with unsigned
+                        exit(rOUT) < entry(rIN). Use numeric register IDs,
+                        entry rIN in MIN..max (MIN > 0), only rOUT mapped to
+                        return 0 and a spec returning literal 1 at that width.
+
+Demos supply guest, spec and contract. Choose --demo NAME:
+  GetCameraCoords, SetCameraCoords, CalculateChecksum, GetBackgroundEventAtPosition,
+  __divsi3, __udivsi3, __modsi3, SanitizeItemId, GetItemHoldEffect
+  --real [DIR]          Use a matched checkout ELF/ROM instead of the fixture.
+                        Omit DIR for the configured checkout or use --real --checkout DIR.
+  --mutant              Use an intentionally wrong spec where available.
+  --entry-range rN=LO:HI Narrow one ranged r0..r12 to unsigned inclusive bounds.
+  --extra-results       Also observe the division helper's extra register
+                        (fixture r1, real __udivsi3/__divsi3 r2). No --mutant.
+  --inductive           Prove division helper loops with built-in annotations (--sat).
+  --invariant quotient|multiplicative
+                        With --inductive, use udiv/urem or q*d+r=n. The latter
+                        is only for real __udivsi3/__divsi3 and is their default
+                        without --houdini; otherwise quotient is the default.
+                        An explicit style with --houdini requires --real.
+
+Aliases: --guest for --guest-ir, --spec-ir for --spec, --address for --entry,
+--exact for --sat, --differential for --fuzz, --cex for --counterexample.
+--help shows this usage and the interface JSON format.";
 
 pub(super) enum StackEntry<'a> { Symbol(&'a str), Pc(u64) }
 
@@ -303,8 +347,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
         // A composed replay checks the composition's obligations with the proof's limits.
         let limits_only = callee_summary.is_some() && proof_dir.is_none();
         if engine.is_some() || fuzz_only || (exact_only && !limits_only) || force_original || counterexample.is_some() {
-            return Err("--replay cannot be combined with solver/testing options, --force-original, or --counterexample \
-                (with --callee-summary it accepts the --max-* limits of its obligations)".into());
+            return Err("--replay runs a saved witness; omit --sat, --fuzz, --seed, --cases, --proof-dir, --force-original, --counterexample and solver limits. Use --block-budget for replay fuel or --max-bytes for contract regions".into());
         }
         Check::Replay { file, block_budget: diff.block_budget, limits: exact }
     } else {
@@ -320,7 +363,7 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
                 Check::Exact { limits: ExactLimits { drat: proof_dir.is_some(), ..exact }, proof_dir }
             }
             Engine::Fuzz => {
-                if exact_only || force_original { return Err("--proof-dir, --force-original, and --max-* require --sat".into()); }
+                if exact_only || force_original { return Err("--fuzz does not use --proof-dir, --force-original or solver limits; use --block-budget for execution and --max-bytes for contract regions".into()); }
                 Check::Differential(diff)
             }
         }
@@ -334,10 +377,10 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
     }
     let stack_elf = matches!(input, Input::Files { guest: Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. }, .. });
     if stack_elf && aligned {
-        return Err("ELF/PE/N64 verification does not accept --assume-aligned-loads".into());
+        return Err("--assume-aligned-loads applies to GBA lifts, not x86-64 ELF, PE or N64".into());
     }
     if export_summary.is_some() {
-        if aligned { return Err("--export-summary requires the lossless lift".into()); }
+        if aligned { return Err("--export-summary requires the lossless GBA lift; omit --assume-aligned-loads".into()); }
         if !matches!(input,Input::Demo { real:Some(_),mutant:false,.. } | Input::Files { guest:Guest::Elf { entry:ElfEntry::Symbol(_),.. } | Guest::StackElf { .. } | Guest::Pe { .. } | Guest::N64 { .. },.. }) || matches!(check, Check::Replay { .. }) {
             return Err("--export-summary requires a real demo, paired GBA ELF symbol, x86-64 ELF entry, PE entry, or N64 entry and a new verification run".into());
         }
@@ -356,14 +399,14 @@ pub(super) fn parse<T: AsRef<str>>(args: &[T]) -> Result<Option<Options<'_>>, St
             Input::Files { guest: Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture, .. } => false,
         };
         if !supported || houdini || aligned {
-            return Err("--callee-summary needs a lossless real ELF symbol or entry".into());
+            return Err("--callee-summary requires a paired GBA --symbol, x86-64 ELF/PE, N64 or a --real demo without --inductive; omit --houdini and --assume-aligned-loads".into());
         }
     }
     if axioms.is_some() && !matches!(check, Check::Exact { .. } | Check::Replay { .. }) {
         return Err("--axioms requires --sat or --replay".into());
     }
     if axioms.is_some() && (houdini || export_summary.is_some() || proof_dir.is_some()) {
-        return Err("--axioms yields Conditional verification verdicts and cannot export Closed receipts".into());
+        return Err("--axioms produces Conditional proofs; omit --houdini, --export-summary and --proof-dir".into());
     }
     let mxcsr = seen.contains("--assume-default-mxcsr");
     if mxcsr && !matches!(input, Input::Files { guest: Guest::StackElf { .. } | Guest::Pe { .. }, .. }) {

@@ -112,16 +112,16 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
     if let Some(value) = &value { selector(value)?; }
     let request = why::Request { kind: why::Kind::parse(&kind).map_err(invalid)?,
         site: site.as_deref(), value: value.as_deref(), verify };
-    if verify && trace.is_none() { return Err(invalid("verify requires a startup trace")); }
-    if synthesize && request.value.is_none() { return Err(invalid("synthesis requires SMT bounds")); }
+    if verify && trace.is_none() { return Err(invalid("verify requires --trace FILE at MCP startup")); }
+    if synthesize && request.value.is_none() { return Err(invalid("synthesize requires SMT bounds; set kind to smt_proof and supply site and value")); }
     request.validate().map_err(invalid)?;
     if target.is_none() && !(matches!(request.kind, why::Kind::IndirectSite)
         && request.site.and_then(why::pc_selector).is_some()) {
-        return Err(invalid("a function selector is required except for an indirect site PC"));
+        return Err(invalid("supply target or selector; only indirect_site with site set to 0xPC[/ctxN] can omit the function"));
     }
     let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
     let result = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
-        active.as_mut().ok_or_else(|| "indirect-site requires a startup index".to_owned())
+        active.as_mut().ok_or_else(|| "indirect_site requires --index FILE at MCP startup".to_owned())
             .and_then(|active| active.with_bound_session(|session| {
                 let report = why::indirect::report(session, target.as_deref(),
                     request.site.expect("validated site"), trace.map(|t| t.trace), verify)?;

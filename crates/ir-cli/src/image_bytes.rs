@@ -10,11 +10,30 @@ pub(crate) const DEFAULT_LENGTH: usize = 64;
 pub(crate) const MAX_LENGTH: usize = 4096;
 const IMAGE_CONFLICT: &str = "--pe, --elf, --real and --n64 are mutually exclusive";
 pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
-pub(crate) const USAGE: &str = "Usage: custom-ir read-bytes ((--pe|--elf|--n64) PATH | --real [PATH]) --address ADDR \
-[--length N] [--words u64|u32] [--patch FILE.json] [--format text|json] [--base HEX]\n\
-Read initial guest image bytes (default 64, maximum 4096). --real accepts a cartridge ROM or a matched image directory.\n\
---real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).\n\
---words u64|u32 decodes complete aligned-to-start words in target endianness (trailing partial bytes remain explicit).";
+pub(crate) const USAGE: &str = "\
+Read initial image bytes at a guest address, with hex and text previews.
+Usage: custom-ir read-bytes IMAGE --address HEX [--length N] [--words u32|u64]
+       [--base HEX] [--patch FILE] [--format text|json]
+Example: custom-ir read-bytes --elf crates/ir-cli/tests/fixtures/link/host.elf --address 0x555555555040 --length 16
+
+Choose one IMAGE
+  --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.
+  --base HEX               Set its 4 KiB-aligned load address. Defaults: 0x555555554000
+                           for position-independent ELF, preferred base for PE.
+                           Fixed ELF cannot move. Moving PE requires DIR64 relocations.
+  --real [PATH]            GBA ROM at 0x08000000 or a matched cartridge ELF/ROM directory.
+                           Omit PATH for the configured checkout or use --real --checkout DIR.
+  --n64 PATH               Read the normalized boot payload, not the entire ROM.
+
+  --address HEX            Loaded guest address, not a file offset. The 0x prefix is optional.
+  --length N               Decimal byte count, 1 to 4096 (default 64). Stay in one section.
+  --words u32|u64          Also decode 4- or 8-byte words starting at --address, in target
+                           byte order. Trailing bytes stay separate. Values are not proven pointers.
+  --patch FILE             Apply a matching patch_set v1 JSON in memory. Leaves the image intact.
+  --format text|json       Print a text preview (default) or one JSON object.
+  -h, --help               Show this help.
+
+The loader may relocate bytes or supply synthetic import addresses. This is not live memory.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,7 +47,7 @@ impl WordFormat {
         match text {
             "u32" => Ok(Self::U32),
             "u64" => Ok(Self::U64),
-            _ => Err("--words expects u64 or u32".into()),
+            _ => Err(format!("invalid --words value {text:?}; use u32 for 4-byte words or u64 for 8-byte words")),
         }
     }
 
@@ -91,7 +110,7 @@ impl RealPath {
 
 pub(super) fn real_dir<P: AsRef<Path>>(direct: Option<P>, checkout: Option<P>) -> Result<Option<P>, String> {
     if let (Some(a), Some(b)) = (&direct, &checkout) && a.as_ref() != b.as_ref() {
-        return Err("conflicting image directories for --real DIR and --checkout DIR".into());
+        return Err("conflicting image directories for --real DIR and --checkout DIR; specify one directory with --real DIR".into());
     }
     Ok(direct.or(checkout))
 }
@@ -208,7 +227,7 @@ impl Options {
         let path = Path::new(&path_text);
         let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
         if matches!(kind, Kind::Checkout) && !meta.is_dir() {
-            return Err(format!("{}: expected a matched cartridge directory", path.display()));
+            return Err(format!("{}: expected a matched cartridge directory containing both the ELF and ROM", path.display()));
         }
         if !meta.is_file() && !(matches!(kind, Kind::Real | Kind::Checkout) && meta.is_dir()) {
             return Err(format!("{}: expected a guest image file", path.display()));
@@ -227,7 +246,7 @@ impl Options {
             }
             Kind::Real | Kind::Checkout => {
                 let (rom, symbols) = if meta.is_dir() {
-                    let images = gba_image::read_images(path)?.ok_or("guest image directory lacks its cartridge ELF or ROM")?;
+                    let images = gba_image::read_images(path)?.ok_or_else(|| format!("{}: missing GBA cartridge ELF or ROM; select a directory containing the matched pair", path.display()))?;
                     (images.rom, Some(images.elf))
                 } else {
                     (ir_core::io::read_file(path, gba_image::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?, None)
@@ -300,9 +319,9 @@ impl Image {
     pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {
         check_length(length)?;
         let address = address.get();
-        let (address, span) = self.locate(address).ok_or_else(|| format!("address {address:#x} is not mapped in the guest image"))?;
+        let (address, span) = self.locate(address).ok_or_else(|| format!("address {address:#x} is not mapped in the guest image; check the load base and use a guest address, not a file offset"))?;
         if length > span.bytes.len() {
-            return Err(format!("range at {address:#x} of {length} bytes crosses section {:?} ending at {:#x}", span.name, span.end));
+            return Err(format!("range at {address:#x} of {length} bytes crosses section {:?} ending at {:#x}; read at most {} bytes from this address", span.name, span.end, span.bytes.len()));
         }
         Ok(self.preview(address, span, length))
     }
@@ -310,9 +329,9 @@ impl Image {
     pub(crate) fn read_words(&self, address: GuestDataAddr, length: usize, format: WordFormat) -> Result<WordsPreview, String> {
         check_length(length)?;
         let addr = address.get();
-        let (addr, span) = self.locate(addr).ok_or_else(|| format!("address {addr:#x} is not mapped in the guest image"))?;
+        let (addr, span) = self.locate(addr).ok_or_else(|| format!("address {addr:#x} is not mapped in the guest image; check the load base and use a guest address, not a file offset"))?;
         if length > span.bytes.len() {
-            return Err(format!("range at {addr:#x} of {length} bytes crosses section {:?} ending at {:#x}", span.name, span.end));
+            return Err(format!("range at {addr:#x} of {length} bytes crosses section {:?} ending at {:#x}; read at most {} bytes from this address", span.name, span.end, span.bytes.len()));
         }
         let bytes = &span.bytes[..length];
         let preview = self.preview(addr, span, length);
@@ -404,7 +423,7 @@ pub(crate) fn parse_address(text: &str) -> Option<u64> {
 }
 
 pub(crate) fn check_length(length: usize) -> Result<(), String> {
-    if !(1..=MAX_LENGTH).contains(&length) { return Err(format!("length must be in 1..={MAX_LENGTH} bytes")); }
+    if !(1..=MAX_LENGTH).contains(&length) { return Err(format!("length must be in 1..={MAX_LENGTH} bytes; requested {length}")); }
     Ok(())
 }
 
@@ -430,7 +449,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
             _ => return Err(format!("unknown or repeated {flag}\n{USAGE}")),
         }
     }
-    let address = address.ok_or("read-bytes requires --address ADDR")?;
+    let address = address.ok_or("read-bytes requires --address HEX; use the loaded guest address, not a file offset")?;
     let length = length.unwrap_or(DEFAULT_LENGTH);
     check_length(length)?;
     let base_image = options.load()?.ok_or("read-bytes requires --pe, --elf, --real or --n64")?;

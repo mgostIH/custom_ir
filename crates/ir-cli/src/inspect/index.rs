@@ -140,7 +140,7 @@ fn read_index(path: &Path, jobs: usize) -> Result<Index, String> {
 fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, u64), imports: &[ImportRef], jobs: usize) -> Result<Linking, String> {
     if links.is_empty() { return Ok(Linking::default()); }
     if extent.1 > WINDOWS || extent.0 >= extent.1 {
-        return Err("linking applies to ELF and PE images below the address windows linked libraries take".into());
+        return Err(format!("cannot link this image: --link requires an ELF or PE address range below {WINDOWS:#x}, where library mappings begin"));
     }
     let (sha1, isa, abi) = (&semantic.sha1, semantic.isa.as_str(), semantic.abi.as_str());
     let assumptions = semantic.assumptions;
@@ -185,7 +185,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
         let (start, end) = table.image;
         let window = WINDOWS + libraries.len() as u64 * WINDOW;
         if end > WINDOWS || end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
-            return Err(format!("{what}: no address window fits the library"));
+            return Err(format!("{what}: no address window fits the library; each of {MAX_WINDOWS} slots holds up to 64 GiB and the original image must end at or below {WINDOWS:#x}"));
         }
         let library = LinkedLibrary {
             name: name.clone(), sha1: header.sha1.clone(), exports_sha256: table.fingerprint()?,
@@ -205,7 +205,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
             // Windows this tool assigns: one per library, each its own slot.
             let slot = nested.placement.window.checked_sub(WINDOWS).filter(|offset| offset % WINDOW == 0).map(|offset| offset / WINDOW);
             if size > WINDOW || slot.is_none_or(|slot| slot >= MAX_WINDOWS) {
-                return Err(format!("linked library {name}: its own library {} has a window this tool does not assign", nested.name));
+                return Err(format!("linked library {name}: dependency {} uses an incompatible address window; rebuild the linked indexes together", nested.name));
             }
             // A shared image gets one window only if both paths import its
             // same exports at the same source addresses. The old destination
@@ -230,7 +230,7 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
                 None => {
                     let slot = libraries.len() + extra.len();
                     let window = WINDOWS + slot as u64 * WINDOW;
-                    if slot as u64 >= MAX_WINDOWS { return Err("no address window is left for a library's own library".into()); }
+                    if slot as u64 >= MAX_WINDOWS { return Err(format!("cannot place dependency {} of {name}: all {MAX_WINDOWS} library address windows are in use", nested.name)); }
                     extra.push(LinkedLibrary { bound: 0, placement: Placement { window, ..nested.placement }, ..nested.clone() });
                     window
                 }
@@ -365,7 +365,7 @@ pub(super) fn build(
         roots.extend(p.entries.iter().map(|(&at, name)| (at, name.clone())));
     }
     if roots.is_empty() {
-        return Err("no admitted function roots for index".into());
+        return Err("no admitted function roots for index; select an executable --entry HEX or supply a matching project with code entries".into());
     }
     let mut limits = options.limits;
     if !options.index.max_functions_explicit {
@@ -711,10 +711,10 @@ pub(super) fn build(
     let archive_bytes = (|| -> Result<Vec<u8>, String> {
         const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
         let mut f = ir_index::overlay::stores::open_regular_nofollow(&stage_path)
-            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+            .map_err(|e| format!("cannot open staged index {}: {e}; check --index-out {} before retrying", stage_path.display(), index_out.display()))?;
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_ARCHIVE_BYTES + 1), &mut buf)
-            .map_err(|e| format!("{}: {e}", stage_path.display()))?;
+            .map_err(|e| format!("cannot read staged index {}: {e}; check --index-out {} before retrying", stage_path.display(), index_out.display()))?;
         if buf.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err(format!("{}: staged archive exceeds 512 MiB limit", stage_path.display()));
         }
@@ -734,7 +734,7 @@ pub(super) fn build(
         .unwrap_or(0);
     let project_semantic_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
     if project_semantic_sha256 != initial_project_sha256 {
-        return Err("project semantic inputs changed during build; refusing to publish stale provenance".into());
+        return Err("project semantic inputs changed during build; refusing to publish stale provenance. Rebuild the index after project edits stop".into());
     }
     let placement_json = serde_json::to_vec(&index.header.semantic_contract.placement).map_err(|e| e.to_string())?;
     let placement_digest = arch_common::sha256::digest(&placement_json).iter().map(|b| format!("{b:02x}")).collect::<String>();

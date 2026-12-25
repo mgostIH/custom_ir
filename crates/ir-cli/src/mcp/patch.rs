@@ -114,7 +114,7 @@ impl RevisionStore {
                 .revisions
                 .get(&key)
                 .map(Some)
-                .ok_or_else(|| format!("unknown in-memory revision_id {key}"));
+                .ok_or_else(|| format!("unknown in-memory revision_id {key}; use patch_list to find loaded revisions"));
         }
         // Also accept an unambiguous hex short_id prefix (at least 8 hex chars).
         let lowered = raw_id.to_ascii_lowercase();
@@ -127,8 +127,8 @@ impl RevisionStore {
                 .collect();
             return match matches.as_slice() {
                 [only] => Ok(Some(*only)),
-                [] => Err(format!("unknown in-memory revision_id {raw_id}")),
-                _ => Err(format!("ambiguous short revision_id {raw_id} ({} matches)", matches.len())),
+                [] => Err(format!("unknown in-memory revision_id {raw_id}; use patch_list to find loaded revisions")),
+                _ => Err(format!("ambiguous short revision_id {raw_id} ({} matches); use a full ID from patch_list", matches.len())),
             };
         }
         Err(format!("invalid revision_id {raw_id:?}: expected 'base', 64 hex chars, or an unambiguous 8+ hex char short_id"))
@@ -187,7 +187,7 @@ pub(super) fn peel_revision_id(arguments: &mut Value) -> Result<Option<String>, 
     match obj.remove("revision_id") {
         None => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
-        Some(_) => Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)")),
+        Some(_) => Err(invalid("revision_id must be a nonempty string: 'base', a full ID or a unique prefix of at least 8 hex digits")),
     }
 }
 
@@ -295,7 +295,7 @@ fn validate_persist_target(
     };
     validate_patch_name(name)?;
     let Some(ws) = store.persist_workspace.as_deref() else {
-        return Err("named patch persistence disabled (start MCP with --writable-patches and --project DIR/--overlay PATH, or --project + --writable-overlay); omit \"name\" to create an in-memory revision".into());
+        return Err("named patch persistence disabled; start MCP with --writable-patches and either --project DIR or --overlay FILE. For patch_create or patch_apply_inline, omit name to keep the revision in memory".into());
     };
     Ok(Some((ws.to_path_buf(), name.to_string())))
 }

@@ -109,51 +109,102 @@ impl<W: Write> Write for GzipMembers<'_, W> {
 /// Query flags shared by `--query-index FILE` and `custom-ir query INDEX`.
 macro_rules! query_usage {
     () => {
-        "    --who-touches SELECTOR | --global-struct SELECTOR | --top-globals [N] | --stats\n      \
-        SELECTOR: HEX | START..END (exclusive) | START..=END | NAME (ELF, human, or available hardware)\n      \
-        --top-globals [N]          N distinct objects (default 20); a pointer cell's storage and pointee share a row\n      \
-        --stats                    Totals (text or JSON); add --top-globals [N] for ranked objects\n    \
-        --unknown-causes           Local memory causes by distinct blocked functions; open indirect-site reasons\n    \
-        --explain-unknown TARGET   Local memory causes, unknown direct callees, and shortest paths to roots\n    \
-        --callers TARGET | --callees TARGET | --function TARGET | --address PC | --symbol NAME\n      \
-        --xrefs TARGET [--exact-only] | --refs-from FUNC [--preview] | --call-sites TARGET\n      \
-        --field-accesses SELECTOR [--offset +0xN] [--reads-only|--writes-only]\n      \
-        --field-writers SELECTOR [--offset +0xN]  Shorthand for --field-accesses with --writes-only\n      \
-        --field-search +0xN [--width BITS] [--reads-only|--writes-only] [--evidence all|sites|shapes] [--limit N] [--result-offset N] [--include-local-displacements --function TARGET]\n      \
-        --field-deps TARGET [--offset +0xN] [--direction backward|forward]\n        \
-            [--effect decrease|increase|zero|any] [--hops N]  Payload dependencies (1 hop by default, max 16)\n      \
-            Offset matches by unbounded modular arithmetic are listed separately from exact and bounded starts.\n      \
-        --layout SELECTOR          Observed fields of a global, table, or function (optional :rN or :rcx input)\n      \
-        --touches LANDMARK [--touches LANDMARK ...] [--hops N]  Intersect direct callers (default 2)\n      \
-        LANDMARK: global, range, function, or SELECTOR+0xN; --trace filters observed entry PCs\n      \
-        TARGET: NAME | PC/context (0x1234/ctx0) | NAME@PC/context\n      \
-        --list-functions           List indexed functions by entry address\n    \
-        --function TARGET          One function's recorded signature, effects, accesses and failure (--verbose expands sites)\n      \
-        --format text|json         Structured output for supported queries (including --list-functions)\n      \
-        --include-local            Show non-call transfers (only with --callees)\n    \
-        --transitive-effects TARGET  Footprint below TARGET along proved direct calls: reachable functions,\n                                   \
-        transfers not followed, effect sources, touched globals, pointer cells and tables\n    \
-        --call-paths FROM TO       Shortest chains of proved direct calls, with the call sites of each hop\n      \
-        --max-depth N              Call-depth bound (default: none for --transitive-effects, 8 for --call-paths)\n    \
-        --find PATTERN             Case-insensitive substring over raw/demangled function names and RTTI/object names\n    \
-        --failures                 Failed functions grouped by failure reason\n    \
-        --indirect-tables [SELECTOR] Located tables/fields and corroborated dispatch slots (table base or slot address)\n    \
-        --table-entries TABLE      Retained dispatch-slot entries for a table base or range (exact-base RTTI/symbols only)\n    \
-        --indirect-sites [TARGET] [--open-only] [--slot +0xN] [--vptr +0xM] [--limit N] [--result-offset N]\n    \
-        --open-breakdown            Partition open indirect sites by recorded evidence (default 5 examples per bucket)\n    \
-        --by-loss                   Group --open-breakdown by transfer, frontier and budget\n    \
-        --limit N                  Result limit for --indirect-sites, --table-entries, --field-search, or alias for --witness-limit with --open-breakdown\n    \
-        --result-offset N          Pagination start offset for --indirect-sites, --table-entries, and --field-search\n    \
-        --witness-limit N          Cap examples (0 suppresses them); default 3 for --who-touches, --global-struct,\n                               \
-        --indirect-sites and --indirect-tables; 5 for --call-paths, --open-breakdown and --xrefs\n                               \
-        (possible unbounded overlaps only); 12 for --transitive-effects\n    \
-        --all-witnesses            Remove the example cap instead of specifying a limit\n    \
-        Further witness filters (only for --who-touches / --global-struct):\n      \
-        --include-possible         Show possible strided overlaps and anchored unknown addresses\n      \
-        --selector-breakdown       Show observed constant-selector evidence at known direct callers (not exhaustive)\n      \
-        --reads-only | --writes-only\n      \
-        --offset +0xN              Match exact field starts: from the selector base for direct\n                                \
-        bytes, from the loaded pointer for pointee fields"
+        "
+  Index queries and filters:
+    TARGET is a function name, 0xPC[/ctxN] or NAME@0xPC[/ctxN].
+    SELECTOR is a global name or hex address, including known hardware names.
+    Global and table queries also accept START..END (exclusive) or START..=END.
+    Offsets are signed hexadecimal bytes, e.g. +0x10 or -0x8. Counts are decimal.
+
+  Overview and function lookup:
+    --stats                  Summarize the index. Add --top-globals [N] for a ranking.
+    --top-globals [N]        Rank objects by observations (default 20). Pointer-cell
+                             storage and pointee observations share a row.
+    --list-functions         List indexed functions by entry address.
+    --find PATTERN           Match a case-insensitive substring in function, object
+                             and RTTI names, including demangled names.
+    --function TARGET        Show signature, effects, accesses and analysis failure.
+    --address PC | --symbol NAME
+                             Look up by entry or symbol; --address also shows
+                             overlay notes for globals without a function there.
+    --verbose                Expand sites in text function lookups only.
+    --failures               Group failed analyses by outcome and reason.
+    --unknown-causes         Rank local memory causes and open indirect-site reasons.
+    --explain-unknown TARGET Show local causes and direct-call paths to their roots.
+
+  Calls and references:
+    --callers TARGET         Show recorded incoming calls.
+    --callees TARGET         Show outgoing calls; --include-local adds non-call transfers.
+    --call-sites TARGET      List known direct call sites and recorded argument values.
+    --call-paths FROM TO     Find shortest proved direct-call chains and their sites.
+    --transitive-effects TARGET
+                             Follow proved direct calls to effects and touched objects.
+    --max-depth N            Limit call depth (default 8 for --call-paths,
+                             unlimited for --transitive-effects).
+    --xrefs TARGET           Find references to a function, object or address.
+      --exact-only           Omit non-exact indexed references, including possible
+                             strided overlaps. Image candidates remain separate.
+    --refs-from TARGET       List addresses referenced by this function.
+
+  Global memory:
+    --who-touches SELECTOR   Find functions that read or write the selected bytes.
+    --global-struct SELECTOR Show observed fields and access examples.
+      --include-possible     Add possible strided overlaps and unknown addresses
+                             anchored at the selection.
+      --selector-breakdown   Show constant selectors at known direct callers.
+                             Required for --who-touches JSON; not exhaustive.
+      --offset +0xN          Match field starts relative to the selection, or to
+                             the loaded pointer for pointee fields.
+      --reads-only | --writes-only   Restrict accesses (default both).
+
+  Fields and dependencies:
+    SUBJECT is a global, table or function. Use global:NAME or fn:NAME to resolve
+    ambiguity. Append :rN or a register name such as :rcx to select a function input.
+    --layout SUBJECT         Show fields, type hints, readers and writers.
+    --field-accesses SUBJECT List access sites; accepts --offset and read/write filters.
+    --field-writers SUBJECT  Same as --field-accesses with --writes-only.
+    --field-search +0xN      Search all functions at this offset; accepts read/write filters.
+      --width BITS           Match one access width (1 to 65535; default any).
+      --evidence all|sites|shapes
+                             Show parameter-relative sites, inferred type shapes
+                             or both (default all). Shapes are not access sites.
+    --field-deps SUBJECT     Trace field values. Use --offset to select a field;
+                             possible unbounded matches are reported separately.
+      --direction backward|forward   Trace writes to inputs (default) or reads to uses.
+      --effect any|decrease|increase|zero   Keep paths to matching updates (default any).
+      --hops N               Follow up to N dependencies (default 1, maximum 16).
+    --touches LANDMARK       Repeat to find functions reaching every landmark via
+                             direct calls. Use a function, global, range or SUBJECT+0xN.
+      --hops N               Limit calls per landmark (default 2; 0 for local matches).
+
+  Indirect transfers:
+    --indirect-sites [TARGET] Show all recorded sites or just one function's sites.
+      --open-only            Keep sites with open target sets only.
+      --slot +0xN            Match a dispatch slot's byte offset.
+      --vptr +0xN            Match the receiver's table-pointer byte offset.
+    --indirect-tables [SELECTOR]
+                             Find dispatch tables, fields and slots by base or slot address.
+    --table-entries SELECTOR Show retained slots and targets by table base or range.
+    --open-breakdown         Group open sites by recorded evidence.
+      --by-loss              Group by transfer, where tracking stopped and budget.
+
+  Output:
+    --format text|json       Default text. Text only: --callers, --callees, --call-paths,
+                             --transitive-effects and --unknown-causes. Each query writes
+                             its own result; JSON --stats includes its --top-globals.
+    --limit N                Page size for --indirect-sites (JSON default 50),
+                             --field-search and --table-entries (JSON default 100).
+                             Text shows all except unretained table placements (20).
+                             For --open-breakdown this means --witness-limit instead.
+    --result-offset N        Skip N rows (default 0) in each paged list separately,
+                             including sites vs shapes and retained vs unretained slots.
+    --witness-limit N        Cap examples, not result rows (0 hides examples). Defaults:
+                             3: --who-touches, --global-struct, --indirect-sites,
+                                --indirect-tables and --table-entries
+                             5: --failures, --call-paths, --open-breakdown and --xrefs
+                                (possible overlaps and navigation examples)
+                            12: --transitive-effects
+    --all-witnesses          Remove the example limit instead of setting it."
     };
 }
 

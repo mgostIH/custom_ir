@@ -22,41 +22,69 @@ mod tests;
 mod tree;
 pub(super) mod wire;
 
-pub(super) const USAGE: &str = "\
-Usage: custom-ir learn [--] MACHINE.json [--elf PATH | --pe PATH | --real [DIR] | --n64 PATH [--project DIR]] [--format text|json]
-       [--base HEX] [--assume-default-mxcsr] [--include-initial-data]
-       custom-ir learn --scaffold --index INDEX (--entry SEL | --handlers SEL,... | --handler SEL ...) [--format json]
+pub(super) const USAGE: &str = r#"Usage: custom-ir learn [--] MACHINE.json [IMAGE] [--assume-default-mxcsr]
+           [--include-initial-data] [--format text|json]
+       custom-ir learn --scaffold --index INDEX
+           (--entry SEL | --handlers SEL,... | --handler SEL ...) [--format json]
 
-Scaffolding suggests a starter contract from indexed accesses and calls. Review
-the chosen cells, register bases, input domains and helper assumptions before use.
+Recover transitions, ordered calls and post-tick observations under a reset
+contract. Only the declared state persists. This is not a whole-program proof.
+Example: custom-ir learn machine.json --elf app.elf --format json
 
---real DIR selects a matched cartridge ELF and ROM (also --real --checkout DIR; omit DIR to use the configured checkout).
-Declare initial, state, inputs, optional reset memory [{address,width,value}], and registers.
-Instead of state and a scalar initial, use states (1..4 named cells) and an initial
-array in the same order. Cell zero selects the handler. max_states bounds reachable
-states (default 64 for legacy scalar contracts, 256 with states or observe, max 2048).
-Optional observe (1..4 named cells) adds post-tick values in declaration order to each
-output; these do not persist. Replay history and transition output are bounded in aggregate.
-Keep state and inputs disjoint from the return register or stack slot, and reset the
-return token to a target distinct from all handlers.
-State and inputs are cells: {address,width}, {reg,offset,width} (relative to a declared initial
-register), or {register,width} (low bits, preserving the other reset bits). Each input also has
-name and exactly one of values, inclusive range [lo,hi], or domain \"full\". Range/full selects
-symbolic equivalence; values-only uses finite equivalence. Numeric values accept decimal or
-hex; negative offsets must fit i64. Named registers need abi (o32, aapcs, sysv, win64); an image flag
-infers it. result_register and link_register default to the image ABI's registers if available.
-Stack ABIs seed a return pointer at entry SP. Each call needs a lifted continuation PC, and
-each return must consume its frame's return slot.
+  --scaffold prints a starter JSON contract from indexed reads, writes and calls.
+  Choose a dispatcher with --entry or 1 to 64 ordered handlers by name or PC.
+  Use repeated --handler for names containing commas. Do not pass MACHINE.json.
+  Review the suggested cells, bases, initial values, domains and helper assumptions
+  before using the output. The command does not write a contract file.
 
-Use entry (an address, or symbol where available), a single dispatcher in handlers, or an
-ordered handlers list or immutable table {address,count} indexed by state. With entry, a
-handlers list or table admits destinations of indirect dispatches. Without an image, supply
-bodies {pc:IR_file}. With --n64, --project admits a declared big-endian handler table.
-Only state cells persist; other RAM/registers reset to zero unless declared. For ELF/PE,
---include-initial-data seeds writable loader bytes before explicit resets and
---assume-default-mxcsr uses the default x86 MXCSR control contract. assume_disjoint explicitly
-abstracts listed open helpers. private_stack enables ABI frame analysis for helper returns;
-computed writes still execute when they may alias RAM state.";
+  For learning, put MACHINE.json first (up to 1 MiB; use -- before a path
+  starting with --). Output defaults to text. --format json includes the
+  contract, helper classifications, transitions and replayed counterexamples.
+  IMAGE: --elf FILE [--base HEX] | --pe FILE [--base HEX] | --real [DIR] |
+         --real --checkout DIR | --n64 ROM [--project DIR]
+  --base sets the load address for PIE or PE (defaults: 0x555555554000 or PE
+  preferred base). --real requires a matched GBA ELF and ROM directory; omit
+  DIR for the configured checkout. Images infer the ABI.
+  --assume-default-mxcsr seeds default x86 floating-point controls.
+  --include-initial-data seeds writable ELF/PE data before explicit resets
+  or maps the N64 boot payload read-only. Both options are off by default.
+  --project selects an N64 table declared with big_endian=true, immutable
+  boot ranges and code ranges. Do not combine with entry, handlers, bodies
+  or either initialization flag.
+
+MACHINE.json:
+  Select entry (address or available symbol), one dispatcher in handlers, or
+  1 to 64 ordered handler addresses or an immutable table {address,count}.
+  With entry, handlers or table admit indirect destinations. Otherwise the
+  first state cell indexes multiple handlers or a table. Without an image,
+  supply bodies mapping addresses to L1 files relative to MACHINE.json, not a table.
+  Set abi to o32, aapcs, sysv or win64 for named registers. Without an ABI,
+  supply numeric result_register and link_register. With an ABI, result_register
+  defaults to its first result register. Stack ABIs seed a return slot at entry SP;
+  stack calls require lifted continuation PCs. For link returns, keep the reset
+  target distinct from admitted code.
+
+  Use state (one unnamed cell) and scalar initial, or states (1 to 4 named
+  cells) and a matching initial array. Optional observe adds 1 to 4 named
+  output cells in declaration order. max_states limits reachable states
+  (default 64, or 256 with states or observe; maximum 2048).
+  RAM cells: {address,width} or {reg,offset,width} relative to an explicit
+  reset register. Width is 8, 16, 32 or 64 bits; offset is signed bytes.
+  Register cells: {register,width} for 1 to 64 low bits within the register.
+  Use decimal values or quoted 0x hex for addresses and values.
+  Optional registers (name to value) and memory [{address,width,value}]
+  set reset values. Other uninitialized RAM and registers start at zero.
+  Keep state, inputs, reset RAM and the ABI return location disjoint.
+
+  Each item in inputs needs a unique name, a cell and exactly one of values
+  (nonempty list), range [lo,hi] inclusive or domain "full". Values-only
+  contracts enumerate up to 1024 combinations including abstract helper returns.
+  Any range or full domain selects symbolic equivalence. A concrete tick
+  can execute up to 10000 IR steps with at most 6 nested calls.
+  assume_disjoint lists direct helper addresses to abstract: assume normal
+  return, preserve other state and use one Boolean result per target per tick.
+  private_stack enables ABI frame checks for helper returns in supplied IR;
+  writes that may alias RAM state still execute."#;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -210,7 +238,7 @@ impl Input {
             (Some(v), None, None) if !v.is_empty() && v.iter().all(|n| *n <= max) => Ok(InputDomain::Values(v)),
             (None, Some([lo, hi]), None) if lo <= hi && *hi <= max => Ok(InputDomain::Range(*lo, *hi)),
             (None, None, Some("full")) => Ok(InputDomain::Range(0, max)),
-            _ => Err(format!("{}: specify exactly one nonempty in-width values, inclusive range, or domain \"full\"", self.name)),
+            _ => Err(format!("input {:?}: specify exactly one of a nonempty values list, an inclusive range [lo,hi], or domain \"full\"; values must fit {} bits", self.name, width.bits())),
         }
     }
 }
@@ -371,11 +399,11 @@ impl Contract {
         for cells in self.states.iter().chain(&self.observe) {
             if !(1..=MAX_CELLS).contains(&cells.len()) { return Err("states and observe require 1..=4 cells".into()); }
             for cell in cells {
-                let name = cell.name.as_deref().ok_or("state and observe cells require names")?;
+                let name = cell.name.as_deref().ok_or("each cell in states or observe requires a name")?;
                 if name.trim().is_empty() || name.len() > MAX_INPUT_NAME_BYTES || name.starts_with("call_ret@")
                     || !names.insert(name) || self.inputs.iter().any(|i| i.name == name)
                 {
-                    return Err(format!("state, observe and input names must be distinct, nonempty and at most {MAX_INPUT_NAME_BYTES} bytes"));
+                    return Err(format!("invalid state or observation name {name:?}; choose a distinct, nonempty name of at most {MAX_INPUT_NAME_BYTES} bytes without the reserved call_ret@ prefix"));
                 }
             }
         }
@@ -454,7 +482,7 @@ impl Contract {
         let mut names = BTreeSet::new();
         for input in &self.inputs {
             if input.name.is_empty() || input.name.starts_with("call_ret@") || !names.insert(&input.name) {
-                return Err("empty or duplicate input dimension".into());
+                return Err("input names must be nonempty and unique; the call_ret@ prefix is reserved for helper results".into());
             }
             let width = Width::new(input.width).filter(|w| w.bits() <= 64).ok_or("input width must be in 1..=64")?;
             if input.register.is_none() { Cell::last_byte_offset(input.width)?; }
@@ -814,7 +842,7 @@ impl<'a> Machine<'a> {
             || (setup.entry.is_none() && p.handlers.is_empty())
             || !setup.entry.iter().chain(&p.handlers).all(|pc| p.bodies.contains_key(pc))
         {
-            return Err("expected an admitted entry or 1..64 admitted handlers".into());
+            return Err("provide an entry or 1 to 64 handlers; every selected address needs a function body".into());
         }
         let root = setup.entry.unwrap_or_else(|| p.handlers[0]);
         let context = contexts[&root];
@@ -859,7 +887,7 @@ impl<'a> Machine<'a> {
         let mut names = BTreeSet::new();
         for i in &c.inputs {
             if i.name.is_empty() || !names.insert(&i.name) || i.name.starts_with("call_ret@") {
-                return Err("empty or duplicate input dimension".into());
+                return Err("input names must be nonempty and unique; the call_ret@ prefix is reserved for helper results".into());
             }
             let cell = i.resolve(c.abi, &registers)?;
             let width = cell.1;
@@ -1032,7 +1060,7 @@ impl<'a> Machine<'a> {
         self.setup.entry.or_else(|| match self.program.handlers.as_slice() {
             [only] if self.contract.table.is_none() => Some(*only),
             handlers => usize::try_from(state.values[0]).ok().and_then(|i| handlers.get(i)).copied(),
-        }).ok_or_else(|| format!("open state {state}: outside declared table"))
+        }).ok_or_else(|| format!("open state {state}: first cell must index one of {} handlers (zero-based)", self.program.handlers.len()))
     }
 
     fn endian(&self) -> Endian {
@@ -1064,7 +1092,7 @@ impl<'a> Machine<'a> {
         depth: usize,
     ) -> Result<(), String> {
         if depth > 6 {
-            return Err("state-mutating call depth exceeded".into());
+            return Err(format!("handler {pc:#x}: exceeded the limit of 6 nested calls in one tick"));
         }
         let read_reg = |bus: &Bus<'_>, reg| bus.host.regs.get(&reg).copied().unwrap_or(0);
         let token = match self.return_address.storage() {
@@ -1084,7 +1112,7 @@ impl<'a> Machine<'a> {
         loop {
             *fuel = fuel
                 .checked_sub(1)
-                .ok_or("machine tick instruction budget exceeded")?;
+                .ok_or_else(|| format!("handler {pc:#x}: machine tick exceeded 10000 IR steps"))?;
             let site = m.site().ok_or("stopped before return")?;
             match m.step(bus)? {
                 Step::Advanced(_) => {}

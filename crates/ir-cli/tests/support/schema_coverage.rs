@@ -27,7 +27,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("query", "query_index query_function query_call_sites query_field_accesses query_field_deps query_layout query_touches index_stats find_symbols open_breakdown",
         "cache cached-query project overlay allow-sha1-mismatch"),
     ("query", "query_call_sites", "format"),
-    ("query", "", "write-query-cache batch batch-format keep-going literals encoding scope ignore-case referenced include-local-displacements"),
+    ("query", "", "index unmodeled write-query-cache batch batch-format keep-going literals encoding scope ignore-case referenced include-local-displacements"),
     ("audit", "audit", "elf pe real n64 base checkout cache"),
     // The contract is inline on MCP. File-backed images and legacy tables
     // stay on the CLI; --scaffold selects a distinct, index-bound tool.

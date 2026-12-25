@@ -17,49 +17,72 @@ mod rom_tables;
 pub(super) use request::AuditRequest;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir audit INDEX --outlier-callers [--min-majority P] [--min-callers N] [--exclude-pointers]
-       custom-ir audit INDEX --arithmetic-anomalies ((--elf|--pe) PATH [--base HEX] | --real [PATH] | --n64 PATH)
-                       [--function SELECTOR ...] [--max-functions N] [--max-ticks N]
-                       [--per-function-ticks N] [--include-trap-guards] [--divisions-only]
-       custom-ir audit INDEX --rom-table-targets ((--elf|--pe) PATH [--base HEX] | --real [PATH] | --n64 PATH)
-                       [--function SELECTOR ...] [--max-oob-indices N]
-       custom-ir audit INDEX --blast-radius --function SELECTOR
-                       [--site 0xPC[/ctxN]] [--index-range LO..=HI]
-All: [--cache QIDX] [--max-results N] [--format text|json]
+Usage: custom-ir audit INDEX --outlier-callers [OPTIONS]
+       custom-ir audit INDEX --blast-radius --function TARGET [OPTIONS]
+       custom-ir audit INDEX --arithmetic-anomalies IMAGE [OPTIONS]
+       custom-ir audit INDEX --rom-table-targets IMAGE [OPTIONS]
 
---real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
-Outliers: narrowest inclusive unsigned interval covering P (default 0.85,
-0.5 < P <= 1) of at least N (default 4) distinct known direct callers per
-callee input register. Ties are joined. Only exact indexed constants give site
-intervals; unknowns count in the denominator. This is not a precondition.
-Pointer tags are range matches, not types. --exclude-pointers skips groups
-with a known constant in a mapped code or data range.
+Check one kind of indexed evidence. Findings do not change the exit status.
+Example: custom-ir audit app.index --outlier-callers --max-results 20
 
-Arithmetic anomalies: dead conditional edges (UNSAT) and reachable division or
-modulo by zero (SAT with ir-eval replay verification). Re-lift the matching
-image (--real DIR requires the matched cartridge ELF and ROM). Skip declared
-bodies and open CFGs. Check up to 16 branches and 16 div/rem ops per function
-in context/PC order within each body. Prefer candidates with observed caller
-ranges, scheduling smaller CFGs first within a sweep. Only closed flat-memory
-exclusions are unconditional. Direct-call
-proofs assume private stack slots, indexed normal returns and no re-entry
-before the continuation. Numeric premises require matching immutable bytes
-and code admission.
-Default 16 functions (max 1024), 2000000 SAT ticks across the request.
-The request allows 16 solver calls per requested function, minimum 512, max 16384.
-Sweeps allow 250000 ticks per function by default; explicit selectors or a
-one-function limit use the full allowance. --include-trap-guards includes
-ISA memory-fault branches. --divisions-only checks only div/rem sites and
-counts only bodies containing such sites toward the function limit.
+All modes:
+  --cache FILE        Read a query cache checked against INDEX.
+  --format text|json  Write a text report (default) or JSON to stdout.
+  --max-results N     Limit displayed findings, not work (default 128, 1 to 4096).
+                      Separate lists can each reach this limit.
+  TARGET is a function name, 0xPC[/ctxN] or NAME@0xPC[/ctxN].
 
-ROM-table targets: scan indexed read-only dispatch tables over up to N
-(default 64, max 4096) out-of-range indices and flag decoded entries landing
-in writable RAM regions.
+Index only:
+  --outlier-callers   Find constant arguments outside the narrowest unsigned
+                      interval covering a majority of direct callers per input
+                      register. Ties are joined. Each caller votes once; unknown
+                      arguments count in the denominator but cannot vote.
+                      This is not a precondition. Limit: 1000000 direct sites.
+    --min-majority P  Required fraction (default 0.85; 0.5 < P <= 1).
+    --min-callers N   Minimum distinct callers (default 4, minimum 2).
+    --exclude-pointers
+                      Skip groups with a constant matching code or data addresses.
+                      A range match does not establish a pointer type.
 
-Blast radius: intersect bounded writes of --function (preserving stride gaps;
-failing closed on unbounded writes) against the indexed global RAM map and
-report overlapped globals and downstream readers.
-All audit modes use --max-results N (default 128, range 1..=4096).";
+  --blast-radius      Find globals and pointer cells overlapped by bounded writes
+                      of one function, including delegated writes, and list readers.
+                      Stride gaps matter. Incomplete coverage cannot rule out overlap.
+    --site 0xPC[/ctxN]     Restrict writes to this instruction (also CTX:PC).
+    --index-range LO..=HI  Replace bounds on strided writes with this inclusive
+                           range of indices, not bytes (unsigned decimal or 0x hex).
+
+Matching image required:
+  IMAGE is --elf FILE, --pe FILE, --n64 ROM or --real [DIR] (matched GBA ELF
+  and ROM; omit DIR for the configured checkout or use --real --checkout DIR).
+  --base HEX sets the ELF PIE or PE load address (defaults: 0x555555554000 for
+  PIE, preferred base for PE). Repeat --function TARGET to restrict either scan;
+  otherwise scan eligible indexed bodies.
+
+  --arithmetic-anomalies
+      Lift functions again to find impossible branch edges and replayed division
+      or remainder by zero. Skip failed, declared and open bodies. Only closed
+      flat-memory exclusions are unconditional. Direct-call results assume private
+      stack slots, indexed normal returns and no re-entry before continuation.
+      Caller and return ranges require matching immutable bytes and code.
+    --max-functions N  Inspect up to N bodies (default 16, 1 to 1024). Must cover
+                       all selectors. Try up to 4 times N lifts, or 16 times N
+                       with --divisions-only. At most 16 branches and 16 division
+                       sites per body. Solver calls: 16 times N, minimum 512.
+    --max-ticks N      Total solver budget in ticks (default 2000000, 1 to 200000000).
+    --per-function-ticks N
+                       Positive share of that budget per function (default 250000
+                       for sweeps, full budget with selectors or --max-functions 1).
+    --include-trap-guards
+                       Also check branches guarding against memory faults.
+    --divisions-only   Skip branches and bodies with direct calls. Only bodies
+                       with division or remainder sites count toward the limit.
+
+  --rom-table-targets
+      Look for writable RAM targets in read-only dispatch tables beyond the
+      recorded upper bound. Unknown bounds are counted, not scanned.
+    --max-oob-indices N   Probe up to N indices past each table (default 64,
+                          1 to 4096). Check at most 65536 entries overall.
+                          Up to 1024 --function selectors are allowed.";
 
 pub(super) const MAX_FUNCTIONS: usize = 1024;
 pub(super) const MAX_RESULTS: usize = 4096;
@@ -89,14 +112,14 @@ impl AuditRequest {
                 render::outliers(out, self.format, report)
             }
             Mode::ArithmeticAnomalies => {
-                let image = bound.ok_or("arithmetic anomaly proofs require a matching guest image")?;
+                let image = bound.ok_or("--arithmetic-anomalies requires a matching image: --elf FILE, --pe FILE, --real [DIR] or --n64 ROM")?;
                 // CLI and MCP both prove against the machine image alone.
                 // A server's project may label the index, not change SAT premises.
                 if image.project_data.is_some() {
                     return guest::with_image(image.image, None, None, |bare| self.execute(session, Some(bare), out));
                 }
                 if matches!(image.image.bytes(), ImageBytes::Gba { .. }) && image.cartridge.is_none() {
-                    return Err("arithmetic anomaly audit requires a matched cartridge ELF and ROM".into());
+                    return Err("--arithmetic-anomalies requires a matched cartridge ELF and ROM; pass their directory with --real DIR".into());
                 }
                 image.image.check_index(session.header())?;
                 let request = arithmetic::AuditRequest {
@@ -108,7 +131,7 @@ impl AuditRequest {
                 render::arithmetic(out, self.format, report)
             }
             Mode::RomTableTargets => {
-                let image = bound.ok_or("--rom-table-targets requires a matching guest image")?;
+                let image = bound.ok_or("--rom-table-targets requires a matching guest image: --elf FILE, --pe FILE, --real [DIR] or --n64 ROM")?;
                 image.image.check_index(session.header())?;
                 let report = rom_tables::scan(session, image, &self.functions, self.max_oob_indices.unwrap_or(64), limit)?;
                 render::rom_tables(out, self.format, report)

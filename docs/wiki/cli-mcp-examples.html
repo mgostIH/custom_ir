@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CLI, MCP Server & Showcase Demos — custom_ir Encyclopedia</title>
+  <title>Commands, MCP tools and nine demos | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html" class="active">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html" class="active">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,83 +51,93 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">CLI, MCP Server & Showcase Demos</h1><div class="site-sub">From the custom_ir encyclopedia</div>
-      
-<table class="infobox">
-  <caption>Frontends</caption>
-  <tbody>
-    <tr><th>Binary</th><td><code>custom-ir</code> (<code>ir-cli</code>)</td></tr>
-    <tr><th>CLI commands</th><td><strong>28</strong> (incl. <code>patch</code>, <code>search-image</code>, <code>help</code>)</td></tr>
-    <tr><th>MCP transport</th><td>stdio JSON-RPC 2.0</td></tr>
-    <tr><th>MCP tools</th><td><strong>64</strong> (43 base/target + 12 writable + 9 runtime)</td></tr>
-    <tr><th>Output cap</th><td>64 KiB default (4 MiB max)</td></tr>
-    <tr><th>Showcase demos</th><td><strong>7</strong> runnable (<code>REQUIRE_ALL=1 examples/run_all.sh</code>)</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">Commands, MCP tools and nine demos</h1>
 
-<p>Everything in <code>custom_ir</code> is accessible through one <code>BrokenPipe</code>-safe CLI binary (<code>custom-ir</code>) and an optional stdio JSON-RPC MCP server tailored for interactive agents. MCP is <strong>read-only by default</strong>, binds strictly to startup-declared resources, and rejects mutating or live tools unless explicit flags are passed.</p>
+<p>Run <code>custom-ir help COMMAND</code> for syntax and defaults. For example, <code>custom-ir help compare</code> distinguishes a shared property from a relational comparison. The executable exposes 29 commands plus <code>help</code>. MCP has a separate registry of 68 tools; the startup options determine which it lists.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">The 28 custom-ir CLI commands</a></li><li><a href="#mcp">The 64 MCP tools &amp; capability gates</a></li><li><a href="#demos">The 7 zero-copyright showcase demos</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#cli">Command map</a></li><li><a href="#mcp">A minimal MCP exchange</a></li><li><a href="#bindings">Tool families and permissions</a></li><li><a href="#demos">Run all nine demos</a></li></ol></nav>
 
-<h2 id="cli">The 28 <code>custom-ir</code> CLI commands</h2>
+<h2 id="cli">Command map</h2>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>Grouped CLI surface (<code>crates/ir-cli/src/lib.rs</code>)</caption>
-  <thead><tr><th>Category</th><th>Commands</th></tr></thead>
-  <tbody>
-    <tr><td>Inspect &amp; index</td><td><code>inspect</code>, <code>elf</code>, <code>pe</code>, <code>n64</code>, <code>query</code>, <code>diff</code>, <code>scorecard</code>, <code>read-bytes</code>, <code>search-image</code></td></tr>
-    <tr><td>Audit &amp; traces</td><td><code>audit</code>, <code>trace-audit</code>, <code>trace-diff</code>, <code>trace</code>, <code>runtime</code></td></tr>
-    <tr><td>Eval &amp; standalone IR</td><td><code>eval</code>, <code>opt</code>, <code>learn</code></td></tr>
-    <tr><td>Verify &amp; explain</td><td><code>verify</code>, <code>check</code>, <code>compare</code>, <code>challenge</code>, <code>why</code>, <code>proof</code></td></tr>
-    <tr><td>State &amp; agents</td><td><code>overlay</code>, <code>patch</code>, <code>workspace</code>, <code>mcp</code>, <code>help</code></td></tr>
-  </tbody>
+<thead><tr><th>Commands</th><th>Use them for</th></tr></thead>
+<tbody>
+  <tr><td><code>inspect</code>, <code>elf</code>, <code>pe</code>, <code>n64</code></td><td>Inspect or index a guest. <code>elf FILE</code> and <code>pe FILE</code> select the corresponding inspector. <code>n64 --fixture</code> uses built-in boot code.</td></tr>
+  <tr><td><code>read-bytes</code>, <code>disasm</code>, <code>search-image</code></td><td>Read mapped bytes, disassemble near a PC or search image data.</td></tr>
+  <tr><td><code>query</code>, <code>diff</code>, <code>scorecard</code>, <code>audit</code>, <code>why</code></td><td>Query stored records, compare indexes, count evidence, audit selected claims or explain a result.</td></tr>
+  <tr><td><code>eval</code>, <code>opt</code></td><td>Evaluate concrete inputs or optimize standalone IR.</td></tr>
+  <tr><td><code>check</code>, <code>compare</code>, <code>verify</code>, <code>proof</code>, <code>challenge</code></td><td>Check a property, compare two subjects, check a spec, work with lemmas and proposals, or challenge an observation.</td></tr>
+  <tr><td><code>learn</code>, <code>export-lean</code></td><td>Learn from bounded experiments or write Lean declarations.</td></tr>
+  <tr><td><code>overlay</code>, <code>patch</code>, <code>workspace</code></td><td>Manage display metadata, JSON byte revisions and workspace publications or premises.</td></tr>
+  <tr><td><code>mcp</code>, <code>runtime</code>, <code>trace</code>, <code>trace-audit</code>, <code>trace-diff</code></td><td>Serve agents, control a runtime, import observations, audit a trace or compare captures.</td></tr>
+</tbody>
 </table>
 </div>
-
-<h2 id="mcp">The 64 MCP tools &amp; capability gates</h2>
-<p>Every tool in <code>crates/ir-cli/src/mcp/registry.rs</code> declares its exact startup capability requirements (<code>RequiresIndex</code>, <code>RequiresTarget</code>, <code>RequiresWritableOverlay</code>, <code>RequiresLiveRuntime</code>, <code>RequiresLiveLinux</code>). Writable and runtime tools stay completely hidden (and return <code>unknown tool</code>) unless opted in at startup. Round 65 added <code>search_image</code> (startup-bound image only; rejects disk paths and isolates <code>Archive::Independent</code>) plus query filters for <code>--field-search</code>, <code>--table-entries</code>, <code>--indirect-sites --slot/--vptr</code>, <code>--xrefs --exact-only</code>, <code>--refs-from --preview</code>, and architectural register selectors (<code>:rcx</code>, <code>:rdi</code>, <code>:a0</code>, <code>:r0</code>). Round 66 added <code>read-bytes --words u64|u32</code> (CLI + MCP <code>words</code>), flat pseudo windowing (<code>--around-pc</code>/<code>--blocks</code>/<code>--radius-blocks</code>/<code>--limit-blocks</code>, incl. N64 CLI &amp; MCP) and <code>--slice-to</code>/<code>--slice-from --format pseudo</code>, compact default <code>--function</code> with <code>--verbose</code> parity, <code>--use-index-assumptions</code>, 4-tier ranked reverse lookup on <code>--indirect-tables</code> / <code>search-image --pointer --index</code>, and opt-in <code>--field-search --include-local-displacements</code>. Round 68 added <code>custom-ir patch</code> (<code>init</code>/<code>add</code>/<code>remove</code>/<code>list</code>/<code>show</code>/<code>verify</code>/<code>export</code>), <code>--patch</code> &amp; <code>compare --base-vs-patch</code>, 5 startup-bound MCP <code>patch_*</code> tools (persisting under <code>patches/&lt;name&gt;.json</code> only with <code>--writable-patches</code> or <code>--project</code>+<code>--writable-overlay</code>), optional <code>revision_id</code> across analysis/check/compare/runtime tools, and GDB <code>apply_revision</code>.</p>
+<p>For <code>check</code> and <code>challenge</code>, exits 0, 1 and 2 mean holds, refuted and unknown or error. For <code>verify</code>, 0 means the requested check passed, 1 means a counterexample and 2 means inconclusive or error. Inspect the result kind: a passing sample is not a proof. Exit conventions vary by command.</p>
+<h2 id="mcp">A minimal MCP exchange</h2>
+<p>Run <code>./target/release/custom-ir mcp</code>. Send one JSON object per line on stdin. Read one reply per request on stdout. The initialized notification has no reply.</p>
+<pre><code>{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}</code></pre>
+<p>Check for a JSON-RPC <code>error</code> first. On <code>tools/call</code>, check <code>result.isError</code>. Decode <code>result.content[0].text</code> as JSON. It contains <code>metadata</code>, optional <code>patch</code> metadata, <code>output</code>, <code>truncated</code> and <code>original_bytes</code>. Output can be human text, JSON or Lean source. Even a successful tool call can report a failed claim.</p>
+<p>The default output cap is 65,536 bytes. Set <code>--max-output-bytes N</code> at startup, up to 4 MiB. Check <code>truncated</code> before parsing embedded JSON or saving a file. Some runtime tools reduce their own output first; the byte count is not a measure of every original event.</p>
+<h2 id="bindings">Tool families and permissions</h2>
+<p>The first 40 tools below can appear even if a required image or index is missing. Bind files when starting the server. An index alone cannot supply machine bytes. <code>compare_functions</code> compares inline IR; <code>proof_compare</code> uses a bound target. Use the <a href="verification-smt.html#ram">CLI</a> for two explicit ELF inputs with pinned RAM.</p>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>MCP tool registry (64 total)</caption>
-  <thead><tr><th>Group</th><th>Count</th><th>Tools</th></tr></thead>
-  <tbody>
-    <tr><td>Index queries &amp; audits</td><td class="num">14</td><td><code>index_stats</code>, <code>trace_audit</code>, <code>trace_diff</code>, <code>audit</code>, <code>find_symbols</code>, <code>query_function</code>, <code>query_index</code>, <code>query_field_deps</code>, <code>query_field_accesses</code>, <code>query_layout</code>, <code>query_touches</code>, <code>open_breakdown</code>, <code>index_scorecard</code>, <code>query_call_sites</code></td></tr>
-    <tr><td>Target inspection, eval &amp; patches</td><td class="num">14</td><td><code>read_image_bytes</code>, <code>search_image</code>, <code>eval_function</code>, <code>eval_snapshot</code>, <code>eval_call_sites</code>, <code>decompile_pseudo</code>, <code>export_ir</code>, <code>slice_function</code>, <code>specialize_function</code>, <code>patch_create</code>, <code>patch_apply_inline</code>, <code>patch_list</code>, <code>patch_inspect</code>, <code>patch_drop</code></td></tr>
-    <tr><td>Proofs, checks &amp; learning</td><td class="num">15</td><td><code>compare_functions</code>, <code>proof_lemma</code>, <code>proof_propose</code>, <code>proof_compare</code>, <code>opt_ir</code>, <code>eval_ir</code>, <code>scaffold_machine</code>, <code>learn_machine</code>, <code>challenge_observation</code>, <code>explain_why</code>, <code>check_reach</code>, <code>check_bounds</code>, <code>check_assert</code>, <code>check_depends_on</code>, <code>check_sink</code></td></tr>
-    <tr><td>Writable overlay / workspace (<code>--writable-overlay</code>)</td><td class="num">12</td><td><code>annotate_symbol</code>, <code>define_struct</code>, <code>add_site_note</code>, <code>overlay_apply_batch</code>, <code>workspace_status</code>, <code>workspace_undo</code>, <code>workspace_reload</code>, <code>workspace_refresh</code>, <code>workspace_premise_accept</code>, <code>workspace_premise_revoke</code>, <code>assumption_add</code>, <code>assumption_list</code></td></tr>
-    <tr><td>Live runtime (<code>--allow-live-runtime</code>)</td><td class="num">9</td><td><code>runtime_plan_probes</code>, <code>runtime_probe</code>, <code>runtime_diff_exec</code>, <code>runtime_diverge</code>, <code>runtime_session_start</code>, <code>runtime_session_inspect</code>, <code>runtime_session_control</code>, <code>runtime_session_close</code>, <code>runtime_session_extract_observations</code></td></tr>
-  </tbody>
+<thead><tr><th>Task</th><th>Tool names</th></tr></thead>
+<tbody>
+  <tr><td>Compare, propose, export</td><td><code>compare_functions</code>, <code>proof_lemma</code>, <code>proof_propose</code>, <code>proof_compare</code>, <code>export_lean</code></td></tr>
+  <tr><td>Index and trace evidence</td><td><code>index_stats</code>, <code>trace_audit</code>, <code>trace_diff</code>, <code>audit</code>, <code>find_symbols</code>, <code>query_function</code>, <code>query_index</code>, <code>query_field_deps</code>, <code>query_field_accesses</code>, <code>query_layout</code>, <code>query_touches</code>, <code>open_breakdown</code>, <code>index_scorecard</code>, <code>query_call_sites</code></td></tr>
+  <tr><td>Bytes and evaluation</td><td><code>read_image_bytes</code>, <code>disasm_around_pc</code>, <code>search_image</code>, <code>eval_function</code>, <code>eval_snapshot</code>, <code>eval_call_sites</code></td></tr>
+  <tr><td>Views and standalone IR</td><td><code>decompile_pseudo</code>, <code>export_ir</code>, <code>slice_function</code>, <code>specialize_function</code>, <code>opt_ir</code>, <code>eval_ir</code></td></tr>
+  <tr><td>Learning and explanation</td><td><code>scaffold_machine</code>, <code>learn_machine</code>, <code>challenge_observation</code>, <code>explain_why</code></td></tr>
+  <tr><td>Individual checks</td><td><code>check_reach</code>, <code>check_bounds</code>, <code>check_assert</code>, <code>check_depends_on</code>, <code>check_sink</code></td></tr>
+  <tr><td>Writable overlay or workspace</td><td><code>annotate_symbol</code>, <code>define_struct</code>, <code>add_site_note</code>, <code>overlay_apply_batch</code>, <code>workspace_status</code>, <code>workspace_undo</code>, <code>workspace_reload</code>, <code>workspace_refresh</code>, <code>workspace_premise_accept</code>, <code>workspace_premise_revoke</code>, <code>assumption_add</code>, <code>assumption_list</code></td></tr>
+  <tr><td>Index-bound probe planning</td><td><code>runtime_plan_probes</code></td></tr>
+  <tr><td>Live Linux</td><td><code>runtime_probe</code>, <code>runtime_diff_exec</code>, <code>runtime_diverge</code></td></tr>
+  <tr><td>Live sessions</td><td><code>runtime_session_start</code>, <code>runtime_session_inspect</code>, <code>runtime_session_control</code>, <code>runtime_session_close</code>, <code>runtime_session_extract_observations</code></td></tr>
+  <tr><td>Image revisions</td><td><code>patch_create</code>, <code>patch_apply_inline</code>, <code>patch_load</code>, <code>patch_export</code>, <code>patch_list</code>, <code>patch_inspect</code>, <code>patch_drop</code></td></tr>
+</tbody>
 </table>
 </div>
-<div class="mbox ok">
-  <strong>Security boundary:</strong> MCP startup rejects non-loopback endpoints with numeric <code>SocketAddr</code> checks, binds one immutable startup image, prevents batches from rebinding <code>image_base</code>, and caps response bytes (<code>truncated: true</code> if exceeded; default 64 KiB).
+<ul>
+<li><code>--index FILE</code> enables queries and probe planning. <code>--elf FILE</code> binds a target for machine tools. A project can supply an index. Binding both resources does not guarantee they describe the same placement.</li>
+<li><code>--writable-overlay</code> grants edits to the bound presentation store. With <code>--project DIR</code> it also permits patch persistence. <code>--writable-patches</code> separately permits patch writes with a project or overlay. Without persistence, an image still allows in-memory revisions.</li>
+<li><code>--allow-live-runtime</code> opts into live control with a supported bound image. Linux ELF tools can run the image. Live revision changes can write a stopped target. Use only a trusted client and target.</li>
+<li><code>export_lean</code> uses <code>with_semantics: true</code> for the interpreter. Both definitions use the same bound image or selected revision. No output path is accepted. A successful export has not run Lean.</li>
+</ul>
+<h2 id="demos">Run all nine demos</h2>
+<pre><code>cargo build --locked --release -p ir-cli -p ir-linux-adapter -p ir-gdb-adapter
+REQUIRE_ALL=1 ./examples/run_all.sh</code></pre>
+<p>Use Linux x86-64, Bash, Python 3, <code>cc</code>, GNU-compatible binutils, ptrace permission for a child, <code>qemu-x86_64</code> and Lean 4. The <a href="../../examples/run_all.sh">runner</a> uses release binaries by default. Override paths with <code>CUSTOM_IR_BIN</code>, <code>CUSTOM_IR_PTRACE_ADAPTER</code> and <code>CUSTOM_IR_GDB_ADAPTER</code>. The script creates and removes temporary fixtures.</p>
+<div class="table-scroll">
+<table class="wikitable">
+<thead><tr><th>Demo</th><th>What to look for</th></tr></thead>
+<tbody>
+  <tr><td><a href="../../examples/01_incremental_re/">01_incremental_re</a></td><td>Build an ELF index, import C declarations, edit and undo a batch, then check pseudocode accounting.</td></tr>
+  <tr><td><a href="../../examples/02_mba_verify/">02_mba_verify</a></td><td>Check a mixed Boolean-arithmetic addition against a spec, then reject a changed spec.</td></tr>
+  <tr><td><a href="../../examples/03_compositional_receipts/">03_compositional_receipts</a></td><td>Export a helper receipt and check a caller that uses it at two sites.</td></tr>
+  <tr><td><a href="../../examples/04_live_dynamic_loop/">04_live_dynamic_loop</a></td><td>Probe a Linux child under ptrace and audit the resulting trace.</td></tr>
+  <tr><td><a href="../../examples/05_gdb_remote_loop/README.md">05_gdb_remote_loop</a></td><td>Compare a stopped QEMU target with an exited one through GDB RSP.</td></tr>
+  <tr><td><a href="../../examples/06_mcp_agent_loop/README.md">06_mcp_agent_loop</a></td><td>List MCP tools, decompile a function, save a proposal and change a temporary overlay.</td></tr>
+  <tr><td><a href="../../examples/07_patch_revision_loop/README.md">07_patch_revision_loop</a></td><td>Compare a patched answer with its base, apply it in QEMU and revert. Restoring bytes does not restore attribution.</td></tr>
+  <tr><td><a href="../../examples/08_simd_equivalence/README.md">08_simd_equivalence</a></td><td>Compare scalar and AVX2 RAM writes, replay a wrong byte and check signaling NaN payload order.</td></tr>
+  <tr><td><a href="../../examples/09_lean_export/README.md">09_lean_export</a></td><td>Export an integer function to Lean, check one execution and reject an incorrect result.</td></tr>
+</tbody>
+</table>
 </div>
-
-<h2 id="demos">The 7 zero-copyright showcase demos</h2>
-<p>Run all seven end-to-end with <code>REQUIRE_ALL=1 ./examples/run_all.sh</code> after building release binaries (<code>--require-all</code> fails non-zero if any demo is skipped):</p>
-<ol>
-  <li><strong><code>01_incremental_re</code>:</strong> Compile C demo → index → <code>overlay init</code> + <code>import-c</code> + <code>apply-batch</code> + <code>undo</code> → <code>pseudo-json v1</code> verified with <code>accounting_verified == true</code>.</li>
-  <li><strong><code>02_mba_verify</code>:</strong> SMT-prove an obfuscated MBA addition matches <code>add %x, %y</code> (<code>PROVED</code>), then verify a 1-bit mutant returns a concrete counterexample.</li>
-  <li><strong><code>03_compositional_receipts</code>:</strong> Verifies <code>double_plus_one</code> against its IR spec (<code>PROVED</code>, saved receipt), proves <code>caller</code> using that receipt (eliminating both call sites: <code>eliminated=2 sites=2</code>), and emits <code>pseudo-json v1</code> with <code>site_receipt_annotations</code> and block-level <code>term.receipt_annotations</code>.</li>
-  <li><strong><code>04_live_dynamic_loop</code>:</strong> Live <code>ir-linux-adapter</code> <code>ptrace</code> probe with <code>--plan-open</code> followed by clean <code>trace-audit v2</code>.</li>
-  <li><strong><code>05_gdb_remote_loop</code>:</strong> Remote GDB RSP probing of <code>qemu-x86_64 -g</code> through pure-Rust <code>ir-gdb-adapter</code> (attested, complete, exited cleanly).</li>
-  <li><strong><code>06_mcp_agent_loop</code>:</strong> Scripted stdio JSON-RPC session invoking <code>initialize</code>, <code>tools/list</code>, <code>decompile_pseudo</code>, <code>assumption_add</code>, <code>assumption_list</code>, and <code>overlay_apply_batch</code>.</li>
-  <li><strong><code>07_patch_revision_loop</code>:</strong> End-to-end Stage B↔Stage A loop running <code>patch init/add/verify</code>, <code>compare --base-vs-patch --check-callee-saved</code>, MCP <code>patch_create</code>/<code>patch_apply_inline</code>/<code>decompile_pseudo</code>/<code>eval_function</code>, and live <code>qemu-x86_64 -g</code> GDB <code>apply_revision</code> + revert with byte-identical ELF assertion.</li>
-</ol>
-
-      <div class="catlinks"><strong>Categories:</strong> CLI | MCP | JSON-RPC | Examples | Demos</div>
+<p>Look for <code>All 9 showcase demos PASSED.</code> A run without <code>--require-all</code> or <code>REQUIRE_ALL=1</code> can finish successfully with skips. Missing QEMU also skips the static steps of demo 07. Missing Lean still exercises export in demo 09.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

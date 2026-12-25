@@ -72,7 +72,7 @@ impl ImageKind {
             return Err("assume_aligned_loads requires an N64 image".into());
         }
         if settings.inline_depth != 0 && (modified || !matches!(self, Self::Cartridge)) {
-            return Err("inlining requires a cartridge image without a project or summaries".into());
+            return Err("inlining requires a matched GBA cartridge without a patch, project or summaries; set inline depth to 0 to keep calls".into());
         }
         Ok(())
     }
@@ -101,13 +101,13 @@ impl CheckConfig<'_> {
         let image = matches!(mode, CheckMode::Image { .. });
         let count = kinds.len();
         if count == 0 && !self.emit_ir {
-            return Err("no query: select reach, bounds, assert, dependences, sinks or IR output".into());
+            return Err("no query: choose --reach, --bounds, --assert, --depends-on or --sink, or use --emit-ir to inspect the function".into());
         }
         if self.settings.synthesize && kinds.clone().any(|kind| !matches!(kind, Reach | Bounds | Assert)) {
-            return Err("synthesis requires an assertion, bounds or reachability query".into());
+            return Err("synthesis supports only --assert, --bounds and --reach; run --sink and --depends-on separately".into());
         }
         if self.telemetry.is_some() && !self.settings.synthesize {
-            return Err("tactic telemetry requires synthesis".into());
+            return Err("--tactic-telemetry requires --synthesize".into());
         }
         if self.use_caller_ranges && (!image || count == 0 || kinds.clone().any(|kind| !matches!(kind, Reach | Bounds)))
         {

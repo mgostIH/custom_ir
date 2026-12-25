@@ -41,7 +41,7 @@ pub(super) fn report_queries(
         .telemetry
         .map(std::fs::File::create_new)
         .transpose()
-        .map_err(|e| format!("cannot create tactic telemetry: {e}"))?;
+        .map_err(|e| format!("cannot create --tactic-telemetry file (use a new path): {e}"))?;
     let mut summary = None;
     for query in options.queries {
         let result = batch.check(query);

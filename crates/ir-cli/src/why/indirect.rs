@@ -41,7 +41,7 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             Ok(GuestSite::resolve(abi, selector)?.selector()),
         _ => selector.instruction(&snapshot.header.semantic_contract.isa),
     }).transpose()?;
-    if entry.is_none() && block.is_some() { return Err("bbN needs a function selector".into()); }
+    if entry.is_none() && block.is_some() { return Err(format!("{site} needs a function selector; specify the owning function or use a unique site PC")); }
     let mut matching = snapshot.functions.iter().filter(|f| entry.is_none_or(|e| f.entry == e))
         .flat_map(|f| f.joined().indirect_sites.iter().flatten().map(move |row| (f, row)))
         .filter(|(_, row)| match block {
@@ -49,8 +49,8 @@ pub(crate) fn report(session: &mut WorkspaceSession, target: Option<&str>, site:
             None => row.source.is_some_and(|p| pc.is_some_and(|code|
                 code.pc == p.1 && code.context.is_none_or(|ctx| ctx == p.0))),
         });
-    let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}"))?;
-    if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; select a unique function and site")); }
+    let (function, row) = matching.next().ok_or_else(|| format!("no indexed indirect site at {site}; check the recorded sites with custom-ir query INDEX --indirect-sites"))?;
+    if matching.next().is_some() { return Err(format!("ambiguous indirect site {site}; specify the owning function and a unique bbN or 0xPC/ctxN")); }
     let loss = if row.completeness == Completeness::Open { FlowLoss::for_site(row, &function.joined().flow_losses) } else { None };
     let reasons = if row.completeness == Completeness::Open { function.site_rejections(row) } else { Vec::new() };
     let encoding = if row.completeness == Completeness::Open { function.site_return_encoding(row) } else { None };

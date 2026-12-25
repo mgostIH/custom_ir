@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Runtime, Adapters & Trace Audit — custom_ir Encyclopedia</title>
+  <title>Runtime adapters and trace evidence | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html" class="active">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html" class="active">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,62 +51,57 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Runtime, Adapters & Trace Audit</h1><div class="site-sub">From the custom_ir encyclopedia</div>
-      
-<table class="infobox">
-  <caption>Runtime &amp; Adapters</caption>
-  <tbody>
-    <tr><th>Wire protocol</th><td><strong>IRPB v7</strong> (magic <code>IRPB</code>)</td></tr>
-    <tr><th>Trace format</th><td><strong>v2</strong> (image-bound)</td></tr>
-    <tr><th>Linux adapter</th><td><code>ptrace</code> (<span class="badge audit">sys.rs unsafe</span>)</td></tr>
-    <tr><th>GBA adapter</th><td>mGBA shim (<span class="badge audit">C FFI</span>)</td></tr>
-    <tr><th>GDB adapter</th><td>RSP TCP (<span class="badge safe">forbid unsafe</span>)</td></tr>
-    <tr><th>Permission gate</th><td><code>--allow-live-runtime</code></td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">Runtime adapters and trace evidence</h1>
 
-<p>Static analysis alone can leave indirect calls <code>Open</code> or hypotheses unconfirmed. <code>custom_ir</code> pairs its static index with a uniform binary observation protocol (<code>IRPB v7</code>) so live Linux processes, reversible GBA emulators, and remote GDB stubs all feed the same <code>EventJournal</code> and <code>trace-audit v2</code> verifier, gated by a 5-tier monotonic <code>EvidenceLevel</code> and <code>CodeGeneration</code>.</p>
+<p>Before attributing a hit to an image, check <code>evidence_level</code>, <code>code_generation</code> and whether recording was complete. A complete capture can finish with an unverified image. A byte match at one stop cannot account for changes between stops.</p>
+<div class="mbox warn">A live command can launch a program, stop a process, change its memory or terminate it. Use only a target you control. A trace can contain register values and memory contents. Review it before sharing.</div>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#protocol">IRPB v7 wire protocol (ir-protocol)</a></li><li><a href="#engine">Pure-Rust observation engine (ir-runtime)</a></li><li><a href="#adapters">The three target adapters</a></li><li><a href="#attest">Pre-Hello executable attestation</a></li><li><a href="#trace">trace-audit v2 &amp; trace-diff</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#protocol">IRPB v8 on stdio</a></li><li><a href="#engine">What a recording contains</a></li><li><a href="#adapters">Backend differences</a></li><li><a href="#attest">Interpreting executable-byte checks</a></li><li><a href="#trace">Export, audit and compare traces</a></li></ol></nav>
 
-<h2 id="protocol"><code>IRPB v7</code> wire protocol (<code>ir-protocol</code>)</h2>
-<p><code>ir-protocol</code> depends solely on <code>arch-common</code> and <code>ir-core</code>. It defines machine traits, <code>EventPayload</code>, <code>PartialState</code>, <code>ProbeSpec</code>, <code>CheckpointStore</code>, <code>EvidenceLevel</code> (<code>Diverged &lt; Unverified &lt; Sampled &lt; VerifiedAtStop &lt; VerifiedInterval</code>), <code>CodeGeneration</code>, <code>AttestationReport</code>, <code>ThreadInfo</code>, <code>StopReason::Interrupted</code>, and the framed <code>IRPB\x07</code> binary codec (messages <code>0x0b..0x0e</code>). Every adapter links <em>only</em> <code>ir-protocol</code> directly.</p>
-
-<h2 id="engine">Pure-Rust observation engine (<code>ir-runtime</code>)</h2>
-<p><code>ir-runtime</code> (4,004 src LOC, safe Rust) implements the branch-aware <code>EventJournal</code>, <code>IrEvalMachine</code>, <code>diff_exec</code> / <code>find_divergence</code>, and rollback orchestration over checkpoints and watchpoints. Live execution is strictly opt-in (<code>--allow-live-runtime</code>) and executes the supplied target — it is not a sandbox.</p>
-
-<h2 id="adapters">The three target adapters</h2>
+<h2 id="protocol">IRPB v8 on stdio</h2>
+<p>The CLI and adapters exchange binary frames. The 12-byte header contains <code>IRPB</code> and version 8. The codec limits frame data to 16 MiB and rejects a different version. The <code>Hello</code> exchange identifies capabilities: observation, mutation, reversal, hardware watchpoints, asynchronous interruption and thread access. Each backend supports a subset. Run matching adapter binaries.</p>
+<h2 id="engine">What a recording contains</h2>
+<p><code>ir-runtime</code> connects an interpreted IR machine and external machines through <code>ir-protocol</code>. Its journal tracks branches, cursors, snapshots, mapping and code changes, and gaps. After a restore or mutation, select a branch and interval rather than treating append order as one run.</p>
+<p>A differential report compares only named registers and captured spans. Look for an exact match, a mismatch or a stop at a boundary such as missing memory. Linux <code>runtime diff-exec</code> can exit successfully after reporting a mismatch. Read the report. The GDB path checks return behavior, not all memory. Backend step counts are not comparable CPU instruction counts.</p>
+<h2 id="adapters">Backend differences</h2>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>Target adapter comparison</caption>
-  <thead><tr><th>Adapter</th><th>Target</th><th>Boundary</th><th>Key capabilities</th></tr></thead>
-  <tbody>
-    <tr><td><code>ir-linux-adapter</code></td><td>Linux x86-64 launched child</td><td><code>unsafe</code> isolated in <code>src/sys.rs</code> (<code>ptrace</code>)</td><td>Live probes, <code>PTRACE_O_TRACEEXIT</code> + boundary checks (<code>VerifiedAtStop</code>), controlled mutation, <code>diff_exec</code></td></tr>
-    <tr><td><code>ir-mgba-adapter</code></td><td>GBA (ARM7TDMI) via mGBA</td><td><code>src/ffi.rs</code> + <code>c/mgba_shim.&#123;h,c&#125;</code></td><td>Reversible execution (<code>VerifiedInterval</code>), watchpoints, key schedules, savestate/savedata checkpoints</td></tr>
-    <tr><td><code>ir-gdb-adapter</code></td><td>Any GDB RSP TCP stub (QEMU, hardware debuggers)</td><td>Pure Rust (<code>#![forbid(unsafe_code)]</code>)</td><td>Watchpoints (<code>Z2</code>–<code>Z4</code>), <code>Z1</code> fallback, async <code>\x03</code> interrupt, bounded threads, PE <code>DIR64</code> &amp; GBA GPIO-hole attestation</td></tr>
-  </tbody>
+<thead><tr><th>Adapter</th><th>Target</th><th>What to check</th></tr></thead>
+<tbody>
+  <tr><td><code>ir-linux-adapter</code></td><td>A launched Linux x86-64 child under ptrace.</td><td>Executable mappings and bytes at stops. Use the event limit for probe capture; <code>--max-steps</code> does not bound Linux probe or diverge.</td></tr>
+  <tr><td><code>ir-gdb-adapter</code></td><td>A supported GDB RSP server over TCP. <a href="../../examples/05_gdb_remote_loop/README.md">Demo 05</a> uses QEMU on loopback.</td><td>Register layout, executable-byte coverage and the requested close action. No checkpoint reversal. A supplied transfer probe kind is not a decoded instruction classification.</td></tr>
+  <tr><td><code>ir-mgba-adapter</code></td><td>A GBA cartridge in an adapter built against live mGBA.</td><td>Use the step limit. Checkpoints include emulator state. A GPIO window can lower interval evidence to a stop check. Changed backing bytes cause divergence. The portable alpha stub cannot run a cartridge.</td></tr>
+</tbody>
 </table>
 </div>
-
-<h2 id="attest">Pre-<code>Hello</code> executable attestation</h2>
-<p>Before accepting a remote GDB RSP session, <code>ir-gdb-adapter</code> performs mandatory pre-<code>Hello</code> executable-byte attestation against the local ELF/PE/N64/ROM bytes (clipping PE <code>DIR64</code> relocations and skipping GBA GPIO holes at <code>0x080000c0..0x08000100</code>). On exit (<code>W</code>/<code>X</code>), RSP cannot re-read target memory, so run-to-exit downgrades honestly to <code>Unverified</code> (<code>bound_base_image</code>); use <code>--max-events</code> or a break probe for <code>Trace v2</code> export. <code>Trace v2</code> and <code>propose_attributed</code> also refuse <code>Unverified</code>, <code>Sampled</code>, <code>Diverged</code>, non-initial <code>CodeGeneration</code>, and mutated lineages.</p>
-
-<h2 id="trace"><code>trace-audit v2</code> &amp; <code>trace-diff</code></h2>
-<p><code>custom-ir trace-audit INDEX TRACE</code> compares live runtime witnesses against recorded static indirect sites — reporting counts of closed, corroborated, newly observed open, ambiguous, and discrepant sites. <strong>Important soundness rule (Round 63):</strong> non-excluding evidence such as secondary RTTI witnesses never produces negative <code>trace-audit</code> discrepancy claims. <code>trace-diff</code> isolates differences between two captures of the same image.</p>
-
-      <div class="catlinks"><strong>Categories:</strong> Runtime | IRPB v7 | ptrace | mGBA | GDB RSP | Trace Audit</div>
+<h2 id="attest">Interpreting executable-byte checks</h2>
+<p>Before accepting IRPB <code>Hello</code>, the GDB adapter checks remote executable bytes against the bound local image. Normally it samples up to 4 KiB at each end of an executable span. Small spans can be fully covered. A <code>--patch</code> at startup changes the expected bytes; it does not apply the patch to a running target.</p>
+<div class="table-scroll">
+<table class="wikitable">
+<thead><tr><th>Evidence</th><th>Meaning</th></tr></thead>
+<tbody>
+  <tr><td><code>verified_interval</code></td><td>Required bytes stayed immutable over the interval.</td></tr>
+  <tr><td><code>verified_at_stop</code></td><td>All required spans matched at a stop.</td></tr>
+  <tr><td><code>sampled</code></td><td>Only part of the executable image was checked.</td></tr>
+  <tr><td><code>unverified</code></td><td>No reliable match. For example, an exited GDB target cannot be read again.</td></tr>
+  <tr><td><code>diverged</code></td><td>Bytes differed or a write left their state uncertain. Restoring bytes does not automatically restore trust.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Only the two verified levels permit attribution. Revision writes can fail after part of a batch. Do not resume on the assumption that an error rolled back the target. <a href="../../examples/07_patch_revision_loop/README.md">Demo 07</a> shows why the base image ID and a live code generation are different.</p>
+<h2 id="trace">Export, audit and compare traces</h2>
+<p><code>ir-trace</code> v2 is a projection. Keep the journal for stops, probe IDs, write bytes and other details the trace cannot represent. The exporter rejects MIPS snapshots whose context would be lost. <code>trace import</code> can replace an existing destination; choose a fresh path distinct from the input.</p>
+<p><code>trace-audit INDEX TRACE</code> checks indirect evidence against indexed sites. Direct-call edges are not indirect witnesses. An ambiguous site or a newly observed target at an open site is not by itself a discrepancy. <code>trace-diff</code> compares captures, not two static indexes. For an unplaced index, use <code>--base HEX</code> with <code>trace-audit</code> or <code>--trace-base HEX</code> with <code>query</code>, <code>why</code> or MCP. See the <a href="../../tools/trace/README.md">trace record guide</a>.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

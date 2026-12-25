@@ -45,7 +45,7 @@ impl Input {
             "--symbol" => self.set_target(value(flag, args)?)?,
             "--entry" => {
                 let addr = value(flag, args)?;
-                let pc = ir_index::overlay::PcSelector::parse(&addr).ok_or_else(|| format!("invalid entry address {addr:?}"))?;
+                let pc = ir_index::overlay::PcSelector::parse(&addr).ok_or_else(|| format!("invalid entry address {addr:?}; --entry expects a hexadecimal PC, optionally followed by /ctxN"))?;
                 self.set_entry(pc)?;
             }
             "--ram" => self.settings.ordinary_ram = true,

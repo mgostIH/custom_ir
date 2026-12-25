@@ -23,11 +23,11 @@ pub(crate) fn load(
     let project = ir_workbench::workspace::Identity::target(&dossier::sha1_hex(rom.sha1), arch_common::MachineTarget::MIPS_O32,
         ir_index::ImagePlacement::MappedBoot { entry: rom.entry.pc, memory: ir_index::BootMemory::Mutable }).load_project(dir)?;
     let spans = boot_subranges(Some(&project), Some(&rom))?
-        .ok_or("action table requires immutable-boot-ranges")?;
+        .ok_or("the N64 action table requires immutable-boot-ranges in the project; declare its range only if the boot bytes never change")?;
     let readonly = ReadOnlyImage::new(&spans)?;
     let span = rom.kernel_range();
     if project.manifest.code.is_empty() {
-        return Err("explicit code envelopes required to follow table words".into());
+        return Err("cannot follow N64 action table entries without explicit project code ranges for the handlers".into());
     }
     let code = project.intersect_code(&[CodeRange {
         context: MIPS.0,
@@ -36,13 +36,13 @@ pub(crate) fn load(
     }]);
     let mut p = Program::default();
     if !(1..=64).contains(&table.count) {
-        return Err("action table count outside 1..64".into());
+        return Err(format!("N64 action table count {} is outside 1..=64 entries", table.count));
     }
     for i in 0..table.count {
         let at = table
             .address
             .checked_add(4 * i as u64)
-            .ok_or("table wraps")?;
+            .ok_or_else(|| format!("N64 action table at {:#x} overflows the address space at entry {i}", table.address))?;
         let raw = readonly
             .read(
                 at,
@@ -52,11 +52,11 @@ pub(crate) fn load(
                     align: 4,
                 },
             )
-            .ok_or_else(|| format!("table word at {at:#x} not admitted"))?;
+            .ok_or_else(|| format!("cannot read N64 action table word at {at:#x}; check 4-byte alignment and the project's immutable boot ranges"))?;
         let at = ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: raw.low_u64(), context: None })?.address();
         let pc = at.pc;
         if code_end(&code, at).is_none() {
-            return Err(format!("handler {pc:#x} outside admitted code"));
+            return Err(format!("N64 action table entry {i} points to handler {pc:#x} outside admitted code; check the table and project code ranges"));
         }
         p.handlers.push(pc);
     }
@@ -89,7 +89,7 @@ pub(crate) fn load(
         )?;
         let Some(f) = d.bodies.remove(&root).map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0) else {
             if p.handlers.contains(&pc) {
-                return Err(format!("missing handler {pc:#x}"));
+                return Err(format!("could not lift N64 action handler {pc:#x}; check the table entry and mapped code"));
             }
             // Let machine classification report this open helper with its peers.
             continue;

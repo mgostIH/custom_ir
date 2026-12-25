@@ -151,7 +151,7 @@ fn check_tools_export_ir_and_smt_prune_in_one_session() {
         assert!(response.to_string().contains(expected), "{response}");
     }
     let missing = no_image.tool("eval_snapshot", json!({"snapshot_id":"entry"}), true);
-    assert!(output(&missing).contains("no trace and guest image"), "{missing}");
+    assert!(output(&missing).contains("--trace") && output(&missing).contains("guest image"), "{missing}");
     let snapshot = eval_elf::invoke(&["eval","--snapshot","missing","--snapshot-id","entry","--max-steps","0"]);
     assert!(!snapshot.status.success(), "{snapshot:?}");
     assert!(String::from_utf8_lossy(&snapshot.stderr).contains("max_steps must be"), "{snapshot:?}");

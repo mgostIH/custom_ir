@@ -17,7 +17,7 @@ const NON_BLANK: &str = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u
 
 fn function_tool(name: &str, description: &str, primary: &str, properties: Value, required: &[&str]) -> Value {
     let alias = if primary == "target" { "selector" } else { "target" };
-    let mut definition = tool(name, &format!("{description} Pass either {primary} or {alias}."),
+    let mut definition = tool(name, &format!("{description} either {primary} or {alias}."),
         properties, required);
     let schema = &mut definition["inputSchema"];
     schema["properties"][primary] = json!({"type": "string", "pattern": NON_BLANK});
@@ -126,12 +126,12 @@ pub(super) fn compare_functions(name: &str) -> Value {
         "L1 IR (<={}B, {} blocks, {} instructions, {} bits, {} lanes).",
         standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS,
         standalone::MAX_INLINE_WIDTH, standalone::MAX_INLINE_LANES));
-    tool(name, "Compare two inline L1 functions (no paths).",
+    tool(name, "Compare inline L1 behavior (default: return) or one shared query. Omit axiom fields (CLI only).",
         json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
             "format":text_format(),"observe":{"enum":["return","events","ram"]},
             "registers":{"type":"array","items":string(),"maxItems":64},
-            "zero_extend":{"type":"array","items":string(),"maxItems":64,"description":"regN:bits entry zero-extension premises"},
-            "private_stack":{"type":"string","description":"regN:frame_bytes:alignment"},
+            "zero_extend":{"type":"array","items":string(),"maxItems":64,"description":"regN:bits at entry"},
+            "private_stack":{"type":"string","description":"regN:bytes:align[:residue]"},
             "axioms":string(),"left_axioms":string(),"right_axioms":string(),
             "left_table":{"type":"string","description":"hex_address:hex_bytes"},
             "right_table":{"type":"string","description":"hex_address:hex_bytes"},
@@ -140,22 +140,22 @@ pub(super) fn compare_functions(name: &str) -> Value {
 }
 
 pub(super) fn index_stats(name: &str) -> Value {
-    tool(name, "Report index statistics and metadata.",
+    tool(name, "Summarize the index and its contracts.",
         json!({"format":{"type":"string","enum":["text","json"],"default":"text"},
             "top_globals":{"type":"integer","minimum":0}}), &[])
 }
 
 pub(super) fn trace_audit(name: &str) -> Value {
-    tool(name, "Compare bound runtime witnesses with static index.", json!({"format":text_format()}), &[])
+    tool(name, "Check --trace against --index. Discrepancies set isError.", json!({"format":text_format()}), &[])
 }
 
 pub(super) fn trace_diff(name: &str) -> Value {
-    tool(name, "Subtract inline JSON/NDJSON traces (no paths).",
+    tool(name, "Sum inline JSON/NDJSON hits; drop excluded keys. Up to 64 traces total.",
         crate::trace_diff::schema(&text_format()), &["include"])
 }
 
 pub(super) fn audit(name: &str) -> Value {
-    tool(name, "Run indexed audits: caller stats, dead branches/div0, ROM tables, or write blast radius (no paths).",
+    tool(name, "Audit --index. Arithmetic and tables need an image. blast_radius needs one function; index_range is LO..=HI.",
         json!({"mode":{"enum":["outlier_callers","arithmetic_anomalies","rom_table_targets","blast_radius"]},"format":text_format(),
             "min_callers":{"type":"integer","minimum":2},"min_majority":{"type":"number","exclusiveMinimum":0.5,"maximum":1},
             "exclude_pointers":{"type":"boolean"},
@@ -171,17 +171,17 @@ pub(super) fn audit(name: &str) -> Value {
 }
 
 pub(super) fn find_symbols(name: &str) -> Value {
-    tool(name, "Search function and object names.",
+    tool(name, "Match function/object names by case-insensitive substring.",
         json!({"pattern": string(), "json": {"type": "boolean"}}), &["pattern"])
 }
 
 pub(super) fn query_function(name: &str) -> Value {
-    function_tool(name, "Report a function's indexed summary (verbose expands sites/diagnostics).",
+    function_tool(name, "Summarize an indexed function. verbose expands text only. Set",
         "selector", json!({"format": text_format(), "verbose": boolean()}), &[])
 }
 
 pub(super) fn query_index(name: &str) -> Value {
-    tool(name, "Run a read-only index query (--call-paths separates FROM/TO by newline).",
+    tool(name, "Run an index query. arg: FROM and TO on separate lines for --call-paths; +0x4 for --field-search (width in bits).",
         json!({"option": {"type": "string", "enum": QUERY_OPTIONS}, "arg": string(), "format": text_format(),
             "include_local":boolean(),"open_only":boolean(),"exact_only":boolean(),"preview":boolean(),
             "max_depth":{"type":"integer","minimum":0},
@@ -197,45 +197,45 @@ pub(super) fn query_index(name: &str) -> Value {
 }
 
 pub(super) fn query_field_deps(name: &str) -> Value {
-    tool(name, "Follow read-to-write payload dependencies.",
+    tool(name, "Trace read-to-write dependencies (default: backward, 1 hop).",
         json!({"selector":subject(),"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
             "direction":{"enum":["backward","forward"]},"effect":{"enum":["decrease","increase","zero","any"]},
             "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":text_format()}), &["selector"])
 }
 
 pub(super) fn query_field_accesses(name: &str) -> Value {
-    tool(name, "Direct sites and constant-routed callers of a field.",
+    tool(name, "Find field accesses and callers. Use reads_only or writes_only, not both.",
         json!({"selector":subject(),"offset":{"type":"string","pattern":"^[+-]0[xX][0-9a-fA-F]+$"},
             "writes_only":boolean(),"reads_only":boolean(),"format":text_format()}), &["selector"])
 }
 
 pub(super) fn query_layout(name: &str) -> Value {
-    tool(name, "Static fields/shapes plus bound trace overlays.",
+    tool(name, "Show indexed fields and shapes with any trace observations.",
         json!({"selector":subject(),"format":text_format()}), &["selector"])
 }
 
 pub(super) fn query_touches(name: &str) -> Value {
-    tool(name, "Intersect direct-call neighborhoods of landmarks.",
+    tool(name, "Rank functions reaching all landmarks within hops (default 2). A trace filters entries.",
         json!({"landmarks":{"type":"array","minItems":1,"maxItems":MAX_LANDMARKS,"items":subject()},
             "hops":{"type":"integer","minimum":0,"maximum":MAX_HOPS},"format":text_format()}), &["landmarks"])
 }
 
 pub(super) fn open_breakdown(name: &str) -> Value {
-    tool(name, "Partition open indirect sites by evidence or loss.",
+    tool(name, "Group open indirect sites by evidence or loss. Use witness_limit or all_witnesses, not both.",
         json!({"format": text_format(), "by_loss": boolean(), "witness_limit": witness_limit(), "all_witnesses": all_witnesses()}), &[])
 }
 
 pub(super) fn index_scorecard(name: &str) -> Value {
-    tool(name, "Index evaluation metrics (JSON).", json!({}), &[])
+    tool(name, "Read index totals as JSON.", json!({}), &[])
 }
 
 pub(super) fn query_call_sites(name: &str) -> Value {
-    function_tool(name, "Paired arguments at direct call sites.",
+    function_tool(name, "List direct calls and paired arguments as JSON. Set",
         "target", json!({}), &[])
 }
 
 pub(super) fn read_image_bytes(name: &str) -> Value {
-    let mut def = tool(name, "Read bytes from bound image or revision_id.",
+    let mut def = tool(name, "Read length bytes at a guest address. Decode words in target byte order.",
         json!({"address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
             "addr": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
             "length": {"type": "integer", "minimum": 1, "maximum": image_bytes::MAX_LENGTH},
@@ -246,7 +246,7 @@ pub(super) fn read_image_bytes(name: &str) -> Value {
 }
 
 pub(super) fn disasm_around_pc(name: &str) -> Value {
-    let mut def = tool(name, "Disassemble mapped executable bytes around address/addr or symbol (or revision_id).",
+    let mut def = tool(name, "Disassemble at 0xPC[/ctxN] or ELF/PE symbol. Defaults: 5 instructions before, 12 after, 512 bytes.",
         json!({
             "address": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
             "addr": {"anyOf": [string(), {"type": "integer", "minimum": 0}]},
@@ -268,7 +268,7 @@ pub(super) fn disasm_around_pc(name: &str) -> Value {
 }
 
 pub(super) fn search_image(name: &str) -> Value {
-    tool(name, "Search bound image spans for text, hex bytes, or pointers.",
+    tool(name, "Search for text, hex bytes or a pointer (default scope: readonly). referenced needs text/bytes and a matching base index.",
         json!({
             "text": string(),
             "bytes": string(),
@@ -285,7 +285,7 @@ pub(super) fn search_image(name: &str) -> Value {
 }
 
 pub(super) fn eval_function(name: &str) -> Value {
-    tool(name, "Evaluate a function in bound image or revision_id.",
+    tool(name, "Evaluate an image function (default: 100000 steps). buffers: register to byte count or hex. inspect_mem: REG[:LEN].",
         json!({"entry": entry(), "regs": regs(), "buffers": buffers(), "memory": memory(), "alloc": literal(), "free": literal(),
             "max_steps": count(eval::MAX_STEPS), "assume_default_mxcsr": boolean(), "stop_at": literal(),
             "inspect_mem": inspections(), "smt_concretize": string(), "include_initial_data": boolean(),
@@ -293,7 +293,7 @@ pub(super) fn eval_function(name: &str) -> Value {
 }
 
 pub(super) fn eval_snapshot(name: &str) -> Value {
-    tool(name, "Evaluate a captured invocation from the bound trace.",
+    tool(name, "Replay a trace snapshot. entry must match the capture.",
         json!({"snapshot_id": string(), "entry":entry(), "assume_default_mxcsr":boolean(),
             "regs": {"type": "object", "additionalProperties": literal()},
             "max_steps": count(eval::MAX_STEPS), "stop_at": literal(),
@@ -301,14 +301,14 @@ pub(super) fn eval_snapshot(name: &str) -> Value {
 }
 
 pub(super) fn eval_call_sites(name: &str) -> Value {
-    function_tool(name, "Evaluate paired direct call-site inputs.",
+    function_tool(name, "Replay direct calls from a matching index. force bypasses indexed eligibility only. Set",
         "target", json!({"force": boolean(), "max_steps": count(eval::MAX_STEPS),
             "max_total_steps": count(eval::MAX_TOTAL_STEPS), "max_sites": count(eval::MAX_SITES),
             "assume_default_mxcsr": boolean(), "include_initial_data": boolean()}), &[])
 }
 
 pub(super) fn decompile_pseudo(name: &str) -> Value {
-    let mut def = inspection_tool(name, "Render pseudocode from bound image/index (pass assume_default_mxcsr: true explicitly).",
+    let mut def = inspection_tool(name, "Show image pseudocode. Filter by around_pc with radius_blocks or blocks (bb0,bb1). Set",
         json!({"strict": boolean(), "verbose": boolean(), "smt_prune": boolean(),
             "around_pc": {"type": "string"},
             "blocks": {"type": "string"},
@@ -320,12 +320,12 @@ pub(super) fn decompile_pseudo(name: &str) -> Value {
 }
 
 pub(super) fn export_ir(name: &str) -> Value {
-    inspection_tool(name, "Export L1 JSON from bound image or revision_id.",
+    inspection_tool(name, "Export L1 JSON from the image. mem2reg implies clean view. Set",
         json!({"revision_id": string()}), &[], true)
 }
 
 pub(super) fn slice_function(name: &str) -> Value {
-    let mut def = inspection_tool(name, "Compute a directional slice.",
+    let mut def = inspection_tool(name, "Trace possible dependencies. Block windows need pseudo format. Set",
         json!({"direction": {"type": "string", "enum": ["backward", "forward"]},
             "seed": {"type": "string", "pattern": NON_BLANK,
                 "description": format!("Slice selector (<={SELECTOR_BYTES} UTF-8 bytes): {}", slice_view::SELECTORS)},
@@ -342,7 +342,7 @@ pub(super) fn slice_function(name: &str) -> Value {
 }
 
 pub(super) fn specialize_function(name: &str) -> Value {
-    inspection_tool(name, "Specialize one canonical L1 root.",
+    inspection_tool(name, "Specialize with register bindings. inline_leaves needs closed_image. Set",
         json!({"regs": {"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": literal()},
             "format": ir_format(), "include_initial_data": boolean(), "verbose": boolean(), "strict": boolean(),
             "closed_image": boolean(), "inline_leaves": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean(),
@@ -350,13 +350,13 @@ pub(super) fn specialize_function(name: &str) -> Value {
 }
 
 pub(super) fn opt_ir(name: &str) -> Value {
-    tool(name, "Optimize inline L1 IR.",
+    tool(name, "Optimize inline L1 with selected passes (default: none). validate checks each pass.",
         json!({"ir": inline_ir(), "specialize": boolean(), "simplify": boolean(), "cse": boolean(), "saturate": boolean(), "probe": boolean(), "smt_prune": boolean(), "validate": boolean(),
             "format": ir_format()}), &["ir"])
 }
 
 pub(super) fn eval_ir(name: &str) -> Value {
-    tool(name, "Evaluate inline L1 IR.",
+    tool(name, "Run inline L1 with args and optional abi, or set entry for image replay with numeric input IDs.",
         json!({"ir": inline_ir(), "abi": abi_schema(), "args": regs(), "regs": regs(), "buffers": buffers(),
             "entry": literal(), "inputs": {"type": "object", "propertyNames": {"pattern": "^[0-9]+$"}, "additionalProperties": literal()}, "include_initial_data": boolean(), "assume_default_mxcsr": boolean(),
             "inspect_mem": inspections(), "max_steps": count(eval::MAX_STEPS), "format": text_format()}), &["ir"])
@@ -365,7 +365,7 @@ pub(super) fn eval_ir(name: &str) -> Value {
 pub(super) fn learn_machine(name: &str) -> Value {
     let lit = json!({"$ref": "#/$defs/l"});
     let reg_map = json!({"type": "object", "maxProperties": eval::MAX_REGS, "additionalProperties": lit});
-    let mut def = tool(name, "Learn a finite state machine from bound image and contract.",
+    let mut def = tool(name, "Learn a state machine from the image. Set entry, handlers or table; widths in bits.",
         json!({"contract": learn_schema(&lit, &reg_map), "assume_default_mxcsr": boolean(),
             "include_initial_data": boolean(), "format": text_format()}), &["contract"]);
     def["inputSchema"]["$defs"] = json!({
@@ -378,7 +378,7 @@ pub(super) fn learn_machine(name: &str) -> Value {
 }
 
 pub(super) fn challenge_observation(name: &str) -> Value {
-    proof_tool(name, "Check an observation at an instruction phase.",
+    proof_tool(name, "Test a claim (e.g. rax<=31) or recorded observation at a PC. Set",
         json!({
             "observation": observation_schema(),
             "require_reachable": boolean(), "format": text_format(), "ram": boolean(), "private_stack": boolean(),
@@ -387,7 +387,7 @@ pub(super) fn challenge_observation(name: &str) -> Value {
 }
 
 pub(super) fn explain_why(name: &str) -> Value {
-    let mut definition = function_tool(name, "Explain recorded bindings, proofs, premises, or indirect_site 0xPC.",
+    let mut definition = function_tool(name, "Explain a proof or binding. indirect_site requires --index and site. Unless using an indirect site PC alone, set",
         "target", json!({
             "kind": {"type": "string", "enum": ["guarded_return", "guarded-return", "l3_projection", "l3-projection",
                 "smt_proof", "smt-proof", "smt-prune", "indirect_site", "indirect-site"]},
@@ -402,7 +402,7 @@ pub(super) fn explain_why(name: &str) -> Value {
 }
 
 pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Value {
-    let mut check = proof_tool(name, &format!("{description} Pass selector or inline ir; pass assume_default_mxcsr: true explicitly."),
+    let mut check = proof_tool(name, &format!("{description} Set ir or"),
         json!({"ir": inline_ir(), "query": string(),
         "format": text_format(), "require_reachable": boolean(),
         "max_steps": count(DEFAULT_REPLAY_STEPS),
@@ -429,7 +429,7 @@ pub(super) fn check_tool(name: &str, kind: CheckKind, description: &str) -> Valu
 pub(super) fn scaffold_machine(name: &str) -> Value {
     let selector = subject();
     let mut definition = tool(name,
-        "Suggest a JSON machine contract from the active index.",
+        "Draft a learn_machine contract from indexed bodies.",
         json!({"entry":selector,"handlers":{"type":"array","minItems":1,"maxItems":learn::MAX_HANDLERS,"items":selector},
             "format":{"const":"json"}}), &[]);
     definition["inputSchema"]["oneOf"] = json!([{"required":["entry"]},{"required":["handlers"]}]);
@@ -523,7 +523,7 @@ fn provenance() -> Value {
 }
 
 pub(super) fn annotate_symbol(name: &str) -> Value {
-    tool(name, "Record a presentation-only function or global label in the startup-bound overlay.",
+    tool(name, "Update overlay fields for a function or hex global address. Supply a name, comment or function parameter metadata. Default provenance: agent.",
         json!({"kind": {"type": "string", "enum": ["function", "global"]}, "target": string(),
             "name": string(), "comment": string(), "param_names": {"type": "object", "additionalProperties": string()},
             "param_types": {"type": "object", "additionalProperties": string()},
@@ -531,7 +531,7 @@ pub(super) fn annotate_symbol(name: &str) -> Value {
 }
 
 pub(super) fn define_struct(name: &str) -> Value {
-    tool(name, "Record presentation-only structure fields; offsets and sizes are in bytes, widths in bits.",
+    tool(name, "Define or replace a display structure. Offsets and size are bytes; widths are bits. Default provenance: agent.",
         json!({"name": string(), "size": {"type": "integer", "minimum": 1}, "fields": {"type": "array", "items": {
             "type": "object", "additionalProperties": false, "required": ["offset", "width", "name"],
             "properties": {"offset": {"type": "integer"}, "width": {"type": "integer", "minimum": 8, "maximum": 65528, "multipleOf": 8},
@@ -540,43 +540,43 @@ pub(super) fn define_struct(name: &str) -> Value {
 }
 
 pub(super) fn add_site_note(name: &str) -> Value {
-    tool(name, "Record an observation at an instruction in the startup-bound overlay.",
+    tool(name, "Update a note at 0xPC[/ctxN]. Supply a comment, decoded string or hex bytes. New evaluated data replaces prior evaluated data.",
         json!({"function": string(), "pc": string(), "comment": string(), "decoded_string": string(),
             "evaluated_bytes_hex": string(), "provenance": provenance()}), &["function", "pc"])
 }
 
 pub(super) fn workspace_status(name: &str) -> Value {
-    tool(name, "Read workspace revision, counts, and undo depth.",
+    tool(name, "Read the on-disk overlay revision, counts and undo depth without reloading.",
         json!({}), &[])
 }
 
 pub(super) fn workspace_undo(name: &str) -> Value {
-    tool(name, "Undo the latest presentation edit transaction.",
+    tool(name, "Undo the latest presentation transaction on disk and reload it. expected_revision defaults to the session revision.",
         json!({"expected_revision": {"type": "integer", "minimum": 0}}), &[])
 }
 
 pub(super) fn workspace_reload(name: &str) -> Value {
-    tool(name, "Reload overlay and hypotheses from disk.",
+    tool(name, "Reload overlay and hypotheses from disk, rejecting older revisions. The index stays fixed.",
         json!({}), &[])
 }
 
 pub(super) fn workspace_refresh(name: &str) -> Value {
-    tool(name, "Check workspace provenance against bound identity and premises.",
+    tool(name, "Check build metadata and accepted premises. Report rebuild needs without rebuilding or reloading the index.",
         json!({}), &[])
 }
 
 pub(super) fn workspace_premise_accept(name: &str) -> Value {
-    tool(name, "Accept a typed premise proposal by proposal_id.",
+    tool(name, "Accept a workspace-wide default_mxcsr proposal on disk. A change requires a rebuild.",
         json!({"proposal_id": string()}), &["proposal_id"])
 }
 
 pub(super) fn workspace_premise_revoke(name: &str) -> Value {
-    tool(name, "Revoke an accepted typed premise.",
+    tool(name, "Revoke default_mxcsr on disk. A change requires a rebuild.",
         json!({"premise": string()}), &["premise"])
 }
 
 pub(super) fn assumption_add(name: &str) -> Value {
-    tool(name, "Record an unaccepted assumption proposal in assumptions.jsonl.",
+    tool(name, "Add or replace a proposal by id without accepting it. Omit entry for workspace scope. Default provenance: agent.",
         json!({
             "id": string(),
             "statement": string(),
@@ -588,12 +588,12 @@ pub(super) fn assumption_add(name: &str) -> Value {
 }
 
 pub(super) fn assumption_list(name: &str) -> Value {
-    tool(name, "List assumption proposals in assumptions.jsonl.",
+    tool(name, "List proposals from assumptions.jsonl, not the accepted premise set.",
         json!({}), &[])
 }
 
 pub(super) fn overlay_apply_batch(name: &str) -> Value {
-    tool(name, "Atomically apply Overlay v2 EditOp items.",
+    tool(name, "Apply overlay edits atomically. Use an op per item, e.g. {\"op\":\"delete-struct\",\"name\":\"Old\"}. Defaults: session revision, fail on conflict. dry_run previews without committing.",
         json!({
             "ops": {"type": "array", "minItems": 1, "maxItems": 4096, "items": {"type": "object"}},
             "policy": {"type": "string", "enum": ["fail", "skip", "merge", "replace"]},
@@ -619,7 +619,7 @@ fn plan_exclusion() -> Value {
 }
 
 pub(super) fn runtime_plan_probes(name: &str) -> Value {
-    tool(name, "Plan deterministic observations from the startup index, without running a process.",
+    tool(name, "Plan up to 256 probes from the index without executing code. open_only excludes corroborated sites.",
         json!({"target":{"type":"string"},"open_only":{"type":"boolean"},"include_global_writes":{"type":"boolean"},
             "max_probes":count(MAX_PROBES)}), &[])
 }
@@ -627,16 +627,16 @@ pub(super) fn runtime_plan_probes(name: &str) -> Value {
 pub(super) fn runtime_probe(name: &str) -> Value {
     let mut probe = observation_properties();
     probe["args"] = runtime_args();
-    let mut definition = tool(name, "Collect typed runtime observations on the startup ELF.", probe, &[]);
+    let mut definition = tool(name, "Run ELF probes (exec:NAME, call:PC, transfer:PC) or watches (ADDR:LEN[:w|rw]). Plans need --index. Default 5000 ms.", probe, &[]);
     definition["inputSchema"]["allOf"] = plan_exclusion();
     definition
 }
 
 pub(super) fn runtime_diff_exec(name: &str) -> Value {
-    let mut definition = tool(name, "Compare native execution with lifted IR at return.",
-        json!({"symbol":{"type":"string"},"entry":{"type":"string","description":"Hex address; static@HEX includes load base."},
-            "mem_span":{"type":"array","maxItems":MAX_SPANS,"items":{"type":"string"},"description":"Entry spans in reg:len form (e.g. 'rdi:16')."},
-            "mem_abs":{"type":"array","maxItems":MAX_SPANS,"items":{"type":"string"},"description":"Absolute spans in 0xADDR:len form."},
+    let mut definition = tool(name, "Compare ELF and IR at return. 64 spans total; max_steps limits IR. chase_depth follows rdi links.",
+        json!({"symbol":{"type":"string"},"entry":{"type":"string","description":"Link-time hex or static@HEX with load base."},
+            "mem_span":{"type":"array","maxItems":MAX_SPANS,"items":{"type":"string"},"description":"REG[+OFFSET]:BYTES, e.g. rdi:16"},
+            "mem_abs":{"type":"array","maxItems":MAX_SPANS,"items":{"type":"string"},"description":"Runtime 0xADDR:BYTES or SYMBOL:BYTES"},
             "stack_bytes":count(MAX_STACK_BYTES),
             "max_steps":count(MAX_STEPS),"timeout_ms":count(MAX_TIMEOUT_MS),"chase_depth":count(MAX_CHASE_DEPTH),"args":runtime_args()}), &[]);
     definition["inputSchema"]["oneOf"] = json!([{"required":["symbol"]},{"required":["entry"]}]);
@@ -648,19 +648,19 @@ pub(super) fn runtime_diverge(name: &str) -> Value {
     let args = runtime_args();
     observe["run_a"] = args.clone();
     observe["run_b"] = args;
-    let mut definition = tool(name, "Compare native observations from two argument lists on the startup ELF.", observe, &["run_a", "run_b"]);
+    let mut definition = tool(name, "Compare two ELF runs. Supply probes, watches or a nonempty index plan.", observe, &["run_a", "run_b"]);
     definition["inputSchema"]["allOf"] = plan_exclusion();
     definition
 }
 
 pub(super) fn proof_lemma(name: &str) -> Value {
-    tool(name, "Prove universal equations over typed axioms.",
+    tool(name, "Check typed equations. Supply at least one lemma with name, lhs and rhs.",
         json!({"axioms":{"type":"array","items":{"type":"object"}},"lemmas":{"type":"array","items":{"type":"object"}}}),
         &["lemmas"])
 }
 
 pub(super) fn proof_propose(name: &str) -> Value {
-    tool(name, "Validate untrusted v2 runtime evidence or candidate IR.",
+    tool(name, "Validate untrusted v2 evidence or candidate_spec_ir.",
         json!({"format":{"const":"custom-ir-proof-propose-v2"},"epistemic_status":{"const":"untrusted_proposal"},
             "candidate_spec_ir":{"type":["string","null"]},"label":{"type":["string","null"]},
             "image":{"type":["object","null"]},"session":{"type":["integer","null"]},"branch":{"type":["integer","null"]},
@@ -670,7 +670,7 @@ pub(super) fn proof_propose(name: &str) -> Value {
 }
 
 pub(super) fn export_lean(name: &str) -> Value {
-    let mut def = tool(name, "Export verified Lean 4 source for 1 or 2 functions in bound image or revision_id.",
+    let mut def = tool(name, "Emit Lean 4 definitions, not proofs. Add right_symbol or right_entry for a second function.",
         json!({
             "symbol": string(),
             "entry": string(),
@@ -724,7 +724,7 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "format": {"type": "string", "enum": ["json"]},
         }
     });
-    tool(name, "Compare two symbols/entries in bound image (revision_id compares base vs patched).",
+    tool(name, "Compare image functions. revision_id patches only the right side. Omit ram and init_reg (CLI only).",
         json!({"left": side, "right": side, "options": options, "revision_id": string()}),
         &["left", "right"])
 }
@@ -745,50 +745,50 @@ fn patch_edit_schema() -> Value {
 
 pub(super) fn patch_create(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Create an in-memory ImageRevision (optional name persists to patches/<name>.json if writable).",
+    tool(name, "Patch disjoint equal-length spans in memory (64 KiB total). name requires persistence.",
         json!({"edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name, "overwrite": boolean()}),
         &["edits"])
 }
 
 pub(super) fn patch_apply_inline(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Compose disjoint inline edits onto base_revision_id (overlapping addresses rejected; optional name persists if writable).",
+    tool(name, "Add disjoint edits to base_revision_id (default base). name requires persistence.",
         json!({"base_revision_id": string(), "edits": {"type": "array", "minItems": 1, "maxItems": 4096, "items": patch_edit_schema()}, "name": patch_name, "overwrite": boolean()}),
         &["edits"])
 }
 
 pub(super) fn patch_load(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Load patches/<name>.json from the bound workspace.",
+    tool(name, "Load workspace patches/<name>.json.",
         json!({"name": patch_name}),
         &["name"])
 }
 
 pub(super) fn patch_export(name: &str) -> Value {
     let patch_name = json!({"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$"});
-    tool(name, "Export an ImageRevision to patches/<name>.json (requires writable flag).",
+    tool(name, "Save patches/<name>.json if writable; overwrite allows replacement.",
         json!({"revision_id": string(), "name": patch_name, "overwrite": boolean()}),
         &["revision_id", "name"])
 }
 
 pub(super) fn patch_list(name: &str) -> Value {
-    tool(name, "List active in-memory ImageRevisions, limits, and any skipped startup patch files.", json!({}), &[])
+    tool(name, "List revisions, limits, write permission and skipped files.", json!({}), &[])
 }
 
 pub(super) fn patch_inspect(name: &str) -> Value {
-    tool(name, "Inspect edits, affected base symbols, and diff for an in-memory revision_id.",
+    tool(name, "Diff against compare_revision_id (default base); show edits and symbols.",
         json!({"revision_id": string(), "compare_revision_id": string()}),
         &["revision_id"])
 }
 
 pub(super) fn patch_drop(name: &str) -> Value {
-    tool(name, "Drop an in-memory ImageRevision without touching disk.",
+    tool(name, "Drop from memory by full revision ID; keep saved files.",
         json!({"revision_id": string()}),
         &["revision_id"])
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    let mut def = tool(name, "Start a persistent runtime session (linux, gba, or loopback gdb).",
+    let mut def = tool(name, "Open one session (max 4). args: Linux only. max_steps and boot_frames: GBA only; omit max_events there. GDB needs loopback HOST:PORT.",
         json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
@@ -801,25 +801,25 @@ pub(super) fn runtime_session_start(name: &str) -> Value {
 
 pub(super) fn runtime_session_inspect(name: &str) -> Value {
     let mem_item = json!({"anyOf": [
-        {"type": "string", "description": "ADDR:LEN"},
+        {"type": "string", "description": "ADDR:BYTES"},
         {"type": "object", "additionalProperties": false, "required": ["addr", "len"],
          "properties": {"addr": string(), "len": {"type": "integer", "minimum": 1, "maximum": 65536}}}
     ]});
-    tool(name, "Inspect registers, memory, address_space, revisions, objects, epochs, or events.",
+    tool(name, "Snapshot registers and runtime memory. Request objects/events explicitly.",
         json!({"session_id":{"type":"integer","minimum":1},"registers":strings(64),"memory":{"type":"array","maxItems":64,"items":mem_item},"include_objects":{"type":"boolean"},"include_events":{"type":"boolean"}}),
         &["session_id"])
 }
 
 pub(super) fn runtime_session_control(name: &str) -> Value {
-    let mut def = tool(name, "Control a live runtime session (probes, watches, stepping, continue, checkpoints, writes, diff_live, revisions, threads, interrupt, set_keys).",
+    let mut def = tool(name, "Control a session. Writes and apply_revision mutate the target. from_observed permits overwriting unexpected bytes.",
         json!({
             "session_id": {"type": "integer", "minimum": 1},
             "action": {"type": "string", "enum": ["install_probe", "install_transfer_probe", "install_watch", "remove_probe", "step", "continue_to_pc", "continue_to_return", "continue_to_exit", "checkpoint", "restore", "release_checkpoint", "set_keys", "write_memory", "write_regs", "diff_live", "apply_revision", "list_threads", "select_thread", "interrupt"]},
-            "addr": {"type": "string", "description": "Hex address (module for probes; runtime for write/watch)."},
+            "addr": {"type": "string", "description": "Decimal or 0x hex. Module PC; runtime for watch/write."},
             "context": {"type": "integer", "minimum": 0, "maximum": 1},
             "kind": {"type": "string", "enum": ["indirect_call", "indirect_jump", "direct_call"]},
             "regs": strings(64),
-            "mode": {"type": "string", "enum": ["stream", "record", "break", "stop"], "description": "install_probe only."},
+            "mode": {"type": "string", "enum": ["stream", "record", "break", "stop"], "description": "install_probe only; default stream."},
             "len": {"type": "integer", "minimum": 1, "maximum": 65536},
             "access": {"type": "string", "enum": ["r", "read", "w", "write", "rw", "read_write"]},
             "probe_id": {"type": "integer", "minimum": 1},
@@ -854,13 +854,13 @@ pub(super) fn runtime_session_control(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_close(name: &str) -> Value {
-    tool(name, "Close a persistent runtime session and immediately reap its child adapter process.",
+    tool(name, "Close and discard the journal. Check reaped and detach_ok.",
         json!({"session_id":{"type":"integer","minimum":1}}),
         &["session_id"])
 }
 
 pub(super) fn runtime_session_extract_observations(name: &str) -> Value {
-    tool(name, "Select a branch and (after, through] interval as untrusted v2 evidence. For an entry seed, supply both snapshot_id and entry.",
+    tool(name, "Extract untrusted v2 evidence for (after, through] on a branch. Seed: snapshot_id and entry.",
         json!({"session_id":count(u64::MAX),"label":string(),"branch":count(u64::MAX),"after":count(u64::MAX),
             "through":count(u64::MAX),"snapshot_id":count(u64::MAX),"entry":{"type":"object","additionalProperties":false,
                 "properties":{"context":{"type":"integer","minimum":0,"maximum":u32::MAX},"addr":string()},"required":["context","addr"]}}),

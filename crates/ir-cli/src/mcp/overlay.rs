@@ -61,7 +61,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let (res, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
             .map_err(invalid)?;
-        let next_ov = ov.ok_or_else(|| invalid("overlay missing after batch commit"))?;
+        let next_ov = ov.ok_or_else(|| invalid("batch committed but no overlay returned; check workspace_status before retrying"))?;
         context.overlay.value = Some(next_ov);
         context.overlay.hypotheses = hyps;
         let text = serde_json::to_string_pretty(&res).map_err(|e| invalid(e.to_string()))?;
@@ -105,7 +105,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
             &[op],
         )
         .map_err(invalid)?;
-        let next_ov = ov.ok_or_else(|| invalid("overlay missing after commit"))?;
+        let next_ov = ov.ok_or_else(|| invalid("assumption committed but no overlay returned; check assumption_list before retrying"))?;
         context.overlay.value = Some(next_ov);
         context.overlay.hypotheses = hyps;
         let report = serde_json::json!({
@@ -205,7 +205,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let (changed, premise, file) =
             ir_workbench::workspace::refresh::accept_premise_by_proposal_id_bound(&path, dir, &proposal_id, sha1, base)
                 .map_err(invalid)?;
-        let status = if changed { "semantic_rebuild required" } else { "unchanged (0 rebuilds needed)" };
+        let status = if changed { "semantic_rebuild required; the running index has not changed" } else { "unchanged; no new rebuild requested" };
         return Ok(writeln!(
             context.out,
             "accepted typed premise {} ({} total; {status})",
@@ -224,7 +224,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let base = context.overlay.startup_base;
         let (changed, file) = ir_workbench::workspace::refresh::revoke_premise_bound(&path, dir, parsed, sha1, base)
             .map_err(invalid)?;
-        let status = if changed { "semantic_rebuild required" } else { "unchanged (0 rebuilds needed)" };
+        let status = if changed { "semantic_rebuild required; the running index has not changed" } else { "unchanged; no new rebuild requested" };
         return Ok(writeln!(
             context.out,
             "revoked typed premise {} ({} remaining; {status})",
@@ -291,7 +291,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
             && want != retained_rev.get()
         {
             return Err(invalid(format!(
-                "stale presentation revision: expected {want}, retained session has {}",
+                "stale presentation revision: expected {want}, session has {}; check workspace_status and workspace_reload before undoing",
                 retained_rev.get()
             )));
         }
@@ -302,7 +302,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
-        let next_ov = ov.ok_or_else(|| invalid("overlay missing after undo"))?;
+        let next_ov = ov.ok_or_else(|| invalid("undo completed but no overlay returned; check workspace_status before retrying"))?;
         if expected_base.is_none() && next_ov.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -391,7 +391,7 @@ impl State {
                 let entry = function(overlay, index.as_deref_mut(), image, &owner)?;
                 let isa = index.map(|session| session.header().semantic_contract.isa.as_str());
                 let mut selector = ir_index::overlay::PcSelector::parse(&pc)
-                    .ok_or_else(|| invalid("expected a hexadecimal site PC with optional context"))?;
+                    .ok_or_else(|| invalid("add_site_note expects pc as 0xPC or 0xPC/ctxN"))?;
                 if selector.context.is_none() && !(abi.is_some_and(|a| a.name == arch_common::abi::AAPCS.name) && selector.pc & 1 != 0) {
                     selector.context = Some(entry.0);
                 }
@@ -410,7 +410,7 @@ impl State {
         };
         let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
-        self.value = Some(ov.ok_or_else(|| invalid("overlay missing after commit"))?);
+        self.value = Some(ov.ok_or_else(|| invalid("edit committed but no overlay returned; check workspace_status before retrying"))?);
         self.hypotheses = hyps;
         Ok(())
     }
@@ -443,10 +443,10 @@ fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Opti
         (note.name_str() == Some(target)).then(|| parse_pc(key)).flatten()
     });
     if let Some(first) = found.next() {
-        if found.next().is_some() { return Err(invalid("ambiguous overlay function; use PC/context")); }
+        if found.next().is_some() { return Err(invalid("ambiguous overlay function; use 0xPC/ctxN")); }
         return selected(first);
     }
-    let selector = ir_index::overlay::PcSelector::parse(target).ok_or_else(|| invalid("unknown function name or PC"))?;
+    let selector = ir_index::overlay::PcSelector::parse(target).ok_or_else(|| invalid("unknown function name or PC; use an indexed or overlay name, or 0xPC[/ctxN]"))?;
     coordinate(image, isa, selector)
 }
 

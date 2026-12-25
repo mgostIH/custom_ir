@@ -186,7 +186,8 @@ fn full_terminator_seeds_observe_edge_arguments_and_explain_missing_pcs() -> Res
     assert_eq!(locations(&forward.retained_sites), ["bb0:0", "bb0:term", "bb1:term"]);
     let q = Query::new(Direction::Backward, "pc:0x4000".into())?;
     assert!(matches!(report(&f, &source, &d, &q, FrameContract::AbiPrivateLocals, MemoryContract::Normal),
-        Err(message) if message.contains("may lack per-instruction PC provenance")));
+        Err(message) if message.contains("PC provenance") && message.contains("4000")
+            && message.contains("site:bbN:I") && message.contains("val:%N")));
     Ok(())
 }
 

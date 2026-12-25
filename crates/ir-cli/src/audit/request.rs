@@ -57,8 +57,8 @@ pub(super) fn parse_index_range(text: &str) -> Result<(u64, u64), String> {
     }
     let (lo, hi) = text.split_once("..=")
         .ok_or_else(|| format!("invalid --index-range {text:?}: expected LO..=HI"))?;
-    let lo = parse_u64_num(lo).ok_or_else(|| format!("invalid lower bound in --index-range {text:?}"))?;
-    let hi = parse_u64_num(hi).ok_or_else(|| format!("invalid upper bound in --index-range {text:?}"))?;
+    let lo = parse_u64_num(lo).ok_or_else(|| format!("invalid lower bound in --index-range {text:?}; use unsigned decimal or 0x hex"))?;
+    let hi = parse_u64_num(hi).ok_or_else(|| format!("invalid upper bound in --index-range {text:?}; use unsigned decimal or 0x hex"))?;
     if lo > hi { return Err(format!("invalid --index-range {text:?}: lower bound exceeds upper bound")); }
     Ok((lo, hi))
 }
@@ -94,28 +94,28 @@ impl AuditRequest {
                 if self.max_ticks.is_some() || self.max_functions.is_some() || !self.functions.is_empty()
                     || self.max_oob_indices.is_some() || self.site.is_some() || self.index_range.is_some()
                 {
-                    return Err("unsupported option for --outlier-callers".into());
+                    return Err("--outlier-callers accepts only --min-callers, --min-majority and --exclude-pointers in addition to common audit options".into());
                 }
                 if self.min_callers.is_some_and(|n| n < 2) || self.min_majority.is_some_and(|p| !(p > 0.5 && p <= 1.0)) {
-                    return Err("min_callers must be at least 2 and min_majority in (0.5, 1]".into());
+                    return Err("min_callers (--min-callers) must be at least 2 and min_majority (--min-majority) must be greater than 0.5 and at most 1".into());
                 }
             }
             Mode::ArithmeticAnomalies => {
                 if self.min_majority.is_some() || self.min_callers.is_some()
                     || self.max_oob_indices.is_some() || self.site.is_some() || self.index_range.is_some()
                 {
-                    return Err("unsupported option for --arithmetic-anomalies".into());
+                    return Err("--arithmetic-anomalies does not accept --min-majority, --min-callers, --max-oob-indices, --site or --index-range".into());
                 }
                 let cap = self.max_functions.unwrap_or(16);
                 if !(1..=MAX_FUNCTIONS).contains(&cap) || self.functions.len() > cap {
-                    return Err(format!("max_functions must be in 1..={MAX_FUNCTIONS} and cover all selectors"));
+                    return Err(format!("max_functions (--max-functions) must be in 1..={MAX_FUNCTIONS} and cover all {} function selectors; the default is 16", self.functions.len()));
                 }
                 let ticks = Limits::default().max_ticks;
                 if self.max_ticks.is_some_and(|n| !(1..=ticks).contains(&n)) {
-                    return Err(format!("max_ticks must be in 1..={ticks}"));
+                    return Err(format!("max_ticks (--max-ticks) must be in 1..={ticks}"));
                 }
                 if self.per_function_ticks == Some(0) {
-                    return Err("per_function_ticks must be positive".into());
+                    return Err("per_function_ticks (--per-function-ticks) must be positive".into());
                 }
             }
             Mode::RomTableTargets => {
@@ -123,13 +123,13 @@ impl AuditRequest {
                     || self.max_ticks.is_some() || self.max_functions.is_some()
                     || self.site.is_some() || self.index_range.is_some()
                 {
-                    return Err("unsupported option for --rom-table-targets".into());
+                    return Err("--rom-table-targets accepts only --function and --max-oob-indices in addition to the image and common audit options".into());
                 }
                 if self.functions.len() > MAX_FUNCTIONS {
                     return Err(format!("at most {MAX_FUNCTIONS} function selectors supported"));
                 }
                 if self.max_oob_indices.is_some_and(|n| !(1..=MAX_OOB_INDICES).contains(&n)) {
-                    return Err(format!("max_oob_indices must be in 1..={MAX_OOB_INDICES}"));
+                    return Err(format!("max_oob_indices (--max-oob-indices) must be in 1..={MAX_OOB_INDICES}"));
                 }
             }
             Mode::BlastRadius => {
@@ -137,7 +137,7 @@ impl AuditRequest {
                     || self.max_ticks.is_some() || self.max_functions.is_some()
                     || self.max_oob_indices.is_some()
                 {
-                    return Err("unsupported option for --blast-radius".into());
+                    return Err("--blast-radius accepts only --function, --site and --index-range in addition to common audit options".into());
                 }
                 if self.functions.len() != 1 {
                     return Err("--blast-radius requires exactly one --function selector".into());
@@ -170,7 +170,7 @@ pub(super) fn parse_cli(args: Vec<String>) -> Result<CliRequest, String> {
     while let Some(flag) = args.next() {
         if image.take(&flag, &mut args)? { continue; }
         let mut next = || value(&flag, &mut args);
-        let bad = |_| format!("invalid value for {flag}");
+        let bad = |_| format!("invalid value for {flag}; expected a positive decimal integer");
         let repeated = match flag.as_str() {
             "--outlier-callers" => mode.replace(Mode::OutlierCallers).is_some(),
             "--exclude-pointers" => std::mem::replace(&mut exclude_pointers, true),
@@ -186,7 +186,7 @@ pub(super) fn parse_cli(args: Vec<String>) -> Result<CliRequest, String> {
                 return Err(format!("{flag} is a query option; audit uses --max-results N (1..={MAX_RESULTS})")),
             "--max-results" => max_results.replace(next()?.parse().map_err(bad)?).is_some(),
             "--min-callers" => min_callers.replace(next()?.parse().map_err(bad)?).is_some(),
-            "--min-majority" => min_majority.replace(next()?.parse().map_err(|_| format!("invalid value for {flag}"))?).is_some(),
+            "--min-majority" => min_majority.replace(next()?.parse().map_err(|_| format!("invalid value for {flag}; use a fraction greater than 0.5 and at most 1, e.g. 0.85"))?).is_some(),
             "--max-functions" => max_functions.replace(next()?.parse().map_err(bad)?).is_some(),
             "--max-ticks" => max_ticks.replace(next()?.parse().map_err(bad)?).is_some(),
             "--per-function-ticks" => per_function_ticks.replace(next()?.parse().map_err(bad)?).is_some(),
@@ -195,7 +195,7 @@ pub(super) fn parse_cli(args: Vec<String>) -> Result<CliRequest, String> {
             "--max-oob-indices" => max_oob_indices.replace(next()?.parse().map_err(bad)?).is_some(),
             "--site" => site.replace(next()?).is_some(),
             "--index-range" => index_range.replace(next()?).is_some(),
-            _ => return Err(format!("unknown audit option {flag}")),
+            _ => return Err(format!("unknown audit option {flag}; try custom-ir help audit")),
         };
         if repeated { return Err(format!("repeated or conflicting {flag}")); }
     }
@@ -204,7 +204,7 @@ pub(super) fn parse_cli(args: Vec<String>) -> Result<CliRequest, String> {
         min_majority, min_callers, exclude_pointers, functions, max_functions, max_ticks, max_oob_indices, site, index_range };
     audit.validate()?;
     if matches!(audit.mode, Mode::OutlierCallers | Mode::BlastRadius) && image.is_set() {
-        return Err("this audit mode uses only the index".into());
+        return Err("--outlier-callers and --blast-radius use only the index; omit the image and its options".into());
     }
     Ok(CliRequest { path, cache, image, audit })
 }

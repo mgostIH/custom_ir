@@ -199,7 +199,7 @@ fn inspect_static_with_audit(
     } else { module };
     let Inspection { target, abi, roots, image, frame, starts, local_tables, same_function, .. } = module;
     if options.directional_or_specialized() && roots.len() != 1 {
-        return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
+        return Err(format!("directional slicing and specialization require exactly one root; selected {}. Choose one --symbol or --entry", roots.len()));
     }
     let restricted;
     let mut image = image;
@@ -347,7 +347,7 @@ fn report_discovery(
     let mut slice_memory: Option<MemoryContract> = None;
     if options.directional_or_specialized() {
         let [entry] = *roots else { return Err("directional slicing and specialization require exactly one root".into()); };
-        let function = discovered.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+        let function = discovered.function(&entry).ok_or_else(|| format!("root {} has no lifted body; check the entry address and executable code ranges", ir_analysis::Pc::from(entry)))?;
         if let Some(query) = &options.direction_slice {
             let source = discovered.source(&entry).ok_or("lifted root has no provenance map")?;
             let selected;
@@ -371,7 +371,7 @@ fn report_discovery(
             slice_window = Some(report.pseudo_window(options.window_radius, options.window_limit));
         } else {
         if options.specialize.closed_image && project.is_some() {
-            return Err("--closed-image does not admit project memory or body replacements".into());
+            return Err("--closed-image cannot be combined with --project; omit --closed-image to keep the project assumptions".into());
         }
         let mut leaves = BTreeMap::new();
         let mut resolve = |block, target| {
@@ -768,11 +768,11 @@ pub fn run_to(args: impl Iterator<Item = String>, out: &mut impl Write) -> Resul
         return Err("--hardware does not build an index; use --real or --rom with --index-all/--index-out".into());
     }
     if matches!(source, Source::Hardware { .. }) && options.format == Format::IrJson {
-        return Err("--format ir-json requires a static guest image inspection".into());
+        return Err("--format ir-json requires static inspection; use --format dossier for structured --hardware output".into());
     }
     if options.index.index_out.is_some() && (!matches!(options.view, View::Canonical)
         || options.assume_aligned_loads || options.emit_ir || !options.slices.is_empty() || options.format != Format::Text) {
-        return Err("indexing uses canonical L1; display, slice and transformed-view flags require a separate inspection".into());
+        return Err("indexing uses canonical L1; report formats, --emit-ir, --slice, --assume-aligned-loads and transformed views require a separate inspection".into());
     }
     let receipts_dir = options.receipts.clone();
     match source {
@@ -966,7 +966,7 @@ pub(crate) fn render_patched(
     patch_path: &std::path::Path,
 ) -> Result<(), String> {
     if options.index.index_out.is_some() {
-        return Err("--patch cannot build a whole-image index (--index-out); use local single-function re-analysis".into());
+        return Err("--patch cannot build a whole-image index (--index-out); omit --index-all and --index-out and select one --symbol or --entry".into());
     }
     if options.use_index_assumptions {
         return Err("--patch cannot be combined with --use-index-assumptions (base index assumptions do not apply to patched revisions)".into());
@@ -978,7 +978,7 @@ pub(crate) fn render_patched(
         return Err("--patch cannot be combined with --trace (base-image traces do not describe patched bytes)".into());
     }
     if receipts_dir.is_some() {
-        return Err("--patch cannot be combined with --receipts (patched revisions never mint or attach base Receipt v5 proofs)".into());
+        return Err("--patch cannot be combined with --receipts; proofs for the original image do not cover the patched bytes".into());
     }
     if let Some(out_path) = options.export_ir.as_deref() {
         let is_gba_checkout = matches!(base.bytes(), ir_image::ImageBytes::Gba { symbols: Some(_), .. }) && base.path.is_dir();

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Public README Blueprint — custom_ir Encyclopedia</title>
+  <title>Build and test a Linux alpha release | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html" class="active">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html" class="active">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,54 +51,44 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Public README Blueprint</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">Decision note: no public open-sourcing actions have been performed; this blueprint is for human review.</div>
-      
-<p>This page synthesizes what makes <code>custom_ir</code> + <code>sat_solver</code> compelling for a future public <code>README.md</code>, without bloating page 1 with internal round logs.</p>
+      <h1 class="article-title">Build and test a Linux alpha release</h1>
 
-<h2>Recommended public README structure</h2>
-<ol>
-  <li><strong>Two-sentence hook + badge row:</strong> Pure-Rust multi-level binary IR (L0→L3) with an in-process pure-Rust CDCL/SMT solver (<code>sat_solver</code>), zero external C++ solver needed for <code>cargo test</code>, <code>unsafe_code = "forbid"</code> outside 3 audited boundaries.</li>
-  <li><strong>Why this exists (3 bullets):</strong> Traditional decompilers rewrite truth in place; <code>custom_ir</code> separates lossless L0/L1, additive L2 whole-program evidence, and proof-backed L3 contract summaries.</li>
-  <li><strong>One clean diagram:</strong> Reuse Figure 1 (<code>Binary → L0 → L1 → L2 → Pseudo/MCP</code> with L3 SMT &amp; IRPB v7 runtime lanes underneath).</li>
-  <li><strong>Verified 60-second quickstart:</strong>
-    <pre><code>sh tools/check_solver_pin.sh
-cargo run --release -p ir-cli --bin custom-ir -- inspect --fixture thumb --format brief
-cargo run --release -p ir-cli --bin custom-ir -- verify --demo GetCameraCoords --sat
-./examples/run_all.sh   # 7 zero-copyright demos (overlay, MBA SMT, ptrace, GDB, MCP, patch loop)</code></pre>
-  </li>
-  <li><strong>Headline measured numbers (small table, honest caveats):</strong>
-    <ul>
-      <li>140 egglog rewrite rules checked by Z3 &amp; Lean 4.</li>
-      <li>Deterministic parallel whole-program indexing (<code>j1 == j12</code> bit-identical, <code>0</code> warm SCC misses).</li>
-      <li>In-process <code>sat-smt</code>: 1,096 queries in 1.18 s vs Z3 11.33 s (0 disagreements); 105/105 div/mul identities (Z3 23 timeouts).</li>
-      <li>28 CLI commands, 64 capability-gated MCP tools, 3 runtime adapters (Linux <code>ptrace</code>, mGBA, pure-Rust GDB RSP).</li>
-    </ul>
-  </li>
-  <li><strong>Explicit non-claims box:</strong> Link straight to <a href="evidence-history.html#limits">Honest limitations</a> (not cycle-accurate, corroborated ≠ exhaustive, SMT corpus not SMT-COMP, Lean checks principles not full binary).</li>
-  <li><strong>Pointer map to deep docs:</strong> Send readers to <code>docs/</code> (architecture, formats, MCP guide, solver design, historical certification) instead of dumping 1,000 lines onto the landing README.</li>
-</ol>
+<p>To try the CLI, build just <code>ir-cli</code>. To test distribution, build and smoke-test the Linux x86-64 archive. A passing checkout test cannot tell you whether the archive contains matching adapters or still depends on a local mGBA build.</p>
 
-<h2>What to keep <em>off</em> page 1</h2>
-<ul>
-  <li>Per-round certification tables (keep in <code>PROFILE.md</code> / <code>evidence-history.html</code>).</li>
-  <li>Long CLI flag reference prose (keep in <code>custom-ir help COMMAND</code> and a dedicated CLI guide).</li>
-  <li>Internal migration history (V18, V31, etc. — mention only current Schema V34 and versioning policy).</li>
-  <li>Proprietary/third-party ROM paths or checkout names — showcase the 7 zero-copyright demos in <code>examples/</code> first!</li>
-</ul>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#build">Build from two checkouts</a></li><li><a href="#package">Make an archive</a></li><li><a href="#smoke">Test what a recipient gets</a></li><li><a href="#extras">Optional live tools</a></li><li><a href="#cert">Keep certification baselines separate</a></li></ol></nav>
 
-      <div class="catlinks"><strong>Categories:</strong> README | Documentation | Open Source Planning</div>
+<h2 id="build">Build from two checkouts</h2>
+<p>Install Git, Rust 1.100.0 via rustup and a native linker. Put the matching <code>sat_solver</code> checkout next to <code>custom_ir</code>. Follow the <a href="../../README.md#build-and-inspect-a-function">checkout instructions</a> first. Run from the main repository:</p>
+<pre><code>sh tools/check_solver_pin.sh
+cargo fetch --locked
+cargo build --offline --locked --release -p ir-cli --bin custom-ir
+./target/release/custom-ir --version</code></pre>
+<p>Expect <code>custom-ir 0.1.0 (IRPB v8, schema V34, qidx v15)</code>. A clean solver checkout is required by the pin checker. <code>--print</code> validates and prints the revision file only. Cargo’s path dependencies do not fetch the sibling automatically.</p>
+<h2 id="package">Make an archive</h2>
+<p>Use Python 3.11 or later, <code>readelf</code>, <code>ldd</code>, a Linux x86-64 compiler and a populated Cargo cache. Choose a new output directory: the packager writes the archive, <code>MANIFEST.json</code> and <code>SHA256SUMS</code> there.</p>
+<pre><code>dist=$(mktemp -d)
+python3 tools/release_package.py --build --out-dir "$dist"
+(cd "$dist" &amp;&amp; sha256sum -c SHA256SUMS)</code></pre>
+<p><a href="../../tools/release_package.py">release_package.py</a> runs locked offline Cargo with <code>MGBA_BUILD_DIR</code> empty. It packages <code>custom-ir</code> and the Linux, GDB and stub mGBA adapters. To package existing binaries, replace <code>--build</code> with <code>--bin-dir DIR</code>. That does not prove which sources produced them. Inspect <code>custom_ir_dirty</code> and retain the build revision separately.</p>
+<p>The packager checks ELF paths and records binary sizes, hashes, versions and adapter status. The outer checksum covers the archive. The inner checksums cover its payload, including the manifest. Normalizing tar metadata does not make different builds byte-identical. <code>--allow-non-git</code> permits an archive layout without a verified solver checkout. A license file is included only when explicitly supplied with <code>--license-file</code>.</p>
+<h2 id="smoke">Test what a recipient gets</h2>
+<pre><code>python3 tools/release_smoke.py --archive "$dist/custom-ir-alpha-linux-x86_64.tar.gz"</code></pre>
+<p>The <a href="../../tools/release_smoke.py">smoke test</a> extracts into a temporary directory, validates the manifest, checksums and ELF paths, then runs the CLI and adapters with a scrubbed environment. It needs permission to trace a child. It uses a scripted loopback GDB server, not QEMU. The mGBA check covers stub behavior or linkage, not a game session.</p>
+<p>Look for <code>status: passed</code>. Under <code>proof_workflows</code>, expect <code>compare_ram_positive: Equivalent</code>, <code>compare_ram_negative: Divergent_exit_1_replayed</code> and <code>mcp_export_lean_parity: true</code>. With Lean 4 on <code>PATH</code> or supplied via <code>--lean-bin PATH</code>, expect <code>export_lean: kernel_verified</code>. Without Lean, <code>export_only</code> can still pass.</p>
+<h2 id="extras">Optional live tools</h2>
+<p>The <a href="cli-mcp-examples.html#demos">nine showcase demos</a> use QEMU user mode and Lean. They do not require mGBA. To build live GBA support separately, set <code>MGBA_BUILD_DIR</code> to a CMake build containing <code>libmgba.so</code> and <code>CMakeFiles/mgba.dir/flags.make</code> or <code>build.ninja</code>. Build <code>ir-mgba-adapter</code> with Cargo and inspect the build warnings. An auto-detected or explicit local link can embed a host-specific runtime search path.</p>
+<h2 id="cert">Keep certification baselines separate</h2>
+<p><a href="../../tools/cert_round.py">cert_round.py</a> compares named external inputs and release binaries. It is not a fixture smoke test. Use a separate <code>--baseline-cache</code> directory per baseline binary and input set. A manifest mismatch is treated as a cache miss. Rebuilding can replace the active manifest even though the previous generation remains on disk. See <a href="evidence-history.html">the frozen results</a>.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

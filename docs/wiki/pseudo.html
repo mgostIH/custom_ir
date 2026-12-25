@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pseudocode & Structured Reports — custom_ir Encyclopedia</title>
+  <title>Pseudocode, slices and annotations | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html" class="active">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html" class="active">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,63 +51,38 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Pseudocode & Structured Reports</h1><div class="site-sub">From the custom_ir encyclopedia</div>
-      
-<table class="infobox">
-  <caption>Reporting &amp; Pseudocode</caption>
-  <tbody>
-    <tr><th>Crate</th><td><code>ir-report</code> (18,341 src LOC)</td></tr>
-    <tr><th>Wire format</th><td><code>custom-ir-pseudo-json</code> <strong>v1</strong></td></tr>
-    <tr><th>Overlay format</th><td><strong>v2</strong> (image-bound SHA-1)</td></tr>
-    <tr><th>Safety</th><td><span class="badge safe">forbid unsafe</span> &middot; solver-free</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">Pseudocode, slices and annotations</h1>
 
-<p><code>ir-report</code> turns lossless L1/L2 representations into readable text briefs, NDJSON dossiers, focused program slices, and structured pseudocode — while keeping every claim traceable to instruction PCs, accounting totals, and overlay provenance.</p>
+<p>To read a function, use <code>--format pseudo</code>. To inspect its blocks, source PCs and annotations from a program, use <code>--format pseudo-json</code>. Neither output is a source file to recompile.</p>
+<pre><code>./target/release/custom-ir inspect --fixture thumb --format pseudo-json</code></pre>
+<p>Look for <code>format: custom-ir-pseudo-json</code>, <code>format_version: 1</code> and the <code>functions</code> array. Selecting one fixture avoids the outer <code>fixtures</code> wrapper.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#plan">Shared PseudoPlan architecture</a></li><li><a href="#json">Structured pseudo-json v1 (and Round 63 additions)</a></li><li><a href="#overlays">Analyst overlays &amp; projections</a></li><li><a href="#views">Inspection views &amp; slices</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#plan">What the renderer checked</a></li><li><a href="#json">Reading a structured function</a></li><li><a href="#overlays">Names, proposals and patches</a></li><li><a href="#views">Trace an expression to its inputs</a></li><li><a href="#r66">Reading a large function</a></li></ol></nav>
 
-<h2 id="plan">Shared <code>PseudoPlan</code> architecture</h2>
-<p>Both human text pseudocode and machine-readable <code>--format pseudo-json</code> render from the same borrowed <code>PseudoPlan</code> representation. Each emitted function carries an explicit <code>accounting_verified</code> boolean proving that rendered statements account for every lifted block/effect without silently dropping operations. Floating-point predicates emit explicit unordered semantics rather than conflating IEEE-754 comparisons with integer order.</p>
-
-<h2 id="json">Structured <code>pseudo-json v1</code> (and Round 63 additions)</h2>
-<ul>
-  <li>Format tag: <code>"format": "custom-ir-pseudo-json"</code>, <code>"format_version": 1</code>.</li>
-  <li><strong>Round 63 Track 63.3 (additive, v1-compatible):</strong> <code>crates/ir-report/src/pseudo/json.rs</code> indexes receipts in <strong>O(1)</strong> via <code>receipts_by_block: BTreeMap&lt;BlockId, Vec&lt;Value&gt;&gt;</code> and adds structured <code>"op_detail"</code> alongside <code>"op_kind"</code> for richer downstream tooling without breaking v1 consumers.</li>
-  <li>Round 63 also updates <code>pseudo/calls.rs</code> to display <code>InstalledMode::CapturedTarget</code> and <code>CAPTURED_PREMISE</code> honestly without implying receiver preservation after the call.</li>
-</ul>
-
-<h2 id="overlays">Analyst overlays &amp; projections</h2>
-<p><strong>Overlay v2</strong> stores image-bound analyst and agent annotations (symbol names, struct definitions, enums, bitflags, site notes) outside the binary and index. Edits support transactional <code>apply-batch</code>, <code>import-c</code> headers, <code>undo</code>, and stale-revision checks via CLI or writable MCP sessions (see <a href="cli-mcp-examples.html#demos">Demo 01 &amp; Demo 06</a>). Binding-changing operations (e.g., <code>set-image-base</code> inside a batch) are rejected so overlays cannot silently rebind away from the startup image.</p>
-
-<h2 id="views">Inspection views &amp; slices</h2>
-<ul>
-  <li><code>canonical</code> (default): faithful L1 SSA without speculative promotion.</li>
-  <li><code>guided</code>: fact-guided simplification using known constant/index facts.</li>
-  <li><code>clean</code> (<code>--mem2reg</code>): promotes private stack locals; implies <code>clean</code> and explicitly excludes <code>strict</code>.</li>
-  <li><code>slice</code>: narrows output to blocks/values relevant to a target site or register; <code>--slice-to</code> / <code>--slice-from --format pseudo</code> projects the slice site set onto <code>PseudoPlan</code> with explicit may-dependence disclaimers, link-bit and SMT branch premises, and raw L1 fallbacks.</li>
-</ul>
-
-<h2 id="r66">Round 66 compression, windowing &amp; resilience</h2>
-<ul>
-  <li><strong>Exact non-strict token compression (<code>--pseudo-strict</code> remains bit-identical):</strong> hoists uniform FP policies (<code>FP0</code>), aggregates proved alignment guards, omits unambiguous <code>:bvN</code> suffixes, uses function-relative <code>@+0x...</code> PCs, interns exact repeated <code>post</code> (demanded post-call register values, never clobber lists) and <code>in</code> register sets plus <code>[O,A,S,U,Us]</code> tuples, and prints model-recognized <code>sse_status</code>/<code>sse_complete</code>, <code>insert_low8</code>/<code>insert_low32</code>, and visible retained-state <code>push_return</code>/<code>commit</code> summaries.</li>
-  <li><strong>Measured wins (<code>tools/pseudo_scorecard.py</code>):</strong> <code>PlayLayer</code> (<code>0x140512390</code>) indexed checked <code>138,580 B → 103,237 B</code> (<code>-25.5%</code>), tokens <code>32,440 → 22,258</code> (<code>-31.4%</code>), <code>FPPol 0</code>, <code>Cct6 0</code>; compact <code>--function 0x140470d30</code> <code>27,814 B → 12,299 B</code> (<code>-55.8%</code>, exact <code>QIDX == MCP</code> parity).</li>
-  <li><strong>Flat windows &amp; bounded fallback:</strong> <code>--around-pc</code>, <code>--blocks</code>, <code>--radius-blocks</code>, and <code>--limit-blocks</code> (PE/ELF/GBA/N64 CLI &amp; MCP) project complete plans into flat blocks with explicit omission counts and <code>external defs</code>; typed report fallback (<code>analyze_for_report</code>) catches only <code>region_type_budget</code> and retains lifted IR and effects with explicit partial-type notices.</li>
-</ul>
-
-      <div class="catlinks"><strong>Categories:</strong> Reporting | Pseudocode | JSON | Overlays</div>
+<h2 id="plan">What the renderer checked</h2>
+<p><code>ir-report</code> builds a <a href="../../crates/ir-report/src/pseudo/plan.rs">PseudoPlan</a> for the selected body. It records how the presentation accounts for operations and control flow, including folded expressions and omitted mechanics. <code>accounting_verified: true</code> means this check passed. It does not certify the inferred types, a call interface or instruction coverage.</p>
+<h2 id="json">Reading a structured function</h2>
+<p>Inspect the function’s <code>entry</code>, <code>strict</code> and <code>blocks</code> first. <code>op_detail</code> distinguishes operations within broad categories. A source location comes from the site map, not the output line number. <code>site_receipt_annotations</code> and per-block receipt data describe admitted evidence when available. They are not reusable proof packages.</p>
+<p>If effect analysis fails, the JSON renderer switches to strict output without proof annotations. A locally unmodeled body can also force strict output for just that function. Do not assume one mode for every function in a document.</p>
+<h2 id="overlays">Names, proposals and patches</h2>
+<p>An overlay supplies analyst names, comments, structures, enums and site notes. A batch groups edits. Undo creates another revision instead of moving the counter backwards. Migration is not undoable. Keep imported observations separate from accepted workspace premises. Saving a proposal does not activate it.</p>
+<p>A patch set changes the image bytes used for a view. An overlay does not. <a href="formats-versions.html#patch">Patch addressing and revision IDs</a> are separate from overlay revision numbers and live code generations.</p>
+<h2 id="views">Trace an expression to its inputs</h2>
+<p><code>--view canonical</code> is the default. <code>--view guided</code> uses facts and <code>--view clean</code> applies more cleanup. <code>--mem2reg</code> implies clean and requires the <a href="levels.html#l1">private-stack contract</a>. <code>--pseudo-strict</code> keeps the selected view’s structure and conflicts with <code>--mem2reg</code>. It cannot undo a prior transformation.</p>
+<p>Use <code>--slice-to</code> for a backward may-dependence slice or <code>--slice-from</code> for a forward one. A dependency can be possible without being exercised on a particular path. A brief with <code>--slice-only</code> is a non-executable excerpt. For standalone IR use <code>--export-ir FILE</code> with the canonical view.</p>
+<h2 id="r66">Reading a large function</h2>
+<p>With text pseudocode, <code>--around-pc HEX</code> centers a flat window (default radius two blocks). <code>--blocks bbN,bbM</code> names blocks directly. Use <code>--radius-blocks N</code> or <code>--limit-blocks N</code> to adjust the window. Omitted blocks and definitions outside the window still matter. A compact expression or a function-relative PC refers to the same selected body.</p>
+<p><a href="../../examples/run_all.sh">Demo 01</a> exercises overlay import, batch edits, undo and JSON accounting. Demo 03 adds checked receipt annotations to a caller.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

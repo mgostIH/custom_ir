@@ -10,21 +10,55 @@ use ir_workbench::workspace::refresh::{
 
 pub(super) const USAGE: &str = "\
 Usage: custom-ir workspace status --dir DIR [--overlay PATH]
-       custom-ir workspace plan --dir DIR --index PATH [--qidx PATH] --image-sha1 HEX
-                                [--placement-digest HEX] [--project PATH] [--overlay PATH]
-       custom-ir workspace refresh --dir DIR --index PATH [--qidx PATH] --image-sha1 HEX
-                                   [--placement-digest HEX] [--project PATH] [--overlay PATH] [--dry-run]
-       custom-ir workspace premise accept --dir DIR --overlay PATH --id PROPOSAL_ID [--format text|json]
-       custom-ir workspace premise revoke --dir DIR --premise default_mxcsr [--format text|json]
-       custom-ir workspace premise list --dir DIR [--format text|json]
-       custom-ir workspace assumption add --overlay PATH --id ID --statement TEXT
-                                          [--entry 0xPC/ctx0] [--rationale TEXT]
-                                          [--provenance analyst|agent|imported|observed_hypothesis]
-                                          [--image-sha1 HEX] [--base HEX]
-                                          [--conflict fail|skip|merge|replace] [--expected-rev N]
-       custom-ir workspace assumption list --overlay PATH
-       custom-ir workspace assumption delete --overlay PATH --id ID
-                                             [--image-sha1 HEX] [--base HEX] [--expected-rev N]";
+       custom-ir workspace plan --dir DIR --index FILE --image-sha1 HEX [inputs]
+       custom-ir workspace refresh --dir DIR --index FILE --image-sha1 HEX [inputs] [--dry-run]
+
+Check which analysis inputs changed, publish an existing index or manage assumptions.
+Example: custom-ir workspace status --dir work --overlay work/overlay.json
+
+status   Show accepted premises and build metadata in DIR. Add --overlay for
+         its current revision, record counts and undo information.
+plan     Compare inputs with DIR/workspace.build.json and explain whether the
+         index needs rebuilding, only annotations changed, or nothing changed.
+refresh  Validate and republish the existing --index and optional --qidx at
+         their current paths (512 MiB each). Write DIR/workspace.build.json.
+         This does not rebuild either file. --dry-run checks without publishing.
+
+Inputs for plan and refresh:
+  --image-sha1 HEX        Expected image SHA-1 (40 lowercase hex digits).
+  --placement-digest HEX  SHA-256 of placement JSON (default: derive from index).
+  --qidx FILE             Include the matching query cache (default: none).
+  --project PATH          Hash a project directory or manifest and its facts,
+                          receipt package and linked indexes (default: none).
+  --overlay PATH          Track the presentation revision (default: 0).
+
+Proposals in assumptions.jsonl beside the overlay do not affect proofs:
+  custom-ir workspace assumption list --overlay PATH
+  custom-ir workspace assumption add --overlay PATH --id ID --statement TEXT
+      [--entry PC] [--rationale TEXT] [--provenance SOURCE] [--conflict POLICY]
+      [--image-sha1 HEX] [--base HEX] [--expected-rev N]
+  custom-ir workspace assumption delete --overlay PATH --id ID
+      [--image-sha1 HEX] [--base HEX] [--expected-rev N]
+
+  add records a statement and optional reason. Scope it to one function with
+  --entry (0x1000 for context 0, 0x1000/ctx1 for context 1), else workspace-wide.
+  SOURCE: analyst (default), agent, imported or observed_hypothesis.
+  On a conflicting ID, replace (default) overwrites the proposal, fail aborts,
+  and skip or merge keeps the old proposal. delete removes only the proposal.
+  Changes advance the overlay revision. --expected-rev checks its current value.
+  --image-sha1 and --base check the image and hex load base; use --image-sha1
+  to add to a new overlay. Otherwise use the existing overlay's binding.
+
+Accepted premises in DIR/accepted_premises.json:
+  custom-ir workspace premise list --dir DIR [--format text|json]
+  custom-ir workspace premise accept --dir DIR --overlay PATH --id ID [--format text|json]
+  custom-ir workspace premise revoke --dir DIR --premise default_mxcsr [--format text|json]
+
+  accept takes the ID of an existing workspace-wide default_mxcsr proposal
+  (default x86 floating-point controls). Check that --overlay belongs to DIR
+  before accepting. revoke removes the accepted premise but keeps the proposal.
+  If the set changes, rebuild the index with matching assumptions before refresh.
+  Output is JSON except premise accept and revoke, which default to text.";
 
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter();
@@ -180,7 +214,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             let premise_has_mxcsr = accepted_premises.contains(&refresh::AcceptedPremise::DefaultMxcsr);
             if premise_has_mxcsr != archive_has_mxcsr {
                 return Err(format!(
-                    "{}: archive default_mxcsr={archive_has_mxcsr} disagrees with accepted premises default_mxcsr={premise_has_mxcsr}; semantic rebuild required",
+                    "{}: archive default_mxcsr={archive_has_mxcsr} disagrees with accepted premises default_mxcsr={premise_has_mxcsr}; rebuild the index with the accepted setting before refresh",
                     index.display()
                 ));
             }
@@ -188,7 +222,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 && prev.project_semantic_sha256 != project_semantic_sha256
             {
                 return Err(format!(
-                    "{}: project semantic digest changed since last build; semantic rebuild required instead of refresh",
+                    "{}: project semantic digest changed since last build; check --project and rebuild for the changed inputs instead of using refresh",
                     dir.display()
                 ));
             }
@@ -268,7 +302,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                             "--overlay" => overlay = Some(PathBuf::from(args.next().ok_or("--overlay requires PATH")?)),
                             "--id" => id = Some(args.next().ok_or("--id requires ID")?),
                             "--statement" => statement = Some(args.next().ok_or("--statement requires TEXT")?),
-                            "--entry" => entry = Some(args.next().ok_or("--entry requires 0xPC/ctxN")?),
+                            "--entry" => entry = Some(args.next().ok_or("--entry requires a canonical PC such as 0x1000 or 0x1000/ctx1")?),
                             "--rationale" => rationale = Some(args.next().ok_or("--rationale requires TEXT")?),
                             "--provenance" => prov_raw = Some(args.next().ok_or("--provenance requires VALUE")?),
                             "--image-sha1" => sha1 = Some(args.next().ok_or("--image-sha1 requires HEX")?),
@@ -277,7 +311,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                             "--expected-rev" => {
                                 let raw = args.next().ok_or("--expected-rev requires N")?;
                                 expected_rev = Some(ir_workbench::workspace::tx::Revision(
-                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}"))?,
+                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}; expected a nonnegative decimal revision"))?,
                                 ));
                             }
                             other => return Err(format!("unknown workspace assumption add argument {other:?}\n{USAGE}")),
@@ -328,7 +362,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                             "--expected-rev" => {
                                 let raw = args.next().ok_or("--expected-rev requires N")?;
                                 expected_rev = Some(ir_workbench::workspace::tx::Revision(
-                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}"))?,
+                                    raw.parse::<u64>().map_err(|_| format!("invalid --expected-rev {raw:?}; expected a nonnegative decimal revision"))?,
                                 ));
                             }
                             other => return Err(format!("unknown workspace assumption delete argument {other:?}\n{USAGE}")),
@@ -422,13 +456,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                             .map_err(|e| e.to_string())
                     } else {
                         let status = if changed {
-                            "semantic_rebuild required on next refresh"
+                            "rebuild the index with the updated premises before refresh"
                         } else {
-                            "unchanged (0 rebuilds needed)"
+                            "unchanged; no new rebuild required by this command"
                         };
                         writeln!(
                             out,
-                            "accepted typed premise {} ({} total; {status})",
+                            "premise {} is accepted ({} total; {status})",
                             premise.as_str(),
                             file.premises.len()
                         )
@@ -466,13 +500,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                             .map_err(|e| e.to_string())
                     } else {
                         let status = if changed {
-                            "semantic_rebuild required on next refresh"
+                            "rebuild the index with the updated premises before refresh"
                         } else {
-                            "unchanged (0 rebuilds needed)"
+                            "unchanged; no new rebuild required by this command"
                         };
                         writeln!(
                             out,
-                            "revoked typed premise {} ({} remaining; {status})",
+                            "premise {} is not accepted ({} remaining; {status})",
                             premise.as_str(),
                             file.premises.len()
                         )
@@ -667,7 +701,7 @@ fn parse_conflict_policy(
 }
 
 fn parse_hex_u64(raw: &str) -> Result<u64, String> {
-    ir_index::overlay::parse_address(raw).ok_or_else(|| format!("expected hexadecimal address, got {raw:?}"))
+    ir_index::overlay::parse_address(raw).ok_or_else(|| format!("--base expects a hexadecimal load address, got {raw:?}"))
 }
 
 fn resolve_overlay_binding(
@@ -680,7 +714,7 @@ fn resolve_overlay_binding(
         (Some(ov), _) => Ok((ov.image_sha1, explicit_base.or(ov.image_base))),
         (None, Some(sha1)) => Ok((sha1.to_owned(), explicit_base)),
         (None, None) => Err(format!(
-            "{}: overlay does not exist yet; initialize it first or pass --image-sha1",
+            "{}: overlay does not exist; check --overlay, create it with custom-ir overlay init or supply --image-sha1",
             overlay_path.display()
         )),
     }

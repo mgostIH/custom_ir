@@ -125,59 +125,111 @@ pub(crate) const MAX_ARGUMENT_BYTES: usize = 4096;
 pub(crate) const MAX_SPANS: usize = 64;
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only] [--include-global-writes]
-             [--max-probes N] [--format text|json]
-       custom-ir runtime probe --elf PATH [--index INDEX] [--plan-open | --plan-all]
-             [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:w|rw] ...] [--trace-out FILE]
-             [--max-events N] [--timeout-ms N] [--adapter PATH] [--format text|json] [-- ARGS...]
-       custom-ir runtime diff-exec --elf PATH (--symbol NAME | --entry HEX)
-             [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--stack-bytes N]
-             [--chase-depth N] [--max-steps N] [--timeout-ms N] [--adapter PATH] [--format text|json] [-- ARGS...]
-       custom-ir runtime diverge --elf PATH [--index INDEX] [--plan-open | --plan-all]
-             [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:w|rw] ...] [--max-events N]
-             [--timeout-ms N] [--adapter PATH] [--format text|json] --run-a ARGS... --run-b ARGS...
-       custom-ir runtime probe (--rom FILE | --real DIR) [--index INDEX] [--plan-open | --plan-all]
-             [--probe SPEC ...] [--watch ADDR:LEN[:w|rw] ...] [--boot-frames N] [--keys SPEC]
-             [--state FILE] [--save FILE] [--max-steps N] [--trace-out FILE] [--adapter PATH] [--format text|json]
-       custom-ir runtime diverge (--rom FILE | --real DIR) [--index INDEX] [--plan-open | --plan-all]
-             [--probe SPEC ...] [--watch ADDR:LEN[:w|rw] ...] [--boot-frames N] [--keys SPEC]
-             [--state FILE] [--save FILE] [--max-steps N] --keys-a MASK --keys-b MASK [--adapter PATH] [--format text|json]
-       custom-ir runtime diff-exec (--rom FILE | --real DIR) (--symbol NAME | --entry HEX [--arm | --thumb])
-             [--boot-frames N] [--keys SPEC] [--state FILE] [--save FILE] [--force-entry]
-             [--reg REG=VAL ...] [--mem-span REG+OFF:LEN ...] [--mem-abs ADDR:LEN ...] [--max-steps N] [--adapter PATH] [--format text|json]
-       custom-ir runtime probe --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--patch FILE.json] [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
-             [--trace-out FILE] [--max-events N] [--timeout-ms N] [--on-close detach|kill]
-             [--allow-unverified] [--adapter PATH] [--format text|json]
-       custom-ir runtime diverge --gdb HOST:PORT --gdb-b HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             [--patch FILE.json] [--runtime-base HEX] [--index INDEX] [--probe SPEC ...] [--watch ADDR_OR_SYMBOL:LEN[:r|w|rw] ...]
-             [--max-events N] [--timeout-ms N] [--on-close detach|kill] [--allow-unverified]
-             [--adapter PATH] [--format text|json]
-       custom-ir runtime diff-exec --gdb HOST:PORT (--elf PATH | --pe PATH | --n64 PATH | --rom FILE)
-             (--symbol NAME | --entry HEX) [--patch FILE.json] [--runtime-base HEX] [--timeout-ms N]
-             [--on-close detach|kill] [--allow-unverified] [--adapter PATH] [--format text|json]
+Plan probes offline, record a run, find the first observed difference, or check a return.
+Usage: custom-ir runtime plan --index INDEX [--target SEL] [--open-only]
+                              [--include-global-writes] [--max-probes N]
+       custom-ir runtime probe TARGET [OBSERVATIONS] [--trace-out FILE] [-- ARGS...]
+       custom-ir runtime diverge TARGET [OBSERVATIONS] RUNS
+       custom-ir runtime diff-exec TARGET (--symbol NAME | --entry ADDR) [CAPTURE] [-- ARGS...]
+All commands: --format text|json (default text). Only plan runs without a target.
+Examples:
+  custom-ir runtime plan --index app.index --open-only
+  custom-ir runtime probe --elf ./app --probe exec:main:regs=rdi
+  custom-ir runtime diverge --elf ./app --probe exec:main:regs=rdi --run-a one --run-b one two
+  custom-ir runtime diff-exec --elf ./app --symbol main
 
-Probe forms: exec:SELECTOR[:arm|thumb][:break][:regs=REG,REG],
-transfer:SELECTOR[:arm|thumb][:call|jump|direct][:break],
-call:SELECTOR[:arm|thumb][:break][:regs=REG,REG], and watch:ADDR_OR_SYMBOL:LEN[:r|w|rw][:break].
-(On Linux/mGBA, transfer also accepts :vptr=REG+OFF; GDB rejects :vptr= and reports watchpoints
-without WriteDelta. `diff-exec --gdb` runs a return-boundary check only, not lifted replay.)
-Plan uses only the index and reports semantic sites in index coordinates, without running a process.
-Live probes infer the machine transfer kind, including indirect tail jumps, and skip planned returns.
-GDB run-to-exit downgrades to unverified on W/X because RSP cannot re-read target memory after exit;
-use --max-events or a break probe when exporting Trace v2.
-Use call: at a call instruction and exec: at a function entry.
-Numeric ELF coordinates are link-time virtual addresses; static@HEX explicitly includes
-an analysis load base. Watch addresses within the image are relocated. Hardware watch hits
-report the stopped PC and watched interval, not a decoded memory operation.
-Absolute memory capture uses runtime addresses or relocated ELF symbols. --chase-depth follows up to N
-64-bit candidate links at offset zero from rdi, capturing 64 bytes per readable node.
-Reports null, depth limit, or the unavailable candidate address. Uncaptured bytes
-remain missing if the lifted execution actually reads them.
-Diff compares rax, rsp, preserved general registers, and captured writable spans.
-Native runs are deadline-bound; max-steps bounds the lifted side. Native single-steps
-include breakpoint rearming, not instructions run by continuation. Probe summaries
-report whether the event cap stopped collection before exit.";
+plan: List candidate probes in index coordinates, not necessarily installable instructions.
+  --target SEL             Limit to one indexed function by name or address (default all).
+  --open-only              Omit corroborated sites. Both modes skip exhaustive sites,
+                           linkage stubs and trampoline calls.
+  --include-global-writes  Fill remaining slots with watches on bounded global writes.
+  --max-probes N           Limit the plan to 1..256 probes (default 256).
+
+Live targets and RUNS for diverge (put program arguments last):
+  Linux x86-64: --elf FILE launches a local program under ptrace, without a sandbox.
+    Run only trusted programs. The child reads from /dev/null. Only the tail of
+    its stdout and stderr is forwarded to stderr.
+    Cleanup kills a still-running child. Pass args after -- for probe or diff-exec.
+    For diverge use --run-a ARGS... --run-b ARGS... (two launches, one deadline).
+    Each run accepts up to 64 arguments of at most 4096 bytes each.
+  mGBA on Unix: --rom FILE or --real DIR loads a GBA ROM (up to 32 MiB).
+    DIR supplies pokeemerald.gba and optionally pokeemerald.elf for symbols.
+    For diverge use --keys-a MASK --keys-b MASK to override scheduled keys in two
+    branches from the same checkpoint after boot.
+  GDB on Unix: --gdb HOST:PORT (--elf FILE | --pe FILE | --n64 FILE | --rom FILE)
+    Connect to a running TCP stub and resume its target. Use --gdb-b HOST:PORT
+    for the second run of diverge. Start each target with its own arguments.
+    ELF: x86-64, big-endian MIPS O32 or little-endian ARM/GBA. PE: x86-64.
+    N64: big-endian .z64 boot payload. ROM: GBA.
+  --adapter PATH overrides the backend executable. Otherwise use CUSTOM_IR_PTRACE_ADAPTER,
+    CUSTOM_IR_MGBA_ADAPTER or CUSTOM_IR_GDB_ADAPTER, then look beside custom-ir.
+  --timeout-ms N sets the deadline in milliseconds. Linux: 1..10000 (default 5000);
+    mGBA: 1..60000 (15000); GDB: 100..60000 (10000 per operation, plus recovery time).
+
+OBSERVATIONS for probe and diverge:
+  Repeat --probe SPEC or --watch ADDR_OR_SYMBOL:LEN[:w|rw] (bytes; default writes,
+  rw includes reads). Linux diverge needs at least one probe, watch or planned site.
+    exec:SEL[:regs=REG,...]       Observe an instruction, e.g. a function entry.
+    call:SEL[:regs=REG,...]       Observe a call instruction, not the callee entry.
+    transfer:SEL[:call|jump|direct]  Record an indirect call, indirect jump or direct call.
+    watch:ADDR_OR_SYMBOL:LEN[:w|rw]  Same as --watch.
+  --index INDEX checks image identity and supports indexed names on Linux and GDB.
+  --plan-open adds open transfer sites. --plan-all also adds corroborated sites,
+    not exhaustive ones. Both need --index on Linux or mGBA. Explicit probes
+    come first and count toward the limit of 256.
+  --max-events N caps each Linux or GDB run at 1..4096 events (defaults 4096 and 1024).
+    Both accept up to 256 probes including watches. Limits can leave a partial recording.
+  --trace-out FILE (probe only) creates a new ir-trace v2 file from verified observations.
+    It omits external destinations, watch hits and standalone register captures.
+  Linux: SEL is a symbol or link-time hex address, optionally +OFFSET. static@HEX
+    includes the analysis base. Transfer kind is decoded; append :vptr=REG+OFF to
+    read a receiver pointer at that address. Up to four naturally aligned watches
+    of 1, 2, 4 or 8 bytes. Image watches relocate; hits report the stopped PC.
+  mGBA: SEL is a symbol or decimal/0x address (odd for Thumb, even for ARM).
+    Transfer kind defaults to the decoded kind or indirect jump. Up to 32 watches.
+    Text shows the first 32 events; JSON includes all recorded events.
+  GDB: use a static 0x address, ELF symbol or PE export. Append :arm or :thumb to
+    ARM code selectors (default ARM for numeric addresses). Transfer kind defaults
+    to indirect call; specify the actual kind, as the stub single-steps without decoding.
+    Use :regs=REG,... on transfers too. Add :break to stop on a probe or watch.
+    Watches take runtime 0x addresses or relocated names, decimal lengths 1..65536,
+    and also accept :r for reads only. Hits do not include changed bytes.
+
+CAPTURE for diff-exec: run to the selected function, then compare live execution
+  with lifted IR at return, including captured writable memory. Missing data can stop replay.
+  --mem-span REG+OFF:LEN   Capture bytes relative to an entry register (offset optional).
+  --mem-abs ADDR:LEN       Capture bytes at a runtime address or, on Linux, a relocated symbol.
+    Repeat either option (64 explicit spans on Linux; 4 MiB total snapshot budget).
+  Linux: --stack-bytes N captures N bytes below rsp (1..65536, default 4096) and
+    N clamped to 8..256 above it. --chase-depth N follows 1..32 links from rdi,
+    reading 64 bytes per readable node (off by default). --max-steps N limits IR
+    only (1..1000000, default 100000). Compare rax, rsp, preserved general registers
+    and ymm0/ymm1 when available. Check the report even on exit 0.
+  mGBA: --arm or --thumb overrides the numeric entry mode. Repeat --reg REG=VALUE
+    to set entry registers. --force-entry jumps there instead of waiting, sets PC
+    and mode, disables interrupts and supplies a sentinel LR unless overridden.
+    Compare r0..r14 and flags. Exit 0 for a match, 1 for mismatch, 2 for a boundary.
+  GDB: return check only, no IR replay or memory capture. For ARM use --arm or
+    --thumb. Exit 0 on return, 2 if stopped before return or on error.
+
+mGBA options:
+  --save FILE loads a private save copy (up to 1 MiB); --state FILE restores emulator
+    state after loading the save. --boot-frames N advances N frames first (default 0).
+  --keys SPEC schedules buttons by frame, e.g. 10:Start,20-24:A+B (inclusive).
+    A bare MASK holds keys throughout. Use None, 0x0..0x3ff or names joined by +:
+    A, B, Select, Start, Right, Left, Up, Down, R, L.
+  --max-steps N limits each run and IR replay to N steps (positive, default 200000).
+    Use this instead of --max-events.
+
+GDB options:
+  --runtime-base HEX overrides automatic load address detection.
+  --patch FILE.json checks against an already patched target; it does not install
+    the patch. Use without --index. Each executable edit is limited to 16 KiB.
+  --allow-unverified permits attachment despite remote byte mismatches or refused reads.
+  --on-close detach|kill detaches by default; kill requests target termination.
+    Trace export needs full verification at a live stop. Use :break or --max-events
+    before exit. GDB normally checks up to 4 KiB at each end of an executable
+    span. Sampled or unverified captures cannot be exported.";
 
 #[derive(Clone, Copy)]
 pub(crate) struct LiveImage<'a> {
@@ -326,15 +378,15 @@ pub(crate) use live::{diff, diverge, probe};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn probe(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: Option<&Path>) -> Result<ir_protocol::Recording, String> {
-    Err("live runtime requires Linux x86-64".into())
+    Err("local ELF execution requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn diff(_: LiveImage<'_>, _: DiffArgs, _: Option<&Path>) -> Result<DiffRun, String> {
-    Err("live runtime requires Linux x86-64".into())
+    Err("local ELF execution requires Linux x86-64".into())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn diverge(_: LiveImage<'_>, _: Option<&mut WorkspaceSession>, _: ObserveArgs, _: &[String], _: &[String], _: Option<&Path>) -> Result<DivergeRun, String> {
-    Err("live runtime requires Linux x86-64".into())
+    Err("local ELF execution requires Linux x86-64".into())
 }
 
 pub(crate) use render::{write_diff, write_divergence, write_probe};
@@ -380,7 +432,7 @@ fn run_plan(mut args: std::iter::Peekable<impl Iterator<Item = String>>, out: &m
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
-    let mut session = WorkspaceSession::open(index.ok_or("runtime plan requires --index")?)?;
+    let mut session = WorkspaceSession::open(index.ok_or("runtime plan requires --index INDEX")?)?;
     write_plan(&mut session, options, format.unwrap_or_default(), out)
 }
 
@@ -436,7 +488,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             }
             "--run-a" if command == "diverge" => {
                 target_args = std::iter::from_fn(|| args.next_if(|s| s != "--run-b")).collect();
-                args.next().ok_or("diverge requires --run-b after --run-a")?;
+                args.next().ok_or("diverge requires --run-b after --run-a; put both argument lists last")?;
                 second_args = Some(args.collect::<Vec<_>>());
                 break;
             }
@@ -544,7 +596,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 || diff_args.stack_bytes.is_some()
                 || diff_args.chase_depth.is_some()
             {
-                return Err("unsupported option supplied with --gdb; see `custom-ir runtime --help`".into());
+                return Err("unsupported option supplied with --gdb: omit emulator settings, program arguments, probe plans, step limits and memory capture options; see `custom-ir runtime --help`".into());
             }
             if command != "diff-exec" && (force_arm || force_thumb) {
                 return Err("--arm/--thumb with --gdb apply only to diff-exec".into());
@@ -682,9 +734,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             };
         }
     }
-    let path = Path::new(path.as_deref().ok_or("runtime requires --elf, --rom, or --real")?);
-    if command == "diverge" && second_args.is_none() { return Err("diverge requires --run-a and --run-b".into()); }
-    if !LIVE_SUPPORTED { return Err("live runtime requires Linux x86-64".into()); }
+    let path = Path::new(path.as_deref().ok_or("select a live target with --elf FILE, --rom FILE, --real DIR or --gdb HOST:PORT and an image")?);
+    if command == "diverge" && second_args.is_none() { return Err("Linux diverge requires --run-a ARGS... --run-b ARGS... after all options".into()); }
+    if !LIVE_SUPPORTED { return Err("launching a local ELF requires Linux x86-64".into()); }
     if !std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file() { return Err("--elf requires a regular file".into()); }
     let pinned_trace = trace_out
         .as_deref()
@@ -713,7 +765,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
         "probe" => {
             let report = probe(image, index.as_mut(), observe, &target_args, adapter.as_deref())?;
             if let Some(pinned) = pinned_trace {
-                let text = ir_workbench::to_ir_trace_v2_json(&report).map_err(|e| e.to_string())?;
+                let text = ir_workbench::to_ir_trace_v2_json(&report).map_err(|e| format!("Linux probe finished but --trace-out was not written: {e}"))?;
                 pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
             }
             write_probe(&report, &elf, format, out).map(|()| ExitCode::SUCCESS)

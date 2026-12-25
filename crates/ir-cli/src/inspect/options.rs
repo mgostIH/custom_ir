@@ -9,84 +9,162 @@ use super::{slice_view, specialize_view};
 use crate::format::Format;
 use crate::image_bytes::{self, RealPath};
 
-pub(super) const USAGE: &str = "custom-ir inspect [--dossier] [--fixture [arm|thumb|x86] | --real [PATH] | --rom PATH | --elf PATH | --pe PATH | --n64 PATH | --hardware TRACE...]
-  --help                        Print this help; -- ends option parsing after a source selector
-  --checkout DIR                Matched GBA cartridge ELF/ROM directory for --real/--hardware
-  --real [DIR]                  Select an ELF symbol or entry; otherwise inspect the ELF entry function
-                                or the first mapped function if the entry has no function symbol
-  --elf PATH                    A Linux x86-64 ELF64 executable (also: custom-ir elf PATH ...): executable segments
-                                decodable; read-only segments and known RELRO bytes on loader-protected pages immutable;
-                                PLT slots modeled as bound, each strong import given its own address above the image
-  --pe PATH                     A Windows x86-64 PE32+ EXE or DLL (also: custom-ir pe PATH ...):
-                                roots from the exception table, entry, exports and callbacks;
-                                imports bound to distinct external addresses in immutable IAT slots;
-                                unrestricted whole-image indexes also report corroborated leaf-vtable entries
-  --base HEX                    Load base of a position-independent ELF (default 0x555555554000)
-                                or a relocatable PE (default: its preferred image base)
-  --assume-default-mxcsr         ELF/PE only: assume exception masks set, DAZ/FTZ off and reserved MXCSR
-                                bits clear at each modeled SSE instruction; RC and flags stay dynamic
-  --use-index-assumptions        ELF/PE with --index: explicitly adopt the matched index's MXCSR policy
-                                (mutually exclusive with --assume-default-mxcsr; never silent)
-  --index-exports               ELF/PE: add summaries and dispatch tables for --link
-                                (export names are indexed by default)
-  --link NAME=INDEX             ELF/PE only (repeatable): take the exports INDEX records for calls bound to
-                                library NAME (PE: the DLL name; ELF: any name, symbols match by name)
-  --format text|brief|pseudo|pseudo-json|dossier|ir-json|json|ir   Output format (default: text; json is for directional slices, ir for specialization)
-  --pseudo-strict               Keep the selected L1 statements and control flow verbatim
-  --receipts DIR                Annotate --format pseudo|pseudo-json with admitted v5 receipt provenance (incompatible with --pseudo-strict)
-  --smt-prune                   Prove dead branches and constant values in non-strict pseudo only
-  --trace FILE                   Image-bound runtime witnesses; requires --format pseudo (or --query-index)
-  --verbose                     Full brief details or full pseudo modeled-callee lists
-  --around-pc HEX[/ctxN]        Focus --format pseudo on a flat window around PC
-  --blocks bbN,bbM,...          Focus --format pseudo on explicit flat block IDs
-  --radius-blocks N             Radius around --around-pc or slice seeds (default: 2 for --around-pc)
-  --limit-blocks N              Cap displayed blocks in a pseudo window or pseudo slice
-  --overlay PATH                Presentation-only names and notes (default: project overlay.json)
-  --patch PATH                  Apply an image-bound patch_set v1 JSON in memory (no index rebuild)
-  --allow-sha1-mismatch         Explicitly accept an overlay for a different image
-  --symbol NAME                 ELF function or code label (--real; repeatable); with --elf or --pe, an
-                                exact function symbol/export name or the one containing NAME
-  --function NAME               Alias for --symbol NAME with --slice-to, --slice-from or --specialize
-  --entry HEX[/ctxN]            Absolute guest entry, not a file offset (repeatable); --elf and --pe
-                                entries are loaded addresses, base included
-  --arm | --thumb               Require an ISA mode; ELF entries otherwise infer it from mappings
-                                An odd Thumb pointer is normalized to its even instruction address
-                                Raw ROM requires --entry and an explicit mode, at base 0x08000000
-  --max-functions N             Positive discovery function limit (default: 256)
-  --assume-aligned-loads         Separate GBA/N64 L1 view; dynamic load alignment is a precondition
-  --view canonical|guided|clean L1 for analysis; canonical by default
-  --mem2reg                     Promote proved private stack locals; implies clean, incompatible with --pseudo-strict
-  --index FILE                  Enrich brief/pseudo with matched index evidence (report only)
-  --root-only                   Print only root bodies; with --index, do not lift nonroot bodies
-  --observed-vptr-stability     ELF/PE index: assume live installed vptrs survive imports and pinned
-                                non-cleanup virtual calls (slot zero only on secondary subobjects);
-                                corroboration only, never exhaustive or fresh
-  --index-sat-indirect           Opt in to bounded SAT closure where static index discovery gets stuck.
-                                Requires a complete projection; targets may overapproximate execution
-  --emit-ir                     Text: list the selected L1 before type inference. Report formats (pseudo, brief, dossier): include annotated IR
-  --export-ir FILE              Write one canonical root as standalone parseable ir-core text
-  --slice return|reg:r0|mmio|site:bN:I|site:bN:term   Focus a slice (text/brief/dossier; repeatable)
-  --slice-only                  Show a non-executable L1 excerpt; requires --format brief and --slice
-                                (no matching site: summary only, no L1 body)
-  --slice-to SPEC | --slice-from SPEC   Backward/forward may-dependence slice, one root, text or json
-      return | indirect[@0xPC] | site:bbN:M | site:bbN:term | pc:0xPC
-      reg:NAME | store[@0xPC] | val:%N   N and M are decimal; M is a zero-based instruction index
-      return includes ABI result registers backward; indirect observes the target before a call
-      reg selects final values at returns backward, and the external register value forward
-      --index may validate image identity but does not contribute dependencies
-  --specialize [REG=VAL]        Discover internal constants; optionally bind entry registers (repeatable)
-                                One canonical root, precise fault snapshots; outputs verified residual L1 (text|ir|pseudo|ir-json)
-  --closed-image                Specialize flat byte RAM with nonmutating inputs and exact local calls
-  --inline-leaves               ELF/PE: splice verified leaves under --closed-image; private 4 KiB below SP disjoint from image
-  --probe                       Propose pure word identities and require sat-smt UNSAT before substitution
-  --saturate                    Apply algebraic saturation and --probe to the specialized function
-  --include-initial-data        ELF/PE specialization only: also assume the loader's initial writable bytes
-  --summary-only                Brief evidence and per-function signature/effect headers, no L1
-                                blocks; requires --format brief; not with --slice-only
-  With --hardware, capture replay and bus correlation are separate from selected report views.
-  A project can restrict report code/readonly bytes, not replay or the choice of trace roots.
-  The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).
-  For checked v5 call bindings use why --l3-projection; inspection keeps original calls.";
+pub(super) const USAGE: &str = "\
+Inspect guest functions, follow calls and report inferred types and memory effects.
+Usage: custom-ir inspect [--dossier] [SOURCE] [OPTIONS]
+       custom-ir elf PATH [OPTIONS]    Same as inspect --elf PATH
+       custom-ir pe PATH [OPTIONS]     Same as inspect --pe PATH
+Example: custom-ir inspect --fixture thumb --format brief --root-only
+
+Choose one source (default: all three built-in fixtures)
+  --fixture [arm|thumb|x86]    Inspect one fixture or all three. Select one for an index,
+                               export, directional slice or specialization.
+  --elf PATH                   Linux x86-64 ELF64. Start at the loaded ELF entry (base + e_entry).
+                               If e_entry is zero, the base must be executable to use it.
+                               Static dispatch models protected RELRO and bound PLT imports.
+  --pe PATH                    Windows x86-64 PE32+ EXE or DLL. Start at the PE entry.
+                               If there is no entry, supply --symbol or --entry.
+                               Eager imports use fixed synthetic addresses; delay imports do not.
+  --base HEX                   Set a 4 KiB-aligned load address for a position-independent ELF
+                               (default 0x555555554000) or PE (default preferred base).
+                               Moving a PE requires DIR64 relocations.
+  --real [PATH]                GBA: a matched cartridge ELF/ROM directory or a raw ROM file.
+                               With a pair and no selected roots, use the mapped function at
+                               e_entry, else the lowest mapped function. With no functions,
+                               try e_entry itself. A file follows the --rom rules below.
+  --rom PATH                   Raw GBA ROM at 0x08000000. Select an entry and mode or supply
+                               project entries. Code starts at 0x080000c0, except for the
+                               initial ARM instruction at 0x08000000. No symbol table.
+  --hardware TRACE...          Replay one or more mGBA captures against a matched cartridge.
+                               Each mapped first step selects its containing ELF function.
+                               Project limits affect the report, not replay or bus correlation.
+                               Formats: text, brief, pseudo, dossier. No index build or export.
+  --checkout DIR               Use this matched directory with --real or --hardware instead
+                               of the configured checkout. Do not combine with a raw file.
+  --n64 PATH                   Use the N64 boot inspector. See custom-ir n64 --help for its
+                               entry defaults, memory assumptions and supported options.
+  -h, --help                   Show this help. After a source flag, -- ends option parsing.
+
+Select roots (repeat --symbol or --entry for multiple functions)
+  --symbol NAME                GBA pair: exact ELF function or code label. ELF64 function
+                               or PE code export: exact name, then C++ scope suffix, then
+                               substring. Use --entry if several addresses match.
+  --entry HEX[/ctxN]           Loaded guest address, not a file offset. Include the load base.
+                               x86-64: ctx0. GBA: ctx0 ARM, ctx1 Thumb. Use an even PC
+                               with a context, or an odd Thumb pointer without a context.
+  --arm | --thumb              Require this GBA mode. Paired images infer it from mappings.
+                               Raw entries need a flag, a context or the Thumb pointer tag.
+  --function NAME              Alias for --symbol only with --slice-to, --slice-from or
+                               --specialize. Otherwise --function queries a saved index.
+  --max-functions N            Positive discovery limit (default 256; no default function
+                               cap when building an index). Up to 4096 blocks per function
+                               and 128 indirect targets per site.
+
+Reports and files
+  --format text|brief|pseudo|pseudo-json|dossier|ir-json|json|ir
+       text (default) reports analysis; brief includes annotated L1 intermediate code.
+       pseudo and pseudo-json show pseudocode; dossier emits newline-delimited JSON.
+       ir-json gives structured L1. Use json only for directional slices, ir only for
+       specialization. --dossier is shorthand for --format dossier.
+  --verbose                    Expand brief details or list all modeled callees in pseudocode.
+  --summary-only               Brief: keep evidence and function headers, omit L1 blocks.
+  --root-only                  Show only root bodies in brief, pseudo, pseudo-json or ir-json.
+                               With --index, static discovery also skips non-root bodies.
+  --index FILE                 Add matching index evidence to those four formats. For
+                               fixtures, select arm or thumb. Does not rebuild the index.
+  --emit-ir                    Text without --slice: print L1 instead of inferring types.
+                               Add annotated L1 to dossier or a text report with --slice.
+                               Brief already includes L1. Not for pseudo, pseudo-json or ir-json.
+  --export-ir FILE             Write one canonical root as parseable ir-core text instead
+                               of a report. Select one entry, symbol or fixture architecture.
+                               Replaces FILE unless using --patch, which needs a new path.
+  --overlay PATH               Show names and notes in brief or pseudocode (default: the
+                               project's overlay.json if present). Does not change analysis.
+  --allow-sha1-mismatch        Accept another image's overlay for display only. Names may
+                               be wrong. Not for index builds or IR exports.
+  --patch FILE                 Apply a matching patch_set v1 JSON in memory to one explicit
+                               entry or symbol. No image writes, index joins or rebuild.
+                               Omit --project, --trace, --receipts and --use-index-assumptions.
+
+Analysis view and assumptions
+  --view canonical|guided|clean
+       canonical (default) uses discovery L1. guided simplifies with inferred facts.
+       clean uses ABI and target-specific rewrites. Neither changes the discovery graph.
+  --mem2reg                    Promote private stack slots to values. Assumes nonfaulting
+                               RAM with no other observers. Implies clean; not with --pseudo-strict.
+  --assume-aligned-loads       GBA: omit load alignment traps under a natural alignment
+                               assumption. Hardware mode adds a separate static report;
+                               replay does not verify alignment.
+  --assume-default-mxcsr       ELF/PE: at modeled SSE operations assume exceptions masked,
+                               DAZ/FTZ off and reserved bits clear. Rounding and flags vary.
+  --use-index-assumptions      ELF/PE: use the MXCSR policy from --index instead of setting
+                               --assume-default-mxcsr. Otherwise the policies must match.
+
+Pseudocode (pseudo or pseudo-json)
+  --pseudo-strict              Preserve the selected L1 statements and control flow.
+  --smt-prune                  Try to prove dead branches and constants. Disabled with declared
+                               bodies. Skips functions over 256 blocks or 4096 instructions.
+  --receipts DIR               Annotate original calls with checked v5 receipt evidence
+                               for ELF, PE or paired GBA. For bindings see why --l3-projection.
+                               Neither --smt-prune nor --receipts supports --pseudo-strict.
+  --trace FILE                 Show runtime observations from a matching trace, not all
+                               possible executions. Also accepted for saved index queries.
+
+Focus one root with --format pseudo (flat blocks, not specialization)
+  --around-pc HEX[/ctxN]       Show blocks around a guest PC, or use --blocks instead.
+  --blocks bbN,bbM,...         Select decimal L1 block IDs (bb prefix optional).
+  --radius-blocks N            Graph distance from PC or slice seeds (0 = seeds only).
+                               Default: 2 for --around-pc, unrestricted for a slice.
+  --limit-blocks N             Positive block cap. Alone, start at the entry block.
+                               Pseudo slices default to 24 blocks if neither limit is set.
+
+Slices
+  --slice SEED                 Mark dependencies in text, brief or dossier. Repeat for more
+                               seeds: return, reg:NAME, reg:ID, mmio (GBA), site:bN:I or
+                               site:bN:term. bbN also works. Reads trace forward, writes back.
+  --slice-only                 Brief with --slice: print a non-executable excerpt. No matching
+                               sites means no L1 blocks. Not with --summary-only.
+  --slice-to SPEC              What can affect this value or event? Trace backward.
+  --slice-from SPEC            What can it affect? Trace forward. Choose one direction,
+                               one static root and --format text, json or pseudo.
+       SPEC: return | indirect[@0xPC] | store[@0xPC] | pc:0xPC | reg:NAME
+             site:bbN:I | site:bbN:term | val:%N
+       Use decimal IDs and zero-based instruction indices. PC selectors need 0x.
+       For a raw ROM, --symbol can name a project entry for these slices or specialization.
+       Backward return includes ABI results; reg selects a register at returns backward
+       or at entry forward. indirect selects jump or call targets. An index can check
+       image identity but does not supply dependencies.
+
+Specialize one canonical static root (--format text, ir, pseudo or ir-json)
+  --specialize [REG=VAL]       Propagate constants and emit verified residual L1. Repeat to
+                               bind more entry registers. VAL is unsigned decimal or 0xHEX.
+  --include-initial-data       ELF/PE: assume initial writable image bytes at entry too.
+  --closed-image               Assume flat byte RAM, inputs that do not change memory,
+                               fault-free unobserved immutable reads and exact local calls.
+                               Not with --project.
+  --inline-leaves              ELF/PE with --closed-image: inline eligible leaf functions.
+                               Assumes 4 KiB private below entry SP, disjoint from the image.
+  --probe                      Replace expressions only after proving the proposed identities.
+  --saturate                   Apply algebraic rewrites and --probe.
+
+Index builds and saved queries
+  Index builds use canonical L1 without display or slice options. They start at selected
+  roots or known function starts, plus project entries. ELF uses executable symbols, entry,
+  exports, constructors and unwind records. PE uses entry, exception records, callbacks
+  and code exports. An unrestricted PE build can discover additional virtual methods;
+  setting --max-functions disables that pass.
+  --index-sat-indirect         Try bounded SAT on unresolved local transfers. Requires a
+                               complete projection; results can include infeasible targets.
+  --index-exports              ELF/PE: save export summaries and dispatch tables for --link.
+                               Export names alone are recorded by default.
+  --link NAME=INDEX            Repeat to bind imports to summaries built with --index-exports.
+                               PE matches DLL NAME and symbol or ordinal. ELF matches the
+                               symbol in one library; NAME is a label.
+  --observed-vptr-stability    ELF/PE: assume installed virtual table pointers survive imports
+                               and pinned non-cleanup virtual calls (slot zero only on secondary
+                               subobjects). This supports candidates, not an exhaustive list.
+  With an explicit live image, --root-only and no offline query, --query-index acts as --index.
+  For saved queries that need image bytes, use custom-ir query instead.\n";
 
 
 
@@ -183,7 +261,7 @@ impl Options {
     ) -> Result<(), String> {
         let dir = self.index.project.as_deref();
         if self.overlay.allow_mismatch && (self.index.index_out.is_some() || self.export_ir.is_some()) {
-            return Err("--allow-sha1-mismatch is for presentation only".into());
+            return Err("--allow-sha1-mismatch is for presentation only; omit it when building an index or exporting IR".into());
         }
         self.project = dir
             .map(|path| {
@@ -264,7 +342,7 @@ impl UniqueOptions {
 impl Options {
     pub(super) fn validate_x86_mode(&self, flag: &str) -> Result<(), String> {
         if self.mode.is_some() || self.assume_aligned_loads {
-            return Err(format!("--arm and --thumb require GBA; --assume-aligned-loads requires GBA or N64, not available for {flag}"));
+            return Err(format!("{flag} selects x86-64; omit --arm, --thumb and --assume-aligned-loads"));
         }
         Ok(())
     }
@@ -320,13 +398,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         match arg.as_str() {
             "--fixture" | "--real" | "--rom" | "--elf" | "--pe" | "--hardware" => {
                 if source.replace(arg).is_some() {
-                    return Err("specify only one of --fixture, --real, --rom, --elf, --pe, --hardware or --help".into());
+                    return Err("choose one inspection source: --fixture, --real, --rom, --elf, --pe or --hardware".into());
                 }
             }
             "--base" => {
                 let raw = value()?;
                 let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(&raw);
-                let base = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal load base {raw:?}"))?;
+                let base = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal load base {raw:?} for --base; expected a 4 KiB-aligned address such as 0x400000"))?;
                 options.base = Some(base);
             }
             "--format" | "--dossier" => {
@@ -340,7 +418,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--around-pc" => {
                 let raw = value()?;
                 options.around_pc = Some(ir_index::overlay::PcSelector::parse(&raw)
-                    .ok_or_else(|| format!("invalid hexadecimal --around-pc {raw:?}"))?);
+                    .ok_or_else(|| format!("invalid hexadecimal --around-pc {raw:?}; expected a guest PC such as 0x401000 or 0x08000100/ctx1"))?);
             }
             "--blocks" => {
                 options.window_blocks = Some(parse_blocks(&value()?)?);
@@ -363,7 +441,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
                 let raw = value()?;
-                entries.push(ir_index::overlay::PcSelector::parse(&raw).ok_or_else(|| format!("invalid hexadecimal entry {raw:?}"))?);
+                entries.push(ir_index::overlay::PcSelector::parse(&raw).ok_or_else(|| format!("invalid hexadecimal entry {raw:?}; expected --entry HEX[/ctxN] in guest addresses"))?);
             }
             "--arm" | "--thumb" => {
                 let mode = if arg == "--arm" { ARM } else { THUMB };
@@ -459,14 +537,14 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         || directional && (options.emit_ir || (options.verbose && options.format != Format::Pseudo))
         || special && options.index_file.is_some())
     {
-        return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
+        return Err("directional slicing and specialization require a separate inspection: omit --export-ir, --slice, --trace and overlay flags; for slices also omit --emit-ir and --smt-prune, and use --verbose only with pseudo; for specialization omit --index".into());
     }
     let live_export = presentation || options.format == Format::IrJson;
     if options.root_only && (!(live_export || options.directional_or_specialized()) || options.index.index_out.is_some()) {
-        return Err("--root-only requires live inspection with --format brief, pseudo or ir-json".into());
+        return Err("--root-only requires live inspection with --format brief, pseudo, pseudo-json or ir-json, a directional slice or specialization".into());
     }
     if options.verbose && !presentation && source.as_deref() != Some("--help") {
-        return Err("--verbose requires --format brief or pseudo".into());
+        return Err("--verbose requires --format brief, pseudo or pseudo-json".into());
     }
     if options.pseudo_strict && !options.format.is_pseudo_family() {
         return Err("--pseudo-strict requires --format pseudo or pseudo-json".into());
@@ -478,7 +556,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--receipts requires --format pseudo or pseudo-json without --pseudo-strict, indexing, or --export-ir".into());
     }
     if options.trace_path.is_some() && (!options.format.is_pseudo_family() || options.export_ir.is_some()) {
-        return Err("--trace requires live --format pseudo or pseudo-json (or --query-index)".into());
+        return Err("--trace requires --format pseudo or pseudo-json without --export-ir, or a saved query with --query-index".into());
     }
     if options.format.is_pseudo_family() && (options.emit_ir || !options.slices.is_empty()) {
         return Err("--format pseudo/pseudo-json does not take --emit-ir or --slice".into());
@@ -494,7 +572,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             return Err("--index requires live inspection; not available with --help".into());
         }
         if !(live_export || directional) {
-            return Err("--index requires --format brief, pseudo or ir-json".into());
+            return Err("--index requires --format brief, pseudo, pseudo-json or ir-json, or a directional slice".into());
         }
     }
     options.view = View::resolve(view, mem2reg, options.pseudo_strict)?;
@@ -527,13 +605,13 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         }
     }
     if (options.index_exports || !options.links.is_empty()) && !executable {
-        return Err("--index-exports and --link require --elf or --pe".into());
+        return Err("--index-exports and --link require --elf or --pe with --index-all --index-out FILE".into());
     }
     if options.observed_vptr_stability && (!executable || options.index.index_out.is_none()) {
         return Err("--observed-vptr-stability requires ELF or PE and --index-all/--index-out".into());
     }
     if options.index_exports && options.index.index_out.is_none() {
-        return Err("--index-exports requires --index-all/--index-out".into());
+        return Err("--index-exports requires --index-all --index-out FILE; use it when building the library index for --link".into());
     }
     let abi = match source.as_deref() {
         Some("--elf") => &arch_common::abi::SYSV,
@@ -569,7 +647,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 fixture.get_or_insert_with(|| required.to_owned());
             }
             if options.directional_or_specialized() && fixture.is_none() {
-                return Err("select one fixture architecture for directional slicing or specialization".into());
+                return Err("select one fixture architecture for directional slicing or specialization: --fixture arm, --fixture thumb or --fixture x86".into());
             }
             if options.assume_aligned_loads && fixture.as_deref() == Some("x86") {
                 return Err("--assume-aligned-loads is a GBA/N64 contract, not available for the x86 fixture".into());
@@ -581,7 +659,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         }
         Some("--real") => {
             if options.directional_or_specialized() && !has_queries && options.index.project.is_none() {
-                return Err("select a --function or --entry with --real for directional slicing or specialization".into());
+                return Err("with --real, select one root for slicing or specialization: --symbol NAME for a matched pair, or --entry HEX with a mode for a raw ROM".into());
             }
             if options.mode.is_some() && !has_queries {
                 return Err("--arm or --thumb with --real requires --entry or --symbol".into());
@@ -594,7 +672,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 return Err(super::rom::RAW_ROM_SYMBOL.into());
             }
             if (options.entries.is_empty() || options.mode.is_none() && options.entries.iter().any(|s| s.selector().context.is_none())) && options.index.project.is_none() {
-                return Err("--rom requires at least one absolute --entry HEX and an explicit --arm or --thumb mode".into());
+                return Err("--rom requires an absolute --entry HEX and an explicit mode (--arm, --thumb, /ctx0 or /ctx1), an odd Thumb pointer, or --project DIR with entries".into());
             }
             Source::Rom(values.next().map(PathBuf::from).ok_or_else(|| "--rom requires a path".to_owned())?)
         }
@@ -608,7 +686,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
                 return Err("directional slicing and specialization require static inspection".into());
             }
             let traces: Vec<_> = values.by_ref().map(PathBuf::from).collect();
-            if traces.is_empty() { return Err(USAGE.into()); }
+            if traces.is_empty() { return Err("--hardware requires at least one mGBA capture: custom-ir inspect [--dossier] --hardware TRACE... [--checkout DIR]".into()); }
             if has_queries || options.mode.is_some() {
                 return Err("--hardware uses trace entry roots and ELF mapping modes; use --real for --symbol, --entry, --arm or --thumb".into());
             }
@@ -631,7 +709,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             Source::Fixture(mode) => mode.is_none(),
             Source::Hardware { .. } | Source::Help => true,
         }) {
-        return Err("--export-ir requires one selected root or one fixture architecture and no other report".into());
+        return Err("--export-ir requires one --entry, one --symbol or one fixture architecture; use --format text without --emit-ir, --slice, --assume-aligned-loads or index building".into());
     }
     if options.checkout.is_some() && !matches!(source, Source::Hardware { .. }) {
         return Err("--checkout selects the cartridge image directory for --real or --hardware".into());
@@ -650,7 +728,7 @@ pub(crate) fn validate_analysis_formats(format: Format, directional: bool, speci
     }
     if specialize.probe && !specialize.enabled() { return Err("--probe requires --specialize".into()); }
     if (specialize.closed_image || specialize.saturate) && !specialize.enabled() {
-        return Err("--closed-image and --saturate require --specialize".into());
+        return Err("--closed-image and --saturate each require --specialize".into());
     }
     if directional && specialize.enabled() {
         return Err("--slice-to/--slice-from and --specialize are mutually exclusive".into());

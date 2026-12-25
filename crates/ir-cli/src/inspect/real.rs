@@ -69,7 +69,7 @@ fn runtime_data(flags: object::SectionFlags, file_backed: bool) -> bool {
 pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, out: &mut impl Write) -> Result<(), String> {
     let started = std::time::Instant::now();
     let Some(Images { elf: elf_bytes, rom }) = read_images(dir)? else {
-        return Err(format!("missing GBA cartridge ELF or ROM in {}", dir.display()));
+        return Err(format!("missing GBA cartridge ELF or ROM in {}; use --real DIR with matching pokeemerald.elf and pokeemerald.gba, or --rom FILE --entry HEX with --arm or --thumb for raw code", dir.display()));
     };
     let loaded = crate::image_bytes::Image::cartridge(dir.into(), rom, elf_bytes)?;
     options.bind(ir_workbench::workspace::Identity::image(&loaded))?;
@@ -89,7 +89,7 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         }).collect();
         if let Some(extra) = project_entries {
             for at in extra.keys() {
-                if !matches!(at.context, ARM | THUMB) || at.pc & 1 != 0 { return Err(format!("invalid project GBA entry {at:?}")); }
+                if !matches!(at.context, ARM | THUMB) || at.pc & 1 != 0 { return Err(format!("invalid project GBA entry {}; use an even instruction address and context 0 (ARM) or 1 (Thumb)", ir_analysis::Pc::from(*at))); }
                 queried.push(at.pc | u64::from(at.context == THUMB));
             }
         }
@@ -104,11 +104,11 @@ pub(super) fn run(dir: &Path, options: &mut Options, receipts: Option<&Path>, ou
         } else { None };
         if let Some(s) = &selection && let Some(entry) = options.entries.iter()
             .find(|e| e.selector().context.is_some() && !s.roots.contains(&e.code().address())) {
-            return Err(format!("entry mode disagrees with ELF at {}", entry.selector()));
+            return Err(format!("entry mode disagrees with ELF at {}; omit the mode and use an untagged address to infer it from the ELF mapping", entry.selector()));
         }
         if let (Some(extra),Some(s))=(project_entries,&selection)
             && let Some(at)=extra.keys().find(|pc| !s.roots.contains(pc)) {
-            return Err(format!("project entry mode disagrees with ELF at {at:?}"));
+            return Err(format!("project entry mode disagrees with ELF at {}; check the project's ARM/Thumb context against the ELF mapping", ir_analysis::Pc::from(*at)));
         }
         let mappings = cartridge_mappings(&cartridge);
         let code = cartridge_code(&cartridge);

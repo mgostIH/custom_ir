@@ -88,7 +88,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             || output.is_some() || trace_path.is_some() || trace_base.is_some()
             || snapshot.is_some() || project.is_some() || overlay.path.is_some() || overlay.allow_mismatch
         {
-            return Err("--unmodeled accepts only --format text|json and --cache".into());
+            return Err("--unmodeled lists local instruction gaps only; use it alone with optional --format text|json and --cache FILE".into());
         }
         let mut json = false;
         let mut it = flags.into_iter();
@@ -138,7 +138,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             return Err("--include-local-displacements cannot be combined with --batch".into());
         }
         if !image.is_set() {
-            return Err("--include-local-displacements requires a guest image (--pe/--elf)".into());
+            return Err("--include-local-displacements requires a matching executable: --pe FILE or --elf FILE".into());
         }
         if !flags.iter().any(|f| f == "--field-search") {
             return Err("--include-local-displacements requires --field-search".into());
@@ -154,7 +154,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             }
         }
         if local_functions.is_empty() || local_functions.len() > 8 {
-            return Err("--include-local-displacements requires 1..=8 explicit --function TARGET selector(s)".into());
+            return Err("--include-local-displacements requires 1 to 8 functions; repeat --function TARGET for each one".into());
         }
         flags = stripped;
     }
@@ -163,7 +163,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     };
     let literals_mode = if has_literal_flags(&flags) {
         if batch || !image.is_set() {
-            return Err("--literals requires a guest image (--pe/--elf/--real/--n64) and cannot be combined with --batch".into());
+            return Err("--literals requires a matching image (--pe FILE, --elf FILE, --real [PATH] or --n64 ROM). With --batch, put the image on the command line and --literals PATTERN on stdin".into());
         }
         if overlay.path.is_some() || overlay.allow_mismatch || project.is_some()
             || trace_path.is_some() || trace_base.is_some() || snapshot.is_some()
@@ -187,7 +187,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
     if let Some(output) = output {
         if batch || cache.is_some() || !flags.is_empty() || image.is_set() || trace_path.is_some()
             || overlay.path.is_some() || overlay.allow_mismatch || project.is_some() {
-            return Err("--write-query-cache cannot be combined with queries, --cache, or --batch".into());
+            return Err("--write-query-cache creates a cache only; run custom-ir query INDEX --write-query-cache OUTPUT with a new output path and no other options".into());
         }
         return WorkspaceSession::write_query_cache(source, output);
     }
@@ -213,7 +213,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         Identity::image(&loaded).check_index(&session.header().semantic_contract)?;
         return crate::search_image::search_bound(&loaded, Some(&mut session), req, json, out);
     } else if batch {
-        if !flags.is_empty() { return Err("--batch takes query flags on stdin, not on the command line".into()); }
+        if !flags.is_empty() { return Err("--batch takes query flags on stdin, not on the command line; use one JSON array per line, e.g. [\"--stats\"]".into()); }
         None
     } else {
         Some(parse(flags)?)
@@ -233,7 +233,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         let sidecar = overlay.load(dir, Some(identity))?;
         let mut run = |parsed: ParsedLine, mut out: &mut dyn Write| match parsed {
             ParsedLine::Literals(req, json) => {
-                let img = generation.image().ok_or("--literals requires a guest image (--pe/--elf/--real/--n64)")?;
+                let img = generation.image().ok_or("--literals requires a matching image on the --batch command line: --pe FILE, --elf FILE, --real [PATH] or --n64 ROM")?;
                 session.with_session(|ws| crate::search_image::search_bound(img, Some(ws), req, json, out))
             }
             ParsedLine::Query(options, layout) => {
@@ -383,7 +383,7 @@ fn parse_literals_flags(flags: Vec<String>) -> Result<(crate::search_image::Sear
                 if offset.replace(parsed).is_some() { return Err("repeated --result-offset".into()); }
             }
             other if matches!(other, "--pe" | "--elf" | "--real" | "--n64") => {
-                return Err(format!("pass {other} PATH on the outer query command line (not inside --batch stdin) with --literals"));
+                return Err(format!("move {other} and its path to the --batch command line; keep --literals PATTERN on stdin"));
             }
             other => return Err(format!("unsupported option {other} with --literals")),
         }

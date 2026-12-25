@@ -30,21 +30,51 @@ pub(crate) const MAX_WITNESSES_PER_HIT: usize = 5;
 pub(crate) const MAX_STRIDED_POINT_CHECKS: usize = 1_000_000;
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir search-image ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] [--patch FILE.json]
-    (--text PATTERN | --bytes HEX | --pointer ADDR)
-    [--encoding all|utf8|utf16le|utf16be] [--ignore-case]
-    [--scope readonly|initial] [--index INDEX [--referenced]]
-    [--limit N] [--result-offset N] [--format text|json]
+Find text, exact byte sequences or stored pointer values in a mapped guest image.
+Usage: custom-ir search-image IMAGE (--text PATTERN | --bytes HEX | --pointer HEX)
+       [--encoding all|utf8|utf16le|utf16be] [--ignore-case] [--scope readonly|initial]
+       [--index FILE [--referenced]] [--limit N] [--result-offset N]
+       [--base HEX] [--patch FILE] [--format text|json]
+Example: custom-ir search-image --elf crates/ir-cli/tests/fixtures/link/host.elf --text libfill.so
 
-Search concrete mapped spans of a guest image without lifting.
-Encoded text and byte needles are capped at 512 bytes; scans cap at 4096 matches (reported explicitly as lower bounds).
-Default scope is concrete runtime-immutable bytes only (empty on N64 boot RAM;
-pass --scope initial to search initial mutable bytes explicitly labeled initial-only).
-Suffix text matches expand to their containing literal when bounded by NUL or span end.
-Raw pointer matches are candidates only and are never added to the call graph.
-Possible strided overlaps are reported separately from material recorded references;
-\"--referenced\" filters on material address evidence only.
-Unreferenced literals are reported as \"no recorded references\", never \"definitely unreferenced\".";
+Choose one IMAGE
+  --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.
+  --base HEX               Set a 4 KiB-aligned load address for position-independent ELF
+                           (default 0x555555554000) or PE (default preferred base).
+                           Moving PE requires DIR64 relocations.
+  --real [PATH]            GBA ROM at 0x08000000 or a matched cartridge ELF/ROM directory.
+                           Omit PATH for the configured checkout or use --real --checkout DIR.
+  --n64 PATH               Search the normalized boot payload. Use --scope initial.
+
+Choose one search
+  --text PATTERN           Find substrings. Expand toward NUL or span boundaries, up to 512
+                           bytes. Report one hit per literal start and encoding.
+  --encoding NAME          Text only. Default all tries utf8, utf16le and utf16be, in order.
+                           Aliases: utf-8, utf-16le, utf-16be. Each encoding must fit 512 bytes.
+  --ignore-case            Ignore ASCII letter case in text. Default: exact case.
+  --bytes HEX              Exact bytes, up to 512. Use pairs of hex digits, e.g. '00 ff 42'.
+                           A leading 0x, spaces and underscores are optional.
+  --pointer HEX            Find aligned pointer words in target byte order (8 bytes on x86-64,
+                           4 on GBA or N64). GBA checks both values of the Thumb tag bit.
+                           Candidates do not prove dispatch or add call graph edges.
+
+Scope, evidence and output
+  --scope readonly|initial Default readonly searches only runtime-immutable bytes. Use initial
+                           to include writable image bytes and N64 boot RAM. Neither scope
+                           includes synthetic import slots or reads live memory.
+  --index FILE             Use a matching index to show recorded references or classify
+                           pointer hits. At most 5 reference and 5 possible overlap examples
+                           per literal. No recorded references does not prove absence.
+  --referenced             With --index and --text or --bytes, require a recorded reference.
+                           Possible strided overlaps alone do not count.
+  --patch FILE             Apply a matching patch_set v1 JSON in memory. Patched results
+                           omit index evidence and cannot use --referenced.
+  --format text|json       Print text (default) or one JSON object.
+  --limit N                Maximum hits to show (text: all scanned hits; JSON: 50 by default).
+                           Use 0 for counts only. Scans keep at most 4096 hits; if capped,
+                           the total is a lower bound and later hits cannot be paged in.
+  --result-offset N        Skip N scanned hits before applying --limit (default 0).
+  -h, --help               Show this help.";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,7 +93,7 @@ impl EncodingChoice {
             "utf8" | "utf-8" => Ok(Self::Utf8),
             "utf16le" | "utf-16le" => Ok(Self::Utf16Le),
             "utf16be" | "utf-16be" => Ok(Self::Utf16Be),
-            other => Err(format!("--encoding {other}: expected all, utf8, utf16le, or utf16be")),
+            other => Err(format!("invalid --encoding {other:?}; expected all, utf8, utf16le or utf16be")),
         }
     }
 
@@ -90,7 +120,7 @@ impl ScopeChoice {
         match s {
             "readonly" => Ok(Self::Readonly),
             "initial" => Ok(Self::Initial),
-            other => Err(format!("--scope {other}: expected readonly or initial")),
+            other => Err(format!("invalid --scope {other:?}; use readonly for immutable bytes or initial to include writable bytes")),
         }
     }
 
@@ -893,7 +923,7 @@ pub(crate) fn search_bound(
         return Err("--referenced is only supported with --text or --bytes".into());
     }
     if req.referenced_only && index.is_none() {
-        return Err("--referenced requires a bound index (--index INDEX)".into());
+        return Err("--referenced requires a matching index; supply --index FILE or omit --referenced to show all hits".into());
     }
     let spans = image.mapped_spans(req.scope.span_scope());
     let join = match index.as_mut() {
@@ -1218,10 +1248,10 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 return Err("--referenced is only supported with --text or --bytes".into());
             }
             let parsed = crate::image_bytes::parse_address(&addr)
-                .ok_or_else(|| format!("invalid pointer address {addr:?}"))?;
+                .ok_or_else(|| format!("invalid pointer address {addr:?}; --pointer expects a hexadecimal guest address, not a file offset or context selector"))?;
             SearchMode::Pointer { address: parsed }
         }
-        (None, None, None) => return Err("search-image requires one of --text, --bytes, or --pointer".into()),
+        (None, None, None) => return Err("search-image requires one of --text PATTERN, --bytes HEX or --pointer HEX".into()),
         _ => return Err("--text, --bytes, and --pointer are mutually exclusive".into()),
     };
     let mut session = if let Some(meta) = patch_meta.as_ref().filter(|m| m.is_patched()) {

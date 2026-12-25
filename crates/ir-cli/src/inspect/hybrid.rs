@@ -557,7 +557,7 @@ pub(super) fn run(
     dir: &Path, paths: impl IntoIterator<Item = PathBuf>, options: &mut Options, out: &mut impl Write,
 ) -> Result<(), String> {
     let Images { elf: elf_bytes, rom } = read_images(dir)?
-        .ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}", dir.display()))?;
+        .ok_or_else(|| format!("missing GBA cartridge ELF or ROM in {}; use --checkout DIR with the matching pokeemerald.elf and pokeemerald.gba for these captures", dir.display()))?;
     let elf = parse_elf(&elf_bytes)?;
     let readonly = &verified_rom(&elf, &rom)?;
     let digest_bytes = image_sha1(&rom);
@@ -574,7 +574,7 @@ pub(super) fn run(
     if let Some(project) = &options.project {
         let project_frame = identity.bind(Some(project))?.frame(frame);
         if matches!(options.view, View::Clean { private_stack: true }) && project_frame != FrameContract::AbiPrivateLocals {
-            return Err("private-stack mem2reg requires AbiPrivateLocals; project requires strict flat memory".into());
+            return Err("--mem2reg requires private stack locals; omit --mem2reg because this project requires strict flat memory".into());
         }
     }
     let mut captures = paths.into_iter().map(|path| Capture::load(path, &rom, digest_bytes, readonly))
@@ -589,7 +589,7 @@ pub(super) fn run(
         .into_iter().collect();
     let observations = observations(&captures, &program.names, |addr| program.entry_containing(addr));
     if options.format == Format::PseudoJson {
-        return Err("--format pseudo-json is not supported for hybrid hardware replay mode; use --format dossier or --format pseudo".into());
+        return Err("--format pseudo-json is not supported with --hardware; use --format dossier for structured replay data or --format pseudo for pseudocode".into());
     }
     let io_err = |error: io::Error| error.to_string();
     if options.format != Format::Dossier {

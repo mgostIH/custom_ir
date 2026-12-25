@@ -114,7 +114,7 @@ fn random_export_suffix() -> Result<String, String> {
 /// (pinned directory chain, private `0o700` staging dir, `hard_link` publish) so protected
 /// patched exports can never replace or overwrite any existing file, symlink, or input image.
 pub(crate) fn export_exclusive(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
-    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("cannot export IR: root {} has no lifted body; check the entry address and executable code ranges", ir_analysis::Pc::from(root)))?;
     let mut buf = Vec::new();
     replay_sites(&mut buf, body.function(), body.provenance()).map_err(|e| format!("{}: {e}", path.display()))?;
     write!(&mut buf, "{}", body.function()).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -126,7 +126,7 @@ pub(crate) fn export_pinned(
     root: Address,
     prepared: &PreparedModule<'_>,
 ) -> Result<(), String> {
-    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("cannot export IR: root {} has no lifted body; check the entry address and executable code ranges", ir_analysis::Pc::from(root)))?;
     pinned.write_atomic_with(|out| {
         replay_sites(out, body.function(), body.provenance())?;
         write!(out, "{}", body.function())
@@ -134,12 +134,12 @@ pub(crate) fn export_pinned(
 }
 
 pub(crate) fn export(path: &Path, root: Address, prepared: &PreparedModule<'_>) -> Result<(), String> {
-    let body = prepared.bodies.get(&root).ok_or_else(|| format!("root {root:?} has no lifted body"))?;
+    let body = prepared.bodies.get(&root).ok_or_else(|| format!("cannot export IR: root {} has no lifted body; check the entry address and executable code ranges", ir_analysis::Pc::from(root)))?;
     let leaf = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .ok_or_else(|| format!("{}: invalid output file name", path.display()))?;
+        .ok_or_else(|| format!("{}: invalid IR output file name; specify a nonempty UTF-8 file name", path.display()))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
     {

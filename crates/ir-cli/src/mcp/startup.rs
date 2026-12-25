@@ -32,7 +32,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             if rom_path.is_some() { return Err("repeated --rom".into()); }
             if image.is_set() { return Err("--rom cannot be combined with --pe, --elf, --n64, or --real".into()); }
             let val = args.next().filter(|s| !s.is_empty() && !s.starts_with("--"))
-                .ok_or("--rom requires a value")?;
+                .ok_or("--rom requires a GBA ROM file path")?;
             rom_path = Some(std::path::PathBuf::from(val));
             continue;
         }
@@ -83,10 +83,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     }
     let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace_path.is_some())?;
     if trace_base.is_some() && (image.is_set() || index.is_none()) {
-        return Err("--trace-base requires index-only startup with --trace".into());
+        return Err("--trace-base requires --index and --trace without a static image; use --base for PIE or PE placement".into());
     }
     if auto && (!image.executable() || image.base().is_some() || trace_path.is_none()) {
-        return Err("--base auto requires a relocatable image and --trace, without another --base".into());
+        return Err("--base auto requires a relocatable image (--elf or --pe) and --trace, without another --base".into());
     }
     if rom_path.is_some() && !allow_live_runtime {
         return Err("--rom requires --allow-live-runtime (use --real PATH for static cartridge inspection)".into());
@@ -119,7 +119,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut trace = if let Some(trace) = capture {
         let image = image.as_ref().ok_or("missing executable")?;
         if let Some(header) = header { image.check_index(header)?; }
-        if trace.image_base != image.load_base() { return Err("trace base does not match fixed image".into()); }
+        if trace.image_base != image.load_base() { return Err("trace base does not match the fixed image; use a trace recorded at the image's load address".into()); }
         Some(trace)
     } else {
         trace_path.as_deref().map(|path| match (image.as_ref(), header) {
@@ -162,12 +162,12 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             }
             let bytes = ir_core::io::read_file(&canon, gba_image::MAX_ROM_BYTES)
                 .map_err(|e| format!("{}: {e}", canon.display()))?;
-            if bytes.is_empty() { return Err("ROM file is empty".into()); }
+            if bytes.is_empty() { return Err(format!("--rom: {} is empty; supply a GBA ROM", canon.display())); }
             (Some((canon, arch_common::image_sha1(&bytes), bytes.len() as u64)), None)
         } else if let Some(img) = image.as_ref() && let ImageBytes::Gba { rom, .. } = img.bytes() {
             let candidate = if img.path.is_dir() { img.path.join("pokeemerald.gba") } else { img.path.clone() };
             let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("{}: {e}", candidate.display()))?;
-            if rom.is_empty() { return Err("ROM file is empty".into()); }
+            if rom.is_empty() { return Err(format!("--real: {} is empty; supply a GBA ROM", canon.display())); }
             (Some((canon, arch_common::image_sha1(rom), rom.len() as u64)), None)
         } else if let Some(img) = image.as_ref() && matches!(img.bytes(), ImageBytes::Pe(_) | ImageBytes::N64(_)) {
             let canon = std::fs::canonicalize(&img.path).map_err(|e| format!("{}: {e}", img.path.display()))?;
@@ -200,7 +200,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let identity = Identity::image(image);
         let contract = &header.semantic_contract;
         if live_path.is_some() && !identity.same_target(contract) {
-            return Err("runtime index does not match the ELF image or architecture".into());
+            return Err("runtime index does not match the ELF image or architecture; use a matching --index or omit it for live execution".into());
         }
         let standalone = project.is_none() && overlay_path.is_none() && trace.is_none() && !writable_overlay;
         let unmapped_boot = matches!(image.bytes(), ImageBytes::N64(_))
@@ -233,7 +233,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         if let Some(project) = project
             && matches!(image.map(|i| i.bytes()), Some(ImageBytes::N64(_)))
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
-            return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract".into());
+            return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract; use custom-ir n64 --n64 FILE --project DIR".into());
         }
         let archive = match (sessions.index, independent, pie_runtime.as_mut()) {
             (Some(pinned), _, _) => Some(Archive::Bound(pinned)),

@@ -150,7 +150,7 @@ impl GbaTarget {
 
     fn symbol_addr(&self, name: &str) -> Result<Coord, String> {
         let elf_bytes = self.elf_bytes.as_deref()
-            .ok_or_else(|| format!("--symbol {name:?} requires --real DIR with pokeemerald.elf"))?;
+            .ok_or_else(|| format!("GBA symbol {name:?} requires --real DIR with pokeemerald.elf; with --rom use a numeric address, odd for Thumb"))?;
         let elf = gba_image::parse_elf(elf_bytes)?;
         let mut matches = Vec::new();
         for sym in elf.symbols() {
@@ -177,7 +177,7 @@ impl GbaTarget {
 
     fn data_symbol_addr(&self, name: &str) -> Result<u64, String> {
         let elf_bytes = self.elf_bytes.as_deref()
-            .ok_or_else(|| format!("watch symbol {name:?} requires --real DIR with pokeemerald.elf"))?;
+            .ok_or_else(|| format!("watch symbol {name:?} requires --real DIR with pokeemerald.elf; with --rom use a numeric address"))?;
         let elf = gba_image::parse_elf(elf_bytes)?;
         let mut matches = Vec::new();
         for sym in elf.symbols() {
@@ -366,7 +366,7 @@ fn parse_gba_key_mask(text: &str) -> Result<u64, String> {
             "down" => 1 << 7,
             "r" => 1 << 8,
             "l" => 1 << 9,
-            other => return Err(format!("unknown GBA key `{other}`")),
+            other => return Err(format!("unknown GBA key `{other}`; use None, a 0x mask up to 0x3ff, or join A, B, Start, Select, Up, Down, Left, Right, L and R with +")),
         };
         mask |= bit;
     }
@@ -430,8 +430,8 @@ fn parse_watch(target: &GbaTarget, s: &str) -> Result<ProbeSpec, String> {
     } else {
         (s.strip_suffix(":w").unwrap_or(s), AccessKind::Write)
     };
-    let (addr_s, len_s) = s.rsplit_once(':').ok_or_else(|| format!("expected ADDR:LEN: {s:?}"))?;
-    let len = parse_u64(len_s).filter(|&n| n > 0).ok_or_else(|| format!("invalid watch length {len_s:?}"))?;
+    let (addr_s, len_s) = s.rsplit_once(':').ok_or_else(|| format!("invalid GBA watch {s:?}; expected ADDR_OR_SYMBOL:LEN[:w|rw]"))?;
+    let len = parse_u64(len_s).filter(|&n| n > 0).ok_or_else(|| format!("invalid watch length {len_s:?}; expected a positive byte count before optional :w or :rw"))?;
     let start = if let Some(a) = parse_u64(addr_s) {
         a
     } else {
@@ -455,7 +455,7 @@ fn parse_probe(target: &GbaTarget, s: &str) -> Result<ProbeSpec, String> {
                 "jump" => TransferKind::IndirectJump,
                 "direct" => TransferKind::DirectCall,
                 "call" => TransferKind::IndirectCall,
-                other => return Err(format!("unsupported modifier ':{other}' on transfer: probe {s:?}")),
+                other => return Err(format!("unsupported modifier ':{other}' on GBA transfer probe {s:?}; use :call, :jump or :direct and an odd address for Thumb")),
             };
             if xfer_kind.replace(parsed).is_some() {
                 return Err(format!("duplicate transfer kind modifier ':{modifier}' on probe {s:?}"));
@@ -481,7 +481,7 @@ fn parse_probe(target: &GbaTarget, s: &str) -> Result<ProbeSpec, String> {
             let trigger = if kind == "call" { Trigger::CallBoundary(at) } else { Trigger::Exec(at) };
             Ok(ProbeSpec { trigger, projections, mode: ProbeMode::Stream })
         }
-        other => Err(format!("unsupported GBA probe kind {other:?}")),
+        other => Err(format!("unsupported GBA probe kind {other:?}; expected exec, call, transfer or watch")),
     }
 }
 
@@ -585,7 +585,7 @@ pub(super) fn run_probe(
         TruncationReason::StepLimit,
     );
     if let Some(pinned) = pinned_trace {
-        let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
+        let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| format!("GBA probe finished but --trace-out was not written: {e}"))?;
         pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
     }
     write_gba_probe(&recording, target, format, out)
@@ -893,7 +893,7 @@ pub(super) fn run_diverge(
                 ir_protocol::TruncationReason::StepLimit => "step limit",
                 ir_protocol::TruncationReason::EventLimit => "event limit",
             };
-            writeln!(out, "No divergence within {max_steps} steps ({label}; keys_a={mask_a:#x} vs keys_b={mask_b:#x})")
+            writeln!(out, "Inconclusive: {label} reached before a difference was established (step budget={max_steps}; keys_a={mask_a:#x} vs keys_b={mask_b:#x})")
         }
         Comparison::Diverged(d) => {
             let loc = fmt_target(target, d.location);
@@ -964,7 +964,7 @@ pub(super) fn run_diff(
     let entry = match (diff_args.symbol.as_deref(), diff_args.entry.as_deref()) {
         (Some(sym), None) => target.symbol_addr(sym)?,
         (None, Some(hex)) => {
-            let raw = parse_u64(hex).ok_or_else(|| format!("invalid --entry {hex:?}"))?;
+            let raw = parse_u64(hex).ok_or_else(|| format!("invalid GBA --entry {hex:?}; use a decimal or 0x address, odd for Thumb unless --arm or --thumb is set"))?;
             let ctx = if diff_args.force_arm {
                 0
             } else if diff_args.force_thumb || (raw & 1) != 0 {
@@ -1017,7 +1017,7 @@ pub(super) fn run_diff(
         let _ = machine.drain_events();
         if stop.reason != StopReason::ProbeHit(hit) {
             return Err(format!(
-                "target entry {}:{:#x} was not reached within {max_steps} steps (stop={})",
+                "GBA entry {}:{:#x} was not reached (stop={}, step budget={max_steps}); check the entry mode and boot inputs",
                 entry.context,
                 entry.addr,
                 super::render::stop_reason_label(stop.reason),

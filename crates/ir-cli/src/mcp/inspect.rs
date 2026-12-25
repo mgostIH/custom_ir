@@ -112,7 +112,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     if let Some(raw) = args.get("revision_id")
         && raw.as_str().is_none_or(str::is_empty)
     {
-        return Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)"));
+        return Err(invalid("revision_id must be a nonempty string: 'base', a full ID or a unique prefix of at least 8 hex digits"));
     }
     let max_functions = take::<usize>(args, "max_functions")?;
     let root_only = take::<bool>(args, "root_only")?;
@@ -141,7 +141,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             options.smt_prune = smt_prune;
             if let Some(raw) = around_pc {
                 options.around_pc = Some(ir_index::overlay::PcSelector::parse(&raw)
-                    .ok_or_else(|| invalid(format!("invalid hexadecimal around_pc {raw:?}")))?);
+                    .ok_or_else(|| invalid(format!("invalid hexadecimal around_pc {raw:?}; expected 0xPC[/ctxN]")))?);
             }
             if let Some(raw) = blocks {
                 let mut set = std::collections::BTreeSet::new();
@@ -221,7 +221,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
         }
     };
     if rev_id.as_deref() == Some("") {
-        return Err(invalid("revision_id must be a nonempty string ('base' or 64 hex chars)"));
+        return Err(invalid("revision_id must be a nonempty string: 'base', a full ID or a unique prefix of at least 8 hex digits"));
     }
     if let Some(max) = max_functions {
         if !(1..=options.limits.max_functions).contains(&max) {

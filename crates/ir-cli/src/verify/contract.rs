@@ -21,38 +21,48 @@ pub(super) const HELP: &str = r#"Interface JSON example (guest and spec both tak
   "outputs": [{"binary": {"return": 0}, "spec": {"return": 0}}],
   "preserved": [], "binary_exit": "return", "binary_bus": "flat", "spec_bus": "flat"
 }
-Other register initialization: {"fixed": "0x1234:bv32"}. Sources also accept
-{"constant": "1:bv32"} or {"memory": {"address": "0x02000000", "width": 16, "endian": "le"}}.
-Outputs also accept {"register": 0} or {"memory": {...}}. Memory mappings read raw
-initial/final bytes, not CPU bus events. Region kinds: ram, read_only, observed_ram,
-mmio_write; a fill byte's fixed value and independent free-bit mask must not overlap.
-A read_only region may take "from_rom": N instead of "bytes": N bytes copied from the
-paired --elf/--rom image at its base, which must lie in one span of the ELF's read-only
-sections matched against the ROM (literal pools, tables); raw --rom, --guest-ir and
---fixture have no such span. Region bytes count against --max-bytes (default 65536).
-Memory byte order: le or be. Bus: flat or gba. Indirect guest exit example:
-{"indirect": {"address": "0x03007f00", "mode": "thumb"}}. Declare guest LR separately.
-For supplied IR, use {"indirect": {"address": "0x00400000", "context": 1}}.
-Register references (registers[].id, binary_args/spec_args/outputs "register",
-preserved, loops entry/register, entry_reg) accept either an integer register ID
-or an ISA/ABI register name string (e.g. "rax", "rcx", "rsp", "xmm0", "r0", "$a0").
-Unlisted registers and addresses are not initialized to zero. A mismatch exits 1;
-invalid inputs, unsupported behavior, and exhausted budgets exit 2, not a proof.
-Optional "requires" lists pure entry preconditions (same {"ir", "args"} shape as
-"invariant", with {"entry": REG} or {"entry_memory": WORD} arguments).
-Optional "loops" prove the guest inductively at cut-point blocks instead of unrolling:
-[{"header": 2, "invariant": {"ir": "fn @inv(%n: bv32, %i: bv32) -> bv1 {...}",
-  "args": [{"entry": 0}, {"register": 3}]},
-  "variant": {"ir": "...", "args": [{"param": 0}], "signed": false},
-  "split": {"value": {"register": 3}, "lo": 0, "hi": 32}}]
-A split lists its values as "lo"/"hi" (inclusive) or "cases": [1, 2, 4].
-Cut values: {"entry": REG}, {"register": REG}, {"param": INDEX}, {"memory": WORD},
-{"entry_memory": WORD}. Without a variant at every cut point only partial correctness
-is proved (exit 0 with PROVED PARTIAL); a failed obligation prints its witness and the
-interpreter's replay of the failing step and exits 2 (INVARIANT FAILED: not a proof, and not
-a counterexample unless a whole run from its entry inputs mismatches, which is reported as
-COUNTEREXAMPLE). Edges closing a cycle that avoids every cut point are never unrolled: taking
-one must be impossible (obligation UncutCycle).
+
+Inputs and observations:
+  Register init: inclusive unsigned range as above, {"full":32} for any bv32,
+  or {"fixed":"0x1234:bv32"}. Use numeric register IDs for --guest-ir. Machine
+  targets also accept physical register names such as "rax" or "r0".
+  Unlisted registers and addresses are not initialized to zero.
+  binary_args and spec_args list sources in parameter order: register,
+  {"constant":"1:bv32"} or {"memory":{"address":"0x02000000","width":16,"endian":"le"}}.
+  Each outputs pair compares equal-width return slots (zero-based), registers
+  or memory words. preserved lists guest registers that must retain entry values.
+  Use binary_exit "return" for IR returns, "machine_return" for a live machine
+  return, or {"indirect":{"address":"0x03007f00","mode":"thumb"}} for a fixed
+  target. Declare LR separately. For supplied IR use a numeric "context" instead
+  of "mode". Both buses accept "flat" or "gba".
+
+Memory:
+  Word widths are in bits (whole bytes), endian "le" or "be". Mappings use
+  initial/final bytes, not bus events. A base or address can be absolute,
+  {"entry_reg":0,"displacement":-4} or {"entry_sp":0} (signed byte offsets).
+  Fill value and free-bit mask must not overlap. Use "ram" for ordinary memory
+  (name final bytes in outputs to compare them), "read_only" for immutable
+  memory, "observed_ram" to compare ordered writes or "mmio_write" for
+  write-only events (initialize with fixed zero bytes).
+  For paired --elf/--rom only, "from_rom":N replaces "bytes" in a read_only
+  region. It copies N bytes at the absolute base from one matched read-only span.
+
+Optional preconditions and induction:
+  "requires" lists pure bv1 predicates over {"entry":0} or {"entry_memory":WORD}.
+  Each predicate has "ir" (function text) and "args" (ordered input sources).
+  "loops" lists cut points with "header" (guest block index) and "invariant"
+  (a predicate). Cut arguments also accept {"register":3}, {"param":0} for a
+  block parameter, or {"memory":WORD}. WORD is the memory object shown above.
+  An optional "split" partitions a cut value, e.g.
+  {"value":{"register":3},"lo":0,"hi":32} (inclusive), or replace lo and hi
+  with "cases":[1,2,4]. Limit: 4096 cases.
+  A "variant" must decrease between cuts, e.g.
+  {"ir":"fn @count(%n:bv32) -> bv32 { entry: ret %n }","args":[{"param":0}]}.
+  Use the same width and signed order ("signed":false by default) at all cuts.
+  Without a variant at every cut only partial correctness can be proved.
+  Induction cannot monitor ordered stores. Cycles avoiding all cuts must be
+  unreachable (UncutCycle). A failed step is not a guest counterexample unless
+  replay from entry reproduces a mismatch.
 "#;
 
 #[derive(Deserialize, Serialize)]
@@ -472,7 +482,7 @@ fn endian(endian: Endian) -> &'static str {
 
 fn word(JsonWord { address, width, endian }: JsonWord, abi: GuestAbi) -> Result<MemoryWord, String> {
     let width = word_width(width)?;
-    if !width.bits().is_multiple_of(8) { return Err("non-byte memory word".into()); }
+    if !width.bits().is_multiple_of(8) { return Err(format!("memory word width must be a multiple of 8 bits, got {width}")); }
     Ok(MemoryWord {
         span: address.span(abi, u64::from(width.bits()/8))?,
         endian: match endian { JsonEndian::Le => Endian::Little, JsonEndian::Be => Endian::Big },
@@ -678,11 +688,13 @@ pub(super) fn replay_case(path: &Path, contract: &Contract, aligned: bool) -> Re
 
 fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<(Case, Vec<ir_sat::spec::ChoiceEntry>), String> {
     let witness: Witness = serde_json::from_slice(text).map_err(|error| error.to_string())?;
-    if witness.format != WITNESS_FORMAT { return Err(format!("unknown witness format {:?}", witness.format)); }
+    if witness.format != WITNESS_FORMAT { return Err(format!("unknown witness format {:?}; --replay expects {WITNESS_FORMAT} from --counterexample", witness.format)); }
     if witness.aligned_loads != aligned {
         return Err("witness uses a different load view; match the original --assume-aligned-loads setting".into());
     }
-    if witness.inputs.memory.len() != contract.regions.len() { return Err("witness region count does not match the contract".into()); }
+    if witness.inputs.memory.len() != contract.regions.len() {
+        return Err(format!("witness has {} memory regions, contract expects {}; replay with the original region layout", witness.inputs.memory.len(), contract.regions.len()));
+    }
     let mut registers = BTreeMap::new();
     for CaseRegister { id, value } in witness.inputs.registers {
         if registers.insert(RegId(id), parse_bits(&value)?).is_some() {
@@ -695,7 +707,7 @@ fn decode_witness(text: &[u8], contract: &Contract, aligned: bool) -> Result<(Ca
         let expected = contract.resolve(&registers, region.span)?;
         if base != expected { return Err(format!("witness region at {base:#x} does not match contract region at {expected:#x}")); }
         let bytes = hex_bytes(&saved.bytes)?;
-        if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has the wrong byte count")); }
+        if bytes.len() != region.bytes.len() { return Err(format!("witness region at {base:#x} has {} bytes, contract expects {}", bytes.len(), region.bytes.len())); }
         memory.push(bytes.collect::<Result<_, _>>()?);
     }
     let undef_flags = witness.undef_flags.into_iter().map(|c| {

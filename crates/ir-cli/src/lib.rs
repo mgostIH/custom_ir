@@ -68,41 +68,53 @@ use output::CliOutput;
 
 pub const USAGE: &str = "\
 Usage: custom-ir <COMMAND> [OPTIONS]
+       custom-ir help [COMMAND] | custom-ir --help | custom-ir -h
+       custom-ir --version | custom-ir -V
 
-Commands:
-  inspect  Inspect or index a guest image or fixture
-  elf      Inspect or index a Linux x86-64 ELF64 executable: custom-ir elf PATH [inspect options]
-           (the same as custom-ir inspect --elf PATH ...)
-  pe       Inspect or index a Windows x86-64 PE32+ EXE or DLL: custom-ir pe PATH [inspect options]
-           (the same as custom-ir inspect --pe PATH ...)
-  query    Query an index without lifting: custom-ir query INDEX --who-touches SELECTOR ...
-           (the same as custom-ir inspect --query-index INDEX ...)
-  audit    Check indexed caller consistency or prove dead conditional edges
-  read-bytes  Read a bounded byte preview from a supplied guest image
-  disasm      Disassemble concrete mapped executable bytes around an address
-  export-lean Export verified Lean 4 source for one or two lifted guest functions
-  search-image  Search immutable or initial mapped bytes for text, hex bytes, or ABI pointers
-  eval     Evaluate guest functions, recorded call sites, or standalone IR in a bounded sandbox
-  opt      Verify and optionally optimize a standalone L1 IR function
-  trace-audit  Compare runtime witnesses with recorded static indirect sites
-  trace-diff   Isolate runtime witnesses across captures of the same image
-  trace        Import external JSONL observations into image-bound ir-trace v2
-  runtime      Plan probes from an index or observe and replay Linux x86-64, GBA/mGBA, or GDB RSP targets
-  diff     Compare two whole-image index snapshots without lifting
-  scorecard  Extract deterministic evaluation metrics from an index
-  mcp      Serve index and inspection tools over stdio JSON-RPC (read-only by default)
-  overlay  Initialize or import image-bound presentation metadata
-  patch    Create, verify, inspect, or export ImageRevision patch sets (patch_set v1)
-  workspace  Inspect refresh plans and manage explicitly accepted typed premises
-  verify   Prove or test an explicit interface between a lifted guest and an IR spec
-  check    Decide reachability, bounds and assertions at block terminators of one function
-  compare  Compare a shared property or relational behavior of two functions
-  challenge  Check a witnessed claim at its machine instruction phase
-  why       Explain guarded returns, retained calls and SMT proofs
-  proof     Workbench for typed lemmas, transient ByteFrame crossings, proposals and compare
-  n64      Inspect the big-endian N64 boot payload (VR4300, O32): custom-ir n64 PATH [options]
-  learn    Recover a helper-aware finite state machine under a declared input contract
-  help     Print this help, or the options of one command: custom-ir help COMMAND
+Try the built-in Thumb fixture: custom-ir inspect --fixture thumb --format brief
+Prove a demo against an IR spec: custom-ir verify --demo GetCameraCoords --sat
+
+Inspect machine code:
+  inspect       Lift functions, show pseudocode or build an index
+  elf PATH      Short for inspect --elf PATH (x86-64 ELF64)
+  pe PATH       Short for inspect --pe PATH (x86-64 PE32+ EXE or DLL)
+  n64 PATH      Inspect or index the big-endian VR4300 boot payload
+  read-bytes    Preview mapped image bytes, not live memory
+  disasm        Decode mapped instructions around a guest address
+  search-image  Find text, hex bytes or pointers in the mapped image
+
+Read saved evidence:
+  query INDEX   Search an index, e.g. custom-ir query INDEX --stats
+  diff          Compare two indexes without lifting either image
+  scorecard     Extract metrics from an index
+  audit         Check callers, arithmetic, ROM table targets or global writes
+  why           Explain indirect sites, guarded returns, retained calls or proofs
+
+Run and check functions:
+  eval          Interpret guest functions, recorded call sites or standalone IR
+  opt           Verify and optionally optimize a standalone L1 function
+  check         Query reachability, bounds, assertions, dependencies or sinks
+  compare       Check a shared property or compare two functions under a contract
+  verify        Prove or test a guest against an IR spec and explicit interface
+  proof         Check lemmas, cross call frames, propose premises or compare functions
+  challenge     Check a claim at a specific phase of a machine instruction
+  learn         Infer a finite state machine under an input contract
+  export-lean   Emit Lean 4 definitions for one or two functions; does not run Lean
+
+Work with images and agents:
+  overlay       Manage names, types and notes without changing machine code
+  patch         Manage fixed-length edits in JSON or export a new binary
+  workspace     Plan refreshes and manage accepted premises
+  mcp           Serve JSON-RPC tools on stdin/stdout; disk writes and live control are opt-in
+
+Observe executions:
+  runtime       Plan probes or control Linux x86-64, mGBA or GDB RSP targets
+  trace         Import JSONL observations as an image-bound v2 trace
+  trace-audit   Check observed transfers against indexed indirect sites
+  trace-diff    Compare two captures of the same image
+
+Live operations may execute or modify the target. Use only trusted inputs.
+--version prints the CLI, adapter protocol, index schema and query cache versions.
 
 Use --real DIR or --real --checkout DIR for a matched cartridge ELF and ROM.
 With --real alone the directory comes from $POKEEMERALD_DIR. For inspect
@@ -110,32 +122,72 @@ With --real alone the directory comes from $POKEEMERALD_DIR. For inspect
 
 /// Usage of `custom-ir query`, followed by the shared query flags.
 pub const QUERY_USAGE: &str = "\
-Usage: custom-ir query INDEX QUERY... [WITNESS FILTERS] [--cache FILE]
-       custom-ir query INDEX --stats [--top-globals N] [--format text|json]
-       custom-ir query INDEX --list-functions [--format text|json] [--overlay PATH]
-       custom-ir query INDEX --open-breakdown [--by-loss] [--limit N|--all-witnesses] [--format text|json] [--cache FILE]
-       custom-ir query INDEX [--cache FILE] --batch [--keep-going] [--batch-format text|jsonl]
+Usage: custom-ir query INDEX QUERY... [OPTIONS]
+       custom-ir query INDEX --batch [--batch-format text|jsonl] [--keep-going] [OPTIONS]
        custom-ir query INDEX --write-query-cache OUTPUT
-       custom-ir query INDEX --global-struct|--who-touches|--xrefs SELECTOR (--pe|--elf|--real|--n64) PATH [--base HEX]
-       custom-ir query INDEX --refs-from FUNC --preview (--pe|--elf|--real|--n64) PATH [--base HEX]
-       custom-ir query INDEX (--pe|--elf|--real|--n64) PATH --literals PATTERN [--encoding all|utf8|utf16le|utf16be] [--ignore-case] [--scope readonly|initial] [--referenced] [--limit N] [--result-offset N] [--format text|json]
-       custom-ir query INDEX (--pe|--elf|--real|--n64) PATH --batch [--keep-going] [--batch-format text|jsonl]  (stdin lines may pass --literals ...)
-       custom-ir query INDEX QUERY... [--overlay PATH] [--project DIR] [--allow-sha1-mismatch]
-       custom-ir query INDEX --indirect-sites [SELECTOR] [--trace FILE]
-       custom-ir query INDEX --layout SELECTOR [--trace FILE [--trace-base HEX] [--snapshot FILE]]
 
-Query an existing snapshot without lifting. --cache (also --cached-query) reads
-an explicit, source-checked query cache. --write-query-cache creates a new file without
-replacing any existing path. --batch reads one JSON array of flags per line,
-runs them in one session, and concatenates the normal query output. In text
-mode --keep-going prints line errors and continues. JSONL always continues and
-emits one object per input line: either {\"ok\":true,\"output\":\"...\"} or
-{\"ok\":false,\"error\":\"...\"}.
-Example: printf '%s\\n' '[\"--function\", \"0x1234\", \"--format\", \"json\"]' | custom-ir query INDEX --batch --batch-format jsonl
-An explicit --overlay wins over a project's overlay.json; image SHA-1 must
-match unless --allow-sha1-mismatch is set.
+Read recorded functions, calls and memory accesses without rebuilding the index.
+Example: custom-ir query app.index --stats --top-globals 10 --format json
 
-Queries and filters:";
+Start with --list-functions or --find PATTERN to pick a target. With just INDEX,
+query prints text statistics. You can also put --index INDEX first.
+  --cache FILE          Read a query cache checked against this index's SHA-256
+                        (alias --cached-query). Keep the original index available.
+  --write-query-cache OUTPUT
+                        Create a cache only. OUTPUT must not already exist.
+  --unmodeled           List functions with locally unmodeled instructions.
+                        Use alone, with only --cache FILE and --format text|json.
+
+Names and runtime observations:
+  --project DIR         Use a matching project's annotations and optional overlay.json.
+  --overlay PATH        Read this overlay instead of the project's overlay.
+  --allow-sha1-mismatch Allow a different image hash for display labels only.
+                        The overlay base and any supplied image must still match.
+  --trace FILE          Add observed edges to --indirect-sites or activity to
+                        --layout. For --touches, keep only observed function entries.
+  --trace-base HEX      Static image base for --trace. Defaults to the index base;
+                        supply it for an x86 index with no recorded placement.
+  --snapshot FILE       Add snapshots to --layout with --trace. Use an ir-trace v2
+                        file for the same image and module base, with distinct IDs.
+
+Image options (custom-ir query only):
+  Choose --elf FILE, --pe FILE, --n64 ROM or --real [PATH] matching INDEX.
+  --base HEX sets the ELF PIE or PE load address (defaults: 0x555555554000
+  for PIE, preferred base for PE). --real accepts a GBA ROM or ELF/ROM directory;
+  omit PATH for the configured checkout or use --real --checkout DIR.
+  --who-touches and --global-struct add initial bytes when available. --xrefs
+  adds a preview and raw pointer candidates (at most 50, even with --all-witnesses).
+  --indirect-tables can check slot candidates against image words.
+  --refs-from TARGET --preview
+      Show up to 64 initial bytes at each concrete referenced address.
+  --field-search +0xN --include-local-displacements --function TARGET
+      Also lift 1 to 8 functions (repeat --function; ELF/PE only, no batch).
+      Show up to 200 candidates per function, separate from indexed results.
+      The base need not be a parameter. --limit does not cap this extra scan.
+  --literals PATTERN    Search the image for text and join indexed references.
+      --encoding all|utf8|utf16le|utf16be   Default all; max 512 bytes per encoding.
+      --ignore-case     Fold ASCII letters only (default: case-sensitive).
+      --scope readonly|initial   Default readonly. Use initial to include mutable
+                        image bytes, including N64 boot RAM.
+      --referenced      Keep only hits with recorded references, not mere possible
+                        overlaps. No recorded reference does not prove absence.
+      --result-offset N Skip N matches (default 0). --limit N shows at most N
+                        (default all in text, 50 in JSON; scan cap 4096 matches).
+      Use --format text|json and --cache FILE as needed. Run separately from
+      other queries; no project, overlay or trace options on a single search.
+
+Batch input:
+  --batch               Read one JSON array of option strings per stdin line.
+                        Put image, cache, overlay and trace options on the command
+                        line. Put query flags (including --literals) on each line.
+  --batch-format text   Default: skip blank lines, concatenate output and stop
+                        on the first error. Earlier output may already be visible.
+  --keep-going          In text mode, print line errors to stdout and continue.
+  --batch-format jsonl  Always continue. Each line, even a blank one, gets
+                        {\"ok\":true,\"output\":\"...\"} or {\"ok\":false,\"error\":\"...\"}.
+                        Output is a string even for a JSON query. In either
+                        continuing mode, line errors alone do not fail the batch.
+  printf '%s\\n' '[\"--stats\"]' '[\"--failures\"]' | custom-ir query app.index --batch";
 
 /// Return true iff a subcommand parser rejected `--help` or `-h` itself as an
 /// unrecognized option (meaning every preceding flag was valid and `--help` was
@@ -178,9 +230,9 @@ fn version() -> ExitCode {
     finish("version", stdout(|out| out.write_all(text.as_bytes()).map_err(|e| e.to_string())))
 }
 
-/// Run the CLI on `args` (without the program name). Exit status: 0 on success;
-/// 1 on an error or (for `opt`/`verify`/`check`) a counterexample; 2 on a `verify`/`check`
-/// error, and for `check` an unknown query.
+/// Run the CLI on `args` without the program name. Exit codes depend on the command.
+/// `verify`, `check` and `challenge` distinguish refutations (1) from errors or
+/// unmet proof requirements (2). Inspect the verdict before treating success as proof.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let command = args.next();

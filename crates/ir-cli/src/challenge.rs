@@ -12,18 +12,47 @@ use serde_json::{Value, json};
 
 use crate::{check::{self, BoundImage, BoundOptions, Operand2, Outcome}, format::TextFormat, guest, image_bytes::value};
 
-pub(super) const USAGE: &str = "Usage: custom-ir challenge (--elf FILE | --pe FILE | --real [DIR] | --n64 PATH)\n\
-  (--symbol NAME | --entry HEX) (--pc HEX --claim 'REG OP INTEGER' [--observed-value VALUE] [--source TEXT]\n\
-  | (--trace FILE | --overlay FILE) (--record N | --pc HEX)) [OPTIONS]\n\
-Test a universal register claim immediately before the specified instruction. Separate comparisons\n\
-with && for bounds. Unsigned comparisons accept <u, <=u, >u, >=u as aliases.\n\
-PC may include /ctxN to specify the instruction mode. Trace indexes are zero-based record\n\
-positions (excluding the header); overlay indexes are zero-based in id order.\n\
-Observations are preserved as evidence, not used as premises.\n\
-Options: --base HEX --project DIR --ram --private-stack --assume-default-mxcsr\n\
-         --assume-aligned-loads --require-reachable --format text|json\n\
-         --max-blocks N --max-ops N --max-gates N --max-calls N --max-ticks N --max-table-bytes N\n\
-Exit status: 0 proved; 1 refuted or a required site is unreachable; 2 unmappable, unknown or invalid.";
+pub(super) const USAGE: &str = "\
+Test whether a register claim holds on every run reaching an instruction, before its effects.
+Usage: custom-ir challenge IMAGE (--symbol NAME | --entry 0xPC) OBSERVATION [OPTIONS]
+Example: custom-ir challenge --elf app.elf --entry 0x401150 --pc 0x401155 --claim 'rax == 7' --require-reachable
+
+IMAGE: --elf FILE | --pe FILE | --real [DIR] | --n64 PATH
+  --real uses a matched GBA ELF/ROM directory (default: configured checkout;
+  also --real --checkout DIR). For N64 use --entry or a project symbol.
+  Add /ctxN to a hexadecimal entry or observation PC to specify instruction mode.
+
+OBSERVATION (choose one; evidence never becomes a premise):
+  --pc 0xPC --claim 'REG OP INTEGER' [--observed-value INTEGER] [--source TEXT]
+      Use an observable register and decimal or 0x hex integer. OP: == != < <= > >=
+      (unsigned; also <u <=u >u >=u followed by a space) or s< s<= s> s>= (signed).
+      Join up to 64 comparisons with && (4096 bytes total). Optional sample value
+      (128 bytes) and source (1024 bytes) are recorded, not checked as constraints.
+  --trace FILE (--record N | --pc 0xPC)
+      Check register ranges and non-null claims. N counts records from 0 after the header.
+  --overlay FILE (--id ID | --record N | --pc 0xPC)
+      Select an observed non-null, reg-equals or reg-range hypothesis by ID, zero-based
+      index in ID order, or PC. A PC must match one observation in the function.
+      Trace and overlay must match the image and load base.
+
+Options:
+  --require-reachable  Also require a replayed run reaching the site. Without this,
+                       an unreachable instruction can have a proved claim.
+  --base HEX           Set the ELF/PE load address.
+  --project DIR        Use a matching project, not a proof package.
+  --ram                Model ordinary byte RAM rather than possible device replies.
+  --private-stack      Assume private ABI stack locals.
+  --assume-default-mxcsr  ELF/PE: mask SSE exceptions, clear DAZ, FTZ and reserved
+                       bits. Rounding and flags can vary.
+  --assume-aligned-loads  N64: assume naturally aligned dynamic loads.
+  --format text|json   Default text. JSON includes the selected observation.
+
+Positive decimal limits (defaults shown):
+  --max-blocks 64       Projection blocks.   --max-ops 512  Slice operations/work.
+  --max-gates 100000    Bit-blasted gates.   --max-table-bytes 65536  Immutable bytes.
+  --max-calls 512       Solver calls.        --max-ticks 200000000  Solver work.
+
+Exit 0: proved; 1: refuted or required site unreachable; 2: unmappable, unknown or invalid.";
 
 pub(super) const MAX_PC_BYTES: usize = 32;
 pub(super) const MAX_CLAIM_BYTES: usize = 4096;
@@ -126,7 +155,7 @@ fn select_record<T>(rows: impl Iterator<Item = (usize, T)>, record: Option<usize
     -> Result<(usize, T), String> {
     let mut matching = rows.filter(|(i, row)| record.map_or_else(|| matches_pc(row), |record| *i == record));
     let selected = matching.next().ok_or("no observation matches the selected record or PC")?;
-    if matching.next().is_some() { return Err("multiple observations at this PC; select a record by index".into()); }
+    if matching.next().is_some() { return Err("multiple observations at this PC; select one by zero-based record index instead".into()); }
     Ok(selected)
 }
 
@@ -183,7 +212,7 @@ fn overlay_claims<'a>(row: &'a HypothesisRecord, entry: Address, abi: &Abi<'_>) 
             if lo == hi { Ok(vec![(reg, Cmp::Eq, lo)]) }
             else { Ok(vec![(reg, Cmp::Uge, lo), (reg, Cmp::Ule, hi)]) }
         }
-        kind => Err(format!("unsupported observed-hypothesis kind {kind:?}")),
+        kind => Err(format!("unsupported observed-hypothesis kind {kind:?}; choose non-null, reg-equals or reg-range")),
     }
 }
 
@@ -473,7 +502,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
         }
         (false, true) => Observation::Overlay { record, id: hyp_id, pc },
         (false, false) => {
-            if record.is_some() || hyp_id.is_some() { return Err("--record and --id require --trace or --overlay".into()); }
+            if record.is_some() || hyp_id.is_some() { return Err("--record requires --trace or --overlay; --id requires --overlay".into()); }
             Observation::Inline { pc: pc.ok_or("provide --pc for an explicit observation")?,
                 claim: claim.ok_or("provide --claim for an explicit observation")?, observed_value, source }
         }

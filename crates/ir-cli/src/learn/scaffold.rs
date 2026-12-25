@@ -21,11 +21,11 @@ pub(crate) struct Selection<'a> {
 
 impl Request {
     pub(crate) fn validate(&self) -> Result<Selection<'_>, String> {
-        if self.format.as_deref().is_some_and(|s| s != "json") { return Err("scaffold expects --format json".into()); }
+        if self.format.as_deref().is_some_and(|s| s != "json") { return Err("scaffold produces JSON only; omit the format or select json".into()); }
         let selectors = match (&self.entry, &self.handlers) {
             (Some(s), None) => std::slice::from_ref(s),
             (None, Some(v)) if (1..=MAX_HANDLERS).contains(&v.len()) => v.as_slice(),
-            _ => return Err(format!("expected either --entry or 1..={MAX_HANDLERS} handler selectors")),
+            _ => return Err(format!("select one dispatcher with --entry or 1 to {MAX_HANDLERS} handlers with --handlers or repeated --handler")),
         };
         for s in selectors { crate::image_bytes::validate_selector(s)?; }
         Ok(Selection { selectors, entry: self.entry.is_some() })
@@ -117,7 +117,7 @@ impl Selection<'_> {
         let helpers: BTreeSet<_> = helpers.into_iter()
             .filter(|pc| !entries.contains(pc) && by_entry.get(pc).is_none_or(|f| !may_write_state(f, &occupied)))
             .map(pointer).collect();
-        if helpers.len() > MAX_HELPERS { return Err("too many open helper suggestions".into()); }
+        if helpers.len() > MAX_HELPERS { return Err(format!("more than {MAX_HELPERS} open helper suggestions; select fewer handlers or supply an explicit contract")); }
         let mut axes = Vec::new();
         for &reg in abi.args {
             let Some(width) = inputs.get(&reg) else { continue };

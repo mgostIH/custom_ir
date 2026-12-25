@@ -347,7 +347,8 @@ fn name(text: &str) -> Result<(), String> {
 fn inspect_spec(text: &str) -> Result<(&str, usize), String> {
     let (reg, len) = text.split_once(':').map_or((text, None), |(reg, len)| (reg, Some(len)));
     name(reg)?;
-    let len = len.map_or(Ok(image_bytes::DEFAULT_LENGTH), str::parse).map_err(|_| "invalid inspection length")?;
+    let len = len.map_or(Ok(image_bytes::DEFAULT_LENGTH), str::parse)
+        .map_err(|_| "invalid inspection length; use REG:LEN with a decimal byte count, such as rdi:32")?;
     image_bytes::check_length(len)?;
     Ok((reg, len))
 }

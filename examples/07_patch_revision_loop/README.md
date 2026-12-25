@@ -1,10 +1,16 @@
-# Demo 07: First-Class Patch Revision Loop (Stage B ↔ Stage A)
+# Demo 07: Change a return value without rewriting the ELF
 
-Compiles [`demo.c`](demo.c) (`answer()` returning `41`), creates a canonical `[patch_set] version = 1` revision changing `41` to `42` without touching the original ELF, then exercises:
+Run `REQUIRE_ALL=1 ./examples/run_all.sh` from the repository root. This demo
+requires `ir-gdb-adapter` and `qemu-x86_64` even for the static steps.
 
-1. `custom-ir patch init / add / verify`
-2. `custom-ir compare --base-vs-patch --check-callee-saved` (verifying `Divergent` and that `rax` + SysV callee-saved GPRs are observed)
-3. `custom-ir mcp` `patch_create`, `patch_apply_inline`, `decompile_pseudo`, and `eval_function`
-4. Live `qemu-x86_64 -g <port>` GDB `apply_revision` + memory readback + revert to `base` + extraction refusal + diverged-close metadata suppression
-
-Asserts the input ELF stays byte-identical on disk. Run via `REQUIRE_ALL=1 examples/run_all.sh`.
+1. Compile [demo.c](demo.c). `answer()` returns 41. `patch init`, `patch add`
+   and `patch verify` produce and validate a JSON patch set (`"format_version": 1`)
+   that changes the result to 42.
+2. `compare --base-vs-patch --check-callee-saved` reports `Divergent`. It
+   observes `rax` and the SysV callee-saved general-purpose registers.
+3. The MCP client creates a revision with `patch_create` and
+   `patch_apply_inline`, then inspects it with `decompile_pseudo` and `eval_function`.
+4. The client writes the revision to a live QEMU target with `apply_revision`,
+   reads the bytes back and reverts to `base`. Restoring the bytes advances
+   `code_generation` to 2. Trust stays `diverged`, so the session refuses
+   observation extraction. The script checks the original ELF's digest.

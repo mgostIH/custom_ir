@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Main Page — custom_ir Encyclopedia</title>
+  <title>Working with custom_ir | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html" class="active">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html" class="active">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,46 +51,28 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      
-      
-<div class="mp-banner">
-  <h1>Welcome to the <strong>custom_ir</strong> Encyclopedia</h1>
-  <p>Offline reference for the <strong>custom_ir</strong> multi-level binary IR and its sibling pure-Rust <strong>sat_solver</strong> engine — built for human exploration and public README planning.</p>
-</div>
+      <h1 class="article-title">Working with custom_ir</h1>
 
-<table class="infobox">
-  <caption>custom_ir + sat_solver</caption>
-  <tbody>
-    <tr><th colspan="2" class="infobox-head">At a glance</th></tr>
-    <tr><th>Repositories</th><td><code>custom_ir</code> + pinned <code>sat_solver</code></td></tr>
-    <tr><th>Solver pin</th><td><code>654294b6</code> (offline sibling checkout)</td></tr>
-    <tr><th>Crates</th><td><strong>32</strong> (25 + 7)</td></tr>
-    <tr><th>Rust <code>src/</code> LOC</th><td><strong>330,674</strong> (298,446 + 32,228)</td></tr>
-    <tr><th>Rust <code>tests/</code> LOC</th><td><strong>106,745</strong> (97,611 + 9,134)</td></tr>
-    <tr><th>Target ISAs</th><td>ARMv4T/Thumb, MIPS III (O32), x86-64 subset</td></tr>
-    <tr><th>Binary formats</th><td>ELF64, PE32+, GBA cart, N64 ROM</td></tr>
-    <tr><th>Current formats</th><td>Index <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot; IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; Overlay <strong>v2</strong> &middot; PatchSet <strong>v1</strong></td></tr>
-    <tr><th>Interfaces</th><td>28 CLI commands &middot; 64 MCP tools</td></tr>
-    <tr><th>Unsafe policy</th><td>Workspace <code>forbid</code>; <strong>3</strong> audited crates; <code>sat-smt</code> <code>forbid</code></td></tr>
-  </tbody>
-</table>
+<p><code>custom-ir</code> inspects machine code and checks claims about it. Start with a built-in Thumb function. You need the <a href="readme-blueprint.html">CLI build and the pinned solver checkout</a>, not a cartridge or emulator.</p>
+<pre><code>./target/release/custom-ir inspect --fixture thumb --format brief --summary-only</code></pre>
+<p>Look for <code>Discovery</code> and <code>L1 blocks omitted (--summary-only)</code>. Remove <code>--summary-only</code> to read the blocks. Use <code>--format pseudo</code> instead of <code>--format brief</code> to see a reconstruction.</p>
 
-<p><strong><code>custom_ir</code></strong> is a pure-Rust, multi-level binary intermediate representation for lossless lifting, verified simplification, whole-program static analysis, proof-backed contract checking, and live dynamic observation of machine code. Rather than calling an external C++ SMT solver, <code>cargo test</code> runs in-process on <strong><code>sat_solver</code></strong>, a sibling pure-Rust CDCL and word-level <code>QF_AUFBV</code> / <code>QF_FP</code> solver.</p>
-
-<p>A core principle separates the entire stack into <strong>lossless truth</strong> (L0 and L1), <strong>additive evidence</strong> (L2), and <strong>explicitly premised proofs</strong> (L3). Analysis never silently mutates lifted instructions, missing information stays explicitly <code>Open</code> or <code>Unknown</code> rather than guessing, and every persistent format carries an explicit version checked across Rust and Python.</p>
-
-<div class="kpi-row">
-  <div class="kpi-card"><div class="kpi-val">32</div><div class="kpi-lbl">Rust crates (25 + 7)</div></div>
-  <div class="kpi-card"><div class="kpi-val">437k</div><div class="kpi-lbl">src/ + tests/ Rust LOC</div></div>
-  <div class="kpi-card"><div class="kpi-val">140</div><div class="kpi-lbl">Z3 &amp; Lean-checked rewrite rules</div></div>
-  <div class="kpi-card"><div class="kpi-val">1.18 s</div><div class="kpi-lbl">sat-smt vs 11.33 s Z3 (1,096 corpus)</div></div>
-</div>
+<h2 id="choose">Choose a starting point</h2>
+<ul>
+  <li><a href="lifters.html">What can I load?</a> GBA, N64, ELF64 and PE32+ mappings, split YMM registers and instruction limits.</li>
+  <li><a href="levels.html">What do L0 through L3 mean?</a> Machine effects, SSA, evidence and proof obligations. <a href="architecture.html#jit">When does the JIT call the interpreter?</a></li>
+  <li><a href="analysis-index.html">How do I reuse an index?</a> Query a V34 archive or its QIDX cache. <a href="pseudo.html">Read pseudocode, slices and analyst annotations.</a></li>
+  <li><a href="verification-smt.html">Did the functions write the same bytes?</a> Choose a comparison contract, check a counterexample or export Lean source. <a href="sat-solver.html">How SAT and SMT fit.</a></li>
+  <li><a href="runtime-adapters.html">Which observations can I trust?</a> Match a stopped process to an image and interpret trace gaps.</li>
+  <li><a href="cli-mcp-examples.html">Which command or MCP tool do I need?</a> Follow the nine demos or check <a href="formats-versions.html">wire formats</a>.</li>
+</ul>
+<h2 id="path">Where the results come from</h2>
 
 <div class="diagram-box">
   <svg viewBox="0 0 820 210" width="100%" role="img" aria-label="custom_ir end-to-end pipeline" xmlns="http://www.w3.org/2000/svg">
@@ -111,8 +93,8 @@
 
   <rect x="308" y="20" width="124" height="62" rx="4" fill="#e8f5ee" stroke="#14866d" stroke-width="1.4"/>
   <text x="370" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L1 Canonical SSA</text>
-  <text x="370" y="61" text-anchor="middle" font-size="10" fill="#54595d">ir-passes + 140</text>
-  <text x="370" y="74" text-anchor="middle" font-size="10" fill="#54595d">egglog rules</text>
+  <text x="370" y="61" text-anchor="middle" font-size="10" fill="#54595d">ir-passes</text>
+  <text x="370" y="74" text-anchor="middle" font-size="10" fill="#54595d">egglog rewrites</text>
 
   <rect x="462" y="20" width="142" height="62" rx="4" fill="#f5f3ff" stroke="#5a3696" stroke-width="1.4"/>
   <text x="533" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L2 Analysis &amp; Index</text>
@@ -122,7 +104,7 @@
   <rect x="634" y="20" width="176" height="62" rx="4" fill="#fef6e7" stroke="#ac6600" stroke-width="1.4"/>
   <text x="722" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Reports, CLI &amp; MCP</text>
   <text x="722" y="61" text-anchor="middle" font-size="10" fill="#54595d">PseudoPlan / JSON v1</text>
-  <text x="722" y="74" text-anchor="middle" font-size="10" fill="#54595d">28 commands / 64 MCP tools</text>
+  <text x="722" y="74" text-anchor="middle" font-size="10" fill="#54595d">CLI / MCP tools</text>
 
   <line x1="130" y1="51" x2="158" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
   <line x1="278" y1="51" x2="306" y2="51" stroke="#54595d" stroke-width="1.5" marker-end="url(#arr)"/>
@@ -131,75 +113,32 @@
 
   <!-- Lower verification & runtime lanes -->
   <rect x="160" y="124" width="196" height="66" rx="4" fill="#eae8fc" stroke="#3a2d8f" stroke-width="1.4"/>
-  <text x="258" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">L3 Verification &amp; SMT</text>
+  <text x="258" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Contracts and checks</text>
   <text x="258" y="164" text-anchor="middle" font-size="10" fill="#54595d">ir-sat + receipts v5 + ir-lean</text>
   <text x="258" y="178" text-anchor="middle" font-size="10" fill="#54595d">sibling sat_solver (CDCL + SMT)</text>
 
   <rect x="392" y="124" width="212" height="66" rx="4" fill="#fdf2f2" stroke="#b32424" stroke-width="1.4"/>
   <text x="498" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Live Runtime &amp; Trace Audit</text>
-  <text x="498" y="164" text-anchor="middle" font-size="10" fill="#54595d">IRPB v7: Linux ptrace, mGBA, GDB RSP</text>
+  <text x="498" y="164" text-anchor="middle" font-size="10" fill="#54595d">IRPB v8: Linux ptrace, mGBA, GDB RSP</text>
   <text x="498" y="178" text-anchor="middle" font-size="10" fill="#54595d">trace-audit v2 / EventJournal</text>
 
   <rect x="634" y="124" width="176" height="66" rx="4" fill="#f8f9fa" stroke="#a2a9b1" stroke-width="1.4"/>
   <text x="722" y="147" text-anchor="middle" font-size="12" font-weight="700" fill="#202122">Differential Oracles</text>
-  <text x="722" y="164" text-anchor="middle" font-size="10" fill="#54595d">ir-fuzz (5 oracles), Unicorn,</text>
-  <text x="722" y="178" text-anchor="middle" font-size="10" fill="#54595d">ir-cranelift JIT/AOT</text>
+  <text x="722" y="164" text-anchor="middle" font-size="10" fill="#54595d">Generated IR, emulators,</text>
+  <text x="722" y="178" text-anchor="middle" font-size="10" fill="#54595d">interpreter and JIT</text>
 
   <line x1="350" y1="82" x2="290" y2="122" stroke="#3a2d8f" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr)"/>
   <line x1="533" y1="82" x2="498" y2="122" stroke="#b32424" stroke-width="1.3" stroke-dasharray="4,3" marker-end="url(#arr)"/>
   <line x1="258" y1="124" x2="660" y2="82" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3" marker-end="url(#arr)"/>
   <line x1="604" y1="157" x2="632" y2="157" stroke="#54595d" stroke-width="1.1" stroke-dasharray="3,3"/>
 </svg>
-  <div class="diagram-caption"><strong>Figure 1.</strong> End-to-end architecture connecting binary admission, lossless L0/L1 IR, additive L2 whole-program indexing (Schema V34), proof-backed L3 verification on <code>sat_solver</code>, live runtime adapters (<code>IRPB v7</code>), and analyst/agent interfaces.</div>
+  <div class="diagram-caption">A lift can feed several independent consumers. Reading an index does not run a proof, and a live observation does not close an indirect call site.</div>
 </div>
-
-<div class="mp-grid">
-  <section class="mp-box">
-    <h2>Start here: Core design</h2>
-    <ul>
-      <li><strong><a href="levels.html">The Four IR Levels (L0–L3)</a></strong> — Why separating exact machine semantics, canonical SSA, additive evidence, and contract summaries prevents silent unsoundness.</li>
-      <li><strong><a href="architecture.html">Architecture &amp; Safety Boundaries</a></strong> — Policy-enforced crate isolation, determinism allowlists, and the 3 audited unsafe boundaries.</li>
-      <li><strong><a href="lifters.html">Loaders &amp; ISA Lifters</a></strong> — GBA (ARM/Thumb), N64 (MIPS III O32), and x86-64 lifting with sealed image admission views.</li>
-      <li><strong><a href="formats-versions.html">Formats &amp; Wire Versions</a></strong> — Single-source-of-truth table from <code>versions.toml</code>.</li>
-    </ul>
-  </section>
-  <section class="mp-box blue">
-    <h2>Deep dives: What makes it unusual</h2>
-    <ul>
-      <li><strong><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></strong> — Kissat-style CDCL, DRAT proofs, and <code>#![forbid(unsafe_code)]</code> <code>sat-smt</code> outperforming Z3 4.15.3 by ~9.6× geomean on the 1,096-query corpus.</li>
-      <li><strong><a href="analysis-index.html">L2 Analysis &amp; Schema V34 Index</a></strong> — SCC-condensed Retypd solver, deterministic parallel indexing, active <code>CapturedTarget</code> (<code>363</code> GD hits across linked imports), and negative-<code>vptr</code> secondary RTTI corroboration (<code>19</code> real-world sites).</li>
-      <li><strong><a href="verification-smt.html">Verification, Receipts &amp; Lean 4</a></strong> — Exact equivalence, inductive proofs, <code>receipts v5</code>, axiom-audited Lean 4 kernels, and 5-oracle fuzzing.</li>
-      <li><strong><a href="runtime-adapters.html">Runtime, Adapters &amp; Trace Audit</a></strong> — Reversible mGBA, Linux <code>ptrace</code>, and pure-Rust GDB RSP with mandatory pre-<code>Hello</code> attestation.</li>
-    </ul>
-  </section>
-  <section class="mp-box gray">
-    <h2>Human &amp; agent tooling</h2>
-    <ul>
-      <li><strong><a href="pseudo.html">Pseudocode &amp; Structured Reports</a></strong> — Shared <code>PseudoPlan</code>, Round 66 compression &amp; flat windows, accounting verification, and additive <code>pseudo-json v1</code>.</li>
-      <li><strong><a href="cli-mcp-examples.html">CLI, MCP Server &amp; Demos</a></strong> — 28 CLI commands (incl. <code>patch</code>, <code>search-image</code>), 64 MCP tools (read-only &amp; loopback-safe by default), and 7 zero-copyright runnable demos.</li>
-      <li><strong><a href="crates.html">Interactive Crate Encyclopedia</a></strong> — Sortable, filterable breakdown of all 32 crates with exact line counts.</li>
-    </ul>
-  </section>
-  <section class="mp-box gray">
-    <h2>Evidence &amp; README planning</h2>
-    <ul>
-      <li><strong><a href="evidence-history.html">Evidence, Benchmarks &amp; Limitations</a></strong> — Measured certification matrices (Round 62 V32, Round 63 V33, Round 64 V34 &amp; Rounds 65–66 frozen V34), Lean/fuzz/trace-audit logs, and honest non-claims.</li>
-      <li><strong><a href="readme-blueprint.html">Public README Blueprint</a></strong> — Concrete proposal for what to put on page 1 of a public README versus keeping in deep docs.</li>
-    </ul>
-  </section>
-</div>
-
-<div class="mbox ok">
-  <strong>Offline browsing tip:</strong> Press <code>/</code> on any page to jump straight to the instant client-side search box across all 14 articles, crate names, wire formats, and Round 65–66 features. No web server or network access is needed.
-</div>
-
-      <div class="catlinks"><strong>Categories:</strong> Overview | custom_ir | sat_solver | Documentation</div>
+<p>This is an alpha. See the <a href="crates.html">crate catalog</a> for code ownership, <a href="evidence-history.html">certification results</a> for the frozen inputs and <a href="../round78_project_state.md">the project state report</a> for source references and open issues. The wiki uses only local files.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

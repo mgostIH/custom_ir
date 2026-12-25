@@ -172,11 +172,11 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(learn_machine, learn::learn_machine).requires(&[RequiresTarget]).metadata(Metadata::None),
         tool!(challenge_observation, explain::challenge_observation).requires(&[RequiresTarget]).options(Options::Grouped),
         tool!(explain_why, explain::explain_why).options(Options::Grouped),
-        check_tool!(check_reach, Reach, "Check reachability: query is bbN, return, or 0xPC."),
-        check_tool!(check_bounds, Bounds, "Check bounds and known bits: query is BLOCK:OPERAND. return:REG joins every return."),
-        check_tool!(check_assert, Assert, "Prove or refute a bit-vector formula: query is BLOCK:FORMULA."),
-        check_tool!(check_depends_on, DependsOn, "Check dependence: query is BLOCK:OPERAND:INPUT."),
-        check_tool!(check_sink, Sink, "Check sink reachability: query is trap, device, indirect, or block:bbN."),
+        check_tool!(check_reach, Reach, "Check reachability: bbN, return or 0xPC. emit_seed needs image + JSON."),
+        check_tool!(check_bounds, Bounds, "Bound BLOCK:OPERAND and report known bits. return:REG joins returns."),
+        check_tool!(check_assert, Assert, "Test BLOCK:FORMULA, e.g. return:rax<=31."),
+        check_tool!(check_depends_on, DependsOn, "Test dependence: BLOCK:OPERAND:INPUT."),
+        check_tool!(check_sink, Sink, "Check sink reachability: trap, device, indirect or block:bbN."),
         tool!(annotate_symbol, |args, ctx| overlay::write(overlay::Edit::Annotate, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(define_struct, |args, ctx| overlay::write(overlay::Edit::Define, args, ctx))

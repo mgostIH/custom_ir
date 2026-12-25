@@ -11,13 +11,30 @@ use serde_json::{Value, json};
 use crate::{format::IrFormat as Format, image_bytes::value, standalone};
 
 pub(super) const USAGE: &str = "\
-Usage: custom-ir opt FILE.ir [--specialize] [--simplify] [--cse] [--saturate] [--probe] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
-Verify one standalone L1 function. With no pass flags, print the input function unchanged except for formatting.
-Pass order: internal specialization, simplify, CSE, algebraic saturation, probe-then-prove, bounded SMT pruning.
---probe (included in --saturate) rewrites pure words only on sat-smt UNSAT. Unknown proofs do not rewrite IR.
---validate checks each enabled pass against its input under the Normal memory contract, within fixed work limits.
-A refutation reports a replayable witness and exits nonzero; unsupported or inconclusive checks report why.
-The default format is ir. Standalone IR has no image, external callee bodies, or ABI assumptions.";
+Usage: custom-ir opt FILE.ir [--specialize] [--simplify] [--cse] [--saturate]
+                     [--probe] [--smt-prune] [--validate] [--format ir|pseudo|ir-json]
+
+Verify and optionally optimize one standalone L1 function (UTF-8, up to 16 MiB).
+Example: custom-ir opt function.ir --simplify --validate
+
+Passes run in this order, regardless of flag order:
+  --specialize  Propagate known values within the function, then simplify.
+  --simplify    Fold expressions, simplify branches and remove dead code.
+  --cse         Reuse common expressions where the earlier result is available.
+  --saturate    Search for simpler algebraic forms within fixed limits, then probe.
+  --probe       Try pure word rewrites; apply only those proved by the solver.
+                Included in --saturate, never run twice.
+  --smt-prune   Use bounded solver queries to remove unreachable branches
+                and substitute proven constants.
+
+  --validate    Check each enabled pass against its input under the Normal memory
+                contract. Refuted stops the pipeline, prints a replay witness
+                instead of an optimized body and exits 1. Unsupported and
+                Inconclusive do not stop output or certify equivalence.
+  --format      Print L1 text (ir, default), pseudocode (pseudo) or structured
+                IR (ir-json) to stdout. Without passes, only verify and render.
+
+No image, external callee bodies or ABI assumptions. The file is not rewritten.";
 
 #[derive(Default)]
 pub(super) struct Passes {
@@ -41,7 +58,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<Outcome, St
                     "ir" => Format::Ir,
                     "pseudo" => Format::Pseudo,
                     "ir-json" => Format::IrJson,
-                    _ => return Err("--format expects ir, pseudo or ir-json".into()),
+                    other => return Err(format!("--format expects ir, pseudo or ir-json; got {other:?}")),
                 };
             }
             "--specialize" | "--simplify" | "--cse" | "--saturate" | "--probe" | "--smt-prune" | "--validate" => (),
@@ -68,7 +85,7 @@ impl Outcome {
     pub(super) fn into_result(self) -> Result<(), String> {
         match self {
             Self::Optimized => Ok(()),
-            Self::Refuted(pass) => Err(format!("--{pass}: Refuted (see replay witness in output)")),
+            Self::Refuted(pass) => Err(format!("--{pass}: Refuted; no optimized body emitted. See the replay witness on stdout.")),
         }
     }
 }

@@ -26,33 +26,101 @@ use ir_image::n64 as image;
 pub(crate) mod learning;
 mod report;
 
-pub const USAGE: &str = "custom-ir n64 [--format text|brief|pseudo|pseudo-json|dossier|ir-json | --dossier] [--emit-ir] \
-                     [--view canonical|guided|clean] [--mem2reg] [--project DIR] \
-                     [PATH | --n64 PATH | --fixture] [--entry HEX[/ctx0]] [--max-functions N]\n\
-                     --help, -h: print usage.\n\
-                     --mem2reg implies clean and excludes --pseudo-strict; the default L1 view is canonical.\n\
-                     --export-ir FILE: write the selected root as parseable ir-core text before type inference.\n\
-                     --symbol NAME: select a named project entry. --verbose: detailed brief or complete pseudo callee list.\n\
-                     --index FILE: annotate brief or pseudo from a matched index (report only).\n\
-                     --root-only: print only root bodies; with --index, do not lift nonroot bodies.\n\
-                     --pseudo-strict: retain L1 statements and control flow in pseudo output.\n\
-                     --smt-prune: prove dead branches and constant values in non-strict pseudo only.\n\
-                     --trace FILE: image-bound observed witnesses for --format pseudo.\n\
-                     --overlay PATH: presentation-only names and notes (default: project overlay.json).\n\
-                     --allow-sha1-mismatch: explicitly accept an overlay for a different image.\n\
-                     --immutable-boot-payload: assume mapped payload bytes never change (ROM input only).\n\
-                     --immutable-boot-rodata START..END: assume this half-open boot address span immutable (hex; repeatable).\n\
-                     --project DIR: contract immutable-boot-ranges admits only listed immutable memory intervals from the ROM boot mapping.\n\
-                     The declared-callee-contracts project contract replaces analyzed bodies (labeled declared-contract).\n\
-                     --index-seed-parameter-tables: seed independent code candidates from consumed immutable tables; requires --index-all, --n64 and a project with code and immutable-boot-ranges.\n\
-                     --assume-aligned-loads: omit load alignment traps under a natural alignment precondition.\n\
-                     --slice return|reg:NAME|site:bN:I|site:bN:term: focus the reported root (brief only; repeatable).\n\
-                     --slice-only: non-executable L1 excerpt; requires --format brief and --slice (no match: no L1 body).\n\
-                     --summary-only: brief evidence and function headers without L1 blocks; not with --slice-only.\n\
-                     --slice-to SPEC | --slice-from SPEC: one root, text, json or pseudo; see inspect --help for selectors.\n\
-                     --around-pc HEX[/ctx0] | --blocks bbN,bbM,... [--radius-blocks N] [--limit-blocks N]: focus --format pseudo.\n\
-                     --specialize [REG=VAL] [--closed-image] [--probe]: verified residual L1, text|ir|pseudo|ir-json.\n\
-                     Indexing follows entries and reachable code in the mapped boot payload only; it does not scan the ROM.";
+pub const USAGE: &str = "\
+Inspect big-endian VR4300 code in an N64 boot payload without running the ROM.
+Usage: custom-ir n64 (PATH | --n64 PATH | --fixture) [OPTIONS]
+       custom-ir inspect --n64 PATH [OPTIONS]
+Example: custom-ir n64 --fixture --format brief --root-only
+
+Input and roots
+  PATH | --n64 PATH            Put a bare path first. Accepts z64, v64 or n64 byte order
+                               (64 MiB maximum). Maps up to 1 MiB from ROM offset 0x1000
+                               at the CIC-adjusted header entry. No decompression or ROM scan.
+  --fixture                    Use the built-in immutable example at 0x80001000.
+  --entry HEX[/ctx0]           Start at a 4-byte-aligned guest PC within the mapping.
+                               Use a 32-bit or sign-extended address, not a file offset.
+                               Default: effective boot entry plus any project entries.
+  --symbol NAME                Select one named --project entry instead of --entry.
+  --max-functions N            Positive discovery limit (default 16; no default function
+                               cap when indexing). Up to 4096 blocks per function.
+  -h, --help                   Show this help (on stderr with dossier output).
+
+Reports and files
+  --format text|brief|pseudo|pseudo-json|dossier|ir-json|json|ir
+       text (default) reports analysis; brief includes annotated L1 intermediate code.
+       pseudo and pseudo-json show pseudocode; ir-json gives structured L1.
+       --dossier is shorthand for --format dossier (newline-delimited JSON).
+       Use json only for directional slices and ir only for specialization.
+  --verbose                    Expand brief details or list all modeled callees in pseudocode.
+  --summary-only               Brief: keep evidence and function headers, omit L1 blocks.
+  --root-only                  Show only root bodies in brief, pseudo, pseudo-json or ir-json.
+                               With --index, also skip lifting non-root bodies.
+  --index FILE                 Add index evidence to those four formats. The ROM and boot
+                               memory assumptions must match. With --root-only and no offline
+                               query, --query-index also selects this index for a live image.
+  --emit-ir                    Text: print L1 instead of inferring types. Dossier: add annotated
+                               L1 records. Brief already includes L1.
+  --export-ir FILE             Write the canonical entry as parseable ir-core text. Replaces
+                               FILE unless patched. Omit --emit-ir and alignment or boot
+                               immutability assumptions. Use the default text format.
+  --patch FILE                 Apply a matching patch_set v1 JSON in memory and inspect from
+                               --entry. No index joins, projects, immutable ranges, traces,
+                               slices, --summary-only or specialization. Export to a new file.
+  --overlay PATH               Show names and notes in brief or pseudocode (default: the
+                               project's overlay.json if present).
+  --allow-sha1-mismatch        Accept another image's overlay for display only. Names may be wrong.
+  --trace FILE                 Show runtime observations from a matching trace in pseudocode.
+
+Analysis and display
+  --view canonical|guided|clean
+       canonical (default) uses discovery L1. guided simplifies with inferred facts.
+       clean uses ABI and target-specific rewrites.
+  --mem2reg                    Promote private stack slots to values. Assumes nonfaulting RAM
+                               with no other observers. Implies clean; not with --pseudo-strict.
+  --assume-aligned-loads       Omit load alignment traps. Assumes naturally aligned loads.
+  --pseudo-strict              Preserve L1 statements and control flow in pseudocode.
+  --smt-prune                  Try to prove dead branches and constants in non-strict pseudocode.
+                               Disabled with declared bodies. Skips functions over 256 blocks
+                               or 4096 instructions.
+  --around-pc HEX[/ctx0]       Focus --format pseudo on blocks near a PC, or use --blocks.
+  --blocks bbN,bbM,...         Show specific decimal L1 block IDs (bb prefix optional).
+  --radius-blocks N            Graph distance from PC or slice seeds (0 = seeds only).
+                               Default: 2 for --around-pc, unrestricted for a slice.
+  --limit-blocks N             Positive pseudo block cap. Alone, start at the entry block.
+                               Pseudo slices default to 24 blocks if neither limit is set.
+  --slice SEED                 Brief: mark dependencies at the root. Repeat for more seeds:
+                               return, reg:NAME, reg:ID, site:bN:I or site:bN:term (also bbN).
+                               Quote register names with a dollar sign, e.g. 'reg:$v0'.
+  --slice-only                 Brief with --slice: show a non-executable excerpt. No matching
+                               sites means no L1 blocks. Not with --summary-only.
+  --slice-to SPEC              Trace backward to possible causes in one root.
+  --slice-from SPEC            Trace forward to possible effects. Choose one direction and
+                               text, json or pseudo. See inspect --help for SPEC syntax.
+  --specialize [REG=VAL]       Propagate constants in one canonical root. Repeat for more
+                               entry bindings, e.g. '$a0=3'. Use decimal or 0xHEX values.
+                               Output: verified residual L1 in text, ir, pseudo or ir-json.
+  --closed-image               Specialize assuming flat byte RAM, nonmutating inputs,
+                               fault-free unobserved immutable reads and exact local calls.
+                               Not with --project.
+  --probe                      Prove word identities before replacing expressions.
+  --saturate                   Apply algebraic rewrites and --probe during specialization.
+
+Boot memory and indexing
+  Boot RAM is mutable by default. Discovery allows 32 indirect targets per site,
+  or 128 with an explicit boot immutability assumption.
+  --immutable-boot-payload     Assume the entire mapped ROM payload never changes.
+  --immutable-boot-rodata START..END
+       Assume only these hex guest ranges are immutable (end excluded). Repeat for disjoint
+       ranges within the mapping. Not with --immutable-boot-payload or project memory ranges.
+  --project DIR                Load matching entries, code limits and contracts. The
+                               immutable-boot-ranges contract makes listed immutable ranges
+                               available for analysis. declared-callee-contracts replaces
+                               analyzed bodies with project declarations.
+  --index-all --index-out FILE Replace FILE with a canonical index of reachable boot code,
+                               including project entries. Omit --format and report options.
+  --index-seed-parameter-tables
+       Add candidate roots from immutable tables used by the code. Requires a ROM index
+       build and a project with explicit code and immutable-boot-ranges.";
 
 /// The `custom-ir n64` usage. Shared indexing flags live in `custom-ir inspect --help`.
 pub fn usage(out: &mut impl Write) -> io::Result<()> {
@@ -86,10 +154,10 @@ fn discovery_limits(max_functions: Option<usize>, indexing: bool) -> Limits {
 pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacement) -> Result<(), String> {
     let immutable = |placement| matches!(placement, ImagePlacement::MappedBoot { memory: BootMemory::ImmutablePayload, .. });
     if immutable(indexed) != immutable(live) {
-        return Err("snapshot immutable boot payload contract differs from the live view".into());
+        return Err("snapshot immutable boot payload contract differs from the live view; select an index built with the same boot memory assumptions".into());
     }
     if indexed != live {
-        return Err("snapshot immutable boot ranges differ from the live view".into());
+        return Err("snapshot immutable boot ranges differ from the live view; check the boot mapping and the ranges used to build the index".into());
     }
     Ok(())
 }
@@ -121,7 +189,7 @@ pub(crate) fn inspect_bound(
 ) -> Result<(), String> {
     let span = rom.kernel_range();
     if entry.context != MIPS || !entry.pc.is_multiple_of(4) || !span.contains(&entry.pc) {
-        return Err("entry outside admitted boot code".into());
+        return Err(format!("entry {:#x}/ctx{} outside admitted boot code; use a 4-byte-aligned PC in {:#x}..{:#x} with context 0", entry.pc, entry.context.0, span.start, span.end));
     }
     if boot_subranges(resources.project, Some(rom))?.is_some() {
         return Err("bound N64 inspection does not support the immutable-boot-ranges contract".into());
@@ -214,7 +282,7 @@ struct Output {
 }
 
 pub(super) fn address(s: &str) -> Result<ir_index::GuestCodePc, String> {
-    let selector = ir_index::overlay::PcSelector::parse(s).ok_or_else(|| format!("invalid entry {s}"))?;
+    let selector = ir_index::overlay::PcSelector::parse(s).ok_or_else(|| format!("invalid entry {s:?}; expected a hexadecimal N64 guest PC, optionally followed by /ctx0"))?;
     ir_index::GuestCodePc::resolve(&O32, selector)
 }
 
@@ -261,7 +329,7 @@ pub(super) fn automatic<'a>(text: &'a str, project: Option<&Project>) -> Result<
 pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_index::GuestCodePc, String> {
     let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
         .filter_map(|(&address, text)| (text == name).then_some(address));
-    let root = matching.next().ok_or_else(|| format!("invalid entry {name}"))?;
+    let root = matching.next().ok_or_else(|| format!("no N64 project entry named {name:?}; select a mapped boot PC or a name from the matching project"))?;
     if matching.next().is_some() { return Err(format!("ambiguous project entry {name:?}")); }
     ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) })
 }
@@ -278,7 +346,7 @@ fn inspect(
     let entry = roots[0];
     let transform = output.direction_slice.is_some() || output.specialize.enabled();
     if output.specialize.closed_image && scan.project.is_some() {
-        return Err("--closed-image does not admit project memory or body replacements".into());
+        return Err("--closed-image cannot be combined with --project; omit --closed-image to keep the project assumptions".into());
     }
     let indexed_roots = output.root_only && scan.index.is_some() || transform;
     let limits = crate::inspect::root_limits(limits, roots, indexed_roots);
@@ -337,7 +405,7 @@ fn inspect(
     let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
     let mut slice_memory: Option<ir_passes::MemoryContract> = None;
     if transform {
-        let function = d.function(&entry).ok_or("no lifted root function")?;
+        let function = d.function(&entry).ok_or_else(|| format!("no lifted root function at {}; check the selected entry and mapped boot code", ir_analysis::Pc::from(entry)))?;
         let names = scan.project.map(|p| &p.entries);
         if let Some(query) = &output.direction_slice {
             if d.is_declared(entry) {
@@ -583,7 +651,7 @@ pub fn run(
                 let (lo, hi) = range.split_once("..").ok_or("--immutable-boot-rodata needs START..END")?;
                 let parse = |s: &str| -> Result<u64, String> {
                     let pc = u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16)
-                        .map_err(|_| format!("invalid boot address {s:?}"))?;
+                        .map_err(|_| format!("invalid boot address {s:?} in --immutable-boot-rodata; use hexadecimal START..END, excluding END"))?;
                     Ok(ir_index::GuestDataAddr::resolve(&O32, pc)?.get())
                 };
                 rodata.push((parse(lo)?, parse(hi)?));
@@ -595,7 +663,7 @@ pub fn run(
             Some(flag @ ("--slice-to" | "--slice-from")) => {
                 if direction_slice.is_some() { return Err("specify only one --slice-to or --slice-from".into()); }
                 let direction = if flag == "--slice-to" { slice_view::Direction::Backward } else { slice_view::Direction::Forward };
-                let spec = value().and_then(|v| v.into_string().ok()).ok_or("slice requires a selector")?;
+                let spec = value().and_then(|v| v.into_string().ok()).ok_or_else(|| format!("{flag} requires a selector; see custom-ir inspect --help for SPEC syntax"))?;
                 direction_slice = Some(slice_view::Query::new(direction, spec)?);
             }
             Some("--specialize") => {
@@ -626,9 +694,9 @@ pub fn run(
                     .and_then(|a| a.into_string().ok())
                     .ok_or("--max-functions needs a positive integer")?
                     .parse::<usize>()
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("--max-functions needs a positive decimal integer: {e}"))?;
                 if n == 0 {
-                    return Err("max-functions must be positive".into());
+                    return Err("--max-functions must be positive; omit it for the default discovery limit".into());
                 }
                 max_functions = Some(n);
             }
@@ -707,7 +775,7 @@ pub fn run(
         || trace_path.is_some() || overlay.path.is_some() || overlay.allow_mismatch || directional && (verbose || emit_ir)
         || special && (index_file.is_some() || output.view != IrView::Canonical))
     {
-        return Err("directional slicing and specialization require a separate inspection from other report transformations or annotations".into());
+        return Err("directional slicing and specialization require a separate inspection: omit --export-ir, --slice, --trace and overlay flags; for slices also omit --verbose, --emit-ir and --smt-prune; for specialization use canonical L1 without --index".into());
     }
     if immutable && fixture { return Err("--immutable-boot-payload requires --n64 (fixture image already immutable)".into()); }
     if seed_parameter_tables && (index.index_out.is_none() || rom.is_none() || index.project.is_none() || immutable) {
@@ -739,12 +807,12 @@ pub fn run(
     if output.export_ir.is_some() && output.view != IrView::Canonical {
         return Err("--export-ir requires --view canonical; standalone IR cannot encode view assumptions".into());
     }
-    if (aligned || immutable) && output.export_ir.is_some() { return Err("standalone IR export cannot encode conditional load or immutable-payload assumptions".into()); }
+    if (aligned || immutable) && output.export_ir.is_some() { return Err("--export-ir cannot encode --assume-aligned-loads or --immutable-boot-payload; omit these assumptions to export standalone IR".into()); }
     if overlay.allow_mismatch && (index.index_out.is_some() || output.export_ir.is_some()) {
-        return Err("--allow-sha1-mismatch is for presentation only".into());
+        return Err("--allow-sha1-mismatch is for presentation only; omit it when building an index or exporting IR".into());
     }
     if output.export_ir.is_some() && (output.format != Format::Text || emit_ir || index.index_out.is_some()) {
-        return Err("--export-ir requires a separate text inspection".into());
+        return Err("--export-ir requires a separate text inspection; omit --emit-ir, index building and non-text formats".into());
     }
     {
         use ir_core::io::WritePolicy;
@@ -849,9 +917,9 @@ pub fn run(
         Boot::Rom(image::Image::read(&path)?)
     } else {
         if has_inspection_args || index.project.is_some() || index.index_out.is_some() {
-            return Err(USAGE.into());
+            return Err(format!("missing N64 input; use --n64 PATH or --fixture\n{USAGE}").into());
         }
-        return Err("pass --n64 PATH or --fixture".into());
+        return Err("missing N64 input; use --n64 PATH or --fixture".into());
     };
     let fixture_readonly;
     let fixture_code = fixture::TEXT.map(|range| CodeRange {
@@ -899,13 +967,13 @@ pub fn run(
     let root = entry.unwrap_or(mapping.guest);
     if code_end(code, root).is_none() {
         let scope = if fixture { "the linked fixture text" } else { "the mapped boot payload" };
-        return Err(format!("entry {:#x} outside {scope}", root.pc).into());
+        return Err(format!("entry {:#x} outside {scope}; choose a mapped instruction address or omit --entry to start at {:#x}", root.pc, mapping.guest.pc).into());
     }
     let declared_code = project.as_ref().filter(|p| !p.manifest.code.is_empty())
         .map(|p| p.intersect_code(code));
     let code = declared_code.as_deref().unwrap_or(code);
     if declared_code.is_some() && code_end(code, root).is_none() {
-        return Err(format!("entry {:#x} excluded by project code ranges", root.pc).into());
+        return Err(format!("entry {:#x} excluded by project code ranges; select an --entry or --symbol within the project's mapped code", root.pc).into());
     }
     if let Some(project) = &mut project {
         for (addr, _) in project.entries.extract_if(.., |&addr, _| code_end(code, addr).is_none()) {
@@ -928,7 +996,7 @@ pub fn run(
     if !rodata.is_empty() {
         let rom = rom.ok_or("--immutable-boot-rodata requires --n64")?;
         if immutable || subranges.is_some() || project.is_some_and(|p| !p.manifest.memory.is_empty()) {
-            return Err("--immutable-boot-rodata conflicts with other boot memory declarations".into());
+            return Err("--immutable-boot-rodata conflicts with --immutable-boot-payload or project memory ranges; choose one source of boot memory assumptions".into());
         }
         let span = rom.kernel_range();
         rodata.sort_unstable();
@@ -936,7 +1004,7 @@ pub fn run(
         let mut selected = Vec::with_capacity(rodata.len());
         for (lo, hi) in rodata {
             let bytes = rom.payload_slice(lo..hi).filter(|_| lo >= last)
-                .ok_or("immutable boot rodata must be nonempty disjoint ranges inside the mapped payload")?;
+                .ok_or_else(|| format!("invalid --immutable-boot-rodata {lo:#x}..{hi:#x}; use nonempty, disjoint ranges inside {:#x}..{:#x} (end excluded)", span.start, span.end))?;
             selected.push((lo, bytes));
             last = hi;
         }
@@ -949,7 +1017,7 @@ pub fn run(
         return Err("--index-seed-parameter-tables requires explicit project code and immutable-boot-ranges".into());
     }
     if subranges.is_some() && output.export_ir.is_some() {
-        return Err("standalone IR export cannot encode project boot-range assumptions".into());
+        return Err("--export-ir cannot encode boot-range assumptions from --immutable-boot-rodata or immutable-boot-ranges".into());
     }
     if immutable && subranges.is_some() {
         return Err("--immutable-boot-payload conflicts with the project's immutable-boot-ranges contract".into());
@@ -984,7 +1052,8 @@ pub fn run(
     };
     let admission = ImageAdmission::from_ranges(code, effective_readonly);
     let matched = index_file.map(|path| -> Result<_, Box<dyn Error>> {
-        Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(path)?),
+        Ok(brief::CalleeIndex::read(std::io::BufReader::new(fs::File::open(&path)
+            .map_err(|e| format!("cannot open --index {}: {e}", path.display()))?),
             image.digest.ok_or("index requires image digest")?, "mips", "o32")?)
     }).transpose()?;
     if let Some(snapshot) = &matched {
@@ -1001,7 +1070,7 @@ pub fn run(
         roots.extend(project.entries.keys().copied().filter(|&addr| addr != root));
     }
     if transform && roots.len() != 1 {
-        return Err("directional slicing and specialization require exactly one root (--function or --entry)".into());
+        return Err("directional slicing and specialization require exactly one root; select --entry HEX or --symbol NAME from the project".into());
     }
     let decode = |addr| {
         let ceiling = if declared_code.is_some() {

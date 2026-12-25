@@ -24,11 +24,34 @@ const MAX_INPUT_BYTES: u64 = 16 << 20;
 const MAX_ROWS: usize = 1 << 17;
 
 pub(super) const USAGE: &str = "\
+Convert observed transfers from JSON Lines into an ir-trace v2 file for one image.
 Usage: custom-ir trace import --input FILE.jsonl --output TRACE.json
-                              (--elf|--pe|--n64|--real) IMAGE [--base HEX]
-Convert external JSONL transfer observations into image-bound, validated ir-trace v2.
-Each JSONL row accepts: {\"site\":\"0x...\",\"target\":\"0x...\",\"context\":0,\"count\":1}
-(optional: \"edge_kind\", \"dst_context\", \"owner\", \"owner_context\", \"vptr\", \"vptr_offset\").";
+          (--elf FILE | --pe FILE | --n64 FILE | --real [PATH]) [--base HEX]
+Example: custom-ir trace import --elf ./app --input edges.jsonl --output run.json
+
+  --input FILE   Read one JSON object per nonblank line (16 MiB, 131072 rows max):
+                 {\"site\":\"0x401020\",\"target\":\"0x401080\",\"count\":3}
+  --output FILE  Write validated JSON bound to the image SHA-1, then print a JSON
+                 summary. Replaces an existing file without prompting. Choose a
+                 different path from the input and image. Output limit: 16 MiB.
+  --elf, --pe    Select an x86-64 executable. --base HEX sets the load address for
+                 PIE (default 0x555555554000) or PE (default preferred image base).
+  --n64 FILE     Select an N64 ROM.
+  --real [PATH]  Select a GBA ROM or matched ROM/ELF directory. Omit PATH for the
+                 configured checkout or use --real --checkout DIR.
+
+site and target are required hex address strings in executable mappings, not offsets.
+Optional fields:
+  count          Positive integer (default 1).
+  edge_kind      indirect_call (default), indirect_jump or direct_call.
+  context        Source context (default 0 on x86, unspecified otherwise).
+                 Use a mapped context: GBA 0 ARM / 1 Thumb; MIPS 0 FR0 / 1 FR1.
+  dst_context    Target context (defaults to the source context).
+  owner          Hex address string for the containing function entry.
+  owner_context  Owner context (defaults to the source context).
+  vptr           Hex address string for a module virtual table pointer.
+  vptr_offset    Signed byte offset in the receiver; requires vptr.
+Unknown fields are rejected. The trace records observations, not all possible targets.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,11 +131,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     };
 
     let file = ir_index::overlay::stores::open_regular_nofollow(&input_path)
-        .map_err(|e| format!("{}: {e}", input_path.display()))?;
+        .map_err(|e| format!("cannot read --input {}: {e}", input_path.display()))?;
     let mut text = String::new();
     file.take(MAX_INPUT_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}", input_path.display()))?;
+        .map_err(|e| format!("cannot read --input {}: {e}", input_path.display()))?;
     if text.len() as u64 > MAX_INPUT_BYTES {
         return Err(format!("{}: exceeds {MAX_INPUT_BYTES} byte limit", input_path.display()));
     }
@@ -234,21 +257,21 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(0o400000); // O_NOFOLLOW
         }
-        let mut f = opts.open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut f = opts.open(&tmp).map_err(|e| format!("cannot create temporary trace {} for --output {}: {e}", tmp.display(), output_path.display()))?;
         f.write_all(&encoded).and_then(|()| f.write_all(b"\n")).and_then(|()| f.sync_all())
             .map_err(|e| {
                 let _ = fs::remove_file(&tmp);
-                format!("{}: {e}", tmp.display())
+                format!("cannot write temporary trace {} for --output {}: {e}", tmp.display(), output_path.display())
             })?;
     }
     // Fail-closed round-trip validation through the real ir-trace v2 loader AND ISA binding.
     if let Err(e) = Trace::load(&tmp, &sha1, module_base).and_then(|t| t.bind_isa(arch)) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("generated trace failed ir-trace v2 validation: {e}"));
+        return Err(format!("generated trace failed ir-trace v2 validation: {e}; --output {} was not replaced", output_path.display()));
     }
     fs::rename(&tmp, &output_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("{}: {e}", output_path.display())
+        format!("cannot publish validated trace to --output {}: {e}", output_path.display())
     })?;
     let report = json!({
         "output": output_path.display().to_string(),
@@ -260,5 +283,5 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "records": records.len(),
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("wrote --output {} but could not print the import summary: {e}", output_path.display()))
 }

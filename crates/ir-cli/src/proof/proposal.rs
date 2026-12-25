@@ -300,7 +300,7 @@ impl ProposeRequest {
         let Some(image) = &self.image else {
             if self.candidate_spec_ir.is_none() || self.session.is_some() || self.branch.is_some() || self.interval.is_some()
                 || !self.ancestry.is_empty() || !self.dispatches.is_empty() || !self.excluded.is_empty() || self.seed.is_some()
-                || self.completeness.is_some() { return Err("dynamic proposal requires image and lineage".into()); }
+                || self.completeness.is_some() { return Err("dynamic proposal requires image and lineage; for an IR-only proposal supply candidate_spec_ir without runtime metadata".into()); }
             return Ok(());
         };
         let contract = image.contract()?;
@@ -312,7 +312,7 @@ impl ProposeRequest {
         for a in &self.ancestry {
             if a.branch <= previous.0 || a.start <= previous.1 || a.start > a.through
                 || matches!(a.cause, Cause::Root) != (previous.0 == 0)
-                || previous.0 == 0 && (a.branch, a.start) != (1, 1) { return Err("invalid ancestry".into()); }
+                || previous.0 == 0 && (a.branch, a.start) != (1, 1) { return Err("invalid ancestry: start with root branch 1 at sequence 1, then list increasing branches with non-overlapping sequence ranges".into()); }
             previous = (a.branch, a.through);
         }
         let on_path = |n: u64| self.ancestry.iter().find(|a| (a.start..=a.through).contains(&n));
@@ -320,7 +320,7 @@ impl ProposeRequest {
         if self.session.is_none() || self.branch.map(NonZeroU64::get) != Some(previous.0) || interval.through != previous.1
             || on_path(interval.after).is_none() || coverage.complete != coverage.losses.is_empty()
             || coverage.losses.iter().any(|r| r.through <= interval.after || on_path(r.through).is_none()) {
-            return Err("invalid proposal lineage or coverage".into());
+            return Err("invalid proposal lineage or coverage: check session, final branch, interval and losses against ancestry; complete must mean no losses".into());
         }
         let mut blocked = BTreeSet::new();
         for e in &self.excluded {
@@ -333,7 +333,7 @@ impl ProposeRequest {
                 || d.occurrences.is_empty() || d.occurrences.iter().any(|&n| !occurrence(d.branch, n))
                 || !d.targets.windows(2).all(|p| p[0] < p[1]) || !d.occurrences.windows(2).all(|p| p[0] < p[1])
                 || blocked.contains(&d.site) || !seen.insert((d.branch, d.site)) {
-                return Err("invalid, ambiguous or incomplete dispatch domain".into());
+                return Err("invalid, ambiguous or incomplete dispatch domain: check image coordinates and exclusions; use one record per branch and site with nonempty, strictly increasing targets and in-range occurrences".into());
             }
         }
         if let Some(s) = &self.seed {
@@ -351,7 +351,7 @@ impl ProposeRequest {
 
     pub(super) fn bindings(self, program: &ir_sat::receipt::Program, elf: &ir_image::elf::Executable) -> Result<AxiomFile, String> {
         self.validate()?;
-        let image = self.image.ok_or("binding requires a proposal image")?;
+        let image = self.image.ok_or("binding requires a runtime proposal with an image; candidate_spec_ir alone cannot bind call sites")?;
         let contract = image.contract()?;
         let placement = elf.placement();
         if program.stack_abi().is_none() || program.machine().target() != contract.target || image.sha1 != elf.digest

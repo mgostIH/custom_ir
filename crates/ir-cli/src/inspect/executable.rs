@@ -89,9 +89,9 @@ fn find_symbol<'a>(wanted: &str, symbols: impl Iterator<Item = (&'a str, Address
             .map(|(at, names)| format!("{} at {:#x}", names.iter().copied().collect::<Vec<_>>().join(" / "), at.pc)).collect();
         let more = found.len().saturating_sub(candidates.len());
         let more = if more == 0 { String::new() } else { format!(" and {more} more") };
-        return Err(format!("multiple function symbols match {wanted:?}: {}{more}; give the whole name or --entry", candidates.join(", ")));
+        return Err(format!("multiple function symbols match {wanted:?}: {}{more}; give the exact name or select a listed guest address", candidates.join(", ")));
     }
-    found.into_keys().next().ok_or_else(|| format!("no function symbol named or containing {wanted:?}"))
+    found.into_keys().next().ok_or_else(|| format!("no function symbol named or containing {wanted:?}; check the ELF function or PE code export name, or select a loaded guest address"))
 }
 
 fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, code_end: impl Fn(u64) -> Option<u64>) -> Result<Vec<Address>, String> {
@@ -109,7 +109,7 @@ fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, c
 pub(crate) fn code_entry(entry: ir_index::GuestCodePc, code_end: impl Fn(u64) -> Option<u64>) -> Result<Address, String> {
     let pc = entry.address().pc;
     if code_end(pc).is_none() {
-        return Err(format!("entry {pc:#x} is outside the executable code"));
+        return Err(format!("entry {pc:#x} is outside the executable code; check the image base and use a loaded guest address, not a file offset"));
     }
     Ok(entry.address())
 }
@@ -577,13 +577,13 @@ fn run_loaded(
     }
     if selected.is_empty() {
         let missing_entry = match kind {
-            Kind::Pe => "PE image has no entry point; select a function with --symbol or --entry",
-            Kind::Elf => "ELF image has no entry point; select a function with --symbol or --entry",
+            Kind::Pe => "PE image has no entry point; select a code export with --symbol NAME or a loaded code address with --entry HEX",
+            Kind::Elf => "ELF image has no entry point (e_entry is zero and the load base is not executable); use --symbol NAME or --entry HEX with a loaded code address",
         };
         selected.push(entry.ok_or(missing_entry)?);
     }
     if !options.links.is_empty() || options.project.as_ref().is_some_and(|p| !p.linked_libraries.is_empty()) {
-        return Err("--link and project linked libraries apply to index builds (--index-all/--index-out)".into());
+        return Err("--link and project linked libraries apply to index builds; add --index-all --index-out FILE or omit the library bindings".into());
     }
     let callee_index = super::load_index(options, target, image.digest, image.placement)?;
     let label = label(kind, options.assume_default_mxcsr);

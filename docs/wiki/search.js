@@ -6,88 +6,88 @@
 
   var ARTICLES = [
     {
-      title: "Main Page",
+      title: "Working with custom_ir",
       url: "index.html",
-      summary: "Overview of custom_ir and sibling sat_solver (32 crates, 330,674 src + 106,745 tests Rust lines), IR levels, and README planning links.",
-      keywords: "home overview portal summary readme sat_solver custom_ir statistics"
+      summary: "Build the CLI, inspect a built-in Thumb function and choose a workflow.",
+      keywords: "main page start overview custom_ir README alpha"
     },
     {
-      title: "Architecture & Safety Boundaries",
+      title: "Architecture and safety boundaries",
       url: "architecture.html",
-      summary: "Workspace dependency DAG, #![forbid(unsafe_code)], 3 audited crates, query/adapter isolation, deterministic whole/ policy, and sat_solver pin.",
-      keywords: "architecture dag unsafe policy audited ir-cranelift ir-linux-adapter ir-mgba-adapter nondeterminism check_workspace_policy sat_solver.rev"
+      summary: "Why querying an index needs no solver, where unsafe Rust is allowed and how the JIT handles wide values and memory.",
+      keywords: "architecture safety check_workspace_policy ir-cranelift JIT SIMD multi-limb FastMemory FastRegion run_fast SSA limbs FP lowering softfloat callbacks LaneMap ByteSelect"
     },
     {
-      title: "The Four IR Levels (L0–L3)",
+      title: "From machine code to a checked claim",
       url: "levels.html",
-      summary: "L0 machine-faithful lifting, L1 canonical SSA + 140 egglog rules, L2 additive evidence, L3 contract-bound summaries, provenance, softfloat.",
-      keywords: "l0 l1 l2 l3 ssa egglog canonicalize ir-core ir-eval ir-passes softfloat block parameters provenance"
+      summary: "How an instruction window becomes SSA and how analysis facts differ from a checked summary.",
+      keywords: "L0 L1 L2 L3 IR provenance ir-core ir-eval ir-passes register promotion SSA egglog observation contract verified"
     },
     {
-      title: "Crate Encyclopedia (32 Crates)",
+      title: "Crate catalog",
       url: "crates.html",
-      summary: "Complete sortable and filterable inventory of all 25 custom_ir crates and 7 sat_solver crates with exact src/ and tests/ line counts.",
-      keywords: "crates loc lines inventory ir-core ir-eval ir-passes ir-analysis ir-index ir-report ir-protocol ir-image ir-workbench ir-runtime ir-linux-adapter ir-mgba-adapter ir-gdb-adapter ir-sat ir-cranelift ir-lean ir-fuzz ir-cli arch-common arch-gba arch-mips arch-x86 gba-image gba-replay emerald-save sat-types sat-cdcl sat-cli sat-smt sat-ipasir sat-testkit sat-bench"
+      summary: "Find a crate by name or role. Sort 25 custom_ir and seven sat_solver crates by source and test counts.",
+      keywords: "loc lines inventory catalog ir-core ir-eval ir-passes ir-analysis ir-index ir-report ir-image ir-workbench ir-protocol ir-runtime ir-linux-adapter ir-mgba-adapter ir-gdb-adapter ir-sat ir-cranelift ir-lean ir-fuzz ir-cli gba-image gba-replay emerald-save arch-common arch-gba arch-mips arch-x86 sat-types sat-cdcl sat-smt sat-cli sat-ipasir sat-testkit sat-bench"
     },
     {
-      title: "Loaders & ISA Lifters",
+      title: "Image loaders and instruction support",
       url: "lifters.html",
-      summary: "Verified ELF/PE/N64/GBA byte admission behind sealed views, ARMv4T/Thumb, VR4300 MIPS III O32, x86-64 subset, and differential Unicorn oracles.",
-      keywords: "elf pe n64 gba arm thumb mips o32 vr4300 x86-64 arch-gba arch-mips arch-x86 ir-image gba-image dwarf unicorn"
+      summary: "Choose a loader and entry. Read the rules for SSE, AVX, AVX2, FMA3, split YMM registers and MXCSR.",
+      keywords: "elf64 pe32+ arm thumb mips o32 n64 gba vr4300 arch-x86 x86-64 VEX legacy ymm0h ymm15h xmm0 xmm15 FP NaN DAZ FTZ"
     },
     {
-      title: "L2 Analysis & Whole-Program Index",
+      title: "What an index can tell you",
       url: "analysis-index.html",
-      summary: "Retypd SCC-condensed solver, value/frame/effect analysis, streaming Schema V34 index, QIDX v15 cache, SCC reuse, CapturedTarget (LinkedImport) & negative-vptr secondary RTTI.",
-      keywords: "retypd analysis index schema v34 qidx v15 scc reuse capturedtarget linkedimport liveepoch secondary rtti pmd col geometrydash libextensions libcocos2d"
+      summary: "Build and reuse V34 indexes, query a QIDX v15 cache and interpret indirect call evidence.",
+      keywords: "ir-index ir-analysis retypd SCC --index-all --index-reusable --reuse-index --unmodeled --link --cache CapturedTarget LinkedImport LiveEpoch RTTI"
     },
     {
-      title: "Pseudocode & Structured Reports",
+      title: "Pseudocode, slices and annotations",
       url: "pseudo.html",
-      summary: "Shared PseudoPlan planner/renderer, accounting verification, pseudo-json v1 (op_detail & O(1) receipts_by_block), overlays, slices, dossiers.",
-      keywords: "pseudo pseudoplan pseudo-json decompile ir-report overlay slice dossier op_detail receipts_by_block accounting"
+      summary: "Read pseudo-json v1, accounting results, strict views, slices and display-only overlays.",
+      keywords: "pseudo pseudoplan decompile ir-report overlay dossier op_detail receipt annotations accounting_verified --mem2reg --around-pc --slice-to --slice-from"
     },
     {
-      title: "Verification, Receipts & Lean 4",
+      title: "Checks, comparisons and Lean 4",
       url: "verification-smt.html",
-      summary: "Exact equivalence & inductive proofs, receipts v5, path check/compare/why, Lean 4 kernel & axiom audit, 5-oracle ir-fuzz, replay regression corpus.",
-      keywords: "verify check compare why receipts v5 lean lean4 fuzz oracles drat miter inductive houdini decode_unique_choices cranelift"
+      summary: "Compare final RAM, distinguish a replayed difference from a model and export a function to Lean 4.",
+      keywords: "verify proof check compare challenge conditional equivalent --ram --init-reg --observe --axioms --assume-default-mxcsr export-lean export_lean --with-semantics with_semantics kernel decide lean4 receipts v5 ir-fuzz inductive replay"
     },
     {
-      title: "sat_solver (Pure-Rust CDCL & SMT)",
+      title: "How custom_ir uses sat_solver",
       url: "sat-solver.html",
-      summary: "Deep dive on sibling sat_solver (pinned 654294b6): Kissat-style CDCL, DRAT proofs, #![forbid(unsafe_code)] sat-smt (QF_AUFBV & QF_FP), Round 6 Z3 benchmarks.",
-      keywords: "sat_solver sat-cdcl sat-smt sat-types sat-cli sat-ipasir sat-testkit sat-bench qf_aufbv qf_fp z3 drat kissat cadical ipasir shared borrow symfpu"
+      summary: "Check the solver pin and follow an in-process SAT or SMT query. Includes historical Round 6 timings.",
+      keywords: "sat_solver sat_solver.rev sat-cdcl sat-smt sat-types sat-cli sat-ipasir sat-testkit sat-bench QF_AUFBV QF_FP z3 drat proof model 654294b6"
     },
     {
-      title: "Runtime, Adapters & Trace Audit",
+      title: "Runtime adapters and trace evidence",
       url: "runtime-adapters.html",
-      summary: "IRPB v7 wire protocol, 5-tier EvidenceLevel, ir-runtime EventJournal, Linux ptrace (VerifiedAtStop), reversible mGBA shim, pure-Rust GDB RSP with watchpoints, threads & attestation, trace-audit v2.",
-      keywords: "runtime irpb v7 ptrace mgba gdb rsp attestation evidence_level code_generation watchpoints threads trace-audit trace-diff eventjournal checkpoints"
+      summary: "Check IRPB v8 compatibility, executable-byte coverage and the limits of trace-audit v2.",
+      keywords: "runtime ptrace mgba gdb rsp evidence_level code_generation mutation attestation trace-diff trace import diff-exec EventJournal checkpoints sessions verified_at_stop"
     },
     {
-      title: "Formats & Wire Versions",
+      title: "File formats and wire versions",
       url: "formats-versions.html",
-      summary: "All 13 versioned formats from versions.toml (Schema V34, QIDX v15, Receipt v5 tags, Trace v2, IRPB v7, Overlay v2, Pseudo JSON v1, PatchSet v1) and cutover policy.",
-      keywords: "versions.toml schema v34 qidx v15 receipt v5 trace v2 irpb v7 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json patch_set"
+      summary: "Match wire versions and distinguish a JSON patch set from an overlay or live code generation.",
+      keywords: "versions.toml V34 qidx v15 receipt v5 trace v2 irpb v8 overlay v2 hypotheses assumptions workspace_build accepted_premises pseudo_json patch_set format_version revision_id"
     },
     {
-      title: "CLI, MCP Server & Showcase Demos",
+      title: "Commands, MCP tools and nine demos",
       url: "cli-mcp-examples.html",
-      summary: "All 28 custom-ir subcommands (incl. patch, search-image), 64 MCP tools with startup capability gates and loopback boundary, and 7 zero-copyright runnable demos in examples/.",
-      keywords: "cli custom-ir mcp tools json-rpc loopback examples demos patch patch_create apply_revision search-image literals field-search table-entries overlay search 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop"
+      summary: "Choose a command or MCP tool, start a JSON-RPC session and run all nine examples.",
+      keywords: "custom-ir mcp stdio tools/list --allow-live-runtime permissions --writable-overlay patches demos inspect elf pe n64 read-bytes disasm search-image query diff scorecard audit why eval opt check compare verify proof challenge learn export-lean overlay patch workspace mcp runtime trace trace-audit trace-diff compare_functions proof_lemma proof_propose proof_compare export_lean index_stats trace_audit trace_diff audit find_symbols query_function query_index query_field_deps query_field_accesses query_layout query_touches open_breakdown index_scorecard query_call_sites read_image_bytes disasm_around_pc search_image eval_function eval_snapshot eval_call_sites decompile_pseudo export_ir slice_function specialize_function opt_ir eval_ir scaffold_machine learn_machine challenge_observation explain_why check_reach check_bounds check_assert check_depends_on check_sink annotate_symbol define_struct add_site_note overlay_apply_batch workspace_status workspace_undo workspace_reload workspace_refresh workspace_premise_accept workspace_premise_revoke assumption_add assumption_list runtime_plan_probes runtime_probe runtime_diff_exec runtime_diverge runtime_session_start runtime_session_inspect runtime_session_control runtime_session_close runtime_session_extract_observations patch_create patch_apply_inline patch_load patch_export patch_list patch_inspect patch_drop 01_incremental_re 02_mba_verify 03_compositional_receipts 04_live_dynamic_loop 05_gdb_remote_loop 06_mcp_agent_loop 07_patch_revision_loop 08_simd_equivalence 09_lean_export"
     },
     {
-      title: "Evidence, Benchmarks & Limitations",
+      title: "Certification results and limits",
       url: "evidence-history.html",
-      summary: "Measured Round 62 (V32), Round 63 (V33), Round 64 (V34), Round 65–66 (frozen V34), Round 68 (frozen V34 + PatchSet v1), and Round 69 (frozen formats + live headless matrix) certification tables, sat-smt Z3 comparisons, Lean/fuzz/trace-audit results, and explicit non-claims.",
-      keywords: "evidence certification benchmark round 62 round 63 round 64 round 65 round 66 round 68 patch_set profile report limitations non-claims emerald sm64 geometrydash libextensions libcocos2d sqlite3 fmod"
+      summary: "Read R75–77 parity, trace and release results alongside older certification records.",
+      keywords: "evidence benchmarks cert_round.py historical round 62 63 64 65 66 68 69 75 76 77 limitations emerald parity sha256"
     },
     {
-      title: "Public README Blueprint",
+      title: "Build and test a Linux alpha release",
       url: "readme-blueprint.html",
-      summary: "Proposed outline for a future public README.md: positioning, 30-second pitch, differentiators, verified quickstarts, honest limits, what stays in wiki.",
-      keywords: "readme public open source blueprint pitch structure outline documentation"
+      summary: "Build and smoke-test the Linux x86-64 alpha archive, check provenance and protect cached baselines.",
+      keywords: "prerequisites installation ci rustup build release_package.py release_smoke.py package smoke --baseline-cache manifest sha256sums mGBA QEMU Lean --lean-bin"
     }
   ];
 
@@ -215,9 +215,9 @@
       }
       var status = document.getElementById("crate-filter-status");
       if (status) {
-        status.textContent = "Showing " + visible + " crates (" +
-          srcSum.toLocaleString() + " src LOC, " +
-          testSum.toLocaleString() + " tests/ LOC)";
+        status.textContent = "Showing " + visible + (visible === 1 ? " crate (" : " crates (") +
+          srcSum.toLocaleString() + " source lines, " +
+          testSum.toLocaleString() + " test lines)";
       }
     }
 

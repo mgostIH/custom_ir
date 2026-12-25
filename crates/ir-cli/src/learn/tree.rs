@@ -197,7 +197,7 @@ pub(super) fn learn(
     let mut letters = vec![vec![]];
     for (_, values) in axes {
         if values.is_empty() || letters.len().saturating_mul(values.len()) > 1024 {
-            return Err("empty alphabet or alphabet exceeds 1024 letters".into());
+            return Err("finite input combinations must total 1 to 1024 including abstract helper results; check the input domains".into());
         }
         letters = letters
             .into_iter()

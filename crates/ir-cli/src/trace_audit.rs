@@ -12,8 +12,18 @@ use crate::{image_bytes::Image, overlay::argument};
 
 mod verify;
 
-pub(super) const USAGE: &str = "Usage: custom-ir trace-audit INDEX TRACE [--base HEX] [--format text|json]\n\
-Compare runtime edges, calls and receiver samples with the static inventory; discrepancies exit nonzero.";
+pub(super) const USAGE: &str = "\
+Check recorded transfers against an index without changing it.
+Usage: custom-ir trace-audit INDEX TRACE [--base HEX] [--format text|json]
+Example: custom-ir trace-audit app.index run.json --format json
+
+TRACE must match the indexed image (ir-trace v1 or v2, JSON or NDJSON, up to 16 MiB).
+Checks indirect edges, call samples and receiver samples, not direct-call edge records.
+  --base HEX          Static base for trace offsets. Defaults to the index base and
+                      must agree with it. Required for an unplaced x86 index.
+  --format text|json  Print findings and counts as text (default) or JSON.
+Exit 1 for a contradiction, 0 if none was found. Open, ambiguous and unmatched sites
+do not by themselves fail the audit. Missing observations do not prove a site closed.";
 
 pub(crate) fn index_base(header: &Header) -> Option<u64> {
     ir_workbench::workspace::Identity::index(header).trace_base()
@@ -22,7 +32,7 @@ pub(crate) fn index_base(header: &Header) -> Option<u64> {
 pub(super) fn trace_base(value: Option<&str>, has_trace: bool) -> Result<Option<u64>, String> {
     value.map(|s| {
         if !has_trace { return Err("--trace-base requires --trace".into()); }
-        ir_index::overlay::parse_address(s).ok_or_else(|| "--trace-base expects hex".into())
+        ir_index::overlay::parse_address(s).ok_or_else(|| "--trace-base expects a hexadecimal static image base".into())
     }).transpose()
 }
 
@@ -199,7 +209,7 @@ struct Audit<'a> {
 
 impl<'index> Audit<'index> {
     fn charge(&mut self, n: usize) -> Result<(), String> {
-        self.remaining = self.remaining.checked_sub(n).ok_or("trace audit comparison budget exhausted")?;
+        self.remaining = self.remaining.checked_sub(n).ok_or("trace audit comparison budget exhausted; use a smaller capture with fewer sites or samples")?;
         Ok(())
     }
 
@@ -454,7 +464,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<bool, Strin
     let (mut base, mut json) = (None, None);
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--base" if base.is_none() => base = Some(ir_index::overlay::parse_address(&argument(&flag, &mut args)?).ok_or("--base expects hex")?),
+            "--base" if base.is_none() => base = Some(ir_index::overlay::parse_address(&argument(&flag, &mut args)?).ok_or("--base expects a hexadecimal static image base")?),
             "--format" if json.is_none() => json = Some(match argument(&flag, &mut args)?.as_str() {
                 "text" => false, "json" => true, _ => return Err("--format expects text or json".into()),
             }),

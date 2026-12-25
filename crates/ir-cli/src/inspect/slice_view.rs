@@ -284,7 +284,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             let pc = GuestSite::resolve(abi, *at)?;
             for &site in source.keys().filter(|&&site| pc_matches(site, pc)) { seed_site(site, Seed::Site(site)); }
             if seeds.is_empty() {
-                return Err(format!("no surviving L1 site has PC provenance for {at} in {name}; pure and canonicalized operations may lack per-instruction PC provenance"));
+                return Err(format!("no surviving L1 site has PC provenance for {at} in {name}; simplification can remove the PC mapping. Select a site:bbN:I or val:%N from the same L1 view"));
             }
         }
         Selector::Site(site) => seed_site(*site, Seed::Site(*site)),
@@ -293,7 +293,7 @@ pub(crate) fn run<'a>(body: Body<'a>, query: &'a Query) -> Result<Report<'a>, St
             seeds.push(Seed::Value(*value));
         }
     }
-    if seeds.is_empty() { return Err(format!("slice selector {:?} matches no sites in {name}", query.spec)); }
+    if seeds.is_empty() { return Err(format!("slice selector {:?} matches no sites in {name}; check the selected function and L1 view", query.spec)); }
     let edge_args = |site| {
         let body = if let Site::Term(block) = site { function.blocks.get(block.0 as usize) } else { None };
         body.into_iter().flat_map(|b| b.term.edges()).flat_map(|edge| edge.args.iter().map(Seed::Operand))

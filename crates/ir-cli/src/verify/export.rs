@@ -53,7 +53,7 @@ pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn)
     let (width, lo, hi) = match c.registers.get(&input) {
         Some(WordInit::Range { lo, hi }) => (lo.width(), lo.low_u64(), hi.low_u64()),
         Some(WordInit::Fixed(value)) => (value.width(), value.low_u64(), value.low_u64()),
-        Some(WordInit::Full(_)) | None => return Err("missing entry range".into()),
+        Some(WordInit::Full(_)) | None => return Err(format!("--guarded-return requires an unsigned entry range for r{} from {} through the maximum value", bound.divisor, bound.min)),
     };
     if width.bits() > 64
         || lo != bound.min
@@ -63,7 +63,7 @@ pub(super) fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn)
         || !spec.blocks[0].insts.is_empty()
         || !matches!(&spec.blocks[0].term,Term::Return(v) if matches!(v.as_slice(),[Operand::Imm(k)] if k.low_u64()==1 && k.width()==width))
     {
-        return Err("guarded return needs the declared unsigned range, result mapping and a constant true spec".into());
+        return Err("--guarded-return needs rIN in MIN..max (unsigned, at most 64 bits), only rOUT mapped to spec return 0 and a one-block spec returning literal 1 at the input width with no instructions".into());
     }
     let body = ir_core::text::parse(&format!(
         "fn @bound(%out:{width},%input:{width}) -> bv1 {{ entry:\n %ok:bv1 = ult %out,%input\n ret %ok }}"

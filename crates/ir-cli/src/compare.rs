@@ -15,55 +15,80 @@ use crate::{check::{self, BoundImage, BoundOptions, CheckKind, CheckQuery, Check
     format::TextFormat, image_bytes::{self, Image}, standalone};
 
 pub(super) const USAGE: &str = "\
+Compare two functions on shared inputs, or check one property independently on each.
 Usage: custom-ir compare --left-ir FILE --right-ir FILE [OPTIONS]
-       custom-ir compare --left-elf FILE --left-symbol NAME --right-elf FILE --right-symbol NAME [OPTIONS]
-       custom-ir compare --left-gba-elf FILE --left-gba-rom FILE --left-symbol NAME --right-gba-elf FILE --right-gba-rom FILE --right-symbol NAME [OPTIONS]
-       custom-ir compare --base-vs-patch --patch FILE.json (--elf FILE | --pe FILE | --gba-elf FILE --gba-rom FILE) (--symbol NAME | --entry 0xPC) [OPTIONS]
-Each side also accepts --SIDE-pe FILE, --SIDE-patch FILE.json, --SIDE-entry 0xPC instead of a symbol, --SIDE-mode arm|thumb (GBA), and --SIDE-base HEX.
-Compare supplied L1, x86-64 L1, or GBA paired ELF/ROM L1 of one ABI, not whole images.
-Stage 1: independent properties (check host)
+       custom-ir compare LEFT_IMAGE LEFT_TARGET RIGHT_IMAGE RIGHT_TARGET [OPTIONS]
+       custom-ir compare --base-vs-patch --patch FILE.json IMAGE TARGET [OPTIONS]
+
+Example: custom-ir compare --left-elf kernels.elf --left-symbol scalar_zero \\
+           --right-elf kernels.elf --right-symbol vpxor_zero \\
+           --init-reg rdi:0x100000 --ram 0x100000:32 --observe ram
+
+Inputs:
+  IR files must agree on parameter and return widths. Binaries must use the same ABI.
+  For two images prefix each flag with left- or right-, e.g. --left-elf and --right-entry.
+  IMAGE   --elf FILE (SysV x86-64) | --pe FILE (Win64) | --gba-elf FILE --gba-rom FILE
+  TARGET  --symbol NAME | --entry 0xPC[/ctxN]   Select one function, not the whole image.
+  --base HEX          Set ELF/PE load address. --mode arm|thumb selects GBA mode.
+  --base-vs-patch     Compare one target before and after applying --patch in memory.
+  --SIDE-patch FILE.json   Patch only that image. No receipts on a patched side.
+  --SIDE-receipts DIR      Recheck a v5 package against that image, including paired GBA.
+
+Behavior (default):
+  --observe return|events|ram
+      return (default): exit kind, reason, target, returned values, selected registers
+      on nonfault exits, trap notifications and first memory fault. events adds ordered
+      host events with public snapshots. ram also compares final public RAM.
+      Share parameters by position, registers by ID, RAM by address and host reads by
+      ordinal and width. Immutable bytes override RAM; overlapping stores fault.
+  --register REG      Repeat to select registers instead of the first ABI result
+      (none by default for IR). Use regN, or an architecture name for binaries.
+      Up to 64 selections in this mode.
+  --check-callee-saved   With --base-vs-patch, compare callee-saved GPRs across
+      versions plus the first result and any explicit registers. Not a preservation test.
+  --canonical-inputs  Assume 48-bit canonical x86-64 accesses and near targets
+      instead of retaining address exceptions. Not with receipts.
+  --assume-default-mxcsr  Assume masked SSE exceptions, DAZ/FTZ off and reserved
+      bits clear on x86-64, including receipt dependencies. Rounding and flags can vary.
+  --zero-extend REG:BITS   Assume all bits above the low BITS are zero on entry.
+      Repeat for up to 64 registers; use 1 to register width minus one.
+  --private-stack REG:BYTES:ALIGN[:RESIDUE]
+      Hide [SP-BYTES, SP) from public RAM; aliases still matter. Entry SP is REG,
+      SP % ALIGN = RESIDUE (default 0, power-of-two ALIGN). [SP-BYTES, SP+8) must
+      not wrap or overlap immutable bytes and on x86-64 must fit one canonical half.
+  --SIDE-table ADDR:DATA   Immutable overlay at hex ADDR (1..250000 bytes).
+      DATA is contiguous hex byte pairs for IR, a decimal byte count within one
+      read-only span for images. Symbolic reads are limited by the segment budget.
+  --max-blocks N      Block entries per path or induction segment (1..256, default 64).
+      Lockstep proofs do not establish termination or multi-iteration trace existence.
+
+Fixed inputs or call assumptions (two unpatched x86-64 ELF files only):
+  --ram, --init-reg or call-site axioms select a Conditional contract. No receipts,
+  --canonical-inputs, --check-callee-saved, --zero-extend, tables or event mode.
+  --init-reg REG:HEX  Fix a shared entry register (repeatable, at most 64 bits, not rsp).
+  --ram ADDR:BYTES    Map shared writable bytes (hex address, positive decimal length;
+      repeatable). Use disjoint canonical spans outside the stack and immutable data.
+      Neither flag requires axioms. By default compare rax or explicit --register values,
+      not RAM. --observe ram compares the final bytes of all --ram spans plus only
+      explicit registers. Both runs must return to 0x409000. Default --max-blocks: 512.
+      --assume-default-mxcsr requires a matching --init-reg mxcsr:0x1f80 or equivalent.
+  --axioms FILE.json  Bind call-site premises on both sides. --left-axioms FILE.json
+      and --right-axioms FILE.json override individual sides. Only --observe return;
+      --ram also compares ordered writes. No --assume-default-mxcsr. Default blocks: 64.
+  --private-stack rsp:BYTES:ALIGN[:RESIDUE]  Frame at 0x70000008 (default 256 bytes,
+      minimum 16, rounded up to 16). Entry rsp follows the frame, so use e.g. 16:8
+      for ALIGN:RESIDUE. Frame, 8-byte return slot and RAM share a 65536-byte limit.
+      Identical read-only spans may use up to 32768 remaining bytes.
+
+Shared property (choose one instead of behavior options; see custom-ir help check):
   --assert BLOCK:FORMULA | --bounds BLOCK:OPERAND | --reach BLOCK
-      Independent check queries with byte RAM, synthesis and required site witnesses.
-      No 48-bit canonical-address checks on memory or near targets. Accesses must
-      be aligned and nonwrapping. Stores leave immutable bytes unchanged without
-      faulting on immutability; other bytes in the same store are updated.
-      Agreement concerns only this property, not behavioral equivalence.
-      DifferentOuterBounds compares enclosures only, not exact reachable ranges.
-Stage 2: relational behavior
-  --left-receipts DIR            Recheck a v5 package against the left ELF/PE.
-  --right-receipts DIR           Independently recheck against the right ELF/PE.
-  --canonical-inputs             Specialize x86-64 to canonical accesses and near
-      targets instead of comparing exceptions. Incompatible with receipt packages.
-  --assume-default-mxcsr         Conditional x86-64 lift, also for receipt dependencies.
-  By default x86-64 exceptions are observable. Immutable loader bytes override shared
-  mutable RAM on each side; any store overlapping immutable bytes faults.
-  --observe return|events|ram     Cumulative: exit including target, returned values,
-      trap notifications, selected registers and first memory fault; then ordered host events with public
-      snapshots; then final public RAM. Default return. Host reads match by (ordinal, width).
-      With standalone --ram/--init-reg, --observe ram checks final RAM (plus any explicit --register)
-      so scalar and vector kernels may differ in scratch return registers.
-  --register REG                 Repeatable; defaults to first ABI result for binaries,
-      no registers for standalone IR. Use regN or an architectural name for binaries.
-  --check-callee-saved           With --base-vs-patch only: also observe the target ABI's
-      standard callee-saved GPRs (SysV rbx/rsp/rbp/r12-r15; Win64 adds rsi/rdi;
-      AAPCS r4-r11/sp) alongside the return register and any --register flags.
-  --zero-extend REG:BITS         Repeatable entry premise: bits above the low BITS are zero.
-      For narrow arguments only when guaranteed by the caller, never inferred.
-  --private-stack REG:BYTES:ALIGN[:RESIDUE] Hide [entry SP - BYTES, SP); SP % ALIGN == RESIDUE (default 0)
-      with room for that frame and 8 bytes above it, disjoint from immutable bytes. Aliases still modeled.
-      For binaries [SP - BYTES, SP + 8) must lie in one 48-bit canonical half.
-  --left-table ADDR:DATA         Immutable overlay at hexadecimal ADDR. DATA: hex bytes
-  --right-table ADDR:DATA        for IR, decimal byte count from loader read-only ranges
-      for ELF/PE. Symbolic reads use exact bytes within the segment work budget.
-  --max-blocks N                 Per path or induction segment, 1..256 (default 64)
-  --axioms FILE.json             Bind typed Axiom/ConditionalDispatch premises to both sides
-  --left-axioms FILE.json        Bind typed Axiom/ConditionalDispatch premises to the left side
-  --right-axioms FILE.json       Bind typed Axiom/ConditionalDispatch premises to the right side
-  --ram ADDR:BYTES               Repeatable writable observed RAM span for --axioms comparisons
-  --init-reg REG:HEX             Repeatable fixed entry register value for --axioms comparisons
-  --format text|json             Default text. Status 0 proof/agreement, 1 difference or
-      failed assertion, 2 unknown/error. No termination or multi-iteration
-      canonical-trace existence claim for lockstep proofs.";
+      Uses byte RAM, synthesis and required reachability. Accesses must be aligned
+      and nonwrapping; no canonical-address checks in the RAM model. Stores update
+      only mutable bytes without faulting on immutability. Agreement is not equivalence.
+      DifferentOuterBounds compares enclosures, not necessarily reachable ranges.
+
+  --format text|json  Default text. Exit 0: Equivalent or Agreement; 1: difference
+      or failed check; 2: unknown or error. An abstract countermodel is not a replay.";
 
 const FORMAT: &str = "custom-ir-compare-v1";
 pub(super) const MAX_INLINE_BLOCKS: usize = 256;
@@ -639,10 +664,11 @@ struct Subject<'a, 'i> {
 
 fn overlay(text: Option<&str>, image: Option<(&arch_common::Abi<'_>, &ir_passes::ReadOnlyImage<'_>)>) -> Result<Option<Table>, String> {
     let Some(text) = text else { return Ok(None); };
-    let (address, data) = text.split_once(':').ok_or("expected table ADDR:DATA")?;
-    let mut base = image_bytes::parse_address(address).ok_or("invalid table address")?;
+    let (address, data) = text.split_once(':').ok_or("expected ADDR:DATA for --left-table or --right-table")?;
+    let mut base = image_bytes::parse_address(address).ok_or_else(|| format!("expected a hexadecimal table address, got {address:?}"))?;
     let bytes = if let Some((abi, image)) = image {
-        let n = data.parse::<usize>().ok().filter(|n| (1..=compare::SEGMENT_WORK).contains(n)).ok_or("invalid table length")?;
+        let n = data.parse::<usize>().ok().filter(|n| (1..=compare::SEGMENT_WORK).contains(n))
+            .ok_or_else(|| format!("image table length must be 1..={} decimal bytes, got {data:?}", compare::SEGMENT_WORK))?;
         base = ir_index::GuestDataAddr::span(abi, base, n as u64)?.get();
         image.ranges().iter().find_map(|&(at, bytes)| {
             let start = usize::try_from(base.checked_sub(at)?).ok()?;
@@ -650,7 +676,9 @@ fn overlay(text: Option<&str>, image: Option<(&arch_common::Abi<'_>, &ir_passes:
         }).ok_or("table is not wholly in a loader read-only span")?.to_vec()
     } else {
         if data.is_empty() || data.len() > 2 * compare::SEGMENT_WORK || !data.len().is_multiple_of(2)
-            || !data.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid hexadecimal table bytes".into()); }
+            || !data.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("IR table data must be 1..={} contiguous hexadecimal byte pairs without 0x", compare::SEGMENT_WORK));
+        }
         (0..data.len()).step_by(2).map(|i| u8::from_str_radix(&data[i..i+2], 16).expect("hex byte")).collect()
     };
     Ok(Some(Table { base, bytes }))
@@ -775,7 +803,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
                 set(&mut single_target, Target::Entry(pc), &flag)?;
             }
             "--format" => o.format = match value.as_str() {
-                "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("expected text or json".into()),
+                "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("--format expects text or json".into()),
             },
             "--observe" => o.observe = Some(value),
             "--register" => o.registers.push(value),
@@ -786,7 +814,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             "--assert" => o.assert = Some(value),
             "--reach" => o.reach = Some(value),
             "--bounds" => o.bounds = Some(value),
-            "--max-blocks" => o.max_blocks = Some(value.parse().map_err(|_| "invalid block limit")?),
+            "--max-blocks" => o.max_blocks = Some(value.parse().map_err(|_| format!("--max-blocks expects a decimal count, got {value:?}"))?),
             "--axioms" => o.axioms = Some(value),
             "--left-axioms" => o.left_axioms = Some(value),
             "--right-axioms" => o.right_axioms = Some(value),
@@ -823,7 +851,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     }
     if base_vs_patch || single_patch.is_some() {
         if !inputs[0].is_empty() || !inputs[1].is_empty() {
-            return Err("--base-vs-patch/--patch cannot be combined with --left-* or --right-* options".into());
+            return Err("--base-vs-patch/--patch uses one image and target; remove side-specific inputs or use --left-patch or --right-patch instead".into());
         }
         let patch_path = single_patch.ok_or("--base-vs-patch requires --patch PATH")?;
         let target = single_target.ok_or("--base-vs-patch requires --symbol NAME or --entry ADDR")?;
@@ -889,7 +917,7 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
         || !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() || o.max_blocks.is_some() || o.observe.is_some()
         || o.axioms.is_some() || o.left_axioms.is_some() || o.right_axioms.is_some()
         || !o.ram.is_empty() || !o.init_reg.is_empty()) {
-        return Err("select a single shared query or a behavioral contract, not both".into());
+        return Err("choose one of --assert, --bounds or --reach without behavior options, or omit all three to compare behavior".into());
     }
     let left_ax = o.left_axioms.as_deref().or(o.axioms.as_deref());
     let right_ax = o.right_axioms.as_deref().or(o.axioms.as_deref());
@@ -915,7 +943,7 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
         Source::Bound(b, ..) => b.receipts.is_some(),
         Source::Ir(_) | Source::Machine(_, _, None, _) | Source::Gba(..) => false,
     }) {
-        return Err("receipt packages require exception-inclusive comparison".into());
+        return Err("receipt packages require exception-inclusive comparison; remove --canonical-inputs".into());
     }
     if o.check_callee_saved && (left_ax.is_some() || right_ax.is_some() || !o.ram.is_empty() || !o.init_reg.is_empty()) {
         return Err("--check-callee-saved is not supported with --axioms/--ram/--init-reg".into());
@@ -1017,15 +1045,15 @@ fn compare_with_axioms_cli(
     let mxcsr = o.assume_default_mxcsr;
     let load_side = |src: Source, ax_path: Option<&str>| -> Result<LoadedAxiomSide, String> {
         let Source::Machine(img, target, receipts, raw_opt) = src else {
-            return Err(format!("{mode_label} in compare requires x86-64 ELF64 sides"));
+            return Err(format!("{mode_label} requires two unpatched x86-64 ELF64 inputs (--left-elf and --right-elf), not IR or other images"));
         };
         if receipts.is_some() {
-            return Err(format!("{mode_label} in compare does not support --left-receipts/--right-receipts yet"));
+            return Err(format!("{mode_label} cannot be combined with --left-receipts or --right-receipts"));
         }
         let ImageBytes::Elf(elf_img) = img.bytes() else {
-            return Err(format!("{mode_label} in compare currently requires x86-64 ELF64 sides"));
+            return Err(format!("{mode_label} requires two x86-64 ELF64 inputs (--left-elf and --right-elf), not PE"));
         };
-        let raw = raw_opt.ok_or("missing ELF64 image bytes for comparison binding")?;
+        let raw = raw_opt.ok_or_else(|| format!("{mode_label} requires original ELF64 bytes; use two unpatched --left-elf and --right-elf inputs"))?;
         let mut all_ro_ranges = Vec::new();
         let mut ro = Vec::new();
         for (base, bytes) in img.numeric().into_spans() {
@@ -1097,13 +1125,13 @@ fn compare_with_axioms_cli(
     }
     let observe_mode = o.observe.as_deref().unwrap_or("return");
     if has_axioms && observe_mode != "return" {
-        return Err("--axioms in compare currently supports --observe return only".into());
+        return Err("call-site axioms support --observe return only; --ram spans already compare ordered writes in this mode".into());
     }
     if !matches!(observe_mode, "return" | "ram") {
         return Err(format!("{mode_label} in compare supports --observe return or ram, got {observe_mode:?}"));
     }
     if !o.zero_extend.is_empty() || o.left_table.is_some() || o.right_table.is_some() {
-        return Err(format!("{mode_label} in compare does not support --zero-extend or --left-table/--right-table yet"));
+        return Err(format!("{mode_label} cannot be combined with --zero-extend, --left-table or --right-table"));
     }
     if o.check_callee_saved {
         return Err(format!("--check-callee-saved is not supported with {mode_label}"));
@@ -1120,7 +1148,7 @@ fn compare_with_axioms_cli(
         let sp_name = parts.next().ok_or("expected REG:BYTES:ALIGN[:RESIDUE]")?;
         let sp = check::register(sp_name, Some(lifter))?;
         if sp != arch_common::registers::x86::RSP {
-            return Err(format!("{mode_label} in compare currently requires rsp as the --private-stack register"));
+            return Err(format!("{mode_label} requires rsp for --private-stack, for example rsp:256:16:8"));
         }
         let bytes = parts.next().and_then(|v| v.parse::<usize>().ok()).ok_or("invalid --private-stack frame size")?;
         let align = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("invalid --private-stack alignment")?;
@@ -1132,10 +1160,10 @@ fn compare_with_axioms_cli(
             return Err("expected REG:BYTES:ALIGN[:RESIDUE]".into());
         }
         if !align.is_power_of_two() || residue >= align {
-            return Err("invalid --private-stack alignment or residue".into());
+            return Err("--private-stack requires a power-of-two alignment and a smaller residue, for example rsp:256:16:8".into());
         }
         if (align < 16 && (8 % align) != residue) || (align >= 16 && (residue & 15) != 8) {
-            return Err(format!("{mode_label} in compare uses SysV entry_rsp % 16 == 8; incompatible --private-stack congruence"));
+            return Err(format!("{mode_label}: --private-stack alignment and residue are incompatible with SysV entry rsp % 16 = 8; use ALIGN:RESIDUE 16:8"));
         }
         (bytes, Some((align, residue)))
     } else {
@@ -1165,7 +1193,7 @@ fn compare_with_axioms_cli(
     if let Some((align, residue)) = align_check
         && (sp_entry % align) != residue
     {
-        return Err(format!("{mode_label} in compare uses fixed stack_base + frame_bytes; incompatible --private-stack congruence"));
+        return Err(format!("{mode_label}: entry rsp {sp_entry:#x} is incompatible with --private-stack {align}:{residue}; use ALIGN:RESIDUE 16:8"));
     }
     let token = 0x0000_0000_0040_9000_u64;
     registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
@@ -1423,7 +1451,7 @@ fn compare_with_axioms_cli(
 
 fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Comparison, String> {
     if !o.ram.is_empty() || !o.init_reg.is_empty() {
-        return Err("--ram and --init-reg are currently supported with --axioms comparisons only".into());
+        return Err("--ram and --init-reg require a fixed-input comparison of two unpatched x86-64 ELF64 files".into());
     }
     let abi = match &sources[0] {
         Source::Ir(_) => None,
@@ -1437,17 +1465,17 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Compar
     if o.zero_extend.len() > 64 { return Err("at most 64 register premises".into()); }
     let mut zero_extend = BTreeMap::new();
     for spec in &o.zero_extend {
-        let (name, bits) = spec.split_once(':').ok_or("expected REG:BITS")?;
-        let bits = bits.parse::<u16>().map_err(|_| "invalid zero-extension width")?;
+        let (name, bits) = spec.split_once(':').ok_or("--zero-extend expects REG:BITS")?;
+        let bits = bits.parse::<u16>().map_err(|_| format!("--zero-extend expects a decimal bit count, got {bits:?}"))?;
         if zero_extend.insert(reg(name)?, bits).is_some() { return Err(format!("duplicate zero-extension for {name}")); }
     }
     let (private_stack, entry_stack_residue) = if let Some(stack) = &o.private_stack {
         let mut parts = stack.split(':');
         let sp = reg(parts.next().expect("register"))?;
-        let frame = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid frame size")?;
-        let alignment = parts.next().and_then(|v| v.parse().ok()).ok_or("invalid alignment")?;
+        let frame = parts.next().and_then(|v| v.parse().ok()).ok_or("--private-stack expects REG:BYTES:ALIGN[:RESIDUE] with a decimal byte count")?;
+        let alignment = parts.next().and_then(|v| v.parse().ok()).ok_or("--private-stack requires a decimal power-of-two alignment")?;
         let residue = match parts.next() {
-            Some(v) => v.parse().map_err(|_| "invalid stack residue")?,
+            Some(v) => v.parse().map_err(|_| "--private-stack expects a decimal residue smaller than the alignment")?,
             None => 0,
         };
         if parts.next().is_some() { return Err("expected REG:BYTES:ALIGN[:RESIDUE]".into()); }
@@ -1457,9 +1485,9 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Compar
         .filter_map(|id| arch?.register(id).map(|desc| (id, desc.width))).collect();
     let mode = o.observe.as_deref().unwrap_or("return");
     let observe = match mode { "return" => Observe::Return, "events" => Observe::Events, "ram" => Observe::Ram,
-        _ => return Err("expected return, events or ram".into()) };
+        _ => return Err("--observe expects return, events or ram".into()) };
     let max_blocks = o.max_blocks.unwrap_or(64);
-    if !(1..=256).contains(&max_blocks) { return Err("expected 1..256 blocks".into()); }
+    if !(1..=256).contains(&max_blocks) { return Err("--max-blocks must be in 1..=256 for a relational comparison".into()); }
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
     let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend,

@@ -14,12 +14,59 @@ use crate::{check::{self, BoundImage, BoundOptions}, format::TextFormat, guest, 
 pub(crate) mod indirect;
 mod text;
 
-pub(crate) const USAGE: &str = "Usage: custom-ir why --kind guarded-return|l3-projection|smt-proof (--real [DIR] | --n64 PATH | --elf FILE | --pe FILE) \
-(--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]) [--project DIR] [--index FILE] [--site bbN|0xPC[/ctxN]|return] [--value %N|REG] [--format text|json]\n\
-Or: custom-ir why --indirect-site --index FILE [--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]] --site bbN|0xPC[/ctxN] [--trace FILE [--verify]] [--format text|json]\n\
-Or: custom-ir why INDEX [--function TARGET | --symbol NAME | --entry 0xPC[/ctxN]] --site bbN|0xPC[/ctxN] [--format text|json]\n\
-Aliases: --guarded-return, --l3-projection, --smt-prune, --bounds SITE:VALUE [--synthesize]. Without a value, smt-proof explains pruning.\n\
-For L3, bbN refers to the ABI-private view and selects the corresponding machine call in both projections.";
+pub(crate) const USAGE: &str = "\
+Usage: custom-ir why INDEX --site SITE [FUNCTION] [TRACE] [--format text|json]
+       custom-ir why --indirect-site --index INDEX --site SITE [FUNCTION] [TRACE]
+       custom-ir why --kind KIND IMAGE FUNCTION [--site SITE] [OPTIONS]
+       custom-ir why --bounds SITE:VALUE IMAGE FUNCTION [--synthesize] [OPTIONS]
+
+Explain the evidence behind an indirect target, a call decision or an SMT proof.
+Example: custom-ir why --smt-prune --elf app.elf --symbol main
+
+Indexed indirect transfers:
+  Give INDEX first or use --indirect-site --index INDEX (also --kind indirect-site).
+  No image is needed. Use a unique instruction PC or select a function for bbN.
+  TRACE options:
+    --trace FILE      Compare observed targets, calls and receivers with this site.
+    --trace-base HEX  Static image base. Must match the index if known; required
+                      for an x86 index with no recorded placement.
+    --verify          With an ir-trace v2 capture, show the static derivation and
+                      what each observation corroborates, contradicts or cannot check.
+
+Image explanations (select one KIND or its shorthand):
+  guarded-return  --guarded-return  Explain whether a checked callee summary applies
+                                    at each call and which guards it needs.
+  l3-projection   --l3-projection   Compare calls under flat memory and ABI-private
+                                    stack assumptions. A bbN names the call in the
+                                    private view; both views use its machine PC.
+  smt-proof       --smt-prune       Explain excluded branch edges, not a rewrite or
+                                    a proof that the target block is unreachable.
+    --value VALUE     With --site, explain bounds instead of branch pruning.
+                      VALUE is an IR value %N or a register such as rax.
+    --bounds SITE:VALUE
+                      Shorthand for --kind smt-proof --site SITE --value VALUE.
+    --synthesize      Try checked loop invariants for bounds and show proof steps.
+
+Selection and output:
+  FUNCTION is --function TARGET, --symbol NAME or --entry 0xPC[/ctxN].
+  --site SITE (alias --at) selects bbN or 0xPC[/ctxN]. Use a call for guarded
+  returns or L3 and a branch for pruning. For bounds, return selects a unique
+  return block. Omit --site to examine eligible calls or branches.
+  --format text|json  Write text (default) or JSON. Success means a report was
+                      produced, not that every proof or trace check succeeded.
+
+Image options:
+  IMAGE is --elf FILE, --pe FILE, --n64 ROM or --real [DIR] (matched GBA ELF
+  and ROM; omit DIR for the configured checkout or use --real --checkout DIR).
+  L3 also accepts --real ROM. --base HEX sets the ELF PIE or PE load address
+  (defaults: 0x555555554000 for PIE, preferred base for PE).
+  --index INDEX          Resolve targets against a matching snapshot.
+  --project DIR          Apply the matching project and its checked receipts.
+  --ram                  Assume ordinary byte RAM for guarded returns or SMT.
+  --private-stack        Use ABI-private stack locals for guarded returns or SMT.
+  --assume-aligned-loads Assume aligned loads on N64 or in the GBA L3 view.
+  --assume-default-mxcsr Assume default SSE controls at modeled x86 instructions.
+  These extra assumptions are off by default. L3 always compares both stack views.";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind { GuardedReturn, L3, Smt, IndirectSite }
@@ -154,7 +201,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--entry" => {
                 let addr = value(&flag, &mut args)?;
                 let parsed = if addr.contains("/ctx") { pc_selector(&addr) } else { PcSelector::parse(&addr) };
-                input.set_entry(parsed.ok_or_else(|| format!("invalid entry address {addr:?}"))?)?;
+                input.set_entry(parsed.ok_or_else(|| format!("invalid entry address {addr:?}; use --entry 0xPC[/ctxN]"))?)?;
                 continue;
             }
             "--kind" => Kind::parse(&value(&flag, &mut args)?)?,
@@ -169,20 +216,20 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 let query = value(&flag, &mut args)?;
                 let (at, reg) = query.split_once(':').ok_or("--bounds requires SITE:VALUE")?;
                 if site.replace(at.to_owned()).is_some() || operand.replace(reg.to_owned()).is_some() {
-                    return Err("repeated why bounds selector".into());
+                    return Err("--bounds already supplies both --site and --value; specify the bounds selector once".into());
                 }
                 Kind::Smt
             }
             _ => {
                 if input.take(&flag, &mut args)? { continue; }
-                return Err(format!("unknown why option {flag}"));
+                return Err(format!("unknown why option {flag}; try custom-ir help why"));
             }
         };
-        if kind.replace(next).is_some() { return Err("select just one why kind".into()); }
+        if kind.replace(next).is_some() { return Err("select just one why kind; a leading INDEX selects indirect-site and --bounds selects smt-proof".into()); }
     }
-    let request = Request { kind: kind.ok_or("why requires --kind (or a kind alias)")?, site: site.as_deref(), value: operand.as_deref(), verify };
+    let request = Request { kind: kind.ok_or("choose --kind guarded-return, l3-projection, smt-proof or indirect-site; try custom-ir help why")?, site: site.as_deref(), value: operand.as_deref(), verify };
     if verify && trace.is_none() { return Err("--verify requires --trace".into()); }
-    if synthesize && request.value.is_none() { return Err("synthesis requires SMT bounds".into()); }
+    if synthesize && request.value.is_none() { return Err("--synthesize requires SMT bounds; use --bounds SITE:VALUE".into()); }
     request.validate()?;
     let mut session = index.map(WorkspaceSession::open).transpose()?;
     let trace_base = crate::trace_audit::trace_base(trace_base.as_deref(), trace.is_some())?;
@@ -227,7 +274,7 @@ pub(crate) fn bound(
     if matches!(request.kind, Kind::IndirectSite) {
         return indirect::report(session.ok_or("indirect-site requires --index")?, target.map(|t| t.text), request.site.expect("validated site"), trace, request.verify);
     }
-    let guest::Target { text: target, root } = target.ok_or("why requires a function selector")?;
+    let guest::Target { text: target, root } = target.ok_or("why requires a function selector: --function TARGET, --symbol NAME or --entry 0xPC[/ctxN]")?;
     let explicit = match root {
         check::BoundRoot::Explicit(check::ElfRoot::Entry(site)) => Some(site),
         check::BoundRoot::Auto(_) | check::BoundRoot::Explicit(check::ElfRoot::Symbol(_)) => site_pc(image.abi(), target)?,

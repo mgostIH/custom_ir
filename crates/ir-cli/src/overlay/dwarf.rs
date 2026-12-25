@@ -21,7 +21,7 @@ pub(super) fn propose(bytes: &[u8], explicit_base: Option<u64>) -> Result<(u64, 
         ir_image::elf::DEFAULT_PIE_BASE
     } else { 0 });
     if !base.is_multiple_of(4096) || notes.is_x86_64 && !arch_common::registers::x86::canonical(base) {
-        return Err("DWARF load base is not a canonical page address".into());
+        return Err(format!("DWARF load base {base:#x} is not a canonical page address; use a 4096-byte aligned --base"));
     }
     let mut ops = vec![EditOp::SetImageBase { base }];
     for (name, def) in notes.structs {
@@ -66,7 +66,7 @@ pub(super) fn import(bytes: &[u8], overlay: &mut Overlay, explicit_base: Option<
         ir_image::elf::DEFAULT_PIE_BASE
     } else { 0 });
     if !base.is_multiple_of(4096) || notes.is_x86_64 && !arch_common::registers::x86::canonical(base) {
-        return Err("DWARF load base is not a canonical page address".into());
+        return Err(format!("DWARF load base {base:#x} is not a canonical page address; use a 4096-byte aligned --base"));
     }
     overlay.check_base(Some(base))?;
     let mut functions = BTreeMap::new();

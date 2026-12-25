@@ -1,5 +1,6 @@
-//! A 48-bit canonical x86-64 user-mode profile with legacy SSE. Exceptions during
-//! memory translation remain host events. Unsupported encodings trap before architectural writes.
+//! A 48-bit canonical x86-64 user-mode profile with selected legacy SSE and
+//! VEX-encoded AVX, AVX2 and FMA3 instructions. Memory translation belongs to
+//! the host. A decoded but unsupported encoding traps before architectural writes.
 use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::Builder;
 use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, IntelFormatter, Mnemonic as M, OpKind};

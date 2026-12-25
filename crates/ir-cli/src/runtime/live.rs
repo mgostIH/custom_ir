@@ -51,7 +51,7 @@ fn reg_relative(s: &str) -> Result<(RegId, i64), String> {
 fn sized(s: &str) -> Result<(&str, u32), String> {
     let (base, len) = s.rsplit_once(':').ok_or_else(|| format!("expected ADDRESS:LENGTH: {s:?}"))?;
     let len = magnitude(len).and_then(|n| u32::try_from(n).ok()).filter(|&n| n != 0)
-        .ok_or_else(|| format!("invalid memory length {len:?}"))?;
+        .ok_or_else(|| format!("invalid memory length {len:?}; expected a positive byte count in decimal or 0x hex"))?;
     Ok((base, len))
 }
 
@@ -183,7 +183,7 @@ fn split_probe_modifiers(s: &str) -> (&str, Vec<&str>) {
 }
 
 fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Result<ProbeSpec, String> {
-    let (kind, rest) = s.split_once(':').ok_or_else(|| format!("probe requires KIND:SELECTOR: {s:?}"))?;
+    let (kind, rest) = s.split_once(':').ok_or_else(|| format!("invalid probe {s:?}; expected exec:SEL, call:SEL, transfer:SEL or watch:ADDR:LEN"))?;
     if kind == "watch" { return watch(image, rest, index); }
     let (selector, modifiers) = split_probe_modifiers(rest);
     if selector.is_empty() { return Err(format!("probe requires a non-empty selector: {s:?}")); }
@@ -220,7 +220,7 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
                     return Err(format!("unsupported modifier ':{modifier}' on transfer: probe {s:?}"));
                 }
             }
-            _ => return Err(format!("unknown probe kind {kind:?}")),
+            _ => return Err(format!("unknown probe kind {kind:?}; expected exec, call, transfer or watch")),
         }
     }
     let at = Coord { context: 0, addr: image.module_addr(selector, index, false)? };
@@ -250,7 +250,7 @@ fn spec(image: &Image<'_>, s: &str, index: Option<&mut WorkspaceSession>) -> Res
             }
             return Ok(spec);
         }
-        _ => return Err(format!("unknown probe kind {kind:?}")),
+        _ => return Err(format!("unknown probe kind {kind:?}; expected exec, call, transfer or watch")),
     };
     Ok(ProbeSpec { trigger, projections, mode: ProbeMode::Stream })
 }
@@ -285,7 +285,7 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
     let duration = timeout(timeout_ms)?;
     if plan_open && plan_all { return Err("supply only one plan_open or plan_all".into()); }
     let count = probes.len().saturating_add(watches.len());
-    if count > MAX_PROBES { return Err(format!("at most {MAX_PROBES} explicit probes")); }
+    if count > MAX_PROBES { return Err(format!("requested {count} explicit probes and watches; the combined limit is {MAX_PROBES}")); }
     if let Some(session) = index.as_ref() {
         let target = image.input.target.as_analysis();
         // Observation plans normalize each index PC against that index's base.
@@ -296,7 +296,7 @@ fn observation_specs(image: &Image<'_>, mut index: Option<&mut WorkspaceSession>
     for input in probes { specs.push(spec(image, &input, index.as_deref_mut())?); }
     for input in watches { specs.push(watch(image, &input, index.as_deref_mut())?); }
     if plan_open || plan_all {
-        let session = index.ok_or("probe planning requires a bound index")?;
+        let session = index.ok_or("probe planning requires a matching index; supply --index INDEX or specify probes explicitly")?;
         if specs.len() < MAX_PROBES {
             append_plan(image, session, plan_open, &mut specs)?;
         }
@@ -323,7 +323,7 @@ fn collect(image: &Image<'_>, adapter: &Path, specs: &[ProbeSpec], args: &[Strin
     }
     let stop = match machine.run(RunUntil::Exit) {
         Ok(stop) => stop,
-        Err(RuntimeError::EventQueueFull) => return Err("runtime event queue full; reduce the number of probes or max_events".into()),
+        Err(RuntimeError::EventQueueFull) => return Err("Linux event queue full; use fewer probes or capture fewer registers per hit".into()),
         Err(error) => return Err(runtime_error(error)),
     };
     let events = machine.drain_events().map_err(runtime_error)?;
@@ -350,15 +350,15 @@ pub(crate) fn diverge(input: LiveImage<'_>, index: Option<&mut WorkspaceSession>
     validate_arguments(b)?;
     let image = Image::new(input)?;
     let (specs, cap, duration) = observation_specs(&image, index, options)?;
-    if specs.is_empty() { return Err("diverge requires at least one probe or a nonempty index plan".into()); }
+    if specs.is_empty() { return Err("Linux diverge requires at least one probe, watch or nonempty index plan; try --probe exec:main on a program with a main symbol".into()); }
     let deadline = start + duration;
     let adapter = process::locate(adapter)?;
-    let a = collect(&image, &adapter, &specs, a, cap, deadline)?;
-    let b = collect(&image, &adapter, &specs, b, cap, deadline)?;
+    let a = collect(&image, &adapter, &specs, a, cap, deadline).map_err(|e| format!("diverge run A failed: {e}"))?;
+    let b = collect(&image, &adapter, &specs, b, cap, deadline).map_err(|e| format!("diverge run A finished but run B failed: {e}"))?;
     let divergence = match find_divergence(&a, &b) {
         Comparison::Diverged(d) => Some(d),
         Comparison::Equal => None,
-        Comparison::Inconclusive(reason) => return Err(format!("{reason:?} reached before divergence could be decided")),
+        Comparison::Inconclusive(reason) => return Err(format!("diverge is inconclusive: {reason:?} reached before a difference was established; narrow the probes or increase the event limit")),
     };
     let (events_a, events_b) = (a.events.len(), b.events.len());
     let event_a = divergence.and_then(|d| d.raw_index_a).and_then(|i| a.events.into_iter().nth(i));
@@ -403,7 +403,7 @@ pub(crate) fn diff(input: LiveImage<'_>, options: DiffArgs, adapter: Option<&Pat
             validate_selector(&name)?;
             image.symbol(&name, None)?
         }
-        (None, Some(hex)) => image.numeric(&hex)?.ok_or("--entry expects a hexadecimal address")?,
+        (None, Some(hex)) => image.numeric(&hex)?.ok_or("--entry expects a link-time hexadecimal address such as 0x401000 or static@HEX with the analysis base")?,
         _ => return Err("diff-exec requires exactly one --symbol or --entry".into()),
     };
     if image.input.elf.code_end(addr.checked_add(image.input.elf.base).ok_or("entry address overflows")?).is_none() {

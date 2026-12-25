@@ -23,17 +23,45 @@ use ir_protocol::{
 };
 
 const USAGE: &str = "\
-Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VADDR:LEN [...]
-                      [--map-span VADDR:LEN ...] [--probe-span VADDR:LEN ...]
-                      [--reloc-dir64-off OFF[:ORIG_WORD_HEX:BACKED_LEN][,...]]
-                      [--patch-overlay STATIC_VA:FILE_OFF:ORIG_HEX:REPL_HEX ...]
-                      [--patch-static-base HEX]
-                      [--expect-effective-sha1 HEX]
-                      [--allow-unverified]
-                      [--isa x86_64|mips|gba] [--abi sysv|win64|o32|aapcs]
-                      [--format elf|pe|n64|gba|raw] [--static-base HEX] [--runtime-base HEX]
-                      [--expect-sha1 HEX] [--timeout-ms N] [--max-events N]
-                      [--on-close detach|kill]";
+Connect an IRPB client on stdin/stdout to a GDB remote stub over TCP.
+Usage: ir-gdb-adapter --connect HOST:PORT --image PATH --exec-span OFF:VA:LEN [OPTIONS]
+Example via the client:
+  custom-ir runtime probe --gdb 127.0.0.1:1234 --elf ./app --probe exec:main:break
+
+The client can resume the target, install breakpoints and write registers or memory.
+  --connect HOST:PORT   Connect to an existing stub, not a local program.
+  --image PATH          Local reference image (regular file, at most 512 MiB).
+  --exec-span OFF:VA:LEN  Map file offset OFF to static address VA for LEN bytes.
+                          Repeat for 1..64 executable spans. The adapter compares
+                          up to 4096 bytes at each end, plus patch bytes.
+  --map-span VA:LEN     Repeat for the full image mapping (default: executable spans).
+  --probe-span VA:LEN   Repeat to specify allowed code probe ranges instead of the
+                        executable spans. Probing outside verified code can lower trust.
+  --static-base ADDR    Local address used as the relocation origin (default 0).
+  --runtime-base ADDR   Override remote base detection. Supply this for PIE when
+                        the stub cannot report placement.
+  --isa ISA --abi ABI --format FORMAT
+    Defaults: x86_64 sysv elf. Other combinations: x86_64 win64 pe, mips o32 n64,
+    gba aapcs gba. Use raw for any matching ISA/ABI pair. ISA aliases: x86 for
+    x86_64, mips_o32 for mips, arm for gba.
+  --reloc-dir64-off OFF[:WORD:BACKED_LEN][,...]
+    Adjust expected DIR64 words for relocation. Supply the original word and 1..8
+    file-backed bytes for a partial slot. At most 65536 non-overlapping slots.
+  --patch-overlay VA:OFF:ORIG_HEX:REPL_HEX
+    Compare against a patch already on the target. Replaces equal-length hex bytes
+    only in the local memory copy. Repeat in ascending VA order without overlaps
+    or DIR64 slots (4096 edits, 64 KiB total).
+  --patch-static-base ADDR  Base of ELF, PE or raw patch addresses (default: static base).
+  --expect-sha1 HEX         Check the original file digest before connecting.
+  --expect-effective-sha1 HEX  Check the digest after applying local overlays.
+  --allow-unverified    Continue after remote byte mismatches or refused reads as
+                        unverified. Local checks and transport errors still apply.
+  --timeout-ms N        Connection and I/O timeout in ms (100..60000, default 5000).
+  --max-events N        Queue 1..65536 events (default 4096; 8 MiB byte limit).
+  --on-close detach|kill  Detach by default. Kill requests termination of the target,
+                          even if attached with --allow-unverified.
+Use decimal or 0x hex for addresses, offsets, span lengths and WORD. Counts and
+BACKED_LEN are decimal. Use -h or --help to display this help.";
 
 fn parse_u64(s: &str, name: &str) -> Result<u64, String> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -55,12 +83,12 @@ fn parse_span(s: &str) -> Result<AttestSpan, String> {
     })
 }
 
-fn parse_map_span(s: &str) -> Result<AddrSpan, String> {
+fn parse_map_span(s: &str, flag: &str) -> Result<AddrSpan, String> {
     let Some((va, len)) = s.split_once(':') else {
-        return Err(format!("invalid --map-span {s:?}; expected STATIC_VA:LEN"));
+        return Err(format!("invalid {flag} {s:?}; expected STATIC_VA:LEN"));
     };
-    AddrSpan::new(parse_u64(va, "static_va")?, parse_u64(len, "len")?)
-        .map_err(|e| format!("invalid --map-span {s:?}: {e}"))
+    AddrSpan::new(parse_u64(va, "static address")?, parse_u64(len, "span length")?)
+        .map_err(|e| format!("invalid {flag} {s:?}: {e}"))
 }
 
 fn decode_hex_strict(s: &str, name: &str) -> Result<Vec<u8>, String> {
@@ -125,8 +153,8 @@ fn run() -> Result<(), String> {
             "--connect" => connect = Some(next()?),
             "--image" => image = Some(PathBuf::from(next()?)),
             "--exec-span" => spans.push(parse_span(&next()?)?),
-            "--map-span" => map_spans.push(parse_map_span(&next()?)?),
-            "--probe-span" => probe_spans.push(parse_map_span(&next()?)?),
+            "--map-span" => map_spans.push(parse_map_span(&next()?, &flag)?),
+            "--probe-span" => probe_spans.push(parse_map_span(&next()?, &flag)?),
             "--reloc-dir64-off" => {
                 for tok in next()?.split(',').filter(|s| !s.is_empty()) {
                     let mut parts = tok.split(':');
@@ -157,7 +185,7 @@ fn run() -> Result<(), String> {
                     "x86_64" | "x86" => Isa::X86_64,
                     "mips" | "mips_o32" => Isa::MipsO32,
                     "gba" | "arm" => Isa::Gba,
-                    other => return Err(format!("unsupported --isa {other:?}")),
+                    other => return Err(format!("unsupported --isa {other:?}; expected x86_64, mips or gba")),
                 };
             }
             "--abi" => {
@@ -166,7 +194,7 @@ fn run() -> Result<(), String> {
                     "win64" => AbiId::Win64,
                     "o32" => AbiId::O32,
                     "aapcs" => AbiId::Aapcs,
-                    other => return Err(format!("unsupported --abi {other:?}")),
+                    other => return Err(format!("unsupported --abi {other:?}; expected sysv, win64, o32 or aapcs")),
                 };
             }
             "--format" => {
@@ -176,7 +204,7 @@ fn run() -> Result<(), String> {
                     "n64" => BinaryFormat::N64,
                     "gba" => BinaryFormat::GbaRom,
                     "raw" => BinaryFormat::Raw,
-                    other => return Err(format!("unsupported --format {other:?}")),
+                    other => return Err(format!("unsupported --format {other:?}; expected elf, pe, n64, gba or raw")),
                 };
             }
             "--static-base" => static_base = parse_u64(&next()?, "static-base")?,
@@ -185,7 +213,7 @@ fn run() -> Result<(), String> {
             "--timeout-ms" => {
                 let parsed = next()?
                     .parse::<u64>()
-                    .map_err(|_| "--timeout-ms expects integer")?;
+                    .map_err(|_| "--timeout-ms expects a decimal number of milliseconds from 100 to 60000")?;
                 if !(100..=60_000).contains(&parsed) {
                     return Err(format!("--timeout-ms must be in 100..=60000 (got {parsed})"));
                 }
@@ -194,7 +222,7 @@ fn run() -> Result<(), String> {
             "--max-events" => {
                 let parsed = next()?
                     .parse::<usize>()
-                    .map_err(|_| "--max-events expects integer")?;
+                    .map_err(|_| "--max-events expects a decimal count from 1 to 65536")?;
                 if !(1..=65_536).contains(&parsed) {
                     return Err(format!("--max-events must be in 1..=65536 (got {parsed})"));
                 }
@@ -289,7 +317,7 @@ fn run() -> Result<(), String> {
             if !client.is_desynced() {
                 // Never send `k` before target identity verification succeeds.
                 if let Err(cerr) = client.detach_within(Duration::from_millis(500)) {
-                    return Err(format!("{err}; cleanup error: {cerr}"));
+                    return Err(format!("GDB setup failed: {err}; could not confirm detachment from {connect}: {cerr}"));
                 }
             } else {
                 client.abort_close();
@@ -327,8 +355,8 @@ fn run() -> Result<(), String> {
     match (serve_res, close_res) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e),
-        (Ok(()), Err(c)) => Err(c),
-        (Err(e), Err(c)) => Err(format!("{e}; cleanup error: {c}")),
+        (Ok(()), Err(c)) => Err(format!("GDB cleanup failed for {connect}: {c}; verify the target state before resuming")),
+        (Err(e), Err(c)) => Err(format!("IRPB session failed: {e}; GDB cleanup also failed for {connect}: {c}; verify the target state before resuming")),
     }
 }
 

@@ -619,13 +619,13 @@ fn workspace_refresh_and_premise_lifecycle_stay_honest_across_mcp_and_cli() {
     let a1 = call("workspace_premise_accept", json!({"proposal_id": "asm-mxcsr"}));
     assert!(a1.contains("semantic_rebuild required"), "{a1}");
     let a2 = call("workspace_premise_accept", json!({"proposal_id": "asm-mxcsr"}));
-    assert!(a2.contains("unchanged (0 rebuilds needed)"), "{a2}");
+    assert!(a2.contains("unchanged") && !a2.contains("semantic_rebuild required"), "{a2}");
 
     // Revoke twice: first reports rebuild required, second is an unchanged no-op.
     let rv1 = call("workspace_premise_revoke", json!({"premise": "default_mxcsr"}));
     assert!(rv1.contains("semantic_rebuild required"), "{rv1}");
     let rv2 = call("workspace_premise_revoke", json!({"premise": "default_mxcsr"}));
-    assert!(rv2.contains("unchanged (0 rebuilds needed)"), "{rv2}");
+    assert!(rv2.contains("unchanged") && !rv2.contains("semantic_rebuild required"), "{rv2}");
 
     // Publish matching provenance for the real archive; CLI plan says up_to_date,
     // while MCP refresh honestly reports "unverified" (never falsely "up_to_date").

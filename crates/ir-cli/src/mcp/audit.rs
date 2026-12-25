@@ -22,7 +22,7 @@ pub(super) fn trace_audit(arguments: Value, context: &mut ToolContext<'_, '_, '_
     struct TraceAudit { #[serde(default)] format: Format }
     let request: TraceAudit = parse(arguments)?;
     Ok(spec.with_index(active, |active| {
-        let trace = (*trace).ok_or("trace_audit requires a startup trace")?;
+        let trace = (*trace).ok_or("trace_audit requires --trace FILE alongside --index at MCP startup")?;
         *query_error = !crate::trace_audit::write(active.report_snapshot()?, trace.trace,
             request.format == Format::Json, out)?;
         Ok(())

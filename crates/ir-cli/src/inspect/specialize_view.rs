@@ -91,7 +91,7 @@ pub(crate) fn write(out: &mut impl Write, query: &Query, format: Format, context
     if discovery.is_declared(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared replacement".into());
     }
-    let f = discovery.function(&entry).ok_or_else(|| format!("root {entry:?} has no lifted body"))?;
+    let f = discovery.function(&entry).ok_or_else(|| format!("cannot specialize root {}: no lifted body; check the entry and executable code ranges", ir_analysis::Pc::from(entry)))?;
     let source = discovery.source(&entry).ok_or("lifted root has no provenance map")?;
     let bindings = query.bindings(lifter)?;
     let merged;

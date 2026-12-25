@@ -391,7 +391,7 @@ impl MgbaCore {
         _skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         Err(RuntimeError::Trace(
-            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)".into(),
+            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR). Point that variable at the mGBA CMake build directory and rebuild ir-mgba-adapter.".into(),
         ))
     }
 
@@ -403,7 +403,7 @@ impl MgbaCore {
         _skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         Err(RuntimeError::Trace(
-            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)".into(),
+            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR). Point that variable at the mGBA CMake build directory and rebuild ir-mgba-adapter.".into(),
         ))
     }
 

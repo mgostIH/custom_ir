@@ -81,7 +81,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     let mut roots = Vec::new();
     let selected = options.directional_or_specialized() && (!options.entries.is_empty() || !options.symbols.is_empty());
     let mut entries = options.entries.iter().map(|entry| {
-        let mode = entry.selector().context.map(ContextId).ok_or("an untagged raw --entry needs --thumb or --arm")?;
+        let mode = entry.selector().context.map(ContextId).ok_or("an untagged raw --entry needs --thumb or --arm, or an explicit /ctx1 (Thumb) or /ctx0 (ARM) suffix")?;
         entry_address(entry.code().address().pc, mode)
     }).collect::<Result<Vec<_>, String>>()?;
     for symbol in &options.symbols {
@@ -95,7 +95,7 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     if let Some(project)=options.project.as_ref().filter(|_| options.export_ir.is_none() && !selected) {
         for (&address,name) in &project.entries {
             if decoder.window(address).is_none() || (!project.manifest.code.is_empty() && !project.admits_code(address,1)) {
-                return Err(format!("project entry outside admitted raw ROM code: {address:?}"));
+                return Err(format!("project entry {} outside admitted raw ROM code; check the ROM mapping, project code ranges and ARM/Thumb mode", ir_analysis::Pc::from(address)));
             }
             decoder.admitted.insert(address);
             roots.push(address);
@@ -104,14 +104,14 @@ pub(super) fn run(path: &Path, options: &mut Options, out: &mut impl Write) -> R
     }
     for address in entries {
         if decoder.window(address).is_none() {
-            return Err(format!("entry {:#010x} is outside file-backed raw ROM code for the selected mode (absolute Game Pak addresses only, no cartridge header)", address.pc));
+            return Err(format!("entry {:#010x} is outside file-backed raw ROM code for the selected mode; use an absolute Game Pak address aligned for that mode from 0x080000c0 onward, or the initial ARM instruction at 0x08000000", address.pc));
         }
         if decoder.admitted.insert(address) {
             roots.push(address);
             names.insert(address, root_name(address, options.project.as_ref()));
         }
     }
-    if roots.is_empty() { return Err("raw ROM requires an explicit entry or project code entry".into()); }
+    if roots.is_empty() { return Err("raw ROM requires an explicit --entry HEX with --arm or --thumb, or a --project DIR with code entries".into()); }
     let readonly = admitted.static_dispatch();
     let mappings:Vec<_>=[ARM,THUMB].into_iter().filter(|&ctx|mode.is_none_or(|m|m==ctx)).map(|context|
         ImageMapping { guest: Address { context, pc: ROM }, file_offset: 0, len: bytes.len() as u64 }).collect();

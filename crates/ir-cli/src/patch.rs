@@ -16,19 +16,49 @@ use serde_json::json;
 
 use crate::{format::TextFormat, image_bytes::Image};
 
-pub(crate) const USAGE: &str = "\
-Usage: custom-ir patch init (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] [--name NAME]
-       custom-ir patch add (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --addr HEX --original HEX --replacement HEX [--label TEXT]
-       custom-ir patch remove (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --addr HEX
-       custom-ir patch list --workspace DIR [--format text|json]  (scans <DIR>/patches/*.json)
-       custom-ir patch show (--file PATCH.json | --workspace DIR --name NAME) [--format text|json]
-       custom-ir patch verify (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] [--format text|json]
-       custom-ir patch export (--file PATCH.json | --workspace DIR --name NAME) <IMAGE> [--base HEX] --out NEW_BINARY
+pub(crate) const USAGE: &str = r#"Usage: custom-ir patch init (--file FILE [--name NAME] | --workspace DIR --name NAME) IMAGE
+       custom-ir patch add SET IMAGE --addr ADDR --original HEX --replacement HEX [--label TEXT]
+       custom-ir patch remove SET IMAGE --addr ADDR
+       custom-ir patch list --workspace DIR [--format text|json]
+       custom-ir patch show SET [--format text|json]
+       custom-ir patch verify SET IMAGE [--format text|json]
+       custom-ir patch export SET IMAGE --out NEW_FILE
 
-<IMAGE> is one of: --elf PATH | --pe PATH | --n64 PATH | --rom PATH | --real [DIR] [--checkout DIR].
-Patches are canonical fixed-length ImageRevision overlays (format [patch_set] version = 1),
-strictly separate from presentation-only Overlay v2. Original binaries are never modified;
-export writes only to a new non-existing user-chosen --out path.";
+Record fixed-length byte changes without editing the input binary.
+Example: custom-ir patch init --file edits.json --elf app.elf
+
+SET    --file FILE or --workspace DIR --name NAME for DIR/patches/NAME.json.
+       With --file, init can store a name without changing the path. Use 1 to 64
+       ASCII letters, digits, dots, underscores or hyphens. No leading/trailing
+       dot, double dot or reserved name such as base.
+IMAGE  --elf PATH [--base ADDR] | --pe PATH [--base ADDR] | --n64 ROM |
+       --rom GBA_ROM | --real [GBA_ROM|DIR] | --real --checkout DIR
+       --real DIR reads a matched GBA ELF and ROM; omit DIR for the configured
+       checkout. --base sets the load address (PIE default 0x555555554000,
+       PE default preferred base). ELF and PE files: up to 512 MiB.
+       Use the same image and placement each time.
+
+init    Create a new empty patch set. The file is a JSON object with
+        "format_version": 1, base_sha1, target, static_base, revision_id,
+        edits and optional name at the top level, not under a patch_set key.
+        Each edit has addr, original_hex, replacement_hex and optional label.
+        File limit: 2 MiB. Choose an unused --file path or workspace name.
+add     Check --original against the base image and update the set in place.
+        --addr is a guest virtual address, not a file offset. ADDR is decimal
+        unless prefixed with 0x. Supply different, equal-length strings of hex
+        byte pairs without spaces. --label adds a note (256 bytes, no controls).
+        Up to 4096 disjoint edits and 64 KiB changed bytes per set.
+remove  Update the set in place, deleting the edit starting at --addr.
+list    Scan patches/*.json and report skipped files (256 sets, 1024 entries).
+show    Print the stored set without loading an image.
+verify  Check identity, placement and original bytes in memory, not behavioral
+        equivalence. JSON also lists up to 64 affected function names.
+export  Write a new, private, non-executable --out file in an existing directory.
+        ELF/PE edits need contiguous, unambiguous file backing. N64 output
+        uses normalized z64 byte order.
+
+Reports default to text. Patch storage and export require Linux x86 or x86-64.
+Use a separate patch file, not a presentation overlay."#;
 
 pub(crate) struct PatchMeta {
     pub base_sha1: String,
@@ -271,7 +301,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 format = match take_val()?.as_str() {
                     "text" => TextFormat::Text,
                     "json" => TextFormat::Json,
-                    other => return Err(format!("unknown format {other:?}; expected text or json")),
+                    other => return Err(format!("unknown --format {other:?}; expected text or json")),
                 };
             }
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
@@ -298,7 +328,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 patches::validate_patch_name(n)?;
                 Ok(ws.join(patches::PATCHES_DIR).join(format!("{n}.json")))
             }
-            (Some(_), Some(_), _) => Err(format!("patch {cmd}: pass --file or --workspace/--name, not both")),
+            (Some(_), Some(_), _) => Err(format!("patch {cmd}: use either --file FILE or --workspace DIR --name NAME, not both")),
             _ => Err(format!("patch {cmd} requires --file PATCH.json or --workspace DIR --name NAME")),
         }
     };
@@ -307,7 +337,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "init" => {
             let patch_path = resolve_patch_path("init")?;
             if patch_path.file_name().and_then(|n| n.to_str()) == Some(patches::PATCH_LOCK_FILE) {
-                return Err(format!("refusing reserved lock filename {}", patches::PATCH_LOCK_FILE));
+                return Err(format!("patch init: {} is reserved for locking; choose a different --file path", patches::PATCH_LOCK_FILE));
             }
             if let Some(n) = &name {
                 patches::validate_patch_name(n)?;
@@ -316,7 +346,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&raw.source_file), std::fs::canonicalize(&patch_path))
                 && a == b
             {
-                return Err("refusing to overwrite the original input binary".into());
+                return Err(format!("patch init: refusing to overwrite the original input binary {}; choose a new patch path", raw.source_file.display()));
             }
             let ps = PatchSetFile::new_empty(name.clone(), &raw.image);
             let written_path = if let (None, Some(ws), Some(n)) = (&file, &workspace, &name) {
@@ -382,7 +412,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     .cloned()
                     .collect();
                 if kept.len() == rev.patches().edits().len() {
-                    return Err(format!("no patch edit at address {addr:#x}"));
+                    return Err(format!("{}: no patch edit starts at {addr:#x}; use patch show to find the start address", patch_path.display()));
                 }
                 let next_set = PatchSet::from_edits(kept).map_err(|e| e.to_string())?;
                 let next_rev = raw.image.with_patch_set(next_set).map_err(|e| e.to_string())?;
@@ -496,7 +526,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&raw.source_file), std::fs::canonicalize(&dst))
                 && a == b
             {
-                return Err("refusing to overwrite the original input binary".into());
+                return Err(format!("patch export: refusing to overwrite the original input binary {}; choose a new --out path", raw.source_file.display()));
             }
             let parsed = read_patch_file(&patch_path)?;
             let rev = parsed.bind_and_apply(&raw.image)?;

@@ -189,8 +189,8 @@ impl<'a> Identity<'a> {
 
     pub fn trace(self, path: &Path, supplied: Option<u64>) -> Result<Trace, String> {
         let base = match (self.trace_base(), supplied) {
-            (Some(expected), Some(base)) if base != expected => return Err(format!("--base {base:#x} disagrees with index image base {expected:#x}")),
-            (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply --base")?,
+            (Some(expected), Some(base)) if base != expected => return Err(format!("trace base {base:#x} disagrees with index image base {expected:#x}; omit the explicit trace base")),
+            (inferred, supplied) => supplied.or(inferred).ok_or("index image base unavailable; supply the static base with --trace-base for query, why or mcp, or --base for trace-audit")?,
         };
         Trace::load(path, self.sha1, base)?.bind_isa(self.isa)
     }

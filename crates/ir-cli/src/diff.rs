@@ -20,27 +20,32 @@ use serde::Serialize;
 pub(super) const USAGE: &str = "\
 Usage: custom-ir diff A.index B.index [--format text|json] [--summary [--top N]]
 
-Compare two index snapshots of the same ISA, without lifting or loading a ROM.
-In the same image, match functions by entry (including context). Otherwise, match
-unique symbol names first; use exact entries for remaining equal names or when
-at least one label is synthetic. No fuzzy matching of relocated stripped code.
-Compare touch geometry rather than witness PCs, normalizing shared object names
-across images. Indirect sites pair by position relative to the function, then by
-kind only when unique among remaining sites, comparing targets, provenance
-conditions and dispatch slots. Indexed targets use function matches;
-other targets keep their raw PCs. Effect flags and local unknown memory causes
-compare per row. Proved return values compare per register, with the link mode
-they are conditional on; return
-origins compare per register as the set of places. Known-caller argument evidence
-compares per register: its constants and origin bases are named like touches, its
-bounds are the raw values of each image. Rendered structural type signatures
-(input_types, output_types, shapes) are totaled across matched rows without
-counting toward changed_functions. Deltas are structural evidence, not
-equivalence.
-  --summary   Totals only: per flag the rows that have it in each snapshot and the
-              matched rows that gained or lost it, per kind of fact the changed rows
-              and items, the via_call witness totals, and the most changed functions
-  --top N     Functions listed by --summary (default 10; 0 lists none)";
+Show what changed from A to B in two index snapshots for the same instruction
+set. No guest image is needed. Differences do not imply a change in behavior,
+and an empty diff does not prove equivalence.
+Example: custom-ir diff before.index after.index --summary --top 5
+
+  --format text|json  Write text (default) or JSON to stdout.
+  --summary           Replace per-function details with totals for flags, facts
+                      and via_call witnesses, plus the most changed functions.
+  --top N             With --summary, list N functions ranked by flags, facts,
+                      touches and sites gained or lost (default 10; 0 hides the list).
+
+Matching:
+  Same image hash: match entry PC and context. Across images, match unique
+  symbol names first, then identical entries if names agree or either side
+  lacks a real symbol. There is no fuzzy match for relocated stripped code.
+  Pair indirect sites by unique relative position or block, then by kind
+  if unique among remaining sites. Compare targets using matched functions
+  where possible, otherwise raw PCs. Missing inventories are not empty sets.
+
+Reading the report:
+  Compare access locations, widths, strides and bounds, not witness PCs.
+  Across images, shared object names identify bases for accesses, return
+  origins and caller arguments. Argument bounds remain raw values.
+  Return facts include link-mode conditions. Changes in input types, output
+  types and shapes are counted separately for successfully analyzed pairs;
+  type changes alone do not count toward changed_functions.";
 
 pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> {
     let (mut paths, mut format, mut summary, mut top) = (Vec::new(), "text", false, None);
@@ -50,16 +55,16 @@ pub(super) fn run(args: &[OsString], mut out: impl Write) -> Result<(), String> 
             Some("--format") => format = match rest.next().and_then(|value| value.to_str()) {
                 Some("text") => "text",
                 Some("json") => "json",
-                other => return Err(format!("expected --format text or json, got {other:?}")),
+                _ => return Err("--format requires text or json".into()),
             },
             Some("--summary") => summary = true,
             Some("--top") => top = Some(rest.next().and_then(|value| value.to_str()?.parse::<usize>().ok())
-                .ok_or("--top requires a count")?),
-            _ if arg.as_encoded_bytes().starts_with(b"-") => return Err(USAGE.into()),
+                .ok_or("--top requires a nonnegative decimal count; use 0 for totals only")?),
+            _ if arg.as_encoded_bytes().starts_with(b"-") => return Err(format!("unknown diff option {arg:?}; try custom-ir help diff")),
             _ => paths.push(arg),
         }
     }
-    let [a, b] = paths.as_slice() else { return Err(USAGE.into()) };
+    let [a, b] = paths.as_slice() else { return Err(format!("expected two index paths (before, after), got {}\n{USAGE}", paths.len())) };
     if top.is_some() && !summary {
         return Err("--top requires --summary".into());
     }
@@ -828,7 +833,7 @@ struct Diff<'a> {
 
 fn compare<'a>(before: &'a Index, after: &'a Index) -> Result<Diff<'a>, String> {
     if before.header.semantic_contract.isa != after.header.semantic_contract.isa {
-        return Err(format!("index ISA mismatch: {:?} vs {:?}", before.header.semantic_contract.isa, after.header.semantic_contract.isa));
+        return Err(format!("index ISA mismatch: {:?} vs {:?}; compare snapshots for the same instruction set", before.header.semantic_contract.isa, after.header.semantic_contract.isa));
     }
     let same_image = before.header.semantic_contract.sha1.eq_ignore_ascii_case(&after.header.semantic_contract.sha1);
     let mut left = Side { entries: before.functions.iter().map(|f| (f.entry, f)).collect(),

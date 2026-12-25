@@ -8,10 +8,25 @@ use serde_json::{Value, json};
 
 use crate::{format::TextFormat, overlay::argument};
 
-pub(super) const USAGE: &str = "Usage: custom-ir trace-diff --include TRACE... [--exclude TRACE...] [--index INDEX] [--min-hits N] [--format text|json]\n\
-Sum per-capture hits across includes, then remove any key observed in any exclude. N defaults to 1.\n\
-Code and module vptrs use static coordinates with an index, RVAs otherwise. Raw addresses never move.\n\
-Only witnessed entries (calls, owners, snapshots or observed indexed entry PCs) count as functions; hit records identify block PCs.";
+pub(super) const USAGE: &str = "\
+Find observations present in one set of captures but absent from another.
+Usage: custom-ir trace-diff --include TRACE... [--exclude TRACE...] [--index INDEX]
+                          [--min-hits N] [--format text|json]
+Example: custom-ir trace-diff --include failing.json --exclude passing.json
+
+  --include TRACE...  Sum hits by key across these ir-trace v2 files. Required; repeatable.
+  --exclude TRACE...  Drop a key if any of these files contains it, even once. Repeatable.
+  --min-hits N        Keep included totals of at least N (positive, default 1).
+  --index INDEX       Add static facts for matching functions and use indexed addresses
+                      for code and module vptrs. Otherwise use image-relative offsets.
+                      Raw memory and receiver addresses never move.
+  --format text|json  Print grouped results as text (default) or JSON.
+
+Compares functions, block PCs, indirect edges, call samples, receiver samples and
+memory ranges. Calls, owners, snapshots or observed indexed entries identify functions;
+a hit alone identifies a block PC. A truncated capture cannot establish absence.
+Use one image and architecture. Limits: 64 files, 16 MiB each, 64 MiB total,
+65536 result items including static details, and 4 MiB of output.";
 
 const MAX_TRACES: usize = 64;
 const MAX_INPUT_BYTES: usize = 64 << 20;
@@ -21,7 +36,7 @@ const MAX_RESULT: usize = 1 << 16;
 const MAX_OUTPUT: usize = 4 << 20;
 
 fn charge(left: &mut usize, work: usize, what: &str) -> Result<(), String> {
-    *left = left.checked_sub(work).ok_or_else(|| format!("trace-diff aggregate {what} budget exceeded"))?;
+    *left = left.checked_sub(work).ok_or_else(|| format!("trace-diff aggregate {what} budget exceeded; use fewer observations or omit the index if static details are not needed"))?;
     Ok(())
 }
 
@@ -62,7 +77,7 @@ impl Inline {
 
 fn validate(include: usize, exclude: usize, min_hits: u64) -> Result<(), String> {
     if include == 0 { return Err("trace-diff requires at least one --include".into()); }
-    if include + exclude > MAX_TRACES { return Err(format!("expected at most {MAX_TRACES} traces")); }
+    if include + exclude > MAX_TRACES { return Err(format!("trace-diff accepts at most {MAX_TRACES} traces total; got {include} included and {exclude} excluded")); }
     if min_hits == 0 { return Err("--min-hits must be positive".into()); }
     Ok(())
 }
@@ -79,7 +94,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 while let Some(path) = args.next_if(|s| !s.starts_with('-')) { paths.push(path); }
             }
             "--index" if index.is_none() => index = Some(argument(&flag, &mut args)?),
-            "--min-hits" if min.is_none() => min = Some(argument(&flag, &mut args)?.parse().map_err(|_| "invalid --min-hits")?),
+            "--min-hits" if min.is_none() => min = Some(argument(&flag, &mut args)?.parse().map_err(|_| "--min-hits expects a positive integer")?),
             "--format" if format.is_none() => format = Some(match argument(&flag, &mut args)?.as_str() {
                 "text" => TextFormat::Text, "json" => TextFormat::Json, _ => return Err("--format expects text or json".into()),
             }),
@@ -384,7 +399,7 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
         let trace = parse(&text, index)?;
         if let Some((sha, arch)) = &identity {
             trace.check_image(sha)?;
-            if trace.architecture() != *arch { return Err("trace architecture mismatch".into()); }
+            if trace.architecture() != *arch { return Err("trace architecture mismatch; use captures with the same arch field or supply a matching index to bind missing architecture information".into()); }
         } else { identity = Some((trace.image_sha1.clone(), trace.architecture())); }
         truncated |= trace.truncated;
         let observed = Inventory::observe(&trace, &catalog, &mut keys)?;
@@ -433,7 +448,7 @@ impl Write for Output {
 fn parse(text: &str, index: Option<&Index>) -> Result<Trace, String> {
     let trace = if let Some(index) = index {
         let c = &index.header.semantic_contract;
-        let base = crate::trace_audit::index_base(&index.header).ok_or("index image base unavailable")?;
+        let base = crate::trace_audit::index_base(&index.header).ok_or("index image base unavailable; omit the index to compare image-relative offsets")?;
         Trace::parse(text, &c.sha1, base)?.bind_isa(&c.isa)?
     } else { Trace::parse_rvas(text)? };
     if trace.trace_version != ir_index::trace::VERSION { return Err("trace-diff requires ir-trace v2".into()); }

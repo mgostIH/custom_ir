@@ -14,14 +14,40 @@ use crate::{
 };
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir export-lean ((--elf|--pe|--n64) PATH | --real [PATH]) (--symbol NAME | --entry 0xPC[/ctxN])
-           [--name IDENT] [--view canonical|clean] [--mem2reg] [--patch FILE.json] [--base HEX]
-           [--right-elf|--right-pe|--right-n64 PATH | --right-real [PATH]] [--right-symbol NAME | --right-entry 0xPC[/ctxN]] [--right-name IDENT] [--right-patch FILE.json] [--right-base HEX]
-           [--assume-default-mxcsr] [--with-semantics] [--out FILE.lean]
+Export one or two lifted functions as Lean 4 definitions in namespace CustomIR.
+Usage: custom-ir export-lean IMAGE (--symbol NAME | --entry 0xPC[/ctxN]) [OPTIONS]
+Example: custom-ir export-lean --elf app.elf --symbol main --with-semantics --out Main.lean
 
-Emit verified Lean 4 source for one or two lifted guest functions.
-With --with-semantics, appends CustomIR.runFunction / CustomIR.runSegment so the file is self-contained.
-Output to --out uses safe atomic publication; without --out, prints Lean 4 source to stdout.";
+The IR verifier checks the functions. This command does not run Lean, prove the
+lift correct or compare the definitions. To check the example file, run lean Main.lean.
+
+Inputs:
+  --elf FILE | --pe FILE | --n64 PATH | --real [DIR]
+      Choose an x86-64 executable, N64 ROM or matched GBA ELF/ROM directory.
+      Use --entry for N64. --real defaults to the configured checkout; --checkout DIR
+      also selects the GBA directory. /ctxN specifies instruction mode.
+  --base HEX           Set the ELF/PE load address.
+  --patch FILE.json    Apply a patch in memory before lifting.
+  --right-symbol NAME | --right-entry 0xPC[/ctxN]
+      Add a second function from the same image, including any patch. To use
+      another image, supply --right-elf FILE, --right-pe FILE, --right-n64 PATH
+      or --right-real [DIR]. Set --right-base HEX or --right-patch FILE.json
+      on that image independently.
+
+Output and assumptions (both functions):
+  --name IDENT         Definition name (default exportedFunction, or leftFunction
+                       with a second function). --right-name IDENT defaults to
+                       rightFunction. Use distinct ASCII identifiers, not keywords
+                       or CustomIR names: letters, digits and _, no leading digit.
+  --view canonical|clean  Keep canonical IR (default) or simplify it before export.
+  --mem2reg            Force clean view and promote eligible stack slots under
+                       the assumption that ABI stack locals are private.
+  --assume-default-mxcsr  x86-64 only: assume masked SSE exceptions, DAZ/FTZ off
+                       and reserved bits clear. Rounding and flags can vary.
+  --with-semantics     Append the Lean interpreter, including runFunction and
+                       runSegment. By default emit only syntax types and definitions.
+  --out FILE.lean      Atomically replace or create this file instead of printing
+                       source to stdout. Choose a path distinct from all inputs.";
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,8 +100,8 @@ fn lift_one(
             let site = ir_index::GuestSite::resolve(bound.abi(), sel)?;
             BoundRoot::Explicit(ElfRoot::Entry(site))
         }
-        (None, None) => return Err("export-lean requires --symbol NAME or --entry 0xPC".into()),
-        (Some(_), Some(_)) => return Err("pass either symbol or entry, not both".into()),
+        (None, None) => return Err("each exported function needs a symbol or entry; for a second function use --right-symbol NAME or --right-entry 0xPC".into()),
+        (Some(_), Some(_)) => return Err("select each function by symbol or entry, not both".into()),
     };
     let effective_view = if opts.mem2reg {
         LeanView::Clean
@@ -337,7 +363,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 })
             })?
         } else if right_patch.is_some() && right_patch != left_patch {
-            return Err("--right-patch with a different patch than --patch requires specifying --right-elf/--right-pe".into());
+            return Err("to use a different --right-patch, specify its image with --right-elf, --right-pe, --right-n64 or --right-real".into());
         } else {
             crate::guest::with_bound(&left_img, None, None, |left_bound| {
                 render_bound(left_bound, &left_side, Some((left_bound, &right_side)), opts)

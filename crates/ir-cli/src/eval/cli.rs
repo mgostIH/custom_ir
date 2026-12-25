@@ -3,41 +3,89 @@ use super::*;
 use std::path::Path;
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] [--index INDEX]
-    (--entry TARGET | --symbol TARGET) [--reg NAME=VALUE]... [--mem ADDR=HEX]...
-    [--buf NAME=SIZE | --buf-hex NAME=HEX]...
-    [--stop-at PC] [--inspect-mem REG[:LEN]]... [--smt-concretize REG]
-    [--alloc TARGET [--free TARGET]] [common options]
-  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) --seed FILE [--base HEX] [--entry ADDR]
-    [--max-steps N] [--format text|json]   replay a check witness up to its precise L1 target
-  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX|auto] [--index INDEX]
-    --snapshot FILE --snapshot-id ID [--entry TARGET] [--reg NAME=VALUE]... [--max-steps N]
-  or: custom-ir eval ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] --index INDEX
-    --eval-call-sites TARGET [--force] [--max-total-steps N] [--max-sites N] [common options]
-  or: custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64]
-    [--arg NAME=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
-    [--inspect-mem REG[:LEN]]... [--max-steps N] [--format text|json]
-  or: custom-ir eval --ir FILE.ir ((--pe|--elf|--n64) PATH | --real [PATH]) [--base HEX] --entry TARGET
-    [--input ID=VALUE]... [--reg NAME=VALUE]... [--buf NAME=SIZE | --buf-hex NAME=HEX]...
-    [--inspect-mem REG[:LEN]]... [--assume-default-mxcsr] [--include-initial-data]
-    [--max-steps N] [--format text|json]
-    Replay machine L1 with image mappings, stack, call-site provenance and explicit root read_input values.
-    Status checks apply to reads present in L1, not dead reads removed before export.
+Usage: custom-ir eval IMAGE --entry TARGET [--index INDEX] [--reg REG=VALUE]...
+           [--mem ADDR=HEX]... [buffers] [observe] [image options]
+           [--alloc TARGET [--free TARGET]] [--smt-concretize REG]
+           [--patch FILE | --write-overlay PATH]
+       custom-ir eval IMAGE --index INDEX --eval-call-sites TARGET [--force]
+           [--max-sites N] [--max-total-steps N] [image options] [--write-overlay PATH]
+       custom-ir eval IMAGE --snapshot TRACE --snapshot-id ID [--entry TARGET]
+           [--index INDEX] [--reg REG=VALUE]... [observe] [--assume-default-mxcsr]
+           [--write-overlay PATH]
+       custom-ir eval IMAGE --seed FILE [--entry PC]
+       custom-ir eval --ir FILE.ir [--abi o32|aapcs|sysv|win64] [--arg NAME=VALUE]...
+           [--reg REG=VALUE]... [buffers] [--inspect-mem REG[:LEN]]...
+       custom-ir eval --ir FILE.ir IMAGE --entry TARGET [--input ID=VALUE]...
+           [--reg REG=VALUE]... [buffers] [--inspect-mem REG[:LEN]]... [image options]
 
---real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
-For standalone IR, use name, %name or %N for SSA names or IDs, and N or pN for positions.
-Positions take precedence over bare SSA names. Registers use numeric IDs (N or rN), or
-architectural names with --abi. Only scratch buffers are mapped; they bind registers, not SSA parameters.
+Run a guest function or L1 IR in a sandbox. Check the verdict, not just the
+exit code: a trap, missing mapping or step limit can be a reported result.
+Example: custom-ir eval --elf app.elf --entry add_one --reg rdi=5 --format json
 
-Common machine options (without --ir): --max-steps N --assume-default-mxcsr --include-initial-data --format text|json --write-overlay PATH
-Default: 100000 IR steps/run, 2000000 steps/batch, at most 256 sites. Buffers: 64 KiB each.
-Only immutable image data is mapped by default. Initial writable data and allocation are opt-in.
---symbol is an alias for --entry. --mem maps writable bytes at a hexadecimal guest address
-(single machine runs only, up to 256 disjoint regions, 1 MiB total). Gaps remain unmapped.
---write-overlay saves observed bytes and decoded text from successful runs as presentation-only site notes.
-With --snapshot, omit --base or use --base auto to load PIE/relocatable PE at the recorded module_base.
-An explicit base and any supplied index must agree with the snapshot.
-A raw cartridge PC uses the ARM/Thumb pointer convention (set bit zero for Thumb).";
+All modes:
+  --format text|json  Print the result to stdout (default: text).
+  --max-steps N       Budget per run: 1 to 1000000 IR steps (default 100000).
+                      Supplied IR charges extra for wide or multi-value operations.
+
+Image and entry:
+  IMAGE is --elf FILE | --pe FILE | --n64 ROM | --real [ROM|DIR] | --real --checkout DIR.
+  --real reads a GBA ROM or matched ELF/ROM directory (default: configured checkout).
+  --base HEX places a PIE or PE (default: 0x555555554000 or PE preferred base,
+  except when replaying a snapshot or seed).
+  TARGET is a symbol or hex PC[/ctxN]. --symbol is an alias for --entry.
+  On a raw GBA ROM, set bit 0 for Thumb. --index adds names from a matching index.
+  --patch FILE applies a JSON patch set in memory for one guest entry.
+  Omit --index: the file is still opened but index lookups are disabled.
+
+Inputs and observations (where shown above):
+  --reg REG=VALUE sets a register (up to 64). Use full architectural names on
+  images; SP, PC and link registers are reserved. Values for --reg, --arg and
+  --input are unsigned decimal, 0x hex or 0b binary and must fit the width.
+  --mem ADDR=HEX maps writable bytes at a hex guest address (up to 256 disjoint
+  regions, 1 MiB total). Gaps stay unmapped. Do not overlap code or other mappings.
+  buffers: repeat --buf REG=SIZE for zeroed bytes or --buf-hex REG=HEX for
+  initial bytes. Bind the pointer to a register (integer argument on images),
+  not an SSA parameter. Up to 8 buffers, 1 to 65536 bytes each. SIZE is decimal.
+  HEX byte strings use pairs without spaces or 0x.
+  observe: --stop-at PC stops before the instruction when its boundary is known.
+  Repeat --inspect-mem REG[:LEN] up to 8 times to read through final pointers
+  (default 64 bytes, range 1 to 4096). Buffer previews show up to 4096 bytes.
+  --write-overlay PATH creates or updates an overlay with at most one nonempty
+  memory or buffer preview per return or requested stop. It records a site note
+  with text when decodable. Existing values win. These are not proof premises.
+
+Image options and single-entry models:
+  An ordinary run starts with immutable image data and a private 64 KiB stack.
+  --include-initial-data adds a private copy of writable ELF/PE data or maps
+  the N64 boot payload read-only. The mapping limit is 128 MiB.
+  --assume-default-mxcsr supplies default x86 floating-point controls unless
+  explicitly set with --reg.
+  --alloc TARGET models calls with a private 1 MiB heap. --free TARGET models
+  a successful return without reclaiming storage. Both are off by default.
+  --smt-concretize REG asks whether the observed register value is unique
+  under the supplied inputs and limits. Unknown is not a proof.
+
+Batch and replay:
+  --eval-call-sites runs the target with arguments recovered at indexed calls.
+  --force bypasses only target eligibility checks, not argument or sandbox checks.
+  --max-sites N selects the first N sites in caller/PC order (1 to 256, default 256).
+  --max-total-steps N caps the batch (1 to 10000000, default 2000000).
+  --snapshot and --snapshot-id replay captured registers, memory and return
+  boundary. --reg overrides captured values. Omit --base or use --base auto on
+  relocatable images to use the recorded module base. Any index, explicit base
+  or entry must match. No synthetic buffers or initial data.
+  --seed replays a check witness to its L1 target using the recorded placement
+  and state. Optional --entry checks a PC, not a symbol. No state overrides.
+
+IR:
+  Standalone --ir reads one function (16 MiB), with scratch buffers only and
+  no external callees. Bind each parameter once with --arg (up to 64). Use
+  zero-based N or pN, %N, %name or name; positions take priority over bare names.
+  Registers use N or rN; --abi also enables architectural names. Up to 64
+  combined register and buffer bindings.
+  With IMAGE and --entry, supply machine L1 (256 KiB) without SSA parameters
+  or returns. Preserve call-site metadata. --input binds decimal root read_input
+  IDs (up to 64). The sandbox runs the supplied IR, not a fresh lift of the entry.";
 
 #[derive(Default)]
 struct CliArgs {
@@ -128,12 +176,12 @@ impl CliArgs {
                     )
                 })
             {
-                return Err("image-backed --ir requires ordinary single-entry replay options".into());
+                return Err("image-backed --ir accepts --entry, a numeric --base, --reg, --input, buffers, --inspect-mem, --include-initial-data, --assume-default-mxcsr, --max-steps and --format; omit other options".into());
             }
             let image = self.image.load()?.ok_or("image-backed --ir requires a guest image")?;
             let data =
-                ir_core::io::read_file(path, crate::standalone::MAX_INLINE_IR_BYTES).map_err(|e| e.to_string())?;
-            let text = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
+                ir_core::io::read_file(path, crate::standalone::MAX_INLINE_IR_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = std::str::from_utf8(&data).map_err(|e| format!("{}: invalid UTF-8 IR: {e}", path.display()))?;
             return standalone_eval::image_eval(&image, text, self.inputs, self.single);
         }
         if !self.inputs.is_empty() {
@@ -142,7 +190,7 @@ impl CliArgs {
         if self.image.is_set()
             || self.seen.iter().any(|flag| !matches!(flag.as_str(), "--ir" | "--abi" | "--max-steps" | "--format"))
         {
-            return Err("--ir cannot be combined with guest image or execution options".into());
+            return Err("standalone --ir cannot be combined with image or machine-only options; to replay machine IR, supply both an image and --entry".into());
         }
         let abi = self.abi.as_deref().map(standalone_eval::parse_abi).transpose()?;
         let input = crate::standalone::load(path)?;
@@ -226,7 +274,7 @@ impl CliArgs {
         let open_index = || self.index.as_deref().map(WorkspaceSession::open).transpose();
         if let Some(patch_path) = self.patch_file.take() {
             if self.overlay.is_some() {
-                return Err("--patch cannot be combined with --write-overlay (Overlay v2 stays bound to BaseImage)".into());
+                return Err("--patch cannot be combined with --write-overlay; omit --write-overlay to keep patched observations out of the base image's notes".into());
             }
             let MachineRun::Single(single) = request else {
                 return Err("--patch in eval supports single-function evaluation only (not --eval-call-sites or --snapshot)".into());
@@ -277,17 +325,18 @@ impl CliArgs {
                     None,
                     ir_workbench::workspace::tx::ConflictPolicy::Merge,
                     &ops,
-                )?;
+                )
+                .map_err(|e| format!("evaluation finished, but --write-overlay {path:?} failed: {e}"))?;
                 if !res.preview.conflicts.is_empty() {
                     eprintln!(
-                        "warning: eval --write-overlay skipped {} conflicting site note(s): {}",
+                        "warning: eval --write-overlay kept {} conflicting field(s) in {path:?}: {}",
                         res.preview.conflicts.len(),
                         res.preview.conflicts.join("; ")
                     );
                 }
             } else {
                 eprintln!(
-                    "warning: eval --write-overlay wrote no site notes (no inspected bytes or decoded output recorded)"
+                    "warning: eval --write-overlay wrote no site notes to {path:?}; a return or requested stop with a nonempty memory or buffer preview is required"
                 );
             }
         }

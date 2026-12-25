@@ -169,7 +169,7 @@ fn wait(pid: libc::pid_t, options: i32) -> io::Result<(libc::pid_t, i32)> {
 impl Tracee {
     pub fn launch(cancelled: Arc<AtomicBool>) -> io::Result<(Self, ProtocolInput, ProtocolOutput)> {
         let mut args = env::args_os().skip(1);
-        let path = args.next().ok_or_else(|| io::Error::other("usage: ir-linux-adapter ELF [ARG ...]"))?;
+        let path = args.next().ok_or_else(|| io::Error::other("missing executable path; usage: ir-linux-adapter ELF [ARG ...]"))?;
         let (signals, old) = signal_fd()?;
         let input = ProtocolInput {
             stdin: BufReader::new(File::from(io::stdin().as_fd().try_clone_to_owned()?)),
@@ -207,7 +207,7 @@ impl Tracee {
         let mut child = Self { pid, reaped: false, spawned_tids: Vec::new(), signals, cancelled };
         let status = child.wait(false)?;
         if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
-            return Err(io::Error::other("missing initial exec stop"));
+            return Err(io::Error::other("could not start tracing: the child did not stop at exec as expected"));
         }
         let options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK
             | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACEEXIT;

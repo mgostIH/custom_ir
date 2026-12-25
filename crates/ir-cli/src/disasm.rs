@@ -25,15 +25,38 @@ pub(crate) fn resolve_disasm_symbol(image: &AdmittedImage, symbol: &str) -> Resu
 }
 
 pub(crate) const USAGE: &str = "\
-Usage: custom-ir disasm ((--pe|--elf|--n64) PATH | --real [PATH]) (--address 0xPC[/ctxN] | --symbol NAME)
-    [--before N] [--after N] [--max-bytes N] [--include-l0] [--patch FILE.json]
-    [--base HEX] [--format text|json]
+Show instructions and their machine bytes around a guest program counter (PC).
+Usage: custom-ir disasm IMAGE (--address HEX[/ctxN] | --symbol NAME)
+       [--before N] [--after N] [--max-bytes N] [--include-l0]
+       [--base HEX] [--patch FILE] [--format text|json]
+Example: custom-ir disasm --elf crates/ir-cli/tests/fixtures/link/host.elf --symbol host_fill
 
-Disassemble concrete mapped executable bytes around an address without creating new crates.
-On x86-64, backward context anchors strictly at a containing function start (ELF symbols /
-PE .pdata / admitted scopes); if unanchored, decoding starts strictly at --address with an
-explicit warning instead of guessing backward on variable-length instructions.
-Synthetic dispatch bindings and unmapped/unavailable bytes are never rendered as machine bytes.";
+Choose one IMAGE
+  --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.
+  --base HEX               Set a 4 KiB-aligned load address for position-independent ELF
+                           (default 0x555555554000) or PE (default preferred base).
+                           Moving PE requires DIR64 relocations.
+  --real [PATH]            GBA ROM at 0x08000000 or a matched cartridge ELF/ROM directory.
+                           Omit PATH for the configured checkout or use --real --checkout DIR.
+  --n64 PATH               Decode the normalized boot payload and mark MIPS delay slots.
+
+  --address HEX[/ctxN]     Loaded guest PC, not a file offset. Alias: --addr.
+                           GBA defaults to Thumb (/ctx1, even PC). For ARM use /ctx0 and
+                           a 4-byte-aligned PC. N64 uses a 4-byte-aligned PC; omit /ctxN.
+  --symbol NAME            Start at an ELF function or PE code export. Use --address
+                           for GBA, N64 or ambiguous matches.
+  --before N               Up to N earlier instructions (default 5, range 0 to 128).
+  --after N                Up to N later instructions (default 12, range 0 to 256).
+  --max-bytes N            Total machine bytes to display (default 512, range 1 to 4096).
+                           The target instruction gets priority if it fits.
+  --include-l0             Also show low-level IR operations or lift errors per instruction.
+  --patch FILE             Apply a matching patch_set v1 JSON in memory without editing the image.
+  --format text|json       Print a listing (default) or one JSON object.
+  -h, --help               Show this help.
+
+On x86-64, earlier instructions require a known function start and a verified path of
+instruction boundaries to the PC (up to 65536 instructions). Otherwise decoding starts
+at the requested PC with a warning. Synthetic import slots are not machine bytes.";
 
 #[derive(Clone, Debug)]
 pub(crate) struct DisasmRequest {
@@ -168,7 +191,7 @@ fn resolve_symbol_address(image: &AdmittedImage, symbol: &str) -> Result<PcSelec
         ImageBytes::Elf(elf) => crate::inspect::executable::elf_symbol(elf, symbol)?,
         ImageBytes::Pe(pe) => crate::inspect::executable::pe_symbol(pe, symbol)?,
         ImageBytes::N64(_) | ImageBytes::Gba { .. } => {
-            return Err("--symbol requires an ELF or PE image; use --address 0xPC".into());
+            return Err("--symbol requires an x86-64 ELF or PE image; for GBA or N64 use --address HEX[/ctxN]".into());
         }
     };
     Ok(PcSelector {
@@ -215,13 +238,13 @@ fn format_l0_ops(lifter: &dyn Lifter, window: Window<'_>) -> Vec<String> {
 
 pub(crate) fn disasm_around(image: &AdmittedImage, req: &DisasmRequest) -> Result<DisasmReport, String> {
     if req.before > MAX_BEFORE {
-        return Err(format!("before must be in 0..={MAX_BEFORE}"));
+        return Err(format!("before must be in 0..={MAX_BEFORE} instructions; requested {}", req.before));
     }
     if req.after > MAX_AFTER {
-        return Err(format!("after must be in 0..={MAX_AFTER}"));
+        return Err(format!("after must be in 0..={MAX_AFTER} instructions; requested {}", req.after));
     }
     if req.max_bytes == 0 || req.max_bytes > MAX_BYTES_CAP {
-        return Err(format!("max_bytes must be in 1..={MAX_BYTES_CAP}"));
+        return Err(format!("max_bytes must be in 1..={MAX_BYTES_CAP}; requested {} bytes (--max-bytes on the CLI)", req.max_bytes));
     }
     let isa = image.target().profile().isa();
     let default_ctx = u32::from(isa == Isa::Gba);
@@ -241,7 +264,7 @@ pub(crate) fn disasm_around(image: &AdmittedImage, req: &DisasmRequest) -> Resul
         Isa::X86_64 | Isa::Gba | Isa::MipsO32 => {}
     }
     let (seg_start, seg_bytes) = find_exec_slice(image, addr).ok_or_else(|| {
-        format!("address {addr:#x} is outside concrete mapped executable bytes (unavailable)")
+        format!("address {addr:#x} is outside concrete mapped executable bytes (unavailable); check the loaded guest PC and image base")
     })?;
     let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
     let lifter: &dyn Lifter = match isa {
@@ -362,7 +385,7 @@ pub(crate) fn disasm_around(image: &AdmittedImage, req: &DisasmRequest) -> Resul
         Isa::Gba => {
             let unit = if ctx == 1 { 2u64 } else { 4u64 };
             if !addr.is_multiple_of(unit) {
-                return Err(format!("misaligned {isa} address {addr:#x} for context {ctx} (align {unit})"));
+                return Err(format!("misaligned {isa} address {addr:#x} for context {ctx}; use a {unit}-byte-aligned instruction address without a Thumb pointer tag"));
             }
             if ctx == 1 {
                 let mut cur = addr;
@@ -414,7 +437,7 @@ pub(crate) fn disasm_around(image: &AdmittedImage, req: &DisasmRequest) -> Resul
         Isa::MipsO32 => {
             let unit = 4u64;
             if !addr.is_multiple_of(unit) {
-                return Err(format!("misaligned MIPS address {addr:#x} (align 4)"));
+                return Err(format!("misaligned MIPS address {addr:#x}; use a 4-byte-aligned boot instruction address"));
             }
             let back = (req.before as u64).saturating_mul(unit);
             let mut cur = addr.saturating_sub(back).max(seg_start);

@@ -733,7 +733,7 @@ impl GdbTarget {
         let c = &session.header().semantic_contract;
         if !self.revision_id.is_base() {
             return Err(format!(
-                "Unavailable (patched revision {}; base index covers base {})",
+                "cannot use --index with patched GDB revision {}; the index describes base image {}. Omit --index to probe this revision",
                 self.revision_id.short(),
                 c.sha1
             ));
@@ -802,7 +802,7 @@ impl GdbTarget {
                 .ok_or("translated GDB coordinate overflow")?;
             return Ok(Coord { context: at.context, addr });
         }
-        Err(format!("cannot resolve GDB probe selector {selector:?}"))
+        Err(format!("cannot resolve GDB selector {selector:?}; use a 0x address, an exact ELF symbol or a PE export name"))
     }
 
     fn parse_watch(
@@ -825,12 +825,12 @@ impl GdbTarget {
         };
         let (sel, len_s) = s
             .rsplit_once(':')
-            .ok_or_else(|| format!("watch requires ADDR_OR_SYMBOL:LEN[:r|w|rw]: {s:?}"))?;
+            .ok_or_else(|| format!("invalid GDB watch {s:?}; expected ADDR_OR_SYMBOL:LEN[:r|w|rw][:break]"))?;
         let len: u32 = len_s
             .parse()
             .ok()
             .filter(|&n| n > 0 && n <= 65_536)
-            .ok_or_else(|| format!("watch length must be in 1..=65536, got {len_s:?}"))?;
+            .ok_or_else(|| format!("watch length must be in 1..=65536 bytes (decimal), got {len_s:?}"))?;
         let mut coord = self.resolve_coord(sel, index)?;
         let is_raw_hex = sel.starts_with("0x") || sel.starts_with("0X");
         let relocatable = !is_raw_hex && runtime_base.is_none();
@@ -863,7 +863,7 @@ impl GdbTarget {
             return self.parse_watch(rest, runtime_base, index);
         }
         let mut parts = rest.split(':');
-        let selector = parts.next().filter(|p| !p.is_empty()).ok_or("probe missing selector")?;
+        let selector = parts.next().filter(|p| !p.is_empty()).ok_or("GDB probe requires a symbol or 0x address after the probe kind")?;
         let mut coord = self.resolve_coord(selector, index)?;
         let mut projections = Vec::new();
         let mut transfer_kind = TransferKind::IndirectCall;
@@ -888,7 +888,7 @@ impl GdbTarget {
                     }
                     projections.push(Projection::Regs(regs));
                 }
-                other => return Err(format!("unsupported GDB probe modifier {other:?}")),
+                other => return Err(format!("unsupported GDB probe modifier {other:?} in {s:?}; use :break or :regs=REG,..., :arm/:thumb for ARM, and :call/:jump/:direct for transfers")),
             }
         }
         let trigger = match kind {
@@ -901,7 +901,7 @@ impl GdbTarget {
                     kind: transfer_kind,
                 }
             }
-            other => return Err(format!("unknown probe kind {other:?}")),
+            other => return Err(format!("unknown GDB probe kind {other:?}; expected exec, call, transfer or watch")),
         };
         Ok((
             ProbeSpec {
@@ -995,13 +995,13 @@ pub(super) fn run_probe(
     let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
     if !reaped || !exit_ok {
         return Err(format!(
-            "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+            "GDB adapter cleanup failed (reaped={reaped}, clean_exit={exit_ok}): {}; check the target and any remaining breakpoints or watches before resuming",
             stderr_tail.as_deref().unwrap_or("unknown error")
         ));
     }
     let recording = Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit);
     if let Some(pinned) = pinned_trace {
-        let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| e.to_string())?;
+        let text = ir_workbench::to_ir_trace_v2_json(&recording).map_err(|e| format!("GDB probe finished but --trace-out was not written: {e}; export requires fully verified code at a live stop before exit"))?;
         pinned.write_atomic_with(|w| writeln!(w, "{text}"))?;
     }
     if let Some(elf) = target.elf.as_ref() {
@@ -1055,20 +1055,20 @@ pub(super) fn run_diverge(
         let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
         if !reaped || !exit_ok {
             return Err(format!(
-                "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+                "GDB adapter cleanup failed (reaped={reaped}, clean_exit={exit_ok}): {}; check the target and any remaining breakpoints or watches before resuming",
                 stderr_tail.as_deref().unwrap_or("unknown error")
             ));
         }
         Ok(Recording::with_attestation(contract, attestation, objects, events, stop, TruncationReason::EventLimit))
     };
-    let rec_a = collect(&gdb.endpoint)?;
-    let rec_b = collect(endpoint_b)?;
+    let rec_a = collect(&gdb.endpoint).map_err(|e| format!("GDB run A at {} failed: {e}", gdb.endpoint))?;
+    let rec_b = collect(endpoint_b).map_err(|e| format!("GDB run A finished but run B at {endpoint_b} failed: {e}"))?;
     let comparison = ir_runtime::engines::find_divergence(&rec_a, &rec_b);
     let divergence = match comparison {
         ir_runtime::engines::Comparison::Diverged(d) => Some(d),
         ir_runtime::engines::Comparison::Equal => None,
         ir_runtime::engines::Comparison::Inconclusive(reason) => {
-            return Err(format!("{reason:?} reached before divergence could be decided"));
+            return Err(format!("GDB comparison is inconclusive: {reason:?} reached before a difference was established; narrow the probes or increase --max-events"));
         }
     };
     let event_a = divergence.and_then(|d| rec_a.events.get(d.raw_index_a.unwrap_or(d.index)).cloned());
@@ -1142,14 +1142,14 @@ pub(super) fn run_return_check(
     let _ = proc.machine().remove(id);
     if hit.reason != StopReason::ProbeHit(id) {
         let _ = proc.close_and_reap_report();
-        return Err(format!("did not reach entry {:#x}: {:?}", entry.addr, hit.reason));
+        return Err(format!("GDB return check did not reach entry {:#x}: {:?}; check the target's starting point and the entry address", entry.addr, hit.reason));
     }
     proc.set_deadline(Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS));
     let ret_stop = proc.machine().run(RunUntil::Return(ReturnGoal::Abi)).map_err(|e| e.to_string())?;
     let (reaped, exit_ok, stderr_tail) = proc.close_and_reap_report();
     if !reaped || !exit_ok {
         return Err(format!(
-            "GDB adapter cleanup/detach failed (reaped={reaped}, clean_exit={exit_ok}): {}",
+            "GDB adapter cleanup failed (reaped={reaped}, clean_exit={exit_ok}): {}; check the target and any remaining breakpoints or watches before resuming",
             stderr_tail.as_deref().unwrap_or("unknown error")
         ));
     }

@@ -34,46 +34,84 @@ mod startup;
 
 pub(super) use startup::run;
 
-pub(super) const USAGE: &str = "\
-Usage: custom-ir mcp [--index PATH [--cache PATH]] [((--pe|--elf|--n64) PATH | --real [PATH] | --rom PATH)] [--max-output-bytes N]
-                     [--project PATH] [--assume-default-mxcsr] [--overlay PATH [--writable-overlay]] [--writable-patches] [--trace FILE [--trace-base HEX] [--snapshot FILE]]
-                     [--allow-live-runtime]
+pub(super) const USAGE: &str = r#"Serve analysis tools over MCP on stdin and stdout.
 
---real DIR accepts a matched cartridge pair (also --real --checkout DIR; omit DIR to use the configured checkout).
-Serve one read-only index bound by --index. An explicit QIDX cache must match that index.
-read_image_bytes reads only the guest image loaded at startup, if supplied.
-eval_function, eval_call_sites, decompile_pseudo, export_ir, slice_function,
-specialize_function, learn_machine, check_*, challenge_observation and explain_why use only startup-bound resources.
-The check tools also accept verified inline L1 IR in place of a function selector.
-Call-site evaluation requires a matching startup index.
-audit reads the bound index; dead branch proofs also require a matching startup image.
-scaffold_machine suggests editable contracts from the bound index alone.
-opt_ir, eval_ir and compare_functions accept verified inline L1 IR (up to 256 KiB each) without an image
-or filesystem access. learn_machine accepts a bounded inline JSON contract;
-file-backed bodies are forbidden. These analysis tools accept no filesystem paths.
---project binds one immutable v5 proof session or an inspection project to
-an ELF, PE, GBA or N64 startup image. N64 immutable-boot-ranges require inspection.
---writable-patches requires --project DIR or --overlay PATH to persist named patch sets.
-Overlay tools write only with --overlay PATH and --writable-overlay at startup.
-runtime_plan_probes uses only a startup --index and does not run an executable.
---assume-default-mxcsr binds the startup Receipt v5 session policy only; per-call tools
-(check_*, proof_compare, decompile_pseudo, eval_*) still require explicit assume_default_mxcsr: true.
---allow-live-runtime enables live execution: --elf as a real Linux x86-64 process
-(with supplied arguments), --rom / --real under ir-mgba-adapter, or backend \"gdb\"
-attached via ir-gdb-adapter for --elf, --pe, --n64, --rom, or --real.
-This is not a filesystem sandbox. Trust the executable and arguments.
-Trace and snapshot files are bound only at startup. trace_diff accepts inline JSON/NDJSON, never paths.
-Stdio uses one JSON-RPC object per line, not Content-Length framing. Encode
-newlines inside strings as JSON escapes. Blank lines are ignored; lines over
-1 MiB are rejected and drained before the next request, excluding up to 2 MiB
-of inline hexadecimal memory data for eval_function.
---max-output-bytes caps unescaped tool output (default 65536, max 4194304).
-CLI parity applies to untruncated output. all_witnesses does not bypass this cap.
-Metadata and the JSON-RPC envelope are not included in this cap. Tool text is
-JSON with metadata, output, truncated, and original_bytes fields. Per-call
-index metadata is compact; initialize (_meta[\"custom-ir/index\"]) and
-index_stats include full contracts, as does include_contracts: true on an
-index-backed tool. Inline IR calls never include index metadata.";
+Usage: custom-ir mcp [--index FILE [--cache FILE]] [--project DIR]
+                     [--elf FILE | --pe FILE | --n64 FILE | --real [PATH] | --rom FILE]
+                     [--base HEX|auto] [--assume-default-mxcsr]
+                     [--trace FILE [--trace-base HEX] [--snapshot FILE]]
+                     [--overlay FILE [--writable-overlay]] [--writable-patches]
+                     [--allow-live-runtime] [--max-output-bytes N]
+
+List tools without loading any files:
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | custom-ir mcp
+
+Choose resources at startup. Some listed tools need an image or index to run.
+  --index FILE       Open a read-only index. Use a matching image for mixed
+                     analysis, including eval_call_sites and caller ranges.
+  --cache FILE       Require this QIDX cache to match --index. No fallback.
+  --elf, --pe        Load an x86-64 ELF or PE image.
+  --n64 FILE         Load an N64 ROM.
+  --real [PATH]      Load a GBA ROM or a directory with a matched ROM and ELF.
+                     Use --real --checkout DIR for a pair, or --real alone
+                     for the configured checkout.
+  --base HEX         Set the load address for PIE or PE. Without a trace,
+                     PIE defaults to 0x555555554000 and PE to its preferred base.
+  --trace FILE       Bind runtime observations to the image or index. Without
+                     --base, relocatable images use the index base if available,
+                     otherwise the trace base. --base auto requires a relocatable
+                     image and uses the trace base even when an index is supplied.
+  --trace-base HEX   With --index and --trace but no static image, supply a
+                     missing index base or confirm the recorded one.
+  --snapshot FILE    Attach snapshots to --trace. eval_snapshot also needs the
+                     image loaded at the capture's runtime base.
+  --project DIR      Load project facts for the image or index. With an image,
+                     also load referenced v5 receipts or pass a v5 package
+                     directly. Index-only queries skip receipts. N64 projects
+                     with immutable-boot-ranges need custom-ir n64 instead.
+  --assume-default-mxcsr
+                     Assume default x86 MXCSR controls for receipt admission
+                     only. Tool calls do not inherit this; set assume_default_mxcsr
+                     on each call that needs the assumption.
+
+Writes and live execution are off by default.
+  --overlay FILE     Read presentation names and notes instead of the project's
+                     optional overlay.json. Requires an image or index.
+  --writable-overlay Allow edits to the explicit --overlay file and workspace
+                     records, including premise changes. With --project this
+                     also enables named patch writes.
+  --writable-patches Allow named patch files under patches/ in --project DIR
+                     or, without a project, beside --overlay FILE. With a static
+                     image, matching patches load even in read-only mode.
+                     Omit name to keep a patch in memory. The image is not edited.
+  --allow-live-runtime
+                     Let clients run --elf with arguments on Linux x86-64, run
+                     GBA images via mGBA, or control a target via a loopback GDB
+                     stub (required for PE and N64). Other backends require Unix.
+                     Clients can write live memory and registers. This is not a
+                     filesystem sandbox. Trust the client, target and arguments.
+  --rom FILE         Bind a GBA ROM for live sessions only. Requires
+                     --allow-live-runtime. Use --real for static tools too.
+
+Requests: send one JSON-RPC object per line, not Content-Length frames. Escape
+newlines inside strings. Blank lines are ignored. Limit: 1 MiB per line, plus
+up to 2 MiB of hex digits for eval_function.memory. Pass L1 text, not paths,
+to opt_ir, eval_ir, compare_functions and inline check_* (256 KiB per function).
+For check_*, set ir or a function selector, not both. Pass tool arguments at
+the top level of arguments. Where options is offered, do not repeat a field
+inside and outside it. proof_compare takes comparison settings inside options.
+
+Results: parse content[0].text as JSON. Read output, metadata, optional patch,
+truncated and original_bytes. Check isError and the tool's own verdict.
+  --max-output-bytes N
+                     Cap unescaped output at N bytes (default 65536, minimum 1,
+                     clamped to 4194304). Metadata and framing do not count.
+                     all_witnesses does not lift the cap. Truncated output may
+                     be incomplete JSON. Session tools may omit fields before
+                     counting bytes; runtime_session_start needs at least 256.
+Index metadata is normally compact. For full contracts, use index_stats,
+initialize (_meta["custom-ir/index"]) or include_contracts: true where offered.
+Inline IR calls do not return index metadata."#;
 
 const MAX_LINE: usize = 1 << 20;
 const MAX_EVAL_LINE: usize = MAX_LINE + 2 * eval::MAX_MEMORY_BYTES;
@@ -99,7 +137,7 @@ fn serve_requests(mut input: impl BufRead, mut out: impl Write, generation: Gene
         let content = line.strip_suffix(b"\n").unwrap_or(&line);
         let response = if content.len() > MAX_EVAL_LINE {
             input.skip_until(b'\n').map_err(|e| e.to_string())?;
-            Some(rpc_error(Value::Null, -32700, "Request line exceeds maximum size"))
+            Some(rpc_error(Value::Null, -32700, "Request line exceeds 3 MiB including eval_function memory; reduce the request size"))
         } else if content.len() <= MAX_LINE && content.iter().all(u8::is_ascii_whitespace) {
             None
         } else {
@@ -293,7 +331,7 @@ fn respond(line: &[u8], generation: u64, active: &mut Option<Active<'_>>, bound:
             .filter_map(|s| eval::inline_memory_size(s.as_str()?).ok())
             .sum::<usize>().min(eval::MAX_MEMORY_BYTES);
         if request["method"] != "tools/call" || params["name"] != "eval_function" || line.len() > MAX_LINE + 2 * valid_memory() {
-            return Some(rpc_error(Value::Null, -32700, "Request line exceeds 1 MiB"));
+            return Some(rpc_error(Value::Null, -32700, "Request line exceeds 1 MiB excluding valid eval_function memory hex; reduce the request size"));
         }
     }
     let bad_request = || Some(rpc_error(Value::Null, -32600, "Invalid request"));
@@ -411,7 +449,7 @@ fn normalize_options(options: Options, arguments: &mut Value) -> Result<(), Inva
         let Value::Object(fields) = options else { return Err(invalid("options must be an object")); };
         for (key, value) in fields {
             if !option_field(&key) {
-                return Err(invalid(format!("invalid grouped option {key:?}")));
+                return Err(invalid(format!("invalid grouped option {key:?}; pass it directly in arguments, not inside options")));
             }
             if args.insert(key.clone(), value).is_some() {
                 return Err(invalid(format!("duplicate option {key:?}")));

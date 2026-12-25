@@ -149,12 +149,12 @@ pub(super) fn locate(explicit: Option<&Path>) -> Result<PathBuf, String> {
 pub(super) fn locate_named(binary_name: &str, env_var: &str, explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return fs::canonicalize(path).map_err(|e| {
-            format!("adapter {} (from --adapter; or set {env_var}=PATH): {e}", path.display())
+            format!("cannot resolve --adapter {}: {e}; pass the {binary_name} executable or omit --adapter and set {env_var}=PATH", path.display())
         });
     }
     if let Some(path) = env::var_os(env_var).map(PathBuf::from) {
         return fs::canonicalize(&path).map_err(|e| {
-            format!("adapter {} (from {env_var}): {e}", path.display())
+            format!("cannot resolve {binary_name} at {}: {e}; correct or unset {env_var}", path.display())
         });
     }
     let exe = env::current_exe().map_err(|e| format!("locating current executable: {e}"))?;

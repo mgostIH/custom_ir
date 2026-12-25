@@ -29,14 +29,14 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
     }
     if let Some(dir) = project {
         if image.is_set() || mxcsr || initial_data || !c.handlers.is_empty() || !c.bodies.is_empty() || c.entry.is_some() {
-            return Err("--n64 with --project is only for a legacy admitted ROM table".into());
+            return Err("--project requires an N64 table contract; omit entry, handlers, bodies, other images, --base, --assume-default-mxcsr and --include-initial-data".into());
         }
         let mut setup = Setup::default();
         bind_coordinates(c, &arch_common::abi::O32, &mut setup)?;
         let (Some(rom), Some(table)) = (rom, &c.table) else {
-            return Err("--project requires --n64 and an admitted ROM table".into());
+            return Err("--project requires --n64 ROM and a table with address and count in MACHINE.json".into());
         };
-        if !c.big_endian { return Err("ROM table requires big_endian".into()); }
+        if !c.big_endian { return Err("N64 project table requires \"big_endian\": true in MACHINE.json".into()); }
         if c.abi.is_some_and(|abi| abi != wire::Abi::O32) { return Err("ROM table requires o32 ABI".into()); }
         c.abi = Some(wire::Abi::O32);
         let program = crate::n64::learning::load(Path::new(&rom), Path::new(&dir), table, &c.assume_disjoint)?;
@@ -48,7 +48,9 @@ pub(super) fn load(path: &Path, options: &[OsString], c: &mut Contract) -> Resul
         image.take("--n64", &mut std::iter::once(rom).peekable())?;
     }
     let Some(image) = image.load()? else {
-        if mxcsr || initial_data || c.table.is_some() { return Err("image options and tables require a guest image".into()); }
+        if mxcsr || initial_data || c.table.is_some() {
+            return Err("table, --assume-default-mxcsr and --include-initial-data require an image; use --elf, --pe, --real or --n64".into());
+        }
         let mut p = Program { handlers: c.handlers.clone(), ..Program::default() };
         for (&pc, file) in &c.bodies {
             let file = path.parent().unwrap_or(Path::new(".")).join(file);
@@ -208,7 +210,7 @@ pub(super) fn lift(image: &Image, c: &mut Contract, mxcsr: bool, initial_data: b
     let mut decoded = BTreeMap::<u64, usize>::new();
     while let Some(root) = pending.pop() {
         if !seen.insert(root) { continue; }
-        if seen.len() > 128 { return Err("learn transitive body budget (128) exhausted".into()); }
+        if seen.len() > 128 { return Err(format!("learn transitive body budget (128) exhausted at {:#x}; narrow the handler set", root.pc)); }
         let Some(body) = eval_lift::body(root, guest.abi.pointer_width, setup.layout.is_some(), |at| {
             let unit = guarded_decode(image, at, || guest.decode(root, at))?;
             if matches!(image.bytes(), ImageBytes::N64(_)) && let Some(unit) = &unit {

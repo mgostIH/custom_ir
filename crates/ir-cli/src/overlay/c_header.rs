@@ -95,7 +95,7 @@ fn tokens_with_warnings(input: &str) -> Result<(Vec<&str>, Vec<String>), String>
             return Err(format!("unsupported C layout attribute {}", &rest[..take]));
         }
         result.push(&rest[..take]);
-        if result.len() > MAX_TOKENS { return Err("C header exceeds token limit".into()); }
+        if result.len() > MAX_TOKENS { return Err(format!("C header exceeds {MAX_TOKENS} tokens; import a smaller set of declarations")); }
         rest = &rest[take..];
     }
     if !ifndef_guards.is_empty() {
@@ -154,7 +154,7 @@ fn field<'a>(mut decl: &[&'a str], ptr_bytes: u64, abi: Option<Abi>, known: &BTr
     let mut arrays = 1u64;
     let original = decl;
     while let [before @ .., "[", length, "]"] = decl {
-        let len = count(length).filter(|n| *n > 0).ok_or_else(|| format!("unsupported array length {length:?}"))?;
+        let len = count(length).filter(|n| *n > 0).ok_or_else(|| format!("unsupported array length {length:?}; use a positive integer literal"))?;
         arrays = arrays.checked_mul(len).ok_or("C array size overflow")?;
         decl = before;
     }
@@ -358,7 +358,8 @@ pub(super) fn parse_all_with_warnings(
                 let Field { name: field_name, size, align: field_align, type_hint } = field(decl, ptr_bytes, abi, &known)
                     .map_err(|e| format!("struct {name}: {e}"))?;
                 offset = align(offset, field_align)?;
-                let width = size.checked_mul(8).and_then(|bits| u16::try_from(bits).ok()).ok_or("C field width exceeds overlay limit")?;
+                let width = size.checked_mul(8).and_then(|bits| u16::try_from(bits).ok())
+                    .ok_or_else(|| format!("struct {name}: field {field_name} exceeds the 8191-byte overlay limit"))?;
                 fields.push(StructField { offset: i64::try_from(offset).map_err(|_| "C field offset exceeds overlay limit")?,
                     width, name: field_name.into(), type_hint: Some(type_hint), enum_ref: None, comment: None,
                     provenance: OverlayProvenance::Imported });

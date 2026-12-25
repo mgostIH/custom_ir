@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Verification, Receipts & Lean 4 — custom_ir Encyclopedia</title>
+  <title>Checks, comparisons and Lean 4 | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html" class="active">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html" class="active">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,69 +51,62 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Verification, Receipts & Lean 4</h1><div class="site-sub">From the custom_ir encyclopedia</div><div class="hatnote">For the underlying solver engine, see <a href="sat-solver.html">sat_solver (Pure-Rust CDCL &amp; SMT)</a>.</div>
-      
-<table class="infobox">
-  <caption>Verification stack</caption>
-  <tbody>
-    <tr><th>Solver bridge</th><td><code>ir-sat</code> (41,562 src LOC)</td></tr>
-    <tr><th>Backend</th><td><code>sat-smt</code> + <code>sat-cdcl</code> (in-process)</td></tr>
-    <tr><th>Receipt wire</th><td><strong>v5</strong> (<code>custom-ir-receipts-v5</code>)</td></tr>
-    <tr><th>Proof export</th><td><code>ir-lean</code> (1,283 src LOC, Lean 4)</td></tr>
-    <tr><th>Fuzzing</th><td><code>ir-fuzz</code> (5-oracle differential)</td></tr>
-    <tr><th>JIT / AOT</th><td><code>ir-cranelift</code> (audited boundary)</td></tr>
-  </tbody>
+      <h1 class="article-title">Checks, comparisons and Lean 4</h1>
+
+<p>First decide what the two executions must agree on. Two programs can both return zero, use different store orders and leave different bytes. A return-only proof cannot answer the other two questions.</p>
+<pre><code>./target/release/custom-ir verify --demo GetCameraCoords --sat --require exact-total --format json</code></pre>
+<p>Expect <code>proved_equivalent</code>, <code>Total</code> and <code>Closed</code>. Add <code>--mutant</code> to get a counterexample and exit 1.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#exact">Read the proof scope</a></li><li><a href="#receipts">Reuse a checked callee</a></li><li><a href="#replay-fix">Models and replay</a></li><li><a href="#check-compare">Choose a comparison</a></li><li><a href="#ram">Pin entry registers and buffers</a></li><li><a href="#lean-fuzz">Export a function, then run Lean</a></li></ol></nav>
+
+<h2 id="exact">Read the proof scope</h2>
+<p><code>verify</code> checks a guest against a specification and an interface. The contract binds entry inputs and outputs, memory, return behavior and other conditions. A <code>Total</code> proof establishes termination within that domain. A <code>Partial</code> proof leaves termination open. <code>Closed</code> has no outstanding proof premises; it still has a domain. <code>Conditional</code> lists premises.</p>
+<p><code>--require exact-total</code> accepts only a closed total proof. <code>--require exact-total-conditional</code> can also accept a conditional total proof. Differential samples and replay are not universal results. An inconclusive solver run exits 2. Loop proofs can use induction; candidate invariants must survive checking.</p>
+<h2 id="receipts">Reuse a checked callee</h2>
+<p><code>--export-summary DIR</code> publishes a v5 receipt package. Use a new directory: an attempted export can invalidate an old manifest before success. A caller passes <code>--callee-summary DIR</code>. Admission reconstructs original machine bodies and call edges, checks dependencies and requires the declared interface at the site. A report, proposed lemma or text copy of a summary cannot replace this step.</p>
+<p><a href="../../examples/run_all.sh">Demo 03</a> checks <code>double_plus_one</code>, uses it to check <code>caller</code> and requests <code>--receipts</code> for display. See the <a href="formats-versions.html">v5 tags</a> and <a href="../../crates/ir-sat/src/receipt/admit.rs">admission code</a>.</p>
+<h2 id="replay-fix">Models and replay</h2>
+<p>A satisfying assignment can depend on an abstract call. Replay checks whether the original bodies can exhibit the difference. A <code>ReplayedCounterexample</code> establishes a concrete failure. An <code>AbstractCountermodel</code> alone does not. The <a href="../../crates/ir-sat/src/spec/native.rs">native replay corpus</a> exercises nested calls, mismatched continuations, missing choices and duplicate keys in explicit choice tapes.</p>
+<h2 id="check-compare">Choose a comparison</h2>
+<div class="table-scroll">
+<table class="wikitable">
+<thead><tr><th>Mode</th><th>Meaning</th></tr></thead>
+<tbody>
+  <tr><td><code>check</code> or <code>challenge</code></td><td>Ask about a selected site or claim. Use <code>--require-reachable</code> when you also need a replayed witness that reaches it.</td></tr>
+  <tr><td><code>compare</code> with <code>--bounds</code>, <code>--assert</code> or <code>--reach</code></td><td>Run the property checks independently. <code>Agreement</code> does not prove equivalence. <code>DifferentOuterBounds</code> does not prove the reachable ranges differ.</td></tr>
+  <tr><td>Ordinary relational <code>compare</code></td><td>Match inputs and compare observations. <code>--observe events</code> adds ordered external events. The ordinary <code>ram</code> observation also compares final public RAM.</td></tr>
+  <tr><td>Two explicit ELF64 inputs with <code>--ram</code> or <code>--init-reg</code> and no <code>--axioms</code></td><td>Use the conditional <code>machine_pinned_ram</code> contract below. The event mode is not available here.</td></tr>
+  <tr><td><code>--axioms</code></td><td>Use declared site premises. This machine mode checks return observations, not the standalone final-RAM comparison. A proof remains conditional.</td></tr>
+</tbody>
 </table>
-
-<p><code>custom_ir</code> supports both fast path-local queries and strict whole-function equivalence proofs — always labeling the exact proof strength and explicit contract premises rather than blurring fuzz passes with UNSAT proofs.</p>
-
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#exact">Exact equivalence &amp; inductive proofs</a></li><li><a href="#receipts">Compositional receipts v5</a></li><li><a href="#replay-fix">Round 63: Replay corpus &amp; duplicate-key fix</a></li><li><a href="#check-compare">Path check, compare, challenge &amp; why</a></li><li><a href="#lean-fuzz">Lean 4 export, ir-fuzz &amp; Cranelift</a></li></ol></nav>
-
-<h2 id="exact">Exact equivalence &amp; inductive proofs</h2>
-<ul>
-  <li><strong><code>custom-ir verify --format json --require exact-total</code>:</strong> Exit 0 means equivalence <em>and</em> termination under the stated contract. Partial inductive proofs, fuzz runs, and concrete replays do not pass that gate.</li>
-  <li><strong>Contracts:</strong> Explicitly enumerate register init ranges, physical RAM regions (e.g., EWRAM/IWRAM only for GBA), MMIO declarations, <code>from_rom</code> byte-matched literals, and optional private stack frames.</li>
-  <li><strong>Loop handling:</strong> Bounded unrolling, lockstep induction, or Houdini-style invariants (e.g., division helpers on Emerald with quotient or multiplicative invariants proved in 0.20–41.3 s on Round 6 <code>sat-smt</code>).</li>
-  <li><strong>Strict negation:</strong> Mutants and missing alignment premises yield concrete counterexamples replayed through both sides.</li>
-</ul>
-
-<h2 id="receipts">Compositional <code>receipts v5</code></h2>
-<p>Verified callee contracts export immutable proof receipts tagged with exact wire identifiers (<code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code>, and workbench proposal tag <code>custom-ir-proof-propose-v2</code>). Receipts bind to one image SHA-1 and function extent; the underlying <code>.ir</code> specification remains portable and can be re-proved against another build.</p>
-
-<h2 id="replay-fix">Round 63: Replay corpus &amp; duplicate-key fix</h2>
-<p>Track 63.3 added <code>receipt_replay_regression_corpus</code> in <code>crates/ir-sat/src/spec/native.rs</code> covering nested calls, repeated choices via <code>ChoiceCursor::child</code>, missing tapes, mismatched resumes, extra/swapped tapes, and passing/failing entry preconditions.</p>
-<div class="mbox ok">
-  <strong>Real bug caught immediately:</strong> Writing that regression corpus uncovered silent last-wins overwriting of duplicate <code>ChoiceKey</code> entries inside explicit choice tapes (<code>BTreeMap::from_iter</code>). Round 63 extracted a shared <code>decode_unique_choices</code> helper used by both <code>replay_with_choices</code> and <code>replay_with_axioms_and_choices</code> to reject duplicate keys explicitly.
 </div>
-
-<h2 id="check-compare">Path <code>check</code>, <code>compare</code>, <code>challenge</code> &amp; <code>why</code></h2>
+<h2 id="ram">Pin entry registers and buffers</h2>
+<p>Use the <a href="../../README.md#compare-a-scalar-and-a-vector-implementation">scalar versus AVX2 command</a>. Supply both <code>--left-elf</code> and <code>--right-elf</code> with their selectors. The path requires x86-64 ELF64, not inline IR, PE, patched inputs or MCP-bound targets.</p>
 <ul>
-  <li><strong><code>check</code>:</strong> Reachability (<code>--require-reachable</code>), value bounds (<code>return:REG</code> joins all exits), assertions, sink reachability, and value vs. execution dependence.</li>
-  <li><strong><code>compare</code>:</strong> Relational comparison of two verified L1 functions (or ELF/PE symbols) at <code>return</code>, <code>events</code>, or <code>ram</code> observation granularities; incomplete checks return <code>Unknown</code> (exit 2).</li>
-  <li><strong><code>challenge</code>:</strong> Re-checks a witnessed claim at its machine instruction phase.</li>
-  <li><strong><code>why</code>:</strong> Explains guarded returns, retained calls, indirect rejections, loss frontiers, and SMT proofs.</li>
+<li><code>--ram ADDR:BYTES</code> names a hexadecimal start and positive decimal byte count. Initial bytes are symbolic and shared by address. Keep spans disjoint, canonical and separate from the private stack and either image’s immutable spans.</li>
+<li><code>--init-reg REG:HEX</code> fixes a register of at most 64 bits on both sides. Do not set <code>rsp</code> or repeat a register. Other read registers have shared symbolic inputs. With <code>--assume-default-mxcsr</code>, explicitly pin a compatible value such as <code>mxcsr:0x1f80</code>.</li>
+<li>The private stack starts at <code>0x70000008</code>. With the default 256-byte frame, entry <code>rsp</code> is <code>0x70000108</code>. The eight-byte return slot there contains <code>0x409000</code>.</li>
+<li>The return observation defaults to <code>rax</code> unless you select registers. <code>--observe ram</code> requires a span and observes final bytes plus any explicit <code>--register</code> values. It does not implicitly include <code>rax</code> or compare store order.</li>
 </ul>
-
-<h2 id="lean-fuzz">Lean 4 export, <code>ir-fuzz</code> &amp; Cranelift</h2>
-<ul>
-  <li><strong><code>ir-lean</code>:</strong> Exports IR syntax, operational semantics, rewrite-rule proofs, and analysis certificates to Lean 4. No <code>sorry</code>, <code>admit</code>, <code>native_decide</code>, or custom axioms are permitted in the Lean sources (checked by the axiom audit in ignored tests). Note: Lean proves the <em>transfer principles and rewrite rules</em>, not the entire Rust analyzer binary.</li>
-  <li><strong><code>ir-fuzz</code>:</strong> Library depends only on <code>ir-core</code>; its seeded generator drives five oracles in dev-dependencies (<code>ir-eval</code>, <code>ir-passes</code>, <code>ir-cranelift</code>, <code>ir-sat</code>, <code>ir-lean</code>).</li>
-  <li><strong><code>ir-cranelift</code>:</strong> Lowers verified IR to native JIT/AOT code behind the sole audited <code>unsafe</code> invocation boundary in the compiler/verifier stack.</li>
-</ul>
-
-      <div class="catlinks"><strong>Categories:</strong> Verification | SMT | Receipts | Lean 4 | Fuzzing</div>
+<p><code>Equivalent</code> exits 0 under the recorded premises. A replayed difference exits 1. <code>Unknown</code> and input errors exit 2. <a href="../../examples/08_simd_equivalence/README.md">Demo 08</a> covers an output-only bug, a zeroing idiom and swapped NaN payloads.</p>
+<h2 id="lean-fuzz">Export a function, then run Lean</h2>
+<pre><code>work=$(mktemp -d)
+cc -nostdlib -no-pie -e int_mix examples/09_lean_export/kernel.s -o "$work/mix.elf"
+./target/release/custom-ir export-lean --elf "$work/mix.elf" --symbol int_mix \
+  --name intMix --with-semantics --out "$work/Mix.lean"
+lean "$work/Mix.lean"</code></pre>
+<p><code>--out</code> replaces the destination. Omit it for stdout. The exporter verifies the IR, not the Lean source. The last command checks the generated declarations, not function equivalence. <a href="../../examples/09_lean_export/README.md">Demo 09</a> adds a theorem and a failing control for one concrete execution.</p>
+<p>MCP <code>export_lean</code> uses the bound image and returns text. Request <code>with_semantics: true</code> for the interpreter. Check for truncation before saving the result. The interpreter is partial: fuel exhaustion, faults and unsupported operations including floating point can yield <code>none</code>. The separate <code>ir-fuzz</code> tests compare eligible generated cases across implementations, not all operations on every backend.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

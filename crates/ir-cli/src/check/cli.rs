@@ -6,103 +6,97 @@ use parse::{number, positive};
 use request::ImageKind;
 
 pub const USAGE: &str = "\
-Usage: custom-ir check (--ir FILE | --real [DIR] --symbol NAME [--checkout DIR] | --n64 PATH --entry ADDR
-                        | (--elf FILE | --pe FILE) (--symbol NAME | --entry ADDR) [--base HEX]) QUERY... [OPTIONS]
+Check reachability, values or dependencies in one function, or list local effects.
+Usage: custom-ir check INPUT QUERY... [OPTIONS]
+       custom-ir check INPUT --emit-ir [OPTIONS]
+Example: custom-ir check --elf app.elf --symbol masked_result --assert 'return:rax <= 31' --require-reachable
 
-Decide properties of one function at block terminators and sink sites, using the
-bounded SAT/SMT path projection from entry, with cutpoint induction for supported
-loops. Blocks and values use the printed IR numbering (bbN, %N); with --ir they
-may also use the file's block labels, %names and parameters by name or position (p0, p1, ...).
-The pseudo-block return denotes the unique explicit return or frame-proved machine return.
-For --bounds return:REG it joins all such exits; --require-reachable needs one returning run.
-Where a query takes a value %V it also takes a register REG, meaning the value REG holds
-at the terminator of bbN: regN, or an architecture register name with --real, --n64,
---elf or --pe. It resolves to the last write (or an unoverwritten read) of REG in bbN
-or in its single non-call predecessors; otherwise the query fails, naming the register.
---emit-ir prints the checked function (with --real, --n64, --elf or --pe, register accesses carry ABI names).
---elf checks one function of a Linux x86-64 ELF64 executable under the loader model of
-custom-ir elf (known read-only and loader-protected RELRO bytes are immutable tables;
---base places a position-independent executable; --symbol takes an exact or unique partial name).
---pe checks one function of a Windows x86-64 PE32+ EXE or DLL under the loader model of
-custom-ir pe. --base optionally rebases it; --symbol takes an exact export or the one
-function whose name contains it; --entry takes an absolute loaded address.
---assume-default-mxcsr (ELF/PE) assumes all exception masks set, DAZ and FTZ off, and
-reserved MXCSR bits clear at each modeled SSE instruction; RC and flags stay dynamic.
+Inputs (choose one):
+  --ir FILE                       Text IR with no immutable image bytes.
+  --elf FILE | --pe FILE          Linux x86-64 ELF64 or Windows PE32+ EXE/DLL.
+  --real [DIR]                    Matched GBA cartridge ELF and ROM. Omit DIR for
+                                  the configured checkout or use --real --checkout DIR.
+  --n64 PATH --entry 0xPC         N64 O32 ROM and boot code address.
+  For ELF, PE or GBA add --symbol NAME or --entry ADDR (decimal or 0xPC[/ctxN]).
+  Use an absolute loaded address. GBA accepts a Thumb bit or ELF mapping.
+  --base HEX                      Place a position-independent ELF or rebase a PE.
+  --patch FILE.json               Analyze a patched image in memory, not the file.
+                                  No project, summaries, index, inlining or seed export.
+
+Sites and values:
+  --emit-ir                       Print the checked function before any queries,
+                                  with register names on images. Can be used alone.
+  bbN identifies a block terminator; %N is an IR value. With --ir you can also
+  use block labels and %names. Instead of a value, use regN or a machine register
+  name (quote MIPS names like '$v0'). The check looks for the last write or an
+  unoverwritten read in that block or along a single chain of non-call predecessors.
+  return selects a unique explicit or frame-proved machine return. For --bounds
+  return:REG it joins all such exits; one returning witness suffices.
 
 Queries (repeatable):
+  --reach bbN|0xPC|return         Find an entry witness or prove the site unreachable.
+                                  Use a machine PC only with an image.
+  --bounds bbN:%V                 Report unsigned and signed bounds and known bits.
+                                  Loop bounds can be outer bounds without witnesses.
+  --assert bbN:%V[OP RHS]         Check every run reaching the site. No OP means != 0.
+      OP: == != < <= > >= (unsigned; also <u <=u >u >=u followed by a space)
+      or s< s<= s> s>= (signed). Separate signed operators from names: %v s< 0.
+      RHS: an in-range integer (decimal or 0x hex, optionally negative) or an
+      in-scope value or register of the same width. Quote formulas containing
+      comparisons, && or ||. Combine comparisons at one site; && binds tighter.
+  --sink SELECTOR                 List reachability, witnesses and operand sets or bounds.
+      trap: explicit traps, not implicit floating-point exceptions. device: device
+      operations. indirect: indirect transfers except explicit or proved machine
+      returns, plus recognized GBA register trampolines. block:bbN: one terminator.
+      Only local sites count; inspect callees for transitive effects.
+  --depends-on bbN:%V:INPUT       Can varying just INPUT change the value at bbN
+      or whether a run reaches bbN versus returning without it? Compare two runs.
+      INPUT: register, entry parameter (%N, %name, name or pN), or mem:ADDR:BYTES
+      (decimal or 0x hex). Append [LO+COUNT] to a register or parameter to vary
+      only those bits, numbered from the least significant bit.
+      With --ram, fixed-address loads see fixed-address stores or entry bytes.
+      Calls, device events, input callbacks and computed stores can lose precision.
+
+Assumptions and analysis:
+  --require-reachable  Require a replayed witness. Otherwise an assertion can be
+                       proved even if its site is unreachable or reachability is unknown.
+  --ram                Model ordinary byte RAM, including symbolic addresses and
+                       aliasing stores on single runs. Other reads may be device replies
+                       by default. Known read-only image bytes remain immutable.
+  --private-stack      Assume private ABI stack locals on images. Add --ram to model
+                       general RAM values outside the frame.
+  --assume-default-mxcsr  ELF/PE: mask SSE exceptions, clear DAZ, FTZ and reserved
+                       bits at modeled instructions. Rounding and flags stay dynamic.
+  --assume-aligned-loads  N64: assume natural alignment for dynamic loads.
+  --inline-depth N     GBA only, without overrides. Inline direct calls up to N levels
+                       (default 0). Acyclic callees up to 64 blocks; expansion stops at
+                       512 blocks or 8192 instructions. Retained calls are reported.
+  --project DIR        Use an image-matched project or checked v5 proof package.
+  --callee-summary DIR Use a v5 package instead of --project. Receipts imply RAM and
+                       private stack. Guarded claims cover normal returns in their
+                       checked domain; elsewhere the original callee runs.
   --index INDEX --use-caller-ranges
-                           condition image --reach/--bounds on observed direct callers only
-  --reach bbN|0xPC|return  reachable, with an entry witness (exit 0), or proved unreachable (exit 1)
-  --emit-seed FILE         export one replayed image-backed SMT reach witness to a new file
-  --bounds bbN:%V          proved unsigned/signed bounds and known bits of %V (exit 0),
-                           unreachable (exit 1), or no projection (exit 2; value-analysis facts only)
-                           Loop bounds are outer only: they do not supply witnesses.
-  --assert bbN:%V[OP RHS]  Combine comparisons with && (higher precedence) and || at the same site.
-                           OP: == != < <= > >= (unsigned; also <u <=u >u >=u followed by a space)
-                           or s< s<= s> s>= (signed); RHS: an integer (decimal, 0x hex, or negative:
-                           -1, -0x80000000) in the operand's range for OP, or another value %W (or
-                           register) of the same width in scope at bbN; without OP: %V != 0. A name
-                           runs to the first non-name character, so write `%v s< 0` (`%vs<0`
-                           compares %vs).
-  --sink SELECTOR          analyze each trap, device operation, indirect control transfer,
-                           or a block terminator (SELECTOR: trap, device, indirect, or block:bbN).
-                           Report reachability, an entry witness, and operand sets or bounds.
-                           The indirect selector excludes explicit and proved machine returns.
-                           With --real it includes direct calls to recognized pure register trampolines.
-                           Only local sites are counted; inspect callees for transitive effects (or pass --inline-depth N on --real).
-  --depends-on bbN:%V:INPUT
-                           VALUE DEPENDENT (exit 1): two runs reach bbN with different values.
-                           EXECUTION DEPENDENT (exit 1): one reaches bbN, one returns without it.
-                           Both witnesses agree on all entry inputs except INPUT. INDEPENDENT (exit 0)
-                           rules out both forms; UNREACHABLE (exit 1) means neither run can reach bbN.
-                           INPUT: a register (regN or a name for the selected ISA),
-                           an entry parameter (%N, %name, name or pN), or mem:ADDR:BYTES (decimal or 0x hex). Register and
-                           parameter inputs may end in [LO+COUNT] to vary just those bits,
-                           numbered from the least significant bit. Under --ram, fixed-address
-                           RAM loads see the path's own fixed-address stores, else entry bytes;
-                           after a call, device event, input callback or store to a computed
-                           address they are unknown (imprecise); other mutable reads may not be
-                           modeled.
+                       Restrict image --reach/--bounds to indexed caller ranges.
+                       Check the reported scope before generalizing to other callers.
+  --synthesize         Try checked recurrence invariants on residual loops for
+                       --assert, --reach or --bounds and show the proof steps.
+  --tactic-telemetry FILE  With --synthesize, create a new JSONL file of tactic outcomes.
+  --emit-seed FILE     Save a replayed SMT witness to a new file for exactly one
+                       --reach on an unmodified image, without project or summaries,
+                       with inline depth at most 2.
+  --format text|json   Default text. JSON emits one custom-ir-check-v3 report.
 
-Inputs:
-  --ir FILE                a text IR function; no immutable image bytes
-  --real [DIR] --symbol NAME  canonical L1 of a GBA cartridge ELF function with immutable bytes as ROM tables;
-                           --checkout DIR selects the image directory. --entry ADDR also accepts a Thumb bit or ELF mapping.
-  --n64 PATH --entry ADDR  canonical O32 root (registers $v0, $a0, $sp, etc.); optional
-                           --assume-aligned-loads is a precondition for --n64; --project DIR clips its code.
-  --private-stack          (--real, --elf, --pe) assume the proved private stack frame of the ABI locals contract
-                           (which includes --ram)
-  --ram                    assume ordinary byte RAM on all queries; single-run queries model
-                           symbolic addresses, including aliasing stores, and replay initial bytes
-  --inline-depth N         (--real) inline direct calls to acyclic callees of at most 64 blocks, and
-                           their calls, N levels deep (default 0: calls stay calls), while the
-                           function stays within 512 blocks and 8192 instructions (a call past that
-                           is kept and reported: call retained: expansion budget)
-  --project DIR            Bind a v5 proof package (ordinary RAM and private stack)
-                           or an image-matched project to the guest.
-                           Guarded claims constrain normal returns only on their checked domain;
-                           the complement executes the original callee.
-  --callee-summary DIR     Select a v5 proof package instead of --project.
+Positive limits (defaults shown):
+  --max-blocks 64      Blocks in a projection.     --max-ops 512  Slice operations/work.
+  --max-gates 100000   Bit-blasted gates.          --max-table-bytes 65536  Immutable bytes.
+  --max-calls 512      Solver calls.               --max-ticks 200000000  Solver work.
+  --max-steps 8192     Concrete replay steps.
+  Repeated queries each get the calls and ticks left after shared preparation.
+  Budget exhaustion is not a proof or counterexample.
 
-Options:
-  --max-blocks N  --max-ops N  --max-gates N  --max-calls N  --max-ticks N  --max-table-bytes N
-                           budgets per query (defaults 64, 512, 100000, 512, 200000000, 65536)
-  --max-steps N            concrete replay step budget (default 8192)
-  --emit-ir                print the checked function first
-  --synthesize             refine residual loop assertions, reachability and bounds with
-                           checked recurrence invariants; include deterministic proof steps
-  --tactic-telemetry FILE  with --synthesize, create a new JSONL file of tactic outcomes
-  --require-reachable      require a replayed reaching run; proved unreachable exits 1,
-                           undecided reachability exits 2, even when the assertion is proved
-  --format text|json       default text; json emits one custom-ir-check-v3 verdict
-
-Exit status: 2 if any query errs or is unknown, else 1 if any query is unreachable, refuted or dependent,
-else 0. An unknown names its reason: a budget (block, op, gate, table byte, call, tick or
-refinement limit), unsupported semantics in the slice, a loop on an entry-to-site path, an
-imprecise path (only an inexact part of the projection satisfies the query; the first
-unmodeled site on such a path, e.g. a call, a device event or a load of mutable bytes), or
-solver incompleteness. Witnesses and counterexamples require concrete replay;
-budgets never prove or refute.";
+Exit 2 if any query is unknown or errors; otherwise 1 for a refutation, dependence,
+failed reachability requirement or unreachable reach/bounds/dependence/sink site;
+otherwise 0. Witnesses and counterexamples require concrete replay.";
 
 #[derive(Default)]
 struct CliArgs<'a> {
@@ -191,7 +185,7 @@ impl<'a> CliArgs<'a> {
         }
         if self.patch_file.is_some() {
             if self.caller_index.is_some() || self.use_caller_ranges {
-                return Err("Unavailable (patched revision cannot join base-image --index/--use-caller-ranges)".into());
+                return Err("--patch cannot use caller ranges from the base index; remove --index and --use-caller-ranges".into());
             }
             if self.project.is_some() || self.summaries.is_some() {
                 return Err("--patch cannot be combined with --project or --callee-summary (patched revisions never bind base receipts)".into());
@@ -272,7 +266,7 @@ impl<'a> CliArgs<'a> {
             }
             return Ok(Input::Ir(path));
         }
-        Err("choose one input: --ir FILE, or --real --symbol NAME".into())
+        Err("choose one input: --ir FILE alone, --n64 PATH --entry 0xPC, or --elf FILE, --pe FILE or --real [DIR] with --symbol NAME or --entry ADDR".into())
     }
 
     fn root(&self, abi: &arch_common::Abi<'_>) -> Result<ElfRoot<'a>, String> {
@@ -379,7 +373,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<CliArgs<'_>, String> {
                 let raw = value()?;
                 cli.base = Some(
                     u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)
-                        .map_err(|_| format!("bad load base {raw:?}"))?,
+                        .map_err(|_| format!("--base expects a hexadecimal load address, got {raw:?}"))?,
                 );
             }
             "--patch" => set_once(&mut cli.patch_file, Path::new(value()?), flag)?,
@@ -436,7 +430,7 @@ fn entry_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, Strin
     if text.starts_with("0x") || text.starts_with("0X") {
         return guest_site(abi, text);
     }
-    let pc = text.parse().map_err(|_| format!("bad entry {text:?}"))?;
+    let pc = text.parse().map_err(|_| format!("--entry expects a decimal address or 0xPC[/ctxN], got {text:?}"))?;
     GuestSite::resolve(abi, PcSelector { pc, context: None })
 }
 

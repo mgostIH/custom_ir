@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Loaders & ISA Lifters — custom_ir Encyclopedia</title>
+  <title>Image loaders and instruction support | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html" class="active">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html" class="active">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,68 +51,56 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Loaders & ISA Lifters</h1><div class="site-sub">From the custom_ir encyclopedia</div>
-      
-<table class="infobox">
-  <caption>Loaders &amp; Lifters</caption>
-  <tbody>
-    <tr><th>Admission crate</th><td><code>ir-image</code> (4,451 src LOC)</td></tr>
-    <tr><th>Cartridge helper</th><td><code>gba-image</code> (391 src LOC)</td></tr>
-    <tr><th>Shared lifter base</th><td><code>arch-common</code> (2,095 src LOC)</td></tr>
-    <tr><th>GBA lifter</th><td><code>arch-gba</code> (2,494 src LOC)</td></tr>
-    <tr><th>MIPS lifter</th><td><code>arch-mips</code> (1,552 src LOC)</td></tr>
-    <tr><th>x86-64 lifter</th><td><code>arch-x86</code> (2,597 src LOC)</td></tr>
-  </tbody>
-</table>
+      <h1 class="article-title">Image loaders and instruction support</h1>
 
-<p>Before lifting a single instruction, <code>custom_ir</code> validates executable headers, segment mappings, SHA-1 digests, and placement rules behind sealed views (<code>StaticDispatchView</code> and <code>NumericView</code>) in <code>ir-image</code>. That keeps loaders completely independent of analysis and solver crates.</p>
+<p>Choose the image loader first. Finding a byte at a virtual address does not mean it is executable or immutable. Disassembly can name an instruction that the lifter cannot model.</p>
 
-<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#admission">Verified byte admission (ir-image)</a></li><li><a href="#isas">Supported ISAs &amp; lifters</a></li><li><a href="#oracles">Differential emulator oracles</a></li><li><a href="#limits">Known lifting scope limits</a></li></ol></nav>
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#admission">Which bytes can the analyzer use?</a></li><li><a href="#isas">Targets and entry selection</a></li><li><a href="#x86">x86-64 vectors and floating point</a></li><li><a href="#oracles">What the tests exercise</a></li><li><a href="#limits">What to do with a gap</a></li></ol></nav>
 
-<h2 id="admission">Verified byte admission (<code>ir-image</code>)</h2>
-<ul>
-  <li><strong>ELF64:</strong> Segment mapping, symbol catalog, bounded <code>ir-image::dwarf</code> notes, PLT/GOT and RELRO models, and SHA-1 identity binding.</li>
-  <li><strong>PE32+ (EXE &amp; DLL):</strong> Windows x86-64 loader model, unwind-based function discovery, export/import tables for cross-DLL <code>--link</code> indexing, and RTTI descriptors (COL / complete object locator / PMD).</li>
-  <li><strong>GBA cartridge (<code>gba-image</code>):</strong> Pairs an ARM32 ELF with a matching cartridge ROM, verifies byte agreement in read-only ranges, separates ARM/Thumb executable ranges, and defines the GBA bus (EWRAM, IWRAM, ROM, MMIO).</li>
-  <li><strong>N64 ROM:</strong> Normalizes <code>.v64</code>/<code>.z64</code> byte order and admits mapped big-endian VR4300 boot segments (mutable RDRAM by default unless ranges are explicitly declared immutable).</li>
-</ul>
-
-<h2 id="isas">Supported ISAs &amp; lifters</h2>
+<h2 id="admission">Which bytes can the analyzer use?</h2>
+<p><code>ir-image</code> distinguishes executable mappings, numeric read-only data and static dispatch evidence. For example, an entry in a dispatch table can suggest a call target without giving a proof engine permission to replace a mutable load with a constant. A project can restrict the admitted code ranges, not create new ones.</p>
+<h2 id="isas">Targets and entry selection</h2>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>ISA lifter crates</caption>
-  <thead><tr><th>Crate</th><th>Architecture</th><th>ABI / Endian</th><th>Historical differential oracle result (<code>docs/HISTORY.md</code>)</th></tr></thead>
-  <tbody>
-    <tr><td><code>arch-gba</code></td><td>ARMv4T (ARM + Thumb, interworking, banked regs, GBA bus)</td><td>AAPCS-like / LE</td><td>10,240 sequences + 29 real fixture runs (egglog + Unicorn)</td></tr>
-    <tr><td><code>arch-mips</code></td><td>VR4300 (MIPS III boot subset)</td><td>O32 / BE</td><td>167 MIPS64 BE sequences matched</td></tr>
-    <tr><td><code>arch-x86</code></td><td>x86-64 user-mode subset (incl. SSE/MXCSR contracts)</td><td>SysV &amp; Win64 / LE</td><td>916 x86-64 sequences matched</td></tr>
-  </tbody>
+<thead><tr><th>Input</th><th>Entry and ABI</th><th>Limits</th></tr></thead>
+<tbody>
+  <tr><td><code>inspect --fixture arm</code> or <code>thumb</code></td><td>GBA ARM7TDMI, ARMv4T. ARM is context 0, Thumb context 1.</td><td>Use <code>--rom FILE --entry 0xPC --thumb</code> or <code>--arm</code> for raw bytes. A paired Thumb BL and an isolated suffix have different link-register inputs.</td></tr>
+  <tr><td><code>inspect --real DIR</code></td><td>Matching <code>pokeemerald.elf</code> and <code>pokeemerald.gba</code>. A symbol and its instruction mode can come from the ELF.</td><td>Pass <code>--checkout DIR</code> with <code>--real</code> or set <code>POKEEMERALD_DIR</code> when omitting the directory. Do not pair files from different builds.</td></tr>
+  <tr><td><code>n64 FILE</code></td><td>Big-endian VR4300, O32. The loader normalizes Z64, V64 and N64 byte order and adjusts the header entry for the detected CIC.</td><td>Maps up to 1 MiB from offset <code>0x1000</code> into mutable boot RAM. No decompression. Control transfers include a delay slot, possibly annulled.</td></tr>
+  <tr><td><code>elf FILE</code></td><td>x86-64 ELF64, SysV. Prefer <code>--symbol NAME</code> or <code>--entry 0xPC</code>.</td><td>For an image without a useful start, choose an executable root or use <code>--index-all --index-out FILE</code>. The implicit ELF entry can fall outside mapped code. There is no automatic search for <code>main</code> via <code>__libc_start_main</code>.</td></tr>
+  <tr><td><code>pe FILE</code></td><td>x86-64 PE32+, Win64. Use a mapped address or known symbol.</td><td>A base address changes placement, not file offsets. Keep the same placement when joining a trace or index.</td></tr>
+</tbody>
 </table>
 </div>
-
-<h2 id="oracles">Differential emulator oracles</h2>
-<p><code>tools/diff_gba.py</code>, <code>tools/diff_mips.py</code>, <code>tools/diff_x86.py</code>, <code>tools/diff_native.py</code>, and <code>tools/diff_mgba.py</code> compare lifted L0/L1 execution against Unicorn, native Cranelift execution, and live mGBA traces. Importantly, none of these external tools is required for offline <code>cargo test</code>.</p>
-
-<h2 id="limits">Known lifting scope limits</h2>
-<ul>
-  <li>L0 preserves architectural register, flag, memory-access, trap, and event order — <strong>not</strong> cycle timing, caches, or microarchitectural side channels.</li>
-  <li><code>arch-x86</code> covers a practical x86-64 subset rather than the full ISA manual; unsupported encodings fail explicitly instead of silently mis-lifting.</li>
-  <li>On PE binaries, leaf routines lacking unwind data may stop vtable prefix scanning unless discovered through another reference.</li>
-</ul>
-
-      <div class="catlinks"><strong>Categories:</strong> Lifters | ARM | Thumb | MIPS | x86-64 | ELF | PE</div>
+<h2 id="x86">x86-64 vectors and floating point</h2>
+<p>The lifter accepts selected legacy SSE and VEX-encoded AVX, AVX2 and FMA3 forms. Decoding uses exact instruction codes, not a blanket promise about every mnemonic. FMA3 maps to a fused operation with one rounding. Some shuffles operate independently in two 128-bit lanes; others permute across the whole vector.</p>
+<p>Each logical <code>ymmN</code> is <code>concat(ymmNh, xmmN)</code>. Both halves are 128 bits. The low halves <code>xmm0</code> through <code>xmm15</code> use IDs 32 through 47. The upper halves <code>ymm0h</code> through <code>ymm15h</code> use IDs 48 through 63. Win64 preserves only the lower halves of registers 6 through 15 in this vector bank.</p>
+<div class="table-scroll">
+<table class="wikitable">
+<thead><tr><th>Destination</th><th>Upper half after the instruction</th></tr></thead>
+<tbody>
+  <tr><td>Legacy SSE XMM write</td><td>Preserved.</td></tr>
+  <tr><td>VEX.128 register write</td><td>Zero.</td></tr>
+  <tr><td>VEX.256 register write</td><td>Replaced with bits 128 through 255 of the result.</td></tr>
+  <tr><td>Memory destination only</td><td>A store does not clear the source register.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Modeled SSE floating point requires masked exceptions with DAZ and FTZ off. The predicate <code>(mxcsr &amp; !0x603f) == 0x1f80</code> leaves rounding mode and sticky flags free. Where available, <code>--assume-default-mxcsr</code> declares the supported mode. To fix the entire value in a pinned ELF comparison, also use <code>--init-reg mxcsr:0x1f80</code>. <a href="../../examples/08_simd_equivalence/README.md">Demo 08</a> shows why exchanging NaN operands can change the returned bits.</p>
+<h2 id="oracles">What the tests exercise</h2>
+<p>See the <a href="../../crates/lifters/arch-x86/tests/native_differential.rs">x86 native comparisons</a>, the <a href="../../crates/lifters/arch-mips/tests/qemu_differential.rs">optional MIPS QEMU tests</a> and <a href="../../crates/gba-replay/src/lib.rs">GBA trace replay</a>. A match for one input checks that case, not every encoding or address.</p>
+<h2 id="limits">What to do with a gap</h2>
+<p>A truncated window can fail to decode. A decoded but unsupported x86 instruction can lift to an <code>Unimplemented</code> trap. Use <code>query INDEX --unmodeled</code> to find local gaps and inspect the affected PCs. The x86 analysis views can assume 48-bit canonical spans and near targets. These lifters model architectural effects, not cache behavior or timing.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>

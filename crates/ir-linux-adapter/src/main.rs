@@ -15,8 +15,17 @@ fn main() -> Result<(), ir_protocol::RuntimeError> {
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--help" | "-h") => {
             println!(
-                "Usage: ir-linux-adapter <program> [args...]\n\
-                 Headless Linux x86-64 ptrace IRPB v{} adapter (speaks IRPB on stdio).",
+                "Launch a Linux x86-64 ELF under ptrace for an IRPB v{} client.\n\
+                 Usage: ir-linux-adapter ELF [ARG ...]\n\
+                 Example via the client: custom-ir runtime probe --elf ./app --probe exec:main\n\n\
+                 ELF is a path, not a PATH lookup. Remaining arguments go to the child.\n\
+                 Run only trusted programs: the child is not sandboxed. It reads from\n\
+                 /dev/null and sends stdout and stderr to adapter stderr. The adapter uses\n\
+                 stdin and stdout for binary requests and replies, including register and\n\
+                 memory writes. Closing the session kills a still-running child.\n\
+                 Up to four aligned hardware watches of 1, 2, 4 or 8 bytes (write or read/write).\n\
+                 IRPB_EVENT_LIMIT=1..8191 lowers the 8192-event queue limit (also 4 MiB).\n\
+                 -h, --help shows this help. -V, --version prints adapter and protocol versions.",
                 ir_protocol::transport::protocol::VERSION
             );
             return Ok(());

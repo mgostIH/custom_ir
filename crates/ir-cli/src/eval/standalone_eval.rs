@@ -72,7 +72,7 @@ pub(super) struct ImageIr<'a> {
 
 pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Literal>, opts: SingleOptions) -> Result<Value, String> {
     let opts = opts.validate()?;
-    if inputs.len() > MAX_REGS { return Err("too many read_input bindings".into()); }
+    if inputs.len() > MAX_REGS { return Err(format!("too many read_input bindings; supply at most {MAX_REGS} root inputs")); }
     single_run(image, None, opts, RunOptions { inline: Some(ImageIr { text, inputs }), ..Default::default() })
 }
 
@@ -80,7 +80,7 @@ impl ImageIr<'_> {
     pub(super) fn prepare(self, guest: &Guest<'_, '_>, entry: Address, cfg: &mut SandboxConfig) -> Result<ResolvedFunction, String> {
         let (function, _) = standalone::inline_structure(self.text)?;
         if !function.params.is_empty() || !function.returns.is_empty() {
-            return Err("image-backed replay requires a machine L1 signature".into());
+            return Err("image-backed replay requires a machine L1 signature with no parameters or return values; use standalone --ir for SSA arguments".into());
         }
         let mut widths = BTreeMap::new();
         for inst in function.blocks.iter().flat_map(|b| &b.insts) {
@@ -216,7 +216,7 @@ fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, ent
     if function.blocks.iter().enumerate().any(|(i, b)| matches!(b.term, Term::Call { .. })
         && !provenance.contains_key(&IrSite::Term(BlockId(i as u32))))
     {
-        return Err("missing call-site metadata".into());
+        return Err("missing call-site metadata; preserve the // call-site comments in exported machine IR".into());
     }
     Ok(provenance)
 }

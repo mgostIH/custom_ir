@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Formats & Wire Versions — custom_ir Encyclopedia</title>
+  <title>File formats and wire versions | custom_ir</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -28,9 +28,9 @@
   <circle cx="32" cy="49" r="4" fill="#202122"/>
 </svg>
       <div class="wiki-brand-title">custom_ir</div>
-      <div class="wiki-brand-sub">The Technical Encyclopedia</div>
+      <div class="wiki-brand-sub">Offline reference</div>
     </a>
-    <div class="nav-group"><div class="nav-group-title">Encyclopedia</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture & safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders & ISA lifters</a></li><li><a href="analysis-index.html">Analysis & Index V34</a></li><li><a href="pseudo.html">Pseudocode & reports</a></li><li><a href="verification-smt.html">Verification & Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL & SMT)</a></li><li><a href="runtime-adapters.html">Runtime & adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html" class="active">Formats & versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP & demos</a></li><li><a href="evidence-history.html">Evidence & limits</a></li><li><a href="readme-blueprint.html">README blueprint</a></li></ul></div>
+    <div class="nav-group"><div class="nav-group-title">Start here</div><ul><li><a href="index.html">Main page</a></li><li><a href="architecture.html">Architecture &amp; safety</a></li><li><a href="levels.html">Four IR levels (L0–L3)</a></li><li><a href="crates.html">Crate catalog (32)</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Subsystems</div><ul><li><a href="lifters.html">Loaders &amp; ISA lifters</a></li><li><a href="analysis-index.html">Analysis &amp; Index V34</a></li><li><a href="pseudo.html">Pseudocode &amp; reports</a></li><li><a href="verification-smt.html">Verification &amp; Lean 4</a></li><li><a href="sat-solver.html">sat_solver (CDCL &amp; SMT)</a></li><li><a href="runtime-adapters.html">Runtime &amp; adapters</a></li></ul></div><div class="nav-group"><div class="nav-group-title">Reference</div><ul><li><a href="formats-versions.html" class="active">Formats &amp; versions</a></li><li><a href="cli-mcp-examples.html">CLI, MCP &amp; demos</a></li><li><a href="evidence-history.html">Evidence &amp; limits</a></li><li><a href="readme-blueprint.html">Build &amp; release</a></li></ul></div>
     <div class="nav-group">
       <div class="nav-group-title">Repository docs</div>
       <ul>
@@ -38,7 +38,7 @@
         <li><a href="../../REPORT.md">REPORT.md</a></li>
         <li><a href="../../PROFILE.md">PROFILE.md</a></li>
         <li><a href="../../versions.toml">versions.toml</a></li>
-        <li><a href="../r63_v33_plan.md">r63_v33_plan.md</a></li>
+        <li><a href="../round78_project_state.md">Project state (R78)</a></li>
       </ul>
     </div>
   </aside>
@@ -51,50 +51,48 @@
         <a class="wiki-tab" href="evidence-history.html">Evidence</a>
       </div>
       <div class="search-wrap" role="search">
-        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search encyclopedia articles (press /)" autocomplete="off" aria-label="Search encyclopedia">
+        <input id="wiki-search-input" class="search-input" type="search" placeholder="Search articles (press /)" autocomplete="off" aria-label="Search articles">
         <span class="search-hint">/</span>
         <div id="wiki-search-results" class="search-results" role="listbox"></div>
       </div>
     </header>
     <main class="wiki-article">
-      <h1 class="article-title">Formats & Wire Versions</h1><div class="site-sub">From the custom_ir encyclopedia</div>
-      
-<p>All persistent and wire format versions are centralized in <code>versions.toml</code> — the single source of truth across Rust and Python. <code>tools/check_workspace_policy.py</code> asserts exact agreement between <code>versions.toml</code> and every Rust constant.</p>
+      <h1 class="article-title">File formats and wire versions</h1>
 
+<p>Run <code>custom-ir --version</code> to see the CLI, IRPB, index and cache versions. The complete list is in <a href="../../versions.toml">versions.toml</a>. A number in that file describes a format. It is not necessarily a field name or file syntax.</p>
+
+<nav class="toc" aria-label="Contents"><div class="toc-title"><span>Contents</span><button type="button" class="toc-toggle">[hide]</button></div><ol><li><a href="#formats">Current formats</a></li><li><a href="#patch">Patch sets are JSON</a></li><li><a href="#compatibility">When bindings disagree</a></li></ol></nav>
+
+<h2 id="formats">Current formats</h2>
 <div class="table-scroll">
 <table class="wikitable">
-  <caption>All entries in <code>versions.toml</code> (current Round 69 tree — all 12 entries frozen since R68)</caption>
-  <thead><tr><th>Format</th><th>Version / Tag</th><th>Status in R68</th><th>Notes</th></tr></thead>
-  <tbody>
-    <tr><td>Index schema (<code>[schema]</code>)</td><td class="num"><strong>34</strong></td><td><strong>Bumped (33 → 34)</strong></td><td>Adds <code>CapturedCrossing::LinkedImport</code>, <code>linked_captured_helpers</code>, and negative-<code>vptr</code> <code>secondary_rtti</code></td></tr>
-    <tr><td>QIDX query cache (<code>[qidx]</code>)</td><td class="num">15 (<code>IRQIDX</code>)</td><td>Frozen</td><td>Typed <code>StatsSummary</code> &amp; lazy decode; index schema checked independently</td></tr>
-    <tr><td>Receipts wire (<code>[receipt]</code>)</td><td class="num">5</td><td>Frozen</td><td>Tags: <code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code></td></tr>
-    <tr><td>Proof propose tag</td><td><code>custom-ir-proof-propose-v2</code></td><td>Frozen</td><td>Workbench proof-proposal wire tag</td></tr>
-    <tr><td>Trace (<code>[trace]</code>)</td><td class="num">2</td><td>Frozen</td><td>Image-bound runtime observation traces</td></tr>
-    <tr><td>IRPB (<code>[irpb]</code>)</td><td class="num"><strong>7</strong> (<code>IRPB</code>)</td><td><strong>Bumped (6 → 7)</strong></td><td>Adds <code>EvidenceLevel</code>, <code>CodeGeneration</code>, <code>AttestationReport</code>, <code>ThreadInfo</code>, <code>StopReason::Interrupted</code>, and messages <code>0x0b..0x0e</code></td></tr>
-    <tr><td>Overlay (<code>[overlay]</code>)</td><td class="num">2</td><td>Frozen</td><td>Image-bound analyst/agent metadata (names, structs, enums, notes)</td></tr>
-    <tr><td>Hypotheses</td><td class="num">1</td><td>Frozen</td><td>Tracked analyst hypotheses</td></tr>
-    <tr><td>Assumptions</td><td class="num">1</td><td>Frozen</td><td>Explicitly stated assumptions (e.g., MCP <code>assumption_add</code>)</td></tr>
-    <tr><td>Workspace build</td><td class="num">1</td><td>Frozen</td><td>Managed workspace build provenance</td></tr>
-    <tr><td>Accepted premises</td><td class="num">1</td><td>Frozen</td><td>Explicitly accepted typed premises</td></tr>
-    <tr><td>Pseudo JSON</td><td class="num">1</td><td>Frozen (additive)</td><td><code>op_detail</code> added compatibly alongside <code>op_kind</code> in R63</td></tr>
-    <tr><td>Patch set (<code>[patch_set]</code>)</td><td class="num"><strong>1</strong></td><td><strong>Added in R68</strong></td><td>Canonical fixed-length <code>ImageRevision</code> overlays under <code>patches/&lt;name&gt;.json</code>, strictly separate from presentation-only Overlay v2</td></tr>
-  </tbody>
+<thead><tr><th>Section</th><th>Version</th><th>What to match</th></tr></thead>
+<tbody>
+  <tr><td><code>schema</code></td><td>V34</td><td>Whole-image index. Bind the image, placement and semantic contract, not just the schema number.</td></tr>
+  <tr><td><code>qidx</code></td><td>15</td><td><code>IRQIDX</code> cache prefix, source SHA-256, checked directory and per-body digests. Rebuild from the exact archive after a mismatch.</td></tr>
+  <tr><td><code>receipt</code></td><td>5</td><td><code>custom-ir-receipts-v5</code>, <code>custom-ir-proof-dag-v5</code>, <code>custom-ir-verify-v5</code>. Proposals use <code>custom-ir-proof-propose-v2</code> and are not receipts.</td></tr>
+  <tr><td><code>trace</code></td><td>2</td><td>Static-image binding and runtime observations. The <a href="../../tools/trace/README.md">reader also accepts a limited v1 record set</a>.</td></tr>
+  <tr><td><code>irpb</code></td><td>8</td><td>Binary adapter protocol, magic <code>IRPB</code>. Upgrade both sides together.</td></tr>
+  <tr><td><code>overlay</code></td><td>2</td><td>Presentation metadata. An analyst’s name for a function does not change the executable.</td></tr>
+  <tr><td><code>hypotheses</code></td><td>1</td><td>Candidate observations, not proof premises.</td></tr>
+  <tr><td><code>assumptions</code></td><td>1</td><td>Proposals with IDs. Adding one does not accept a workspace premise.</td></tr>
+  <tr><td><code>workspace_build</code></td><td>1</td><td><code>workspace.build.json</code> records build provenance.</td></tr>
+  <tr><td><code>accepted_premises</code></td><td>1</td><td><code>accepted_premises.json</code> holds explicit workspace assumptions. Changing them requires a matching build.</td></tr>
+  <tr><td><code>pseudo_json</code></td><td>1</td><td><code>custom-ir-pseudo-json</code> documents contain functions and per-function accounting.</td></tr>
+  <tr><td><code>patch_set</code></td><td>1</td><td>JSON edits against an exact base image. Not an analyst overlay.</td></tr>
+</tbody>
 </table>
 </div>
-
-<h2>Cutover &amp; compatibility policy</h2>
-<div class="mbox">
-  <strong>Frozen by default, bump only for genuine semantic change:</strong> Rounds 57–62 kept Schema V32 frozen so every non-semantic round enjoyed an exact <code>21/21</code> bit-for-bit corpus parity oracle against the prior release. Round 63 bumped <em>only</em> Schema 32 → 33, Round 64 bumped <em>only</em> Schema 33 → 34, Rounds 65–66 kept all 12 entries 100% frozen, Round 67 bumped <em>only</em> <code>[irpb] 6 → 7</code> for evidence honesty and GDB co-op, Round 68 added <em>only</em> <code>[patch_set] version = 1</code> for first-class binary patching, and Round 69 kept all 12 entries 100% frozen with explicit <code>21/21</code> R68↔R69 V34 SHA-256 parity.
-</div>
-
-      <div class="catlinks"><strong>Categories:</strong> Formats | versions.toml | Schema V34 | QIDX v15 | IRPB v7</div>
+<h2 id="patch">Patch sets are JSON</h2>
+<p>Start with <code>custom-ir patch init --elf FILE --file change.json</code>. The object has <code>format_version: 1</code>, an optional <code>name</code>, <code>base_sha1</code>, <code>target</code>, <code>static_base</code>, <code>revision_id</code> and <code>edits</code>. Each edit has <code>addr</code>, <code>original_hex</code>, <code>replacement_hex</code> and an optional <code>label</code>. For CLI <code>--addr</code>, use <code>0x</code> for hexadecimal. An unprefixed number here is decimal. Supply a guest virtual address, not a file offset.</p>
+<p>Use <code>patch add</code> to update the file. The original bytes must match. Edits must change at least one byte, keep their length and not overlap. Limits: 4,096 edits, 64 KiB of changed spans, 256 bytes per label and 2 MiB per patch file. Compose edits against the base, not an already patched view.</p>
+<p><code>patch verify</code> checks the set against the image. <code>patch export --out NEW_FILE</code> requires a new path. Selecting a revision for analysis does not modify the input or a live process. The revision ID identifies content; an overlay revision counts edits and a live <code>code_generation</code> counts code changes.</p>
+<h2 id="compatibility">When bindings disagree</h2>
+<p>Do not edit a header to force a match. Locate the exact input and matching tool version. Rebuild derived caches from their archive. Recheck receipts against the intended image. For a live session, also check placement, evidence level and code generation. See <a href="runtime-adapters.html">runtime evidence</a>.</p>
     </main>
     <footer class="wiki-footer">
-      Generated offline for human exploration and README planning &middot; Zero external network assets &middot;
-      Index Schema <strong>V34</strong> &middot; QIDX <strong>v15</strong> &middot; Receipts <strong>v5</strong> &middot;
-      IRPB <strong>v7</strong> &middot; Trace <strong>v2</strong> &middot; <code>sat_solver</code> pin <code>654294b6</code> &middot;
-      No guest source code included.
+      <a href="formats-versions.html">Index V34 &middot; QIDX v15 &middot; Receipts v5 &middot; IRPB v8 &middot; Trace v2</a>
+      &middot; <a href="../round78_project_state.md">Source notes and known issues</a>
     </footer>
   </div>
 </div>
