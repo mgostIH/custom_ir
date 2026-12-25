@@ -298,10 +298,16 @@ fn synthetic_elf_image(
     }
     if let Some(sh_info) = xnum_sh_info {
         let shoff = file.len();
-        file.resize(shoff + 64, 0);
+        file.resize(shoff + 136, 0);
         file[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
         file[58..60].copy_from_slice(&64u16.to_le_bytes());
+        file[60..62].copy_from_slice(&2u16.to_le_bytes()); // sh0 + .shstrtab
+        file[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
         file[shoff + 44..shoff + 48].copy_from_slice(&sh_info.to_le_bytes());
+        let sh1 = shoff + 64;
+        file[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        file[sh1 + 24..sh1 + 32].copy_from_slice(&((shoff + 128) as u64).to_le_bytes());
+        file[sh1 + 32..sh1 + 40].copy_from_slice(&1u64.to_le_bytes());
     }
     file
 }

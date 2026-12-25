@@ -385,9 +385,34 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
     let filesz_gt = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x401000, 0x21, 0x20)], &[]);
     assert_both_err("filesz > memsz", &filesz_gt, 0, None);
 
-    // zero-memsz with nonzero filesz.
-    let zero_memsz = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x401000, 1, 0)], &[]);
-    assert_both_err("zero memsz nonzero filesz", &zero_memsz, 0, None);
+    // zero-memsz with nonzero filesz alongside a valid PT_LOAD.
+    let zero_memsz = synthetic_elf(
+        ET_EXEC,
+        EM_X86_64,
+        &[
+            (PT_LOAD, PF_R | PF_X, 0x100, 0x402000, 0x10, 0x10),
+            (PT_LOAD, PF_R, 0x100, 0x401000, 1, 0),
+        ],
+        &[],
+    );
+    let a_zero = ir_analysis::elf::layout(&zero_memsz, 0).err().expect("analysis zero memsz");
+    let i_zero = ir_image::elf::Executable::load(&zero_memsz, None).err().expect("image zero memsz");
+    assert!(a_zero.contains("size") && i_zero.contains("size"), "{a_zero:?} vs {i_zero:?}");
+
+    // Pure BSS PT_LOAD with p_offset past EOF is accepted consistently without backing.
+    let bss_eof = synthetic_elf(
+        ET_EXEC,
+        EM_X86_64,
+        &[(PT_LOAD, PF_R | PF_X, 0x10_0000, 0x401000, 0, 0x100)],
+        &[],
+    );
+    let a_bss = ir_analysis::elf::layout(&bss_eof, 0).expect("analysis pure BSS past EOF");
+    let i_bss = ir_image::elf::Executable::load(&bss_eof, None).expect("image pure BSS past EOF");
+    assert!(a_bss.loads[0].geometry.is_bss_only());
+    assert_eq!(a_bss.loads[0].geometry.executable_backing_span(), None);
+    assert_eq!(i_bss.file_offset_of(arch_common::StaticVa(0x401000)), None);
+    assert!(i_bss.mappings().is_empty());
+    assert_eq!(i_bss.code_end(0x401000), None);
 
     // Empty load table (zero PT_LOAD and only zero-memsz PT_LOAD).
     let no_load = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_GNU_RELRO, PF_R, 0x100, 0x401000, 0, 0)], &[]);
@@ -485,18 +510,82 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
     );
     assert_both_err("canonical-hole PT_DYNAMIC", &hole_dyn, 0, None);
 
-    // PN_XNUM missing section header fails in both; valid sh0.sh_info passes in both.
+    // PN_XNUM missing section header or truncated carrier table fails in both; conforming passes.
     let mut xnum = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R | PF_X, 0x100, 0x401000, 0x10, 0x10)], &[]);
     xnum[56..58].copy_from_slice(&PN_XNUM.to_le_bytes());
     assert_both_err("PN_XNUM missing sh0", &xnum, 0, None);
     let shoff = xnum.len();
-    xnum.resize(shoff + 64, 0);
+    xnum.resize(shoff + 136, 0);
     xnum[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
     xnum[58..60].copy_from_slice(&64u16.to_le_bytes());
-    xnum[shoff + 44..shoff + 48].copy_from_slice(&1u32.to_le_bytes());
+    xnum[60..62].copy_from_slice(&2u16.to_le_bytes()); // sh0 + .shstrtab
+    xnum[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+    xnum[shoff + 44..shoff + 48].copy_from_slice(&1u32.to_le_bytes()); // sh0.sh_info = 1 phdr
+    let sh1 = shoff + 64;
+    xnum[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+    xnum[sh1 + 24..sh1 + 32].copy_from_slice(&((shoff + 128) as u64).to_le_bytes());
+    xnum[sh1 + 32..sh1 + 40].copy_from_slice(&1u64.to_le_bytes());
     let a_xnum = ir_analysis::elf::layout(&xnum, 0).expect("analysis PN_XNUM");
     let i_xnum = ir_image::elf::Executable::load(&xnum, None).expect("image PN_XNUM");
     assert_eq!(i_xnum.image(), (a_xnum.image_start, a_xnum.image_end));
+
+    let mut trunc_shnum = xnum.clone();
+    trunc_shnum.truncate(shoff + 64);
+    assert_both_err("PN_XNUM truncated e_shnum", &trunc_shnum, 0, None);
+    let mut trunc_ext = trunc_shnum.clone();
+    trunc_ext[60..62].copy_from_slice(&0u16.to_le_bytes());
+    trunc_ext[shoff + 32..shoff + 40].copy_from_slice(&2u64.to_le_bytes());
+    assert_both_err("PN_XNUM truncated sh0.sh_size", &trunc_ext, 0, None);
+
+    // SHF_ALLOC sections crossing into the canonical gap (SHF_WRITE and .got.plt)
+    // must be rejected rather than silently dropping loader exclusions.
+    for (sec_name, sh_flags) in [
+        (&b".data\0"[..], 0x3u64),    // SHF_WRITE | SHF_ALLOC
+        (&b".got.plt\0"[..], 0x2u64), // SHF_ALLOC (no SHF_WRITE)
+    ] {
+        let mut sh_elf = synthetic_elf(
+            ET_EXEC,
+            EM_X86_64,
+            &[(PT_LOAD, PF_R, 0x100, 0x0000_7fff_ffff_f000, 0x1000, 0x1000)],
+            &[],
+        );
+        sh_elf.resize(0x1400, 0);
+        let mut shstr = vec![0u8];
+        shstr.extend_from_slice(sec_name);
+        let shstr_off = 0x1100usize;
+        sh_elf[shstr_off..shstr_off + shstr.len()].copy_from_slice(&shstr);
+        let shstr_tab = b".shstrtab\0";
+        let shstr_name_off = shstr.len() as u32;
+        sh_elf[shstr_off + shstr.len()..shstr_off + shstr.len() + shstr_tab.len()].copy_from_slice(shstr_tab);
+        shstr.extend_from_slice(shstr_tab);
+
+        let sh_table = 0x1200usize;
+        sh_elf[40..48].copy_from_slice(&(sh_table as u64).to_le_bytes());
+        sh_elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        sh_elf[60..62].copy_from_slice(&3u16.to_le_bytes());
+        sh_elf[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+        // Section 1: overlaps mapped [0x7ffffffff000, 0x800000000000) and crosses into canonical gap.
+        let s1 = sh_table + 64;
+        sh_elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        sh_elf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        sh_elf[s1 + 8..s1 + 16].copy_from_slice(&sh_flags.to_le_bytes());
+        sh_elf[s1 + 16..s1 + 24].copy_from_slice(&0x0000_7fff_ffff_fff0u64.to_le_bytes());
+        sh_elf[s1 + 24..s1 + 32].copy_from_slice(&0x100u64.to_le_bytes());
+        sh_elf[s1 + 32..s1 + 40].copy_from_slice(&0x20u64.to_le_bytes());
+
+        // Section 2: .shstrtab
+        let s2 = sh_table + 128;
+        sh_elf[s2..s2 + 4].copy_from_slice(&shstr_name_off.to_le_bytes());
+        sh_elf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        sh_elf[s2 + 24..s2 + 32].copy_from_slice(&(shstr_off as u64).to_le_bytes());
+        sh_elf[s2 + 32..s2 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+
+        let err = ir_image::elf::Executable::load(&sh_elf, None)
+            .err()
+            .expect("canonical-gap SHF_ALLOC section must be rejected");
+        assert!(err.contains("SHF_ALLOC section"), "unexpected error: {err}");
+    }
 
     // Zero-memsz RELRO ignored consistently; sub-page RELRO keeps declared_relro only.
     let relro_sub = synthetic_elf(

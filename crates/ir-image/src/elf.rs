@@ -308,24 +308,36 @@ impl Executable {
         let segment_end = |(VAddr(start), data): &(VAddr, Vec<u8>)| start + data.len() as u64;
         data_ranges.sort_unstable();
         let mut writable_sections = Vec::new();
-        let mut sections: Vec<_> = file.sections().filter_map(|s| {
+        let mut sections = Vec::new();
+        for s in file.sections() {
             let flags = s.elf_section_header().sh_flags(endian);
-            if flags & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { return None; }
-            let VAddr(start) = place(s.address(), s.size()).ok()?;
+            if flags & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 {
+                continue;
+            }
+            let name = s.name().unwrap_or_default().to_owned();
+            let VAddr(start) = place(s.address(), s.size()).map_err(|_| {
+                format!(
+                    "SHF_ALLOC section {name:?} at {:#x} (size {:#x}) does not fit the canonical address space at base {base:#x}",
+                    s.address(),
+                    s.size()
+                )
+            })?;
             let end = start + s.size();
             if flags & elf::SHF_WRITE == elf::SHF_WRITE {
                 writable_sections.push((start, end));
             }
             // A missing section name does not erase the load boundary.
-            Some((start, end, s.name().unwrap_or_default().to_owned()))
-        }).collect();
+            sections.push((start, end, name));
+        }
         sections.sort_unstable();
         if !sections.is_empty() {
             data_ranges.clear();
             for s in file.sections() {
                 let flags = s.elf_section_header().sh_flags(endian);
-                if flags & (elf::SHF_ALLOC | elf::SHF_EXECINSTR) != elf::SHF_ALLOC || s.size() == 0 { continue; }
-                let Ok(VAddr(start)) = place(s.address(), s.size()) else { continue };
+                if flags & (elf::SHF_ALLOC | elf::SHF_EXECINSTR) != elf::SHF_ALLOC || s.size() == 0 {
+                    continue;
+                }
+                let VAddr(start) = place(s.address(), s.size())?;
                 let end = start + s.size();
                 let i = memory.partition_point(|(at, _)| at.0 <= start);
                 if i != 0 && end <= segment_end(&memory[i - 1]) {

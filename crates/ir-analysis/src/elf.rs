@@ -160,6 +160,25 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
         let sh0 = bytes
             .get(shoff..sh0_end)
             .ok_or("truncated ELF64 section header 0 for PN_XNUM")?;
+        let raw_shnum = u16_at(ehdr, 60);
+        let shnum = if raw_shnum > 0 {
+            u32::from(raw_shnum)
+        } else {
+            u32::try_from(u64_at(sh0, 32))
+                .map_err(|_| "invalid ELF64 extended e_shnum for PN_XNUM")?
+        };
+        if shnum > 0 {
+            let sh_len = usize::try_from(shnum)
+                .ok()
+                .and_then(|n| n.checked_mul(64))
+                .ok_or("ELF64 section header table overflow for PN_XNUM")?;
+            let sh_end = shoff
+                .checked_add(sh_len)
+                .ok_or("ELF64 section header table end overflow for PN_XNUM")?;
+            if sh_end > bytes.len() {
+                return Err("truncated ELF64 section header table for PN_XNUM".into());
+            }
+        }
         usize::try_from(u32_at(sh0, 44))
             .map_err(|_| "ELF64 PN_XNUM program header count overflow")?
     };
@@ -258,11 +277,15 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
             Permissions::from_elf(p_flags),
         )
         .map_err(|e| format!("segment at {p_vaddr:#x} does not fit the canonical address space at base {base:#x}: {e}"))?;
-        let off = usize::try_from(p_offset).map_err(|_| "PT_LOAD file offset overflow")?;
-        let fsz = usize::try_from(p_filesz).map_err(|_| "PT_LOAD file size overflow")?;
-        let data = bytes
-            .get(off..off.checked_add(fsz).ok_or("PT_LOAD file range overflow")?)
-            .ok_or_else(|| format!("segment at {p_vaddr:#x} is outside the file"))?;
+        let data = if p_filesz == 0 {
+            &[][..]
+        } else {
+            let off = usize::try_from(p_offset).map_err(|_| "PT_LOAD file offset overflow")?;
+            let fsz = usize::try_from(p_filesz).map_err(|_| "PT_LOAD file size overflow")?;
+            bytes
+                .get(off..off.checked_add(fsz).ok_or("PT_LOAD file range overflow")?)
+                .ok_or_else(|| format!("segment at {p_vaddr:#x} is outside the file"))?
+        };
         loads.push(Segment {
             vaddr: geometry.vaddr().get(),
             offset: p_offset,
@@ -419,13 +442,21 @@ mod tests {
         assert!(layout(&pie, 0x0000_8000_0000_0000).is_err());
         assert!(layout(&pie, 0x5555_5555_4000).is_ok());
 
-        // Zero-memsz with nonzero filesz rejected; empty load table rejected.
+        // Zero-memsz with nonzero filesz rejected even alongside a valid PT_LOAD; empty load table rejected.
         let bad_zero = synthetic_elf64(
             ET_EXEC,
             EM_X86_64,
-            &[(PT_LOAD, PF_R, 0x100, 0x401000, 1, 0)],
+            &[
+                (PT_LOAD, PF_R | PF_X, 0x100, 0x402000, 0x10, 0x10),
+                (PT_LOAD, PF_R, 0x100, 0x401000, 1, 0),
+            ],
         );
-        assert!(layout(&bad_zero, 0).is_err());
+        assert!(
+            layout(&bad_zero, 0)
+                .err()
+                .expect("zero memsz nonzero filesz")
+                .contains("size")
+        );
         let empty_loads = synthetic_elf64(
             ET_EXEC,
             EM_X86_64,
@@ -433,13 +464,13 @@ mod tests {
         );
         assert!(layout(&empty_loads, 0).is_err());
 
-        // Pure BSS segment maps cleanly without file backing.
+        // Pure BSS segment maps cleanly without file backing, even with p_offset past EOF.
         let bss = synthetic_elf64(
             ET_EXEC,
             EM_X86_64,
-            &[(PT_LOAD, PF_R | PF_X, 0x100, 0x401000, 0, 0x100)],
+            &[(PT_LOAD, PF_R | PF_X, 0x10_0000, 0x401000, 0, 0x100)],
         );
-        let parsed = layout(&bss, 0).expect("pure BSS load");
+        let parsed = layout(&bss, 0).expect("pure BSS load with p_offset past EOF");
         assert!(parsed.loads[0].geometry.is_bss_only());
         assert_eq!(parsed.loads[0].geometry.executable_backing_span(), None);
         assert_eq!(
@@ -594,7 +625,8 @@ mod tests {
                 .contains("gap")
         );
 
-        // PN_XNUM decodes sh_info from section header 0; missing section headers fails.
+        // PN_XNUM decodes sh_info from section header 0; missing section headers or
+        // truncated carrier tables (both e_shnum and extended sh0.sh_size) fail.
         let mut xnum = synthetic_elf64(
             ET_EXEC,
             EM_X86_64,
@@ -611,7 +643,35 @@ mod tests {
         xnum.resize(shoff + 64, 0);
         xnum[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
         xnum[58..60].copy_from_slice(&64u16.to_le_bytes());
+        xnum[60..62].copy_from_slice(&1u16.to_le_bytes());
         xnum[shoff + 44..shoff + 48].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(layout(&xnum, 0).expect("PN_XNUM resolved").loads.len(), 1);
+
+        let mut trunc_shnum = xnum.clone();
+        trunc_shnum[60..62].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            layout(&trunc_shnum, 0)
+                .err()
+                .expect("truncated e_shnum carrier table")
+                .contains("truncated")
+        );
+
+        let mut trunc_ext_shnum = xnum.clone();
+        trunc_ext_shnum[60..62].copy_from_slice(&0u16.to_le_bytes());
+        trunc_ext_shnum[shoff + 32..shoff + 40].copy_from_slice(&2u64.to_le_bytes());
+        assert!(
+            layout(&trunc_ext_shnum, 0)
+                .err()
+                .expect("truncated extended sh_size carrier table")
+                .contains("truncated")
+        );
+        trunc_ext_shnum.resize(shoff + 128, 0);
+        assert_eq!(
+            layout(&trunc_ext_shnum, 0)
+                .expect("conforming extended sh_size PN_XNUM")
+                .loads
+                .len(),
+            1
+        );
     }
 }
