@@ -1692,6 +1692,6 @@ mod tests {
             &mut out,
         )
         .expect_err("must reject --check-callee-saved with --axioms before loading sides");
-        assert_eq!(ax_err, "--check-callee-saved is not supported with --axioms");
+        assert_eq!(ax_err, "--check-callee-saved is not supported with --axioms/--ram/--init-reg");
     }
 }

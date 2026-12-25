@@ -308,8 +308,9 @@ int main(void) { return caller(1); }
     )
     .unwrap();
 
-    // Passing control with valid private stack sizes 16, 17 (rounds to 32), and 65536.
-    for spec in ["rsp:16:16:8", "rsp:17:16:8", "rsp:65536:16:8"] {
+    // Passing control with valid private stack sizes 16, 17 (rounds to 32), 32 aligned 32 mod 8,
+    // and 65520 (65520B frame + 8B return slot = 65528 <= 65536 mapped-byte limit).
+    for spec in ["rsp:16:16:8", "rsp:17:16:8", "rsp:32:32:8", "rsp:65520:16:8"] {
         let out = Command::new(CLI)
             .args(["compare", "--left-elf"])
             .arg(&elf)
@@ -331,11 +332,12 @@ int main(void) { return caller(1); }
     let bad_stacks = [
         ("rsp:0:16:8", "at least 16 bytes"),
         ("rsp:15:16:8", "at least 16 bytes"),
+        ("rsp:65536:16:8", "exceeds mapped byte limit"),
         ("rsp:65537:16:8", "exceeds mapped byte limit"),
         ("rsp:18446744073709551615:16:8", "overflows"),
         ("rsp:18446744073709551608:16:8", "overflows"),
-        ("rsp:32:32:8", "exceeds"),
-        ("rsp:256:1152921504606846976:8", "exceeds"),
+        ("rsp:32:64:8", "incompatible"),
+        ("rsp:256:1152921504606846976:8", "incompatible"),
     ];
     for (spec, expected_hint) in bad_stacks {
         let out = Command::new(CLI)
