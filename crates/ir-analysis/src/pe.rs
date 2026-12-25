@@ -2,13 +2,19 @@
 //! separate from this preferred-base, pre-binding section inventory.
 use std::collections::BTreeMap;
 
+use arch_common::{ByteSpan, FileOffset, StaticVa, TargetProfile};
+
+pub use crate::geometry::{canonical_span, insert_slot, u16_at, u32_at, u64_at};
+use crate::geometry::{MAX_IMAGE_BYTES, Permissions, SegmentGeometry, validate_base_for};
+
 pub const PAGE: u32 = 4096;
-const MAX_IMAGE: u32 = 1 << 30;
-pub const EXECUTE: u32 = 0x2000_0000;
-pub const WRITE: u32 = 0x8000_0000;
+const MAX_IMAGE: u32 = MAX_IMAGE_BYTES as u32;
+pub const EXECUTE: u32 = Permissions::PE_EXECUTE;
+pub const WRITE: u32 = Permissions::PE_WRITE;
 
 pub struct Layout<'a> {
     pub preferred: u64,
+    pub base: u64,
     pub image_size: u32,
     pub flags: u16,
     pub opt: &'a [u8],
@@ -17,44 +23,25 @@ pub struct Layout<'a> {
     pub sections: Vec<Section<'a>>,
 }
 
+impl Layout<'_> {
+    pub fn image_span(&self) -> ByteSpan<StaticVa> {
+        ByteSpan::new(StaticVa(self.base), u64::from(self.image_size))
+            .expect("validated PE image span")
+    }
+}
+
 pub struct Section<'a> {
     pub name: [u8; 8],
     pub start: u32,
     pub offset: u32,
     pub size: u32,
     pub flags: u32,
+    pub geometry: SegmentGeometry,
     pub data: &'a [u8],
 }
 
-pub fn u16_at(data: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
-
-pub fn u32_at(data: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
-
-pub fn u64_at(data: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(*data[at..].first_chunk().expect("validated PE field"))
-}
-
-pub fn canonical_span(start: u64, size: u64) -> bool {
-    let Some(end) = start.checked_add(size) else { return false };
-    arch_common::registers::x86::canonical(start) && (size == 0 || (arch_common::registers::x86::canonical(end - 1) && start >> 47 == (end - 1) >> 47))
-}
-pub fn insert_slot<T: Copy + Ord + std::fmt::LowerHex>(slots: &mut BTreeMap<T, T>, start: T, end: T, what: &str) -> Result<(), String> {
-    if slots.range(..end).next_back().is_some_and(|(_, &prev_end)| prev_end > start) {
-        return Err(format!("overlapping {what} at RVA {start:#x}"));
-    }
-    slots.insert(start, end);
-    Ok(())
-}
-
 pub fn validate_base(address: u64, align: u64, image_size: u32) -> Result<(), String> {
-    if !address.is_multiple_of(align) || !canonical_span(address, u64::from(image_size)) {
-        return Err(format!("PE image at base {address:#x} is unaligned or outside the canonical address space"));
-    }
-    Ok(())
+    validate_base_for(TargetProfile::x86_64_pe(), address, align, u64::from(image_size), "PE image")
 }
 
 fn describe_non_pe_magic(bytes: &[u8]) -> Option<String> {
@@ -140,6 +127,8 @@ pub fn layout(bytes: &[u8], base: Option<u64>) -> Result<Layout<'_>, String> {
     }
     validate_base(preferred, 0x10000, image_size)?;
     if let Some(base) = base { validate_base(base, u64::from(PAGE), image_size)?; }
+    let effective_base = base.unwrap_or(preferred);
+    let profile = TargetProfile::x86_64_pe();
     let section_count = usize::from(u16_at(coff, 6));
     let section_end = optional_end + section_count * 40;
     if !(1..=96).contains(&section_count) || headers > image_size || headers as usize > bytes.len()
@@ -152,7 +141,25 @@ pub fn layout(bytes: &[u8], base: Option<u64>) -> Result<Layout<'_>, String> {
     }
     let mut raw = BTreeMap::from([(0, headers)]);
     let mut virtual_spans = BTreeMap::from([(0, headers)]);
-    let mut sections = vec![Section { name: *b"headers\0", start: 0, offset: 0, size: headers, flags: 0, data: &bytes[..headers as usize] }];
+    let header_geometry = SegmentGeometry::place(
+        profile,
+        effective_base,
+        0,
+        u64::from(headers),
+        FileOffset(0),
+        u64::from(headers),
+        Permissions::from_pe(0),
+    )
+    .map_err(|e| format!("invalid PE headers geometry: {e}"))?;
+    let mut sections = vec![Section {
+        name: *b"headers\0",
+        start: 0,
+        offset: 0,
+        size: headers,
+        flags: 0,
+        geometry: header_geometry,
+        data: &bytes[..headers as usize],
+    }];
     for record in bytes[optional_end..section_end].as_chunks::<40>().0 {
         let size = u32_at(record, 8);
         let start = u32_at(record, 12);
@@ -175,9 +182,28 @@ pub fn layout(bytes: &[u8], base: Option<u64>) -> Result<Layout<'_>, String> {
         }
         insert_slot(&mut virtual_spans, start, end, "PE virtual sections")?;
         let backed = size.min(raw_size);
+        let geometry = SegmentGeometry::place(
+            profile,
+            effective_base,
+            u64::from(start),
+            u64::from(size),
+            FileOffset(u64::from(offset)),
+            u64::from(backed),
+            Permissions::from_pe(flags),
+        )
+        .map_err(|e| format!("malformed PE section at RVA {start:#x}: {e}"))?;
         let name = *record.first_chunk::<8>().expect("section name");
-        sections.push(Section { name, start, offset, size, flags, data: &data[..backed as usize] });
+        sections.push(Section { name, start, offset, size, flags, geometry, data: &data[..backed as usize] });
     }
     sections.sort_unstable_by_key(|section| section.start);
-    Ok(Layout { preferred, image_size, flags, opt, directories: &opt[112..112+8*directory_count], raw, sections })
+    Ok(Layout {
+        preferred,
+        base: effective_base,
+        image_size,
+        flags,
+        opt,
+        directories: &opt[112..112 + 8 * directory_count],
+        raw,
+        sections,
+    })
 }

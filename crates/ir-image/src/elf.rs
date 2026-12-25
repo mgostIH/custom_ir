@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Lifter, RuntimeVa, StaticVa, TargetProfile, Window, image_sha1, static_to_file};
 use arch_common::registers::x86::LONG;
 use crate::ReadonlyPurpose;
+use ir_analysis::geometry::{self, Permissions};
 use ir_core::provenance::Address;
 use object::{
     LittleEndian, Object, ObjectSection, ObjectSymbol, SymbolKind, SymbolScope,
@@ -30,10 +31,6 @@ use object::{
 pub const DEFAULT_PIE_BASE: u64 = 0x5555_5555_4000;
 /// Bytes between the addresses two imports are bound to.
 const IMPORT_STRIDE: u64 = 16;
-/// Largest loadable segment (and aggregate mapped total) admitted, in bytes.
-const MAX_SEGMENT: u64 = 1 << 30;
-/// Maximum number of loadable `PT_LOAD` segments admitted in one ELF.
-const MAX_LOAD_SEGMENTS: usize = 4096;
 
 fn abi_typeinfo_vtable(name: &str) -> bool {
     matches!(name.strip_prefix("_ZTVN10__cxxabiv1"), Some(
@@ -143,58 +140,6 @@ struct Relocation {
     addend: i64,
 }
 
-fn describe_non_elf64_magic(bytes: &[u8]) -> Option<String> {
-    if bytes.len() >= 2 && &bytes[..2] == b"MZ" {
-        return Some("input looks like a Windows PE (MZ) executable, not an ELF64 executable; use --pe or `custom-ir pe`".into());
-    }
-    if bytes.len() >= 4 {
-        if &bytes[..4] == b"\x00asm" {
-            return Some("unsupported WebAssembly (WASM) module; only x86-64 ELF64, x86-64 PE32+, GBA ROM, and N64 ROM are supported".into());
-        }
-        if matches!(
-            &bytes[..4],
-            [0xfe, 0xed, 0xfa, 0xce]
-                | [0xce, 0xfa, 0xed, 0xfe]
-                | [0xfe, 0xed, 0xfa, 0xcf]
-                | [0xcf, 0xfa, 0xed, 0xfe]
-                | [0xca, 0xfe, 0xba, 0xbe]
-                | [0xbe, 0xba, 0xfe, 0xca]
-        ) {
-            return Some("unsupported Mach-O executable; only x86-64 ELF64, x86-64 PE32+, GBA ROM, and N64 ROM are supported".into());
-        }
-        if matches!(
-            &bytes[..4],
-            [0x80, 0x37, 0x12, 0x40] | [0x37, 0x80, 0x40, 0x12] | [0x40, 0x12, 0x37, 0x80]
-        ) {
-            return Some("input looks like an N64 ROM, not an ELF64 executable; use `custom-ir n64`".into());
-        }
-    }
-    if bytes.len() >= 6 && &bytes[..4] == b"\x7fELF" {
-        let class = bytes[4];
-        let data = bytes[5];
-        if class == elf::ELFCLASS32.0 {
-            return Some("unsupported 32-bit ELF32 executable; only 64-bit little-endian x86-64 ELF64 is supported (for GBA ELF+ROM use --real DIR)".into());
-        }
-        if data == elf::ELFDATA2MSB.0 {
-            return Some("unsupported big-endian ELF executable; only little-endian x86-64 ELF64 is supported".into());
-        }
-    }
-    None
-}
-
-fn elf_machine_name(machine: elf::Machine) -> &'static str {
-    match machine {
-        elf::EM_386 => "EM_386 (x86 32-bit)",
-        elf::EM_ARM => "EM_ARM (ARM 32-bit)",
-        elf::EM_AARCH64 => "EM_AARCH64 (ARM64)",
-        elf::EM_MIPS => "EM_MIPS",
-        elf::EM_RISCV => "EM_RISCV",
-        elf::EM_PPC => "EM_PPC",
-        elf::EM_PPC64 => "EM_PPC64",
-        _ => "unknown",
-    }
-}
-
 /// The dynamic symbol a relocation names.
 struct DynamicSymbol {
     name: String,
@@ -216,7 +161,7 @@ impl Executable {
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
         bind: Option<crate::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
-        if let Some(hint) = describe_non_elf64_magic(bytes) {
+        if let Some(hint) = ir_analysis::elf::describe_non_elf64_magic(bytes) {
             return Err(hint);
         }
         let file = ElfFile64::<LittleEndian>::parse(bytes).map_err(|e| format!("not a little-endian ELF64 executable: {e}"))?;
@@ -226,7 +171,7 @@ impl Executable {
         if machine != elf::EM_X86_64 {
             return Err(format!(
                 "unsupported ELF machine {} (e_machine={:#x}); only x86-64 (EM_X86_64) ELF64 is supported",
-                elf_machine_name(machine),
+                ir_analysis::elf::elf_machine_name(machine.0),
                 machine.0
             ));
         }
@@ -239,31 +184,26 @@ impl Executable {
         if !pie && base.is_some() {
             return Err("--base places a position-independent executable; this one has fixed addresses".into());
         }
-        let validate_base = |base: u64| {
-            if !base.is_multiple_of(0x1000) || !arch_common::registers::x86::canonical(base) {
-                return Err(format!("load base {base:#x} is not a canonical page address"));
-            }
-            Ok(())
-        };
+        let profile = TargetProfile::x86_64_elf();
         let place_at = |base: u64, VAddr(vaddr): VAddr, len: u64| -> Result<VAddr, String> {
-            let start = base.checked_add(vaddr).filter(|&a| arch_common::registers::x86::canonical(a));
-            match start.and_then(|s| s.checked_add(len).map(|end| (s, end))) {
-                Some((start, end)) if end == start || arch_common::registers::x86::canonical(end - 1) => Ok(VAddr(start)),
-                _ => Err(format!("segment at {vaddr:#x} does not fit the canonical address space at base {base:#x}")),
-            }
+            geometry::place_canonical_span(profile, base, vaddr, len)
+                .map(VAddr)
+                .map_err(|_| format!("segment at {vaddr:#x} does not fit the canonical address space at base {base:#x}"))
         };
         let ph = file.elf_program_headers();
+        let mut pre_parsed = None;
         if let Some(base) = base {
-            validate_base(base)?;
+            geometry::validate_page_base(base, "load base")?;
             if bind.is_some() {
+                pre_parsed = Some(ir_analysis::elf::layout(bytes, base)?);
                 for segment in ph {
-                    if segment.p_memsz(endian) != 0 && matches!(segment.p_type(endian),
-                        elf::PT_LOAD | elf::PT_GNU_RELRO | elf::PT_DYNAMIC | elf::PT_GNU_EH_FRAME)
-                    {
+                    if segment.p_memsz(endian) != 0 && segment.p_type(endian) == elf::PT_GNU_EH_FRAME {
                         place_at(base, VAddr(segment.p_vaddr(endian)), segment.p_memsz(endian))?;
                     }
                 }
             }
+        } else if !pie && bind.is_some() {
+            pre_parsed = Some(ir_analysis::elf::layout(bytes, 0)?);
         }
         let hash = || crate::hex_digest(image_sha1(bytes));
         let (digest, snapshot_base) = if let Some(bind) = bind {
@@ -271,12 +211,17 @@ impl Executable {
             let base = bind(&digest)?;
             (digest, Some(base))
         } else { (String::new(), None) };
-        let explicit = base.is_some();
         let base = if pie { base.or(snapshot_base).unwrap_or(DEFAULT_PIE_BASE) } else { 0 };
-        if !explicit { validate_base(base)?; }
+        let parsed = match pre_parsed {
+            Some(layout) if layout.base == base => layout,
+            _ => ir_analysis::elf::layout(bytes, base)?,
+        };
         let place = |vaddr, len| place_at(base, VAddr(vaddr), len);
         let ph_start = FileOffset(header.e_phoff(endian));
-        let ph_end = ph_start.0.checked_add(ph.len() as u64 * u64::from(header.e_phentsize(endian)))
+        let ph_len = (ph.len() as u64)
+            .checked_mul(u64::from(header.e_phentsize(endian)))
+            .ok_or("ELF program header extent overflows")?;
+        let ph_end = ph_start.0.checked_add(ph_len)
             .ok_or("ELF program header extent overflows")?;
         let headers = [(FileOffset(0), FileOffset(u64::from(header.e_ehsize(endian)))), (ph_start, FileOffset(ph_end))];
         let sh_table_span = if let Ok(sh_table) = header.section_headers(endian, bytes)
@@ -290,88 +235,60 @@ impl Executable {
         } else {
             None
         };
-        // Pass 1: validate every PT_LOAD segment, aggregate memory size, file
-        // slices, and non-overlap BEFORE allocating any segment buffers.
-        let mut planned_loads: Vec<(u64, u64)> = Vec::new();
-        let mut total_memsz: u64 = 0;
-        for seg in ph {
-            if seg.p_type(endian) != elf::PT_LOAD { continue; }
-            let (vaddr, memsz, filesz) = (seg.p_vaddr(endian), seg.p_memsz(endian), seg.p_filesz(endian));
-            if memsz == 0 { continue; }
-            if planned_loads.len() >= MAX_LOAD_SEGMENTS {
-                return Err(format!("ELF has more than {MAX_LOAD_SEGMENTS} loadable segments"));
-            }
-            if memsz > MAX_SEGMENT || filesz > memsz {
-                return Err(format!("loadable segment at {vaddr:#x} is malformed or too large"));
-            }
-            total_memsz = total_memsz
-                .checked_add(memsz)
-                .filter(|&sum| sum <= MAX_SEGMENT)
-                .ok_or_else(|| format!("aggregate loadable segment memory exceeds {MAX_SEGMENT} bytes"))?;
-            let VAddr(start) = place(vaddr, memsz)?;
-            let _ = seg.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?;
-            planned_loads.push((start, start + memsz));
-        }
-        planned_loads.sort_unstable_by_key(|&(start, _)| start);
-        if planned_loads.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err("loadable segments overlap".into());
-        }
-
-        // Pass 2: materialize validated segments.
-        let mut memory = Vec::with_capacity(planned_loads.len());
+        // Materialize segments validated by `ir_analysis::elf::layout`.
+        let mut memory = Vec::with_capacity(parsed.loads.len());
         let mut file_backed = Vec::new();
         let mut code = Vec::new();
         let mut executable_segments = Vec::new();
         let mut data_ranges = Vec::new();
         let mut readonly = Vec::new();
         let mut writable = Vec::new();
-        let mut relro = None;
-        let mut dynamic = None;
+        let mut executable_at_zero = false;
+        for seg in &parsed.loads {
+            let geom = seg.geometry;
+            let start = geom.vaddr().get();
+            let end = geom.end_raw();
+            let offset = geom.file_offset();
+            let filesz = geom.backed_len();
+            let memsz = geom.memsz();
+            let perms: Permissions = geom.perms();
+            let mut data = seg.data.to_vec();
+            data.resize(usize::try_from(memsz).map_err(|_| "PT_LOAD memsz overflow")?, 0);
+            if let Some(backed) = geom.backed_span() {
+                file_backed.push((backed, offset));
+            }
+            if perms.execute {
+                executable_at_zero |= start - base < 0x1000;
+                executable_segments.push(VAddr(start));
+                if let Some(backed) = geom.backed_span() {
+                    code.push((VAddr(start), VAddr(backed.end_raw()), offset));
+                }
+            } else {
+                let mut cursor = 0;
+                let within = |bound: FileOffset| bound.get().saturating_sub(offset.get()).min(filesz);
+                for (lo, hi) in headers {
+                    let lo = within(lo);
+                    let hi = within(hi);
+                    if lo == hi { continue; }
+                    if cursor < lo { data_ranges.push((start + cursor, start + lo)); }
+                    cursor = cursor.max(hi);
+                }
+                if cursor < memsz { data_ranges.push((start + cursor, start + memsz)); }
+            }
+            if geom.is_writable_data() {
+                writable.push((start, end));
+            }
+            if perms.read && !perms.write {
+                readonly.push((start, end));
+            }
+            memory.push((VAddr(start), data));
+        }
         let mut interpreter = false;
         let mut interp_span = None;
-        let mut executable_at_zero = false;
         let mut unwind_header = None;
         for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
             match ph.p_type(endian) {
-                elf::PT_LOAD if memsz != 0 => {
-                    let VAddr(start) = place(vaddr, memsz)?;
-                    let offset = FileOffset(ph.p_offset(endian));
-                    let mut data = ph.data(endian, bytes).map_err(|_| format!("segment at {vaddr:#x} is outside the file"))?.to_vec();
-                    data.resize(memsz as usize, 0);
-                    if filesz != 0 {
-                        file_backed.push((ByteSpan::new(StaticVa(start), filesz).expect("validated segment extent"), offset));
-                    }
-                    let flags = ph.p_flags(endian);
-                    if flags.0 & elf::PF_X.0 != 0 {
-                        executable_at_zero |= vaddr < 0x1000;
-                        executable_segments.push(VAddr(start));
-                        if filesz != 0 {
-                            code.push((VAddr(start), VAddr(start + filesz), offset));
-                        }
-                    }
-                    if flags.0 & elf::PF_X.0 == 0 {
-                        let mut cursor = 0;
-                        let within = |bound: FileOffset| bound.get().saturating_sub(offset.get()).min(filesz);
-                        for (lo, hi) in headers {
-                            let lo = within(lo);
-                            let hi = within(hi);
-                            if lo == hi { continue; }
-                            if cursor < lo { data_ranges.push((start + cursor, start + lo)); }
-                            cursor = cursor.max(hi);
-                        }
-                        if cursor < memsz { data_ranges.push((start + cursor, start + memsz)); }
-                    }
-                    if flags.0 & (elf::PF_X.0 | elf::PF_W.0) == elf::PF_W.0 {
-                        writable.push((start, start + memsz));
-                    }
-                    if flags.0 & elf::PF_R.0 != 0 && flags.0 & elf::PF_W.0 == 0 {
-                        readonly.push((start, start + memsz));
-                    }
-                    memory.push((VAddr(start), data));
-                }
-                elf::PT_GNU_RELRO if memsz != 0 => relro = Some((place(vaddr, memsz)?.0, memsz)),
-                elf::PT_DYNAMIC if memsz != 0 => dynamic = Some((place(vaddr, memsz)?.0, memsz)),
                 elf::PT_INTERP => {
                     let name = ph.data(endian, bytes).map_err(|_| "ELF interpreter is outside the file")?;
                     interpreter = name.strip_suffix(&[0]).is_some_and(|s| !s.is_empty() && !s.contains(&0));
@@ -383,21 +300,19 @@ impl Executable {
                 _ => {}
             }
         }
+        let dynamic = parsed.dynamic.map(|span| (span.start().get(), span.len()));
         memory.sort_unstable_by_key(|(start, _)| *start);
         file_backed.sort_unstable_by_key(|(span, _)| span.start());
         code.sort_unstable_by_key(|&(start, ..)| start);
         executable_segments.sort_unstable();
         let segment_end = |(VAddr(start), data): &(VAddr, Vec<u8>)| start + data.len() as u64;
-        if memory.windows(2).any(|pair| VAddr(segment_end(&pair[0])) > pair[1].0) {
-            return Err("loadable segments overlap".into());
-        }
         data_ranges.sort_unstable();
         let mut writable_sections = Vec::new();
         let mut sections: Vec<_> = file.sections().filter_map(|s| {
             let flags = s.elf_section_header().sh_flags(endian);
             if flags & elf::SHF_ALLOC != elf::SHF_ALLOC || s.size() == 0 { return None; }
-            let start = base.checked_add(s.address())?;
-            let end = start.checked_add(s.size())?;
+            let VAddr(start) = place(s.address(), s.size()).ok()?;
+            let end = start + s.size();
             if flags & elf::SHF_WRITE == elf::SHF_WRITE {
                 writable_sections.push((start, end));
             }
@@ -599,16 +514,13 @@ impl Executable {
         }
         // A named PLT GOT can include loader-owned words without a relocation.
         bindings.extend(image.sections.iter().filter(|s| s.2 == ".got.plt").map(|s| (s.0, s.1)));
-        let declared_relro = relro.map(|(start, len)| (start, start + len));
+        let declared_relro = parsed.declared_relro.map(|s| (s.start().get(), s.end_raw()));
         // The Linux loader protects through the last full page regardless of binding mode.
-        let relro = declared_relro.and_then(|(start, end)| {
-            let end = end & !0xfff;
-            (start < end).then_some((start, end))
-        });
+        let relro = parsed.relro.map(|s| (s.start().get(), s.end_raw()));
         let eval_relro = relro.filter(|&(start, end)| interpreter && bind_now
             && writable.iter().any(|&(lo, hi)| lo <= start && end <= hi));
         // The loader may update dynamic words without a relocation record.
-        holes.extend(dynamic.map(|(start, len)| (start, start + len)));
+        holes.extend(parsed.dynamic.map(|span| (span.start().get(), span.end_raw())));
         bindings.extend_from_slice(&holes);
         image.unverified_ranges = immutable(bindings, &[]);
         writable_sections.extend(image.unverified_ranges.iter().copied());
@@ -617,11 +529,12 @@ impl Executable {
         // The Linux loader mprotects full pages covering [start & !0xfff, end & !0xfff)
         // regardless of lazy binding or unverified relocation bytes.
         let protected_relro: Vec<_> = if interpreter || (pie && header.e_entry(endian) == 0 && !executable_at_zero) {
-            declared_relro.and_then(|(start, end)| {
-                let page_start = start & !0xfff;
-                let page_end = end & !0xfff;
-                (page_start < page_end).then_some((page_start, page_end))
-            }).into_iter().collect()
+            parsed
+                .declared_relro
+                .and_then(geometry::relro_full_pages)
+                .map(|s| (s.start().get(), s.end_raw()))
+                .into_iter()
+                .collect()
         } else {
             Vec::new()
         };
@@ -672,7 +585,7 @@ impl Executable {
         // relocation too. Imports, IFUNC resolvers and interposition prevent a
         // complete entry proof for dynamic images even with these roots.
         if let Some((at,len)) = dynamic { image.dynamic_roots(at,len); }
-        image.entry_coverage = callbacks_complete && dynamic.is_none() && !interpreter && image.code_end(image.entry.pc).is_some()
+        image.entry_coverage = callbacks_complete && !parsed.has_dynamic && !interpreter && image.code_end(image.entry.pc).is_some()
             && image.exports.values().all(Option::is_some) && image.unverified_ranges.is_empty()
             && image.memory.iter().all(|(VAddr(start),data)| {
                 let end = *start + data.len() as u64;
