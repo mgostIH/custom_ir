@@ -283,6 +283,178 @@ impl Producer {
         regs
     }
 
+    pub(super) fn has_omitted(&self) -> bool {
+        !self.omitted.is_empty()
+    }
+
+    pub(super) fn authorize_scalar<'a>(
+        &'a self,
+        owner: &'a OriginalBodies,
+        site: &'a Invocation,
+        entry: Snapshot<'a>,
+        live: impl Iterator<Item = RegId>,
+        s: &Terms,
+        ctx: ScalarContext,
+    ) -> Result<ScalarProjection<'a>, &'static str> {
+        use crate::spec::{Bus, Source, WordInit};
+        if ctx.canonical_48 || owner.observation.host.address != AddressRule::Flat64 {
+            return Err("canonical_address");
+        }
+        if ctx.private_stack || owner.observation.host.stack != StackPolicy::Flat {
+            return Err("private_stack");
+        }
+        if ctx.has_overlay {
+            return Err("overlay");
+        }
+        if site.boundary().continuation.caller != ctx.call.owner
+            || site.boundary().continuation.site != Site::Term(ctx.call.block)
+            || site.site().site != Site::Term(ctx.call.block)
+            || site.boundary().target != ctx.call.target
+            || site.site().linked_target != ctx.call.target
+        {
+            return Err("observer_mismatch");
+        }
+        let program = owner
+            .programs
+            .get(&site.site().linked_target)
+            .ok_or("observer_mismatch")?;
+        let claim = self.checked.statement().claim();
+        let evidence = self.checked.evidence();
+        let c = &self.interface.contract;
+        if ctx.machine_call
+            || program.machine_body().is_some()
+            || !matches!(program.origin(), Origin::SuppliedIr { .. })
+            || c.machine.is_some()
+            || c.binary_exit != BinaryExit::Return
+            || claim.exits.boundary.is_some()
+        {
+            return Err("machine_activation");
+        }
+        if c.binary_bus != Bus::Flat
+            || self.address != AddressRule::Flat64
+            || c.address_rule() != AddressRule::Flat64
+        {
+            return Err("address_mismatch");
+        }
+        if claim.exits.termination != Termination::Total
+            || !matches!(claim.effects.control, ControlEffect::Closed(_))
+            || !evidence.premises().is_empty()
+        {
+            return Err("not_closed_total");
+        }
+        if self.input_events || c.symbolic_undefined_flags {
+            return Err("eventful_callee");
+        }
+        if c.calls.is_some() {
+            return Err("nested_call");
+        }
+        if c.requires.is_some() {
+            return Err("precondition");
+        }
+        if c.dynamic_layout() {
+            return Err("dynamic_layout");
+        }
+        for block in &claim.model.function().blocks {
+            for inst in &block.insts {
+                match inst.op {
+                    Op::Const(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Adc
+                    | Op::Sbb
+                    | Op::Select
+                    | Op::Extract { .. }
+                    | Op::Concat
+                    | Op::ZExt(_)
+                    | Op::SExt(_)
+                    | Op::Trunc(_)
+                    | Op::LaneMap { .. }
+                    | Op::ByteSelect
+                    | Op::ReadReg(..)
+                    | Op::WriteReg(..) => (),
+                    Op::ReadMem(_) | Op::WriteMem(_) => return Err("memory_effect"),
+                    Op::ReadInput(..)
+                    | Op::DeviceRead(..)
+                    | Op::DeviceWrite(..)
+                    | Op::Barrier(_)
+                    | Op::Observe(_)
+                    | Op::Havoc(_) => return Err("eventful_callee"),
+                    Op::Trap(_) => return Err("trap_op"),
+                    Op::Fp(_) => return Err("unmodeled_op"),
+                }
+            }
+            match block.term {
+                ir_core::ast::Term::Jump(_)
+                | ir_core::ast::Term::BranchIf { .. }
+                | ir_core::ast::Term::Return(_) => (),
+                ir_core::ast::Term::Call { .. } => return Err("nested_call"),
+                ir_core::ast::Term::IndirectJump { .. } | ir_core::ast::Term::TrapExit(_) => {
+                    return Err("non_scalar_exit");
+                }
+            }
+        }
+        if !c.regions.is_empty()
+            || claim.effects.reads != ByteFootprint::Empty
+            || claim.effects.writes != WriteEffect::Preserve
+        {
+            return Err("memory_effect");
+        }
+        let spec_fn = self.interface.spec.function();
+        if spec::pure_acyclic(spec_fn).is_err() {
+            return Err("unmodeled_op");
+        }
+        if c.spec_args.len() != spec_fn.params.len() {
+            return Err("width_mismatch");
+        }
+        for src in &c.spec_args {
+            match src {
+                Source::Constant(_) | Source::Register(_) => (),
+                Source::Memory(_) => return Err("memory_effect"),
+            }
+        }
+        if c.registers.values().any(|init| !matches!(init, WordInit::Full(_))) {
+            return Err("conditional_register");
+        }
+        let mut out_regs = BTreeSet::new();
+        for &(out, rhs) in &c.outputs {
+            let (Output::Register(r), Output::Return(idx)) = (out, rhs) else {
+                return Err("memory_output");
+            };
+            if idx >= spec_fn.returns.len() || !out_regs.insert(r) {
+                return Err("width_mismatch");
+            }
+        }
+        let elimination = self.authorize(owner, site, entry, live, false)?;
+        for (&r, init) in &c.registers {
+            let Some(&term) = elimination.entry.regs.get(&r) else {
+                return Err("missing_input");
+            };
+            if s.width(term) != u32::from(init.width().bits()) {
+                return Err("width_mismatch");
+            }
+        }
+        for (src, param) in c.spec_args.iter().zip(&spec_fn.params) {
+            let want = u32::from(param.width.bits());
+            match src {
+                Source::Constant(bits) if u32::from(bits.width().bits()) == want => (),
+                Source::Register(r) if elimination.entry.regs.get(r).is_some_and(|&t| s.width(t) == want) => (),
+                Source::Constant(_) | Source::Register(_) | Source::Memory(_) => {
+                    return Err("width_mismatch");
+                }
+            }
+        }
+        for &(out, rhs) in &c.outputs {
+            let (Output::Register(r), Output::Return(idx)) = (out, rhs) else {
+                return Err("memory_output");
+            };
+            let want = u32::from(spec_fn.returns[idx].bits());
+            if elimination.entry.regs.get(&r).is_none_or(|&t| s.width(t) != want) {
+                return Err("width_mismatch");
+            }
+        }
+        Ok(ScalarProjection { elimination })
+    }
+
     pub(super) fn authorize<'a>(&'a self, owner: &'a OriginalBodies, site: &'a Invocation,
         entry: Snapshot<'a>, mut live: impl Iterator<Item = RegId>, hidden_inputs: bool,
     ) -> Result<Elimination<'a>, &'static str> {
@@ -297,6 +469,55 @@ impl Producer {
         }
         if live.any(|r| self.omitted.contains(&r)) { return Err("live_clobber"); }
         Ok(Elimination { producer: self, site, entry, owner })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CallSiteId {
+    pub owner: Address,
+    pub block: BlockId,
+    pub target: Address,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScalarContext {
+    pub call: CallSiteId,
+    pub canonical_48: bool,
+    pub private_stack: bool,
+    pub has_overlay: bool,
+    pub machine_call: bool,
+}
+
+/// Private, unforgeable capability authorizing exact register-only pure-spec
+/// projection for a single closed, flat, total, premise-free supplied-IR call
+/// site during relational RAM comparison. No `Clone`, public constructor, wire
+/// representation, or detached lookup.
+pub(super) struct ScalarProjection<'a> {
+    elimination: Elimination<'a>,
+}
+
+impl ScalarProjection<'_> {
+    pub(super) fn evaluate_registers(&self, s: &mut Terms) -> Result<Vec<(RegId, Term)>, String> {
+        let c = self.elimination.contract();
+        let mut args = Vec::with_capacity(c.spec_args.len());
+        for arg in &c.spec_args {
+            args.push(match arg {
+                spec::Source::Constant(bits) => crate::word::constant(s, bits),
+                spec::Source::Register(r) => self.elimination.entry.regs[r],
+                spec::Source::Memory(_) => {
+                    return Err("memory argument in scalar projection".into());
+                }
+            });
+        }
+        let raw = self.elimination.evaluate(s, &args)?;
+        let mut updates = Vec::with_capacity(raw.len());
+        for (out, value) in raw {
+            let Output::Register(r) = out else {
+                return Err("non-register output in scalar projection".into());
+            };
+            updates.push((r, value));
+        }
+        Ok(updates)
     }
 }
 

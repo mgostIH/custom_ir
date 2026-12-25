@@ -3,10 +3,21 @@
 //! event-free theorems with complete outputs can bypass the original body.
 use super::*;
 use crate::{compare::{Contract, Observe, Side}, equiv::PrivateStack};
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use arch_common::call::{ReturnStorage, TokenRule};
-use ir_core::ast::{Operand, Term as Exit};
+use ir_core::ast::{Operand, Term as Exit, TrapReason};
 use sat_smt::Terms;
+
+fn is_full_width_write(widths: Option<&BTreeMap<RegId, Width>>, reg: RegId, width: Width) -> bool {
+    widths.is_none_or(|m| m.get(&reg) == Some(&width))
+}
+
+#[derive(Clone)]
+struct CalleeLiveSummary {
+    reads: BTreeSet<RegId>,
+    exit_pass: BTreeSet<RegId>,
+}
 
 #[derive(Debug)]
 struct SitePlan {
@@ -312,6 +323,342 @@ impl RamPlan {
     pub(crate) fn function(&self, call: &RamActivation) -> &Function {
         self.bodies.programs[&call.target].original().function()
     }
+    pub(crate) fn has_producer(&self, call: &RamActivation) -> bool {
+        self.sites
+            .get(&(call.owner, call.block))
+            .is_some_and(|site| site.producer.is_some())
+    }
+    fn root_live_exit(&self) -> BTreeSet<RegId> {
+        let mut live: BTreeSet<RegId> = self.bodies.observation.registers.iter().copied().collect();
+        let root = &self.bodies.programs[&self.root()];
+        if let Some(m) = root.machine_body() {
+            live.insert(m.sp);
+        }
+        if let Some(ReturnStorage::Link { reg }) = root.boundary().map(|b| b.storage()) {
+            live.insert(reg);
+        }
+        live
+    }
+    fn all_live_registers(&self, extra: impl Iterator<Item = RegId>) -> BTreeSet<RegId> {
+        let mut all: BTreeSet<RegId> = extra.collect();
+        all.extend(self.bodies.observation.registers.iter().copied());
+        for p in self.bodies.programs.values() {
+            if let Some(m) = p.machine_body() {
+                all.insert(m.sp);
+            }
+            if let Some(ReturnStorage::Link { reg }) = p.boundary().map(|b| b.storage()) {
+                all.insert(reg);
+            }
+            for i in p.original().function().blocks.iter().flat_map(|b| &b.insts) {
+                if let Op::ReadReg(r, _) | Op::WriteReg(r, _) = i.op {
+                    all.insert(r);
+                }
+            }
+        }
+        for site in self.sites.values() {
+            if let Some(producer) = &site.producer {
+                all.extend(producer.required_entry_registers());
+            }
+        }
+        all
+    }
+    fn live_after_call(
+        &self,
+        call_owner: Address,
+        call_block: BlockId,
+        callers: &[(Address, BlockId)],
+        extra_regs: impl Iterator<Item = RegId>,
+    ) -> BTreeSet<RegId> {
+        let all = self.all_live_registers(extra_regs);
+        let obs_regs: BTreeSet<RegId> = self.bodies.observation.registers.iter().copied().collect();
+        let mut cache: BTreeMap<Address, CalleeLiveSummary> = BTreeMap::new();
+        let mut after = self.root_live_exit();
+        let mut expected_owner = self.root();
+        for &(owner, block) in callers {
+            if owner != expected_owner {
+                return all;
+            }
+            let Some(site) = self.sites.get(&(owner, block)) else {
+                return all;
+            };
+            let Some(Exit::Call { continuation, .. }) = self.bodies.programs[&owner]
+                .original()
+                .function()
+                .blocks
+                .get(block.0 as usize)
+                .map(|b| &b.term)
+            else {
+                return all;
+            };
+            let mut visiting = BTreeSet::from([owner]);
+            let (live_in, _, _) = self.analyze_live(owner, Some(&after), &obs_regs, &all, &mut visiting, &mut cache);
+            after = live_in[continuation.block.0 as usize].clone();
+            expected_owner = site.decision.target;
+        }
+        if call_owner != expected_owner || !self.sites.contains_key(&(call_owner, call_block)) {
+            return all;
+        }
+        let Some(Exit::Call { continuation, .. }) = self.bodies.programs[&call_owner]
+            .original()
+            .function()
+            .blocks
+            .get(call_block.0 as usize)
+            .map(|b| &b.term)
+        else {
+            return all;
+        };
+        let mut visiting = BTreeSet::from([call_owner]);
+        let (live_in, _, _) = self.analyze_live(call_owner, Some(&after), &obs_regs, &all, &mut visiting, &mut cache);
+        live_in[continuation.block.0 as usize].clone()
+    }
+    fn summarize_live_callee(
+        &self,
+        at: Address,
+        obs_regs: &BTreeSet<RegId>,
+        all: &BTreeSet<RegId>,
+        visiting: &mut BTreeSet<Address>,
+        cache: &mut BTreeMap<Address, CalleeLiveSummary>,
+    ) -> (CalleeLiveSummary, bool) {
+        if let Some(cached) = cache.get(&at) {
+            return (cached.clone(), false);
+        }
+        if !self.bodies.programs.contains_key(&at) || !visiting.insert(at) {
+            return (
+                CalleeLiveSummary {
+                    reads: all.clone(),
+                    exit_pass: all.clone(),
+                },
+                true,
+            );
+        }
+        let (gen_in, ep_in, hit_cycle) = self.analyze_live(at, None, obs_regs, all, visiting, cache);
+        visiting.remove(&at);
+        let summary = CalleeLiveSummary {
+            reads: gen_in.into_iter().next().unwrap_or_default(),
+            exit_pass: ep_in.into_iter().next().unwrap_or_default(),
+        };
+        if !hit_cycle {
+            cache.insert(at, summary.clone());
+        }
+        (summary, hit_cycle)
+    }
+    fn analyze_live(
+        &self,
+        at: Address,
+        exit_live: Option<&BTreeSet<RegId>>,
+        obs_regs: &BTreeSet<RegId>,
+        all: &BTreeSet<RegId>,
+        visiting: &mut BTreeSet<Address>,
+        cache: &mut BTreeMap<Address, CalleeLiveSummary>,
+    ) -> (Vec<BTreeSet<RegId>>, Vec<BTreeSet<RegId>>, bool) {
+        let program = &self.bodies.programs[&at];
+        let f = program.original().function();
+        let widths = program.machine_body().map(|m| &m.registers);
+        let n = f.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        let mut gen_reads = vec![BTreeSet::new(); n];
+        let mut ep_reads = vec![BTreeSet::new(); n];
+        let mut kills = vec![BTreeSet::new(); n];
+        let mut call_cont = vec![None; n];
+        let mut call_info: Vec<Option<(BTreeSet<RegId>, CalleeLiveSummary)>> = vec![None; n];
+        let mut hit_cycle = false;
+        let mut return_regs = exit_live.cloned().unwrap_or_default();
+        if let Some(m) = program.machine_body() {
+            return_regs.insert(m.sp);
+        }
+        if let Some(ReturnStorage::Link { reg }) = program.boundary().map(|b| b.storage()) {
+            return_regs.insert(reg);
+        }
+        for (idx, b) in f.blocks.iter().enumerate() {
+            for edge in b.term.edges() {
+                preds[edge.block.0 as usize].push(idx);
+            }
+            match &b.term {
+                Exit::Return(_) => {
+                    if exit_live.is_some() {
+                        gen_reads[idx].extend(return_regs.iter().copied());
+                    } else {
+                        ep_reads[idx].extend(all.iter().copied());
+                    }
+                }
+                Exit::TrapExit(TrapReason::Arch(_)) => {
+                    gen_reads[idx].extend(obs_regs.iter().copied());
+                }
+                Exit::IndirectJump { .. } | Exit::TrapExit(_) => {
+                    gen_reads[idx].extend(all.iter().copied());
+                    if exit_live.is_none() {
+                        ep_reads[idx].extend(all.iter().copied());
+                    }
+                }
+                Exit::Call { continuation, .. } => {
+                    call_cont[idx] = Some(continuation.block.0 as usize);
+                }
+                Exit::Jump(_) | Exit::BranchIf { .. } => (),
+            }
+            for inst in b.insts.iter().rev() {
+                match inst.op {
+                    Op::ReadReg(r, _) => {
+                        gen_reads[idx].insert(r);
+                    }
+                    Op::WriteReg(r, w) if is_full_width_write(widths, r, w) => {
+                        gen_reads[idx].remove(&r);
+                        ep_reads[idx].remove(&r);
+                        kills[idx].insert(r);
+                    }
+                    Op::DeviceRead(..)
+                    | Op::DeviceWrite(..)
+                    | Op::Barrier(_)
+                    | Op::Observe(_)
+                    | Op::Havoc(_) => {
+                        gen_reads[idx].extend(all.iter().copied());
+                    }
+                    Op::Trap(TrapReason::Arch(_))
+                    | Op::ReadInput(..)
+                    | Op::ReadMem(_)
+                    | Op::WriteMem(_)
+                    | Op::Fp(_)
+                    | Op::Const(_)
+                    | Op::Unary(_)
+                    | Op::Binary(_)
+                    | Op::Adc
+                    | Op::Sbb
+                    | Op::Select
+                    | Op::Extract { .. }
+                    | Op::Concat
+                    | Op::ZExt(_)
+                    | Op::SExt(_)
+                    | Op::Trunc(_)
+                    | Op::LaneMap { .. }
+                    | Op::ByteSelect
+                    | Op::WriteReg(..) => (),
+                    Op::Trap(_) => {
+                        gen_reads[idx].extend(all.iter().copied());
+                    }
+                }
+            }
+            if call_cont[idx].is_some() {
+                if let Some(site) = self.sites.get(&(at, BlockId(idx as u32))) {
+                    let site_guard = site
+                        .producer
+                        .as_ref()
+                        .map(|p| p.required_entry_registers())
+                        .unwrap_or_default();
+                    let (summary, cyc) =
+                        self.summarize_live_callee(site.decision.target, obs_regs, all, visiting, cache);
+                    hit_cycle |= cyc;
+                    call_info[idx] = Some((site_guard, summary));
+                } else {
+                    call_info[idx] = Some((
+                        BTreeSet::new(),
+                        CalleeLiveSummary {
+                            reads: all.clone(),
+                            exit_pass: all.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        let mut gen_in = vec![BTreeSet::new(); n];
+        let mut ep_in = vec![BTreeSet::new(); n];
+        let mut work: VecDeque<_> = (0..n).rev().collect();
+        let mut queued = vec![true; n];
+        while let Some(i) = work.pop_front() {
+            queued[i] = false;
+            let (gen_out, ep_out) = if let Some(cont) = call_cont[i] {
+                let (site_guard, summary) = call_info[i].as_ref().expect("precomputed call info");
+                let mut g = site_guard.clone();
+                g.extend(summary.reads.iter().copied());
+                g.extend(gen_in[cont].iter().copied().filter(|r| summary.exit_pass.contains(r)));
+                let ep: BTreeSet<RegId> = ep_in[cont]
+                    .iter()
+                    .copied()
+                    .filter(|r| summary.exit_pass.contains(r))
+                    .collect();
+                (g, ep)
+            } else {
+                let mut g = BTreeSet::new();
+                let mut ep = BTreeSet::new();
+                for edge in f.blocks[i].term.edges() {
+                    let succ = edge.block.0 as usize;
+                    g.extend(gen_in[succ].iter().copied());
+                    ep.extend(ep_in[succ].iter().copied());
+                }
+                (g, ep)
+            };
+            let mut next_gen = gen_reads[i].clone();
+            next_gen.extend(gen_out.difference(&kills[i]).copied());
+            let mut next_ep = ep_reads[i].clone();
+            next_ep.extend(ep_out.difference(&kills[i]).copied());
+            let old_gen = gen_in[i].len();
+            let old_ep = ep_in[i].len();
+            gen_in[i].append(&mut next_gen);
+            ep_in[i].append(&mut next_ep);
+            if gen_in[i].len() != old_gen || ep_in[i].len() != old_ep {
+                for &pred in &preds[i] {
+                    if !std::mem::replace(&mut queued[pred], true) {
+                        work.push_back(pred);
+                    }
+                }
+            }
+        }
+        (gen_in, ep_in, hit_cycle)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_comparison(
+        &self,
+        call: &RamActivation,
+        callers: &[(Address, BlockId)],
+        side: &Side<'_>,
+        canonical_48: bool,
+        private_stack: bool,
+        s: &mut Terms,
+        path: Term,
+        regs: &mut transition::Bank,
+        ram: Term,
+    ) -> Result<bool, String> {
+        let Some(site) = self.sites.get(&(call.owner, call.block)) else {
+            return Ok(false);
+        };
+        let Some(producer) = &site.producer else {
+            return Ok(false);
+        };
+        let live = if producer.has_omitted() {
+            self.live_after_call(call.owner, call.block, callers, regs.keys().copied())
+        } else {
+            BTreeSet::new()
+        };
+        let ctx = eliminate::ScalarContext {
+            call: eliminate::CallSiteId {
+                owner: call.owner,
+                block: call.block,
+                target: call.target,
+            },
+            canonical_48,
+            private_stack,
+            has_overlay: side.table.is_some() || !side.image.0.is_empty(),
+            machine_call: call.machine(),
+        };
+        let updates = {
+            let snapshot = Snapshot { regs, ram, path };
+            let Ok(proj) = producer.authorize_scalar(&self.bodies, &site.invocation, snapshot, live.into_iter(), s, ctx)
+            else {
+                return Ok(false);
+            };
+            proj.evaluate_registers(s)?
+        };
+        for &(r, value) in &updates {
+            let Some(&existing) = regs.get(&r) else {
+                return Ok(false);
+            };
+            if s.width(existing) != s.width(value) {
+                return Ok(false);
+            }
+        }
+        for (r, value) in updates {
+            regs.insert(r, value);
+        }
+        Ok(true)
+    }
     pub(crate) fn project(&self, call: &RamActivation, s: &mut Terms, path: Term,
         regs: &mut transition::Bank, ram: &mut Term) -> Result<bool, String> {
         use crate::spec::{Bus, Output, RegionKind, Source, WordInit};
@@ -535,6 +882,520 @@ mod tests {
             RamLimits::default(),
         );
         assert!(!matches!(ans_bad_sp, Ok(None)), "wrong-SP bx r1 must not prove equivalent: {ans_bad_sp:?}");
+        Ok(())
+    }
+
+    fn supplied_prog(pc: u64, src: &str) -> Result<Program, Refusal> {
+        let f = ir_core::text::parse(src).map_err(Refusal::Invalid)?;
+        Program::supplied(
+            Address { context: ir_core::ast::ContextId(0), pc },
+            MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            f,
+        )
+        .map_err(Refusal::Invalid)
+    }
+
+    fn x86_supplied_prog(pc: u64, src: &str) -> Result<Program, Refusal> {
+        let f = ir_core::text::parse(src).map_err(Refusal::Invalid)?;
+        Program::supplied(
+            Address { context: ir_core::ast::ContextId(0), pc },
+            MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            f,
+        )
+        .map_err(Refusal::Invalid)
+    }
+
+    fn publish_and_admit(reqs: &[Request]) -> Result<Plan, Refusal> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "custom-ir-r82b-ram-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)?;
+        let res = (|| {
+            publish(&dir, reqs)?;
+            admit(&dir, reqs)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn base_scalar_contract() -> crate::spec::Contract {
+        crate::spec::Contract {
+            registers: [(RegId(0), crate::spec::WordInit::Full(Width::B8))].into(),
+            spec_args: vec![crate::spec::Source::Register(RegId(0))],
+            outputs: vec![(crate::spec::Output::Register(RegId(0)), crate::spec::Output::Return(0))],
+            ..Default::default()
+        }
+    }
+
+    fn bind_comparison(
+        plan: &Plan,
+        root: &Program,
+        c: &crate::compare::Contract<'_>,
+    ) -> Result<RamPlan, Refusal> {
+        plan.ram_calls(root, RamHost::Comparison(c, &c.sides[0]))
+    }
+
+    fn seed_regs(s: &mut Terms, spec: &[(RegId, u32)]) -> transition::Bank {
+        spec.iter()
+            .map(|&(r, w)| (r, s.declare_bv(&format!("r{}", r.0), w)))
+            .collect()
+    }
+
+    #[test]
+    fn scalar_projection_refusal_reasons_hit_exact_conditions() -> Result<(), String> {
+        use crate::spec::{Byte, Output, RegionKind, Source, WordInit};
+        use sat_smt::Solver;
+        let root_src = "fn @root() -> () { entry: call 0:bv32, 4:bv64, done\n done: ret }";
+        let leaf_src = "fn @leaf() -> () {
+            entry:
+              %x:bv8 = read_reg[0, bv8]
+              %y:bv8 = add %x, 1:bv8
+              write_reg[3, bv8] 7:bv8
+              write_reg[17, bv1] 1:bv1
+              write_reg[0, bv8] %y
+              ret
+        }";
+        let spec_src = "fn @inc(%x:bv8) -> bv8 { entry: %y:bv8 = add %x, 1:bv8\n ret %y }";
+        let root = supplied_prog(0, root_src).map_err(|e| e.to_string())?;
+        let leaf = supplied_prog(4, leaf_src).map_err(|e| e.to_string())?;
+        let req = Request::verification(
+            leaf.clone(),
+            ir_core::text::parse(spec_src)?,
+            base_scalar_contract(),
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let plan = publish_and_admit(&[req]).map_err(|e| e.to_string())?;
+        let cmp = crate::compare::Contract::default();
+        let ram_plan = bind_comparison(&plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let caller = root.entry();
+        let target = leaf.entry();
+        let site = &ram_plan.sites[&(caller, BlockId(0))];
+        let producer = site.producer.as_ref().expect("eligible producer");
+        let mut s = Solver::default();
+        let path = s.tt();
+        let mem = s.declare_array("mem", 64, 8);
+        let regs = seed_regs(&mut s, &[(RegId(0), 8), (RegId(3), 8), (RegId(17), 1)]);
+        let ok_ctx = eliminate::ScalarContext {
+            call: eliminate::CallSiteId { owner: caller, block: BlockId(0), target },
+            canonical_48: false,
+            private_stack: false,
+            has_overlay: false,
+            machine_call: false,
+        };
+        let snap = || Snapshot { regs: &regs, ram: mem, path };
+
+        // Baseline positive check succeeds and evaluates r0 without mutating memory.
+        let proj = producer
+            .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+            .map_err(|e| e.to_string())?;
+        let updates = proj.evaluate_registers(&mut s)?;
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, RegId(0));
+
+        // 1. Wrong owner.
+        let mut bad = ok_ctx;
+        bad.call.owner = Address { context: ir_core::ast::ContextId(0), pc: 99 };
+        assert_eq!(
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            Some("observer_mismatch")
+        );
+
+        // 2. Wrong invocation (block and target).
+        let mut bad = ok_ctx;
+        bad.call.block = BlockId(1);
+        assert_eq!(
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            Some("observer_mismatch")
+        );
+        let mut bad = ok_ctx;
+        bad.call.target = Address { context: ir_core::ast::ContextId(0), pc: 8 };
+        assert_eq!(
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            Some("observer_mismatch")
+        );
+
+        // 3. Changed body (re-parsed distinct OwnedVerifiedFunction bound with old Producer).
+        let changed_leaf = supplied_prog(4, &leaf_src.replace("add %x, 1:bv8", "add %x, 2:bv8"))
+            .map_err(|e| e.to_string())?;
+        let changed_bodies = OriginalBodies::collect(
+            root.entry(),
+            [root.clone(), changed_leaf],
+            ram_plan.bodies.observation.clone(),
+            ram_plan.bodies.domain.clone(),
+            Precondition::default(),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let changed_inv = changed_bodies
+            .invocation(caller, BlockId(0), target)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            producer
+                .authorize_scalar(&changed_bodies, &changed_inv, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("observer_mismatch")
+        );
+
+        // 4. Missing entry input.
+        let mut missing_regs = regs.clone();
+        missing_regs.remove(&RegId(0));
+        let missing_snap = Snapshot { regs: &missing_regs, ram: mem, path };
+        assert_eq!(
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, missing_snap, std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("missing_input")
+        );
+
+        // 5. Live omitted 8-bit register and 1-bit flag.
+        assert_eq!(
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), [RegId(3)].into_iter(), &s, ok_ctx)
+                .err(),
+            Some("live_clobber")
+        );
+        assert_eq!(
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), [RegId(17)].into_iter(), &s, ok_ctx)
+                .err(),
+            Some("live_clobber")
+        );
+
+        // 6. Machine activation flag.
+        let mut bad = ok_ctx;
+        bad.machine_call = true;
+        assert_eq!(
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            Some("machine_activation")
+        );
+
+        // 7. canonical_48 bound consistently in RamHost::Comparison.
+        let cmp_c48 = crate::compare::Contract { canonical_48: true, ..Default::default() };
+        let plan_c48 = bind_comparison(&plan, &root, &cmp_c48).map_err(|e| e.to_string())?;
+        let site_c48 = &plan_c48.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            site_c48
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&plan_c48.bodies, &site_c48.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("canonical_address")
+        );
+
+        // 8. Private stack window bound consistently in RamHost::Comparison.
+        let cmp_stack = crate::compare::Contract {
+            private_stack: Some(crate::equiv::PrivateStack { sp: RegId(4), frame: 16, alignment: 8 }),
+            ..Default::default()
+        };
+        let plan_stack = bind_comparison(&plan, &root, &cmp_stack).map_err(|e| e.to_string())?;
+        let site_stack = &plan_stack.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            site_stack
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&plan_stack.bodies, &site_stack.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("private_stack")
+        );
+
+        // 9. Incompatible overlay (Table and ReadOnlyImage).
+        let mut cmp_tbl = crate::compare::Contract::default();
+        cmp_tbl.sides[0].table = Some(crate::compare::Table { base: 0x4000, bytes: vec![1, 2] });
+        let plan_tbl = bind_comparison(&plan, &root, &cmp_tbl).map_err(|e| e.to_string())?;
+        let site_tbl = &plan_tbl.sites[&(caller, BlockId(0))];
+        let mut bad = ok_ctx;
+        bad.has_overlay = true;
+        assert_eq!(
+            site_tbl
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&plan_tbl.bodies, &site_tbl.invocation, snap(), std::iter::empty(), &s, bad)
+                .err(),
+            Some("overlay")
+        );
+
+        // 10. Eventful callee (symbolic_undefined_flags + ReadInput(0, B16)).
+        let ev_leaf = x86_supplied_prog(
+            4,
+            "fn @ev() -> () { entry: %u:bv16 = read_input[0, bv16]\n write_reg[0, bv8] 1:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let ev_root = x86_supplied_prog(0, root_src).map_err(|e| e.to_string())?;
+        let ev_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            symbolic_undefined_flags: true,
+            ..Default::default()
+        };
+        let ev_req = Request::verification(
+            ev_leaf,
+            ir_core::text::parse("fn @one() -> bv8 { entry: ret 1:bv8 }")?,
+            ev_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let ev_plan = publish_and_admit(&[ev_req]).map_err(|e| e.to_string())?;
+        let ev_ram = bind_comparison(&ev_plan, &ev_root, &cmp).map_err(|e| e.to_string())?;
+        let ev_site = &ev_ram.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            ev_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&ev_ram.bodies, &ev_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("eventful_callee")
+        );
+
+        // 11. Memory-reading callee.
+        let rd_leaf = supplied_prog(
+            4,
+            "fn @rd() -> () { entry: %b:bv8 = read_mem[bv8, le, align=1] 16:bv64\n write_reg[0, bv8] %b\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let span16 = ByteSpan::absolute(16, 1).expect("span");
+        let rd_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+            regions: vec![crate::spec::Region { span: span16, bytes: vec![Byte::ANY], kind: RegionKind::Ram }],
+            spec_args: vec![Source::Memory(crate::spec::MemoryWord { span: span16, endian: ir_core::ast::Endian::Little })],
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            ..Default::default()
+        };
+        let rd_req = Request::verification(
+            rd_leaf,
+            ir_core::text::parse("fn @id(%b:bv8) -> bv8 { entry: ret %b }")?,
+            rd_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let rd_plan = publish_and_admit(&[rd_req]).map_err(|e| e.to_string())?;
+        let rd_ram = bind_comparison(&rd_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let rd_site = &rd_ram.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            rd_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&rd_ram.bodies, &rd_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("memory_effect")
+        );
+
+        // 12. Memory-writing callee.
+        let wr_leaf = supplied_prog(
+            4,
+            "fn @wr() -> () { entry: write_mem[bv8, le, align=1] 16:bv64, 7:bv8\n write_reg[0, bv8] 1:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let wr_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+            regions: vec![crate::spec::Region { span: span16, bytes: vec![Byte::ANY], kind: RegionKind::Ram }],
+            outputs: vec![
+                (Output::Register(RegId(0)), Output::Return(0)),
+                (Output::Memory(crate::spec::MemoryWord { span: span16, endian: ir_core::ast::Endian::Little }), Output::Return(1)),
+            ],
+            ..Default::default()
+        };
+        let wr_req = Request::verification(
+            wr_leaf,
+            ir_core::text::parse("fn @pair() -> (bv8, bv8) { entry: ret 1:bv8, 7:bv8 }")?,
+            wr_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let wr_plan = publish_and_admit(&[wr_req]).map_err(|e| e.to_string())?;
+        let wr_ram = bind_comparison(&wr_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let wr_site = &wr_ram.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            wr_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&wr_ram.bodies, &wr_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("memory_effect")
+        );
+
+        // 13. Precondition (requires != None) and conditional register init.
+        let pred_fn = ir_core::text::parse("fn @is_zero(%x:bv8) -> bv1 { entry: %z:bv1 = eq %x, 0:bv8\n ret %z }")?;
+        let pred = Predicate::check(
+            Arc::new(OwnedVerifiedFunction::verify(pred_fn).map_err(|e| e.to_string())?),
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B8)].into(),
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let pre_leaf = supplied_prog(
+            4,
+            "fn @id_r0() -> () { entry: %x:bv8 = read_reg[0, bv8]\n write_reg[0, bv8] %x\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let pre_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            requires: Some(Precondition { conjuncts: Box::new([Requirement::Predicate(pred)]) }),
+            ..Default::default()
+        };
+        let pre_req = Request::verification(
+            pre_leaf,
+            ir_core::text::parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?,
+            pre_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let pre_plan = publish_and_admit(&[pre_req]).map_err(|e| e.to_string())?;
+        let pre_ram = bind_comparison(&pre_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let pre_site = &pre_ram.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            pre_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&pre_ram.bodies, &pre_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("precondition")
+        );
+
+        let fixed_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Fixed(Bits::from_u64(Width::B8, 3)))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            ..Default::default()
+        };
+        let fixed_leaf = supplied_prog(
+            4,
+            "fn @id_r0() -> () { entry: %x:bv8 = read_reg[0, bv8]\n write_reg[0, bv8] %x\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let fixed_req = Request::verification(
+            fixed_leaf,
+            ir_core::text::parse("fn @three() -> bv8 { entry: ret 3:bv8 }")?,
+            fixed_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let fixed_plan = publish_and_admit(&[fixed_req]).map_err(|e| e.to_string())?;
+        let fixed_ram = bind_comparison(&fixed_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let fixed_site = &fixed_ram.sites[&(caller, BlockId(0))];
+        assert_eq!(
+            fixed_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&fixed_ram.bodies, &fixed_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("conditional_register")
+        );
+
+        // 14. Atomic output commit refuses mismatched second output width without mutating first register.
+        let pair_leaf = supplied_prog(
+            4,
+            "fn @pair_regs() -> () { entry: write_reg[0, bv8] 5:bv8\n write_reg[1, bv8] 9:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let pair_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8)), (RegId(1), WordInit::Full(Width::B8))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0)), (Output::Register(RegId(1)), Output::Return(1))],
+            ..Default::default()
+        };
+        let pair_req = Request::verification(
+            pair_leaf,
+            ir_core::text::parse("fn @pair_spec() -> (bv8, bv8) { entry: ret 5:bv8, 9:bv8 }")?,
+            pair_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let pair_plan = publish_and_admit(&[pair_req]).map_err(|e| e.to_string())?;
+        let pair_ram = bind_comparison(&pair_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let pair_site = &pair_ram.sites[&(caller, BlockId(0))];
+        let mut bad_regs = seed_regs(&mut s, &[(RegId(0), 8), (RegId(1), 16)]);
+        let before = bad_regs.clone();
+        let bad_snap = Snapshot { regs: &bad_regs, ram: mem, path };
+        assert_eq!(
+            pair_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&pair_ram.bodies, &pair_site.invocation, bad_snap, std::iter::empty(), &s, ok_ctx)
+                .err(),
+            Some("width_mismatch")
+        );
+        let call = pair_ram.enter(caller, BlockId(0), &bad_regs, mem).expect("enter");
+        let projected = pair_ram.project_comparison(&call, &[], &cmp.sides[0], false, false, &mut s, path, &mut bad_regs, mem)?;
+        assert!(!projected);
+        assert_eq!(bad_regs, before, "failed projection must not partially mutate registers");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_and_host_liveness_tracks_omitted_clobbers() -> Result<(), String> {
+        let leaf = supplied_prog(
+            8,
+            "fn @leaf() -> () { entry: write_reg[3, bv8] 7:bv8\n write_reg[0, bv8] 1:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let mid = supplied_prog(
+            4,
+            "fn @mid() -> () { entry: call 0:bv32, 8:bv64, done\n done: ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let leaf_req = Request::verification(
+            leaf.clone(),
+            ir_core::text::parse("fn @one() -> bv8 { entry: ret 1:bv8 }")?,
+            crate::spec::Contract {
+                registers: [(RegId(0), crate::spec::WordInit::Full(Width::B8))].into(),
+                outputs: vec![(crate::spec::Output::Register(RegId(0)), crate::spec::Output::Return(0))],
+                ..Default::default()
+            },
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let plan = publish_and_admit(&[leaf_req]).map_err(|e| e.to_string())?;
+        let mid_map = BTreeMap::from([(mid.entry(), mid.clone()), (leaf.entry(), leaf)]);
+
+        // Build RamPlans containing root -> mid -> leaf under three root continuations.
+        let check_live = |root_src: &str, observe_r3: bool, device_in_root: bool| -> Result<bool, String> {
+            let root = supplied_prog(0, root_src).map_err(|e| e.to_string())?;
+            let mut c = crate::compare::Contract::default();
+            if observe_r3 {
+                c.registers.insert(RegId(3));
+            }
+            if device_in_root {
+                c.observe = crate::compare::Observe::Events;
+            }
+            let mut programs = mid_map.clone();
+            programs.insert(root.entry(), root.clone());
+            let obs = RamHost::Comparison(&c, &c.sides[0]).observation(&root, &programs).map_err(|e| e.to_string())?;
+            let bodies = OriginalBodies::collect(root.entry(), programs.into_values(), obs, domain(), Precondition::default(), true)
+                .map_err(|e| e.to_string())?;
+            let bindings = BTreeMap::from([
+                ((root.entry(), BlockId(0)), mid.entry()),
+                ((mid.entry(), BlockId(0)), Address { context: ir_core::ast::ContextId(0), pc: 8 }),
+            ]);
+            let rp = RamPlan::bind(bodies, bindings, Some(&plan)).map_err(|e| e.to_string())?;
+            let callers = [(root.entry(), BlockId(0))];
+            let live = rp.live_after_call(
+                mid.entry(),
+                BlockId(0),
+                &callers,
+                [RegId(0), RegId(3)].into_iter(),
+            );
+            Ok(live.contains(&RegId(3)))
+        };
+        assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: %x:bv8 = read_reg[3, bv8]\n ret }", false, false)?);
+        assert!(!check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: write_reg[3, bv8] 0:bv8\n %x:bv8 = read_reg[3, bv8]\n ret }", false, false)?);
+        assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: device_write[2, bv8] 0:bv8\n ret }", false, true)?);
+        assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: trap_exit[2] }", true, false)?);
+        assert!(!check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: write_reg[3, bv8] 0:bv8\n trap_exit[2] }", true, false)?);
         Ok(())
     }
 }

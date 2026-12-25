@@ -623,3 +623,553 @@ fn unmapped_body_full_write_kills_register_after_call() -> Result<(), Refusal> {
     assert_eq!(t.eliminated_callee_activations, 1, "{t:?}");
     Ok(())
 }
+
+fn chain_scalar_callee(blocks: usize, delta: u8, extra_insts: &str) -> String {
+    let mut src = format!("fn @chain() -> () {{\nentry:\n  %v0:bv8 = read_reg[0, bv8]\n  {extra_insts}\n  jump b1\n");
+    for i in 1..blocks {
+        let prev = i - 1;
+        src.push_str(&format!("b{i}:\n  %v{i}:bv8 = add %v{prev}, 1:bv8\n"));
+        if i + 1 < blocks {
+            src.push_str(&format!("  jump b{}\n", i + 1));
+        } else {
+            // Adjust final step so total sum equals delta regardless of block count.
+            let rem = delta.wrapping_sub(blocks.saturating_sub(1) as u8);
+            src.push_str(&format!("  %out:bv8 = add %v{i}, {rem}:bv8\n  write_reg[0, bv8] %out\n  ret\n"));
+        }
+    }
+    src.push('}');
+    src
+}
+
+fn add_spec(delta: u8) -> String {
+    format!("fn @add_delta(%x:bv8) -> bv8 {{ entry: %y:bv8 = add %x, {delta}:bv8\n ret %y }}")
+}
+
+fn scalar_arg_contract() -> Contract {
+    Contract {
+        spec_args: vec![Source::Register(RegId(0))],
+        ..scalar()
+    }
+}
+
+#[test]
+fn comparison_scalar_projection_beats_budget_and_matches_original() -> Result<(), Refusal> {
+    use ir_sat::compare::{Contract as CmpContract, Proof, Verdict as CmpVerdict, compare};
+    let leaf = chain_scalar_callee(20, 85, "write_reg[3, bv8] 7:bv8");
+    let root_src = "fn @root() -> bv8 { entry: call 0:bv32, 4:bv64, done\n done: %r:bv8 = read_reg[0, bv8]\n ret %r }";
+    let inline_src = "fn @inline() -> bv8 { entry: %x:bv8 = read_reg[0, bv8]\n %y:bv8 = add %x, 85:bv8\n write_reg[0, bv8] %y\n ret %y }";
+    let root = program(0, root_src);
+    let leaf_prog = program(4, &leaf);
+    let inline = parse(inline_src)?;
+    let req = child(&leaf, &add_spec(85), scalar_arg_contract())?;
+    let pkg = Package::new(std::slice::from_ref(&req));
+    let plan = admit(&pkg.0, &[req])?;
+    let cmp = CmpContract::default();
+    let projected = plan.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+    let original = RamPlan::originals(root.clone(), [leaf_prog])?;
+
+    let tight = RamLimits { max_blocks: 8, ..Default::default() };
+    let v_proj_tight = compare(projected.original(), &inline, &CmpContract { calls: [Some(&projected), None], ..Default::default() }, tight);
+    assert!(matches!(v_proj_tight, CmpVerdict::Equivalent(Proof::Complete)), "{v_proj_tight:?}");
+    let v_orig_tight = compare(original.original(), &inline, &CmpContract { calls: [Some(&original), None], ..Default::default() }, tight);
+    assert!(matches!(v_orig_tight, CmpVerdict::Unknown { kind: "budget", .. }), "{v_orig_tight:?}");
+
+    let wide = RamLimits { max_blocks: 64, ..Default::default() };
+    let v_proj_wide = compare(projected.original(), &inline, &CmpContract { calls: [Some(&projected), None], ..Default::default() }, wide);
+    let v_orig_wide = compare(original.original(), &inline, &CmpContract { calls: [Some(&original), None], ..Default::default() }, wide);
+    assert!(matches!(v_proj_wide, CmpVerdict::Equivalent(Proof::Complete)), "{v_proj_wide:?}");
+    assert!(matches!(v_orig_wide, CmpVerdict::Equivalent(Proof::Complete)), "{v_orig_wide:?}");
+    Ok(())
+}
+
+#[test]
+fn comparison_scalar_projection_composes_with_phased_lockstep() -> Result<(), Refusal> {
+    use ir_sat::compare::{Contract as CmpContract, Observe, Proof, Verdict as CmpVerdict, compare};
+    let leaf_dead = chain_scalar_callee(20, 3, "write_reg[3, bv8] 7:bv8");
+    let leaf_clean = chain_scalar_callee(20, 3, "");
+    let call_1x = "fn @loop1(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          call 0:bv32, 4:bv64, back
+        back:
+          %next:bv32 = sub %rem, 1:bv32
+          jump header(%next)
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let call_2x = "fn @loop2(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          call 0:bv32, 4:bv64, mid
+        mid:
+          call 0:bv32, 4:bv64, back
+        back:
+          %next:bv32 = sub %rem, 2:bv32
+          jump header(%next)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          call 0:bv32, 4:bv64, exit
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let inline_1x = "fn @in1(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %x:bv8 = read_reg[0, bv8]
+          %y:bv8 = add %x, 3:bv8
+          write_reg[0, bv8] %y
+          %next:bv32 = sub %rem, 1:bv32
+          jump header(%next)
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let inline_2x = "fn @in2(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %x:bv8 = read_reg[0, bv8]
+          %y:bv8 = add %x, 6:bv8
+          write_reg[0, bv8] %y
+          %next:bv32 = sub %rem, 2:bv32
+          jump header(%next)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %tx:bv8 = read_reg[0, bv8]
+          %ty:bv8 = add %tx, 3:bv8
+          write_reg[0, bv8] %ty
+          ret %ty
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let tight = RamLimits { max_blocks: 12, ..Default::default() };
+    let req_dead = child(&leaf_dead, &add_spec(3), scalar_arg_contract())?;
+    let pkg_dead = Package::new(std::slice::from_ref(&req_dead));
+    let plan_dead = admit(&pkg_dead.0, &[req_dead])?;
+    let leaf_dead_prog = program(4, &leaf_dead);
+
+    // Both 2:1 (call_1x vs inline_2x) and 1:2 (call_2x vs inline_1x) prove under tight budget.
+    for (observe, root_src, other_src, want_strides) in [
+        (Observe::Return, call_1x, inline_2x, [2, 1]),
+        (Observe::Return, call_2x, inline_1x, [1, 2]),
+        (Observe::Ram, call_1x, inline_2x, [2, 1]),
+    ] {
+        let root = program(0, root_src);
+        let other = parse(other_src)?;
+        let cmp = CmpContract { observe, ..Default::default() };
+        let projected = plan_dead.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let original = RamPlan::originals(root, [leaf_dead_prog.clone()])?;
+        let v_proj = compare(projected.original(), &other, &CmpContract { observe, calls: [Some(&projected), None], ..Default::default() }, tight);
+        assert!(
+            matches!(v_proj, CmpVerdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == want_strides),
+            "{observe:?} {want_strides:?}: {v_proj:?}"
+        );
+        let v_orig = compare(original.original(), &other, &CmpContract { observe, calls: [Some(&original), None], ..Default::default() }, tight);
+        assert!(matches!(v_orig, CmpVerdict::Unknown { .. }), "original must hit budget: {v_orig:?}");
+    }
+
+    // Observe::Events with device_write in caller loop: omitted r3 forces fallback;
+    // an omitted-free scalar callee projects cleanly alongside the host response tape.
+    let ev_call_1x = "fn @ev_loop1(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %done:bv1 = eq %rem, 0:bv32
+          br_if %done, exit, body
+        body:
+          %b:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b
+          call 0:bv32, 4:bv64, back
+        back:
+          %next:bv32 = sub %rem, 1:bv32
+          jump header(%next)
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let ev_inline_2x = "fn @ev_in2(%n:bv32) -> bv8 {
+        entry: jump header(%n)
+        header(%rem:bv32):
+          %two:bv1 = ule 2:bv32, %rem
+          br_if %two, body, check_odd
+        body:
+          %b0:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b0
+          %x0:bv8 = read_reg[0, bv8]
+          %y0:bv8 = add %x0, 3:bv8
+          write_reg[0, bv8] %y0
+          %b1:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %b1
+          %x1:bv8 = read_reg[0, bv8]
+          %y1:bv8 = add %x1, 3:bv8
+          write_reg[0, bv8] %y1
+          %next:bv32 = sub %rem, 2:bv32
+          jump header(%next)
+        check_odd:
+          %odd:bv1 = eq %rem, 1:bv32
+          br_if %odd, tail, exit
+        tail:
+          %bt:bv8 = read_input[1, bv8]
+          device_write[2, bv8] %bt
+          %xt:bv8 = read_reg[0, bv8]
+          %yt:bv8 = add %xt, 3:bv8
+          write_reg[0, bv8] %yt
+          ret %yt
+        exit:
+          %out:bv8 = read_reg[0, bv8]
+          ret %out
+    }";
+    let ev_root = program(0, ev_call_1x);
+    let ev_other = parse(ev_inline_2x)?;
+    let cmp_ev = CmpContract { observe: Observe::Events, ..Default::default() };
+    let proj_ev_dead = plan_dead.ram_calls(&ev_root, RamHost::Comparison(&cmp_ev, &cmp_ev.sides[0]))?;
+    let v_ev_dead = compare(proj_ev_dead.original(), &ev_other, &CmpContract { observe: Observe::Events, calls: [Some(&proj_ev_dead), None], ..Default::default() }, tight);
+    assert!(matches!(v_ev_dead, CmpVerdict::Unknown { .. }), "device_write must keep omitted r3 live: {v_ev_dead:?}");
+
+    let req_clean = child(&leaf_clean, &add_spec(3), scalar_arg_contract())?;
+    let pkg_clean = Package::new(std::slice::from_ref(&req_clean));
+    let plan_clean = admit(&pkg_clean.0, &[req_clean])?;
+    let proj_ev_clean = plan_clean.ram_calls(&ev_root, RamHost::Comparison(&cmp_ev, &cmp_ev.sides[0]))?;
+    let v_ev_clean = compare(proj_ev_clean.original(), &ev_other, &CmpContract { observe: Observe::Events, calls: [Some(&proj_ev_clean), None], ..Default::default() }, tight);
+    assert!(
+        matches!(v_ev_clean, CmpVerdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })),
+        "omitted-free scalar callee must compose with Observe::Events phased lockstep: {v_ev_clean:?}"
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct RegOnlyHost {
+    regs: std::collections::BTreeMap<RegId, Bits>,
+}
+impl ir_eval::MachineEnv for RegOnlyHost {
+    fn event(&mut self, event: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
+        match event {
+            ir_eval::Event::ReadReg(id, _) => Ok(self.regs.get(&id).cloned()),
+            ir_eval::Event::WriteReg(id, v) => {
+                self.regs.insert(id, v.clone());
+                Ok(None)
+            }
+            other @ (ir_eval::Event::ReadMem(..)
+            | ir_eval::Event::WriteMem(..)
+            | ir_eval::Event::ReadInput(..)
+            | ir_eval::Event::DeviceRead(..)
+            | ir_eval::Event::DeviceWrite(..)
+            | ir_eval::Event::Barrier(_)
+            | ir_eval::Event::Trap(_)) => Err(format!("unexpected event {other:?}")),
+        }
+    }
+}
+
+#[test]
+fn comparison_scalar_projection_mutated_output_replays_original() -> Result<(), Refusal> {
+    use ir_sat::compare::{Contract as CmpContract, Verdict as CmpVerdict, compare};
+    let leaf = chain_scalar_callee(16, 85, "write_reg[3, bv8] 7:bv8");
+    let root_src = "fn @root() -> bv8 { entry: call 0:bv32, 4:bv64, done\n done: %r:bv8 = read_reg[0, bv8]\n ret %r }";
+    let mutated_inline = parse("fn @mutated() -> bv8 { entry: %x:bv8 = read_reg[0, bv8]\n %y:bv8 = add %x, 86:bv8\n write_reg[0, bv8] %y\n ret %y }")?;
+    let root = program(0, root_src);
+    let leaf_fn = parse(&leaf)?;
+    let req = child(&leaf, &add_spec(85), scalar_arg_contract())?;
+    let pkg = Package::new(std::slice::from_ref(&req));
+    let plan = admit(&pkg.0, &[req])?;
+    let cmp = CmpContract::default();
+    let projected = plan.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+
+    // Too small for original-callee replay: fails closed rather than returning a fake witness.
+    let v_tight = compare(
+        projected.original(),
+        &mutated_inline,
+        &CmpContract { calls: [Some(&projected), None], ..Default::default() },
+        RamLimits { max_blocks: 8, ..Default::default() },
+    );
+    assert!(matches!(v_tight, CmpVerdict::Unknown { kind: "budget", .. }), "{v_tight:?}");
+
+    // With replay budget, returns a Divergent verdict replayed through the original callee.
+    let v_div = compare(
+        projected.original(),
+        &mutated_inline,
+        &CmpContract { calls: [Some(&projected), None], ..Default::default() },
+        RamLimits { max_blocks: 32, ..Default::default() },
+    );
+    let CmpVerdict::Divergent(d) = v_div else {
+        panic!("expected replayed Divergent, got {v_div:?}");
+    };
+    let mut host = RegOnlyHost { regs: d.replay.registers.clone() };
+    let eval_exit = ir_eval::Executable::new(&leaf_fn)?.start(&[])?.run(&mut host, 64)?;
+    assert_eq!(eval_exit, ir_eval::Exit::Return(vec![]));
+    let orig_r0 = host.regs[&RegId(0)].clone();
+    let ir_sat::equiv::RamExit::Return(left_ret) = &d.replay.left.exit else {
+        panic!("expected return on left: {:?}", d.replay.left.exit);
+    };
+    let ir_sat::equiv::RamExit::Return(right_ret) = &d.replay.right.exit else {
+        panic!("expected return on right: {:?}", d.replay.right.exit);
+    };
+    assert_eq!(left_ret[0], orig_r0);
+    assert_eq!(right_ret[0].low_u64(), orig_r0.low_u64().wrapping_add(1) & 0xff);
+    Ok(())
+}
+
+#[test]
+fn comparison_scalar_projection_negative_controls_fall_back_to_original() -> Result<(), Refusal> {
+    use ir_sat::compare::{Contract as CmpContract, Side, Table, Verdict as CmpVerdict, compare};
+    let tight = RamLimits { max_blocks: 8, ..Default::default() };
+    let wide = RamLimits { max_blocks: 64, ..Default::default() };
+    let root_src = "fn @root() -> bv8 { entry: call 0:bv32, 4:bv64, done\n done: %r:bv8 = read_reg[0, bv8]\n ret %r }";
+    let inline_85 = parse("fn @in85() -> bv8 { entry: %x:bv8 = read_reg[0, bv8]\n %y:bv8 = add %x, 85:bv8\n write_reg[0, bv8] %y\n ret %y }")?;
+
+    // 1. Missing entry input: spec_args references r5 declared on callee contract but absent from caller/callee IR.
+    {
+        let leaf = chain_scalar_callee(20, 85, "");
+        let mut c = scalar_arg_contract();
+        c.registers.insert(RegId(5), WordInit::Full(Width::B8));
+        c.spec_args.push(Source::Register(RegId(5)));
+        let req = child(&leaf, "fn @ignore(%x:bv8, %unused:bv8) -> bv8 { entry: %y:bv8 = add %x, 85:bv8\n ret %y }", c)?;
+        let pkg = Package::new(std::slice::from_ref(&req));
+        let plan = admit(&pkg.0, &[req])?;
+        let cmp = CmpContract::default();
+        let ram = plan.ram_calls(&program(0, root_src), RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(ram.original(), &inline_85, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "missing input must fall back: {vt:?}");
+        let vw = compare(ram.original(), &inline_85, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, wide);
+        assert!(matches!(vw, CmpVerdict::Equivalent(_)), "{vw:?}");
+    }
+
+    // 2. Live omitted 8-bit register and 1-bit flag must fall back and replay real clobber.
+    for (write, read, reg, width) in [
+        ("write_reg[3, bv8] 7:bv8", "%c:bv8 = read_reg[3, bv8]\n ret %c", RegId(3), Width::B8),
+        ("write_reg[17, bv1] 1:bv1", "%c:bv1 = read_reg[17, bv1]\n br_if %c, yes, no\n yes: ret 1:bv8\n no: ret 0:bv8", RegId(17), Width::B1),
+    ] {
+        let leaf = chain_scalar_callee(20, 85, write);
+        let root = program(0, &format!("fn @root() -> bv8 {{ entry: call 0:bv32, 4:bv64, done\n done: {read} }}"));
+        let zero_rhs = parse("fn @zero() -> bv8 { entry: ret 0:bv8 }")?;
+        let req = child(&leaf, &add_spec(85), scalar_arg_contract())?;
+        let pkg = Package::new(std::slice::from_ref(&req));
+        let plan = admit(&pkg.0, &[req])?;
+        let cmp = CmpContract::default();
+        let ram = plan.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(ram.original(), &zero_rhs, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "reg {} must fall back: {vt:?}", reg.0);
+        let vw = compare(ram.original(), &zero_rhs, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, wide);
+        let CmpVerdict::Divergent(d) = vw else { panic!("lost live clobber on reg {}: {vw:?}", reg.0) };
+        let expected = if width == Width::B8 { 7 } else { 1 };
+        let ir_sat::equiv::RamExit::Return(ret) = &d.replay.left.exit else { panic!("{:?}", d.replay.left.exit) };
+        assert_eq!(ret[0].low_u64(), expected);
+    }
+
+    // 3. Eventful callees: symbolic_undefined_flags + ReadInput(0, B16) and DeviceWrite.
+    {
+        let ev_leaf = chain_scalar_callee(20, 85, "%u:bv16 = read_input[0, bv16]");
+        let ev_c = Contract { symbolic_undefined_flags: true, ..scalar_arg_contract() };
+        let req = Request::verification(x86_program(4, &ev_leaf), parse(&add_spec(85))?, ev_c, ExactSmtUnsat)?;
+        let pkg = Package::new(std::slice::from_ref(&req));
+        let plan = admit(&pkg.0, &[req])?;
+        let cmp = CmpContract::default();
+        let ram = plan.ram_calls(&x86_program(0, root_src), RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(ram.original(), &inline_85, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "input_events must fall back: {vt:?}");
+        let vw = compare(ram.original(), &inline_85, &CmpContract { calls: [Some(&ram), None], ..Default::default() }, wide);
+        assert!(matches!(vw, CmpVerdict::Equivalent(_)), "{vw:?}");
+
+        // A DeviceWrite callee cannot obtain a verification Producer; bound as an
+        // original body it must stay concrete and preserve the observable event.
+        let dev_leaf = chain_scalar_callee(20, 85, "device_write[2, bv8] 4:bv8");
+        let dev_ram = RamPlan::originals(program(0, root_src), [program(4, &dev_leaf)])?;
+        let ev_cmp = CmpContract { observe: ir_sat::compare::Observe::Events, calls: [Some(&dev_ram), None], ..Default::default() };
+        let vt = compare(dev_ram.original(), &inline_85, &ev_cmp, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "device_write must stay concrete: {vt:?}");
+        let vw = compare(dev_ram.original(), &inline_85, &ev_cmp, wide);
+        assert!(matches!(vw, CmpVerdict::Divergent(_)), "device_write event must remain visible: {vw:?}");
+    }
+
+    // 4. Memory-reading and memory-writing callees fall back in comparison.
+    {
+        let span = ByteSpan::absolute(16, 1).expect("span");
+        let word = spec::MemoryWord { span, endian: Endian::Little };
+        let rd_leaf = chain_scalar_callee(20, 85, "%b:bv8 = read_mem[bv8, le, align=1] 16:bv64");
+        let mut rd_c = scalar_arg_contract();
+        rd_c.regions.push(spec::Region { span, bytes: vec![Byte::ANY], kind: spec::RegionKind::Ram });
+        let rd_req = child(&rd_leaf, &add_spec(85), rd_c)?;
+        let rd_pkg = Package::new(std::slice::from_ref(&rd_req));
+        let rd_plan = admit(&rd_pkg.0, &[rd_req])?;
+        let cmp = CmpContract::default();
+        let rd_ram = rd_plan.ram_calls(&program(0, root_src), RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(rd_ram.original(), &inline_85, &CmpContract { calls: [Some(&rd_ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "memory reader must fall back: {vt:?}");
+
+        let wr_leaf = chain_scalar_callee(20, 85, "write_mem[bv8, le, align=1] 16:bv64, 7:bv8");
+        let mut wr_c = scalar_arg_contract();
+        wr_c.regions.push(spec::Region { span, bytes: vec![Byte::ANY], kind: spec::RegionKind::Ram });
+        wr_c.outputs.push((Output::Memory(word), Output::Return(1)));
+        let wr_spec = "fn @wr_spec(%x:bv8) -> (bv8, bv8) { entry: %y:bv8 = add %x, 85:bv8\n ret %y, 7:bv8 }";
+        let wr_req = child(&wr_leaf, wr_spec, wr_c)?;
+        let wr_pkg = Package::new(std::slice::from_ref(&wr_req));
+        let wr_plan = admit(&wr_pkg.0, &[wr_req])?;
+        let cmp_ram = CmpContract { observe: ir_sat::compare::Observe::Ram, ..Default::default() };
+        let wr_ram_obs = wr_plan.ram_calls(&program(0, root_src), RamHost::Comparison(&cmp_ram, &cmp_ram.sides[0]))?;
+        let vt = compare(wr_ram_obs.original(), &inline_85, &CmpContract { observe: ir_sat::compare::Observe::Ram, calls: [Some(&wr_ram_obs), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "memory writer must fall back: {vt:?}");
+        let vw = compare(wr_ram_obs.original(), &inline_85, &CmpContract { observe: ir_sat::compare::Observe::Ram, calls: [Some(&wr_ram_obs), None], ..Default::default() }, wide);
+        let CmpVerdict::Divergent(d) = vw else { panic!("memory write must remain visible: {vw:?}") };
+        assert_eq!(d.replay.left.memory[&16], 7);
+    }
+
+    // 5. Conditional theorem (premise != empty) and closed entry precondition (requires != None).
+    {
+        let leaf = chain_scalar_callee(20, 85, "");
+        let mut cond_req = child(&leaf, &add_spec(85), scalar_arg_contract())?;
+        cond_req.premises.push(Axiom::Pure(PureSymbol {
+            id: SymbolId::new(1, 2),
+            arguments: Box::new([Width::B8]),
+            results: Box::new([Width::B1]),
+        }));
+        let cond_pkg = Package::new(std::slice::from_ref(&cond_req));
+        let cond_plan = session(&cond_pkg.0, |_| Ok(cond_req.program.clone()))?;
+        let cmp = CmpContract::default();
+        let cond_ram = cond_plan.ram_calls(&program(0, root_src), RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(cond_ram.original(), &inline_85, &CmpContract { calls: [Some(&cond_ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "conditional receipt must fall back: {vt:?}");
+
+        let pred_fn = parse("fn @nz(%x:bv8) -> bv1 { entry: %z:bv1 = ne %x, 0:bv8\n ret %z }")?;
+        let pred = Predicate::check(
+            Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(pred_fn).map_err(|e| Refusal::Invalid(e.to_string()))?),
+            Box::new([ValueSource::Register { when: Moment::Entry, reg: RegId(0) }]),
+            Moment::Entry,
+            &[(RegId(0), Width::B8)].into(),
+            &[],
+        )?;
+        let pre_c = Contract {
+            requires: Some(Precondition { conjuncts: Box::new([Requirement::Predicate(pred)]) }),
+            ..scalar_arg_contract()
+        };
+        let pre_req = child(&leaf, &add_spec(85), pre_c)?;
+        let pre_pkg = Package::new(std::slice::from_ref(&pre_req));
+        let pre_plan = admit(&pre_pkg.0, &[pre_req])?;
+        let pre_ram = pre_plan.ram_calls(&program(0, root_src), RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let vt = compare(pre_ram.original(), &inline_85, &CmpContract { calls: [Some(&pre_ram), None], ..Default::default() }, tight);
+        assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "precondition receipt must fall back: {vt:?}");
+    }
+
+    // 6. Host incompatibilities: canonical_48, private_stack, overlay Table, and ReadOnlyImage.
+    {
+        let leaf = chain_scalar_callee(20, 85, "");
+        let req = child(&leaf, &add_spec(85), scalar_arg_contract())?;
+        let pkg = Package::new(std::slice::from_ref(&req));
+        let plan = admit(&pkg.0, &[req])?;
+        let root = program(0, root_src);
+        let ranges = [(0x4000u64, &[1u8, 2, 3, 4][..])];
+        let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+        let cases: [(&str, CmpContract<'_>); 4] = [
+            ("canonical_48", CmpContract { canonical_48: true, ..Default::default() }),
+            ("private_stack", CmpContract {
+                entry_widths: [(RegId(4), Width::B64)].into(),
+                private_stack: Some(ir_sat::equiv::PrivateStack { sp: RegId(4), frame: 16, alignment: 8 }),
+                ..Default::default()
+            }),
+            ("overlay_table", CmpContract {
+                sides: [Side { table: Some(Table { base: 0x4000, bytes: vec![1, 2] }), ..Default::default() }, Side::default()],
+                ..Default::default()
+            }),
+            ("overlay_image", CmpContract {
+                sides: [Side { image: (&image).into(), ..Default::default() }, Side::default()],
+                ..Default::default()
+            }),
+        ];
+        for (name, mut c) in cases {
+            let ram = plan.ram_calls(&root, RamHost::Comparison(&c, &c.sides[0]))?;
+            c.calls = [Some(&ram), None];
+            let vt = compare(ram.original(), &inline_85, &c, tight);
+            assert!(matches!(vt, CmpVerdict::Unknown { kind: "budget", .. }), "{name} must fall back: {vt:?}");
+            let vw = compare(ram.original(), &inline_85, &c, wide);
+            assert!(matches!(vw, CmpVerdict::Equivalent(_)), "{name} under wide budget: {vw:?}");
+        }
+    }
+
+    // 7. Real Thumb machine-lifted callee stays concrete in comparison.
+    {
+        let thumb_bytes = |halfwords: &[u16]| -> Vec<u8> {
+            halfwords.iter().flat_map(|h| h.to_le_bytes()).collect()
+        };
+        let thumb = arch_common::registers::gba::THUMB;
+        let entry = Address { context: thumb, pc: 0x0800_0000 };
+        let callee_entry = Address { context: thumb, pc: 0x0800_0010 };
+        // Single image: caller at 0x08000000 (`push {r1, lr}; bl 0x08000010; pop {r1, r2}; bx r2`),
+        // padding at 0x0800000a..0x08000010, callee at 0x08000010 (`movs r0, #1; bx lr`).
+        // At 0x08000002, PC+4 is 0x08000006; + 2 * 5 = 0x08000010.
+        let image = thumb_bytes(&[
+            0xb502, 0xf000, 0xf805, 0xbc06, 0x4710,
+            0x0000, 0x0000, 0x0000,
+            0x2001, 0x4770,
+        ]);
+        let caller_sites = [
+            Address { context: thumb, pc: entry.pc },
+            Address { context: thumb, pc: entry.pc + 2 },
+            Address { context: thumb, pc: entry.pc + 6 },
+            Address { context: thumb, pc: entry.pc + 8 },
+        ];
+        let caller = Program::linked(
+            MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            &arch_gba::Gba,
+            entry.pc,
+            &image,
+            entry,
+            &caller_sites,
+        )?;
+        let callee_sites = [
+            Address { context: thumb, pc: callee_entry.pc },
+            Address { context: thumb, pc: callee_entry.pc + 2 },
+        ];
+        let callee = Program::linked(
+            MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            &arch_gba::Gba,
+            entry.pc,
+            &image,
+            callee_entry,
+            &callee_sites,
+        )?;
+        let inline = Program::linked(
+            MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            &arch_gba::Gba,
+            entry.pc,
+            &thumb_bytes(&[0x2001, 0x4770]),
+            entry,
+            &[entry, Address { context: thumb, pc: entry.pc + 2 }],
+        )?;
+        let ram = RamPlan::originals(caller, [callee])?;
+        let inline_ram = RamPlan::originals(inline, [])?;
+        let cmp = CmpContract {
+            registers: [RegId(0)].into(),
+            private_stack: Some(ir_sat::equiv::PrivateStack {
+                sp: arch_common::registers::gba::SP,
+                frame: 16,
+                alignment: 8,
+            }),
+            calls: [Some(&ram), Some(&inline_ram)],
+            ..Default::default()
+        };
+        let vt = compare(ram.original(), inline_ram.original(), &cmp, RamLimits { max_blocks: 1, ..Default::default() });
+        assert!(matches!(vt, CmpVerdict::Unknown { .. }), "machine callee must remain concrete: {vt:?}");
+        let vw = compare(ram.original(), inline_ram.original(), &cmp, wide);
+        assert!(matches!(vw, CmpVerdict::Equivalent(_)), "thumb caller vs inline: {vw:?}");
+    }
+    Ok(())
+}
