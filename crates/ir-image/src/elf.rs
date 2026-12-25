@@ -1634,11 +1634,9 @@ impl Executable {
         let mut end = base_end;
         let mut anchored = false;
         for &(lo, hi) in &self.patch_spans {
-            if lo >= entry.pc && (lo < end || (anchored && lo == end)) {
+            if lo >= entry.pc && (lo < end || (anchored && lo == end)) && hi >= end {
                 anchored = true;
-                if hi > end {
-                    end = hi;
-                }
+                end = hi;
             }
         }
         if end == base_end {
