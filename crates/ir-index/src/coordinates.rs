@@ -53,6 +53,7 @@ impl GuestDataAddr {
     pub fn span(abi: &Abi<'_>, raw: u64, bytes: u64) -> Result<Self, String> {
         let profile = profile_for_abi(abi)?;
         profile.canonicalize_data_span(raw, bytes).map(Self).map_err(|err| match err {
+            DataSpanError::NonCanonical(CoordError::NonCanonicalAddress { pc, .. }) => format_data_error(profile, pc),
             DataSpanError::NonCanonical(_) => format_data_error(profile, raw),
             DataSpanError::Overflow => "guest address range overflows".into(),
             DataSpanError::CrossesGap => "guest address range crosses the sign-extension gap".into(),

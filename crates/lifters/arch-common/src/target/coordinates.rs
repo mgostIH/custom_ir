@@ -138,7 +138,10 @@ impl TargetProfile {
             .checked_add(bytes.saturating_sub(1))
             .ok_or(DataSpanError::Overflow)?;
         if matches!(layout.data_address_rule, DataAddressRule::Flat32) && u32::try_from(last).is_err() {
-            return Err(DataSpanError::Overflow);
+            return Err(DataSpanError::NonCanonical(CoordError::NonCanonicalAddress {
+                isa: self.isa,
+                pc: last,
+            }));
         }
         // The canonical halves of both sign-extended and x86-64 address
         // spaces differ in bit 63. Checking the endpoints alone is not enough.
@@ -354,7 +357,13 @@ mod tests {
 
         let gba = TargetProfile::gba_rom();
         assert_eq!(gba.canonicalize_data_span(u32::MAX.into(), 1), Ok(u32::MAX.into()));
-        assert_eq!(gba.canonicalize_data_span(u32::MAX.into(), 2), Err(DataSpanError::Overflow));
+        assert_eq!(
+            gba.canonicalize_data_span(u32::MAX.into(), 2),
+            Err(DataSpanError::NonCanonical(CoordError::NonCanonicalAddress {
+                isa: Isa::Gba,
+                pc: u64::from(u32::MAX) + 1,
+            })),
+        );
         assert_eq!(gba.resolve_code_pointer(0x0800_0003, None), Ok((ContextId(1), 0x0800_0002)));
         assert_eq!(gba.resolve_code_pointer(0x0800_0003, Some(ContextId(0))), Err(CodeSelectorError::ConflictingContext));
         assert_eq!(gba.resolve_code_pointer(0x0800_0003, Some(ContextId(1))), Err(CodeSelectorError::ConflictingContext));
