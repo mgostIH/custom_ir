@@ -351,11 +351,15 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
     };
     use ir_analysis::geometry::MAX_LOAD_SEGMENTS;
 
-    let assert_both_err = |label: &str, bytes: &[u8], analysis_base: u64, image_base: Option<u64>| {
-        let a = ir_analysis::elf::layout(bytes, analysis_base);
-        let i = ir_image::elf::Executable::load(bytes, image_base);
-        assert!(a.is_err(), "{label}: ir-analysis unexpectedly accepted");
-        assert!(i.is_err(), "{label}: ir-image unexpectedly accepted");
+    let assert_both_err = |label: &str, bytes: &[u8], analysis_base: u64, image_base: Option<u64>, a_needle: &str, i_needle: &str| {
+        let a = ir_analysis::elf::layout(bytes, analysis_base).err().unwrap_or_else(|| {
+            panic!("{label}: ir-analysis unexpectedly accepted")
+        });
+        let i = ir_image::elf::Executable::load(bytes, image_base).err().unwrap_or_else(|| {
+            panic!("{label}: ir-image unexpectedly accepted")
+        });
+        assert!(a.contains(a_needle), "{label}: ir-analysis error {a:?} missing {a_needle:?}");
+        assert!(i.contains(i_needle), "{label}: ir-image error {i:?} missing {i_needle:?}");
     };
 
     // Format hints match across both layers.
@@ -375,15 +379,15 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
     // Truncated program header table.
     let mut trunc_ph = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x401000, 0x10, 0x10)], &[]);
     trunc_ph.truncate(80);
-    assert_both_err("truncated phdr", &trunc_ph, 0, None);
+    assert_both_err("truncated phdr", &trunc_ph, 0, None, "truncated", "Invalid ELF program header");
 
     // Truncated segment payload.
     let trunc_seg = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x1000, 0x401000, 0x20, 0x20)], &[]);
-    assert_both_err("truncated segment", &trunc_seg, 0, None);
+    assert_both_err("truncated segment", &trunc_seg, 0, None, "outside the file", "outside the file");
 
     // p_filesz > p_memsz.
     let filesz_gt = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x401000, 0x21, 0x20)], &[]);
-    assert_both_err("filesz > memsz", &filesz_gt, 0, None);
+    assert_both_err("filesz > memsz", &filesz_gt, 0, None, "size", "size");
 
     // zero-memsz with nonzero filesz alongside a valid PT_LOAD.
     let zero_memsz = synthetic_elf(
@@ -416,17 +420,17 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
 
     // Empty load table (zero PT_LOAD and only zero-memsz PT_LOAD).
     let no_load = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_GNU_RELRO, PF_R, 0x100, 0x401000, 0, 0)], &[]);
-    assert_both_err("no PT_LOAD", &no_load, 0, None);
+    assert_both_err("no PT_LOAD", &no_load, 0, None, "no non-empty PT_LOAD", "no non-empty PT_LOAD");
     let only_empty_load = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x401000, 0, 0)], &[]);
-    assert_both_err("only empty PT_LOAD", &only_empty_load, 0, None);
+    assert_both_err("only empty PT_LOAD", &only_empty_load, 0, None, "no non-empty PT_LOAD", "no non-empty PT_LOAD");
 
     // Arithmetic overflow & canonical-hole crossing.
     let off_overflow = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, u64::MAX, 0x401000, 4, 4)], &[]);
-    assert_both_err("file offset overflow", &off_overflow, 0, None);
+    assert_both_err("file offset overflow", &off_overflow, 0, None, "overflow", "overflow");
     let va_wrap = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, u64::MAX - 15, 0x10, 0x10)], &[]);
-    assert_both_err("va wrap u64::MAX", &va_wrap, 0, None);
+    assert_both_err("va wrap u64::MAX", &va_wrap, 0, None, "overflow", "overflow");
     let hole = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R, 0x100, 0x0000_7fff_ffff_fff0, 0x20, 0x20)], &[]);
-    assert_both_err("canonical hole crossing", &hole, 0, None);
+    assert_both_err("canonical hole crossing", &hole, 0, None, "gap", "gap");
 
     // Overlapping PT_LOAD.
     let overlap = synthetic_elf(
@@ -438,14 +442,14 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("overlapping PT_LOAD", &overlap, 0, None);
+    assert_both_err("overlapping PT_LOAD", &overlap, 0, None, "overlap", "overlap");
 
     // > 4096 PT_LOAD segments.
     let too_many_segs: Vec<_> = (0..=MAX_LOAD_SEGMENTS)
         .map(|i| (PT_LOAD, PF_R, 0, 0x40_0000 + (i as u64) * 0x1000, 0, 0x10))
         .collect();
     let too_many = synthetic_elf(ET_EXEC, EM_X86_64, &too_many_segs, &[]);
-    assert_both_err(">4096 PT_LOAD", &too_many, 0, None);
+    assert_both_err(">4096 PT_LOAD", &too_many, 0, None, "4096", "4096");
 
     // Aggregate memsz > 1 GiB.
     let aggregate = synthetic_elf(
@@ -457,14 +461,14 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("aggregate > 1 GiB", &aggregate, 0, None);
+    assert_both_err("aggregate > 1 GiB", &aggregate, 0, None, "aggregate", "aggregate");
 
     // Unaligned / non-canonical PIE base and nonzero ET_EXEC base.
     let pie = synthetic_elf(ET_DYN, EM_X86_64, &[(PT_LOAD, PF_R | PF_X, 0x100, 0x1000, 0x10, 0x10)], &[]);
-    assert_both_err("unaligned PIE base", &pie, 0x5555_5555_4001, Some(0x5555_5555_4001));
-    assert_both_err("non-canonical PIE base", &pie, 0x0000_8000_0000_0000, Some(0x0000_8000_0000_0000));
+    assert_both_err("unaligned PIE base", &pie, 0x5555_5555_4001, Some(0x5555_5555_4001), "canonical page", "canonical page");
+    assert_both_err("non-canonical PIE base", &pie, 0x0000_8000_0000_0000, Some(0x0000_8000_0000_0000), "canonical page", "canonical page");
     let exec = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R | PF_X, 0x100, 0x401000, 0x10, 0x10)], &[]);
-    assert_both_err("nonzero ET_EXEC base", &exec, 0x1000, Some(0x1000));
+    assert_both_err("nonzero ET_EXEC base", &exec, 0x1000, Some(0x1000), "load bias 0", "fixed addresses");
 
     // Duplicate/ambiguous PT_GNU_RELRO and PT_DYNAMIC, and canonical-hole RELRO/DYNAMIC.
     let dup_relro = synthetic_elf(
@@ -477,7 +481,7 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("duplicate RELRO", &dup_relro, 0x5555_5555_4000, Some(0x5555_5555_4000));
+    assert_both_err("duplicate RELRO", &dup_relro, 0x5555_5555_4000, Some(0x5555_5555_4000), "duplicate", "duplicate");
     let dup_dyn = synthetic_elf(
         ET_DYN,
         EM_X86_64,
@@ -488,7 +492,7 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("duplicate PT_DYNAMIC", &dup_dyn, 0x5555_5555_4000, Some(0x5555_5555_4000));
+    assert_both_err("duplicate PT_DYNAMIC", &dup_dyn, 0x5555_5555_4000, Some(0x5555_5555_4000), "duplicate", "duplicate");
     let hole_relro = synthetic_elf(
         ET_EXEC,
         EM_X86_64,
@@ -498,7 +502,8 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("canonical-hole RELRO", &hole_relro, 0, None);
+    assert_both_err("canonical-hole RELRO", &hole_relro, 0, None, "PT_GNU_RELRO", "PT_GNU_RELRO");
+    assert_both_err("canonical-hole RELRO gap", &hole_relro, 0, None, "gap", "gap");
     let hole_dyn = synthetic_elf(
         ET_EXEC,
         EM_X86_64,
@@ -508,12 +513,14 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
         ],
         &[],
     );
-    assert_both_err("canonical-hole PT_DYNAMIC", &hole_dyn, 0, None);
+    assert_both_err("canonical-hole PT_DYNAMIC", &hole_dyn, 0, None, "PT_DYNAMIC", "PT_DYNAMIC");
+    assert_both_err("canonical-hole PT_DYNAMIC gap", &hole_dyn, 0, None, "gap", "gap");
 
-    // PN_XNUM missing section header or truncated carrier table fails in both; conforming passes.
+    // PN_XNUM missing section header, truncated carrier table, invalid e_shstrndx/SHN_XINDEX,
+    // or truncated .shstrtab fail in both; conforming passes.
     let mut xnum = synthetic_elf(ET_EXEC, EM_X86_64, &[(PT_LOAD, PF_R | PF_X, 0x100, 0x401000, 0x10, 0x10)], &[]);
     xnum[56..58].copy_from_slice(&PN_XNUM.to_le_bytes());
-    assert_both_err("PN_XNUM missing sh0", &xnum, 0, None);
+    assert_both_err("PN_XNUM missing sh0", &xnum, 0, None, "PN_XNUM", "Missing ELF section headers");
     let shoff = xnum.len();
     xnum.resize(shoff + 136, 0);
     xnum[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
@@ -531,11 +538,26 @@ fn shared_elf_geometry_negative_controls_agree_between_analysis_and_image() {
 
     let mut trunc_shnum = xnum.clone();
     trunc_shnum.truncate(shoff + 64);
-    assert_both_err("PN_XNUM truncated e_shnum", &trunc_shnum, 0, None);
+    assert_both_err("PN_XNUM truncated e_shnum", &trunc_shnum, 0, None, "truncated", "Invalid ELF section header");
     let mut trunc_ext = trunc_shnum.clone();
     trunc_ext[60..62].copy_from_slice(&0u16.to_le_bytes());
     trunc_ext[shoff + 32..shoff + 40].copy_from_slice(&2u64.to_le_bytes());
-    assert_both_err("PN_XNUM truncated sh0.sh_size", &trunc_ext, 0, None);
+    assert_both_err("PN_XNUM truncated sh0.sh_size", &trunc_ext, 0, None, "truncated", "Invalid ELF section header");
+
+    let mut zero_shstr = trunc_shnum.clone();
+    zero_shstr[60..62].copy_from_slice(&1u16.to_le_bytes());
+    zero_shstr[62..64].copy_from_slice(&0u16.to_le_bytes());
+    assert_both_err("PN_XNUM e_shstrndx == 0", &zero_shstr, 0, None, "e_shstrndx", "e_shstrndx");
+    let mut oob_shstr = xnum.clone();
+    oob_shstr[62..64].copy_from_slice(&2u16.to_le_bytes());
+    assert_both_err("PN_XNUM e_shstrndx >= shnum", &oob_shstr, 0, None, "e_shstrndx", "e_shstrndx");
+    let mut xindex_oob = xnum.clone();
+    xindex_oob[62..64].copy_from_slice(&0xffffu16.to_le_bytes());
+    xindex_oob[shoff + 40..shoff + 44].copy_from_slice(&2u32.to_le_bytes());
+    assert_both_err("PN_XNUM SHN_XINDEX out of range", &xindex_oob, 0, None, "e_shstrndx", "e_shstrndx");
+    let mut trunc_shstrtab = xnum.clone();
+    trunc_shstrtab[sh1 + 32..sh1 + 40].copy_from_slice(&64u64.to_le_bytes());
+    assert_both_err("PN_XNUM truncated shstrtab", &trunc_shstrtab, 0, None, "shstrtab", "shstrtab");
 
     // SHF_ALLOC sections crossing into the canonical gap (SHF_WRITE and .got.plt)
     // must be rejected rather than silently dropping loader exclusions.

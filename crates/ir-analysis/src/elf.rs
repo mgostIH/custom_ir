@@ -19,6 +19,10 @@ pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 62;
 pub const PN_XNUM: u16 = 0xffff;
+const SHN_UNDEF: u16 = 0;
+const SHN_LORESERVE: u16 = 0xff00;
+const SHN_XINDEX: u16 = 0xffff;
+const SHT_NOBITS: u32 = 8;
 const ELFCLASS32: u8 = 1;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
@@ -177,6 +181,46 @@ pub fn layout<'a>(bytes: &'a [u8], base: u64) -> Result<Layout<'a>, String> {
                 .ok_or("ELF64 section header table end overflow for PN_XNUM")?;
             if sh_end > bytes.len() {
                 return Err("truncated ELF64 section header table for PN_XNUM".into());
+            }
+            let raw_shstrndx = u16_at(ehdr, 62);
+            let shstrndx = if raw_shstrndx == SHN_XINDEX {
+                u32_at(sh0, 40)
+            } else if raw_shstrndx == SHN_UNDEF {
+                return Err("missing ELF64 e_shstrndx for PN_XNUM".into());
+            } else if raw_shstrndx >= SHN_LORESERVE {
+                return Err("invalid ELF64 e_shstrndx for PN_XNUM".into());
+            } else {
+                u32::from(raw_shstrndx)
+            };
+            if shstrndx >= shnum {
+                return Err("invalid ELF64 e_shstrndx for PN_XNUM".into());
+            }
+            let shstr_off = usize::try_from(shstrndx)
+                .ok()
+                .and_then(|idx| idx.checked_mul(64))
+                .and_then(|rel| shoff.checked_add(rel))
+                .ok_or("ELF64 e_shstrndx offset overflow for PN_XNUM")?;
+            let shstr_hdr = bytes
+                .get(
+                    shstr_off
+                        ..shstr_off
+                            .checked_add(64)
+                            .ok_or("ELF64 shstrtab header overflow")?,
+                )
+                .ok_or("truncated ELF64 shstrtab header for PN_XNUM")?;
+            let shstr_type = u32_at(shstr_hdr, 4);
+            let shstr_size = u64_at(shstr_hdr, 32);
+            if shstr_type != SHT_NOBITS && shstr_size > 0 {
+                let data_off = usize::try_from(u64_at(shstr_hdr, 24))
+                    .map_err(|_| "ELF64 shstrtab offset overflow for PN_XNUM")?;
+                let data_len = usize::try_from(shstr_size)
+                    .map_err(|_| "ELF64 shstrtab size overflow for PN_XNUM")?;
+                let data_end = data_off
+                    .checked_add(data_len)
+                    .ok_or("ELF64 shstrtab end overflow for PN_XNUM")?;
+                if data_end > bytes.len() {
+                    return Err("truncated ELF64 shstrtab for PN_XNUM".into());
+                }
             }
         }
         usize::try_from(u32_at(sh0, 44))
@@ -625,8 +669,9 @@ mod tests {
                 .contains("gap")
         );
 
-        // PN_XNUM decodes sh_info from section header 0; missing section headers or
-        // truncated carrier tables (both e_shnum and extended sh0.sh_size) fail.
+        // PN_XNUM decodes sh_info from section header 0; missing section headers,
+        // truncated carrier tables, invalid e_shstrndx/SHN_XINDEX, and truncated
+        // .shstrtab all fail.
         let mut xnum = synthetic_elf64(
             ET_EXEC,
             EM_X86_64,
@@ -640,15 +685,20 @@ mod tests {
                 .contains("PN_XNUM")
         );
         let shoff = xnum.len();
-        xnum.resize(shoff + 64, 0);
+        xnum.resize(shoff + 136, 0);
         xnum[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
         xnum[58..60].copy_from_slice(&64u16.to_le_bytes());
-        xnum[60..62].copy_from_slice(&1u16.to_le_bytes());
-        xnum[shoff + 44..shoff + 48].copy_from_slice(&1u32.to_le_bytes());
+        xnum[60..62].copy_from_slice(&2u16.to_le_bytes()); // sh0 + .shstrtab
+        xnum[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+        xnum[shoff + 44..shoff + 48].copy_from_slice(&1u32.to_le_bytes()); // sh0.sh_info = 1 phdr
+        let sh1 = shoff + 64;
+        xnum[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        xnum[sh1 + 24..sh1 + 32].copy_from_slice(&((shoff + 128) as u64).to_le_bytes());
+        xnum[sh1 + 32..sh1 + 40].copy_from_slice(&1u64.to_le_bytes());
         assert_eq!(layout(&xnum, 0).expect("PN_XNUM resolved").loads.len(), 1);
 
         let mut trunc_shnum = xnum.clone();
-        trunc_shnum[60..62].copy_from_slice(&2u16.to_le_bytes());
+        trunc_shnum.truncate(shoff + 64);
         assert!(
             layout(&trunc_shnum, 0)
                 .err()
@@ -659,19 +709,58 @@ mod tests {
         let mut trunc_ext_shnum = xnum.clone();
         trunc_ext_shnum[60..62].copy_from_slice(&0u16.to_le_bytes());
         trunc_ext_shnum[shoff + 32..shoff + 40].copy_from_slice(&2u64.to_le_bytes());
-        assert!(
-            layout(&trunc_ext_shnum, 0)
-                .err()
-                .expect("truncated extended sh_size carrier table")
-                .contains("truncated")
-        );
-        trunc_ext_shnum.resize(shoff + 128, 0);
         assert_eq!(
             layout(&trunc_ext_shnum, 0)
                 .expect("conforming extended sh_size PN_XNUM")
                 .loads
                 .len(),
             1
+        );
+        trunc_ext_shnum.truncate(shoff + 64);
+        assert!(
+            layout(&trunc_ext_shnum, 0)
+                .err()
+                .expect("truncated extended sh_size carrier table")
+                .contains("truncated")
+        );
+
+        let mut zero_shstr = xnum.clone();
+        zero_shstr.truncate(shoff + 64);
+        zero_shstr[60..62].copy_from_slice(&1u16.to_le_bytes());
+        zero_shstr[62..64].copy_from_slice(&0u16.to_le_bytes());
+        assert!(
+            layout(&zero_shstr, 0)
+                .err()
+                .expect("missing e_shstrndx")
+                .contains("e_shstrndx")
+        );
+
+        let mut oob_shstr = xnum.clone();
+        oob_shstr[62..64].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            layout(&oob_shstr, 0)
+                .err()
+                .expect("e_shstrndx >= shnum")
+                .contains("e_shstrndx")
+        );
+
+        let mut xindex_oob = xnum.clone();
+        xindex_oob[62..64].copy_from_slice(&SHN_XINDEX.to_le_bytes());
+        xindex_oob[shoff + 40..shoff + 44].copy_from_slice(&2u32.to_le_bytes());
+        assert!(
+            layout(&xindex_oob, 0)
+                .err()
+                .expect("SHN_XINDEX out of range")
+                .contains("e_shstrndx")
+        );
+
+        let mut trunc_shstrtab = xnum.clone();
+        trunc_shstrtab[sh1 + 32..sh1 + 40].copy_from_slice(&64u64.to_le_bytes());
+        assert!(
+            layout(&trunc_shstrtab, 0)
+                .err()
+                .expect("truncated shstrtab")
+                .contains("shstrtab")
         );
     }
 }

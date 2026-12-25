@@ -492,9 +492,11 @@ fn elf_basis_enforces_shared_geometry_and_strict_refusals() -> Result<(), Box<dy
         make_pie_frames(unaligned_base, unaligned_base + 0x1000 + helper_off)?.elf_basis(&pie).err(),
         Some(Refusal::MappingMismatch)
     );
-    let noncanon_base = 0x0000_8000_0000_0000u64;
+    let noncanon_base = 0xffff_7fff_ffff_f000u64;
     assert_eq!(
-        make_pie_frames(noncanon_base, good_pie_base + 0x1000 + helper_off)?.elf_basis(&pie).err(),
+        make_pie_frames(noncanon_base, noncanon_base.wrapping_add(0x1000) + helper_off)?
+            .elf_basis(&pie)
+            .err(),
         Some(Refusal::MappingMismatch)
     );
 
