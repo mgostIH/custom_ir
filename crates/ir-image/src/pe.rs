@@ -402,9 +402,13 @@ impl Executable {
             return base_end;
         }
         let mut end = base_end;
+        let mut anchored = false;
         for &(lo, hi) in &self.patch_spans {
-            if lo >= base_start && (lo < end || (end > base_end && lo == end)) && hi > end {
-                end = hi;
+            if lo >= base_start && (lo < end || (anchored && lo == end)) {
+                anchored = true;
+                if hi > end {
+                    end = hi;
+                }
             }
         }
         if end == base_end {
