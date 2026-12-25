@@ -1040,9 +1040,11 @@ fn induct_aligned<'a>(
     Err("induction refinement budget exhausted".into())
 }
 
-/// Try `[(1, 1), (2, 1), (1, 2)]` under a shared aggregate budget. `sat-smt`
-/// enforces `max_ticks` per query using `cdcl_ticks + 4 * gates`; this loop
-/// additionally deducts that same cumulative unit (and `gates`) between schedules.
+/// Try `[(1, 1), (2, 1), (1, 2)]`. `sat-smt` enforces `max_ticks` (measured as
+/// `cdcl_ticks + 4 * gates`) and `max_gates` per query via `Config`; this loop
+/// additionally debits each failed schedule's cumulative `cdcl_ticks + 4 * gates`
+/// and `gates` from the budget passed to later schedules (it is not a hard
+/// aggregate cap across individual queries within a single schedule).
 pub(crate) fn induct_phased(
     fs: [&Function; 2],
     headers: [usize; 2],
