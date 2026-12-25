@@ -407,6 +407,23 @@ fn elf_basis_enforces_shared_geometry_and_strict_refusals() -> Result<(), Box<dy
     let sub_basis = sub_frames.elf_basis(&subpage_relro)?;
     assert!(sub_basis.writable().is_empty(), "declared_relro overlap must exclude writable segment");
 
+    // Same-page neighbor of PT_GNU_RELRO: unrounded declared_relro [OBJECT+16, OBJECT+0x1000)
+    // does not touch [OBJECT, OBJECT+16), but relro_full_pages covers [OBJECT, OBJECT+0x1000).
+    let same_page_relro_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+        (PT_GNU_RELRO, PF_R, rw_off as u64, machine::OBJECT + 16, 0, 0x1000 - 16),
+    ];
+    let same_page_relro = synthetic_elf_image(ET_EXEC, &same_page_relro_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    let sp_layout = ir_analysis::elf::layout(&same_page_relro, 0)?;
+    assert!(
+        sp_layout.declared_relro.is_some_and(|r| !r.overlaps(sp_layout.loads[1].geometry.virtual_span())),
+        "fixture must not overlap unrounded declared_relro"
+    );
+    let sp_frames = make_frames(&same_page_relro, 0)?;
+    let sp_basis = sp_frames.elf_basis(&same_page_relro)?;
+    assert!(sp_basis.writable().is_empty(), "relro_full_pages overlap must exclude same-page neighbor");
+
     // Duplicate PT_GNU_RELRO refused.
     let dup_relro_segs = [
         (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
@@ -433,17 +450,17 @@ fn elf_basis_enforces_shared_geometry_and_strict_refusals() -> Result<(), Box<dy
     let good_xnum = synthetic_elf_image(ET_EXEC, &base_segs, &f.text, text_off, rw_off, &rw_bytes, Some(2));
     assert_eq!(make_frames(&good_xnum, 0)?.elf_basis(&good_xnum)?.writable(), &[(machine::OBJECT, &rw_bytes[..])]);
 
-    // Unaligned and non-canonical PIE bases refused by elf_basis.
+    // Valid-base PIE positive control plus unaligned and non-canonical PIE base refusals.
     let pie_segs = [
         (PT_LOAD, PF_R | PF_X, text_off as u64, 0x1000, f.text.len() as u64, f.text.len() as u64),
         (PT_LOAD, PF_R | PF_W, rw_off as u64, 0x3000, 16, 16),
     ];
     let pie = synthetic_elf_image(ET_DYN, &pie_segs, &f.text, text_off, rw_off, &rw_bytes, None);
-    for bad_base in [0x5555_5555_4001u64, 0x0000_8000_0000_0000u64] {
-        let len = f.ranges[&machine::HELPER];
-        let start_pc = machine::HELPER;
-        let slice = &pie[text_off + (start_pc - machine::OWNER) as usize..text_off + (start_pc - machine::OWNER) as usize + len];
-        let windows: Vec<_> = arch_x86::instruction_starts(slice, start_pc).map(machine::at).collect();
+    let helper_off = machine::HELPER - machine::OWNER;
+    let helper_len = f.ranges[&machine::HELPER];
+    let helper_slice = &pie[text_off + helper_off as usize..text_off + helper_off as usize + helper_len];
+    let make_pie_frames = |pie_base: u64, start_pc: u64| -> Result<ir_sat::receipt::frame::CheckedFrames, Box<dyn std::error::Error>> {
+        let windows: Vec<_> = arch_x86::instruction_starts(helper_slice, start_pc).map(machine::at).collect();
         let pe_file = frame_image(&f, 0xc0000040, 16);
         let pe_programs = f.programs(&pe_file, 512)?;
         let dir = Scratch::new()?;
@@ -453,13 +470,27 @@ fn elf_basis_enforces_shared_geometry_and_strict_refusals() -> Result<(), Box<dy
             &arch_common::abi::SYSV,
             &arch_x86::assume_canonical_memory_and_control_targets(),
             start_pc,
-            (&pie, bad_base, slice),
+            (&pie, pie_base, helper_slice),
             machine::at(start_pc),
             &windows,
         )?;
-        let frames = plan.checked_frames([prog], [])?;
-        assert_eq!(frames.elf_basis(&pie).err(), Some(Refusal::MappingMismatch));
-    }
+        Ok(plan.checked_frames([prog], [])?)
+    };
+    let good_pie_base = 0x5555_5555_4000u64;
+    let good_pie_frames = make_pie_frames(good_pie_base, good_pie_base + 0x1000 + helper_off)?;
+    let good_pie_basis = good_pie_frames.elf_basis(&pie)?;
+    assert_eq!(good_pie_basis.writable(), &[(good_pie_base + 0x3000, &rw_bytes[..])]);
+
+    let unaligned_base = 0x5555_5555_4001u64;
+    assert_eq!(
+        make_pie_frames(unaligned_base, unaligned_base + 0x1000 + helper_off)?.elf_basis(&pie).err(),
+        Some(Refusal::MappingMismatch)
+    );
+    let noncanon_base = 0x0000_8000_0000_0000u64;
+    assert_eq!(
+        make_pie_frames(noncanon_base, good_pie_base + 0x1000 + helper_off)?.elf_basis(&pie).err(),
+        Some(Refusal::MappingMismatch)
+    );
 
     Ok(())
 }

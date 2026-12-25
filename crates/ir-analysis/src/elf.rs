@@ -484,6 +484,36 @@ mod tests {
                 .contains("4096")
         );
 
+        // 4096 empty PT_LOADs + 1 non-empty PT_LOAD also hits MAX_LOAD_SEGMENTS.
+        let mut empty_plus_one: Vec<_> = (0..MAX_LOAD_SEGMENTS)
+            .map(|i| (PT_LOAD, PF_R, 0, 0x40_0000 + (i as u64) * 0x1000, 0, 0))
+            .collect();
+        empty_plus_one.push((PT_LOAD, PF_R, 0, 0x200_0000, 0, 0x10));
+        assert!(
+            layout(&synthetic_elf64(ET_EXEC, EM_X86_64, &empty_plus_one), 0)
+                .err()
+                .expect("4096 empty + 1 non-empty")
+                .contains("4096")
+        );
+
+        // One zero-memsz PT_DYNAMIC followed by one non-empty PT_DYNAMIC succeeds
+        // with has_dynamic = true and dynamic = Some(non-empty span).
+        let dyn_zero_and_real = synthetic_elf64(
+            ET_DYN,
+            EM_X86_64,
+            &[
+                (PT_LOAD, PF_R | PF_W, 0x100, 0x1000, 0x100, 0x100),
+                (PT_DYNAMIC, PF_R | PF_W, 0, 0x0000_8000_0000_0000, 0, 0),
+                (PT_DYNAMIC, PF_R | PF_W, 0x100, 0x1010, 0x40, 0x40),
+            ],
+        );
+        let dyn_parsed = layout(&dyn_zero_and_real, 0x5555_5555_4000).expect("zero + real dynamic");
+        assert!(dyn_parsed.has_dynamic);
+        assert_eq!(
+            dyn_parsed.dynamic.map(|s| (s.start().get(), s.end_raw())),
+            Some((0x5555_5555_5010, 0x5555_5555_5050))
+        );
+
         // RELRO: zero-memsz ignored, subpage keeps declared_relro while relro is None,
         // duplicate non-empty RELRO rejected, canonical-hole RELRO/DYNAMIC rejected.
         let relro_zero_and_sub = synthetic_elf64(

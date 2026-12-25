@@ -1654,6 +1654,32 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_rebase_updates_geometry_file_offsets_and_backing() -> Result<(), String> {
+        let bytes = fixture(false);
+        let rebased = IMAGE_BASE + 0x20000;
+        let expected_digest = crate::hex_digest(image_sha1(&bytes));
+        let mut bind = |actual: &str| {
+            assert_eq!(actual, expected_digest);
+            Ok(rebased)
+        };
+        let image = Executable::load_bound(&bytes, None, false, Some(&mut bind))?;
+        assert_eq!(image.base(), rebased);
+        let text_va = rebased + u64::from(ENTRY_RVA);
+        let text_off = file_offset(&bytes, ENTRY_RVA) as u64;
+        assert_eq!(image.file_offset_of(StaticVa(text_va)), Some(FileOffset(text_off)));
+        let (slice_va, slice) = image
+            .executable_backing_slice(Address { context: LONG, pc: text_va })
+            .expect("backed executable section after snapshot rebase");
+        assert_eq!(slice_va, text_va);
+        let backed = slice.len() as u64;
+        assert_eq!(image.file_offset_of(StaticVa(text_va + backed - 1)), Some(FileOffset(text_off + backed - 1)));
+        assert_eq!(image.file_offset_of(StaticVa(text_va + backed)), None);
+        assert_eq!(image.file_offset_of(StaticVa(text_va - 1)), None);
+        assert_eq!(image.file_offset_of(StaticVa(IMAGE_BASE + u64::from(ENTRY_RVA))), None);
+        Ok(())
+    }
+
+    #[test]
     fn guard_dispatch_needs_complete_config_and_executable_forwarder() -> Result<(),String> {
         let mut bytes = fixture(false);
         let config = file_offset(&bytes,0x2200);

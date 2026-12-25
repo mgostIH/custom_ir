@@ -695,18 +695,24 @@ impl CheckedFrames {
         let image = i128::from(elf.image_start)..i128::from(elf.image_end);
         // Never trust raw file-backed writable segment bytes as initial data when
         // `PT_DYNAMIC` is present because dynamic relocations mutate them at load.
-        // Overlap refusal uses the unrounded `declared_relro` range.
+        // Exclude segments overlapping either unrounded `declared_relro` or the
+        // full `mprotect` pages (`relro_full_pages`) matching `ir-image`.
         let writable = if elf.has_dynamic {
             Vec::new()
         } else {
+            let full_relro_pages = elf
+                .declared_relro
+                .and_then(ir_analysis::geometry::relro_full_pages);
             elf.loads
                 .iter()
                 .filter(|s| {
+                    let span = s.geometry.virtual_span();
                     s.geometry.is_writable_data()
                         && s.geometry.is_fully_backed()
                         && elf
                             .declared_relro
-                            .is_none_or(|relro| !s.geometry.virtual_span().overlaps(relro))
+                            .is_none_or(|relro| !span.overlaps(relro))
+                        && full_relro_pages.is_none_or(|pages| !span.overlaps(pages))
                 })
                 .map(|s| (s.geometry.vaddr().get(), s.data))
                 .collect()

@@ -513,5 +513,90 @@ mod tests {
             relro_full_pages(spans_page).map(|s| (s.start().get(), s.end_raw())),
             Some((0x5555_5555_4000, 0x5555_5555_5000))
         );
+
+        let at_zero = ByteSpan::new(StaticVa(0), 0x1000).expect("page at zero");
+        assert_eq!(
+            relro_full_page_end(at_zero).map(|s| (s.start().get(), s.end_raw())),
+            Some((0, 0x1000))
+        );
+        assert_eq!(
+            relro_full_pages(at_zero).map(|s| (s.start().get(), s.end_raw())),
+            Some((0, 0x1000))
+        );
+
+        let exact_unaligned_start =
+            ByteSpan::new(StaticVa(0x5555_5555_4200), 0xe00).expect("aligned end");
+        assert_eq!(
+            relro_full_page_end(exact_unaligned_start).map(|s| (s.start().get(), s.end_raw())),
+            Some((0x5555_5555_4200, 0x5555_5555_5000))
+        );
+        assert_eq!(
+            relro_full_pages(exact_unaligned_start).map(|s| (s.start().get(), s.end_raw())),
+            Some((0x5555_5555_4000, 0x5555_5555_5000))
+        );
+
+        let high_subpage = ByteSpan::new(StaticVa(u64::MAX - 0xfff), 0xfff).expect("high subpage");
+        assert_eq!(relro_full_page_end(high_subpage), None);
+        assert_eq!(relro_full_pages(high_subpage), None);
+
+        let high_full = ByteSpan::new(StaticVa(u64::MAX - 0x1fff), 0x1000).expect("high full page");
+        assert_eq!(
+            relro_full_page_end(high_full).map(|s| (s.start().get(), s.end_raw())),
+            Some((0xffff_ffff_ffff_e000, 0xffff_ffff_ffff_f000))
+        );
+        assert_eq!(
+            relro_full_pages(high_full).map(|s| (s.start().get(), s.end_raw())),
+            Some((0xffff_ffff_ffff_e000, 0xffff_ffff_ffff_f000))
+        );
+    }
+
+    #[test]
+    fn segment_geometry_rebase_checks_bounds_and_canonical_half() {
+        let profile = TargetProfile::x86_64_pe();
+        let seg = SegmentGeometry::place(
+            profile,
+            0x1_4000_0000,
+            0x1000,
+            0x2000,
+            FileOffset(0x400),
+            0x800,
+            Permissions::from_pe(Permissions::PE_READ | Permissions::PE_EXECUTE),
+        )
+        .expect("preferred PE section");
+
+        let rebased = seg
+            .rebase(profile, 0x1_4000_0000, 0x1_4002_0000)
+            .expect("valid rebase");
+        assert_eq!(rebased.vaddr().get(), 0x1_4002_1000);
+        assert_eq!(rebased.memsz(), 0x2000);
+        assert_eq!(rebased.file_offset(), FileOffset(0x400));
+        assert_eq!(rebased.backed_len(), 0x800);
+        assert_eq!(rebased.perms(), seg.perms());
+
+        assert_eq!(
+            seg.rebase(profile, 0x1_4000_0001, 0x1_4002_0000),
+            Ok(SegmentGeometry::place(
+                profile,
+                0x1_4002_0000,
+                0x0fff,
+                0x2000,
+                FileOffset(0x400),
+                0x800,
+                seg.perms(),
+            )
+            .expect("shifted offset"))
+        );
+        assert_eq!(
+            seg.rebase(profile, 0x1_4000_2000, 0x1_4002_0000),
+            Err(GeometryError::Overflow)
+        );
+        assert_eq!(
+            seg.rebase(profile, 0x1_4000_0000, 0x0000_7fff_ffff_e000),
+            Err(GeometryError::CrossesCanonicalGap)
+        );
+        assert_eq!(
+            seg.rebase(profile, 0x1_4000_0000, 0xffff_ffff_ffff_e000),
+            Err(GeometryError::Overflow)
+        );
     }
 }
