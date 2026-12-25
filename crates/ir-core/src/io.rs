@@ -247,6 +247,52 @@ impl PinnedOutput {
         }
     }
 
+    /// Return the pinned parent directory path (`/proc/self/fd/<fd>` on Linux).
+    pub fn pinned_parent(&self) -> PathBuf {
+        self.base_dir()
+    }
+
+    /// Return the validated leaf filename within [`Self::pinned_parent`].
+    pub fn leaf(&self) -> &std::ffi::OsStr {
+        &self.leaf
+    }
+
+    /// Pin an output directly to an already-open parent directory descriptor
+    /// without canonicalizing or reopening the parent directory by path.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    pub fn from_dir_fd(
+        parent_dir: File,
+        leaf: OsString,
+        display: PathBuf,
+        policy: WritePolicy,
+    ) -> Result<Self, String> {
+        let raw = leaf.as_encoded_bytes();
+        if raw.is_empty()
+            || raw == b"."
+            || raw == b".."
+            || raw.contains(&b'/')
+            || raw.contains(&b'\0')
+        {
+            return Err(format!("{}: expected output filename", display.display()));
+        }
+        let meta = parent_dir
+            .metadata()
+            .map_err(|e| format!("{}: {e}", display.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{}: pinned parent is not a directory", display.display()));
+        }
+        use std::os::fd::AsRawFd;
+        let pinned_target = PathBuf::from(format!("/proc/self/fd/{}", parent_dir.as_raw_fd())).join(&leaf);
+        if policy == WritePolicy::CreateNew && fs::symlink_metadata(&pinned_target).is_ok() {
+            return Err(format!(
+                "{}: {}",
+                display.display(),
+                io::Error::from(io::ErrorKind::AlreadyExists)
+            ));
+        }
+        Ok(Self { display, leaf, policy, parent_dir })
+    }
+
     /// Return true iff this pinned output destination aliases `other_path`
     /// (same pinned parent directory + leaf, or same existing target inode).
     pub fn aliases_path(&self, other_path: &Path) -> bool {

@@ -252,25 +252,25 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         match flag.as_str() {
             "--help" | "-h" => return writeln!(out, "{USAGE}").map_err(|e| e.to_string()),
             "--symbol" => {
-                let v = it.next().ok_or("--symbol requires a name")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if left_side.symbol.replace(v).is_some() {
                     return Err("repeated --symbol".into());
                 }
             }
             "--entry" => {
-                let v = it.next().ok_or("--entry requires 0xPC[/ctxN]")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if left_side.entry.replace(v).is_some() {
                     return Err("repeated --entry".into());
                 }
             }
             "--name" => {
-                let v = it.next().ok_or("--name requires a Lean identifier")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if left_side.name.replace(v).is_some() {
                     return Err("repeated --name".into());
                 }
             }
             "--patch" => {
-                let v = it.next().ok_or("--patch requires a path")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if left_patch.replace(v).is_some() {
                     return Err("repeated --patch".into());
                 }
@@ -284,41 +284,41 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             "--right-symbol" => {
                 has_right = true;
-                let v = it.next().ok_or("--right-symbol requires a name")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if right_side.symbol.replace(v).is_some() {
                     return Err("repeated --right-symbol".into());
                 }
             }
             "--right-entry" => {
                 has_right = true;
-                let v = it.next().ok_or("--right-entry requires 0xPC[/ctxN]")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if right_side.entry.replace(v).is_some() {
                     return Err("repeated --right-entry".into());
                 }
             }
             "--right-name" => {
                 has_right = true;
-                let v = it.next().ok_or("--right-name requires a Lean identifier")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if right_side.name.replace(v).is_some() {
                     return Err("repeated --right-name".into());
                 }
             }
             "--right-patch" => {
                 has_right = true;
-                let v = it.next().ok_or("--right-patch requires a path")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if right_patch.replace(v).is_some() {
                     return Err("repeated --right-patch".into());
                 }
             }
             "--view" => {
-                let v = it.next().ok_or("--view requires canonical or clean")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 view = LeanView::parse(&v)?;
             }
             "--mem2reg" => mem2reg = true,
             "--assume-default-mxcsr" => assume_default_mxcsr = true,
             "--with-semantics" => with_semantics = true,
             "--out" => {
-                let v = it.next().ok_or("--out requires a file path")?;
+                let v = crate::image_bytes::value(&flag, &mut it)?;
                 if out_path.replace(v).is_some() {
                     return Err("repeated --out".into());
                 }

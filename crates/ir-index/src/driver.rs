@@ -1245,6 +1245,22 @@ impl IndexOptions {
         timing: DriverTiming,
         out: &mut impl Write,
     ) -> Result<(), String> {
+        let (mut wrote_index, mut wrote_profile) = (false, false);
+        self.publish_tracking(index, profile, timing, out, &mut wrote_index, &mut wrote_profile)
+    }
+
+    /// Same as [`Self::publish`], recording each output file immediately after
+    /// its atomic write succeeds so callers can clean up partial stage writes
+    /// without removing pre-existing files on a `CreateNew` collision.
+    pub fn publish_tracking(
+        &self,
+        index: &Index,
+        profile: &RunProfile,
+        timing: DriverTiming,
+        out: &mut impl Write,
+        wrote_index: &mut bool,
+        wrote_profile: &mut bool,
+    ) -> Result<(), String> {
         let path = self
             .index_out
             .as_deref()
@@ -1292,6 +1308,7 @@ impl IndexOptions {
                     members.finish()
                 })?,
         };
+        *wrote_index = true;
         let serialization_us = start.elapsed().as_micros();
         #[derive(Serialize)]
         struct Profile<'a> {
@@ -1325,6 +1342,7 @@ impl IndexOptions {
                 Some(pinned) => pinned.write_atomic_with(write_profile)?,
                 None => atomic_write(file, write_profile)?,
             }
+            *wrote_profile = true;
         }
         writeln!(
             out,

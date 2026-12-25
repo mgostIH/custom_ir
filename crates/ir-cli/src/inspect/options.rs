@@ -235,6 +235,11 @@ pub(crate) struct Options {
     pub patch_file: Option<PathBuf>,
     pub export_exclusive: bool,
     pub project: Option<ir_analysis::project::Project>,
+    /// Canonical project path captured when `project` was loaded, so symlink swaps
+    /// cannot redirect digest or `--profile-out` guards onto another checkout.
+    pub project_loaded_path: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    pub project_loaded_dir: Option<(std::fs::File, bool, std::ffi::OsString)>,
     pub sidecar: Option<ir_index::overlay::Overlay>,
     pub trace: Option<ir_index::trace::Trace>,
     /// Built after image validation, shared by independent reports for that image.
@@ -250,6 +255,16 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    pub(super) fn loaded_project_path(&self) -> Option<PathBuf> {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        if let Some((dir_fd, is_dir, manifest_name)) = self.project_loaded_dir.as_ref() {
+            use std::os::fd::AsRawFd;
+            let base = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+            return Some(if *is_dir { base } else { base.join(manifest_name) });
+        }
+        self.project_loaded_path.clone().or_else(|| self.index.project.clone())
+    }
+
     pub(super) fn bind(&mut self, identity: ir_workbench::workspace::Identity<'_>) -> Result<(), String> {
         self.bind_with_trace_base(identity, None)
     }
@@ -263,7 +278,48 @@ impl Options {
         if self.overlay.allow_mismatch && (self.index.index_out.is_some() || self.export_ir.is_some()) {
             return Err("--allow-sha1-mismatch is for presentation only; omit it when building an index or exporting IR".into());
         }
-        self.project = dir
+        let loaded_path = dir
+            .map(|path| std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display())))
+            .transpose()?;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        let loaded_dir = loaded_path
+            .as_deref()
+            .map(|canon| -> Result<(std::fs::File, bool, std::ffi::OsString), String> {
+                use std::os::unix::fs::OpenOptionsExt;
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                const O_DIRECTORY_NOFOLLOW_CLOEXEC: i32 = 0o200000 | 0o400000 | 0o2000000;
+                #[cfg(target_arch = "aarch64")]
+                const O_DIRECTORY_NOFOLLOW_CLOEXEC: i32 = 0o40000 | 0o100000 | 0o2000000;
+                let (root_dir, is_dir, manifest_name) = if canon.is_dir() {
+                    (canon, true, std::ffi::OsString::from("manifest.json"))
+                } else {
+                    let root = canon
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let name = canon
+                        .file_name()
+                        .ok_or_else(|| format!("{}: expected project manifest filename", canon.display()))?;
+                    (root, false, name.to_os_string())
+                };
+                let dir_fd = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_DIRECTORY_NOFOLLOW_CLOEXEC)
+                    .open(root_dir)
+                    .map_err(|e| format!("{}: {e}", root_dir.display()))?;
+                Ok((dir_fd, is_dir, manifest_name))
+            })
+            .transpose()?;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        let load_target = loaded_dir.as_ref().map(|(dir_fd, is_dir, manifest_name)| {
+            use std::os::fd::AsRawFd;
+            let base = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+            if *is_dir { base } else { base.join(manifest_name) }
+        });
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+        let load_target = loaded_path.clone();
+        self.project = load_target
+            .as_deref()
             .map(|path| {
                 if self.index.index_out.is_some() {
                     identity.load_static_project(path)
@@ -272,6 +328,11 @@ impl Options {
                 }
             })
             .transpose()?;
+        self.project_loaded_path = loaded_path;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        {
+            self.project_loaded_dir = loaded_dir;
+        }
         if let Some(project) = self.project.as_ref() {
             let check_pin = |role: &str, pin: &std::sync::Mutex<Option<ir_core::io::PinnedOutput>>| -> Result<(), String> {
                 let guard = pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

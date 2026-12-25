@@ -5,7 +5,6 @@
 //! `Exhaustive`) and fail closed on malformed JSONL, unknown fields, zero counts,
 //! invalid addresses, or coordinates outside the bound image's executable spans.
 use std::{
-    fs,
     io::{Read, Write},
     path::PathBuf,
 };
@@ -107,6 +106,21 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let input_path = input_path.ok_or("trace import requires --input FILE.jsonl")?;
     let output_path = output_path.ok_or("trace import requires --output TRACE.json")?;
     let image = image_opts.load()?.ok_or("trace import requires a bound guest image (--elf|--pe|--n64|--real)")?;
+    let pinned_output = ir_core::io::PinnedOutput::prepare(&output_path, ir_core::io::WritePolicy::Replace)?;
+    if pinned_output.aliases_path(&input_path) {
+        return Err(format!("--output {} must not alias --input {}", output_path.display(), input_path.display()));
+    }
+    if pinned_output.aliases_path(&image.path) {
+        return Err(format!("--output {} must not alias image {}", output_path.display(), image.path.display()));
+    }
+    if matches!(image.bytes(), ImageBytes::Gba { .. }) && image.path.is_dir() {
+        for name in ["pokeemerald.gba", "pokeemerald.elf"] {
+            let member = image.path.join(name);
+            if pinned_output.aliases_path(&member) {
+                return Err(format!("--output {} must not alias image {}", output_path.display(), member.display()));
+            }
+        }
+    }
     let arch = match image.bytes() {
         ImageBytes::Elf(_) | ImageBytes::Pe(_) => "x86",
         ImageBytes::Gba { .. } => "gba",
@@ -236,43 +250,17 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
         "arch": arch,
         "records": records,
     });
-    let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
-    let parent = output_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    let tmp = {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NONCE: AtomicU64 = AtomicU64::new(1);
-        let n = NONCE.fetch_add(1, Ordering::Relaxed);
-        parent.join(format!(".trace-import-{}-{n}.tmp", std::process::id()))
-    };
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(0o400000); // O_NOFOLLOW
-        }
-        let mut f = opts.open(&tmp).map_err(|e| format!("cannot create temporary trace {} for --output {}: {e}", tmp.display(), output_path.display()))?;
-        f.write_all(&encoded).and_then(|()| f.write_all(b"\n")).and_then(|()| f.sync_all())
-            .map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("cannot write temporary trace {} for --output {}: {e}", tmp.display(), output_path.display())
-            })?;
-    }
-    // Fail-closed round-trip validation through the real ir-trace v2 loader AND ISA binding.
-    if let Err(e) = Trace::load(&tmp, &sha1, module_base).and_then(|t| t.bind_isa(arch)) {
-        let _ = fs::remove_file(&tmp);
+    let mut encoded = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    encoded.push(b'\n');
+    // Fail-closed round-trip validation on the exact bytes to be published (no temp-file TOCTOU).
+    let text = std::str::from_utf8(&encoded)
+        .map_err(|e| format!("generated trace is not valid UTF-8: {e}; --output {} was not replaced", output_path.display()))?;
+    if let Err(e) = Trace::parse(text, &sha1, module_base).and_then(|t| t.bind_isa(arch)) {
         return Err(format!("generated trace failed ir-trace v2 validation: {e}; --output {} was not replaced", output_path.display()));
     }
-    fs::rename(&tmp, &output_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("cannot publish validated trace to --output {}: {e}", output_path.display())
-    })?;
+    pinned_output
+        .write_atomic_with(|w| w.write_all(&encoded))
+        .map_err(|e| format!("cannot publish validated trace to --output {}: {e}", output_path.display()))?;
     let report = json!({
         "output": output_path.display().to_string(),
         "trace_version": VERSION,

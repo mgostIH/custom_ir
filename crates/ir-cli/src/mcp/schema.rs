@@ -126,13 +126,12 @@ pub(super) fn compare_functions(name: &str) -> Value {
         "L1 IR (<={}B, {} blocks, {} instructions, {} bits, {} lanes).",
         standalone::MAX_INLINE_IR_BYTES, crate::compare::MAX_INLINE_BLOCKS, crate::compare::MAX_INLINE_INSTS,
         standalone::MAX_INLINE_WIDTH, standalone::MAX_INLINE_LANES));
-    tool(name, "Compare inline L1 behavior (default: return) or one shared query. Omit axiom fields (CLI only).",
+    tool(name, "Compare inline L1 behavior (default: return) or one shared query.",
         json!({"left_ir":comparison_ir,"right_ir":comparison_ir,"options":{"type":"object","additionalProperties":false,"properties":{
             "format":text_format(),"observe":{"enum":["return","events","ram"]},
             "registers":{"type":"array","items":string(),"maxItems":64},
             "zero_extend":{"type":"array","items":string(),"maxItems":64,"description":"regN:bits at entry"},
             "private_stack":{"type":"string","description":"regN:bytes:align[:residue]"},
-            "axioms":string(),"left_axioms":string(),"right_axioms":string(),
             "left_table":{"type":"string","description":"hex_address:hex_bytes"},
             "right_table":{"type":"string","description":"hex_address:hex_bytes"},
             "assert":string(),"bounds":string(),"reach":string(),"max_blocks":count(256)
@@ -582,7 +581,7 @@ pub(super) fn assumption_add(name: &str) -> Value {
             "statement": string(),
             "entry": string(),
             "rationale": string(),
-            "provenance": {"type": "string", "enum": ["analyst", "agent", "imported", "observed_hypothesis"]},
+            "provenance": {"type": "string", "enum": ["analyst", "agent", "imported", "observed-hypothesis"]},
         }),
         &["id", "statement"])
 }
@@ -719,12 +718,10 @@ pub(super) fn proof_compare(name: &str) -> Value {
             "bounds": string(),
             "reach": string(),
             "max_blocks": {"type": "integer", "minimum": 1, "maximum": 256},
-            "ram": {"type": "array", "items": string()},
-            "init_reg": {"type": "array", "items": string()},
             "format": {"type": "string", "enum": ["json"]},
         }
     });
-    tool(name, "Compare image functions. revision_id patches only the right side. Omit ram and init_reg (CLI only).",
+    tool(name, "Compare image functions. revision_id patches only the right side.",
         json!({"left": side, "right": side, "options": options, "revision_id": string()}),
         &["left", "right"])
 }

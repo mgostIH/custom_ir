@@ -4,12 +4,15 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -672,13 +675,53 @@ def _read_cache_manifest(cache_dir):
 
 
 def _validate_cache_dir_ownership(cache_dir):
+    require(not cache_dir.is_symlink(), f'cache path {cache_dir} must not be a symlink')
     if not cache_dir.exists():
         return
     require(cache_dir.is_dir(), f'cache path {cache_dir} exists and is not a directory')
-    if not any(cache_dir.iterdir()):
+    lock_path = cache_dir / '.cache.lock'
+    if lock_path.exists() or lock_path.is_symlink():
+        require(stat.S_ISREG(os.lstat(lock_path).st_mode), f'cache lock {lock_path} must be a regular file')
+    if not any(p.name != '.cache.lock' for p in cache_dir.iterdir()):
         return
     require(_read_cache_manifest(cache_dir) is not None,
             f'refusing to modify nonempty directory {cache_dir} without a {CACHE_OWNER_MARKER} manifest')
+
+
+def _cache_identity_mismatch(manifest, binary_sha, version, inputs_sha):
+    reasons = []
+    if manifest.get('binary_sha256') != binary_sha:
+        reasons.append(f"binary_sha256 {manifest.get('binary_sha256')!r} != {binary_sha!r}")
+    if manifest.get('index_version') != version:
+        reasons.append(f"index_version {manifest.get('index_version')!r} != {version!r}")
+    if manifest.get('inputs_sha256') != inputs_sha:
+        reasons.append(f"inputs_sha256 {manifest.get('inputs_sha256')!r} != {inputs_sha!r}")
+    return ', '.join(reasons)
+
+
+def _guard_existing_cache(cache_dir, label, binary_sha, version, inputs_sha, allow_replace):
+    manifest = _read_cache_manifest(cache_dir)
+    if manifest is None or allow_replace:
+        return
+    reason = _cache_identity_mismatch(manifest, binary_sha, version, inputs_sha)
+    require(not reason,
+            f'refusing to overwrite {label} {cache_dir} ({reason}); '
+            'use a fresh directory or pass --allow-cache-replace')
+
+
+def _prepare_cache_dirs(baseline_cache, save_candidate_cache, baseline_sha256, baseline_version,
+                        candidate_sha256, inputs_sha, allow_cache_replace):
+    if baseline_cache and save_candidate_cache:
+        require(baseline_cache.resolve() != save_candidate_cache.resolve(),
+                f'--baseline-cache and --save-candidate-cache must be distinct directories ({baseline_cache})')
+    if baseline_cache:
+        _validate_cache_dir_ownership(baseline_cache)
+        _guard_existing_cache(baseline_cache, '--baseline-cache', baseline_sha256,
+                              baseline_version, inputs_sha, allow_cache_replace)
+    if save_candidate_cache:
+        _validate_cache_dir_ownership(save_candidate_cache)
+        _guard_existing_cache(save_candidate_cache, '--save-candidate-cache', candidate_sha256,
+                              INDEX_VERSION, inputs_sha, allow_cache_replace)
 
 
 def load_baseline_cache(cache_dir, binary_sha, version, inputs_sha, target_names):
@@ -717,40 +760,188 @@ def load_baseline_cache(cache_dir, binary_sha, version, inputs_sha, target_names
     return loaded
 
 
-def write_baseline_cache(cache_dir, binary_sha, version, inputs_sha, entries):
-    """Publish an immutable cache generation behind an atomically replaced manifest."""
-    _validate_cache_dir_ownership(cache_dir)
-    generations_dir = cache_dir / 'generations'
-    generations_dir.mkdir(parents=True, exist_ok=True)
-    gen_name = f'{binary_sha[:12]}-{inputs_sha[:12]}-{os.getpid()}-{int(time.time() * 1000)}'
-    gen_dir = generations_dir / gen_name
-    require(not gen_dir.exists(), f'cache generation {gen_dir} already exists')
-    gen_dir.mkdir(parents=True, exist_ok=False)
-    tmp_manifest = cache_dir / f'.manifest.tmp-{os.getpid()}'
+def _manifest_publish_state_fd(dir_fd):
+    fd = -1
     try:
-        targets = {}
-        for name, (src_path, meta, states) in entries.items():
-            dst = gen_dir / f'{name}.index'
-            shutil.copyfile(src_path, dst)
-            actual_sha = sha256(dst)
-            meta_copy = dict(meta)
-            meta_copy['sha256'] = actual_sha
-            targets[name] = {'sha256': actual_sha, 'meta': meta_copy, 'states': dict(states)}
-        manifest = {
-            'format': CACHE_OWNER_MARKER,
-            'generation': gen_name,
-            'binary_sha256': binary_sha,
-            'index_version': version,
-            'inputs_sha256': inputs_sha,
-            'targets': targets,
-        }
-        tmp_manifest.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-        os.replace(tmp_manifest, cache_dir / 'manifest.json')
-    except BaseException:
-        if tmp_manifest.exists():
-            tmp_manifest.unlink()
-        shutil.rmtree(gen_dir, ignore_errors=True)
-        raise
+        fd = os.open('manifest.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ('unknown', None)
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+            fd = -1
+            manifest = json.load(stream)
+    except FileNotFoundError:
+        return ('missing', None)
+    except (OSError, json.JSONDecodeError):
+        return ('unknown', None)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(manifest, dict):
+        return ('unknown', None)
+    return ('parsed', manifest)
+
+
+def _read_cache_manifest_fd(dir_fd):
+    state, manifest = _manifest_publish_state_fd(dir_fd)
+    if state != 'parsed' or manifest.get('format') != CACHE_OWNER_MARKER:
+        return None
+    return manifest
+
+
+def _validate_cache_dir_ownership_fd(dir_fd, cache_dir):
+    try:
+        lock_st = os.stat('.cache.lock', dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        require(stat.S_ISREG(lock_st.st_mode), f'cache lock {cache_dir / ".cache.lock"} must be a regular file')
+    if not any(name != '.cache.lock' for name in os.listdir(dir_fd)):
+        return
+    require(_read_cache_manifest_fd(dir_fd) is not None,
+            f'refusing to modify nonempty directory {cache_dir} without a {CACHE_OWNER_MARKER} manifest')
+
+
+def _guard_existing_cache_fd(dir_fd, cache_dir, label, binary_sha, version, inputs_sha, allow_replace,
+                             *, create_only=False):
+    manifest = _read_cache_manifest_fd(dir_fd)
+    if manifest is None:
+        return
+    if create_only:
+        raise ValueError(f'refusing to overwrite existing {label} {cache_dir} in create-only mode')
+    if allow_replace:
+        return
+    reason = _cache_identity_mismatch(manifest, binary_sha, version, inputs_sha)
+    require(not reason,
+            f'refusing to overwrite {label} {cache_dir} ({reason}); '
+            'use a fresh directory or pass --allow-cache-replace')
+
+
+def write_baseline_cache(cache_dir, binary_sha, version, inputs_sha, entries, *,
+                         allow_replace=False, create_only=False):
+    """Publish an immutable cache generation behind an exclusive dir-fd-pinned lock and atomic replace."""
+    require(not cache_dir.is_symlink(), f'cache path {cache_dir} must not be a symlink')
+    if cache_dir.exists():
+        require(cache_dir.is_dir(), f'cache path {cache_dir} exists and is not a directory')
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(cache_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lock_fd = -1
+    gens_fd = -1
+    gen_fd = -1
+    try:
+        try:
+            lock_fd = os.open(
+                '.cache.lock',
+                os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except OSError as err:
+            if err.errno in (errno.ENXIO, errno.ELOOP):
+                raise ValueError(f'cache lock {cache_dir / ".cache.lock"} must be a regular file') from err
+            raise
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise ValueError(f'cache lock {cache_dir / ".cache.lock"} must be a regular file')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            _validate_cache_dir_ownership_fd(dir_fd, cache_dir)
+            _guard_existing_cache_fd(dir_fd, cache_dir, 'cache', binary_sha, version, inputs_sha,
+                                     allow_replace, create_only=create_only)
+            try:
+                os.mkdir('generations', dir_fd=dir_fd)
+            except FileExistsError:
+                pass
+            gens_fd = os.open('generations', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            gen_name = f'{binary_sha[:12]}-{inputs_sha[:12]}-{os.getpid()}-{int(time.time() * 1000)}'
+            gen_created = False
+            os.mkdir(gen_name, dir_fd=gens_fd)
+            gen_created = True
+            gen_fd = os.open(gen_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=gens_fd)
+            tmp_name = f'.manifest.tmp-{os.getpid()}'
+            tmp_created = False
+            publish_attempted = False
+            copied_files = []
+            try:
+                targets = {}
+                for name, (src_path, meta, states) in entries.items():
+                    file_name = f'{name}.index'
+                    digest = hashlib.sha256()
+                    with Path(src_path).open('rb') as src_file:
+                        dst_fd = os.open(file_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                         0o644, dir_fd=gen_fd)
+                        copied_files.append(file_name)
+                        with os.fdopen(dst_fd, 'wb') as dst_file:
+                            while chunk := src_file.read(1 << 20):
+                                dst_file.write(chunk)
+                                digest.update(chunk)
+                    actual_sha = digest.hexdigest()
+                    meta_copy = dict(meta)
+                    meta_copy['sha256'] = actual_sha
+                    targets[name] = {'sha256': actual_sha, 'meta': meta_copy, 'states': dict(states)}
+                manifest = {
+                    'format': CACHE_OWNER_MARKER,
+                    'generation': gen_name,
+                    'binary_sha256': binary_sha,
+                    'index_version': version,
+                    'inputs_sha256': inputs_sha,
+                    'targets': targets,
+                }
+                payload = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+                tmp_fd = os.open(tmp_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+                tmp_created = True
+                with os.fdopen(tmp_fd, 'wb') as tmp_file:
+                    tmp_file.write(payload)
+                publish_attempted = True
+                if create_only:
+                    try:
+                        os.link(tmp_name, 'manifest.json', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    except FileExistsError as err:
+                        raise ValueError(f'refusing to overwrite existing cache {cache_dir} in create-only mode') from err
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                else:
+                    os.replace(tmp_name, 'manifest.json', src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_created = False
+            except BaseException:
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                # Once publication was attempted, delete the generation only when the
+                # manifest is unambiguously missing or references another generation.
+                # Unknown/unreadable readback errors preserve the generation to avoid
+                # deleting indexes referenced by a committed manifest.
+                safe_to_delete = not publish_attempted
+                if publish_attempted:
+                    state, published = _manifest_publish_state_fd(dir_fd)
+                    safe_to_delete = (
+                        state == 'missing'
+                        or (state == 'parsed' and published.get('generation') != gen_name)
+                    )
+                if safe_to_delete:
+                    for file_name in copied_files:
+                        try:
+                            os.unlink(file_name, dir_fd=gen_fd)
+                        except OSError:
+                            pass
+                    if gen_fd >= 0:
+                        os.close(gen_fd)
+                        gen_fd = -1
+                    if gen_created:
+                        try:
+                            os.rmdir(gen_name, dir_fd=gens_fd)
+                        except OSError:
+                            pass
+                raise
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        if gen_fd >= 0:
+            os.close(gen_fd)
+        if gens_fd >= 0:
+            os.close(gens_fd)
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        os.close(dir_fd)
 
 
 def trace_audit(args, name, index):
@@ -856,10 +1047,8 @@ def certify(args):
     baseline_sha256 = sha256(args.baseline)
     candidate_sha256 = sha256(args.candidate)
     targets = list(matrix(args, project))
-    if args.baseline_cache:
-        _validate_cache_dir_ownership(args.baseline_cache)
-    if args.save_candidate_cache:
-        _validate_cache_dir_ownership(args.save_candidate_cache)
+    _prepare_cache_dirs(args.baseline_cache, args.save_candidate_cache, baseline_sha256,
+                        args.baseline_version, candidate_sha256, inputs_sha, args.allow_cache_replace)
     cached_baseline = (load_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version,
                                            inputs_sha, [t[0] for t in targets])
                        if args.baseline_cache else None)
@@ -991,13 +1180,20 @@ def certify(args):
     if args.audit_lifter_expansion and summary['expansion_issues']:
         summary.update(status='failed', error='lifter-expansion audit failed hard soundness gates; candidate cache NOT saved')
         save(out, summary)
-        if args.baseline_cache and cached_baseline is None:
-            write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
+        if args.baseline_cache and cached_baseline is None and _read_cache_manifest(args.baseline_cache) is None:
+            try:
+                write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha,
+                                     baseline_cache_entries, allow_replace=False, create_only=True)
+            except ValueError as err:
+                if 'create-only' not in str(err):
+                    raise
         raise ValueError(summary['error'])
     if args.baseline_cache and cached_baseline is None:
-        write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha, baseline_cache_entries)
+        write_baseline_cache(args.baseline_cache, baseline_sha256, args.baseline_version, inputs_sha,
+                             baseline_cache_entries, allow_replace=args.allow_cache_replace)
     if args.save_candidate_cache:
-        write_baseline_cache(args.save_candidate_cache, candidate_sha256, INDEX_VERSION, inputs_sha, candidate_cache_entries)
+        write_baseline_cache(args.save_candidate_cache, candidate_sha256, INDEX_VERSION, inputs_sha,
+                             candidate_cache_entries, allow_replace=args.allow_cache_replace)
     summary['status'] = 'passed'
     save(out, summary)
     print(out / 'cert_b_summary.md')
@@ -1015,6 +1211,8 @@ def main():
                         help='opt-in ISA-expansion audit mode: run all targets, match block-ID shifts semantically, enforce exact non-x86 parity, and refuse cache save on soundness failures')
     parser.add_argument('--baseline-cache', type=Path, help='reuse/populate verified baseline V34 archive cache directory')
     parser.add_argument('--save-candidate-cache', type=Path, help='save passed candidate V34 archives as baseline cache for the next round')
+    parser.add_argument('--allow-cache-replace', action='store_true',
+                        help='explicitly allow replacing an existing cache manifest whose binary SHA, schema version, or inputs differ')
     parser.add_argument('--full-serial', action='store_true', help='run sequential j1==j12 on every target including giants (release mode)')
     parser.add_argument('--jobs', type=int, default=12, help='parallelism within each serial B.2 invocation')
     parser.add_argument('--baseline-version', type=int, default=INDEX_VERSION,

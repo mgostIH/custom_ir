@@ -5,8 +5,8 @@ import tempfile
 import unittest
 
 from cert_round import (
-    INDEX_VERSION, b1_waves, expansion_diff, inventory, left_jobs_for,
-    load_baseline_cache, sha256, soundness, write_baseline_cache,
+    INDEX_VERSION, _guard_existing_cache, _prepare_cache_dirs, b1_waves, expansion_diff, inventory,
+    left_jobs_for, load_baseline_cache, sha256, soundness, write_baseline_cache,
 )
 
 
@@ -552,3 +552,102 @@ class LifterExpansionAudit(unittest.TestCase):
             self.assertEqual(res_cached['candidate']['unmodeled_here'], 1)
             self.assertEqual(res_cached['candidate']['unmodeled_transitive'], 1)
             self.assertEqual(res_cached['candidate']['mxcsr_guard_sites'], 2)
+
+    def test_guard_existing_cache_refuses_mismatch_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            idx = self.write_index(root / 'a.index', [])
+            cache_dir = root / 'cache'
+            sha_a = 'a' * 64
+            sha_b = 'b' * 64
+            inputs_a = '1' * 64
+            inputs_b = '2' * 64
+            entries = {'t': (idx, {'sha256': sha256(idx)}, {'version': INDEX_VERSION})}
+            write_baseline_cache(cache_dir, sha_a, INDEX_VERSION, inputs_a, entries)
+            before = (cache_dir / 'manifest.json').read_text(encoding='utf-8')
+
+            # Exact identity passes cleanly.
+            _guard_existing_cache(cache_dir, '--baseline-cache', sha_a, INDEX_VERSION, inputs_a, False)
+
+            # Each differing identity field is refused unless allow_replace=True.
+            for bin_sha, ver, inp, needle in (
+                (sha_b, INDEX_VERSION, inputs_a, 'binary_sha256'),
+                (sha_a, INDEX_VERSION - 1, inputs_a, 'index_version'),
+                (sha_a, INDEX_VERSION, inputs_b, 'inputs_sha256'),
+            ):
+                with self.assertRaisesRegex(ValueError, needle):
+                    _guard_existing_cache(cache_dir, '--baseline-cache', bin_sha, ver, inp, False)
+                self.assertEqual((cache_dir / 'manifest.json').read_text(encoding='utf-8'), before)
+
+            _guard_existing_cache(cache_dir, '--baseline-cache', sha_b, INDEX_VERSION, inputs_a, True)
+
+            # Same-identity manifest must still be refused when create_only=True (failed-audit publication).
+            with self.assertRaisesRegex(ValueError, 'create-only'):
+                write_baseline_cache(cache_dir, sha_a, INDEX_VERSION, inputs_a, entries,
+                                     allow_replace=True, create_only=True)
+            self.assertEqual((cache_dir / 'manifest.json').read_text(encoding='utf-8'), before)
+
+            # create_only=True must publish via atomic no-clobber link (never os.replace).
+            import unittest.mock
+            fresh_cache = root / 'fresh_create_only'
+            with unittest.mock.patch('cert_round.os.replace', side_effect=AssertionError('unexpected os.replace')):
+                write_baseline_cache(fresh_cache, sha_a, INDEX_VERSION, inputs_a, entries, create_only=True)
+            self.assertEqual(json.loads((fresh_cache / 'manifest.json').read_text(encoding='utf-8'))['binary_sha256'], sha_a)
+
+            # Non-regular .cache.lock (FIFO) must fail immediately without blocking.
+            import os
+            fifo_cache = root / 'fifo_cache'
+            fifo_cache.mkdir()
+            os.mkfifo(fifo_cache / '.cache.lock')
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                write_baseline_cache(fifo_cache, sha_a, INDEX_VERSION, inputs_a, entries)
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                _prepare_cache_dirs(None, fifo_cache, sha_a, INDEX_VERSION, sha_b, inputs_a, False)
+
+            # FIFO at manifest.json must not block while holding the cache lock.
+            fifo_manifest = root / 'fifo_manifest'
+            fifo_manifest.mkdir()
+            os.mkfifo(fifo_manifest / 'manifest.json')
+            with self.assertRaisesRegex(ValueError, 'without a'):
+                write_baseline_cache(fifo_manifest, sha_a, INDEX_VERSION, inputs_a, entries)
+
+            # Interrupt immediately after real os.link succeeds (and even when manifest readback fails)
+            # must preserve the published generation and its index files.
+            int_cache = root / 'interrupt_cache'
+            real_link = os.link
+            def link_then_interrupt(src, dst, *args, **kwargs):
+                real_link(src, dst, *args, **kwargs)
+                raise KeyboardInterrupt('simulated interrupt right after link')
+            with unittest.mock.patch('cert_round.os.link', side_effect=link_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    write_baseline_cache(int_cache, sha_a, INDEX_VERSION, inputs_a, entries, create_only=True)
+            self.assertIsNotNone(load_baseline_cache(int_cache, sha_a, INDEX_VERSION, inputs_a, ('t',)))
+
+            unk_cache = root / 'unknown_readback_cache'
+            with (
+                unittest.mock.patch('cert_round.os.link', side_effect=link_then_interrupt),
+                unittest.mock.patch('cert_round._manifest_publish_state_fd', return_value=('unknown', None)),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    write_baseline_cache(unk_cache, sha_a, INDEX_VERSION, inputs_a, entries, create_only=True)
+            self.assertIsNotNone(load_baseline_cache(unk_cache, sha_a, INDEX_VERSION, inputs_a, ('t',)))
+
+            # write_baseline_cache and preflight refuse symlinked cache directories instead of following them.
+            link = root / 'cache_link'
+            link.symlink_to(cache_dir)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                write_baseline_cache(link, sha_a, INDEX_VERSION, inputs_a, entries)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                _prepare_cache_dirs(None, link, sha_a, INDEX_VERSION, sha_b, inputs_a, False)
+
+            # write_baseline_cache itself enforces replacement policy under lock.
+            with self.assertRaisesRegex(ValueError, 'binary_sha256'):
+                write_baseline_cache(cache_dir, sha_b, INDEX_VERSION, inputs_a, entries, allow_replace=False)
+            self.assertEqual((cache_dir / 'manifest.json').read_text(encoding='utf-8'), before)
+            write_baseline_cache(cache_dir, sha_b, INDEX_VERSION, inputs_a, entries, allow_replace=True)
+            self.assertEqual(json.loads((cache_dir / 'manifest.json').read_text(encoding='utf-8'))['binary_sha256'], sha_b)
+
+            # Same directory for baseline and candidate cache must be rejected even via symlink or allow_replace.
+            for allow in (False, True):
+                with self.assertRaisesRegex(ValueError, 'must be distinct directories'):
+                    _prepare_cache_dirs(cache_dir, link, sha_a, INDEX_VERSION, sha_b, inputs_a, allow)

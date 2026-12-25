@@ -77,8 +77,7 @@ The build reports function records and bytes. `--stats` counts functions;
 `Exhaustive` excludes other targets under the recorded assumptions,
 `Corroborated` gives candidates without excluding others, and `Open` leaves the
 site unresolved. A trace only shows a run. See the [index guide](docs/wiki/analysis-index.html)
-for reusable builds, linking and query limits. Use a fresh output directory for
-file-backed builds: [managed workspace publication can fail after replacing an index](docs/round78_project_state.md#errors-mismatches-and-blind-spots-discovered).
+for reusable builds, linking and query limits.
 
 ### Compare a scalar and a vector implementation
 

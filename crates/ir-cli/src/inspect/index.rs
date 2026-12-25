@@ -350,7 +350,9 @@ pub(super) fn build(
         rtti_truncated,
         local_tables,
     } = input;
-    let initial_project_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
+    let loaded_project_buf = options.loaded_project_path();
+    let loaded_project_path = loaded_project_buf.as_deref();
+    let initial_project_sha256 = crate::workspace::project_semantic_digest(loaded_project_path)?;
     let layout_loader = leaf_vtables.map(|(loader, _)| loader);
     let leaf_vtables = leaf_vtables.and_then(|(loader, discover)| discover.then_some(loader));
     let sha1 = image.digest.ok_or("index requires an image digest")?;
@@ -683,45 +685,419 @@ pub(super) fn build(
         canonical_us: canonical_time.load(Ordering::Relaxed) / 1000,
     };
     let index_out = options.index.index_out.as_deref().ok_or("missing index destination")?;
-    let parent = index_out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let pinned_index = options
+        .index
+        .pinned_index_out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let pinned_parent_buf = pinned_index.as_ref().map(|p| p.pinned_parent());
+    let parent = pinned_parent_buf
+        .as_deref()
+        .or_else(|| index_out.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pinned_index_target = match &pinned_index {
+        Some(pin) => parent.join(pin.leaf()),
+        None => index_out.to_path_buf(),
+    };
     let managed = std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::BUILD_PROVENANCE_FILE)).is_ok()
         || std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok();
     if !managed {
+        if let Some(pin) = pinned_index {
+            *options
+                .index
+                .pinned_index_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pin);
+        }
         return options.index.publish(&index, &profile, timing, out);
     }
-    if let Some(other) = options.index.profile_out.as_deref()
-        && ir_workbench::workspace::refresh::target_key(other)? == ir_workbench::workspace::refresh::target_key(index_out)?
-    {
-        return Err("profile and index must have different output paths".into());
+    let pinned_profile = options
+        .index
+        .pinned_profile_out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let mut profile_target_check: Option<(PathBuf, PathBuf)> = None;
+    if let Some(other) = options.index.profile_out.as_deref() {
+        let profile_target = match &pinned_profile {
+            Some(pin) => pin.pinned_parent().join(pin.leaf()),
+            None => other.to_path_buf(),
+        };
+        let profile_parent = profile_target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        profile_target_check = Some((profile_parent.clone(), profile_target.clone()));
+        let same_leaf_ci = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+            a.as_encoded_bytes().eq_ignore_ascii_case(b.as_encoded_bytes())
+        };
+        ir_workbench::workspace::refresh::ensure_no_reserved_alias(
+            &profile_parent,
+            &profile_target,
+            "--profile-out",
+        )?;
+        ir_workbench::workspace::refresh::ensure_no_reserved_alias(parent, &profile_target, "--profile-out")?;
+        let (prof_key_dir, prof_key_name) = ir_workbench::workspace::refresh::target_key(&profile_target)?;
+        let (idx_key_dir, idx_key_name) = ir_workbench::workspace::refresh::target_key(&pinned_index_target)?;
+        if prof_key_dir == idx_key_dir && same_leaf_ci(prof_key_name.as_os_str(), idx_key_name.as_os_str()) {
+            return Err("profile and index must have different output paths".into());
+        }
+        if let Some(project_path) = loaded_project_path {
+            let display_project = options.index.project.as_deref().unwrap_or(project_path);
+            let reject_profile = || {
+                Err(format!(
+                    "--profile-out {} cannot target project input metadata under {}",
+                    other.display(),
+                    display_project.display()
+                ))
+            };
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+            let checked_by_fd = if let (Some((proj_dir_fd, _is_dir, manifest_name)), Some(prof_pin)) =
+                (options.project_loaded_dir.as_ref(), pinned_profile.as_ref())
+            {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::MetadataExt;
+                let dir_id = |m: &std::fs::Metadata| (m.dev(), m.ino());
+                let proj_id = dir_id(
+                    &proj_dir_fd
+                        .metadata()
+                        .map_err(|e| format!("cannot stat loaded project directory: {e}"))?,
+                );
+                let prof_parent_path = prof_pin.pinned_parent();
+                let prof_name = prof_pin.leaf();
+                let prof_entry_path = prof_parent_path.join(prof_name);
+                let prof_entry_id = std::fs::symlink_metadata(&prof_entry_path)
+                    .ok()
+                    .map(|m| dir_id(&m));
+                let aliases_entry = |p: &Path| {
+                    prof_entry_id.is_some_and(|id| std::fs::symlink_metadata(p).is_ok_and(|m| dir_id(&m) == id))
+                };
+                let mut cur = prof_parent_path;
+                let prof_id = dir_id(
+                    &std::fs::metadata(&cur)
+                        .map_err(|e| format!("{}: {e}", other.display()))?,
+                );
+                let mut ancestors = BTreeSet::new();
+                let mut prev = prof_id;
+                ancestors.insert(prev);
+                for step in 0..256 {
+                    cur.push("..");
+                    let next = dir_id(
+                        &std::fs::metadata(&cur)
+                            .map_err(|e| format!("{}: {e}", other.display()))?,
+                    );
+                    if next == prev {
+                        break;
+                    }
+                    if step == 255 {
+                        return Err(format!("{}: directory ancestry exceeds 256 levels", other.display()));
+                    }
+                    ancestors.insert(next);
+                    prev = next;
+                }
+                let proj_fd_dir = PathBuf::from(format!("/proc/self/fd/{}", proj_dir_fd.as_raw_fd()));
+                let proj_casefold =
+                    ir_workbench::workspace::refresh::dir_is_casefold(&proj_fd_dir, Some(manifest_name.as_os_str()))
+                        != Some(false);
+                let non_ascii_in_casefold = proj_casefold && !prof_name.as_encoded_bytes().is_ascii();
+                let hits_manifest = (prof_id == proj_id
+                    && (same_leaf_ci(prof_name, manifest_name.as_os_str()) || non_ascii_in_casefold))
+                    || aliases_entry(&proj_fd_dir.join(manifest_name));
+                let hits_facts = (prof_id == proj_id
+                    && (same_leaf_ci(prof_name, std::ffi::OsStr::new("facts")) || non_ascii_in_casefold))
+                    || aliases_entry(&proj_fd_dir.join("facts"))
+                    || std::fs::symlink_metadata(proj_fd_dir.join("facts"))
+                        .is_ok_and(|m| m.is_dir() && ancestors.contains(&dir_id(&m)));
+                let hits_receipts = if let Some(ir_analysis::project::ReceiptPackage::V5 { path: rel }) =
+                    options.project.as_ref().and_then(|p| p.manifest.receipt_package.as_ref())
+                {
+                    let comps: Vec<_> = Path::new(rel)
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(seg) => Some(seg),
+                            std::path::Component::Prefix(_)
+                            | std::path::Component::RootDir
+                            | std::path::Component::CurDir
+                            | std::path::Component::ParentDir => None,
+                        })
+                        .collect();
+                    let mut walk = proj_fd_dir.clone();
+                    let mut walk_parent_id = proj_id;
+                    let mut hit = false;
+                    for (idx, seg) in comps.iter().enumerate() {
+                        walk.push(seg);
+                        let is_last = idx + 1 == comps.len();
+                        match std::fs::symlink_metadata(&walk) {
+                            Ok(m) if m.file_type().is_symlink() => break,
+                            Ok(m) if is_last => {
+                                if (prof_id == walk_parent_id && same_leaf_ci(prof_name, seg))
+                                    || aliases_entry(&walk)
+                                    || (m.is_dir() && ancestors.contains(&dir_id(&m)))
+                                {
+                                    hit = true;
+                                }
+                            }
+                            Ok(m) if m.is_dir() => {
+                                walk_parent_id = dir_id(&m);
+                            }
+                            Err(e) if is_last && e.kind() == std::io::ErrorKind::NotFound => {
+                                if prof_id == walk_parent_id
+                                    && (same_leaf_ci(prof_name, seg) || non_ascii_in_casefold)
+                                {
+                                    hit = true;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    hit
+                } else {
+                    false
+                };
+                if hits_manifest || hits_facts || hits_receipts {
+                    return reject_profile();
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+            let checked_by_fd = false;
+            if !checked_by_fd {
+                let (prof_dir, prof_name) = ir_workbench::workspace::refresh::target_key(&profile_target)?;
+                let (proj_root, manifest_path) = if project_path.is_dir() {
+                    (project_path, project_path.join("manifest.json"))
+                } else {
+                    (
+                        project_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")),
+                        project_path.to_path_buf(),
+                    )
+                };
+                let targets_dir_or_child = |target: &Path| {
+                    let matches_path = |base: &Path| {
+                        let same_entry = base.file_name().is_some_and(|n| same_leaf_ci(n, prof_name.as_os_str()))
+                            && base.parent().is_some_and(|p| p == prof_dir.as_path());
+                        same_entry || prof_dir == base || prof_dir.starts_with(base)
+                    };
+                    if matches_path(target) {
+                        return true;
+                    }
+                    std::fs::canonicalize(target).is_ok_and(|canon| matches_path(&canon))
+                };
+                if let Ok(proj_canon) = std::fs::canonicalize(proj_root) {
+                    let manifest_name = manifest_path.file_name();
+                    let hits_manifest = manifest_name.is_some_and(|n| prof_dir == proj_canon && same_leaf_ci(prof_name.as_os_str(), n));
+                    let hits_facts = targets_dir_or_child(&proj_canon.join("facts"));
+                    let hits_receipts = options
+                        .project
+                        .as_ref()
+                        .and_then(|p| p.manifest.receipt_package.as_ref())
+                        .is_some_and(|ir_analysis::project::ReceiptPackage::V5 { path: rel }| {
+                            targets_dir_or_child(&proj_canon.join(rel))
+                        });
+                    if hits_manifest || hits_facts || hits_receipts {
+                        return reject_profile();
+                    }
+                }
+                if ir_core::io::paths_alias(&profile_target, &manifest_path) {
+                    return Err(format!(
+                        "--profile-out {} cannot alias project manifest {}",
+                        other.display(),
+                        manifest_path.display()
+                    ));
+                }
+            }
+        }
     }
     let ext = if index_out.extension().is_some_and(|e| e == "jsonl") { "jsonl" } else { "gz" };
-    let stage_path = {
+    let archive_name = format!("archive.{ext}");
+    // Create a private owned staging directory and retain its descriptor on Linux so
+    // staging reads and cleanup stay bound to the directory this build created.
+    let stage_dir = {
         use std::sync::atomic::AtomicU64;
         static STAGE_ID: AtomicU64 = AtomicU64::new(1);
         let nonce = STAGE_ID.fetch_add(1, Ordering::Relaxed);
-        parent.join(format!(".stage-index-{}-{nonce}.tmp.{ext}", std::process::id()))
+        parent.join(format!(".stage-index-{}-{nonce}", std::process::id()))
     };
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&stage_dir)
+            .map_err(|e| format!("cannot create staging directory {}: {e}", stage_dir.display()))?;
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    struct StageDirGuard {
+        dir_path: PathBuf,
+        stage_fd: std::fs::File,
+        stage_meta: std::fs::Metadata,
+        proc_uid: u32,
+        created_files: Vec<std::ffi::OsString>,
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            let fd_dir = PathBuf::from(format!("/proc/self/fd/{}", self.stage_fd.as_raw_fd()));
+            // Unlink only filenames this invocation reserved with `CreateNew`, never
+            // arbitrary entries from a directory that might have been substituted.
+            for name in &self.created_files {
+                let _ = std::fs::remove_file(fd_dir.join(name));
+            }
+            let same_dir = std::fs::symlink_metadata(&self.dir_path).is_ok_and(|meta| {
+                meta.is_dir()
+                    && meta.dev() == self.stage_meta.dev()
+                    && meta.ino() == self.stage_meta.ino()
+                    && meta.uid() == self.proc_uid
+                    && (meta.mode() & 0o777) == 0o700
+            });
+            let is_empty = std::fs::read_dir(&fd_dir).is_ok_and(|mut it| it.next().is_none());
+            if same_dir && is_empty {
+                let _ = std::fs::remove_dir(&self.dir_path);
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    struct StageDirGuard {
+        dir_path: PathBuf,
+        created_files: Vec<std::ffi::OsString>,
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            for name in &self.created_files {
+                let _ = std::fs::remove_file(self.dir_path.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.dir_path);
+        }
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let (stage_base, mut _stage_guard) = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        const O_DIRECTORY_NOFOLLOW_CLOEXEC: i32 = 0o200000 | 0o400000 | 0o2000000;
+        #[cfg(target_arch = "aarch64")]
+        const O_DIRECTORY_NOFOLLOW_CLOEXEC: i32 = 0o40000 | 0o100000 | 0o2000000;
+        let proc_uid = std::fs::metadata("/proc/self")
+            .map_err(|e| format!("cannot inspect /proc/self: {e}"))?
+            .uid();
+        let stage_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY_NOFOLLOW_CLOEXEC)
+            .open(&stage_dir)
+            .map_err(|e| format!("staging directory {} unexpectedly replaced: {e}", stage_dir.display()))?;
+        let stage_meta = stage_fd
+            .metadata()
+            .map_err(|e| format!("cannot stat staging directory {}: {e}", stage_dir.display()))?;
+        if !stage_meta.is_dir() || (stage_meta.mode() & 0o777) != 0o700 || stage_meta.uid() != proc_uid {
+            return Err(format!(
+                "staging directory {} ownership or permissions unexpectedly changed",
+                stage_dir.display()
+            ));
+        }
+        let base = PathBuf::from(format!("/proc/self/fd/{}", stage_fd.as_raw_fd()));
+        (base, StageDirGuard { dir_path: stage_dir.clone(), stage_fd, stage_meta, proc_uid, created_files: Vec::new() })
+    };
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    let (stage_base, mut _stage_guard) = (
+        stage_dir.clone(),
+        StageDirGuard { dir_path: stage_dir.clone(), created_files: Vec::new() },
+    );
+    let stage_path = stage_base.join(&archive_name);
+    let profile_stage = options.index.profile_out.as_ref().map(|_| stage_base.join("profile.json"));
     let mut staged_opts = options.index.clone();
     staged_opts.index_out = Some(stage_path.clone());
-    let pub_res = staged_opts.publish(&index, &profile, timing, out);
-    if let Err(e) = pub_res {
-        let _ = std::fs::remove_file(&stage_path);
-        return Err(e);
+    // Pin staged writers directly to the retained stage directory descriptor on Linux
+    // so `publish` cannot reopen a replaced staging directory by path.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let staged_index_pin = ir_core::io::PinnedOutput::from_dir_fd(
+        _stage_guard
+            .stage_fd
+            .try_clone()
+            .map_err(|e| format!("cannot clone staging directory descriptor: {e}"))?,
+        std::ffi::OsString::from(&archive_name),
+        stage_path.clone(),
+        ir_core::io::WritePolicy::CreateNew,
+    )?;
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    let staged_index_pin = ir_core::io::PinnedOutput::prepare(&stage_path, ir_core::io::WritePolicy::CreateNew)?;
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let staged_profile_pin = profile_stage
+        .as_ref()
+        .map(|p| {
+            let fd = _stage_guard
+                .stage_fd
+                .try_clone()
+                .map_err(|e| format!("cannot clone staging directory descriptor: {e}"))?;
+            ir_core::io::PinnedOutput::from_dir_fd(
+                fd,
+                std::ffi::OsString::from("profile.json"),
+                p.clone(),
+                ir_core::io::WritePolicy::CreateNew,
+            )
+        })
+        .transpose()?;
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    let staged_profile_pin = profile_stage
+        .as_deref()
+        .map(|p| ir_core::io::PinnedOutput::prepare(p, ir_core::io::WritePolicy::CreateNew))
+        .transpose()?;
+    staged_opts.pinned_index_out = std::sync::Arc::new(std::sync::Mutex::new(Some(staged_index_pin)));
+    staged_opts.pinned_profile_out = std::sync::Arc::new(std::sync::Mutex::new(staged_profile_pin));
+    staged_opts.profile_out = profile_stage.clone();
+    let mut publish_msg = Vec::new();
+    let (mut wrote_index, mut wrote_profile) = (false, false);
+    let publish_res = staged_opts.publish_tracking(
+        &index,
+        &profile,
+        timing,
+        &mut publish_msg,
+        &mut wrote_index,
+        &mut wrote_profile,
+    );
+    // Record each staged name immediately after its atomic write succeeded so partial
+    // failures clean up what we wrote without unlinking files on a `CreateNew` collision.
+    if wrote_index {
+        _stage_guard.created_files.push(std::ffi::OsString::from(&archive_name));
     }
-    let archive_bytes = (|| -> Result<Vec<u8>, String> {
+    if wrote_profile {
+        _stage_guard.created_files.push(std::ffi::OsString::from("profile.json"));
+    }
+    publish_res?;
+    let archive_bytes = {
         const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
         let mut f = ir_index::overlay::stores::open_regular_nofollow(&stage_path)
-            .map_err(|e| format!("cannot open staged index {}: {e}; check --index-out {} before retrying", stage_path.display(), index_out.display()))?;
+            .map_err(|e| format!("cannot open staged index {}: {e}", stage_path.display()))?;
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_ARCHIVE_BYTES + 1), &mut buf)
-            .map_err(|e| format!("cannot read staged index {}: {e}; check --index-out {} before retrying", stage_path.display(), index_out.display()))?;
+            .map_err(|e| format!("cannot read staged index {}: {e}", stage_path.display()))?;
         if buf.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err(format!("{}: staged archive exceeds 512 MiB limit", stage_path.display()));
         }
-        Ok(buf)
-    })();
-    let _ = std::fs::remove_file(&stage_path);
-    let archive_bytes = archive_bytes?;
+        buf
+    };
+    let profile_bytes = if let Some(p) = &profile_stage {
+        const MAX_PROFILE_BYTES: u64 = 64 << 20;
+        let mut f = ir_index::overlay::stores::open_regular_nofollow(p)
+            .map_err(|e| format!("cannot open staged profile {}: {e}", p.display()))?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, MAX_PROFILE_BYTES + 1), &mut buf)
+            .map_err(|e| format!("cannot read staged profile {}: {e}", p.display()))?;
+        if buf.len() as u64 > MAX_PROFILE_BYTES {
+            return Err(format!("{}: staged profile exceeds 64 MiB limit", p.display()));
+        }
+        Some(buf)
+    } else {
+        None
+    };
     // Reuse the single premises snapshot captured at build start so mid-build
     // premise accept/revoke is caught by `stage_and_publish_archive`.
     let accepted_premises = match &options.workspace_premises {
@@ -732,7 +1108,7 @@ pub(super) fn build(
         .map(|p| ir_workbench::workspace::tx::status(p).map(|s| s.revision.get()))
         .transpose()?
         .unwrap_or(0);
-    let project_semantic_sha256 = crate::workspace::project_semantic_digest(options.index.project.as_deref())?;
+    let project_semantic_sha256 = crate::workspace::project_semantic_digest(loaded_project_path)?;
     if project_semantic_sha256 != initial_project_sha256 {
         return Err("project semantic inputs changed during build; refusing to publish stale provenance. Rebuild the index after project edits stop".into());
     }
@@ -748,13 +1124,35 @@ pub(super) fn build(
     };
     ir_workbench::workspace::refresh::stage_and_publish_archive(
         parent,
-        index_out,
+        &pinned_index_target,
         &archive_bytes,
         None,
         &inputs,
         pres_rev,
         false,
     )?;
+    if let (Some(profile_out), Some(bytes)) = (options.index.profile_out.as_deref(), profile_bytes.as_deref()) {
+        // Re-check inode aliasing after the archive and workspace metadata exist so
+        // non-ASCII casefold collisions cannot overwrite committed files or another
+        // workspace's reserved metadata.
+        if let Some((prof_parent, prof_target)) = profile_target_check.as_ref() {
+            if ir_core::io::paths_alias(prof_target, &pinned_index_target) {
+                return Err("profile and index resolve to the same file; refusing to overwrite committed archive".into());
+            }
+            ir_workbench::workspace::refresh::ensure_no_reserved_alias(prof_parent, prof_target, "--profile-out")?;
+            ir_workbench::workspace::refresh::ensure_no_reserved_alias(parent, prof_target, "--profile-out")?;
+        }
+        let _ = profile_out;
+        match pinned_profile {
+            Some(pin) => pin.write_atomic_with(|w| w.write_all(bytes))?,
+            None => ir_core::io::PinnedOutput::prepare(profile_out, ir_core::io::WritePolicy::Replace)?
+                .write_atomic_with(|w| w.write_all(bytes))?,
+        }
+    }
+    let stage_label = stage_path.display().to_string();
+    let final_label = index_out.display().to_string();
+    let msg = String::from_utf8_lossy(&publish_msg).replacen(&stage_label, &final_label, 1);
+    out.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 

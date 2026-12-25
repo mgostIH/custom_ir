@@ -286,7 +286,11 @@ impl Project {
     /// Check the same manifest that will govern fact resolution, before
     /// opening any address-bearing fact, library, or package file.
     pub fn load_with(dir: &Path, admit: impl FnOnce(&Manifest) -> Result<ReceiptAccess, String>) -> Result<Self, String> {
-        let root = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
+        let root = if cfg!(target_os = "linux") && dir.starts_with("/proc/self/fd") {
+            dir.to_path_buf()
+        } else {
+            dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?
+        };
         if !root.is_dir() { return Err(format!("{}: expected project directory", root.display())); }
         let path = project_file(&root, "manifest.json", false)?.expect("required project file");
         let mut manifest: Manifest = serde_json::from_slice(&read(&path, MAX_PROJECT_TEXT_BYTES)?)

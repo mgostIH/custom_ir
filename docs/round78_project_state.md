@@ -545,8 +545,11 @@ candidate against a baseline. The fast path can use four workers instead of
 one for large targets. `--full-serial` requests one versus twelve throughout.
 The opt-in lifter-expansion audit allows a semantic comparison across some
 block-ID changes; it is not a byte-parity result. `--dry-run` still validates
-external project inputs (`tools/cert_round.py:1006-1030`). Use separate baseline
-cache directories. The active manifest can be replaced on a miss.
+external project inputs (`tools/cert_round.py:1006-1030`). Round 79 updated
+`tools/cert_round.py` to pin cache writes to a locked directory descriptor,
+reject symlinked or non-regular cache paths/locks, and refuse to overwrite a
+mismatched manifest unless `--allow-cache-replace` is passed (failed audits
+use atomic create-only `os.link`).
 
 `versions.toml:5-45` records twelve sections: index **V34**, **QIDX v15**,
 **IRPB v8**, receipts v5, trace and overlay v2, hypotheses, assumptions,
@@ -623,10 +626,15 @@ the code that determines the corrected explanation.
 
 ### Code issues and limits left for a behavior round
 
-These are source findings. The proposed changes below are not part of this
-wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
+These are source findings from Round 78. Items #1, #3, #4, #6, #7 and the
+`trace import` alias guard in #12 were fixed in Round 79 (see inline notes
+below). D14 and D15 are discovery handoff labels, not repository IDs.
 
-1. **D14: an unmapped nonzero implicit ELF entry reaches discovery.** The loader
+1. **D14: an unmapped nonzero implicit ELF entry reaches discovery.** *(Fixed in
+   Round 79: `crates/ir-cli/src/inspect/executable.rs` rejects nonzero unmapped
+   implicit ELF `e_entry` values before discovery while preserving shared
+   libraries, zero-entry errors, `--symbol`, `--entry`, and `--index-all`.)*
+   The loader
    computes `base + e_entry` (`crates/ir-image/src/elf.rs:431`). Explicit
    `--entry` checks `code_end` and the index filters its starts. The ordinary
    path keeps an entry when `pc != base` **or** the PC is executable, then pushes
@@ -649,7 +657,13 @@ wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
    `--index-all` found the known `main` PC while the ELF retained unwind tables.
    Removing `.eh_frame` and `.eh_frame_hdr` with `objcopy` lost that root.
    Explicit `--entry` still worked in both files.
-3. **A baseline cache can change owners in practice.** A marked, nonempty
+3. **A baseline cache can change owners in practice.** *(Fixed in Round 79:
+   `tools/cert_round.py` guards existing manifests by `(binary_sha256,
+   index_version, inputs_sha256)` unless `--allow-cache-replace` is set, rejects
+   symlinked cache directories and non-regular `.cache.lock` files, pins writes
+   to the locked `dir_fd`, and uses atomic no-clobber `os.link` on failed
+   audits while preserving committed generations on unknown readback errors.)*
+   A marked, nonempty
    directory passes the ownership check. A different `--baseline` binary SHA,
    schema or input fingerprint causes a cache miss, not a refusal. A new
    generation can then replace `manifest.json`, including on a failed
@@ -659,7 +673,15 @@ wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
    `--save-candidate-cache` is a separate operation. Use one directory per
    baseline. A future fix should require explicit replacement or key the
    active manifest by identity. See `tools/cert_round.py:674-694,720-751,854-865,952-955,991-1000`.
-4. **Managed index staging can publish to the final name too soon.** File-backed
+4. **Managed index staging can publish to the final name too soon.** *(Fixed in
+   Round 79: `crates/ir-cli/src/inspect/index.rs` stages into a private `0o700`
+   directory pinned by FD with `CreateNew` writers via
+   `PinnedOutput::from_dir_fd`, cleans up partial writes via
+   `IndexOptions::publish_tracking`, reads premises through the pinned workspace
+   parent, anchors project checks to the loaded directory FD and `(dev, ino)`
+   identity, protects `manifest`, `facts`, `receipt_package`, and reserved
+   workspace metadata across casefold directories, and writes `--profile-out`
+   only after archive commit.)* File-backed
    inspection pins the final `--index-out`. In a directory with build provenance
    or accepted premises, the stage clones `IndexOptions` and changes only the
    path. The pin remains shared through `Arc<Mutex<...>>`. `publish` takes the
@@ -678,7 +700,13 @@ wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
    deployed archive. Check the image and workspace state first. See
    `crates/ir-cli/src/workspace.rs:412-424`, `crates/ir-workbench/src/workspace/refresh.rs:330-354`
    and `crates/ir-cli/src/mcp/overlay.rs:205-227`.
-6. **Two advertised MCP input sets do not match their handlers.** Inline
+6. **Two advertised MCP input sets do not match their handlers.** *(Fixed in
+   Round 79: removed CLI-only `axioms`/`left_axioms`/`right_axioms` from
+   `compare_functions` and `ram`/`init_reg` from `proof_compare` in both
+   `crates/ir-cli/src/mcp/schema.rs` and `serde` deserialization in
+   `crates/ir-cli/src/compare.rs` so calls return `-32602`, and changed
+   `assumption_add` provenance enum from `observed_hypothesis` to
+   `observed-hypothesis`.)* Inline
    `compare_functions` advertises axioms. `proof_compare` advertises `ram` and
    `init_reg`. The machine path requires raw ELF sides, not inline IR or the
    bound variants these tools construct. Use the CLI for pinned comparisons.
@@ -688,7 +716,10 @@ wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
    schema needs a compatibility decision. See `crates/ir-cli/src/mcp/schema.rs:135,585,722-723`,
    `crates/ir-cli/src/mcp/overlay.rs:81-95,521-526`, `crates/ir-index/src/overlay.rs:91-100`
    and `crates/ir-cli/src/compare.rs:225-254,302-333,918-933,1018-1027`.
-7. **Some CLI inputs can be ignored or consumed as values.** Unprefixed
+7. **Some CLI inputs can be ignored or consumed as values.** *(Fixed in Round
+   79: `crates/ir-cli/src/compare.rs` rejects unprefixed image/target flags in
+   two-sided mode outside patch comparisons, and `crates/ir-cli/src/export_lean.rs`
+   rejects flag spellings as missing option values.)* Unprefixed
    machine selectors in a two-sided comparison are collected separately and
    can go unused without a patch. Use explicit `--left-*` and `--right-*`.
    Several `export-lean` options call `next()` without checking for the next
@@ -724,7 +755,11 @@ wording pass. D14 and D15 are discovery handoff labels, not repository IDs.
     See `crates/ir-cli/src/runtime/mod.rs:496-520,610-678,686-730`,
     `crates/ir-cli/src/runtime/gdb.rs:1093-1188`, `crates/ir-gdb-adapter/src/machine.rs:381-453`
     and `crates/ir-mgba-adapter/src/main.rs:65-66,87-112`.
-12. **Failure does not imply rollback.** `trace import` validates a temporary
+12. **Failure does not imply rollback.** *(`trace import` alias guard fixed in
+    Round 79: `crates/ir-cli/src/trace_import.rs` validates in memory and checks
+    aliasing against `--input`, image path, and `--real` `pokeemerald.{gba,elf}`
+    before atomic publication via `PinnedOutput`. Live `apply_revision` and
+    `closed: true` semantics remain open.)* `trace import` validates a temporary
     file then renames it over the output without an input-alias guard. A live
     `apply_revision` preflights bytes but writes in batches. A later error can
     leave earlier writes in place. Starting another session does not restore

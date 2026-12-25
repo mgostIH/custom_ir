@@ -23,6 +23,17 @@ pub const BUILD_PROVENANCE_FILE: &str = "workspace.build.json";
 pub const ACCEPTED_PREMISES_FILE: &str = "accepted_premises.json";
 pub const BUILD_LOCK_FILE: &str = ".workspace.build.lock";
 pub const BUILD_COMMIT_FILE: &str = ".workspace.build.commit.json";
+pub const RESERVED_FILES: &[&str] = &[
+    BUILD_PROVENANCE_FILE,
+    ACCEPTED_PREMISES_FILE,
+    BUILD_LOCK_FILE,
+    BUILD_COMMIT_FILE,
+    ".presentation.lock",
+    ".presentation.commit.json",
+    ".presentation.journal.jsonl",
+    "hypotheses.jsonl",
+    "assumptions.jsonl",
+];
 const MAX_METADATA_BYTES: u64 = 16 << 20;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -707,26 +718,233 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn ensure_not_reserved_output(path: &Path, label: &str) -> Result<(), String> {
+pub fn ensure_not_reserved_output(path: &Path, label: &str) -> Result<(), String> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return Err(format!("invalid {label} filename: {}", path.display()));
     };
-    if matches!(
-        name,
-        BUILD_PROVENANCE_FILE
-            | ACCEPTED_PREMISES_FILE
-            | BUILD_LOCK_FILE
-            | BUILD_COMMIT_FILE
-            | ".presentation.lock"
-            | ".presentation.commit.json"
-            | ".presentation.journal.jsonl"
-            | "hypotheses.jsonl"
-            | "assumptions.jsonl"
-    ) || name.starts_with(".tmp-")
-        || name.starts_with(".bak-")
-        || name.starts_with(".stage-")
+    let lower = name.to_ascii_lowercase();
+    if RESERVED_FILES.contains(&lower.as_str())
+        || lower.starts_with(".tmp-")
+        || lower.starts_with(".bak-")
+        || lower.starts_with(".stage-")
     {
         return Err(format!("{label} cannot target reserved workspace file {name:?}"));
+    }
+    Ok(())
+}
+
+/// Detect whether `dir` behaves as case-insensitive/casefold without creating files
+/// or being fooled by hard links between two spellings in a case-sensitive directory.
+/// Ignores [`BUILD_LOCK_FILE`] so unlocked dry-runs and locked publishes observe the
+/// same directory state. Returns `Some(true)` if casefold, `Some(false)` if proven
+/// case-sensitive, and `None` when inconclusive (empty dir, unreadable, or saturated).
+pub fn dir_is_casefold(dir: &Path, preferred_name: Option<&std::ffi::OsStr>) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let pick_probe = |name: &std::ffi::OsStr| -> Option<String> {
+            if name == std::ffi::OsStr::new(BUILD_LOCK_FILE) {
+                return None;
+            }
+            let s = name.to_str()?;
+            s.bytes().any(|b| b.is_ascii_alphabetic()).then(|| s.to_owned())
+        };
+        let mut probe = preferred_name.and_then(pick_probe);
+        if let Some(p) = probe.as_deref()
+            && fs::symlink_metadata(dir.join(p)).is_err()
+        {
+            probe = None;
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let fname = entry.file_name();
+            if probe.is_none() {
+                probe = pick_probe(&fname);
+            }
+            names.push(fname);
+        }
+        let name_str = probe?;
+        let orig = fs::symlink_metadata(dir.join(&name_str)).ok()?;
+        let alpha_pos: Vec<usize> = name_str
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| b.is_ascii_alphabetic().then_some(i))
+            .collect();
+        if alpha_pos.is_empty() {
+            return None;
+        }
+        let present: BTreeSet<&std::ffi::OsStr> = names
+            .iter()
+            .map(std::ffi::OsString::as_os_str)
+            .filter(|n| n.len() == name_str.len())
+            .collect();
+        let limit = 1u64 << alpha_pos.len().min(6);
+        for mask in 0..limit {
+            let mut bytes = name_str.as_bytes().to_vec();
+            for (bit, &pos) in alpha_pos.iter().take(6).enumerate() {
+                if (mask & (1u64 << bit)) != 0 {
+                    bytes[pos] = bytes[pos].to_ascii_uppercase();
+                } else {
+                    bytes[pos] = bytes[pos].to_ascii_lowercase();
+                }
+            }
+            let Ok(cand) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if cand == name_str || present.contains(std::ffi::OsStr::new(cand)) {
+                continue;
+            }
+            return match fs::symlink_metadata(dir.join(cand)) {
+                Ok(alt) => Some(alt.dev() == orig.dev() && alt.ino() == orig.ino()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+                Err(_) => None,
+            };
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, preferred_name);
+        None
+    }
+}
+
+/// Reject `path` if it names or aliases (including via casefold or hard link)
+/// any reserved workspace metadata file inside `dir`.
+pub fn ensure_no_reserved_alias(dir: &Path, path: &Path, label: &str) -> Result<(), String> {
+    ensure_not_reserved_output(path, label)?;
+    for &reserved in RESERVED_FILES {
+        if ir_core::io::paths_alias(path, &dir.join(reserved)) {
+            return Err(format!("{label} cannot alias reserved workspace file {reserved:?}"));
+        }
+    }
+    let leaf = path.file_name().unwrap_or_default();
+    if !leaf.as_encoded_bytes().is_ascii() {
+        let same_dir = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let path_parent = parent_dir(path);
+                let resolve_missing = |p: &Path| -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+                    let mut cur = p;
+                    let mut tail = Vec::new();
+                    loop {
+                        if let Ok(canon) = fs::canonicalize(cur) {
+                            tail.reverse();
+                            return Some((canon, tail));
+                        }
+                        match fs::symlink_metadata(cur) {
+                            Ok(meta) if meta.file_type().is_symlink() => return None,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                let seg = cur.file_name()?;
+                                tail.push(seg.to_os_string());
+                                cur = cur.parent()?;
+                                if cur.as_os_str().is_empty() {
+                                    cur = Path::new(".");
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                };
+                let dir_id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+                let lift_to_ancestor = |base: &Path, tail: &[std::ffi::OsString], target_id: (u64, u64)| {
+                    let mut cur = base.to_path_buf();
+                    let mut prefix = Vec::new();
+                    for _ in 0..256 {
+                        let cid = dir_id(&cur)?;
+                        if cid == target_id {
+                            prefix.reverse();
+                            prefix.extend(tail.iter().cloned());
+                            return Some((cur, prefix));
+                        }
+                        let seg = cur.file_name().map(std::ffi::OsStr::to_os_string)?;
+                        let parent = cur.parent()?;
+                        if parent == cur {
+                            return None;
+                        }
+                        prefix.push(seg);
+                        cur = parent.to_path_buf();
+                    }
+                    None
+                };
+                let tails_may_alias = |common: &Path, ta: &[std::ffi::OsString], tb: &[std::ffi::OsString]| {
+                    if ta.len() != tb.len() {
+                        return false;
+                    }
+                    let mut cur = common.to_path_buf();
+                    let mut casefold: Option<bool> = None;
+                    for (ca, cb) in ta.iter().zip(tb) {
+                        if ca == cb {
+                            cur.push(ca);
+                            continue;
+                        }
+                        match (fs::symlink_metadata(cur.join(ca)), fs::symlink_metadata(cur.join(cb))) {
+                            (Ok(_), Err(e)) | (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => {
+                                return false;
+                            }
+                            (Ok(ma), Ok(mb)) => {
+                                if ma.dev() != mb.dev() || ma.ino() != mb.ino() {
+                                    return false;
+                                }
+                                cur.push(ca);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let ba = ca.as_encoded_bytes();
+                        let bb = cb.as_encoded_bytes();
+                        if ba.is_ascii() && bb.is_ascii() && !ba.eq_ignore_ascii_case(bb) {
+                            return false;
+                        }
+                        let cf = *casefold.get_or_insert_with(|| dir_is_casefold(&cur, None) != Some(false));
+                        if !cf {
+                            return false;
+                        }
+                        cur.push(ca);
+                    }
+                    true
+                };
+                match (fs::metadata(dir), fs::metadata(path_parent)) {
+                    (Ok(dm), Ok(pm)) => dm.dev() == pm.dev() && dm.ino() == pm.ino(),
+                    _ => {
+                        dir == path_parent
+                            || match (resolve_missing(dir), resolve_missing(path_parent)) {
+                                (Some((base_a, tail_a)), Some((base_b, tail_b))) => {
+                                    let (Some(id_a), Some(id_b)) = (dir_id(&base_a), dir_id(&base_b)) else {
+                                        return Err(format!(
+                                            "{label}: cannot inspect workspace ancestry for {}",
+                                            path.display()
+                                        ));
+                                    };
+                                    if id_a == id_b {
+                                        tails_may_alias(&base_a, &tail_a, &tail_b)
+                                    } else if let Some((common, ext_b)) = lift_to_ancestor(&base_b, &tail_b, id_a) {
+                                        tails_may_alias(&common, &tail_a, &ext_b)
+                                    } else if let Some((common, ext_a)) = lift_to_ancestor(&base_a, &tail_a, id_b) {
+                                        tails_may_alias(&common, &ext_a, &tail_b)
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => true,
+                            }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                fs::canonicalize(dir).ok() == fs::canonicalize(parent_dir(path)).ok()
+            }
+        };
+        if same_dir && dir_is_casefold(dir, Some(std::ffi::OsStr::new(BUILD_PROVENANCE_FILE))) != Some(false) {
+            return Err(format!(
+                "{label} {} cannot use a non-ASCII filename inside casefold or unverified workspace {}",
+                path.display(),
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -823,7 +1041,7 @@ pub fn preview_publish_archive(
         if inputs.accepted_premises != current_premises {
             return Err("accepted premises changed during build; refusing to publish stale generation".into());
         }
-        ensure_not_reserved_output(archive_path, "archive_path")?;
+        ensure_no_reserved_alias(dir, archive_path, "archive_path")?;
         ensure_regular_or_missing(archive_path)?;
         let prov_path = dir.join(BUILD_PROVENANCE_FILE);
         ensure_regular_or_missing(&prov_path)?;
@@ -833,7 +1051,7 @@ pub fn preview_publish_archive(
             return Err("archive_path cannot alias workspace.build.json".into());
         }
         if let Some((qp, _)) = qidx_target {
-            ensure_not_reserved_output(qp, "qidx_target")?;
+            ensure_no_reserved_alias(dir, qp, "qidx_target")?;
             ensure_regular_or_missing(qp)?;
             let qidx_key = target_key(qp)?;
             if qidx_key == archive_key || qidx_key == prov_key {
@@ -862,7 +1080,7 @@ pub fn stage_and_publish_archive(
     if inputs.accepted_premises != current_premises {
         return Err("accepted premises changed during build; refusing to publish stale generation".into());
     }
-    ensure_not_reserved_output(archive_path, "archive_path")?;
+    ensure_no_reserved_alias(dir, archive_path, "archive_path")?;
     ensure_regular_or_missing(archive_path)?;
     let prov_path = dir.join(BUILD_PROVENANCE_FILE);
     let commit_path = dir.join(BUILD_COMMIT_FILE);
@@ -872,7 +1090,7 @@ pub fn stage_and_publish_archive(
         return Err("archive_path cannot alias workspace.build.json".into());
     }
     if let Some((qp, _)) = qidx_target {
-        ensure_not_reserved_output(qp, "qidx_target")?;
+        ensure_no_reserved_alias(dir, qp, "qidx_target")?;
         ensure_regular_or_missing(qp)?;
         let qidx_key = target_key(qp)?;
         if qidx_key == archive_key || qidx_key == prov_key {
@@ -915,7 +1133,15 @@ pub fn stage_and_publish_archive(
             return Err(e);
         }
     }
-    // Re-verify pairwise canonical distinctness after staging created parent dirs.
+    // Re-verify reserved aliases and pairwise canonical distinctness after staging created parent dirs.
+    ensure_no_reserved_alias(dir, archive_path, "archive_path").inspect_err(|_| {
+        cleanup_stages(&items);
+    })?;
+    if let Some((qp, _)) = qidx_target {
+        ensure_no_reserved_alias(dir, qp, "qidx_target").inspect_err(|_| {
+            cleanup_stages(&items);
+        })?;
+    }
     let mut seen_keys = BTreeSet::new();
     for (target, _) in &items {
         let key = target_key(target).inspect_err(|_| {

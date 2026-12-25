@@ -306,7 +306,17 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
     let assume_mxcsr = if indexing
         && let Some(out_path) = options.index.index_out.as_deref()
     {
-        let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let pinned_parent = options
+            .index
+            .pinned_index_out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|p| p.pinned_parent());
+        let parent = pinned_parent
+            .as_deref()
+            .or_else(|| out_path.parent().filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or_else(|| Path::new("."));
         let managed = std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::BUILD_PROVENANCE_FILE)).is_ok()
             || std::fs::symlink_metadata(parent.join(ir_workbench::workspace::refresh::ACCEPTED_PREMISES_FILE)).is_ok();
         if managed {
@@ -319,6 +329,7 @@ pub(super) fn run(kind: Kind, path: &Path, options: &mut Options, receipts: Opti
             options.workspace_premises = Some(premises);
             mxcsr
         } else {
+            options.workspace_premises = Some(std::collections::BTreeSet::new());
             options.assume_default_mxcsr
         }
     } else if options.use_index_assumptions
@@ -580,7 +591,14 @@ fn run_loaded(
             Kind::Pe => "PE image has no entry point; select a code export with --symbol NAME or a loaded code address with --entry HEX",
             Kind::Elf => "ELF image has no entry point (e_entry is zero and the load base is not executable); use --symbol NAME or --entry HEX with a loaded code address",
         };
-        selected.push(entry.ok_or(missing_entry)?);
+        let root = entry.ok_or(missing_entry)?;
+        if matches!(kind, Kind::Elf) && !starts.contains(&root) {
+            return Err(format!(
+                "ELF entry point {:#x} is outside executable code; use --symbol NAME, --entry HEX with a loaded code address, or --index-all --index-out FILE",
+                root.pc
+            ));
+        }
+        selected.push(root);
     }
     if !options.links.is_empty() || options.project.as_ref().is_some_and(|p| !p.linked_libraries.is_empty()) {
         return Err("--link and project linked libraries apply to index builds; add --index-all --index-out FILE or omit the library bindings".into());

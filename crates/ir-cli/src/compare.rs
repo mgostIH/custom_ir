@@ -123,13 +123,15 @@ pub(super) struct Options {
     reach: Option<String>,
     #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
-    #[serde(deserialize_with = "present")]
+    #[serde(skip)]
     axioms: Option<String>,
-    #[serde(deserialize_with = "present")]
+    #[serde(skip)]
     left_axioms: Option<String>,
-    #[serde(deserialize_with = "present")]
+    #[serde(skip)]
     right_axioms: Option<String>,
+    #[serde(skip)]
     ram: Vec<String>,
+    #[serde(skip)]
     init_reg: Vec<String>,
     pub(crate) format: TextFormat,
 }
@@ -206,7 +208,9 @@ pub(crate) struct BoundOptionsRequest {
     reach: Option<String>,
     #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
+    #[serde(skip)]
     ram: Vec<String>,
+    #[serde(skip)]
     init_reg: Vec<String>,
     pub(crate) format: TextFormat,
 }
@@ -884,6 +888,16 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             ]
         };
         return run(sources, o, out);
+    }
+    if single_image.is_set()
+        || single_gba_elf.is_some()
+        || single_gba_rom.is_some()
+        || single_mode.is_some()
+        || single_target.is_some()
+    {
+        return Err(
+            "unprefixed image/target options (--elf, --pe, --base, --gba-elf, --gba-rom, --mode, --symbol, --entry) require --base-vs-patch --patch FILE.json; use --left-* and --right-* for two-sided comparisons".into(),
+        );
     }
     let [mut l, mut r] = inputs;
     let any_ax = o.left_axioms.is_some()
