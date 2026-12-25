@@ -628,7 +628,8 @@ impl CheckedFrames {
     /// images requiring import, TLS or configuration slot binding: those can
     /// carve loader-owned holes in an otherwise writable section.
     pub fn pe_basis<'a>(&'a self, file: &'a [u8]) -> Result<SeparationBasis<'a>, Refusal> {
-        use ir_analysis::pe::{EXECUTE, WRITE, layout};
+        use arch_common::{FileOffset, StaticVa};
+        use ir_analysis::pe::layout;
         let pe = layout(file, None).map_err(|_| Refusal::MappingMismatch)?;
         let key = MachineKind::X86Win64Pe32Plus.image_key(file);
         if pe.directories.as_chunks::<8>().0.iter().enumerate().any(|(i, dir)|
@@ -641,25 +642,27 @@ impl CheckedFrames {
             }
             let m = p.machine_body().ok_or(Refusal::BodyMismatch)?;
             if m.base != pe.preferred || !pe.sections.iter().any(|s| {
-                let Some(delta) = m.mapped_start.checked_sub(pe.preferred + u64::from(s.start)) else { return false };
-                s.flags & (WRITE | EXECUTE) == EXECUTE
-                    && delta.checked_add(m.mapped_len).is_some_and(|end| end <= s.data.len() as u64)
-                    && u64::from(s.offset) + delta == m.file_offset
+                s.geometry.is_immutable_executable()
+                    && s.geometry
+                        .contains_backed_slice(StaticVa(m.mapped_start), m.mapped_len)
+                        == Some(FileOffset(m.file_offset))
             }) {
                 return Err(Refusal::MappingMismatch);
             }
         }
-        let image = i128::from(pe.preferred)..i128::from(pe.preferred) + i128::from(pe.image_size);
+        let image_span = pe.image_span();
+        let image = i128::from(image_span.start().get())..i128::from(image_span.end_raw());
         let writable = pe.sections.iter().filter(|s| {
-            s.flags & (WRITE | EXECUTE) == WRITE && s.data.len() == s.size as usize
-        }).map(|s| (pe.preferred + u64::from(s.start), s.data)).collect();
+            s.geometry.is_writable_data() && s.geometry.is_fully_backed()
+        }).map(|s| (s.geometry.vaddr().get(), s.data)).collect();
         Ok(SeparationBasis { frames: self, image, writable })
     }
     /// Authenticate an immutable x86-64 SysV ELF64 image and derive its
     /// executable/writable `PT_LOAD` separation basis. Any forged image bytes,
     /// wrong ABI, or unbacked/executable mismatch is refused.
     pub fn elf_basis<'a>(&'a self, file: &'a [u8]) -> Result<SeparationBasis<'a>, Refusal> {
-        use ir_analysis::elf::{PF_W, PF_X, layout};
+        use arch_common::{FileOffset, StaticVa};
+        use ir_analysis::elf::layout;
         let key = MachineKind::X86SysVElf64.image_key(file);
         let mut base = None;
         for p in self.programs.values() {
@@ -681,10 +684,10 @@ impl CheckedFrames {
         for p in self.programs.values() {
             let m = p.machine_body().ok_or(Refusal::BodyMismatch)?;
             if !elf.loads.iter().any(|s| {
-                let Some(delta) = m.mapped_start.checked_sub(s.vaddr) else { return false };
-                s.flags & (PF_W | PF_X) == PF_X
-                    && delta.checked_add(m.mapped_len).is_some_and(|end| end <= s.filesz)
-                    && s.offset + delta == m.file_offset
+                s.geometry.is_immutable_executable()
+                    && s.geometry
+                        .contains_backed_slice(StaticVa(m.mapped_start), m.mapped_len)
+                        == Some(FileOffset(m.file_offset))
             }) {
                 return Err(Refusal::MappingMismatch);
             }
@@ -692,19 +695,26 @@ impl CheckedFrames {
         let image = i128::from(elf.image_start)..i128::from(elf.image_end);
         // Never trust raw file-backed writable segment bytes as initial data when
         // `PT_DYNAMIC` is present because dynamic relocations mutate them at load.
+        // Exclude segments overlapping either unrounded `declared_relro` or the
+        // full `mprotect` pages (`relro_full_pages`) matching `ir-image`.
         let writable = if elf.has_dynamic {
             Vec::new()
         } else {
+            let full_relro_pages = elf
+                .declared_relro
+                .and_then(ir_analysis::geometry::relro_full_pages);
             elf.loads
                 .iter()
                 .filter(|s| {
-                    s.flags & (PF_W | PF_X) == PF_W
-                        && s.filesz == s.memsz
+                    let span = s.geometry.virtual_span();
+                    s.geometry.is_writable_data()
+                        && s.geometry.is_fully_backed()
                         && elf
-                            .relro
-                            .is_none_or(|(rs, re)| s.vaddr + s.memsz <= rs || s.vaddr >= re)
+                            .declared_relro
+                            .is_none_or(|relro| !span.overlaps(relro))
+                        && full_relro_pages.is_none_or(|pages| !span.overlaps(pages))
                 })
-                .map(|s| (s.vaddr, s.data))
+                .map(|s| (s.geometry.vaddr().get(), s.data))
                 .collect()
         };
         Ok(SeparationBasis { frames: self, image, writable })

@@ -261,3 +261,244 @@ fn checked_installed_return_matrix() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+fn synthetic_elf_image(
+    kind: u16,
+    segs: &[(u32, u32, u64, u64, u64, u64)],
+    text: &[u8],
+    text_off: usize,
+    rw_off: usize,
+    rw_data: &[u8],
+    xnum_sh_info: Option<u32>,
+) -> Vec<u8> {
+    let min_len = (text_off + text.len()).max(rw_off + rw_data.len()).max(64 + segs.len() * 56 + 0x100);
+    let mut file = vec![0u8; min_len];
+    file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    file[16..18].copy_from_slice(&kind.to_le_bytes());
+    file[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    file[20..24].copy_from_slice(&1u32.to_le_bytes());
+    file[24..32].copy_from_slice(&machine::OWNER.to_le_bytes());
+    file[32..40].copy_from_slice(&64u64.to_le_bytes());
+    file[52..54].copy_from_slice(&64u16.to_le_bytes());
+    file[54..56].copy_from_slice(&56u16.to_le_bytes());
+    let phnum = if xnum_sh_info.is_some() { ir_analysis::elf::PN_XNUM } else { segs.len() as u16 };
+    file[56..58].copy_from_slice(&phnum.to_le_bytes());
+    for (i, &(ty, flags, off, vaddr, filesz, memsz)) in segs.iter().enumerate() {
+        let p = 64 + i * 56;
+        file[p..p + 4].copy_from_slice(&ty.to_le_bytes());
+        file[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+        file[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+        file[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+        file[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+        file[p + 40..p + 48].copy_from_slice(&memsz.to_le_bytes());
+    }
+    file[text_off..text_off + text.len()].copy_from_slice(text);
+    if !rw_data.is_empty() {
+        file[rw_off..rw_off + rw_data.len()].copy_from_slice(rw_data);
+    }
+    if let Some(sh_info) = xnum_sh_info {
+        let shoff = file.len();
+        file.resize(shoff + 136, 0);
+        file[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        file[58..60].copy_from_slice(&64u16.to_le_bytes());
+        file[60..62].copy_from_slice(&2u16.to_le_bytes()); // sh0 + .shstrtab
+        file[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+        file[shoff + 44..shoff + 48].copy_from_slice(&sh_info.to_le_bytes());
+        let sh1 = shoff + 64;
+        file[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        file[sh1 + 24..sh1 + 32].copy_from_slice(&((shoff + 128) as u64).to_le_bytes());
+        file[sh1 + 32..sh1 + 40].copy_from_slice(&1u64.to_le_bytes());
+    }
+    file
+}
+
+#[test]
+fn elf_basis_enforces_shared_geometry_and_strict_refusals() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_analysis::elf::{ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_RELRO, PT_LOAD};
+    use ir_sat::receipt::{MachineKind, Program};
+
+    let f = machine::Fixture::new(machine::Variant::default());
+    let text_off = 0x1000usize;
+    let rw_off = 0x2000usize;
+    let rw_bytes = [0x11u8; 16];
+    let make_frames = |file: &[u8], base: u64| -> Result<ir_sat::receipt::frame::CheckedFrames, Box<dyn std::error::Error>> {
+        let pe_file = frame_image(&f, 0xc0000040, 16);
+        let pe_programs = f.programs(&pe_file, 512)?;
+        let dir = Scratch::new()?;
+        let plan = f.plan(dir.path(), &pe_programs[&machine::at(machine::HELPER)])?;
+        let code = &file[text_off..text_off + f.text.len()];
+        let len = f.ranges[&machine::HELPER];
+        let start_pc = machine::HELPER;
+        let slice = &code[(start_pc - machine::OWNER) as usize..(start_pc - machine::OWNER) as usize + len];
+        let windows: Vec<_> = arch_x86::instruction_starts(slice, start_pc).map(machine::at).collect();
+        let prog = Program::mapped(
+            MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            &arch_x86::assume_canonical_memory_and_control_targets(),
+            start_pc,
+            (file, base, slice),
+            machine::at(start_pc),
+            &windows,
+        )?;
+        Ok(plan.checked_frames([prog], [])?)
+    };
+    let make_frames_at_offset = |file: &[u8], base: u64, fake_file_off: usize| -> Result<ir_sat::receipt::frame::CheckedFrames, Box<dyn std::error::Error>> {
+        let pe_file = frame_image(&f, 0xc0000040, 16);
+        let pe_programs = f.programs(&pe_file, 512)?;
+        let dir = Scratch::new()?;
+        let plan = f.plan(dir.path(), &pe_programs[&machine::at(machine::HELPER)])?;
+        let len = f.ranges[&machine::HELPER];
+        let start_pc = machine::HELPER;
+        let slice = &file[fake_file_off..fake_file_off + len];
+        let windows: Vec<_> = arch_x86::instruction_starts(slice, start_pc).map(machine::at).collect();
+        let prog = Program::mapped(
+            MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            &arch_x86::assume_canonical_memory_and_control_targets(),
+            start_pc,
+            (file, base, slice),
+            machine::at(start_pc),
+            &windows,
+        )?;
+        Ok(plan.checked_frames([prog], [])?)
+    };
+
+    let base_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+    ];
+    let good = synthetic_elf_image(ET_EXEC, &base_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    let frames = make_frames(&good, 0)?;
+    let basis = frames.elf_basis(&good)?;
+    let parsed = ir_analysis::elf::layout(&good, 0)?;
+    let loaded = ir_image::elf::Executable::load(&good, None)?;
+    assert_eq!(loaded.image(), (parsed.image_start, parsed.image_end));
+    assert_eq!(basis.writable(), &[(machine::OBJECT, &rw_bytes[..])]);
+
+    // Forged image bytes refused.
+    let mut forged = good.clone();
+    forged[rw_off] ^= 0xff;
+    assert_eq!(frames.elf_basis(&forged).err(), Some(Refusal::ImageMismatch));
+
+    // Forged file offset (helper slice placed at OWNER's file offset instead of HELPER's).
+    let wrong_off = make_frames_at_offset(&good, 0, text_off)?;
+    assert_eq!(wrong_off.elf_basis(&good).err(), Some(Refusal::MappingMismatch));
+
+    // Writable executable segment (PF_R | PF_W | PF_X) refused as proof backing.
+    let rwx_segs = [
+        (PT_LOAD, PF_R | PF_W | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+    ];
+    let rwx = synthetic_elf_image(ET_EXEC, &rwx_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    assert_eq!(make_frames(&rwx, 0)?.elf_basis(&rwx).err(), Some(Refusal::MappingMismatch));
+
+    // BSS-only executable segment refused.
+    let bss_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, 0, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+    ];
+    let bss = synthetic_elf_image(ET_EXEC, &bss_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    assert_eq!(make_frames(&bss, 0)?.elf_basis(&bss).err(), Some(Refusal::MappingMismatch));
+
+    // Sub-page PT_GNU_RELRO overlapping writable segment by 1 byte excludes writable via declared_relro.
+    let subpage_relro_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+        (PT_GNU_RELRO, PF_R, rw_off as u64, machine::OBJECT + 15, 1, 1),
+    ];
+    let subpage_relro = synthetic_elf_image(ET_EXEC, &subpage_relro_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    let sub_layout = ir_analysis::elf::layout(&subpage_relro, 0)?;
+    assert!(sub_layout.declared_relro.is_some() && sub_layout.relro.is_none());
+    let sub_frames = make_frames(&subpage_relro, 0)?;
+    let sub_basis = sub_frames.elf_basis(&subpage_relro)?;
+    assert!(sub_basis.writable().is_empty(), "declared_relro overlap must exclude writable segment");
+
+    // Same-page neighbor of PT_GNU_RELRO: unrounded declared_relro [OBJECT+16, OBJECT+0x1000)
+    // does not touch [OBJECT, OBJECT+16), but relro_full_pages covers [OBJECT, OBJECT+0x1000).
+    let same_page_relro_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+        (PT_GNU_RELRO, PF_R, rw_off as u64, machine::OBJECT + 16, 0, 0x1000 - 16),
+    ];
+    let same_page_relro = synthetic_elf_image(ET_EXEC, &same_page_relro_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    let sp_layout = ir_analysis::elf::layout(&same_page_relro, 0)?;
+    assert!(
+        sp_layout.declared_relro.is_some_and(|r| !r.overlaps(sp_layout.loads[1].geometry.virtual_span())),
+        "fixture must not overlap unrounded declared_relro"
+    );
+    let sp_frames = make_frames(&same_page_relro, 0)?;
+    let sp_basis = sp_frames.elf_basis(&same_page_relro)?;
+    assert!(sp_basis.writable().is_empty(), "relro_full_pages overlap must exclude same-page neighbor");
+
+    // Duplicate PT_GNU_RELRO refused.
+    let dup_relro_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+        (PT_GNU_RELRO, PF_R, rw_off as u64, machine::OBJECT, 8, 8),
+        (PT_GNU_RELRO, PF_R, rw_off as u64 + 8, machine::OBJECT + 8, 8, 8),
+    ];
+    let dup_relro = synthetic_elf_image(ET_EXEC, &dup_relro_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    assert_eq!(make_frames(&dup_relro, 0)?.elf_basis(&dup_relro).err(), Some(Refusal::MappingMismatch));
+
+    // PT_DYNAMIC (even with zero memsz) suppresses trusted writable bytes.
+    let dyn_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, machine::OWNER, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, machine::OBJECT, 16, 16),
+        (PT_DYNAMIC, PF_R | PF_W, rw_off as u64, machine::OBJECT, 0, 0),
+    ];
+    let dyn_elf = synthetic_elf_image(ET_EXEC, &dyn_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    assert!(make_frames(&dyn_elf, 0)?.elf_basis(&dyn_elf)?.writable().is_empty());
+
+    // PN_XNUM consistency: missing sh0 refused, valid sh0 accepted.
+    let mut bad_xnum = good.clone();
+    bad_xnum[56..58].copy_from_slice(&ir_analysis::elf::PN_XNUM.to_le_bytes());
+    assert_eq!(make_frames(&bad_xnum, 0)?.elf_basis(&bad_xnum).err(), Some(Refusal::MappingMismatch));
+    let good_xnum = synthetic_elf_image(ET_EXEC, &base_segs, &f.text, text_off, rw_off, &rw_bytes, Some(2));
+    assert_eq!(make_frames(&good_xnum, 0)?.elf_basis(&good_xnum)?.writable(), &[(machine::OBJECT, &rw_bytes[..])]);
+
+    // Valid-base PIE positive control plus unaligned and non-canonical PIE base refusals.
+    let pie_segs = [
+        (PT_LOAD, PF_R | PF_X, text_off as u64, 0x1000, f.text.len() as u64, f.text.len() as u64),
+        (PT_LOAD, PF_R | PF_W, rw_off as u64, 0x3000, 16, 16),
+    ];
+    let pie = synthetic_elf_image(ET_DYN, &pie_segs, &f.text, text_off, rw_off, &rw_bytes, None);
+    let helper_off = machine::HELPER - machine::OWNER;
+    let helper_len = f.ranges[&machine::HELPER];
+    let helper_slice = &pie[text_off + helper_off as usize..text_off + helper_off as usize + helper_len];
+    let make_pie_frames = |pie_base: u64, start_pc: u64| -> Result<ir_sat::receipt::frame::CheckedFrames, Box<dyn std::error::Error>> {
+        let windows: Vec<_> = arch_x86::instruction_starts(helper_slice, start_pc).map(machine::at).collect();
+        let pe_file = frame_image(&f, 0xc0000040, 16);
+        let pe_programs = f.programs(&pe_file, 512)?;
+        let dir = Scratch::new()?;
+        let plan = f.plan(dir.path(), &pe_programs[&machine::at(machine::HELPER)])?;
+        let prog = Program::mapped(
+            MachineKind::X86SysVElf64,
+            &arch_common::abi::SYSV,
+            &arch_x86::assume_canonical_memory_and_control_targets(),
+            start_pc,
+            (&pie, pie_base, helper_slice),
+            machine::at(start_pc),
+            &windows,
+        )?;
+        Ok(plan.checked_frames([prog], [])?)
+    };
+    let good_pie_base = 0x5555_5555_4000u64;
+    let good_pie_frames = make_pie_frames(good_pie_base, good_pie_base + 0x1000 + helper_off)?;
+    let good_pie_basis = good_pie_frames.elf_basis(&pie)?;
+    assert_eq!(good_pie_basis.writable(), &[(good_pie_base + 0x3000, &rw_bytes[..])]);
+
+    let unaligned_base = 0x5555_5555_4001u64;
+    assert_eq!(
+        make_pie_frames(unaligned_base, unaligned_base + 0x1000 + helper_off)?.elf_basis(&pie).err(),
+        Some(Refusal::MappingMismatch)
+    );
+    let noncanon_base = 0xffff_7fff_ffff_f000u64;
+    assert_eq!(
+        make_pie_frames(noncanon_base, noncanon_base.wrapping_add(0x1000) + helper_off)?
+            .elf_basis(&pie)
+            .err(),
+        Some(Refusal::MappingMismatch)
+    );
+
+    Ok(())
+}

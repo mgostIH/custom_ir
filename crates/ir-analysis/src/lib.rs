@@ -24,6 +24,7 @@ pub mod error;
 mod fx;
 pub mod extract;
 pub mod frame;
+pub mod geometry;
 pub mod globals;
 pub mod l3;
 pub mod layout;

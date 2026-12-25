@@ -19,6 +19,7 @@ use arch_common::registers::x86::LONG;
 use crate::ReadonlyPurpose;
 use ir_core::provenance::Address;
 
+use ir_analysis::geometry::SegmentGeometry;
 use ir_analysis::pe::{self as geometry, EXECUTE, PAGE, WRITE, canonical_span, insert_slot, u16_at, u32_at, u64_at};
 const IMPORT_STRIDE: u64 = 16;
 const ORDINAL: u64 = 1 << 63;
@@ -105,6 +106,7 @@ struct Section {
     backed: u32,
     flags: u32,
     rdata: bool,
+    geometry: SegmentGeometry,
     bytes: Vec<u8>,
 }
 
@@ -191,13 +193,13 @@ impl Executable {
     pub(super) fn load_bound(bytes: &[u8], base: Option<u64>, auto: bool,
         bind: Option<crate::SnapshotBinding<'_>>,
     ) -> Result<Self, String> {
-        let geometry::Layout { preferred, image_size, flags, opt, directories, raw, sections } = geometry::layout(bytes, base)?;
+        let geometry::Layout { preferred, base: layout_base, image_size, flags, opt, directories, raw, sections } = geometry::layout(bytes, base)?;
         let directory_count = directories.len() / 8;
-        let sections = sections.into_iter().map(|s| {
+        let sections: Vec<Section> = sections.into_iter().map(|s| {
             let mut mapped = vec![0; s.size as usize];
             mapped[..s.data.len()].copy_from_slice(s.data);
             Section { name:s.name, start:Rva(s.start), offset:s.offset, backed:s.data.len() as u32, flags:s.flags,
-                rdata: &s.name == b".rdata\0\0" && s.flags & (EXECUTE | WRITE) == 0, bytes:mapped }
+                rdata: &s.name == b".rdata\0\0" && s.flags & (EXECUTE | WRITE) == 0, geometry:s.geometry, bytes:mapped }
         }).collect();
         let mut image = Self {
             digest: String::new(), base: preferred, preferred, entry: None,
@@ -259,6 +261,14 @@ impl Executable {
             image.base = base.unwrap_or(snapshot_base);
         } else {
             image.base = base.unwrap_or(preferred);
+        }
+        if image.base != layout_base {
+            for section in &mut image.sections {
+                section.geometry = section
+                    .geometry
+                    .rebase(TargetProfile::x86_64_pe(), layout_base, image.base)
+                    .map_err(|e| format!("PE section at RVA {:#x} does not fit base {:#x}: {e}", section.start, image.base))?;
+            }
         }
         image.apply_fixups(preferred, &fixups);
         let headers_size = u32_at(opt, 60);
@@ -380,9 +390,10 @@ impl Executable {
     pub fn executable_backing_slice(&self, address: Address) -> Option<(u64, &[u8])> {
         if address.context != LONG { return None; }
         let rva = va_to_rva(self.base, VAddr(address.pc))?;
-        let section = self.section(rva).filter(|s| s.flags & EXECUTE != 0 && s.backed != 0)?;
-        if rva - section.start >= section.backed { return None; }
-        Some((at(self.base, section.start).pc, &section.bytes[..section.backed as usize]))
+        let section = self.section(rva)?;
+        let (backed, _) = section.geometry.executable_backing_span()?;
+        if !backed.contains(StaticVa(address.pc)) { return None; }
+        Some((backed.start().get(), &section.bytes[..backed.len() as usize]))
     }
 
     fn function_range(&self, rva: Rva) -> Option<Span> {
@@ -838,9 +849,7 @@ impl Executable {
     /// Locate the original file byte, excluding zero fill and file alignment padding.
     pub fn file_offset_of(&self, addr: StaticVa) -> Option<FileOffset> {
         let rva = va_to_rva(self.base, VAddr(addr.get()))?;
-        let section = self.section(rva)?;
-        let offset = rva - section.start;
-        (offset < section.backed).then(|| FileOffset(u64::from(section.offset) + u64::from(offset)))
+        self.section(rva)?.geometry.file_offset_of(addr)
     }
 
     pub fn placement_model(&self) -> crate::Placement {
@@ -1642,6 +1651,32 @@ mod tests {
         let error = Executable::load_bound(&bytes, None, false, Some(&mut |_| panic!("binding before header validation")))
             .err().expect("unsupported machine");
         assert!(error.contains("Machine"), "{error}");
+    }
+
+    #[test]
+    fn snapshot_rebase_updates_geometry_file_offsets_and_backing() -> Result<(), String> {
+        let bytes = fixture(false);
+        let rebased = IMAGE_BASE + 0x20000;
+        let expected_digest = crate::hex_digest(image_sha1(&bytes));
+        let mut bind = |actual: &str| {
+            assert_eq!(actual, expected_digest);
+            Ok(rebased)
+        };
+        let image = Executable::load_bound(&bytes, None, false, Some(&mut bind))?;
+        assert_eq!(image.base(), rebased);
+        let text_va = rebased + u64::from(ENTRY_RVA);
+        let text_off = file_offset(&bytes, ENTRY_RVA) as u64;
+        assert_eq!(image.file_offset_of(StaticVa(text_va)), Some(FileOffset(text_off)));
+        let (slice_va, slice) = image
+            .executable_backing_slice(Address { context: LONG, pc: text_va })
+            .expect("backed executable section after snapshot rebase");
+        assert_eq!(slice_va, text_va);
+        let backed = slice.len() as u64;
+        assert_eq!(image.file_offset_of(StaticVa(text_va + backed - 1)), Some(FileOffset(text_off + backed - 1)));
+        assert_eq!(image.file_offset_of(StaticVa(text_va + backed)), None);
+        assert_eq!(image.file_offset_of(StaticVa(text_va - 1)), None);
+        assert_eq!(image.file_offset_of(StaticVa(IMAGE_BASE + u64::from(ENTRY_RVA))), None);
+        Ok(())
     }
 
     #[test]
