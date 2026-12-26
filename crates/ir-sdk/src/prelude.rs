@@ -10,5 +10,5 @@ pub use crate::{
 pub use ir_workbench::claim::{
     ClosedEquivalence, CompareBlocker, CompareExpectationError, ComparisonContract,
     ComparisonPremise, ConditionalEquivalence, EquivalenceRef, RelationalProofKind,
-    RelationalVerdict as CompareVerdict, ReplayedDifference,
+    RelationalVerdict as CompareVerdict, ReplayedDifference, SubjectScope,
 };

@@ -121,7 +121,7 @@ pub use comparison::{
     AxiomSubject, ClosedEquivalence, CompareBlocker, CompareExpectationError, CompareVerdict,
     Comparison, ComparisonBody, ComparisonContract, ComparisonPremise, ConditionalEquivalence,
     EquivalenceRef, Originals, PropertySummary, RelationalProofKind, RelationalVerdict,
-    ReplayedDifference, compare, compare_axioms, compare_properties, compare_sealed,
+    ReplayedDifference, SubjectScope, compare, compare_axioms, compare_properties, compare_sealed,
     compare_spec_sealed,
 };
 use control::{ControlAssessment, ControlInventory, PremiseSet, assess_control};

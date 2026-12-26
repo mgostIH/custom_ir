@@ -9,14 +9,25 @@ use ir_sat::{
     },
 };
 
-use ir_core::ast::RegId;
+use ir_core::ast::{RegId, Width};
 use ir_sat::receipt::PremiseId;
+use std::collections::BTreeSet;
+
+/// Subject provenance recorded in a [`ComparisonContract`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SubjectScope {
+    Ir,
+    Machine,
+    Originals,
+    SpecAxiom,
+}
 
 /// Semantic assumption under which a [`ConditionalEquivalence`] holds.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ComparisonPremise {
     DefaultMxcsr,
     Canonical48,
+    AlignedLoads,
     PrivateStack {
         sp: RegId,
         frame: u64,
@@ -28,6 +39,10 @@ pub enum ComparisonPremise {
         reg: RegId,
         bits: u16,
     },
+    SideOverlay {
+        side: u8,
+        sha1: String,
+    },
     InitReg {
         reg: RegId,
         value: String,
@@ -36,6 +51,7 @@ pub enum ComparisonPremise {
         base: u64,
         len: usize,
     },
+    SpecConstraint(String),
     ReceiptPremise(PremiseId),
     SiteAxiom(PremiseId),
 }
@@ -44,50 +60,231 @@ pub enum ComparisonPremise {
 /// [`RelationalVerdict::require_under`] checks full equality against this value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComparisonContract {
+    pub subject_scope: [SubjectScope; 2],
     pub observe: Observe,
     pub canonical_48: bool,
     pub canonical_stack: bool,
     pub assume_default_mxcsr: bool,
+    pub aligned_loads: bool,
     pub private_stack: Option<(RegId, u64, u64, u64)>,
     pub zero_extend: BTreeMap<RegId, u16>,
-    pub registers: std::collections::BTreeSet<RegId>,
+    pub entry_widths: BTreeMap<RegId, Width>,
+    pub side_overlays: [Option<String>; 2],
+    pub registers: BTreeSet<RegId>,
     pub init_regs: BTreeMap<RegId, String>,
-    pub ram_spans: Vec<(u64, usize)>,
-    pub receipt_premises: std::collections::BTreeSet<PremiseId>,
-    pub site_axioms: std::collections::BTreeSet<PremiseId>,
+    pub ram_spans: BTreeSet<(u64, usize)>,
+    pub spec_constraints: BTreeSet<String>,
+    pub spec_fingerprint: Option<String>,
+    pub receipt_premises: BTreeSet<PremiseId>,
+    pub site_axioms: BTreeSet<PremiseId>,
+}
+
+fn hash_side_overlay(side: &compare::Side<'_>) -> Option<String> {
+    let spans = side.image.spans();
+    if spans.is_empty() && side.table.is_none() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"custom-ir-side-overlay-v1\0");
+    buf.extend_from_slice(&(spans.len() as u64).to_le_bytes());
+    for &(base, bytes) in spans {
+        buf.extend_from_slice(&base.to_le_bytes());
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    if let Some(table) = &side.table {
+        buf.push(1);
+        buf.extend_from_slice(&table.base.to_le_bytes());
+        buf.extend_from_slice(&(table.bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&table.bytes);
+    } else {
+        buf.push(0);
+    }
+    Some(super::format::digest_hex(&arch_common::image_sha1(&buf)))
+}
+
+fn subject_scope(body: ComparisonBody<'_, '_>) -> SubjectScope {
+    match body {
+        ComparisonBody::Ir(_) => SubjectScope::Ir,
+        ComparisonBody::Machine(_) => SubjectScope::Machine,
+        ComparisonBody::Originals(_) => SubjectScope::Originals,
+    }
+}
+
+fn derive_spec_contract(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    contract: &SpecContract,
+    r_plan: Option<&SiteAxiomPlan>,
+    mut receipt_premises: BTreeSet<PremiseId>,
+    site_axioms: BTreeSet<PremiseId>,
+) -> ComparisonContract {
+    let default_mxcsr_id = PremiseId::default_mxcsr();
+    let assume_default_mxcsr = receipt_premises.remove(&default_mxcsr_id)
+        || contract.machine.as_ref().is_some_and(|p| p.lift_policy().default_mxcsr);
+    let mut init_regs = BTreeMap::new();
+    for (&reg, init) in &contract.registers {
+        match init {
+            ir_sat::spec::WordInit::Full(_) => {}
+            other => {
+                init_regs.insert(reg, format!("{other:?}"));
+            }
+        }
+    }
+    let mut ram_spans = BTreeSet::new();
+    let mut spec_constraints = BTreeSet::new();
+    for region in &contract.regions {
+        let len = region.bytes.len();
+        let base = region.absolute_base().unwrap_or(0);
+        match region.kind {
+            ir_sat::spec::RegionKind::Ram => {
+                ram_spans.insert((base, len));
+            }
+            ir_sat::spec::RegionKind::ObservedRam
+            | ir_sat::spec::RegionKind::ReadOnly
+            | ir_sat::spec::RegionKind::MmioWrite => {
+                spec_constraints.insert(format!("region:{:?}:{base:#x}:{len}", region.kind));
+            }
+        }
+    }
+    let rule = contract.address_rule();
+    spec_constraints.insert(format!("address_rule:{rule:?}"));
+    if contract.binary_bus != ir_sat::spec::Bus::Flat || contract.spec_bus != ir_sat::spec::Bus::Flat {
+        spec_constraints.insert(format!("bus:{:?}/{:?}", contract.binary_bus, contract.spec_bus));
+    }
+    if contract.requires.is_some() {
+        spec_constraints.insert("requires".into());
+    }
+    if contract.postcondition.is_some() {
+        spec_constraints.insert("postcondition".into());
+    }
+    if contract.symbolic_undefined_flags {
+        spec_constraints.insert("symbolic_undefined_flags".into());
+    }
+    if !contract.loops.is_empty() {
+        spec_constraints.insert(format!("loops:{}", contract.loops.len()));
+    }
+    if contract.calls.is_some() {
+        spec_constraints.insert("contract_calls".into());
+    }
+    if !contract.outputs.is_empty() {
+        spec_constraints.insert(format!("outputs:{}", contract.outputs.len()));
+    }
+    if !contract.preserved.is_empty() {
+        spec_constraints.insert(format!("preserved:{}", contract.preserved.len()));
+    }
+    if contract.binary_exit != ir_sat::spec::BinaryExit::Return {
+        spec_constraints.insert(format!("binary_exit:{:?}", contract.binary_exit));
+    }
+    if !contract.binary_args.is_empty() || !contract.spec_args.is_empty() {
+        spec_constraints.insert(format!("args:{}/{}", contract.binary_args.len(), contract.spec_args.len()));
+    }
+    let mut fp_buf = Vec::new();
+    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v1\0");
+    let fp_text = format!(
+        "left={:?};right={:?};regs={:?};regions={:?};bargs={:?};sargs={:?};out={:?};pres={:?};exit={:?};bbus={:?};sbus={:?};rule={rule:?};loops={:?};req={:?};post={:?};calls={:?};undef_flags={};rplan={:?};machine={:?}",
+        left.program().entry(),
+        right.program().entry(),
+        contract.registers,
+        contract.regions,
+        contract.binary_args,
+        contract.spec_args,
+        contract.outputs,
+        contract.preserved,
+        contract.binary_exit,
+        contract.binary_bus,
+        contract.spec_bus,
+        contract.loops,
+        contract.requires,
+        contract.postcondition,
+        contract.calls.as_ref().map(|c| c.premises().iter().collect::<Vec<_>>()),
+        contract.symbolic_undefined_flags,
+        r_plan.map(|p| p.sites.keys().collect::<Vec<_>>()),
+        contract.machine.as_ref().map(|m| (m.machine(), m.entry(), m.boundary(), m.lift_policy())),
+    );
+    fp_buf.extend_from_slice(fp_text.as_bytes());
+    let spec_fingerprint = Some(super::format::digest_hex(&arch_common::image_sha1(&fp_buf)));
+    let observe = if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::Ram) {
+        Observe::Ram
+    } else if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::ObservedRam) {
+        Observe::Events
+    } else {
+        Observe::Return
+    };
+    ComparisonContract {
+        subject_scope: [SubjectScope::SpecAxiom, SubjectScope::SpecAxiom],
+        observe,
+        canonical_48: false,
+        canonical_stack: false,
+        assume_default_mxcsr,
+        aligned_loads: false,
+        private_stack: None,
+        zero_extend: BTreeMap::new(),
+        entry_widths: BTreeMap::new(),
+        side_overlays: [None, None],
+        registers: contract.registers.keys().copied().collect(),
+        init_regs,
+        ram_spans,
+        spec_constraints,
+        spec_fingerprint,
+        receipt_premises,
+        site_axioms,
+    }
 }
 
 impl ComparisonContract {
-    /// Contract with default return observation and zero extra assumptions.
-    pub fn closed(registers: std::collections::BTreeSet<RegId>) -> Self {
+    /// Contract with default return observation and zero extra assumptions for two machine subjects.
+    pub fn closed(registers: BTreeSet<RegId>) -> Self {
         Self {
+            subject_scope: [SubjectScope::Machine, SubjectScope::Machine],
             observe: Observe::Return,
             canonical_48: false,
             canonical_stack: false,
             assume_default_mxcsr: false,
+            aligned_loads: false,
             private_stack: None,
             zero_extend: BTreeMap::new(),
+            entry_widths: BTreeMap::new(),
+            side_overlays: [None, None],
             registers,
             init_regs: BTreeMap::new(),
-            ram_spans: Vec::new(),
-            receipt_premises: std::collections::BTreeSet::new(),
-            site_axioms: std::collections::BTreeSet::new(),
+            ram_spans: BTreeSet::new(),
+            spec_constraints: BTreeSet::new(),
+            spec_fingerprint: None,
+            receipt_premises: BTreeSet::new(),
+            site_axioms: BTreeSet::new(),
         }
     }
 
-    pub fn from_sat_contract(c: &Contract<'_>, receipt_premises: std::collections::BTreeSet<PremiseId>) -> Self {
+    pub fn from_sat_contract(
+        left: ComparisonBody<'_, '_>,
+        right: ComparisonBody<'_, '_>,
+        c: &Contract<'_>,
+        aligned_loads: bool,
+        mut receipt_premises: BTreeSet<PremiseId>,
+    ) -> Self {
+        let default_mxcsr_id = PremiseId::default_mxcsr();
+        let removed_mxcsr = receipt_premises.remove(&default_mxcsr_id);
+        let assume_default_mxcsr = c.assume_default_mxcsr || removed_mxcsr;
+        let canonical_stack = c.private_stack.is_some() && c.canonical_stack;
         Self {
+            subject_scope: [subject_scope(left), subject_scope(right)],
             observe: c.observe,
             canonical_48: c.canonical_48,
-            canonical_stack: c.canonical_stack,
-            assume_default_mxcsr: c.assume_default_mxcsr,
+            canonical_stack,
+            assume_default_mxcsr,
+            aligned_loads,
             private_stack: c.private_stack.map(|p| (p.sp, p.frame, p.alignment, c.entry_stack_residue)),
             zero_extend: c.zero_extend.clone(),
+            entry_widths: c.entry_widths.clone(),
+            side_overlays: [hash_side_overlay(&c.sides[0]), hash_side_overlay(&c.sides[1])],
             registers: c.registers.clone(),
             init_regs: BTreeMap::new(),
-            ram_spans: Vec::new(),
+            ram_spans: BTreeSet::new(),
+            spec_constraints: BTreeSet::new(),
+            spec_fingerprint: None,
             receipt_premises,
-            site_axioms: std::collections::BTreeSet::new(),
+            site_axioms: BTreeSet::new(),
         }
     }
 
@@ -99,6 +296,9 @@ impl ComparisonContract {
         }
         if self.canonical_48 {
             out.push(ComparisonPremise::Canonical48);
+        }
+        if self.aligned_loads {
+            out.push(ComparisonPremise::AlignedLoads);
         }
         if let Some((sp, frame, alignment, residue)) = self.private_stack {
             out.push(ComparisonPremise::PrivateStack {
@@ -112,11 +312,24 @@ impl ComparisonContract {
         for (&reg, &bits) in &self.zero_extend {
             out.push(ComparisonPremise::ZeroExtend { reg, bits });
         }
+        for (idx, digest) in self.side_overlays.iter().enumerate() {
+            if let Some(sha1) = digest
+                && self.subject_scope[idx] == SubjectScope::Ir
+            {
+                out.push(ComparisonPremise::SideOverlay {
+                    side: idx as u8,
+                    sha1: sha1.clone(),
+                });
+            }
+        }
         for (&reg, value) in &self.init_regs {
             out.push(ComparisonPremise::InitReg { reg, value: value.clone() });
         }
         for &(base, len) in &self.ram_spans {
             out.push(ComparisonPremise::PinnedRamSpan { base, len });
+        }
+        for constraint in &self.spec_constraints {
+            out.push(ComparisonPremise::SpecConstraint(constraint.clone()));
         }
         for &id in &self.receipt_premises {
             out.push(ComparisonPremise::ReceiptPremise(id));
@@ -174,6 +387,7 @@ pub struct ConditionalEquivalence {
 impl ConditionalEquivalence {
     fn mint(contract: ComparisonContract, premises: Vec<ComparisonPremise>, proof: RelationalProofKind) -> Self {
         assert!(!premises.is_empty(), "ConditionalEquivalence requires at least one premise");
+        assert_eq!(premises, contract.premises(), "ConditionalEquivalence premises must match contract");
         Self { contract, premises, proof }
     }
 
@@ -356,12 +570,19 @@ pub fn compare_sealed<'a>(
     c: &mut Contract<'a>,
     limits: RamLimits,
 ) -> Result<(RelationalVerdict, compare::CompareStats), String> {
+    let any_machine_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
+        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
+    let aligned_loads = matches!(left, ComparisonBody::Machine(s) if s.aligned)
+        || matches!(right, ComparisonBody::Machine(s) if s.aligned);
+    if c.assume_default_mxcsr && !any_machine_mxcsr {
+        return Err("assume_default_mxcsr requires a machine subject lifted with default MXCSR".into());
+    }
     let (verdict, stats) = compare_measured(left, right, c, limits)?;
     let sealed = match verdict {
         Verdict::Equivalent(proof) => {
-            let mut receipt_premises = std::collections::BTreeSet::new();
+            let mut receipt_premises = BTreeSet::new();
             let kind = unwrap_sat_proof(proof, &mut receipt_premises);
-            let contract = ComparisonContract::from_sat_contract(c, receipt_premises);
+            let contract = ComparisonContract::from_sat_contract(left, right, c, aligned_loads, receipt_premises);
             let premises = contract.premises();
             if premises.is_empty() {
                 RelationalVerdict::Equivalent(ClosedEquivalence::mint(contract, kind))
@@ -386,18 +607,34 @@ pub fn compare_sealed<'a>(
 }
 
 /// Execute a pinned-RAM or axiom-backed comparison and return a sealed [`RelationalVerdict`].
-/// Callers must pass the exact [`ComparisonContract`] describing the pinned registers,
-/// RAM spans, MXCSR assumption, and any bound site axioms; the verifier checks that
-/// `site_axioms` matches the proved premise set before minting a token.
+///
+/// The verdict's [`ComparisonContract`] is derived strictly from `contract`, the
+/// authenticated `left`/`right` subjects, `r_plan`, and the proved premise set —
+/// callers never supply the contract metadata that gets sealed into the token.
 pub fn compare_spec_sealed(
     left: &AxiomSubject,
     right: &AxiomSubject,
     contract: &SpecContract,
     r_plan: Option<Arc<SiteAxiomPlan>>,
-    declared: ComparisonContract,
     limits: ExactLimits,
 ) -> Result<(RelationalVerdict, Vec<Value>), String> {
-    let mut bound = std::collections::BTreeSet::new();
+    if let Some(machine) = &contract.machine {
+        let auth = left.program();
+        if machine.machine() != auth.machine()
+            || machine.entry() != auth.entry()
+            || machine.boundary() != auth.boundary()
+            || machine.original().function() != auth.original().function()
+        {
+            return Ok((
+                RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
+                    kind: "contract".into(),
+                    reason: "contract.machine does not match authenticated left subject".into(),
+                }),
+                Vec::new(),
+            ));
+        }
+    }
+    let mut bound = BTreeSet::new();
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
         let Some(plan) = plan else { continue };
@@ -405,15 +642,8 @@ pub fn compare_spec_sealed(
         describe_plan(plan, side, &mut all_descs)?;
         bound.extend(plan.sites.values().map(|site| site.premise()));
     }
-    if bound != declared.site_axioms {
-        return Ok((
-            RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
-                kind: "premises".into(),
-                reason: "declared site axioms differ from authenticated call-site plan".into(),
-            }),
-            all_descs,
-        ));
-    }
+    let expected_non_axiom = contract.proof_premises();
+    let r_plan_saved = r_plan.clone();
     match compare_with_axioms(
         left.program().original().function(),
         right.program().original().function(),
@@ -422,21 +652,31 @@ pub fn compare_spec_sealed(
         limits,
     )? {
         AxiomVerdict::ProvedConditional { certificate, premises } => {
-            if bound != premises {
+            let mut expected_all = expected_non_axiom.clone();
+            expected_all.extend(&bound);
+            if expected_all != premises {
                 return Ok((
                     RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
                         kind: "premises".into(),
-                        reason: "proof premises differ from bound calls".into(),
+                        reason: "proof premises differ from authenticated site axioms and contract premises".into(),
                     }),
                     all_descs,
                 ));
             }
-            let declared_premises = declared.premises();
+            let derived = derive_spec_contract(
+                left,
+                right,
+                contract,
+                r_plan_saved.as_deref(),
+                expected_non_axiom,
+                bound,
+            );
+            let derived_premises = derived.premises();
             let kind = RelationalProofKind::AxiomCertificate(format!("{certificate:?}"));
-            let verdict = if declared_premises.is_empty() {
-                RelationalVerdict::Equivalent(ClosedEquivalence::mint(declared, kind))
+            let verdict = if derived_premises.is_empty() {
+                RelationalVerdict::Equivalent(ClosedEquivalence::mint(derived, kind))
             } else {
-                RelationalVerdict::Conditional(ConditionalEquivalence::mint(declared, declared_premises, kind))
+                RelationalVerdict::Conditional(ConditionalEquivalence::mint(derived, derived_premises, kind))
             };
             Ok((verdict, all_descs))
         }
@@ -949,5 +1189,40 @@ mod tests {
         assert!(matches!(cond_v.require_closed(), Err(CompareExpectationError::NotClosed { .. })));
         assert!(cond_v.require_under(&mxcsr_c).is_ok());
         assert!(matches!(cond_v.require_under(&closed_c), Err(CompareExpectationError::ContractMismatch { .. })));
+
+        let mut aligned_c = closed_c.clone();
+        aligned_c.aligned_loads = true;
+        assert!(!aligned_c.is_closed());
+        assert_eq!(aligned_c.premises(), vec![ComparisonPremise::AlignedLoads]);
+
+        let mut dedup_mxcsr = closed_c.clone();
+        dedup_mxcsr.assume_default_mxcsr = true;
+        dedup_mxcsr.receipt_premises.insert(PremiseId::default_mxcsr());
+        let mut fake_sat = Contract::default();
+        fake_sat.registers = regs;
+        fake_sat.assume_default_mxcsr = true;
+        let ir = ir_core::text::parse("fn @id() -> () { entry: ret }").expect("ir");
+        let mem = ir_passes::ReadOnlyImage::new(&[]).expect("mem");
+        let subj = IrSubject::new(ir, None, &mem, false).expect("subj");
+        let normalized = ComparisonContract::from_sat_contract(
+            ComparisonBody::Ir(&subj.body.prepared.function()),
+            ComparisonBody::Ir(&subj.body.prepared.function()),
+            &fake_sat,
+            false,
+            BTreeSet::from([PremiseId::default_mxcsr()]),
+        );
+        assert_eq!(normalized.premises(), vec![ComparisonPremise::DefaultMxcsr]);
+
+        // Unconstrained `canonical_stack` without `private_stack` is normalized away.
+        fake_sat.assume_default_mxcsr = false;
+        fake_sat.canonical_stack = true;
+        let no_stack = ComparisonContract::from_sat_contract(
+            ComparisonBody::Ir(&subj.body.prepared.function()),
+            ComparisonBody::Ir(&subj.body.prepared.function()),
+            &fake_sat,
+            false,
+            BTreeSet::new(),
+        );
+        assert!(!no_stack.canonical_stack && no_stack.is_closed());
     }
 }

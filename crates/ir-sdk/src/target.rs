@@ -42,7 +42,8 @@ impl X86Reg {
     }
 
     /// Construct from a known `arch_common::registers::x86` constant.
-    pub const fn new(id: RegId) -> Self {
+    #[allow(dead_code)]
+    pub(crate) const fn new(id: RegId) -> Self {
         Self(id)
     }
 }
@@ -65,7 +66,8 @@ impl GbaReg {
     }
 
     /// Construct from a known `arch_common::registers::gba` constant.
-    pub const fn new(id: RegId) -> Self {
+    #[allow(dead_code)]
+    pub(crate) const fn new(id: RegId) -> Self {
         Self(id)
     }
 }
@@ -88,7 +90,8 @@ impl MipsReg {
     }
 
     /// Construct from a known `arch_common::registers::mips` constant.
-    pub const fn new(id: RegId) -> Self {
+    #[allow(dead_code)]
+    pub(crate) const fn new(id: RegId) -> Self {
         Self(id)
     }
 }

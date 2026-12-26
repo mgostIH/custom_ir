@@ -8,13 +8,13 @@
 
 use std::{marker::PhantomData, path::PathBuf, sync::Arc};
 
-use ir_image::AdmittedImage;
+use ir_image::{AdmittedImage, ImageBytes, Placement};
 use ir_index::{
     WorkspaceSession,
     overlay::Overlay,
 };
 use ir_workbench::workspace::{
-    Capabilities, Capability, GenerationId, OpenOptions, Package, PinnedIndex, Sessions,
+    Capabilities, Capability, GenerationId, Identity, OpenOptions, Package, PinnedIndex, Sessions,
     WorkspaceGeneration, tx,
 };
 
@@ -126,12 +126,20 @@ impl<'a, T: Target> Workspace<'a, T> {
             .generation
             .image()
             .ok_or_else(|| SdkError::workspace("writable overlay requires an admitted image"))?;
-        let expected_base = match image.mapping().placement() {
-            ir_image::Placement::Elf { load_base, pie: true, .. }
-            | ir_image::Placement::Pe { load_base, .. } => Some(load_base),
-            ir_image::Placement::Elf { pie: false, .. }
-            | ir_image::Placement::MappedBoot { .. }
-            | ir_image::Placement::Cartridge { .. } => None,
+        let expected_base = match image.bytes() {
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
+                Identity::image(image).overlay_base()
+            }
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
+                debug_assert_eq!(
+                    Identity::image(image).overlay_base(),
+                    match image.mapping().placement() {
+                        Placement::Elf { load_base, .. } | Placement::Pe { load_base, .. } => Some(load_base),
+                        Placement::Cartridge { .. } | Placement::MappedBoot { .. } => Some(0),
+                    }
+                );
+                Identity::image(image).overlay_base()
+            }
         };
         Ok((path, image.digest(), expected_base))
     }
@@ -167,7 +175,7 @@ impl<T: Target> Code<T, Base> {
             overlay: opts.overlay.as_deref(),
         };
         let image = self.base.admitted();
-        let source = Some(Arc::clone(self.base.source()));
+        let source = self.base.source().map(Arc::clone);
         let mut outcome: Option<Result<R>> = None;
         WorkspaceGeneration::open_shared(Some(image), source, open_opts, |generation, sessions| {
             let mut ws = Workspace {

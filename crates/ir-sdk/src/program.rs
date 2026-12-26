@@ -9,9 +9,11 @@ use std::{marker::PhantomData, path::Path, sync::Arc};
 use arch_common::target::{ExecutionPc, MachineTarget};
 use ir_core::ast::ContextId;
 use ir_image::{
-    AdmittedImage, AdmissionPolicy, ImageRevision, ImageSource, PatchSet, Placement,
+    AdmittedImage, AdmissionPolicy, ImageBytes, ImageRevision, ImageSource, PatchSet, Placement,
     PlacementRequest, RevisionId, admit,
 };
+
+const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 use crate::{
     error::{Result, SdkError},
@@ -22,35 +24,28 @@ use crate::{
 /// Shared immutable backing storage for an admitted base image and its source bytes.
 pub(crate) struct BaseData {
     admitted: AdmittedImage,
-    source: Arc<[u8]>,
-    symbols_source: Option<Arc<[u8]>>,
+    /// Original file bytes for ELF/PE or normalized big-endian `.z64` bytes for N64.
+    /// `None` for GBA cartridges (owned directly inside `ImageBytes::Gba`).
+    source: Option<Arc<[u8]>>,
 }
 
 impl BaseData {
-    pub(crate) fn new(
-        admitted: AdmittedImage,
-        source: Vec<u8>,
-        symbols_source: Option<Vec<u8>>,
-    ) -> Self {
+    pub(crate) fn new(admitted: AdmittedImage, source: Option<Vec<u8>>) -> Self {
         Self {
             admitted,
-            source: Arc::from(source),
-            symbols_source: symbols_source.map(Arc::from),
+            source: source.map(Arc::from),
         }
     }
 
     pub(crate) fn admitted(&self) -> &AdmittedImage { &self.admitted }
-    pub(crate) fn source(&self) -> &Arc<[u8]> { &self.source }
-    #[allow(dead_code)]
-    pub(crate) fn symbols_source(&self) -> Option<&Arc<[u8]>> { self.symbols_source.as_ref() }
+    pub(crate) fn source(&self) -> Option<&Arc<[u8]>> { self.source.as_ref() }
 }
 
 mod sealed {
-    use super::BaseData;
     use ir_image::AdmittedImage;
 
     pub trait CodeState {
-        fn image<'a>(&'a self, base: &'a BaseData) -> &'a AdmittedImage;
+        fn patched_image(&self) -> Option<&AdmittedImage>;
     }
 }
 
@@ -63,8 +58,8 @@ pub trait CodeState: sealed::CodeState + 'static {}
 pub struct Base;
 
 impl sealed::CodeState for Base {
-    fn image<'a>(&'a self, base: &'a BaseData) -> &'a AdmittedImage {
-        base.admitted()
+    fn patched_image(&self) -> Option<&AdmittedImage> {
+        None
     }
 }
 
@@ -76,8 +71,8 @@ impl CodeState for Base {}
 pub struct Patched(Arc<ImageRevision>);
 
 impl sealed::CodeState for Patched {
-    fn image<'a>(&'a self, _base: &'a BaseData) -> &'a AdmittedImage {
-        self.0.admitted_image()
+    fn patched_image(&self) -> Option<&AdmittedImage> {
+        Some(self.0.admitted_image())
     }
 }
 
@@ -118,7 +113,7 @@ impl<T: Target, K: CodeState + Clone> Clone for Code<T, K> {
 impl<T: Target, K: CodeState> Code<T, K> {
     /// Borrow the active [`AdmittedImage`] view (base or patched).
     pub fn image(&self) -> &AdmittedImage {
-        self.kind.image(&self.base)
+        self.kind.patched_image().unwrap_or_else(|| self.base.admitted())
     }
 
     /// Bind a validated [`ExecutionPc`] within this program or revision.
@@ -141,9 +136,15 @@ impl<T: Target> Code<T, Base> {
         }
     }
 
-    /// Borrow the original source file bytes backing this base image.
+    /// Borrow the base source bytes backing this image (normalized `.z64` bytes for N64).
     pub fn source_bytes(&self) -> &[u8] {
-        &self.base.source
+        if let Some(bytes) = self.base.source() {
+            return bytes;
+        }
+        match self.base.admitted().bytes() {
+            ImageBytes::Gba { rom, .. } => rom,
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::N64(_) => &[],
+        }
     }
 
     /// Lowercase SHA-1 digest of the base image.
@@ -255,7 +256,7 @@ impl Code<Elf64, Base> {
     /// Admit an x86-64 SysV ELF64 image with an explicit placement request.
     pub fn from_elf_bytes_at(bytes: Vec<u8>, placement: PlacementRequest<'_>) -> Result<Self> {
         let admitted = admit(ImageSource::Elf(&bytes), placement, AdmissionPolicy::AllowRawCartridge)?;
-        Ok(Self::from_base(BaseData::new(admitted, bytes, None)))
+        Ok(Self::from_base(BaseData::new(admitted, Some(bytes))))
     }
 }
 
@@ -274,7 +275,7 @@ impl Code<Pe64, Base> {
     /// Admit an x86-64 Win64 PE32+ image with an explicit placement request.
     pub fn from_pe_bytes_at(bytes: Vec<u8>, placement: PlacementRequest<'_>) -> Result<Self> {
         let admitted = admit(ImageSource::Pe(&bytes), placement, AdmissionPolicy::AllowRawCartridge)?;
-        Ok(Self::from_base(BaseData::new(admitted, bytes, None)))
+        Ok(Self::from_base(BaseData::new(admitted, Some(bytes))))
     }
 }
 
@@ -291,23 +292,20 @@ impl Code<Gba, Base> {
         Self::from_gba_bytes(rom, elf, policy)
     }
 
-    /// Admit a GBA ROM and optional matched ELF from in-memory bytes.
+    /// Admit a GBA ROM and optional matched ELF from in-memory bytes without extra copies.
     pub fn from_gba_bytes(
         rom: Vec<u8>,
         symbols: Option<Vec<u8>>,
         policy: AdmissionPolicy,
     ) -> Result<Self> {
-        let admitted = ir_image::admit_cartridge(
-            rom.clone(),
-            symbols.clone(),
-            PlacementRequest::default(),
-            policy,
-        )?;
-        Ok(Self::from_base(BaseData::new(admitted, rom, symbols)))
+        let admitted = ir_image::admit_cartridge(rom, symbols, PlacementRequest::default(), policy)?;
+        Ok(Self::from_base(BaseData::new(admitted, None)))
     }
+}
 
+impl<K: CodeState> Code<Gba, K> {
     /// Bind an ARM (context 0, 4-byte aligned) entry address.
-    pub fn arm_function(&self, pc: u64) -> Result<FuncRef<'_, Gba, Base>> {
+    pub fn arm_function(&self, pc: u64) -> Result<FuncRef<'_, Gba, K>> {
         let entry = MachineTarget::GBA
             .pc(arch_common::registers::gba::ARM, pc)
             .map_err(|e| SdkError::target(e.to_string()))?;
@@ -315,7 +313,7 @@ impl Code<Gba, Base> {
     }
 
     /// Bind a Thumb (context 1, 2-byte aligned) entry address.
-    pub fn thumb_function(&self, pc: u64) -> Result<FuncRef<'_, Gba, Base>> {
+    pub fn thumb_function(&self, pc: u64) -> Result<FuncRef<'_, Gba, K>> {
         let entry = MachineTarget::GBA
             .pc(arch_common::registers::gba::THUMB, pc)
             .map_err(|e| SdkError::target(e.to_string()))?;
@@ -330,18 +328,27 @@ impl Code<N64, Base> {
         Self::from_n64_bytes(bytes)
     }
 
-    /// Admit an N64 ROM from in-memory bytes.
+    /// Admit an N64 ROM from in-memory bytes (`.z64`, `.v64`, or `.n64`), storing
+    /// normalized big-endian `.z64` bytes so SHA-1 checks stay consistent.
     pub fn from_n64_bytes(bytes: Vec<u8>) -> Result<Self> {
         let admitted = admit(
-            ImageSource::N64(bytes.clone()),
+            ImageSource::N64(bytes),
             PlacementRequest::default(),
             AdmissionPolicy::AllowRawCartridge,
         )?;
-        Ok(Self::from_base(BaseData::new(admitted, bytes, None)))
+        let normalized = match admitted.bytes() {
+            ImageBytes::N64(n64) => n64.normalized_bytes().to_vec(),
+            ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::Gba { .. } => {
+                unreachable!("admitted N64 image")
+            }
+        };
+        Ok(Self::from_base(BaseData::new(admitted, Some(normalized))))
     }
+}
 
+impl<K: CodeState> Code<N64, K> {
     /// Bind an FR0 (context 0, 4-byte aligned) VR4300 entry address.
-    pub fn fr0_function(&self, pc: u64) -> Result<FuncRef<'_, N64, Base>> {
+    pub fn fr0_function(&self, pc: u64) -> Result<FuncRef<'_, N64, K>> {
         let entry = MachineTarget::MIPS_O32
             .pc(arch_common::registers::mips::MIPS, pc)
             .map_err(|e| SdkError::target(e.to_string()))?;
@@ -349,7 +356,7 @@ impl Code<N64, Base> {
     }
 
     /// Bind an FR1 (context 1, 4-byte aligned) VR4300 entry address.
-    pub fn fr1_function(&self, pc: u64) -> Result<FuncRef<'_, N64, Base>> {
+    pub fn fr1_function(&self, pc: u64) -> Result<FuncRef<'_, N64, K>> {
         let entry = MachineTarget::MIPS_O32
             .pc(arch_common::registers::mips::MIPS_FR1, pc)
             .map_err(|e| SdkError::target(e.to_string()))?;
@@ -358,7 +365,21 @@ impl Code<N64, Base> {
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|source| SdkError::io(path.display().to_string(), source))
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)
+        .map_err(|source| SdkError::io(path.display().to_string(), source))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| SdkError::io(path.display().to_string(), source))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(SdkError::invalid_argument(format!(
+            "{}: image file exceeds {MAX_IMAGE_FILE_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn resolve_symbol(image: &AdmittedImage, target: MachineTarget, name: &str) -> Result<ExecutionPc> {

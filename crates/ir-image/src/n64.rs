@@ -209,6 +209,11 @@ impl Image {
         self.kernel.clone()
     }
 
+    /// Normalized big-endian `.z64` ROM bytes matching `self.sha1`.
+    pub fn normalized_bytes(&self) -> &[u8] {
+        &self.normalized
+    }
+
     /// Initial boot RAM only. No IPL3 or unmapped ROM tail is addressable.
     pub fn payload(&self) -> &[u8] {
         &self.normalized[BOOT_START..BOOT_START + (self.kernel.end - self.kernel.start) as usize]

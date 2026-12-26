@@ -47,6 +47,10 @@ impl Table {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Immutable<'a>(pub(crate) &'a [(u64, &'a [u8])]);
 
+impl<'a> Immutable<'a> {
+    pub fn spans(self) -> &'a [(u64, &'a [u8])] { self.0 }
+}
+
 impl<'a> From<&'a ReadOnlyImage<'_>> for Immutable<'a> {
     fn from(image: &'a ReadOnlyImage<'_>) -> Self { Self(image.ranges()) }
 }
