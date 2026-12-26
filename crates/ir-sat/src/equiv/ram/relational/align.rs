@@ -193,13 +193,13 @@ pub(super) fn is_solver_limit(reason: &str) -> bool {
         || reason.contains("term limit")
         || reason.contains("refinement limit")
         || reason.contains("internal error")
+        || reason.contains("byte-store term budget")
+        || reason.contains("solver term budget")
 }
 
 pub(super) fn hard_induction_error(reason: &str) -> bool {
     is_solver_limit(reason)
         || reason.contains("retained ROM")
-        || reason.contains("byte-store term budget")
-        || reason.contains("solver term budget")
         || reason.contains("segment work budget")
         || reason.contains("table work budget")
         || reason.contains("term or host snapshot budget")

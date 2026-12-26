@@ -833,9 +833,8 @@ fn pointer_end_induction_uses_distance_not_base_parity() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result<(), String> {
-    let scalar = parse("fn @scalar(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+fn pointer_increment_scalar() -> Result<ir_core::ast::Function, String> {
+    parse("fn @scalar(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
         entry:
           %end:bv64 = add %p, %n
           %empty:bv1 = eq %n, 0:bv64
@@ -846,7 +845,12 @@ fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result
           %more:bv1 = ne %next, %end
           br_if %more, head(%next, %sum), exit(%sum)
         exit(%result:bv64): ret %result
-    }")?;
+    }")
+}
+
+#[test]
+fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result<(), String> {
+    let scalar = pointer_increment_scalar()?;
     let paired = |base: &str, selected| parse(&format!("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {{
         entry:
           %five:bv1 = eq %p, 5:bv64
@@ -888,6 +892,49 @@ fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result
     assert_eq!(d.first, "return[0]");
     assert_eq!(d.replay.inputs[0].low_u64(), 5);
     assert!(d.replay.inputs[1].low_u64() >= 2);
+    Ok(())
+}
+
+#[test]
+fn sampled_coupling_excludes_a_spurious_backedge_bailout() -> Result<(), String> {
+    let scalar = pointer_increment_scalar()?;
+    // The accumulator and its duplicate start equal only semantically. Once
+    // mutable constants drop, independent cut values would reach the trap
+    // during step construction, before an exit miter could request sampling.
+    let pair = parse("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %five:bv1 = eq %p, 5:bv64
+          %q:bv64 = select %five, 5:bv64, %p
+          %init:bv64 = sub %q, %p
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(%init, 0:bv64, %p)
+        head(%acc:bv64, %dup:bv64, %cur:bv64):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %copy:bv64 = add %dup, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, flush, check(%sum)
+        flush:
+          %different:bv1 = ne %sum, %copy
+          br_if %different, bailout, head(%sum, %copy, %next)
+        bailout: trap_exit[unimplemented]
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }")?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+        let v = compare(left, right, &Contract::default(), limits);
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+            "strides={expected:?}: {v:?}");
+    }
     Ok(())
 }
 
