@@ -156,11 +156,17 @@ fn run() -> Result<(), (u8, String)> {
     #[cfg(unix)]
     if config.rtc_epoch.is_some() && !MgbaConfig::has_pinned_rtc_env() {
         use std::os::unix::process::CommandExt;
+        const REEXEC: &str = "IR_MGBA_RTC_REEXEC";
+        // Secure execution can strip TZDIR on every exec.
+        if std::env::var_os(REEXEC).is_some() {
+            return Err((1, "cannot retain TZ=UTC0 and TZDIR=/dev/null after restart (possible secure execution)".into()));
+        }
         let exe = std::env::current_exe().map_err(|e| (1, format!("cannot locate adapter: {e}")))?;
         let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
             .env("TZ", "UTC0")
             .env("TZDIR", "/dev/null")
+            .env(REEXEC, "1")
             .exec();
         return Err((1, format!("cannot restart adapter in UTC: {err}")));
     }

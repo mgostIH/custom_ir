@@ -216,6 +216,22 @@ fn rtc_epoch_rejects_invalid_or_repeated_values_before_loading_the_rom() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn pinned_rtc_stops_after_one_restart_if_tzdir_is_stripped() {
+    let out = run_with_deadline(
+        Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+            .env("IR_MGBA_RTC_REEXEC", "1")
+            .env("TZ", "UTC0")
+            .env_remove("TZDIR")
+            .args(["--rom", "unused.gba", "--rtc-epoch", "946684800"]),
+        std::time::Duration::from_secs(3),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot retain TZ=UTC0 and TZDIR=/dev/null after restart"), "{err}");
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
 mod rtc {
     use super::*;
@@ -374,7 +390,7 @@ mod rtc {
         };
         let read_env = |zone: &OsStr, tzdir: Option<&Path>, epoch: i64, frames: u32| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"));
-            cmd.env("TZ", zone).env_remove("TZDIR");
+            cmd.env("TZ", zone).env_remove("TZDIR").env_remove("IR_MGBA_RTC_REEXEC");
             if let Some(dir) = tzdir {
                 cmd.env("TZDIR", dir);
             }
@@ -1675,7 +1691,7 @@ fn run_with_deadline(cmd: &mut Command, timeout: std::time::Duration) -> std::pr
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("command exceeded {:?} deadline (likely blocked on FIFO)", timeout);
+            panic!("command exceeded {timeout:?} deadline");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
