@@ -36,7 +36,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("check", "check_reach check_bounds check_assert check_depends_on check_sink", "elf pe real n64 base checkout project patch callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
     ("check", "", "isa-safety"),
-    ("compare", "compare_functions", "elf pe base gba-elf gba-rom mode symbol entry left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts left-patch right-patch base-vs-patch patch check-callee-saved axioms left-axioms right-axioms ram init-reg canonical-inputs assume-default-mxcsr"),
+    ("compare", "compare_functions", "elf pe base gba-elf gba-rom mode symbol entry left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts left-patch right-patch base-vs-patch patch check-callee-saved axioms left-axioms right-axioms ram init-reg canonical-inputs assume-default-mxcsr force-original"),
     ("concolic", "concolic_explore", "elf pe real n64 base emit-seed"),
 ];
 
@@ -334,9 +334,9 @@ fn runtime_cli_flags_are_bound_or_published_by_mode() {
     let mut classified = BTreeSet::new();
     for (subcommand, tool, bindings, private) in [
         ("plan", "runtime_plan_probes", "target open-only include-global-writes max-probes", "index format"),
-        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames keys keys-file max-steps gdb pe n64 patch runtime-base on-close allow-unverified"),
-        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames keys keys-file keys-a keys-b max-steps gdb gdb-b pe n64 patch runtime-base on-close allow-unverified"),
-        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames keys keys-file force-entry arm thumb reg gdb pe n64 patch runtime-base on-close allow-unverified"),
+        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames rtc-epoch keys keys-file max-steps gdb pe n64 patch runtime-base on-close allow-unverified"),
+        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames rtc-epoch keys keys-file keys-a keys-b max-steps gdb gdb-b pe n64 patch runtime-base on-close allow-unverified"),
+        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames rtc-epoch keys keys-file force-entry arm thumb reg gdb pe n64 patch runtime-base on-close allow-unverified"),
     ] {
         let properties = &definitions.iter().find(|t| t["name"] == tool).expect("runtime schema")["inputSchema"]["properties"];
         let mut accepted = BTreeSet::new();
