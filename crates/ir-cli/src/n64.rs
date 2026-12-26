@@ -152,14 +152,7 @@ fn discovery_limits(max_functions: Option<usize>, indexing: bool) -> Limits {
 }
 
 pub(crate) fn check_index_contracts(indexed: ImagePlacement, live: ImagePlacement) -> Result<(), String> {
-    let immutable = |placement| matches!(placement, ImagePlacement::MappedBoot { memory: BootMemory::ImmutablePayload, .. });
-    if immutable(indexed) != immutable(live) {
-        return Err("snapshot immutable boot payload contract differs from the live view; select an index built with the same boot memory assumptions".into());
-    }
-    if indexed != live {
-        return Err("snapshot immutable boot ranges differ from the live view; check the boot mapping and the ranges used to build the index".into());
-    }
-    Ok(())
+    ir_sdk::index::check_n64_index_contracts(indexed, live).map_err(|e| e.to_string())
 }
 
 fn mips_view(view: View) -> IrView {
@@ -290,18 +283,7 @@ pub(super) fn address(s: &str) -> Result<ir_index::GuestCodePc, String> {
 // Grant immutability to boot RAM only under the separate, image-bound opt-in.
 type BootSpans<'a> = Vec<(u64, &'a [u8])>;
 fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) -> Result<Option<BootSpans<'a>>, String> {
-    let Some(project) = project.filter(|p| p.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges")) else {
-        return Ok(None);
-    };
-    let rom = rom.ok_or("immutable-boot-ranges requires a boot ROM")?;
-    let mut admitted = Vec::new();
-    for r in project.manifest.memory.iter().filter(|r| r.kind == ir_analysis::project::MemoryKind::Immutable) {
-        let bytes = rom.payload_slice(r.start..r.end)
-            .ok_or_else(|| format!("immutable range [{:#x}, {:#x}) outside mapped boot payload", r.start, r.end))?;
-        admitted.push((r.start, bytes));
-    }
-    if admitted.is_empty() { return Err("immutable-boot-ranges needs at least one immutable memory range".into()); }
-    Ok(Some(admitted))
+    ir_sdk::index::n64_boot_subranges(project, rom).map_err(|e| e.to_string())
 }
 
 /// Only an automatic (name-or-PC) selector may denote a project entry.

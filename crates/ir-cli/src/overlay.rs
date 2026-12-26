@@ -120,12 +120,13 @@ impl Options {
     }
 
     pub(crate) fn load(&self, project: Option<&Path>, identity: Option<ir_workbench::workspace::Identity<'_>>) -> Result<Option<Overlay>, String> {
-        ir_workbench::workspace::presentation_overlay(identity, self.path.as_deref(), project, self.allow_mismatch)
+        ir_sdk::index::load_presentation_overlay(identity, self.path.as_deref(), project, self.allow_mismatch)
+            .map_err(|e| e.to_string())
     }
 }
 
 pub(crate) fn index_base(header: &ir_index::Header) -> Option<u64> {
-    ir_workbench::workspace::Identity::index(header).overlay_base()
+    ir_sdk::index::index_overlay_base(header)
 }
 
 pub(crate) fn argument(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
