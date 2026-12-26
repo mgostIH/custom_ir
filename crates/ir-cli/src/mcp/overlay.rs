@@ -513,13 +513,15 @@ fn stamp_locals(mut inputs: Vec<LocalInput>, existing: &[AnchoredLocal], prov: O
     }
     inputs.into_iter().map(|input| {
         let mut body_id = input.body_id;
-        if let Some(body) = &mut body_id {
-            let mut matching = existing.iter().filter(|l| l.anchor == input.anchor
-                && l.body_id.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(body)));
-            if let Some(old) = matching.next() {
-                if matching.next().is_some() { return Err(invalid("ambiguous existing local anchor and body_id")); }
-                body_id.clone_from(&old.body_id);
-            }
+        let mut matching = existing.iter().filter(|l| l.anchor == input.anchor
+            && match (l.body_id.as_deref(), body_id.as_deref()) {
+                (Some(old), Some(new)) => old.eq_ignore_ascii_case(new),
+                (None, None) => true,
+                (None, Some(_)) | (Some(_), None) => false,
+            });
+        if let Some(old) = matching.next() {
+            if matching.next().is_some() { return Err(invalid("ambiguous existing local anchor and body_id")); }
+            body_id.clone_from(&old.body_id);
         }
         Ok(AnchoredLocal {
             body_id, anchor: input.anchor, name: Stamped::new(input.name, prov),

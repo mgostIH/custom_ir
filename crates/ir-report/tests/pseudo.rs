@@ -3756,7 +3756,7 @@ entry:
 }").pc(Site::Inst(BlockId(0), 4), 0x1004)
     }
 
-    fn local(offset: i64, name: &str) -> AnchoredLocal {
+    pub(super) fn local(offset: i64, name: &str) -> AnchoredLocal {
         AnchoredLocal {
             body_id: None,
             anchor: LocalAnchor::Frame(FrameSlotAnchor { entry_sp_offset: offset, width_bits: 64, scope_end_offset: None }),
@@ -3769,7 +3769,7 @@ entry:
         AnchoredLocal { anchor: LocalAnchor::AbiParam(AbiParamAnchor { reg: "rcx".into() }), ..local(0, name) }
     }
 
-    fn overlay(locals: Vec<AnchoredLocal>) -> Overlay {
+    pub(super) fn overlay(locals: Vec<AnchoredLocal>) -> Overlay {
         let mut overlay = Overlay::new(DIGEST).unwrap();
         overlay.functions.entry(pc_key(ENTRY.into()).to_string()).or_default().locals = locals;
         overlay
@@ -3900,6 +3900,10 @@ entry:
                 (vec![local(-8, "arg_label")], "name-collision"),
                 (vec![param("alternate_rcx")], "name-collision"),
                 (vec![local(-8, "_Atomic"), local(-16, "nullptr")], "reserved-name"),
+                (vec![local(-8, "_Complex"), local(-16, "_Noreturn")], "reserved-name"),
+                (vec![local(-8, "_BitInt"), local(-16, "typeof_unqual")], "reserved-name"),
+                (vec![local(-8, "_Imaginary"), local(-16, "_Decimal32")], "reserved-name"),
+                (vec![local(-8, "_Decimal64"), local(-16, "_Decimal128")], "reserved-name"),
                 (vec![local(-8, "entry_rcx"), local(-16, "rbx")], "reserved-name"),
                 (vec![local(-8, "if"), local(-16, "local_8")], "reserved-name"),
                 (vec![local(-8, "not-valid"), local(-16, "xs::name")], "invalid-identifier"),
@@ -5194,11 +5198,25 @@ done:
     row.fixture_failure("analysis failed".into());
     let index = observer_index(vec![row]);
 
-    let exact = build(0x1005, 8, "", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
+    let fixture = build(0x1005, 8, "", true, None);
+    let exact = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(exact.contains("push_return64.le(0x1005);"), "{exact}");
     assert!(exact.contains("*(bvN*)(sp - N/8) = ret; sp -= N/8"), "{exact}");
     assert!(exact.contains("commit {"), "{exact}");
     assert!(exact.contains("state-retained: failed-analysis"), "{exact}");
+
+    let overlay = anchored_locals::overlay(vec![anchored_locals::local(-8, "saved_return")]);
+    let annotated = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, Some(&overlay), Some(&index));
+    assert!(annotated.contains("push_return64.le(0x1005);"), "{annotated}");
+    assert!(annotated.contains("saved_return [overlay:analyst]; orphaned (AmbiguousDerived)"), "{annotated}");
+    assert!(!annotated.contains("// local_N:"), "{annotated}");
+    // With summaries disabled the same slot really is visible.
+    let verbose = fixture.render(&PseudoOptions { verbose: true, ..Default::default() },
+        MemoryContract::Normal, Some(&overlay), Some(&index));
+    assert!(verbose.contains("saved_return [overlay:analyst]; remapped") && verbose.contains("bv64 saved_return = "), "{verbose}");
+    let strict = PseudoOptions { strict: true, ..Default::default() };
+    assert_eq!(fixture.render(&strict, MemoryContract::Normal, Some(&overlay), Some(&index)),
+        fixture.render(&strict, MemoryContract::Normal, None, Some(&index)));
 
     let bad_ret = build(0x1006, 8, "", true, None).render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     assert!(!bad_ret.contains("push_return64.le("), "{bad_ret}");

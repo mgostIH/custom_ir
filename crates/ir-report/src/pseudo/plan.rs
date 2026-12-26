@@ -417,7 +417,7 @@ impl<'a> PseudoPlan<'a> {
                 }
             }
         }
-        if !opts.strict {
+        let deferred_locals = if !opts.strict {
             let host_observed = observations.reads.retains_state(entry);
             let coordinates = listing.frame_coordinates(observations.reads);
             let body_id = overlay.and_then(|_| input.functions.body_id(&entry)).map(|id| {
@@ -522,15 +522,12 @@ impl<'a> PseudoPlan<'a> {
             listing.plan_entry_aliases(register_names);
             listing.push_live_edges(&hidden);
             listing.fold(!host_observed && abi_elisions(input));
-            // Naming a lower slot must not renumber the remaining local_N offsets.
+            // Keep the original displacement base even if a later summary hides
+            // its lowest slot. Unannotated listings also keep the legacy legend.
             listing.local_anchor = listing.addresses.iter().filter_map(|(&site, addr)| listing.visible_local(site, addr)).min();
-            if let Some(overlay) = overlay {
-                let locals = overlay.local_anchors(entry);
-                if !locals.is_empty() {
-                    listing.plan_locals(locals, body_id.as_deref(), coordinates.map(|c| c.frame), register_names);
-                }
-            }
-        }
+            overlay.map(|o| o.local_anchors(entry)).filter(|locals| !locals.is_empty())
+                .map(|locals| (locals, body_id, coordinates.map(|c| c.frame)))
+        } else { None };
         listing.signature = Signature {
             regs: calls::ordered_args(input.abi, |r| listing.entry_params.contains_key(&r)),
             open: !opts.strict && (listing.entry_params.values().any(Option::is_none)
@@ -548,6 +545,15 @@ impl<'a> PseudoPlan<'a> {
             listing.plan_return_joins(&mut hidden);
             listing.plan_call_legend();
             listing.plan_retained_summaries();
+        }
+        if let Some((locals, body_id, frame)) = deferred_locals {
+            // A retained push replaces the memory access, so it cannot carry a
+            // local name or justify a legend for an otherwise fully named body.
+            listing.plan_locals(locals, body_id.as_deref(), frame, register_names);
+            if !listing.addresses.iter().any(|(&site, addr)| listing.visible_local(site, addr)
+                .is_some_and(|off| !listing.resolved_locals.contains_key(&off))) {
+                listing.local_anchor = None;
+            }
         }
         listing.layout = listing.structure(loop_cfg.as_ref().unwrap_or(&listing.cfg), hidden);
         listing.account();
@@ -1029,7 +1035,8 @@ fn reserved_local(name: &str) -> bool {
         | "void" | "char" | "int" | "float" | "double" | "short" | "long" | "signed" | "unsigned" | "sizeof"
         | "auto" | "register" | "restrict" | "inline" | "bool" | "NULL"
         | "_Bool" | "_Atomic" | "_Alignas" | "_Alignof" | "_Static_assert" | "_Thread_local" | "_Generic"
-        | "alignas" | "alignof" | "static_assert" | "thread_local" | "constexpr" | "nullptr" | "typeof")
+        | "_Complex" | "_Imaginary" | "_Noreturn" | "_BitInt" | "_Decimal32" | "_Decimal64" | "_Decimal128"
+        | "alignas" | "alignof" | "static_assert" | "thread_local" | "constexpr" | "nullptr" | "typeof" | "typeof_unqual")
         || name.strip_prefix("local_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
         || ["bb", "bv"].into_iter().any(|p| name.strip_prefix(p)
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))

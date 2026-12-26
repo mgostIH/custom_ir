@@ -1140,9 +1140,7 @@ impl<'a> PseudoPlan<'a> {
             for &reg in &self.mechanics.implicit_restores { write!(out, " {}", self.reg(reg))?; }
             writeln!(out)?;
         }
-        if let Some(anchor) = self.local_anchor && (self.resolved_locals.is_empty()
-            || self.addresses.iter().any(|(&site, addr)| self.visible_local(site, addr)
-                .is_some_and(|off| !self.resolved_locals.contains_key(&off)))) {
+        if let Some(anchor) = self.local_anchor {
             writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
         }
         if !self.opts.strict {

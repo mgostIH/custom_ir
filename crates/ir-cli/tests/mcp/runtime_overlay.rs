@@ -332,7 +332,7 @@ fn set_struct_validates_layout_before_journaling_and_respects_revision() {
     let read = || Overlay::read(&path).expect("canonical overlay");
     let rev = read().revision.to_string();
     let base = ["overlay", "set-struct", "--overlay", sidecar, "--name", "Packet"];
-    let valid = ["--size", "0x10", "--field", "0x8:64:payload:Ptr", "--field", "0:32:kind"];
+    let valid = ["--size", "0x10", "--field", "0x8:64:payload: net::Header* ", "--field", "0:32:kind"];
     let saved = fs::read(&path).expect("initial bytes");
     cli_output(&[&base[..], &valid, &["--dry-run", "--revision", &rev]].concat());
     assert_eq!(fs::read(&path).expect("unchanged"), saved);
@@ -343,16 +343,16 @@ fn set_struct_validates_layout_before_journaling_and_respects_revision() {
     assert_eq!((size.value, size.provenance), (16, OverlayProvenance::Analyst));
     assert_eq!(def.fields.len(), 2);
     assert_eq!((def.fields[0].name.as_str(), def.fields[0].width, def.fields[0].offset), ("kind", 32, 0));
-    assert_eq!(def.fields[1].type_hint.as_deref(), Some("Ptr"));
+    assert_eq!(def.fields[1].type_hint.as_deref(), Some("net::Header*"));
     assert_eq!(def.fields[1].offset, 8);
     assert_eq!(def.fields[1].provenance, OverlayProvenance::Analyst);
     let saved = fs::read(&path).expect("committed bytes");
-    let unchanged = cli_output(&[&base[..], &["--size", "16", "--field", "0:32:kind", "--field", "8:64:payload:Ptr"]].concat());
+    let unchanged = cli_output(&[&base[..], &["--size", "16", "--field", "0:32:kind", "--field", "8:64:payload:net::Header*"]].concat());
     assert!(unchanged.contains("unchanged"), "{unchanged}");
     for args in [
         &[][..], &["--field", "0:8"], &["--field", "-1:8:x"], &["--field", "0:0:x"], &["--field", "0:7:x"],
         &["--field", "0:65536:x"], &["--field", "9223372036854775807:8:x"], &["--field", "0:8:x:"],
-        &["--field", "0:8: "], &["--field", "0:8:x:T:extra"], &["--size", "0", "--field", "0:8:x"],
+        &["--field", "0:8: "], &["--field", "0:8:x:  "], &["--size", "0", "--field", "0:8:x"],
         &["--size", "4", "--field", "1:32:x"], &["--field", "8:16:b", "--field", "7:16:a"],
         &["--field", "0:8:x", "--field", "1:8:x"], &["--field", "0:8:x", "--field", "0:8:y"],
         &["--field", "1:8:x", "--revision", &rev], &["--conflict", "fail", "--field", "0:8:x"],
@@ -459,6 +459,76 @@ fn annotate_symbol_persists_typed_locals_returns_and_globals_as_one_transaction_
     }
     readonly.finish();
     assert_eq!(read().functions, first.functions);
+}
+
+#[test]
+fn annotate_symbol_schema_requires_each_anchor_kinds_coordinates() {
+    let dir = TempDir::new();
+    let elf = dir.join("coordinates.elf");
+    let path = dir.join("overlay.json");
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let mut client = Client::start(&["--elf", path_text(&elf), "--overlay", path_text(&path), "--writable-overlay"]);
+    let list = client.request("tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().expect("tools").iter()
+        .find(|t| t["name"] == "annotate_symbol").expect("writable annotations");
+    let variants = tool["inputSchema"]["properties"]["locals"]["items"]["properties"]["anchor"]["oneOf"]
+        .as_array().expect("distinct anchor shapes");
+    assert_eq!(variants.len(), 3);
+    let args = |anchor: &Value| json!({"kind":"function","target":"0x4010c0","locals":[{"anchor":anchor,"name":"input"}]});
+    for anchor in [
+        json!({"kind":"frame","entry_sp_offset":-16,"width_bits":64}),
+        json!({"kind":"abi-param","reg":"rdi"}),
+        json!({"kind":"machine-origin","window_pc":0x4010c0,"window_ctx":0,"local_site":0,"phase":0,"op_ordinal":1,"width_bits":8}),
+    ] {
+        let variant = variants.iter().find(|v| v["properties"]["kind"]["const"] == anchor["kind"]).expect("anchor kind");
+        assert_eq!(variant["additionalProperties"], false);
+        let fields = anchor.as_object().expect("anchor");
+        let props = variant["properties"].as_object().expect("variant properties");
+        let required = variant["required"].as_array().expect("required coordinates");
+        assert_eq!(required.len(), fields.len());
+        assert_eq!(props.len(), fields.len() + usize::from(anchor["kind"] == "frame"));
+        if anchor["kind"] == "frame" { assert!(props.contains_key("scope_end_offset")); }
+        client.tool("annotate_symbol", args(&anchor), false);
+        for key in fields.keys() {
+            assert!(props.contains_key(key) && required.iter().any(|v| v == key), "{key} in {variant}");
+            let mut missing = anchor.clone();
+            missing.as_object_mut().expect("anchor").remove(key);
+            let result = client.request("tools/call", json!({"name":"annotate_symbol","arguments":args(&missing)}));
+            assert_eq!(result["error"]["code"], -32602, "{missing}: {result}");
+        }
+    }
+    client.finish();
+}
+
+#[test]
+fn annotate_symbol_refuses_duplicate_persisted_unbound_keys() {
+    use ir_index::overlay::Overlay;
+    let dir = TempDir::new();
+    let elf = dir.join("legacy.elf");
+    let path = dir.join("overlay.json");
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let startup = ["--elf", path_text(&elf), "--overlay", path_text(&path), "--writable-overlay"];
+    let mut client = Client::start(&startup);
+    let anchor = json!({"kind":"frame","entry_sp_offset":-16,"width_bits":32});
+    client.tool("overlay_apply_batch", json!({"ops":[{"op":"set-function","key":"0x4010c0","locals":[{
+        "anchor":anchor,"name":{"value":"original","provenance":"analyst"}
+    }]}]}), false);
+    client.finish();
+    // SetFunction coalesces identical keys, but a legacy sidecar can contain both.
+    let mut overlay = Overlay::read(&path).expect("seeded overlay");
+    let locals = &mut overlay.functions.get_mut("0x4010c0").expect("function").locals;
+    let mut duplicate = locals[0].clone();
+    duplicate.name.value = "second".into();
+    locals.push(duplicate);
+    overlay.write_replace_atomic(&path).expect("duplicate unbound keys");
+    let saved = fs::read(&path).expect("ambiguous overlay");
+    let mut client = Client::start(&startup);
+    let update = json!({"kind":"function","target":"0x4010c0","locals":[{"anchor":anchor,"name":"updated"}]});
+    let response = client.request("tools/call", json!({"name":"annotate_symbol","arguments":update}));
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert!(response["error"]["message"].as_str().is_some_and(|s| s.contains("ambiguous existing local")), "{response}");
+    assert_eq!(fs::read(&path).expect("rejected overlay"), saved);
+    client.finish();
 }
 
 #[test]

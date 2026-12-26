@@ -211,7 +211,7 @@ fn parse_struct(size: Option<&str>, specs: &[String]) -> Result<StructDef, Strin
     let mut fields = Vec::with_capacity(specs.len());
     let mut names = BTreeSet::new();
     for spec in specs {
-        let mut parts = spec.split(':').map(str::trim);
+        let mut parts = spec.splitn(4, ':').map(str::trim);
         let invalid = || format!("--field expects OFFSET:WIDTH:NAME[:TYPE], got {spec:?}");
         let offset = parts.next().and_then(parse_signed_coord).filter(|&v| v >= 0)
             .ok_or_else(|| format!("invalid --field byte offset in {spec:?}"))?;
@@ -219,7 +219,7 @@ fn parse_struct(size: Option<&str>, specs: &[String]) -> Result<StructDef, Strin
             .ok_or_else(|| format!("--field width must be a positive multiple of 8 bits in {spec:?}"))?;
         let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
         let ty = parts.next();
-        if ty == Some("") || parts.next().is_some() { return Err(invalid()); }
+        if ty == Some("") { return Err(invalid()); }
         if !names.insert(name) { return Err(format!("duplicate --field name {name:?}")); }
         fields.push(StructField { offset, width, name: name.into(), type_hint: ty.map(str::to_owned),
             enum_ref: None, comment: None, provenance });
