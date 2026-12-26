@@ -27,6 +27,7 @@ ir-protocol = { path = "../ir-protocol" }
 ir-report = { path = "../ir-report" }
 ir-runtime = { path = "../ir-runtime" }
 ir-sat = { path = "../ir-sat" }
+ir-sdk = { path = "../ir-sdk" }
 ir-workbench = { path = "../ir-workbench" }
 sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
 sat-types = { path = "../../../sat_solver/crates/sat-types" }

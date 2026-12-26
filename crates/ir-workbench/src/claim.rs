@@ -118,8 +118,11 @@ mod tests;
 use cfg::{check_alignment, query_block, return_blocks};
 pub use cfg::{check_alignment_at, pc_site};
 pub use comparison::{
-    AxiomSubject, CompareVerdict, Comparison, ComparisonBody, Originals, PropertySummary,
-    compare, compare_axioms, compare_properties,
+    AxiomSubject, ClosedEquivalence, CompareBlocker, CompareExpectationError, CompareVerdict,
+    Comparison, ComparisonBody, ComparisonContract, ComparisonPremise, ConditionalEquivalence,
+    EquivalenceRef, Originals, PropertySummary, RelationalProofKind, RelationalVerdict,
+    ReplayedDifference, compare, compare_axioms, compare_properties, compare_sealed,
+    compare_spec_sealed,
 };
 use control::{ControlAssessment, ControlInventory, PremiseSet, assess_control};
 pub use control::{ControlIssue, OpenControlReason, Premise, machine_return};

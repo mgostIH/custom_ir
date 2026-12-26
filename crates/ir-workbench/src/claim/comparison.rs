@@ -9,6 +9,458 @@ use ir_sat::{
     },
 };
 
+use ir_core::ast::RegId;
+use ir_sat::receipt::PremiseId;
+
+/// Semantic assumption under which a [`ConditionalEquivalence`] holds.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ComparisonPremise {
+    DefaultMxcsr,
+    Canonical48,
+    PrivateStack {
+        sp: RegId,
+        frame: u64,
+        alignment: u64,
+        residue: u64,
+        single_canonical_half: bool,
+    },
+    ZeroExtend {
+        reg: RegId,
+        bits: u16,
+    },
+    InitReg {
+        reg: RegId,
+        value: String,
+    },
+    PinnedRamSpan {
+        base: u64,
+        len: usize,
+    },
+    ReceiptPremise(PremiseId),
+    SiteAxiom(PremiseId),
+}
+
+/// Exact contract metadata bound to a sealed relational comparison verdict.
+/// [`RelationalVerdict::require_under`] checks full equality against this value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComparisonContract {
+    pub observe: Observe,
+    pub canonical_48: bool,
+    pub canonical_stack: bool,
+    pub assume_default_mxcsr: bool,
+    pub private_stack: Option<(RegId, u64, u64, u64)>,
+    pub zero_extend: BTreeMap<RegId, u16>,
+    pub registers: std::collections::BTreeSet<RegId>,
+    pub init_regs: BTreeMap<RegId, String>,
+    pub ram_spans: Vec<(u64, usize)>,
+    pub receipt_premises: std::collections::BTreeSet<PremiseId>,
+    pub site_axioms: std::collections::BTreeSet<PremiseId>,
+}
+
+impl ComparisonContract {
+    /// Contract with default return observation and zero extra assumptions.
+    pub fn closed(registers: std::collections::BTreeSet<RegId>) -> Self {
+        Self {
+            observe: Observe::Return,
+            canonical_48: false,
+            canonical_stack: false,
+            assume_default_mxcsr: false,
+            private_stack: None,
+            zero_extend: BTreeMap::new(),
+            registers,
+            init_regs: BTreeMap::new(),
+            ram_spans: Vec::new(),
+            receipt_premises: std::collections::BTreeSet::new(),
+            site_axioms: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub fn from_sat_contract(c: &Contract<'_>, receipt_premises: std::collections::BTreeSet<PremiseId>) -> Self {
+        Self {
+            observe: c.observe,
+            canonical_48: c.canonical_48,
+            canonical_stack: c.canonical_stack,
+            assume_default_mxcsr: c.assume_default_mxcsr,
+            private_stack: c.private_stack.map(|p| (p.sp, p.frame, p.alignment, c.entry_stack_residue)),
+            zero_extend: c.zero_extend.clone(),
+            registers: c.registers.clone(),
+            init_regs: BTreeMap::new(),
+            ram_spans: Vec::new(),
+            receipt_premises,
+            site_axioms: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Sorted, deduplicated semantic assumptions implied by this contract.
+    pub fn premises(&self) -> Vec<ComparisonPremise> {
+        let mut out = Vec::new();
+        if self.assume_default_mxcsr {
+            out.push(ComparisonPremise::DefaultMxcsr);
+        }
+        if self.canonical_48 {
+            out.push(ComparisonPremise::Canonical48);
+        }
+        if let Some((sp, frame, alignment, residue)) = self.private_stack {
+            out.push(ComparisonPremise::PrivateStack {
+                sp,
+                frame,
+                alignment,
+                residue,
+                single_canonical_half: self.canonical_stack,
+            });
+        }
+        for (&reg, &bits) in &self.zero_extend {
+            out.push(ComparisonPremise::ZeroExtend { reg, bits });
+        }
+        for (&reg, value) in &self.init_regs {
+            out.push(ComparisonPremise::InitReg { reg, value: value.clone() });
+        }
+        for &(base, len) in &self.ram_spans {
+            out.push(ComparisonPremise::PinnedRamSpan { base, len });
+        }
+        for &id in &self.receipt_premises {
+            out.push(ComparisonPremise::ReceiptPremise(id));
+        }
+        for &id in &self.site_axioms {
+            out.push(ComparisonPremise::SiteAxiom(id));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.premises().is_empty()
+    }
+}
+
+/// Proof strategy that discharged a relational equivalence verdict.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelationalProofKind {
+    Complete,
+    Specialized { residual_blocks: [Option<usize>; 2] },
+    Lockstep { headers: [usize; 2], equalities: usize },
+    PhasedLockstep { headers: [usize; 2], strides: [usize; 2], equalities: usize },
+    AxiomCertificate(String),
+}
+
+/// Sealed proof token for unconditional behavioral equivalence (zero extra assumptions).
+/// Cannot be constructed outside `ir_workbench::claim::comparison` or deserialized.
+#[derive(Debug)]
+pub struct ClosedEquivalence {
+    contract: ComparisonContract,
+    proof: RelationalProofKind,
+}
+
+impl ClosedEquivalence {
+    fn mint(contract: ComparisonContract, proof: RelationalProofKind) -> Self {
+        assert!(contract.is_closed(), "cannot mint ClosedEquivalence with non-empty premises");
+        Self { contract, proof }
+    }
+
+    pub fn contract(&self) -> &ComparisonContract { &self.contract }
+    pub fn proof(&self) -> &RelationalProofKind { &self.proof }
+}
+
+/// Sealed proof token for equivalence holding under non-empty explicit premises.
+/// Cannot be constructed outside `ir_workbench::claim::comparison` or deserialized.
+#[derive(Debug)]
+pub struct ConditionalEquivalence {
+    contract: ComparisonContract,
+    premises: Vec<ComparisonPremise>,
+    proof: RelationalProofKind,
+}
+
+impl ConditionalEquivalence {
+    fn mint(contract: ComparisonContract, premises: Vec<ComparisonPremise>, proof: RelationalProofKind) -> Self {
+        assert!(!premises.is_empty(), "ConditionalEquivalence requires at least one premise");
+        Self { contract, premises, proof }
+    }
+
+    pub fn contract(&self) -> &ComparisonContract { &self.contract }
+    pub fn premises(&self) -> &[ComparisonPremise] { &self.premises }
+    pub fn proof(&self) -> &RelationalProofKind { &self.proof }
+}
+
+/// Borrowed proof reference returned by [`RelationalVerdict::require_under`].
+#[derive(Clone, Copy, Debug)]
+pub enum EquivalenceRef<'a> {
+    Closed(&'a ClosedEquivalence),
+    Conditional(&'a ConditionalEquivalence),
+}
+
+impl<'a> EquivalenceRef<'a> {
+    pub fn contract(self) -> &'a ComparisonContract {
+        match self {
+            Self::Closed(c) => c.contract(),
+            Self::Conditional(c) => c.contract(),
+        }
+    }
+
+    pub fn proof(self) -> &'a RelationalProofKind {
+        match self {
+            Self::Closed(c) => c.proof(),
+            Self::Conditional(c) => c.proof(),
+        }
+    }
+
+    pub fn premises(self) -> &'a [ComparisonPremise] {
+        match self {
+            Self::Closed(_) => &[],
+            Self::Conditional(c) => c.premises(),
+        }
+    }
+}
+
+/// Replayed concrete difference between the two compared subjects.
+#[derive(Debug)]
+pub struct ReplayedDifference {
+    first: String,
+    faults: [Option<String>; 2],
+    scope: &'static str,
+    binary_outputs: Option<String>,
+    spec_outputs: Option<String>,
+    replay: Option<Box<ir_sat::equiv::RamCounterexample>>,
+}
+
+impl ReplayedDifference {
+    pub fn first(&self) -> &str { &self.first }
+    pub fn faults(&self) -> &[Option<String>; 2] { &self.faults }
+    pub fn scope(&self) -> &'static str { self.scope }
+    pub fn binary_outputs(&self) -> Option<&str> { self.binary_outputs.as_deref() }
+    pub fn spec_outputs(&self) -> Option<&str> { self.spec_outputs.as_deref() }
+    pub fn replay(&self) -> Option<&ir_sat::equiv::RamCounterexample> { self.replay.as_deref() }
+}
+
+/// Typed reason a relational comparison could neither prove nor concretely refute.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompareBlocker {
+    Unreplayed(String),
+    AbstractCountermodel {
+        reasons: Vec<String>,
+        dispatched_target: Option<u64>,
+    },
+    Unsupported(String),
+    BudgetExceeded(String),
+    OpenControl(String),
+    Unknown { kind: String, reason: String },
+}
+
+/// Error returned when a [`RelationalVerdict`] does not satisfy the caller's required proof contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompareExpectationError {
+    NotClosed { premises: Vec<ComparisonPremise> },
+    ContractMismatch { expected: Box<ComparisonContract>, actual: Box<ComparisonContract> },
+    Divergent { first: String },
+    Inconclusive(CompareBlocker),
+}
+
+impl std::fmt::Display for CompareExpectationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotClosed { premises } => write!(f, "expected closed equivalence, got conditional proof ({} premise(s))", premises.len()),
+            Self::ContractMismatch { .. } => f.write_str("equivalence contract differs from expected contract"),
+            Self::Divergent { first } => write!(f, "comparison diverged at {first}"),
+            Self::Inconclusive(blocker) => write!(f, "comparison inconclusive: {blocker:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CompareExpectationError {}
+
+/// Sealed verdict for relational behavioral comparisons.
+#[must_use]
+#[derive(Debug)]
+pub enum RelationalVerdict {
+    Equivalent(ClosedEquivalence),
+    Conditional(ConditionalEquivalence),
+    Divergent(ReplayedDifference),
+    Inconclusive(CompareBlocker),
+}
+
+impl RelationalVerdict {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Equivalent(_) | Self::Conditional(_) => 0,
+            Self::Divergent(_) => 1,
+            Self::Inconclusive(_) => 2,
+        }
+    }
+
+    pub fn require_closed(&self) -> Result<&ClosedEquivalence, CompareExpectationError> {
+        match self {
+            Self::Equivalent(proof) => Ok(proof),
+            Self::Conditional(proof) => Err(CompareExpectationError::NotClosed { premises: proof.premises().to_vec() }),
+            Self::Divergent(diff) => Err(CompareExpectationError::Divergent { first: diff.first().to_owned() }),
+            Self::Inconclusive(blocker) => Err(CompareExpectationError::Inconclusive(blocker.clone())),
+        }
+    }
+
+    pub fn require_under<'a>(&'a self, expected: &ComparisonContract) -> Result<EquivalenceRef<'a>, CompareExpectationError> {
+        match self {
+            Self::Equivalent(proof) => {
+                if proof.contract() == expected {
+                    Ok(EquivalenceRef::Closed(proof))
+                } else {
+                    Err(CompareExpectationError::ContractMismatch {
+                        expected: Box::new(expected.clone()),
+                        actual: Box::new(proof.contract().clone()),
+                    })
+                }
+            }
+            Self::Conditional(proof) => {
+                if proof.contract() == expected {
+                    Ok(EquivalenceRef::Conditional(proof))
+                } else {
+                    Err(CompareExpectationError::ContractMismatch {
+                        expected: Box::new(expected.clone()),
+                        actual: Box::new(proof.contract().clone()),
+                    })
+                }
+            }
+            Self::Divergent(diff) => Err(CompareExpectationError::Divergent { first: diff.first().to_owned() }),
+            Self::Inconclusive(blocker) => Err(CompareExpectationError::Inconclusive(blocker.clone())),
+        }
+    }
+}
+
+fn unwrap_sat_proof(proof: compare::Proof, premises: &mut std::collections::BTreeSet<PremiseId>) -> RelationalProofKind {
+    match proof {
+        compare::Proof::Conditional { premise, proof } => {
+            premises.insert(premise);
+            unwrap_sat_proof(*proof, premises)
+        }
+        compare::Proof::Complete => RelationalProofKind::Complete,
+        compare::Proof::Specialized { residual_blocks } => RelationalProofKind::Specialized { residual_blocks },
+        compare::Proof::Lockstep { headers, equalities } => RelationalProofKind::Lockstep { headers, equalities },
+        compare::Proof::PhasedLockstep { headers, strides, equalities } => {
+            RelationalProofKind::PhasedLockstep { headers, strides, equalities }
+        }
+    }
+}
+
+fn classify_blocker(kind: &'static str, reason: String) -> CompareBlocker {
+    match kind {
+        "open_cfg" => CompareBlocker::OpenControl(reason),
+        "budget" | "limits" | "timeout" => CompareBlocker::BudgetExceeded(reason),
+        "unsupported" => CompareBlocker::Unsupported(reason),
+        "replay" | "unreplayed" => CompareBlocker::Unreplayed(reason),
+        _ => CompareBlocker::Unknown { kind: kind.to_owned(), reason },
+    }
+}
+
+/// Execute a relational comparison and return a sealed [`RelationalVerdict`].
+pub fn compare_sealed<'a>(
+    left: ComparisonBody<'a, '_>,
+    right: ComparisonBody<'a, '_>,
+    c: &mut Contract<'a>,
+    limits: RamLimits,
+) -> Result<(RelationalVerdict, compare::CompareStats), String> {
+    let (verdict, stats) = compare_measured(left, right, c, limits)?;
+    let sealed = match verdict {
+        Verdict::Equivalent(proof) => {
+            let mut receipt_premises = std::collections::BTreeSet::new();
+            let kind = unwrap_sat_proof(proof, &mut receipt_premises);
+            let contract = ComparisonContract::from_sat_contract(c, receipt_premises);
+            let premises = contract.premises();
+            if premises.is_empty() {
+                RelationalVerdict::Equivalent(ClosedEquivalence::mint(contract, kind))
+            } else {
+                RelationalVerdict::Conditional(ConditionalEquivalence::mint(contract, premises, kind))
+            }
+        }
+        Verdict::Divergent(div) => {
+            let compare::Divergence { first, faults, replay } = *div;
+            RelationalVerdict::Divergent(ReplayedDifference {
+                first,
+                faults: faults.map(|f| f.map(|fault| format!("{fault:?}"))),
+                scope: "relational_replay",
+                binary_outputs: None,
+                spec_outputs: None,
+                replay: Some(Box::new(replay)),
+            })
+        }
+        Verdict::Unknown { kind, reason } => RelationalVerdict::Inconclusive(classify_blocker(kind, reason)),
+    };
+    Ok((sealed, stats))
+}
+
+/// Execute a pinned-RAM or axiom-backed comparison and return a sealed [`RelationalVerdict`].
+/// Callers must pass the exact [`ComparisonContract`] describing the pinned registers,
+/// RAM spans, MXCSR assumption, and any bound site axioms; the verifier checks that
+/// `site_axioms` matches the proved premise set before minting a token.
+pub fn compare_spec_sealed(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    contract: &SpecContract,
+    r_plan: Option<Arc<SiteAxiomPlan>>,
+    declared: ComparisonContract,
+    limits: ExactLimits,
+) -> Result<(RelationalVerdict, Vec<Value>), String> {
+    let mut bound = std::collections::BTreeSet::new();
+    let mut all_descs = Vec::new();
+    for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
+        let Some(plan) = plan else { continue };
+        authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))?;
+        describe_plan(plan, side, &mut all_descs)?;
+        bound.extend(plan.sites.values().map(|site| site.premise()));
+    }
+    if bound != declared.site_axioms {
+        return Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
+                kind: "premises".into(),
+                reason: "declared site axioms differ from authenticated call-site plan".into(),
+            }),
+            all_descs,
+        ));
+    }
+    match compare_with_axioms(
+        left.program().original().function(),
+        right.program().original().function(),
+        contract,
+        r_plan,
+        limits,
+    )? {
+        AxiomVerdict::ProvedConditional { certificate, premises } => {
+            if bound != premises {
+                return Ok((
+                    RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
+                        kind: "premises".into(),
+                        reason: "proof premises differ from bound calls".into(),
+                    }),
+                    all_descs,
+                ));
+            }
+            let declared_premises = declared.premises();
+            let kind = RelationalProofKind::AxiomCertificate(format!("{certificate:?}"));
+            let verdict = if declared_premises.is_empty() {
+                RelationalVerdict::Equivalent(ClosedEquivalence::mint(declared, kind))
+            } else {
+                RelationalVerdict::Conditional(ConditionalEquivalence::mint(declared, declared_premises, kind))
+            };
+            Ok((verdict, all_descs))
+        }
+        AxiomVerdict::ReplayedCounterexample(cex) => Ok((
+            RelationalVerdict::Divergent(ReplayedDifference {
+                first: "replayed_counterexample".into(),
+                faults: [None, None],
+                scope: "original_body_replay",
+                binary_outputs: Some(format!("{:?}", cex.binary_outputs)),
+                spec_outputs: Some(format!("{:?}", cex.spec_outputs)),
+                replay: None,
+            }),
+            all_descs,
+        )),
+        AxiomVerdict::AbstractCountermodel { reasons, dispatched_target, .. } => Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::AbstractCountermodel {
+                reasons: reasons.iter().map(|r| format!("{r:?}")).collect(),
+                dispatched_target: dispatched_target.map(|t| t.pc),
+            }),
+            all_descs,
+        )),
+    }
+}
+
 /// Derived before rendering. Detached JSON is never an input to comparison.
 pub struct PropertySummary {
     outcome: Outcome,
@@ -472,5 +924,30 @@ mod tests {
             assert!(check(&forged).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn sealed_contract_checks_closed_vs_conditional_and_exact_equality() {
+        let regs = std::collections::BTreeSet::from([arch_common::registers::x86::RSP]);
+        let closed_c = ComparisonContract::closed(regs.clone());
+        assert!(closed_c.is_closed());
+        let closed_tok = ClosedEquivalence::mint(closed_c.clone(), RelationalProofKind::Complete);
+        let closed_v = RelationalVerdict::Equivalent(closed_tok);
+        assert!(closed_v.require_closed().is_ok());
+        assert!(closed_v.require_under(&closed_c).is_ok());
+
+        let mut mxcsr_c = closed_c.clone();
+        mxcsr_c.assume_default_mxcsr = true;
+        assert!(!mxcsr_c.is_closed());
+        assert_eq!(closed_v.require_under(&mxcsr_c).unwrap_err(), CompareExpectationError::ContractMismatch {
+            expected: Box::new(mxcsr_c.clone()),
+            actual: Box::new(closed_c.clone()),
+        });
+
+        let cond_tok = ConditionalEquivalence::mint(mxcsr_c.clone(), mxcsr_c.premises(), RelationalProofKind::Complete);
+        let cond_v = RelationalVerdict::Conditional(cond_tok);
+        assert!(matches!(cond_v.require_closed(), Err(CompareExpectationError::NotClosed { .. })));
+        assert!(cond_v.require_under(&mxcsr_c).is_ok());
+        assert!(matches!(cond_v.require_under(&closed_c), Err(CompareExpectationError::ContractMismatch { .. })));
     }
 }

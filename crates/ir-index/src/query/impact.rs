@@ -80,6 +80,22 @@ struct NewCall {
     indexed: bool,
 }
 
+/// Typed summary of one function entry carried by [`PatchImpact`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ImpactFunction<'a> {
+    pub entry: Pc,
+    pub name: &'a str,
+}
+
+/// Typed summary of one conservative widening reason on [`PatchImpact`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImpactWidening<'a> {
+    pub reason: &'static str,
+    pub all_components: bool,
+    pub functions: Vec<ImpactFunction<'a>>,
+    pub edit_addrs: Vec<u64>,
+}
+
 /// Components are ordered by their first entry, members by (context, PC).
 /// An affected component need not itself have changed: its live types may
 /// be needed by a caller being reanalyzed.
@@ -621,7 +637,15 @@ impl Index {
                     seeds.widen("shared_callee_specialization_demand").functions
                         .extend(pending[end..].iter().map(|&j| identity(&self.functions[j])));
                 }
+                let after_parents = pending.len();
                 expand(&mut pending, up..end, &evidence);
+                if up < down && after_parents < pending.len() {
+                    // Evidence-only dependents of forward-wave callees are also
+                    // outside the direct reverse edit cone; record them so
+                    // `exact_under_index` stays consistent with the cone.
+                    seeds.widen("shared_callee_specialization_demand").functions
+                        .extend(pending[after_parents..].iter().map(|&j| identity(&self.functions[j])));
+                }
                 up = end;
                 if up < pending.len() { continue; }
                 // Reach every live scheme before looking for outside callers:
@@ -720,6 +744,45 @@ struct MemberCursor {
 }
 
 impl PatchImpact<'_> {
+    /// Scope label describing which edges were available during impact analysis.
+    pub fn scope(&self) -> &'static str { self.scope }
+
+    /// Completeness label (`"exact_under_index"` or `"conservatively_widened"`).
+    pub fn completeness(&self) -> &'static str { self.completeness }
+
+    /// True when no widening reason was recorded under the index and probe.
+    pub fn is_exact_under_index(&self) -> bool { self.conservative_widening.is_empty() }
+
+    /// Typed conservative widening reasons (empty iff [`Self::is_exact_under_index`]).
+    pub fn widening(&self) -> Vec<ImpactWidening<'_>> {
+        self.conservative_widening.iter().map(|w| ImpactWidening {
+            reason: w.reason,
+            all_components: w.all_components,
+            functions: w.functions.iter().map(|f| ImpactFunction { entry: f.entry, name: f.name }).collect(),
+            edit_addrs: w.edit_addrs.iter().copied().collect(),
+        }).collect()
+    }
+
+    pub fn directly_patched_count(&self) -> usize { self.directly_patched_functions.len() }
+    pub fn data_readers_count(&self) -> usize { self.data_reader_functions.len() }
+    pub fn evidence_dependents_count(&self) -> usize { self.evidence_dependents.len() }
+    pub fn transitive_callers_count(&self) -> usize { self.transitive_callers.len() }
+    pub fn added_calls_count(&self) -> usize { self.added_calls.len() }
+
+    pub fn reuse_cone_sccs(&self) -> Vec<Vec<ImpactFunction<'_>>> {
+        self.reuse_cone_sccs.iter()
+            .map(|group| group.iter().map(|f| ImpactFunction { entry: f.entry, name: f.name }).collect())
+            .collect()
+    }
+
+    pub fn unaffected_components(&self) -> Vec<Vec<ImpactFunction<'_>>> {
+        self.unaffected_components.iter()
+            .map(|group| group.iter().map(|f| ImpactFunction { entry: f.entry, name: f.name }).collect())
+            .collect()
+    }
+
+    pub fn recommended_commands(&self) -> &[String] { &self.recommended_commands }
+
     /// Page rows, or with `(member_offset, member_limit)` page the nested
     /// lists of one row at `offset`. Return the emitted count, whether this
     /// is a single row that can be paged by member, and the borrowed page.
@@ -1154,6 +1217,28 @@ mod tests {
         let gap = &report.conservative_widening[0];
         assert_eq!(gap.reason, "shared_callee_specialization_demand");
         assert_eq!(gap.functions.iter().map(|f| f.entry.1).collect::<Vec<_>>(), [30, 70]);
+        Ok(())
+    }
+
+    #[test]
+    fn forward_wave_evidence_only_dependent_records_widening() -> Result<(), String> {
+        let entries = [10, 20, 30, 40];
+        let mut functions = entries.map(row);
+        // 10 calls 20; 30 depends only via evidence on 20 (no caller edge from 30 -> 20).
+        functions[0].edit_call_facts().direct.push((0, Pc(0, 20), None));
+        functions[2].edit_local().delegated_accesses.push(DelegatedAccess {
+            callee: Pc(0, 20), leaf: Pc(0, 20), tail: Vec::new(), block: 0, leaf_site: (0, 0), leaf_source: None, leaf_field: None,
+            access: Access { base: 500, width: 8, address_bits: 64, ..Default::default() },
+        });
+        let index = Index { functions: functions.into(), ..Default::default() };
+        let scopes = entries.map(|at| (Pc(0, at), at, at + 1));
+        let report = unchanged_calls(&index, &[(10, 11, true)], &scopes)?;
+        assert!(!report.is_exact_under_index());
+        let reasons = report.widening();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].reason, "shared_callee_specialization_demand");
+        assert_eq!(reasons[0].functions.iter().map(|f| f.entry.1).collect::<Vec<_>>(), [30]);
+        assert_eq!(report.unaffected_components().iter().flatten().map(|f| f.entry.1).collect::<Vec<_>>(), [40]);
         Ok(())
     }
 

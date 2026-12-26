@@ -1028,6 +1028,7 @@ dependencies = [
  "ir-report",
  "ir-runtime",
  "ir-sat",
+ "ir-sdk",
  "ir-workbench",
  "object 0.41.0",
  "sat-testkit",
@@ -1224,6 +1225,34 @@ dependencies = [
  "sat-smt",
  "sat-testkit",
  "sat-types",
+]
+
+[[package]]
+name = "ir-sdk"
+version = "0.1.0"
+dependencies = [
+ "arch-common",
+ "arch-gba",
+ "arch-mips",
+ "arch-x86",
+ "emerald-save",
+ "gba-image",
+ "gba-replay",
+ "ir-analysis",
+ "ir-core",
+ "ir-cranelift",
+ "ir-eval",
+ "ir-image",
+ "ir-index",
+ "ir-lean",
+ "ir-passes",
+ "ir-protocol",
+ "ir-report",
+ "ir-runtime",
+ "ir-sat",
+ "ir-workbench",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

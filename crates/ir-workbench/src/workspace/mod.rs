@@ -12,7 +12,7 @@ use crate::claim::{PreparationError, receipts::Session};
 use ir_analysis::project::{Project, ReceiptAccess};
 use ir_image::AdmittedImage;
 use ir_index::{WorkspaceSession, overlay::Overlay};
-use std::{borrow::Borrow, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use std::{borrow::Borrow, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability { QueryOnly, Presentation, ImageAnalysis, Proof, LiveRuntime, WritableOverlay }
@@ -189,7 +189,7 @@ pub struct WorkspaceGeneration<I = AdmittedImage> {
     id: GenerationId,
     capabilities: Capabilities,
     image: Option<I>,
-    source: Option<Vec<u8>>,
+    source: Option<Arc<[u8]>>,
     project: Option<Project>,
 }
 
@@ -203,6 +203,14 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
     /// All file selection and receipt admission finish before the callback.
     /// Neither session can escape its backing storage or outlive this opening.
     pub fn open<R>(image: Option<I>, source: Option<Vec<u8>>, options: OpenOptions<'_>,
+        use_generation: impl FnOnce(&Self, Sessions<'_>) -> R,
+    ) -> Result<R, PreparationError> {
+        Self::open_shared(image, source.map(Arc::from), options, use_generation)
+    }
+
+    /// Zero-copy counterpart to [`Self::open`] for callers that already own
+    /// shared source bytes in an `Arc<[u8]>`.
+    pub fn open_shared<R>(image: Option<I>, source: Option<Arc<[u8]>>, options: OpenOptions<'_>,
         use_generation: impl FnOnce(&Self, Sessions<'_>) -> R,
     ) -> Result<R, PreparationError> {
         use Capability::*;

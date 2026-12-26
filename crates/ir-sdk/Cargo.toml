@@ -1,0 +1,41 @@
+[package]
+name = "ir-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Typed primary Rust API for custom_ir analysis, verification, patching, and live sessions."
+
+[features]
+default = ["live", "lean", "gba-replay"]
+live = []
+lean = ["dep:ir-lean"]
+gba-replay = ["dep:gba-replay", "dep:emerald-save"]
+cranelift = ["dep:ir-cranelift"]
+
+[dependencies]
+arch-common = { path = "../lifters/arch-common" }
+arch-gba = { path = "../lifters/arch-gba" }
+arch-mips = { path = "../lifters/arch-mips" }
+arch-x86 = { path = "../lifters/arch-x86" }
+emerald-save = { path = "../emerald-save", optional = true }
+gba-image = { path = "../gba-image" }
+gba-replay = { path = "../gba-replay", optional = true }
+ir-analysis = { path = "../ir-analysis" }
+ir-core = { path = "../ir-core" }
+ir-cranelift = { path = "../ir-cranelift", optional = true }
+ir-eval = { path = "../ir-eval" }
+ir-image = { path = "../ir-image" }
+ir-index = { path = "../ir-index" }
+ir-lean = { path = "../ir-lean", optional = true }
+ir-passes = { path = "../ir-passes" }
+ir-protocol = { path = "../ir-protocol" }
+ir-report = { path = "../ir-report" }
+ir-runtime = { path = "../ir-runtime" }
+ir-sat = { path = "../ir-sat" }
+ir-workbench = { path = "../ir-workbench" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
