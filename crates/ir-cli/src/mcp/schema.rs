@@ -809,10 +809,10 @@ pub(super) fn patch_inspect(name: &str) -> Value {
 }
 
 pub(super) fn patch_impact(name: &str) -> Value {
-    tool(name, "Revision impact. Oversize replies page the largest section. Follow next_member_offset at the same offset before next_offset.",
+    tool(name, "Impact pages default to largest section. Join chunk strings via next_chunk_offset; parse page, follow next_member_offset then next_offset.",
         json!({"revision_id": string(), "section": string(), "offset":{"type":"integer","minimum":0},
             "limit":count(super::patch::MAX_IMPACT_ROWS), "member_offset":{"type":"integer","minimum":0},
-            "member_limit":count(super::patch::MAX_IMPACT_ROWS)}), &["revision_id"])
+            "member_limit":count(super::patch::MAX_IMPACT_ROWS), "chunk_offset":{"type":"integer","minimum":0}}), &["revision_id"])
 }
 
 pub(super) fn patch_drop(name: &str) -> Value {

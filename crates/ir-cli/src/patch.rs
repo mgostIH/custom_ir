@@ -438,8 +438,13 @@ pub(crate) fn impact<'a>(
     }).collect();
     let mut budget = 32_768;
     let mut discover = |pc| patched_calls(effective, pc, index.header.semantic_contract.assumptions, &mut budget);
+    // ELF root metadata is protected from patching. The loader gate is
+    // stable; the indexer's all-row eligibility tests are not. Treat every
+    // potentially exhaustive load as such even for a restricted base index.
+    let loader_root = |pc: Pc| matches!(base.bytes(), ImageBytes::Elf(elf) if crate::inspect::executable::elf_start(elf, pc.into()));
     let probe = (!edits.is_empty()).then(|| ImpactProbe {
         admission: probe_admission(base, index),
+        loader_root: matches!(base.bytes(), ImageBytes::Elf(elf) if elf.entry_coverage).then_some(&loader_root),
         initial_bytes: [base, effective].map(|image: &AdmittedImage| image.mapped_spans(ir_image::SpanScope::InitialMapped)
             .into_iter().map(|s| (s.start, s.bytes)).collect()),
         discover: &mut discover,

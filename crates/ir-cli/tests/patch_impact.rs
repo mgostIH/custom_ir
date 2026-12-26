@@ -435,9 +435,15 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
     }
 }
 
-fn private_callee(initial: &str) -> Fixture {
+fn private_callee(initial: &str, bypass: u8) -> Fixture {
     Fixture::assemble(true, false, &format!(r#"
 .text
+begin gate_reader
+    cmpb $0,bypass(%rip)
+    jne 1f
+    mfence
+1:  finish
+end gate_reader
 begin unrelated_argument
     mov $0,%edi
     jmp middle
@@ -458,12 +464,47 @@ end supply
 unread:
     .quad {initial}
     .fill 8,1,0xa5
+bypass:
+    .byte {bypass}
 "#))
 }
 
 #[test]
+fn bypassing_or_enabling_an_unrelated_fence_changes_catalog_eligibility() {
+    for old in [0u8, 1] {
+        let f = private_callee("0", old);
+        let base = f.base();
+        let helper = row(&base, "supply").joined().calls[0].target;
+        let check = |index: &Index, bypass: bool| {
+            let gate = row(index, "gate_reader");
+            let effects = &gate.machine().effects;
+            assert_eq!(effects.arch_host_observer || effects.host_observer, !bypass);
+            assert!(gate.joined().calls.is_empty());
+            let callee = index.functions.iter().find(|r| r.entry == helper).expect("private helper").joined();
+            assert_eq!(callee.entry_coverage, bypass.then_some(EntryCoverage::Internal));
+            assert_eq!(callee.caller_ranges.as_ref().expect("direct caller").callers_closed, bypass);
+            if !bypass {
+                assert!(index.functions.iter().all(|r| r.joined().entry_coverage.is_none() && r.joined().entry_witness.is_none()));
+            }
+        };
+        check(&base, old != 0);
+        f.change(f.addrs["bypass"], &[old], &[1 - old]);
+        let report = f.impact();
+        assert_eq!(names(&report["data_reader_functions"]), BTreeSet::from(["gate_reader"]));
+        assert_eq!(report["directly_patched_functions"], json!([]));
+        assert_eq!(report["added_calls"], json!([]));
+        let gaps = report["conservative_widening"].as_array().expect("gaps");
+        assert!(!gaps.iter().any(|g| g["reason"] == "patched_entry_pointer"));
+        assert_global(&report, "entry_catalog_eligibility_unverified");
+        let gap = gaps.iter().find(|g| g["reason"] == "entry_catalog_eligibility_unverified").expect("catalog");
+        assert!(gap["functions"].as_array().expect("candidates").iter().any(|r| r["entry"] == json!(helper)));
+        check(&f.reanalyze(), old == 0);
+    }
+}
+
+#[test]
 fn a_non_word_immediate_can_change_the_same_catalog_via_caller_literals() {
-    let f = private_callee("0");
+    let f = private_callee("0", 1);
     let base = f.base();
     let helper = row(&base, "supply").joined().calls[0].target;
     let coverage = |index: &Index| index.functions.iter().find(|r| r.entry == helper).expect("helper").joined().entry_coverage;
@@ -472,7 +513,7 @@ fn a_non_word_immediate_can_change_the_same_catalog_via_caller_literals() {
     // The callee address is still a non-control literal in this body.
     f.change(f.addrs["unrelated_argument"] + 1, &[0; 4], &helper.1.to_le_bytes()[..4]);
     let report = f.impact();
-    assert_global(&report, "unbounded_entry_projection");
+    assert_global(&report, "entry_catalog_eligibility_unverified");
     assert!(!report["conservative_widening"].as_array().expect("gaps").iter().any(|g| g["reason"] == "patched_entry_pointer"));
     assert_eq!(coverage(&f.reanalyze()), Some(EntryCoverage::AddressTaken));
 }
@@ -480,7 +521,7 @@ fn a_non_word_immediate_can_change_the_same_catalog_via_caller_literals() {
 #[test]
 fn unread_unaligned_word_opens_and_reseals_a_private_tail_callee() {
     for remove in [false, true] {
-        let f = private_callee(if remove { ".Lprivate" } else { "0" });
+        let f = private_callee(if remove { ".Lprivate" } else { "0" }, 1);
         let base = f.base();
         let helper = row(&base, "supply").joined().calls[0].target;
         let coverage = |index: &Index, exposed| {
@@ -770,7 +811,7 @@ fn incomplete_index_evidence_is_never_an_unaffected_row() {
     assert_global(&base_only, "revision_probe_unavailable");
     // All fixture bodies are leaves. With that independent control-flow
     // fact the uncertainty in a read need only cover the relevant root.
-    let probe = ir_index::ImpactProbe { admission: Ok(()), initial_bytes: Default::default(), discover: &mut |_| Ok(Vec::new()) };
+    let probe = ir_index::ImpactProbe { admission: Ok(()), loader_root: None, initial_bytes: Default::default(), discover: &mut |_| Ok(Vec::new()) };
     let report = serde_json::to_value(index.patch_impact_with_probe(&edits, &[], &[], Some(probe)).expect("data edit")).expect("impact JSON");
     for row in &index.functions[..index.functions.len() - 1] {
         assert_wide(&report, &row.name);
@@ -968,6 +1009,52 @@ fn nested_pages_reassemble_a_single_oversized_scc_and_widening_row() {
 }
 
 #[test]
+fn a_five_mib_member_reassembles_from_utf8_safe_byte_cursors() {
+    let f = Fixture::new(false);
+    let mut index = f.base();
+    let bytes = 5 << 20;
+    let name = format!("{}é", "界".repeat(bytes / 3));
+    assert_eq!(name.len(), bytes);
+    index.functions[0].edit_identity().name = name;
+    index.write(fs::File::create(&f.index).expect("archive")).expect("write fixture");
+    let full = f.impact();
+    let section = "unaffected_components";
+    let expected = &full[section][0][0];
+    assert_eq!(expected["name"].as_str().expect("name").len(), bytes);
+    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
+    let mut args = json!({"revision_id":"base","section":section,"offset":0,"limit":1,"member_limit":1});
+    let mut page = String::new();
+    loop {
+        let envelope = mcp.tool("patch_impact", args.clone(), false);
+        assert_eq!(envelope["truncated"], false);
+        let chunk: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete chunk JSON");
+        let part = chunk["chunk"].as_str().expect("chunk");
+        assert!(!part.is_empty());
+        assert_eq!(chunk["chunk_offset"], page.len());
+        page.push_str(part);
+        if chunk["next_chunk_offset"].is_null() {
+            assert_eq!(chunk["chunk_total"], page.len());
+            break;
+        }
+        assert_eq!(chunk["next_chunk_offset"], page.len());
+        assert!(part.ends_with('界'), "cut must retain the complete UTF-8 scalar");
+        args["chunk_offset"] = json!(page.len());
+    }
+    assert!(args.get("chunk_offset").is_some());
+    for bad in [page.find('界').expect("multibyte name") + 1, page.len(), page.len() + 1] {
+        args["chunk_offset"] = json!(bad);
+        assert!(helpers::output(&mcp.tool("patch_impact", args.clone(), true)).contains("chunk_offset"));
+    }
+    let rebuilt: Value = serde_json::from_str(&page).expect("reassembled member page");
+    assert_eq!(rebuilt["section"], section);
+    assert_eq!(rebuilt["next_offset"], 1);
+    assert_eq!(rebuilt["member_total"], 1);
+    assert!(rebuilt["next_member_offset"].is_null());
+    assert!(&rebuilt["items"][0][0] == expected, "member differs from CLI");
+    mcp.finish();
+}
+
+#[test]
 fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
     let f = Fixture::new(true);
     let mut args = f.args();
@@ -1001,7 +1088,8 @@ fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
     assert_eq!(tool["inputSchema"], json!({"type":"object", "properties":{
         "revision_id":{"type":"string"}, "section":{"type":"string"}, "offset":{"type":"integer","minimum":0},
         "limit":{"type":"integer","minimum":1,"maximum":4096},
-        "member_offset":{"type":"integer","minimum":0},"member_limit":{"type":"integer","minimum":1,"maximum":4096}
+        "member_offset":{"type":"integer","minimum":0},"member_limit":{"type":"integer","minimum":1,"maximum":4096},
+        "chunk_offset":{"type":"integer","minimum":0}
     }, "required":["revision_id"], "additionalProperties":false}));
     eprintln!("tools/list ELF + index + live = {} B; patch_impact increment = {} B", result.to_string().len(), tool.to_string().len() + 1);
     assert_tool_bytes(&mcp.tool("patch_impact", json!({"revision_id":"base"}), false), &f.json(None));
@@ -1009,7 +1097,8 @@ fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
         json!({"revision_id":"base","limit":0}), json!({"revision_id":"base","limit":4097}),
         json!({"revision_id":"base","offset":-1}), json!({"revision_id":"base","section":null}),
         json!({"revision_id":"base","member_offset":-1}), json!({"revision_id":"base","member_limit":0}),
-        json!({"revision_id":"base","member_offset":null}), json!({"revision_id":"base","member_limit":4097})] {
+        json!({"revision_id":"base","member_offset":null}), json!({"revision_id":"base","member_limit":4097}),
+        json!({"revision_id":"base","chunk_offset":null}), json!({"revision_id":"base","chunk_offset":-1})] {
         assert_eq!(mcp.tool_raw("patch_impact", invalid)["error"]["code"], -32602);
     }
     assert!(helpers::output(&mcp.tool("patch_impact", json!({"revision_id":"aaaaaaaa"}), true)).contains("revision"));

@@ -609,6 +609,55 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
 
 pub(super) const MAX_IMPACT_ROWS: usize = 4096;
 
+// Byte cursors address the encoded single-member page, not an individual
+// name or witness. Only the requested suffix window is buffered.
+struct SkipBytes<'a> {
+    remaining: usize,
+    out: &'a mut super::Bounded,
+}
+
+impl Write for SkipBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let skip = bytes.len().min(self.remaining);
+        self.remaining -= skip;
+        self.out.extend(&bytes[skip..]);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    struct Chunk<'a> {
+        chunk_offset: usize,
+        chunk_total: usize,
+        next_chunk_offset: Option<usize>,
+        chunk: &'a str,
+    }
+    let cap = out.cap;
+    let page = std::mem::replace(out, super::Bounded::new(cap));
+    // Bounded::text removes a partial last scalar. An invalid first byte
+    // means the caller supplied a cursor inside a UTF-8 scalar.
+    let mut chunk = page.text();
+    if chunk.is_empty() { return Err("chunk_offset must be a UTF-8 boundary within the member page".into()); }
+    let total = offset + page.original_bytes;
+    loop {
+        let next = offset + chunk.len();
+        let reply = Chunk {
+            chunk_offset: offset, chunk_total: total, next_chunk_offset: (next < total).then_some(next), chunk,
+        };
+        serde_json::to_writer(&mut *out, &reply).map_err(|e| e.to_string())?;
+        if out.original_bytes <= out.cap { return Ok(()); }
+        // Account for escaping the page JSON inside the chunk envelope.
+        let end = chunk.ceil_char_boundary(chunk.len() / 2);
+        if end == 0 || end == chunk.len() { return Err("--max-output-bytes too small for a patch impact chunk".into()); }
+        chunk = &chunk[..end];
+        out.bytes.clear();
+        out.original_bytes = 0;
+    }
+}
+
 pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -624,11 +673,14 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
         member_offset: Option<usize>,
         #[serde(default, deserialize_with = "super::present_number")]
         member_limit: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        chunk_offset: Option<usize>,
     }
-    let Args { revision_id, section, offset, limit, member_offset, member_limit } = parse(arguments)?;
+    let Args { revision_id, section, offset, limit, member_offset, member_limit, chunk_offset } = parse(arguments)?;
     let mut members = (member_offset.is_some() || member_limit.is_some())
         .then_some((member_offset.unwrap_or_default(), member_limit.unwrap_or(MAX_IMPACT_ROWS)));
     let paged = section.is_some() || offset.is_some() || limit.is_some() || members.is_some();
+    let offset = offset.unwrap_or_default();
     for (name, value) in [("limit", limit), ("member_limit", member_limit)] {
         if value.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
             return Err(invalid(format!("patch_impact {name} must be 1..={MAX_IMPACT_ROWS}")));
@@ -642,6 +694,11 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
         let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
         active.with_bound_session(|session| {
             let report = crate::patch::impact(base, image, patches, session.report_snapshot()?)?;
+            if let Some(at) = chunk_offset {
+                let mut sink = SkipBytes { remaining: at, out: &mut context.out };
+                report.write_page(section.as_deref(), offset, 1, Some((member_offset.unwrap_or_default(), 1)), &mut sink)?;
+                return impact_chunk(&mut context.out, at);
+            }
             if !paged {
                 report.write_json(&mut context.out)?;
                 if context.out.original_bytes <= context.cap { return Ok(()); }
@@ -651,7 +708,7 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
             let mut rows = limit.unwrap_or(128);
             loop {
                 context.out = super::Bounded::new(context.cap);
-                let count = report.write_page(section.as_deref(), offset.unwrap_or_default(), rows, members, &mut context.out)?;
+                let count = report.write_page(section.as_deref(), offset, rows, members, &mut context.out)?;
                 if context.out.original_bytes <= context.cap { return Ok(()); }
                 if count > 1 {
                     if let Some((_, size)) = &mut members { *size = count / 2; }
@@ -659,7 +716,7 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
                 } else if count == 1 && members.is_none() {
                     members = Some((0, MAX_IMPACT_ROWS));
                 } else {
-                    return Err("patch impact member exceeds --max-output-bytes; increase the cap or use the CLI".into());
+                    return impact_chunk(&mut context.out, 0);
                 }
             }
         })?

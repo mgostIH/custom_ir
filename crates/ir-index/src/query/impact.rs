@@ -24,6 +24,9 @@ const STRIDED_WORK: usize = 1 << 20;
 /// capable of installing a new dispatch table). Failure is not an empty set.
 pub struct ImpactProbe<'a> {
     pub admission: Result<(), &'static str>,
+    /// Guaranteed loader roots, independent of published entry witnesses.
+    /// None certifies the loader cannot grant exhaustive entry coverage.
+    pub loader_root: Option<&'a dyn Fn(Pc) -> bool>,
     /// Base and revised initial mappings, including writable bytes. The
     /// catalog's address-escape scan is independent of observed reads.
     pub initial_bytes: [Vec<(u64, &'a [u8])>; 2],
@@ -467,7 +470,19 @@ impl Index {
             if edits.iter().any(|e| e.2) { seeds.code(self, edits, scopes, &rows); }
             let mut work = STRIDED_WORK;
             seeds.data(self, edits, &mut work);
-            for row in &self.functions { seeds.check_summary(row); }
+            // numeric::join requires more rows than loader roots. If any
+            // non-root is possible, an edit can *enable* the entire catalog
+            // as well as invalidate it: discovery, fitted facts, observers,
+            // foreign windows and folded literals are not replayed here.
+            // No published witnesses is not a certificate of ineligibility.
+            let loader_root = probe.as_ref().and_then(|p| p.loader_root);
+            for row in &self.functions {
+                seeds.check_summary(row);
+                if loader_root.is_some_and(|root| !root(row.entry))
+                    || matches!(row.joined().entry_coverage, Some(crate::EntryCoverage::Internal | crate::EntryCoverage::AddressTaken)) {
+                    seeds.uncertified("entry_catalog_eligibility_unverified", row);
+                }
+            }
             for &addr in initial_only { seeds.unbounded("non_immutable_edit", addr); }
             if let Err(reason) = probe.as_ref().map_or(Err("revision_probe_unavailable"), |p| p.admission) {
                 seeds.widen(reason).all_components = true;
@@ -485,16 +500,6 @@ impl Index {
         }
         let observed = !edits.is_empty() && probe.is_some();
         if !edits.is_empty() && let Some(probe) = probe {
-            // whole::build also checks foreign instruction windows and
-            // folded data literals. V34 has no per-body escape provenance
-            // to subtract or replace when a contributing body can change.
-            if !seeds.direct.is_empty() || !seeds.readers.is_empty() || !seeds.widening.is_empty() {
-                for row in &self.functions {
-                    if matches!(row.joined().entry_coverage, Some(crate::EntryCoverage::Internal | crate::EntryCoverage::AddressTaken)) {
-                        seeds.uncertified("unbounded_entry_projection", row);
-                    }
-                }
-            }
             for spans in probe.initial_bytes {
                 seeds.entry_pointers(self, edits, &rows, &ReadOnlyImage::from_owned(spans)?)?;
             }
@@ -521,6 +526,9 @@ impl Index {
                                 edges[i].push(j);
                             } else {
                                 seeds.uncertified("unindexed_call_target", row);
+                                if probe.loader_root.is_some_and(|root| !root(target)) {
+                                    seeds.uncertified("entry_catalog_eligibility_unverified", row);
+                                }
                             }
                             if !primary { seeds.uncertified("unattributed_transfer_change", row); }
                             added_calls.insert(NewCall { caller, target, indexed: indexed.is_some() });
@@ -848,7 +856,7 @@ mod tests {
     // These synthetic fixtures specify the entire revision's call graph.
     fn unchanged_calls<'a>(index: &'a Index, edits: &[Edit], scopes: &[Scope]) -> Result<PatchImpact<'a>, String> {
         index.patch_impact_with_probe(edits, scopes, &[], Some(ImpactProbe {
-            admission: Ok(()), initial_bytes: Default::default(),
+            admission: Ok(()), loader_root: None, initial_bytes: Default::default(),
             discover: &mut |pc| Ok(calls(index.functions.iter().find(|r| r.entry == pc).expect("fixture root")).collect()),
         }))
     }
@@ -871,7 +879,7 @@ mod tests {
                 for gap in [0, 1] {
                     let mut images: [Vec<(u64, &[u8])>; 2] = Default::default();
                     images[usize::from(!old)] = vec![(7, &word[..1]), (8, &word[1..2]), (9 + gap, &word[2..])];
-                    let probe = ImpactProbe { admission: Ok(()), initial_bytes: images, discover: &mut |_| Ok(vec![]) };
+                    let probe = ImpactProbe { admission: Ok(()), loader_root: None, initial_bytes: images, discover: &mut |_| Ok(vec![]) };
                     // One edit overlaps the unaligned word; the adjacent
                     // byte at 6 must not claim the same exposure.
                     let report = index.patch_impact_with_probe(&[(6, 7, false), (8, 9, false)], &[], &[], Some(probe))?;
