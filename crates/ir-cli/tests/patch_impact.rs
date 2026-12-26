@@ -218,6 +218,15 @@ fn assert_wide(report: &Value, reason: &str) {
     assert!(report["conservative_widening"].as_array().expect("widening").iter().any(|r| r["reason"] == reason), "missing {reason}: {report}");
 }
 
+fn assert_shared_demand(report: &Value, siblings: &[&str]) {
+    let reason = "shared_callee_specialization_demand";
+    assert_wide(report, reason);
+    let gap = report["conservative_widening"].as_array().expect("gaps").iter()
+        .find(|w| w["reason"] == reason).expect("shared demand");
+    assert_eq!(gap["all_components"], false);
+    assert_eq!(names(&gap["functions"]), siblings.iter().copied().collect(), "{report}");
+}
+
 fn row<'a>(index: &'a Index, name: &str) -> &'a PublishedSummary {
     index.functions.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("missing {name}"))
 }
@@ -474,7 +483,7 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
         let json = f.json(None);
         assert_eq!(json, f.json(Some(&cache)));
         let report: Value = serde_json::from_str(&json).expect("impact JSON");
-        assert_eq!(report["completeness"], "exact_under_index", "{report}");
+        assert_shared_demand(&report, &["shared"]);
         assert_eq!(report["directly_patched_functions"], json!([]));
         assert_eq!(names(&report["data_reader_functions"]), BTreeSet::from(["reader", "actual_reader"]));
         let reader = report["data_reader_functions"].as_array().expect("readers").iter().find(|r| r["name"] == "reader").expect("base reader");
@@ -482,8 +491,8 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
             && w["object"]["name"] == "table" && w["source_pc"][1] == f.addrs["reader"]), "{reader}");
         assert_eq!(names(&report["transitive_callers"]), BTreeSet::from(["_start", "middle"]));
         assert_eq!(names(&report["evidence_dependents"]), BTreeSet::from(["_start", "middle"]));
-        assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["_start", "middle", "reader", "actual_reader", "sibling"]));
-        assert_eq!(components(&report["unaffected_components"]), BTreeSet::from(["independent", "shared", "target", "leaf", "mutable_reader"]));
+        assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["_start", "middle", "reader", "actual_reader", "sibling", "shared"]));
+        assert_eq!(components(&report["unaffected_components"]), BTreeSet::from(["independent", "target", "leaf", "mutable_reader"]));
         let text = cli_output(&f.args());
         assert!(text.contains("in table (") && text.contains("compare --base-vs-patch") && text.contains("unaffected_components"), "{text}");
         assert_eq!(text.contains("--reuse-index"), reusable);
@@ -754,15 +763,80 @@ end replacement_target
 }
 
 #[test]
-fn code_edit_reanalyzes_ancestors_and_their_callees_but_not_sibling_callers() {
+fn changing_one_range_request_respecializes_an_unmodified_sibling() {
+    for reusable in [false, true] {
+        let f = Fixture::assemble(reusable, false, r#"
+.text
+.irp mask,1,3,7,15,31
+begin mask_\mask
+    and $\mask,%edi
+after_mask_\mask:
+    jmp gate
+end mask_\mask
+.endr
+begin gate
+    test $32,%edi
+    jnz .Lslow
+    jmp .
+.Lslow:
+    mfence
+    jmp .
+end gate
+"#);
+        let effects = |index: &Index| {
+            let e = &row(index, "mask_31").machine().effects;
+            (e.range_specialized, e.barrier)
+        };
+        // Five distinct ranges compete for four slots. Coalescing 0..1
+        // with 0..3 frees the last slot for 0..31, excluding the fence.
+        assert_eq!(effects(&f.base()), (false, true));
+        f.change(f.addrs["after_mask_1"] - 1, &[1], &[3]);
+        let report = f.impact();
+        assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["mask_1"]));
+        assert_eq!(report["added_calls"], json!([]));
+        assert_eq!(report["transitive_callers"], json!([]));
+        assert_eq!(report["evidence_dependents"], json!([]));
+        assert_shared_demand(&report, &["mask_3", "mask_7", "mask_15", "mask_31"]);
+        assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["gate", "mask_1", "mask_3", "mask_7", "mask_15", "mask_31"]));
+        let outside = components(&report["unaffected_components"]);
+        assert!(!outside.contains("mask_31") && outside.contains("independent") && outside.contains("mutable_reader"));
+        if reusable { assert_eq!(effects(&f.reanalyze()), (true, false)); }
+    }
+}
+
+#[test]
+fn isolated_data_and_leaf_edits_need_no_demand_widening() {
+    let f = Fixture::assemble(false, false, r#"
+.text
+begin isolated_reader
+    movzbl isolated_byte(%rip),%eax
+    finish
+end isolated_reader
+.section .rodata
+isolated_byte:
+    .byte 42
+"#);
+    f.change(f.addrs["isolated_byte"], &[42], &[43]);
+    let data = f.impact();
+    assert_eq!(data["completeness"], "exact_under_index", "{data}");
+    assert_eq!(components(&data["reuse_cone_sccs"]), BTreeSet::from(["isolated_reader"]));
+    f.change(f.addrs["leaf"] + 1, &[14], &[15]);
+    let both = f.impact();
+    assert_eq!(both["completeness"], "exact_under_index", "{both}");
+    assert_eq!(components(&both["reuse_cone_sccs"]), BTreeSet::from(["isolated_reader", "leaf", "target"]));
+    assert!(components(&both["unaffected_components"]).contains("shared"));
+}
+
+#[test]
+fn code_edit_reanalyzes_ancestors_and_widens_to_sibling_callers_only_in_the_cone() {
     let f = Fixture::new(true);
     f.change(f.addrs["replacement_site"] + 1, &[27], &[28]);
     let report = f.impact();
-    assert_eq!(report["completeness"], "exact_under_index", "{report}");
+    assert_shared_demand(&report, &["shared"]);
     assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["reader"]));
     assert_eq!(names(&report["transitive_callers"]), BTreeSet::from(["middle", "_start"]));
-    assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["reader", "middle", "_start", "sibling"]));
-    assert!(components(&report["unaffected_components"]).contains("shared"));
+    assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["reader", "middle", "_start", "sibling", "shared"]));
+    assert_eq!(components(&report["unaffected_components"]), BTreeSet::from(["actual_reader", "independent", "mutable_reader", "target", "leaf"]));
     assert_eq!(report["added_calls"], json!([]));
     let cold = f.reanalyze();
     let reader = cold.functions.iter().find(|r| r.name == "reader").expect("patched reader");
@@ -771,11 +845,12 @@ fn code_edit_reanalyzes_ancestors_and_their_callees_but_not_sibling_callers() {
 
 #[test]
 fn added_direct_call_pulls_in_callee_schemes_and_merges_recursive_scc_like_cold_analysis() {
-    for to in ["target", "middle"] {
+    for to in ["target", "middle", "leaf"] {
         let f = Fixture::new(true);
         let edit = f.call(to);
         let report = f.impact();
-        assert_eq!(report["completeness"], "exact_under_index", "{report}");
+        assert_shared_demand(&report, if to == "leaf" { &["shared", "target"] } else { &["shared"] });
+        assert_eq!(names(&report["transitive_callers"]), BTreeSet::from(["middle", "_start"]));
         assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["reader"]));
         assert_eq!(report["added_calls"][0]["target"][1], f.addrs[to], "{report}");
         let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
@@ -785,8 +860,8 @@ fn added_direct_call_pulls_in_callee_schemes_and_merges_recursive_scc_like_cold_
         let cold = f.reanalyze();
         let reader = cold.functions.iter().find(|r| r.name == "reader").expect("patched reader");
         assert!(reader.joined().calls.iter().any(|e| e.target.1 == f.addrs[to]));
-        let mut expected = BTreeSet::from(["reader", "middle", "_start", "sibling"]);
-        if to == "target" { expected.extend(["target", "leaf"]); }
+        let mut expected = BTreeSet::from(["reader", "middle", "_start", "sibling", "shared"]);
+        if to != "middle" { expected.extend(["target", "leaf"]); }
         assert_eq!(components(&report["reuse_cone_sccs"]), expected);
         let actual: BTreeSet<BTreeSet<u64>> = report["reuse_cone_sccs"].as_array().expect("cone").iter().map(|g| {
             g.as_array().expect("members").iter().map(|m| m["entry"][1].as_u64().expect("entry PC")).collect()

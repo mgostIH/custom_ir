@@ -574,16 +574,12 @@ impl Index {
                 }
             }
         }
-        // Only now add the replay constraints. An archived SCC can contain
-        // unpublished machine edges, not caller witnesses. Seed each ring
-        // where it crosses the witnessed frontier; the same worklist then
-        // closes over sibling callers, proof users and local uncertainty.
-        // Newly probed calls already participate in both real directions.
+        // Archived SCCs can contain unpublished machine edges. Their rings
+        // constrain replay, but must not manufacture caller witnesses.
         let mut parents = reverse;
         let mut link = |i: usize, j: usize| {
             edges[i].push(j);
             parents[j].push(i);
-            if affected[j] && !affected[i] { affected[i] = true; pending.push(i); }
         };
         let mut table = self.reuse.as_ref();
         while let Some(reuse) = table {
@@ -599,24 +595,42 @@ impl Index {
         }
         if seeds.unbounded_cone() {
             affected.fill(true);
-            pending.clear();
         } else {
             for f in seeds.widening.values().flat_map(|w| &w.functions) {
-                let i = rows[&f.entry];
-                if !affected[i] { affected[i] = true; pending.push(i); }
-            }
-            while let Some(i) = pending.pop() {
-                for &j in parents[i].iter().chain(&evidence[i]) {
-                    if !affected[j] { affected[j] = true; pending.push(j); }
-                }
+                affected[rows[&f.entry]] = true;
             }
             pending.extend((0..n).filter(|&i| affected[i]));
-        }
-        // See whole/tests/reuse_cone.rs: ancestors need live callee schemes,
-        // but other callers of those schemes do not need reanalysis.
-        while let Some(i) = pending.pop() {
-            for &j in &edges[i] {
-                if !affected[j] { affected[j] = true; pending.push(j); }
+            // Alternate complete reverse and forward closures on one queue.
+            // Each row is enqueued once and scanned once per direction.
+            let mut expand = |queue: &mut Vec<usize>, wave: std::ops::Range<usize>, links: &[Vec<usize>]| {
+                for pos in wave {
+                    for &j in &links[queue[pos]] {
+                        if !affected[j] { affected[j] = true; queue.push(j); }
+                    }
+                }
+            };
+            let (mut up, mut down) = (0, 0);
+            while up < pending.len() {
+                let end = pending.len();
+                expand(&mut pending, up..end, &parents);
+                // Only a forward wave (up < down) brings in new callee
+                // schemes. replay::digests binds *all* callers to the same
+                // bounded resident keys. V34 cannot exclude demand (Select).
+                // Record outside callers before adding other proof users.
+                if up < down && end < pending.len() {
+                    seeds.widen("shared_callee_specialization_demand").functions
+                        .extend(pending[end..].iter().map(|&j| identity(&self.functions[j])));
+                }
+                expand(&mut pending, up..end, &evidence);
+                up = end;
+                if up < pending.len() { continue; }
+                // Reach every live scheme before looking for outside callers:
+                // an internal diamond or SCC does not itself require widening.
+                while down < pending.len() {
+                    let end = pending.len();
+                    expand(&mut pending, down..end, &edges);
+                    down = end;
+                }
             }
         }
         let mut reuse_cone_sccs = Vec::new();
@@ -1117,6 +1131,29 @@ mod tests {
             expected.push(format!("custom-ir inspect {inspect} --index-all --index-reusable --index-out NEW_INDEX"));
             assert_eq!(commands, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_demand_crosses_proof_users_and_their_callees_without_creating_witnesses() -> Result<(), String> {
+        let entries = [10, 20, 30, 40, 50, 60, 70, 80];
+        let mut functions = entries.map(row);
+        // 10 -> 20 <- 30, then proof user 40 of 30, then 40 <- 50 -> 60 <- 70.
+        for (caller, target) in [(0, 20), (2, 20), (4, 40), (4, 60), (6, 60)] {
+            functions[caller].edit_call_facts().direct.push((0, Pc(0, target), None));
+        }
+        functions[3].edit_local().delegated_accesses.push(DelegatedAccess {
+            callee: Pc(0,30), leaf: Pc(0,30), tail: Vec::new(), block: 0, leaf_site: (0,0), leaf_source: None, leaf_field: None,
+            access: Access { base: 500, width: 8, address_bits: 64, ..Default::default() },
+        });
+        let index = Index { functions: functions.into(), ..Default::default() };
+        let scopes = entries.map(|at| (Pc(0, at), at, at + 1));
+        let report = unchanged_calls(&index, &[(10,11,true)], &scopes)?;
+        assert!(report.transitive_callers.is_empty() && report.evidence_dependents.is_empty());
+        assert_eq!(report.unaffected_components.iter().flatten().map(|f| f.entry.1).collect::<Vec<_>>(), [80]);
+        let gap = &report.conservative_widening[0];
+        assert_eq!(gap.reason, "shared_callee_specialization_demand");
+        assert_eq!(gap.functions.iter().map(|f| f.entry.1).collect::<Vec<_>>(), [30, 70]);
         Ok(())
     }
 
