@@ -266,6 +266,14 @@ fn patched_calls(
     image: &AdmittedImage, pc: Pc, assumptions: ir_index::AnalysisAssumptions, budget: &mut usize,
 ) -> Result<Vec<Pc>, &'static str> {
     let entry = pc.into();
+    // In-memory patches may extend a body into padding. Export preserves
+    // loader metadata, so a branch inlined here can become a tail call
+    // there, even when a larger overlapping symbol covers the entire edit.
+    if let ImageBytes::Elf(elf) = image.bytes() && elf.decode_extent(entry) != elf.extent(entry) {
+        return Err("patched_decode_scope_mismatch");
+    }
+    // PE can extend any chained fragment, not just the primary range.
+    let pdata = matches!(image.bytes(), ImageBytes::Pe(pe) if pe.owner_of(entry).is_some());
     let mxcsr = assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
     let mut blocker = None;
     // A project may have excluded bytes from folding. Discover with no
@@ -283,7 +291,14 @@ fn patched_calls(
             let unit = match image.bytes() {
                 ImageBytes::Elf(elf) => crate::inspect::executable::admitted_elf_decode(
                     elf, root, at, &ir_image::elf::analysis_lifter(mxcsr)),
-                ImageBytes::Pe(pe) => pe.decode_admitted(root, at, &ir_image::pe::analysis_lifter(mxcsr)),
+                ImageBytes::Pe(pe) => {
+                    let unit = pe.decode_admitted(root, at, &ir_image::pe::analysis_lifter(mxcsr))?;
+                    if pdata && let Some(u) = &unit
+                        && pe.range_of(at).is_none_or(|(_, end, _)| u.len as u64 > end - at.pc) {
+                        blocker.get_or_insert("patched_decode_scope_mismatch");
+                    }
+                    Ok(unit)
+                }
                 ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
                     let pc = image.target().pc(at.context, at.pc).map_err(|_| "invalid patched instruction PC")?;
                     image.decode(pc).map_err(|e| e.to_string())
@@ -412,7 +427,7 @@ impl ImpactReport<'_> {
     }
 
     pub(crate) fn write_page(&self, section: Option<&str>, offset: usize, limit: usize,
-        members: Option<(usize, usize)>, out: &mut impl Write) -> Result<usize, String> {
+        members: Option<(usize, usize)>, out: &mut impl Write) -> Result<(usize, bool), String> {
         #[derive(serde::Serialize)]
         struct Page<'a, T> {
             #[serde(flatten)]
@@ -420,9 +435,9 @@ impl ImpactReport<'_> {
             #[serde(flatten)]
             page: T,
         }
-        let (count, page) = self.impact.page(section, offset, limit, members)?;
+        let (count, nestable, page) = self.impact.page(section, offset, limit, members)?;
         ir_index::display::write_address_json(out, &Page { revision: &self.revision, page }).map_err(|e| e.to_string())?;
-        Ok(count)
+        Ok((count, nestable))
     }
 }
 

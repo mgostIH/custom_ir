@@ -609,17 +609,17 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
 
 pub(super) const MAX_IMPACT_ROWS: usize = 4096;
 
-// Byte cursors address the encoded single-member page, not an individual
-// name or witness. Only the requested suffix window is buffered.
+// Count the complete page even on resume. Page selection must not depend
+// on how much of its encoded prefix the client has already consumed.
 struct SkipBytes<'a> {
-    remaining: usize,
+    offset: usize,
     out: &'a mut super::Bounded,
 }
 
 impl Write for SkipBytes<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let skip = bytes.len().min(self.remaining);
-        self.remaining -= skip;
+        let skip = bytes.len().min(self.offset.saturating_sub(self.out.original_bytes));
+        self.out.original_bytes += skip;
         self.out.extend(&bytes[skip..]);
         Ok(bytes.len())
     }
@@ -640,8 +640,8 @@ fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
     // Bounded::text removes a partial last scalar. An invalid first byte
     // means the caller supplied a cursor inside a UTF-8 scalar.
     let mut chunk = page.text();
-    if chunk.is_empty() { return Err("chunk_offset must be a UTF-8 boundary within the member page".into()); }
-    let total = offset + page.original_bytes;
+    if chunk.is_empty() { return Err("chunk_offset must be a UTF-8 boundary within the page".into()); }
+    let total = page.original_bytes;
     loop {
         let next = offset + chunk.len();
         let reply = Chunk {
@@ -694,29 +694,29 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
         let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
         active.with_bound_session(|session| {
             let report = crate::patch::impact(base, image, patches, session.report_snapshot()?)?;
-            if let Some(at) = chunk_offset {
-                let mut sink = SkipBytes { remaining: at, out: &mut context.out };
-                report.write_page(section.as_deref(), offset, 1, Some((member_offset.unwrap_or_default(), 1)), &mut sink)?;
-                return impact_chunk(&mut context.out, at);
-            }
-            if !paged {
+            if !paged && chunk_offset.is_none() {
                 report.write_json(&mut context.out)?;
                 if context.out.original_bytes <= context.cap { return Ok(()); }
             }
-            // The generic output cap is byte-based. Never return a prefix
-            // of a JSON document, even for the default (unpaged) request.
+            // Replay the same row -> member -> byte choice on every chunk,
+            // including empty sections and rows without nested lists.
+            let at = chunk_offset.unwrap_or_default();
             let mut rows = limit.unwrap_or(128);
             loop {
-                context.out = super::Bounded::new(context.cap);
-                let count = report.write_page(section.as_deref(), offset, rows, members, &mut context.out)?;
-                if context.out.original_bytes <= context.cap { return Ok(()); }
-                if count > 1 {
+                context.out.bytes.clear();
+                context.out.original_bytes = 0;
+                let mut sink = SkipBytes { offset: at, out: &mut context.out };
+                let (count, nestable) = report.write_page(section.as_deref(), offset, rows, members, &mut sink)?;
+                let oversized = context.out.original_bytes > context.cap;
+                if oversized && count > 1 {
                     if let Some((_, size)) = &mut members { *size = count / 2; }
                     else { rows = count / 2; }
-                } else if count == 1 && members.is_none() {
+                } else if oversized && nestable {
                     members = Some((0, MAX_IMPACT_ROWS));
+                } else if oversized || chunk_offset.is_some() {
+                    return impact_chunk(&mut context.out, at);
                 } else {
-                    return impact_chunk(&mut context.out, 0);
+                    return Ok(());
                 }
             }
         })?

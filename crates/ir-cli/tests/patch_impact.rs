@@ -260,6 +260,76 @@ end sized
     assert_eq!(owners(&f.reanalyze(), table + 1), both);
 }
 
+#[test]
+fn an_extended_short_symbol_can_hide_a_new_exported_tail_callee() {
+    let f = Fixture::assemble(true, false, r#"
+.text
+begin enclosing
+    finish
+begin short_branch
+    mov $7,%edi
+short_tail:
+    finish
+end short_branch
+    .fill 10,1,0x90
+end enclosing
+"#);
+    let tail = f.addrs["short_tail"];
+    let helper = Pc(0, tail + 4);
+    let base = f.base();
+    let short = row(&base, "short_branch");
+    assert!(short.joined().calls.is_empty());
+    assert!(!base.functions.iter().any(|r| r.entry == helper));
+    // jmp helper; nop; nop; helper: test edi,edi; jz 1f; jmp .; 1: jmp .
+    let mut old = [0x90; 12];
+    old[..2].copy_from_slice(&[0xeb, 0xfe]);
+    f.change(tail, &old, &[0xeb, 2, 0x90, 0x90, 0x85, 0xff, 0x74, 2, 0xeb, 0xfe, 0xeb, 0xfe]);
+
+    let bytes = fs::read(&f.image).expect("ELF");
+    let image = ir_image::admit(ir_image::ImageSource::Elf(&bytes), Default::default(), Default::default()).expect("admit");
+    let rev = ir_workbench::workspace::patches::read_patch_file(&f.patch).expect("patch").bind_and_apply(&image).expect("revision");
+    let ir_image::ImageBytes::Elf(elf) = rev.admitted_image().bytes() else { panic!("expected ELF") };
+    assert_eq!(elf.extent(short.entry.into()), Some(tail + 2 - short.entry.1));
+    assert_eq!(elf.decode_extent(short.entry.into()), Some(tail + 12 - short.entry.1));
+
+    let report = f.impact();
+    assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["enclosing", "short_branch"]));
+    assert_global(&report, "patched_decode_scope_mismatch");
+    let gap = report["conservative_widening"].as_array().expect("gaps").iter()
+        .find(|w| w["reason"] == "patched_decode_scope_mismatch").expect("short scope");
+    assert_eq!(names(&gap["functions"]), BTreeSet::from(["short_branch"]));
+    let cold = f.reanalyze();
+    assert_eq!(row(&cold, "short_branch").joined().calls[0].target, helper);
+    let callee = cold.functions.iter().find(|r| r.entry == helper).expect("new helper").joined();
+    assert_eq!(callee.entry_coverage, Some(EntryCoverage::Internal));
+    assert!(callee.caller_ranges.as_ref().expect("direct caller").callers_closed);
+}
+
+#[test]
+fn patched_pdata_cannot_certify_instructions_past_the_exported_fragment() {
+    let dir = TempDir::new();
+    let image = dir.join("fragment.exe");
+    let index = dir.join("fragment.idx");
+    let bytes = pe_fixture::fixture(false);
+    let site = pe_fixture::PRIMARY_RVA;
+    let offset = pe_fixture::file_offset(&bytes, site);
+    let original = hex(&bytes[offset..offset + 5]);
+    let addr = format!("{:#x}", pe_fixture::IMAGE_BASE + u64::from(site));
+    fs::write(&image, bytes).expect("PE");
+    cli_output(&["inspect", "--pe", path_text(&image), "--index-all", "--index-out", path_text(&index)]);
+    let mut mcp = McpClient::start(&["--pe", path_text(&image), "--index", path_text(&index)]);
+    // First branch into the extended padding, then make the first
+    // instruction itself cross the two-byte primary fragment's end.
+    for replacement in ["eb0190ebfe", "e9fbffffff"] {
+        let rev = mcp.tool_json("patch_apply_inline", json!({"edits":[{
+            "addr":addr, "original_hex":original, "replacement_hex":replacement
+        }]}));
+        let report = mcp.tool_json("patch_impact", json!({"revision_id":rev["revision_id"]}));
+        assert_global(&report, "patched_decode_scope_mismatch");
+    }
+    mcp.finish();
+}
+
 const SELECTOR: &str = r#"
 .text
 begin choose
@@ -1008,6 +1078,60 @@ fn nested_pages_reassemble_a_single_oversized_scc_and_widening_row() {
     mcp.finish();
 }
 
+fn chunked_page(mcp: &mut McpClient, mut args: Value, boundary: Option<char>) -> String {
+    let mut page = String::new();
+    loop {
+        let envelope = mcp.tool("patch_impact", args.clone(), false);
+        assert_eq!(envelope["truncated"], false);
+        let chunk: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete chunk JSON");
+        let part = chunk["chunk"].as_str().expect("chunk");
+        assert!(!part.is_empty());
+        assert_eq!(chunk["chunk_offset"], page.len());
+        page.push_str(part);
+        if chunk["next_chunk_offset"].is_null() {
+            assert_eq!(chunk["chunk_total"], page.len());
+            break;
+        }
+        assert_eq!(chunk["next_chunk_offset"], page.len());
+        if let Some(ch) = boundary { assert!(part.ends_with(ch), "cut must retain the complete UTF-8 scalar"); }
+        args["chunk_offset"] = json!(page.len());
+    }
+    assert!(args.get("chunk_offset").is_some());
+    page
+}
+
+#[test]
+fn byte_cursors_preserve_empty_row_and_member_pages_under_a_256_byte_cap() {
+    let f = Fixture::new(false);
+    let edit = f.call("middle");
+    let report = f.impact();
+    let id = &report["revision_id"];
+    let scc = report["reuse_cone_sccs"].as_array().expect("SCCs").iter()
+        .position(|group| group.as_array().expect("members").len() == 2).expect("recursive SCC");
+    let mut full = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
+    let mut small = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "256"]);
+    for client in [&mut full, &mut small] {
+        client.tool("patch_apply_inline", json!({"edits":[edit]}), false);
+    }
+    let first = json!({"revision_id":id, "section":"reuse_cone_sccs", "offset":scc, "member_limit":1});
+    for args in [
+        json!({"revision_id":"base", "section":"added_calls"}),
+        json!({"revision_id":id, "section":"added_calls", "limit":1}),
+        first.clone(),
+        json!({"revision_id":id, "section":"reuse_cone_sccs", "offset":scc, "member_offset":1}),
+    ] {
+        let page = full.tool("patch_impact", args.clone(), false);
+        assert_eq!(chunked_page(&mut small, args, None), helpers::output(&page));
+    }
+    // Without explicit member args, the row is too large and automatic
+    // nesting must make the same selection on every byte-cursor resume.
+    let page = full.tool("patch_impact", first, false);
+    let args = json!({"revision_id":id, "section":"reuse_cone_sccs", "offset":scc});
+    assert_eq!(chunked_page(&mut small, args, None), helpers::output(&page));
+    small.finish();
+    full.finish();
+}
+
 #[test]
 fn a_five_mib_member_reassembles_from_utf8_safe_byte_cursors() {
     let f = Fixture::new(false);
@@ -1023,24 +1147,7 @@ fn a_five_mib_member_reassembles_from_utf8_safe_byte_cursors() {
     assert_eq!(expected["name"].as_str().expect("name").len(), bytes);
     let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
     let mut args = json!({"revision_id":"base","section":section,"offset":0,"limit":1,"member_limit":1});
-    let mut page = String::new();
-    loop {
-        let envelope = mcp.tool("patch_impact", args.clone(), false);
-        assert_eq!(envelope["truncated"], false);
-        let chunk: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete chunk JSON");
-        let part = chunk["chunk"].as_str().expect("chunk");
-        assert!(!part.is_empty());
-        assert_eq!(chunk["chunk_offset"], page.len());
-        page.push_str(part);
-        if chunk["next_chunk_offset"].is_null() {
-            assert_eq!(chunk["chunk_total"], page.len());
-            break;
-        }
-        assert_eq!(chunk["next_chunk_offset"], page.len());
-        assert!(part.ends_with('界'), "cut must retain the complete UTF-8 scalar");
-        args["chunk_offset"] = json!(page.len());
-    }
-    assert!(args.get("chunk_offset").is_some());
+    let page = chunked_page(&mut mcp, args.clone(), Some('界'));
     for bad in [page.find('界').expect("multibyte name") + 1, page.len(), page.len() + 1] {
         args["chunk_offset"] = json!(bad);
         assert!(helpers::output(&mcp.tool("patch_impact", args.clone(), true)).contains("chunk_offset"));

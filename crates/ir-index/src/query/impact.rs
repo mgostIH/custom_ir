@@ -19,9 +19,10 @@ type Readers = BTreeSet<(Pc, Option<Pc>)>;
 const STRIDED_WORK: usize = 1 << 20;
 
 /// Admission binds the base code scopes and read policy. A successful
-/// discovery must cover every possible post-edit direct transfer at this
-/// root and reject effects requiring a nonlocal projection (e.g. stores
-/// capable of installing a new dispatch table). Failure is not an empty set.
+/// discovery must cover every possible post-edit direct transfer under
+/// both in-memory and exported decode bounds, and reject effects requiring
+/// a nonlocal projection (e.g. installing a dispatch table). Failure is
+/// not an empty set.
 pub struct ImpactProbe<'a> {
     pub admission: Result<(), &'static str>,
     /// Guaranteed loader roots, independent of published entry witnesses.
@@ -706,10 +707,10 @@ struct MemberCursor {
 
 impl PatchImpact<'_> {
     /// Page rows, or with `(member_offset, member_limit)` page the nested
-    /// lists of one row at `offset`. Return the number of rows or member
-    /// ordinals emitted so a byte-bounded caller can shrink either window.
+    /// lists of one row at `offset`. Return the emitted count, whether this
+    /// is a single row that can be paged by member, and the borrowed page.
     pub fn page(&self, requested: Option<&str>, offset: usize, limit: usize,
-        members: Option<(usize, usize)>) -> Result<(usize, impl Serialize + '_), String> {
+        members: Option<(usize, usize)>) -> Result<(usize, bool, impl Serialize + '_), String> {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Items<'a> {
@@ -784,7 +785,8 @@ impl PatchImpact<'_> {
                 member_total: len, member_offset: at, next_member_offset: (next < len).then_some(next),
             }))
         } else { (end - offset, items, None) };
-        Ok((count, Page {
+        let nestable = matches!(items, Items::Hits([_]) | Items::Dependencies([_]) | Items::Groups([_]) | Items::Gaps([_]));
+        Ok((count, nestable, Page {
             scope: self.scope, completeness: self.completeness, totals, section, total, offset,
             next_offset: (end < total).then_some(end), member, items,
         }))
