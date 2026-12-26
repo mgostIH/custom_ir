@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ir_core::ast::{Access, Bits, BlockId, ContextId, Endian, Function, Operand, RegId, Term, Width};
 use ir_core::provenance::{Address, Provenance, Site};
@@ -60,7 +61,9 @@ pub(super) struct GuestLayout {
     pub(super) assume_default_mxcsr: bool,
     pub(super) record_traps: bool,
     pub(super) x86_undefined_flags: bool,
+    pub(super) undefined_flags_reads: Arc<AtomicU64>,
     pub(super) sym_regs: BTreeSet<RegId>,
+    pub(super) sym_reg_widths: BTreeMap<RegId, Width>,
 }
 
 impl GuestLayout {
@@ -80,7 +83,7 @@ impl GuestLayout {
         let (stack_base, stack_size) = match (cfg.addr_bits, cfg.sign_extended_pointers) {
             (32, false) | (64, true) => (0x7f00_0000u64, cfg.stack_size),
             (64, false) => (0x7fff_0000_0000u64, cfg.stack_size),
-            _ => return Err("unsupported guest pointer width".into()),
+            other => return Err(format!("unsupported guest pointer width/mode: {other:?}")),
         };
         let stack_top = stack_base
             .checked_add(stack_size as u64)
@@ -147,17 +150,7 @@ impl GuestLayout {
 
         // Validate and install symbolic RAM regions (default zeroed).
         let mut sym_regions: Vec<MemRegion> = Vec::new();
-        let mut total_sym = 0usize;
-        for spec in sym_ram {
-            if spec.len == 0 || spec.len > MAX_SYM_RAM_REGION {
-                return Err(format!(
-                    "--sym-ram length must be 1..={MAX_SYM_RAM_REGION}"
-                ));
-            }
-            total_sym = total_sym
-                .checked_add(spec.len)
-                .filter(|&n| n <= MAX_SYM_RAM_TOTAL)
-                .ok_or_else(|| format!("--sym-ram exceeds {MAX_SYM_RAM_TOTAL} total bytes"))?;
+        for spec in &sym_ram {
             let end = spec
                 .start
                 .checked_add((spec.len - 1) as u64)
@@ -256,12 +249,16 @@ impl GuestLayout {
             .filter_map(|r| Some(r.start..=r.end_inclusive()?))
             .collect();
 
-        // Check none of sym_regs aliases SP / PC / link_reg.
+        // Check none of sym_regs aliases SP / PC / link_reg and capture architectural widths.
+        let mut sym_reg_widths = BTreeMap::new();
         for &reg_id in &sym_regs {
             if reg_id == cfg.sp_reg || Some(reg_id) == cfg.link_reg || Some(reg_id) == cfg.pc_reg {
                 let name = guest.reg_name(reg_id)?;
                 return Err(format!("symbolic register {name} is reserved by the ABI"));
             }
+            let name = guest.reg_name(reg_id)?;
+            let desc = guest.register(name)?;
+            sym_reg_widths.insert(reg_id, desc.width);
         }
 
         Ok(Self {
@@ -277,7 +274,9 @@ impl GuestLayout {
             assume_default_mxcsr: cfg.assume_default_mxcsr,
             record_traps,
             x86_undefined_flags: guest.x86(),
+            undefined_flags_reads: Arc::new(AtomicU64::new(0)),
             sym_regs,
+            sym_reg_widths,
         })
     }
 
@@ -286,6 +285,8 @@ impl GuestLayout {
         for &id in &self.sym_regs {
             if let Some(val) = self.initial_regs.get(&id) {
                 registers.insert(id, val.clone());
+            } else if let Some(&width) = self.sym_reg_widths.get(&id) {
+                registers.insert(id, Bits::from_u64(width, 0));
             }
         }
         let memory = self
@@ -326,7 +327,12 @@ impl GuestLayout {
             sign_extended_pointers: self.sign_extended_pointers,
             record_traps: self.record_traps,
             x86_undefined_flags: self.x86_undefined_flags,
+            undefined_flags_reads: Arc::clone(&self.undefined_flags_reads),
         })
+    }
+
+    pub(super) fn undefined_flags_reads(&self) -> u64 {
+        self.undefined_flags_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -337,6 +343,7 @@ pub(super) struct GuestHost {
     sign_extended_pointers: bool,
     record_traps: bool,
     x86_undefined_flags: bool,
+    undefined_flags_reads: Arc<AtomicU64>,
 }
 
 impl GuestHost {
@@ -394,7 +401,7 @@ impl MachineEnv for GuestHost {
                     }
                     Ok(Some(val.clone()))
                 } else {
-                    Ok(Some(Bits::from_u64(width, 0)))
+                    Err(format!("uninitialized register {} ({width})", id.0))
                 }
             }
             Event::WriteReg(id, val) => {
@@ -407,7 +414,9 @@ impl MachineEnv for GuestHost {
             Event::Trap(reason) => Err(format!("guest trap: {reason}")),
             Event::Barrier(_) => Ok(None),
             Event::ReadInput(id, width) if self.x86_undefined_flags && id == arch_x86::UNDEFINED_FLAGS => {
-                // Deterministic zero for architecturally undefined x86 status flags (e.g. AF/OF/PF on shifts/crc32).
+                // Record that architecturally undefined x86 status flags were pinned to 0 so
+                // callers downgrade `not_reached` to `unknown` instead of overclaiming exhaustion.
+                self.undefined_flags_reads.fetch_add(1, Ordering::Relaxed);
                 Ok(Some(Bits::from_u64(width, 0)))
             }
             Event::ReadInput(id, _) => Err(format!("unmodeled ReadInput({id}) on guest host")),
@@ -446,10 +455,34 @@ pub(super) struct LiftedProgram {
     pub(super) call_returns: BTreeMap<(Option<Address>, Site), Address>,
 }
 
+fn normalize_zero_idioms(unit: &mut arch_common::Lifted) -> Result<(), String> {
+    let Some(bundle) = unit.provenance.values().next().cloned() else {
+        return Ok(());
+    };
+    let input = ir_passes::VerifiedBody::canonical(unit.function.clone(), unit.provenance.clone())?;
+    let result = ir_passes::canonicalize(input, &ir_passes::ReadOnlyImage::new(&[])?)?;
+    unit.exits.remap_blocks(|id| {
+        result
+            .terminators
+            .iter()
+            .position(|&old| old == id)
+            .map(|i| BlockId(i as u32))
+    });
+    (unit.function, unit.provenance) = result.transformed.body.into_parts();
+    for (id, block) in unit.function.blocks.iter().enumerate() {
+        let id = BlockId(id as u32);
+        unit.provenance
+            .extend((0..block.insts.len()).map(|i| (Site::Inst(id, i), bundle.clone())));
+        unit.provenance.insert(Site::Term(id), bundle.clone());
+    }
+    Ok(())
+}
+
 fn lift_one(image: &Image, guest: &Guest<'_, '_>, entry: Address) -> Result<ResolvedFunction, String> {
-    // Lift raw machine IR without replay observers (`Op::Observe`), matching `eval`'s SMT path.
-    // If decoding stops at a sibling `.cold` / tail-split symbol boundary inside the image,
-    // fall back to decoding from `at` so intra-image traps and split blocks stay connected.
+    // Lift raw machine IR without replay observers (`Op::Observe`), matching `eval`'s SMT path,
+    // while canonicalizing per-instruction zeroing idioms (`xor reg, reg`) without a replay
+    // contract so `GuestHost::read_reg` can fail closed on genuinely uninitialized registers.
+    let x86 = guest.x86();
     eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
         if at.pc == RETURN_SENTINEL {
             return Ok(None);
@@ -457,9 +490,18 @@ fn lift_one(image: &Image, guest: &Guest<'_, '_>, entry: Address) -> Result<Reso
         eval::guard_loader_bytes(
             image,
             at,
-            || match guest.decode_machine(entry, at)? {
-                Some(unit) => Ok(Some(unit)),
-                None => guest.decode_machine(at, at),
+            || {
+                let mut unit = match guest.decode_machine(entry, at)? {
+                    Some(unit) => Some(unit),
+                    None => guest.decode_machine(at, at)?,
+                };
+                if x86
+                    && let Some(unit) = &mut unit
+                    && unit.exits.call_site().is_none()
+                {
+                    normalize_zero_idioms(unit)?;
+                }
+                Ok(unit)
             },
             |bundle, len| Ok(Some(eval::unverified_instruction(bundle, len))),
         )

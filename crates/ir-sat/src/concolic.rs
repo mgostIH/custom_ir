@@ -309,6 +309,8 @@ pub struct Alternatives {
 pub struct Run {
     execution: Execution,
     analysis: Option<Analysis>,
+    concretizations: u64,
+    fp_non_trapping_pins: u64,
 }
 
 impl Run {
@@ -371,6 +373,10 @@ pub struct Exploration {
     pub target_reached: bool,
     /// Index into `runs` of the first verified execution reaching the target goal.
     pub winning_run: Option<usize>,
+    /// Count of symbolic address/payload/target concretizations pinned across successful runs.
+    pub concretizations: u64,
+    /// Count of non-trapping FP guard pins (`!rounding_trap`, `!subnormal_trap`) across successful runs.
+    pub fp_non_trapping_pins: u64,
     /// Aggregate solver statistics across all analyzed runs.
     pub solver_stats: SolverStats,
 }
@@ -439,9 +445,10 @@ impl<'a> Concolic<'a> {
         })
     }
 
-    /// Supply immutable read-only regions (disjoint from declared RAM) so
-    /// symbolically addressed loads (such as jump tables) lower to `sat-smt`
-    /// `RomRead` terms instead of pinning the index to its observed value.
+    /// Supply immutable read-only regions (disjoint from declared RAM and
+    /// ordered reads) so symbolically addressed loads (such as jump tables)
+    /// lower to `sat-smt` `RomRead` terms instead of pinning the index to its
+    /// observed value.
     pub fn with_rom_regions(
         mut self,
         regions: Vec<(u64, Arc<[u8]>)>,
@@ -457,6 +464,14 @@ impl<'a> Concolic<'a> {
                 .ok_or("ROM region overflows address space")?;
             if self.config.ram.iter().any(|r| *r.start() <= end && *r.end() >= base) {
                 return Err(format!("ROM region {base:#x}..={end:#x} overlaps declared RAM"));
+            }
+            for &(addr, access) in self.ordered_read_masks.keys() {
+                let ord_end = last_byte(addr, access.width)?;
+                if addr <= end && ord_end >= base {
+                    return Err(format!(
+                        "ROM region {base:#x}..={end:#x} overlaps ordered read at {addr:#x}"
+                    ));
+                }
             }
             tables.push(sat_smt::RomTable::new(base, bytes));
         }
@@ -536,6 +551,21 @@ impl<'a> Concolic<'a> {
         };
         if in_ram {
             return Err(format!("ordered read at {address:#x} overlaps declared RAM"));
+        }
+        let ord_end = last_byte(address, access.width)?;
+        for table in &self.rom_regions {
+            if table.is_empty() {
+                continue;
+            }
+            let rom_end = table
+                .base
+                .saturating_add((table.len() as u64).saturating_sub(1));
+            if address <= rom_end && ord_end >= table.base {
+                return Err(format!(
+                    "ordered read at {address:#x} overlaps ROM region {:#x}..={rom_end:#x}",
+                    table.base
+                ));
+            }
         }
         if self
             .ordered_read_masks
@@ -758,6 +788,8 @@ impl<'a> Concolic<'a> {
             indirect_complete: true,
             target_reached: false,
             winning_run: None,
+            concretizations: 0,
+            fp_non_trapping_pins: 0,
             solver_stats: SolverStats::default(),
         };
         let distances = self.target.map(|goal| {
@@ -907,6 +939,10 @@ impl Exploration {
         seq: &mut usize,
     ) -> Result<(), String> {
         self.coverage.record(run.execution());
+        self.concretizations = self.concretizations.saturating_add(run.concretizations);
+        self.fp_non_trapping_pins = self
+            .fp_non_trapping_pins
+            .saturating_add(run.fp_non_trapping_pins);
         if run.execution().target_reached && !self.target_reached {
             self.target_reached = true;
             self.winning_run = Some(self.runs.len());

@@ -198,6 +198,16 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
     }
     let mut seed_regs = BTreeMap::new();
     for (name, lit) in &req.regs {
+        if let Some(raw_idx) = name.strip_prefix('p')
+            && let Ok(idx) = raw_idx.parse::<usize>()
+        {
+            if idx >= seed_params.len() {
+                return Err(format!("parameter seed {name} out of range (0..{})", seed_params.len()));
+            }
+            let width = function.params[idx].width;
+            seed_params[idx] = parse_literal_bits(width, lit)?;
+            continue;
+        }
         let id = parse_ir_reg_id(name)?;
         if registers.contains(&id) {
             seed_regs.insert(id, parse_literal_bits(Width::B64, lit)?);
@@ -211,7 +221,7 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         let end = spec
             .start
             .checked_add((spec.len - 1) as u64)
-            .ok_or("--sym-ram range overflows")?;
+            .ok_or("--sym-ram range overflows address space")?;
         ram_ranges.push(spec.start..=end);
         for i in 0..spec.len {
             memory.insert(spec.start + i as u64, 0u8);
@@ -223,19 +233,20 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         }
         let end = start
             .checked_add((bytes.len() - 1) as u64)
-            .ok_or("--mem range overflows")?;
+            .ok_or("--mem range overflows address space")?;
         ram_ranges.push(*start..=end);
         for (i, &b) in bytes.iter().enumerate() {
             memory.insert(start + i as u64, b);
         }
     }
-    if let Some(seed_param) = req.regs.iter().find(|(k, _)| k.starts_with('p'))
-        && let Ok(idx) = seed_param.0[1..].parse::<usize>()
-        && idx < seed_params.len()
-    {
-        let width = function.params[idx].width;
-        seed_params[idx] = parse_literal_bits(width, &seed_param.1)?;
-    }
+    let standalone_ram_len = ram_ranges
+        .iter()
+        .try_fold(0u64, |acc, r| r.end().checked_add(1).map(|end| acc.max(end)))
+        .ok_or("standalone RAM range overflows address space")?;
+    let standalone_ram_len = usize::try_from(standalone_ram_len)
+        .ok()
+        .filter(|&n| n <= 64 * 1024)
+        .ok_or("standalone RAM exceeds 64 KiB")?;
 
     let config = Config {
         parameters: params,
@@ -295,14 +306,8 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         }
     }
     let exploration = engine.explore(seed, limits, |inputs| {
-        let max_addr = ram_ranges
-            .iter()
-            .map(|r| *r.end() + 1)
-            .max()
-            .unwrap_or(0);
-        let len = usize::try_from(max_addr).map_err(|_| "standalone RAM too large")?;
         let mut ram = Ram {
-            bytes: vec![0; len.min(64 * 1024)],
+            bytes: vec![0; standalone_ram_len],
             ..Ram::default()
         };
         for (&addr, &b) in &inputs.memory {
@@ -325,6 +330,7 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         target_label.as_deref(),
         &exploration,
         branch_outcomes,
+        0,
         elapsed_ms,
         None,
     ))
@@ -435,7 +441,7 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
                 .clone()
                 .ok_or("--emit-seed requires --reach or --sink trap")?
         };
-        let payload = seed::build_seed_payload(
+        let payload = seed::build_and_verify_seed(
             image,
             &guest,
             entry,
@@ -444,6 +450,8 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
             &win.inputs,
             req.inline_depth,
             false,
+            req.include_initial_data,
+            req.max_steps,
         )?;
         seed::write_seed(path, &payload)?;
         seed_written = Some(path.display().to_string());
@@ -455,17 +463,20 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
         target_label.as_deref(),
         &exploration,
         program.site_count_branches(),
+        layout.undefined_flags_reads(),
         elapsed_ms,
         seed_written,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_json(
     machine: Option<(&Guest<'_, '_>, &LiftedProgram)>,
     entry: Option<Address>,
     target: Option<&str>,
     exploration: &Exploration,
     root_branch_outcomes: usize,
+    undefined_flags_reads: u64,
     elapsed_ms: f64,
     seed_file: Option<String>,
 ) -> Value {
@@ -537,10 +548,32 @@ fn render_json(
         .collect();
 
     let s = exploration.solver_stats;
+    let mut incomplete_reasons: Vec<&'static str> = Vec::new();
+    if exploration.run_limit_reached {
+        incomplete_reasons.push("run_limit_reached");
+    }
+    if !exploration.indirect_complete {
+        incomplete_reasons.push("indirect_incomplete");
+    }
+    if s.clipped_queries > 0 {
+        incomplete_reasons.push("solver_budget_clipped");
+    }
+    if !exploration.failures.is_empty() {
+        incomplete_reasons.push("run_failures");
+    }
+    if exploration.concretizations > 0 {
+        incomplete_reasons.push("address_or_payload_concretized");
+    }
+    if exploration.fp_non_trapping_pins > 0 {
+        incomplete_reasons.push("fp_non_trapping_assumed");
+    }
+    if undefined_flags_reads > 0 {
+        incomplete_reasons.push("x86_undefined_flags_fixed_zero");
+    }
     let verdict = if target.is_some() {
         if exploration.target_reached {
             "reached"
-        } else if exploration.run_limit_reached || s.clipped_queries > 0 || !exploration.failures.is_empty() {
+        } else if !incomplete_reasons.is_empty() {
             "unknown"
         } else {
             "not_reached"
@@ -559,6 +592,9 @@ fn render_json(
         "failures": failures,
         "run_limit_reached": exploration.run_limit_reached,
         "indirect_complete": exploration.indirect_complete,
+        "incomplete_reasons": incomplete_reasons,
+        "undefined_flags_reads": undefined_flags_reads,
+        "concretizations": exploration.concretizations,
         "branches_covered": exploration.coverage.branches.len(),
         "scoped_branches_covered": exploration.coverage.total_branches(),
         "root_branch_outcomes": root_branch_outcomes,
@@ -598,6 +634,11 @@ fn write_text(out: &mut impl Write, report: &Value) -> Result<(), String> {
     if let Some(target) = report["target"].as_str() {
         writeln!(out, "target: {target} (reached: {})", report["target_reached"])
             .map_err(|e| e.to_string())?;
+    }
+    if let Some(reasons) = report["incomplete_reasons"].as_array()
+        && !reasons.is_empty()
+    {
+        writeln!(out, "incomplete: {}", report["incomplete_reasons"]).map_err(|e| e.to_string())?;
     }
     if let Some(winner) = report["winner"].as_object() {
         writeln!(out, "winner: run #{} exit={}", winner["run_index"], winner["exit"])
@@ -659,6 +700,7 @@ fn parse_literal_bits(width: Width, lit: &Literal) -> Result<Bits, String> {
 
 fn parse_sym_ram(specs: &[String]) -> Result<Vec<SymRamSpec>, String> {
     let mut out = Vec::with_capacity(specs.len());
+    let mut total = 0usize;
     for spec in specs {
         let (addr_s, len_s) = spec
             .split_once(':')
@@ -668,12 +710,32 @@ fn parse_sym_ram(specs: &[String]) -> Result<Vec<SymRamSpec>, String> {
         let len: usize = len_s
             .parse()
             .map_err(|_| format!("invalid --sym-ram length {len_s:?}"))?;
+        if len == 0 || len > host::MAX_SYM_RAM_REGION {
+            return Err(format!(
+                "--sym-ram length must be 1..={}",
+                host::MAX_SYM_RAM_REGION
+            ));
+        }
+        total = total
+            .checked_add(len)
+            .filter(|&n| n <= host::MAX_SYM_RAM_TOTAL)
+            .ok_or_else(|| format!("--sym-ram exceeds {} total bytes", host::MAX_SYM_RAM_TOTAL))?;
+        start
+            .checked_add((len - 1) as u64)
+            .ok_or("--sym-ram range overflows address space")?;
         out.push(SymRamSpec { start, len });
     }
     Ok(out)
 }
 
 pub(super) fn parse_mem_regions(specs: &[String]) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    if specs.len() > eval::MAX_MEMORY_REGIONS {
+        return Err(format!(
+            "at most {} --mem regions are allowed",
+            eval::MAX_MEMORY_REGIONS
+        ));
+    }
+    let mut remaining = eval::MAX_MEMORY_BYTES;
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         let (addr_s, hex_s) = spec
@@ -684,6 +746,13 @@ pub(super) fn parse_mem_regions(specs: &[String]) -> Result<Vec<(u64, Vec<u8>)>,
         if hex_s.is_empty() || !hex_s.len().is_multiple_of(2) || !hex_s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid --mem hex bytes in {spec:?}"));
         }
+        let byte_len = hex_s.len() / 2;
+        remaining = remaining
+            .checked_sub(byte_len)
+            .ok_or("--mem exceeds the 1 MiB memory cap")?;
+        start
+            .checked_add((byte_len - 1) as u64)
+            .ok_or("--mem range overflows address space")?;
         let bytes = hex_s
             .as_bytes()
             .as_chunks::<2>()

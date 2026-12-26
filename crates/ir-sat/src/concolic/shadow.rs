@@ -43,6 +43,8 @@ pub(super) struct Shadow<'a> {
     target: Option<TargetGoal>,
     target_reached: bool,
     last_trap_site: Option<(Option<Address>, Site)>,
+    concretizations: u64,
+    fp_non_trapping_pins: u64,
 }
 
 impl<'a> Shadow<'a> {
@@ -109,6 +111,8 @@ impl<'a> Shadow<'a> {
             target,
             target_reached: false,
             last_trap_site: None,
+            concretizations: 0,
+            fp_non_trapping_pins: 0,
         };
         for &index in &config.parameters {
             let term = shadow.fresh(Source::Param(index), &inputs.params[index], None)?;
@@ -286,6 +290,8 @@ impl<'a> Shadow<'a> {
             Op::ReadMem(access) => {
                 let binding = inst.results[0];
                 if let Some(addr_term) = symbol(self.current_values(), &inst.args[0]) {
+                    // Uses raw `low_u64()` matching `Shadow::address`; sign-extended
+                    // MIPS/N64 guests do not configure ROM regions today.
                     let concrete_addr = concrete(machine, &inst.args[0])?.low_u64();
                     if self.try_rom_read(machine, *access, binding, addr_term, concrete_addr)? {
                         return Ok(());
@@ -420,6 +426,9 @@ impl<'a> Shadow<'a> {
                     })
                     .collect::<Vec<_>>()
             });
+            self.fp_non_trapping_pins = self
+                .fp_non_trapping_pins
+                .saturating_add(oks.len() as u64);
             analysis.path.extend(oks);
         }
         if results.len() != inst.results.len() {
@@ -528,6 +537,7 @@ impl<'a> Shadow<'a> {
                 t.eq(term, val)
             });
             analysis.push_path(eq);
+            self.concretizations = self.concretizations.saturating_add(1);
             self.check_term_limit()?;
         }
         Ok(())
@@ -560,6 +570,7 @@ impl<'a> Shadow<'a> {
         });
         for eq in eqs {
             analysis.push_path(eq);
+            self.concretizations = self.concretizations.saturating_add(1);
         }
         self.check_term_limit()?;
         Ok(())
@@ -773,6 +784,8 @@ impl<'a> Shadow<'a> {
             self.target_reached = true;
         }
         self.verify_consistency(None, &[])?;
+        let concretizations = self.concretizations;
+        let fp_non_trapping_pins = self.fp_non_trapping_pins;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -785,6 +798,8 @@ impl<'a> Shadow<'a> {
                 branch_scopes: Arc::new(self.branch_scopes),
             },
             analysis: self.analysis,
+            concretizations,
+            fp_non_trapping_pins,
         })
     }
 
@@ -808,6 +823,8 @@ impl<'a> Shadow<'a> {
             None
         };
         self.verify_consistency(indirect.map(|i| i.address), &returns_of(&exit, returns))?;
+        let concretizations = self.concretizations;
+        let fp_non_trapping_pins = self.fp_non_trapping_pins;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -820,6 +837,8 @@ impl<'a> Shadow<'a> {
                 branch_scopes: Arc::new(self.branch_scopes),
             },
             analysis: self.analysis,
+            concretizations,
+            fp_non_trapping_pins,
         })
     }
 

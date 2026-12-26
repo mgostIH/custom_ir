@@ -183,6 +183,58 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     ]);
     assert_eq!(clipped["verdict"], "unknown", "{clipped}");
     assert!(clipped["solver"]["clipped_queries"].as_u64().unwrap_or(0) > 0, "{clipped}");
+
+    // Parameter seeding via --reg p0=... works on standalone IR.
+    let seeded = run_json(&[
+        "concolic",
+        "--ir",
+        ir_s,
+        "--reg",
+        "p0=0xdeadbeef",
+        "--sink",
+        "trap",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(seeded["verdict"], "reached", "{seeded}");
+    assert_eq!(seeded["runs"], 1, "{seeded}");
+
+    // Bounds & overflow hardening regressions (must fail cleanly without panic or OOM).
+    for (label, extra) in [
+        ("sym_ram len 0", vec!["--sym-ram", "0x1000:0"]),
+        ("sym_ram oversized", vec!["--sym-ram", "0x1000:5000"]),
+        ("sym_ram u64::MAX len 1", vec!["--sym-ram", "0xffffffffffffffff:1"]),
+        ("sym_ram u64::MAX len 2", vec!["--sym-ram", "0xffffffffffffffff:2"]),
+        ("mem u64::MAX len 2", vec!["--mem", "0xffffffffffffffff=aabb"]),
+    ] {
+        let mut args = vec!["concolic", "--ir", ir_s];
+        args.extend(extra);
+        let out = bin().args(&args).output().expect("spawn custom-ir");
+        assert!(
+            !out.status.success(),
+            "{label} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Oversized --mem (> 1 MiB across valid argv chunks) and too many --mem regions (> 256).
+    let chunk_hex = "aa".repeat(32 * 1024);
+    let mut huge_mem = vec!["concolic".to_owned(), "--ir".to_owned(), ir_s.to_owned()];
+    for i in 0..33u64 {
+        huge_mem.push("--mem".to_owned());
+        huge_mem.push(format!("{:#x}={chunk_hex}", 0x10_0000 + i * 32 * 1024));
+    }
+    let out = bin().args(&huge_mem).output().expect("spawn huge mem");
+    assert!(!out.status.success(), "oversized --mem unexpectedly succeeded");
+
+    let mut many_mem = vec!["concolic".to_owned(), "--ir".to_owned(), ir_s.to_owned()];
+    for i in 0..257u64 {
+        many_mem.push("--mem".to_owned());
+        many_mem.push(format!("{:#x}=aa", 0x1000 + i));
+    }
+    let out = bin().args(&many_mem).output().expect("spawn many mem");
+    assert!(!out.status.success(), "too many --mem regions unexpectedly succeeded");
+
     let _ = std::fs::remove_file(&ir_path);
     let _ = std::fs::remove_file(&mul_path);
 }
@@ -270,6 +322,32 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
     assert_eq!(seed_replay["verdict"], "reached", "{seed_replay}");
     assert_eq!(seed_replay["replayed"], true, "{seed_replay}");
     let _ = std::fs::remove_file(&seed_magic);
+
+    // --emit-seed must fail closed (and leave no file) for --include-initial-data and non-retained L1 PCs.
+    let bad_seed = temp_seed_path("bad_seed");
+    let _ = std::fs::remove_file(&bad_seed);
+    let bad_seed_s = bad_seed.to_str().expect("utf8 path");
+    let out = bin()
+        .args([
+            "concolic", "--elf", elf_s, "--symbol", "magic_and_bounds",
+            "--sym-reg", "rdi", "--sym-reg", "rsi", "--sym-reg", "rdx",
+            "--reach", "0x4011e3", "--include-initial-data", "--emit-seed", bad_seed_s,
+        ])
+        .output()
+        .expect("spawn bad seed initial data");
+    assert!(!out.status.success());
+    assert!(!bad_seed.exists(), "refused seed should not exist");
+
+    let out = bin()
+        .args([
+            "concolic", "--elf", elf_s, "--symbol", "magic_and_bounds",
+            "--sym-reg", "rdi", "--sym-reg", "rsi", "--sym-reg", "rdx",
+            "--reach", "0x4011ec", "--emit-seed", bad_seed_s,
+        ])
+        .output()
+        .expect("spawn bad seed non-retained");
+    assert!(!out.status.success());
+    assert!(!bad_seed.exists(), "unverified seed should not exist");
 
     // magic_and_bounds: ud2 trap (idx == 0x2a).
     let magic_trap = run_json(&[
@@ -433,13 +511,25 @@ fn live_concolic_medium_and_hard_and_bonus_benchmarks() {
         vm_targets,
         std::collections::BTreeSet::from(["0x401210", "0x401220", "0x401230", "0x401240"])
     );
+    assert!(
+        vm["undefined_flags_reads"].as_u64().unwrap_or(0) > 0,
+        "{vm}"
+    );
+    assert!(
+        vm["incomplete_reasons"]
+            .as_array()
+            .expect("incomplete_reasons")
+            .iter()
+            .any(|v| v == "x86_undefined_flags_fixed_zero"),
+        "{vm}"
+    );
 
     // Bonus: obf_easy.elf and c_sys_easy.elf.
     let obf = base.join("bin/obf_easy.elf");
     let obf_s = obf.to_str().expect("utf8 path");
     let opaque = run_json(&[
         "concolic", "--elf", obf_s, "--symbol", "opaque_parity_branch",
-        "--sym-reg", "rdi", "--max-runs", "16", "--format", "json",
+        "--sym-reg", "rdi", "--reg", "rsi=0", "--max-runs", "16", "--format", "json",
     ]);
     print_row("bonus::obf_easy::opaque_parity_branch", &opaque);
     assert_eq!(opaque["failures_count"], 0, "{opaque}");
@@ -454,6 +544,7 @@ fn live_concolic_medium_and_hard_and_bonus_benchmarks() {
     ]);
     print_row("bonus::c_sys_easy::tlv_feed_byte", &tlv);
     assert_eq!(tlv["failures_count"], 0, "{tlv}");
+    assert_eq!(tlv["undefined_flags_reads"], 0, "{tlv}");
 
     let fsm = run_json(&[
         "concolic", "--elf", csys_s, "--symbol", "step_global_fsm",

@@ -1017,3 +1017,34 @@ fn budget_clipping_reports_unknown_and_incomplete_without_hanging() -> Result<()
     assert!(alts.solver_stats.unknown > 0);
     Ok(())
 }
+
+#[test]
+fn rom_regions_and_ordered_reads_reject_overlap_in_either_order() -> Result<(), String> {
+    let f = parse("fn @nop() -> () { entry:\n ret\n }")?;
+    let rom: Vec<(u64, std::sync::Arc<[u8]>)> = vec![(0x1000, std::sync::Arc::from(&[1u8; 8][..]))];
+    let access = Access {
+        width: Width::B16,
+        endian: Endian::Little,
+        align: 2,
+    };
+    let mask = Bits::from_u64(Width::B16, 0xff);
+    // Ordered read first, then overlapping ROM region.
+    assert!(
+        matches!(
+            Concolic::new(&f, Config::default())?
+                .with_ordered_read(0x1004, access, mask.clone())?
+                .with_rom_regions(rom.clone()),
+            Err(err) if err.contains("overlaps ordered read")
+        )
+    );
+    // ROM region first, then overlapping ordered read.
+    assert!(
+        matches!(
+            Concolic::new(&f, Config::default())?
+                .with_rom_regions(rom)?
+                .with_ordered_read(0x1006, access, mask),
+            Err(err) if err.contains("overlaps ROM region")
+        )
+    );
+    Ok(())
+}
