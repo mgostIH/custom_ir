@@ -53,7 +53,9 @@ int mgba_shim_open_buffer(
 	const uint8_t* save_data,
 	size_t save_len,
 	int has_save,
-	const char* state_path,
+	const uint8_t* state_data,
+	size_t state_len,
+	int has_state,
 	int skip_bios,
 	MgbaShim** out,
 	char* err,
@@ -95,6 +97,7 @@ uint32_t mgba_shim_frame_counter(const MgbaShim* shim);
 
 size_t mgba_shim_state_size(const MgbaShim* shim);
 int mgba_shim_save_state(MgbaShim* shim, void* out, size_t len);
+int mgba_shim_save_state_named(MgbaShim* shim, uint8_t** out, size_t* out_len, size_t max_bytes);
 int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len);
 
 /* Returns 0 on success (with *out_len == 0 when no savedata is active), -1 on clone failure. */

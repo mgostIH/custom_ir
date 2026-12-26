@@ -34,6 +34,9 @@ use super::{MAX_PROBES, ObserveArgs, bounded};
 
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_MAX_ROM_BYTES: u64 = 0x0200_0000;
+pub(super) const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_GBA_STATE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_GBA_KEYS_FILE_BYTES: usize = 4 * 1024 * 1024;
 const GBA_REG_IME: u64 = 0x0400_0208;
 // Unused aligned address completely outside the 32 MiB Game Pak window and
 // all GBA mirrors so synthetic `--force-entry` calls never collide with code.
@@ -298,17 +301,75 @@ fn infer_sym_mode(elf: &gba_image::Elf<'_>, addr: u64) -> ContextId {
     best_mode
 }
 
+pub(super) fn validate_no_symlink_regular_file(path: &Path, limit: usize, flag: &str) -> Result<(), String> {
+    use std::io::Read as _;
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let _ = (limit,);
+        return Err(format!(
+            "{flag} {}: unsupported platform for race-free no-symlink/non-blocking open",
+            path.display()
+        ));
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        const LINUX_O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(target_arch = "aarch64")]
+        const LINUX_O_NOFOLLOW: i32 = 0o100000;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{flag} {}: refusing symlink", path.display()));
+                }
+                return Err(format!("{flag} {}: {e}", path.display()));
+            }
+        };
+        let meta = file.metadata().map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{flag} {}: expected a regular file", path.display()));
+        }
+        if meta.len() > limit as u64 {
+            return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
+        }
+        // Stream into a fixed stack buffer to enforce the byte cap without allocating up to 16 MiB.
+        let mut scratch = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file
+                .read(&mut scratch)
+                .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > limit as u64 {
+                return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct GbaSessionArgs {
     pub save: Option<PathBuf>,
     pub state: Option<PathBuf>,
     pub boot_frames: u32,
     pub keys: Option<String>,
+    pub keys_file: Option<PathBuf>,
     pub max_steps: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub adapter: Option<PathBuf>,
 }
 
 fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterProcess, u64), String> {
+    if args.keys.is_some() && args.keys_file.is_some() {
+        return Err("pass either --keys or --keys-file, not both".into());
+    }
     let adapter_path = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", args.adapter.as_deref())?;
     let max_steps = args.max_steps.unwrap_or(DEFAULT_GBA_STEPS);
     if max_steps == 0 {
@@ -319,13 +380,14 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
 
     let mut cmd = Command::new(&adapter_path);
     cmd.arg("--rom").arg(&target.rom_path);
+    // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
+    // save, state, and keys-file inputs (matching `ir-mgba-adapter` for CLI/MCP safety).
     if let Some(save) = &args.save {
-        const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
-        let _ = ir_core::io::read_file(save, MAX_GBA_SAVE_BYTES)
-            .map_err(|e| format!("--save {}: {e}", save.display()))?;
+        validate_no_symlink_regular_file(save, MAX_GBA_SAVE_BYTES, "--save")?;
         cmd.arg("--save").arg(save);
     }
     if let Some(state) = &args.state {
+        validate_no_symlink_regular_file(state, MAX_GBA_STATE_BYTES, "--state")?;
         cmd.arg("--state").arg(state);
     }
     if args.boot_frames > 0 {
@@ -333,6 +395,10 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
     }
     if let Some(keys) = &args.keys {
         cmd.arg("--keys").arg(keys);
+    }
+    if let Some(keys_file) = &args.keys_file {
+        validate_no_symlink_regular_file(keys_file, MAX_GBA_KEYS_FILE_BYTES, "--keys-file")?;
+        cmd.arg("--keys-file").arg(keys_file);
     }
     cmd.arg("--max-steps").arg(max_steps.to_string());
     let proc = AdapterProcess::start_command(cmd, deadline, &target.contract)
@@ -552,6 +618,9 @@ pub(super) fn run_probe(
             }
             if let Some(state) = session_args.state.as_deref() {
                 inputs.push(("--state", Path::new(state)));
+            }
+            if let Some(keys_file) = session_args.keys_file.as_deref() {
+                inputs.push(("--keys-file", keys_file));
             }
             ir_core::io::prepare_outputs(
                 &[("--trace-out", Path::new(path), ir_core::io::WritePolicy::CreateNew)],

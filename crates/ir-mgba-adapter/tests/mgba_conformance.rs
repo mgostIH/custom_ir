@@ -464,6 +464,18 @@ fn save_file_is_strictly_read_only_missing_refused_and_checkpoints_restore_saved
     fs::write(&save_path, &orig_save).expect("write initial sav");
     let orig_sha1 = ir_protocol::image_sha1(&orig_save);
 
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let mut cfg = MgbaConfig::new(rom_path.clone());
+        cfg.save_path = Some(save_path);
+        let err = MgbaMachine::open(&cfg)
+            .err()
+            .expect("unsupported platform must refuse save_path");
+        assert!(err.to_string().contains("unsupported platform"), "unexpected error: {err}");
+        return;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
         let mut cfg = MgbaConfig::new(rom_path.clone());
         cfg.save_path = Some(save_path.clone());
@@ -481,10 +493,11 @@ fn save_file_is_strictly_read_only_missing_refused_and_checkpoints_restore_saved
         let after_restore = machine.snapshot(&q).expect("snapshot after restore");
         assert_eq!(after_restore.regs[&RegId(2)].low_u64(), 0x11, "checkpoint restore must revert savedata");
         machine.release_checkpoint(cp0).expect("release cp");
-    }
+        drop(machine);
 
-    let disk_after = fs::read(&save_path).expect("re-read sav");
-    assert_eq!(ir_protocol::image_sha1(&disk_after), orig_sha1, ".sav on disk must stay bit-identical");
+        let disk_after = fs::read(&save_path).expect("re-read sav");
+        assert_eq!(ir_protocol::image_sha1(&disk_after), orig_sha1, ".sav on disk must stay bit-identical");
+    }
 }
 
 #[test]
@@ -945,4 +958,524 @@ fn mgba_adapter_cli_accepts_non_utf8_rom_path() {
     drop(client);
     let status = child.wait().expect("wait adapter");
     assert!(status.success(), "ir-mgba-adapter exited with {status}");
+}
+
+#[test]
+fn parse_key_schedule_file_handles_comments_delimiters_and_rejects_invalid_inputs() {
+    use ir_mgba_adapter::parse_key_schedule_file;
+
+    let dir = std::env::temp_dir().join(format!("ir_mgba_keys_unit_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let _guard = TempDirGuard(dir.clone());
+
+    let valid = dir.join("valid.keys");
+    fs::write(
+        &valid,
+        "# full-line comment\r\n\
+         \r\n\
+         10-12:A+Start  # inline comment\r\n\
+         12:B, 15:0x0010, # trailing comma + overlap at frame 12\r\n\
+            \t  \n\
+         20:Select+R\n",
+    )
+    .expect("write valid.keys");
+
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let err = parse_key_schedule_file(&valid).expect_err("unsupported platform must fail closed");
+        assert!(err.contains("unsupported platform"), "unexpected error: {err}");
+        return;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        use ir_mgba_adapter::{MAX_KEY_SCHEDULE_FILE_BYTES, keys_at_frame};
+
+        let sched = parse_key_schedule_file(&valid).expect("parse valid.keys");
+        assert_eq!(keys_at_frame(&sched, 9), 0);
+        assert_eq!(keys_at_frame(&sched, 10), (1 << 0) | (1 << 3));
+        assert_eq!(keys_at_frame(&sched, 12), (1 << 0) | (1 << 1) | (1 << 3));
+        assert_eq!(keys_at_frame(&sched, 15), 1 << 4);
+        assert_eq!(keys_at_frame(&sched, 20), (1 << 2) | (1 << 8));
+
+        // Empty / comment-only file yields an empty schedule.
+        let comments_only = dir.join("empty.keys");
+        fs::write(&comments_only, "# nothing here\n   \n").expect("write empty.keys");
+        assert!(parse_key_schedule_file(&comments_only).expect("empty").is_empty());
+
+        // Missing file and directory rejected.
+        assert!(parse_key_schedule_file(&dir.join("missing.keys")).is_err());
+        assert!(parse_key_schedule_file(&dir).is_err());
+
+        // Symlink rejected.
+        let link = dir.join("link.keys");
+        std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+        let err = parse_key_schedule_file(&link).expect_err("symlink must be rejected");
+        assert!(err.contains("symlink"), "unexpected symlink error: {err}");
+
+        // Invalid UTF-8 rejected.
+        let bad_utf8 = dir.join("utf8.keys");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).expect("write bad utf8");
+        assert!(parse_key_schedule_file(&bad_utf8).is_err());
+
+        // Oversized file (> 4 MiB) rejected.
+        let big = dir.join("big.keys");
+        fs::write(&big, vec![b'#'; MAX_KEY_SCHEDULE_FILE_BYTES + 1]).expect("write big.keys");
+        let big_err = parse_key_schedule_file(&big).expect_err("oversized must fail");
+        assert!(big_err.contains("limit"), "unexpected big error: {big_err}");
+
+        // Inverted range, unknown button, and out-of-range hex mask fail with line number.
+        for (name, body, needle) in [
+            ("inverted.keys", "# ok\n20-10:A\n", "line 2"),
+            ("unknown.keys", "\n\n5:Turbo\n", "line 3"),
+            ("oor.keys", "1:0x400\n", "line 1"),
+            ("missing_colon.keys", "10-20\n", "line 1"),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, body).expect("write bad schedule");
+            let err = parse_key_schedule_file(&p).expect_err(name);
+            assert!(err.contains(needle), "{name}: expected {needle:?} in {err:?}");
+        }
+    }
+}
+
+#[test]
+fn mgba_adapter_cli_keys_file_replay_and_rejections() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let mut rom = vec![0u8; 0x200];
+    let put32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    put32(&mut rom, 0x00, 0xea00_002e); // b 0x0800_00c0
+    put32(&mut rom, 0xc0, 0xe59f_0038); // ldr r0, [pc, #0x38] -> KEYINPUT
+    put32(&mut rom, 0xc4, 0xe59f_1038); // ldr r1, [pc, #0x38] -> IWRAM
+    put32(&mut rom, 0xc8, 0xe59f_5038); // ldr r5, [pc, #0x38] -> 0x03ff
+    put32(&mut rom, 0xcc, 0xe1d0_30b0); // ldrh r3, [r0]
+    put32(&mut rom, 0xd0, 0xe1e0_3003); // mvn r3, r3
+    put32(&mut rom, 0xd4, 0xe003_3005); // and r3, r3, r5
+    put32(&mut rom, 0xd8, 0xe591_4000); // ldr r4, [r1]
+    put32(&mut rom, 0xdc, 0xe184_4003); // orr r4, r4, r3
+    put32(&mut rom, 0xe0, 0xe581_4000); // str r4, [r1]
+    put32(&mut rom, 0xe4, 0xeaff_fff8); // b 0xcc
+    put32(&mut rom, 0x100, 0x0400_0130);
+    put32(&mut rom, 0x104, GBA_IWRAM_BASE);
+    put32(&mut rom, 0x108, 0x03ff);
+
+    let rom_bytes = finish_rom(rom);
+    let rom_path = write_custom_rom("keys_file_cli", &rom_bytes);
+    let dir = rom_path.parent().unwrap().to_path_buf();
+    let _guard = TempDirGuard(dir.clone());
+
+    let keys_path = dir.join("movie.keys");
+    fs::write(&keys_path, "# comment\n1-2:A+Start # press\n\n3:B\n").expect("write movie.keys");
+
+    let adapter_bin = env!("CARGO_BIN_EXE_ir-mgba-adapter");
+
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let out = Command::new(adapter_bin)
+            .arg("--rom")
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("keys-file on unsupported platform");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported platform"));
+        return;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        let contract = ImageContract {
+            target: ir_protocol::MachineTarget::GBA,
+            sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+            placement: Placement {
+                static_base: u64::from(GBA_ROM_BASE),
+                runtime_base: u64::from(GBA_ROM_BASE),
+                mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+            },
+        };
+        let read_seen_keys = |extra: &[&std::ffi::OsStr]| -> u32 {
+            let mut child = Command::new(adapter_bin)
+                .arg("--rom")
+                .arg(&rom_path)
+                .args(["--boot-frames", "4"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn ir-mgba-adapter");
+            let mut client = TransportMachine::connect(
+                child.stdout.take().unwrap(),
+                child.stdin.take().unwrap(),
+                &contract,
+            )
+            .expect("connect");
+            let snap = client
+                .snapshot(&StateQuery {
+                    regs: vec![],
+                    mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 4).unwrap())],
+                })
+                .expect("snapshot");
+            drop(client);
+            let status = child.wait().expect("wait");
+            assert!(status.success(), "adapter exited {status}");
+            u32::from_le_bytes(snap.mem.read_exact(u64::from(GBA_IWRAM_BASE), 4).unwrap().try_into().unwrap())
+        };
+
+        let from_inline = read_seen_keys(&["--keys".as_ref(), "1-2:A+Start,3:B".as_ref()]);
+        let from_file = read_seen_keys(&["--keys-file".as_ref(), keys_path.as_os_str()]);
+        assert_eq!(from_inline, 0x000b);
+        assert_eq!(from_file, from_inline);
+
+        // Negative CLI controls (exit code 2).
+        let both = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys", "0:A", "--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("both");
+        assert_eq!(both.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&both.stderr).contains("not both"));
+
+        let repeated = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("repeated");
+        assert_eq!(repeated.status.code(), Some(2));
+
+        let repeated_keys = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys", "0:A", "--keys", "1:B"])
+            .output()
+            .expect("repeated keys");
+        assert_eq!(repeated_keys.status.code(), Some(2));
+
+        let missing = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(dir.join("nope.keys"))
+            .output()
+            .expect("missing");
+        assert_eq!(missing.status.code(), Some(2));
+
+        let inverted_path = dir.join("inv.keys");
+        fs::write(&inverted_path, "10-5:A\n").expect("write inv.keys");
+        let inverted = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&inverted_path)
+            .output()
+            .expect("inverted");
+        assert_eq!(inverted.status.code(), Some(2));
+
+        let link_path = dir.join("link.keys");
+        std::os::unix::fs::symlink(&keys_path, &link_path).expect("symlink");
+        let sym = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&link_path)
+            .output()
+            .expect("symlink cli");
+        assert_eq!(sym.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&sym.stderr).contains("symlink"));
+
+        let fifo_path = dir.join("pipe.keys");
+        let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo");
+        assert!(mkfifo.success());
+        let fifo = run_with_deadline(
+            Command::new(adapter_bin)
+                .args(["--rom"])
+                .arg(&rom_path)
+                .args(["--keys-file"])
+                .arg(&fifo_path),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(fifo.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&fifo.stderr).contains("regular file"));
+
+        // Direct `--state` admission checks: missing, empty, symlink, directory, FIFO, oversized.
+        use ir_mgba_adapter::MAX_GBA_STATE_BYTES;
+        let state_missing = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(dir.join("nope.ss1")),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_missing.status.code(), Some(1));
+
+        let empty_state = dir.join("empty.ss1");
+        fs::write(&empty_state, b"").expect("write empty state");
+        let state_empty = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&empty_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_empty.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_empty.stderr).contains("empty"));
+
+        let state_link = dir.join("link.ss1");
+        std::os::unix::fs::symlink(&empty_state, &state_link).expect("symlink state");
+        let state_sym = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&state_link),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_sym.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_sym.stderr).contains("symlink"));
+
+        let state_dir = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&dir),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_dir.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_dir.stderr).contains("regular file"));
+
+        let state_fifo_path = dir.join("pipe.ss1");
+        let mkfifo_s = Command::new("mkfifo").arg(&state_fifo_path).status().expect("mkfifo state");
+        assert!(mkfifo_s.success());
+        let state_fifo = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&state_fifo_path),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_fifo.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_fifo.stderr).contains("regular file"));
+
+        let big_state = dir.join("big.ss1");
+        let f = fs::File::create(&big_state).expect("create big state");
+        f.set_len((MAX_GBA_STATE_BYTES + 1) as u64).expect("set_len big state");
+        drop(f);
+        let state_big = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&big_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_big.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_big.stderr).contains("limit"));
+
+        let bad_state = dir.join("malformed.ss1");
+        fs::write(&bad_state, b"not-a-mgba-savestate").expect("write malformed state");
+        let state_bad = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&bad_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_bad.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&state_bad.stderr).contains("mCoreLoadStateNamed"),
+            "expected mCoreLoadStateNamed failure: {}",
+            String::from_utf8_lossy(&state_bad.stderr)
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+#[test]
+fn savestate_file_round_trip_restores_state_in_fresh_machine_and_cli() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let (rom_path, rom_bytes) = write_temp_rom("state_rt");
+    let dir = rom_path.parent().unwrap().to_path_buf();
+    let _guard = TempDirGuard(dir.clone());
+    let state_path = dir.join("saved.ss1");
+
+    let q = StateQuery {
+        regs: vec![RegId(0), RegId(4), RegId(15)],
+        mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 16).unwrap())],
+    };
+
+    let (expected_frame, expected_snap) = {
+        let mut src = MgbaMachine::open(&MgbaConfig::new(rom_path.clone())).expect("open src");
+        src.run_frames(3, &[]);
+        src.apply(&StateDelta {
+            regs: BTreeMap::from([(RegId(4), Bits::from_u64(Width::B32, 0xcafe_babe))]),
+            mem: vec![(u64::from(GBA_IWRAM_BASE), 0x1122_3344u32.to_le_bytes().to_vec())],
+            inputs: BTreeMap::new(),
+        })
+        .expect("seed state");
+        let snap = src.snapshot(&q).expect("src snapshot");
+        let frame = src.frame_counter();
+        let bytes = src.save_state_bytes().expect("save named state");
+        assert!(!bytes.is_empty());
+        fs::write(&state_path, &bytes).expect("write saved.ss1");
+        // Mutate and advance source after saving to ensure fresh load truly restores snapshot.
+        src.apply(&StateDelta {
+            regs: BTreeMap::from([(RegId(4), Bits::from_u64(Width::B32, 0))]),
+            mem: vec![(u64::from(GBA_IWRAM_BASE), 0u32.to_le_bytes().to_vec())],
+            inputs: BTreeMap::new(),
+        })
+        .expect("clobber src");
+        src.run_frames(2, &[]);
+        assert_ne!(src.frame_counter(), frame);
+        (frame, snap)
+    };
+
+    // 1. Fresh in-process `MgbaMachine::open` with `state_path`.
+    let mut cfg = MgbaConfig::new(rom_path.clone());
+    cfg.state_path = Some(state_path.clone());
+    let mut restored = MgbaMachine::open(&cfg).expect("open from saved.ss1");
+    assert_eq!(restored.frame_counter(), expected_frame, "frame counter must restore from savestate");
+    let restored_snap = restored.snapshot(&q).expect("restored snapshot");
+    assert_eq!(restored_snap.regs, expected_snap.regs);
+    assert_eq!(restored_snap.mem, expected_snap.mem);
+
+    // 2. Fresh out-of-process `ir-mgba-adapter --state` over IRPB v8.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+        .arg("--rom")
+        .arg(&rom_path)
+        .arg("--state")
+        .arg(&state_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ir-mgba-adapter --state");
+    let contract = ImageContract {
+        target: ir_protocol::MachineTarget::GBA,
+        sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+        placement: Placement {
+            static_base: u64::from(GBA_ROM_BASE),
+            runtime_base: u64::from(GBA_ROM_BASE),
+            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+        },
+    };
+    let mut client = TransportMachine::connect(
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        &contract,
+    )
+    .expect("connect restored adapter");
+    let cli_snap = client.snapshot(&q).expect("cli restored snapshot");
+    assert_eq!(cli_snap.regs, expected_snap.regs);
+    assert_eq!(cli_snap.mem, expected_snap.mem);
+    drop(client);
+    let status = child.wait().expect("wait adapter");
+    assert!(status.success(), "adapter exited {status}");
+}
+
+#[cfg(unix)]
+fn run_with_deadline(cmd: &mut Command, timeout: std::time::Duration) -> std::process::Output {
+    use std::io::Read as _;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn command");
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command exceeded {:?} deadline (likely blocked on FIFO)", timeout);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_end(&mut stdout);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_end(&mut stderr);
+    }
+    std::process::Output { status, stdout, stderr }
+}
+
+#[test]
+fn compiled_key_schedule_merges_overlaps_rewinds_and_scales() {
+    use ir_mgba_adapter::{CompiledKeySchedule, KeyEvent, keys_at_frame};
+
+    let events = vec![
+        KeyEvent { start_frame: 10, end_frame: 20, keys: 1 << 0 },       // A
+        KeyEvent { start_frame: 15, end_frame: 25, keys: 1 << 3 },       // Start (overlap)
+        KeyEvent { start_frame: 26, end_frame: 30, keys: 1 << 3 },       // Start (adjacent coalesce)
+        KeyEvent { start_frame: 40, end_frame: 45, keys: 0 },            // ignored zero mask
+        KeyEvent { start_frame: 50, end_frame: 48, keys: 1 << 1 },       // ignored inverted
+        KeyEvent { start_frame: u32::MAX - 1, end_frame: u32::MAX, keys: 1 << 9 }, // L at u32::MAX
+    ];
+    let compiled = CompiledKeySchedule::compile(&events);
+    let mut cursor = 0usize;
+    for frame in [0, 9, 10, 14, 15, 20, 21, 25, 26, 30, 31, 42, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+        assert_eq!(
+            compiled.keys_at(frame, &mut cursor),
+            keys_at_frame(&events, frame),
+            "mismatch at frame {frame}"
+        );
+    }
+    // Rewind cursor backward and confirm binary-search reposition stays exact.
+    assert_eq!(compiled.keys_at(16, &mut cursor), (1 << 0) | (1 << 3));
+    assert_eq!(compiled.keys_at(28, &mut cursor), 1 << 3);
+    assert_eq!(compiled.keys_at(0, &mut cursor), 0);
+    // Adjacent Start ranges [21..=25] and [26..=30] coalesce into one interval.
+    assert_eq!(
+        compiled.intervals().len(),
+        4,
+        "expected [10..=14:A, 15..=20:A|Start, 21..=30:Start, MAX-1..=MAX:L], got {:?}",
+        compiled.intervals()
+    );
+
+    // Scale test: 50,000 overlapping events across 108,000 frames (30 min @ 60 fps).
+    let large: Vec<KeyEvent> = (0u32..50_000)
+        .map(|i| KeyEvent {
+            start_frame: i * 2,
+            end_frame: i * 2 + 3,
+            keys: 1 << (i % 10),
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let compiled_large = CompiledKeySchedule::compile(&large);
+    let mut cur = 0usize;
+    let mut active_frames = 0usize;
+    for f in 0u32..108_000 {
+        if compiled_large.keys_at(f, &mut cur) != 0 {
+            active_frames += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    eprintln!("compiled_key_schedule 50k events / 108k frames: {elapsed:?}");
+    assert_eq!(active_frames, 100_002, "expected frames 0..=100_001 active across 108k frames");
+}
+
+#[test]
+fn explicit_zero_key_schedule_clears_stale_keys_on_frame_transition() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let (rom_path, _bytes) = write_temp_rom("zero_sched");
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let mut cfg = MgbaConfig::new(rom_path);
+    cfg.key_schedule = ir_mgba_adapter::parse_key_schedule("0:None").expect("parse 0:None");
+    assert!(!cfg.key_schedule.is_empty(), "0:None must stay represented as an explicit schedule");
+
+    let mut machine = MgbaMachine::open(&cfg).expect("open MgbaMachine");
+    // Press A via direct setter (does not set `keys_overridden`), then advance one frame
+    // via `run(Steps)` until `sync_scheduled_keys` observes the frame transition.
+    machine.set_keys(1);
+    assert_eq!(machine.get_keys(), 1);
+    let start_frame = machine.frame_counter();
+    for _ in 0..10 {
+        machine.run(RunUntil::Steps(50_000)).expect("step toward next frame");
+        if machine.frame_counter() != start_frame {
+            break;
+        }
+    }
+    assert_ne!(machine.frame_counter(), start_frame, "expected frame advance");
+    assert_eq!(machine.get_keys(), 0, "explicit 0:None schedule must clear stale pressed keys");
 }

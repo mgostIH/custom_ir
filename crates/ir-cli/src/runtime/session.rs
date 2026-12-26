@@ -43,7 +43,9 @@ const GBA_MAX_ROM_BYTES: u64 = 0x0200_0000;
 const DEFAULT_LINUX_OP_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_GBA_TIMEOUT_MS: u64 = 15_000;
 const MAX_GBA_TIMEOUT_MS: u64 = 60_000;
-const MAX_GBA_BOOT_FRAMES: u32 = 30_000;
+/// 30 minutes at 60 fps. `ir-mgba-adapter` itself accepts any `u32` boot frame
+/// count; per-operation wall time remains bounded by `MAX_GBA_TIMEOUT_MS`.
+const MAX_GBA_BOOT_FRAMES: u32 = 108_000;
 
 fn parse_u64(text: &str, what: &str) -> Result<u64, String> {
     let (radix, digits) = if let Some(h) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -164,14 +166,14 @@ struct LiveSession {
 
 const MAX_RAW_CODE_MUTATION_SPANS: usize = 64;
 
-fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str) -> Value {
+fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str, savestate_bound: bool) -> Value {
     let scope = crate::proof::GbaScope {
         boot_frames,
         max_steps,
         skip_bios: true,
         interrupts_suppressed: false,
         swi_suppressed_on_return: true,
-        savestate_bound: false,
+        savestate_bound,
         rom_sha1: rom_sha1.to_string(),
     };
     serde_json::to_value(scope).expect("GbaScope serializes cleanly")
@@ -460,6 +462,13 @@ impl SessionManager {
                 if request.boot_frames.is_some() {
                     return Err("boot_frames applies only to GBA runtime sessions".into());
                 }
+                if request.state_path.is_some()
+                    || request.save_path.is_some()
+                    || request.keys.is_some()
+                    || request.keys_file.is_some()
+                {
+                    return Err("state_path/save_path/keys/keys_file apply only to GBA runtime sessions".into());
+                }
                 if request.allow_unverified {
                     return Err("allow_unverified applies only to the gdb backend".into());
                 }
@@ -538,19 +547,74 @@ impl SessionManager {
                 if max_steps == 0 || max_steps > MAX_STEPS {
                     return Err(format!("max_steps must be in 1..={MAX_STEPS}"));
                 }
+                if request.keys.is_some() && request.keys_file.is_some() {
+                    return Err("pass either keys or keys_file, not both".into());
+                }
+                let validate_opt_str = |opt: Option<&str>, name: &str| -> Result<(), String> {
+                    if let Some(s) = opt
+                        && (s.is_empty() || s.contains('\0'))
+                    {
+                        return Err(format!("{name} must be non-empty and contain no NUL bytes"));
+                    }
+                    Ok(())
+                };
+                validate_opt_str(request.save_path.as_deref(), "save_path")?;
+                validate_opt_str(request.state_path.as_deref(), "state_path")?;
+                validate_opt_str(request.keys_file.as_deref(), "keys_file")?;
+                if let Some(keys) = request.keys.as_deref()
+                    && (keys.trim().is_empty() || keys.contains('\0'))
+                {
+                    return Err("keys must be non-empty and contain no NUL bytes".into());
+                }
+                // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
+                // save_path, state_path, and keys_file (matching `ir-mgba-adapter` for MCP safety).
+                if let Some(save) = request.save_path.as_deref() {
+                    super::gba::validate_no_symlink_regular_file(
+                        std::path::Path::new(save),
+                        super::gba::MAX_GBA_SAVE_BYTES,
+                        "save_path",
+                    )?;
+                }
+                if let Some(state) = request.state_path.as_deref() {
+                    super::gba::validate_no_symlink_regular_file(
+                        std::path::Path::new(state),
+                        super::gba::MAX_GBA_STATE_BYTES,
+                        "state_path",
+                    )?;
+                }
+                if let Some(keys_file) = request.keys_file.as_deref() {
+                    super::gba::validate_no_symlink_regular_file(
+                        std::path::Path::new(keys_file),
+                        super::gba::MAX_GBA_KEYS_FILE_BYTES,
+                        "keys_file",
+                    )?;
+                }
                 let boot_frames = request.boot_frames.unwrap_or(0);
                 if boot_frames > MAX_GBA_BOOT_FRAMES {
                     return Err(format!("boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"));
                 }
-                gba_scope = Some((boot_frames, max_steps));
+                let savestate_bound = request.state_path.is_some();
+                gba_scope = Some((boot_frames, max_steps, savestate_bound));
                 let timeout_ms = bounded(request.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
                 let op_timeout = Duration::from_millis(timeout_ms);
                 let deadline = Instant::now() + op_timeout;
                 let adapter = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", None)?;
                 let mut cmd = Command::new(&adapter);
                 cmd.arg("--rom").arg(gba.path);
+                if let Some(save) = request.save_path.as_deref() {
+                    cmd.arg("--save").arg(save);
+                }
+                if let Some(state) = request.state_path.as_deref() {
+                    cmd.arg("--state").arg(state);
+                }
                 if boot_frames > 0 {
                     cmd.arg("--boot-frames").arg(boot_frames.to_string());
+                }
+                if let Some(keys) = request.keys.as_deref() {
+                    cmd.arg("--keys").arg(keys);
+                }
+                if let Some(keys_file) = request.keys_file.as_deref() {
+                    cmd.arg("--keys-file").arg(keys_file);
                 }
                 cmd.arg("--max-steps").arg(max_steps.to_string());
                 let admitted = ir_image::admit_cartridge(
@@ -579,6 +643,13 @@ impl SessionManager {
                 }
                 if request.boot_frames.is_some() {
                     return Err("boot_frames does not apply to GDB runtime sessions".into());
+                }
+                if request.state_path.is_some()
+                    || request.save_path.is_some()
+                    || request.keys.is_some()
+                    || request.keys_file.is_some()
+                {
+                    return Err("state_path/save_path/keys/keys_file apply only to GBA runtime sessions".into());
                 }
                 let endpoint = request
                     .gdb_endpoint
@@ -807,8 +878,11 @@ impl SessionManager {
             "objects": objects,
             "provenance": "Observed",
         });
-        if let (Some((boot_frames, max_steps)), Some(obj)) = (gba_scope, resp.as_object_mut()) {
-            obj.insert("gba_scope".into(), gba_scope_json(boot_frames, max_steps, &contract.sha1.to_string()));
+        if let (Some((boot_frames, max_steps, savestate_bound)), Some(obj)) = (gba_scope, resp.as_object_mut()) {
+            obj.insert(
+                "gba_scope".into(),
+                gba_scope_json(boot_frames, max_steps, &contract.sha1.to_string(), savestate_bound),
+            );
         }
         Ok(resp)
     }
@@ -2608,6 +2682,46 @@ mod tests {
         let mut mgr = SessionManager::new();
         let err = mgr.start(None, None, None, StartRequest::default(), None).expect_err("missing capability");
         assert!(err.contains("--allow-live-runtime"), "{err}");
+    }
+
+    #[test]
+    fn start_rejects_gba_only_fields_on_linux_and_gdb_backends() {
+        let mut mgr = SessionManager::new();
+        for backend in ["linux", "gdb"] {
+            let endpoint = (backend == "gdb").then(|| "127.0.0.1:1234".into());
+            for req in [
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    state_path: Some("state.ss1".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    save_path: Some("game.sav".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    keys: Some("10:Start".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    keys_file: Some("movie.keys".into()),
+                    ..StartRequest::default()
+                },
+            ] {
+                let err = mgr
+                    .start(None, None, None, req, None)
+                    .expect_err("gba-only option must be rejected");
+                assert!(err.contains("GBA runtime sessions"), "{backend}: {err}");
+            }
+        }
+        const { assert!(MAX_GBA_BOOT_FRAMES >= 108_000); }
     }
 
     #[test]

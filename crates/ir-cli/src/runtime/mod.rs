@@ -63,6 +63,14 @@ pub(crate) struct StartRequest {
     #[serde(default)]
     pub boot_frames: Option<u32>,
     #[serde(default)]
+    pub state_path: Option<String>,
+    #[serde(default)]
+    pub save_path: Option<String>,
+    #[serde(default)]
+    pub keys: Option<String>,
+    #[serde(default)]
+    pub keys_file: Option<String>,
+    #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub gdb_endpoint: Option<String>,
@@ -218,6 +226,9 @@ mGBA options:
   --keys SPEC schedules buttons by frame, e.g. 10:Start,20-24:A+B (inclusive).
     A bare MASK holds keys throughout. Use None, 0x0..0x3ff or names joined by +:
     A, B, Select, Start, Right, Left, Up, Down, R, L.
+  --keys-file FILE reads a key schedule from a regular UTF-8 file (up to 4 MiB,
+    no symlinks) with # comments, blank lines, and comma- or newline-separated
+    entries. Cannot be combined with --keys.
   --max-steps N limits each run and IR replay to N steps (positive, default 200000).
     Use this instead of --max-events.
 
@@ -465,6 +476,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     let mut state_path: Option<PathBuf> = None;
     let mut boot_frames: u32 = 0;
     let mut keys_spec: Option<String> = None;
+    let mut keys_file: Option<PathBuf> = None;
     let mut keys_a: Option<String> = None;
     let mut keys_b: Option<String> = None;
     let mut force_arm = false;
@@ -535,6 +547,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             "--state" => one(&mut state_path, value()?.into(), &flag)?,
             "--boot-frames" => boot_frames = count(&value()?, &flag)?,
             "--keys" => one(&mut keys_spec, value()?, &flag)?,
+            "--keys-file" => one(&mut keys_file, value()?.into(), &flag)?,
             "--keys-a" if command == "diverge" => one(&mut keys_a, value()?, &flag)?,
             "--keys-b" if command == "diverge" => one(&mut keys_b, value()?, &flag)?,
             "--reg" if !observing => reg_overrides.push(value()?),
@@ -582,6 +595,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 || state_path.is_some()
                 || boot_frames != 0
                 || keys_spec.is_some()
+                || keys_file.is_some()
                 || keys_a.is_some()
                 || keys_b.is_some()
                 || force_entry
@@ -693,12 +707,16 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             if path.is_some() {
                 return Err("pass either --elf or --rom/--real, not both".into());
             }
+            if keys_spec.is_some() && keys_file.is_some() {
+                return Err("pass either --keys or --keys-file, not both".into());
+            }
             let target = gba::GbaTarget::load(rom_path.as_deref(), real_dir.as_deref())?;
             let session_args = gba::GbaSessionArgs {
                 save: save_path,
                 state: state_path,
                 boot_frames,
                 keys: keys_spec,
+                keys_file,
                 max_steps: gba_max_steps,
                 timeout_ms: gba_timeout_ms,
                 adapter,
@@ -733,6 +751,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 _ => Err(format!("unknown runtime command {command}")),
             };
         }
+    }
+    if keys_spec.is_some() || keys_file.is_some() || save_path.is_some() || state_path.is_some() {
+        return Err("--save, --state, --keys, and --keys-file apply only to GBA runtime targets (--rom or --real)".into());
     }
     let path = Path::new(path.as_deref().ok_or("select a live target with --elf FILE, --rom FILE, --real DIR or --gdb HOST:PORT and an image")?);
     if command == "diverge" && second_args.is_none() { return Err("Linux diverge requires --run-a ARGS... --run-b ARGS... after all options".into()); }

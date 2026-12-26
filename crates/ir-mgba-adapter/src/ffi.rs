@@ -76,7 +76,9 @@ unsafe extern "C" {
         save_data: *const u8,
         save_len: usize,
         has_save: c_int,
-        state_path: *const c_char,
+        state_data: *const u8,
+        state_len: usize,
+        has_state: c_int,
         skip_bios: c_int,
         out: *mut *mut MgbaShim,
         err: *mut c_char,
@@ -99,6 +101,12 @@ unsafe extern "C" {
     fn mgba_shim_frame_counter(shim: *const MgbaShim) -> u32;
     fn mgba_shim_state_size(shim: *const MgbaShim) -> usize;
     fn mgba_shim_save_state(shim: *mut MgbaShim, out: *mut std::ffi::c_void, len: usize) -> c_int;
+    fn mgba_shim_save_state_named(
+        shim: *mut MgbaShim,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        max_bytes: usize,
+    ) -> c_int;
     fn mgba_shim_load_state(shim: *mut MgbaShim, data: *const std::ffi::c_void, len: usize) -> c_int;
     fn mgba_shim_savedata_clone(shim: *mut MgbaShim, out: *mut *mut u8, out_len: *mut usize) -> c_int;
     fn mgba_shim_free_savedata(ptr: *mut u8);
@@ -135,27 +143,31 @@ impl Drop for MgbaCore {
 
 #[cfg(has_mgba)]
 impl MgbaCore {
-    /// Open an mGBA core directly from an already-read, immutable ROM buffer
-    /// (and optional read-only save buffer copied into an emulator-owned memory VFile)
-    /// so neither ROM nor save path is reopened or mutated on disk.
+    /// Open an mGBA core directly from already-read, immutable ROM, save, and
+    /// savestate buffers (copied into emulator-owned/const memory VFiles) so no
+    /// caller path is reopened or mutated on disk.
     pub fn open_buffer(
         rom_data: &[u8],
         save_data: Option<&[u8]>,
-        state_path: Option<&Path>,
+        state_data: Option<&[u8]>,
         skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         if rom_data.is_empty() {
             return Err(RuntimeError::Trace("ROM buffer is empty".into()));
         }
-        let state_c = state_path.map(path_to_cstring).transpose()?;
         let (has_save, save_ptr, save_len) = match save_data {
+            Some(bytes) => (1, if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }, bytes.len()),
+            None => (0, std::ptr::null(), 0),
+        };
+        let (has_state, state_ptr, state_len) = match state_data {
             Some(bytes) => (1, if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }, bytes.len()),
             None => (0, std::ptr::null(), 0),
         };
         let mut raw: *mut MgbaShim = std::ptr::null_mut();
         let mut err_buf = [0 as c_char; 512];
-        // SAFETY: `rom_data` and `save_data` stay live for the call, all CString
-        // pointers stay alive, and `raw`/`err_buf` match their declared sizes.
+        // SAFETY: `rom_data`, `save_data`, and `state_data` stay live for the
+        // entire call (the C shim closes `state_vf` before returning), and
+        // `raw`/`err_buf` match their declared sizes.
         let rc = unsafe {
             mgba_shim_open_buffer(
                 rom_data.as_ptr(),
@@ -163,7 +175,9 @@ impl MgbaCore {
                 save_ptr,
                 save_len,
                 has_save,
-                state_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                state_ptr,
+                state_len,
+                has_state,
                 c_int::from(skip_bios),
                 &mut raw,
                 err_buf.as_mut_ptr(),
@@ -320,6 +334,28 @@ impl MgbaCore {
         if rc == 0 { Ok((buf, size)) } else { Err(RuntimeError::RemoteIo) }
     }
 
+    pub fn save_state_named(&mut self, max_bytes: usize) -> Result<Vec<u8>, RuntimeError> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: `self.ptr` is uniquely borrowed, `ptr`/`len` are valid for writes,
+        // and any returned buffer was allocated with `malloc` (freed via `mgba_shim_free_savedata`).
+        let rc = unsafe {
+            mgba_shim_save_state_named(self.ptr.as_ptr(), &mut ptr, &mut len, max_bytes)
+        };
+        if rc != 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was allocated by `malloc` in `mgba_shim_save_state_named`.
+                unsafe { mgba_shim_free_savedata(ptr) };
+            }
+            return Err(RuntimeError::RemoteIo);
+        }
+        // SAFETY: `mgba_shim_save_state_named` returned `len` initialized bytes owned by us.
+        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        // SAFETY: `ptr` was allocated by `malloc` and is not used afterwards.
+        unsafe { mgba_shim_free_savedata(ptr) };
+        Ok(copy)
+    }
+
     pub fn load_state_aligned(&mut self, data: &[u64], size: usize) -> Result<(), RuntimeError> {
         if data.len().saturating_mul(size_of::<u64>()) < size {
             return Err(RuntimeError::RemoteIo);
@@ -387,7 +423,7 @@ impl MgbaCore {
     pub fn open_buffer(
         _rom_data: &[u8],
         _save_data: Option<&[u8]>,
-        _state_path: Option<&Path>,
+        _state_data: Option<&[u8]>,
         _skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         Err(RuntimeError::Trace(
@@ -423,6 +459,7 @@ impl MgbaCore {
     #[allow(dead_code)]
     pub fn state_size(&self) -> usize { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
+    pub fn save_state_named(&mut self, _max_bytes: usize) -> Result<Vec<u8>, RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn load_state_aligned(&mut self, _data: &[u64], _size: usize) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn rom_mutated_flags(&self) -> i32 { 0 }
     #[allow(dead_code)]
