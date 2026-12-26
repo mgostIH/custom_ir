@@ -9,6 +9,32 @@ third-party executable is bundled. The per-milestone record, earlier metrics and
 reproduction commands are preserved in [`docs/HISTORY.md`](docs/HISTORY.md);
 whole-ROM performance is in [`PROFILE.md`](PROFILE.md).
 
+## Post-alpha Waves 1–4 (`R80–R84`) milestone summary
+
+Frozen Rust commit on `master`: `1fc71d28` (`1fc71d286aae7902f950a61aab032ba9007984b0`; `51` files changed, `+15,548 / -585` vs. Wave 1 `4ebab95b`), with `../sat_solver` pinned and clean at `efe94012608a8ae23565ca161cc480d25723339d`. Across `4ebab95b..1fc71d28`, `Cargo.lock`, all `Cargo.toml` manifests, `versions.toml`, and `sat_solver.rev` have **zero diff** (all `25` workspace crates and wire formats unchanged).
+
+- **Wave 1 (`R80`, `4ebab95b`):** bumped the `sat_solver` pin to `efe9401`, centralized target-owned pointer and coordinate authority while preserving the `Flat32` out-of-domain span error contract (`e630e3f4`, `aaa88e9c`), and added the CRC32C compare test.
+- **Wave 2 (`R81A || R81B`, `c8c1fdc2`):**
+  - `81A` (`54079d17..5a8335d5`): added shared pure-byte ELF64/PE32+ geometry in `crates/ir-analysis/src/geometry.rs` (4096-segment / 1 GiB caps, canonical spans, `PT_GNU_RELRO`/`relro_full_pages`, `PN_XNUM` / `e_shstrndx` / `SHN_XINDEX` parity, pure-BSS bounds, invalid `SHF_ALLOC` placement refusal).
+  - `81B` (`f4c36e6e..743578fd`): added phased `[2, 1]` and `[1, 2]` relational RAM loop induction with equality coupling, structured predicates, `ExitAlign`/`ParityPeel`, and `Proof::PhasedLockstep` (`Proof::Lockstep` preserved for `[1, 1]`).
+- **Wave 3 (`R82A || R82B`, `2b0c4fbc`):**
+  - `82A` (`d112d9e4..d368c0cb`): added opt-in `--index-import-callbacks` discovery requiring bound RELRO ELF slots / read-only PE IAT slots, concrete argument proofs, unverified-PLT refusal, and authority-conflict rebuilding.
+  - `82B` (`9251781f..bb380cb3`): allowed checked exact scalar-callee projection in comparison with cofinite `Demand` liveness, `Rc`-shared liveness summaries, `MAX_SPEC_WIDTH = 512`, and RPO unary/Cartesian fanout accounting.
+- **Wave 4 (`R83A || R83B`, `d1226074`, test-fix `fed57fb8`):**
+  - `83A` (`f7323cb0..3670b11c`): added opt-in `--isa-safety` CPUID/XGETBV feature-guard checker (non-vacuous guard reachability, leaf-1 premise, privileged/UMIP denylist, full-width witness replay).
+  - `83B` (`9061a6b9..38b5ff14`): lifted `PCLMULQDQ` and legacy/VEX.128/VEX.256 `(V)PMADDUBSW` semantics (VEX.128 gated on AVX).
+  - `fed57fb8`: classified `--index-import-callbacks` and `--isa-safety` in `crates/ir-cli/tests/support/schema_coverage.rs`.
+- **Round 84 consolidation (`R84A || R84B`, `1fc71d28`):**
+  - `84A` (`2f969eea`, `19a4c717`, `ba6db761`): split `crates/ir-sat/src/equiv/ram/relational.rs` into `relational.rs` (`665`), `relational/predicates.rs` (`309`), and `relational/align.rs` (`210`); restored the `1:1`-only 32-round uncoupled Houdini fallback after `16` coupled rebuilds; routed fallback-local construction caps via typed `AlignFailure`/`ScheduleFailure` (`allow_phased: bool`) and shared `is_solver_limit`, while requiring `!e.s.over_limit()` so genuine term-store overflow stays hard; added `cascading_shift_1to1_loop_falls_back_to_uncoupled_houdini` and `uncoupled_1to1_fallback_budget_error_still_tries_phased`.
+  - `84B` (`86922a26`, `7b359846`): exposed single-source-of-truth `PublishedSummary::evidence_dependencies` in `crates/ir-index/src/lib.rs` (reused in `session/snapshot.rs` and `discovery/authority.rs`); split `crates/ir-cli/src/inspect/index/discovery.rs` into `discovery.rs` (`681`), `discovery/auth.rs` (`590`), and `discovery/authority.rs` (`170`); audited and clarified `MAX_AUTHORITY_REBUILDS = 4` (only an exclusion-free build publishes rows); added PE32+ (`--pe`), `--entry`, and `--emit-ir` smoke with valid Win64 `UWOP_PUSH_NONVOL(RBX)` unwind codes and renamed `refuse_unmodeled_pclmulqdq` to `valid_guarded_pclmulqdq` in `crates/ir-cli/tests/isa_safety.rs`.
+- **Round 84 verification on exact `1fc71d28` (all 3 review tiers `Helium High` → `Sol Max` → fresh blind `Astra High` `APPROVED` on both arms):**
+  - Release `custom-ir` (`1fc71d28`, built with `MGBA_BUILD_DIR`): SHA-256 `12dcced41d6a4eb3df3879687201e321ff4f0189cc4a6cb075e92c85dcce9551`.
+  - `tools/check_solver_pin.sh` PASS; `tools/check_workspace_policy.py` PASS; `0` `/home/dennis` matches in `crates/ tools/ examples/ docs/ README.md`; dual `clippy --locked --offline --workspace --all-targets -- -D warnings` PASS (only 4 pre-existing `sat_solver` manifest lint warnings).
+  - Unfiltered `cargo test --locked --offline --workspace --no-fail-fast` (`CUSTOM_IR_REQUIRE_LIVE=1`, live mGBA, `POKEEMERALD_DIR`): **`3,807` passed, `0` failed, `35` ignored** across **`248`** suites.
+  - `tools/cert_round.py --jobs 12 --skip-b1 --skip-cold-warm` vs. `r75-a3f31c3c` (`e342f6bda74a9ccf9117fe0dd9c6be2b1ab8078d7ecdb2dbf384fb8fdf5a24ee`): **`21/21` exact byte-for-byte V34 parity** (`0` lost exhaustive, `0` lost returns, `0` deltas), **`4/4` live `trace-audit v2` clean** (`0` ambiguous, `0` discrepancies), Emerald **QIDX v15** `ac68dff0e2767b1eaad9766b2f1cb6db7bb6ce602f94a1dba15eaaea9870186a`.
+  - `REQUIRE_ALL=1 ./examples/run_all.sh`: **`9/9` PASSED** (including Lean 4 kernel non-vacuous execution proof and wrong-result rejection).
+  - Python `tools` unittest (`test_*.py`): **`85/85` OK** (`2.915s`).
+
 ## Round 74 freeze and merge (merged to `master` first)
 
 Frozen commit on `master`: `c4f76bf4` (`c4f76bf4edc285b008714869e2ae473c5a0b75d1`; `7` files changed, `+2,002 / -32` — **zero delta in `versions.toml`, `Cargo.lock`, or `sat_solver.rev`**), implementing **Alpha Distribution Engineering**:
