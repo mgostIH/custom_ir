@@ -150,17 +150,7 @@ fn decode_closure_with<C: Read + Seek>(
                 pending.push(j);
             }
         };
-        row.proof_dependencies(&mut add);
-        for loss in &row.joined().flow_losses { add(loss.owner); }
-        for site in row.joined().indirect_sites.iter().flatten() {
-            if let Some((writer, _)) = site.fresh_writer() { add(writer); }
-            site.ownership_dependencies(&mut add);
-        }
-        for d in &row.local().delegated_accesses {
-            add(d.callee);
-            for hop in &d.tail { add(hop.0); }
-        }
-        if !row.globals_opaque() { row.global_callees().for_each(add); }
+        row.evidence_dependencies(&mut add);
     }
     if registry { crate::ownership::validate_catalog(decoded.values()).map_err(invalid)?; }
     let lookup = |pc| decoded.get(&selectors.body_slot(pc)?);
