@@ -28,6 +28,7 @@ pub enum ComparisonPremise {
     DefaultMxcsr,
     Canonical48,
     AlignedLoads,
+    PreparedPrivateStack,
     PrivateStack {
         sp: RegId,
         frame: u64,
@@ -61,15 +62,19 @@ pub enum ComparisonPremise {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComparisonContract {
     pub subject_scope: [SubjectScope; 2],
+    pub subject_ids: [String; 2],
     pub observe: Observe,
     pub canonical_48: bool,
     pub canonical_stack: bool,
     pub assume_default_mxcsr: bool,
     pub aligned_loads: bool,
+    pub prepared_private_stack: bool,
     pub private_stack: Option<(RegId, u64, u64, u64)>,
     pub zero_extend: BTreeMap<RegId, u16>,
     pub entry_widths: BTreeMap<RegId, Width>,
-    pub side_overlays: [Option<String>; 2],
+    pub side_tables: [Option<String>; 2],
+    pub side_images: [Option<String>; 2],
+    pub unverified_machine_image: [bool; 2],
     pub registers: BTreeSet<RegId>,
     pub init_regs: BTreeMap<RegId, String>,
     pub ram_spans: BTreeSet<(u64, usize)>,
@@ -79,28 +84,37 @@ pub struct ComparisonContract {
     pub site_axioms: BTreeSet<PremiseId>,
 }
 
-fn hash_side_overlay(side: &compare::Side<'_>) -> Option<String> {
-    let spans = side.image.spans();
-    if spans.is_empty() && side.table.is_none() {
+fn sha1_hex(bytes: &[u8]) -> String {
+    super::format::digest_hex(&arch_common::image_sha1(bytes))
+}
+
+fn hash_spans(tag: &[u8], spans: &[(u64, &[u8])]) -> Option<String> {
+    if spans.is_empty() {
         return None;
     }
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"custom-ir-side-overlay-v1\0");
+    buf.extend_from_slice(tag);
     buf.extend_from_slice(&(spans.len() as u64).to_le_bytes());
     for &(base, bytes) in spans {
         buf.extend_from_slice(&base.to_le_bytes());
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(bytes);
     }
-    if let Some(table) = &side.table {
-        buf.push(1);
-        buf.extend_from_slice(&table.base.to_le_bytes());
-        buf.extend_from_slice(&(table.bytes.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&table.bytes);
-    } else {
-        buf.push(0);
-    }
-    Some(super::format::digest_hex(&arch_common::image_sha1(&buf)))
+    Some(sha1_hex(&buf))
+}
+
+fn hash_side_table(side: &compare::Side<'_>) -> Option<String> {
+    let table = side.table.as_ref()?;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"custom-ir-side-table-v1\0");
+    buf.extend_from_slice(&table.base.to_le_bytes());
+    buf.extend_from_slice(&(table.bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&table.bytes);
+    Some(sha1_hex(&buf))
+}
+
+fn hash_side_image(side: &compare::Side<'_>) -> Option<String> {
+    hash_spans(b"custom-ir-side-image-v1\0", side.image.spans())
 }
 
 fn subject_scope(body: ComparisonBody<'_, '_>) -> SubjectScope {
@@ -108,6 +122,187 @@ fn subject_scope(body: ComparisonBody<'_, '_>) -> SubjectScope {
         ComparisonBody::Ir(_) => SubjectScope::Ir,
         ComparisonBody::Machine(_) => SubjectScope::Machine,
         ComparisonBody::Originals(_) => SubjectScope::Originals,
+    }
+}
+
+fn subject_id(body: ComparisonBody<'_, '_>) -> String {
+    match body {
+        ComparisonBody::Ir(f) => format!("ir:{}", sha1_hex(f.to_string().as_bytes())),
+        ComparisonBody::Machine(s) => match s.entry {
+            Some(entry) => format!("machine:{}:ctx{}:{:#x}", s.image().digest(), entry.context.0, entry.pc),
+            None => format!("machine:{}", s.image().digest()),
+        },
+        ComparisonBody::Originals(plan) => {
+            let p = plan.plan();
+            format!("originals:{}", sha1_hex(p.original().to_string().as_bytes()))
+        }
+    }
+}
+
+fn push_addr(buf: &mut Vec<u8>, addr: Address) {
+    buf.extend_from_slice(&addr.context.0.to_le_bytes());
+    buf.extend_from_slice(&addr.pc.to_le_bytes());
+}
+
+fn push_base(buf: &mut Vec<u8>, base: ir_sat::spec::Base) {
+    match base {
+        ir_sat::spec::Base::Absolute(a) => {
+            buf.push(0);
+            buf.extend_from_slice(&a.to_le_bytes());
+        }
+        ir_sat::spec::Base::EntryReg(r) => {
+            buf.push(1);
+            buf.extend_from_slice(&r.0.to_le_bytes());
+        }
+        ir_sat::spec::Base::EntrySp => {
+            buf.push(2);
+        }
+    }
+}
+
+fn push_span(buf: &mut Vec<u8>, span: ir_sat::spec::ByteSpan) {
+    push_base(buf, span.base);
+    buf.extend_from_slice(&span.displacement.to_le_bytes());
+    buf.extend_from_slice(&span.len.get().to_le_bytes());
+}
+
+fn format_span(span: ir_sat::spec::ByteSpan) -> String {
+    let base = match span.base {
+        ir_sat::spec::Base::Absolute(a) => format!("abs:{a:#x}"),
+        ir_sat::spec::Base::EntryReg(r) => format!("reg:{}", r.0),
+        ir_sat::spec::Base::EntrySp => "sp".into(),
+    };
+    format!("{base}+{}:{}", span.displacement, span.len.get())
+}
+
+fn push_memory_word(buf: &mut Vec<u8>, word: ir_sat::spec::MemoryWord) {
+    push_span(buf, word.span);
+    buf.push(match word.endian {
+        ir_core::ast::Endian::Little => 0,
+        ir_core::ast::Endian::Big => 1,
+    });
+}
+
+fn push_bits(buf: &mut Vec<u8>, bits: &ir_core::ast::Bits) {
+    buf.extend_from_slice(&bits.width().bits().to_le_bytes());
+    let le = bits.to_le_bytes();
+    buf.extend_from_slice(&(le.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&le);
+}
+
+fn format_word_init(init: &ir_sat::spec::WordInit) -> String {
+    match init {
+        ir_sat::spec::WordInit::Full(w) => format!("full:{}", w.bits()),
+        ir_sat::spec::WordInit::Fixed(b) => format!("fixed:{}:{}", b.width().bits(), super::format::digest_hex(&b.to_le_bytes())),
+        ir_sat::spec::WordInit::Range { lo, hi } => format!(
+            "range:{}:{}..{}",
+            lo.width().bits(),
+            super::format::digest_hex(&lo.to_le_bytes()),
+            super::format::digest_hex(&hi.to_le_bytes())
+        ),
+    }
+}
+
+fn push_site_plan(buf: &mut Vec<u8>, tag: u8, plan: Option<&SiteAxiomPlan>) {
+    buf.push(tag);
+    let Some(plan) = plan else {
+        buf.push(0);
+        return;
+    };
+    buf.push(1);
+    buf.extend_from_slice(&(plan.sites.len() as u64).to_le_bytes());
+    for (&(owner, block), site) in &plan.sites {
+        match owner {
+            None => buf.push(0),
+            Some(addr) => {
+                buf.push(1);
+                push_addr(buf, addr);
+            }
+        }
+        buf.extend_from_slice(&block.0.to_le_bytes());
+        match site {
+            ir_sat::spec::SiteAxiom::Pure {
+                premise, site, arg_regs, result_regs, preserved, stack_pointer, stack_adjust,
+            } => {
+                buf.push(0);
+                buf.extend_from_slice(premise.key().bytes());
+                push_addr(buf, *site);
+                buf.extend_from_slice(&(arg_regs.len() as u64).to_le_bytes());
+                for r in arg_regs { buf.extend_from_slice(&r.0.to_le_bytes()); }
+                buf.extend_from_slice(&(result_regs.len() as u64).to_le_bytes());
+                for r in result_regs { buf.extend_from_slice(&r.0.to_le_bytes()); }
+                buf.extend_from_slice(&(preserved.len() as u64).to_le_bytes());
+                for r in preserved { buf.extend_from_slice(&r.0.to_le_bytes()); }
+                buf.push(u8::from(stack_pointer.is_some()));
+                if let Some(sp) = stack_pointer { buf.extend_from_slice(&sp.0.to_le_bytes()); }
+                buf.extend_from_slice(&stack_adjust.to_le_bytes());
+            }
+            ir_sat::spec::SiteAxiom::Entropy {
+                premise, site, result_reg, preserved, stack_pointer, stack_adjust,
+            } => {
+                buf.push(1);
+                buf.extend_from_slice(premise.key().bytes());
+                push_addr(buf, *site);
+                buf.extend_from_slice(&result_reg.0.to_le_bytes());
+                buf.extend_from_slice(&(preserved.len() as u64).to_le_bytes());
+                for r in preserved { buf.extend_from_slice(&r.0.to_le_bytes()); }
+                buf.push(u8::from(stack_pointer.is_some()));
+                if let Some(sp) = stack_pointer { buf.extend_from_slice(&sp.0.to_le_bytes()); }
+                buf.extend_from_slice(&stack_adjust.to_le_bytes());
+            }
+            ir_sat::spec::SiteAxiom::ConditionalDispatch {
+                premise, site, resume, targets, stack_pointer, stack_adjust,
+            } => {
+                buf.push(2);
+                buf.extend_from_slice(premise.key().bytes());
+                push_addr(buf, *site);
+                push_addr(buf, *resume);
+                buf.extend_from_slice(&(targets.len() as u64).to_le_bytes());
+                for (addr, func) in targets {
+                    push_addr(buf, *addr);
+                    let body = func.to_string();
+                    let digest = arch_common::image_sha1(body.as_bytes());
+                    buf.extend_from_slice(&digest);
+                }
+                buf.push(u8::from(stack_pointer.is_some()));
+                if let Some(sp) = stack_pointer { buf.extend_from_slice(&sp.0.to_le_bytes()); }
+                buf.extend_from_slice(&stack_adjust.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn push_source(buf: &mut Vec<u8>, src: &ir_sat::spec::Source) {
+    match src {
+        ir_sat::spec::Source::Constant(b) => {
+            buf.push(0);
+            push_bits(buf, b);
+        }
+        ir_sat::spec::Source::Register(r) => {
+            buf.push(1);
+            buf.extend_from_slice(&r.0.to_le_bytes());
+        }
+        ir_sat::spec::Source::Memory(word) => {
+            buf.push(2);
+            push_memory_word(buf, *word);
+        }
+    }
+}
+
+fn push_output(buf: &mut Vec<u8>, out: ir_sat::spec::Output) {
+    match out {
+        ir_sat::spec::Output::Return(idx) => {
+            buf.push(0);
+            buf.extend_from_slice(&(idx as u64).to_le_bytes());
+        }
+        ir_sat::spec::Output::Register(r) => {
+            buf.push(1);
+            buf.extend_from_slice(&r.0.to_le_bytes());
+        }
+        ir_sat::spec::Output::Memory(word) => {
+            buf.push(2);
+            push_memory_word(buf, word);
+        }
     }
 }
 
@@ -120,14 +315,15 @@ fn derive_spec_contract(
     site_axioms: BTreeSet<PremiseId>,
 ) -> ComparisonContract {
     let default_mxcsr_id = PremiseId::default_mxcsr();
-    let assume_default_mxcsr = receipt_premises.remove(&default_mxcsr_id)
+    let removed_mxcsr = receipt_premises.remove(&default_mxcsr_id);
+    let assume_default_mxcsr = removed_mxcsr
         || contract.machine.as_ref().is_some_and(|p| p.lift_policy().default_mxcsr);
     let mut init_regs = BTreeMap::new();
     for (&reg, init) in &contract.registers {
         match init {
             ir_sat::spec::WordInit::Full(_) => {}
-            other => {
-                init_regs.insert(reg, format!("{other:?}"));
+            other @ (ir_sat::spec::WordInit::Fixed(_) | ir_sat::spec::WordInit::Range { .. }) => {
+                init_regs.insert(reg, format_word_init(other));
             }
         }
     }
@@ -135,15 +331,16 @@ fn derive_spec_contract(
     let mut spec_constraints = BTreeSet::new();
     for region in &contract.regions {
         let len = region.bytes.len();
-        let base = region.absolute_base().unwrap_or(0);
-        match region.kind {
-            ir_sat::spec::RegionKind::Ram => {
-                ram_spans.insert((base, len));
+        match (region.kind, region.span.base) {
+            (ir_sat::spec::RegionKind::Ram, ir_sat::spec::Base::Absolute(base)) => {
+                if let Some(addr) = base.checked_add_signed(region.span.displacement) {
+                    ram_spans.insert((addr, len));
+                } else {
+                    spec_constraints.insert(format!("region:Ram:{}", format_span(region.span)));
+                }
             }
-            ir_sat::spec::RegionKind::ObservedRam
-            | ir_sat::spec::RegionKind::ReadOnly
-            | ir_sat::spec::RegionKind::MmioWrite => {
-                spec_constraints.insert(format!("region:{:?}:{base:#x}:{len}", region.kind));
+            (kind, _) => {
+                spec_constraints.insert(format!("region:{kind:?}:{}", format_span(region.span)));
             }
         }
     }
@@ -152,20 +349,8 @@ fn derive_spec_contract(
     if contract.binary_bus != ir_sat::spec::Bus::Flat || contract.spec_bus != ir_sat::spec::Bus::Flat {
         spec_constraints.insert(format!("bus:{:?}/{:?}", contract.binary_bus, contract.spec_bus));
     }
-    if contract.requires.is_some() {
-        spec_constraints.insert("requires".into());
-    }
-    if contract.postcondition.is_some() {
-        spec_constraints.insert("postcondition".into());
-    }
     if contract.symbolic_undefined_flags {
         spec_constraints.insert("symbolic_undefined_flags".into());
-    }
-    if !contract.loops.is_empty() {
-        spec_constraints.insert(format!("loops:{}", contract.loops.len()));
-    }
-    if contract.calls.is_some() {
-        spec_constraints.insert("contract_calls".into());
     }
     if !contract.outputs.is_empty() {
         spec_constraints.insert(format!("outputs:{}", contract.outputs.len()));
@@ -179,49 +364,113 @@ fn derive_spec_contract(
     if !contract.binary_args.is_empty() || !contract.spec_args.is_empty() {
         spec_constraints.insert(format!("args:{}/{}", contract.binary_args.len(), contract.spec_args.len()));
     }
+    // Canonical deterministic encoding (no Debug formatting of randomized maps).
     let mut fp_buf = Vec::new();
-    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v1\0");
-    let fp_text = format!(
-        "left={:?};right={:?};regs={:?};regions={:?};bargs={:?};sargs={:?};out={:?};pres={:?};exit={:?};bbus={:?};sbus={:?};rule={rule:?};loops={:?};req={:?};post={:?};calls={:?};undef_flags={};rplan={:?};machine={:?}",
-        left.program().entry(),
-        right.program().entry(),
-        contract.registers,
-        contract.regions,
-        contract.binary_args,
-        contract.spec_args,
-        contract.outputs,
-        contract.preserved,
-        contract.binary_exit,
-        contract.binary_bus,
-        contract.spec_bus,
-        contract.loops,
-        contract.requires,
-        contract.postcondition,
-        contract.calls.as_ref().map(|c| c.premises().iter().collect::<Vec<_>>()),
-        contract.symbolic_undefined_flags,
-        r_plan.map(|p| p.sites.keys().collect::<Vec<_>>()),
-        contract.machine.as_ref().map(|m| (m.machine(), m.entry(), m.boundary(), m.lift_policy())),
-    );
-    fp_buf.extend_from_slice(fp_text.as_bytes());
-    let spec_fingerprint = Some(super::format::digest_hex(&arch_common::image_sha1(&fp_buf)));
-    let observe = if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::Ram) {
+    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v2\0");
+    for subject in [left, right] {
+        let dig = subject.image_digest().as_bytes();
+        fp_buf.extend_from_slice(&(dig.len() as u64).to_le_bytes());
+        fp_buf.extend_from_slice(dig);
+        push_addr(&mut fp_buf, subject.program().entry());
+        fp_buf.push(subject.program().machine() as u8);
+    }
+    fp_buf.extend_from_slice(&(contract.registers.len() as u64).to_le_bytes());
+    for (&reg, init) in &contract.registers {
+        fp_buf.extend_from_slice(&reg.0.to_le_bytes());
+        match init {
+            ir_sat::spec::WordInit::Full(w) => {
+                fp_buf.push(0);
+                fp_buf.extend_from_slice(&w.bits().to_le_bytes());
+            }
+            ir_sat::spec::WordInit::Fixed(b) => {
+                fp_buf.push(1);
+                push_bits(&mut fp_buf, b);
+            }
+            ir_sat::spec::WordInit::Range { lo, hi } => {
+                fp_buf.push(2);
+                push_bits(&mut fp_buf, lo);
+                push_bits(&mut fp_buf, hi);
+            }
+        }
+    }
+    fp_buf.extend_from_slice(&(contract.regions.len() as u64).to_le_bytes());
+    for region in &contract.regions {
+        fp_buf.push(match region.kind {
+            ir_sat::spec::RegionKind::Ram => 0,
+            ir_sat::spec::RegionKind::ReadOnly => 1,
+            ir_sat::spec::RegionKind::ObservedRam => 2,
+            ir_sat::spec::RegionKind::MmioWrite => 3,
+        });
+        push_span(&mut fp_buf, region.span);
+        fp_buf.extend_from_slice(&(region.bytes.len() as u64).to_le_bytes());
+        for b in &region.bytes {
+            fp_buf.push(b.value);
+            fp_buf.push(b.free);
+        }
+    }
+    fp_buf.extend_from_slice(&(contract.binary_args.len() as u64).to_le_bytes());
+    for src in &contract.binary_args { push_source(&mut fp_buf, src); }
+    fp_buf.extend_from_slice(&(contract.spec_args.len() as u64).to_le_bytes());
+    for src in &contract.spec_args { push_source(&mut fp_buf, src); }
+    fp_buf.extend_from_slice(&(contract.outputs.len() as u64).to_le_bytes());
+    for &(l, r) in &contract.outputs {
+        push_output(&mut fp_buf, l);
+        push_output(&mut fp_buf, r);
+    }
+    fp_buf.extend_from_slice(&(contract.preserved.len() as u64).to_le_bytes());
+    for &r in &contract.preserved { fp_buf.extend_from_slice(&r.0.to_le_bytes()); }
+    match contract.binary_exit {
+        ir_sat::spec::BinaryExit::Return => fp_buf.push(0),
+        ir_sat::spec::BinaryExit::Indirect(a) => {
+            fp_buf.push(1);
+            push_addr(&mut fp_buf, a);
+        }
+        ir_sat::spec::BinaryExit::MachineReturn => fp_buf.push(2),
+    }
+    fp_buf.push(contract.binary_bus as u8);
+    fp_buf.push(contract.spec_bus as u8);
+    fp_buf.push(rule as u8);
+    fp_buf.push(u8::from(contract.symbolic_undefined_flags));
+    fp_buf.push(u8::from(contract.machine.is_some()));
+    if let Some(m) = &contract.machine {
+        fp_buf.push(m.machine() as u8);
+        push_addr(&mut fp_buf, m.entry());
+        fp_buf.push(u8::from(m.lift_policy().default_mxcsr));
+    }
+    push_site_plan(&mut fp_buf, 0, contract.site_axioms.as_deref());
+    push_site_plan(&mut fp_buf, 1, r_plan);
+    let spec_fingerprint = Some(sha1_hex(&fp_buf));
+
+    let observes_memory = contract
+        .outputs
+        .iter()
+        .any(|(l, r)| matches!(l, ir_sat::spec::Output::Memory(_)) || matches!(r, ir_sat::spec::Output::Memory(_)));
+    let observe = if observes_memory && contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::Ram) {
         Observe::Ram
     } else if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::ObservedRam) {
         Observe::Events
     } else {
         Observe::Return
     };
+    let subject_ids = [
+        format!("spec:{}:ctx{}:{:#x}", left.image_digest(), left.program().entry().context.0, left.program().entry().pc),
+        format!("spec:{}:ctx{}:{:#x}", right.image_digest(), right.program().entry().context.0, right.program().entry().pc),
+    ];
     ComparisonContract {
         subject_scope: [SubjectScope::SpecAxiom, SubjectScope::SpecAxiom],
+        subject_ids,
         observe,
         canonical_48: false,
         canonical_stack: false,
         assume_default_mxcsr,
         aligned_loads: false,
+        prepared_private_stack: false,
         private_stack: None,
         zero_extend: BTreeMap::new(),
         entry_widths: BTreeMap::new(),
-        side_overlays: [None, None],
+        side_tables: [None, None],
+        side_images: [None, None],
+        unverified_machine_image: [false, false],
         registers: contract.registers.keys().copied().collect(),
         init_regs,
         ram_spans,
@@ -235,17 +484,26 @@ fn derive_spec_contract(
 impl ComparisonContract {
     /// Contract with default return observation and zero extra assumptions for two machine subjects.
     pub fn closed(registers: BTreeSet<RegId>) -> Self {
+        Self::closed_for([String::new(), String::new()], registers)
+    }
+
+    /// Contract with default return observation and zero extra assumptions for an explicit subject pair.
+    pub fn closed_for(subject_ids: [String; 2], registers: BTreeSet<RegId>) -> Self {
         Self {
             subject_scope: [SubjectScope::Machine, SubjectScope::Machine],
+            subject_ids,
             observe: Observe::Return,
             canonical_48: false,
             canonical_stack: false,
             assume_default_mxcsr: false,
             aligned_loads: false,
+            prepared_private_stack: false,
             private_stack: None,
             zero_extend: BTreeMap::new(),
             entry_widths: BTreeMap::new(),
-            side_overlays: [None, None],
+            side_tables: [None, None],
+            side_images: [None, None],
+            unverified_machine_image: [false, false],
             registers,
             init_regs: BTreeMap::new(),
             ram_spans: BTreeSet::new(),
@@ -267,17 +525,34 @@ impl ComparisonContract {
         let removed_mxcsr = receipt_premises.remove(&default_mxcsr_id);
         let assume_default_mxcsr = c.assume_default_mxcsr || removed_mxcsr;
         let canonical_stack = c.private_stack.is_some() && c.canonical_stack;
+        let prepared_private_stack = matches!(left, ComparisonBody::Machine(s) if s.prepared.frame().is_some())
+            || matches!(right, ComparisonBody::Machine(s) if s.prepared.frame().is_some());
+        let side_tables = [hash_side_table(&c.sides[0]), hash_side_table(&c.sides[1])];
+        let side_images = [hash_side_image(&c.sides[0]), hash_side_image(&c.sides[1])];
+        let verify_machine_img = |body: ComparisonBody<'_, '_>, side: &compare::Side<'_>| -> bool {
+            let ComparisonBody::Machine(s) = body else { return false };
+            let expected = s.image().numeric().into_spans();
+            side.image.spans() != expected.as_slice()
+        };
+        let unverified_machine_image = [
+            verify_machine_img(left, &c.sides[0]),
+            verify_machine_img(right, &c.sides[1]),
+        ];
         Self {
             subject_scope: [subject_scope(left), subject_scope(right)],
+            subject_ids: [subject_id(left), subject_id(right)],
             observe: c.observe,
             canonical_48: c.canonical_48,
             canonical_stack,
             assume_default_mxcsr,
             aligned_loads,
+            prepared_private_stack,
             private_stack: c.private_stack.map(|p| (p.sp, p.frame, p.alignment, c.entry_stack_residue)),
             zero_extend: c.zero_extend.clone(),
             entry_widths: c.entry_widths.clone(),
-            side_overlays: [hash_side_overlay(&c.sides[0]), hash_side_overlay(&c.sides[1])],
+            side_tables,
+            side_images,
+            unverified_machine_image,
             registers: c.registers.clone(),
             init_regs: BTreeMap::new(),
             ram_spans: BTreeSet::new(),
@@ -300,6 +575,9 @@ impl ComparisonContract {
         if self.aligned_loads {
             out.push(ComparisonPremise::AlignedLoads);
         }
+        if self.prepared_private_stack && self.private_stack.is_none() {
+            out.push(ComparisonPremise::PreparedPrivateStack);
+        }
         if let Some((sp, frame, alignment, residue)) = self.private_stack {
             out.push(ComparisonPremise::PrivateStack {
                 sp,
@@ -312,13 +590,26 @@ impl ComparisonContract {
         for (&reg, &bits) in &self.zero_extend {
             out.push(ComparisonPremise::ZeroExtend { reg, bits });
         }
-        for (idx, digest) in self.side_overlays.iter().enumerate() {
-            if let Some(sha1) = digest
+        for (idx, table) in self.side_tables.iter().enumerate() {
+            if let Some(sha1) = table {
+                out.push(ComparisonPremise::SideOverlay {
+                    side: idx as u8,
+                    sha1: format!("table:{sha1}"),
+                });
+            }
+        }
+        for (idx, img) in self.side_images.iter().enumerate() {
+            if let Some(sha1) = img
                 && self.subject_scope[idx] == SubjectScope::Ir
             {
                 out.push(ComparisonPremise::SideOverlay {
                     side: idx as u8,
-                    sha1: sha1.clone(),
+                    sha1: format!("image:{sha1}"),
+                });
+            } else if self.unverified_machine_image[idx] {
+                out.push(ComparisonPremise::SideOverlay {
+                    side: idx as u8,
+                    sha1: format!("unverified_image:{}", img.as_deref().unwrap_or("empty")),
                 });
             }
         }
@@ -618,12 +909,50 @@ pub fn compare_spec_sealed(
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<(RelationalVerdict, Vec<Value>), String> {
+    if contract.calls.is_some() {
+        return Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
+                "compare_spec_sealed does not accept unauthenticated contract.calls".into(),
+            )),
+            Vec::new(),
+        ));
+    }
+    if contract.binary_bus != contract.spec_bus {
+        return Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
+                "compare_spec_sealed requires binary_bus == spec_bus".into(),
+            )),
+            Vec::new(),
+        ));
+    }
+    if contract.binary_exit == ir_sat::spec::BinaryExit::MachineReturn {
+        return Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
+                "compare_spec_sealed does not support BinaryExit::MachineReturn in compare mode".into(),
+            )),
+            Vec::new(),
+        ));
+    }
+    if !contract.loops.is_empty() || contract.requires.is_some() || contract.postcondition.is_some() {
+        return Ok((
+            RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
+                "compare_spec_sealed does not support loops, requires, or postcondition".into(),
+            )),
+            Vec::new(),
+        ));
+    }
     if let Some(machine) = &contract.machine {
         let auth = left.program();
+        let ret_meta_matches = match (machine.machine_body(), auth.machine_body()) {
+            (Some(a), Some(b)) => a.ordinary_rets() == b.ordinary_rets(),
+            (None, None) => true,
+            _ => false,
+        };
         if machine.machine() != auth.machine()
             || machine.entry() != auth.entry()
             || machine.boundary() != auth.boundary()
             || machine.original().function() != auth.original().function()
+            || !ret_meta_matches
         {
             return Ok((
                 RelationalVerdict::Inconclusive(CompareBlocker::Unknown {
@@ -960,6 +1289,7 @@ impl AxiomSubject {
         let program = receipts::x86_program(elf, &raw, entry, false, 4096).map_err(|why| why.to_string())?;
         Ok(Self { image, raw, program })
     }
+    pub fn image_digest(&self) -> &str { self.image.digest() }
     pub fn program(&self) -> &Program { &self.program }
     fn relift(&self, entry: Address) -> Result<Program, String> {
         let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
@@ -1179,7 +1509,7 @@ mod tests {
         let mut mxcsr_c = closed_c.clone();
         mxcsr_c.assume_default_mxcsr = true;
         assert!(!mxcsr_c.is_closed());
-        assert_eq!(closed_v.require_under(&mxcsr_c).unwrap_err(), CompareExpectationError::ContractMismatch {
+        assert_eq!(closed_v.require_under(&mxcsr_c).expect_err("expected contract mismatch"), CompareExpectationError::ContractMismatch {
             expected: Box::new(mxcsr_c.clone()),
             actual: Box::new(closed_c.clone()),
         });
@@ -1198,15 +1528,17 @@ mod tests {
         let mut dedup_mxcsr = closed_c.clone();
         dedup_mxcsr.assume_default_mxcsr = true;
         dedup_mxcsr.receipt_premises.insert(PremiseId::default_mxcsr());
-        let mut fake_sat = Contract::default();
-        fake_sat.registers = regs;
-        fake_sat.assume_default_mxcsr = true;
+        let mut fake_sat = Contract {
+            registers: regs,
+            assume_default_mxcsr: true,
+            ..Contract::default()
+        };
         let ir = ir_core::text::parse("fn @id() -> () { entry: ret }").expect("ir");
         let mem = ir_passes::ReadOnlyImage::new(&[]).expect("mem");
         let subj = IrSubject::new(ir, None, &mem, false).expect("subj");
         let normalized = ComparisonContract::from_sat_contract(
-            ComparisonBody::Ir(&subj.body.prepared.function()),
-            ComparisonBody::Ir(&subj.body.prepared.function()),
+            ComparisonBody::Ir(subj.body.prepared.function()),
+            ComparisonBody::Ir(subj.body.prepared.function()),
             &fake_sat,
             false,
             BTreeSet::from([PremiseId::default_mxcsr()]),
@@ -1217,12 +1549,41 @@ mod tests {
         fake_sat.assume_default_mxcsr = false;
         fake_sat.canonical_stack = true;
         let no_stack = ComparisonContract::from_sat_contract(
-            ComparisonBody::Ir(&subj.body.prepared.function()),
-            ComparisonBody::Ir(&subj.body.prepared.function()),
+            ComparisonBody::Ir(subj.body.prepared.function()),
+            ComparisonBody::Ir(subj.body.prepared.function()),
             &fake_sat,
             false,
             BTreeSet::new(),
         );
         assert!(!no_stack.canonical_stack && no_stack.is_closed());
+
+        // Machine-side synthetic table overlay blocks ClosedEquivalence.
+        fake_sat.canonical_stack = false;
+        fake_sat.sides[0].table = Some(compare::Table { base: 0x1000, bytes: vec![7] });
+        let tabled = ComparisonContract::from_sat_contract(
+            ComparisonBody::Ir(subj.body.prepared.function()),
+            ComparisonBody::Ir(subj.body.prepared.function()),
+            &fake_sat,
+            false,
+            BTreeSet::new(),
+        );
+        assert!(!tabled.is_closed());
+        assert!(matches!(tabled.premises().first(), Some(ComparisonPremise::SideOverlay { side: 0, .. })));
+
+        // Even with SubjectScope::Machine, a side table and an unverified image stay non-closed.
+        let mut machine_like = closed_c.clone();
+        machine_like.side_tables[0] = Some("deadbeef".into());
+        machine_like.unverified_machine_image[1] = true;
+        assert!(!machine_like.is_closed());
+        assert_eq!(machine_like.premises().len(), 2);
+
+        // Lifting-time prepared_private_stack blocks ClosedEquivalence when c.private_stack is None.
+        let mut lifted_stack = closed_c.clone();
+        lifted_stack.prepared_private_stack = true;
+        assert_eq!(lifted_stack.premises(), vec![ComparisonPremise::PreparedPrivateStack]);
+
+        // Different subject IDs fail require_under even with identical scopes and premises.
+        let other_ids = ComparisonContract::closed_for(["machine:a".into(), "machine:b".into()], closed_c.registers.clone());
+        assert!(matches!(closed_v.require_under(&other_ids), Err(CompareExpectationError::ContractMismatch { .. })));
     }
 }

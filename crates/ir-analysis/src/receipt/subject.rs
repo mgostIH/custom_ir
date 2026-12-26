@@ -428,6 +428,10 @@ impl MachineBody {
     pub fn ordinary_ret(&self, site: Site) -> bool {
         self.ordinary_rets.contains(&site)
     }
+
+    pub fn ordinary_rets(&self) -> &BTreeSet<Site> {
+        &self.ordinary_rets
+    }
 }
 
 /// The caller supplies live bytes and the trusted lifter, never wire IR for

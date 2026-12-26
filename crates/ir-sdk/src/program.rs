@@ -116,9 +116,13 @@ impl<T: Target, K: CodeState> Code<T, K> {
         self.kind.patched_image().unwrap_or_else(|| self.base.admitted())
     }
 
-    /// Bind a validated [`ExecutionPc`] within this program or revision.
-    pub fn function_at(&self, entry: ExecutionPc) -> FuncRef<'_, T, K> {
-        FuncRef::new(self, entry)
+    /// Bind and revalidate an [`ExecutionPc`] against target `T` within this program or revision.
+    pub fn function_at(&self, entry: ExecutionPc) -> Result<FuncRef<'_, T, K>> {
+        let addr = entry.address();
+        let checked = T::MACHINE
+            .pc(addr.context, addr.pc)
+            .map_err(|e| SdkError::target(e.to_string()))?;
+        Ok(FuncRef::new(self, checked))
     }
 
     /// Resolve a unique function symbol name from the image's catalog.
@@ -365,21 +369,9 @@ impl<K: CodeState> Code<N64, K> {
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path)
-        .map_err(|source| SdkError::io(path.display().to_string(), source))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_IMAGE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| SdkError::io(path.display().to_string(), source))?;
-    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
-        return Err(SdkError::invalid_argument(format!(
-            "{}: image file exceeds {MAX_IMAGE_FILE_BYTES} byte limit",
-            path.display()
-        )));
-    }
-    Ok(bytes)
+    let limit = usize::try_from(MAX_IMAGE_FILE_BYTES).unwrap_or(usize::MAX);
+    ir_core::io::read_file(path, limit)
+        .map_err(|source| SdkError::io(path.display().to_string(), source))
 }
 
 fn resolve_symbol(image: &AdmittedImage, target: MachineTarget, name: &str) -> Result<ExecutionPc> {
