@@ -264,7 +264,7 @@ struct InspectArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DropArgs {
+struct RevisionArgs {
     revision_id: String,
 }
 
@@ -607,12 +607,26 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
     Ok(res)
 }
 
+pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let RevisionArgs { revision_id } = parse(arguments)?;
+    Ok((|| {
+        let base = context.spec.target(context.bound)?.image;
+        let active = context.spec.index(context.active)?;
+        let revision = context.revisions.resolve(&revision_id)?;
+        let empty = PatchSet::empty();
+        let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
+        active.with_bound_session(|session| {
+            crate::patch::write_impact(base, image, patches, session.report_snapshot()?, crate::format::TextFormat::Json, &mut context.out)
+        })?
+    })())
+}
+
 pub(super) fn patch_drop(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
     };
-    let DropArgs { revision_id } = parse(arguments)?;
+    let RevisionArgs { revision_id } = parse(arguments)?;
     let res = (|| {
         let removed = context.revisions.drop_revision(&revision_id)?;
         emit(context, json!({ "revision_id": revision_id, "dropped": removed }))

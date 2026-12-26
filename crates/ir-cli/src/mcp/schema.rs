@@ -808,6 +808,11 @@ pub(super) fn patch_inspect(name: &str) -> Value {
         &["revision_id"])
 }
 
+pub(super) fn patch_impact(name: &str) -> Value {
+    tool(name, "Find changed functions, readers, proof dependents and reanalysis SCCs.",
+        json!({"revision_id": string()}), &["revision_id"])
+}
+
 pub(super) fn patch_drop(name: &str) -> Value {
     tool(name, "Drop from memory by full revision ID; keep saved files.",
         json!({"revision_id": string()}),

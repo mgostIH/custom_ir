@@ -217,6 +217,7 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         tool!(patch_export, patch::patch_export).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
         tool!(patch_list, patch::patch_list).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
         tool!(patch_inspect, patch::patch_inspect).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
+        tool!(patch_impact, patch::patch_impact).requires(&[RequiresTarget, RequiresIndex]).metadata(Metadata::None).startup_only(),
         tool!(patch_drop, patch::patch_drop).requires(&[RequiresTarget]).metadata(Metadata::None).startup_only(),
     ];
     SPECS
