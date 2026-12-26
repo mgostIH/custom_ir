@@ -729,6 +729,15 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
             AvxInput::PackedFp { format: FpFormat::F64, width_bits: 256, unary: false, mem_op: None },
             24,
         ));
+        // VEX.128 VPMADDUBSW requires only AVX (VEX.256 requires AVX2).
+        for (operands, mem_offset) in [
+            ("xmm0, xmm1, xmm2", 0),
+            ("xmm0, xmm1, xmmword ptr [r15]", 1),
+        ] {
+            let mut ao = avx_op("avx", "vpmaddubsw", operands, AvxInput::Pmaddubsw, 12);
+            ao.mem_offset = mem_offset;
+            ops.push(ao);
+        }
     } else {
         unavailable.push("avx");
     }
@@ -822,10 +831,9 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
         // Explicitly test VEX.128 register dst zeros ymm0h immediately after non-zero sentinel!
         ops.push(avx_op("avx2", "vpaddd", "xmm0, xmm1, xmm2", AvxInput::PackedInt { width_bits: 128 }, 8));
         for (operands, mem_offset) in [
-            ("xmm0, xmm1, xmm2", 0),
-            ("xmm0, xmm1, xmmword ptr [r15]", 1),
             ("ymm0, ymm1, ymm2", 0),
             ("ymm0, ymm1, ymm1", 0),
+            ("ymm0, ymm1, ymm0", 0),
             ("ymm0, ymm1, ymmword ptr [r15]", 1),
         ] {
             let mut ao = avx_op("avx2", "vpmaddubsw", operands, AvxInput::Pmaddubsw, 12);
