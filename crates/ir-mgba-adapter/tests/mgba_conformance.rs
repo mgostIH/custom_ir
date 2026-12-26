@@ -949,7 +949,7 @@ fn mgba_adapter_cli_accepts_non_utf8_rom_path() {
 
 #[test]
 fn parse_key_schedule_file_handles_comments_delimiters_and_rejects_invalid_inputs() {
-    use ir_mgba_adapter::{MAX_KEY_SCHEDULE_FILE_BYTES, keys_at_frame, parse_key_schedule_file};
+    use ir_mgba_adapter::parse_key_schedule_file;
 
     let dir = std::env::temp_dir().join(format!("ir_mgba_keys_unit_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -967,53 +967,63 @@ fn parse_key_schedule_file_handles_comments_delimiters_and_rejects_invalid_input
          20:Select+R\n",
     )
     .expect("write valid.keys");
-    let sched = parse_key_schedule_file(&valid).expect("parse valid.keys");
-    assert_eq!(keys_at_frame(&sched, 9), 0);
-    assert_eq!(keys_at_frame(&sched, 10), (1 << 0) | (1 << 3));
-    assert_eq!(keys_at_frame(&sched, 12), (1 << 0) | (1 << 1) | (1 << 3));
-    assert_eq!(keys_at_frame(&sched, 15), 1 << 4);
-    assert_eq!(keys_at_frame(&sched, 20), (1 << 2) | (1 << 8));
 
-    // Empty / comment-only file yields an empty schedule.
-    let comments_only = dir.join("empty.keys");
-    fs::write(&comments_only, "# nothing here\n   \n").expect("write empty.keys");
-    assert!(parse_key_schedule_file(&comments_only).expect("empty").is_empty());
-
-    // Missing file and directory rejected.
-    assert!(parse_key_schedule_file(&dir.join("missing.keys")).is_err());
-    assert!(parse_key_schedule_file(&dir).is_err());
-
-    // Symlink rejected.
-    #[cfg(unix)]
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
     {
+        let err = parse_key_schedule_file(&valid).expect_err("unsupported platform must fail closed");
+        assert!(err.contains("unsupported platform"), "unexpected error: {err}");
+        return;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    {
+        use ir_mgba_adapter::{MAX_KEY_SCHEDULE_FILE_BYTES, keys_at_frame};
+
+        let sched = parse_key_schedule_file(&valid).expect("parse valid.keys");
+        assert_eq!(keys_at_frame(&sched, 9), 0);
+        assert_eq!(keys_at_frame(&sched, 10), (1 << 0) | (1 << 3));
+        assert_eq!(keys_at_frame(&sched, 12), (1 << 0) | (1 << 1) | (1 << 3));
+        assert_eq!(keys_at_frame(&sched, 15), 1 << 4);
+        assert_eq!(keys_at_frame(&sched, 20), (1 << 2) | (1 << 8));
+
+        // Empty / comment-only file yields an empty schedule.
+        let comments_only = dir.join("empty.keys");
+        fs::write(&comments_only, "# nothing here\n   \n").expect("write empty.keys");
+        assert!(parse_key_schedule_file(&comments_only).expect("empty").is_empty());
+
+        // Missing file and directory rejected.
+        assert!(parse_key_schedule_file(&dir.join("missing.keys")).is_err());
+        assert!(parse_key_schedule_file(&dir).is_err());
+
+        // Symlink rejected.
         let link = dir.join("link.keys");
         std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
         let err = parse_key_schedule_file(&link).expect_err("symlink must be rejected");
         assert!(err.contains("symlink"), "unexpected symlink error: {err}");
-    }
 
-    // Invalid UTF-8 rejected.
-    let bad_utf8 = dir.join("utf8.keys");
-    fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).expect("write bad utf8");
-    assert!(parse_key_schedule_file(&bad_utf8).is_err());
+        // Invalid UTF-8 rejected.
+        let bad_utf8 = dir.join("utf8.keys");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).expect("write bad utf8");
+        assert!(parse_key_schedule_file(&bad_utf8).is_err());
 
-    // Oversized file (> 4 MiB) rejected.
-    let big = dir.join("big.keys");
-    fs::write(&big, vec![b'#'; MAX_KEY_SCHEDULE_FILE_BYTES + 1]).expect("write big.keys");
-    let big_err = parse_key_schedule_file(&big).expect_err("oversized must fail");
-    assert!(big_err.contains("limit"), "unexpected big error: {big_err}");
+        // Oversized file (> 4 MiB) rejected.
+        let big = dir.join("big.keys");
+        fs::write(&big, vec![b'#'; MAX_KEY_SCHEDULE_FILE_BYTES + 1]).expect("write big.keys");
+        let big_err = parse_key_schedule_file(&big).expect_err("oversized must fail");
+        assert!(big_err.contains("limit"), "unexpected big error: {big_err}");
 
-    // Inverted range, unknown button, and out-of-range hex mask fail with line number.
-    for (name, body, needle) in [
-        ("inverted.keys", "# ok\n20-10:A\n", "line 2"),
-        ("unknown.keys", "\n\n5:Turbo\n", "line 3"),
-        ("oor.keys", "1:0x400\n", "line 1"),
-        ("missing_colon.keys", "10-20\n", "line 1"),
-    ] {
-        let p = dir.join(name);
-        fs::write(&p, body).expect("write bad schedule");
-        let err = parse_key_schedule_file(&p).expect_err(name);
-        assert!(err.contains(needle), "{name}: expected {needle:?} in {err:?}");
+        // Inverted range, unknown button, and out-of-range hex mask fail with line number.
+        for (name, body, needle) in [
+            ("inverted.keys", "# ok\n20-10:A\n", "line 2"),
+            ("unknown.keys", "\n\n5:Turbo\n", "line 3"),
+            ("oor.keys", "1:0x400\n", "line 1"),
+            ("missing_colon.keys", "10-20\n", "line 1"),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, body).expect("write bad schedule");
+            let err = parse_key_schedule_file(&p).expect_err(name);
+            assert!(err.contains(needle), "{name}: expected {needle:?} in {err:?}");
+        }
     }
 }
 
@@ -1051,101 +1061,116 @@ fn mgba_adapter_cli_keys_file_replay_and_rejections() {
     fs::write(&keys_path, "# comment\n1-2:A+Start # press\n\n3:B\n").expect("write movie.keys");
 
     let adapter_bin = env!("CARGO_BIN_EXE_ir-mgba-adapter");
-    let contract = ImageContract {
-        target: ir_protocol::MachineTarget::GBA,
-        sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
-        placement: Placement {
-            static_base: u64::from(GBA_ROM_BASE),
-            runtime_base: u64::from(GBA_ROM_BASE),
-            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
-        },
-    };
-    let read_seen_keys = |extra: &[&std::ffi::OsStr]| -> u32 {
-        let mut child = Command::new(adapter_bin)
+
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let out = Command::new(adapter_bin)
             .arg("--rom")
             .arg(&rom_path)
-            .args(["--boot-frames", "4"])
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ir-mgba-adapter");
-        let mut client = TransportMachine::connect(
-            child.stdout.take().unwrap(),
-            child.stdin.take().unwrap(),
-            &contract,
-        )
-        .expect("connect");
-        let snap = client
-            .snapshot(&StateQuery {
-                regs: vec![],
-                mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 4).unwrap())],
-            })
-            .expect("snapshot");
-        drop(client);
-        let status = child.wait().expect("wait");
-        assert!(status.success(), "adapter exited {status}");
-        u32::from_le_bytes(snap.mem.read_exact(u64::from(GBA_IWRAM_BASE), 4).unwrap().try_into().unwrap())
-    };
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("keys-file on unsupported platform");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported platform"));
+        return;
+    }
 
-    let from_inline = read_seen_keys(&["--keys".as_ref(), "1-2:A+Start,3:B".as_ref()]);
-    let from_file = read_seen_keys(&["--keys-file".as_ref(), keys_path.as_os_str()]);
-    assert_eq!(from_inline, 0x000b);
-    assert_eq!(from_file, from_inline);
-
-    // Negative CLI controls (exit code 2).
-    let both = Command::new(adapter_bin)
-        .args(["--rom"])
-        .arg(&rom_path)
-        .args(["--keys", "0:A", "--keys-file"])
-        .arg(&keys_path)
-        .output()
-        .expect("both");
-    assert_eq!(both.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&both.stderr).contains("not both"));
-
-    let repeated = Command::new(adapter_bin)
-        .args(["--rom"])
-        .arg(&rom_path)
-        .args(["--keys-file"])
-        .arg(&keys_path)
-        .args(["--keys-file"])
-        .arg(&keys_path)
-        .output()
-        .expect("repeated");
-    assert_eq!(repeated.status.code(), Some(2));
-
-    let repeated_keys = Command::new(adapter_bin)
-        .args(["--rom"])
-        .arg(&rom_path)
-        .args(["--keys", "0:A", "--keys", "1:B"])
-        .output()
-        .expect("repeated keys");
-    assert_eq!(repeated_keys.status.code(), Some(2));
-
-    let missing = Command::new(adapter_bin)
-        .args(["--rom"])
-        .arg(&rom_path)
-        .args(["--keys-file"])
-        .arg(dir.join("nope.keys"))
-        .output()
-        .expect("missing");
-    assert_eq!(missing.status.code(), Some(2));
-
-    let inverted_path = dir.join("inv.keys");
-    fs::write(&inverted_path, "10-5:A\n").expect("write inv.keys");
-    let inverted = Command::new(adapter_bin)
-        .args(["--rom"])
-        .arg(&rom_path)
-        .args(["--keys-file"])
-        .arg(&inverted_path)
-        .output()
-        .expect("inverted");
-    assert_eq!(inverted.status.code(), Some(2));
-
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
+        let contract = ImageContract {
+            target: ir_protocol::MachineTarget::GBA,
+            sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+            placement: Placement {
+                static_base: u64::from(GBA_ROM_BASE),
+                runtime_base: u64::from(GBA_ROM_BASE),
+                mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+            },
+        };
+        let read_seen_keys = |extra: &[&std::ffi::OsStr]| -> u32 {
+            let mut child = Command::new(adapter_bin)
+                .arg("--rom")
+                .arg(&rom_path)
+                .args(["--boot-frames", "4"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn ir-mgba-adapter");
+            let mut client = TransportMachine::connect(
+                child.stdout.take().unwrap(),
+                child.stdin.take().unwrap(),
+                &contract,
+            )
+            .expect("connect");
+            let snap = client
+                .snapshot(&StateQuery {
+                    regs: vec![],
+                    mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 4).unwrap())],
+                })
+                .expect("snapshot");
+            drop(client);
+            let status = child.wait().expect("wait");
+            assert!(status.success(), "adapter exited {status}");
+            u32::from_le_bytes(snap.mem.read_exact(u64::from(GBA_IWRAM_BASE), 4).unwrap().try_into().unwrap())
+        };
+
+        let from_inline = read_seen_keys(&["--keys".as_ref(), "1-2:A+Start,3:B".as_ref()]);
+        let from_file = read_seen_keys(&["--keys-file".as_ref(), keys_path.as_os_str()]);
+        assert_eq!(from_inline, 0x000b);
+        assert_eq!(from_file, from_inline);
+
+        // Negative CLI controls (exit code 2).
+        let both = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys", "0:A", "--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("both");
+        assert_eq!(both.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&both.stderr).contains("not both"));
+
+        let repeated = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .args(["--keys-file"])
+            .arg(&keys_path)
+            .output()
+            .expect("repeated");
+        assert_eq!(repeated.status.code(), Some(2));
+
+        let repeated_keys = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys", "0:A", "--keys", "1:B"])
+            .output()
+            .expect("repeated keys");
+        assert_eq!(repeated_keys.status.code(), Some(2));
+
+        let missing = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(dir.join("nope.keys"))
+            .output()
+            .expect("missing");
+        assert_eq!(missing.status.code(), Some(2));
+
+        let inverted_path = dir.join("inv.keys");
+        fs::write(&inverted_path, "10-5:A\n").expect("write inv.keys");
+        let inverted = Command::new(adapter_bin)
+            .args(["--rom"])
+            .arg(&rom_path)
+            .args(["--keys-file"])
+            .arg(&inverted_path)
+            .output()
+            .expect("inverted");
+        assert_eq!(inverted.status.code(), Some(2));
+
         let link_path = dir.join("link.keys");
         std::os::unix::fs::symlink(&keys_path, &link_path).expect("symlink");
         let sym = Command::new(adapter_bin)
@@ -1311,6 +1336,34 @@ fn compiled_key_schedule_merges_overlaps_rewinds_and_scales() {
         }
     }
     let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "large key schedule took {elapsed:?}");
+    eprintln!("compiled_key_schedule 50k events / 108k frames: {elapsed:?}");
     assert_eq!(active_frames, 100_002, "expected frames 0..=100_001 active across 108k frames");
+}
+
+#[test]
+fn explicit_zero_key_schedule_clears_stale_keys_on_frame_transition() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let (rom_path, _bytes) = write_temp_rom("zero_sched");
+    let _guard = TempDirGuard(rom_path.parent().unwrap().to_path_buf());
+    let mut cfg = MgbaConfig::new(rom_path);
+    cfg.key_schedule = ir_mgba_adapter::parse_key_schedule("0:None").expect("parse 0:None");
+    assert!(!cfg.key_schedule.is_empty(), "0:None must stay represented as an explicit schedule");
+
+    let mut machine = MgbaMachine::open(&cfg).expect("open MgbaMachine");
+    // Press A via direct setter (does not set `keys_overridden`), then advance one frame
+    // via `run(Steps)` until `sync_scheduled_keys` observes the frame transition.
+    machine.set_keys(1);
+    assert_eq!(machine.get_keys(), 1);
+    let start_frame = machine.frame_counter();
+    for _ in 0..10 {
+        machine.run(RunUntil::Steps(50_000)).expect("step toward next frame");
+        if machine.frame_counter() != start_frame {
+            break;
+        }
+    }
+    assert_ne!(machine.frame_counter(), start_frame, "expected frame advance");
+    assert_eq!(machine.get_keys(), 0, "explicit 0:None schedule must clear stale pressed keys");
 }

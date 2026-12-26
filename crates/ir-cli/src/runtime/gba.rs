@@ -380,6 +380,8 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
 
     let mut cmd = Command::new(&adapter_path);
     cmd.arg("--rom").arg(&target.rom_path);
+    // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
+    // save, state, and keys-file inputs (matching `ir-mgba-adapter` for CLI/MCP safety).
     if let Some(save) = &args.save {
         validate_no_symlink_regular_file(save, MAX_GBA_SAVE_BYTES, "--save")?;
         cmd.arg("--save").arg(save);

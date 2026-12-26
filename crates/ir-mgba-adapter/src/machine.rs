@@ -319,7 +319,7 @@ pub struct MgbaMachine {
     events: Vec<RuntimeEvent>,
     event_bytes: usize,
     checkpoints: CheckpointStore<GbaCheckpoint>,
-    key_schedule: CompiledKeySchedule,
+    key_schedule: Option<CompiledKeySchedule>,
     key_cursor: usize,
     keys_overridden: bool,
     last_frame: u32,
@@ -496,6 +496,8 @@ impl MgbaMachine {
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
         }
+        // Enforce strict race-free no-symlink/non-blocking regular-file admission on
+        // save, state, and key-schedule inputs (intentionally stricter than symlink-following).
         let save_bytes = config
             .save_path
             .as_deref()
@@ -538,18 +540,21 @@ impl MgbaMachine {
             placement,
         };
 
-        let key_schedule = CompiledKeySchedule::compile(&config.key_schedule);
-        let mut key_cursor = key_schedule.cursor_for(core.frame_counter());
+        // Preserve `Some(empty)` when a caller explicitly configures zero-mask entries
+        // (e.g. `0:None`) so frame transitions still drive `set_keys(0)` and clear stale keys.
+        let key_schedule = (!config.key_schedule.is_empty())
+            .then(|| CompiledKeySchedule::compile(&config.key_schedule));
+        let mut key_cursor = key_schedule.as_ref().map_or(0, |s| s.cursor_for(core.frame_counter()));
         for _ in 0..config.boot_frames {
             let f = core.frame_counter();
-            let keys = key_schedule.keys_at(f, &mut key_cursor);
+            let keys = key_schedule.as_ref().map_or(0, |s| s.keys_at(f, &mut key_cursor));
             core.set_keys(keys);
             core.run_frame();
         }
         let last_frame = core.frame_counter();
         // Leave the keys configured for the current frame active after fast-forward.
-        if !key_schedule.is_empty() {
-            let keys = key_schedule.keys_at(last_frame, &mut key_cursor);
+        if let Some(ref sched) = key_schedule {
+            let keys = sched.keys_at(last_frame, &mut key_cursor);
             core.set_keys(keys);
         }
 
@@ -703,8 +708,10 @@ impl MgbaMachine {
         let frame = self.core.frame_counter();
         if frame != self.last_frame {
             self.last_frame = frame;
-            if !self.keys_overridden && !self.key_schedule.is_empty() {
-                let keys = self.key_schedule.keys_at(frame, &mut self.key_cursor);
+            if !self.keys_overridden
+                && let Some(ref sched) = self.key_schedule
+            {
+                let keys = sched.keys_at(frame, &mut self.key_cursor);
                 self.core.set_keys(keys);
             }
         }
@@ -1555,7 +1562,7 @@ impl ReversibleMachine for MgbaMachine {
         self.core.set_keys(keys);
         self.keys_overridden = keys_overridden;
         self.last_frame = last_frame;
-        self.key_cursor = self.key_schedule.cursor_for(last_frame);
+        self.key_cursor = self.key_schedule.as_ref().map_or(0, |s| s.cursor_for(last_frame));
         self.pending_bl = pending_bl;
         self.consumed_exec_bp = consumed_exec_bp;
         self.active_return_goal = active_return_goal;

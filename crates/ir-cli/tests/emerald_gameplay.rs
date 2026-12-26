@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_EWRAM_BASE: u64 = 0x0200_0000;
+const GBA_EWRAM_SIZE: u64 = 0x0004_0000;
 const GBA_IWRAM_BASE: u64 = 0x0300_0000;
 const GBA_IWRAM_SIZE: u64 = 0x0000_8000;
 static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -145,11 +146,13 @@ fn elf_sym_ram_unique(elf_bytes: &[u8], name: &str) -> (u64, u64) {
     let mut matches: Vec<(u64, u64)> = Vec::new();
     for s in parsed.symbols() {
         let addr = s.address();
-        if s.is_definition()
-            && s.name() == Ok(name)
-            && (GBA_EWRAM_BASE..0x0400_0000).contains(&addr)
-        {
-            let entry = (addr, s.size());
+        let size = s.size();
+        let in_ram = addr.checked_add(size).is_some_and(|end| {
+            (addr >= GBA_EWRAM_BASE && end <= GBA_EWRAM_BASE + GBA_EWRAM_SIZE)
+                || (addr >= GBA_IWRAM_BASE && end <= GBA_IWRAM_BASE + GBA_IWRAM_SIZE)
+        });
+        if s.is_definition() && s.name() == Ok(name) && in_ram {
+            let entry = (addr, size);
             if !matches.contains(&entry) {
                 matches.push(entry);
             }

@@ -564,6 +564,8 @@ impl SessionManager {
                 if request.keys.as_deref().is_some_and(|s| s.contains('\0')) {
                     return Err("keys must contain no NUL bytes".into());
                 }
+                // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
+                // save_path, state_path, and keys_file (matching `ir-mgba-adapter` for MCP safety).
                 if let Some(save) = request.save_path.as_deref() {
                     super::gba::validate_no_symlink_regular_file(
                         std::path::Path::new(save),
