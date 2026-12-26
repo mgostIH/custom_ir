@@ -1,5 +1,6 @@
-//! Revision impact is a dependency query on the *base* snapshot, not an
-//! equivalence proof or permission to replay any particular cached summary.
+//! Base evidence explains *why* a component is affected. Only a closed
+//! revision probe can exclude components. Neither is an equivalence proof
+//! or permission to replay a particular cached summary.
 use super::{LiteralJoinIndex, ReferencePoint};
 use crate::{Access, Completeness, EdgeKind, FieldType, GlobalSpan, Index, ObjectName, Pc, PublishedSummary, SiteKind, SiteOrigin};
 use serde::Serialize;
@@ -15,6 +16,15 @@ type Scope = (Pc, u64, u64);
 type Hits<'a> = BTreeMap<Pc, BTreeSet<Witness<'a>>>;
 type Readers = BTreeSet<(Pc, Option<Pc>)>;
 const STRIDED_WORK: usize = 1 << 20;
+
+/// Admission binds the base code scopes and read policy. A successful
+/// discovery must cover every possible post-edit direct transfer at this
+/// root and reject effects requiring a nonlocal projection (e.g. stores
+/// capable of installing a new dispatch table). Failure is not an empty set.
+pub struct ImpactProbe<'a> {
+    pub admission: Result<(), &'static str>,
+    pub discover: &'a mut dyn FnMut(Pc) -> Result<Vec<Pc>, &'static str>,
+}
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Function<'a> {
@@ -72,7 +82,7 @@ pub struct PatchImpact<'a> {
     data_reader_functions: Vec<Hit<'a>>,
     evidence_dependents: Vec<Dependency<'a>>,
     transitive_callers: Vec<Dependency<'a>>,
-    added_calls: BTreeSet<NewCall>,
+    added_calls: Vec<NewCall>,
     reuse_cone_sccs: Vec<Vec<Function<'a>>>,
     conservative_widening: Vec<Widening<'a>>,
     unaffected_components: Vec<Vec<Function<'a>>>,
@@ -159,6 +169,8 @@ struct Seeds<'a> {
     direct: Hits<'a>,
     readers: Hits<'a>,
     tables: Hits<'a>,
+    installations: BTreeMap<Pc, BTreeSet<u64>>,
+    members: BTreeMap<u64, BTreeSet<Pc>>,
     widening: BTreeMap<&'static str, Widening<'a>>,
 }
 
@@ -171,6 +183,16 @@ impl<'a> Seeds<'a> {
         let gap = self.widen(reason);
         gap.all_components = true;
         gap.edit_addrs.insert(addr);
+    }
+
+    fn uncertified(&mut self, reason: &'static str, row: &'a PublishedSummary) {
+        let gap = self.widen(reason);
+        gap.all_components = true;
+        gap.functions.insert(identity(row));
+    }
+
+    fn unbounded_cone(&self) -> bool {
+        self.widening.values().any(|w| w.all_components)
     }
 
     fn check_summary(&mut self, row: &'a PublishedSummary) {
@@ -203,14 +225,16 @@ impl<'a> Seeds<'a> {
         }
     }
 
-    fn code(&mut self, edits: &[Edit], scopes: &[Scope], rows: &BTreeMap<Pc, usize>) {
+    fn code(&mut self, index: &'a Index, edits: &[Edit], scopes: &[Scope], rows: &BTreeMap<Pc, usize>) {
         // PE cold fragments can share an owner. Union actual overlapping
         // extents; neither a neighboring entry nor one covered byte proves
         // the rest of the edit is indexed.
         let mut spans: Vec<_> = scopes.iter().filter(|(entry, start, end)| start < end && rows.contains_key(entry)).collect();
         spans.sort_unstable_by_key(|&&(entry, start, end)| (start, end, entry));
         let mut covered: Vec<_> = edits.iter().map(|e| e.0).collect();
+        let mut bounded = vec![false; index.functions.len()];
         for &(entry, start, end) in spans {
+            bounded[rows[&entry]] |= (start..end).contains(&entry.1);
             let first = edits.partition_point(|&(_, past, _)| past <= start);
             for (i, &(addr, _, executable)) in edits.iter().enumerate().skip(first).take_while(|(_, e)| e.0 < end) {
                 if !executable { continue; }
@@ -221,14 +245,19 @@ impl<'a> Seeds<'a> {
             }
         }
         for (&(addr, end, executable), prefix) in edits.iter().zip(covered) {
-            if executable && prefix < end {
-                self.unbounded("unindexed_code_edit", addr);
-                // Even without a certified extent, an entry byte is known.
-                for &entry in rows.keys().filter(|pc| (addr..end).contains(&pc.1)) {
-                    self.direct.entry(entry).or_default().insert(Witness {
-                        edit_addr: addr, ref_kind: "code", address: entry.1, source_pc: None, object: None,
-                    });
-                }
+            if executable && prefix < end { self.unbounded("unindexed_code_edit", addr); }
+        }
+        // Coverage of the edited bytes is not coverage of all owners. A
+        // root without an extent can decode a label inside another body.
+        for (row, known) in index.functions.iter().zip(bounded) {
+            if known { continue; }
+            self.uncertified("uncertified_code_owner", row);
+            let entry = row.entry;
+            let i = edits.partition_point(|e| e.1 <= entry.1);
+            if let Some(&(addr, _, true)) = edits.get(i) && addr <= entry.1 {
+                self.direct.entry(entry).or_default().insert(Witness {
+                    edit_addr: addr, ref_kind: "code", address: entry.1, source_pc: None, object: None,
+                });
             }
         }
     }
@@ -286,6 +315,7 @@ impl<'a> Seeds<'a> {
                 self.dispatch_readers(addr, loc, None, "dispatch_extent_unknown", &readers);
             }
         }
+        self.installations(index, &join, edits);
         self.table_words(index, &join, &loads.cells, edits, back);
     }
 
@@ -293,6 +323,35 @@ impl<'a> Seeds<'a> {
         self.unbounded("patched_dispatch_word", addr);
         for &(pc, source_pc) in readers {
             self.readers.entry(pc).or_default().insert(Witness { edit_addr: addr, ref_kind, address: loc, source_pc, object });
+        }
+    }
+
+    // V34 publishes positive slot claims, not the failed/terminating
+    // word of a scan. Keep the two sides of the installer -> table ->
+    // method relation separate; only expand a writer reached by the walk.
+    fn installations(&mut self, index: &Index, join: &LiteralJoinIndex, edits: &[Edit]) {
+        for &(base, _, target) in join.table_words.values().flatten() {
+            if join.function_entries.contains(&target) { self.members.entry(base).or_default().insert(target); }
+        }
+        for row in &index.functions {
+            let joined = row.joined();
+            for stamp in joined.receiver_stamps.iter().chain(joined.installations.iter().map(|i| &i.stamp))
+                .chain(joined.installed_return.iter().flat_map(|p| &p.stamps)) {
+                self.installations.entry(stamp.writer).or_default().insert(stamp.table);
+                self.members.entry(stamp.table).or_default();
+            }
+            for &(base, _) in &joined.method_slots { self.members.entry(base).or_default().insert(row.entry); }
+        }
+        // Include holes, nulls and metadata, not just one word after the
+        // last retained method. Use the analysis scan limit, not a symbol
+        // size, and do the exclusive-end arithmetic in the wider domain.
+        let span = Index::slot_word_bytes(&index.header).map(|step|
+            u128::from(step) * u128::from(crate::whole::MAX_DISPATCH_WORDS.max(crate::dispatch::MAX_WORDS as u64 + 1)));
+        for &(addr, end, _) in edits {
+            if let Some((&base, _)) = self.members.range(..end).next_back()
+                && span.is_none_or(|bytes| u128::from(addr) < u128::from(base) + bytes) {
+                self.unbounded("patched_dispatch_word", addr);
+            }
         }
     }
 
@@ -346,19 +405,18 @@ fn calls(row: &PublishedSummary) -> impl Iterator<Item = Pc> + '_ {
 }
 
 impl Index {
-    /// Estimate impact using only a base archive and admitted `(owner, start,
-    /// end)` decode extents. Edits are sorted, disjoint `(start, end, executable)`
-    /// half-open spans. No new call edges can be inferred from addresses alone.
+    /// Explain base-snapshot dependencies. Without revised bytes a nonempty
+    /// edit cannot certify any component unaffected.
     pub fn patch_impact(&self, edits: &[Edit], scopes: &[Scope]) -> Result<super::PatchImpact<'_>, String> {
-        self.patch_impact_with_calls(edits, scopes, &[], |_| None)
+        self.patch_impact_with_probe(edits, scopes, &[], None)
     }
 
-    /// Add initial-only mapping starts and the direct calls observed in each
-    /// patched body. Keep the old edges too: removal invalidates their uses.
-    /// A failed probe invalidates any bound on newly reachable components.
-    pub fn patch_impact_with_calls(
-        &self, edits: &[Edit], scopes: &[Scope], initial_only: &[u64],
-        mut probe: impl FnMut(Pc) -> Option<Result<Vec<Pc>, &'static str>>,
+    /// Edits are sorted, disjoint `(start, end, executable)` half-open spans;
+    /// scopes are the loader's `(owner, start, end)` decode extents. The
+    /// historical graph and the revised graph are unioned, not substituted:
+    /// even a removed dependency may invalidate its former consumers.
+    pub fn patch_impact_with_probe(
+        &self, edits: &[Edit], scopes: &[Scope], initial_only: &[u64], probe: Option<ImpactProbe<'_>>,
     ) -> Result<super::PatchImpact<'_>, String> {
         if edits.iter().any(|&(start, end, _)| start >= end) || edits.windows(2).any(|w| w[0].1 > w[1].0) {
             return Err("patch impact requires sorted, nonempty, disjoint half-open edit spans".into());
@@ -366,46 +424,56 @@ impl Index {
         let rows: BTreeMap<_, _> = self.functions.iter().enumerate().map(|(i, f)| (f.entry, i)).collect();
         let mut seeds = Seeds::default();
         if !edits.is_empty() {
-            if edits.iter().any(|e| e.2) { seeds.code(edits, scopes, &rows); }
+            if edits.iter().any(|e| e.2) { seeds.code(self, edits, scopes, &rows); }
             let mut work = STRIDED_WORK;
             seeds.data(self, edits, &mut work);
             for row in &self.functions { seeds.check_summary(row); }
             for &addr in initial_only { seeds.unbounded("non_immutable_edit", addr); }
+            if let Err(reason) = probe.as_ref().map_or(Err("revision_probe_unavailable"), |p| p.admission) {
+                seeds.widen(reason).all_components = true;
+            }
         }
         let n = self.functions.len();
         let mut edges = vec![Vec::new(); n];
         let mut evidence = vec![Vec::new(); n];
         let mut added_calls = BTreeSet::new();
-        let mut observed = false;
         for (i, row) in self.functions.iter().enumerate() {
-            let targets = &mut edges[i];
-            targets.extend(calls(row).filter_map(|pc| rows.get(&pc).copied()));
+            edges[i].extend(calls(row).filter_map(|pc| rows.get(&pc).copied()));
             row.evidence_dependencies(|pc| {
                 if let Some(&j) = rows.get(&pc) { evidence[j].push(i); }
             });
-            if !seeds.direct.contains_key(&row.entry) { continue; }
-            let Some(result) = probe(row.entry) else { continue };
-            observed = true;
-            let mut failed = None;
-            match result {
-                Ok(found) => {
-                    for target in found {
-                        let indexed = rows.get(&target);
-                        if let Some(&j) = indexed {
-                            if targets.contains(&j) { continue; }
-                            targets.push(j);
-                        } else {
-                            failed = Some("unindexed_call_target");
-                        }
-                        added_calls.insert(NewCall { caller: row.entry, target, indexed: indexed.is_some() });
+        }
+        let observed = !edits.is_empty() && probe.is_some();
+        if !edits.is_empty() && let Some(probe) = probe {
+            // Prioritize explanations at changed roots. Certification then
+            // covers the rest of the catalog: folded-away reads, veneers
+            // and unsuccessful installer candidates need not be published.
+            // Stop the certification pass as soon as exclusion is impossible.
+            for primary in [true, false] {
+                for (i, row) in self.functions.iter().enumerate() {
+                    if !primary && seeds.unbounded_cone() { break; }
+                    let caller = row.entry;
+                    if primary != (seeds.direct.contains_key(&caller) || seeds.readers.contains_key(&caller)) { continue; }
+                    if primary && (!row.local().delegated_accesses.is_empty() || !row.call_facts().redirects.is_empty()
+                        || row.joined().indirect_sites.iter().flatten().any(|site|
+                            site.kind == SiteKind::TrampolineCall || site.origin == SiteOrigin::Param)) {
+                        seeds.uncertified("unbounded_call_projection", row);
+                    }
+                    match (probe.discover)(caller) {
+                        Err(reason) => seeds.uncertified(reason, row),
+                        Ok(found) => for target in found {
+                            let indexed = rows.get(&target);
+                            if let Some(&j) = indexed {
+                                if edges[i].contains(&j) { continue; }
+                                edges[i].push(j);
+                            } else {
+                                seeds.uncertified("unindexed_call_target", row);
+                            }
+                            if !primary { seeds.uncertified("unattributed_transfer_change", row); }
+                            added_calls.insert(NewCall { caller, target, indexed: indexed.is_some() });
+                        },
                     }
                 }
-                Err(reason) => failed = Some(reason),
-            }
-            if let Some(reason) = failed {
-                let gap = seeds.widen(reason);
-                gap.functions.insert(identity(row));
-                gap.all_components = true;
             }
         }
         let mut reverse = vec![Vec::new(); n];
@@ -425,6 +493,15 @@ impl Index {
         let mut dependents = BTreeMap::<Pc, BTreeSet<Pc>>::new();
         for &pc in seeds.tables.keys() { dependents.entry(pc).or_default(); }
         while let Some(i) = pending.pop() {
+            let row = &self.functions[i];
+            if seeds.installations.contains_key(&row.entry) {
+                // A revised installer can invalidate old memberships and
+                // introduce a previously unknown table at the same store.
+                seeds.uncertified("patched_dispatch_installer", row);
+                for base in &seeds.installations[&row.entry] {
+                    evidence[i].extend(seeds.members[base].iter().map(|target| rows[target]));
+                }
+            }
             for (parents, bucket) in [(&reverse[i], &mut callers), (&evidence[i], &mut dependents)] {
                 for &j in parents {
                     let entry = self.functions[j].entry;
@@ -458,7 +535,7 @@ impl Index {
             }
             table = reuse.leaf.as_deref();
         }
-        if seeds.widening.values().any(|w| w.all_components) {
+        if seeds.unbounded_cone() {
             affected.fill(true);
             pending.clear();
         } else {
@@ -497,14 +574,19 @@ impl Index {
             let (inspect, compare) = match target.abi_id() {
                 AbiId::SysV => ("--elf PATCHED_IMAGE", Some("--elf IMAGE")),
                 AbiId::Win64 => ("--pe PATCHED_IMAGE", Some("--pe IMAGE")),
-                AbiId::Aapcs => ("--rom PATCHED_IMAGE --project DIR", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
+                // Raw cartridges have no ELF. The base project cannot
+                // authenticate the exported revision's different digest.
+                AbiId::Aapcs => ("--rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1", None),
                 AbiId::O32 => ("--n64 PATCHED_IMAGE", None),
             };
+            let placement = self.header.semantic_contract.placement;
+            let base = if matches!(placement, crate::ImagePlacement::Elf64 { mode: crate::ElfPlacement::PositionIndependent, .. }
+                | crate::ImagePlacement::Pe32Plus { .. }) { format!(" --base {:#x}", placement.load_base()) } else { String::new() };
             if let Some(image) = compare {
-                recommended_commands.push(format!("custom-ir compare --base-vs-patch --patch FILE {image} --entry ADDR"));
+                recommended_commands.push(format!("custom-ir compare --base-vs-patch --patch FILE {image}{base} --entry ADDR"));
             }
             let reuse = if self.reuse.is_some() { "--reuse-index BASE_INDEX" } else { "--index-reusable" };
-            recommended_commands.push(format!("custom-ir inspect {inspect} --index-all {reuse} --index-out NEW_INDEX"));
+            recommended_commands.push(format!("custom-ir inspect {inspect}{base} --index-all {reuse} --index-out NEW_INDEX"));
         }
         Ok(PatchImpact {
             scope: if observed { "base_index_plus_patched_calls" } else { "base_index" },
@@ -516,7 +598,7 @@ impl Index {
             transitive_callers: callers.into_iter().map(|(pc, via)| Dependency {
                 function: function(pc), via, witnesses: BTreeSet::new(),
             }).collect(),
-            added_calls, reuse_cone_sccs, unaffected_components,
+            added_calls: added_calls.into_iter().collect(), reuse_cone_sccs, unaffected_components,
             completeness: if seeds.widening.is_empty() { "exact_under_index" } else { "conservatively_widened" },
             conservative_widening: seeds.widening.into_values().collect(),
             recommended_commands,
@@ -525,6 +607,58 @@ impl Index {
 }
 
 impl PatchImpact<'_> {
+    /// Borrow just the requested rows. Counting a discarded full JSON
+    /// value would defeat bounded-output callers on large archives.
+    pub fn page(&self, requested: Option<&str>, offset: usize, limit: usize) -> Result<(usize, impl Serialize + '_), String> {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Items<'a> {
+            Hits(&'a [Hit<'a>]),
+            Dependencies(&'a [Dependency<'a>]),
+            Calls(&'a [NewCall]),
+            Groups(&'a [Vec<Function<'a>>]),
+            Gaps(&'a [Widening<'a>]),
+            Commands(&'a [String]),
+        }
+        #[derive(Serialize)]
+        struct Page<'a> {
+            scope: &'static str,
+            completeness: &'static str,
+            totals: BTreeMap<&'static str, usize>,
+            section: &'static str,
+            total: usize,
+            offset: usize,
+            next_offset: Option<usize>,
+            items: Items<'a>,
+        }
+        // Keep counts and slicing on exactly the same inventory.
+        macro_rules! sections {
+            ($($name:ident: $kind:ident),+ $(,)?) => {{
+                let totals = BTreeMap::from([$( (stringify!($name), self.$name.len()) ),+]);
+                let (&section, &total) = match requested {
+                    Some(name) => totals.get_key_value(name).ok_or("unknown patch impact section")?,
+                    None => totals.iter().max_by_key(|(_, n)| *n).expect("nonempty section directory"),
+                };
+                if offset > total || limit == 0 { return Err("invalid patch impact page range".into()); }
+                let end = offset.saturating_add(limit).min(total);
+                let items = match section {
+                    $(stringify!($name) => Items::$kind(&self.$name[offset..end]),)+
+                    _ => unreachable!("section came from the directory"),
+                };
+                Ok((end - offset, Page {
+                    scope: self.scope, completeness: self.completeness, totals, section, total, offset,
+                    next_offset: (end < total).then_some(end), items,
+                }))
+            }};
+        }
+        sections! {
+            directly_patched_functions: Hits, data_reader_functions: Hits,
+            evidence_dependents: Dependencies, transitive_callers: Dependencies, added_calls: Calls,
+            reuse_cone_sccs: Groups, conservative_widening: Gaps, unaffected_components: Groups,
+            recommended_commands: Commands,
+        }
+    }
+
     pub fn write_text(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "{} ({}, not a proof of equivalence)", self.completeness, self.scope)?;
         for (title, hits) in [("directly_patched_functions", &self.directly_patched_functions), ("data_reader_functions", &self.data_reader_functions)] {
@@ -588,18 +722,32 @@ mod tests {
         f
     }
 
+    // These synthetic fixtures specify the entire revision's call graph.
+    fn unchanged_calls<'a>(index: &'a Index, edits: &[Edit], scopes: &[Scope]) -> Result<PatchImpact<'a>, String> {
+        index.patch_impact_with_probe(edits, scopes, &[], Some(ImpactProbe {
+            admission: Ok(()),
+            discover: &mut |pc| Ok(calls(index.functions.iter().find(|r| r.entry == pc).expect("fixture root")).collect()),
+        }))
+    }
+
     #[test]
     fn coverage_requires_the_entire_edit_and_keeps_code_data_aliases() -> Result<(), String> {
         let mut reader = row(90);
         reader.edit_local().accesses.push(Access { base: 11, width: 16, address_bits: 64, ..Default::default() });
         let index = Index { functions: vec![row(10), row(14), reader], ..Default::default() };
-        let scopes = [(Pc(0, 14), 14, 20), (Pc(0, 10), 10, 14)];
-        let r = index.patch_impact(&[(12, 14, true)], &scopes)?;
+        let scopes = [(Pc(0, 14), 14, 20), (Pc(0, 10), 10, 14), (Pc(0, 90), 90, 92)];
+        let edit = [(12, 14, true)];
+        let missing = index.patch_impact(&edit, &scopes)?;
+        assert!(missing.unaffected_components.is_empty());
+        assert!(missing.conservative_widening.iter().any(|w| w.reason == "revision_probe_unavailable" && w.all_components));
+        let shared = unchanged_calls(&index, &edit, &[(Pc(0, 14), 12, 20), scopes[1], scopes[2]])?;
+        assert_eq!(shared.directly_patched_functions.iter().map(|h| h.function.entry).collect::<Vec<_>>(), [Pc(0,10), Pc(0,14)]);
+        let r = unchanged_calls(&index, &edit, &scopes)?;
         assert_eq!(r.directly_patched_functions.iter().map(|h| h.function.entry).collect::<Vec<_>>(), [Pc(0,10)]);
         assert_eq!(r.data_reader_functions[0].function.entry, Pc(0,90));
         assert_eq!(r.unaffected_components[0][0].entry, Pc(0,14));
-        assert_eq!(index.patch_impact(&[(12, 20, true)], &scopes)?.completeness, "exact_under_index");
-        let gap = index.patch_impact(&[(12, 21, true)], &scopes)?;
+        assert_eq!(unchanged_calls(&index, &[(12, 20, true)], &scopes)?.completeness, "exact_under_index");
+        let gap = unchanged_calls(&index, &[(12, 21, true)], &scopes)?;
         assert_eq!(gap.conservative_widening[0].reason, "unindexed_code_edit");
         assert!(gap.unaffected_components.is_empty());
         for malformed in [vec![(20, 20, false)], vec![(u64::MAX, 1, true)], vec![(8, 10, true), (9, 12, false)]] {
@@ -685,7 +833,7 @@ mod tests {
             let mut index = dispatch_index(origin, Some(1000));
             assert_dispatch(&index, 1007, "dispatch_load")?;
             assert_dispatch(&index, 1009, "dispatch_extent_unknown")?;
-            assert!(index.patch_impact(&[(999, 1000, false)], &[])?.reuse_cone_sccs.is_empty());
+            assert!(unchanged_calls(&index, &[(999, 1000, false)], &[])?.reuse_cone_sccs.is_empty());
             for (base, size) in [(1000, 0), (1000, 1), (1000, 8), (992, 16)] {
                 index.objects = vec![ObjectName { base, size, ..Default::default() }];
                 for addr in [1009, 1016] {
@@ -718,7 +866,7 @@ mod tests {
             reads: None, args: Vec::new(),
         });
         assert_dispatch(&index, 1009, "strided_read")?;
-        assert!(index.patch_impact(&[(1016, 1017, false)], &[])?.reuse_cone_sccs.is_empty());
+        assert!(unchanged_calls(&index, &[(1016, 1017, false)], &[])?.reuse_cone_sccs.is_empty());
         // A budget interruption cannot leave the replacement target unaffected.
         let mut seeds = Seeds::default();
         seeds.data(&index, &[(1009, 1010, false)], &mut 0);
@@ -728,7 +876,7 @@ mod tests {
         let access = &mut index.functions[0].edit_local().accesses[0];
         access.offset = 8;
         ordinary.functions[0].edit_local().accesses.push(access.clone());
-        assert_eq!(ordinary.patch_impact(&[(1017, 1018, false)], &[])?.completeness, "exact_under_index");
+        assert_eq!(unchanged_calls(&ordinary, &[(1017, 1018, false)], &[])?.completeness, "exact_under_index");
         ordinary.functions[0].edit_local().accesses[0].type_hint = Some(FieldType::Code);
         assert_dispatch(&ordinary, 1017, "strided_read")?;
         let mut field = dispatch_index(SiteOrigin::Field, Some(1000));
@@ -768,14 +916,14 @@ mod tests {
         set(&mut index, writer);
         assert_dispatch(&index, 1023, "dispatch_load")?;
         for addr in [999, 1008, 1015, 1024, 1032] {
-            assert!(index.patch_impact(&[(addr, addr + 1, false)], &[])?.reuse_cone_sccs.is_empty());
+            assert!(unchanged_calls(&index, &[(addr, addr + 1, false)], &[])?.reuse_cone_sccs.is_empty());
         }
         set(&mut index, FieldWriter { count: None, ..writer });
         assert_dispatch(&index, 1001 + 16 * 4096, "dispatch_load")?;
-        assert!(index.patch_impact(&[(1008, 1016, false)], &[])?.reuse_cone_sccs.is_empty());
+        assert!(unchanged_calls(&index, &[(1008, 1016, false)], &[])?.reuse_cone_sccs.is_empty());
         set(&mut index, FieldWriter { base: u64::MAX - 20, count: Some(u64::MAX), ..writer });
         assert_dispatch(&index, u64::MAX - 1, "dispatch_load")?;
-        assert!(index.patch_impact(&[(0, 1, false)], &[])?.reuse_cone_sccs.is_empty());
+        assert!(unchanged_calls(&index, &[(0, 1, false)], &[])?.reuse_cone_sccs.is_empty());
         Ok(())
     }
 
@@ -784,7 +932,7 @@ mod tests {
         for (target, inspect, compare) in [
             (MachineTarget::X86_SYSV, "--elf PATCHED_IMAGE", Some("--elf IMAGE")),
             (MachineTarget::X86_WIN64, "--pe PATCHED_IMAGE", Some("--pe IMAGE")),
-            (MachineTarget::GBA, "--rom PATCHED_IMAGE --project DIR", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
+            (MachineTarget::GBA, "--rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1", None),
             (MachineTarget::MIPS_O32, "--n64 PATCHED_IMAGE", None),
         ] {
             let (isa, abi) = target.identity();
@@ -815,7 +963,8 @@ mod tests {
         }]);
         consumer.edit_call_facts().direct.push((0, Pc(0,30), None));
         let index = Index { functions: vec![row(10), consumer, caller, row(40)], ..Default::default() };
-        let report = index.patch_impact(&[(10,11,true)], &[(Pc(0,10),10,11)])?;
+        let scopes = [10, 20, 30, 40].map(|at| (Pc(0, at), at, at + 1));
+        let report = unchanged_calls(&index, &[(10,11,true)], &scopes)?;
         assert!(report.evidence_dependents.iter().any(|d| d.function.entry == Pc(0,20) && d.via.contains(&Pc(0,10))));
         assert!(report.transitive_callers.iter().any(|d| d.function.entry == Pc(0,30) && d.via.contains(&Pc(0,20))));
         assert_eq!(report.reuse_cone_sccs[1].iter().map(|f| f.entry).collect::<Vec<_>>(), [Pc(0,20), Pc(0,30)]);

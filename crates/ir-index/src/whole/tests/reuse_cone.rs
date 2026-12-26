@@ -201,14 +201,27 @@ fn impact_closes_unpublished_replay_edges_before_live_callee_schemes() -> Result
         assert_eq!(report["evidence_dependents"], serde_json::json!([]));
     };
     let start = address(0).pc;
+    let scopes: Vec<_> = (0..N).map(|i| (address(i).into(), address(i).pc, address(i).pc + 4)).collect();
+    let impact = |index: &Index, edit, merged: bool| -> Result<serde_json::Value, String> {
+        let mut discover = |pc: Pc| {
+            let i = (0..N).find(|&i| pc == address(i).into()).expect("fixture entry");
+            // Only published direct transfers are visible. The 1 -> 0
+            // replay-only link must still come from the component ring.
+            let mut targets: Vec<_> = index.functions[i].global_callees().collect();
+            if merged && i == 0 { targets.push(address(2).into()); }
+            Ok(targets)
+        };
+        let report = index.patch_impact_with_probe(&[edit], &scopes, &[], Some(crate::ImpactProbe {
+            admission: Ok(()), discover: &mut discover,
+        }))?;
+        Ok(serde_json::to_value(report).expect("impact"))
+    };
     for merged in [false, true] {
-        let report = index.patch_impact_with_calls(&[(start, start + 1, true)], &[(address(0).into(), start, start + 4)], &[],
-            |_| merged.then(|| Ok(vec![address(2).into()])))?;
-        check(serde_json::to_value(report).expect("impact"), merged);
+        check(impact(&index, (start, start + 1, true), merged)?, merged);
     }
     // A site-less export loss starts the unwitnessed walk from scratch.
     index.functions[0].edit_local().unknown_causes.read.insert(crate::UnknownCause::ExportTruncation);
-    let report = serde_json::to_value(index.patch_impact(&[(900, 901, false)], &[])?).expect("impact");
+    let report = impact(&index, (900, 901, false), false)?;
     assert_eq!(report["conservative_widening"][0]["reason"], "unknown_read");
     assert_eq!(report["conservative_widening"][0]["functions"][0]["name"], "n0");
     check(report, false);

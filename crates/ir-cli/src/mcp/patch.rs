@@ -607,8 +607,25 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
     Ok(res)
 }
 
+pub(super) const MAX_IMPACT_ROWS: usize = 4096;
+
 pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let RevisionArgs { revision_id } = parse(arguments)?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        revision_id: String,
+        #[serde(default, deserialize_with = "super::present_string")]
+        section: Option<String>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        offset: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        limit: Option<usize>,
+    }
+    let Args { revision_id, section, offset, limit } = parse(arguments)?;
+    let paged = section.is_some() || offset.is_some() || limit.is_some();
+    if limit.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
+        return Err(invalid(format!("patch_impact limit must be 1..={MAX_IMPACT_ROWS}")));
+    }
     Ok((|| {
         let base = context.spec.target(context.bound)?.image;
         let active = context.spec.index(context.active)?;
@@ -616,7 +633,21 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
         let empty = PatchSet::empty();
         let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
         active.with_bound_session(|session| {
-            crate::patch::write_impact(base, image, patches, session.report_snapshot()?, crate::format::TextFormat::Json, &mut context.out)
+            let report = crate::patch::impact(base, image, patches, session.report_snapshot()?)?;
+            if !paged {
+                report.write_json(&mut context.out)?;
+                if context.out.original_bytes <= context.cap { return Ok(()); }
+            }
+            // The generic output cap is byte-based. Never return a prefix
+            // of a JSON document, even for the default (unpaged) request.
+            let mut rows = limit.unwrap_or(128);
+            loop {
+                context.out = super::Bounded::new(context.cap);
+                let count = report.write_page(section.as_deref(), offset.unwrap_or_default(), rows, &mut context.out)?;
+                if context.out.original_bytes <= context.cap { return Ok(()); }
+                if count <= 1 { return Err("patch impact row exceeds --max-output-bytes; increase the cap or use the CLI".into()); }
+                rows = count / 2;
+            }
         })?
     })())
 }

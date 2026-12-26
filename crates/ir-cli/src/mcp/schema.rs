@@ -809,8 +809,9 @@ pub(super) fn patch_inspect(name: &str) -> Value {
 }
 
 pub(super) fn patch_impact(name: &str) -> Value {
-    tool(name, "Find changed functions, readers, proof dependents and reanalysis SCCs.",
-        json!({"revision_id": string()}), &["revision_id"])
+    tool(name, "Revision impact. Oversize replies page the largest section; use totals, section and next_offset.",
+        json!({"revision_id": string(), "section": string(), "offset":{"type":"integer","minimum":0},
+            "limit":count(super::patch::MAX_IMPACT_ROWS)}), &["revision_id"])
 }
 
 pub(super) fn patch_drop(name: &str) -> Value {

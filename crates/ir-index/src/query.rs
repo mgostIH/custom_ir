@@ -15,7 +15,7 @@ pub use references::{LiteralJoinIndex, ReferencePoint};
 mod fields;
 pub use fields::FieldEvidence;
 mod impact;
-pub use impact::PatchImpact;
+pub use impact::{ImpactProbe, PatchImpact};
 mod lookup;
 pub(crate) mod dependencies;
 pub(crate) mod objects;
