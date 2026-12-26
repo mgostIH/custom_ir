@@ -504,8 +504,32 @@ fn affine_cache_distinguishes_endian_and_reuses_only_verified_layouts() -> Resul
     assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 1, 2));
     let (verdict, stats) = compare_with_stats(&le, &lookup("be")?, &c, RamLimits::default());
     let Verdict::Divergent(d) = verdict else { panic!("{verdict:?}") };
-    assert_eq!(returned(&d.replay.left.exit) << 8, returned(&d.replay.right.exit));
+    let left = returned(&d.replay.left.exit);
+    assert_eq!(u64::from((left as u16).swap_bytes()), returned(&d.replay.right.exit));
     assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 2, 2));
+    Ok(())
+}
+
+#[test]
+fn affine_congruence_subtracts_the_base_byte_across_zero() -> Result<(), String> {
+    // At 512 the extracted address byte is zero. Subtracting bias one
+    // produces index 255; even the zero low column must propagate a borrow.
+    let bytes = (0..256u16).flat_map(|i| (0x52a5 ^ (i & !1)).to_le_bytes()).collect();
+    let c = Contract { sides: [Side::default(), Side {
+        table: Some(Table { base: 2, bytes }), ..Side::default()
+    }], ..Contract::default() };
+    let lookup = parse("fn @lookup(%first:bv1) -> bv16 { entry:
+        %p:bv64 = select %first, 2:bv64, 512:bv64
+        %word:bv16 = read_mem[bv16, le, align=2] %p
+        ret %word
+    }")?;
+    let direct = parse("fn @direct(%first:bv1) -> bv16 { entry:
+        %word:bv16 = select %first, 0x52a5:bv16, 0x525b:bv16
+        ret %word
+    }")?;
+    let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?} {stats:?}");
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, 1));
     Ok(())
 }
 
@@ -778,6 +802,51 @@ fn partial_writes_fault_atomically_on_large_images_and_overlay_extensions() -> R
             assert_eq!(d.replay.right.memory[&addr], byte);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn constant_word_needs_no_slice_after_a_full_size_symbolic_read() -> Result<(), String> {
+    let mut bytes = vec![0; MAX_ROM_BYTES];
+    bytes[37] = 0xa5;
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let body = |constant| parse(&format!("fn @probe(%p:bv26) -> bv8 {{ entry:
+        %x:bv8 = read_mem[bv8, le, align=1] %p
+        %k:bv8 = {constant}
+        %out:bv8 = xor %x, %k
+        ret %out
+    }}"));
+    let left = body("read_mem[bv8, le, align=1] 37:bv64")?;
+    let right = body("xor 0xa5:bv8, 0:bv8")?;
+    let (verdict, stats) = compare_with_stats(&left, &right, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!(stats.whole_reads, 3);
+    Ok(())
+}
+
+#[test]
+fn constant_words_pay_the_byte_and_span_cost_once() -> Result<(), String> {
+    use std::fmt::Write;
+    let spans = [(32, &[1, 2, 3, 4, 5, 6, 7, 8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: [Side { image: (&image).into(), ..Side::default() }, Side::default()],
+        ..Contract::default()
+    };
+    let mut body = String::from("fn @many() -> bv64 { entry:\n");
+    for i in 0..14_000 {
+        writeln!(body, "%x{i}:bv64 = read_mem[bv64, be, align=8] 32:bv64").expect("write to string");
+    }
+    body.push_str("ret %x13999\n}");
+    let direct = parse("fn @direct() -> bv64 { entry: ret 0x0102030405060708:bv64 }")?;
+    let (verdict, stats) = compare_with_stats(&parse(&body)?, &direct, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!(stats.whole_reads, 14_000);
     Ok(())
 }
 

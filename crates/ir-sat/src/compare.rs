@@ -90,7 +90,7 @@ impl Side<'_> {
     /// Only a *single* surviving slice covering the entire nonwrapping load
     /// envelope can replace the per-byte ROM/RAM selection.
     fn prepare_read<'a>(&'a self, s: &mut Terms, address: Term, count: usize,
-        pool: &mut RomPool<'a>, work: &mut SegmentWork) -> Result<Option<WholeRom<'a>>, String> {
+        pool: &mut RomPool<'a>, work: &mut SegmentWork) -> Result<Option<WholeRead<'a>>, String> {
         work.active.clear();
         if self.span_count() == 0 { return Ok(None); }
         let constant = s.bv_value(address).map(|v| v.low_u64());
@@ -106,16 +106,20 @@ impl Side<'_> {
         let mut whole = None;
         let mut admit = |layer, base: u64, bytes: &'a [u8], from: u64, to: u64| -> Result<(), String> {
             let full = count <= 8 && from == lo && Some(to) == end;
-            if constant.is_some() && !full { return Ok(()); }
-            // Keep the per-slice charge even if no guard needs emitting.
-            work.charge(count)?;
             let bytes = &bytes[(from - base) as usize..=(to - base) as usize];
+            if constant.is_some() {
+                // Both the word and mixed byte fallback use borrowed bytes
+                // directly. The caller already paid for the load and scan.
+                if full { whole = Some(WholeRead::Constant(bytes)); }
+                return Ok(());
+            }
+            work.charge(count)?;
             let id = match work.cache.entry((from, to)) {
                 std::collections::btree_map::Entry::Occupied(slot) => *slot.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => *slot.insert(pool.intern(s, layer, from, bytes)?),
             };
             if full {
-                whole = Some(WholeRom { id, base: from, bytes });
+                whole = Some(WholeRead::Symbolic(WholeRom { id, base: from, bytes }));
             } else {
                 work.active.push(id);
             }
@@ -170,10 +174,23 @@ pub struct CompareStats {
 
 impl CompareStats {
     pub(crate) fn record(&mut self, pool: &RomPool<'_>, gates: u64) {
-        self.whole_reads += pool.whole_reads;
-        self.affine_checks += pool.affine_checks;
-        self.affine_reads += pool.affine_reads;
+        self.whole_reads = self.whole_reads.saturating_add(pool.whole_reads);
+        self.affine_checks = self.affine_checks.saturating_add(pool.affine_checks);
+        self.affine_reads = self.affine_reads.saturating_add(pool.affine_reads);
         self.gates = self.gates.saturating_add(gates);
+    }
+}
+
+enum WholeRead<'a> {
+    Constant(&'a [u8]),
+    Symbolic(WholeRom<'a>),
+}
+
+fn decode_word(bytes: &[u8], endian: Endian) -> u64 {
+    let next = |acc: u64, &b: &u8| (acc << 8) | u64::from(b);
+    match endian {
+        Endian::Little => bytes.iter().rev().fold(0, next),
+        Endian::Big => bytes.iter().fold(0, next),
     }
 }
 
@@ -237,9 +254,16 @@ impl SegmentWork {
         side: Option<&'a Side<'a>>, pool: &mut RomPool<'a>) -> Result<Term, String> {
         let count = usize::from(access.width.bits() / 8);
         if let Some(side) = side
-            && let Some(rom) = side.prepare_read(s, address, count, pool, self)?
+            && let Some(read) = side.prepare_read(s, address, count, pool, self)?
         {
             pool.whole_reads += 1;
+            let rom = match read {
+                WholeRead::Constant(bytes) => {
+                    let word = decode_word(bytes, access.endian);
+                    return Ok(s.bv_u64(word, u32::from(access.width.bits())));
+                }
+                WholeRead::Symbolic(rom) => rom,
+            };
             if let Some(word) = self.affine_word(s, address, &rom, count, access.endian, pool) {
                 pool.affine_reads += 1;
                 return Ok(word);
@@ -272,24 +296,21 @@ impl SegmentWork {
         let stride = distance / 255;
         if stride < count { return None; }
         let index = ByteIndex::recover(s, address, rom.base, stride as u64)?;
-        // A failed optimization must leave enough room for the exact read.
-        // Each basis column uses at most an extract, test, constant, ite and XOR.
-        const EMIT: usize = 48;
-        if SEGMENT_WORK - self.used < EMIT || s.config().term_limit.saturating_sub(s.len() as u64) < EMIT as u64 {
-            return None;
-        }
+        // The term store cannot roll back a failed optimization. Even a
+        // cached verification needs a fresh bound for this index expression.
+        let emit = index.emission_bound(s, self)?;
         let affine = match pool.affine.entry((rom.id, count, endian)) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
                 // Nine basis reads, then every word and one XOR per step.
                 let scan = 9 * count + 256 * (count + 1);
-                if SEGMENT_WORK - self.used < scan + EMIT { return None; }
+                if SEGMENT_WORK - self.used < scan + emit { return None; }
                 self.used += scan;
                 pool.affine_checks += 1;
                 slot.insert(Affine::verify(rom.bytes, count, stride, endian))
             }
         }.as_ref()?;
-        self.used += EMIT;
+        self.used += emit;
         Some(affine.apply(s, index, 8 * count as u32))
     }
 }
@@ -353,6 +374,49 @@ impl ByteIndex {
         }
         Some(Self { word: address, shift, bias: (base >> shift) as u8 })
     }
+
+    /// Bound a *one-bit* slice, not just the number of extract calls.
+    /// Count occurrences, not unique DAG nodes: slicing a bitwise operator
+    /// can rebuild every operand, even when two operands share a subterm.
+    fn emission_bound(&self, s: &Solver, work: &mut SegmentWork) -> Option<usize> {
+        const MAX_NODES: usize = 64;
+        fn supported(s: &Terms, t: Term, nodes: &mut usize) -> bool {
+            if *nodes == MAX_NODES { return false; }
+            *nodes += 1;
+            let kind = s.kind(t);
+            if matches!(kind, Kind::Const(_) | Kind::Var(_)) { return true; }
+            // A slice through a constant-arm select can only select two
+            // literal bits. The Boolean guard itself is never sliced.
+            if kind == Kind::Ite {
+                return s.args(t)[1..].iter().all(|&x| s.bv_value(x).is_some());
+            }
+            // No products, carries, or other rewrites of wider operands.
+            // A structural node routes a single bit to one child; a
+            // pointwise node combines at most one bit from each child.
+            if !matches!(kind, Kind::Concat | Kind::Extract { .. } | Kind::SignExt(_)
+                | Kind::BvNot | Kind::BvXor | Kind::BvAnd | Kind::BvOr)
+            {
+                return false;
+            }
+            s.args(t).iter().all(|&x| supported(s, x, nodes))
+        }
+
+        if SEGMENT_WORK - work.used < MAX_NODES { return None; }
+        let mut nodes = 0;
+        let ok = supported(s, self.word, &mut nodes);
+        work.used += nodes;
+        if !ok { return None; }
+        // Per bit, allow an extract, two literals and a result per visited
+        // node (including constant-arm selects); binary combines of flattened
+        // operators are bounded by the tree's edges. Then one bv1 literal and
+        // test, mask and ite, and up to eight XORs plus a folded constant.
+        // Subtracting a bias adds at most XOR, two NOTs and AND/OR per bit.
+        let slice = 4 * nodes;
+        let borrow = if self.bias == 0 { 0 } else { 4 };
+        let emit = 3 + 8 * (slice + 2 + 2 + 8 + 1 + borrow); // origin, zero, initial borrow
+        let terms_left = s.config().term_limit.saturating_sub(s.len() as u64);
+        (terms_left >= emit as u64 && SEGMENT_WORK - work.used >= emit).then_some(emit)
+    }
 }
 
 struct Affine {
@@ -365,12 +429,7 @@ impl Affine {
         // The clipped slice has exactly 255*stride + count bytes.
         let word = |i: usize| {
             let at = i * stride;
-            let bytes = &bytes[at..at + count];
-            let next = |acc: u64, &b: &u8| (acc << 8) | u64::from(b);
-            match endian {
-                Endian::Little => bytes.iter().rev().fold(0, next),
-                Endian::Big => bytes.iter().fold(0, next),
-            }
+            decode_word(&bytes[at..at + count], endian)
         };
         let origin = word(0);
         let basis = std::array::from_fn(|bit| word(1 << bit) ^ origin);
@@ -384,17 +443,28 @@ impl Affine {
     }
 
     fn apply(&self, s: &mut Terms, index: ByteIndex, width: u32) -> Term {
-        let mut byte = s.extract(index.word, index.shift + 7, index.shift);
-        if index.bias != 0 {
-            let bias = s.bv_u64(index.bias.into(), 8);
-            byte = s.bvsub(byte, bias);
-        }
         let mut out = s.bv_u64(self.origin, width);
         let zero = s.bv_zero(width);
+        let mut borrow = s.ff();
         for (i, &column) in self.basis.iter().enumerate() {
-            if column == 0 { continue; }
-            let bit = s.extract(byte, i as u32, i as u32);
-            let set = crate::word::is_set(s, bit);
+            if column == 0 && index.bias == 0 { continue; }
+            let pos = index.shift + i as u32;
+            let bit = s.extract(index.word, pos, pos);
+            let mut set = crate::word::is_set(s, bit);
+            if index.bias != 0 {
+                // Subtract the constant modulo 256 without ever slicing a
+                // freshly built arithmetic DAG. Even a zero column borrows.
+                let difference = s.xor(set, borrow);
+                let clear = s.not(set);
+                if index.bias & (1 << i) == 0 {
+                    borrow = s.and2(clear, borrow);
+                    set = difference;
+                } else {
+                    borrow = s.or2(clear, borrow);
+                    set = s.not(difference);
+                }
+                if column == 0 { continue; }
+            }
             let mask = s.bv_u64(column, width);
             let contribution = s.ite(set, mask, zero);
             out = s.bvxor(out, contribution);
@@ -587,11 +657,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn affine_preflight_preserves_the_exact_read_at_tight_limits() -> Result<(), String> {
+        for biased in [false, true] {
+            let mut s = Solver::with_config(sat_smt::Config { term_limit: 256, ..Default::default() });
+            let ram = s.declare_array("ram", 64, 8);
+            let (address, table, width) = if biased {
+                let flag = s.declare_bool("flag");
+                let lo = s.bv_u64(2, 64);
+                let hi = s.bv_u64(512, 64);
+                let bytes = (0..256u16).flat_map(|i| (i ^ 0x52a5).to_le_bytes()).collect();
+                (s.ite(flag, lo, hi), Table { base: 2, bytes }, Width::B16)
+            } else {
+                let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| s.declare_bv(name, 8));
+                let ab = s.bvxor(a, b);
+                let cd = s.bvxor(c, d);
+                let index = s.bvxor(ab, cd);
+                (s.zext(index, 56), Table { base: 0, bytes: (0..=255).collect() }, Width::B8)
+            };
+            let span = (table.base, table.last());
+            let side = Side { table: Some(table), ..Side::default() };
+            let access = Access { width, endian: Endian::Little, align: 1 };
+            for _ in s.len()..256 - 48 { s.declare_bool("padding"); }
+            let before = s.len();
+            assert_eq!(256 - before, 48);
+            let mut pool = RomPool::default();
+            let mut work = SegmentWork::default();
+            let word = work.read(&mut s, address, ram, access, Some(&side), &mut pool)?;
+            assert_eq!(s.len(), before + 1, "only the exact read may allocate");
+            assert!(!s.over_limit());
+            let exact = s.rom_read(work.cache[&span], address, u32::from(width.bits() / 8), sat_smt::Endian::Little);
+            assert_eq!(word, exact);
+            assert_eq!((pool.whole_reads, pool.affine_checks, pool.affine_reads), (1, 0, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn affine_biased_address_bound_includes_every_basis_column() {
+        let mut s = Solver::with_config(sat_smt::Config { term_limit: 512, ..Default::default() });
+        let index = ByteIndex { word: s.declare_bv("address", 64), shift: 1, bias: 1 };
+        let table = Affine { origin: 0x52a5, basis: std::array::from_fn(|i| 1 << i) };
+        let mut work = SegmentWork::default();
+        let bound = index.emission_bound(&s, &mut work).expect("ample capacity");
+        for _ in s.len()..512 - bound { s.declare_bool("padding"); }
+        assert_eq!(index.emission_bound(&s, &mut work), Some(bound));
+        let before = s.len();
+        table.apply(&mut s, index, 16);
+        assert!(s.len() - before <= bound && !s.over_limit());
+    }
+
+    #[test]
     fn affine_verification_respects_segment_term_and_retention_limits() -> Result<(), String> {
         let table = Table { base: 0, bytes: (0..=255).collect() };
         let side = Side { table: Some(table), ..Side::default() };
         let access = Access { width: Width::B8, endian: Endian::Little, align: 1 };
-        for (work_left, term_limit, checks) in [(100, 512, 0), (1024, 32, 0), (1024, 512, 1)] {
+        for (work_left, term_limit, checks) in [(40, 512, 0), (100, 512, 0), (1024, 32, 0), (1024, 512, 1)] {
             let mut work = SegmentWork { used: SEGMENT_WORK - work_left, ..SegmentWork::default() };
             let mut s = Solver::with_config(sat_smt::Config { term_limit, ..Default::default() });
             let x = s.declare_bv("x", 8);
@@ -601,9 +721,15 @@ mod tests {
             let word = work.read(&mut s, address, ram, access, Some(&side), &mut pool)?;
             assert_eq!((pool.whole_reads, pool.affine_checks, pool.affine_reads), (1, checks, checks));
             assert!(!s.over_limit());
+            let exact = s.rom_read(work.cache[&(0, 255)], address, 1, sat_smt::Endian::Little);
             if checks == 0 {
-                let exact = s.rom_read(work.cache[&(0, 255)], address, 1, sat_smt::Endian::Little);
                 assert_eq!(word, exact);
+            } else {
+                // A cache hit skips verification but still pays for emission.
+                work.used = SEGMENT_WORK - 40;
+                let cached = work.read(&mut s, address, ram, access, Some(&side), &mut pool)?;
+                assert_eq!(cached, exact);
+                assert_eq!((pool.affine_checks, pool.affine_reads), (1, 1));
             }
             let mut pool = RomPool { retained: MAX_ROM_BYTES - 255, ..RomPool::default() };
             let mut work = SegmentWork::default();
