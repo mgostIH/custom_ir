@@ -222,6 +222,15 @@ impl Producer {
     }
 
     pub(super) fn required_entry_registers(&self) -> BTreeSet<RegId> {
+        self.required_entry_registers_metered(&mut |_| Some(()))
+            .expect("unbounded walk cannot fail")
+    }
+
+    pub(super) fn required_entry_registers_metered(
+        &self,
+        spend: &mut impl FnMut(usize) -> Option<()>,
+    ) -> Option<BTreeSet<RegId>> {
+        spend(self.read_before_write.len())?;
         let mut regs = self.read_before_write.clone();
         let c = &self.interface.contract;
         // Constrained entry-register guards genuinely read the register value.
@@ -229,6 +238,7 @@ impl Producer {
         // and only demanded if read before a full-width kill (`read_before_write`)
         // or referenced by `spec_args`, `regions`, `outputs`, footprints,
         // `requires`, or `machine.sp`.
+        spend(c.registers.len())?;
         for (&r, init) in &c.registers {
             if !matches!(init, crate::spec::WordInit::Full(_)) {
                 regs.insert(r);
@@ -239,6 +249,7 @@ impl Producer {
                 regs.insert(r);
             }
         };
+        spend(c.spec_args.len())?;
         for src in &c.spec_args {
             match src {
                 crate::spec::Source::Register(r) => { regs.insert(*r); }
@@ -246,25 +257,30 @@ impl Producer {
                 crate::spec::Source::Constant(_) => {}
             }
         }
+        spend(c.regions.len())?;
         for region in &c.regions {
             add_span(&mut regs, &region.span);
         }
         let effects = &self.checked.statement().claim().effects;
         for bounds in [&effects.reads, match &effects.writes { WriteEffect::Preserve => &ByteFootprint::Empty, WriteEffect::MayWrite(b) => b }] {
             if let ByteFootprint::Bounded(spans) = bounds {
+                spend(spans.len())?;
                 for span in spans {
                     add_span(&mut regs, span);
                 }
             }
         }
+        spend(c.outputs.len())?;
         for (out, _) in &c.outputs {
             if let Output::Memory(w) = out {
                 add_span(&mut regs, &w.span);
             }
         }
         if let Some(pre) = &c.requires {
+            spend(pre.conjuncts.len())?;
             for req in &pre.conjuncts {
                 let Requirement::Predicate(pred) = req else { continue };
+                spend(pred.arguments().len())?;
                 for arg in pred.arguments() {
                     match arg {
                         ValueSource::Register { when: Moment::Entry, reg } => { regs.insert(*reg); }
@@ -280,7 +296,7 @@ impl Producer {
         if let Some(machine) = c.machine.as_ref().and_then(Program::machine_body) {
             regs.insert(machine.sp);
         }
-        regs
+        Some(regs)
     }
 
     pub(super) fn authorize_scalar<'a>(
@@ -400,18 +416,10 @@ impl Producer {
             return Err("unmodeled_op");
         }
         // `apply_pure` lowers every reachable block regardless of constant-false
-        // branches, and `word::carry` rejects `Adc`/`Sbb` at `width >= MAX_WIDTH`.
-        for block in &spec_fn.blocks {
-            for inst in &block.insts {
-                if matches!(inst.op, Op::Adc | Op::Sbb)
-                    && inst
-                        .results
-                        .first()
-                        .is_none_or(|r| u32::from(r.width.bits()) >= sat_smt::MAX_WIDTH)
-                {
-                    return Err("spec_lowering_unsupported");
-                }
-            }
+        // branches. Preflight `word.rs` width-sensitive expansions and total
+        // estimated lowering cost before allocating any terms or running liveness.
+        if !spec_lowering_supported(spec_fn, &c.spec_args) {
+            return Err("spec_lowering_unsupported");
         }
         if c.spec_args.len() != spec_fn.params.len() {
             return Err("width_mismatch");
@@ -614,6 +622,156 @@ impl Demand {
             }
         })
     }
+}
+
+const MAX_WIDTH_LINEAR_OP: u32 = 256;
+const MAX_SPEC_LOWERING_COST: usize = 16_384;
+const MAX_SPEC_LOWERING_LIMBS: usize = 16_384;
+
+fn bv_limbs(width: u32) -> usize {
+    width.div_ceil(64) as usize
+}
+
+fn charge_spec(total_cost: &mut usize, total_limbs: &mut usize, cost: usize, limbs: usize) -> bool {
+    let Some(next_cost) = total_cost.checked_add(cost) else { return false };
+    let Some(next_limbs) = total_limbs.checked_add(limbs) else { return false };
+    if next_cost > MAX_SPEC_LOWERING_COST || next_limbs > MAX_SPEC_LOWERING_LIMBS {
+        return false;
+    }
+    *total_cost = next_cost;
+    *total_limbs = next_limbs;
+    true
+}
+
+/// Preflight pure-spec lowering against `word.rs` limits and width-linear
+/// expansions (`Popcnt`, `Clz`, `Ctz`, `LaneMap`, `ByteSelect`, `Adc`, `Sbb`,
+/// and wide constant limb buffers) before allocating any `sat-smt` terms.
+fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bool {
+    let mut total_cost = 0usize;
+    let mut total_limbs = 0usize;
+    let charge_operand = |cost: &mut usize, limbs: &mut usize, op: &ir_core::ast::Operand| -> bool {
+        match op {
+            ir_core::ast::Operand::Imm(bits) => {
+                charge_spec(cost, limbs, 1, bv_limbs(u32::from(bits.width().bits())))
+            }
+            ir_core::ast::Operand::Value(_) => charge_spec(cost, limbs, 1, 0),
+        }
+    };
+    for src in spec_args {
+        if let spec::Source::Constant(bits) = src {
+            let limbs = bv_limbs(u32::from(bits.width().bits()));
+            if !charge_spec(&mut total_cost, &mut total_limbs, 1, limbs) {
+                return false;
+            }
+        }
+    }
+    for block in &spec_fn.blocks {
+        if !charge_spec(&mut total_cost, &mut total_limbs, 1, 0) {
+            return false;
+        }
+        for inst in &block.insts {
+            for arg in &inst.args {
+                if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
+                    return false;
+                }
+            }
+            let Some(res_w) = inst.results.first().map(|r| u32::from(r.width.bits())) else {
+                return false;
+            };
+            let (op_cost, op_limbs) = match &inst.op {
+                Op::Const(bits) => {
+                    let limbs = bv_limbs(u32::from(bits.width().bits()));
+                    (1, limbs)
+                }
+                Op::Unary(ir_core::ast::Unary::Not | ir_core::ast::Unary::Neg) => (1, 0),
+                Op::Unary(ir_core::ast::Unary::Popcnt) => {
+                    if res_w > MAX_WIDTH_LINEAR_OP {
+                        return false;
+                    }
+                    (res_w as usize * 4, 0)
+                }
+                Op::Unary(ir_core::ast::Unary::Clz | ir_core::ast::Unary::Ctz) => {
+                    if res_w > MAX_WIDTH_LINEAR_OP {
+                        return false;
+                    }
+                    let limbs = bv_limbs(res_w);
+                    (res_w as usize * 4, res_w as usize * limbs)
+                }
+                Op::Binary(_) => (2, 0),
+                Op::Adc | Op::Sbb => {
+                    if res_w >= sat_smt::MAX_WIDTH {
+                        return false;
+                    }
+                    (10, bv_limbs(res_w))
+                }
+                Op::Select => (2, 0),
+                Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
+                    (1, 0)
+                }
+                Op::LaneMap { lane, op: _ } => {
+                    let lane_w = u32::from(lane.bits());
+                    if lane_w == 0 || res_w / lane_w > MAX_WIDTH_LINEAR_OP {
+                        return false;
+                    }
+                    let lanes = (res_w / lane_w) as usize;
+                    (lanes * 4, 0)
+                }
+                Op::ByteSelect => {
+                    let count = res_w / 8;
+                    if count > MAX_WIDTH_LINEAR_OP {
+                        return false;
+                    }
+                    // `word::byte_select` clamps source width to at most 2048 bits (32 limbs).
+                    (count as usize * 6 + 4, 32)
+                }
+                Op::Fp(_)
+                | Op::ReadReg(..)
+                | Op::WriteReg(..)
+                | Op::ReadMem(_)
+                | Op::WriteMem(_)
+                | Op::ReadInput(..)
+                | Op::DeviceRead(..)
+                | Op::DeviceWrite(..)
+                | Op::Barrier(_)
+                | Op::Observe(_)
+                | Op::Havoc(_)
+                | Op::Trap(_) => return false,
+            };
+            if !charge_spec(&mut total_cost, &mut total_limbs, op_cost, op_limbs) {
+                return false;
+            }
+        }
+        match &block.term {
+            ir_core::ast::Term::Jump(edge) => {
+                for arg in &edge.args {
+                    if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
+                        return false;
+                    }
+                }
+            }
+            ir_core::ast::Term::BranchIf { cond, yes, no } => {
+                if !charge_operand(&mut total_cost, &mut total_limbs, cond) {
+                    return false;
+                }
+                for arg in yes.args.iter().chain(&no.args) {
+                    if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
+                        return false;
+                    }
+                }
+            }
+            ir_core::ast::Term::Return(vals) => {
+                for val in vals {
+                    if !charge_operand(&mut total_cost, &mut total_limbs, val) {
+                        return false;
+                    }
+                }
+            }
+            ir_core::ast::Term::IndirectJump { .. }
+            | ir_core::ast::Term::Call { .. }
+            | ir_core::ast::Term::TrapExit(_) => return false,
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug)]

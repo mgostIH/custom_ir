@@ -1181,31 +1181,47 @@ fn comparison_scalar_projection_negative_controls_fall_back_to_original() -> Res
 fn comparison_falls_back_when_admitted_spec_has_unlowerable_wide_adc() -> Result<(), Refusal> {
     use ir_sat::compare::{Contract as CmpContract, Proof, Verdict as CmpVerdict, compare};
     let leaf_src = "fn @leaf_one() -> () { entry: write_reg[0, bv8] 1:bv8\n ret }";
-    let wide_spec = "fn @wide_adc() -> bv8 {
-        entry:
-          br_if 0:bv1, dead, live
-        dead:
-          %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
-          ret 0:bv8
-        live:
-          ret 1:bv8
-    }";
-    let req = child(leaf_src, wide_spec, scalar())?;
-    let pkg = Package::new(std::slice::from_ref(&req));
-    let plan = admit(&pkg.0, &[req])?;
     let root = program(0, "fn @root() -> bv8 { entry: call 0:bv32, 4:bv64, done\n done: %r:bv8 = read_reg[0, bv8]\n ret %r }");
     let inline_one = parse("fn @one_inline() -> bv8 { entry: write_reg[0, bv8] 1:bv8\n ret 1:bv8 }")?;
-    let cmp = CmpContract::default();
-    let ram = plan.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
-    let v = compare(
-        ram.original(),
-        &inline_one,
-        &CmpContract { calls: [Some(&ram), None], ..Default::default() },
-        RamLimits { max_blocks: 32, ..Default::default() },
-    );
-    assert!(
-        matches!(v, CmpVerdict::Equivalent(Proof::Complete)),
-        "unlowerable bv65535 adc in admitted spec must fall back cleanly instead of returning Unknown: {v:?}"
-    );
+    for (name, wide_spec) in [
+        (
+            "bv65535_adc",
+            "fn @wide_adc() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+        ),
+        (
+            "bv65535_clz",
+            "fn @wide_clz() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %x:bv65535 = clz 0:bv65535
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+        ),
+    ] {
+        let req = child(leaf_src, wide_spec, scalar())?;
+        let pkg = Package::new(std::slice::from_ref(&req));
+        let plan = admit(&pkg.0, &[req])?;
+        let cmp = CmpContract::default();
+        let ram = plan.ram_calls(&root, RamHost::Comparison(&cmp, &cmp.sides[0]))?;
+        let v = compare(
+            ram.original(),
+            &inline_one,
+            &CmpContract { calls: [Some(&ram), None], ..Default::default() },
+            RamLimits { max_blocks: 32, ..Default::default() },
+        );
+        assert!(
+            matches!(v, CmpVerdict::Equivalent(Proof::Complete)),
+            "{name} in admitted spec must fall back cleanly instead of allocating or returning Unknown: {v:?}"
+        );
+    }
     Ok(())
 }

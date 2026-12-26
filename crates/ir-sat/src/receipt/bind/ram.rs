@@ -20,6 +20,9 @@ fn spend_liveness(budget: &mut usize, cost: usize) -> Option<()> {
     Some(())
 }
 
+type SharedRegSet = std::rc::Rc<BTreeSet<RegId>>;
+type CallLiveInfo = (SharedRegSet, std::rc::Rc<CalleeLiveSummary>);
+
 #[derive(Clone)]
 struct CalleeLiveSummary {
     reads: eliminate::Demand,
@@ -354,8 +357,11 @@ impl RamPlan {
         budget: &mut usize,
     ) -> Option<eliminate::Demand> {
         use eliminate::Demand;
-        let obs_regs: BTreeSet<RegId> = self.bodies.observation.registers.iter().copied().collect();
+        let obs_slice = &self.bodies.observation.registers;
+        spend_liveness(budget, obs_slice.len().saturating_mul(2))?;
+        let obs_regs: BTreeSet<RegId> = obs_slice.iter().copied().collect();
         let mut cache: BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>> = BTreeMap::new();
+        let mut guard_cache: BTreeMap<Address, SharedRegSet> = BTreeMap::new();
         let mut after = Demand::Set(self.root_live_exit());
         let mut expected_owner = self.root();
         for &(owner, block) in callers {
@@ -376,8 +382,15 @@ impl RamPlan {
                 return Some(Demand::all());
             };
             let mut visiting = BTreeSet::from([owner]);
-            let (live_in, _, _) =
-                self.analyze_live(owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
+            let (live_in, _, _) = self.analyze_live(
+                owner,
+                Some(&after),
+                &obs_regs,
+                &mut visiting,
+                &mut cache,
+                &mut guard_cache,
+                budget,
+            )?;
             after = live_in.into_iter().nth(continuation.block.0 as usize)?;
             expected_owner = site.decision.target;
         }
@@ -394,8 +407,15 @@ impl RamPlan {
             return Some(Demand::all());
         };
         let mut visiting = BTreeSet::from([call_owner]);
-        let (live_in, _, _) =
-            self.analyze_live(call_owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
+        let (live_in, _, _) = self.analyze_live(
+            call_owner,
+            Some(&after),
+            &obs_regs,
+            &mut visiting,
+            &mut cache,
+            &mut guard_cache,
+            budget,
+        )?;
         live_in.into_iter().nth(continuation.block.0 as usize)
     }
     fn summarize_live_callee(
@@ -404,6 +424,7 @@ impl RamPlan {
         obs_regs: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
         cache: &mut BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>>,
+        guard_cache: &mut BTreeMap<Address, SharedRegSet>,
         budget: &mut usize,
     ) -> Option<(std::rc::Rc<CalleeLiveSummary>, bool)> {
         use eliminate::Demand;
@@ -421,7 +442,8 @@ impl RamPlan {
                 true,
             ));
         }
-        let (gen_in, ep_in, hit_cycle) = self.analyze_live(at, None, obs_regs, visiting, cache, budget)?;
+        let (gen_in, ep_in, hit_cycle) =
+            self.analyze_live(at, None, obs_regs, visiting, cache, guard_cache, budget)?;
         visiting.remove(&at);
         let summary = Rc::new(CalleeLiveSummary {
             reads: gen_in.into_iter().next().unwrap_or_else(Demand::empty),
@@ -432,6 +454,37 @@ impl RamPlan {
         }
         Some((summary, hit_cycle))
     }
+    fn site_guard_regs(
+        &self,
+        site: &SitePlan,
+        guard_cache: &mut BTreeMap<Address, SharedRegSet>,
+        budget: &mut usize,
+    ) -> Option<SharedRegSet> {
+        use std::rc::Rc;
+        let target = site.decision.target;
+        spend_liveness(budget, 1)?;
+        if let Some(cached) = guard_cache.get(&target) {
+            return Some(Rc::clone(cached));
+        }
+        let mut guard = if let Some(producer) = &site.producer {
+            let mut spend = |c| spend_liveness(budget, c);
+            producer.required_entry_registers_metered(&mut spend)?
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(target_prog) = self.bodies.programs.get(&target) {
+            if let Some(m) = target_prog.machine_body() {
+                guard.insert(m.sp);
+            }
+            if let Some(ReturnStorage::Link { reg }) = target_prog.boundary().map(|b| b.storage()) {
+                guard.insert(reg);
+            }
+        }
+        let guard = Rc::new(guard);
+        guard_cache.insert(target, Rc::clone(&guard));
+        Some(guard)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn analyze_live(
         &self,
         at: Address,
@@ -439,6 +492,7 @@ impl RamPlan {
         obs_regs: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
         cache: &mut BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>>,
+        guard_cache: &mut BTreeMap<Address, SharedRegSet>,
         budget: &mut usize,
     ) -> Option<(Vec<eliminate::Demand>, Vec<eliminate::Demand>, bool)> {
         use eliminate::Demand;
@@ -453,7 +507,7 @@ impl RamPlan {
         let mut ep_reads = vec![Demand::empty(); n];
         let mut kills = vec![BTreeSet::new(); n];
         let mut call_cont = vec![None; n];
-        let mut call_info: Vec<Option<(BTreeSet<RegId>, Rc<CalleeLiveSummary>)>> = vec![None; n];
+        let mut call_info: Vec<Option<CallLiveInfo>> = vec![None; n];
         let mut hit_cycle = false;
         spend_liveness(budget, exit_live.map_or(0, Demand::cost))?;
         let mut return_regs = exit_live.cloned().unwrap_or_else(Demand::empty);
@@ -536,27 +590,20 @@ impl RamPlan {
             }
             if call_cont[idx].is_some() {
                 if let Some(site) = self.sites.get(&(at, BlockId(idx as u32))) {
-                    let mut site_guard = site
-                        .producer
-                        .as_ref()
-                        .map(|p| p.required_entry_registers())
-                        .unwrap_or_default();
-                    if let Some(target_prog) = self.bodies.programs.get(&site.decision.target) {
-                        if let Some(m) = target_prog.machine_body() {
-                            site_guard.insert(m.sp);
-                        }
-                        if let Some(ReturnStorage::Link { reg }) = target_prog.boundary().map(|b| b.storage()) {
-                            site_guard.insert(reg);
-                        }
-                    }
-                    spend_liveness(budget, site_guard.len())?;
-                    let (summary, cyc) =
-                        self.summarize_live_callee(site.decision.target, obs_regs, visiting, cache, budget)?;
+                    let site_guard = self.site_guard_regs(site, guard_cache, budget)?;
+                    let (summary, cyc) = self.summarize_live_callee(
+                        site.decision.target,
+                        obs_regs,
+                        visiting,
+                        cache,
+                        guard_cache,
+                        budget,
+                    )?;
                     hit_cycle |= cyc;
                     call_info[idx] = Some((site_guard, summary));
                 } else {
                     call_info[idx] = Some((
-                        BTreeSet::new(),
+                        Rc::new(BTreeSet::new()),
                         Rc::new(CalleeLiveSummary {
                             reads: Demand::all(),
                             exit_pass: Demand::all(),
@@ -575,7 +622,8 @@ impl RamPlan {
             let (gen_out, ep_out) = if let Some(cont) = call_cont[i] {
                 let (site_guard, summary) = call_info[i].as_ref().expect("precomputed call info");
                 spend_liveness(budget, site_guard.len())?;
-                let mut g = Demand::Set(site_guard.clone());
+                let mut g = Demand::empty();
+                g.extend_set(site_guard);
                 let mut spend = |c| spend_liveness(budget, c);
                 g.union_with(&summary.reads, &mut spend)?;
                 let pass_gen = gen_in[cont].intersect(&summary.exit_pass, &mut spend)?;
@@ -1327,46 +1375,60 @@ mod tests {
             Some("conditional_register")
         );
 
-        // 14. Unlowerable pure spec (`bv65535` `adc` behind a constant-false branch).
+        // 14. Unlowerable/oversized pure specs (`bv65535` `adc` and `bv65535` `clz`
+        // behind constant-false branches) refuse before liveness or term allocation.
         let wide_leaf = supplied_prog(
             4,
             "fn @one_leaf() -> () { entry: write_reg[0, bv8] 1:bv8\n ret }",
         )
         .map_err(|e| e.to_string())?;
-        let wide_spec = "fn @wide_adc() -> bv8 {
-            entry: br_if 0:bv1, dead, live
-            dead:
-              %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
-              ret 0:bv8
-            live:
-              ret 1:bv8
-        }";
-        let wide_c = crate::spec::Contract {
-            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
-            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
-            ..Default::default()
-        };
-        let wide_req = Request::verification(
-            wide_leaf,
-            ir_core::text::parse(wide_spec)?,
-            wide_c,
-            ExactMethod::ExactSmtUnsat,
-        )
-        .map_err(|e| e.to_string())?;
-        let wide_plan = publish_and_admit(&[wide_req]).map_err(|e| e.to_string())?;
-        let wide_ram = bind_comparison(&wide_plan, &root, &cmp).map_err(|e| e.to_string())?;
-        let wide_site = &wide_ram.sites[&(caller, BlockId(0))];
-        let mut live_called = false;
-        assert_eq!(
-            wide_site
-                .producer
-                .as_ref()
-                .expect("producer")
-                .authorize_scalar(&wide_ram.bodies, &wide_site.invocation, snap(), || { live_called = true; Some(eliminate::Demand::empty()) }, &s, ok_ctx)
-                .err(),
-            Some("spec_lowering_unsupported")
-        );
-        assert!(!live_called, "spec lowering check must precede liveness");
+        for wide_spec in [
+            "fn @wide_adc() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+            "fn @wide_clz() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %x:bv65535 = clz 0:bv65535
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+        ] {
+            let wide_c = crate::spec::Contract {
+                registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+                outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+                ..Default::default()
+            };
+            let wide_req = Request::verification(
+                wide_leaf.clone(),
+                ir_core::text::parse(wide_spec)?,
+                wide_c,
+                ExactMethod::ExactSmtUnsat,
+            )
+            .map_err(|e| e.to_string())?;
+            let wide_plan = publish_and_admit(&[wide_req]).map_err(|e| e.to_string())?;
+            let wide_ram = bind_comparison(&wide_plan, &root, &cmp).map_err(|e| e.to_string())?;
+            let wide_site = &wide_ram.sites[&(caller, BlockId(0))];
+            let terms_before = s.len();
+            let mut live_called = false;
+            assert_eq!(
+                wide_site
+                    .producer
+                    .as_ref()
+                    .expect("producer")
+                    .authorize_scalar(&wide_ram.bodies, &wide_site.invocation, snap(), || { live_called = true; Some(eliminate::Demand::empty()) }, &s, ok_ctx)
+                    .err(),
+                Some("spec_lowering_unsupported")
+            );
+            assert!(!live_called, "spec lowering check must precede liveness");
+            assert_eq!(s.len(), terms_before, "preflight must allocate zero terms");
+        }
 
         // 15. Width mismatch on second output refuses in `authorize_scalar` before
         // evaluation (and before liveness), leaving `bad_regs` untouched in `project_comparison`.
@@ -1546,6 +1608,8 @@ mod tests {
         assert!(!loop_demand.contains(RegId(3)));
         assert!(loop_demand.contains(RegId(4)));
         // Repeated calls to a multi-register callee share one Rc summary without deep cloning.
+        // Build with an empty comparison observation set so root exit demands nothing and
+        // r0..r49 must genuinely propagate from the callee summary.
         let mut wide_callee = String::from("fn @wide() -> () {\nentry:\n");
         for r in 0..50u16 {
             wide_callee.push_str(&format!("  %v{r}:bv8 = read_reg[{r}, bv8]\n"));
@@ -1562,31 +1626,105 @@ mod tests {
         }
         multi_caller.push_str("done:\n  ret\n}");
         let mc_prog = supplied_prog(0, &multi_caller).map_err(|e| e.to_string())?;
-        let mc_rp = RamPlan::originals(mc_prog, [wide_prog]).map_err(|e| e.to_string())?;
+        let empty_cmp = crate::compare::Contract::default();
+        let mc_programs = BTreeMap::from([(mc_prog.entry(), mc_prog.clone()), (wide_prog.entry(), wide_prog)]);
+        let mc_obs = RamHost::Comparison(&empty_cmp, &empty_cmp.sides[0])
+            .observation(&mc_prog, &mc_programs)
+            .map_err(|e| e.to_string())?;
+        let mc_bodies = OriginalBodies::collect(
+            mc_prog.entry(),
+            mc_programs.into_values(),
+            mc_obs,
+            domain(),
+            Precondition::default(),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let mc_bindings: BTreeMap<_, _> = (0..20u32)
+            .map(|i| ((mc_prog.entry(), BlockId(i)), Address { context: ir_core::ast::ContextId(0), pc: 4 }))
+            .collect();
+        let mc_rp = RamPlan::bind(mc_bodies, mc_bindings, None).map_err(|e| e.to_string())?;
+        assert!(mc_rp.bodies.observation.registers.is_empty());
         let mut cache = BTreeMap::new();
+        let mut guard_cache = BTreeMap::new();
         let mut visiting = BTreeSet::new();
         let obs = BTreeSet::new();
         let mut rc_budget = LIVENESS_WORK_BUDGET;
         let target = Address { context: ir_core::ast::ContextId(0), pc: 4 };
         let (s1, cyc1) = mc_rp
-            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut rc_budget)
+            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut guard_cache, &mut rc_budget)
             .expect("first summary");
         let (s2, cyc2) = mc_rp
-            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut rc_budget)
+            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut guard_cache, &mut rc_budget)
             .expect("cached summary");
         assert!(!cyc1 && !cyc2);
         assert!(std::rc::Rc::ptr_eq(&s1, &s2), "cached callee summaries must share one Rc");
+
         let mut mc_budget = LIVENESS_WORK_BUDGET;
         let mc_demand = mc_rp
             .live_after_call(mc_rp.root(), BlockId(0), &[], &mut mc_budget)
             .expect("20 calls to 50-reg callee fit within budget");
+        let total_spent = LIVENESS_WORK_BUDGET - mc_budget;
         assert!(mc_demand.contains(RegId(0)) && mc_demand.contains(RegId(49)));
         assert!(!mc_demand.contains(RegId(50)));
-        let mut too_tight = 400usize;
+        // Measure exact preprocessing cost (obs setup + callee summary + caller block scan)
+        // so `mid_budget` provably clears preprocessing and expires during the fixpoint loop.
+        let mut pre_budget = LIVENESS_WORK_BUDGET;
+        let mut pre_cache = BTreeMap::new();
+        let mut pre_guard = BTreeMap::new();
+        let mut pre_visiting = BTreeSet::from([mc_rp.root()]);
+        let _ = mc_rp
+            .summarize_live_callee(target, &obs, &mut pre_visiting, &mut pre_cache, &mut pre_guard, &mut pre_budget)
+            .expect("callee summary fits");
+        let prep_spent = (LIVENESS_WORK_BUDGET - pre_budget) + 80;
+        assert!(prep_spent < total_spent, "prep={prep_spent} total={total_spent}");
+        let mut mid_budget = prep_spent + 100;
+        assert!(mid_budget < total_spent);
         assert!(
-            mc_rp.live_after_call(mc_rp.root(), BlockId(0), &[], &mut too_tight).is_none(),
-            "metered union over cached summary must fail closed when budget is exhausted"
+            mc_rp.live_after_call(mc_rp.root(), BlockId(0), &[], &mut mid_budget).is_none(),
+            "metered union over cached summary must fail closed during fixpoint transfer"
         );
+
+        // Producer guard walk with many unused constant spec arguments is metered and Rc-cached.
+        let const_count = 64usize;
+        let mut c_params = Vec::with_capacity(const_count);
+        let mut c_args = Vec::with_capacity(const_count);
+        for i in 0..const_count {
+            c_params.push(format!("%c{i}:bv8"));
+            c_args.push(crate::spec::Source::Constant(Bits::from_u64(Width::B8, i as u64)));
+        }
+        let g_spec = format!("fn @consts({}) -> bv8 {{ entry: ret 1:bv8 }}", c_params.join(", "));
+        let g_leaf = supplied_prog(4, "fn @gl() -> () { entry: write_reg[0, bv8] 1:bv8\n ret }")
+            .map_err(|e| e.to_string())?;
+        let g_c = crate::spec::Contract {
+            registers: [(RegId(0), crate::spec::WordInit::Full(Width::B8))].into(),
+            spec_args: c_args,
+            outputs: vec![(crate::spec::Output::Register(RegId(0)), crate::spec::Output::Return(0))],
+            ..Default::default()
+        };
+        let g_req = Request::verification(g_leaf.clone(), ir_core::text::parse(&g_spec)?, g_c, ExactMethod::ExactSmtUnsat)
+            .map_err(|e| e.to_string())?;
+        let g_plan = publish_and_admit(&[g_req]).map_err(|e| e.to_string())?;
+        let g_root = supplied_prog(
+            0,
+            "fn @gr() -> () { entry: call 0:bv32, 4:bv64, b1\n b1: call 0:bv32, 4:bv64, done\n done: ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let g_rp = bind_comparison(&g_plan, &g_root, &empty_cmp).map_err(|e| e.to_string())?;
+        let g_site0 = &g_rp.sites[&(g_root.entry(), BlockId(0))];
+        let g_site1 = &g_rp.sites[&(g_root.entry(), BlockId(1))];
+        let mut g_cache = BTreeMap::new();
+        let mut g_budget = 20usize;
+        assert!(
+            g_rp.site_guard_regs(g_site0, &mut g_cache, &mut g_budget).is_none(),
+            "guard walk over 64 constant spec_args must fail closed under tight budget"
+        );
+        let mut g_budget = LIVENESS_WORK_BUDGET;
+        let g0 = g_rp.site_guard_regs(g_site0, &mut g_cache, &mut g_budget).expect("first guard walk");
+        let after_first = g_budget;
+        let g1 = g_rp.site_guard_regs(g_site1, &mut g_cache, &mut g_budget).expect("cached guard walk");
+        assert!(std::rc::Rc::ptr_eq(&g0, &g1), "repeated calls must share Rc guard set");
+        assert_eq!(after_first - g_budget, 1, "cached guard lookup must cost only 1 unit");
         Ok(())
     }
 }
