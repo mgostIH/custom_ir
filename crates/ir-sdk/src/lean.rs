@@ -107,10 +107,10 @@ pub enum LeanKernelStatus {
 
 fn lean_exists_on_path() -> bool {
     let path_var = std::env::var_os("PATH");
-    lean_exists_in_path_var(path_var.as_deref())
+    lean_exists_in(path_var.as_deref(), Path::new("."))
 }
 
-fn lean_exists_in_path_var(path_var: Option<&OsStr>) -> bool {
+fn lean_exists_in(path_var: Option<&OsStr>, cwd: &Path) -> bool {
     #[cfg(unix)]
     let effective = path_var.unwrap_or_else(|| OsStr::new("/usr/local/bin:/usr/bin:/bin"));
     #[cfg(not(unix))]
@@ -119,7 +119,7 @@ fn lean_exists_in_path_var(path_var: Option<&OsStr>) -> bool {
     };
     std::env::split_paths(effective).any(|dir| {
         let search_dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
+            cwd
         } else {
             dir.as_path()
         };
@@ -431,7 +431,7 @@ mod tests {
         fs::create_dir(&dir).expect("create temp dir");
         let link = dir.join("lean");
         symlink("/nonexistent/lean-target", &link).expect("create dangling symlink");
-        let detected = lean_exists_in_path_var(Some(dir.as_os_str()));
+        let detected = lean_exists_in(Some(dir.as_os_str()), Path::new("/nonexistent"));
         let _ = fs::remove_dir_all(&dir);
         assert!(detected);
     }
@@ -443,11 +443,8 @@ mod tests {
         fs::create_dir(&dir).expect("create temp dir");
         let link = dir.join("lean");
         symlink("/nonexistent/lean-target", &link).expect("create dangling symlink");
-        let orig = std::env::current_dir().expect("get cwd");
-        std::env::set_current_dir(&dir).expect("enter temp dir");
-        let detected_empty = lean_exists_in_path_var(Some(OsStr::new("")));
-        let detected_leading_colon = lean_exists_in_path_var(Some(OsStr::new(":/nonexistent")));
-        let _ = std::env::set_current_dir(&orig);
+        let detected_empty = lean_exists_in(Some(OsStr::new("")), &dir);
+        let detected_leading_colon = lean_exists_in(Some(OsStr::new(":/nonexistent")), &dir);
         let _ = fs::remove_dir_all(&dir);
         assert!(detected_empty);
         assert!(detected_leading_colon);
