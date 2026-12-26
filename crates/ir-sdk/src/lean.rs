@@ -5,11 +5,10 @@
 //! [`check_with_lean_kernel`] to invoke `lean` when available on `$PATH`.
 
 use std::{
-    fs::{self, OpenOptions},
+    ffi::OsStr,
+    fs,
     io::{self, Write},
-    path::PathBuf,
-    process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Command, Stdio},
 };
 
 use arch_common::{Abi, target::MachineTarget};
@@ -26,8 +25,6 @@ use crate::{
     target::Target,
     view::{FuncRef, LiftDiscipline},
 };
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// IR simplification view applied prior to emitting Lean 4 definitions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -107,68 +104,28 @@ pub enum LeanKernelStatus {
     Failed(String),
 }
 
-struct TempLeanFile {
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-impl TempLeanFile {
-    fn write(source: &str) -> io::Result<Self> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("custom_ir_lean_check_{pid}_{id}"));
-            let mut dir_builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                dir_builder.mode(0o700);
-            }
-            match dir_builder.create(&dir) {
-                Ok(()) => {
-                    let path = dir.join("module.lean");
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create_new(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o600);
-                    }
-                    let res = opts.open(&path).and_then(|mut file| file.write_all(source.as_bytes()));
-                    if let Err(err) = res {
-                        let _ = fs::remove_dir_all(&dir);
-                        return Err(err);
-                    }
-                    return Ok(Self { dir, path });
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "exhausted unique temp Lean directory attempts",
-        ))
-    }
-}
-
-impl Drop for TempLeanFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
 fn lean_exists_on_path() -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
+    let path_var = std::env::var_os("PATH");
+    lean_exists_in_path_var(path_var.as_deref())
+}
+
+fn lean_exists_in_path_var(path_var: Option<&OsStr>) -> bool {
+    #[cfg(unix)]
+    let fallback = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+    #[cfg(not(unix))]
+    let fallback = OsStr::new("");
+    let effective = path_var.unwrap_or(fallback);
+    if effective.is_empty() {
         return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| {
+    }
+    std::env::split_paths(effective).any(|dir| {
         let candidate = dir.join("lean");
-        let Ok(meta) = fs::metadata(&candidate) else {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
             return false;
         };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
         if !meta.is_file() {
             return false;
         }
@@ -390,14 +347,16 @@ pub fn check_with_lean_kernel(export: &LeanExport) -> LeanKernelStatus {
     check_lean_source_with_kernel(export.source())
 }
 
-/// Check arbitrary Lean 4 source text using the `lean` binary from `$PATH`.
+/// Check arbitrary Lean 4 source text using `lean --stdin` from `$PATH`.
 pub fn check_lean_source_with_kernel(source: &str) -> LeanKernelStatus {
-    let temp = match TempLeanFile::write(source) {
-        Ok(file) => file,
-        Err(err) => return LeanKernelStatus::Failed(format!("failed to create temp Lean file: {err}")),
-    };
-    let output = match Command::new("lean").arg(&temp.path).output() {
-        Ok(output) => output,
+    let mut child = match Command::new("lean")
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if lean_exists_on_path() {
                 return LeanKernelStatus::Failed(
@@ -408,7 +367,33 @@ pub fn check_lean_source_with_kernel(source: &str) -> LeanKernelStatus {
         }
         Err(err) => return LeanKernelStatus::Failed(format!("failed to invoke lean: {err}")),
     };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return LeanKernelStatus::Failed("failed to open stdin pipe for lean".to_owned());
+    };
+    let (write_res, output_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let res = stdin.write_all(source.as_bytes());
+            drop(stdin);
+            res
+        });
+        let output_res = child.wait_with_output();
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("lean stdin writer thread panicked")));
+        (write_res, output_res)
+    });
+    let output = match output_res {
+        Ok(output) => output,
+        Err(err) => return LeanKernelStatus::Failed(format!("failed to wait for lean: {err}")),
+    };
     if output.status.success() {
+        if let Err(err) = write_res {
+            return LeanKernelStatus::Failed(format!(
+                "failed to send complete Lean source to lean --stdin: {err}"
+            ));
+        }
         return LeanKernelStatus::Checked;
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -427,4 +412,23 @@ pub fn check_lean_source_with_kernel(source: &str) -> LeanKernelStatus {
         detail = format!("lean exited with status {}", output.status);
     }
     LeanKernelStatus::Failed(detail)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn dangling_lean_symlink_is_detected_on_path() {
+        let dir = std::env::temp_dir().join(format!("custom_ir_lean_symlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).expect("create temp dir");
+        let link = dir.join("lean");
+        symlink("/nonexistent/lean-target", &link).expect("create dangling symlink");
+        let detected = lean_exists_in_path_var(Some(dir.as_os_str()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(detected);
+    }
 }
