@@ -3,32 +3,13 @@
 use super::{Result, evidence, export::Prepared};
 use ir_core::{ast::Function, provenance::Address};
 use ir_sat::{
-    receipt::{self, ExactMethod, MachineKind, Program, Request, wire},
+    receipt::{ExactMethod, MachineKind, Program, Request, wire},
     spec::{Certificate, Contract},
 };
 use std::{io::Write, path::Path};
 
 pub(super) fn describe(certificate: &Certificate) -> String {
-    match certificate {
-        Certificate::Drat(_) => "DRAT refutation".into(),
-        Certificate::SmtUnsat => "sat-smt UNSAT".into(),
-        Certificate::Exhaustive { domain_size } => format!("exhaustive evaluation of {domain_size} inputs"),
-        Certificate::Inductive(proof) => {
-            let cuts: Vec<String> = proof.cuts.iter().map(|b| format!("bb{b}")).collect();
-            let mut kinds = std::collections::BTreeMap::<String, usize>::new();
-            for query in &proof.queries {
-                *kinds.entry(describe(&query.certificate)).or_default() += 1;
-            }
-            let kinds: Vec<_> = kinds.into_iter().map(|(kind, n)| format!("{n} {kind}")).collect();
-            format!(
-                "inductive at cut points {} ({} obligation queries: {}; termination {})",
-                cuts.join(", "),
-                proof.queries.len(),
-                kinds.join(", "),
-                if proof.termination { "proved" } else { "not proved" }
-            )
-        }
-    }
+    ir_sdk::verify::describe_certificate(certificate)
 }
 
 pub(super) fn package(
@@ -70,19 +51,7 @@ fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {
 /// Check aliases before retiring anything. Keep the original paths for
 /// admission so canonicalization never bypasses its no-symlink policy.
 pub(super) fn retire(input: Option<&Path>, outputs: [Option<&Path>; 2]) -> Result<()> {
-    let input = input.map(directory_key).transpose()?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut failure = None;
-    for dir in outputs.into_iter().flatten() {
-        let result = (|| -> Result<()> {
-            let key = directory_key(dir)?;
-            if input.as_ref() == Some(&key) { return Err("--callee-summary is an input; choose a different directory for --proof-dir or --export-summary".into()); }
-            if seen.insert(key) { receipt::invalidate(dir)?; }
-            Ok(())
-        })();
-        if let Err(e) = result { failure.get_or_insert(e); }
-    }
-    failure.map_or(Ok(()), Err)
+    ir_sdk::verify::retire_package_dirs(input, outputs).map_err(Into::into)
 }
 
 pub(super) fn publish(
@@ -98,8 +67,8 @@ pub(super) fn publish(
         let path = dir.join("manifest.json");
         let key = directory_key(dir)?;
         if previous.as_ref() != Some(&key) {
-            receipt::publish_with_options(dir, requests, force_original)?;
-            let (plan, recheck_telemetry) = receipt::admit_with_options(dir, requests, force_original)?;
+            ir_sdk::verify::publish_package(dir, requests, force_original)?;
+            let (plan, recheck_telemetry) = ir_sdk::verify::admit_package(dir, requests, force_original)?;
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
                 if let Some(record) = record {

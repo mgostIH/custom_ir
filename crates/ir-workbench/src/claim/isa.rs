@@ -277,13 +277,178 @@ fn refuse(mut report: IsaSafetyReport, reason: &'static str, detail: String, con
     report
 }
 
-/// Check one closed, bounded, acyclic x86-64 function for CPUID/XGETBV ISA-feature dispatch safety.
+/// Non-vacuous proof token guaranteeing at least one reachable feature-guarded
+/// instruction site was checked safe under the declared CPUID/XGETBV model.
+///
+/// Privately constructed and non-deserializable; cannot be forged from JSON or
+/// constructed for baseline functions with zero guarded sites.
+#[derive(Clone, Debug)]
+pub struct NonVacuousDispatch {
+    report: IsaSafetyReport,
+}
+
+impl NonVacuousDispatch {
+    fn mint(report: IsaSafetyReport) -> Self {
+        assert_eq!(report.verdict, IsaVerdict::Safe);
+        assert!(report.guarded_sites >= 1, "NonVacuousDispatch requires at least one guarded site");
+        assert!(
+            report.reachable_guarded_sites >= 1,
+            "NonVacuousDispatch requires at least one reachable guarded site"
+        );
+        assert!(report.violations.is_empty(), "NonVacuousDispatch cannot contain violations");
+        assert!(report.refusal_reason.is_none(), "NonVacuousDispatch cannot be refused");
+        assert!(report.unsupported_sites.is_empty(), "NonVacuousDispatch cannot have unsupported sites");
+        assert!(
+            report.covered_sites.iter().any(|s| s.kind == "feature" && s.reachable == Some(true)),
+            "NonVacuousDispatch must record a reachable guarded site"
+        );
+        Self { report }
+    }
+
+    pub fn report(&self) -> &IsaSafetyReport { &self.report }
+    pub fn into_report(self) -> IsaSafetyReport { self.report }
+    pub fn guarded_sites(&self) -> usize { self.report.guarded_sites }
+    pub fn reachable_guarded_sites(&self) -> usize { self.report.reachable_guarded_sites }
+    pub fn vacuous_guarded_sites(&self) -> usize { self.report.vacuous_guarded_sites }
+    pub fn covered_sites(&self) -> &[CoveredSite] { &self.report.covered_sites }
+}
+
+/// Proof token for a closed acyclic x86-64 function with zero feature-guarded
+/// instruction sites (distinct from [`NonVacuousDispatch`]).
+///
+/// Privately constructed and non-deserializable.
+#[derive(Clone, Debug)]
+pub struct IsaModel {
+    report: IsaSafetyReport,
+}
+
+impl IsaModel {
+    fn mint(report: IsaSafetyReport) -> Self {
+        assert_eq!(report.verdict, IsaVerdict::Safe);
+        assert_eq!(report.guarded_sites, 0, "IsaModel represents zero guarded feature sites");
+        assert_eq!(report.reachable_guarded_sites, 0);
+        assert!(report.violations.is_empty());
+        assert!(report.refusal_reason.is_none());
+        assert!(report.unsupported_sites.is_empty());
+        Self { report }
+    }
+
+    pub fn report(&self) -> &IsaSafetyReport { &self.report }
+    pub fn into_report(self) -> IsaSafetyReport { self.report }
+}
+
+/// Replay-verified violation witnesses under the declared CPUID/XGETBV model.
+///
+/// Privately constructed and non-deserializable.
+#[derive(Clone, Debug)]
+pub struct IsaWitnesses {
+    report: IsaSafetyReport,
+}
+
+impl IsaWitnesses {
+    fn mint(report: IsaSafetyReport) -> Self {
+        assert_eq!(report.verdict, IsaVerdict::Violation);
+        assert!(!report.violations.is_empty(), "IsaWitnesses requires at least one violation");
+        Self { report }
+    }
+
+    pub fn report(&self) -> &IsaSafetyReport { &self.report }
+    pub fn into_report(self) -> IsaSafetyReport { self.report }
+    pub fn violations(&self) -> &[IsaViolation] { &self.report.violations }
+}
+
+/// Structured refusal or inconclusive outcome from ISA-safety checking.
+///
+/// Privately constructed and non-deserializable.
+#[derive(Clone, Debug)]
+pub struct IsaRefusal {
+    report: IsaSafetyReport,
+}
+
+impl IsaRefusal {
+    fn mint(report: IsaSafetyReport) -> Self {
+        assert_eq!(report.verdict, IsaVerdict::Unknown);
+        assert!(report.violations.is_empty());
+        Self { report }
+    }
+
+    pub fn report(&self) -> &IsaSafetyReport { &self.report }
+    pub fn into_report(self) -> IsaSafetyReport { self.report }
+    pub fn reason(&self) -> Option<&'static str> { self.report.refusal_reason }
+    pub fn detail(&self) -> Option<&str> { self.report.detail.as_deref() }
+}
+
+/// Sealed verdict separating non-vacuous guarded dispatch proofs from baseline
+/// functions with no guarded sites, replay-verified violations, and refusals.
+#[must_use]
+#[derive(Clone, Debug)]
+pub enum IsaSafetyVerdict {
+    /// At least one reachable guarded feature site was proved safe.
+    Safe(NonVacuousDispatch),
+    /// Function passed all checks but contains zero guarded feature sites.
+    NoGuardedSites(IsaModel),
+    /// At least one replay-verified ISA-safety violation was found.
+    Violation(IsaWitnesses),
+    /// Check refused or inconclusive (including vacuous dispatch).
+    Refused(IsaRefusal),
+}
+
+impl IsaSafetyVerdict {
+    pub fn outcome(&self) -> Outcome {
+        match self {
+            Self::Safe(_) | Self::NoGuardedSites(_) => Outcome::Holds,
+            Self::Violation(_) => Outcome::Refuted,
+            Self::Refused(_) => Outcome::Unknown,
+        }
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Safe(_) | Self::NoGuardedSites(_) => 0,
+            Self::Violation(_) => 1,
+            Self::Refused(_) => 2,
+        }
+    }
+
+    pub fn report(&self) -> &IsaSafetyReport {
+        match self {
+            Self::Safe(d) => d.report(),
+            Self::NoGuardedSites(m) => m.report(),
+            Self::Violation(w) => w.report(),
+            Self::Refused(r) => r.report(),
+        }
+    }
+
+    pub fn into_report(self) -> IsaSafetyReport {
+        match self {
+            Self::Safe(d) => d.into_report(),
+            Self::NoGuardedSites(m) => m.into_report(),
+            Self::Violation(w) => w.into_report(),
+            Self::Refused(r) => r.into_report(),
+        }
+    }
+}
+
+/// Check one closed, bounded, acyclic x86-64 function for CPUID/XGETBV ISA-feature dispatch safety,
+/// returning only the serializable report. Prefer [`check_isa_safety_sealed`] in typed callers.
 pub fn check_isa_safety(
     image: &AdmittedImage,
     entry: Address,
     options: IsaCheckOptions,
     emit_ir: bool,
 ) -> Result<IsaSafetyReport, String> {
+    check_isa_safety_sealed(image, entry, options, emit_ir).map(IsaSafetyVerdict::into_report)
+}
+
+/// Check one closed, bounded, acyclic x86-64 function for CPUID/XGETBV ISA-feature dispatch safety,
+/// returning a sealed [`IsaSafetyVerdict`] that distinguishes non-vacuous [`NonVacuousDispatch`]
+/// from [`IsaSafetyVerdict::NoGuardedSites`].
+pub fn check_isa_safety_sealed(
+    image: &AdmittedImage,
+    entry: Address,
+    options: IsaCheckOptions,
+    emit_ir: bool,
+) -> Result<IsaSafetyVerdict, String> {
     if !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
         return Err("--isa-safety requires an x86-64 ELF or PE image".into());
     }
@@ -403,13 +568,13 @@ pub fn check_isa_safety(
     let mut out = base_report(label, entry.pc, covered_sites, unsupported_sites, default_mxcsr);
     let mut discovery = match discovery {
         Ok(d) => d,
-        Err(err) => return Ok(refuse(out, "discovery_failed", err, None)),
+        Err(err) => return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "discovery_failed", err, None)))),
     };
     if let Some(err) = decode_error {
-        return Ok(refuse(out, "decode_failed", err, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "decode_failed", err, None))));
     }
     if let Some(err) = env_collision {
-        return Ok(refuse(out, "env_lane_collision", err, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "env_lane_collision", err, None))));
     }
 
     let Some(canonical) = discovery
@@ -417,7 +582,7 @@ pub fn check_isa_safety(
         .remove(&entry)
         .filter(|body| body.origin() == ir_analysis::BodyOrigin::Decoded)
     else {
-        return Ok(refuse(out, "no_lifted_root", "no lifted root function".into(), None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "no_lifted_root", "no lifted root function".into(), None))));
     };
 
     let control = ControlInventory::new(
@@ -461,13 +626,13 @@ pub fn check_isa_safety(
             "unsupported feature-bearing encoding {} ({}, features={:?}) at {}",
             first.code, first.encoding, first.cpuid_features, first.pc
         );
-        return Ok(refuse(out, "unsupported_feature_encoding", detail, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "unsupported_feature_encoding", detail, None))));
     }
 
     // 2. Verify closed control flow (rejects open CFG, indirect jumps, calls, synthetic exits).
     let assessment = assess_control(&subject);
     if let ControlAssessment::Open(issue) = assessment {
-        return Ok(refuse(out, "open_cfg", issue.to_string(), Some(issue.record())));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "open_cfg", issue.to_string(), Some(issue.record())))));
     }
 
     // 3. Reject incomplete discovery, including any residual synthetic FP guard.
@@ -508,29 +673,29 @@ pub fn check_isa_safety(
             | DiagnosticKind::ObservedExternalEntry => false,
         };
         if !benign {
-            return Ok(refuse(
+            return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(
                 out,
                 "incomplete_discovery",
                 format!("discovery diagnostic {:?} at {:#x}", diag.kind, diag.source.pc),
                 None,
-            ));
+            ))));
         }
     }
 
     let function = subject.prepared.function();
     // 4. Reject loops (bounded acyclic single-function proof subject only).
     if !is_acyclic(function) {
-        return Ok(refuse(
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(
             out,
             "loop_not_bounded",
             "function contains a loop; --isa-safety requires an acyclic CFG".into(),
             None,
-        ));
+        ))));
     }
 
     // 5. Verify provenance integrity and that private env lanes remain strictly read-only.
     if let Some(reason) = check_provenance_and_env_isolation(function, &subject.provenance) {
-        return Ok(refuse(out, reason.0, reason.1, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, reason.0, reason.1, None))));
     }
 
     // 6. Collect all pre-effect ISA violation traps (and reject non-terminal ISA traps).
@@ -542,24 +707,24 @@ pub fn check_isa_safety(
                 && is_isa_trap(reason)
                 && !(j + 1 == bb.insts.len() && bb.term == Term::TrapExit(reason))
             {
-                return Ok(refuse(
+                return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(
                     out,
                     "non_terminal_isa_trap",
                     format!("non-terminal ISA trap {reason} at bb{n}:{j}"),
                     None,
-                ));
+                ))));
             }
         }
         if let Term::TrapExit(reason) = bb.term
             && let Some(kind) = ViolationKind::from_trap_reason(reason)
         {
             let Some(pc) = unambiguous_term_pc(&subject.provenance, id) else {
-                return Ok(refuse(
+                return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(
                     out,
                     "ambiguous_provenance",
                     format!("ISA trap block bb{n} lacks unambiguous source PC"),
                     None,
-                ));
+                ))));
             };
             trap_sites.push((pc, kind, id));
         }
@@ -619,11 +784,11 @@ pub fn check_isa_safety(
         }
         out.detail = Some(detail);
         out.violations = violations;
-        return Ok(out);
+        return Ok(IsaSafetyVerdict::Violation(IsaWitnesses::mint(out)));
     }
 
     if let Some(why) = first_unknown {
-        return Ok(refuse(out, "solver_unknown", why, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "solver_unknown", why, None))));
     }
 
     // 8. Non-vacuity check: verify reachability of post-guard execution sites for guarded instructions.
@@ -659,7 +824,7 @@ pub fn check_isa_safety(
                 (out.solver_calls, out.solver_ticks) = budget.work();
                 out.reachable_guarded_sites = reachable_guarded_sites;
                 out.vacuous_guarded_sites = vacuous_guarded_sites;
-                return Ok(refuse(out, "reachability_unknown", detail, None));
+                return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "reachability_unknown", detail, None))));
             }
         }
     }
@@ -672,12 +837,14 @@ pub fn check_isa_safety(
             "refused: vacuous dispatch (0/{} guarded site(s) reachable under declared CPU feature model)",
             out.guarded_sites
         );
-        return Ok(refuse(out, "vacuous_dispatch", detail, None));
+        return Ok(IsaSafetyVerdict::Refused(IsaRefusal::mint(refuse(out, "vacuous_dispatch", detail, None))));
     }
     out.verdict = IsaVerdict::Safe;
-    out.detail = Some(if out.guarded_sites == 0 {
-        "safe under declared CPU feature model (0 guarded feature sites)".into()
-    } else if vacuous_guarded_sites == 0 {
+    if out.guarded_sites == 0 {
+        out.detail = Some("safe under declared CPU feature model (0 guarded feature sites)".into());
+        return Ok(IsaSafetyVerdict::NoGuardedSites(IsaModel::mint(out)));
+    }
+    out.detail = Some(if vacuous_guarded_sites == 0 {
         format!(
             "safe under declared CPU feature model ({reachable_guarded_sites}/{} guarded site(s) confirmed reachable)",
             out.guarded_sites
@@ -688,7 +855,7 @@ pub fn check_isa_safety(
             out.guarded_sites
         )
     });
-    Ok(out)
+    Ok(IsaSafetyVerdict::Safe(NonVacuousDispatch::mint(out)))
 }
 
 fn unambiguous_site_pc(provenance: &Provenance, site: Site) -> Option<u64> {

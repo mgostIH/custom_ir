@@ -332,7 +332,9 @@ fn derive_spec_contract(
     let default_mxcsr_id = PremiseId::default_mxcsr();
     let removed_mxcsr = receipt_premises.remove(&default_mxcsr_id);
     let assume_default_mxcsr = removed_mxcsr
-        || contract.machine.as_ref().is_some_and(|p| p.lift_policy().default_mxcsr);
+        || contract.machine.as_ref().is_some_and(|p| p.lift_policy().default_mxcsr)
+        || left.mxcsr
+        || right.mxcsr;
     let mut init_regs = BTreeMap::new();
     for (&reg, init) in &contract.registers {
         match init {
@@ -381,7 +383,7 @@ fn derive_spec_contract(
     }
     // Canonical deterministic encoding (no Debug formatting of randomized maps).
     let mut fp_buf = Vec::new();
-    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v2\0");
+    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v3\0");
     for subject in [left, right] {
         let dig = subject.image_digest().as_bytes();
         fp_buf.extend_from_slice(&(dig.len() as u64).to_le_bytes());
@@ -391,6 +393,7 @@ fn derive_spec_contract(
         fp_buf.extend_from_slice(placement.as_bytes());
         push_addr(&mut fp_buf, subject.program().entry());
         fp_buf.push(subject.program().machine() as u8);
+        fp_buf.push(u8::from(subject.mxcsr));
     }
     fp_buf.extend_from_slice(&(contract.registers.len() as u64).to_le_bytes());
     for (&reg, init) in &contract.registers {
@@ -468,6 +471,37 @@ fn derive_spec_contract(
     if mem_outputs > 0 && !all_ram_covered {
         spec_constraints.insert(format!("partial_memory_outputs:{mem_outputs}"));
     }
+    let mut observed_registers = BTreeSet::new();
+    for &(l, r) in &contract.outputs {
+        if let ir_sat::spec::Output::Register(reg) = l {
+            observed_registers.insert(reg);
+        }
+        if let ir_sat::spec::Output::Register(reg) = r {
+            observed_registers.insert(reg);
+        }
+        match (l, r) {
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) if a == b => {
+                spec_constraints.insert(format!("observed_ram:{}", format_span(a.span)));
+            }
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) => {
+                spec_constraints.insert(format!("observed_ram_left:{}", format_span(a.span)));
+                spec_constraints.insert(format!("observed_ram_right:{}", format_span(b.span)));
+            }
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_)) => {
+                spec_constraints.insert(format!("observed_ram_left:{}", format_span(a.span)));
+            }
+            (ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_), ir_sat::spec::Output::Memory(b)) => {
+                spec_constraints.insert(format!("observed_ram_right:{}", format_span(b.span)));
+            }
+            (
+                ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_),
+                ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_),
+            ) => {}
+        }
+    }
+    // `Observe::Ram` is reserved for contracts that observe every byte of every
+    // `RegionKind::Ram` region (including private stack). Partial memory output
+    // spans are recorded explicitly in `spec_constraints` as `observed_ram:...`.
     let observe = if all_ram_covered {
         Observe::Ram
     } else if contract.regions.iter().any(|r| {
@@ -498,7 +532,7 @@ fn derive_spec_contract(
         side_tables: [None, None],
         side_images: [None, None],
         unverified_machine_image: [false, false],
-        registers: contract.registers.keys().copied().collect(),
+        registers: observed_registers,
         init_regs,
         ram_spans,
         spec_constraints,
@@ -952,8 +986,8 @@ pub fn compare_sealed<'a>(
     c: &mut Contract<'a>,
     limits: RamLimits,
 ) -> Result<(RelationalVerdict, compare::CompareStats), String> {
-    let any_machine_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
-        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
+    let any_machine_mxcsr = left.assumes_default_mxcsr().unwrap_or(false)
+        || right.assumes_default_mxcsr().unwrap_or(false);
     let aligned_loads = matches!(left, ComparisonBody::Machine(s) if s.aligned)
         || matches!(right, ComparisonBody::Machine(s) if s.aligned);
     if c.assume_default_mxcsr && !any_machine_mxcsr {
@@ -1000,12 +1034,45 @@ pub fn compare_spec_sealed(
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<(RelationalVerdict, Vec<Value>), String> {
+    compare_spec_sealed_with_diagnostics(left, right, contract, r_plan, limits)
+        .map(|(verdict, descs, _)| (verdict, descs))
+}
+
+/// Output of [`compare_spec_sealed_with_diagnostics`], separating the sealed
+/// verdict from non-authoritative axiom descriptions and abstract assignments.
+pub type SpecSealedOutcome = (RelationalVerdict, Vec<Value>, Option<BTreeMap<String, ir_core::ast::Bits>>);
+
+/// Same as [`compare_spec_sealed`], additionally returning abstract countermodel
+/// assignments as non-authoritative diagnostics for CLI rendering.
+pub fn compare_spec_sealed_with_diagnostics(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    contract: &SpecContract,
+    r_plan: Option<Arc<SiteAxiomPlan>>,
+    limits: ExactLimits,
+) -> Result<SpecSealedOutcome, String> {
+    if left.mxcsr != right.mxcsr {
+        return Err("left and right AxiomSubject MXCSR policies must match".into());
+    }
+    if left.mxcsr || right.mxcsr {
+        let valid_mxcsr = matches!(
+            contract.registers.get(&arch_common::registers::x86::MXCSR),
+            Some(ir_sat::spec::WordInit::Fixed(bits))
+                if bits.width() == Width::B32 && (bits.low_u64() & !0x603f) == 0x1f80
+        );
+        if !valid_mxcsr {
+            return Err(
+                "default-MXCSR comparison requires an explicit fixed 32-bit MXCSR matching MXCSR & !0x603f == 0x1f80".into(),
+            );
+        }
+    }
     if contract.calls.is_some() {
         return Ok((
             RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
                 "compare_spec_sealed does not accept unauthenticated contract.calls".into(),
             )),
             Vec::new(),
+            None,
         ));
     }
     if contract.binary_bus != contract.spec_bus {
@@ -1014,6 +1081,7 @@ pub fn compare_spec_sealed(
                 "compare_spec_sealed requires binary_bus == spec_bus".into(),
             )),
             Vec::new(),
+            None,
         ));
     }
     if contract.binary_exit == ir_sat::spec::BinaryExit::MachineReturn {
@@ -1022,6 +1090,7 @@ pub fn compare_spec_sealed(
                 "compare_spec_sealed does not support BinaryExit::MachineReturn in compare mode".into(),
             )),
             Vec::new(),
+            None,
         ));
     }
     if !contract.loops.is_empty() || contract.requires.is_some() || contract.postcondition.is_some() {
@@ -1030,6 +1099,7 @@ pub fn compare_spec_sealed(
                 "compare_spec_sealed does not support loops, requires, or postcondition".into(),
             )),
             Vec::new(),
+            None,
         ));
     }
     if let Some(machine) = &contract.machine {
@@ -1042,6 +1112,7 @@ pub fn compare_spec_sealed(
         if machine.machine() != auth.machine()
             || machine.entry() != auth.entry()
             || machine.boundary() != auth.boundary()
+            || machine.lift_policy().default_mxcsr != left.mxcsr
             || machine.original().function() != auth.original().function()
             || !ret_meta_matches
         {
@@ -1051,6 +1122,7 @@ pub fn compare_spec_sealed(
                     reason: "contract.machine does not match authenticated left subject".into(),
                 }),
                 Vec::new(),
+                None,
             ));
         }
     }
@@ -1081,6 +1153,7 @@ pub fn compare_spec_sealed(
                         reason: "proof premises differ from authenticated site axioms and contract premises".into(),
                     }),
                     all_descs,
+                    None,
                 ));
             }
             let derived = derive_spec_contract(
@@ -1098,7 +1171,7 @@ pub fn compare_spec_sealed(
             } else {
                 RelationalVerdict::Conditional(ConditionalEquivalence::mint(derived, derived_premises, kind))
             };
-            Ok((verdict, all_descs))
+            Ok((verdict, all_descs, None))
         }
         AxiomVerdict::ReplayedCounterexample(cex) => Ok((
             RelationalVerdict::Divergent(ReplayedDifference {
@@ -1110,15 +1183,494 @@ pub fn compare_spec_sealed(
                 replay: None,
             }),
             all_descs,
+            None,
         )),
-        AxiomVerdict::AbstractCountermodel { reasons, dispatched_target, .. } => Ok((
+        AxiomVerdict::AbstractCountermodel {
+            reasons,
+            assignments,
+            dispatched_target,
+        } => Ok((
             RelationalVerdict::Inconclusive(CompareBlocker::AbstractCountermodel {
                 reasons: reasons.iter().map(|r| format!("{r:?}")).collect(),
                 dispatched_target: dispatched_target.map(|t| t.pc),
             }),
             all_descs,
+            Some(assignments),
         )),
     }
+}
+
+/// Callee-saved general-purpose register IDs (`r.0 < 16`) for `sysv`, `win64`, or `aapcs`.
+pub fn callee_saved_gprs(abi: &arch_common::Abi<'_>) -> Result<Vec<RegId>, String> {
+    match abi.name {
+        "sysv" | "win64" | "aapcs" => Ok(abi.callee_saved.iter().copied().filter(|r| r.0 < 16).collect()),
+        other => Err(format!("--check-callee-saved is not supported for ABI {other:?}")),
+    }
+}
+
+/// Explicit private-stack layout for pinned-RAM / axiom-backed x86-64 ELF64 comparisons.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PinnedStackSpec {
+    pub frame_bytes: usize,
+    pub alignment: u64,
+    pub residue: u64,
+}
+
+/// Inputs for building a pinned-RAM or call-site-axiom x86-64 ELF64 comparison contract.
+#[derive(Clone, Debug, Default)]
+pub struct PinnedComparisonOptions {
+    pub observe_ram: bool,
+    pub observed_registers: BTreeSet<RegId>,
+    pub init_regs: Vec<(RegId, u64)>,
+    pub ram_spans: Vec<(u64, usize)>,
+    pub private_stack: Option<PinnedStackSpec>,
+    pub assume_default_mxcsr: bool,
+    pub max_blocks: Option<usize>,
+    pub max_bytes: Option<usize>,
+}
+
+/// Canonical metadata describing a prepared pinned-RAM comparison contract.
+#[derive(Clone, Debug)]
+pub struct PinnedComparisonMetadata {
+    pub observe_mode: &'static str,
+    pub observed_register_names: Vec<String>,
+    pub init_reg_records: Vec<Value>,
+    pub ram_spans: Vec<(u64, usize)>,
+    pub stack_base: u64,
+    pub stack_last: u64,
+    pub frame_bytes: usize,
+    pub stack_size: usize,
+    pub sp_entry: u64,
+    pub token: u64,
+    pub assume_default_mxcsr: bool,
+    pub premises: Vec<String>,
+    pub limits: ExactLimits,
+}
+
+impl PinnedComparisonMetadata {
+    /// Render the contract JSON schema used by `custom-ir compare`.
+    pub fn to_contract_json(&self) -> Value {
+        let ram_records: Vec<Value> = self
+            .ram_spans
+            .iter()
+            .map(|&(base, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
+            .collect();
+        json!({
+            "scope": "machine_pinned_ram",
+            "observe": self.observe_mode,
+            "observed_registers": self.observed_register_names,
+            "ram_spans": ram_records,
+            "init_regs": self.init_reg_records,
+            "private_stack": {
+                "base": format!("{:#x}", self.stack_base),
+                "frame_bytes": self.frame_bytes,
+                "bytes": self.stack_size,
+                "entry_rsp": format!("{:#x}", self.sp_entry),
+            },
+            "return_slot": {
+                "addr": format!("{:#x}", self.sp_entry),
+                "value": format!("{:#x}", self.token),
+                "exit_context": 0,
+                "exit_pc": format!("{:#x}", self.token),
+            },
+            "assume_default_mxcsr": self.assume_default_mxcsr,
+            "premises": self.premises,
+            "limits": {
+                "blocks": self.limits.max_blocks,
+                "bytes": self.limits.max_bytes,
+            },
+        })
+    }
+}
+
+/// Validated `SpecContract`, limits, and display metadata produced by [`build_pinned_comparison`].
+pub struct PreparedPinnedComparison {
+    pub contract: SpecContract,
+    pub limits: ExactLimits,
+    pub metadata: PinnedComparisonMetadata,
+}
+
+/// Sealed outcome and non-authoritative diagnostics returned by [`compare_pinned_sealed`].
+pub struct PinnedComparisonResult {
+    pub verdict: RelationalVerdict,
+    pub axiom_descriptions: Vec<Value>,
+    pub abstract_assignments: Option<BTreeMap<String, ir_core::ast::Bits>>,
+    pub metadata: PinnedComparisonMetadata,
+}
+
+fn canonical_half(lo: u64, hi: u64) -> bool {
+    const LOW_MAX: u64 = 0x0000_7fff_ffff_ffff;
+    const HIGH_MIN: u64 = 0xffff_8000_0000_0000;
+    lo <= hi && (hi <= LOW_MAX || lo >= HIGH_MIN)
+}
+
+type RoSpans = (Vec<(u64, Vec<u8>)>, Vec<(u64, u64)>);
+
+fn collect_ro_spans(image: &AdmittedImage) -> RoSpans {
+    let mut all_ro_ranges = Vec::new();
+    let mut ro = Vec::new();
+    for (base, bytes) in image.numeric().into_spans() {
+        if bytes.is_empty() {
+            continue;
+        }
+        let Some(end) = base.checked_add(bytes.len() as u64 - 1) else {
+            continue;
+        };
+        all_ro_ranges.push((base, end));
+        if bytes.len() <= 65536 {
+            ro.push((base, bytes.to_vec()));
+        }
+    }
+    (ro, all_ro_ranges)
+}
+
+/// Build a validated pinned-RAM or axiom-backed [`SpecContract`] for two unpatched
+/// x86-64 SysV ELF64 [`AxiomSubject`]s.
+///
+/// Uses `RegionKind::Ram` for final-RAM equivalence (rejecting overlapping spans
+/// and immutable-span shadowing) and `RegionKind::ObservedRam` when call-site
+/// axioms are present. Enforces the 64 KiB `max_bytes` cap and checked arithmetic
+/// on every address and size calculation.
+pub fn build_pinned_comparison(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    l_plan: Option<Arc<SiteAxiomPlan>>,
+    r_plan: Option<&SiteAxiomPlan>,
+    opts: &PinnedComparisonOptions,
+) -> Result<PreparedPinnedComparison, String> {
+    use ir_core::ast::{Bits, Endian};
+    use ir_sat::spec::{BinaryExit, Bus, Byte, MemoryWord, Output, Region, RegionKind, WordInit};
+
+    if left.mxcsr != right.mxcsr {
+        return Err("left and right AxiomSubject MXCSR policies must match".into());
+    }
+    if left.mxcsr != opts.assume_default_mxcsr {
+        return Err("AxiomSubject default-MXCSR policy does not match PinnedComparisonOptions::assume_default_mxcsr".into());
+    }
+    let has_axioms = l_plan.is_some() || r_plan.is_some();
+    let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
+    if opts.assume_default_mxcsr && has_axioms {
+        return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
+    }
+    if opts.assume_default_mxcsr && !left.mxcsr {
+        return Err("assume_default_mxcsr requires AxiomSubject lifted with default MXCSR".into());
+    }
+    if has_axioms && opts.observe_ram {
+        return Err("call-site axioms support --observe return only; --ram spans already compare ordered writes in this mode".into());
+    }
+    let default_limits = ExactLimits::default();
+    let max_bytes = opts.max_bytes.unwrap_or(default_limits.max_bytes);
+    if max_bytes == 0 || max_bytes > default_limits.max_bytes {
+        return Err(format!("{mode_label} max_bytes {max_bytes} must be in 1..={}", default_limits.max_bytes));
+    }
+    let limits = ExactLimits {
+        max_blocks: opts.max_blocks.unwrap_or(if has_axioms { 64 } else { default_limits.max_blocks }),
+        max_bytes,
+        ..default_limits
+    };
+
+    let abi = &arch_common::abi::SYSV;
+    let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
+    let mut registers = BTreeMap::new();
+    for r in abi.args.iter().chain(abi.results).chain(abi.callee_saved) {
+        if let Some(desc) = lifter.register(*r) {
+            registers.insert(*r, WordInit::Full(desc.width));
+        }
+    }
+    // Seed any other architectural register read by the unsimplified lifted IR
+    // (such as r10/r11, xmm*, ymm*h, flags) as a shared unconstrained entry value so
+    // idioms like `vpxor ymm1, ymm1, ymm1` or `xor r10d, r10d` do not cut the path.
+    let mut seed_reads = |func: &Function| {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let Op::ReadReg(r, _) = inst.op
+                    && r != arch_common::registers::x86::RIP
+                    && !registers.contains_key(&r)
+                    && let Some(desc) = lifter.register(r)
+                {
+                    registers.insert(r, WordInit::Full(desc.width));
+                }
+            }
+        }
+    };
+    seed_reads(left.program().original().function());
+    seed_reads(right.program().original().function());
+    for plan in [l_plan.as_deref(), r_plan].into_iter().flatten() {
+        for body in plan.callee_bodies.values() {
+            seed_reads(body);
+        }
+        for site in plan.sites.values() {
+            if let ir_sat::spec::SiteAxiom::ConditionalDispatch { targets, .. } = site {
+                for (_, body) in targets {
+                    seed_reads(body);
+                }
+            }
+        }
+    }
+
+    // Align stack_base to 8 mod 16 so `frame_bytes` bytes lie strictly below `sp_entry`
+    // while keeping SysV `sp_entry % 16 == 8` and reserving the 8-byte return slot separately.
+    let stack_base = 0x7000_0008_u64;
+    let (raw_stack_size, align_check) = if let Some(spec) = opts.private_stack {
+        if !spec.alignment.is_power_of_two() || spec.residue >= spec.alignment {
+            return Err("--private-stack requires a power-of-two alignment and a smaller residue, for example rsp:256:16:8".into());
+        }
+        if (spec.alignment < 16 && (8 % spec.alignment) != spec.residue)
+            || (spec.alignment >= 16 && (spec.residue & 15) != 8)
+        {
+            return Err(format!(
+                "{mode_label}: --private-stack alignment and residue are incompatible with SysV entry rsp % 16 = 8; use ALIGN:RESIDUE 16:8"
+            ));
+        }
+        (spec.frame_bytes, Some((spec.alignment, spec.residue)))
+    } else {
+        (256, None)
+    };
+    if raw_stack_size < 16 {
+        return Err(format!("{mode_label} stack size must be at least 16 bytes"));
+    }
+    let frame_bytes = raw_stack_size
+        .checked_next_multiple_of(16)
+        .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
+    let stack_size = frame_bytes
+        .checked_add(8)
+        .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
+    if stack_size > limits.max_bytes {
+        return Err(format!(
+            "{mode_label} stack size {stack_size} (frame {frame_bytes} + 8 return slot) exceeds mapped byte limit {}",
+            limits.max_bytes
+        ));
+    }
+    let stack_end = stack_base
+        .checked_add(stack_size as u64)
+        .ok_or_else(|| format!("{mode_label} stack address overflows"))?;
+    let sp_entry = stack_base
+        .checked_add(frame_bytes as u64)
+        .ok_or_else(|| format!("{mode_label} stack entry pointer overflows"))?;
+    if let Some((align, residue)) = align_check
+        && (sp_entry % align) != residue
+    {
+        return Err(format!(
+            "{mode_label}: entry rsp {sp_entry:#x} is incompatible with --private-stack {align}:{residue}; use ALIGN:RESIDUE 16:8"
+        ));
+    }
+
+    let token = 0x0000_0000_0040_9000_u64;
+    registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+
+    let mut init_reg_records = Vec::with_capacity(opts.init_regs.len());
+    let mut seen_init_regs = BTreeSet::new();
+    let mut saw_mxcsr = false;
+    for &(reg, val) in &opts.init_regs {
+        let name = lifter.register(reg).ok_or_else(|| format!("unknown register width for reg{}", reg.0))?.name;
+        if reg == arch_common::registers::x86::RSP {
+            return Err(format!("--init-reg cannot override rsp under {mode_label} (return token is bound to entry rsp)"));
+        }
+        if !seen_init_regs.insert(reg) {
+            return Err(format!("duplicate --init-reg for {name}"));
+        }
+        let w = lifter.register(reg).ok_or_else(|| format!("unknown register width for {name}"))?.width;
+        if w.bits() > 64 {
+            return Err(format!("--init-reg {name} width {w} exceeds 64 bits"));
+        }
+        let max = u64::MAX >> (64 - w.bits());
+        if val > max {
+            return Err(format!("--init-reg {name} value {val:#x} exceeds {w} bits"));
+        }
+        if reg == arch_common::registers::x86::MXCSR {
+            if opts.assume_default_mxcsr && (val & !0x603f) != 0x1f80 {
+                return Err(format!(
+                    "--init-reg mxcsr:{val:#x} conflicts with --assume-default-mxcsr (expected MXCSR & !0x603f == 0x1f80)"
+                ));
+            }
+            saw_mxcsr = true;
+        }
+        registers.insert(reg, WordInit::Fixed(Bits::from_u64(w, val)));
+        init_reg_records.push(json!({"reg": name, "value": format!("{val:#x}")}));
+    }
+    if opts.assume_default_mxcsr && !saw_mxcsr {
+        return Err(
+            "--assume-default-mxcsr with --ram/--init-reg requires an explicit --init-reg mxcsr:HEX matching MXCSR & !0x603f == 0x1f80 (e.g. mxcsr:0x1f80)".into(),
+        );
+    }
+
+    let (l_ro, l_ro_ranges) = collect_ro_spans(&left.image);
+    let (r_ro, r_ro_ranges) = collect_ro_spans(&right.image);
+    let mut total_mapped_bytes = stack_size;
+    let mut parsed_ram: Vec<(u64, u64, usize)> = Vec::with_capacity(opts.ram_spans.len());
+    let stack_last = stack_end - 1;
+    for &(base, len) in &opts.ram_spans {
+        if len == 0 || len > limits.max_bytes {
+            return Err(format!("--ram length {len} must be in 1..={}", limits.max_bytes));
+        }
+        let next_total = total_mapped_bytes
+            .checked_add(len)
+            .filter(|&sum| sum <= limits.max_bytes)
+            .ok_or_else(|| format!("{mode_label} mapped bytes exceed limit {}", limits.max_bytes))?;
+        let end = base
+            .checked_add(len as u64 - 1)
+            .ok_or_else(|| format!("--ram region {base:#x}:{len} wraps"))?;
+        if !canonical_half(base, end) {
+            return Err(format!("--ram region {base:#x}:{len} crosses or lies in the noncanonical 48-bit hole"));
+        }
+        if base <= stack_last && stack_base <= end {
+            return Err(format!("--ram region {base:#x}:{len} overlaps private stack {stack_base:#x}..={stack_last:#x}"));
+        }
+        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_end, _)| base <= p_end && p_base <= end) {
+            return Err(format!("--ram region {base:#x}:{len} overlaps another --ram span"));
+        }
+        total_mapped_bytes = next_total;
+        parsed_ram.push((base, end, len));
+    }
+    if !has_axioms {
+        // Never allow user-supplied mutable RAM (or the synthetic stack) to shadow immutable
+        // loader bytes on either side (regardless of span size), which could hide differing bytes.
+        for (side_name, ro_ranges) in [("left", &l_ro_ranges), ("right", &r_ro_ranges)] {
+            for &(ro_base, ro_end) in ro_ranges {
+                if ro_base <= stack_last && stack_base <= ro_end {
+                    return Err(format!(
+                        "private stack {stack_base:#x}..={stack_last:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
+                    ));
+                }
+                for &(r_base, r_end, _) in &parsed_ram {
+                    if ro_base <= r_end && r_base <= ro_end {
+                        return Err(format!(
+                            "--ram region {r_base:#x}..={r_end:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if opts.observe_ram && parsed_ram.is_empty() {
+        return Err("--observe ram with --init-reg requires at least one --ram ADDR:BYTES span".into());
+    }
+
+    let mut stack_bytes = vec![Byte::ANY; stack_size];
+    stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
+    let ram_kind = if has_axioms { RegionKind::ObservedRam } else { RegionKind::Ram };
+    for &(base, _, len) in &parsed_ram {
+        regions.push(Region::absolute(base, vec![Byte::ANY; len], ram_kind)?);
+    }
+
+    const MAX_AUTO_RO_BYTES: usize = 32_768;
+    let auto_ro_budget = MAX_AUTO_RO_BYTES.min(limits.max_bytes.saturating_sub(total_mapped_bytes));
+    let mut auto_ro_used = 0usize;
+    let r_ro_map: BTreeMap<u64, &[u8]> = r_ro.iter().map(|(b, v)| (*b, v.as_slice())).collect();
+    for (base, bytes) in l_ro {
+        if bytes.is_empty() || r_ro_map.get(&base).copied() != Some(bytes.as_slice()) {
+            continue;
+        }
+        let Some(end) = base.checked_add(bytes.len() as u64 - 1) else { continue };
+        if !canonical_half(base, end) || auto_ro_used.saturating_add(bytes.len()) > auto_ro_budget {
+            continue;
+        }
+        let overlaps = regions.iter().any(|r| {
+            let start = r.absolute_base().expect("absolute comparison region");
+            let r_end = start.saturating_add(r.bytes.len() as u64 - 1);
+            base <= r_end && start <= end
+        });
+        if !overlaps {
+            auto_ro_used += bytes.len();
+            regions.push(Region::absolute(base, bytes.into_iter().map(Byte::fixed).collect(), RegionKind::ReadOnly)?);
+        }
+    }
+
+    let mut obs_regs = opts.observed_registers.clone();
+    if obs_regs.is_empty() && !opts.observe_ram {
+        obs_regs.extend(abi.results.first().copied());
+    }
+    let observed_register_names: Vec<String> = obs_regs
+        .iter()
+        .map(|&r| lifter.register(r).map_or_else(|| format!("r{}", r.0), |d| d.name.to_owned()))
+        .collect();
+    let mut outputs: Vec<(Output, Output)> = obs_regs
+        .into_iter()
+        .map(|r| (Output::Register(r), Output::Register(r)))
+        .collect();
+    if opts.observe_ram {
+        for &(base, _, len) in &parsed_ram {
+            let mut off = 0usize;
+            while off < len {
+                let rem = len - off;
+                let (w, step) = if rem >= 8 { (Width::B64, 8) } else { (Width::B8, 1) };
+                let word = MemoryWord::absolute(base + off as u64, w, Endian::Little)?;
+                outputs.push((Output::Memory(word), Output::Memory(word)));
+                off += step;
+            }
+        }
+    }
+
+    let observe_mode = if opts.observe_ram { "ram" } else { "return" };
+    let mut premises = vec![
+        format!("private_stack: {stack_base:#x}..={stack_last:#x} (frame={frame_bytes}B below entry rsp={sp_entry:#x})"),
+        format!("return_slot: [{sp_entry:#x}]={token:#x} (required exit ctx=0 pc={token:#x})"),
+    ];
+    if opts.assume_default_mxcsr {
+        premises.push("assume_default_mxcsr".to_owned());
+    }
+    for r in &init_reg_records {
+        premises.push(format!(
+            "init_reg: {}={}",
+            r["reg"].as_str().unwrap_or(""),
+            r["value"].as_str().unwrap_or("")
+        ));
+    }
+    for &(base, _, len) in &parsed_ram {
+        premises.push(format!("ram: {base:#x}:{len}"));
+    }
+
+    let contract = SpecContract {
+        registers,
+        regions,
+        outputs,
+        binary_exit: BinaryExit::Indirect(Address {
+            context: arch_common::registers::x86::LONG,
+            pc: token,
+        }),
+        binary_bus: Bus::Flat,
+        spec_bus: Bus::Flat,
+        site_axioms: l_plan,
+        symbolic_undefined_flags: true,
+        ..SpecContract::default()
+    };
+    let metadata = PinnedComparisonMetadata {
+        observe_mode,
+        observed_register_names,
+        init_reg_records,
+        ram_spans: opts.ram_spans.clone(),
+        stack_base,
+        stack_last,
+        frame_bytes,
+        stack_size,
+        sp_entry,
+        token,
+        assume_default_mxcsr: opts.assume_default_mxcsr,
+        premises,
+        limits,
+    };
+    Ok(PreparedPinnedComparison { contract, limits, metadata })
+}
+
+/// Build and execute a sealed pinned-RAM or axiom-backed comparison between two
+/// unpatched x86-64 SysV ELF64 [`AxiomSubject`]s.
+pub fn compare_pinned_sealed(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    l_plan: Option<Arc<SiteAxiomPlan>>,
+    r_plan: Option<Arc<SiteAxiomPlan>>,
+    opts: &PinnedComparisonOptions,
+) -> Result<PinnedComparisonResult, String> {
+    let prepared = build_pinned_comparison(left, right, l_plan, r_plan.as_deref(), opts)?;
+    let (verdict, axiom_descriptions, abstract_assignments) =
+        compare_spec_sealed_with_diagnostics(left, right, &prepared.contract, r_plan, prepared.limits)?;
+    Ok(PinnedComparisonResult {
+        verdict,
+        axiom_descriptions,
+        abstract_assignments,
+        metadata: prepared.metadata,
+    })
 }
 
 /// Derived before rendering. Detached JSON is never an input to comparison.
@@ -1235,10 +1787,19 @@ pub fn compare_properties(kind: CheckKind, l: Option<&PropertySummary>, r: Optio
 
 /// RAM originals are relifted and preflighted as a unit. The RAM comparator
 /// additionally checks SP and return-token recovery along feasible paths.
-pub struct Originals(pub(super) RamPlan);
+pub struct Originals {
+    plan: RamPlan,
+    mxcsr: bool,
+}
 impl Originals {
+    pub(super) fn new(plan: RamPlan, mxcsr: bool) -> Self {
+        Self { plan, mxcsr }
+    }
     pub fn plan(&self) -> &RamPlan {
-        &self.0
+        &self.plan
+    }
+    pub fn assumes_default_mxcsr(&self) -> bool {
+        self.mxcsr
     }
 }
 #[derive(Clone, Copy)]
@@ -1249,17 +1810,24 @@ pub enum ComparisonBody<'a, 'i> {
 }
 impl<'a> ComparisonBody<'a, '_> {
     fn calls(self) -> Option<&'a RamPlan> {
-        if let Self::Originals(plan) = self {
-            Some(&plan.0)
+        if let Self::Originals(orig) = self {
+            Some(&orig.plan)
         } else {
             None
+        }
+    }
+    fn assumes_default_mxcsr(self) -> Option<bool> {
+        match self {
+            Self::Ir(_) => None,
+            Self::Machine(s) => Some(s.mxcsr),
+            Self::Originals(orig) => Some(orig.mxcsr),
         }
     }
     pub fn function(self) -> &'a Function {
         match self {
             Self::Ir(f) => f,
             Self::Machine(s) => s.prepared.function(),
-            Self::Originals(plan) => plan.0.original(),
+            Self::Originals(orig) => orig.plan.original(),
         }
     }
 
@@ -1296,15 +1864,20 @@ fn compare_measured<'a>(
         };
         return Ok((Verdict::Unknown { kind: "contract", reason: reason.into() }, compare::CompareStats::default()));
     }
+    if let (Some(l_mxcsr), Some(r_mxcsr)) = (left.assumes_default_mxcsr(), right.assumes_default_mxcsr())
+        && l_mxcsr != r_mxcsr
+    {
+        return Err("left and right comparison subjects have mismatched default-MXCSR policies".into());
+    }
     c.calls = calls;
-    c.assume_default_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
-        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
+    c.assume_default_mxcsr = left.assumes_default_mxcsr().unwrap_or(false)
+        || right.assumes_default_mxcsr().unwrap_or(false);
     let (verdict, mut stats) = compare::compare_with_stats(left.function(), right.function(), c, limits);
     let blocker = |index: usize, side: ComparisonBody<'_, '_>| -> Result<Option<String>, String> {
         let reason = match side {
             ComparisonBody::Ir(_) => return Ok(None),
-            ComparisonBody::Originals(plan) => {
-                let Err(why) = plan.0.check_control() else { return Ok(None) };
+            ComparisonBody::Originals(orig) => {
+                let Err(why) = orig.plan.check_control() else { return Ok(None) };
                 why.to_string()
             }
             ComparisonBody::Machine(s) => {
@@ -1370,22 +1943,27 @@ pub struct AxiomSubject {
     image: AdmittedImage,
     raw: Vec<u8>,
     program: Program,
+    mxcsr: bool,
 }
 impl AxiomSubject {
     pub fn elf(image: AdmittedImage, raw: Vec<u8>, entry: Address) -> Result<Self, String> {
+        Self::elf_with_mxcsr(image, raw, entry, false)
+    }
+    pub fn elf_with_mxcsr(image: AdmittedImage, raw: Vec<u8>, entry: Address, mxcsr: bool) -> Result<Self, String> {
         let ImageBytes::Elf(elf) = image.bytes() else { return Err("expected ELF image".into()) };
         if ir_image::hex_digest(arch_common::image_sha1(&raw)) != image.digest() {
             return Err("axiom image bytes differ from admitted image".into());
         }
-        let program = receipts::x86_program(elf, &raw, entry, false, 4096).map_err(|why| why.to_string())?;
-        Ok(Self { image, raw, program })
+        let program = receipts::x86_program(elf, &raw, entry, mxcsr, 4096).map_err(|why| why.to_string())?;
+        Ok(Self { image, raw, program, mxcsr })
     }
     pub fn image_digest(&self) -> &str { self.image.digest() }
     pub fn image_placement(&self) -> ir_image::Placement { self.image.mapping().placement() }
     pub fn program(&self) -> &Program { &self.program }
+    pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
     fn relift(&self, entry: Address) -> Result<Program, String> {
         let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
-        receipts::x86_program(elf, &self.raw, entry, false, 4096).map_err(|why| why.to_string())
+        receipts::x86_program(elf, &self.raw, entry, self.mxcsr, 4096).map_err(|why| why.to_string())
     }
 }
 
@@ -1458,6 +2036,12 @@ pub fn compare_axioms(
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<Comparison, String> {
+    if left.mxcsr != right.mxcsr {
+        return Err("left and right AxiomSubject MXCSR policies must match".into());
+    }
+    if left.mxcsr || right.mxcsr {
+        return Err("call-site axioms do not support default-MXCSR lifting".into());
+    }
     let mut bound = std::collections::BTreeSet::new();
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
@@ -1702,5 +2286,137 @@ mod tests {
         // Different subject IDs fail require_under even with identical scopes and premises.
         let other_ids = ComparisonContract::closed_for(["machine:a".into(), "machine:b".into()], closed_c.registers.clone());
         assert!(matches!(closed_v.require_under(&other_ids), Err(CompareExpectationError::ContractMismatch { .. })));
+    }
+
+    #[test]
+    fn mxcsr_policy_mismatches_and_spec_fingerprint_domain_separation() -> Result<(), String> {
+        // Minimal valid ET_EXEC x86-64 ELF64 containing a single `ret` function at 0x401000.
+        let text_base = 0x401000u64;
+        let text_file = 0x1000usize;
+        let text_size = 0x100usize;
+        let shoff = 0x1200usize;
+        let symtab_off = 0x1380usize;
+        let strtab_off = 0x1400usize;
+        let shstrtab_off = 0x1440usize;
+        let mut elf = vec![0u8; 0x1500usize];
+        let u32_at = |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let u64_at = |buf: &mut [u8], at: usize, v: u64| buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..20].copy_from_slice(&[2, 0, 62, 0]);
+        u32_at(&mut elf, 20, 1);
+        u64_at(&mut elf, 24, text_base);
+        u64_at(&mut elf, 32, 64);
+        u64_at(&mut elf, 40, shoff as u64);
+        elf[52..64].copy_from_slice(&[64, 0, 56, 0, 1, 0, 64, 0, 5, 0, 4, 0]);
+        u32_at(&mut elf, 64, 1);
+        u32_at(&mut elf, 68, 5);
+        u64_at(&mut elf, 72, text_file as u64);
+        u64_at(&mut elf, 80, text_base);
+        u64_at(&mut elf, 88, text_base);
+        u64_at(&mut elf, 96, text_size as u64);
+        u64_at(&mut elf, 104, text_size as u64);
+        u64_at(&mut elf, 112, 0x1000);
+        elf[text_file] = 0xc3; // ret
+        let mut symbols = vec![0u8; 24];
+        symbols.extend_from_slice(&1u32.to_le_bytes());
+        symbols.extend_from_slice(&[0x12, 0, 1, 0]);
+        symbols.extend_from_slice(&text_base.to_le_bytes());
+        symbols.extend_from_slice(&1u64.to_le_bytes());
+        let strings = b"\0f\0";
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        elf[symtab_off..symtab_off + symbols.len()].copy_from_slice(&symbols);
+        elf[strtab_off..strtab_off + strings.len()].copy_from_slice(strings);
+        elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+        for (i, (name, kind, flags, addr, off, size, link, info, align, entsize)) in [
+            (1u32, 1u32, 6u64, text_base, text_file as u64, text_size as u64, 0u32, 0u32, 16u64, 0u64),
+            (7, 2, 0, 0, symtab_off as u64, symbols.len() as u64, 3, 1, 8, 24),
+            (15, 3, 0, 0, strtab_off as u64, strings.len() as u64, 0, 0, 1, 0),
+            (23, 3, 0, 0, shstrtab_off as u64, shstrtab.len() as u64, 0, 0, 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = shoff + 64 * (i + 1);
+            u32_at(&mut elf, at, name);
+            u32_at(&mut elf, at + 4, kind);
+            u64_at(&mut elf, at + 8, flags);
+            u64_at(&mut elf, at + 16, addr);
+            u64_at(&mut elf, at + 24, off);
+            u64_at(&mut elf, at + 32, size);
+            u32_at(&mut elf, at + 40, link);
+            u32_at(&mut elf, at + 44, info);
+            u64_at(&mut elf, at + 48, align);
+            u64_at(&mut elf, at + 56, entsize);
+        }
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: text_base };
+        let make_subj = |mxcsr: bool| -> Result<AxiomSubject, String> {
+            let admitted = ir_image::admit(
+                ir_image::ImageSource::Elf(&elf),
+                ir_image::PlacementRequest::default(),
+                ir_image::AdmissionPolicy::AllowRawCartridge,
+            )
+            .map_err(|e| e.to_string())?;
+            AxiomSubject::elf_with_mxcsr(admitted, elf.clone(), entry, mxcsr)
+        };
+        let l_mx = make_subj(true)?;
+        let r_mx = make_subj(true)?;
+        let l_no = make_subj(false)?;
+        let r_no = make_subj(false)?;
+
+        // #2: both AxiomSubjects lifted with mxcsr=true must be rejected when opts.assume_default_mxcsr=false.
+        let opts_false = PinnedComparisonOptions::default();
+        let err = build_pinned_comparison(&l_mx, &r_mx, None, None, &opts_false)
+            .err()
+            .expect("must reject mxcsr=true subjects when opts.assume_default_mxcsr=false");
+        assert!(err.contains("assume_default_mxcsr"), "{err}");
+
+        // #7 / HIGH: compare_axioms rejects default-MXCSR lifting as well as mismatched policies.
+        let ax_err = compare_axioms(&l_mx, &r_no, &SpecContract::default(), None, ExactLimits::default())
+            .err()
+            .expect("compare_axioms must reject mismatched mxcsr policies");
+        assert!(ax_err.contains("MXCSR"), "{ax_err}");
+        let ax_mx_err = compare_axioms(&l_mx, &r_mx, &SpecContract::default(), None, ExactLimits::default())
+            .err()
+            .expect("compare_axioms must reject default-MXCSR lifting");
+        assert!(ax_mx_err.contains("default-MXCSR"), "{ax_mx_err}");
+
+        // MEDIUM: compare_spec_sealed_with_diagnostics requires fixed default MXCSR when lifted with mxcsr=true.
+        let spec_mx_missing = compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &SpecContract::default(), None, ExactLimits::default())
+            .expect_err("must reject missing fixed MXCSR");
+        assert!(spec_mx_missing.contains("MXCSR"), "{spec_mx_missing}");
+        let mut spec_mx_bad = SpecContract::default();
+        spec_mx_bad.registers.insert(
+            arch_common::registers::x86::MXCSR,
+            ir_sat::spec::WordInit::Fixed(ir_core::ast::Bits::from_u64(Width::B32, 0)),
+        );
+        let spec_mx_bad_err = compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &spec_mx_bad, None, ExactLimits::default())
+            .expect_err("must reject non-default MXCSR");
+        assert!(spec_mx_bad_err.contains("MXCSR"), "{spec_mx_bad_err}");
+        let mut spec_machine_mismatch = spec_mx_bad.clone();
+        spec_machine_mismatch.registers.insert(
+            arch_common::registers::x86::MXCSR,
+            ir_sat::spec::WordInit::Fixed(ir_core::ast::Bits::from_u64(Width::B32, 0x1f80)),
+        );
+        spec_machine_mismatch.machine = Some(l_no.program().clone());
+        let (mismatch_verdict, _, _) =
+            compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &spec_machine_mismatch, None, ExactLimits::default())?;
+        assert!(matches!(mismatch_verdict, RelationalVerdict::Inconclusive(_)));
+
+        // #3: spec_fingerprint distinguishes mxcsr=false vs mxcsr=true when contract.machine is None,
+        // registers contains only observed Output::Register(r), and memory outputs appear in spec_constraints.
+        let mut spec_c = SpecContract::default();
+        spec_c.registers.insert(RegId(0), ir_sat::spec::WordInit::Full(Width::B64));
+        spec_c.registers.insert(RegId(7), ir_sat::spec::WordInit::Full(Width::B64));
+        let w = ir_sat::spec::MemoryWord::absolute(0x500000, Width::B64, ir_core::ast::Endian::Little)?;
+        spec_c.outputs.push((ir_sat::spec::Output::Register(RegId(7)), ir_sat::spec::Output::Register(RegId(7))));
+        spec_c.outputs.push((ir_sat::spec::Output::Memory(w), ir_sat::spec::Output::Memory(w)));
+        let c_no = derive_spec_contract(&l_no, &r_no, &spec_c, None, BTreeSet::new(), BTreeSet::new());
+        let c_mx = derive_spec_contract(&l_mx, &r_mx, &spec_c, None, BTreeSet::new(), BTreeSet::new());
+        assert_ne!(c_no.spec_fingerprint, c_mx.spec_fingerprint);
+        assert!(!c_no.assume_default_mxcsr);
+        assert!(c_mx.assume_default_mxcsr);
+        assert_eq!(c_no.registers, BTreeSet::from([RegId(7)]));
+        assert!(c_no.spec_constraints.contains("observed_ram:abs:0x500000+0:8"));
+        Ok(())
     }
 }

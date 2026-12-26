@@ -1,8 +1,7 @@
 //! Primary typed Rust API for `custom_ir`.
 //!
 //! `ir-sdk` places orchestration, workspace scoping, target safety, and sealed
-//! proof tokens behind a safe Rust library (`#![forbid(unsafe_code)]`). The
-//! `custom-ir` CLI and its slim MCP server are thin front-ends over this crate.
+//! proof tokens behind a safe Rust library (`#![forbid(unsafe_code)]`).
 //!
 //! # Core Types
 //!
@@ -14,23 +13,37 @@
 //!   lifting disciplines.
 //! - [`workspace`]: generation-scoped [`Workspace<'a, T>`] openings with atomic
 //!   overlay transactions that never become semantic premises.
+//! - [`inspect`], [`index`], [`patch`]: image inspection, indexing, N64 boot
+//!   verification, and sealed patch-impact reporting.
+//! - [`check`], [`compare`], [`verify`], [`lean`]: property/ISA checks, sealed
+//!   relational comparisons, receipt verification, and feature-gated Lean export.
 //!
-//! Wave 0 locks the core types and sealed proof authority in `ir-workbench`.
-//! Higher-level domain modules (`inspect`, `index`, `patch`, `check`,
-//! `compare`, `verify`, `lean`, `eval`, `concolic`, `live`) land in Waves 1-2.
+//! Execution (`eval`, `concolic`) and live runtime sessions (`live`) land next
+//! in Wave 2.
 
 #![forbid(unsafe_code)]
 
+pub mod check;
+pub mod compare;
 pub mod error;
 pub mod index;
 pub mod inspect;
+#[cfg(feature = "lean")]
+pub mod lean;
 pub mod patch;
 pub mod prelude;
 pub mod program;
 pub mod target;
+pub mod verify;
 pub mod view;
 pub mod workspace;
 
+pub use check::{
+    CheckBuilder, CheckReport, CheckResult, CheckVerdict, ConditionalClaim, IsaCheckOptions,
+    IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
+    NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits, WitnessClaim,
+};
+pub use compare::{CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs};
 pub use error::{Result, SdkError};
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
@@ -42,12 +55,18 @@ pub use inspect::{
     PseudoListing, ScopeChoice, SearchMode, SearchReport, SearchRequest, SliceDirection,
     SliceReport, SpecializeReport, WordFormat, WordsPreview,
 };
+#[cfg(feature = "lean")]
+pub use lean::{
+    LeanExport, LeanExportOptions, LeanKernelStatus, LeanView, check_lean_source_with_kernel,
+    check_with_lean_kernel, export_lean, export_lean_pair,
+};
 pub use patch::{
     AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
     WidenedPatchImpact, WideningReasons,
 };
 pub use program::{Base, Code, CodeState, Patched, Program, Revision};
 pub use target::{Elf64, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target};
+pub use verify::ReceiptSession;
 pub use view::{FuncRef, LiftDiscipline};
 pub use workspace::{Workspace, WorkspaceOptions};
 

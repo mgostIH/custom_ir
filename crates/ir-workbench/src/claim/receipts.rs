@@ -717,7 +717,7 @@ impl<'a> Session<'a> {
             return Err(Refusal::UnresolvedTarget);
         }
         calls.check_call_coverage()?;
-        Ok(super::comparison::Originals(calls))
+        Ok(super::comparison::Originals::new(calls, self.mxcsr))
     }
     pub(super) fn bind(
         &self,

@@ -1,0 +1,217 @@
+//! Receipt admission, proof-package management, lemma checking, frame crossing,
+//! and audit/challenge helpers.
+//!
+//! All verification delegates directly to `ir_workbench::claim`,
+//! `ir_workbench::frames`, `ir_sat::receipt`, and `ir_sat::theorem`. No helper
+//! parses rendered JSON or invokes the CLI binary.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use ir_analysis::project::Project;
+use ir_core::provenance::{Address, Site};
+use ir_image::AdmittedImage;
+use ir_index::WorkspaceSession;
+use ir_sat::{
+    check::RegisterAtom,
+    receipt::{self, Plan, RamHost, Refusal, Request},
+    spec::{Certificate, EliminationTelemetry},
+    theorem::{self, Lemma, ProvedLemma, TheoremFailure},
+};
+use ir_workbench::{
+    claim::{self, CheckResult, MachineSubject, Originals, QueryLimits, arithmetic},
+    frames::FrameResolution,
+};
+
+use crate::{
+    error::{Result, SdkError},
+    program::Program,
+    target::Target,
+};
+
+pub use ir_workbench::claim::receipts::DEFAULT_LIFT_BUDGET;
+
+/// Re-verified v5 receipt session bound to one unmodified admitted image.
+pub struct ReceiptSession<'a> {
+    inner: claim::receipts::Session<'a>,
+}
+
+impl<'a> ReceiptSession<'a> {
+    /// Wrap an already admitted workbench receipt session.
+    pub fn from_workbench(inner: claim::receipts::Session<'a>) -> Self {
+        Self { inner }
+    }
+
+    /// Load and re-verify a v5 receipt package against an admitted image.
+    pub fn load(
+        dir: &Path,
+        image: &'a AdmittedImage,
+        raw: Option<&'a [u8]>,
+        project: Option<&'a Project>,
+        mxcsr: bool,
+    ) -> std::result::Result<Self, Refusal> {
+        claim::receipts::Session::load(dir, image, raw, project, mxcsr).map(Self::from_workbench)
+    }
+
+    /// Load and re-verify a v5 receipt package against an unmodified [`Program<T>`].
+    pub fn load_program<T: Target>(
+        dir: &Path,
+        program: &'a Program<T>,
+        mxcsr: bool,
+    ) -> std::result::Result<Self, Refusal> {
+        Self::load(
+            dir,
+            program.image(),
+            program.base.source().map(std::sync::Arc::as_ref),
+            None,
+            mxcsr,
+        )
+    }
+
+    /// Whether this session was admitted under the default-MXCSR premise.
+    pub fn assumes_default_mxcsr(&self) -> bool {
+        self.inner.assumes_default_mxcsr()
+    }
+
+    /// Borrow the admitted receipt [`Plan`].
+    pub fn plan(&self) -> &Plan {
+        self.inner.plan()
+    }
+
+    /// Borrow the underlying `ir_workbench::claim::receipts::Session`.
+    pub fn inner(&self) -> &claim::receipts::Session<'a> {
+        &self.inner
+    }
+
+    /// Unwrap into the underlying `ir_workbench::claim::receipts::Session`.
+    pub fn into_inner(self) -> claim::receipts::Session<'a> {
+        self.inner
+    }
+
+    /// Prepare original callee bodies for a RAM-level comparison against `host`.
+    pub fn ram(
+        &self,
+        image: &AdmittedImage,
+        entry: Address,
+        host: RamHost<'_>,
+    ) -> std::result::Result<Originals, Refusal> {
+        self.inner.ram(image, entry, host)
+    }
+}
+
+/// Publish a v5 receipt package into `dir` using `ir_sat::receipt`.
+pub fn publish_package(
+    dir: &Path,
+    requests: &[Request],
+    force_original: bool,
+) -> std::result::Result<EliminationTelemetry, Refusal> {
+    receipt::publish_with_options(dir, requests, force_original)
+}
+
+/// Re-open and verify a v5 receipt package in `dir` against `requests`.
+pub fn admit_package(
+    dir: &Path,
+    requests: &[Request],
+    force_original: bool,
+) -> std::result::Result<(Plan, EliminationTelemetry), Refusal> {
+    receipt::admit_with_options(dir, requests, force_original)
+}
+
+fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    if dir.try_exists()? {
+        dir.canonicalize()
+    } else {
+        std::path::absolute(dir)
+    }
+}
+
+/// Reject input/output directory aliases before invalidating stale receipt packages.
+pub fn retire_package_dirs(input: Option<&Path>, outputs: [Option<&Path>; 2]) -> Result<()> {
+    let input = input.map(directory_key).transpose().map_err(|e| SdkError::analysis(e.to_string()))?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut failure = None;
+    for dir in outputs.into_iter().flatten() {
+        let result = (|| -> Result<()> {
+            let key = directory_key(dir).map_err(|e| SdkError::analysis(e.to_string()))?;
+            if input.as_ref() == Some(&key) {
+                return Err(SdkError::invalid_argument(
+                    "--callee-summary is an input; choose a different directory for --proof-dir or --export-summary",
+                ));
+            }
+            if seen.insert(key) {
+                receipt::invalidate(dir).map_err(|e| SdkError::analysis(e.to_string()))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            failure.get_or_insert(err);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Format a human-readable summary of a proof [`Certificate`].
+pub fn describe_certificate(certificate: &Certificate) -> String {
+    match certificate {
+        Certificate::Drat(_) => "DRAT refutation".into(),
+        Certificate::SmtUnsat => "sat-smt UNSAT".into(),
+        Certificate::Exhaustive { domain_size } => format!("exhaustive evaluation of {domain_size} inputs"),
+        Certificate::Inductive(proof) => {
+            let cuts: Vec<String> = proof.cuts.iter().map(|b| format!("bb{b}")).collect();
+            let mut kinds = BTreeMap::<String, usize>::new();
+            for query in &proof.queries {
+                *kinds.entry(describe_certificate(&query.certificate)).or_default() += 1;
+            }
+            let kinds: Vec<_> = kinds.into_iter().map(|(kind, n)| format!("{n} {kind}")).collect();
+            format!(
+                "inductive at cut points {} ({} obligation queries: {}; termination {})",
+                cuts.join(", "),
+                proof.queries.len(),
+                kinds.join(", "),
+                if proof.termination { "proved" } else { "not proved" }
+            )
+        }
+    }
+}
+
+/// Check a universal equation lemma against declared environmental axioms.
+pub fn prove_lemma(lemma: &Lemma) -> std::result::Result<ProvedLemma, TheoremFailure> {
+    theorem::prove_lemma(lemma)
+}
+
+/// Resolve transient `ByteFrame`-protected indirect call sites on an x86-64 SysV ELF64 image.
+pub fn resolve_elf_frames(
+    file: &[u8],
+    base: Option<u64>,
+    frames: &ir_sat::receipt::frame::CheckedFrames,
+) -> Result<Vec<FrameResolution>> {
+    ir_workbench::frames::resolve_elf_frames(file, base, frames).map_err(SdkError::analysis)
+}
+
+/// Resolve transient `ByteFrame`-protected indirect call sites on a Win64 PE32+ image.
+pub fn resolve_pe_frames(
+    file: &[u8],
+    frames: &ir_sat::receipt::frame::CheckedFrames,
+) -> Result<Vec<FrameResolution>> {
+    ir_workbench::frames::resolve_pe_frames(file, frames).map_err(SdkError::analysis)
+}
+
+/// Challenge observed register claims at `site` without treating observations as premises.
+pub fn challenge_registers(
+    subject: &MachineSubject<'_>,
+    site: Site,
+    atoms: &[RegisterAtom],
+    limits: QueryLimits<'_>,
+) -> Result<CheckResult> {
+    claim::check_registers(subject, site, atoms, limits).map_err(SdkError::analysis)
+}
+
+/// Run bounded SAT arithmetic/branch anomaly auditing over an indexed machine image.
+pub fn audit_arithmetic(
+    session: &mut WorkspaceSession,
+    image: &AdmittedImage,
+    request: &arithmetic::AuditRequest<'_>,
+    limit: usize,
+) -> Result<arithmetic::BranchReport> {
+    arithmetic::branches(session, image, request, limit).map_err(SdkError::analysis)
+}

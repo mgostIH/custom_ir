@@ -120,9 +120,15 @@ pub use cfg::{check_alignment_at, pc_site};
 pub use comparison::{
     AxiomSubject, ClosedEquivalence, CompareBlocker, CompareExpectationError, CompareVerdict,
     Comparison, ComparisonBody, ComparisonContract, ComparisonPremise, ConditionalEquivalence,
-    EquivalenceRef, Originals, PropertySummary, RelationalProofKind, RelationalVerdict,
-    ReplayedDifference, SubjectScope, compare, compare_axioms, compare_properties, compare_sealed,
-    compare_spec_sealed,
+    EquivalenceRef, Originals, PinnedComparisonMetadata, PinnedComparisonOptions,
+    PinnedComparisonResult, PinnedStackSpec, PreparedPinnedComparison, PropertySummary,
+    RelationalProofKind, RelationalVerdict, ReplayedDifference, SubjectScope,
+    build_pinned_comparison, callee_saved_gprs, compare, compare_axioms, compare_pinned_sealed,
+    compare_properties, compare_sealed, compare_spec_sealed, compare_spec_sealed_with_diagnostics,
+};
+pub use isa::{
+    IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,
+    IsaWitnesses, NonVacuousDispatch, check_isa_safety, check_isa_safety_sealed,
 };
 use control::{ControlAssessment, ControlInventory, PremiseSet, assess_control};
 pub use control::{ControlIssue, OpenControlReason, Premise, machine_return};

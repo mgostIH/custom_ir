@@ -20,7 +20,7 @@ use ir_core::{
 };
 use ir_sat::{
     receipt::{self, PremiseId, environment, frame::PreservationRefusal, wire},
-    theorem::{Lemma, ProvedLemma, TheoremExpr, TheoremFailure, TheoremSubject, prove_lemma},
+    theorem::{Lemma, ProvedLemma, TheoremExpr, TheoremFailure, TheoremSubject},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -420,7 +420,7 @@ pub(crate) fn run_lemma(request: LemmaRequest) -> Result<Value, String> {
             },
             dependencies: deps,
         };
-        match prove_lemma(&lemma) {
+        match ir_sdk::verify::prove_lemma(&lemma) {
             Ok(done) => {
                 let premise_ids: Vec<String> = done
                     .assumptions()
@@ -545,7 +545,7 @@ pub fn resolve_elf_frames(
     base: Option<u64>,
     frames: &ir_sat::receipt::frame::CheckedFrames,
 ) -> Result<Vec<ir_workbench::frames::FrameResolution>, String> {
-    ir_workbench::frames::resolve_elf_frames(file, base, frames)
+    ir_sdk::verify::resolve_elf_frames(file, base, frames).map_err(|e| e.to_string())
 }
 
 /// Transient, single-image static resolution. Rebind every instruction
@@ -555,7 +555,7 @@ pub fn resolve_pe_frames(
     file: &[u8],
     frames: &ir_sat::receipt::frame::CheckedFrames,
 ) -> Result<Vec<ir_workbench::frames::FrameResolution>, String> {
-    ir_workbench::frames::resolve_pe_frames(file, frames)
+    ir_sdk::verify::resolve_pe_frames(file, frames).map_err(|e| e.to_string())
 }
 
 pub(crate) fn run_frame(request: FrameRequest) -> Result<Value, String> {

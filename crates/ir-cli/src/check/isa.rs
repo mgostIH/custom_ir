@@ -8,9 +8,10 @@ use super::{
 use crate::format::TextFormat;
 use crate::image_bytes::Image;
 use ir_image::ImageBytes;
+use ir_sdk::check::check_isa_safety_image;
 use ir_workbench::claim::{
     Outcome,
-    isa::{CpuEnvAssignment, ISA_REPORT_FORMAT, IsaCheckOptions, IsaSafetyReport, IsaVerdict, check_isa_safety},
+    isa::{CpuEnvAssignment, ISA_REPORT_FORMAT, IsaCheckOptions, IsaSafetyReport, IsaVerdict},
 };
 use serde_json::json;
 use std::{io::Write, path::Path};
@@ -132,15 +133,17 @@ fn execute(parsed: &IsaArgs<'_>, out: &mut impl Write) -> Result<Outcome, String
             return Err("--isa-safety requires an x86-64 ELF or PE image".into());
         }
     };
-    let report = check_isa_safety(&image, entry, parsed.options, parsed.emit_ir)?;
+    let verdict = check_isa_safety_image(&image, entry, parsed.options, parsed.emit_ir)
+        .map_err(|e| e.to_string())?;
+    let report = verdict.report();
     match parsed.format {
         TextFormat::Json => {
-            serde_json::to_writer(&mut *out, &report).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut *out, report).map_err(|e| e.to_string())?;
             writeln!(out).map_err(|e| e.to_string())?;
         }
-        TextFormat::Text => write_text(out, &report).map_err(|e| e.to_string())?,
+        TextFormat::Text => write_text(out, report).map_err(|e| e.to_string())?,
     }
-    Ok(report.verdict.outcome())
+    Ok(verdict.outcome())
 }
 
 fn write_json_error(out: &mut impl Write, reason: &str) -> Result<(), String> {
