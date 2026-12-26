@@ -478,7 +478,9 @@ fn induct_aligned<'a>(
             e.responses.reset_cut();
             let mut step = match e.pair(fs, c, limits, Some(step_cuts), pre_coupled.clone().map(Some)) {
                 Ok(step) => step,
-                Err(why) if uncoupled && !is_solver_limit(&why) => {
+                // Check `e.s.over_limit()` too: `ram.rs` reports term-store overflow
+                // as "segment work budget" or "term or host snapshot budget".
+                Err(why) if uncoupled && !e.s.over_limit() && !is_solver_limit(&why) => {
                     return Err(AlignFailure::phased_eligible(why));
                 }
                 Err(why) => return Err(AlignFailure::from_reason(why)),
