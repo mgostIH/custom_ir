@@ -125,16 +125,31 @@ fn subject_scope(body: ComparisonBody<'_, '_>) -> SubjectScope {
     }
 }
 
+fn format_placement(placement: ir_image::Placement) -> String {
+    match placement {
+        ir_image::Placement::Elf { load_base, pie, protected_relro } => {
+            format!("elf:{load_base:#x}:pie={pie}:relro={protected_relro}")
+        }
+        ir_image::Placement::Pe { preferred, load_base } => {
+            format!("pe:{preferred:#x}:{load_base:#x}")
+        }
+        ir_image::Placement::MappedBoot { entry } => format!("boot:{entry:#x}"),
+        ir_image::Placement::Cartridge { load_base } => format!("cart:{load_base:#x}"),
+    }
+}
+
 fn subject_id(body: ComparisonBody<'_, '_>) -> String {
     match body {
         ComparisonBody::Ir(f) => format!("ir:{}", sha1_hex(f.to_string().as_bytes())),
-        ComparisonBody::Machine(s) => match s.entry {
-            Some(entry) => format!("machine:{}:ctx{}:{:#x}", s.image().digest(), entry.context.0, entry.pc),
-            None => format!("machine:{}", s.image().digest()),
-        },
+        ComparisonBody::Machine(s) => {
+            let placement = format_placement(s.image().mapping().placement());
+            match s.entry {
+                Some(entry) => format!("machine:{}:{placement}:ctx{}:{:#x}", s.image().digest(), entry.context.0, entry.pc),
+                None => format!("machine:{}:{placement}", s.image().digest()),
+            }
+        }
         ComparisonBody::Originals(plan) => {
-            let p = plan.plan();
-            format!("originals:{}", sha1_hex(p.original().to_string().as_bytes()))
+            format!("originals:{}", super::format::digest_hex(&plan.plan().subject_fingerprint()))
         }
     }
 }
@@ -371,6 +386,9 @@ fn derive_spec_contract(
         let dig = subject.image_digest().as_bytes();
         fp_buf.extend_from_slice(&(dig.len() as u64).to_le_bytes());
         fp_buf.extend_from_slice(dig);
+        let placement = format_placement(subject.image_placement());
+        fp_buf.extend_from_slice(&(placement.len() as u64).to_le_bytes());
+        fp_buf.extend_from_slice(placement.as_bytes());
         push_addr(&mut fp_buf, subject.program().entry());
         fp_buf.push(subject.program().machine() as u8);
     }
@@ -441,20 +459,27 @@ fn derive_spec_contract(
     push_site_plan(&mut fp_buf, 1, r_plan);
     let spec_fingerprint = Some(sha1_hex(&fp_buf));
 
-    let observes_memory = contract
+    let mem_outputs = contract
         .outputs
         .iter()
-        .any(|(l, r)| matches!(l, ir_sat::spec::Output::Memory(_)) || matches!(r, ir_sat::spec::Output::Memory(_)));
-    let observe = if observes_memory && contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::Ram) {
+        .filter(|(l, r)| matches!(l, ir_sat::spec::Output::Memory(_)) || matches!(r, ir_sat::spec::Output::Memory(_)))
+        .count();
+    let all_ram_covered = all_ram_bytes_observed(contract);
+    if mem_outputs > 0 && !all_ram_covered {
+        spec_constraints.insert(format!("partial_memory_outputs:{mem_outputs}"));
+    }
+    let observe = if all_ram_covered {
         Observe::Ram
     } else if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::ObservedRam) {
         Observe::Events
     } else {
         Observe::Return
     };
+    let left_place = format_placement(left.image_placement());
+    let right_place = format_placement(right.image_placement());
     let subject_ids = [
-        format!("spec:{}:ctx{}:{:#x}", left.image_digest(), left.program().entry().context.0, left.program().entry().pc),
-        format!("spec:{}:ctx{}:{:#x}", right.image_digest(), right.program().entry().context.0, right.program().entry().pc),
+        format!("spec:{}:{left_place}:ctx{}:{:#x}", left.image_digest(), left.program().entry().context.0, left.program().entry().pc),
+        format!("spec:{}:{right_place}:ctx{}:{:#x}", right.image_digest(), right.program().entry().context.0, right.program().entry().pc),
     ];
     ComparisonContract {
         subject_scope: [SubjectScope::SpecAxiom, SubjectScope::SpecAxiom],
@@ -479,6 +504,59 @@ fn derive_spec_contract(
         receipt_premises,
         site_axioms,
     }
+}
+
+fn all_ram_bytes_observed(contract: &SpecContract) -> bool {
+    let mut ram_regions = contract.regions.iter().filter(|r| r.kind == ir_sat::spec::RegionKind::Ram).peekable();
+    if ram_regions.peek().is_none() {
+        return false;
+    }
+    let key = |span: ir_sat::spec::ByteSpan| -> (Option<ir_sat::spec::Base>, i128, i128) {
+        match span.base {
+            ir_sat::spec::Base::Absolute(base) => {
+                let start = i128::from(base) + i128::from(span.displacement);
+                (None, start, start + i128::from(span.len.get()))
+            }
+            rel @ (ir_sat::spec::Base::EntryReg(_) | ir_sat::spec::Base::EntrySp) => {
+                let start = i128::from(span.displacement);
+                (Some(rel), start, start + i128::from(span.len.get()))
+            }
+        }
+    };
+    // Collect symmetric (left == right) memory output intervals.
+    let mut covered: Vec<(Option<ir_sat::spec::Base>, i128, i128)> = Vec::new();
+    for &(l, r) in &contract.outputs {
+        if let (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) = (l, r)
+            && a.span == b.span
+            && a.endian == b.endian
+        {
+            covered.push(key(a.span));
+        }
+    }
+    for region in ram_regions {
+        let (rk, mut cursor, target_end) = key(region.span);
+        let mut intervals: Vec<(i128, i128)> = covered
+            .iter()
+            .filter(|&&(bk, _, _)| bk == rk)
+            .map(|&(_, s, e)| (s, e))
+            .collect();
+        intervals.sort_unstable();
+        for (s, e) in intervals {
+            if s > cursor {
+                break;
+            }
+            if e > cursor {
+                cursor = e;
+            }
+            if cursor >= target_end {
+                break;
+            }
+        }
+        if cursor < target_end {
+            return false;
+        }
+    }
+    true
 }
 
 impl ComparisonContract {
@@ -530,9 +608,14 @@ impl ComparisonContract {
         let side_tables = [hash_side_table(&c.sides[0]), hash_side_table(&c.sides[1])];
         let side_images = [hash_side_image(&c.sides[0]), hash_side_image(&c.sides[1])];
         let verify_machine_img = |body: ComparisonBody<'_, '_>, side: &compare::Side<'_>| -> bool {
-            let ComparisonBody::Machine(s) = body else { return false };
-            let expected = s.image().numeric().into_spans();
-            side.image.spans() != expected.as_slice()
+            match body {
+                ComparisonBody::Ir(_) => false,
+                ComparisonBody::Originals(_) => true,
+                ComparisonBody::Machine(s) => {
+                    let expected = s.image().numeric().into_spans();
+                    side.image.spans() != expected.as_slice()
+                }
+            }
         };
         let unverified_machine_image = [
             verify_machine_img(left, &c.sides[0]),
@@ -575,7 +658,7 @@ impl ComparisonContract {
         if self.aligned_loads {
             out.push(ComparisonPremise::AlignedLoads);
         }
-        if self.prepared_private_stack && self.private_stack.is_none() {
+        if self.prepared_private_stack {
             out.push(ComparisonPremise::PreparedPrivateStack);
         }
         if let Some((sp, frame, alignment, residue)) = self.private_stack {
@@ -1290,6 +1373,7 @@ impl AxiomSubject {
         Ok(Self { image, raw, program })
     }
     pub fn image_digest(&self) -> &str { self.image.digest() }
+    pub fn image_placement(&self) -> ir_image::Placement { self.image.mapping().placement() }
     pub fn program(&self) -> &Program { &self.program }
     fn relift(&self, entry: Address) -> Result<Program, String> {
         let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
@@ -1577,10 +1661,27 @@ mod tests {
         assert!(!machine_like.is_closed());
         assert_eq!(machine_like.premises().len(), 2);
 
-        // Lifting-time prepared_private_stack blocks ClosedEquivalence when c.private_stack is None.
+        // Lifting-time prepared_private_stack stays emitted even when c.private_stack is set.
         let mut lifted_stack = closed_c.clone();
         lifted_stack.prepared_private_stack = true;
         assert_eq!(lifted_stack.premises(), vec![ComparisonPremise::PreparedPrivateStack]);
+        lifted_stack.private_stack = Some((arch_common::registers::x86::RSP, 64, 16, 8));
+        assert!(lifted_stack.premises().contains(&ComparisonPremise::PreparedPrivateStack));
+        assert!(lifted_stack.premises().iter().any(|p| matches!(p, ComparisonPremise::PrivateStack { .. })));
+
+        // Partial memory output over a Ram region is NOT labeled Observe::Ram.
+        let mut spec_c = SpecContract {
+            regions: vec![ir_sat::spec::Region::absolute(0x1000, vec![ir_sat::spec::Byte::ANY; 16], ir_sat::spec::RegionKind::Ram).expect("ram")],
+            outputs: vec![{
+                let w = ir_sat::spec::MemoryWord::absolute(0x1000, ir_core::ast::Width::B64, ir_core::ast::Endian::Little).expect("word");
+                (ir_sat::spec::Output::Memory(w), ir_sat::spec::Output::Memory(w))
+            }],
+            ..SpecContract::default()
+        };
+        assert!(!all_ram_bytes_observed(&spec_c));
+        let w2 = ir_sat::spec::MemoryWord::absolute(0x1008, ir_core::ast::Width::B64, ir_core::ast::Endian::Little).expect("word2");
+        spec_c.outputs.push((ir_sat::spec::Output::Memory(w2), ir_sat::spec::Output::Memory(w2)));
+        assert!(all_ram_bytes_observed(&spec_c));
 
         // Different subject IDs fail require_under even with identical scopes and premises.
         let other_ids = ComparisonContract::closed_for(["machine:a".into(), "machine:b".into()], closed_c.registers.clone());

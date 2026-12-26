@@ -202,6 +202,56 @@ impl RamPlan {
             .original()
             .function()
     }
+
+    /// Deterministic digest binding root entry, every resolved program body and
+    /// loader placement, and every call-site binding decision.
+    pub fn subject_fingerprint(&self) -> [u8; 20] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"custom-ir-ram-plan-subject-v1\0");
+        buf.extend_from_slice(&self.bodies.entry.context.0.to_le_bytes());
+        buf.extend_from_slice(&self.bodies.entry.pc.to_le_bytes());
+        buf.extend_from_slice(&(self.bodies.programs.len() as u64).to_le_bytes());
+        for (&addr, prog) in &self.bodies.programs {
+            buf.extend_from_slice(&addr.context.0.to_le_bytes());
+            buf.extend_from_slice(&addr.pc.to_le_bytes());
+            buf.push(prog.machine() as u8);
+            match prog.machine_body() {
+                Some(body) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&body.base.to_le_bytes());
+                    buf.extend_from_slice(&body.mapped_start.to_le_bytes());
+                    buf.extend_from_slice(&body.mapped_len.to_le_bytes());
+                    buf.extend_from_slice(&(body.ordinary_rets().len() as u64).to_le_bytes());
+                    for site in body.ordinary_rets() {
+                        match site {
+                            ir_core::provenance::Site::Inst(b, i) => {
+                                buf.push(0);
+                                buf.extend_from_slice(&b.0.to_le_bytes());
+                                buf.extend_from_slice(&(*i as u64).to_le_bytes());
+                            }
+                            ir_core::provenance::Site::Term(b) => {
+                                buf.push(1);
+                                buf.extend_from_slice(&b.0.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                None => buf.push(0),
+            }
+            let ir = prog.original().function().to_string();
+            buf.extend_from_slice(&arch_common::image_sha1(ir.as_bytes()));
+        }
+        buf.extend_from_slice(&(self.sites.len() as u64).to_le_bytes());
+        for (&(owner, block), site) in &self.sites {
+            buf.extend_from_slice(&owner.context.0.to_le_bytes());
+            buf.extend_from_slice(&owner.pc.to_le_bytes());
+            buf.extend_from_slice(&block.0.to_le_bytes());
+            buf.push(u8::from(site.admitted));
+            buf.extend_from_slice(&site.decision.target.context.0.to_le_bytes());
+            buf.extend_from_slice(&site.decision.target.pc.to_le_bytes());
+        }
+        arch_common::image_sha1(&buf)
+    }
     pub fn decisions(&self) -> impl Iterator<Item = &BindingDecision> {
         self.sites.values().filter(|s| s.admitted).map(|s| &s.decision)
     }
