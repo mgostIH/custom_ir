@@ -92,6 +92,8 @@ enum Input {
     Bswap16,
     PackedCount(u8),
     Pack(u8),
+    Pclmul,
+    Pmaddubsw,
     Fp {
         format: FpFormat,
         unary: bool,
@@ -784,6 +786,12 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
                 ops.push(op_fam("ssse3", m, &format!("xmm15, {src}"), 0));
             }
         }
+        for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+            ops.push(Op {
+                input: Input::Pmaddubsw,
+                ..op_fam("ssse3", "pmaddubsw", &format!("xmm15, {src}"), 0)
+            });
+        }
         for imm in [0u8, 1, 5, 15, 16, 17, 31, 32, 255] {
             for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
                 ops.push(op_fam("ssse3", "palignr", &format!("xmm15, {src}, {imm}"), 0));
@@ -791,6 +799,20 @@ fn operations() -> (Vec<Op>, Vec<&'static str>) {
         }
     } else {
         unavailable.push("ssse3");
+    }
+
+    // PCLMULQDQ
+    if std::is_x86_feature_detected!("pclmulqdq") {
+        for imm in [0x00u8, 0x01, 0x10, 0x11, 0xee, 0xef, 0xfe, 0xff] {
+            for src in ["xmm1", "xmm15", "xmmword ptr [r15]"] {
+                ops.push(Op {
+                    input: Input::Pclmul,
+                    ..op_fam("pclmulqdq", "pclmulqdq", &format!("xmm15, {src}, {imm}"), 0)
+                });
+            }
+        }
+    } else {
+        unavailable.push("pclmulqdq");
     }
 
     // SSE4.1
@@ -1168,6 +1190,30 @@ fn sample(op: &Op, n: usize, rng: &mut Rng, bytes: &mut [u8]) {
             }
         }
         Input::Pack(_) => {}
+        Input::Pclmul if n < 4 => {
+            const PATS: [(u64, u64); 4] = [
+                (1u64 << 63, 1u64 << 63),
+                (u64::MAX, u64::MAX),
+                (0x8000_0000_0000_0001, 0x8000_0000_8000_0001),
+                (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+            ];
+            let (lo, hi) = PATS[n];
+            put(bytes, XMM + 15 * 16, lo);
+            put(bytes, XMM + 15 * 16 + 8, hi);
+            let rhs = if op.memory { MEM } else { XMM + 16 };
+            put(bytes, rhs, hi);
+            put(bytes, rhs + 8, lo);
+        }
+        Input::Pclmul => {}
+        Input::Pmaddubsw if n < 2 => {
+            const A: [u8; 16] = [255, 255, 255, 255, 255, 191, 255, 1, 254, 255, 255, 129, 255, 255, 255, 255];
+            const B: [u8; 16] = [127, 127, 0x80, 0x80, 127, 2, 0x80, 0x80, 127, 2, 0x80, 0xff, 127, 0x80, 0xff, 0xff];
+            let (lhs_bytes, rhs_bytes) = if n == 0 { (&A, &B) } else { (&B, &A) };
+            bytes[XMM + 15 * 16..XMM + 15 * 16 + 16].copy_from_slice(lhs_bytes);
+            let rhs = if op.memory { MEM } else { XMM + 16 };
+            bytes[rhs..rhs + 16].copy_from_slice(rhs_bytes);
+        }
+        Input::Pmaddubsw => {}
         Input::Fp {
             format,
             unary,
@@ -1369,7 +1415,7 @@ fn corpus(ops: &[Op]) -> Vec<u8> {
             Input::Scas { .. } => 40,
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. } | Input::Bswap16
-            | Input::PackedCount(_) | Input::Pack(_) | Input::String { .. } | Input::Segment { .. }
+            | Input::PackedCount(_) | Input::Pack(_) | Input::Pclmul | Input::Pmaddubsw | Input::String { .. } | Input::Segment { .. }
             | Input::StackFlags { .. } | Input::Cmpxchg16b | Input::BmiIndex => 24,
         };
         for n in 0..samples {
@@ -1690,7 +1736,7 @@ impl Model {
             Input::Bswap16 => rax_mask = !0xffff,
             Input::Random | Input::Cl(_) | Input::Divide { .. } | Input::BitTest(_)
             | Input::Scan(_) | Input::Cmpxchg | Input::DoubleShift { .. }
-            | Input::PackedCount(_) | Input::Pack(_) | Input::Fp { .. } | Input::FpConvert(_)
+            | Input::PackedCount(_) | Input::Pack(_) | Input::Pclmul | Input::Pmaddubsw | Input::Fp { .. } | Input::FpConvert(_)
             | Input::FpFromInt | Input::PackedConvert { .. } | Input::PackedFp { .. }
             | Input::String { .. } | Input::Scas { .. } | Input::Segment { .. }
             | Input::StackFlags { .. } | Input::Cmpxchg16b | Input::BmiIndex => {}
@@ -1877,6 +1923,16 @@ fn native_differential() -> Result<(), String> {
         let mut input = [0; 8 + STATE];
         put(&mut input, 8 + 15 * 8, SANDBOX);
         check_fault(&scratch.0, op(m, operands, 0), &input, 11, arch_x86::GP)?;
+    }
+    if std::is_x86_feature_detected!("ssse3") {
+        let mut input = [0; 8 + STATE];
+        put(&mut input, 8 + 15 * 8, SANDBOX);
+        check_fault(&scratch.0, op_fam("ssse3", "pmaddubsw", "xmm15, xmmword ptr [r15+1]", 0), &input, 11, arch_x86::GP)?;
+    }
+    if std::is_x86_feature_detected!("pclmulqdq") {
+        let mut input = [0; 8 + STATE];
+        put(&mut input, 8 + 15 * 8, SANDBOX);
+        check_fault(&scratch.0, op_fam("pclmulqdq", "pclmulqdq", "xmm15, xmmword ptr [r15+1], 0", 0), &input, 11, arch_x86::GP)?;
     }
     if std::is_x86_feature_detected!("cmpxchg16b") {
         let mut input = [0; 8 + STATE];
