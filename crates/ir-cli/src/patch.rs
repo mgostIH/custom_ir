@@ -274,6 +274,7 @@ fn patched_calls(
     }
     // PE can extend any chained fragment, not just the primary range.
     let pdata = matches!(image.bytes(), ImageBytes::Pe(pe) if pe.owner_of(entry).is_some());
+    let mut scope_mismatch = false;
     let mxcsr = assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
     let mut blocker = None;
     // A project may have excluded bytes from folding. Discover with no
@@ -295,7 +296,8 @@ fn patched_calls(
                     let unit = pe.decode_admitted(root, at, &ir_image::pe::analysis_lifter(mxcsr))?;
                     if pdata && let Some(u) = &unit
                         && pe.range_of(at).is_none_or(|(_, end, _)| u.len as u64 > end - at.pc) {
-                        blocker.get_or_insert("patched_decode_scope_mismatch");
+                        scope_mismatch = true;
+                        return Ok(None);
                     }
                     Ok(unit)
                 }
@@ -332,6 +334,8 @@ fn patched_calls(
             ..discover::Tails::REFUSED
         },
     );
+    // Scope admission precedes any semantic blocker observed in the body.
+    if scope_mismatch { return Err("patched_decode_scope_mismatch"); }
     if let Some(reason) = blocker { return Err(reason); }
     let discovery = discovery.map_err(|_| "patched_decode_failure")?;
     for diagnostic in &discovery.graph.diagnostics {

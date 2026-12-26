@@ -318,9 +318,9 @@ fn patched_pdata_cannot_certify_instructions_past_the_exported_fragment() {
     fs::write(&image, bytes).expect("PE");
     cli_output(&["inspect", "--pe", path_text(&image), "--index-all", "--index-out", path_text(&index)]);
     let mut mcp = McpClient::start(&["--pe", path_text(&image), "--index", path_text(&index)]);
-    // First branch into the extended padding, then make the first
-    // instruction itself cross the two-byte primary fragment's end.
-    for replacement in ["eb0190ebfe", "e9fbffffff"] {
+    // Branch into padding, cross the two-byte fragment with the first
+    // instruction, or cross it after PUSH RAX already flagged a store.
+    for replacement in ["eb0190ebfe", "e9fbffffff", "50eb00ebfe"] {
         let rev = mcp.tool_json("patch_apply_inline", json!({"edits":[{
             "addr":addr, "original_hex":original, "replacement_hex":replacement
         }]}));
