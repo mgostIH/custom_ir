@@ -1909,6 +1909,11 @@ fn nontrapping_symbolic_fp_marks_consistency_unevaluated() -> Result<(), String>
         params: vec![Bits::from_u64(Width::B3, 0)],
         ..Inputs::default()
     };
+    let single = engine.run(&seed, &mut RegHost::from_inputs(&seed), 16)?;
+    assert!(
+        single.consistency_unevaluated() > 0,
+        "single run must expose consistency_unevaluated > 0"
+    );
     let explored = engine.explore(
         seed,
         Limits {

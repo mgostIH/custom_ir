@@ -574,21 +574,26 @@ fn normalize_zero_idioms(unit: &mut arch_common::Lifted) -> Result<(), String> {
     Ok(())
 }
 
+struct LiftedOne {
+    resolved: ResolvedFunction,
+    call_resumes: BTreeMap<Address, Address>,
+    decoded_windows: Vec<(u64, usize)>,
+}
+
 fn lift_one(
     image: &Image,
     guest: &Guest<'_, '_>,
     entry: Address,
-    call_resume_by_pc: &mut BTreeMap<Address, Address>,
-    decoded_windows: &mut Vec<(u64, usize)>,
-) -> Result<ResolvedFunction, String> {
+) -> Result<LiftedOne, String> {
     // Lift raw machine IR without replay observers (`Op::Observe`), matching `eval`'s SMT path,
     // while canonicalizing per-instruction zeroing idioms (`xor reg, reg`) without a replay
     // contract so `GuestHost::read_reg` can fail closed on genuinely uninitialized registers.
-    // Record each call instruction's exact architectural fallthrough/resume PC and decoded
-    // window bytes before linking so `call; nop; mov` resumes at `nop` and delay-slot windows
-    // dropped during linking are still checked against writable memory.
+    // Collect call resume PCs and decoded instruction windows locally so failed optional
+    // callee lifts never pollute `decoded_windows` or `call_resume_by_pc`.
     let x86 = guest.x86();
-    eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
+    let mut call_resume_by_pc = BTreeMap::new();
+    let mut decoded_windows = Vec::new();
+    let resolved = eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
         if at.pc == RETURN_SENTINEL {
             return Ok(None);
         }
@@ -625,7 +630,12 @@ fn lift_one(
         }
         Ok(unit)
     })?
-    .ok_or_else(|| format!("no executable body at {:#x}", entry.pc))
+    .ok_or_else(|| format!("no executable body at {:#x}", entry.pc))?;
+    Ok(LiftedOne {
+        resolved,
+        call_resumes: call_resume_by_pc,
+        decoded_windows,
+    })
 }
 
 fn const_address(context: &Operand, target: &Operand) -> Option<Address> {
@@ -644,9 +654,11 @@ pub(super) fn lift_program(
     entry: Address,
     inline_depth: usize,
 ) -> Result<LiftedProgram, String> {
-    let mut call_resume_by_pc = BTreeMap::new();
-    let mut decoded_windows = Vec::new();
-    let root = lift_one(image, guest, entry, &mut call_resume_by_pc, &mut decoded_windows)?;
+    let LiftedOne {
+        resolved: root,
+        call_resumes: mut call_resume_by_pc,
+        mut decoded_windows,
+    } = lift_one(image, guest, entry)?;
     let mut callees = BTreeMap::new();
     let mut callee_provenance = BTreeMap::new();
     let mut call_returns = BTreeMap::new();
@@ -709,13 +721,14 @@ pub(super) fn lift_program(
             if callees.len() >= MAX_CALLEES {
                 return Err(format!("exceeded {MAX_CALLEES} lifted callees"));
             }
-            if let Ok(resolved) = lift_one(
-                image,
-                guest,
-                callee_addr,
-                &mut call_resume_by_pc,
-                &mut decoded_windows,
-            ) {
+            if let Ok(LiftedOne {
+                resolved,
+                call_resumes: callee_resumes,
+                decoded_windows: callee_windows,
+            }) = lift_one(image, guest, callee_addr)
+            {
+                call_resume_by_pc.extend(callee_resumes);
+                decoded_windows.extend(callee_windows);
                 callees.insert(callee_addr, resolved.function.as_ref().clone());
                 callee_provenance.insert(callee_addr, Arc::clone(&resolved.provenance));
                 queue.push_back(PendingLift {
@@ -1059,5 +1072,45 @@ mod tests {
                 .is_err()
         );
         assert_eq!(host.writable[1].bytes, vec![0xcd]);
+    }
+
+    #[test]
+    fn failed_optional_callee_lift_does_not_commit_decoded_windows() {
+        let mut buf = synthetic_call_nop_elf();
+        // Resize the single PT_LOAD segment and fill 0x401010.. with > MAX_BLOCKS (4096) nops
+        // so lifting callee 0x401010 decodes thousands of windows and then fails.
+        let new_size = 0x2200usize;
+        buf.resize(new_size, 0x90);
+        let ph = 64;
+        buf[ph + 32..ph + 40].copy_from_slice(&(new_size as u64).to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&(new_size as u64).to_le_bytes());
+        buf[0x1010] = 0x90;
+        let path = std::env::temp_dir().join(format!(
+            "custom_ir_failed_callee_{}_{}.elf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, buf).expect("write synthetic elf");
+        let mut opts = crate::concolic::ImageOptions::default();
+        let args = vec![path.to_str().expect("utf8 path").to_owned()];
+        let mut it = args.into_iter().peekable();
+        assert!(opts.take("--elf", &mut it).expect("take --elf"));
+        let image = opts.load().expect("load").expect("some image");
+        let guest = Guest::new(&image, None).expect("guest");
+        let entry = Address {
+            context: ContextId(0),
+            pc: 0x401000,
+        };
+        let program = lift_program(&image, &guest, entry, 1).expect("lift_program");
+        let _ = std::fs::remove_file(&path);
+        assert!(program.callees.is_empty(), "callee lift should have failed");
+        assert!(
+            program.decoded_windows.iter().all(|&(pc, _)| pc < 0x401010),
+            "failed optional callee leaked decoded windows: {:?}",
+            program.decoded_windows
+        );
     }
 }

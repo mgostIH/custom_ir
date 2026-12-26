@@ -338,6 +338,35 @@ impl Run {
         self.analysis.is_some()
     }
 
+    pub fn concretizations(&self) -> u64 {
+        self.concretizations
+    }
+
+    pub fn fp_non_trapping_pins(&self) -> u64 {
+        self.fp_non_trapping_pins
+    }
+
+    pub fn fp_trap_exit_pruned(&self) -> u64 {
+        self.fp_trap_exit_pruned
+    }
+
+    pub fn rom_table_restricted(&self) -> u64 {
+        self.rom_table_restricted
+    }
+
+    pub fn rom_address_class_restricted(&self) -> u64 {
+        self.rom_address_class_restricted
+    }
+
+    pub fn unimplemented_traps(&self) -> u64 {
+        self.unimplemented_traps
+    }
+
+    /// Consistency-check roots (e.g. `Kind::Fp`, arrays, UF) that could not be concretely folded.
+    pub fn consistency_unevaluated(&self) -> u64 {
+        self.consistency_unevaluated
+    }
+
     /// Find a witness for each feasible uncovered branch, and enumerate at most `indirect_limit`
     /// uncovered targets of this run's final indirect jump. This run's own coverage is excluded.
     pub fn alternatives(
