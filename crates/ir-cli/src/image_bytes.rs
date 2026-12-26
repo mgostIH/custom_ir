@@ -1,13 +1,23 @@
 //! Inspect only mapped bytes in an explicitly supplied guest image.
-use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 use ir_index::{GuestDataAddr, Header, display::ImagePreview};
-use ir_image::{AdmittedImage, AdmissionPolicy, ImageSource, PlacementRequest, SnapshotBinding, Span};
+use ir_image::{AdmittedImage, AdmissionPolicy, ImageSource, PlacementRequest, SnapshotBinding};
 
 use ir_workbench::workspace::Identity;
 
-pub(crate) const DEFAULT_LENGTH: usize = 64;
-pub(crate) const MAX_LENGTH: usize = 4096;
+pub(crate) use ir_sdk::inspect::{
+    DEFAULT_BYTE_LENGTH as DEFAULT_LENGTH,
+    MAX_BYTE_LENGTH as MAX_LENGTH,
+    SELECTOR_BYTES,
+    WordFormat,
+    WordsPreview,
+    parse_address,
+    printable,
+    report_mappings,
+    write_preview,
+    write_words_preview,
+};
 const IMAGE_CONFLICT: &str = "--pe, --elf, --real and --n64 are mutually exclusive";
 pub(super) const N64_PATH: &str = "use --n64 PATH to select an N64 ROM";
 pub(crate) const USAGE: &str = "\
@@ -35,59 +45,7 @@ Choose one IMAGE
 
 The loader may relocate bytes or supply synthetic import addresses. This is not live memory.";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum WordFormat {
-    U32,
-    U64,
-}
-
-impl WordFormat {
-    pub(crate) fn parse(text: &str) -> Result<Self, String> {
-        match text {
-            "u32" => Ok(Self::U32),
-            "u64" => Ok(Self::U64),
-            _ => Err(format!("invalid --words value {text:?}; use u32 for 4-byte words or u64 for 8-byte words")),
-        }
-    }
-
-    pub(crate) const fn size(self) -> usize {
-        match self {
-            Self::U32 => 4,
-            Self::U64 => 8,
-        }
-    }
-
-    pub(crate) const fn label(self, endian: ir_core::ast::Endian) -> &'static str {
-        match (self, endian) {
-            (Self::U32, ir_core::ast::Endian::Little) => "u32.le",
-            (Self::U32, ir_core::ast::Endian::Big) => "u32.be",
-            (Self::U64, ir_core::ast::Endian::Little) => "u64.le",
-            (Self::U64, ir_core::ast::Endian::Big) => "u64.be",
-        }
-    }
-}
-
-#[derive(serde::Serialize)]
-pub(crate) struct DecodedWord {
-    pub(crate) address: u64,
-    pub(crate) hex: String,
-    pub(crate) raw_hex: String,
-}
-
-#[derive(serde::Serialize)]
-pub(crate) struct WordsPreview {
-    #[serde(flatten)]
-    pub(crate) preview: ImagePreview,
-    pub(crate) source: &'static str,
-    pub(crate) pointer_bytes: usize,
-    pub(crate) word_format: &'static str,
-    pub(crate) qualification: &'static str,
-    pub(crate) words: Vec<DecodedWord>,
-    pub(crate) trailing_bytes: usize,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub(crate) trailing_hex: String,
-}
+// WordFormat, DecodedWord, and WordsPreview are re-exported from `ir_sdk::inspect`.
 
 #[derive(Clone, Copy)]
 enum Kind { Pe, Elf, Real, Checkout, N64 }
@@ -287,11 +245,7 @@ impl std::ops::Deref for Image {
     fn deref(&self) -> &AdmittedImage { &self.admitted }
 }
 
-pub(crate) fn report_mappings(image: &AdmittedImage) -> Vec<ir_report::dossier::ImageMapping> {
-    image.mapping().file_mappings().iter().map(|m| ir_report::dossier::ImageMapping {
-        guest: m.guest, file_offset: m.file_offset, len: m.len,
-    }).collect()
-}
+// `report_mappings` is re-exported from `ir_sdk::inspect`.
 
 impl Image {
     pub(crate) fn admit(path: &Path, source: ImageSource<'_>, base: Option<u64>) -> Result<Self, String> {
@@ -317,114 +271,26 @@ impl Image {
     }
 
     pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {
-        check_length(length)?;
-        let address = address.get();
-        let (address, span) = self.locate(address).ok_or_else(|| format!("address {address:#x} is not mapped in the guest image; check the load base and use a guest address, not a file offset"))?;
-        if length > span.bytes.len() {
-            return Err(format!("range at {address:#x} of {length} bytes crosses section {:?} ending at {:#x}; read at most {} bytes from this address", span.name, span.end, span.bytes.len()));
-        }
-        Ok(self.preview(address, span, length))
+        ir_sdk::inspect::read_bytes(&self.admitted, address, length).map_err(|e| e.to_string())
     }
 
     pub(crate) fn read_words(&self, address: GuestDataAddr, length: usize, format: WordFormat) -> Result<WordsPreview, String> {
-        check_length(length)?;
-        let addr = address.get();
-        let (addr, span) = self.locate(addr).ok_or_else(|| format!("address {addr:#x} is not mapped in the guest image; check the load base and use a guest address, not a file offset"))?;
-        if length > span.bytes.len() {
-            return Err(format!("range at {addr:#x} of {length} bytes crosses section {:?} ending at {:#x}; read at most {} bytes from this address", span.name, span.end, span.bytes.len()));
-        }
-        let bytes = &span.bytes[..length];
-        let preview = self.preview(addr, span, length);
-        let endian = self.target().profile().endian();
-        let word_bytes = format.size();
-        let full = bytes.len() / word_bytes;
-        let mut words = Vec::with_capacity(full);
-        for i in 0..full {
-            let start = i * word_bytes;
-            let chunk = &bytes[start..start + word_bytes];
-            let value = match (format, endian) {
-                (WordFormat::U32, ir_core::ast::Endian::Little) => u64::from(u32::from_le_bytes(chunk.try_into().expect("4 bytes"))),
-                (WordFormat::U32, ir_core::ast::Endian::Big) => u64::from(u32::from_be_bytes(chunk.try_into().expect("4 bytes"))),
-                (WordFormat::U64, ir_core::ast::Endian::Little) => u64::from_le_bytes(chunk.try_into().expect("8 bytes")),
-                (WordFormat::U64, ir_core::ast::Endian::Big) => u64::from_be_bytes(chunk.try_into().expect("8 bytes")),
-            };
-            let hex = if format == WordFormat::U64 { format!("{value:#018x}") } else { format!("{value:#010x}") };
-            words.push(DecodedWord {
-                address: addr.wrapping_add(start as u64),
-                hex,
-                raw_hex: ir_eval::bytes::encode_hex(chunk),
-            });
-        }
-        let tail = &bytes[full * word_bytes..];
-        Ok(WordsPreview {
-            preview,
-            source: "initial-image",
-            pointer_bytes: usize::from(self.target().profile().stored_pointer_bytes()),
-            word_format: format.label(endian),
-            qualification: "numeric values decoded in target endianness; not proved pointers",
-            words,
-            trailing_bytes: tail.len(),
-            trailing_hex: ir_eval::bytes::encode_hex(tail),
-        })
-    }
-
-    pub(crate) fn preview_at(&self, address: GuestDataAddr, length: usize) -> Option<ImagePreview> {
-        let (address, span) = self.locate(address.get())?;
-        let max_len = length.min(span.bytes.len()).min(MAX_LENGTH);
-        let length = self.admitted.concrete_prefix(address, max_len)?;
-        if length == 0 { return None; }
-        Some(self.preview(address, span, length))
+        ir_sdk::inspect::read_words(&self.admitted, address, length, format).map_err(|e| e.to_string())
     }
 
     /// Exact-address preview for archive queries: never re-resolves a raw
     /// coordinate to a different guest address.
     pub(crate) fn exact_preview(&self, at: u64, length: usize) -> Option<ImagePreview> {
-        let address = self.data_address(at).ok().filter(|address| address.get() == at)?;
-        self.preview_at(address, length)
-    }
-
-    fn preview(&self, address: u64, span: Span<'_>, length: usize) -> ImagePreview {
-        let immutable = self.immutable_bytes(address, length);
-        let bytes = &span.bytes[..length];
-        let hex = ir_eval::bytes::encode_hex(bytes);
-        let policy = ir_eval::bytes::DecodePolicy {
-            min_chars: 0,
-            max_bytes: length,
-            terminator: ir_eval::bytes::TerminatorPolicy::BoundedPrefix,
-            allow_whitespace_controls: false,
-            reject_format_chars: true,
-        };
-        let utf8 = ir_eval::bytes::decode_text(bytes, ir_eval::bytes::TextEncoding::Utf8, policy)
-            .map(|d| d.text).unwrap_or_default();
-        let utf16le = ir_eval::bytes::decode_text(bytes, ir_eval::bytes::TextEncoding::Utf16Le, policy)
-            .map(|d| d.text).unwrap_or_default();
-        let section = span.name.chars().map(|ch| if printable(ch) { ch } else { '\u{fffd}' }).collect();
-        ImagePreview { address, length, section, section_start: span.start, section_end: span.end, immutable, hex, utf8, utf16le }
+        ir_sdk::inspect::exact_preview(&self.admitted, at, length)
     }
 }
-
-pub(crate) const SELECTOR_BYTES: usize = 1024;
 
 pub(crate) fn validate_selector(target: &str) -> Result<(), String> {
-    if target.trim().is_empty() || target.len() > SELECTOR_BYTES || !target.chars().all(printable) {
-        return Err(format!("expected a printable nonempty selector up to {SELECTOR_BYTES} bytes"));
-    }
-    Ok(())
-}
-
-pub(crate) fn printable(ch: char) -> bool {
-    ir_eval::bytes::is_safe_printable(ch)
-}
-
-pub(crate) fn parse_address(text: &str) -> Option<u64> {
-    let digits = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    u64::from_str_radix(digits, 16).ok()
+    ir_sdk::inspect::validate_selector(target).map_err(|e| e.to_string())
 }
 
 pub(crate) fn check_length(length: usize) -> Result<(), String> {
-    if !(1..=MAX_LENGTH).contains(&length) { return Err(format!("length must be in 1..={MAX_LENGTH} bytes; requested {length}")); }
-    Ok(())
+    ir_sdk::inspect::check_byte_length(length).map_err(|e| e.to_string())
 }
 
 pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
@@ -441,7 +307,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
         match (flag.as_str(), value(&flag, &mut args)?) {
             ("--address", text) if address.is_none() => address = Some(parse_address(&text).ok_or("--address expects a hexadecimal guest address")?),
             ("--length", text) if length.is_none() => length = Some(text.parse().map_err(|_| "--length expects a decimal byte count")?),
-            ("--words", text) if words.is_none() => words = Some(WordFormat::parse(&text)?),
+            ("--words", text) if words.is_none() => words = Some(WordFormat::parse(&text).map_err(|e| e.to_string())?),
             ("--patch", path) if patch.is_none() => patch = Some(PathBuf::from(path)),
             ("--format", format) if json.is_none() => json = Some(match format.as_str() {
                 "text" => false, "json" => true, _ => return Err("--format expects text or json".into()),
@@ -483,32 +349,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
     out.write_all(&buf).map_err(|e| e.to_string())
 }
 
-pub(crate) fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {
-    if json { serde_json::to_writer(&mut *out, preview)?; writeln!(out) } else { writeln!(out, "{preview}") }
-}
-
-pub(crate) fn write_words_preview(out: &mut impl Write, preview: &WordsPreview, json: bool) -> io::Result<()> {
-    if json {
-        ir_index::display::write_address_json(&mut *out, preview)?;
-        return writeln!(out);
-    }
-    writeln!(out, "{}", preview.preview)?;
-    writeln!(
-        out,
-        "words: {} ({}; {}; pointer_bytes={}; numeric values, not proved pointers)",
-        preview.word_format,
-        preview.source,
-        if preview.preview.immutable { "immutable bytes" } else { "initial mapped bytes (not proved immutable)" },
-        preview.pointer_bytes
-    )?;
-    for word in &preview.words {
-        writeln!(out, "{:#x}  {}  {}  [raw: {}]", word.address, preview.word_format, word.hex, word.raw_hex)?;
-    }
-    if preview.trailing_bytes != 0 {
-        writeln!(out, "trailing partial word: {} byte(s) [raw: {}]", preview.trailing_bytes, preview.trailing_hex)?;
-    }
-    Ok(())
-}
+// `write_preview`, `write_words_preview`, and `report_mappings` are re-exported from `ir_sdk::inspect`.
 
 #[cfg(test)]
 mod words_tests {

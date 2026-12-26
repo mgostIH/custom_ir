@@ -22,6 +22,9 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod index;
+pub mod inspect;
+pub mod patch;
 pub mod prelude;
 pub mod program;
 pub mod target;
@@ -29,6 +32,20 @@ pub mod view;
 pub mod workspace;
 
 pub use error::{Result, SdkError};
+pub use index::{
+    CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
+    VerifiedBootRanges,
+};
+pub use inspect::{
+    ByteSlice, CfgBlockSummary, CfgSummary, DecodedWord, DisasmInst, DisasmListing,
+    DisasmRequest, EncodingChoice, IrListing, LiftedFunction, LiteralHit, PointerMatch,
+    PseudoListing, ScopeChoice, SearchMode, SearchReport, SearchRequest, SliceDirection,
+    SliceReport, SpecializeReport, WordFormat, WordsPreview,
+};
+pub use patch::{
+    AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
+    WidenedPatchImpact, WideningReasons,
+};
 pub use program::{Base, Code, CodeState, Patched, Program, Revision};
 pub use target::{Elf64, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target};
 pub use view::{FuncRef, LiftDiscipline};

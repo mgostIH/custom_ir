@@ -34,64 +34,20 @@ impl Kind {
 }
 
 pub(crate) fn elf_symbol(image: &elf::Executable, wanted: &str) -> Result<Address, String> {
-    find_symbol(wanted, elf_symbols(image))
+    ir_sdk::inspect::elf_symbol(image, wanted).map_err(|e| e.to_string())
 }
 
 pub(crate) fn pe_symbol(image: &pe::Executable, wanted: &str) -> Result<Address, String> {
-    find_symbol(wanted, pe_symbols(image))
+    ir_sdk::inspect::pe_symbol(image, wanted).map_err(|e| e.to_string())
 }
 
-pub(crate) fn elf_symbols(image: &elf::Executable) -> impl Iterator<Item = (&str, Address)> {
-    image.functions.iter().map(|(&at, (name, _))| (name.as_str(), at))
-        .chain(image.function_aliases.iter().map(|(name, at)| (name.as_str(), *at)))
-}
+pub(crate) use ir_sdk::inspect::{elf_start, elf_symbols, pe_symbols, symbol_matches};
+pub(crate) use ir_workbench::claim::receipts::elf_decode;
 
 fn pe_entry(image: &pe::Executable, export: &pe::Export) -> Option<Address> {
     let pe::ExportTarget::Address(pc) = export.target else { return None };
     let entry = Address { context: LONG, pc };
     image.functions.contains_key(&entry).then_some(entry)
-}
-
-pub(crate) fn pe_symbols(image: &pe::Executable) -> impl Iterator<Item = (&str, Address)> {
-    image.exports.iter().filter_map(|export| Some((export.name.as_deref()?, pe_entry(image, export)?)))
-}
-
-/// An exact name, else whole trailing C++ scope components (`Class::method`
-/// against mangled names), else a substring. Several functions at one tier are
-/// ambiguous and listed.
-pub(crate) fn symbol_matches<'a>(wanted: &str, coordinate: Option<ir_index::overlay::PcSelector>,
-    symbols: impl Iterator<Item = (&'a str, Address)>,
-) -> BTreeMap<Address, BTreeSet<&'a str>> {
-    let scoped = ir_index::symbol::query_path(wanted);
-    let mut best = 3;
-    let mut found = BTreeMap::<Address, BTreeSet<&str>>::new();
-    for (name, at) in symbols {
-        let tier = if name == wanted {
-            0
-        } else if scoped.as_ref().is_some_and(|path| ir_index::symbol::matches(name, path)) {
-            1
-        } else if coordinate.is_none() && name.contains(wanted) {
-            2
-        } else { continue };
-        if tier < best { best = tier; found.clear(); }
-        if tier == best { found.entry(at).or_default().insert(name); }
-    }
-    if let Some(pc) = coordinate {
-        found.retain(|at, _| at.pc == pc.pc && pc.context.is_none_or(|context| context == at.context.0));
-    }
-    found
-}
-
-fn find_symbol<'a>(wanted: &str, symbols: impl Iterator<Item = (&'a str, Address)>) -> Result<Address, String> {
-    let found = symbol_matches(wanted, None, symbols);
-    if found.len() > 1 {
-        let candidates: Vec<_> = found.iter().take(12)
-            .map(|(at, names)| format!("{} at {:#x}", names.iter().copied().collect::<Vec<_>>().join(" / "), at.pc)).collect();
-        let more = found.len().saturating_sub(candidates.len());
-        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
-        return Err(format!("multiple function symbols match {wanted:?}: {}{more}; give the exact name or select a listed guest address", candidates.join(", ")));
-    }
-    found.into_keys().next().ok_or_else(|| format!("no function symbol named or containing {wanted:?}; check the ELF function or PE code export name, or select a loaded guest address"))
 }
 
 fn select(options: &Options, symbol: impl Fn(&str) -> Result<Address, String>, code_end: impl Fn(u64) -> Option<u64>) -> Result<Vec<Address>, String> {
@@ -114,18 +70,8 @@ pub(crate) fn code_entry(entry: ir_index::GuestCodePc, code_end: impl Fn(u64) ->
     Ok(entry.address())
 }
 
-pub(crate) fn elf_start(image: &elf::Executable, at: Address) -> bool {
-    image.code_end(at.pc).is_some() && (image.functions.contains_key(&at) || at == image.entry
-        || (at.context == LONG && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc))))
-}
-
-pub(crate) use ir_workbench::claim::receipts::elf_decode;
-
-pub(crate) fn admitted_elf_decode(
-    image: &elf::Executable, root: Address, at: Address, lifter: &dyn Lifter,
-) -> Result<Option<Lifted>, String> {
-    admitted_decode(|len| image.overlaps_unverified_bytes(at.pc, len), || elf_decode(image, root, at, lifter))
-}
+pub(crate) use ir_sdk::inspect::admitted_elf_decode;
+pub(super) use ir_sdk::inspect::admitted_decode;
 
 // Scoped listings reproduce the index's function windows. Unscoped
 // listings retain their usual extent policy but must guard the same bytes.
@@ -141,12 +87,6 @@ pub(super) fn elf_listing_decoder<'a>(image: &'a elf::Executable, lifter: &'a dy
 }
 
 // Specialization replays machine instructions, not analysis-only thunk redirects.
-pub(super) fn admitted_decode(
-    overlaps: impl Fn(usize) -> bool, decode: impl FnOnce() -> Result<Option<Lifted>, String>,
-) -> Result<Option<Lifted>, String> {
-    ir_image::guard_instruction(overlaps, decode,
-        |_| Err("instruction overlaps unverified loader bytes".into()))
-}
 
 pub(super) fn specialization_origin(kind: Kind, base: u64, mxcsr: bool) -> String {
     format!("x86-64 {} at base {base:#x}: eval immutable mappings only; no synthetic import bytes or thunk redirects; assumes 48-bit canonical dynamic data spans and near control targets{}",

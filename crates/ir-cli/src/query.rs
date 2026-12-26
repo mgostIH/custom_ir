@@ -104,12 +104,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
         }
         let mut session = open(&source, cache.as_deref())?;
         let index = session.report_snapshot()?;
-        let mut rows: Vec<_> = index
-            .functions
-            .iter()
-            .filter(|f| f.local().unmodeled_here)
-            .collect();
-        rows.sort_unstable_by_key(|f| (f.entry.1, f.entry.0));
+        let rows = ir_sdk::index::unmodeled_functions(index);
         if json {
             let items: Vec<_> = rows
                 .iter()
@@ -189,7 +184,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, out: &mut impl Wri
             || overlay.path.is_some() || overlay.allow_mismatch || project.is_some() {
             return Err("--write-query-cache creates a cache only; run custom-ir query INDEX --write-query-cache OUTPUT with a new output path and no other options".into());
         }
-        return WorkspaceSession::write_query_cache(source, output);
+        return ir_sdk::index::write_query_cache(source, output).map_err(|e| e.to_string());
     }
     enum ParsedLine {
         Query(Box<IndexOptions>, bool),
@@ -348,13 +343,13 @@ fn parse_literals_flags(flags: Vec<String>) -> Result<(crate::search_image::Sear
             }
             "--encoding" => {
                 let v = iter.next().ok_or("--encoding requires all, utf8, utf16le, or utf16be")?;
-                if encoding.replace(crate::search_image::EncodingChoice::parse(&v)?).is_some() {
+                if encoding.replace(crate::search_image::EncodingChoice::parse(&v).map_err(|e| e.to_string())?).is_some() {
                     return Err("repeated --encoding".into());
                 }
             }
             "--scope" => {
                 let v = iter.next().ok_or("--scope requires readonly or initial")?;
-                if scope.replace(crate::search_image::ScopeChoice::parse(&v)?).is_some() {
+                if scope.replace(crate::search_image::ScopeChoice::parse(&v).map_err(|e| e.to_string())?).is_some() {
                     return Err("repeated --scope".into());
                 }
             }
@@ -426,10 +421,8 @@ pub(super) fn inspect_index(options: &IndexOptions, overlay: &OverlayOptions, tr
 }
 
 pub(super) fn open(source: &str, cache: Option<&str>) -> Result<WorkspaceSession, String> {
-    match cache {
-        Some(cache) => WorkspaceSession::open_with_cache(source, cache),
-        None => WorkspaceSession::open(source),
-    }
+    ir_sdk::index::open_index_optional_cache(source, cache.map(std::path::Path::new))
+        .map_err(|e| e.to_string())
 }
 
 fn session_query(options: IndexOptions, session: &mut ir_workbench::workspace::PinnedIndex<'_>, image: Option<&Image>,
