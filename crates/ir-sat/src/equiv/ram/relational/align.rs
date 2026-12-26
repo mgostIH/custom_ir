@@ -187,19 +187,23 @@ pub(super) fn align_entries<'a>(
     Ok(out)
 }
 
+pub(super) fn is_solver_limit(reason: &str) -> bool {
+    reason.contains("gate limit")
+        || reason.contains("tick limit")
+        || reason.contains("term limit")
+        || reason.contains("refinement limit")
+        || reason.contains("internal error")
+}
+
 pub(super) fn hard_induction_error(reason: &str) -> bool {
-    reason.contains("retained ROM")
+    is_solver_limit(reason)
+        || reason.contains("retained ROM")
         || reason.contains("byte-store term budget")
         || reason.contains("solver term budget")
         || reason.contains("segment work budget")
         || reason.contains("table work budget")
         || reason.contains("term or host snapshot budget")
         || reason.contains("stack disjointness")
-        || reason.contains("gate limit")
-        || reason.contains("tick limit")
-        || reason.contains("term limit")
-        || reason.contains("refinement limit")
-        || reason.contains("internal error")
         || reason.contains("empty paired step domain")
         || reason.contains("empty stack domain")
         || reason.contains("no joint canonical execution")

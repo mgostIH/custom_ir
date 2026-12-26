@@ -8,7 +8,7 @@ use crate::compare::{Contract, Divergence, Observe, Proof, Verdict, first_differ
 mod align;
 mod predicates;
 
-use align::{ScheduleCtx, align_entries, hard_induction_error, merge_summary};
+use align::{ScheduleCtx, align_entries, hard_induction_error, is_solver_limit, merge_summary};
 use predicates::{Pred, apply_subst, candidates, find_root, union_cut};
 
 pub(crate) fn header(f: &Function) -> Result<Option<usize>, ()> {
@@ -249,39 +249,78 @@ struct StepCache {
     post: Option<[State; 2]>,
 }
 
+struct AlignFailure {
+    reason: String,
+    /// Lets fallback-local uncoupled step-construction errors fall through to
+    /// phased schedules while keeping the original diagnostic string intact.
+    allow_phased: bool,
+}
+
+impl AlignFailure {
+    fn from_reason(reason: String) -> Self {
+        Self { reason, allow_phased: false }
+    }
+
+    fn phased_eligible(reason: String) -> Self {
+        Self { reason, allow_phased: true }
+    }
+}
+
+struct ScheduleFailure {
+    reason: String,
+    used_ticks: u64,
+    used_gates: u64,
+    allow_phased: bool,
+}
+
 fn induct_schedule(
     fs: [&Function; 2],
     headers: [usize; 2],
     strides: [usize; 2],
     c: &Contract,
     limits: RamLimits,
-) -> Result<Proof, (String, u64, u64)> {
-    let mut e = engine(fs, c, limits).map_err(|why| (why, 0, 0))?;
-    let charge = |e: &Engine<'_>, why: String| {
+) -> Result<Proof, ScheduleFailure> {
+    let mut e = engine(fs, c, limits).map_err(|reason| ScheduleFailure {
+        reason,
+        used_ticks: 0,
+        used_gates: 0,
+        allow_phased: false,
+    })?;
+    let charge = |e: &Engine<'_>, err: AlignFailure| {
         // Match `sat-smt`'s per-query tick unit (`cdcl_ticks + 4 * gates`).
         let stats = e.s.stats();
         let used_ticks = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
-        (why, used_ticks, stats.gates)
+        ScheduleFailure {
+            reason: err.reason,
+            used_ticks,
+            used_gates: stats.gates,
+            allow_phased: err.allow_phased,
+        }
     };
     let cuts = [(headers[0], 1), (headers[1], 1)];
-    let entry = e.pair(fs, c, limits, Some(cuts), [None, None]).map_err(|why| charge(&e, why))?;
+    let entry = e.pair(fs, c, limits, Some(cuts), [None, None])
+        .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
     let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits };
-    let alignments = align_entries(&mut e, &ctx, entry).map_err(|why| charge(&e, why))?;
+    let alignments = align_entries(&mut e, &ctx, entry)
+        .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
     let mut last_err = None;
     for (base_domain, aligned) in alignments {
         e.domain = base_domain;
         e.responses.reset_cut();
         match induct_aligned(&mut e, &ctx, base_domain, aligned) {
             Ok(proof) => return Ok(proof),
-            Err(why) => {
-                if hard_induction_error(&why) {
-                    return Err(charge(&e, why));
+            Err(err) => {
+                if hard_induction_error(&err.reason) && !err.allow_phased {
+                    return Err(charge(&e, err));
                 }
-                last_err = Some(why);
+                last_err = Some(err);
             }
         }
     }
-    Err(charge(&e, last_err.unwrap_or_else(|| "entry segments did not align".into())))
+    Err(charge(
+        &e,
+        last_err.unwrap_or_else(|| AlignFailure::from_reason("entry segments did not align".into())),
+    ))
 }
 
 fn induct_aligned<'a>(
@@ -289,21 +328,21 @@ fn induct_aligned<'a>(
     ctx: &ScheduleCtx<'a>,
     base_domain: Term,
     aligned: [Summary; 2],
-) -> Result<Proof, String> {
+) -> Result<Proof, AlignFailure> {
     let ScheduleCtx { fs, headers, strides, contract: c, limits } = *ctx;
     let sample = match aligned.each_ref().map(|x| x.cut.as_ref()) {
         [Some(a), Some(b)] => {
             let cut_both = e.s.and2(a.path, b.path);
-            solve(&mut e.s, &[base_domain, cut_both])?
+            solve(&mut e.s, &[base_domain, cut_both]).map_err(AlignFailure::from_reason)?
         }
         _ => None,
     };
     let Some(sample) = sample else {
-        e.require_domain(&[aligned[0].covered, aligned[1].covered])?;
+        e.require_domain(&[aligned[0].covered, aligned[1].covered]).map_err(AlignFailure::from_reason)?;
         return Ok(Proof::Complete);
     };
     let [Some(a), Some(b)] = aligned.each_ref().map(|x| x.cut.as_ref()) else {
-        return Err("missing paired cut".into());
+        return Err(AlignFailure::from_reason("missing paired cut".into()));
     };
     let entry_domain = e.s.and2(base_domain, a.path);
     let entry_domain = e.s.and2(entry_domain, b.path);
@@ -317,7 +356,7 @@ fn induct_aligned<'a>(
         true
     } else if hide.is_some() || strides != [1, 1] {
         let diff = visible_difference(&mut e.s, a.memory, b.memory, hide, "entry_ram");
-        solve(&mut e.s, &[entry_domain, diff])?.is_none()
+        solve(&mut e.s, &[entry_domain, diff]).map_err(AlignFailure::from_reason)?.is_none()
     } else {
         false
     };
@@ -326,7 +365,7 @@ fn induct_aligned<'a>(
         let shared = s.declare_array("cut_memory", 64, 8);
         let mut right = shared;
         if let Some((lo, size, _)) = hide {
-            reserve_byte_stores(s, size)?;
+            reserve_byte_stores(s, size).map_err(AlignFailure::from_reason)?;
             for i in 0..size {
                 let offset = s.bv_u64(i, 64);
                 let address = s.bvadd(lo, offset);
@@ -350,7 +389,7 @@ fn induct_aligned<'a>(
             .collect();
         debug_assert_eq!(base_fails.len(), facts.len());
         let any_fail = e.s.or(&base_fails.iter().map(|&(_, t)| t).collect::<Vec<_>>());
-        let Some(model) = solve(&mut e.s, &[entry_domain, any_fail])? else {
+        let Some(model) = solve(&mut e.s, &[entry_domain, any_fail]).map_err(AlignFailure::from_reason)? else {
             base_proved = true;
             break;
         };
@@ -363,11 +402,11 @@ fn induct_aligned<'a>(
             keep
         });
         if facts.len() == before {
-            return Err("entry candidate refinement stalled".into());
+            return Err(AlignFailure::from_reason("entry candidate refinement stalled".into()));
         }
     }
     if !base_proved {
-        return Err("entry candidate refinement budget exhausted".into());
+        return Err(AlignFailure::from_reason("entry candidate refinement budget exhausted".into()));
     }
 
     let pre = [fresh(&mut e.s, a, 0, memory[0]), fresh(&mut e.s, b, 1, memory[1])];
@@ -419,13 +458,13 @@ fn induct_aligned<'a>(
                 residual.clone_from(&facts);
                 subst.clear();
             } else {
-                return Err("induction coupling budget exhausted".into());
+                return Err(AlignFailure::from_reason("induction coupling budget exhausted".into()));
             }
         }
         if uncoupled {
             uncoupled_iters += 1;
             if uncoupled_iters > 32 {
-                return Err("induction refinement budget exhausted".into());
+                return Err(AlignFailure::from_reason("induction refinement budget exhausted".into()));
             }
         }
         if prev_subst.as_ref() != Some(&subst) {
@@ -437,7 +476,13 @@ fn induct_aligned<'a>(
             // dropped equalities cannot constrain a wider later step domain.
             e.domain = base_domain;
             e.responses.reset_cut();
-            let mut step = e.pair(fs, c, limits, Some(step_cuts), pre_coupled.clone().map(Some))?;
+            let mut step = match e.pair(fs, c, limits, Some(step_cuts), pre_coupled.clone().map(Some)) {
+                Ok(step) => step,
+                Err(why) if uncoupled && !is_solver_limit(&why) => {
+                    return Err(AlignFailure::phased_eligible(why));
+                }
+                Err(why) => return Err(AlignFailure::from_reason(why)),
+            };
             if strides != [1, 1] {
                 let two = if strides[0] == 2 { 0 } else { 1 };
                 let one = 1 - two;
@@ -446,7 +491,8 @@ fn induct_aligned<'a>(
                 {
                     let adv_path = e.s.and2(base_cut.path, step[one].covered);
                     if !is_false(&e.s, adv_path)
-                        && solve(&mut e.s, &[e.domain, a.path, b.path, adv_path])?.is_some()
+                        && solve(&mut e.s, &[e.domain, a.path, b.path, adv_path])
+                            .map_err(AlignFailure::from_reason)?.is_some()
                     {
                         // A bottom-tested 1-step loop exits on the last 0..=1 iterations
                         // while the top-tested 2-step side stops at its header; finish
@@ -460,8 +506,9 @@ fn induct_aligned<'a>(
                         });
                         let mut adv = base_cut;
                         adv.path = adv_path;
-                        let stepped = e.run_one(fs[two], c, limits, Some((headers[two], 2)), Some(adv), two)?;
-                        merge_summary(&mut e.s, &mut step[two], stepped)?;
+                        let stepped = e.run_one(fs[two], c, limits, Some((headers[two], 2)), Some(adv), two)
+                            .map_err(AlignFailure::from_reason)?;
+                        merge_summary(&mut e.s, &mut step[two], stepped).map_err(AlignFailure::from_reason)?;
                     }
                 }
             }
@@ -528,16 +575,18 @@ fn induct_aligned<'a>(
             Vec::new()
         };
         let fails = e.s.or(&fail_terms.iter().map(|&(_, t)| t).collect::<Vec<_>>());
-        let Some(model) = solve(&mut e.s, &[*step_domain, hypothesis, *again, fails])? else {
+        let Some(model) = solve(&mut e.s, &[*step_domain, hypothesis, *again, fails])
+            .map_err(AlignFailure::from_reason)?
+        else {
             // The entry segment may satisfy its premises while the single abstract step
             // (or the retained cut invariant together with it) admits no execution.
             // Note: lockstep and phased lockstep induction verify single-step
             // satisfiability only, not termination or multi-iteration canonical-trace
             // existence from entry.
-            if solve(&mut e.s, &[*step_domain, hypothesis])?.is_none() {
-                return Err("contract: empty paired step domain".into());
+            if solve(&mut e.s, &[*step_domain, hypothesis]).map_err(AlignFailure::from_reason)?.is_none() {
+                return Err(AlignFailure::from_reason("contract: empty paired step domain".into()));
             }
-            if solve(&mut e.s, &[*step_domain, hypothesis, *bad])?.is_none() {
+            if solve(&mut e.s, &[*step_domain, hypothesis, *bad]).map_err(AlignFailure::from_reason)?.is_none() {
                 let proof = if strides == [1, 1] {
                     Proof::Lockstep { headers, equalities: facts.len() }
                 } else {
@@ -545,7 +594,7 @@ fn induct_aligned<'a>(
                 };
                 return Ok(proof);
             }
-            return Err("paired cut, memory or exit relation not inductive".into());
+            return Err(AlignFailure::from_reason("paired cut, memory or exit relation not inductive".into()));
         };
         let before = facts.len();
         let fail_map: HashMap<usize, Term> = fail_terms.into_iter().collect();
@@ -556,10 +605,10 @@ fn induct_aligned<'a>(
             keep
         });
         if facts.len() == before {
-            return Err("induction refinement stalled".into());
+            return Err(AlignFailure::from_reason("induction refinement stalled".into()));
         }
     }
-    Err("induction refinement budget exhausted".into())
+    Err(AlignFailure::from_reason("induction refinement budget exhausted".into()))
 }
 
 /// Try `[(1, 1), (2, 1), (1, 2)]`. `sat-smt` enforces `max_ticks`
@@ -580,19 +629,13 @@ pub(crate) fn induct_phased(
     for strides in [[1, 1], [2, 1], [1, 2]] {
         match induct_schedule(fs, headers, strides, c, remaining) {
             Ok(proof) => return Ok(proof),
-            Err((reason, used_ticks, used_gates)) => {
+            Err(ScheduleFailure { reason, used_ticks, used_gates, allow_phased }) => {
                 remaining.max_ticks = remaining.max_ticks.saturating_sub(used_ticks);
                 remaining.max_gates = remaining.max_gates.saturating_sub(used_gates);
-                if strides == [1, 1] && hard_induction_error(&reason) {
+                if strides == [1, 1] && hard_induction_error(&reason) && !allow_phased {
                     return Err(reason);
                 }
-                if hard_induction_error(&reason)
-                    && (reason.contains("gate limit")
-                        || reason.contains("tick limit")
-                        || reason.contains("term limit")
-                        || reason.contains("refinement limit")
-                        || reason.contains("internal error"))
-                {
+                if is_solver_limit(&reason) {
                     return Err(match first_err {
                         Some(first) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
                         None => reason,
