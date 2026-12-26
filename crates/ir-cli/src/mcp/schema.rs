@@ -815,13 +815,15 @@ pub(super) fn patch_drop(name: &str) -> Value {
 }
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
-    let mut def = tool(name, "Open one session (max 4). args: Linux only. max_steps and boot_frames: GBA only; omit max_events there. GDB needs loopback HOST:PORT.",
-        json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":30000},"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
+    let nonempty = || json!({"type": "string", "minLength": 1});
+    let mut def = tool(name, "Open one session (max 4). args: Linux only. max_steps, boot_frames, state_path, save_path, keys and keys_file: GBA only; omit max_events there. GDB needs loopback HOST:PORT.",
+        json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":108000},"state_path":nonempty(),"save_path":nonempty(),"keys":nonempty(),"keys_file":nonempty(),"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
-        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}}},
+        {"not": {"required": ["keys", "keys_file"]}},
+        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}}},
         {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}}},
-        {"if": {"anyOf": [{"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, {"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}, "then": {"properties": {"timeout_ms": {"minimum": 100, "maximum": 60000}, "args": {"maxItems": 0}}, "not": {"anyOf": [{"required": ["max_steps"]}, {"required": ["boot_frames"]}]}, "required": ["gdb_endpoint"]}}
+        {"if": {"anyOf": [{"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, {"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}, "then": {"properties": {"timeout_ms": {"minimum": 100, "maximum": 60000}, "args": {"maxItems": 0}}, "not": {"anyOf": [{"required": ["max_steps"]}, {"required": ["boot_frames"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}, "required": ["gdb_endpoint"]}}
     ]);
     def
 }

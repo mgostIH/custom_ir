@@ -37,6 +37,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("check", "check_reach check_bounds", "index"),
     ("check", "", "isa-safety"),
     ("compare", "compare_functions", "elf pe base gba-elf gba-rom mode symbol entry left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts left-patch right-patch base-vs-patch patch check-callee-saved axioms left-axioms right-axioms ram init-reg canonical-inputs assume-default-mxcsr"),
+    ("concolic", "concolic_explore", "elf pe real n64 base emit-seed"),
 ];
 
 // A binding is a CLI spelling or spelling:property for a renamed field. List
@@ -70,6 +71,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("check", "check_depends_on", "depends-on:query"),
     ("check", "check_sink", "sink:query"),
     ("compare", "compare_functions", "left-ir right-ir format observe register:registers zero-extend private-stack left-table right-table max-blocks assert reach bounds"),
+    ("concolic", "concolic_explore", "ir entry symbol:target sym-reg:sym_regs sym-ram reg:regs mem:memory reach sink inline-depth max-runs max-steps max-ticks max-gates indirect-targets assume-default-mxcsr include-initial-data format"),
 ];
 
 // Help suggests additional candidates, not parser membership. Probe every
@@ -210,6 +212,9 @@ fn probe_modes(covered: &BTreeMap<&str, BTreeSet<String>>) {
         ("opt_ir", "opt probe-input", "--specialize;--simplify;--cse;--saturate;--probe;--smt-prune;--validate;--format ir"),
         ("compare_functions", "compare --left-ir probe-input --right-ir probe-input",
             "--observe return;--register 0;--zero-extend 0:8;--private-stack 0:4:4;--left-table 1000:00;--right-table 1000:00;--assert bb0:r0==0;--bounds bb0:r0;--reach bb0;--max-blocks 1;--format json"),
+        ("concolic_explore", "concolic --ir probe-input",
+            "--sym-reg r0;--sym-ram 0x100:1;--reg r0=1;--mem 0x100=00;--reach bb0;--sink trap;--inline-depth 1;--max-runs 1;--max-steps 1;--max-ticks 1;--max-gates 1;--indirect-targets 1;--assume-default-mxcsr;--include-initial-data;--format json"),
+        ("concolic_explore", "concolic --elf probe-input --entry 0x401000", "--symbol target"),
     ] {
         assert!(accepts(mode, ""), "invalid probe mode: {mode}");
         let active = admitted.entry(tool).or_default();
@@ -260,7 +265,7 @@ fn every_cli_analysis_flag_has_a_live_schema_or_a_current_exception() {
         assert_eq!(tools["decompile_pseudo"][field]["type"], "boolean");
     }
     let mut modes = BTreeMap::new();
-    for command in ["eval", "inspect", "opt", "query", "audit", "learn", "check", "compare"] {
+    for command in ["eval", "inspect", "opt", "query", "audit", "learn", "check", "compare", "concolic"] {
         let mut classified = BTreeSet::new();
         for &(_, tool, bindings) in BINDINGS.iter().filter(|(cmd, _, _)| *cmd == command) {
             let props = tools[tool];
@@ -329,9 +334,9 @@ fn runtime_cli_flags_are_bound_or_published_by_mode() {
     let mut classified = BTreeSet::new();
     for (subcommand, tool, bindings, private) in [
         ("plan", "runtime_plan_probes", "target open-only include-global-writes max-probes", "index format"),
-        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames keys max-steps gdb pe n64 patch runtime-base on-close allow-unverified"),
-        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames keys keys-a keys-b max-steps gdb gdb-b pe n64 patch runtime-base on-close allow-unverified"),
-        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames keys force-entry arm thumb reg gdb pe n64 patch runtime-base on-close allow-unverified"),
+        ("probe", "runtime_probe", "probe:probes watch:watches plan-open plan-all timeout-ms max-events", "elf index adapter format trace-out rom real save state boot-frames keys keys-file max-steps gdb pe n64 patch runtime-base on-close allow-unverified"),
+        ("diverge", "runtime_diverge", "probe:probes watch:watches plan-open plan-all timeout-ms max-events run-a run-b", "elf index adapter format rom real save state boot-frames keys keys-file keys-a keys-b max-steps gdb gdb-b pe n64 patch runtime-base on-close allow-unverified"),
+        ("diff-exec", "runtime_diff_exec", "entry symbol mem-span mem-abs stack-bytes max-steps timeout-ms chase-depth", "elf adapter format rom real save state boot-frames keys keys-file force-entry arm thumb reg gdb pe n64 patch runtime-base on-close allow-unverified"),
     ] {
         let properties = &definitions.iter().find(|t| t["name"] == tool).expect("runtime schema")["inputSchema"]["properties"];
         let mut accepted = BTreeSet::new();
