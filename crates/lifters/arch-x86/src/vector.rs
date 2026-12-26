@@ -376,6 +376,43 @@ pub(crate) fn per_128_lane(
     lanes(b, chunks, |b, chunk| each_128(b, chunk * 128))
 }
 
+/// Lower `(V)PMADDUBSW` (`u8 * i8` adjacent pair sums with one final signed 16-bit
+/// saturation). Pairs are lane-local within each 128-bit lane; callers select legacy
+/// alignment/upper-write preservation via `desc` (`LaneScope::Per128`).
+pub(crate) fn lift_pmaddubsw(
+    b: &mut Builder,
+    i: &Instruction,
+    desc: VectorDesc,
+) -> Result<Val, String> {
+    let (lhs, rhs) = capture_binary(b, i, desc)?;
+    let min32 = lit(Width::B32, 0xffff_8000); // -32768i32
+    let max32 = lit(Width::B32, 0x7fff); // 32767i32
+    let min16 = lit(Width::B16, 0x8000); // -32768i16
+    let max16 = lit(Width::B16, 0x7fff); // 32767i16
+    Ok(per_128_lane(b, desc, |b, chunk_off| {
+        lanes(b, 8, |b, n| {
+            // Products lie in [-32640, 32385] and pair sums in [-65280, 64770],
+            // so signed 32-bit intermediates never overflow before saturating.
+            let a0_raw = lane_in_chunk(b, lhs, chunk_off, Width::B8, 2 * n);
+            let c0_raw = lane_in_chunk(b, rhs, chunk_off, Width::B8, 2 * n);
+            let a1_raw = lane_in_chunk(b, lhs, chunk_off, Width::B8, 2 * n + 1);
+            let c1_raw = lane_in_chunk(b, rhs, chunk_off, Width::B8, 2 * n + 1);
+            let a0 = b.extend(a0_raw, Width::B32, false);
+            let c0 = b.extend(c0_raw, Width::B32, true);
+            let a1 = b.extend(a1_raw, Width::B32, false);
+            let c1 = b.extend(c1_raw, Width::B32, true);
+            let p0 = b.bin(Binary::Mul, a0, c0);
+            let p1 = b.bin(Binary::Mul, a1, c1);
+            let sum = b.bin(Binary::Add, p0, p1);
+            let below = b.bin(Binary::SLt, sum, min32);
+            let above = b.bin(Binary::SLt, max32, sum);
+            let trunc = b.extract(sum, 0, Width::B16);
+            let clamped_lo = b.emit(Op::Select, Width::B16, &[below, min16, trunc]);
+            b.emit(Op::Select, Width::B16, &[above, max16, clamped_lo])
+        })
+    }))
+}
+
 pub(crate) fn upper(b: &mut Builder, dst: Val, low_width: Width) -> Val {
     let upper_width = Width::new(XMM_WIDTH.bits() - low_width.bits()).expect("scalar leaves upper bits");
     b.extract(dst, low_width.bits(), upper_width)

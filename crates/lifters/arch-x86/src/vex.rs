@@ -28,7 +28,7 @@ use crate::{
     simd::packed,
     vector::{
         VectorDesc, XMM_WIDTH, YMM_WIDTH, capture_binary, capture_ternary, chunk_slice,
-        lane, lane_in_chunk, lanes, lift_vex256_imm_blend, per_128_lane,
+        lane, lane_in_chunk, lanes, lift_pmaddubsw, lift_vex256_imm_blend, per_128_lane,
         read_narrow_or_xmm, read_src, read_ymm_halves, upper, write_dst,
     },
 };
@@ -1691,6 +1691,15 @@ fn int_ops_tail(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
                 let r = b.extend(r, Width::B64, signed);
                 b.bin(Binary::Mul, l, r)
             });
+            (desc, val)
+        }
+        VEX_Vpmaddubsw_xmm_xmm_xmmm128 | VEX_Vpmaddubsw_ymm_ymm_ymmm256 => {
+            let desc = if code == VEX_Vpmaddubsw_ymm_ymm_ymmm256 {
+                VectorDesc::vex256_per_lane(false)
+            } else {
+                VectorDesc::vex128_per_lane(false)
+            };
+            let val = lift_pmaddubsw(b, i, desc)?;
             (desc, val)
         }
         VEX_Vpmaddwd_xmm_xmm_xmmm128 | VEX_Vpmaddwd_ymm_ymm_ymmm256 => {

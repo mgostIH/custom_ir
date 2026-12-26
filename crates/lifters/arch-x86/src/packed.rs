@@ -8,7 +8,7 @@ use crate::{
     build::{Builder, Val, lit, width_of},
     vector::{
         VectorDesc, XMM_WIDTH, capture_binary, chunk_slice, lane, lane_in_chunk, lanes,
-        per_128_lane, read_narrow_or_xmm, read_src, write_dst,
+        lift_pmaddubsw, per_128_lane, read_narrow_or_xmm, read_src, write_dst,
     },
 };
 use iced_x86::{Code, Instruction, OpKind};
@@ -366,6 +366,16 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
             });
             (desc, val)
         }
+        Pmaddubsw_xmm_xmmm128 => {
+            let desc = VectorDesc::legacy128_per_lane(true);
+            let val = lift_pmaddubsw(b, i, desc)?;
+            (desc, val)
+        }
+        Pclmulqdq_xmm_xmmm128_imm8 => {
+            let desc = VectorDesc::legacy128(true);
+            let val = pclmulqdq(b, i, desc)?;
+            (desc, val)
+        }
         Pmaddwd_xmm_xmmm128 => {
             let desc = VectorDesc::legacy128(true);
             let (dst, src) = capture_binary(b, i, desc)?;
@@ -438,6 +448,28 @@ pub(super) fn lift(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
     };
     write_dst(b, i, desc, result)?;
     Ok(true)
+}
+
+fn pclmulqdq(b: &mut Builder, i: &Instruction, desc: VectorDesc) -> Result<Val, String> {
+    let (dst, src) = capture_binary(b, i, desc)?;
+    // Only imm8[0] (src1 qword) and imm8[4] (src2 qword) participate; all other bits are ignored.
+    let imm = i.immediate8();
+    let a = lane(b, dst, Width::B64, u16::from(imm & 1));
+    let c = lane(b, src, Width::B64, u16::from((imm >> 4) & 1));
+    let a_ext = b.extend(a, XMM_WIDTH, false);
+    let zero = lit(XMM_WIDTH, 0);
+    let mut acc = zero;
+    for bit in 0..64u16 {
+        let c_bit = b.extract(c, bit, Width::B1);
+        let shifted = if bit == 0 {
+            a_ext
+        } else {
+            b.bin(Binary::Shl, a_ext, lit(XMM_WIDTH, u64::from(bit)))
+        };
+        let term = b.emit(Op::Select, XMM_WIDTH, &[c_bit, shifted, zero]);
+        acc = if bit == 0 { term } else { b.bin(Binary::Xor, acc, term) };
+    }
+    Ok(acc)
 }
 
 pub(super) fn lift_pblendvb_desc(

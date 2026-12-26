@@ -130,6 +130,7 @@ pub(super) enum AvxInput {
     PackedFp { format: FpFormat, width_bits: u16, unary: bool, mem_op: Option<u32> },
     Fma { format: FpFormat, width_bits: u16, mem_op2: bool },
     PackedInt { width_bits: u16 },
+    Pmaddubsw,
     Shuffle,
 }
 
@@ -194,6 +195,18 @@ fn sample(op: &AvxOp, n: usize, rng: &mut Rng, bytes: &mut [u8; STATE]) {
                 for q in 0..4 {
                     put(bytes, YMM + 2 * 32 + q * 8, 0x800f_0701_0003_0507u64.wrapping_add(q as u64));
                 }
+            }
+        }
+        AvxInput::Pmaddubsw => {
+            if n == 0 || n == 1 {
+                const A: [u8; 16] = [255, 255, 255, 255, 255, 191, 255, 1, 254, 255, 255, 129, 255, 255, 255, 255];
+                const B: [u8; 16] = [127, 127, 0x80, 0x80, 127, 2, 0x80, 0x80, 127, 2, 0x80, 0xff, 127, 0x80, 0xff, 0xff];
+                let (lo_a, lo_b, hi_a, hi_b) = if n == 0 { (A, B, B, A) } else { (B, A, A, B) };
+                bytes[YMM + 32..YMM + 48].copy_from_slice(&lo_a);
+                bytes[YMM + 48..YMM + 64].copy_from_slice(&hi_a);
+                let rhs = if op.mem_offset != 0 { MEM + op.mem_offset } else { YMM + 64 };
+                bytes[rhs..rhs + 16].copy_from_slice(&lo_b);
+                bytes[rhs + 16..rhs + 32].copy_from_slice(&hi_b);
             }
         }
         AvxInput::Shuffle => {
@@ -808,6 +821,17 @@ fn avx_operations() -> (Vec<AvxOp>, Vec<&'static str>) {
         }
         // Explicitly test VEX.128 register dst zeros ymm0h immediately after non-zero sentinel!
         ops.push(avx_op("avx2", "vpaddd", "xmm0, xmm1, xmm2", AvxInput::PackedInt { width_bits: 128 }, 8));
+        for (operands, mem_offset) in [
+            ("xmm0, xmm1, xmm2", 0),
+            ("xmm0, xmm1, xmmword ptr [r15]", 1),
+            ("ymm0, ymm1, ymm2", 0),
+            ("ymm0, ymm1, ymm1", 0),
+            ("ymm0, ymm1, ymmword ptr [r15]", 1),
+        ] {
+            let mut ao = avx_op("avx2", "vpmaddubsw", operands, AvxInput::Pmaddubsw, 12);
+            ao.mem_offset = mem_offset;
+            ops.push(ao);
+        }
     } else {
         unavailable.push("avx2");
     }

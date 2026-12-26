@@ -1,5 +1,5 @@
 use arch_common::{Lifted, Lifter, Window};
-use arch_common::registers::x86::{LONG, MXCSR, RIP};
+use arch_common::registers::x86::{AF, CF, DF, LONG, MXCSR, OF, PF, RIP, SF, ZF};
 use arch_x86::{GP, X86, assume_canonical_memory_and_control_targets};
 use ir_core::{ast::*, provenance::Address};
 use ir_eval::{Event, Executable, Exit, MachineEnv, memory::Ram};
@@ -556,5 +556,237 @@ fn non_legacy_xmm_forms_are_explicitly_unsupported() -> Result<(), String> {
     assert_eq!(exit, Exit::IndirectJump(Address { context: LONG, pc: PC + vpxor.len() as u64 }));
     assert_eq!(state.ram.regs[&RegId(32)], xmm(UPPER ^ SRC_UPPER));
     assert_eq!(state.ram.regs[&RegId(48)], Bits::from_u64(XMM_WIDTH, 0));
+    Ok(())
+}
+
+fn clmul64(a: u64, b: u64) -> u128 {
+    let mut acc = 0u128;
+    for bit in 0..64u32 {
+        if ((b >> bit) & 1) != 0 {
+            acc ^= u128::from(a) << bit;
+        }
+    }
+    acc
+}
+
+fn pmaddubsw_ref_128(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    for lane in 0..8 {
+        let p0 = i32::from(ab[2 * lane]) * i32::from(bb[2 * lane] as i8);
+        let p1 = i32::from(ab[2 * lane + 1]) * i32::from(bb[2 * lane + 1] as i8);
+        let sum = (p0 + p1).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        out[2 * lane..2 * lane + 2].copy_from_slice(&sum.to_le_bytes());
+    }
+    u128::from_le_bytes(out)
+}
+
+fn seed_all_flags(state: &mut State) {
+    // Mixed arithmetic flags (CF=1, PF=0, AF=1, ZF=0, SF=1, DF=1, OF=1) must stay untouched.
+    for (reg, val) in [(CF, 1), (PF, 0), (AF, 1), (ZF, 0), (SF, 1), (DF, 1), (OF, 1)] {
+        state.ram.regs.insert(reg, Bits::from_u64(Width::B1, val));
+    }
+}
+
+fn assert_flags_preserved(state: &State, label: &str) {
+    for (reg, expected) in [(CF, 1), (PF, 0), (AF, 1), (ZF, 0), (SF, 1), (DF, 1), (OF, 1)] {
+        assert_eq!(state.ram.regs[&reg].low_u64(), expected, "{label}: flag {reg:?} changed");
+        assert!(!state.writes.contains(&reg), "{label}: unexpected write to flag {reg:?}");
+    }
+}
+
+#[test]
+fn pclmulqdq_selectors_ignored_bits_aliasing_flags_and_alignment() -> Result<(), String> {
+    let a: u128 = 0x8000_0000_0000_0003_8123_4567_89ab_cdef;
+    let b: u128 = 0x8fed_cba9_8765_4321_ffff_ffff_ffff_ffff;
+    let ymm0h_sentinel = xmm(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+
+    let qword = |v: u128, hi: bool| if hi { (v >> 64) as u64 } else { v as u64 };
+    // Test all 4 meaningful selectors plus ignored mid/high immediate bits.
+    for (imm, a_hi, b_hi) in [
+        (0x00u8, false, false),
+        (0x01, true, false),
+        (0x10, false, true),
+        (0x11, true, true),
+        (0xee, false, false),
+        (0xef, true, false),
+        (0xfe, false, true),
+        (0xff, true, true),
+    ] {
+        let code = [0x66, 0x0f, 0x3a, 0x44, 0xc1, imm]; // pclmulqdq xmm0, xmm1, imm8
+        let lifted = lift(&code)?;
+        assert_eq!(lifted.len, code.len());
+        let mut state = State::new(a, b, RESET);
+        state.ram.regs.insert(RegId(48), ymm0h_sentinel.clone());
+        seed_all_flags(&mut state);
+        let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut state, 512)?;
+        let expected = clmul64(qword(a, a_hi), qword(b, b_hi));
+        executed(&code, exit, &state, expected, b, RESET);
+        assert_eq!(state.ram.regs[&RegId(48)], ymm0h_sentinel, "imm={imm:#04x}: ymm0h clobbered");
+        assert_flags_preserved(&state, &format!("pclmulqdq imm={imm:#04x}"));
+    }
+
+    // Explicit bit-63 * bit-63 -> bit-126 check (no wrap, no sign extension).
+    let hi_bit = 1u128 << 63;
+    let code_hi = [0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00];
+    let lifted_hi = lift(&code_hi)?;
+    let mut state_hi = State::new(hi_bit, hi_bit, RESET);
+    let exit_hi = Executable::new(&lifted_hi.function)?.start(&[])?.run(&mut state_hi, 512)?;
+    executed(&code_hi, exit_hi, &state_hi, 1u128 << 126, hi_bit, RESET);
+
+    // Overlapping operands (src1 == src2 == dst).
+    let code_alias = [0x66, 0x0f, 0x3a, 0x44, 0xc0, 0x10]; // pclmulqdq xmm0, xmm0, 0x10
+    let lifted_alias = lift(&code_alias)?;
+    let mut state = State::new(a, b, RESET);
+    seed_all_flags(&mut state);
+    let exit = Executable::new(&lifted_alias.function)?.start(&[])?.run(&mut state, 512)?;
+    executed(&code_alias, exit, &state, clmul64(qword(a, false), qword(a, true)), b, RESET);
+    assert_flags_preserved(&state, "pclmulqdq alias");
+
+    // Memory operand: aligned succeeds, unaligned faults #GP with zero writes.
+    let code_mem = [0x66, 0x0f, 0x3a, 0x44, 0x00, 0x11]; // pclmulqdq xmm0, [rax], 0x11
+    let lifted_mem = lift(&code_mem)?;
+    let exec_mem = Executable::new(&lifted_mem.function)?;
+    let mut aligned = State::new(a, SRC_UPPER, RESET);
+    aligned.ram.base = 0x2000;
+    aligned.ram.bytes = b.to_le_bytes().to_vec();
+    aligned.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 0x2000));
+    seed_all_flags(&mut aligned);
+    let exit = exec_mem.start(&[])?.run(&mut aligned, 512)?;
+    executed(&code_mem, exit, &aligned, clmul64(qword(a, true), qword(b, true)), SRC_UPPER, RESET);
+    assert_flags_preserved(&aligned, "pclmulqdq mem aligned");
+
+    let mut unaligned = State::new(a, SRC_UPPER, RESET);
+    unaligned.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 0x2001));
+    check_trap(&exec_mem, unaligned, GP)?;
+
+    // VEX.128, VEX.256, and EVEX VPCLMULQDQ forms remain explicitly unsupported.
+    for (label, bytes) in [
+        ("vex128 vpclmulqdq", &[0xc4u8, 0xe3, 0x71, 0x44, 0xc2, 0x00][..]),
+        ("vex256 vpclmulqdq", &[0xc4u8, 0xe3, 0x75, 0x44, 0xc2, 0x00][..]),
+        ("evex vpclmulqdq", &[0x62u8, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0x00][..]),
+    ] {
+        let lifted = lift(bytes)?;
+        assert_eq!(lifted.len, bytes.len(), "{label}: decode length");
+        check_trap(&Executable::new(&lifted.function)?, State::new(a, b, RESET), TrapReason::Unimplemented)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pmaddubsw_legacy_and_vex_saturation_lanes_flags_and_alignment() -> Result<(), String> {
+    // 8 byte pairs covering every required boundary and saturation case:
+    // lane 0: 255*127 + 255*127 = +64770 -> +32767 (positive saturation)
+    // lane 1: 255*-128 + 255*-128 = -65280 -> -32768 (negative saturation)
+    // lane 2: 255*127 + 191*2 = +32767 -> +32767 (exact max)
+    // lane 3: 255*-128 + 1*-128 = -32768 -> -32768 (exact min)
+    // lane 4: 254*127 + 255*2 = +32768 -> +32767 (just above max)
+    // lane 5: 255*-128 + 129*-1 = -32769 -> -32768 (just below min)
+    // lane 6: 255*127 + 255*-128 = -255 -> -255 (mixed signs, unsaturated!)
+    // lane 7: 255*-1 + 255*-1 = -510 -> -510 (confirms src1 unsigned, src2 signed)
+    let lo_a = u128::from_le_bytes([
+        255, 255, 255, 255, 255, 191, 255, 1, 254, 255, 255, 129, 255, 255, 255, 255,
+    ]);
+    let lo_b = u128::from_le_bytes([
+        127, 127, 0x80, 0x80, 127, 2, 0x80, 0x80, 127, 2, 0x80, 0xff, 127, 0x80, 0xff, 0xff,
+    ]);
+    let expected_lo_words: [i16; 8] = [32767, -32768, 32767, -32768, 32767, -32768, -255, -510];
+    let expected_lo = u128::from_le_bytes(
+        expected_lo_words.map(i16::to_le_bytes).as_flattened().try_into().expect("16 bytes"),
+    );
+    assert_eq!(pmaddubsw_ref_128(lo_a, lo_b), expected_lo);
+
+    // Distinct upper 128-bit lane for VEX.256 independence check.
+    let hi_a = u128::from_le_bytes([
+        0, 0, 200, 100, 128, 128, 255, 0, 1, 2, 3, 4, 255, 255, 10, 20,
+    ]);
+    let hi_b = u128::from_le_bytes([
+        0x80, 127, 100, 127, 127, 127, 0x80, 127, 0xff, 0xfe, 0xfd, 0xfc, 127, 126, 0x81, 0x7f,
+    ]);
+    let expected_hi = pmaddubsw_ref_128(hi_a, hi_b);
+    let ymm0h_sentinel = xmm(0xdead_beef_cafe_babe_1122_3344_5566_7788);
+
+    // Legacy SSE PMADDUBSW preserves ymm0h and leaves flags untouched.
+    let legacy = [0x66, 0x0f, 0x38, 0x04, 0xc1]; // pmaddubsw xmm0, xmm1
+    let lifted = lift(&legacy)?;
+    assert_eq!(lifted.len, legacy.len());
+    let mut state = State::new(lo_a, lo_b, RESET);
+    state.ram.regs.insert(RegId(48), ymm0h_sentinel.clone());
+    seed_all_flags(&mut state);
+    let exit = Executable::new(&lifted.function)?.start(&[])?.run(&mut state, 512)?;
+    executed(&legacy, exit, &state, expected_lo, lo_b, RESET);
+    assert_eq!(state.ram.regs[&RegId(48)], ymm0h_sentinel);
+    assert_flags_preserved(&state, "legacy pmaddubsw");
+
+    // Legacy SSE PMADDUBSW memory operand enforces 16-byte alignment (#GP).
+    let legacy_mem = [0x66, 0x0f, 0x38, 0x04, 0x00]; // pmaddubsw xmm0, [rax]
+    let lifted_legacy_mem = lift(&legacy_mem)?;
+    let exec_legacy_mem = Executable::new(&lifted_legacy_mem.function)?;
+    let mut unaligned = State::new(lo_a, SRC_UPPER, RESET);
+    unaligned.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 0x2001));
+    check_trap(&exec_legacy_mem, unaligned, GP)?;
+
+    // VEX.128 VPMADDUBSW zeros ymm0h and accepts unaligned memory operands.
+    let vex128_reg = [0xc4, 0xe2, 0x71, 0x04, 0xc2]; // vpmaddubsw xmm0, xmm1, xmm2
+    let lifted_v128 = lift(&vex128_reg)?;
+    assert_eq!(lifted_v128.len, vex128_reg.len());
+    let mut s128 = State::new(UPPER, lo_a, RESET);
+    s128.ram.regs.insert(RegId(34), xmm(lo_b));
+    s128.ram.regs.insert(RegId(48), ymm0h_sentinel.clone());
+    seed_all_flags(&mut s128);
+    let exit = Executable::new(&lifted_v128.function)?.start(&[])?.run(&mut s128, 512)?;
+    executed(&vex128_reg, exit, &s128, expected_lo, lo_a, RESET);
+    assert_eq!(s128.ram.regs[&RegId(48)], xmm(0), "vex128 vpmaddubsw must zero ymm0h");
+    assert_flags_preserved(&s128, "vex128 vpmaddubsw");
+
+    let vex128_mem = [0xc4, 0xe2, 0x71, 0x04, 0x00]; // vpmaddubsw xmm0, xmm1, [rax]
+    let mut s128m = State::new(UPPER, lo_a, RESET);
+    s128m.ram.base = 0x2001;
+    s128m.ram.bytes = lo_b.to_le_bytes().to_vec();
+    s128m.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 0x2001));
+    s128m.ram.regs.insert(RegId(48), ymm0h_sentinel.clone());
+    let exit = Executable::new(&lift(&vex128_mem)?.function)?.start(&[])?.run(&mut s128m, 512)?;
+    executed(&vex128_mem, exit, &s128m, expected_lo, lo_a, RESET);
+    assert_eq!(s128m.ram.regs[&RegId(48)], xmm(0));
+
+    // VEX.256 VPMADDUBSW operates on two independent 128-bit lanes and accepts unaligned memory.
+    let vex256_reg = [0xc4, 0xe2, 0x75, 0x04, 0xc2]; // vpmaddubsw ymm0, ymm1, ymm2
+    let lifted_v256 = lift(&vex256_reg)?;
+    assert_eq!(lifted_v256.len, vex256_reg.len());
+    let mut s256 = State::new(UPPER, lo_a, RESET);
+    s256.ram.regs.insert(RegId(49), xmm(hi_a));
+    s256.ram.regs.insert(RegId(34), xmm(lo_b));
+    s256.ram.regs.insert(RegId(50), xmm(hi_b));
+    s256.ram.regs.insert(RegId(48), ymm0h_sentinel);
+    seed_all_flags(&mut s256);
+    let exit = Executable::new(&lifted_v256.function)?.start(&[])?.run(&mut s256, 512)?;
+    executed(&vex256_reg, exit, &s256, expected_lo, lo_a, RESET);
+    assert_eq!(s256.ram.regs[&RegId(48)], xmm(expected_hi));
+    assert_flags_preserved(&s256, "vex256 vpmaddubsw");
+
+    let vex256_mem = [0xc4, 0xe2, 0x75, 0x04, 0x00]; // vpmaddubsw ymm0, ymm1, [rax]
+    let mut s256m = State::new(UPPER, lo_a, RESET);
+    s256m.ram.regs.insert(RegId(49), xmm(hi_a));
+    s256m.ram.base = 0x2001;
+    let mut mem_bytes = Vec::with_capacity(32);
+    mem_bytes.extend_from_slice(&lo_b.to_le_bytes());
+    mem_bytes.extend_from_slice(&hi_b.to_le_bytes());
+    s256m.ram.bytes = mem_bytes;
+    s256m.ram.regs.insert(RegId(0), Bits::from_u64(Width::B64, 0x2001));
+    let exit = Executable::new(&lift(&vex256_mem)?.function)?.start(&[])?.run(&mut s256m, 512)?;
+    executed(&vex256_mem, exit, &s256m, expected_lo, lo_a, RESET);
+    assert_eq!(s256m.ram.regs[&RegId(48)], xmm(expected_hi));
+
+    // MMX and EVEX forms remain explicitly unsupported.
+    for (label, bytes) in [
+        ("mmx pmaddubsw", &[0x0fu8, 0x38, 0x04, 0xc1][..]),
+        ("evex vpmaddubsw xmm", &[0x62u8, 0xf2, 0x75, 0x08, 0x04, 0xc2][..]),
+        ("evex vpmaddubsw ymm", &[0x62u8, 0xf2, 0x75, 0x28, 0x04, 0xc2][..]),
+    ] {
+        let lifted = lift(bytes)?;
+        assert_eq!(lifted.len, bytes.len(), "{label}: decode length");
+        check_trap(&Executable::new(&lifted.function)?, State::new(lo_a, lo_b, RESET), TrapReason::Unimplemented)?;
+    }
     Ok(())
 }
