@@ -253,12 +253,20 @@ pub struct MgbaConfig {
     pub state_path: Option<PathBuf>,
     pub skip_bios: bool,
     pub boot_frames: u32,
+    /// UTC Unix seconds at frame zero. The cartridge sees `epoch + frame_counter / 60`.
+    /// In-process callers must start with `TZ=UTC0`: mGBA uses localtime_r.
+    /// This is session configuration; supply it again when reopening a named state.
+    pub rtc_epoch: Option<i64>,
     pub key_schedule: Vec<KeyEvent>,
     pub checkpoint_budget: CheckpointBudget,
     pub max_steps: u64,
 }
 
 impl MgbaConfig {
+    /// Keep the two-digit BCD year within 2000..=2099 even at the last u32 frame.
+    pub const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
+        946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
+
     pub fn new(rom_path: PathBuf) -> Self {
         Self {
             rom_path,
@@ -266,6 +274,7 @@ impl MgbaConfig {
             state_path: None,
             skip_bios: true,
             boot_frames: 0,
+            rtc_epoch: None,
             key_schedule: Vec::new(),
             checkpoint_budget: CheckpointBudget {
                 max_checkpoints: 32,
@@ -492,6 +501,14 @@ fn read_bounded_regular_file_opts(
 
 impl MgbaMachine {
     pub fn open(config: &MgbaConfig) -> Result<Self, RuntimeError> {
+        if let Some(epoch) = config.rtc_epoch {
+            if !MgbaConfig::RTC_EPOCH_RANGE.contains(&epoch) {
+                return Err(RuntimeError::Trace(format!("--rtc-epoch must be in {:?}", MgbaConfig::RTC_EPOCH_RANGE)));
+            }
+            if std::env::var("TZ").as_deref() != Ok("UTC0") {
+                return Err(RuntimeError::Trace("pinned in-process RTC requires TZ=UTC0 at startup".into()));
+            }
+        }
         let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
@@ -520,6 +537,7 @@ impl MgbaMachine {
             save_bytes.as_deref(),
             state_bytes.as_deref(),
             config.skip_bios,
+            config.rtc_epoch,
         )?;
         let raw_size = core.rom_size();
         if raw_size > MAX_GBA_ROM_BYTES {

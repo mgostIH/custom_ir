@@ -199,6 +199,221 @@ fn write_custom_rom(tag: &str, bytes: &[u8]) -> PathBuf {
 }
 
 #[test]
+fn rtc_epoch_rejects_invalid_or_repeated_values_before_loading_the_rom() {
+    for args in [
+        &["--rtc-epoch"][..],
+        &["--rtc-epoch", "-1"],
+        &["--rtc-epoch", "0"],
+        &["--rtc-epoch", "946684799"],
+        &["--rtc-epoch", "4030862012"],
+        &["--rtc-epoch", "9223372036854775808"],
+        &["--rtc-epoch", "946684800", "--rtc-epoch", "946684801"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+            .args(["--rom", "unused.gba"]).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--rtc-epoch"), "{args:?}");
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+mod rtc {
+    use super::*;
+
+    const EPOCH: i64 = 1_710_053_999; // One second before US spring DST, in UTC.
+    const BEFORE: [u8; 7] = [0x24, 3, 0x10, 0, 6, 0x59, 0x59];
+    const AFTER: [u8; 7] = [0x24, 3, 0x10, 0, 7, 0, 0];
+    const Y2K: [u8; 7] = [0, 1, 1, 6, 0, 0, 0];
+
+    // Synthetic ARM cartridge. Exercise the actual GPIO wire protocol, not a
+    // helper that re-evaluates the host's clock formula on behalf of the test.
+    fn cartridge() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x800];
+        rom[0..4].copy_from_slice(&0xea00_002eu32.to_le_bytes()); // b 0x080000c0
+        rom[0xac..0xb0].copy_from_slice(b"BPEE"); // mGBA override: RTC + Flash1M
+        rom[0xc0..0xc4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes()); // idle until sampled
+        let mut code = Vec::new();
+        let mut write = |off: u32, pins: u32| {
+            code.extend([0xe3a0_1000 | pins, 0xe1c0_10b0 | off]); // mov r1,#pins; strh r1,[r0,#off]
+        };
+        write(4, 1); // enable GPIO reads
+        write(2, 7); // CS, SIO and SCK outputs
+        write(0, 1);
+        write(0, 5); // assert CS
+        for bit in 0..8 {
+            let pins = 4 | (((0xa6 >> bit) & 1) << 1); // RTC_DATETIME read, LSB first
+            write(0, pins);
+            write(0, pins | 1);
+        }
+        write(2, 5); // switch SIO to input
+        for _ in 0..56 {
+            code.extend([
+                0xe1c0_40b0, // strh r4,[r0]      SCK low: shift out one bit
+                0xe1d0_20b0, // ldrh r2,[r0]
+                0xe4c3_2001, // strb r2,[r3],#1   save pins to IWRAM
+                0xe1c0_50b0, // strh r5,[r0]      SCK high
+            ]);
+        }
+        code.push(0xeaff_fffe); // b .
+        for (dst, word) in rom[0x100..].as_chunks_mut::<4>().0.iter_mut().zip(code) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        finish_rom(rom)
+    }
+
+    fn begin(machine: &mut impl MutableMachine) {
+        let reg = |id, val: u32| (RegId(id), Bits::from_u64(Width::B32, u64::from(val)));
+        machine.apply(&StateDelta {
+            regs: BTreeMap::from([
+                reg(0, GBA_ROM_BASE + 0xc4), reg(3, GBA_IWRAM_BASE),
+                reg(4, 4), reg(5, 5), reg(15, GBA_ROM_BASE + 0x100),
+            ]),
+            ..StateDelta::default()
+        }).unwrap();
+        // 42 instructions to latch the date, then 12 of 56 bits (mid-byte).
+        machine.run(RunUntil::Steps(42 + 12 * 4)).unwrap();
+    }
+
+    fn finish(machine: &mut impl ObservableMachine) -> [u8; 7] {
+        machine.run(RunUntil::Steps(44 * 4)).unwrap();
+        let addr = u64::from(GBA_IWRAM_BASE);
+        let snap = machine.snapshot(&StateQuery {
+            regs: vec![], mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(addr, 56).unwrap())],
+        }).unwrap();
+        let pins = snap.mem.read_exact(addr, 56).unwrap();
+        let mut bcd = [0; 7];
+        for (bit, pins) in pins.into_iter().enumerate() {
+            bcd[bit / 8] |= ((pins >> 1) & 1) << (bit % 8);
+        }
+        bcd
+    }
+
+    fn sample(machine: &mut impl MutableMachine) -> [u8; 7] {
+        begin(machine);
+        finish(machine)
+    }
+
+    #[test]
+    fn adapter_uses_utc_at_calendar_bounds_and_across_dst_transitions() {
+        if !is_available() {
+            assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba");
+            return;
+        }
+        let rom = cartridge();
+        let path = write_custom_rom("rtc_cli", &rom);
+        let _dir = TempDirGuard(path.parent().unwrap().to_path_buf());
+        let base = u64::from(GBA_ROM_BASE);
+        let contract = ImageContract {
+            target: ir_protocol::MachineTarget::GBA,
+            sha1: ImageDigest(ir_protocol::image_sha1(&rom)),
+            placement: Placement {
+                static_base: base, runtime_base: base,
+                mapping_spans: vec![AddrSpan::new(base, rom.len() as u64).unwrap()],
+            },
+        };
+        let read = |zone: &str, epoch: i64, frames: u32| {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+                .env("TZ", zone).arg("--rom").arg(&path)
+                .args(["--rtc-epoch", &epoch.to_string(), "--boot-frames", &frames.to_string()])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut machine = TransportMachine::connect(
+                child.stdout.take().unwrap(), child.stdin.take().unwrap(), &contract,
+            ).unwrap();
+            let time = sample(&mut machine);
+            drop(machine);
+            assert!(child.wait().unwrap().success());
+            time
+        };
+        assert_eq!(read("America/New_York", 946_684_800, 0), Y2K);
+        assert_eq!(read("Europe/Berlin", 4_030_862_011, 0), [0x97, 9, 0x24, 2, 0x11, 0x53, 0x31]);
+        for zone in ["America/New_York", "Europe/Berlin", "UTC0"] {
+            assert_eq!(read(zone, EPOCH, 59), BEFORE, "{zone}");
+            assert_eq!(read(zone, EPOCH, 60), AFTER, "{zone}");
+            assert_eq!(read(zone, 1_711_846_799, 59), [0x24, 3, 0x31, 0, 0, 0x59, 0x59], "{zone}");
+            assert_eq!(read(zone, 1_711_846_799, 60), [0x24, 3, 0x31, 0, 1, 0, 0], "{zone}");
+        }
+    }
+
+    #[test]
+    fn pinned_checkpoint_rewinds_frame_and_preserves_partial_gpio_read() {
+        if !is_available() {
+            assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba");
+            return;
+        }
+        // Run direct library calls in an isolated UTC process, never set TZ in
+        // a running test harness (localtime_r is process-global).
+        if std::env::var("TZ").as_deref() != Ok("UTC0") {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "rtc::pinned_checkpoint_rewinds_frame_and_preserves_partial_gpio_read"])
+                .env("TZ", "UTC0").output().unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        let path = write_custom_rom("rtc_checkpoint", &cartridge());
+        let dir = path.parent().unwrap();
+        let _guard = TempDirGuard(dir.to_path_buf());
+        let save = dir.join("offset.sav");
+        let mut bytes = vec![0xff; 128 * 1024];
+        bytes.extend(Y2K);
+        bytes.push(0x40); // 24h control
+        bytes.extend(946_688_400i64.to_le_bytes()); // saved RTC offset of +1 hour
+        fs::write(&save, bytes).unwrap();
+
+        let mut cfg = MgbaConfig::new(path.clone());
+        cfg.save_path = Some(save);
+        cfg.rtc_epoch = Some(EPOCH);
+        cfg.boot_frames = 59;
+        let mut machine = MgbaMachine::open(&cfg).unwrap();
+        begin(&mut machine);
+        let cp = machine.checkpoint().unwrap();
+        let named = dir.join("partial.ss1");
+        fs::write(&named, machine.save_state_bytes().unwrap()).unwrap();
+        assert_eq!(finish(&mut machine), BEFORE);
+        machine.run_frames(1, &[]);
+        assert_eq!(machine.frame_counter(), 60);
+        assert_eq!(sample(&mut machine), AFTER);
+        machine.restore(cp).unwrap();
+        assert_eq!(machine.frame_counter(), 59);
+        assert_eq!(finish(&mut machine), BEFORE);
+        machine.run_frames(1, &[]);
+        assert_eq!(sample(&mut machine), AFTER);
+        drop(machine);
+
+        // A different session epoch must affect the next latch, not a read
+        // already in flight in the saved state.
+        let mut loaded = MgbaConfig::new(path.clone());
+        loaded.state_path = Some(named.clone());
+        loaded.rtc_epoch = Some(946_684_800);
+        let mut fresh = MgbaMachine::open(&loaded).unwrap();
+        assert_eq!(fresh.frame_counter(), 59);
+        assert_eq!(finish(&mut fresh), BEFORE);
+        assert_eq!(sample(&mut fresh), Y2K);
+        fresh.run_frames(1, &[]);
+        assert_eq!(sample(&mut fresh), [0, 1, 1, 6, 0, 0, 1]);
+        drop(fresh);
+
+        // Give a normal named state a conflicting mRTCGenericState. Its
+        // EXTDATA_RTC header is (tag=4, size=16, absolute file offset).
+        let mut src = MgbaMachine::open(&MgbaConfig::new(path)).unwrap();
+        src.run_frames(60, &[]);
+        let mut state = src.save_state_bytes().unwrap();
+        drop(src);
+        let header = state.windows(16).find(|w| w[..8] == [4, 0, 0, 0, 16, 0, 0, 0]).unwrap();
+        let offset = usize::try_from(u64::from_le_bytes(header[8..].try_into().unwrap())).unwrap();
+        let clock = &mut state[offset..offset + 16];
+        assert_eq!(clock, [0; 16]); // RTC_NO_OVERRIDE
+        clock[..4].copy_from_slice(&1i32.to_ne_bytes()); // RTC_FIXED
+        clock[8..].copy_from_slice(&946_684_800_000i64.to_ne_bytes()); // milliseconds
+        fs::write(&named, state).unwrap();
+        loaded.rtc_epoch = None;
+        assert_eq!(sample(&mut MgbaMachine::open(&loaded).unwrap()), Y2K, "fixed override must be effective unpinned");
+        loaded.rtc_epoch = Some(EPOCH);
+        assert_eq!(sample(&mut MgbaMachine::open(&loaded).unwrap()), AFTER, "pinned session ignores EXTDATA_RTC");
+    }
+}
+
+#[test]
 fn thumb_pop_r0_bx_r0_counts_as_link_register_return() {
     if !is_available() {
         assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");

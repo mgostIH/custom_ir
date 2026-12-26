@@ -28,6 +28,7 @@ const GBA_EWRAM_BASE: u64 = 0x0200_0000;
 const GBA_EWRAM_SIZE: u64 = 0x0004_0000;
 const GBA_IWRAM_BASE: u64 = 0x0300_0000;
 const GBA_IWRAM_SIZE: u64 = 0x0000_8000;
+const RTC_EPOCH: i64 = 1_710_053_999;
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[path = "support/mcp_client.rs"]
@@ -111,31 +112,8 @@ fn locate_emerald_and_adapter() -> Option<(PathBuf, PathBuf, PathBuf)> {
                     adapter.display()
                 );
             }
-            let probe_rom = std::env::temp_dir().join(format!(
-                "ir-emerald-gp-probe-{}.gba",
-                std::process::id()
-            ));
-            let _ = fs::write(&probe_rom, [0u8; 0x200]);
-            let probe = Command::new(&adapter)
-                .args(["--rom", probe_rom.to_str().expect("utf8"), "--max-steps", "1"])
-                .stdin(Stdio::null())
-                .output();
-            let _ = fs::remove_file(&probe_rom);
-            match probe {
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if stderr.contains("without libmgba")
-                        || stderr.contains("mGBA support is not compiled")
-                        || stderr.contains("not available")
-                    {
-                        panic!(
-                            "POKEEMERALD_DIR is set but {} lacks libmgba support: {stderr}",
-                            adapter.display()
-                        );
-                    }
-                }
-                Err(e) => panic!("failed probing {}: {e}", adapter.display()),
-            }
+            // The real IRPB handshake below must succeed. Never treat a stub,
+            // failed process, or unsupported flag as a reason to skip a replay.
             Some((dir, rom, adapter))
         })
         .clone()
@@ -166,21 +144,6 @@ fn elf_sym_ram_unique(elf_bytes: &[u8], name: &str) -> (u64, u64) {
     matches[0]
 }
 
-fn state_sha1_excluding_rtc(
-    regs: &[(u16, u64)],
-    iwram: &[u8],
-    ewram: &[u8],
-    rtc_off: usize,
-    rtc_len: usize,
-) -> [u8; 20] {
-    // mGBA advances cartridge RTC from host wall-clock time because ir-mgba-adapter
-    // does not yet pin an emulated RTC epoch. Zero only `sRtc` (`0x03000dc0`, 12 B)
-    // while hashing all 21 CPU regs, remaining (32 KiB - 12 B) IWRAM, and first 16 KiB EWRAM.
-    let mut masked_iwram = iwram.to_vec();
-    masked_iwram[rtc_off..rtc_off + rtc_len].fill(0);
-    state_sha1(regs, &masked_iwram, ewram)
-}
-
 fn write_gameplay_keys_file(path: &Path) {
     fs::write(
         path,
@@ -206,14 +169,14 @@ fn snapshot_state_detail(
     adapter: &Path,
     rom: &Path,
     contract: &ImageContract,
-    boot_frames: u32,
+    rtc_epoch: i64,
     keys_file: Option<&Path>,
     sym_gmain: u64,
 ) -> BootSnapshot {
     let mut cmd = Command::new(adapter);
     cmd.arg("--rom")
         .arg(rom)
-        .args(["--boot-frames", &boot_frames.to_string(), "--max-steps", "500000"]);
+        .args(["--rtc-epoch", &rtc_epoch.to_string(), "--boot-frames", "450", "--max-steps", "500000"]);
     if let Some(kf) = keys_file {
         cmd.arg("--keys-file").arg(kf);
     }
@@ -248,15 +211,20 @@ fn snapshot_state_detail(
     BootSnapshot { regs: reg_vec, gmain, iwram, ewram }
 }
 
-fn state_sha1(regs: &[(u16, u64)], iwram: &[u8], ewram: &[u8]) -> [u8; 20] {
-    let mut digest_input = Vec::new();
-    for &(r, v) in regs {
-        digest_input.extend_from_slice(&r.to_le_bytes());
-        digest_input.extend_from_slice(&v.to_le_bytes());
+impl BootSnapshot {
+    fn state_sha1(&self) -> ImageDigest {
+        assert_eq!(self.regs.len(), 21);
+        assert_eq!(self.iwram.len(), 32 * 1024);
+        assert_eq!(self.ewram.len(), 16 * 1024);
+        let mut input = Vec::with_capacity(self.regs.len() * 10 + self.iwram.len() + self.ewram.len());
+        for &(r, v) in &self.regs {
+            input.extend_from_slice(&r.to_le_bytes());
+            input.extend_from_slice(&v.to_le_bytes());
+        }
+        input.extend_from_slice(&self.iwram);
+        input.extend_from_slice(&self.ewram);
+        ImageDigest(arch_common::image_sha1(&input))
     }
-    digest_input.extend_from_slice(iwram);
-    digest_input.extend_from_slice(ewram);
-    arch_common::image_sha1(&digest_input)
 }
 
 #[test]
@@ -273,9 +241,8 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     let elf_bytes = fs::read(dir.join("pokeemerald.elf")).expect("read elf");
     let (sym_gmain, _) = elf_sym_ram_unique(&elf_bytes, "gMain");
     let (sym_srtc, srtc_size) = elf_sym_ram_unique(&elf_bytes, "sRtc");
-    assert_eq!(srtc_size, 12, "expected 12-byte sRtc buffer, got {srtc_size}");
     assert!(
-        sym_srtc >= GBA_IWRAM_BASE && sym_srtc + srtc_size <= GBA_IWRAM_BASE + GBA_IWRAM_SIZE,
+        srtc_size > 0 && sym_srtc >= GBA_IWRAM_BASE && sym_srtc + srtc_size <= GBA_IWRAM_BASE + GBA_IWRAM_SIZE,
         "sRtc ({sym_srtc:#x}+{srtc_size}) must lie within IWRAM"
     );
     let rtc_off = usize::try_from(sym_srtc - GBA_IWRAM_BASE).expect("sRtc offset");
@@ -290,31 +257,28 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
         },
     };
 
-    let snap_a = snapshot_state_detail(&adapter, &rom, &contract, 450, Some(&keys_path), sym_gmain);
-    let snap_b = snapshot_state_detail(&adapter, &rom, &contract, 450, Some(&keys_path), sym_gmain);
-    let snap_idle = snapshot_state_detail(&adapter, &rom, &contract, 450, None, sym_gmain);
+    let replay = |epoch, keys| snapshot_state_detail(&adapter, &rom, &contract, epoch, keys, sym_gmain);
+    let snap_a = replay(RTC_EPOCH, Some(&keys_path));
+    let snap_b = replay(RTC_EPOCH, Some(&keys_path));
+    let snap_idle = replay(RTC_EPOCH, None);
+    let other_time = replay(946_684_800, Some(&keys_path));
 
-    let hash_a = state_sha1_excluding_rtc(&snap_a.regs, &snap_a.iwram, &snap_a.ewram, rtc_off, rtc_len);
-    let hash_b = state_sha1_excluding_rtc(&snap_b.regs, &snap_b.iwram, &snap_b.ewram, rtc_off, rtc_len);
-    let hash_idle = state_sha1_excluding_rtc(&snap_idle.regs, &snap_idle.iwram, &snap_idle.ewram, rtc_off, rtc_len);
-    let rtc_bytes_diff = snap_a.iwram[rtc_off..rtc_off + rtc_len] != snap_b.iwram[rtc_off..rtc_off + rtc_len];
+    let hash_a = snap_a.state_sha1();
+    let hash_b = snap_b.state_sha1();
+    let iwram_a = ImageDigest(arch_common::image_sha1(&snap_a.iwram));
+    let iwram_b = ImageDigest(arch_common::image_sha1(&snap_b.iwram));
     eprintln!(
-        "emerald 450-frame replay (21 regs + (32KiB-{rtc_len}B) IWRAM + 16KiB EWRAM): regs_eq={} gmain_eq={} non_rtc_sha1_eq={} rtc_wallclock_changed={rtc_bytes_diff}",
-        snap_a.regs == snap_b.regs,
-        snap_a.gmain == snap_b.gmain,
-        hash_a == hash_b,
+        "Emerald 450 frames, epoch {RTC_EPOCH}: 32 KiB IWRAM SHA1 {iwram_a} / {iwram_b}; \
+         21 regs + IWRAM + 16 KiB EWRAM SHA1 {hash_a} / {hash_b}"
     );
-
-    assert_eq!(snap_a.regs, snap_b.regs, "CPU registers must match across repeated 450-frame --keys-file replays");
+    assert_eq!(snap_a.regs, snap_b.regs, "CPU registers must match across repeated replays");
     assert_eq!(snap_a.gmain, snap_b.gmain, "gMain bytes must match across repeated replays");
-    assert_eq!(
-        hash_a, hash_b,
-        "repeated --keys-file replay over 450 frames must be deterministic outside wall-clock sRtc"
-    );
-    assert_ne!(
-        hash_a, hash_idle,
-        "450-frame --keys-file gameplay input must diverge from idle boot state"
-    );
+    assert_eq!(iwram_a, iwram_b, "unmasked IWRAM");
+    assert!(snap_a.iwram == snap_b.iwram, "all 32 KiB must match byte for byte");
+    assert_eq!(hash_a, hash_b, "repeated --keys-file replay must be deterministic");
+    let rtc = rtc_off..rtc_off + rtc_len;
+    assert_ne!(&snap_a.iwram[rtc.clone()], &other_time.iwram[rtc], "changing only the epoch must change sRtc");
+    assert_ne!(hash_a, snap_idle.state_sha1(), "gameplay input must diverge from idle boot state");
     assert_ne!(snap_a.gmain, snap_idle.gmain, "gMain bytes must reflect --keys-file inputs");
     let gmain_a = snap_a.gmain;
 
@@ -324,12 +288,21 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
         "--checkout",
         dir.to_str().expect("utf8"),
         "--allow-live-runtime",
+        "--max-output-bytes", "131072",
     ]);
+    let listed = mcp.request("tools/list", json!({}));
+    let start_schema = listed["result"]["tools"].as_array().expect("tools").iter()
+        .find(|tool| tool["name"] == "runtime_session_start").expect("runtime_session_start");
+    assert_eq!(
+        start_schema["inputSchema"]["properties"]["rtc_epoch"],
+        json!({"type": "integer", "minimum": 946684800, "maximum": 4030862011_i64})
+    );
     let start_raw = mcp.tool(
         "runtime_session_start",
         json!({
             "backend": "gba",
             "boot_frames": 450,
+            "rtc_epoch": RTC_EPOCH,
             "keys_file": keys_path.to_str().expect("utf8"),
             "max_steps": 500000,
             "timeout_ms": 30000
@@ -340,6 +313,7 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     let sid = started["session_id"].as_u64().expect("session_id");
     assert_eq!(started["backend"], "gba");
     assert_eq!(started["gba_scope"]["boot_frames"], 450);
+    assert_eq!(started["gba_scope"]["rtc_epoch"], RTC_EPOCH);
     assert_eq!(started["gba_scope"]["savestate_bound"], false);
 
     let insp_raw = mcp.tool(
@@ -354,9 +328,29 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
         Some(expected_hex.as_str()),
         "runtime_session_start with keys_file must match direct adapter replay"
     );
+    let ram = mcp.tool_json(
+        "runtime_session_inspect",
+        json!({"session_id": sid, "memory": [format!("{GBA_IWRAM_BASE:#x}:{GBA_IWRAM_SIZE}")]}),
+    );
+    let mut hex = String::with_capacity(snap_a.iwram.len() * 2);
+    for byte in &snap_a.iwram {
+        use std::fmt::Write;
+        write!(hex, "{byte:02x}").expect("hex");
+    }
+    assert!(ram["memory"][0]["hex"] == hex, "MCP must reproduce all 32 KiB including sRtc");
     mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
 
     // Session negative controls.
+    for epoch in [-1, 946_684_799, 4_030_862_012_i64] {
+        let err = mcp.tool("runtime_session_start", json!({"backend": "gba", "rtc_epoch": epoch}), true);
+        assert!(err["output"].as_str().expect("error").contains("rtc_epoch"), "{err}");
+    }
+    for backend in ["linux", "gdb"] {
+        let err = mcp.tool("runtime_session_start", json!({"backend": backend, "rtc_epoch": RTC_EPOCH}), true);
+        assert!(err["output"].as_str().expect("error").contains("only to GBA"), "{err}");
+    }
+    let null = mcp.tool_raw("runtime_session_start", json!({"backend": "gba", "rtc_epoch": null}));
+    assert_eq!(null["error"]["code"], -32602);
     let err_both = mcp.tool(
         "runtime_session_start",
         json!({
@@ -447,7 +441,7 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
     let probe_out = Command::new(CLI)
         .args([
             "runtime", "probe", "--real", dir_s,
-            "--boot-frames", "450", "--keys-file", keys_s,
+            "--rtc-epoch", &RTC_EPOCH.to_string(), "--boot-frames", "450", "--keys-file", keys_s,
             "--index", index_path.to_str().expect("utf8"),
             "--plan-all", "--max-steps", "500000",
             "--trace-out", trace_path.to_str().expect("utf8"),
@@ -499,7 +493,7 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
         .args([
             "runtime", "diff-exec", "--real", dir_s,
             "--symbol", "Random", "--force-entry",
-            "--boot-frames", "450", "--keys-file", keys_s,
+            "--rtc-epoch", &RTC_EPOCH.to_string(), "--boot-frames", "450", "--keys-file", keys_s,
             "--max-steps", "500000",
             "--mem-abs", &format!("{sym_rng_val:#x}:4"),
             "--mem-abs", &format!("{sym_rand_count:#x}:4"),
@@ -523,7 +517,7 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
             "runtime", "diff-exec", "--real", dir_s,
             "--symbol", "SeedRng", "--force-entry",
             "--reg", "r0=0x1357",
-            "--boot-frames", "450", "--keys-file", keys_s,
+            "--rtc-epoch", &RTC_EPOCH.to_string(), "--boot-frames", "450", "--keys-file", keys_s,
             "--max-steps", "500000",
             "--mem-abs", &format!("{sym_rng_val:#x}:4"),
             "--mem-abs", &format!("{sym_unknown:#x}:1"),
@@ -543,7 +537,7 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
     let div_out = Command::new(CLI)
         .args([
             "runtime", "diverge", "--real", dir_s,
-            "--boot-frames", "285", "--keys-file", keys_s,
+            "--rtc-epoch", &RTC_EPOCH.to_string(), "--boot-frames", "285", "--keys-file", keys_s,
             "--max-steps", "500000",
             "--watch", "gMain:64:w",
             "--keys-a", "0x0000", "--keys-b", "0x0001",
@@ -588,6 +582,10 @@ fn emerald_keys_file_and_state_negative_controls_fail_closed() {
     };
 
     for (label, extra, needle) in [
+        ("rtc negative", vec!["--rtc-epoch", "-1"], "--rtc-epoch"),
+        ("rtc too early", vec!["--rtc-epoch", "946684799"], "--rtc-epoch"),
+        ("rtc too late", vec!["--rtc-epoch", "4030862012"], "--rtc-epoch"),
+        ("rtc repeated", vec!["--rtc-epoch", "946684800", "--rtc-epoch", "946684801"], "repeated"),
         ("malformed", vec!["--keys-file", malformed.to_str().expect("utf8")], "line 1"),
         ("inverted", vec!["--keys-file", inverted.to_str().expect("utf8")], "inverted"),
         ("unknown_btn", vec!["--keys-file", unknown_btn.to_str().expect("utf8")], "Turbo"),
@@ -603,6 +601,7 @@ fn emerald_keys_file_and_state_negative_controls_fail_closed() {
 
     // GBA-only flags must all be rejected cleanly on Linux ELF backend.
     for (flag, val) in [
+        ("--rtc-epoch", "946684800"),
         ("--save", valid.to_str().expect("utf8")),
         ("--state", valid.to_str().expect("utf8")),
         ("--keys", "0:A"),
@@ -620,4 +619,14 @@ fn emerald_keys_file_and_state_negative_controls_fail_closed() {
         let linux_err = String::from_utf8_lossy(&linux_out.stderr);
         assert!(linux_err.contains("GBA"), "unexpected linux rejection for {flag}: {linux_err}");
     }
+
+    let gdb = Command::new(CLI)
+        .args(["runtime", "probe", "--gdb", "127.0.0.1:1234", "--rom"])
+        .arg(dir.join("pokeemerald.gba"))
+        .args(["--rtc-epoch", "946684800"])
+        .output()
+        .expect("GDB rejection");
+    assert!(!gdb.status.success());
+    let stderr = String::from_utf8_lossy(&gdb.stderr);
+    assert!(stderr.contains("--rtc-epoch") && stderr.contains("GDB"), "{stderr}");
 }

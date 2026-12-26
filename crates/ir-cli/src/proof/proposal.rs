@@ -203,6 +203,9 @@ enum Status { #[default] UntrustedProposal }
 #[serde(deny_unknown_fields)]
 pub(crate) struct GbaScope {
     pub boot_frames: u32,
+    /// Pinned UTC time, if requested: `rtc_epoch + frame_counter / 60`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtc_epoch: Option<i64>,
     pub max_steps: u64,
     pub skip_bios: bool,
     pub interrupts_suppressed: bool,

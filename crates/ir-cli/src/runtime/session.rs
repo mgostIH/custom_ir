@@ -8,7 +8,6 @@
 //! selects a clipped execution lineage and yields only untrusted v2 evidence.
 use std::{
     collections::BTreeMap,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -166,9 +165,10 @@ struct LiveSession {
 
 const MAX_RAW_CODE_MUTATION_SPANS: usize = 64;
 
-fn gba_scope_json(boot_frames: u32, max_steps: u64, rom_sha1: &str, savestate_bound: bool) -> Value {
+fn gba_scope_json(boot_frames: u32, rtc_epoch: Option<i64>, max_steps: u64, rom_sha1: &str, savestate_bound: bool) -> Value {
     let scope = crate::proof::GbaScope {
         boot_frames,
+        rtc_epoch,
         max_steps,
         skip_bios: true,
         interrupts_suppressed: false,
@@ -444,6 +444,17 @@ impl SessionManager {
             None => return Err("runtime_session_start requires --elf, --pe, --n64, or --rom/--real with --allow-live-runtime at startup".into()),
             Some(other) => return Err(format!("unknown runtime session backend {other:?}; expected linux, gba, or gdb")),
         };
+        if backend != Backend::Gba && (request.state_path.is_some()
+            || request.save_path.is_some()
+            || request.keys.is_some()
+            || request.keys_file.is_some()
+            || request.rtc_epoch.is_some())
+        {
+            return Err("state_path/save_path/keys/keys_file/rtc_epoch apply only to GBA runtime sessions".into());
+        }
+        if let Some(epoch) = request.rtc_epoch {
+            super::validate_rtc_epoch(epoch, "rtc_epoch")?;
+        }
         let mut evidence_image: Option<AdmittedImage> = None;
         let mut gba_scope = None;
         let mut active_revision = RevisionId::BASE;
@@ -461,13 +472,6 @@ impl SessionManager {
                 }
                 if request.boot_frames.is_some() {
                     return Err("boot_frames applies only to GBA runtime sessions".into());
-                }
-                if request.state_path.is_some()
-                    || request.save_path.is_some()
-                    || request.keys.is_some()
-                    || request.keys_file.is_some()
-                {
-                    return Err("state_path/save_path/keys/keys_file apply only to GBA runtime sessions".into());
                 }
                 if request.allow_unverified {
                     return Err("allow_unverified applies only to the gdb backend".into());
@@ -599,8 +603,7 @@ impl SessionManager {
                 let op_timeout = Duration::from_millis(timeout_ms);
                 let deadline = Instant::now() + op_timeout;
                 let adapter = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", None)?;
-                let mut cmd = Command::new(&adapter);
-                cmd.arg("--rom").arg(gba.path);
+                let mut cmd = super::gba::adapter_command(&adapter, gba.path, request.rtc_epoch);
                 if let Some(save) = request.save_path.as_deref() {
                     cmd.arg("--save").arg(save);
                 }
@@ -643,13 +646,6 @@ impl SessionManager {
                 }
                 if request.boot_frames.is_some() {
                     return Err("boot_frames does not apply to GDB runtime sessions".into());
-                }
-                if request.state_path.is_some()
-                    || request.save_path.is_some()
-                    || request.keys.is_some()
-                    || request.keys_file.is_some()
-                {
-                    return Err("state_path/save_path/keys/keys_file apply only to GBA runtime sessions".into());
                 }
                 let endpoint = request
                     .gdb_endpoint
@@ -881,7 +877,7 @@ impl SessionManager {
         if let (Some((boot_frames, max_steps, savestate_bound)), Some(obj)) = (gba_scope, resp.as_object_mut()) {
             obj.insert(
                 "gba_scope".into(),
-                gba_scope_json(boot_frames, max_steps, &contract.sha1.to_string(), savestate_bound),
+                gba_scope_json(boot_frames, request.rtc_epoch, max_steps, &contract.sha1.to_string(), savestate_bound),
             );
         }
         Ok(resp)
@@ -2690,6 +2686,12 @@ mod tests {
         for backend in ["linux", "gdb"] {
             let endpoint = (backend == "gdb").then(|| "127.0.0.1:1234".into());
             for req in [
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    rtc_epoch: Some(946_684_800),
+                    ..StartRequest::default()
+                },
                 StartRequest {
                     backend: Some(backend.into()),
                     gdb_endpoint: endpoint.clone(),

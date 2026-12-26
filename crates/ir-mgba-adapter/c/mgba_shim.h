@@ -38,15 +38,8 @@ typedef struct MgbaCpuState {
 	uint32_t thumb; /* 0 = ARM, 1 = Thumb */
 } MgbaCpuState;
 
-int mgba_shim_open(
-	const char* rom_path,
-	const char* save_path,
-	const char* state_path,
-	int skip_bios,
-	MgbaShim** out,
-	char* err,
-	size_t err_cap
-);
+/* rtc_epoch: 0 for mGBA's normal clock, otherwise a validated UTC epoch
+ * (seconds since 1970) with room for UINT32_MAX / 60 seconds before 2100. */
 int mgba_shim_open_buffer(
 	const uint8_t* rom_data,
 	size_t rom_len,
@@ -57,6 +50,7 @@ int mgba_shim_open_buffer(
 	size_t state_len,
 	int has_state,
 	int skip_bios,
+	int64_t rtc_epoch,
 	MgbaShim** out,
 	char* err,
 	size_t err_cap

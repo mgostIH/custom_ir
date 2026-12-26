@@ -22,6 +22,9 @@ Example via the client: custom-ir runtime probe --rom game.gba --probe exec:0x08
   --state FILE               Restore an emulator state after loading the save.
   --no-skip-bios             Do not skip the BIOS. By default mGBA skips it.
   --boot-frames N            Advance N frames before serving requests (default 0).
+  --rtc-epoch N              Use UTC Unix seconds N + frame_counter / 60 (integer).
+                             N: 946684800..=4030862011. Overrides saved clock settings;
+                             pass again when reopening a state. Default: mGBA clock.
   --keys SPEC                Hold buttons or schedule them by emulator frame.
                              Example: 10:Start,20-24:A+B. Ranges include both ends;
                              overlapping masks combine. A bare mask applies to all frames.
@@ -50,6 +53,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
     let mut state_path: Option<PathBuf> = None;
     let mut skip_bios = true;
     let mut boot_frames = 0u32;
+    let mut rtc_epoch = None;
     let mut keys_spec: Option<String> = None;
     let mut keys_file: Option<PathBuf> = None;
     let mut max_checkpoints = DEFAULT_MAX_CHECKPOINTS;
@@ -75,6 +79,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
             Some("--boot-frames") => {
                 let val = arg_utf8(iter.next().ok_or("missing count for --boot-frames")?, "--boot-frames")?;
                 boot_frames = val.parse::<u32>().map_err(|_| format!("invalid --boot-frames `{val}`"))?;
+            }
+            Some("--rtc-epoch") => {
+                if rtc_epoch.is_some() {
+                    return Err("repeated --rtc-epoch".into());
+                }
+                let val = arg_utf8(iter.next().ok_or("missing --rtc-epoch")?, "--rtc-epoch")?;
+                let epoch = val.parse::<i64>().map_err(|_| format!("invalid --rtc-epoch `{val}`"))?;
+                if !MgbaConfig::RTC_EPOCH_RANGE.contains(&epoch) {
+                    return Err(format!("--rtc-epoch must be in {:?}", MgbaConfig::RTC_EPOCH_RANGE));
+                }
+                rtc_epoch = Some(epoch);
             }
             Some("--keys") => {
                 if keys_spec.is_some() {
@@ -124,6 +139,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
     cfg.state_path = state_path;
     cfg.skip_bios = skip_bios;
     cfg.boot_frames = boot_frames;
+    cfg.rtc_epoch = rtc_epoch;
     cfg.key_schedule = key_schedule;
     cfg.checkpoint_budget = CheckpointBudget {
         max_checkpoints,
@@ -135,6 +151,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
 
 fn run() -> Result<(), (u8, String)> {
     let config = parse_args(std::env::args_os().skip(1)).map_err(|msg| (2u8, msg))?;
+    // mGBA converts RTC seconds with localtime_r. Never mutate the process
+    // environment from the library, or change the host's unpinned timezone.
+    #[cfg(unix)]
+    if config.rtc_epoch.is_some() && std::env::var("TZ").as_deref() != Ok("UTC0") {
+        use std::os::unix::process::CommandExt;
+        let exe = std::env::current_exe().map_err(|e| (1, format!("cannot locate adapter: {e}")))?;
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("TZ", "UTC0")
+            .exec();
+        return Err((1, format!("cannot restart adapter in UTC: {err}")));
+    }
     let mut machine = MgbaMachine::open(&config).map_err(|err| (1u8, format!("cannot start mGBA with --rom {}: {err}", config.rom_path.display())))?;
 
     let caps = Capabilities::from_bits(

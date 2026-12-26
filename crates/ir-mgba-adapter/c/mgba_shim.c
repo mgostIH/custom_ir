@@ -16,13 +16,16 @@
 #include <mgba/internal/gba/gba.h>
 #include <mgba-util/vfs.h>
 
-#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct MgbaShim {
+	/* First member: the callback can recover the owning shim. mCoreSetRTC
+	 * borrows it until core->deinit(), before the shim allocation is freed. */
+	struct mRTCSource rtc;
+	int64_t rtc_epoch;
 	struct mCore* core;
 	struct GBA* gba;
 	struct ARMCore* cpu;
@@ -474,11 +477,29 @@ static int check_rom_mutated_now(const MgbaShim* shim) {
 	return flags;
 }
 
-static int mgba_shim_open_vfs(
-	struct VFile* rom_vf,
-	uint8_t* rom_buf,
+static void clear_rtc_offset(MgbaShim* shim) {
+	if (shim->rtc_epoch) {
+		/* A save trailer can contribute a wall-clock offset. Do not disturb
+		 * the serial transaction or the seven BCD bytes already latched. */
+		shim->gba->memory.hw.rtc.offset = 0;
+	}
+}
+
+static time_t frame_time(struct mRTCSource* source) {
+	MgbaShim* shim = (MgbaShim*) source;
+	clear_rtc_offset(shim);
+	return (time_t) (shim->rtc_epoch + shim->core->frameCounter(shim->core) / 60);
+}
+
+static int state_flags(const MgbaShim* shim) {
+	/* EXTDATA_RTC selects the generic clock override. In pinned sessions
+	 * only the hardware state (including frame and GPIO latch) may rewind. */
+	return SAVESTATE_SAVEDATA | (shim->rtc_epoch ? 0 : SAVESTATE_RTC);
+}
+
+int mgba_shim_open_buffer(
+	const uint8_t* rom_data,
 	size_t rom_len,
-	const char* rom_label,
 	const uint8_t* save_data,
 	size_t save_len,
 	int has_save,
@@ -486,19 +507,33 @@ static int mgba_shim_open_vfs(
 	size_t state_len,
 	int has_state,
 	int skip_bios,
+	int64_t rtc_epoch,
 	MgbaShim** out,
 	char* err,
 	size_t err_cap
 ) {
-	if (!rom_vf || !out) {
-		if (rom_vf) {
-			rom_vf->close(rom_vf);
-		}
-		free(rom_buf);
-		set_err(err, err_cap, "missing rom source or out pointer");
+	if (!rom_data || rom_len == 0 || !out) {
+		set_err(err, err_cap, "missing or empty ROM buffer");
 		return -1;
 	}
 	*out = NULL;
+	if (rtc_epoch && sizeof(time_t) < sizeof(int64_t)) {
+		set_err(err, err_cap, "--rtc-epoch requires 64-bit time_t");
+		return -1;
+	}
+	size_t alloc_len = rom_len < 0x200 ? 0x200 : rom_len;
+	uint8_t* rom_buf = calloc(alloc_len, 1);
+	if (!rom_buf) {
+		set_err(err, err_cap, "out of memory copying ROM buffer");
+		return -1;
+	}
+	memcpy(rom_buf, rom_data, rom_len);
+	struct VFile* rom_vf = VFileFromConstMemory(rom_buf, rom_len);
+	if (!rom_vf) {
+		free(rom_buf);
+		set_err(err, err_cap, "VFileFromConstMemory failed");
+		return -1;
+	}
 	mLogSetDefaultLogger(&g_silent_logger);
 
 	MgbaShim* shim = calloc(1, sizeof(*shim));
@@ -538,7 +573,7 @@ static int mgba_shim_open_vfs(
 		core->deinit(core);
 		free(shim->rom_buf);
 		free(shim);
-		set_err(err, err_cap, "mCore loadROM rejected: %s", rom_label);
+		set_err(err, err_cap, "mCore loadROM rejected: <memory>");
 		return -1;
 	}
 
@@ -566,9 +601,16 @@ static int mgba_shim_open_vfs(
 	shim->core = core;
 	shim->gba = (struct GBA*) core->board;
 	shim->cpu = (struct ARMCore*) core->cpu;
+	if (rtc_epoch) {
+		shim->rtc_epoch = rtc_epoch;
+		shim->rtc = (struct mRTCSource) { .unixTime = frame_time };
+		mCoreSetRTC(core, &shim->rtc);
+		clear_rtc_offset(shim);
+	}
 	/* Never skip instructions during deterministic stepping or watchpoints. */
 	shim->gba->idleOptimization = IDLE_LOOP_IGNORE;
 	core->reset(core);
+	clear_rtc_offset(shim);
 
 	if (has_state) {
 		if (!state_data || state_len == 0) {
@@ -588,8 +630,9 @@ static int mgba_shim_open_vfs(
 			set_err(err, err_cap, "VFileFromConstMemory failed for savestate data");
 			return -1;
 		}
-		bool ok = mCoreLoadStateNamed(core, state_vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+		bool ok = mCoreLoadStateNamed(core, state_vf, state_flags(shim));
 		state_vf->close(state_vf);
+		clear_rtc_offset(shim);
 		if (!ok) {
 			core->deinit(core);
 			free(shim->rom_buf);
@@ -603,83 +646,6 @@ static int mgba_shim_open_vfs(
 
 	*out = shim;
 	return 0;
-}
-
-int mgba_shim_open(
-	const char* rom_path,
-	const char* save_path,
-	const char* state_path,
-	int skip_bios,
-	MgbaShim** out,
-	char* err,
-	size_t err_cap
-) {
-	(void) save_path;
-	if (!rom_path || !out) {
-		set_err(err, err_cap, "missing rom path or out pointer");
-		return -1;
-	}
-	if (state_path && state_path[0] != '\0') {
-		set_err(err, err_cap, "state_path unsupported via mgba_shim_open; use mgba_shim_open_buffer");
-		return -1;
-	}
-	*out = NULL;
-	struct VFile* rom_vf = VFileOpen(rom_path, O_RDONLY);
-	if (!rom_vf) {
-		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
-		return -1;
-	}
-	return mgba_shim_open_vfs(rom_vf, NULL, 0, rom_path, NULL, 0, 0, NULL, 0, 0, skip_bios, out, err, err_cap);
-}
-
-int mgba_shim_open_buffer(
-	const uint8_t* rom_data,
-	size_t rom_len,
-	const uint8_t* save_data,
-	size_t save_len,
-	int has_save,
-	const uint8_t* state_data,
-	size_t state_len,
-	int has_state,
-	int skip_bios,
-	MgbaShim** out,
-	char* err,
-	size_t err_cap
-) {
-	if (!rom_data || rom_len == 0 || !out) {
-		set_err(err, err_cap, "missing or empty ROM buffer");
-		return -1;
-	}
-	*out = NULL;
-	size_t alloc_len = rom_len < 0x200 ? 0x200 : rom_len;
-	uint8_t* rom_buf = calloc(alloc_len, 1);
-	if (!rom_buf) {
-		set_err(err, err_cap, "out of memory copying ROM buffer");
-		return -1;
-	}
-	memcpy(rom_buf, rom_data, rom_len);
-	struct VFile* rom_vf = VFileFromConstMemory(rom_buf, rom_len);
-	if (!rom_vf) {
-		free(rom_buf);
-		set_err(err, err_cap, "VFileFromConstMemory failed");
-		return -1;
-	}
-	return mgba_shim_open_vfs(
-		rom_vf,
-		rom_buf,
-		rom_len,
-		"<memory>",
-		save_data,
-		save_len,
-		has_save,
-		state_data,
-		state_len,
-		has_state,
-		skip_bios,
-		out,
-		err,
-		err_cap
-	);
 }
 
 int mgba_shim_rom_mutated(const MgbaShim* shim) {
@@ -877,7 +843,7 @@ int mgba_shim_save_state_named(MgbaShim* shim, uint8_t** out, size_t* out_len, s
 	if (!vf) {
 		return -1;
 	}
-	bool ok = mCoreSaveStateNamed(shim->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+	bool ok = mCoreSaveStateNamed(shim->core, vf, state_flags(shim));
 	if (!ok) {
 		vf->close(vf);
 		return -1;
@@ -909,6 +875,7 @@ int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len) {
 		return -1;
 	}
 	bool ok = shim->core->loadState(shim->core, data);
+	clear_rtc_offset(shim);
 	/* Keep idle loop optimization disabled after restoring any state. */
 	shim->gba->idleOptimization = IDLE_LOOP_IGNORE;
 	return ok ? 0 : -1;
@@ -954,7 +921,9 @@ int mgba_shim_savedata_restore(MgbaShim* shim, const uint8_t* data, size_t len) 
 	if (!data || !shim->core->savedataRestore) {
 		return -1;
 	}
-	return shim->core->savedataRestore(shim->core, data, len, false) ? 0 : -1;
+	bool ok = shim->core->savedataRestore(shim->core, data, len, false);
+	clear_rtc_offset(shim);
+	return ok ? 0 : -1;
 }
 
 void mgba_shim_set_watches(MgbaShim* shim, const MgbaWatchSpec* specs, size_t count) {

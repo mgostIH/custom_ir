@@ -359,11 +359,22 @@ pub(super) struct GbaSessionArgs {
     pub save: Option<PathBuf>,
     pub state: Option<PathBuf>,
     pub boot_frames: u32,
+    pub rtc_epoch: Option<i64>,
     pub keys: Option<String>,
     pub keys_file: Option<PathBuf>,
     pub max_steps: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub adapter: Option<PathBuf>,
+}
+
+pub(super) fn adapter_command(adapter: &Path, rom: &Path, rtc_epoch: Option<i64>) -> Command {
+    let mut cmd = Command::new(adapter);
+    cmd.arg("--rom").arg(rom);
+    if let Some(epoch) = rtc_epoch {
+        // mGBA's GPIO RTC converts Unix seconds using localtime_r.
+        cmd.env("TZ", "UTC0").arg("--rtc-epoch").arg(epoch.to_string());
+    }
+    cmd
 }
 
 fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterProcess, u64), String> {
@@ -378,8 +389,7 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
     let timeout_ms = bounded(args.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-    let mut cmd = Command::new(&adapter_path);
-    cmd.arg("--rom").arg(&target.rom_path);
+    let mut cmd = adapter_command(&adapter_path, &target.rom_path, args.rtc_epoch);
     // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
     // save, state, and keys-file inputs (matching `ir-mgba-adapter` for CLI/MCP safety).
     if let Some(save) = &args.save {
