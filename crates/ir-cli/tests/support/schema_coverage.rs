@@ -19,7 +19,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("inspect", "", "export-ir"),
     ("inspect", "decompile_pseudo export_ir slice_function specialize_function", "immutable-boot-payload immutable-boot-rodata"),
     // Index construction and non-pseudo presentation have no request equivalents.
-    ("inspect", "", "index-all index-out index-private-stack-values index-reusable index-exports index-sat-indirect index-seed-parameter-tables jobs link observed-vptr-stability profile-out query-index reuse-index"),
+    ("inspect", "", "index-all index-out index-private-stack-values index-reusable index-exports index-import-callbacks index-sat-indirect index-seed-parameter-tables jobs link observed-vptr-stability profile-out query-index reuse-index"),
     ("inspect", "", "dossier emit-ir slice slice-only summary-only"),
     ("query", "query_index", "elf pe real n64 base checkout trace-base"),
     ("query", "query_index query_layout query_touches", "trace"),
@@ -35,6 +35,7 @@ const CLI_ONLY_ALLOWLIST: &[(&str, &str, &str)] = &[
     ("learn", "scaffold_machine", "scaffold index"),
     ("check", "check_reach check_bounds check_assert check_depends_on check_sink", "elf pe real n64 base checkout project patch callee-summary emit-ir tactic-telemetry"),
     ("check", "check_reach check_bounds", "index"),
+    ("check", "", "isa-safety"),
     ("compare", "compare_functions", "elf pe base gba-elf gba-rom mode symbol entry left-elf right-elf left-pe right-pe left-gba-elf right-gba-elf left-gba-rom right-gba-rom left-mode right-mode left-symbol right-symbol left-entry right-entry left-base right-base left-receipts right-receipts left-patch right-patch base-vs-patch patch check-callee-saved axioms left-axioms right-axioms ram init-reg canonical-inputs assume-default-mxcsr"),
 ];
 
