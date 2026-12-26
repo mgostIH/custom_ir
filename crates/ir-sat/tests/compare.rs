@@ -939,6 +939,57 @@ fn sampled_coupling_excludes_a_spurious_backedge_bailout() -> Result<(), String>
 }
 
 #[test]
+fn short_pointer_witness_survives_a_later_snapshot_cap() -> Result<(), String> {
+    use std::fmt::Write;
+    let scalar = pointer_increment_scalar()?;
+    // The full path and the abstract step both visit `loud`, but a
+    // single completed pair already returns the wrong sum at n=2.
+    let mut paired = String::from("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(0:bv64, %p, 0:bv3)
+        head(%acc:bv64, %cur:bv64, %age:bv3):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, guard, wrong
+        guard:
+          %second:bv1 = eq %age, 1:bv3
+          br_if %second, loud, flush
+        loud:\n");
+    for i in 0..257 {
+        writeln!(paired, "  %input{i}:bv8 = read_input[{}, bv8]", i + 1).expect("write IR");
+    }
+    paired.push_str("  jump flush
+        flush:
+          %older:bv3 = add %age, 1:bv3
+          jump head(%sum, %next, %older)
+        wrong:
+          %bug:bv64 = add %sum, 1:bv64
+          jump check(%bug)
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }");
+    let pair = parse(&paired)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    for (left, right) in [(&scalar, &pair), (&pair, &scalar)] {
+        let v = compare(left, right, &Contract::default(), limits);
+        let Verdict::Divergent(d) = v else { panic!("expected replayed short mismatch: {v:?}") };
+        assert_eq!(d.first, "return[0]");
+        assert_eq!(d.replay.inputs[1].low_u64(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn pointer_end_sparse_image_does_not_exclude_ram_gaps() -> Result<(), String> {
     let ranges = [(0, &[1_u8][..]), (u64::MAX, &[2_u8][..])];
     let image = ir_passes::ReadOnlyImage::new(&ranges)?;
@@ -1918,7 +1969,7 @@ fn uncoupled_1to1_fallback_budget_error_still_tries_phased() -> Result<(), Strin
          check_guard:\n",
     );
     // Invariant reg == 0 hides 257 host reads while coupled, but uncoupled
-    // 1:1 fallback visits `dead` and hits "term or host snapshot budget exhausted".
+    // 1:1 fallback visits `dead` and exceeds the host snapshot budget.
     writeln!(left_src, "  %g:bv32 = read_reg[{REG_GUARD}, bv32]").expect("fmt");
     left_src.push_str(
         "  %bad_g:bv1 = ne %g, 0:bv32\n\

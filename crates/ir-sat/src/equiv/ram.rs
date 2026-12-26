@@ -274,6 +274,7 @@ fn is_false(s: &Terms, t: Term) -> bool {
     s.bool_value(t) == Some(false)
 }
 
+const SOLVER_TERM_BUDGET: &str = "solver term budget exhausted";
 const BYTE_STORE_BUDGET: &str = "RAM equivalence inconclusive: byte-store term budget exhausted";
 
 fn reserve_byte_stores(s: &Solver, count: u64) -> Result<(), String> {
@@ -876,9 +877,8 @@ impl<'a> Engine<'a> {
             let body = &f.blocks[block];
             if comparison.is_some() {
                 work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
-                if work > SEGMENT_WORK || self.s.over_limit() {
-                    return Err("segment work budget exhausted".into());
-                }
+                if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
             }
             for inst in &body.insts {
                 let s = &mut self.s;
@@ -1042,9 +1042,11 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if comparison.is_some() && (self.s.over_limit() || state.events.len() > 256
-                    || state.events.len().saturating_mul(state.registers.len()) > 65_536) {
-                    return Err("term or host snapshot budget exhausted".into());
+                if comparison.is_some() {
+                    if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                    if state.events.len() > 256 || state.events.len().saturating_mul(state.registers.len()) > 65_536 {
+                        return Err("host snapshot budget exhausted".into());
+                    }
                 }
                 if is_false(&self.s, state.path) {
                     continue 'path;

@@ -163,7 +163,9 @@ pub(super) fn align_entries<'a>(
         match checked {
             Ok(None) => out.push((e.domain, aligned)),
             Ok(Some(_)) => {}
-            Err(why) if hard_induction_error(&why) => return Err(why),
+            // A speculative peel can exceed its own segment or snapshot
+            // budget without invalidating the direct alignment.
+            Err(why) if FailureScope::of(&why) != FailureScope::State => return Err(why),
             Err(why) => last_align_err = Some(why),
         }
         Ok(())
@@ -185,26 +187,4 @@ pub(super) fn align_entries<'a>(
         return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));
     }
     Ok(out)
-}
-
-pub(super) fn is_solver_limit(reason: &str) -> bool {
-    reason.contains("gate limit")
-        || reason.contains("tick limit")
-        || reason.contains("term limit")
-        || reason.contains("refinement limit")
-        || reason.contains("internal error")
-        || reason.contains("byte-store term budget")
-        || reason.contains("solver term budget")
-}
-
-pub(super) fn hard_induction_error(reason: &str) -> bool {
-    is_solver_limit(reason)
-        || reason.contains("retained ROM")
-        || reason.contains("segment work budget")
-        || reason.contains("table work budget")
-        || reason.contains("term or host snapshot budget")
-        || reason.contains("stack disjointness")
-        || reason.contains("empty paired step domain")
-        || reason.contains("empty stack domain")
-        || reason.contains("no joint canonical execution")
 }
