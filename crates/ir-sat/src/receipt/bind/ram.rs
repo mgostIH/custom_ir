@@ -13,10 +13,17 @@ fn is_full_width_write(widths: Option<&BTreeMap<RegId, Width>>, reg: RegId, widt
     widths.is_none_or(|m| m.get(&reg) == Some(&width))
 }
 
+const LIVENESS_WORK_BUDGET: usize = 64_000;
+
+fn spend_liveness(budget: &mut usize, cost: usize) -> Option<()> {
+    *budget = budget.checked_sub(cost.max(1))?;
+    Some(())
+}
+
 #[derive(Clone)]
 struct CalleeLiveSummary {
-    reads: BTreeSet<RegId>,
-    exit_pass: BTreeSet<RegId>,
+    reads: eliminate::Demand,
+    exit_pass: eliminate::Demand,
 }
 
 #[derive(Debug)]
@@ -339,47 +346,25 @@ impl RamPlan {
         }
         live
     }
-    fn all_live_registers(&self, extra: impl Iterator<Item = RegId>) -> BTreeSet<RegId> {
-        let mut all: BTreeSet<RegId> = extra.collect();
-        all.extend(self.bodies.observation.registers.iter().copied());
-        for p in self.bodies.programs.values() {
-            if let Some(m) = p.machine_body() {
-                all.insert(m.sp);
-            }
-            if let Some(ReturnStorage::Link { reg }) = p.boundary().map(|b| b.storage()) {
-                all.insert(reg);
-            }
-            for i in p.original().function().blocks.iter().flat_map(|b| &b.insts) {
-                if let Op::ReadReg(r, _) | Op::WriteReg(r, _) = i.op {
-                    all.insert(r);
-                }
-            }
-        }
-        for site in self.sites.values() {
-            if let Some(producer) = &site.producer {
-                all.extend(producer.required_entry_registers());
-            }
-        }
-        all
-    }
     fn live_after_call(
         &self,
         call_owner: Address,
         call_block: BlockId,
         callers: &[(Address, BlockId)],
-        extra_regs: impl Iterator<Item = RegId>,
-    ) -> BTreeSet<RegId> {
-        let all = self.all_live_registers(extra_regs);
+        budget: &mut usize,
+    ) -> Option<eliminate::Demand> {
+        use eliminate::Demand;
         let obs_regs: BTreeSet<RegId> = self.bodies.observation.registers.iter().copied().collect();
         let mut cache: BTreeMap<Address, CalleeLiveSummary> = BTreeMap::new();
-        let mut after = self.root_live_exit();
+        let mut after = Demand::Set(self.root_live_exit());
         let mut expected_owner = self.root();
         for &(owner, block) in callers {
+            spend_liveness(budget, 1)?;
             if owner != expected_owner {
-                return all;
+                return Some(Demand::all());
             }
             let Some(site) = self.sites.get(&(owner, block)) else {
-                return all;
+                return Some(Demand::all());
             };
             let Some(Exit::Call { continuation, .. }) = self.bodies.programs[&owner]
                 .original()
@@ -388,15 +373,16 @@ impl RamPlan {
                 .get(block.0 as usize)
                 .map(|b| &b.term)
             else {
-                return all;
+                return Some(Demand::all());
             };
             let mut visiting = BTreeSet::from([owner]);
-            let (live_in, _, _) = self.analyze_live(owner, Some(&after), &obs_regs, &all, &mut visiting, &mut cache);
-            after = live_in[continuation.block.0 as usize].clone();
+            let (live_in, _, _) =
+                self.analyze_live(owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
+            after = live_in.get(continuation.block.0 as usize)?.clone();
             expected_owner = site.decision.target;
         }
         if call_owner != expected_owner || !self.sites.contains_key(&(call_owner, call_block)) {
-            return all;
+            return Some(Demand::all());
         }
         let Some(Exit::Call { continuation, .. }) = self.bodies.programs[&call_owner]
             .original()
@@ -405,64 +391,69 @@ impl RamPlan {
             .get(call_block.0 as usize)
             .map(|b| &b.term)
         else {
-            return all;
+            return Some(Demand::all());
         };
         let mut visiting = BTreeSet::from([call_owner]);
-        let (live_in, _, _) = self.analyze_live(call_owner, Some(&after), &obs_regs, &all, &mut visiting, &mut cache);
-        live_in[continuation.block.0 as usize].clone()
+        let (live_in, _, _) =
+            self.analyze_live(call_owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
+        live_in.get(continuation.block.0 as usize).cloned()
     }
     fn summarize_live_callee(
         &self,
         at: Address,
         obs_regs: &BTreeSet<RegId>,
-        all: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
         cache: &mut BTreeMap<Address, CalleeLiveSummary>,
-    ) -> (CalleeLiveSummary, bool) {
+        budget: &mut usize,
+    ) -> Option<(CalleeLiveSummary, bool)> {
+        use eliminate::Demand;
+        spend_liveness(budget, 1)?;
         if let Some(cached) = cache.get(&at) {
-            return (cached.clone(), false);
+            return Some((cached.clone(), false));
         }
         if !self.bodies.programs.contains_key(&at) || !visiting.insert(at) {
-            return (
+            return Some((
                 CalleeLiveSummary {
-                    reads: all.clone(),
-                    exit_pass: all.clone(),
+                    reads: Demand::all(),
+                    exit_pass: Demand::all(),
                 },
                 true,
-            );
+            ));
         }
-        let (gen_in, ep_in, hit_cycle) = self.analyze_live(at, None, obs_regs, all, visiting, cache);
+        let (gen_in, ep_in, hit_cycle) = self.analyze_live(at, None, obs_regs, visiting, cache, budget)?;
         visiting.remove(&at);
         let summary = CalleeLiveSummary {
-            reads: gen_in.into_iter().next().unwrap_or_default(),
-            exit_pass: ep_in.into_iter().next().unwrap_or_default(),
+            reads: gen_in.into_iter().next().unwrap_or_else(Demand::empty),
+            exit_pass: ep_in.into_iter().next().unwrap_or_else(Demand::empty),
         };
         if !hit_cycle {
             cache.insert(at, summary.clone());
         }
-        (summary, hit_cycle)
+        Some((summary, hit_cycle))
     }
     fn analyze_live(
         &self,
         at: Address,
-        exit_live: Option<&BTreeSet<RegId>>,
+        exit_live: Option<&eliminate::Demand>,
         obs_regs: &BTreeSet<RegId>,
-        all: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
         cache: &mut BTreeMap<Address, CalleeLiveSummary>,
-    ) -> (Vec<BTreeSet<RegId>>, Vec<BTreeSet<RegId>>, bool) {
+        budget: &mut usize,
+    ) -> Option<(Vec<eliminate::Demand>, Vec<eliminate::Demand>, bool)> {
+        use eliminate::Demand;
         let program = &self.bodies.programs[&at];
         let f = program.original().function();
         let widths = program.machine_body().map(|m| &m.registers);
         let n = f.blocks.len();
+        spend_liveness(budget, n)?;
         let mut preds = vec![Vec::new(); n];
-        let mut gen_reads = vec![BTreeSet::new(); n];
-        let mut ep_reads = vec![BTreeSet::new(); n];
+        let mut gen_reads = vec![Demand::empty(); n];
+        let mut ep_reads = vec![Demand::empty(); n];
         let mut kills = vec![BTreeSet::new(); n];
         let mut call_cont = vec![None; n];
         let mut call_info: Vec<Option<(BTreeSet<RegId>, CalleeLiveSummary)>> = vec![None; n];
         let mut hit_cycle = false;
-        let mut return_regs = exit_live.cloned().unwrap_or_default();
+        let mut return_regs = exit_live.cloned().unwrap_or_else(Demand::empty);
         if let Some(m) = program.machine_body() {
             return_regs.insert(m.sp);
         }
@@ -470,24 +461,28 @@ impl RamPlan {
             return_regs.insert(reg);
         }
         for (idx, b) in f.blocks.iter().enumerate() {
+            spend_liveness(budget, 1 + b.insts.len())?;
             for edge in b.term.edges() {
+                spend_liveness(budget, 1)?;
                 preds[edge.block.0 as usize].push(idx);
             }
             match &b.term {
                 Exit::Return(_) => {
                     if exit_live.is_some() {
-                        gen_reads[idx].extend(return_regs.iter().copied());
+                        let mut spend = |c| spend_liveness(budget, c);
+                        gen_reads[idx].union_with(&return_regs, &mut spend)?;
                     } else {
-                        ep_reads[idx].extend(all.iter().copied());
+                        ep_reads[idx] = Demand::all();
                     }
                 }
                 Exit::TrapExit(TrapReason::Arch(_)) => {
-                    gen_reads[idx].extend(obs_regs.iter().copied());
+                    spend_liveness(budget, obs_regs.len())?;
+                    gen_reads[idx].extend_set(obs_regs);
                 }
                 Exit::IndirectJump { .. } | Exit::TrapExit(_) => {
-                    gen_reads[idx].extend(all.iter().copied());
+                    gen_reads[idx] = Demand::all();
                     if exit_live.is_none() {
-                        ep_reads[idx].extend(all.iter().copied());
+                        ep_reads[idx] = Demand::all();
                     }
                 }
                 Exit::Call { continuation, .. } => {
@@ -501,8 +496,8 @@ impl RamPlan {
                         gen_reads[idx].insert(r);
                     }
                     Op::WriteReg(r, w) if is_full_width_write(widths, r, w) => {
-                        gen_reads[idx].remove(&r);
-                        ep_reads[idx].remove(&r);
+                        gen_reads[idx].remove(r);
+                        ep_reads[idx].remove(r);
                         kills[idx].insert(r);
                     }
                     Op::DeviceRead(..)
@@ -510,7 +505,7 @@ impl RamPlan {
                     | Op::Barrier(_)
                     | Op::Observe(_)
                     | Op::Havoc(_) => {
-                        gen_reads[idx].extend(all.iter().copied());
+                        gen_reads[idx] = Demand::all();
                     }
                     Op::Trap(TrapReason::Arch(_))
                     | Op::ReadInput(..)
@@ -532,76 +527,87 @@ impl RamPlan {
                     | Op::ByteSelect
                     | Op::WriteReg(..) => (),
                     Op::Trap(_) => {
-                        gen_reads[idx].extend(all.iter().copied());
+                        gen_reads[idx] = Demand::all();
                     }
                 }
             }
             if call_cont[idx].is_some() {
                 if let Some(site) = self.sites.get(&(at, BlockId(idx as u32))) {
-                    let site_guard = site
+                    let mut site_guard = site
                         .producer
                         .as_ref()
                         .map(|p| p.required_entry_registers())
                         .unwrap_or_default();
+                    if let Some(target_prog) = self.bodies.programs.get(&site.decision.target) {
+                        if let Some(m) = target_prog.machine_body() {
+                            site_guard.insert(m.sp);
+                        }
+                        if let Some(ReturnStorage::Link { reg }) = target_prog.boundary().map(|b| b.storage()) {
+                            site_guard.insert(reg);
+                        }
+                    }
+                    spend_liveness(budget, site_guard.len())?;
                     let (summary, cyc) =
-                        self.summarize_live_callee(site.decision.target, obs_regs, all, visiting, cache);
+                        self.summarize_live_callee(site.decision.target, obs_regs, visiting, cache, budget)?;
                     hit_cycle |= cyc;
                     call_info[idx] = Some((site_guard, summary));
                 } else {
                     call_info[idx] = Some((
                         BTreeSet::new(),
                         CalleeLiveSummary {
-                            reads: all.clone(),
-                            exit_pass: all.clone(),
+                            reads: Demand::all(),
+                            exit_pass: Demand::all(),
                         },
                     ));
                 }
             }
         }
-        let mut gen_in = vec![BTreeSet::new(); n];
-        let mut ep_in = vec![BTreeSet::new(); n];
+        let mut gen_in = vec![Demand::empty(); n];
+        let mut ep_in = vec![Demand::empty(); n];
         let mut work: VecDeque<_> = (0..n).rev().collect();
         let mut queued = vec![true; n];
         while let Some(i) = work.pop_front() {
+            spend_liveness(budget, 1)?;
             queued[i] = false;
             let (gen_out, ep_out) = if let Some(cont) = call_cont[i] {
                 let (site_guard, summary) = call_info[i].as_ref().expect("precomputed call info");
-                let mut g = site_guard.clone();
-                g.extend(summary.reads.iter().copied());
-                g.extend(gen_in[cont].iter().copied().filter(|r| summary.exit_pass.contains(r)));
-                let ep: BTreeSet<RegId> = ep_in[cont]
-                    .iter()
-                    .copied()
-                    .filter(|r| summary.exit_pass.contains(r))
-                    .collect();
+                let mut g = Demand::Set(site_guard.clone());
+                let mut spend = |c| spend_liveness(budget, c);
+                g.union_with(&summary.reads, &mut spend)?;
+                let pass_gen = gen_in[cont].intersect(&summary.exit_pass, &mut spend)?;
+                g.union_with(&pass_gen, &mut spend)?;
+                let ep = ep_in[cont].intersect(&summary.exit_pass, &mut spend)?;
                 (g, ep)
             } else {
-                let mut g = BTreeSet::new();
-                let mut ep = BTreeSet::new();
+                let mut g = Demand::empty();
+                let mut ep = Demand::empty();
+                let mut spend = |c| spend_liveness(budget, c);
                 for edge in f.blocks[i].term.edges() {
                     let succ = edge.block.0 as usize;
-                    g.extend(gen_in[succ].iter().copied());
-                    ep.extend(ep_in[succ].iter().copied());
+                    g.union_with(&gen_in[succ], &mut spend)?;
+                    ep.union_with(&ep_in[succ], &mut spend)?;
                 }
                 (g, ep)
             };
+            let mut spend = |c| spend_liveness(budget, c);
+            let gen_after_kill = gen_out.without(&kills[i], &mut spend)?;
             let mut next_gen = gen_reads[i].clone();
-            next_gen.extend(gen_out.difference(&kills[i]).copied());
+            next_gen.union_with(&gen_after_kill, &mut spend)?;
+            let ep_after_kill = ep_out.without(&kills[i], &mut spend)?;
             let mut next_ep = ep_reads[i].clone();
-            next_ep.extend(ep_out.difference(&kills[i]).copied());
-            let old_gen = gen_in[i].len();
-            let old_ep = ep_in[i].len();
-            gen_in[i].append(&mut next_gen);
-            ep_in[i].append(&mut next_ep);
-            if gen_in[i].len() != old_gen || ep_in[i].len() != old_ep {
+            next_ep.union_with(&ep_after_kill, &mut spend)?;
+            let changed_gen = gen_in[i].union_with(&next_gen, &mut spend)?;
+            let changed_ep = ep_in[i].union_with(&next_ep, &mut spend)?;
+            if changed_gen || changed_ep {
                 for &pred in &preds[i] {
+                    spend_liveness(budget, 1)?;
                     if !std::mem::replace(&mut queued[pred], true) {
                         work.push_back(pred);
                     }
                 }
             }
         }
-        (gen_in, ep_in, hit_cycle)
+        Some((gen_in, ep_in, hit_cycle))
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_comparison(
@@ -622,11 +628,6 @@ impl RamPlan {
         let Some(producer) = &site.producer else {
             return Ok(false);
         };
-        let live = if producer.has_omitted() {
-            self.live_after_call(call.owner, call.block, callers, regs.keys().copied())
-        } else {
-            BTreeSet::new()
-        };
         let ctx = eliminate::ScalarContext {
             call: eliminate::CallSiteId {
                 owner: call.owner,
@@ -640,7 +641,11 @@ impl RamPlan {
         };
         let updates = {
             let snapshot = Snapshot { regs, ram, path };
-            let Ok(proj) = producer.authorize_scalar(&self.bodies, &site.invocation, snapshot, live.into_iter(), s, ctx)
+            let live = || {
+                let mut budget = LIVENESS_WORK_BUDGET;
+                self.live_after_call(call.owner, call.block, callers, &mut budget)
+            };
+            let Ok(proj) = producer.authorize_scalar(&self.bodies, &site.invocation, snapshot, live, s, ctx)
             else {
                 return Ok(false);
             };
@@ -989,10 +994,12 @@ mod tests {
             machine_call: false,
         };
         let snap = || Snapshot { regs: &regs, ram: mem, path };
+        let empty_live = || Some(eliminate::Demand::empty());
+        let live_of = |r: RegId| move || Some(eliminate::Demand::Set(BTreeSet::from([r])));
 
         // Baseline positive check succeeds and evaluates r0 without mutating memory.
         let proj = producer
-            .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+            .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), empty_live, &s, ok_ctx)
             .map_err(|e| e.to_string())?;
         let updates = proj.evaluate_registers(&mut s)?;
         assert_eq!(updates.len(), 1);
@@ -1001,22 +1008,26 @@ mod tests {
         // 1. Wrong owner.
         let mut bad = ok_ctx;
         bad.call.owner = Address { context: ir_core::ast::ContextId(0), pc: 99 };
+        let mut live_called = false;
         assert_eq!(
-            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), || { live_called = true; Some(eliminate::Demand::empty()) }, &s, bad)
+                .err(),
             Some("observer_mismatch")
         );
+        assert!(!live_called, "cheap owner check must precede liveness");
 
         // 2. Wrong invocation (block and target).
         let mut bad = ok_ctx;
         bad.call.block = BlockId(1);
         assert_eq!(
-            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), empty_live, &s, bad).err(),
             Some("observer_mismatch")
         );
         let mut bad = ok_ctx;
         bad.call.target = Address { context: ir_core::ast::ContextId(0), pc: 8 };
         assert_eq!(
-            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), empty_live, &s, bad).err(),
             Some("observer_mismatch")
         );
 
@@ -1037,41 +1048,55 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(
             producer
-                .authorize_scalar(&changed_bodies, &changed_inv, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&changed_bodies, &changed_inv, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("observer_mismatch")
         );
 
-        // 4. Missing entry input.
+        // 4. Missing entry input (must fail before liveness is invoked).
         let mut missing_regs = regs.clone();
         missing_regs.remove(&RegId(0));
         let missing_snap = Snapshot { regs: &missing_regs, ram: mem, path };
+        let mut live_called = false;
         assert_eq!(
             producer
-                .authorize_scalar(&ram_plan.bodies, &site.invocation, missing_snap, std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, missing_snap, || { live_called = true; Some(eliminate::Demand::empty()) }, &s, ok_ctx)
                 .err(),
             Some("missing_input")
         );
+        assert!(!live_called, "missing_input must precede liveness");
 
-        // 5. Live omitted 8-bit register and 1-bit flag.
+        // 5. Live omitted 8-bit register, 1-bit flag, Demand::all(), and exhausted liveness budget.
         assert_eq!(
             producer
-                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), [RegId(3)].into_iter(), &s, ok_ctx)
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), live_of(RegId(3)), &s, ok_ctx)
                 .err(),
             Some("live_clobber")
         );
         assert_eq!(
             producer
-                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), [RegId(17)].into_iter(), &s, ok_ctx)
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), live_of(RegId(17)), &s, ok_ctx)
                 .err(),
             Some("live_clobber")
+        );
+        assert_eq!(
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), || Some(eliminate::Demand::all()), &s, ok_ctx)
+                .err(),
+            Some("live_clobber")
+        );
+        assert_eq!(
+            producer
+                .authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), || None, &s, ok_ctx)
+                .err(),
+            Some("liveness_budget")
         );
 
         // 6. Machine activation flag.
         let mut bad = ok_ctx;
         bad.machine_call = true;
         assert_eq!(
-            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), std::iter::empty(), &s, bad).err(),
+            producer.authorize_scalar(&ram_plan.bodies, &site.invocation, snap(), empty_live, &s, bad).err(),
             Some("machine_activation")
         );
 
@@ -1084,7 +1109,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&plan_c48.bodies, &site_c48.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&plan_c48.bodies, &site_c48.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("canonical_address")
         );
@@ -1101,7 +1126,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&plan_stack.bodies, &site_stack.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&plan_stack.bodies, &site_stack.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("private_stack")
         );
@@ -1118,7 +1143,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&plan_tbl.bodies, &site_tbl.invocation, snap(), std::iter::empty(), &s, bad)
+                .authorize_scalar(&plan_tbl.bodies, &site_tbl.invocation, snap(), empty_live, &s, bad)
                 .err(),
             Some("overlay")
         );
@@ -1151,7 +1176,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&ev_ram.bodies, &ev_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&ev_ram.bodies, &ev_site.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("eventful_callee")
         );
@@ -1185,7 +1210,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&rd_ram.bodies, &rd_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&rd_ram.bodies, &rd_site.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("memory_effect")
         );
@@ -1220,7 +1245,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&wr_ram.bodies, &wr_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&wr_ram.bodies, &wr_site.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("memory_effect")
         );
@@ -1261,7 +1286,7 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&pre_ram.bodies, &pre_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&pre_ram.bodies, &pre_site.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("precondition")
         );
@@ -1291,12 +1316,54 @@ mod tests {
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&fixed_ram.bodies, &fixed_site.invocation, snap(), std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&fixed_ram.bodies, &fixed_site.invocation, snap(), empty_live, &s, ok_ctx)
                 .err(),
             Some("conditional_register")
         );
 
-        // 14. Atomic output commit refuses mismatched second output width without mutating first register.
+        // 14. Unlowerable pure spec (`bv65535` `adc` behind a constant-false branch).
+        let wide_leaf = supplied_prog(
+            4,
+            "fn @one_leaf() -> () { entry: write_reg[0, bv8] 1:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let wide_spec = "fn @wide_adc() -> bv8 {
+            entry: br_if 0:bv1, dead, live
+            dead:
+              %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
+              ret 0:bv8
+            live:
+              ret 1:bv8
+        }";
+        let wide_c = crate::spec::Contract {
+            registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+            outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
+            ..Default::default()
+        };
+        let wide_req = Request::verification(
+            wide_leaf,
+            ir_core::text::parse(wide_spec)?,
+            wide_c,
+            ExactMethod::ExactSmtUnsat,
+        )
+        .map_err(|e| e.to_string())?;
+        let wide_plan = publish_and_admit(&[wide_req]).map_err(|e| e.to_string())?;
+        let wide_ram = bind_comparison(&wide_plan, &root, &cmp).map_err(|e| e.to_string())?;
+        let wide_site = &wide_ram.sites[&(caller, BlockId(0))];
+        let mut live_called = false;
+        assert_eq!(
+            wide_site
+                .producer
+                .as_ref()
+                .expect("producer")
+                .authorize_scalar(&wide_ram.bodies, &wide_site.invocation, snap(), || { live_called = true; Some(eliminate::Demand::empty()) }, &s, ok_ctx)
+                .err(),
+            Some("spec_lowering_unsupported")
+        );
+        assert!(!live_called, "spec lowering check must precede liveness");
+
+        // 15. Width mismatch on second output refuses in `authorize_scalar` before
+        // evaluation (and before liveness), leaving `bad_regs` untouched in `project_comparison`.
         let pair_leaf = supplied_prog(
             4,
             "fn @pair_regs() -> () { entry: write_reg[0, bv8] 5:bv8\n write_reg[1, bv8] 9:bv8\n ret }",
@@ -1320,15 +1387,17 @@ mod tests {
         let mut bad_regs = seed_regs(&mut s, &[(RegId(0), 8), (RegId(1), 16)]);
         let before = bad_regs.clone();
         let bad_snap = Snapshot { regs: &bad_regs, ram: mem, path };
+        let mut live_called = false;
         assert_eq!(
             pair_site
                 .producer
                 .as_ref()
                 .expect("producer")
-                .authorize_scalar(&pair_ram.bodies, &pair_site.invocation, bad_snap, std::iter::empty(), &s, ok_ctx)
+                .authorize_scalar(&pair_ram.bodies, &pair_site.invocation, bad_snap, || { live_called = true; Some(eliminate::Demand::empty()) }, &s, ok_ctx)
                 .err(),
             Some("width_mismatch")
         );
+        assert!(!live_called, "width_mismatch must precede liveness");
         let call = pair_ram.enter(caller, BlockId(0), &bad_regs, mem).expect("enter");
         let projected = pair_ram.project_comparison(&call, &[], &cmp.sides[0], false, false, &mut s, path, &mut bad_regs, mem)?;
         assert!(!projected);
@@ -1383,19 +1452,93 @@ mod tests {
             ]);
             let rp = RamPlan::bind(bodies, bindings, Some(&plan)).map_err(|e| e.to_string())?;
             let callers = [(root.entry(), BlockId(0))];
-            let live = rp.live_after_call(
-                mid.entry(),
-                BlockId(0),
-                &callers,
-                [RegId(0), RegId(3)].into_iter(),
-            );
-            Ok(live.contains(&RegId(3)))
+            let mut budget = LIVENESS_WORK_BUDGET;
+            let live = rp
+                .live_after_call(mid.entry(), BlockId(0), &callers, &mut budget)
+                .expect("within budget");
+            Ok(live.contains(RegId(3)))
         };
         assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: %x:bv8 = read_reg[3, bv8]\n ret }", false, false)?);
         assert!(!check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: write_reg[3, bv8] 0:bv8\n %x:bv8 = read_reg[3, bv8]\n ret }", false, false)?);
         assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: device_write[2, bv8] 0:bv8\n ret }", false, true)?);
+        assert!(!check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: write_reg[3, bv8] 0:bv8\n device_write[2, bv8] 0:bv8\n ret }", false, true)?);
         assert!(check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: trap_exit[2] }", true, false)?);
         assert!(!check_live("fn @r() -> () { entry: call 0:bv32, 4:bv64, d\n d: write_reg[3, bv8] 0:bv8\n trap_exit[2] }", true, false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn demand_all_scales_with_device_writes_handles_cycles_and_respects_budget() -> Result<(), String> {
+        use eliminate::Demand;
+        // Build a caller with 2,000 device_write blocks behind a constant-false branch.
+        let count = 2_000usize;
+        let mut src = String::from(
+            "fn @many() -> () {\nentry:\n  call 0:bv32, 4:bv64, gate\ngate:\n  br_if 0:bv1, d0, done\n",
+        );
+        for i in 0..count {
+            let next = if i + 1 < count { format!("d{}", i + 1) } else { "done".into() };
+            src.push_str(&format!("d{i}:\n  device_write[2, bv8] 0:bv8\n  jump {next}\n"));
+        }
+        src.push_str("done:\n  ret\n}");
+        let root = supplied_prog(0, &src).map_err(|e| e.to_string())?;
+        let leaf = supplied_prog(
+            4,
+            "fn @leaf() -> () { entry: write_reg[3, bv8] 7:bv8\n write_reg[0, bv8] 1:bv8\n ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let rp = RamPlan::originals(root, [leaf]).map_err(|e| e.to_string())?;
+        let mut budget = LIVENESS_WORK_BUDGET;
+        let demand = rp
+            .live_after_call(rp.root(), BlockId(0), &[], &mut budget)
+            .expect("2,000 device_write blocks stay well within O(1)-demand budget");
+        assert_eq!(demand, Demand::all());
+        assert!(demand.contains(RegId(3)));
+        assert!(demand.contains(RegId(999)));
+
+        // Exhausting the work meter fails closed to None (concrete fallback).
+        let mut tiny = 16usize;
+        assert!(rp.live_after_call(rp.root(), BlockId(0), &[], &mut tiny).is_none());
+
+        // Demand::All propagates cleanly through a mutual cycle (A -> B -> A).
+        let cyc_root = supplied_prog(
+            0,
+            "fn @r() -> () { entry: call 0:bv32, 4:bv64, after\n after: call 0:bv32, 8:bv64, done\n done: ret }",
+        )
+        .map_err(|e| e.to_string())?;
+        let cyc_leaf = supplied_prog(4, "fn @leaf() -> () { entry: ret }").map_err(|e| e.to_string())?;
+        let cyc_a = supplied_prog(8, "fn @a() -> () { entry: call 0:bv32, 12:bv64, done\n done: ret }")
+            .map_err(|e| e.to_string())?;
+        let cyc_b = supplied_prog(12, "fn @b() -> () { entry: call 0:bv32, 8:bv64, done\n done: ret }")
+            .map_err(|e| e.to_string())?;
+        let cyc_rp = RamPlan::originals(cyc_root, [cyc_leaf, cyc_a, cyc_b]).map_err(|e| e.to_string())?;
+        let mut cyc_budget = LIVENESS_WORK_BUDGET;
+        let cyc_demand = cyc_rp
+            .live_after_call(cyc_rp.root(), BlockId(0), &[], &mut cyc_budget)
+            .expect("mutual cycle terminates cleanly");
+        assert_eq!(cyc_demand, Demand::all());
+
+        // Demand::All minus a killed register propagates properly across loops and calls.
+        let loop_root = supplied_prog(
+            0,
+            "fn @lr() -> () {
+                entry: call 0:bv32, 4:bv64, head
+                head:
+                  write_reg[3, bv8] 0:bv8
+                  br_if 0:bv1, dev, head
+                dev:
+                  device_write[2, bv8] 0:bv8
+                  jump head
+            }",
+        )
+        .map_err(|e| e.to_string())?;
+        let loop_leaf = supplied_prog(4, "fn @leaf() -> () { entry: ret }").map_err(|e| e.to_string())?;
+        let loop_rp = RamPlan::originals(loop_root, [loop_leaf]).map_err(|e| e.to_string())?;
+        let mut loop_budget = LIVENESS_WORK_BUDGET;
+        let loop_demand = loop_rp
+            .live_after_call(loop_rp.root(), BlockId(0), &[], &mut loop_budget)
+            .expect("loop demand converges");
+        assert!(!loop_demand.contains(RegId(3)));
+        assert!(loop_demand.contains(RegId(4)));
         Ok(())
     }
 }

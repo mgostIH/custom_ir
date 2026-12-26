@@ -283,16 +283,12 @@ impl Producer {
         regs
     }
 
-    pub(super) fn has_omitted(&self) -> bool {
-        !self.omitted.is_empty()
-    }
-
     pub(super) fn authorize_scalar<'a>(
         &'a self,
         owner: &'a OriginalBodies,
         site: &'a Invocation,
         entry: Snapshot<'a>,
-        live: impl Iterator<Item = RegId>,
+        live: impl FnOnce() -> Option<Demand>,
         s: &Terms,
         ctx: ScalarContext,
     ) -> Result<ScalarProjection<'a>, &'static str> {
@@ -403,6 +399,20 @@ impl Producer {
         if spec::pure_acyclic(spec_fn).is_err() {
             return Err("unmodeled_op");
         }
+        // `apply_pure` lowers every reachable block regardless of constant-false
+        // branches, and `word::carry` rejects `Adc`/`Sbb` at `width >= MAX_WIDTH`.
+        for block in &spec_fn.blocks {
+            for inst in &block.insts {
+                if matches!(inst.op, Op::Adc | Op::Sbb)
+                    && inst
+                        .results
+                        .first()
+                        .is_none_or(|r| u32::from(r.width.bits()) >= sat_smt::MAX_WIDTH)
+                {
+                    return Err("spec_lowering_unsupported");
+                }
+            }
+        }
         if c.spec_args.len() != spec_fn.params.len() {
             return Err("width_mismatch");
         }
@@ -424,9 +434,19 @@ impl Producer {
                 return Err("width_mismatch");
             }
         }
-        let elimination = self.authorize(owner, site, entry, live, false)?;
+        // Check body identity, inputs, and widths before invoking bounded liveness.
+        if !std::ptr::eq(claim.model.as_ref(), program.original())
+            || claim.exits.boundary != site.boundary().return_boundary
+            || self.address != owner.observation.host.address
+            || self.input_events
+        {
+            return Err("observer_mismatch");
+        }
+        if !self.required_entry_registers().iter().all(|r| entry.regs.contains_key(r)) {
+            return Err("missing_input");
+        }
         for (&r, init) in &c.registers {
-            let Some(&term) = elimination.entry.regs.get(&r) else {
+            let Some(&term) = entry.regs.get(&r) else {
                 return Err("missing_input");
             };
             if s.width(term) != u32::from(init.width().bits()) {
@@ -437,7 +457,7 @@ impl Producer {
             let want = u32::from(param.width.bits());
             match src {
                 Source::Constant(bits) if u32::from(bits.width().bits()) == want => (),
-                Source::Register(r) if elimination.entry.regs.get(r).is_some_and(|&t| s.width(t) == want) => (),
+                Source::Register(r) if entry.regs.get(r).is_some_and(|&t| s.width(t) == want) => (),
                 Source::Constant(_) | Source::Register(_) | Source::Memory(_) => {
                     return Err("width_mismatch");
                 }
@@ -448,10 +468,17 @@ impl Producer {
                 return Err("memory_output");
             };
             let want = u32::from(spec_fn.returns[idx].bits());
-            if elimination.entry.regs.get(&r).is_none_or(|&t| s.width(t) != want) {
+            if entry.regs.get(&r).is_none_or(|&t| s.width(t) != want) {
                 return Err("width_mismatch");
             }
         }
+        let demand = if self.omitted.is_empty() {
+            Demand::empty()
+        } else {
+            live().ok_or("liveness_budget")?
+        };
+        let clobbered = self.omitted.iter().copied().filter(|&r| demand.contains(r));
+        let elimination = self.authorize(owner, site, entry, clobbered, false)?;
         Ok(ScalarProjection { elimination })
     }
 
@@ -469,6 +496,123 @@ impl Producer {
         }
         if live.any(|r| self.omitted.contains(&r)) { return Err("live_clobber"); }
         Ok(Elimination { producer: self, site, entry, owner })
+    }
+}
+
+/// Cofinite register-demand set over the register universe.
+/// `All { except }` represents `Universe \ except`, keeping host-event blocks
+/// (`All { except: {} }`) O(1) in memory and union time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Demand {
+    Set(BTreeSet<RegId>),
+    All { except: BTreeSet<RegId> },
+}
+
+impl Demand {
+    pub(super) fn empty() -> Self {
+        Self::Set(BTreeSet::new())
+    }
+
+    pub(super) fn all() -> Self {
+        Self::All { except: BTreeSet::new() }
+    }
+
+    pub(super) fn contains(&self, reg: RegId) -> bool {
+        match self {
+            Self::Set(set) => set.contains(&reg),
+            Self::All { except } => !except.contains(&reg),
+        }
+    }
+
+    pub(super) fn insert(&mut self, reg: RegId) {
+        match self {
+            Self::Set(set) => {
+                set.insert(reg);
+            }
+            Self::All { except } => {
+                except.remove(&reg);
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, reg: RegId) {
+        match self {
+            Self::Set(set) => {
+                set.remove(&reg);
+            }
+            Self::All { except } => {
+                except.insert(reg);
+            }
+        }
+    }
+
+    pub(super) fn extend_set(&mut self, regs: &BTreeSet<RegId>) {
+        match self {
+            Self::Set(set) => set.extend(regs.iter().copied()),
+            Self::All { except } => {
+                for r in regs {
+                    except.remove(r);
+                }
+            }
+        }
+    }
+
+    pub(super) fn cost(&self) -> usize {
+        match self {
+            Self::Set(set) => set.len(),
+            Self::All { except } => except.len(),
+        }
+    }
+
+    pub(super) fn without(&self, kill: &BTreeSet<RegId>, spend: &mut impl FnMut(usize) -> Option<()>) -> Option<Self> {
+        spend(self.cost().saturating_add(kill.len()))?;
+        Some(match self {
+            Self::Set(set) => Self::Set(set.difference(kill).copied().collect()),
+            Self::All { except } => Self::All {
+                except: except.union(kill).copied().collect(),
+            },
+        })
+    }
+
+    pub(super) fn intersect(&self, other: &Self, spend: &mut impl FnMut(usize) -> Option<()>) -> Option<Self> {
+        spend(self.cost().saturating_add(other.cost()))?;
+        Some(match (self, other) {
+            (Self::Set(a), Self::Set(b)) => Self::Set(a.intersection(b).copied().collect()),
+            (Self::Set(a), Self::All { except }) => Self::Set(a.difference(except).copied().collect()),
+            (Self::All { except }, Self::Set(b)) => Self::Set(b.difference(except).copied().collect()),
+            (Self::All { except: a }, Self::All { except: b }) => Self::All {
+                except: a.union(b).copied().collect(),
+            },
+        })
+    }
+
+    pub(super) fn union_with(&mut self, other: &Self, spend: &mut impl FnMut(usize) -> Option<()>) -> Option<bool> {
+        spend(self.cost().saturating_add(other.cost()))?;
+        Some(match (self, other) {
+            (Self::Set(a), Self::Set(b)) => {
+                let before = a.len();
+                a.extend(b.iter().copied());
+                a.len() != before
+            }
+            (slot @ Self::Set(_), Self::All { except: eb }) => {
+                let Self::Set(a) = slot else { unreachable!() };
+                let except: BTreeSet<RegId> = eb.difference(a).copied().collect();
+                *slot = Self::All { except };
+                true
+            }
+            (Self::All { except: ea }, Self::Set(b)) => {
+                let before = ea.len();
+                for r in b {
+                    ea.remove(r);
+                }
+                ea.len() != before
+            }
+            (Self::All { except: ea }, Self::All { except: eb }) => {
+                let before = ea.len();
+                ea.retain(|r| eb.contains(r));
+                ea.len() != before
+            }
+        })
     }
 }
 
