@@ -1,11 +1,12 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, reason = "integration test assertions")]
-//! Round 83A — opt-in CPUID/XGETBV ISA-feature dispatch safety (`custom-ir check --isa-safety`).
+//! Opt-in CPUID/XGETBV ISA-feature dispatch safety (`custom-ir check --isa-safety`).
 
 #[allow(dead_code)] // The loader and link tests use the rest of the shared builder.
 #[path = "../../ir-image/tests/support/pe_fixture.rs"]
 mod pe_fixture;
 
+use object::{Object, ObjectSection, ObjectSymbol};
 use pe_fixture::{CODE, Export, ExportTarget, PeBuilder, RuntimeFunction, Unwind};
 use serde_json::Value;
 use std::{
@@ -64,16 +65,7 @@ fn run(args: &[&str]) -> Output {
 fn run_json(elf: &Path, symbol: &str, extra: &[&str]) -> (Option<i32>, Value) {
     let mut args = vec!["check", "--isa-safety", "--elf", elf.to_str().unwrap(), "--symbol", symbol, "--format", "json"];
     args.extend_from_slice(extra);
-    let out = run(&args);
-    let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid json ({e}) for {symbol}\nstatus={:?}\nstdout={}\nstderr={}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    (out.status.code(), doc)
+    run_json_args(&args)
 }
 
 const SUITE_ASM: &str = r#"
@@ -84,39 +76,154 @@ const SUITE_ASM: &str = r#"
 main_entry:
     ret
 
-# Valid AVX2 dispatch guarding vpaddd ymm0, ymm0, ymm1 (fallback: SSE2 paddd xmm0, xmm1).
-.globl valid_avx2_vpaddd
-.type valid_avx2_vpaddd, @function
-valid_avx2_vpaddd:
+# Self-contained dispatch functions with a single saved nonvolatile register
+# can be copied into a PE with the same unwind description.
+.macro begin name
+.globl \name
+.type \name, @function
+\name:
     push rbx
-    xor eax, eax
-    xor ecx, ecx
-    cpuid
-    cmp eax, 7
-    jb .Lvalid_fb
+.endm
+.macro finish name
+9:
+    pop rbx
+    ret
+    .size \name, .-\name
+.endm
+.macro avx mask=0x1c000000
     mov eax, 1
     xor ecx, ecx
     cpuid
-    and ecx, 0x1c000000
-    cmp ecx, 0x1c000000
-    jne .Lvalid_fb
+    and ecx, \mask
+    cmp ecx, \mask
+    jne 9f
     xor ecx, ecx
     xgetbv
     and eax, 6
     cmp eax, 6
-    jne .Lvalid_fb
+    jne 9f
+.endm
+.macro leaf7 mask
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb 9f
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    and ebx, \mask
+    cmp ebx, \mask
+    jne 9f
+.endm
+
+# SSE2 fallback. Optional bypass uses the ABI's first integer argument.
+.macro avx2_dispatch name, bypass
+    begin \name
+.ifnb \bypass
+    test \bypass, \bypass
+    jnz 8f
+.endif
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb 9f
+    avx
     mov eax, 7
     xor ecx, ecx
     cpuid
     test ebx, 0x20
-    jz .Lvalid_fb
+    jz 9f
+8:
     vpaddd ymm0, ymm0, ymm1
     pop rbx
     ret
-.Lvalid_fb:
+9:
     paddd xmm0, xmm1
+    finish \name
+.endm
+avx2_dispatch valid_avx2_vpaddd
+avx2_dispatch neg6_bypass_guard, edi
+avx2_dispatch bypass_avx2_vpaddd, ecx
+
+begin safe_avx
+    avx
+    vmovdqu ymm0, ymm1
+    vxorps ymm0, ymm0, ymm2
+    vzeroupper
+    finish safe_avx
+
+begin safe_avx2
+    leaf7 0x20
+    avx
+    vmovdqu ymm0, ymmword ptr [rip + 8f]
+    vpaddd ymm0, ymm0, ymm1
+    vpblendd xmm0, xmm0, xmm2, 3
+    vzeroupper
+9:
     pop rbx
     ret
+8:
+    .long 1, 2, 3, 4, 5, 6, 7, 8
+    .size safe_avx2, .-safe_avx2
+
+begin safe_fma
+    avx 0x1c001000
+    vfmadd132ss xmm0, xmm1, xmm2
+    vzeroupper
+    finish safe_fma
+
+begin safe_bmi
+    leaf7 0x108
+    andn eax, r8d, r9d
+    shrx eax, eax, r10d
+    tzcnt eax, eax
+    finish safe_bmi
+
+begin safe_sse41
+    mov eax, 1
+    cpuid
+    test ecx, 0x80000
+    jz 9f
+    ptest xmm0, xmm1
+    setne al
+    finish safe_sse41
+
+begin safe_sse3_popcnt
+    mov eax, 1
+    cpuid
+    and ecx, 0x800001
+    cmp ecx, 0x800001
+    jne 9f
+    movddup xmm0, xmm1
+    popcnt eax, r8d
+    finish safe_sse3_popcnt
+
+begin missing_avx
+    avx 0x0c000000
+    vzeroupper
+    finish missing_avx
+
+begin missing_fma
+    avx
+    vfmadd132ss xmm0, xmm1, xmm2
+    finish missing_fma
+
+begin missing_bmi1
+    leaf7 0x100
+    andn eax, r8d, r9d
+    finish missing_bmi1
+
+begin missing_bmi2
+    leaf7 0x08
+    shrx eax, r8d, r9d
+    finish missing_bmi2
+
+begin missing_avx2_xmm
+    leaf7 0x08
+    avx
+    vpblendd xmm0, xmm1, xmm2, 3
+    finish missing_avx2_xmm
 
 # Valid AVX1 dispatch guarding vpaddd xmm0, xmm0, xmm1.
 .globl valid_avx_vpaddd_xmm
@@ -194,6 +301,7 @@ neg1_missing_osxsave:
     paddd xmm0, xmm1
     pop rbx
     ret
+    .size neg1_missing_osxsave, .-neg1_missing_osxsave
 
 # Negative control 2: missing XCR0[2:1] check.
 .globl neg2_missing_xcr0
@@ -225,6 +333,7 @@ neg2_missing_xcr0:
     paddd xmm0, xmm1
     pop rbx
     ret
+    .size neg2_missing_xcr0, .-neg2_missing_xcr0
 
 # Negative control 3: AVX-only CPU reaching AVX2 (omits CPUID.7.0:EBX[5] check).
 .globl neg3_avx_only_to_avx2
@@ -309,43 +418,6 @@ neg5_clobbered_selector:
     pop rbx
     ret
 
-# Negative control 6: branch bypassing the dispatch guard.
-.globl neg6_bypass_guard
-.type neg6_bypass_guard, @function
-neg6_bypass_guard:
-    push rbx
-    test edi, edi
-    jnz .Ln6_fast
-    xor eax, eax
-    xor ecx, ecx
-    cpuid
-    cmp eax, 7
-    jb .Ln6_fb
-    mov eax, 1
-    xor ecx, ecx
-    cpuid
-    and ecx, 0x1c000000
-    cmp ecx, 0x1c000000
-    jne .Ln6_fb
-    xor ecx, ecx
-    xgetbv
-    and eax, 6
-    cmp eax, 6
-    jne .Ln6_fb
-    mov eax, 7
-    xor ecx, ecx
-    cpuid
-    test ebx, 0x20
-    jz .Ln6_fb
-.Ln6_fast:
-    vpaddd ymm0, ymm0, ymm1
-    pop rbx
-    ret
-.Ln6_fb:
-    paddd xmm0, xmm1
-    pop rbx
-    ret
-
 # Negative control 7: unguarded XGETBV.
 .globl neg7_unguarded_xgetbv
 .type neg7_unguarded_xgetbv, @function
@@ -365,6 +437,18 @@ neg8_open_cfg_indirect:
 .type refuse_unknown_feature_sha, @function
 refuse_unknown_feature_sha:
     .byte 0x0f, 0x38, 0xcc, 0xc1
+    ret
+
+.globl refuse_evex
+.type refuse_evex, @function
+refuse_evex:
+    vaddps zmm0, zmm1, zmm2
+    ret
+
+.globl refuse_lzcnt
+.type refuse_lzcnt, @function
+refuse_lzcnt:
+    lzcnt eax, ecx
     ret
 
 # Valid guarded legacy PCLMULQDQ dispatch (modeled since Round 83B).
@@ -571,6 +655,7 @@ fn valid_avx2_avx1_and_sse42_dispatches_prove_safe_and_non_vacuous() {
     assert!(txt.contains("SAFE"), "{txt}");
     assert!(txt.contains("1 reachable guarded"), "{txt}");
     assert!(txt.contains("Declared premises:"), "{txt}");
+    assert!(txt.contains("vpaddd (VEX_Vpaddd_ymm_ymm_ymmm256) requires avx2"), "{txt}");
 
     // Valid AVX1 and SSE4.2 dispatches
     let (code, doc) = run_json(&elf, "valid_avx_vpaddd_xmm", &[]);
@@ -721,22 +806,19 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
     let detail = doc["detail"].as_str().unwrap_or("");
     assert!(detail.contains("tick") || detail.contains("budget"), "expected budget-exhaustion detail: {doc}");
 
-    // Unknown feature-bearing encoding (SHA)
-    let (code, doc) = run_json(&elf, "refuse_unknown_feature_sha", &[]);
-    assert_eq!(code, Some(2), "{doc}");
-    assert_eq!(doc["verdict"], "unknown", "{doc}");
-    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
-
-    // LAHF (64-bit feature-gated) and HLT (privileged) must be refused, never BaselineSafe.
-    let (code, doc) = run_json(&elf, "refuse_lahf", &[]);
-    assert_eq!(code, Some(2), "{doc}");
-    assert_eq!(doc["verdict"], "unknown", "{doc}");
-    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
-
-    let (code, doc) = run_json(&elf, "refuse_hlt", &[]);
-    assert_eq!(code, Some(2), "{doc}");
-    assert_eq!(doc["verdict"], "unknown", "{doc}");
-    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+    for (symbol, prefix) in [
+        ("refuse_unknown_feature_sha", "Sha"),
+        ("refuse_evex", "EVEX_"),
+        ("refuse_lzcnt", "Lzcnt_"),
+        ("refuse_lahf", "Lahf"),
+        ("refuse_hlt", "Hlt"),
+    ] {
+        let (code, doc) = run_json(&elf, symbol, &[]);
+        assert_eq!(code, Some(2), "{doc}");
+        assert_eq!(doc["verdict"], "unknown", "{doc}");
+        assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+        assert!(doc["unsupported_sites"][0]["code"].as_str().unwrap().starts_with(prefix), "{doc}");
+    }
 
     // Vacuous guarded dispatch (0/1 reachable) must refuse as unknown/vacuous_dispatch, never safe.
     let (code, doc) = run_json(&elf, "refuse_vacuous_dispatch", &[]);
@@ -800,98 +882,36 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
-// Valid AVX2 CPUID/XGETBV dispatch guarding `vpaddd ymm0, ymm0, ymm1` with
-// SSE2 `paddd xmm0, xmm1` fallback (Win64/SysV register-clean).
-const PE_VALID_AVX2: &[u8] = &[
-    0x53,                               // push rbx
-    0x31, 0xc0,                         // xor eax, eax
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0x83, 0xf8, 0x07,                   // cmp eax, 7
-    0x72, 0x3b,                         // jb fallback
-    0xb8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0x81, 0xe1, 0x00, 0x00, 0x00, 0x1c, // and ecx, 0x1c000000
-    0x81, 0xf9, 0x00, 0x00, 0x00, 0x1c, // cmp ecx, 0x1c000000
-    0x75, 0x24,                         // jne fallback
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0x01, 0xd0,                   // xgetbv
-    0x83, 0xe0, 0x06,                   // and eax, 6
-    0x83, 0xf8, 0x06,                   // cmp eax, 6
-    0x75, 0x17,                         // jne fallback
-    0xb8, 0x07, 0x00, 0x00, 0x00,       // mov eax, 7
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0xf7, 0xc3, 0x20, 0x00, 0x00, 0x00, // test ebx, 0x20
-    0x74, 0x06,                         // je fallback
-    0xc5, 0xfd, 0xfe, 0xc1,             // vpaddd ymm0, ymm0, ymm1
-    0x5b,                               // pop rbx
-    0xc3,                               // ret
-    0x66, 0x0f, 0xfe, 0xc1,             // fallback: paddd xmm0, xmm1
-    0x5b,                               // pop rbx
-    0xc3,                               // ret
-];
-
-// Guard-bypass AVX2 dispatch keyed on Win64 first argument `ecx`.
-const PE_BYPASS_AVX2: &[u8] = &[
-    0x53,                               // push rbx
-    0x85, 0xc9,                         // test ecx, ecx
-    0x75, 0x40,                         // jne fast
-    0x31, 0xc0,                         // xor eax, eax
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0x83, 0xf8, 0x07,                   // cmp eax, 7
-    0x72, 0x3b,                         // jb fallback
-    0xb8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0x81, 0xe1, 0x00, 0x00, 0x00, 0x1c, // and ecx, 0x1c000000
-    0x81, 0xf9, 0x00, 0x00, 0x00, 0x1c, // cmp ecx, 0x1c000000
-    0x75, 0x24,                         // jne fallback
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0x01, 0xd0,                   // xgetbv
-    0x83, 0xe0, 0x06,                   // and eax, 6
-    0x83, 0xf8, 0x06,                   // cmp eax, 6
-    0x75, 0x17,                         // jne fallback
-    0xb8, 0x07, 0x00, 0x00, 0x00,       // mov eax, 7
-    0x31, 0xc9,                         // xor ecx, ecx
-    0x0f, 0xa2,                         // cpuid
-    0xf7, 0xc3, 0x20, 0x00, 0x00, 0x00, // test ebx, 0x20
-    0x74, 0x06,                         // je fallback
-    0xc5, 0xfd, 0xfe, 0xc1,             // fast: vpaddd ymm0, ymm0, ymm1
-    0x5b,                               // pop rbx
-    0xc3,                               // ret
-    0x66, 0x0f, 0xfe, 0xc1,             // fallback: paddd xmm0, xmm1
-    0x5b,                               // pop rbx
-    0xc3,                               // ret
-];
-
-fn build_pe_dispatch(dir: &Path) -> (PathBuf, u64, u64) {
-    let valid_rva = 0x1000u32;
-    let bypass_rva = 0x1060u32;
-    let valid_end = valid_rva + PE_VALID_AVX2.len() as u32;
-    let bypass_end = bypass_rva + PE_BYPASS_AVX2.len() as u32;
-    let mut text = vec![0xccu8; (bypass_end - valid_rva) as usize];
-    text[..PE_VALID_AVX2.len()].copy_from_slice(PE_VALID_AVX2);
-    let bypass_off = (bypass_rva - valid_rva) as usize;
-    text[bypass_off..bypass_off + PE_BYPASS_AVX2.len()].copy_from_slice(PE_BYPASS_AVX2);
-
+// Copy the same relocation-free instruction streams into both formats rather
+// than maintaining a second hand-encoded set of opcodes and branch offsets.
+fn build_pe_dispatch(dir: &Path, elf: &Path, names: &[&str]) -> PathBuf {
+    let bytes = fs::read(elf).unwrap();
+    let image = object::File::parse(&*bytes).unwrap();
+    let section = image.section_by_name(".text").unwrap();
     let mut pe = PeBuilder::new(false);
-    pe.entry = valid_rva;
-    pe.exports = vec![
-        Export { name: Some("valid_avx2_vpaddd"), ordinal: 1, target: ExportTarget::Code(valid_rva) },
-        Export { name: Some("bypass_avx2_vpaddd"), ordinal: 2, target: ExportTarget::Code(bypass_rva) },
-    ];
-    pe.runtime_functions = vec![
-        RuntimeFunction { code: valid_rva..valid_end, unwind: Unwind::Info(&[1, 1, 1, 0, 1, 0x30, 0, 0]) },
-        RuntimeFunction { code: bypass_rva..bypass_end, unwind: Unwind::Info(&[1, 1, 1, 0, 1, 0x30, 0, 0]) },
-    ];
-    pe.section(".text", valid_rva, 0x1000, CODE, text);
-
+    pe.entry = pe_fixture::ENTRY_RVA;
+    let mut text = Vec::new();
+    for (index, &name) in names.iter().enumerate() {
+        let symbol = image.symbol_by_name(name).unwrap();
+        let body = section.data_range(symbol.address(), symbol.size()).unwrap().unwrap();
+        assert_eq!(body.first(), Some(&0x53), "{name} needs a push rbx prologue");
+        text.resize(text.len().next_multiple_of(32), 0xcc);
+        let start = pe.entry + text.len() as u32;
+        text.extend_from_slice(body);
+        pe.exports.push(Export {
+            name: Some(name),
+            ordinal: index as u32 + 1,
+            target: ExportTarget::Code(start),
+        });
+        pe.runtime_functions.push(RuntimeFunction {
+            code: start..start + body.len() as u32,
+            unwind: Unwind::Info(&[1, 1, 1, 0, 1, 0x30, 0, 0]),
+        });
+    }
+    pe.section(".text", pe.entry, 0x1000, CODE, text);
     let path = dir.join("isa_dispatch.exe");
     fs::write(&path, pe.build()).expect("write PE fixture");
-    (path, pe_fixture::IMAGE_BASE + u64::from(valid_rva), pe_fixture::IMAGE_BASE + u64::from(bypass_rva))
+    path
 }
 
 fn run_json_args(args: &[&str]) -> (Option<i32>, Value) {
@@ -908,9 +928,111 @@ fn run_json_args(args: &[&str]) -> (Option<i32>, Value) {
 }
 
 #[test]
+fn compiler_dispatches_are_safe_and_reachable_on_elf_and_pe() {
+    let cases = [
+        ("safe_avx", &[("vmovdqu", "avx"), ("vxorps", "avx"), ("vzeroupper", "avx")][..]),
+        ("safe_avx2", &[("vmovdqu", "avx"), ("vpaddd", "avx2"), ("vpblendd", "avx2"), ("vzeroupper", "avx")]),
+        ("safe_fma", &[("vfmadd132ss", "fma"), ("vzeroupper", "avx")]),
+        ("safe_bmi", &[("andn", "bmi1"), ("shrx", "bmi2"), ("tzcnt", "bmi1")]),
+        ("safe_sse41", &[("ptest", "sse4_1")]),
+        ("safe_sse3_popcnt", &[("movddup", "sse3"), ("popcnt", "popcnt")]),
+    ];
+    let dir = TempDir::new("dispatch");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+    let names: Vec<_> = cases.iter().map(|c| c.0).collect();
+    let pe = build_pe_dispatch(dir.path(), &elf, &names);
+    for (kind, path) in [("--elf", &elf), ("--pe", &pe)] {
+        for (name, expected) in cases {
+            let (rc, doc) = run_json_args(&[
+                "check", "--isa-safety", kind, path.to_str().unwrap(), "--symbol", name, "--format", "json",
+            ]);
+            assert_eq!(rc, Some(0), "{kind} {name}: {doc}");
+            assert_eq!(doc["verdict"], "safe", "{doc}");
+            assert_eq!(doc["guarded_sites"], expected.len(), "{doc}");
+            assert_eq!(doc["reachable_guarded_sites"], expected.len(), "{doc}");
+            assert_eq!(doc["vacuous_guarded_sites"], 0, "{doc}");
+            let fp = name == "safe_fma";
+            assert_eq!(doc["model_scope"].as_str().unwrap().contains("MXCSR"), fp, "{doc}");
+            assert_eq!(
+                doc["declared_premises"].as_array().unwrap().iter()
+                    .any(|p| p.as_str().unwrap().contains("MXCSR & !0x603f == 0x1f80")),
+                fp,
+                "{doc}"
+            );
+            let sites = doc["covered_sites"].as_array().unwrap();
+            assert!(sites.iter().any(|s| s["code"] == "Cpuid" && s["mnemonic"] == "cpuid"));
+            let features = sites.iter().filter(|s| s["kind"] == "feature");
+            for (site, &(mnemonic, req)) in features.zip(expected) {
+                assert_eq!(site["mnemonic"], mnemonic, "{doc}");
+                assert_eq!(site["requirement"], req, "{doc}");
+                assert_eq!(site["reachable"], true, "{doc}");
+                assert_eq!(site["reach_witness"]["decoded_flags"][req], true, "{doc}");
+                assert_eq!(site["reach_witness"]["entry_registers"]["mxcsr"].is_string(), fp, "{doc}");
+                assert!(site["pc"].as_str().unwrap().starts_with("0x"), "{doc}");
+                if mnemonic == "vzeroupper" {
+                    assert_eq!(site["code"], "VEX_Vzeroupper");
+                } else if mnemonic == "vmovdqu" {
+                    assert_eq!(site["code"], "VEX_Vmovdqu_ymm_ymmm256");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_prerequisites_replay_at_the_exact_elf_and_pe_instruction() {
+    let cases = [
+        ("missing_avx", "vzeroupper", "missing_avx", "avx"),
+        ("missing_fma", "vfmadd132ss", "missing_fma", "fma"),
+        ("missing_bmi1", "andn", "missing_bmi1", "bmi1"),
+        ("missing_bmi2", "shrx", "missing_bmi2", "bmi2"),
+        ("missing_avx2_xmm", "vpblendd", "missing_avx2", "avx2"),
+        ("neg1_missing_osxsave", "xgetbv", "missing_osxsave", "osxsave"),
+        ("neg2_missing_xcr0", "vpaddd", "missing_xcr0_avx_state", "xcr0"),
+    ];
+    let dir = TempDir::new("replay");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+    let names: Vec<_> = cases.iter().map(|c| c.0).collect();
+    let pe = build_pe_dispatch(dir.path(), &elf, &names);
+    for (kind, path) in [("--elf", &elf), ("--pe", &pe)] {
+        for (name, mnemonic, missing, flag) in cases {
+            let (rc, doc) = run_json_args(&[
+                "check", "--isa-safety", kind, path.to_str().unwrap(), "--symbol", name, "--format", "json",
+            ]);
+            assert_eq!(rc, Some(1), "{kind} {name}: {doc}");
+            assert_eq!(doc["verdict"], "violation", "{doc}");
+            let sites = doc["covered_sites"].as_array().unwrap();
+            let site = sites.iter().find(|s| s["mnemonic"] == mnemonic).unwrap();
+            let [violation] = doc["violations"].as_array().unwrap().as_slice() else {
+                panic!("expected exactly one violated prerequisite: {doc}");
+            };
+            assert_eq!(violation["pc"], site["pc"], "{doc}");
+            assert_eq!(violation["kind"], missing, "{doc}");
+            assert_eq!(violation["replay_verified"], true, "{doc}");
+            let env = &violation["cpu_env"];
+            assert_eq!(violation["replay_scope"], doc["model_scope"]);
+            if flag == "fma" {
+                assert!(doc["model_scope"].as_str().unwrap().contains("default MXCSR controls"));
+                let mxcsr = env["entry_registers"]["mxcsr"].as_str().unwrap();
+                let value = u32::from_str_radix(mxcsr.trim_start_matches("0x"), 16).unwrap();
+                assert_eq!(value & !0x603f, 0x1f80);
+            }
+            if flag == "xcr0" {
+                assert_ne!(env["xcr0"].as_u64().unwrap() & 6, 6);
+            } else {
+                assert_eq!(env["decoded_flags"][flag], false, "{doc}");
+            }
+        }
+    }
+}
+
+#[test]
 fn pe_dispatch_entry_and_emit_ir_smoke() {
     let dir = TempDir::new("pe");
-    let (pe, valid_va, bypass_va) = build_pe_dispatch(dir.path());
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+    let pe = build_pe_dispatch(dir.path(), &elf, &["valid_avx2_vpaddd", "bypass_avx2_vpaddd"]);
+    let valid_va = pe_fixture::IMAGE_BASE + 0x1000;
+    let bypass_va = pe_fixture::IMAGE_BASE + 0x1060;
     let pe_str = pe.to_str().unwrap();
 
     // Valid PE32+ AVX2 dispatch via --symbol.

@@ -4,8 +4,10 @@ use arch_x86::feature::{
     ENV_CPUID_0_EAX, ENV_CPUID_0_EBX, ENV_CPUID_0_ECX, ENV_CPUID_0_EDX, ENV_CPUID_1_EAX, ENV_CPUID_1_EBX,
     ENV_CPUID_1_ECX, ENV_CPUID_1_EDX, ENV_CPUID_7_0_EAX, ENV_CPUID_7_0_EBX, ENV_CPUID_7_0_ECX, ENV_CPUID_7_0_EDX,
     ENV_REGS, ENV_REG_BASE, ENV_XCR0, FeatureLifter, FeatureReq, InstructionClass, TRAP_CPUID_LEAF7_EXCEEDS_MAX,
-    TRAP_MISSING_AVX2, TRAP_MISSING_OSXSAVE, TRAP_MISSING_XSAVE, TRAP_UNSUPPORTED_CPUID_LEAF,
-    TRAP_UNSUPPORTED_XGETBV_INDEX, classify, classify_bytes,
+    TRAP_MISSING_AVX, TRAP_MISSING_AVX2, TRAP_MISSING_BMI1, TRAP_MISSING_BMI2, TRAP_MISSING_CPUID_LEAF7,
+    TRAP_MISSING_FMA, TRAP_MISSING_OSXSAVE, TRAP_MISSING_POPCNT, TRAP_MISSING_SSE3, TRAP_MISSING_SSE4_1,
+    TRAP_MISSING_XSAVE, TRAP_UNSUPPORTED_CPUID_LEAF, TRAP_UNSUPPORTED_XGETBV_INDEX, ViolationKind, classify,
+    classify_bytes,
 };
 use iced_x86::{CpuidFeature, Decoder, DecoderOptions};
 use ir_core::{
@@ -151,32 +153,31 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
         assert_eq!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::BaselineSafe, "{bytes:02x?}");
     }
 
+    // FMA3 is separate from both AVX and AVX2.
+    let fma = decode_one(&[0xc4, 0xe2, 0xf1, 0x98, 0xc2]); // vfmadd132pd xmm0, xmm1, xmm2
+    assert_eq!(classify(&fma), InstructionClass::Guarded(FeatureReq::Fma));
+    assert!(fma.cpuid_features().contains(&CpuidFeature::FMA));
+
     // Unknown feature-bearing encodings MUST fail closed (never BaselineSafe!).
-    // 1. AVX-512F: vaddps zmm0, zmm1, zmm2
+    // AVX-512F: vaddps zmm0, zmm1, zmm2
     let avx512 = decode_one(&[0x62, 0xf1, 0x74, 0x48, 0x58, 0xc2]);
     assert!(matches!(classify(&avx512), InstructionClass::UnsupportedFeature { .. }));
     assert!(avx512.cpuid_features().contains(&CpuidFeature::AVX512F));
 
-    // 2. SHA: sha256msg1 xmm0, xmm1
+    // SHA: sha256msg1 xmm0, xmm1
     let sha = decode_one(&[0x0f, 0x38, 0xcc, 0xc1]);
     assert!(matches!(classify(&sha), InstructionClass::UnsupportedFeature { .. }));
     assert!(sha.cpuid_features().contains(&CpuidFeature::SHA));
 
-    // 3. FMA: vfmadd132pd xmm0, xmm1, xmm2
-    let fma = decode_one(&[0xc4, 0xe2, 0xf1, 0x98, 0xc2]);
-    assert!(matches!(classify(&fma), InstructionClass::UnsupportedFeature { .. }));
-    assert!(fma.cpuid_features().contains(&CpuidFeature::FMA));
-
-    // 4. VEX VPCLMULQDQ 128-bit (not the legacy encoding!) must fail closed
+    // VEX VPCLMULQDQ 128-bit (not the legacy encoding!) must fail closed
     let vpclmul = decode_one(&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x00]);
     assert!(matches!(classify(&vpclmul), InstructionClass::UnsupportedFeature { .. }));
     assert!(vpclmul.cpuid_features().contains(&CpuidFeature::VPCLMULQDQ)
         || vpclmul.cpuid_features().contains(&CpuidFeature::PCLMULQDQ));
 
-    // 5. LAHF/SAHF (require CPUID.80000001H:ECX[0] in 64-bit mode) and privileged/trapping/UMIP
-    //    legacy encodings (HLT, UD2, INT3, CLI, STI, INVD, WBINVD, MOV CR0, LMSW, SGDT, SIDT)
-    //    MUST fail closed instead of BaselineSafe.
+    // Extended CPUID, privileged, trapping and UMIP encodings are not baseline.
     for bytes in [
+        &[0xf3, 0x0f, 0xbd, 0xc1][..], // lzcnt eax, ecx
         &[0x9f][..],             // lahf
         &[0x9e][..],             // sahf
         &[0xf4][..],             // hlt
@@ -195,6 +196,58 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
             matches!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }),
             "must fail closed: {bytes:02x?}"
         );
+    }
+}
+
+#[test]
+fn lock_cannot_bypass_a_feature_or_dispatch_guard() {
+    for bytes in [
+        &[0x0f, 0xa2][..],             // cpuid
+        &[0x0f, 0x01, 0xd0],           // xgetbv
+        &[0x66, 0x0f, 0x38, 0x17, 1], // ptest xmm0, [rcx]
+        &[0xc5, 0xf8, 0x77],           // vzeroupper
+        &[0xc4, 0xe2, 0x70, 0xf2, 2], // andn eax, ecx, [rdx]
+    ] {
+        let mut inst = decode_one(bytes);
+        inst.set_has_lock_prefix(true);
+        assert!(matches!(classify(&inst), InstructionClass::UnsupportedFeature { .. }));
+        let locked = [&[0xf0][..], bytes].concat();
+        assert!(classify_bytes(&locked, BASE_PC).is_err(), "{locked:02x?}");
+    }
+}
+
+#[test]
+fn missing_features_trap_before_memory_flags_or_register_writes() {
+    let address = Address { context: arch_common::registers::x86::LONG, pc: BASE_PC };
+    for (bytes, trap) in [
+        (&[0xf2, 0x0f, 0x12, 1][..], TRAP_MISSING_SSE3),        // movddup
+        (&[0x66, 0x0f, 0x38, 0x17, 1], TRAP_MISSING_SSE4_1),    // ptest
+        (&[0xf3, 0x0f, 0xb8, 1], TRAP_MISSING_POPCNT),           // popcnt
+        (&[0xf3, 0x0f, 0xbc, 1], TRAP_MISSING_BMI1),             // tzcnt
+        (&[0xc4, 0xe2, 0x70, 0xf2, 2], TRAP_MISSING_BMI1),       // andn
+        (&[0xc4, 0xe2, 0x73, 0xf7, 2], TRAP_MISSING_BMI2),       // shrx
+        (&[0xc4, 0xe2, 0x71, 0x98, 2], TRAP_MISSING_FMA),        // vfmadd132ps
+        (&[0xc5, 0xfe, 0x6f, 1], TRAP_MISSING_AVX),              // vmovdqu
+        (&[0xc5, 0xfd, 0x7f, 1], TRAP_MISSING_AVX),              // vmovdqa
+        (&[0xc5, 0xf8, 0x77], TRAP_MISSING_AVX),                 // vzeroupper
+        (&[0xc5, 0xfc, 0x77], TRAP_MISSING_AVX),                 // vzeroall
+    ] {
+        let lifted = FeatureLifter::lossless().lift(Window { address, bytes }).unwrap();
+        let ecx = if trap == TRAP_MISSING_AVX { 0x0c00_0000 } else { 0x1c00_0000 };
+        let mut env = BTreeMap::from([
+            (ENV_CPUID_0_EAX, Bits::from_u64(Width::B32, 7)),
+            (ENV_CPUID_1_ECX, Bits::from_u64(Width::B32, ecx)),
+            (ENV_XCR0, Bits::from_u64(Width::B64, 6)),
+        ]);
+        let (exit, out) = eval_lifted(&lifted, env.clone());
+        assert_eq!(exit, Err(trap), "{bytes:02x?}");
+        assert_eq!(out, env, "unexpected write before {trap:?}");
+        assert_eq!(ViolationKind::from_trap_reason(trap).unwrap().trap_reason(), trap);
+        if matches!(trap, TRAP_MISSING_BMI1 | TRAP_MISSING_BMI2) {
+            env.insert(ENV_CPUID_0_EAX, Bits::from_u64(Width::B32, 6));
+            env.insert(ENV_CPUID_7_0_EBX, Bits::from_u64(Width::B32, 0x108));
+            assert_eq!(eval_lifted(&lifted, env).0, Err(TRAP_MISSING_CPUID_LEAF7));
+        }
     }
 }
 

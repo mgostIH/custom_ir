@@ -3,10 +3,11 @@
 //! the host. A decoded but unsupported encoding traps before architectural writes.
 use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
 use build::Builder;
-use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, IntelFormatter, Mnemonic as M, OpKind};
+use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, Instruction, IntelFormatter, Mnemonic as M, OpKind};
 use ir_core::{ast::*, provenance::*};
 mod bmi;
 mod build;
+mod caps;
 pub mod feature;
 mod float;
 mod integer;
@@ -120,15 +121,28 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 /// Ordered input for an architecturally undefined integer result.
 pub const UNDEFINED_RESULT: u32 = 1;
 
-fn format_instruction_x86(w: Window<'_>) -> Option<(usize, String)> {
-    if w.address.context != LONG || !canonical(w.address.pc) || w.bytes.is_empty() {
-        return None;
+/// Decode one instruction under the same long-mode fetch checks as the lifter.
+pub fn decode_instruction(w: Window<'_>) -> Result<Instruction, String> {
+    if w.address.context != LONG || !canonical(w.address.pc) {
+        return Err("invalid long-mode instruction address".into());
     }
     let mut decoder = Decoder::with_ip(64, w.bytes, w.address.pc, DecoderOptions::NONE);
     let inst = decoder.decode();
-    if inst.is_invalid() || !canonical(w.address.pc.wrapping_add(inst.len() as u64 - 1)) {
-        return None;
+    if inst.is_invalid() {
+        return Err(format!(
+            "invalid or truncated x86 instruction at {:#x}: {:?}",
+            w.address.pc,
+            decoder.last_error()
+        ));
     }
+    if !canonical(w.address.pc.wrapping_add(inst.len() as u64 - 1)) {
+        return Err("instruction fetch crosses canonical address boundary".into());
+    }
+    Ok(inst)
+}
+
+fn format_instruction_x86(w: Window<'_>) -> Option<(usize, String)> {
+    let inst = decode_instruction(w).ok()?;
     let mut formatter = IntelFormatter::new();
     let mut text = String::new();
     formatter.format(&inst, &mut text);
@@ -172,48 +186,48 @@ impl Lifter for AnalysisView {
     }
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
-        if w.address.context != LONG || !canonical(w.address.pc) {
-            return Err("invalid long-mode instruction address".into());
+        self.lift_with(w, emit_instruction)
+    }
+}
+
+fn emit_instruction(b: &mut Builder, i: &Instruction) -> Result<bool, String> {
+    if i.encoding() == EncodingKind::Legacy {
+        if i.has_lock_prefix()
+            && !(i.op0_kind() == OpKind::Memory
+                && matches!(
+                    i.mnemonic(),
+                    M::Add | M::Adc | M::And | M::Or | M::Xor | M::Sub
+                        | M::Sbb | M::Inc | M::Dec | M::Neg | M::Not | M::Bts
+                        | M::Btr | M::Btc | M::Xadd | M::Xchg | M::Cmpxchg
+                        | M::Cmpxchg16b
+                ))
+        {
+            return Ok(false);
         }
-        let mut decoder = Decoder::with_ip(64, w.bytes, w.address.pc, DecoderOptions::NONE);
-        let i = decoder.decode();
-        if i.is_invalid() {
-            return Err(format!(
-                "invalid or truncated x86 instruction at {:#x}: {:?}",
-                w.address.pc,
-                decoder.last_error()
-            ));
-        }
+        Ok(scalar::lift(b, i)?
+            || integer::lift(b, i)?
+            || stack::lift(b, i)?
+            || strings::lift(b, i)?
+            || simd::lift(b, i)?)
+    } else {
+        Ok(i.encoding() == EncodingKind::VEX
+            && !i.has_lock_prefix()
+            && (bmi::lift(b, i)? || vex::lift(b, i)?))
+    }
+}
+
+impl AnalysisView {
+    // Emit guards and effects into the same SSA namespace, then attach exits and
+    // provenance once. A rejected instruction discards the entire partial build.
+    fn lift_with(
+        self,
+        w: Window<'_>,
+        emit: impl FnOnce(&mut Builder, &Instruction) -> Result<bool, String>,
+    ) -> Result<Lifted, String> {
+        let i = decode_instruction(w)?;
         let len = i.len();
-        if !canonical(w.address.pc.wrapping_add(len as u64 - 1)) {
-            return Err("instruction fetch crosses canonical address boundary".into());
-        }
-        let mut b = Builder::new(i.next_ip(), *self);
-        let supported = if i.encoding() == EncodingKind::Legacy {
-            (!i.has_lock_prefix()
-                || (i.op0_kind() == OpKind::Memory
-                    && matches!(
-                        i.mnemonic(),
-                        M::Add | M::Adc | M::And | M::Or | M::Xor | M::Sub
-                            | M::Sbb | M::Inc | M::Dec | M::Neg | M::Not | M::Bts
-                            | M::Btr | M::Btc | M::Xadd | M::Xchg | M::Cmpxchg
-                            | M::Cmpxchg16b
-                    )))
-                && (|| -> Result<bool, String> {
-                    Ok(scalar::lift(&mut b, &i)?
-                        || integer::lift(&mut b, &i)?
-                        || stack::lift(&mut b, &i)?
-                        || strings::lift(&mut b, &i)?
-                        || simd::lift(&mut b, &i)?)
-                })() == Ok(true)
-        } else if i.encoding() == EncodingKind::VEX {
-            !i.has_lock_prefix()
-                && (|| -> Result<bool, String> {
-                    Ok(bmi::lift(&mut b, &i)? || vex::lift(&mut b, &i)?)
-                })() == Ok(true)
-        } else {
-            false
-        };
+        let mut b = Builder::new(i.next_ip(), self);
+        let supported = emit(&mut b, &i) == Ok(true);
         // A successful call has one final taken exit after all memory and
         // canonical-address guards. Never attach metadata to a rejected encoding.
         let block = b.current_block();
@@ -262,6 +276,6 @@ impl Lifter for AnalysisView {
         }
         Ok(Lifted::new(function, provenance, len)
             .with_exits(Exits::new(transfer, [fallthrough, None]))
-            .with_traps(|_| i.code() == Code::Syscall))
+            .with_traps(|reason| i.code() == Code::Syscall && reason == TrapReason::Unimplemented))
     }
 }

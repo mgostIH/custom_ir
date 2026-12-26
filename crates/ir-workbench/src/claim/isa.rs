@@ -1,31 +1,35 @@
 //! Bounded single-function CPUID/XGETBV ISA-feature dispatch safety checking.
 //!
-//! Uses `arch_x86::feature::FeatureLifter::lossless()` (keeping canonical memory
-//! and control checks intact) and reuses `prepare.rs` decoding plus `ir_sat::check`
-//! bounded reachability and concrete witness replay.
+//! Keeps canonical memory and control checks intact. Functions that read MXCSR
+//! use the default-control FP profile, enforced in both `ir_sat::check` bounded
+//! reachability and concrete witness replay.
 //!
 //! Verdicts are strictly scoped to the declared feature model — never an
 //! unconditional native-machine certificate.
 use super::{
     Outcome, SubjectData, SubjectOwner,
     cartridge::discovery_limits,
-    control::{ControlAssessment, ControlInventory, assess_control, machine_return},
+    control::{ControlAssessment, ControlInventory, Premise, assess_control, machine_return},
     prepare::{MachineMemory, decode_x86_with_lifter, index_placement},
 };
 use crate::claim::MachineSubject;
+use arch_common::{Window, registers::x86::MXCSR};
 use arch_x86::feature::{
-    CPUID_1_ECX_AVX_BIT, CPUID_1_ECX_OSXSAVE_BIT, CPUID_1_ECX_PCLMULQDQ_BIT, CPUID_1_ECX_SSE4_2_BIT,
-    CPUID_1_ECX_SSSE3_BIT, CPUID_1_ECX_XSAVE_BIT, CPUID_7_0_EBX_AVX2_BIT, ENV_CPUID_0_EAX, ENV_CPUID_0_EBX,
+    CPUID_1_ECX_AVX_BIT, CPUID_1_ECX_FMA_BIT, CPUID_1_ECX_OSXSAVE_BIT, CPUID_1_ECX_PCLMULQDQ_BIT,
+    CPUID_1_ECX_POPCNT_BIT, CPUID_1_ECX_SSE3_BIT, CPUID_1_ECX_SSE4_1_BIT, CPUID_1_ECX_SSE4_2_BIT,
+    CPUID_1_ECX_SSSE3_BIT, CPUID_1_ECX_XSAVE_BIT, CPUID_7_0_EBX_AVX2_BIT, CPUID_7_0_EBX_BMI1_BIT,
+    CPUID_7_0_EBX_BMI2_BIT, ENV_CPUID_0_EAX, ENV_CPUID_0_EBX,
     ENV_CPUID_0_ECX, ENV_CPUID_0_EDX, ENV_CPUID_1_EAX, ENV_CPUID_1_EBX, ENV_CPUID_1_ECX, ENV_CPUID_1_EDX,
     ENV_CPUID_7_0_EAX, ENV_CPUID_7_0_EBX, ENV_CPUID_7_0_ECX, ENV_CPUID_7_0_EDX, ENV_XCR0, FeatureLifter, FeatureReq,
-    InstructionClass, ViolationKind, classify_bytes, is_env_reg, is_isa_trap,
+    InstructionClass, ViolationKind, classify, is_env_reg, is_isa_trap,
 };
 use ir_analysis::{
     discover::{self, DiagnosticKind},
+    value::AbsVal,
     view::PreparedFunction,
 };
 use ir_core::{
-    ast::{BlockId, Function, Op, RegId, Term},
+    ast::{BlockId, Function, Op, RegId, Term, Width},
     provenance::{Address, Provenance, Site},
 };
 use ir_image::{AdmittedImage, ImageBytes};
@@ -39,6 +43,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ISA_MODEL_SCOPE: &str = "bounded replay under the declared CPUID/XGETBV feature model; not an unconditional native-machine certificate";
+const ISA_FP_MODEL_SCOPE: &str = "bounded replay under the declared CPUID/XGETBV feature model with default MXCSR controls; not an unconditional native-machine certificate";
 
 /// Options for [`check_isa_safety`].
 #[derive(Clone, Copy, Debug)]
@@ -83,12 +88,13 @@ impl IsaVerdict {
 /// One decoded dispatch or feature-guarded instruction site.
 #[derive(Clone, Debug, Serialize)]
 pub struct CoveredSite {
-    pub pc: String,
+    #[serde(serialize_with = "serialize_pc")]
+    pub pc: u64,
     pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requirement: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<&'static str>,
+    pub code: String,
+    pub mnemonic: String,
+    pub requirement: &'static str,
+    pub description: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reachable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,41 +199,61 @@ pub struct IsaSafetyReport {
 
 pub const ISA_REPORT_FORMAT: &str = "custom-ir-isa-safety-v1";
 
-fn declared_premises() -> Vec<&'static str> {
-    vec![
-        "single closed acyclic x86-64 function under lossless lifting (canonical memory and control guards retained)",
+fn declared_premises(default_mxcsr: bool) -> Vec<&'static str> {
+    let mut premises = vec![
+        "single closed acyclic x86-64 function with canonical memory and control guards retained",
         "strict flat-memory return recovery (no AbiPrivateLocals alias premise); ordinary non-stack RAM loads stay unmodeled and fail closed",
         "CPUID basic leaves 0, 1, and (7, 0) modeled as consistent read-only entry lanes; other leaves/subleaves trap pre-effect",
         "x86-64 baseline assumes CPUID.0:EAX >= 1 (basic leaf 1 defined, enforced in solver & replay); CPUID.(EAX=7,ECX=0) requires CPUID.0:EAX >= 7",
         "XGETBV index 0 modeled as read-only XCR0 entry lane with ECX == 0, OSXSAVE, and XSAVE pre-effect guards",
-        "XSAVE (CPUID.1:ECX[26]), OSXSAVE ([27]), AVX ([28]), CPUID.0:EAX, CPUID.7.0:EBX[5], and XCR0 are independent symbolic fields",
+        "independent CPUID.1:ECX bits: SSE3 [0], PCLMULQDQ [1], SSSE3 [9], FMA [12], SSE4.1 [19], SSE4.2 [20], POPCNT [23], XSAVE [26], OSXSAVE [27], AVX [28]",
+        "AVX usability requires OSXSAVE, XSAVE, XCR0[2:1]==0b11 and AVX; FMA and AVX2 each additionally require their own CPUID bit",
+        "CPUID.7.0:EBX bits BMI1 [3], AVX2 [5], BMI2 [8] each require CPUID.0:EAX >= 7; BMI1/BMI2 do not require AVX or XCR0",
+        "CPUID.0:EAX, CPUID feature bits and XCR0 vary independently",
         "unknown feature-bearing encodings and non-legacy encodings outside the exact iced_x86::Code allowlist fail closed",
-    ]
+    ];
+    if default_mxcsr {
+        premises.push("FP instructions require default MXCSR controls (MXCSR & !0x603f == 0x1f80); rounding mode and sticky flags are free; enforced in solver and replay");
+    }
+    premises
+}
+
+fn entry_ranges(default_mxcsr: bool) -> Vec<(RegId, AbsVal)> {
+    let word = AbsVal::top(Width::B32);
+    let leaf = (ENV_CPUID_0_EAX, word.restrict_unsigned(1, u64::from(u32::MAX)).expect("nonempty leaf range"));
+    if !default_mxcsr {
+        return vec![leaf];
+    }
+    // The modeled FP instructions only update sticky flags, never controls.
+    // Constraining entry therefore establishes the profile at every FP site.
+    let controls = word.restrict_known_bits(0xffff_8040, 0x1f80).expect("valid default MXCSR controls");
+    vec![(MXCSR, controls), leaf]
 }
 
 fn format_pc(pc: u64) -> String {
     format!("{pc:#x}")
 }
 
+fn serialize_pc<S: serde::Serializer>(pc: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!("{pc:#x}"))
+}
+
 fn base_report(
     label: String,
     entry_pc: u64,
-    blocks: usize,
     covered_sites: Vec<CoveredSite>,
     unsupported_sites: Vec<UnsupportedSite>,
-    budget: &SolverBudget,
-    lifted_ir: Option<String>,
+    default_mxcsr: bool,
 ) -> IsaSafetyReport {
     let guarded_sites = covered_sites.iter().filter(|s| s.kind == "feature").count();
-    let (solver_calls, solver_ticks) = budget.work();
     IsaSafetyReport {
         format: ISA_REPORT_FORMAT,
         verdict: IsaVerdict::Unknown,
-        model_scope: ISA_MODEL_SCOPE,
+        model_scope: if default_mxcsr { ISA_FP_MODEL_SCOPE } else { ISA_MODEL_SCOPE },
         label,
         entry_pc: format_pc(entry_pc),
-        blocks,
-        declared_premises: declared_premises(),
+        blocks: 0,
+        declared_premises: declared_premises(default_mxcsr),
         covered_sites,
         guarded_sites,
         reachable_guarded_sites: 0,
@@ -237,9 +263,9 @@ fn base_report(
         refusal_reason: None,
         detail: None,
         control_issue: None,
-        solver_calls,
-        solver_ticks,
-        lifted_ir,
+        solver_calls: 0,
+        solver_ticks: 0,
+        lifted_ir: None,
     }
 }
 
@@ -262,14 +288,17 @@ pub fn check_isa_safety(
         return Err("--isa-safety requires an x86-64 ELF or PE image".into());
     }
     let memory = MachineMemory::new(image, None)?;
-    let lifter = FeatureLifter::lossless();
+    // This specialization changes only checked_mxcsr, which always emits an
+    // MXCSR read. Record those reads before optimization so even a dead FP
+    // result cannot drop the corresponding premise from the checked function.
+    let lifter = FeatureLifter::lossless().and_default_mxcsr();
+    let mut default_mxcsr = false;
     let abi = image.abi();
     let spans = memory.readonly.ranges();
     let limits = discovery_limits(true);
     let budget = SolverBudget::new(options.limits.max_calls, options.limits.max_ticks);
 
-    let mut classified = BTreeMap::<u64, InstructionClass>::new();
-    let mut unsupported_sites = Vec::new();
+    let mut classified = BTreeMap::new();
     let mut decode_error = None::<String>;
     let mut env_collision = None::<String>;
     let discovery = discover::discover_scoped_observed(
@@ -284,13 +313,17 @@ pub fn check_isa_safety(
                 && let Some(bundle) = lifted.provenance.get(&Site::Term(BlockId(0)))
                 && let Some(src) = bundle.first()
             {
-                match classify_bytes(&src.bytes, src.address.pc) {
-                    Ok(class) => {
+                match arch_x86::decode_instruction(Window { address: src.address, bytes: &src.bytes }) {
+                    Ok(inst) => {
+                        let class = classify(&inst);
                         let env_read_allowed = matches!(
                             class,
                             InstructionClass::Cpuid | InstructionClass::Xgetbv | InstructionClass::Guarded(_)
                         );
                         for inst in lifted.function.blocks.iter().flat_map(|b| &b.insts) {
+                            if matches!(inst.op, Op::ReadReg(MXCSR, _)) {
+                                default_mxcsr = true;
+                            }
                             if let Op::WriteReg(reg, _) = inst.op
                                 && is_env_reg(reg)
                             {
@@ -308,17 +341,9 @@ pub fn check_isa_safety(
                                 ));
                             }
                         }
-                        if let InstructionClass::UnsupportedFeature { ref code, ref encoding, ref features } = class
-                            && !classified.contains_key(&src.address.pc)
-                        {
-                            unsupported_sites.push(UnsupportedSite {
-                                pc: format_pc(src.address.pc),
-                                code: code.clone(),
-                                encoding: encoding.clone(),
-                                cpuid_features: features.clone(),
-                            });
+                        if class != InstructionClass::BaselineSafe {
+                            classified.insert(src.address.pc, (inst.code(), class));
                         }
-                        classified.insert(src.address.pc, class);
                     }
                     Err(err) => {
                         decode_error = Some(err);
@@ -340,33 +365,52 @@ pub fn check_isa_safety(
         .map_or_else(|| format_pc(entry.pc), |(n, _)| n.clone());
     let label = format!("x86-64 {kind} {name}@{:#x} sha1={} (isa-safety model)", entry.pc, image.digest());
 
+    let mut covered_sites = Vec::new();
+    let mut unsupported_sites = Vec::new();
+    for (pc, (code, class)) in classified {
+        let (kind, requirement, description) = match class {
+            InstructionClass::BaselineSafe => continue,
+            InstructionClass::UnsupportedFeature { code, encoding, features } => {
+                unsupported_sites.push(UnsupportedSite {
+                    pc: format_pc(pc),
+                    code,
+                    encoding,
+                    cpuid_features: features,
+                });
+                continue;
+            }
+            InstructionClass::Cpuid => (
+                "cpuid",
+                "cpuid_leaf_0_1_or_7_0",
+                "CPUID leaf 0, 1, or (7, 0) with CPUID.0:EAX >= 7",
+            ),
+            InstructionClass::Xgetbv => ("xgetbv", "xgetbv_0", "ECX == 0 && OSXSAVE && XSAVE"),
+            InstructionClass::Guarded(req) => ("feature", req.id(), req.description()),
+        };
+        let mut mnemonic = format!("{:?}", code.mnemonic());
+        mnemonic.make_ascii_lowercase();
+        covered_sites.push(CoveredSite {
+            pc,
+            code: format!("{code:?}"),
+            mnemonic,
+            kind,
+            requirement,
+            description,
+            reachable: None,
+            reach_witness: None,
+        });
+    }
+
+    let mut out = base_report(label, entry.pc, covered_sites, unsupported_sites, default_mxcsr);
     let mut discovery = match discovery {
         Ok(d) => d,
-        Err(err) => {
-            return Ok(refuse(
-                base_report(label, entry.pc, 0, Vec::new(), unsupported_sites, &budget, None),
-                "discovery_failed",
-                err,
-                None,
-            ));
-        }
+        Err(err) => return Ok(refuse(out, "discovery_failed", err, None)),
     };
-    let mut covered_sites = build_covered_sites(&classified);
     if let Some(err) = decode_error {
-        return Ok(refuse(
-            base_report(label, entry.pc, 0, covered_sites, unsupported_sites, &budget, None),
-            "decode_failed",
-            err,
-            None,
-        ));
+        return Ok(refuse(out, "decode_failed", err, None));
     }
     if let Some(err) = env_collision {
-        return Ok(refuse(
-            base_report(label, entry.pc, 0, covered_sites, unsupported_sites, &budget, None),
-            "env_lane_collision",
-            err,
-            None,
-        ));
+        return Ok(refuse(out, "env_lane_collision", err, None));
     }
 
     let Some(canonical) = discovery
@@ -374,12 +418,7 @@ pub fn check_isa_safety(
         .remove(&entry)
         .filter(|body| body.origin() == ir_analysis::BodyOrigin::Decoded)
     else {
-        return Ok(refuse(
-            base_report(label, entry.pc, 0, covered_sites, unsupported_sites, &budget, None),
-            "no_lifted_root",
-            "no lifted root function".into(),
-            None,
-        ));
+        return Ok(refuse(out, "no_lifted_root", "no lifted root function".into(), None));
     };
 
     let control = ControlInventory::new(
@@ -389,14 +428,14 @@ pub fn check_isa_safety(
     );
     let provenance = canonical.shared_provenance();
     let prepared = PreparedFunction::from_body(canonical, &memory.readonly, None, false)?;
-    let lifted_ir = emit_ir.then(|| prepared.function().to_string());
-    let block_count = prepared.function().blocks.len();
+    out.lifted_ir = emit_ir.then(|| prepared.function().to_string());
+    out.blocks = prepared.function().blocks.len();
     let owner = SubjectOwner::new(&prepared);
     let subject = MachineSubject {
         image,
         observation: &ir_passes::CANONICAL,
         body: SubjectData {
-            label: label.clone(),
+            label: out.label.clone(),
             entry: Some(entry),
             admission: None,
             placement: index_placement(image.mapping().placement()),
@@ -411,39 +450,28 @@ pub fn check_isa_safety(
         },
         control,
         owner,
-        premises: vec![],
+        premises: default_mxcsr.then_some(Premise::DefaultMxcsr).into_iter().collect(),
         aligned: false,
-        mxcsr: false,
+        mxcsr: default_mxcsr,
         canonical_inputs: false,
     };
 
     // 1. Refuse immediately on any unknown/unsupported feature-bearing encoding.
-    if !unsupported_sites.is_empty() {
-        let first = &unsupported_sites[0];
+    if let Some(first) = out.unsupported_sites.first() {
         let detail = format!(
             "unsupported feature-bearing encoding {} ({}, features={:?}) at {}",
             first.code, first.encoding, first.cpuid_features, first.pc
         );
-        return Ok(refuse(
-            base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
-            "unsupported_feature_encoding",
-            detail,
-            None,
-        ));
+        return Ok(refuse(out, "unsupported_feature_encoding", detail, None));
     }
 
     // 2. Verify closed control flow (rejects open CFG, indirect jumps, calls, synthetic exits).
     let assessment = assess_control(&subject);
     if let ControlAssessment::Open(issue) = assessment {
-        return Ok(refuse(
-            base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
-            "open_cfg",
-            issue.to_string(),
-            Some(issue.record()),
-        ));
+        return Ok(refuse(out, "open_cfg", issue.to_string(), Some(issue.record())));
     }
 
-    // 3. Reject unexpected discovery diagnostics (anything except MachineReturn or proved ResidualIndirect).
+    // 3. Reject incomplete discovery, including any residual synthetic FP guard.
     let frame = subject.return_frame().ok();
     let return_pcs: BTreeSet<u64> = subject
         .prepared
@@ -482,7 +510,7 @@ pub fn check_isa_safety(
         };
         if !benign {
             return Ok(refuse(
-                base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
+                out,
                 "incomplete_discovery",
                 format!("discovery diagnostic {:?} at {:#x}", diag.kind, diag.source.pc),
                 None,
@@ -494,7 +522,7 @@ pub fn check_isa_safety(
     // 4. Reject loops (bounded acyclic single-function proof subject only).
     if !is_acyclic(function) {
         return Ok(refuse(
-            base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
+            out,
             "loop_not_bounded",
             "function contains a loop; --isa-safety requires an acyclic CFG".into(),
             None,
@@ -503,12 +531,7 @@ pub fn check_isa_safety(
 
     // 5. Verify provenance integrity and that private env lanes remain strictly read-only.
     if let Some(reason) = check_provenance_and_env_isolation(function, &subject.provenance) {
-        return Ok(refuse(
-            base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
-            reason.0,
-            reason.1,
-            None,
-        ));
+        return Ok(refuse(out, reason.0, reason.1, None));
     }
 
     // 6. Collect all pre-effect ISA violation traps (and reject non-terminal ISA traps).
@@ -521,7 +544,7 @@ pub fn check_isa_safety(
                 && !(j + 1 == bb.insts.len() && bb.term == Term::TrapExit(reason))
             {
                 return Ok(refuse(
-                    base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
+                    out,
                     "non_terminal_isa_trap",
                     format!("non-terminal ISA trap {reason} at bb{n}:{j}"),
                     None,
@@ -533,7 +556,7 @@ pub fn check_isa_safety(
         {
             let Some(pc) = unambiguous_term_pc(&subject.provenance, id) else {
                 return Ok(refuse(
-                    base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
+                    out,
                     "ambiguous_provenance",
                     format!("ISA trap block bb{n} lacks unambiguous source PC"),
                     None,
@@ -545,11 +568,7 @@ pub fn check_isa_safety(
     trap_sites.sort_by_key(|&(pc, kind, id)| (pc, kind, id.0));
 
     // 7. Bounded reachability check on every ISA trap exit (without ordinary RAM modeling).
-    // Enforce the declared premise CPUID.0:EAX >= 1 in both SMT solving and replay.
-    let cpuid_0_min = ir_analysis::value::AbsVal::top(ir_core::ast::Width::B32)
-        .restrict_unsigned(1, u64::from(u32::MAX))
-        .ok_or("failed to build CPUID.0:EAX >= 1 premise range")?;
-    let entry_ranges = [(ENV_CPUID_0_EAX, cpuid_0_min)];
+    let entry_ranges = entry_ranges(default_mxcsr);
     let scope = ir_sat::check::Scope::new(&subject.prepared, options.limits)
         .with_solver_budget(&budget)
         .with_replay_steps(options.replay_steps)
@@ -573,7 +592,7 @@ pub fn check_isa_safety(
                     kind: kind.id(),
                     requirement: kind.requirement(),
                     replay_verified: true,
-                    replay_scope: ISA_MODEL_SCOPE,
+                    replay_scope: out.model_scope,
                     cpu_env: extract_cpu_env(&witness),
                 });
             }
@@ -587,8 +606,8 @@ pub fn check_isa_safety(
         }
     }
 
+    (out.solver_calls, out.solver_ticks) = budget.work();
     if !violations.is_empty() {
-        let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
         out.verdict = IsaVerdict::Violation;
         let mut detail = format!(
             "{} replay-verified ISA-safety violation(s) under declared feature model (first: {} at {})",
@@ -605,24 +624,18 @@ pub fn check_isa_safety(
     }
 
     if let Some(why) = first_unknown {
-        return Ok(refuse(
-            base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
-            "solver_unknown",
-            why,
-            None,
-        ));
+        return Ok(refuse(out, "solver_unknown", why, None));
     }
 
     // 8. Non-vacuity check: verify reachability of post-guard execution sites for guarded instructions.
+    let post_guard = post_guard_sites(function, &subject.provenance);
     let mut reachable_guarded_sites = 0usize;
     let mut vacuous_guarded_sites = 0usize;
-    for site in &mut covered_sites {
+    for site in &mut out.covered_sites {
         if site.kind != "feature" {
             continue;
         }
-        let pc = u64::from_str_radix(site.pc.trim_start_matches("0x"), 16)
-            .map_err(|e| format!("invalid site PC {}: {e}", site.pc))?;
-        let Some(body_site) = find_post_guard_site(function, &subject.provenance, pc) else {
+        let Some(&body_site) = post_guard.get(&site.pc) else {
             site.reachable = Some(false);
             vacuous_guarded_sites += 1;
             continue;
@@ -643,8 +656,8 @@ pub fn check_isa_safety(
                 vacuous_guarded_sites += 1;
             }
             Verdict::Unknown(why) => {
-                let detail = format!("guarded site {} reachability inconclusive: {why}", site.pc);
-                let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
+                let detail = format!("guarded site {:#x} reachability inconclusive: {why}", site.pc);
+                (out.solver_calls, out.solver_ticks) = budget.work();
                 out.reachable_guarded_sites = reachable_guarded_sites;
                 out.vacuous_guarded_sites = vacuous_guarded_sites;
                 return Ok(refuse(out, "reachability_unknown", detail, None));
@@ -652,7 +665,7 @@ pub fn check_isa_safety(
         }
     }
 
-    let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
+    (out.solver_calls, out.solver_ticks) = budget.work();
     out.reachable_guarded_sites = reachable_guarded_sites;
     out.vacuous_guarded_sites = vacuous_guarded_sites;
     if out.guarded_sites > 0 && reachable_guarded_sites == 0 {
@@ -677,39 +690,6 @@ pub fn check_isa_safety(
         )
     });
     Ok(out)
-}
-
-fn build_covered_sites(classified: &BTreeMap<u64, InstructionClass>) -> Vec<CoveredSite> {
-    classified
-        .iter()
-        .filter_map(|(&pc, class)| match class {
-            InstructionClass::BaselineSafe | InstructionClass::UnsupportedFeature { .. } => None,
-            InstructionClass::Cpuid => Some(CoveredSite {
-                pc: format_pc(pc),
-                kind: "cpuid",
-                requirement: Some("cpuid_leaf_0_1_or_7_0"),
-                description: Some("CPUID leaf 0, 1, or (7, 0) with CPUID.0:EAX >= 7"),
-                reachable: None,
-                reach_witness: None,
-            }),
-            InstructionClass::Xgetbv => Some(CoveredSite {
-                pc: format_pc(pc),
-                kind: "xgetbv",
-                requirement: Some("xgetbv_0"),
-                description: Some("ECX == 0 && OSXSAVE && XSAVE"),
-                reachable: None,
-                reach_witness: None,
-            }),
-            InstructionClass::Guarded(req) => Some(CoveredSite {
-                pc: format_pc(pc),
-                kind: "feature",
-                requirement: Some(req.id()),
-                description: Some(req.description()),
-                reachable: None,
-                reach_witness: None,
-            }),
-        })
-        .collect()
 }
 
 fn unambiguous_site_pc(provenance: &Provenance, site: Site) -> Option<u64> {
@@ -764,35 +744,31 @@ fn is_isa_guard_branch(function: &Function, bb: &ir_core::ast::Block) -> bool {
         .is_some_and(|target| matches!(target.term, Term::TrapExit(r) if is_isa_trap(r)))
 }
 
-fn find_post_guard_site(function: &Function, provenance: &Provenance, target_pc: u64) -> Option<Site> {
-    let mut guard_blocks = BTreeSet::new();
-    let mut guard_edges = Vec::new();
+// Index the last guard of each chain once. Never use its potentially shared
+// `yes` destination: CFG forwarding can merge it with a bypass path. We already
+// proved every ISA trap unreachable, so reaching this terminator implies success.
+fn post_guard_sites(function: &Function, provenance: &Provenance) -> BTreeMap<u64, Site> {
+    let mut sites = BTreeMap::new();
     for (n, bb) in function.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
-        if is_isa_guard_branch(function, bb)
-            && unambiguous_term_pc(provenance, id) == Some(target_pc)
-            && let Term::BranchIf { yes, .. } = &bb.term
+        let Term::BranchIf { yes, .. } = &bb.term else {
+            continue;
+        };
+        if !is_isa_guard_branch(function, bb) {
+            continue;
+        }
+        let Some(pc) = unambiguous_term_pc(provenance, id) else {
+            continue;
+        };
+        let target = &function.blocks[yes.block.0 as usize];
+        if matches!(target.term, Term::TrapExit(r) if is_isa_trap(r))
+            || (is_isa_guard_branch(function, target) && unambiguous_term_pc(provenance, yes.block) == Some(pc))
         {
-            guard_blocks.insert(id);
-            guard_edges.push((id, yes.block));
-        }
-    }
-    // Check reachability of the final pre-effect guard block itself (never its
-    // possibly-shared `yes` destination, which CFG forwarding can merge with a
-    // bypass path). Since every ISA violation trap arm of `target_pc` was already
-    // proved unreachable before this check runs, reaching `Site::Term(guard_id)`
-    // guarantees the successful guard edge for `target_pc` is genuinely traversed.
-    for (guard_id, target) in guard_edges {
-        if guard_blocks.contains(&target) {
             continue;
         }
-        let bb = &function.blocks[target.0 as usize];
-        if matches!(bb.term, Term::TrapExit(r) if is_isa_trap(r)) {
-            continue;
-        }
-        return Some(Site::Term(guard_id));
+        sites.entry(pc).or_insert(Site::Term(id));
     }
-    None
+    sites
 }
 
 fn bit_set(word: u32, bit: u16) -> bool {
@@ -853,15 +829,29 @@ fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
             .collect(),
     };
     if let Some(c1) = env.cpuid_1_ecx {
-        env.decoded_flags.insert("pclmulqdq", bit_set(c1, CPUID_1_ECX_PCLMULQDQ_BIT));
-        env.decoded_flags.insert("ssse3", bit_set(c1, CPUID_1_ECX_SSSE3_BIT));
-        env.decoded_flags.insert("sse4_2", bit_set(c1, CPUID_1_ECX_SSE4_2_BIT));
-        env.decoded_flags.insert("xsave", bit_set(c1, CPUID_1_ECX_XSAVE_BIT));
-        env.decoded_flags.insert("osxsave", bit_set(c1, CPUID_1_ECX_OSXSAVE_BIT));
-        env.decoded_flags.insert("avx", bit_set(c1, CPUID_1_ECX_AVX_BIT));
+        for (name, bit) in [
+            (FeatureReq::Sse3.id(), CPUID_1_ECX_SSE3_BIT),
+            (FeatureReq::Pclmulqdq.id(), CPUID_1_ECX_PCLMULQDQ_BIT),
+            (FeatureReq::Ssse3.id(), CPUID_1_ECX_SSSE3_BIT),
+            (FeatureReq::Fma.id(), CPUID_1_ECX_FMA_BIT),
+            (FeatureReq::Sse4_1.id(), CPUID_1_ECX_SSE4_1_BIT),
+            (FeatureReq::Sse4_2.id(), CPUID_1_ECX_SSE4_2_BIT),
+            (FeatureReq::Popcnt.id(), CPUID_1_ECX_POPCNT_BIT),
+            ("xsave", CPUID_1_ECX_XSAVE_BIT),
+            ("osxsave", CPUID_1_ECX_OSXSAVE_BIT),
+            (FeatureReq::Avx.id(), CPUID_1_ECX_AVX_BIT),
+        ] {
+            env.decoded_flags.insert(name, bit_set(c1, bit));
+        }
     }
     if let Some(c7) = env.cpuid_7_0_ebx {
-        env.decoded_flags.insert("avx2", bit_set(c7, CPUID_7_0_EBX_AVX2_BIT));
+        for (req, bit) in [
+            (FeatureReq::Bmi1, CPUID_7_0_EBX_BMI1_BIT),
+            (FeatureReq::Avx2, CPUID_7_0_EBX_AVX2_BIT),
+            (FeatureReq::Bmi2, CPUID_7_0_EBX_BMI2_BIT),
+        ] {
+            env.decoded_flags.insert(req.id(), bit_set(c7, bit));
+        }
     }
     if let Some(xcr0) = env.xcr0 {
         env.decoded_flags.insert("xcr0_xmm", (xcr0 & 0b010) != 0);
@@ -879,16 +869,54 @@ fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
     env
 }
 
-/// Convenience helper for callers that already resolved a `FeatureReq`.
-pub fn feature_req_id(req: FeatureReq) -> &'static str {
-    req.id()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_core::ast::{Bits, Width};
-    use ir_sat::check::InputReply;
+    use arch_common::{Lifter, registers::x86::LONG};
+    use ir_core::ast::{Bits, TrapReason};
+    use ir_passes::ReadOnlyImage;
+    use ir_sat::check::{InputReply, Scope};
+    use std::borrow::Cow;
+
+    #[test]
+    fn fma_control_premise_excludes_synthetic_exit_and_rejects_bad_replays() -> Result<(), String> {
+        // Use the lossless lift as an independent oracle for the profile
+        // specialized away by and_default_mxcsr in the ISA checker.
+        let lifted = FeatureLifter::lossless().lift(Window {
+            address: Address { context: LONG, pc: 0x1000 },
+            bytes: &[0xc4, 0xe2, 0x71, 0x99, 0xc2], // vfmadd132ss xmm0, xmm1, xmm2
+        })?;
+        let trap = |reason| {
+            let n = lifted.function.blocks.iter().position(|b| b.term == Term::TrapExit(reason))
+                .expect("trap in lossless FMA lift");
+            BlockId(n as u32)
+        };
+        let fp = trap(TrapReason::FpControlState);
+        let missing = trap(ViolationKind::MissingFma.trap_reason());
+        let image = ReadOnlyImage::new(&[])?;
+        let prepared = PreparedFunction::new(Cow::Borrowed(&lifted.function), &image, None, false)?;
+        let scope = Scope::new(&prepared, Limits::default());
+        let unrestricted = entry_ranges(false);
+        assert!(matches!(check::reach(&scope.with_entry_ranges(&unrestricted)?, fp)?, Verdict::Witnessed(_)));
+
+        let ranges = entry_ranges(true);
+        let scope = scope.with_entry_ranges(&ranges)?;
+        assert_eq!(check::reach(&scope, fp)?, Verdict::Proved);
+        let Verdict::Witnessed(witness) = check::reach(&scope, missing)? else {
+            panic!("MXCSR controls must not imply FMA support");
+        };
+        let mut witness = witness.into_candidate();
+        let site = Site::Term(missing);
+        scope.replay_reach(site, &witness)?;
+        witness.registers.remove(&MXCSR).expect("entry premise retained even before FP effects");
+        assert!(scope.replay_reach(site, &witness).is_err());
+        for invalid in [0x1f00, 0x1fc0, 0x9f80, 0x11f80] {
+            witness.registers.insert(MXCSR, Bits::from_u64(Width::B32, invalid));
+            assert!(scope.replay_reach(site, &witness).is_err(), "accepted MXCSR {invalid:#x}");
+        }
+        witness.registers.insert(MXCSR, Bits::from_u64(Width::B32, 0x7fbf));
+        scope.replay_reach(site, &witness)
+    }
 
     #[test]
     fn extract_cpu_env_preserves_wide_regs_memory_and_inputs() {
