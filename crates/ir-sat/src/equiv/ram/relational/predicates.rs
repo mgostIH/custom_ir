@@ -235,8 +235,9 @@ fn collect_slots(states: &[State; 2]) -> Vec<(Slot, Term)> {
     out
 }
 
-pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], extended: Option<&Model>, pointers: Option<Pair>) -> Vec<Pred> {
-    let slots = collect_slots(seeds);
+pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx: &ScheduleCtx<'_>) -> Vec<Pred> {
+    let pointers = ctx.pointers;
+    let mut slots = collect_slots(seeds);
     let mut groups = HashMap::<Term, Vec<Slot>>::new();
     let mut seen = HashSet::<Pred>::new();
     let mut out = Vec::new();
@@ -261,27 +262,38 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], extended: Option<&Mo
         push(Pred::Const(slot, base));
         group.push(slot);
     }
+    if ctx.strides == [1, 1] { return out; }
     if let Some(Pair { scalar, unrolled }) = pointers {
         push(Pred::Eq(Slot::Value(scalar.side, scalar.cur), Slot::Value(unrolled.side, unrolled.cur)));
-        if let Some((end, cur)) = scalar.terms(s, seeds)
-            && let Some((other_end, _)) = unrolled.terms(s, seeds)
-            && s.width(end) == s.width(other_end)
-        {
-            let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
-            let phase = s.extract(initial, 0, 0);
-            push(Pred::DiffPhase(scalar, unrolled, phase));
-            for offset in [0, 1] {
-                push(Pred::DiffOffset(scalar, unrolled, offset));
-            }
-            push(Pred::DiffGeTwo(unrolled));
-            for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
+        // A loop-local endpoint gives no entry distance. Keep the cheap
+        // cursor hypothesis without sampling unrelated entry expressions.
+        let (Some((end, cur)), Some((other_end, _))) = (scalar.terms(s, seeds), unrolled.terms(s, seeds))
+            else { return out };
+        if s.width(end) != s.width(other_end) { return out; }
+        let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
+        let phase = s.extract(initial, 0, 0);
+        push(Pred::DiffPhase(scalar, unrolled, phase));
+        for offset in [0, 1] {
+            push(Pred::DiffOffset(scalar, unrolled, offset));
         }
-        // Leave broad sample matching to the generic schedules. Even if
-        // an end is loop-local, pairing arbitrary temporaries here could
-        // reintroduce a wide comparison from an excluded entry path.
-        return out;
+        push(Pred::DiffGeTwo(unrolled));
+        for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
+
+        // Cursor identity says nothing about accumulator identity. Sample
+        // carried equalities alongside the distances, prioritizing header
+        // phis over registers. Never reintroduce entry-only SSA guards.
+        slots.clear();
+        for d in [scalar, unrolled] {
+            let state = &seeds[d.side];
+            let header = &ctx.fs[d.side].blocks[ctx.headers[d.side]];
+            for param in &header.params {
+                if param.id != d.cur && param.id != d.end {
+                    slots.push((Slot::Value(d.side, param.id), state.values[&param.id]));
+                }
+            }
+            slots.extend(state.registers.iter().map(|(&id, &t)| (Slot::Register(d.side, id), t)));
+        }
     }
-    let Some(sample) = extended else { return out; };
     // Concrete entry-sample pruning only drops obviously false candidates;
     // base-case Houdini still proves every retained predicate on all inputs.
     let mut scalar = [Vec::new(), Vec::new()];
@@ -291,11 +303,13 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], extended: Option<&Mo
         if width == 0 || width > 64 || scalar[slot.side()].len() >= 24 { continue; }
         let Some(val) = sample.eval_bv(s, term) else { continue; };
         let v = val.low_u64();
-        if width >= 2 {
-            push(Pred::Parity(slot, v & 1));
-            if v >= 2 { push(Pred::GeTwo(slot)); }
+        if pointers.is_none() {
+            if width >= 2 {
+                push(Pred::Parity(slot, v & 1));
+                if v >= 2 { push(Pred::GeTwo(slot)); }
+            }
+            if v != 0 { push(Pred::NonZero(slot)); }
         }
-        if v != 0 { push(Pred::NonZero(slot)); }
         scalar[slot.side()].push((slot, width, v));
     }
     let mut extra_eq = 0usize;
@@ -312,7 +326,7 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], extended: Option<&Mo
                         out.push(Pred::Eq(s0, s1));
                         if !want_same_slot { extra_eq += 1; }
                     }
-                } else if w0 >= 2 && extra_off < 32 {
+                } else if pointers.is_none() && w0 >= 2 && extra_off < 32 {
                     let mask = if w0 == 64 { u64::MAX } else { (1u64 << w0) - 1 };
                     let d = v0.wrapping_sub(v1) & mask;
                     let neg = d.wrapping_neg() & mask;

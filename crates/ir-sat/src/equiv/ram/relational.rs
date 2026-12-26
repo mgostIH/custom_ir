@@ -517,7 +517,7 @@ fn induct_aligned<'a>(
         // Distinct entry images may instead be preserved in full.
         [a.memory, b.memory]
     };
-    let mut facts = candidates(&mut e.s, &seeds, (strides != [1, 1]).then_some(&sample), pointers);
+    let mut facts = candidates(&mut e.s, &seeds, &sample, ctx);
     // Prove every candidate predicate on all aligned entry-cut executions first.
     let mut base_proved = false;
     for _ in 0..64 {

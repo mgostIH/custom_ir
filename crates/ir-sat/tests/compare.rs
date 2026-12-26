@@ -834,6 +834,64 @@ fn pointer_end_induction_uses_distance_not_base_parity() -> Result<(), String> {
 }
 
 #[test]
+fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result<(), String> {
+    let scalar = parse("fn @scalar(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %end:bv64 = add %p, %n
+          %empty:bv1 = eq %n, 0:bv64
+          br_if %empty, exit(0:bv64), head(%p, 0:bv64)
+        head(%cur:bv64, %acc:bv64):
+          %sum:bv64 = add %acc, %k
+          %next:bv64 = add %cur, 1:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %sum), exit(%sum)
+        exit(%result:bv64): ret %result
+    }")?;
+    let paired = |base: &str, selected| parse(&format!("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {{
+        entry:
+          %five:bv1 = eq %p, 5:bv64
+          %q:bv64 = select %five, {selected}:bv64, %p
+          %init:bv64 = sub %q, %p
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add {base}, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(%init, {base})
+        head(%acc:bv64, %cur:bv64):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%sum, %next), check(%sum)
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }}"));
+    let c = Contract::default();
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    // q = p and q - p = 0 semantically. The accumulator equality is
+    // necessary whether or not the two cursor terms are identical.
+    for base in ["%q", "%p"] {
+        let pair = paired(base, 5)?;
+        for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+            let v = compare(left, right, &c, limits);
+            assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+                "base={base} strides={expected:?}: {v:?}");
+        }
+    }
+    // A match on sampled inputs alone must not justify coupling.
+    let v = compare(&scalar, &paired("%q", 6)?, &c, limits);
+    let Verdict::Divergent(d) = v else { panic!("expected wrong accumulator witness: {v:?}") };
+    assert_eq!(d.first, "return[0]");
+    assert_eq!(d.replay.inputs[0].low_u64(), 5);
+    assert!(d.replay.inputs[1].low_u64() >= 2);
+    Ok(())
+}
+
+#[test]
 fn pointer_end_sparse_image_does_not_exclude_ram_gaps() -> Result<(), String> {
     let ranges = [(0, &[1_u8][..]), (u64::MAX, &[2_u8][..])];
     let image = ir_passes::ReadOnlyImage::new(&ranges)?;
