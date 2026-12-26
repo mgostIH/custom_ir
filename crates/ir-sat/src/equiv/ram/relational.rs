@@ -7,9 +7,40 @@ use crate::compare::{Contract, Divergence, Observe, Proof, Verdict, first_differ
 
 mod align;
 mod predicates;
+mod strides;
 
-use align::{ScheduleCtx, align_entries, hard_induction_error, is_solver_limit, merge_summary};
+use align::{ScheduleCtx, align_entries, hard_induction_error, is_solver_limit};
 use predicates::{Pred, apply_subst, candidates, find_root, union_cut};
+use strides::{Distance, Pair};
+
+/// Keep small sums independent of the grouping chosen by an unroller.
+/// Integer addition is associative modulo the word width. Bound flattening
+/// even for shared DAGs such as `x+x`, and leave larger sums to the solver.
+pub(super) fn add(s: &mut Terms, a: Term, b: Term) -> Term {
+    use sat_smt::Kind;
+    if (s.kind(a) != Kind::BvAdd && s.kind(b) != Kind::BvAdd)
+        || s.bv_value(a).is_some() || s.bv_value(b).is_some()
+    {
+        return s.bvadd(a, b);
+    }
+    let mut args = [a; 8];
+    args[1] = b;
+    let (mut n, mut i) = (2, 0);
+    while i < n {
+        if s.kind(args[i]) == Kind::BvAdd {
+            let terms = s.args(args[i]);
+            if n + terms.len() - 1 > args.len() { return s.bvadd(a, b); }
+            args[i] = terms[0];
+            args[n..n + terms.len() - 1].copy_from_slice(&terms[1..]);
+            n += terms.len() - 1;
+        } else {
+            i += 1;
+        }
+    }
+    let args = &mut args[..n];
+    args.sort_unstable_by_key(|&t| (s.bv_value(t).is_some(), t));
+    args[1..].iter().fold(args[0], |sum, &t| s.bvadd(sum, t))
+}
 
 pub(crate) fn header(f: &Function) -> Result<Option<usize>, ()> {
     let ranks = rpo_ranks(f);
@@ -147,8 +178,9 @@ impl<'a> Engine<'a> {
 
     fn require_domain(&mut self, extra: &[Term]) -> Result<(), String> {
         if !self.canonical_48 { return Ok(()); }
-        let mut conj = Vec::with_capacity(1 + extra.len());
+        let mut conj = Vec::with_capacity(2 + extra.len());
         conj.push(self.domain);
+        conj.extend(self.outside_image);
         conj.extend_from_slice(extra);
         if solve(&mut self.s, &conj)?.is_none() {
             return Err("contract: no joint canonical execution".into());
@@ -156,10 +188,11 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn violation(&mut self, [l, r]: &[Summary; 2], c: &Contract) -> Term {
+    fn violation(&mut self, [l, r]: &[Summary; 2], c: &Contract, diff: fn(&mut Terms, Term, Term) -> Term) -> Term {
         let s = &mut self.s;
-        let different = engine_difference(s, l, r, self.window);
-        let mut bad = vec![s.and2(l.covered, different), l.clipped, r.clipped];
+        let different = engine_difference(s, l, r, self.window, diff);
+        let both = s.and2(l.covered, r.covered);
+        let mut bad = vec![s.and2(both, different), l.clipped, r.clipped];
         for side in [l, r] {
             let cut = side.cut.as_ref().map_or_else(|| s.ff(), |x| x.path);
             let covered = s.or2(side.covered, cut);
@@ -208,7 +241,7 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loop
     let bodies = std::array::from_fn(|i| expanded[i].as_ref().unwrap_or(fs[i]));
     let sides = e.pair(bodies, c, limits, None, [None, None])?;
     let [l, r] = &sides;
-    let bad = e.violation(&sides, c);
+    let bad = e.violation(&sides, c, unequal);
     let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else {
         e.require_domain(&[l.covered, r.covered])?;
         let proof = if expanded.iter().any(Option::is_some) {
@@ -222,11 +255,82 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loop
         model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
             .ok_or("block or state budget exhausted")?;
     }
-    let (replay, faults) = e.witness(&model, fs, c.calls, limits, Some(c))?;
+    replay(&e, &model, fs, c, limits)
+}
+
+fn replay(e: &Engine<'_>, model: &Model, fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Verdict, String> {
+    let (replay, faults) = e.witness(model, fs, c.calls, limits, Some(c))?;
     Ok(match first_difference(c, &replay, &faults) {
         Some(first) => Verdict::Divergent(Box::new(Divergence { first, faults, replay })),
         None => Verdict::Unknown { kind: "replay", reason: "no observed difference in concrete executions".into() },
     })
+}
+
+/// Without stores or calls, an identical immutable image is one possible
+/// initial byte array. Prove the stronger statement for *all* shared arrays.
+/// For non-vacuity require a witness avoiding the omitted bytes, and replay
+/// any proposed counterexample against the original images.
+fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
+    let spans = c.sides[0].image.0;
+    if !spans.is_empty() && spans.len() <= SEGMENT_WORK
+        && c.sides.iter().all(|side| side.table.is_none())
+        && c.calls.iter().all(Option::is_none)
+        && c.private_stack.is_none()
+        && fs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).all(|i| !matches!(i.op, Op::WriteMem(_)))
+        && spans.iter().try_fold(crate::compare::MAX_ROM_BYTES, |left, (_, bytes)| left.checked_sub(bytes.len())).is_some()
+        && c.sides[0].image == c.sides[1].image
+    {
+        e.outside_image = Some(e.s.tt());
+    }
+}
+
+/// A failed induction step is not a witness. Try the short completed paths
+/// from entry (zero, one or two scalar iterations) before the full fallback.
+fn short_replay(ctx: &ScheduleCtx<'_>, remaining: &mut RamLimits) -> Option<Verdict> {
+    let ScheduleCtx { fs, headers, strides, contract: c, .. } = *ctx;
+    let limits = RamLimits { max_ticks: remaining.max_ticks.min(20_000_000), ..*remaining };
+    let mut e = engine(fs, c, limits).ok()?;
+    generalize_reads(&mut e, fs, c);
+    let cuts = std::array::from_fn(|i| (headers[i], strides[i] + 1));
+    let result = (|| {
+        let [l, r] = e.pair(fs, c, limits, Some(cuts), [None, None]).ok()?;
+        solve(&mut e.s, &[l.covered, r.covered]).ok()??;
+        let diff = engine_difference(&mut e.s, &l, &r, e.window, unequal);
+        let model = solve(&mut e.s, &[e.domain, l.covered, r.covered, diff]).ok()??;
+        replay(&e, &model, fs, c, limits).ok()
+    })();
+    let stats = e.s.stats();
+    let used = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
+    remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
+    remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
+    result
+}
+
+/// On a pointer step, first require the exits to select identical terms.
+/// This stronger goal compares the control paths, not the bits of a sum or
+/// CRC under unrelated guards. A mismatch cannot certify a counterexample.
+fn selected_difference(s: &mut Terms, a: Term, b: Term) -> Term {
+    fn visit(s: &mut Terms, a: Term, b: Term, budget: &mut usize) -> Term {
+        if a == b { return s.ff(); }
+        if *budget == 0 { return unequal(s, a, b); }
+        for (x, y) in [(a, b), (b, a)] {
+            if matches!(s.kind(x), sat_smt::Kind::Ite) {
+                let [guard, yes, no] = *s.args(x) else { unreachable!("ite arity") };
+                *budget -= 1;
+                let yes = visit(s, yes, y, budget);
+                let no = visit(s, no, y, budget);
+                return s.ite(guard, yes, no);
+            }
+        }
+        // A flag-producing arithmetic instruction may produce a differently
+        // grouped sum from an equivalent pure `add`.
+        let normalize = |s: &mut Terms, x| {
+            if s.kind(x) == sat_smt::Kind::BvAdd && let &[a, b] = s.args(x) { add(s, a, b) } else { x }
+        };
+        let same = normalize(s, a) == normalize(s, b);
+        if same { s.ff() } else { s.tt() }
+    }
+    visit(s, a, b, &mut 64)
 }
 
 fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
@@ -273,19 +377,15 @@ struct ScheduleFailure {
     allow_phased: bool,
 }
 
-fn induct_schedule(
-    fs: [&Function; 2],
-    headers: [usize; 2],
-    strides: [usize; 2],
-    c: &Contract,
-    limits: RamLimits,
-) -> Result<Proof, ScheduleFailure> {
+fn induct_schedule(ctx: &ScheduleCtx<'_>) -> Result<Verdict, ScheduleFailure> {
+    let ScheduleCtx { fs, headers, contract: c, limits, .. } = *ctx;
     let mut e = engine(fs, c, limits).map_err(|reason| ScheduleFailure {
         reason,
         used_ticks: 0,
         used_gates: 0,
         allow_phased: false,
     })?;
+    if ctx.pointers.is_some() { generalize_reads(&mut e, fs, c); }
     let charge = |e: &Engine<'_>, err: AlignFailure| {
         // Match `sat-smt`'s per-query tick unit (`cdcl_ticks + 4 * gates`).
         let stats = e.s.stats();
@@ -298,17 +398,35 @@ fn induct_schedule(
         }
     };
     let cuts = [(headers[0], 1), (headers[1], 1)];
-    let entry = e.pair(fs, c, limits, Some(cuts), [None, None])
+    let mut entry = e.pair(fs, c, limits, Some(cuts), [None, None])
         .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
-    let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits };
-    let alignments = align_entries(&mut e, &ctx, entry)
-        .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
+    let alignments = if let Some(pair) = ctx.pointers {
+        align::advance_entry(&mut e, ctx, &mut entry, pair.scalar.side, true, None)
+            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
+        let bad = e.violation(&entry, c, unequal);
+        if let Some(model) = solve(&mut e.s, &[e.domain, bad])
+            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?
+        {
+            // A completed short exit (e.g. a missing one-byte tail) is
+            // already an entry countermodel. Do not solve it a second time.
+            if entry.iter().all(|side| model.eval_bool(&e.s, side.covered) == Some(true))
+                && let Ok(v @ Verdict::Divergent(_)) = replay(&e, &model, fs, c, limits)
+            {
+                return Ok(v);
+            }
+            return Err(charge(&e, AlignFailure::from_reason("entry segments did not align".into())));
+        }
+        vec![(e.domain, entry)]
+    } else {
+        align_entries(&mut e, ctx, entry)
+            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?
+    };
     let mut last_err = None;
     for (base_domain, aligned) in alignments {
         e.domain = base_domain;
         e.responses.reset_cut();
-        match induct_aligned(&mut e, &ctx, base_domain, aligned) {
-            Ok(proof) => return Ok(proof),
+        match induct_aligned(&mut e, ctx, base_domain, aligned) {
+            Ok(proof) => return Ok(Verdict::Equivalent(proof)),
             Err(err) => {
                 if hard_induction_error(&err.reason) && !err.allow_phased {
                     return Err(charge(&e, err));
@@ -323,13 +441,32 @@ fn induct_schedule(
     ))
 }
 
+/// Missing slots cannot participate in a proof. Keep failures in predicate
+/// order so a countermodel can prune the vector without a second index.
+fn failure_terms(s: &mut Terms, facts: &mut Vec<Pred>, states: &[State; 2]) -> Vec<Term> {
+    let mut failures = Vec::with_capacity(facts.len());
+    facts.retain(|p| {
+        let Some(t) = p.fails(s, states) else { return false };
+        failures.push(t);
+        true
+    });
+    failures
+}
+
+fn refine(s: &Terms, facts: &mut Vec<Pred>, failures: Vec<Term>, model: &Model) -> bool {
+    let before = facts.len();
+    let mut failures = failures.into_iter();
+    facts.retain(|_| model.eval_bool(s, failures.next().expect("one failure per predicate")) == Some(false));
+    facts.len() < before
+}
+
 fn induct_aligned<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
     base_domain: Term,
     aligned: [Summary; 2],
 ) -> Result<Proof, AlignFailure> {
-    let ScheduleCtx { fs, headers, strides, contract: c, limits } = *ctx;
+    let ScheduleCtx { fs, headers, strides, contract: c, limits, pointers } = *ctx;
     let sample = match aligned.each_ref().map(|x| x.cut.as_ref()) {
         [Some(a), Some(b)] => {
             let cut_both = e.s.and2(a.path, b.path);
@@ -341,9 +478,11 @@ fn induct_aligned<'a>(
         e.require_domain(&[aligned[0].covered, aligned[1].covered]).map_err(AlignFailure::from_reason)?;
         return Ok(Proof::Complete);
     };
-    let [Some(a), Some(b)] = aligned.each_ref().map(|x| x.cut.as_ref()) else {
+    let [Some(a), Some(b)] = aligned.map(|x| x.cut) else {
         return Err(AlignFailure::from_reason("missing paired cut".into()));
     };
+    let seeds = [a, b];
+    let [a, b] = &seeds;
     let entry_domain = e.s.and2(base_domain, a.path);
     let entry_domain = e.s.and2(entry_domain, b.path);
     // At a cut we need public equality, not identical spill slots. One arbitrary
@@ -378,30 +517,17 @@ fn induct_aligned<'a>(
         // Distinct entry images may instead be preserved in full.
         [a.memory, b.memory]
     };
-    let seeds = [a.clone(), b.clone()];
-    let mut facts = candidates(&e.s, [a, b], (strides != [1, 1]).then_some(&sample));
+    let mut facts = candidates(&mut e.s, &seeds, (strides != [1, 1]).then_some(&sample), pointers);
     // Prove every candidate predicate on all aligned entry-cut executions first.
-    facts.retain(|p| p.fails(&mut e.s, &seeds).is_some());
     let mut base_proved = false;
     for _ in 0..64 {
-        let base_fails: Vec<(usize, Term)> = facts.iter().enumerate()
-            .filter_map(|(i, p)| p.fails(&mut e.s, &seeds).map(|t| (i, t)))
-            .collect();
-        debug_assert_eq!(base_fails.len(), facts.len());
-        let any_fail = e.s.or(&base_fails.iter().map(|&(_, t)| t).collect::<Vec<_>>());
+        let base_fails = failure_terms(&mut e.s, &mut facts, &seeds);
+        let any_fail = e.s.or(&base_fails);
         let Some(model) = solve(&mut e.s, &[entry_domain, any_fail]).map_err(AlignFailure::from_reason)? else {
             base_proved = true;
             break;
         };
-        let before = facts.len();
-        let fail_map: HashMap<usize, Term> = base_fails.into_iter().collect();
-        let mut idx = 0usize;
-        facts.retain(|_| {
-            let keep = fail_map.get(&idx).is_some_and(|&f| model.eval_bool(&e.s, f) == Some(false));
-            idx += 1;
-            keep
-        });
-        if facts.len() == before {
+        if !refine(&e.s, &mut facts, base_fails, &model) {
             return Err(AlignFailure::from_reason("entry candidate refinement stalled".into()));
         }
     }
@@ -421,6 +547,7 @@ fn induct_aligned<'a>(
     let mut uncoupled = false;
     let mut uncoupled_iters = 0usize;
     let mut cached: Option<StepCache> = None;
+    let entry_outside = e.outside_image;
     // Houdini with sound equality coupling: surviving same-width `Eq`/`Const`
     // predicates share one canonical `Term` across both sides so GF(2)-linear
     // recurrences cancel directly, while every equality stays in `fails` and
@@ -475,6 +602,7 @@ fn induct_aligned<'a>(
             // Reset domain and cut responses before each step build so earlier
             // dropped equalities cannot constrain a wider later step domain.
             e.domain = base_domain;
+            e.outside_image = entry_outside;
             e.responses.reset_cut();
             let mut step = match e.pair(fs, c, limits, Some(step_cuts), pre_coupled.clone().map(Some)) {
                 Ok(step) => step,
@@ -493,12 +621,10 @@ fn induct_aligned<'a>(
                 {
                     let adv_path = e.s.and2(base_cut.path, step[one].covered);
                     if !is_false(&e.s, adv_path)
-                        && solve(&mut e.s, &[e.domain, a.path, b.path, adv_path])
-                            .map_err(AlignFailure::from_reason)?.is_some()
+                        && (pointers.is_some() || solve(&mut e.s, &[e.domain, a.path, b.path, adv_path])
+                            .map_err(AlignFailure::from_reason)?.is_some())
                     {
-                        // A bottom-tested 1-step loop exits on the last 0..=1 iterations
-                        // while the top-tested 2-step side stops at its header; finish
-                        // those exiting tail paths on the same step response tape.
+                        // Finish the scalar tail on the same step response tape.
                         let not_exit = e.s.not(step[one].covered);
                         let stay_path = e.s.and2(base_cut.path, not_exit);
                         step[two].cut = (!is_false(&e.s, stay_path)).then(|| {
@@ -508,15 +634,28 @@ fn induct_aligned<'a>(
                         });
                         let mut adv = base_cut;
                         adv.path = adv_path;
-                        let stepped = e.run_one(fs[two], c, limits, Some((headers[two], 2)), Some(adv), two)
-                            .map_err(AlignFailure::from_reason)?;
-                        merge_summary(&mut e.s, &mut step[two], stepped).map_err(AlignFailure::from_reason)?;
+                        // The last scalar byte can be addressed via the peer's
+                        // endpoint. Only substitute after proving equality on
+                        // this entire path, independently of residual facts.
+                        if let Some(pair) = pointers
+                            && let Some(cur) = adv.values.get_mut(&pair.scalar.cur)
+                            && let Some(&end) = pre_coupled[one].values.get(&pair.unrolled.end)
+                            && e.s.width(*cur) == e.s.width(end)
+                        {
+                            let different = unequal(&mut e.s, *cur, end);
+                            if solve(&mut e.s, &[e.domain, a.path, b.path, adv_path, different])
+                                .map_err(AlignFailure::from_reason)?.is_none()
+                            {
+                                *cur = end;
+                            }
+                        }
+                        ctx.finish_tail(e, &mut step[two], adv, two).map_err(AlignFailure::from_reason)?;
                     }
                 }
             }
             let step_domain = e.s.and2(e.domain, a.path);
             let step_domain = e.s.and2(step_domain, b.path);
-            let mut bad = e.violation(&step, c);
+            let mut bad = e.violation(&step, c, if pointers.is_some() { selected_difference } else { unequal });
             let mut again = e.s.ff();
             let post_cuts = if let [Some(l), Some(r)] = step.each_ref().map(|x| x.cut.as_ref()) {
                 again = e.s.and2(l.path, r.path);
@@ -535,48 +674,18 @@ fn induct_aligned<'a>(
             };
             prev_subst = Some(subst);
             cached = Some(StepCache { domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts });
-            if let Some(StepCache { post: Some(post), .. }) = &cached {
-                let before = facts.len();
-                facts.retain(|p| p.holds(&mut e.s, post).is_some());
-                if facts.len() != before {
-                    continue;
-                }
-            }
         }
         let StepCache { domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts } =
             cached.as_ref().expect("step built");
+        let before = facts.len();
+        let fail_terms = post_cuts.as_ref().map_or_else(Vec::new, |post| failure_terms(&mut e.s, &mut facts, post));
+        // A missing post slot may invalidate a substitution used for this step.
+        if facts.len() != before { continue; }
         let hyp_terms: Vec<Term> = residual.iter()
             .filter_map(|p| p.holds(&mut e.s, pre_coupled))
             .collect();
         let hypothesis = e.s.and(&hyp_terms);
-        let fail_terms: Vec<(usize, Term)> = if let Some(post) = post_cuts {
-            let before = facts.len();
-            let mut out = Vec::with_capacity(before);
-            let mut missing = false;
-            for (i, p) in facts.iter().enumerate() {
-                if let Some(t) = p.fails(&mut e.s, post) {
-                    out.push((i, t));
-                } else {
-                    missing = true;
-                }
-            }
-            if missing {
-                let valid: HashSet<usize> = out.iter().map(|&(i, _)| i).collect();
-                let mut idx = 0usize;
-                facts.retain(|_| {
-                    let keep = valid.contains(&idx);
-                    idx += 1;
-                    keep
-                });
-                debug_assert!(facts.len() < before);
-                continue;
-            }
-            debug_assert_eq!(out.len(), facts.len());
-            out
-        } else {
-            Vec::new()
-        };
-        let fails = e.s.or(&fail_terms.iter().map(|&(_, t)| t).collect::<Vec<_>>());
+        let fails = e.s.or(&fail_terms);
         let Some(model) = solve(&mut e.s, &[*step_domain, hypothesis, *again, fails])
             .map_err(AlignFailure::from_reason)?
         else {
@@ -585,10 +694,11 @@ fn induct_aligned<'a>(
             // Note: lockstep and phased lockstep induction verify single-step
             // satisfiability only, not termination or multi-iteration canonical-trace
             // existence from entry.
-            if solve(&mut e.s, &[*step_domain, hypothesis]).map_err(AlignFailure::from_reason)?.is_none() {
-                return Err(AlignFailure::from_reason("contract: empty paired step domain".into()));
-            }
             if solve(&mut e.s, &[*step_domain, hypothesis, *bad]).map_err(AlignFailure::from_reason)?.is_none() {
+                let witness = e.outside_image.unwrap_or_else(|| e.s.tt());
+                if solve(&mut e.s, &[*step_domain, hypothesis, witness]).map_err(AlignFailure::from_reason)?.is_none() {
+                    return Err(AlignFailure::from_reason("contract: empty paired step domain".into()));
+                }
                 let proof = if strides == [1, 1] {
                     Proof::Lockstep { headers, equalities: facts.len() }
                 } else {
@@ -598,22 +708,15 @@ fn induct_aligned<'a>(
             }
             return Err(AlignFailure::from_reason("paired cut, memory or exit relation not inductive".into()));
         };
-        let before = facts.len();
-        let fail_map: HashMap<usize, Term> = fail_terms.into_iter().collect();
-        let mut idx = 0usize;
-        facts.retain(|_| {
-            let keep = fail_map.get(&idx).is_some_and(|&f| model.eval_bool(&e.s, f) == Some(false));
-            idx += 1;
-            keep
-        });
-        if facts.len() == before {
+        if !refine(&e.s, &mut facts, fail_terms, &model) {
             return Err(AlignFailure::from_reason("induction refinement stalled".into()));
         }
     }
     Err(AlignFailure::from_reason("induction refinement budget exhausted".into()))
 }
 
-/// Try `[(1, 1), (2, 1), (1, 2)]`. `sat-smt` enforces `max_ticks`
+/// Try the schedule suggested by the loop increments before the generic
+/// lockstep and phased search. `sat-smt` enforces `max_ticks`
 /// (`cdcl_ticks + 4 * gates`) per `check_sat` call and `max_gates` over each
 /// solver's lifetime; this loop debits each failed schedule's cumulative
 /// `cdcl_ticks + 4 * gates` and `gates` from the budget passed to later
@@ -624,16 +727,23 @@ pub(crate) fn induct_phased(
     headers: [usize; 2],
     c: &Contract,
     limits: RamLimits,
-) -> Result<Proof, String> {
+) -> Result<Verdict, String> {
     let mut remaining = limits;
     let mut first_err: Option<String> = None;
     let mut extra_errs = Vec::new();
-    for strides in [[1, 1], [2, 1], [1, 2]] {
-        match induct_schedule(fs, headers, strides, c, remaining) {
-            Ok(proof) => return Ok(proof),
+    let hint = Pair::discover(fs, headers).map(|p| (p.schedule(), Some(p)));
+    for (strides, pointers) in hint.into_iter().chain([[1, 1], [2, 1], [1, 2]].map(|s| (s, None))) {
+        let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits: remaining, pointers };
+        match induct_schedule(&ctx) {
+            Ok(verdict) => return Ok(verdict),
             Err(ScheduleFailure { reason, used_ticks, used_gates, allow_phased }) => {
                 remaining.max_ticks = remaining.max_ticks.saturating_sub(used_ticks);
                 remaining.max_gates = remaining.max_gates.saturating_sub(used_gates);
+                if pointers.is_some() && remaining.max_ticks > 0 && remaining.max_gates > 0
+                    && let Some(v @ Verdict::Divergent(_)) = short_replay(&ctx, &mut remaining)
+                {
+                    return Ok(v);
+                }
                 if strides == [1, 1] && hard_induction_error(&reason) && !allow_phased {
                     return Err(reason);
                 }

@@ -762,6 +762,134 @@ impl ir_eval::MachineEnv for TestHost {
     }
 }
 
+const POINTER_SUM: &str = "fn @sum(%p:bv64, %n:bv64) -> bv64 {
+    entry:
+      %end:bv64 = add %p, %n
+      %empty:bv1 = eq %n, 0:bv64
+      br_if %empty, exit(0:bv64), loop(%p, 0:bv64)
+    loop(%cur:bv64, %acc:bv64):
+      %b:bv8 = read_mem[bv8, le, align=1] %cur
+      %v:bv64 = zext[bv64] %b
+      %sum:bv64 = add %acc, %v
+      %next:bv64 = add %cur, 1:bv64
+      %more:bv1 = ne %next, %end
+      br_if %more, loop(%next, %sum), exit(%sum)
+    exit(%result:bv64): ret %result
+}";
+
+const POINTER_PAIR: &str = "fn @pair(%p:bv64, %n:bv64) -> bv64 {
+    entry:
+      %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+      %end:bv64 = add %p, %prefix
+      %small:bv1 = ule %n, 1:bv64
+      br_if %small, check(0:bv64), loop(0:bv64, %p)
+    loop(%acc:bv64, %cur:bv64):
+      %b0:bv8 = read_mem[bv8, le, align=1] %cur
+      %plus:bv64 = add %cur, 1:bv64
+      %b1:bv8 = read_mem[bv8, le, align=1] %plus
+      %v0:bv64 = zext[bv64] %b0
+      %v1:bv64 = zext[bv64] %b1
+      %both:bv64 = add %v0, %v1
+      %sum:bv64 = add %acc, %both
+      %next:bv64 = add %cur, 2:bv64
+      %more:bv1 = ne %next, %end
+      br_if %more, loop(%sum, %next), check(%sum)
+    check(%partial:bv64):
+      %done:bv1 = ule %n, %prefix
+      br_if %done, exit, tail
+    tail:
+      %b:bv8 = read_mem[bv8, le, align=1] %end
+      %v:bv64 = zext[bv64] %b
+      %out:bv64 = add %partial, %v
+      ret %out
+    exit: ret %partial
+}";
+
+#[test]
+fn pointer_end_induction_uses_distance_not_base_parity() -> Result<(), String> {
+    use ir_core::ast::Bits;
+    let scalar = parse(POINTER_SUM)?;
+    let pair = parse(POINTER_PAIR)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    let v = compare(&scalar, &pair, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // Byte accesses remain valid across the address-space boundary. Check
+    // both base parities, the short exits, odd tails and more than one cut.
+    for base in [0x1000, 0x1001, u64::MAX - 1, u64::MAX] {
+        for n in [0, 1, 2, 3, 16, 17] {
+            let mut host = TestHost::default();
+            for i in 0..n {
+                host.bytes.insert(base.wrapping_add(i), (i + 1) as u8);
+            }
+            let args = [base, n].map(|x| Bits::from_u64(Width::B64, x));
+            let expected = Bits::from_u64(Width::B64, n * (n + 1) / 2);
+            for f in [&scalar, &pair] {
+                let exit = ir_eval::Executable::new(f)?.start(&args)?.run(&mut host, 1024)?;
+                assert_eq!(exit, ir_eval::Exit::Return(vec![expected.clone()]), "{} p={base:#x} n={n}", f.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pointer_end_shared_image_requires_a_real_canonical_execution() -> Result<(), String> {
+    // Abstract RAM alone could supply a canonical address. The actual
+    // immutable word makes the very next read noncanonical on every path.
+    let bytes = (1_u64 << 47).to_le_bytes();
+    let ranges = [(0x4000, &bytes[..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    let c = Contract {
+        canonical_48: true,
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let with_load = |body: &str| body.replace("entry:", "entry:
+      %address:bv64 = read_mem[bv64, le, align=1] 16384:bv64
+      %probe:bv8 = read_mem[bv8, le, align=1] %address");
+    let v = run(&with_load(POINTER_SUM), &with_load(POINTER_PAIR), &c)?;
+    assert!(matches!(v, Verdict::Unknown { ref reason, .. } if reason.contains("canonical")), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn pointer_end_unsigned_order_is_not_modular_equality() -> Result<(), String> {
+    // JAE is valid on the even prefix versus n, not as a substitute for
+    // exiting on pointer equality: p+n can wrap before the first backedge.
+    let ordered = POINTER_PAIR.replace("ne %next, %end", "ult %next, %end");
+    let v = run(POINTER_SUM, &ordered, &Contract::default())?;
+    let Verdict::Divergent(d) = v else { panic!("expected pointer-order witness: {v:?}") };
+    assert_eq!(d.first, "return[0]");
+    let p = d.replay.inputs[0].low_u64();
+    let n = d.replay.inputs[1].low_u64();
+    assert!(p.checked_add(n).is_none(), "p={p:#x} n={n}");
+    Ok(())
+}
+
+#[test]
+fn pointer_end_wide_load_faults_where_two_bytes_wrap() -> Result<(), String> {
+    let wide = POINTER_PAIR.replace(
+        "%b0:bv8 = read_mem[bv8, le, align=1] %cur
+      %plus:bv64 = add %cur, 1:bv64
+      %b1:bv8 = read_mem[bv8, le, align=1] %plus",
+        "%word:bv16 = read_mem[bv16, le, align=1] %cur
+      %b0:bv8 = trunc[bv8] %word
+      %high:bv16 = lshr %word, 8:bv16
+      %b1:bv8 = trunc[bv8] %high",
+    );
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    let v = run(POINTER_SUM, &wide, &c)?;
+    let Verdict::Divergent(d) = v else { panic!("expected wrapped-load witness: {v:?}") };
+    assert_eq!(d.first, "exit.fault");
+    assert_eq!(d.faults[0], None);
+    let fault = d.faults[1].expect("wide read must fault");
+    assert_eq!(fault.address, u64::MAX);
+    assert_eq!(fault.access.width, Width::B16);
+    assert!(!fault.write);
+    Ok(())
+}
+
 fn xor_1b_ir(bits: u32) -> String {
     format!("fn @xor1(%ptr:bv{bits}, %len:bv{bits}) -> () {{
         entry:

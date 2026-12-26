@@ -328,7 +328,7 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
     if !matches!(cuts, [Ok(None), Ok(None)]) {
         if let [Ok(Some(a)), Ok(Some(b))] = cuts {
             match relational::induct_phased(functions, [a, b], contract, limits) {
-                Ok(proof) => return Verdict::Equivalent(proof),
+                Ok(verdict) => return verdict,
                 Err(reason) => why = Some(reason),
             }
         } else {

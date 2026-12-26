@@ -213,7 +213,7 @@ fn solve_ram<'a>(left: &Function, right: &Function, contract: &RamContract, limi
     let s = &mut engine.s;
     let covered = s.and2(l.covered, r.covered);
     let incomplete = s.not(covered);
-    let different = engine_difference(s, l, r, engine.window);
+    let different = engine_difference(s, l, r, engine.window, unequal);
     let miter = s.or2(incomplete, different);
     s.assert(engine.domain);
     s.assert(miter);
@@ -561,6 +561,7 @@ impl Paths {
 }
 
 /// One side's exits merged over all paths.
+#[derive(Clone)]
 struct Summary {
     /// States stopped at a relational cut, separate from terminal observations.
     cut: Option<State>,
@@ -585,6 +586,9 @@ const TRAP: u64 = 3;
 struct Engine<'a> {
     s: Solver,
     roms: RomPool<'a>,
+    /// For an induction over arbitrary common read-only bytes, collect a
+    /// sufficient condition for a *real* domain witness. Never a proof premise.
+    outside_image: Option<Term>,
     params: Vec<Term>,
     initial: BTreeMap<RegId, Term>,
     memory: Term,
@@ -652,7 +656,7 @@ impl<'a> Engine<'a> {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, responses: Responses::default(), tags: HashMap::new(), domain, window,
-            canonical_48: false, roms: RomPool::default(),
+            canonical_48: false, roms: RomPool::default(), outside_image: None,
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: stack.map(|stack| stack.sp),
             external: None, run_id: 0,
@@ -944,6 +948,23 @@ impl<'a> Engine<'a> {
                                 work = work.saturating_add(count + overlay.map_or(0, Side::span_count));
                                 if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
                             }
+                            let overlay = if let (Some(outside), Some(side)) = (self.outside_image, overlay) {
+                                // For an existence witness it suffices to miss
+                                // the entire sorted image, including its gaps.
+                                // `state.path` already excludes wrapping reads.
+                                let spans = side.image.0;
+                                let (last, bytes) = spans[spans.len() - 1];
+                                let hi = s.bv_u64(last + (bytes.len() - 1) as u64, 64);
+                                let lo = s.bv_u64(spans[0].0.saturating_sub((count - 1) as u64), 64);
+                                let below = s.bvult(address, lo);
+                                let above = s.bvult(hi, address);
+                                let misses = s.or2(below, above);
+                                let valid = s.implies(state.path, misses);
+                                self.outside_image = Some(s.and2(outside, valid));
+                                None
+                            } else {
+                                overlay
+                            };
                             if let Some(side) = overlay {
                                 side.prepare_read(s, address, count, &mut self.roms, &mut roms, &mut work)?;
                             }
@@ -1005,6 +1026,11 @@ impl<'a> Engine<'a> {
                                 continue 'path;
                             }
                         }
+                    }
+                    Op::Binary(ast::Binary::Add) if comparison.is_some() => {
+                        let lhs = state.operand(s, &inst.args[0]);
+                        let rhs = state.operand(s, &inst.args[1]);
+                        state.values.insert(inst.results[0].id, relational::add(s, lhs, rhs));
                     }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
@@ -1367,28 +1393,31 @@ fn visible_difference(s: &mut Terms, a: Term, b: Term, window: Option<(Term, u64
     s.and2(visible, byte)
 }
 
-fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>) -> Term {
+fn engine_difference(
+    s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>,
+    value_difference: fn(&mut Terms, Term, Term) -> Term,
+) -> Term {
     let kind = unequal(s, l.kind, r.kind);
     let mut same_kind = Vec::new();
     let returned = {
         let ret = s.bv_u64(RETURN, 2);
         s.eq(l.kind, ret)
     };
-    let values: Vec<Term> = l.returns.iter().zip(&r.returns).map(|(&a, &b)| unequal(s, a, b)).collect();
+    let values: Vec<Term> = l.returns.iter().zip(&r.returns).map(|(&a, &b)| value_difference(s, a, b)).collect();
     let values = s.or(&values);
     same_kind.push(s.and2(returned, values));
     // Shared detail words: jump context/target, first access/address, or
     // architectural trap code. Kind equality prevents namespace collisions.
     let detailed = s.not(returned);
-    let context = unequal(s, l.context, r.context);
-    let target = unequal(s, l.target, r.target);
+    let context = value_difference(s, l.context, r.context);
+    let target = value_difference(s, l.target, r.target);
     let exit = s.or2(context, target);
     same_kind.push(s.and2(detailed, exit));
     let faulted = {
         let fault = s.bv_u64(FAULT, 2);
         s.eq(l.kind, fault)
     };
-    let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| unequal(s, a, b)).collect();
+    let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| value_difference(s, a, b)).collect();
     let regs = s.or(&regs);
     let live = s.not(faulted);
     same_kind.push(s.and2(live, regs));

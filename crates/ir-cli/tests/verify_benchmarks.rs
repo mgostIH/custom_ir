@@ -159,6 +159,7 @@ fn verify_easy_stripped_callbacks_and_loop_compare() {
     let Some(root) = benchmarks_dir() else {
         return;
     };
+    let start = Instant::now();
     let elf = root.join("verify/bin/verify_easy.elf");
     let stripped = root.join("verify/bin/verify_easy.stripped.elf");
     assert!(elf.is_file() && stripped.is_file(), "missing verify_easy binaries");
@@ -207,42 +208,37 @@ fn verify_easy_stripped_callbacks_and_loop_compare() {
     );
     eprintln!("verify_easy.stripped callback note: {}", notes[0]);
 
-    // Negative control: CRC32C 1b vs buggy-tail 2b must be refuted with a replayed counterexample.
-    let (rc_bug, doc_bug, stderr_bug, ms_bug) = run_json(&[
+    let compare = |lhs: &str, rhs: &str| run_json(&[
         "compare",
-        "--left-elf", elf_s, "--left-symbol", "crc32c_loop_1b",
-        "--right-elf", elf_s, "--right-symbol", "crc32c_loop_2b_bug_tail",
+        "--left-elf", elf_s, "--left-symbol", lhs,
+        "--right-elf", elf_s, "--right-symbol", rhs,
         "--canonical-inputs", "--format", "json",
     ]);
-    assert_eq!(rc_bug, Some(1), "stderr={stderr_bug} doc={doc_bug}");
-    assert_eq!(doc_bug["verdict"], "Divergent", "{doc_bug}");
-    assert_eq!(doc_bug["counterexample_kind"], "ReplayedCounterexample", "{doc_bug}");
-    eprintln!(
-        "verify_easy crc32c_loop_1b vs crc32c_loop_2b_bug_tail: verdict=Divergent rc=1 cex={} ({ms_bug}ms)",
-        doc_bug["counterexample_kind"]
-    );
-
-    // Honest loop-equivalence probes: never assert false equivalence; allow Equivalent or Unknown.
-    for (lhs, rhs) in [
+    for (scalar, pair) in [
         ("sum_bytes_1b", "sum_bytes_2b"),
         ("crc32c_loop_1b", "crc32c_loop_2b"),
     ] {
-        let (rc, doc, stderr, ms) = run_json(&[
-            "compare",
-            "--left-elf", elf_s, "--left-symbol", lhs,
-            "--right-elf", elf_s, "--right-symbol", rhs,
-            "--canonical-inputs", "--format", "json",
-        ]);
-        let verdict = doc["verdict"].as_str().unwrap_or("<missing>");
-        assert!(
-            matches!((verdict, rc), ("Equivalent", Some(0)) | ("Unknown", Some(2))),
-            "{lhs} vs {rhs}: unexpected verdict/rc ({verdict:?}, {rc:?}) stderr={stderr} doc={doc}"
-        );
-        eprintln!(
-            "verify_easy {lhs} vs {rhs}: verdict={verdict} rc={rc:?} blocker={} ({ms}ms)",
-            doc["blocker"]
-        );
+        for (lhs, rhs, strides) in [(scalar, pair, [2, 1]), (pair, scalar, [1, 2])] {
+            let (rc, doc, stderr, ms) = compare(lhs, rhs);
+            assert_eq!(rc, Some(0), "{lhs} vs {rhs}: stderr={stderr} doc={doc}");
+            assert_eq!(doc["verdict"], "Equivalent", "{doc}");
+            assert_eq!(doc["proof"]["method"], "phased_lockstep_induction", "{doc}");
+            assert_eq!(doc["proof"]["strides"], serde_json::json!(strides), "{doc}");
+            eprintln!("verify_easy {lhs} vs {rhs}: Equivalent proof={} ({ms}ms)", doc["proof"]);
+        }
     }
+    for (lhs, rhs) in [
+        ("sum_bytes_1b", "sum_bytes_2b_bug_tail"),
+        ("sum_bytes_1b", "sum_bytes_2b_bug_second"),
+        ("crc32c_loop_1b", "crc32c_loop_2b_bug_tail"),
+    ] {
+        let (rc, doc, stderr, ms) = compare(lhs, rhs);
+        assert_eq!(rc, Some(1), "{lhs} vs {rhs}: stderr={stderr} doc={doc}");
+        assert_eq!(doc["verdict"], "Divergent", "{doc}");
+        assert_eq!(doc["counterexample_kind"], "ReplayedCounterexample", "{doc}");
+        eprintln!("verify_easy {lhs} vs {rhs}: Divergent cex={} ({ms}ms)", doc["counterexample_kind"]);
+    }
+    eprintln!("verify_easy total: {:?}", start.elapsed());
 }
 
 #[test]
