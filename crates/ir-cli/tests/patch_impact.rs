@@ -4,7 +4,7 @@
 
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command};
 use ir_analysis::Pc;
-use ir_index::{Access, GlobalSpan, Index, PublishedSummary, SiteKind, SiteOrigin, WorkspaceSession};
+use ir_index::{Access, EntryCoverage, GlobalSpan, Index, PublishedSummary, SiteKind, SiteOrigin, WorkspaceSession};
 use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 
@@ -423,7 +423,93 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
         let revision = mcp.tool_json("patch_apply_inline", json!({"edits": [edit]}));
         let result = mcp.tool("patch_impact", json!({"revision_id": revision["revision_id"]}), false);
         assert_tool_bytes(&result, &json);
+        for section in ["data_reader_functions", "transitive_callers"] {
+            let page = mcp.tool_json("patch_impact", json!({
+                "revision_id":revision["revision_id"],"section":section,"member_limit":4096
+            }));
+            assert_eq!(page["items"][0], report[section][0]);
+            assert_eq!(page["next_offset"], 1);
+            assert!(page["next_member_offset"].is_null());
+        }
         mcp.finish();
+    }
+}
+
+fn private_callee(initial: &str) -> Fixture {
+    Fixture::assemble(true, false, &format!(r#"
+.text
+begin unrelated_argument
+    mov $0,%edi
+    jmp middle
+end unrelated_argument
+begin supply
+    mov $7,%edi
+    jmp .Lprivate
+end supply
+.balign 16,0x90
+.Lprivate:
+    test %edi,%edi
+    jz 1f
+    finish
+1:  finish
+.section .rodata
+.balign 8
+    .fill 7,1,0xa5
+unread:
+    .quad {initial}
+    .fill 8,1,0xa5
+"#))
+}
+
+#[test]
+fn a_non_word_immediate_can_change_the_same_catalog_via_caller_literals() {
+    let f = private_callee("0");
+    let base = f.base();
+    let helper = row(&base, "supply").joined().calls[0].target;
+    let coverage = |index: &Index| index.functions.iter().find(|r| r.entry == helper).expect("helper").joined().entry_coverage;
+    assert_eq!(coverage(&base), Some(EntryCoverage::Internal));
+    // The following branch opcode prevents an 8-byte raw pointer match.
+    // The callee address is still a non-control literal in this body.
+    f.change(f.addrs["unrelated_argument"] + 1, &[0; 4], &helper.1.to_le_bytes()[..4]);
+    let report = f.impact();
+    assert_global(&report, "unbounded_entry_projection");
+    assert!(!report["conservative_widening"].as_array().expect("gaps").iter().any(|g| g["reason"] == "patched_entry_pointer"));
+    assert_eq!(coverage(&f.reanalyze()), Some(EntryCoverage::AddressTaken));
+}
+
+#[test]
+fn unread_unaligned_word_opens_and_reseals_a_private_tail_callee() {
+    for remove in [false, true] {
+        let f = private_callee(if remove { ".Lprivate" } else { "0" });
+        let base = f.base();
+        let helper = row(&base, "supply").joined().calls[0].target;
+        let coverage = |index: &Index, exposed| {
+            let callee = index.functions.iter().find(|r| r.entry == helper).expect("private helper").joined();
+            assert_eq!(callee.entry_coverage, Some(if exposed { EntryCoverage::AddressTaken } else { EntryCoverage::Internal }));
+            assert_eq!(callee.caller_ranges.as_ref().expect("direct caller").callers_closed, !exposed);
+        };
+        coverage(&base, remove);
+        let addr = f.addrs["unread"];
+        assert_eq!(addr % 8, 7);
+        let bytes = helper.1.to_le_bytes();
+        assert_eq!(bytes[3..], [0; 5]);
+        // Patch just three bytes, straddling a natural-word boundary.
+        let (old, new) = if remove { (&bytes[..3], &[0; 3][..]) } else { (&[0; 3][..], &bytes[..3]) };
+        let edit = f.change(addr, old, new);
+        let report = f.impact();
+        assert_eq!(report["data_reader_functions"], json!([]));
+        assert_eq!(report["directly_patched_functions"], json!([]));
+        assert_eq!(report["added_calls"], json!([]));
+        assert_global(&report, "patched_entry_pointer");
+        let hit = report["conservative_widening"].as_array().expect("gaps").iter()
+            .find(|g| g["reason"] == "patched_entry_pointer").expect("raw word");
+        assert_eq!(hit["edit_addrs"], json!([addr]));
+        assert_eq!(hit["functions"][0]["entry"], json!(helper));
+        let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
+        let rev = mcp.tool_json("patch_apply_inline", json!({"edits":[edit]}));
+        assert_tool_bytes(&mcp.tool("patch_impact", json!({"revision_id":rev["revision_id"]}), false), &f.json(None));
+        mcp.finish();
+        coverage(&f.reanalyze(), !remove);
     }
 }
 
@@ -684,7 +770,7 @@ fn incomplete_index_evidence_is_never_an_unaffected_row() {
     assert_global(&base_only, "revision_probe_unavailable");
     // All fixture bodies are leaves. With that independent control-flow
     // fact the uncertainty in a read need only cover the relevant root.
-    let probe = ir_index::ImpactProbe { admission: Ok(()), discover: &mut |_| Ok(Vec::new()) };
+    let probe = ir_index::ImpactProbe { admission: Ok(()), initial_bytes: Default::default(), discover: &mut |_| Ok(Vec::new()) };
     let report = serde_json::to_value(index.patch_impact_with_probe(&edits, &[], &[], Some(probe)).expect("data edit")).expect("impact JSON");
     for row in &index.functions[..index.functions.len() - 1] {
         assert_wide(&report, &row.name);
@@ -749,10 +835,9 @@ fn n64_addresses_round_trip_through_cli_mcp_and_section_pages() {
     mcp.finish();
 }
 
-#[test]
-fn oversized_impact_pages_reassemble_the_cli_without_truncated_success() {
-    // Long names exceed even the 4 MiB output ceiling without needing a
-    // giant fixture or a slow 50k-function analysis.
+// Long names exceed even the 4 MiB output ceiling without needing a
+// giant fixture or a slow 50k-function analysis.
+fn large_fixture(cycle: bool) -> Fixture {
     let f = Fixture::new(false);
     let mut index = f.base();
     let suffix = "x".repeat(2048);
@@ -762,9 +847,23 @@ fn oversized_impact_pages_reassemble_the_cli_without_truncated_success() {
         identity.entry = Pc(0, 0x401000 + i);
         identity.name = format!("fn{i}_{suffix}");
         identity.blocks = 1;
+        if cycle {
+            let source = identity.entry;
+            let target = Pc(0, 0x401000 + (i + 1) % 2100);
+            r.edit_call_facts().direct.push((0, target, Some(source)));
+            r.edit_joined().calls.push(ir_index::CallEdge {
+                source, target, kind: ir_index::EdgeKind::Direct, location: None, reads: None, args: vec![],
+            });
+        }
         r
     }).collect();
     index.write(fs::File::create(&f.index).expect("archive")).expect("write fixture");
+    f
+}
+
+#[test]
+fn oversized_impact_pages_reassemble_the_cli_without_truncated_success() {
+    let f = large_fixture(false);
     let cli = f.json(None);
     assert!(cli.len() > 4 << 20);
     let full: Value = serde_json::from_str(&cli).expect("lossless CLI JSON");
@@ -807,6 +906,68 @@ fn oversized_impact_pages_reassemble_the_cli_without_truncated_success() {
 }
 
 #[test]
+fn nested_pages_reassemble_a_single_oversized_scc_and_widening_row() {
+    let f = large_fixture(true);
+    let base = f.impact();
+    let groups = base["unaffected_components"].as_array().expect("groups");
+    assert_eq!(groups.len(), 1);
+    let edit = f.change(f.addrs["replacement_site"] + 1, &[27], &[28]);
+    let revised = f.impact();
+    let gaps = revised["conservative_widening"].as_array().expect("widening");
+    let gap = gaps.iter().position(|g| g["reason"] == "uncertified_code_owner").expect("unknown owners");
+    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
+    let rev = mcp.tool_json("patch_apply_inline", json!({"edits":[edit]}));
+    for (revision, section, offset, expected) in [
+        ("base", "unaffected_components", 0, &groups[0]),
+        (rev["revision_id"].as_str().expect("revision"), "conservative_widening", gap, &gaps[gap]),
+    ] {
+        assert!(expected.to_string().len() > 4 << 20);
+        let mut at = 0;
+        let mut rebuilt = Value::Null;
+        let mut pages = 0;
+        loop {
+            let mut args = json!({"revision_id":revision,"section":section,"offset":offset,"limit":1});
+            if at > 0 {
+                args["member_offset"] = json!(at);
+                args["member_limit"] = json!(800);
+            } else if revision == "base" {
+                args = json!({"revision_id":"base"}); // automatic fallback even without an explicit request
+            }
+            let envelope = mcp.tool("patch_impact", args, false);
+            assert_eq!(envelope["truncated"], false);
+            let mut page: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete member page");
+            assert_eq!(page["section"], section);
+            assert_eq!(page["offset"], offset);
+            assert_eq!(page["member_offset"], at);
+            assert_eq!(page["items"].as_array().expect("one row").len(), 1);
+            let mut part = page["items"][0].take();
+            let members = if part.is_array() { &part } else { &part["functions"] };
+            let count = members.as_array().expect("members").len();
+            assert!(count > 0 && (at == 0 || count <= 800));
+            if at == 0 {
+                rebuilt = part;
+            } else if rebuilt.is_array() {
+                rebuilt.as_array_mut().expect("SCC").append(part.as_array_mut().expect("SCC members"));
+            } else {
+                for key in ["functions", "edit_addrs"] {
+                    rebuilt[key].as_array_mut().expect("list").append(part[key].as_array_mut().expect("list members"));
+                }
+            }
+            pages += 1;
+            at += count;
+            if page["next_member_offset"].is_null() {
+                assert_eq!(page["member_total"], at);
+                break;
+            }
+            assert_eq!(page["next_member_offset"], at);
+        }
+        assert!(pages > 1);
+        assert!(&rebuilt == expected, "reconstructed {section} differs from CLI");
+    }
+    mcp.finish();
+}
+
+#[test]
 fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
     let f = Fixture::new(true);
     let mut args = f.args();
@@ -839,18 +1000,24 @@ fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
     let tool = result["tools"].as_array().expect("tools").iter().find(|t| t["name"] == "patch_impact").expect("patch_impact");
     assert_eq!(tool["inputSchema"], json!({"type":"object", "properties":{
         "revision_id":{"type":"string"}, "section":{"type":"string"}, "offset":{"type":"integer","minimum":0},
-        "limit":{"type":"integer","minimum":1,"maximum":4096}
+        "limit":{"type":"integer","minimum":1,"maximum":4096},
+        "member_offset":{"type":"integer","minimum":0},"member_limit":{"type":"integer","minimum":1,"maximum":4096}
     }, "required":["revision_id"], "additionalProperties":false}));
     eprintln!("tools/list ELF + index + live = {} B; patch_impact increment = {} B", result.to_string().len(), tool.to_string().len() + 1);
     assert_tool_bytes(&mcp.tool("patch_impact", json!({"revision_id":"base"}), false), &f.json(None));
     for invalid in [json!({}), json!({"revision_id":5}), json!({"revision_id":"base","index":"arbitrary"}),
         json!({"revision_id":"base","limit":0}), json!({"revision_id":"base","limit":4097}),
-        json!({"revision_id":"base","offset":-1}), json!({"revision_id":"base","section":null})] {
+        json!({"revision_id":"base","offset":-1}), json!({"revision_id":"base","section":null}),
+        json!({"revision_id":"base","member_offset":-1}), json!({"revision_id":"base","member_limit":0}),
+        json!({"revision_id":"base","member_offset":null}), json!({"revision_id":"base","member_limit":4097})] {
         assert_eq!(mcp.tool_raw("patch_impact", invalid)["error"]["code"], -32602);
     }
     assert!(helpers::output(&mcp.tool("patch_impact", json!({"revision_id":"aaaaaaaa"}), true)).contains("revision"));
     assert!(helpers::output(&mcp.tool("patch_impact", json!({"revision_id":"base","section":"missing"}), true)).contains("section"));
     assert!(helpers::output(&mcp.tool("patch_impact", json!({"revision_id":"base","section":"added_calls","offset":1}), true)).contains("range"));
+    assert!(helpers::output(&mcp.tool("patch_impact", json!({
+        "revision_id":"base","section":"unaffected_components","member_offset":2
+    }), true)).contains("member range"));
     mcp.finish();
     for binding in [["--elf", path_text(&f.image)], ["--index", path_text(&f.index)]] {
         let mut mcp = McpClient::start(&binding);

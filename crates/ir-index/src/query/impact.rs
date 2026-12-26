@@ -3,6 +3,7 @@
 //! or permission to replay a particular cached summary.
 use super::{LiteralJoinIndex, ReferencePoint};
 use crate::{Access, Completeness, EdgeKind, FieldType, GlobalSpan, Index, ObjectName, Pc, PublishedSummary, SiteKind, SiteOrigin};
+use ir_passes::ReadOnlyImage;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +24,9 @@ const STRIDED_WORK: usize = 1 << 20;
 /// capable of installing a new dispatch table). Failure is not an empty set.
 pub struct ImpactProbe<'a> {
     pub admission: Result<(), &'static str>,
+    /// Base and revised initial mappings, including writable bytes. The
+    /// catalog's address-escape scan is independent of observed reads.
+    pub initial_bytes: [Vec<(u64, &'a [u8])>; 2],
     pub discover: &'a mut dyn FnMut(Pc) -> Result<Vec<Pc>, &'static str>,
 }
 
@@ -262,6 +266,42 @@ impl<'a> Seeds<'a> {
         }
     }
 
+    // numeric::join scans *every* stored-word start in both byte orders.
+    // Clip each image to just the words intersecting this edit. Adjacent
+    // fragments must remain adjacent, even across a readonly/writable fence.
+    fn entry_pointers(&mut self, index: &'a Index, edits: &[Edit], rows: &BTreeMap<Pc, usize>,
+        image: &ReadOnlyImage<'_>) -> Result<(), String> {
+        if image.is_empty() { return Ok(()); }
+        let abi = index.header.target().ok_or("missing patch impact target")?.abi();
+        let bits = abi.pointer_displacement.word_width(abi.pointer_width).bits();
+        let back = u64::from(bits / 8) - 1;
+        let ranges = image.ranges();
+        let mut window = Vec::new();
+        for &(addr, end, _) in edits {
+            let lo = addr.saturating_sub(back);
+            let last = (end - 1).saturating_add(back);
+            let first = ranges.partition_point(|&(base, bytes)| lo.saturating_sub(base) >= bytes.len() as u64);
+            window.clear();
+            for &(base, bytes) in ranges[first..].iter().take_while(|r| r.0 <= last) {
+                let start = base.max(lo);
+                let through = (last - base).min((bytes.len() - 1) as u64);
+                window.push((start, &bytes[(start - base) as usize..=through as usize]));
+            }
+            crate::numeric::pointer_words(&ReadOnlyImage::new(&window)?, None, bits, |word| {
+                if let Some(pc) = abi.code_pointer.decode(word)
+                    && let Some(&i) = rows.get(&Pc::from(pc)) {
+                    // Escaping or unsealing an entry can invalidate the
+                    // shared catalog and forwarded closed-caller ranges.
+                    let gap = self.widen("patched_entry_pointer");
+                    gap.all_components = true;
+                    gap.functions.insert(identity(&index.functions[i]));
+                    gap.edit_addrs.insert(addr);
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn reference(&mut self, edit_addr: u64, point: &ReferencePoint, object: Option<&'a ObjectName>, kind: Option<&'static str>) {
         if point.kind == "write" { return; }
         if point.kind == "dispatch_load" { self.unbounded("patched_dispatch_word", edit_addr); }
@@ -445,6 +485,19 @@ impl Index {
         }
         let observed = !edits.is_empty() && probe.is_some();
         if !edits.is_empty() && let Some(probe) = probe {
+            // whole::build also checks foreign instruction windows and
+            // folded data literals. V34 has no per-body escape provenance
+            // to subtract or replace when a contributing body can change.
+            if !seeds.direct.is_empty() || !seeds.readers.is_empty() || !seeds.widening.is_empty() {
+                for row in &self.functions {
+                    if matches!(row.joined().entry_coverage, Some(crate::EntryCoverage::Internal | crate::EntryCoverage::AddressTaken)) {
+                        seeds.uncertified("unbounded_entry_projection", row);
+                    }
+                }
+            }
+            for spans in probe.initial_bytes {
+                seeds.entry_pointers(self, edits, &rows, &ReadOnlyImage::from_owned(spans)?)?;
+            }
             // Prioritize explanations at changed roots. Certification then
             // covers the rest of the catalog: folded-away reads, veneers
             // and unsuccessful installer candidates need not be published.
@@ -606,10 +659,49 @@ impl Index {
     }
 }
 
+// Keep sorted witness sets borrowed. A cursor slices each list in a row
+// at the same ordinal; shorter lists contribute [] on subsequent pages.
+struct Window<'a, T>(&'a BTreeSet<T>, usize, usize);
+
+impl<T: Serialize> Serialize for Window<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().skip(self.1).take(self.2))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MemberRow<'a> {
+    Group(&'a [Function<'a>]),
+    Function {
+        #[serde(flatten)]
+        function: Function<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        via: Option<Window<'a, Pc>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        witnesses: Option<Window<'a, Witness<'a>>>,
+    },
+    Gap {
+        reason: &'static str,
+        functions: Window<'a, Function<'a>>,
+        edit_addrs: Window<'a, u64>,
+        all_components: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct MemberCursor {
+    member_total: usize,
+    member_offset: usize,
+    next_member_offset: Option<usize>,
+}
+
 impl PatchImpact<'_> {
-    /// Borrow just the requested rows. Counting a discarded full JSON
-    /// value would defeat bounded-output callers on large archives.
-    pub fn page(&self, requested: Option<&str>, offset: usize, limit: usize) -> Result<(usize, impl Serialize + '_), String> {
+    /// Page rows, or with `(member_offset, member_limit)` page the nested
+    /// lists of one row at `offset`. Return the number of rows or member
+    /// ordinals emitted so a byte-bounded caller can shrink either window.
+    pub fn page(&self, requested: Option<&str>, offset: usize, limit: usize,
+        members: Option<(usize, usize)>) -> Result<(usize, impl Serialize + '_), String> {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Items<'a> {
@@ -619,6 +711,7 @@ impl PatchImpact<'_> {
             Groups(&'a [Vec<Function<'a>>]),
             Gaps(&'a [Widening<'a>]),
             Commands(&'a [String]),
+            Partial([MemberRow<'a>; 1]),
         }
         #[derive(Serialize)]
         struct Page<'a> {
@@ -629,6 +722,8 @@ impl PatchImpact<'_> {
             total: usize,
             offset: usize,
             next_offset: Option<usize>,
+            #[serde(flatten)]
+            member: Option<MemberCursor>,
             items: Items<'a>,
         }
         // Keep counts and slicing on exactly the same inventory.
@@ -639,24 +734,52 @@ impl PatchImpact<'_> {
                     Some(name) => totals.get_key_value(name).ok_or("unknown patch impact section")?,
                     None => totals.iter().max_by_key(|(_, n)| *n).expect("nonempty section directory"),
                 };
-                if offset > total || limit == 0 { return Err("invalid patch impact page range".into()); }
-                let end = offset.saturating_add(limit).min(total);
+                if offset > total || limit == 0 || members.is_some() && offset == total {
+                    return Err("invalid patch impact page range".into());
+                }
+                let end = offset.saturating_add(if members.is_some() { 1 } else { limit }).min(total);
                 let items = match section {
                     $(stringify!($name) => Items::$kind(&self.$name[offset..end]),)+
                     _ => unreachable!("section came from the directory"),
                 };
-                Ok((end - offset, Page {
-                    scope: self.scope, completeness: self.completeness, totals, section, total, offset,
-                    next_offset: (end < total).then_some(end), items,
-                }))
+                (totals, section, total, end, items)
             }};
         }
-        sections! {
+        let (totals, section, total, end, items) = sections! {
             directly_patched_functions: Hits, data_reader_functions: Hits,
             evidence_dependents: Dependencies, transitive_callers: Dependencies, added_calls: Calls,
             reuse_cone_sccs: Groups, conservative_widening: Gaps, unaffected_components: Groups,
             recommended_commands: Commands,
-        }
+        };
+        let (count, items, member) = if let Some((at, n)) = members {
+            let (len, row) = match items {
+                Items::Groups([group]) => (group.len(), MemberRow::Group(
+                    &group[at.min(group.len())..at.saturating_add(n).min(group.len())])),
+                Items::Gaps([gap]) => (gap.functions.len().max(gap.edit_addrs.len()), MemberRow::Gap {
+                    reason: gap.reason, all_components: gap.all_components,
+                    functions: Window(&gap.functions, at, n), edit_addrs: Window(&gap.edit_addrs, at, n),
+                }),
+                Items::Hits([hit]) => (hit.witnesses.len(), MemberRow::Function {
+                    function: hit.function, via: None, witnesses: Some(Window(&hit.witnesses, at, n)),
+                }),
+                Items::Dependencies([dep]) => (dep.via.len().max(dep.witnesses.len()), MemberRow::Function {
+                    function: dep.function, via: Some(Window(&dep.via, at, n)),
+                    witnesses: (!dep.witnesses.is_empty()).then_some(Window(&dep.witnesses, at, n)),
+                }),
+                Items::Commands(_) | Items::Calls(_) => return Err("patch impact section has no nested members".into()),
+                Items::Groups(_) | Items::Gaps(_) | Items::Hits(_) | Items::Dependencies(_) | Items::Partial(_) =>
+                    unreachable!("member pages select exactly one row"),
+            };
+            if at > len || n == 0 { return Err("invalid patch impact member range".into()); }
+            let next = at.saturating_add(n).min(len);
+            (next - at, Items::Partial([row]), Some(MemberCursor {
+                member_total: len, member_offset: at, next_member_offset: (next < len).then_some(next),
+            }))
+        } else { (end - offset, items, None) };
+        Ok((count, Page {
+            scope: self.scope, completeness: self.completeness, totals, section, total, offset,
+            next_offset: (end < total).then_some(end), member, items,
+        }))
     }
 
     pub fn write_text(&self, mut out: impl Write) -> io::Result<()> {
@@ -725,9 +848,47 @@ mod tests {
     // These synthetic fixtures specify the entire revision's call graph.
     fn unchanged_calls<'a>(index: &'a Index, edits: &[Edit], scopes: &[Scope]) -> Result<PatchImpact<'a>, String> {
         index.patch_impact_with_probe(edits, scopes, &[], Some(ImpactProbe {
-            admission: Ok(()),
+            admission: Ok(()), initial_bytes: Default::default(),
             discover: &mut |pc| Ok(calls(index.functions.iter().find(|r| r.entry == pc).expect("fixture root")).collect()),
         }))
+    }
+
+    #[test]
+    fn exposure_uses_stored_width_mode_and_contiguous_unaligned_windows_in_both_images() -> Result<(), String> {
+        for (target, entry, word) in [
+            (MachineTarget::X86_SYSV, Pc(0, 0x401234), 0x401234u64.to_be_bytes().to_vec()),
+            (MachineTarget::X86_WIN64, Pc(0, 0x140001234), 0x140001234u64.to_le_bytes().to_vec()),
+            (MachineTarget::GBA, Pc(1, 0x08001002), 0x08001003u32.to_le_bytes().to_vec()),
+            (MachineTarget::GBA, Pc(0, 0x08002000), 0x08002000u32.to_be_bytes().to_vec()),
+            (MachineTarget::MIPS_O32, Pc(0, 0xffff_ffff_8000_1000), 0x80001000u32.to_be_bytes().to_vec()),
+        ] {
+            let mut f = row(entry.1);
+            f.edit_identity().entry = entry;
+            let mut index = Index { functions: vec![f, row(90)], ..Default::default() };
+            let (isa, abi) = target.identity();
+            index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
+            for old in [false, true] {
+                for gap in [0, 1] {
+                    let mut images: [Vec<(u64, &[u8])>; 2] = Default::default();
+                    images[usize::from(!old)] = vec![(7, &word[..1]), (8, &word[1..2]), (9 + gap, &word[2..])];
+                    let probe = ImpactProbe { admission: Ok(()), initial_bytes: images, discover: &mut |_| Ok(vec![]) };
+                    // One edit overlaps the unaligned word; the adjacent
+                    // byte at 6 must not claim the same exposure.
+                    let report = index.patch_impact_with_probe(&[(6, 7, false), (8, 9, false)], &[], &[], Some(probe))?;
+                    if gap == 0 {
+                        let hit = report.conservative_widening.iter().find(|w| w.reason == "patched_entry_pointer").expect("entry");
+                        assert!(hit.all_components);
+                        assert_eq!(hit.functions.iter().map(|f| f.entry).collect::<Vec<_>>(), [entry]);
+                        assert_eq!(hit.edit_addrs, BTreeSet::from([8]));
+                        assert!(report.unaffected_components.is_empty());
+                    } else {
+                        assert_eq!(report.completeness, "exact_under_index");
+                        assert!(report.reuse_cone_sccs.is_empty());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

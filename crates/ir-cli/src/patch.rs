@@ -411,7 +411,8 @@ impl ImpactReport<'_> {
         writeln!(out).map_err(|e| e.to_string())
     }
 
-    pub(crate) fn write_page(&self, section: Option<&str>, offset: usize, limit: usize, out: &mut impl Write) -> Result<usize, String> {
+    pub(crate) fn write_page(&self, section: Option<&str>, offset: usize, limit: usize,
+        members: Option<(usize, usize)>, out: &mut impl Write) -> Result<usize, String> {
         #[derive(serde::Serialize)]
         struct Page<'a, T> {
             #[serde(flatten)]
@@ -419,7 +420,7 @@ impl ImpactReport<'_> {
             #[serde(flatten)]
             page: T,
         }
-        let (count, page) = self.impact.page(section, offset, limit)?;
+        let (count, page) = self.impact.page(section, offset, limit, members)?;
         ir_index::display::write_address_json(out, &Page { revision: &self.revision, page }).map_err(|e| e.to_string())?;
         Ok(count)
     }
@@ -437,7 +438,12 @@ pub(crate) fn impact<'a>(
     }).collect();
     let mut budget = 32_768;
     let mut discover = |pc| patched_calls(effective, pc, index.header.semantic_contract.assumptions, &mut budget);
-    let probe = (!edits.is_empty()).then(|| ImpactProbe { admission: probe_admission(base, index), discover: &mut discover });
+    let probe = (!edits.is_empty()).then(|| ImpactProbe {
+        admission: probe_admission(base, index),
+        initial_bytes: [base, effective].map(|image: &AdmittedImage| image.mapped_spans(ir_image::SpanScope::InitialMapped)
+            .into_iter().map(|s| (s.start, s.bytes)).collect()),
+        discover: &mut discover,
+    });
     let impact = index.patch_impact_with_probe(&edits, base.executable().scopes(), &initial_only, probe)?;
     Ok(ImpactReport {
         revision: Revision {

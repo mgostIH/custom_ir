@@ -620,11 +620,19 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
         offset: Option<usize>,
         #[serde(default, deserialize_with = "super::present_number")]
         limit: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        member_offset: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        member_limit: Option<usize>,
     }
-    let Args { revision_id, section, offset, limit } = parse(arguments)?;
-    let paged = section.is_some() || offset.is_some() || limit.is_some();
-    if limit.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
-        return Err(invalid(format!("patch_impact limit must be 1..={MAX_IMPACT_ROWS}")));
+    let Args { revision_id, section, offset, limit, member_offset, member_limit } = parse(arguments)?;
+    let mut members = (member_offset.is_some() || member_limit.is_some())
+        .then_some((member_offset.unwrap_or_default(), member_limit.unwrap_or(MAX_IMPACT_ROWS)));
+    let paged = section.is_some() || offset.is_some() || limit.is_some() || members.is_some();
+    for (name, value) in [("limit", limit), ("member_limit", member_limit)] {
+        if value.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
+            return Err(invalid(format!("patch_impact {name} must be 1..={MAX_IMPACT_ROWS}")));
+        }
     }
     Ok((|| {
         let base = context.spec.target(context.bound)?.image;
@@ -643,10 +651,16 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
             let mut rows = limit.unwrap_or(128);
             loop {
                 context.out = super::Bounded::new(context.cap);
-                let count = report.write_page(section.as_deref(), offset.unwrap_or_default(), rows, &mut context.out)?;
+                let count = report.write_page(section.as_deref(), offset.unwrap_or_default(), rows, members, &mut context.out)?;
                 if context.out.original_bytes <= context.cap { return Ok(()); }
-                if count <= 1 { return Err("patch impact row exceeds --max-output-bytes; increase the cap or use the CLI".into()); }
-                rows = count / 2;
+                if count > 1 {
+                    if let Some((_, size)) = &mut members { *size = count / 2; }
+                    else { rows = count / 2; }
+                } else if count == 1 && members.is_none() {
+                    members = Some((0, MAX_IMPACT_ROWS));
+                } else {
+                    return Err("patch impact member exceeds --max-output-bytes; increase the cap or use the CLI".into());
+                }
             }
         })?
     })())

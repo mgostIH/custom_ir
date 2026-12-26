@@ -212,7 +212,7 @@ fn impact_closes_unpublished_replay_edges_before_live_callee_schemes() -> Result
             Ok(targets)
         };
         let report = index.patch_impact_with_probe(&[edit], &scopes, &[], Some(crate::ImpactProbe {
-            admission: Ok(()), discover: &mut discover,
+            admission: Ok(()), initial_bytes: Default::default(), discover: &mut discover,
         }))?;
         Ok(serde_json::to_value(report).expect("impact"))
     };
