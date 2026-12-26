@@ -321,6 +321,24 @@ fn patched_calls(
         .map(|b| destination(&b.term).map(Pc::from).ok_or("patched_unresolved_indirect")).collect()
 }
 
+#[cfg(test)]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
+mod pe_fixture;
+
+#[test]
+fn patched_decode_budget_preserves_the_first_blocker() {
+    let mut bytes = pe_fixture::fixture(false);
+    let at = pe_fixture::file_offset(&bytes, pe_fixture::ENTRY_RVA);
+    bytes[at..at + 4].copy_from_slice(&[0x90, 0xff, 0xd0, 0xc3]); // nop; call *%rax; ret
+    let image = ir_image::admit(ImageSource::Pe(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("PE");
+    let pc = Pc(arch_common::registers::x86::LONG.0, image.load_base() + u64::from(pe_fixture::ENTRY_RVA));
+    let readonly = image.static_dispatch();
+    for (mut budget, expected) in [(1, "patched_decode_budget_hit"), (2, "patched_unresolved_indirect")] {
+        assert_eq!(patched_calls(&image, pc, readonly.spans(), &mut budget), Err(expected));
+        assert_eq!(budget, 0);
+    }
+}
+
 pub(crate) fn write_impact(
     base: &Image, effective: &AdmittedImage, patches: &PatchSet, index: &ir_index::Index,
     format: TextFormat, out: &mut impl Write,

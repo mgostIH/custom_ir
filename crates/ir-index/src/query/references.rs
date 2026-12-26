@@ -316,8 +316,8 @@ impl LiteralJoinIndex {
         (kept, total, incomplete)
     }
 
-    pub(super) fn strided_readers(&self) -> impl Iterator<Item = Pc> + '_ {
-        self.strided.iter().filter(|(_, access)| !access.write).map(|(point, _)| point.owner)
+    pub(super) fn strided_reads(&self) -> impl Iterator<Item = &ReferencePoint> {
+        self.strided.iter().filter(|(_, access)| !access.write).map(|(point, _)| point)
     }
 
     pub(super) fn visit_strided(
@@ -358,12 +358,12 @@ fn material_width(point: &ReferencePoint) -> u64 {
 
 impl Index {
     pub fn literal_join_index(&self) -> LiteralJoinIndex {
-        self.join_references(false)
+        self.join_references(false, |_, _, _| "read")
     }
 
-    /// Literal search shows local operations. Revision impact also needs
-    /// memory accesses projected into a caller from parameter-relative loads.
-    pub(super) fn join_references(&self, delegated: bool) -> LiteralJoinIndex {
+    /// Classify reads before splitting off singleton strides: both joins
+    /// need the physical base, access metadata and zero-index coordinate.
+    pub(super) fn join_references(&self, delegated: bool, read_kind: impl Fn(Pc, &crate::Access, u64) -> &'static str) -> LiteralJoinIndex {
         let mut references = Vec::new();
         let mut strided = Vec::new();
         let mut function_entries = BTreeSet::new();
@@ -406,7 +406,7 @@ impl Index {
                     },
                     owner: f.entry,
                     owner_name: f.name.clone(),
-                    kind: if access.write { "write" } else { "read" },
+                    kind: if access.write { "write" } else { read_kind(f.entry, access, addr) },
                     source: access.source,
                     block: None,
                     width: Some(access.width),

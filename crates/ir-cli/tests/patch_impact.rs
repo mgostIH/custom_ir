@@ -4,7 +4,7 @@
 
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command};
 use ir_analysis::Pc;
-use ir_index::{Access, GlobalSpan, Index, PublishedSummary, WorkspaceSession};
+use ir_index::{Access, GlobalSpan, Index, PublishedSummary, SiteOrigin, WorkspaceSession};
 use object::{Object, ObjectSymbol};
 use serde_json::{Value, json};
 
@@ -296,6 +296,76 @@ dispatch:
     mcp.finish();
     let cold = f.reanalyze();
     assert!(!owns_slot(&cold, "old_method") && owns_slot(&cold, "new_method"));
+}
+
+#[test]
+fn unnamed_multislot_dispatch_retargets_the_second_word_without_slot_claims() {
+    // The local .L label is stripped by the assembler. A narrow load of
+    // the low 32 bits of these non-PIE addresses has no native-word producer
+    // certificate. The second dispatcher uses a full-width strided load.
+    let f = Fixture::assemble(true, false, r#"
+.text
+begin select_address
+    test %edi,%edi
+    je 1f
+    mov $.Lslots+8,%eax
+    jmp 2f
+1:  mov $.Lslots,%eax
+2:  mov (%rax),%eax
+    call *%rax
+    finish
+end select_address
+begin indexed_call
+    and $1,%edi
+    call *.Lslots(,%rdi,8)
+    finish
+end indexed_call
+.p2align 8
+begin old_target
+    mov $1,%eax
+    finish
+end old_target
+.p2align 8
+begin replacement_target
+    mov $2,%eax
+    finish
+end replacement_target
+.section .rodata
+.balign 16
+.Lslots:
+    .quad leaf,old_target
+"#);
+    let base = Index::read(&*fs::read(&f.index).expect("base index")).expect("decode index");
+    fn site<'a>(index: &'a Index, name: &str) -> &'a ir_index::IndirectRecord {
+        let row = index.functions.iter().find(|r| r.name == name).expect("dispatcher");
+        let sites = &row.joined().indirect_sites;
+        sites.iter().flatten().find(|s| s.origin == SiteOrigin::Table)
+            .unwrap_or_else(|| panic!("missing table for {name}: {sites:?}"))
+    }
+    let table = site(&base, "indexed_call").location.expect("location");
+    assert_eq!(site(&base, "select_address").location, Some(table));
+    assert!(site(&base, "select_address").evidence.load_source.is_none());
+    assert!(!base.objects.iter().any(|o| o.base <= table && table - o.base < o.size));
+    assert!(base.literal_join_index().table_words.range(table..table + 16).next().is_none());
+    let mut word = f.addrs["old_target"].to_le_bytes();
+    let replacement = f.addrs["replacement_target"].to_le_bytes()[1];
+    f.change(table + 9, &[word[1]], &[replacement]);
+    word[1] = replacement;
+    assert_eq!(u64::from_le_bytes(word), f.addrs["replacement_target"]);
+    let report = f.impact();
+    assert_wide(&report, "patched_dispatch_word");
+    assert_eq!(report["unaffected_components"], json!([]));
+    let readers = report["data_reader_functions"].as_array().expect("readers");
+    for (name, kind) in [("select_address", "dispatch_extent_unknown"), ("indexed_call", "strided_read")] {
+        let row = readers.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("missing {name}: {report}"));
+        assert!(row["witnesses"].as_array().expect("hits").iter().any(|w| w["ref_kind"] == kind), "{row}");
+    }
+    let cold = f.reanalyze();
+    for name in ["select_address", "indexed_call"] {
+        let targets = &site(&cold, name).targets;
+        assert!(targets.iter().any(|t| t.1 == f.addrs["replacement_target"]));
+        assert!(!targets.iter().any(|t| t.1 == f.addrs["old_target"]));
+    }
 }
 
 #[test]

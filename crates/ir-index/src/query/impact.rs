@@ -1,7 +1,7 @@
 //! Revision impact is a dependency query on the *base* snapshot, not an
 //! equivalence proof or permission to replay any particular cached summary.
 use super::{LiteralJoinIndex, ReferencePoint};
-use crate::{Completeness, GlobalSpan, Index, ObjectName, Pc, PublishedSummary, SiteKind};
+use crate::{Access, Completeness, EdgeKind, FieldType, GlobalSpan, Index, ObjectName, Pc, PublishedSummary, SiteKind, SiteOrigin};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +13,7 @@ use std::{
 type Edit = (u64, u64, bool);
 type Scope = (Pc, u64, u64);
 type Hits<'a> = BTreeMap<Pc, BTreeSet<Witness<'a>>>;
-type DispatchLoads = BTreeMap<u64, BTreeSet<(Pc, Option<Pc>)>>;
+type Readers = BTreeSet<(Pc, Option<Pc>)>;
 const STRIDED_WORK: usize = 1 << 20;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -78,6 +78,80 @@ pub struct PatchImpact<'a> {
     unaffected_components: Vec<Vec<Function<'a>>>,
     completeness: &'static str,
     recommended_commands: Vec<String>,
+}
+
+/// A published location is the first cell, not a byte extent. In particular
+/// distinct targets do not count slots: many words can name one callee.
+#[derive(Default)]
+struct DispatchLoads {
+    cells: BTreeMap<u64, Readers>,
+    unknown_extents: BTreeMap<u64, Readers>,
+    producers: BTreeSet<(Pc, Pc)>,
+}
+
+impl DispatchLoads {
+    fn collect(index: &Index, edits: &[Edit], back: u64) -> Self {
+        let mut loads = Self::default();
+        let widths = index.header.target().map(|t| t.profile().pointer_layout().widths());
+        for row in &index.functions {
+            for edge in &row.joined().calls {
+                let Some(loc) = edge.location else { continue };
+                let reader = (row.entry, Some(edge.source));
+                loads.cells.entry(loc).or_default().insert(reader);
+                // A located edge can stand alone. Where a canonical site
+                // survives, let its producer evidence decide the extent.
+                if matches!(edge.kind, EdgeKind::IndirectTable | EdgeKind::IndirectTableRun)
+                    && !super::edge_sites(row, edge).any(|s| s.location == Some(loc)
+                        && matches!(s.origin, SiteOrigin::Table | SiteOrigin::TableRun)) {
+                    loads.unknown_extents.entry(loc).or_default().insert(reader);
+                }
+            }
+            for site in row.joined().indirect_sites.iter().flatten() {
+                let reader = (row.entry, site.evidence.load_source.or(site.source));
+                // Only an authenticated, unique producer binds Access bounds
+                // to this transfer. A coincident base can prove a possible
+                // hit, but cannot exclude other cells.
+                let producer = widths.and_then(|(word, native)| crate::audit::load_witness(row, site, word, native));
+                if let Some((a, _)) = producer && let Some(source) = a.source {
+                    loads.producers.insert((row.entry, source));
+                }
+                if let Some(loc) = site.location {
+                    loads.cells.entry(loc).or_default().insert(reader);
+                    if matches!(site.origin, SiteOrigin::Table | SiteOrigin::TableRun)
+                        && producer.is_none_or(|(a, _)| a.bounds.is_none()) {
+                        loads.unknown_extents.entry(loc).or_default().insert(reader);
+                    }
+                }
+                if site.writer_uses_shape_offset() { continue; }
+                for w in &site.evidence.writers {
+                    loads.cells.entry(w.base).or_default().insert(reader);
+                    if w.stride == 0 || w.count == Some(1) { continue; }
+                    // Project just the first intersecting cell per edit.
+                    // Counts can be enormous or absent; neither enumerating
+                    // them nor applying the discovery scan cap is sound.
+                    let first = edits.partition_point(|e| e.1 <= w.base);
+                    for &(addr, end, _) in &edits[first..] {
+                        let i = addr.saturating_sub(back).saturating_sub(w.base).div_ceil(w.stride);
+                        if w.count.is_some_and(|count| i >= count) { break; }
+                        let Some(cell) = i.checked_mul(w.stride).and_then(|off| w.base.checked_add(off)) else { break };
+                        if cell < end { loads.cells.entry(cell).or_default().insert(reader); }
+                    }
+                }
+            }
+        }
+        loads
+    }
+
+    fn read_kind(&self, owner: Pc, access: &Access, coordinate: u64) -> &'static str {
+        if access.type_hint == Some(FieldType::Code)
+            || access.source.is_some_and(|pc| self.producers.contains(&(owner, pc)))
+            || self.cells.contains_key(&coordinate)
+            || access.stride != 0 && self.cells.contains_key(&access.base) {
+            "dispatch_load"
+        } else {
+            "read"
+        }
+    }
 }
 
 #[derive(Default)]
@@ -161,27 +235,18 @@ impl<'a> Seeds<'a> {
 
     fn reference(&mut self, edit_addr: u64, point: &ReferencePoint, object: Option<&'a ObjectName>, kind: Option<&'static str>) {
         if point.kind == "write" { return; }
+        if point.kind == "dispatch_load" { self.unbounded("patched_dispatch_word", edit_addr); }
         self.readers.entry(point.owner).or_default().insert(Witness {
             edit_addr, ref_kind: kind.unwrap_or(point.kind), source_pc: point.source, address: point.address, object,
         });
     }
 
     fn data(&mut self, index: &'a Index, edits: &[Edit], work: &mut usize) {
-        let join = index.join_references(true);
-        // Located transfers can be published without a retained method slot.
-        // Include unsourced sites, but not object-relative writer offsets.
-        let mut loads = DispatchLoads::new();
-        for row in &index.functions {
-            for edge in &row.joined().calls {
-                if let Some(loc) = edge.location { loads.entry(loc).or_default().insert((row.entry, Some(edge.source))); }
-            }
-            for site in row.joined().indirect_sites.iter().flatten() {
-                let writers = site.evidence.writers.iter().filter(|_| !site.writer_uses_shape_offset()).map(|w| w.base);
-                for loc in site.location.into_iter().chain(writers) {
-                    loads.entry(loc).or_default().insert((row.entry, site.evidence.load_source.or(site.source)));
-                }
-            }
-        }
+        // An unknown ABI still admits exact location hits. Only look back
+        // for interior bytes when the storage width is known.
+        let back = Index::slot_word_bytes(&index.header).map_or(0, |step| step - 1);
+        let mut loads = DispatchLoads::collect(index, edits, back);
+        let join = index.join_references(true, |owner, access, addr| loads.read_kind(owner, access, addr));
         let mut incomplete = false;
         // Code is also addressable as data. Never make these two joins
         // mutually exclusive, including on an initial-only mapping.
@@ -193,41 +258,56 @@ impl<'a> Seeds<'a> {
         }
         if incomplete {
             let gap = self.widen("strided_budget_hit");
-            let readers: BTreeSet<_> = join.strided_readers().collect();
+            let mut readers = BTreeSet::new();
+            for point in join.strided_reads() {
+                readers.insert(point.owner);
+                gap.all_components |= point.kind == "dispatch_load";
+            }
             gap.functions.extend(index.functions.iter().filter(|row| readers.contains(&row.entry)).map(identity));
         }
         // A load may only leave an address materialization of the object
         // base. Join every overlapping extent, not just the closest label.
         for object in index.objects.iter().filter(|o| o.size != 0) {
+            // The object join accounts for every edit inside this extent.
+            // A zero-size label (including RTTI) cannot bound a table.
+            while let Some((&loc, _)) = loads.unknown_extents.range(object.base..).next()
+                && u128::from(loc) < object.end() {
+                loads.unknown_extents.remove(&loc);
+            }
             let first = edits.partition_point(|&(_, end, _)| end <= object.base);
             for &(addr, _, _) in edits[first..].iter().take_while(|e| u128::from(e.0) < object.end()) {
                 for point in join.material_overlaps(object.base, object.end()) {
                     self.reference(addr, point, Some(object), None);
                 }
-                for (&loc, readers) in loads.range(object.base..).take_while(|&(&at, _)| u128::from(at) < object.end()) {
-                    self.dispatch_readers(addr, loc, Some(object), readers);
+                for (&loc, readers) in loads.cells.range(object.base..).take_while(|&(&at, _)| u128::from(at) < object.end()) {
+                    self.dispatch_readers(addr, loc, Some(object), "dispatch_load", readers);
                 }
             }
         }
-        self.table_words(index, &join, &loads, edits);
+        // Without a bound, the archive cannot rule out a later word.
+        // Keep this possibility distinct from observed load/slot hits.
+        for (loc, readers) in loads.unknown_extents {
+            let first = edits.partition_point(|e| e.0.saturating_sub(loc) <= back);
+            for &(addr, _, _) in &edits[first..] {
+                self.dispatch_readers(addr, loc, None, "dispatch_extent_unknown", &readers);
+            }
+        }
+        self.table_words(index, &join, &loads.cells, edits, back);
     }
 
-    fn dispatch_readers(&mut self, addr: u64, loc: u64, object: Option<&'a ObjectName>, readers: &BTreeSet<(Pc, Option<Pc>)>) {
+    fn dispatch_readers(&mut self, addr: u64, loc: u64, object: Option<&'a ObjectName>, ref_kind: &'static str, readers: &Readers) {
         self.unbounded("patched_dispatch_word", addr);
         for &(pc, source_pc) in readers {
-            self.readers.entry(pc).or_default().insert(Witness {
-                edit_addr: addr, ref_kind: "dispatch_load", address: loc, source_pc, object,
-            });
+            self.readers.entry(pc).or_default().insert(Witness { edit_addr: addr, ref_kind, address: loc, source_pc, object });
         }
     }
 
-    fn table_words(&mut self, index: &'a Index, join: &LiteralJoinIndex, loads: &DispatchLoads, edits: &[Edit]) {
-        let Some(step) = Index::slot_word_bytes(&index.header) else { return };
+    fn table_words(&mut self, index: &'a Index, join: &LiteralJoinIndex, loads: &BTreeMap<u64, Readers>, edits: &[Edit], back: u64) {
         let mut touched = BTreeMap::new();
         for &(addr, end, _) in edits {
-            let words = addr.saturating_sub(step - 1)..end;
+            let words = addr.saturating_sub(back)..end;
             for (&loc, readers) in loads.range(words.clone()) {
-                self.dispatch_readers(addr, loc, None, readers);
+                self.dispatch_readers(addr, loc, None, "dispatch_load", readers);
             }
             for (&word, slots) in join.table_words.range(words) {
                 // Even a one-byte edit can retarget a transfer or break a
@@ -418,20 +498,19 @@ impl Index {
         unaffected_components.sort_unstable();
         let function = |pc: Pc| identity(&self.functions[rows[&pc]]);
         let mut recommended_commands = Vec::new();
-        let contract = &self.header.semantic_contract;
-        if !edits.is_empty() && let Some(target) = arch_common::MachineTarget::from_identity(&contract.isa, &contract.abi) {
+        if !edits.is_empty() && let Some(target) = self.header.target() {
             use arch_common::AbiId;
-            let (flag, compare) = match target.abi_id() {
-                AbiId::SysV => ("--elf", Some("--elf IMAGE")),
-                AbiId::Win64 => ("--pe", Some("--pe IMAGE")),
-                AbiId::Aapcs => ("--rom", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
-                AbiId::O32 => ("--n64", None),
+            let (inspect, compare) = match target.abi_id() {
+                AbiId::SysV => ("--elf PATCHED_IMAGE", Some("--elf IMAGE")),
+                AbiId::Win64 => ("--pe PATCHED_IMAGE", Some("--pe IMAGE")),
+                AbiId::Aapcs => ("--rom PATCHED_IMAGE --project DIR", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
+                AbiId::O32 => ("--n64 PATCHED_IMAGE", None),
             };
             if let Some(image) = compare {
                 recommended_commands.push(format!("custom-ir compare --base-vs-patch --patch FILE {image} --entry ADDR"));
             }
             let reuse = if self.reuse.is_some() { "--reuse-index BASE_INDEX" } else { "--index-reusable" };
-            recommended_commands.push(format!("custom-ir inspect {flag} PATCHED_IMAGE --index-all {reuse} --index-out NEW_INDEX"));
+            recommended_commands.push(format!("custom-ir inspect {inspect} --index-all {reuse} --index-out NEW_INDEX"));
         }
         Ok(PatchImpact {
             scope: if observed { "base_index_plus_patched_calls" } else { "base_index" },
@@ -506,7 +585,8 @@ fn witnesses(out: &mut impl Write, hits: &BTreeSet<Witness<'_>>) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Access, CallEdge, DataRef, DelegatedAccess, EdgeKind, IndirectRecord, SiteOrigin};
+    use crate::{CallEdge, DataRef, DelegatedAccess, FieldWriter, IndirectRecord};
+    use arch_common::MachineTarget;
 
     fn row(at: u64) -> PublishedSummary {
         let mut f = PublishedSummary::fixture();
@@ -570,38 +650,140 @@ mod tests {
         let report = index.patch_impact(&[(1023, 1024, false)], &[])?;
         let hit = &report.data_reader_functions[0];
         assert_eq!(hit.function.entry, Pc(0,10));
-        let w = hit.witnesses.first().expect("dispatch word witness");
+        let w = hit.witnesses.iter().find(|w| w.ref_kind == "table_word").expect("dispatch word witness");
         assert_eq!((w.ref_kind, w.address, w.source_pc), ("table_word", 1016, Some(Pc(0,12))));
         assert_eq!(report.evidence_dependents[0].function.entry, Pc(0,20));
         assert_eq!(report.conservative_widening[0].reason, "patched_dispatch_word");
         assert_eq!(report.conservative_widening[0].edit_addrs, BTreeSet::from([1023]));
         assert!(report.unaffected_components.is_empty());
-        assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
+        // Retaining one slot does not prove that the next one is absent.
+        assert_dispatch(&index, 1024, "dispatch_extent_unknown")?;
+        Ok(())
+    }
+
+    fn dispatch_index(origin: SiteOrigin, location: Option<u64>) -> Index {
+        let mut reader = row(10);
+        reader.edit_joined().indirect_sites = Some(vec![IndirectRecord {
+            kind: SiteKind::ComputedCall, origin, block: Some(0), source: None, location,
+            completeness: Completeness::Exhaustive, reason: None, targets: vec![Pc(0,20), Pc(0,30)], evidence: Default::default(),
+        }]);
+        let mut index = Index { functions: vec![reader, row(20), row(30), row(40)], ..Default::default() };
+        let (isa, abi) = MachineTarget::X86_SYSV.identity();
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
+        index
+    }
+
+    fn assert_dispatch(index: &Index, addr: u64, kind: &str) -> Result<(), String> {
+        let report = index.patch_impact(&[(addr, addr + 1, false)], &[])?;
+        assert_eq!(report.completeness, "conservatively_widened");
+        assert!(report.conservative_widening.iter().any(|w| w.reason == "patched_dispatch_word"
+            && w.all_components && w.edit_addrs.contains(&addr)));
+        assert!(report.unaffected_components.is_empty());
+        let reader = &report.data_reader_functions[0];
+        assert_eq!(reader.function.entry, Pc(0, 10));
+        assert!(reader.witnesses.iter().any(|w| w.ref_kind == kind));
         Ok(())
     }
 
     #[test]
-    fn located_dispatch_without_a_retained_slot_still_invalidates_the_old_target_set() -> Result<(), String> {
-        let mut reader = row(10);
-        reader.edit_joined().indirect_sites = Some(vec![IndirectRecord {
-            kind: SiteKind::ComputedCall, origin: SiteOrigin::Table, block: Some(0), source: None, location: Some(1000),
-            completeness: Completeness::Exhaustive, reason: None, targets: vec![Pc(0,20)], evidence: Default::default(),
-        }]);
-        let mut index = Index { functions: vec![reader, row(20), row(30)], ..Default::default() };
-        let (isa, abi) = arch_common::MachineTarget::X86_SYSV.identity();
-        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
-        let check = |index: &Index, addr| -> Result<(), String> {
-            let report = index.patch_impact(&[(addr, addr + 1, false)], &[])?;
-            assert_eq!(report.conservative_widening[0].reason, "patched_dispatch_word");
-            assert!(report.unaffected_components.is_empty());
-            assert_eq!(report.data_reader_functions[0].function.entry, Pc(0, 10));
-            Ok(())
+    fn unnamed_table_extents_are_not_inferred_from_the_word_size_or_target_count() -> Result<(), String> {
+        for origin in [SiteOrigin::Table, SiteOrigin::TableRun] {
+            let mut index = dispatch_index(origin, Some(1000));
+            assert_dispatch(&index, 1007, "dispatch_load")?;
+            assert_dispatch(&index, 1009, "dispatch_extent_unknown")?;
+            assert!(index.patch_impact(&[(999, 1000, false)], &[])?.reuse_cone_sccs.is_empty());
+            index.objects.push(ObjectName { base: 1000, size: 0, ..Default::default() });
+            assert_dispatch(&index, 1017, "dispatch_extent_unknown")?;
+            index.objects.push(ObjectName { base: 1000, size: 24, ..Default::default() });
+            assert_dispatch(&index, 1017, "dispatch_load")?;
+            assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
+        }
+        let mut unknown = dispatch_index(SiteOrigin::Field, Some(1000));
+        unknown.header = Default::default();
+        assert_dispatch(&unknown, 1000, "dispatch_load")
+    }
+
+    #[test]
+    fn matching_strides_widen_but_only_a_bound_producer_can_exclude_cells() -> Result<(), String> {
+        let mut index = dispatch_index(SiteOrigin::Table, Some(1000));
+        let source = Pc(0, 12);
+        index.functions[0].edit_local().accesses.push(Access {
+            base: 1000, stride: 8, width: 64, address_bits: 64, bounds: Some((0, 1)), source: Some(source), ..Default::default()
+        });
+        assert_dispatch(&index, 1009, "strided_read")?;
+        assert_dispatch(&index, 1016, "dispatch_extent_unknown")?;
+        let site = &mut index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0];
+        site.evidence.load_source = Some(source);
+        site.source = Some(Pc(0, 13));
+        index.functions[0].edit_joined().calls.push(CallEdge {
+            target: Pc(0,20), source: Pc(0,13), kind: EdgeKind::IndirectTable, location: Some(1000),
+            reads: None, args: Vec::new(),
+        });
+        assert_dispatch(&index, 1009, "strided_read")?;
+        assert!(index.patch_impact(&[(1016, 1017, false)], &[])?.reuse_cone_sccs.is_empty());
+        // A budget interruption cannot leave the replacement target unaffected.
+        let mut seeds = Seeds::default();
+        seeds.data(&index, &[(1009, 1010, false)], &mut 0);
+        assert!(seeds.widening["strided_budget_hit"].all_components);
+
+        let mut ordinary = dispatch_index(SiteOrigin::Field, Some(2000));
+        let access = &mut index.functions[0].edit_local().accesses[0];
+        access.offset = 8;
+        ordinary.functions[0].edit_local().accesses.push(access.clone());
+        assert_eq!(ordinary.patch_impact(&[(1017, 1018, false)], &[])?.completeness, "exact_under_index");
+        ordinary.functions[0].edit_local().accesses[0].type_hint = Some(FieldType::Code);
+        assert_dispatch(&ordinary, 1017, "strided_read")?;
+        let mut field = dispatch_index(SiteOrigin::Field, Some(1000));
+        field.functions[0].edit_local().accesses.push(access.clone());
+        assert_dispatch(&field, 1017, "strided_read")?;
+        // A singleton takes the material join, not visit_strided.
+        field.functions[0].edit_local().accesses[0].bounds = Some((1, 1));
+        assert_dispatch(&field, 1017, "dispatch_load")
+    }
+
+    #[test]
+    fn writer_cell_intersections_respect_gaps_bounds_and_unbounded_counts() -> Result<(), String> {
+        let mut index = dispatch_index(SiteOrigin::Field, None);
+        let writer = FieldWriter {
+            function: Pc(0, 30), source: None, block: 1, instruction: 0, target: Pc(0, 20),
+            base: 1000, stride: 16, count: Some(2), parameter: None, conditions: Default::default(),
         };
-        check(&index, 1007)?;
-        assert!(index.patch_impact(&[(1008, 1009, false)], &[])?.reuse_cone_sccs.is_empty());
-        index.objects.push(ObjectName { base: 1000, size: 24, ..Default::default() });
-        check(&index, 1017)?;
-        assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
+        let set = |index: &mut Index, writer| {
+            index.functions[0].edit_joined().indirect_sites.as_mut().expect("site")[0].evidence.writers = vec![writer];
+        };
+        set(&mut index, writer);
+        assert_dispatch(&index, 1023, "dispatch_load")?;
+        for addr in [999, 1008, 1015, 1024, 1032] {
+            assert!(index.patch_impact(&[(addr, addr + 1, false)], &[])?.reuse_cone_sccs.is_empty());
+        }
+        set(&mut index, FieldWriter { count: None, ..writer });
+        assert_dispatch(&index, 1001 + 16 * 4096, "dispatch_load")?;
+        assert!(index.patch_impact(&[(1008, 1016, false)], &[])?.reuse_cone_sccs.is_empty());
+        set(&mut index, FieldWriter { base: u64::MAX - 20, count: Some(u64::MAX), ..writer });
+        assert_dispatch(&index, u64::MAX - 1, "dispatch_load")?;
+        assert!(index.patch_impact(&[(0, 1, false)], &[])?.reuse_cone_sccs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recommended_commands_select_a_valid_input_for_each_abi() -> Result<(), String> {
+        for (target, inspect, compare) in [
+            (MachineTarget::X86_SYSV, "--elf PATCHED_IMAGE", Some("--elf IMAGE")),
+            (MachineTarget::X86_WIN64, "--pe PATCHED_IMAGE", Some("--pe IMAGE")),
+            (MachineTarget::GBA, "--rom PATCHED_IMAGE --project DIR", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
+            (MachineTarget::MIPS_O32, "--n64 PATCHED_IMAGE", None),
+        ] {
+            let (isa, abi) = target.identity();
+            let mut index = Index::default();
+            index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
+            let commands = index.patch_impact(&[(1, 2, false)], &[])?.recommended_commands;
+            let mut expected = Vec::new();
+            if let Some(image) = compare {
+                expected.push(format!("custom-ir compare --base-vs-patch --patch FILE {image} --entry ADDR"));
+            }
+            expected.push(format!("custom-ir inspect {inspect} --index-all --index-reusable --index-out NEW_INDEX"));
+            assert_eq!(commands, expected);
+        }
         Ok(())
     }
 
