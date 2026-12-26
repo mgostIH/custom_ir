@@ -284,11 +284,20 @@ fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
     }
 }
 
+/// Charge the same units as sat-smt. A wide operation can overshoot a
+/// solver limit, but cannot spend another schedule's reserved allowance.
+fn debit_solver(remaining: &mut RamLimits, s: &Solver) {
+    let stats = s.stats();
+    let used = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
+    remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
+    remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
+}
+
 /// A failed induction step is not a witness. Try the short completed paths
 /// from entry (zero, one or two scalar iterations) before the full fallback.
-fn short_replay(ctx: &ScheduleCtx<'_>, remaining: &mut RamLimits) -> Option<Verdict> {
+fn short_replay(ctx: &mut ScheduleCtx<'_>) -> Option<Verdict> {
     let ScheduleCtx { fs, headers, strides, contract: c, .. } = *ctx;
-    let limits = RamLimits { max_ticks: remaining.max_ticks.min(20_000_000), ..*remaining };
+    let limits = RamLimits { max_ticks: ctx.limits.max_ticks.min(20_000_000), ..ctx.limits };
     let mut e = engine(fs, c, limits).ok()?;
     generalize_reads(&mut e, fs, c);
     let cuts = std::array::from_fn(|i| (headers[i], strides[i] + 1));
@@ -299,10 +308,7 @@ fn short_replay(ctx: &ScheduleCtx<'_>, remaining: &mut RamLimits) -> Option<Verd
         let model = solve(&mut e.s, &[e.domain, l.covered, r.covered, diff]).ok()??;
         replay(&e, &model, fs, c, limits).ok()
     })();
-    let stats = e.s.stats();
-    let used = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
-    remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
-    remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
+    debit_solver(&mut ctx.limits, &e.s);
     result
 }
 
@@ -353,92 +359,75 @@ struct StepCache {
     post: Option<[State; 2]>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Retry {
+    None,
+    /// A fallback-local uncoupled 1:1 step-construction error.
+    Phased,
+    /// The core facts were preserved but did not imply the exit relation.
+    Sampled,
+}
+
 struct AlignFailure {
     reason: String,
-    /// Lets fallback-local uncoupled step-construction errors fall through to
-    /// phased schedules while keeping the original diagnostic string intact.
-    allow_phased: bool,
+    retry: Retry,
 }
 
 impl AlignFailure {
     fn from_reason(reason: String) -> Self {
-        Self { reason, allow_phased: false }
-    }
-
-    fn phased_eligible(reason: String) -> Self {
-        Self { reason, allow_phased: true }
+        Self { reason, retry: Retry::None }
     }
 }
 
-struct ScheduleFailure {
-    reason: String,
-    used_ticks: u64,
-    used_gates: u64,
-    allow_phased: bool,
+/// Each pass starts from entry with its own solver, cut states and Houdini
+/// facts. Only the remaining schedule budget survives a failed pass.
+fn attempt(ctx: &mut ScheduleCtx<'_>) -> Result<Verdict, AlignFailure> {
+    let mut e = engine(ctx.fs, ctx.contract, ctx.limits).map_err(AlignFailure::from_reason)?;
+    let result = induct_schedule(&mut e, ctx);
+    if result.is_err() { debit_solver(&mut ctx.limits, &e.s); }
+    result
 }
 
-fn induct_schedule(ctx: &ScheduleCtx<'_>) -> Result<Verdict, ScheduleFailure> {
+fn induct_schedule<'a>(e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>) -> Result<Verdict, AlignFailure> {
     let ScheduleCtx { fs, headers, contract: c, limits, .. } = *ctx;
-    let mut e = engine(fs, c, limits).map_err(|reason| ScheduleFailure {
-        reason,
-        used_ticks: 0,
-        used_gates: 0,
-        allow_phased: false,
-    })?;
-    if ctx.pointers.is_some() { generalize_reads(&mut e, fs, c); }
-    let charge = |e: &Engine<'_>, err: AlignFailure| {
-        // Match `sat-smt`'s per-query tick unit (`cdcl_ticks + 4 * gates`).
-        let stats = e.s.stats();
-        let used_ticks = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
-        ScheduleFailure {
-            reason: err.reason,
-            used_ticks,
-            used_gates: stats.gates,
-            allow_phased: err.allow_phased,
-        }
-    };
+    if ctx.pointers.is_some() { generalize_reads(e, fs, c); }
     let cuts = [(headers[0], 1), (headers[1], 1)];
-    let mut entry = e.pair(fs, c, limits, Some(cuts), [None, None])
-        .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
+    let mut entry = e.pair(fs, c, limits, Some(cuts), [None, None]).map_err(AlignFailure::from_reason)?;
     let alignments = if let Some(pair) = ctx.pointers {
-        align::advance_entry(&mut e, ctx, &mut entry, pair.scalar.side, true, None)
-            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?;
+        align::advance_entry(e, ctx, &mut entry, pair.scalar.side, true, None).map_err(AlignFailure::from_reason)?;
         let bad = e.violation(&entry, c, unequal);
-        if let Some(model) = solve(&mut e.s, &[e.domain, bad])
-            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?
+        if let Some(model) = solve(&mut e.s, &[e.domain, bad]).map_err(AlignFailure::from_reason)?
         {
             // A completed short exit (e.g. a missing one-byte tail) is
             // already an entry countermodel. Do not solve it a second time.
             if entry.iter().all(|side| model.eval_bool(&e.s, side.covered) == Some(true))
-                && let Ok(v @ Verdict::Divergent(_)) = replay(&e, &model, fs, c, limits)
+                && let Ok(v @ Verdict::Divergent(_)) = replay(e, &model, fs, c, limits)
             {
                 return Ok(v);
             }
-            return Err(charge(&e, AlignFailure::from_reason("entry segments did not align".into())));
+            return Err(AlignFailure::from_reason("entry segments did not align".into()));
         }
         vec![(e.domain, entry)]
     } else {
-        align_entries(&mut e, ctx, entry)
-            .map_err(|why| charge(&e, AlignFailure::from_reason(why)))?
+        align_entries(e, ctx, entry).map_err(AlignFailure::from_reason)?
     };
     let mut last_err = None;
     for (base_domain, aligned) in alignments {
         e.domain = base_domain;
         e.responses.reset_cut();
-        match induct_aligned(&mut e, ctx, base_domain, aligned) {
+        match induct_aligned(e, ctx, base_domain, aligned) {
             Ok(proof) => return Ok(Verdict::Equivalent(proof)),
             Err(err) => {
-                if hard_induction_error(&err.reason) && !err.allow_phased {
-                    return Err(charge(&e, err));
+                if hard_induction_error(&err.reason) && err.retry != Retry::Phased {
+                    return Err(err);
                 }
-                last_err = Some(err);
+                if last_err.is_none() || err.retry == Retry::Sampled {
+                    last_err = Some(err);
+                }
             }
         }
     }
-    Err(charge(
-        &e,
-        last_err.unwrap_or_else(|| AlignFailure::from_reason("entry segments did not align".into())),
-    ))
+    Err(last_err.unwrap_or_else(|| AlignFailure::from_reason("entry segments did not align".into())))
 }
 
 /// Missing slots cannot participate in a proof. Keep failures in predicate
@@ -466,7 +455,7 @@ fn induct_aligned<'a>(
     base_domain: Term,
     aligned: [Summary; 2],
 ) -> Result<Proof, AlignFailure> {
-    let ScheduleCtx { fs, headers, strides, contract: c, limits, pointers } = *ctx;
+    let ScheduleCtx { fs, headers, strides, contract: c, limits, pointers, .. } = *ctx;
     let sample = match aligned.each_ref().map(|x| x.cut.as_ref()) {
         [Some(a), Some(b)] => {
             let cut_both = e.s.and2(a.path, b.path);
@@ -517,7 +506,7 @@ fn induct_aligned<'a>(
         // Distinct entry images may instead be preserved in full.
         [a.memory, b.memory]
     };
-    let mut facts = candidates(&mut e.s, &seeds, &sample, ctx);
+    let (mut facts, can_sample) = candidates(&mut e.s, &seeds, &sample, ctx);
     // Prove every candidate predicate on all aligned entry-cut executions first.
     let mut base_proved = false;
     for _ in 0..64 {
@@ -609,7 +598,7 @@ fn induct_aligned<'a>(
                 // Check `e.s.over_limit()` too: `ram.rs` reports term-store overflow
                 // as "segment work budget" or "term or host snapshot budget".
                 Err(why) if uncoupled && !e.s.over_limit() && !is_solver_limit(&why) => {
-                    return Err(AlignFailure::phased_eligible(why));
+                    return Err(AlignFailure { reason: why, retry: Retry::Phased });
                 }
                 Err(why) => return Err(AlignFailure::from_reason(why)),
             };
@@ -706,7 +695,10 @@ fn induct_aligned<'a>(
                 };
                 return Ok(proof);
             }
-            return Err(AlignFailure::from_reason("paired cut, memory or exit relation not inductive".into()));
+            return Err(AlignFailure {
+                reason: "paired cut, memory or exit relation not inductive".into(),
+                retry: if can_sample { Retry::Sampled } else { Retry::None },
+            });
         };
         if !refine(&e.s, &mut facts, fail_terms, &model) {
             return Err(AlignFailure::from_reason("induction refinement stalled".into()));
@@ -741,21 +733,26 @@ pub(crate) fn induct_phased(
             budget.max_gates /= 2;
             if budget.max_ticks == 0 || budget.max_gates == 0 { continue; }
         }
-        let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits: budget, pointers };
-        match induct_schedule(&ctx) {
+        let mut ctx = ScheduleCtx { fs, headers, strides, contract: c, limits: budget, pointers, sampled: false };
+        let mut result = attempt(&mut ctx);
+        if result.as_ref().is_err_and(|err| err.retry == Retry::Sampled)
+            && ctx.limits.max_ticks > 0 && ctx.limits.max_gates > 0
+        {
+            ctx.sampled = true;
+            result = attempt(&mut ctx);
+        }
+        match result {
             Ok(verdict) => return Ok(verdict),
-            Err(ScheduleFailure { reason, used_ticks, used_gates, allow_phased }) => {
-                budget.max_ticks = budget.max_ticks.saturating_sub(used_ticks);
-                budget.max_gates = budget.max_gates.saturating_sub(used_gates);
+            Err(AlignFailure { reason, retry }) => {
                 let solver_limit = is_solver_limit(&reason);
-                if pointers.is_some() && !solver_limit && budget.max_ticks > 0 && budget.max_gates > 0
-                    && let Some(v @ Verdict::Divergent(_)) = short_replay(&ctx, &mut budget)
+                if pointers.is_some() && !solver_limit && ctx.limits.max_ticks > 0 && ctx.limits.max_gates > 0
+                    && let Some(v @ Verdict::Divergent(_)) = short_replay(&mut ctx)
                 {
                     return Ok(v);
                 }
-                remaining.max_ticks -= ctx.limits.max_ticks - budget.max_ticks;
-                remaining.max_gates -= ctx.limits.max_gates - budget.max_gates;
-                if strides == [1, 1] && hard_induction_error(&reason) && !allow_phased {
+                remaining.max_ticks -= budget.max_ticks - ctx.limits.max_ticks;
+                remaining.max_gates -= budget.max_gates - ctx.limits.max_gates;
+                if strides == [1, 1] && hard_induction_error(&reason) && retry != Retry::Phased {
                     return Err(reason);
                 }
                 // A local limit on a speculative schedule says nothing about

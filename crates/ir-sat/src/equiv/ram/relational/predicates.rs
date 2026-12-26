@@ -235,7 +235,11 @@ fn collect_slots(states: &[State; 2]) -> Vec<(Slot, Term)> {
     out
 }
 
-pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx: &ScheduleCtx<'_>) -> Vec<Pred> {
+/// Return the current pass's candidates and whether a further pass can
+/// strengthen them. No sample-derived predicate enters the core proof.
+pub(super) fn candidates(
+    s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx: &ScheduleCtx<'_>,
+) -> (Vec<Pred>, bool) {
     let pointers = ctx.pointers;
     let mut slots = collect_slots(seeds);
     let mut groups = HashMap::<Term, Vec<Slot>>::new();
@@ -262,14 +266,14 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx:
         push(Pred::Const(slot, base));
         group.push(slot);
     }
-    if ctx.strides == [1, 1] { return out; }
+    if ctx.strides == [1, 1] { return (out, false); }
     if let Some(Pair { scalar, unrolled }) = pointers {
         push(Pred::Eq(Slot::Value(scalar.side, scalar.cur), Slot::Value(unrolled.side, unrolled.cur)));
         // A loop-local endpoint gives no entry distance. Keep the cheap
         // cursor hypothesis without sampling unrelated entry expressions.
         let (Some((end, cur)), Some((other_end, _))) = (scalar.terms(s, seeds), unrolled.terms(s, seeds))
-            else { return out };
-        if s.width(end) != s.width(other_end) { return out; }
+            else { return (out, false) };
+        if s.width(end) != s.width(other_end) { return (out, false); }
         let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
         let phase = s.extract(initial, 0, 0);
         push(Pred::DiffPhase(scalar, unrolled, phase));
@@ -278,7 +282,11 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx:
         }
         push(Pred::DiffGeTwo(unrolled));
         for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
-
+    }
+    // A one-bit result can depend on arbitrarily wide operands. Defer
+    // *all* sampled guesses, including generic parity and offset guesses.
+    if !ctx.sampled { return (out, true); }
+    if let Some(Pair { scalar, unrolled }) = pointers {
         // Cursor identity says nothing about accumulator identity. Sample
         // carried equalities alongside the distances, prioritizing header
         // phis over registers. Never reintroduce entry-only SSA guards.
@@ -345,7 +353,7 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx:
             }
         }
     }
-    out
+    (out, false)
 }
 
 fn parity_terms(s: &Terms, state: &State) -> Vec<(Slot, Term, u32)> {

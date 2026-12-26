@@ -64,6 +64,7 @@ pub(super) struct ScheduleCtx<'a> {
     pub(super) contract: &'a Contract<'a>,
     pub(super) limits: RamLimits,
     pub(super) pointers: Option<Pair>,
+    pub(super) sampled: bool,
 }
 
 impl<'a> ScheduleCtx<'a> {

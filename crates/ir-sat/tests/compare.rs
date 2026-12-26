@@ -913,6 +913,55 @@ fn pointer_end_sparse_image_does_not_exclude_ram_gaps() -> Result<(), String> {
 }
 
 #[test]
+fn sampled_one_bit_register_cannot_starve_pointer_distances() -> Result<(), String> {
+    // At x=y=0 the unobserved register agrees in the entry sample.
+    // Proving that false equality would blast a 512-bit comparison;
+    // neither the sum nor the pointer proof depends on it.
+    let scalar = parse("fn @scalar(%p:bv3, %n:bv3, %k:bv3, %x:bv512, %y:bv512) -> bv3 {
+        entry:
+          write_reg[7, bv1] 0:bv1
+          %end:bv3 = add %p, %n
+          %empty:bv1 = eq %n, 0:bv3
+          br_if %empty, exit(0:bv3), head(%p, 0:bv3)
+        head(%cur:bv3, %acc:bv3):
+          %sum:bv3 = add %acc, %k
+          %next:bv3 = add %cur, 1:bv3
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %sum), exit(%sum)
+        exit(%result:bv3): ret %result
+    }")?;
+    let pair = parse("fn @pair(%p:bv3, %n:bv3, %k:bv3, %x:bv512, %y:bv512) -> bv3 {
+        entry:
+          %lt:bv1 = ult %x, %y
+          write_reg[7, bv1] %lt
+          %prefix:bv3 = and %n, 6:bv3
+          %end:bv3 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv3
+          br_if %small, check(0:bv3), head(0:bv3, %p)
+        head(%acc:bv3, %cur:bv3):
+          %both:bv3 = add %k, %k
+          %sum:bv3 = add %acc, %both
+          %next:bv3 = add %cur, 2:bv3
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%sum, %next), check(%sum)
+        check(%partial:bv3):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv3 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }")?;
+    let limits = RamLimits { max_blocks: 4, max_gates: 128, ..RamLimits::default() };
+    for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+        let v = compare(left, right, &Contract::default(), limits);
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+            "strides={expected:?}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn speculative_pointer_limit_preserves_lockstep_budget() -> Result<(), String> {
     // The cursors advance at different rates but never reach !next. Both
     // accumulators apply the same f once per iteration. A 2:1 hint compares
@@ -1501,7 +1550,7 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
     // a single distinct `Parity` or `GeTwo` predicate on its own register.
     // On a divergent pair guarded by `r_j == 1` (unreachable if false `GeTwo`
     // survives iteration 64), base Houdini must fail closed rather than fall through.
-    let build = |right_side: bool| -> Result<ir_core::ast::Function, String> {
+    let build = |right_side: bool, bug_from: Option<u32>| -> Result<ir_core::ast::Function, String> {
         let mut src = String::from("fn @sel_loop(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
         let base_off = if right_side { 200u32 } else { 0u32 };
         let sel_off = if right_side { 48u32 } else { 0u32 };
@@ -1517,7 +1566,7 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
             writeln!(src, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
             writeln!(src, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
             writeln!(src, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
-            if right_side {
+            if bug_from.is_some() {
                 writeln!(src, "  %is1_{j}:bv1 = eq %vr{j}, 1:bv32").expect("fmt");
                 any_one = Some(match any_one {
                     None => format!("%is1_{j}"),
@@ -1530,7 +1579,6 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
         }
         src.push_str("  jump header(%n)\n");
         if right_side {
-            let flag = any_one.expect("flag");
             src.push_str("header(%rem:bv32):\n");
             src.push_str("  %two:bv1 = ule 2:bv32, %rem\n");
             src.push_str("  br_if %two, body, check_odd\n");
@@ -1539,10 +1587,15 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
             src.push_str("  jump header(%r2)\n");
             src.push_str("check_odd:\n");
             src.push_str("  %odd:bv1 = eq %rem, 1:bv32\n");
-            src.push_str("  br_if %odd, exit, exit\n");
-            src.push_str("exit:\n");
-            writeln!(src, "  %out:bv32 = select {flag}, 99:bv32, 0:bv32").expect("fmt");
-            src.push_str("  ret %out\n}\n");
+            if let Some(min_len) = bug_from {
+                let flag = any_one.expect("selector predicate");
+                src.push_str("  br_if %odd, exit, exit\nexit:\n");
+                writeln!(src, "  %long:bv1 = ule {min_len}:bv32, %n").expect("fmt");
+                writeln!(src, "  %bug:bv1 = and %long, {flag}").expect("fmt");
+                src.push_str("  %out:bv32 = select %bug, 99:bv32, 0:bv32\n  ret %out\n}\n");
+            } else {
+                src.push_str("  br_if %odd, tail, exit\ntail: ret 0:bv32\nexit: ret 0:bv32\n}\n");
+            }
         } else {
             src.push_str("header(%rem:bv32):\n");
             src.push_str("  %done:bv1 = eq %rem, 0:bv32\n");
@@ -1555,51 +1608,23 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
         }
         parse(&src)
     };
-    let left = build(false)?;
-    let right = build(true)?;
-    // Use a tight block limit so a sound refusal surfaces as Divergent or Unknown,
-    // never Equivalent (even if base Houdini exhausts its 64-iteration cap).
-    let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+    let left = build(false, None)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    let check = |right: &ir_core::ast::Function| compare(&left, right, &Contract::default(), limits);
+    let v = check(&build(true, Some(0))?);
     assert!(!matches!(v, Verdict::Equivalent(_)), "unsound base Houdini fallthrough: {v:?}");
-    // Also test a pair where the divergence only triggers after >max_blocks so
-    // base Houdini exhaustion directly surfaces as Unknown with exhaustion reason.
-    let left_eq = build(false)?;
-    let right_eq = parse(&{
-        let mut s = String::from("fn @sel_loop_r(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
-        for j in 0..24u32 {
-            let reg = 10 + j;
-            let odd_val = 3 + 4 * j + 200;
-            let even_val = 2 + 4 * j + 200;
-            let p_sel = 49 + j;
-            let g_sel = 73 + j;
-            writeln!(s, "  %cp{j}:bv1 = eq %sel, {p_sel}:bv32").expect("fmt");
-            writeln!(s, "  %vp{j}:bv32 = select %cp{j}, {even_val}:bv32, {odd_val}:bv32").expect("fmt");
-            writeln!(s, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
-            writeln!(s, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
-            writeln!(s, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
-        }
-        s.push_str(
-            "  jump header(%n)\n\
-             header(%rem:bv32):\n\
-               %two:bv1 = ule 2:bv32, %rem\n\
-               br_if %two, body, check_odd\n\
-             body:\n\
-               %r2:bv32 = sub %rem, 2:bv32\n\
-               jump header(%r2)\n\
-             check_odd:\n\
-               %odd:bv1 = eq %rem, 1:bv32\n\
-               br_if %odd, tail, exit\n\
-             tail:\n\
-               ret 0:bv32\n\
-             exit:\n\
-               ret 0:bv32\n}\n",
-        );
-        s
-    })?;
-    let v_eq = compare(&left_eq, &right_eq, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+
+    // Identical outputs need only the exact 2:1 counter relation. False
+    // sampled facts about unrelated selectors must not exhaust this proof.
+    let v = check(&build(true, None)?);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // A real difference beyond the unroll bound defeats the core relation.
+    // The stronger pass must fail closed if base refinement cannot finish.
+    let v = check(&build(true, Some(8))?);
     assert!(
-        matches!(v_eq, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("entry candidate refinement budget exhausted")),
-        "expected honest exhaustion Unknown, got {v_eq:?}"
+        matches!(v, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("entry candidate refinement budget exhausted")),
+        "expected honest exhaustion Unknown, got {v:?}"
     );
     Ok(())
 }
