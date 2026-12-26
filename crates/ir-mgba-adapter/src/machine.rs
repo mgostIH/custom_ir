@@ -613,6 +613,12 @@ impl MgbaMachine {
         self.core.get_keys() & 0x3ff
     }
 
+    /// Serialize the current emulator state in mGBA's named savestate format,
+    /// capped at [`MAX_GBA_STATE_BYTES`].
+    pub fn save_state_bytes(&mut self) -> Result<Vec<u8>, RuntimeError> {
+        self.core.save_state_named(MAX_GBA_STATE_BYTES)
+    }
+
     fn read_checked(&self, addr: u64, len: u64) -> Result<Vec<u8>, AddrSpan> {
         let span = AddrSpan::new(addr, len).map_err(|_| AddrSpan { start: addr, len })?;
         if gba_region_for(self.rom_size, addr, len).is_err() {

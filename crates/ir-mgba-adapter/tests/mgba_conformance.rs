@@ -464,6 +464,18 @@ fn save_file_is_strictly_read_only_missing_refused_and_checkpoints_restore_saved
     fs::write(&save_path, &orig_save).expect("write initial sav");
     let orig_sha1 = ir_protocol::image_sha1(&orig_save);
 
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    {
+        let mut cfg = MgbaConfig::new(rom_path.clone());
+        cfg.save_path = Some(save_path);
+        let err = MgbaMachine::open(&cfg)
+            .err()
+            .expect("unsupported platform must refuse save_path");
+        assert!(err.to_string().contains("unsupported platform"), "unexpected error: {err}");
+        return;
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
         let mut cfg = MgbaConfig::new(rom_path.clone());
         cfg.save_path = Some(save_path.clone());
@@ -481,10 +493,11 @@ fn save_file_is_strictly_read_only_missing_refused_and_checkpoints_restore_saved
         let after_restore = machine.snapshot(&q).expect("snapshot after restore");
         assert_eq!(after_restore.regs[&RegId(2)].low_u64(), 0x11, "checkpoint restore must revert savedata");
         machine.release_checkpoint(cp0).expect("release cp");
-    }
+        drop(machine);
 
-    let disk_after = fs::read(&save_path).expect("re-read sav");
-    assert_eq!(ir_protocol::image_sha1(&disk_after), orig_sha1, ".sav on disk must stay bit-identical");
+        let disk_after = fs::read(&save_path).expect("re-read sav");
+        assert_eq!(ir_protocol::image_sha1(&disk_after), orig_sha1, ".sav on disk must stay bit-identical");
+    }
 }
 
 #[test]
@@ -1250,7 +1263,106 @@ fn mgba_adapter_cli_keys_file_replay_and_rejections() {
         );
         assert_eq!(state_big.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&state_big.stderr).contains("limit"));
+
+        let bad_state = dir.join("malformed.ss1");
+        fs::write(&bad_state, b"not-a-mgba-savestate").expect("write malformed state");
+        let state_bad = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&bad_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_bad.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&state_bad.stderr).contains("mCoreLoadStateNamed"),
+            "expected mCoreLoadStateNamed failure: {}",
+            String::from_utf8_lossy(&state_bad.stderr)
+        );
     }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+#[test]
+fn savestate_file_round_trip_restores_state_in_fresh_machine_and_cli() {
+    if !is_available() {
+        assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba for mgba_conformance");
+        return;
+    }
+    let (rom_path, rom_bytes) = write_temp_rom("state_rt");
+    let dir = rom_path.parent().unwrap().to_path_buf();
+    let _guard = TempDirGuard(dir.clone());
+    let state_path = dir.join("saved.ss1");
+
+    let q = StateQuery {
+        regs: vec![RegId(0), RegId(4), RegId(15)],
+        mem_spans: vec![MemSpanQuery::Absolute(AddrSpan::new(u64::from(GBA_IWRAM_BASE), 16).unwrap())],
+    };
+
+    let (expected_frame, expected_snap) = {
+        let mut src = MgbaMachine::open(&MgbaConfig::new(rom_path.clone())).expect("open src");
+        src.run_frames(3, &[]);
+        src.apply(&StateDelta {
+            regs: BTreeMap::from([(RegId(4), Bits::from_u64(Width::B32, 0xcafe_babe))]),
+            mem: vec![(u64::from(GBA_IWRAM_BASE), 0x1122_3344u32.to_le_bytes().to_vec())],
+            inputs: BTreeMap::new(),
+        })
+        .expect("seed state");
+        let snap = src.snapshot(&q).expect("src snapshot");
+        let frame = src.frame_counter();
+        let bytes = src.save_state_bytes().expect("save named state");
+        assert!(!bytes.is_empty());
+        fs::write(&state_path, &bytes).expect("write saved.ss1");
+        // Mutate and advance source after saving to ensure fresh load truly restores snapshot.
+        src.apply(&StateDelta {
+            regs: BTreeMap::from([(RegId(4), Bits::from_u64(Width::B32, 0))]),
+            mem: vec![(u64::from(GBA_IWRAM_BASE), 0u32.to_le_bytes().to_vec())],
+            inputs: BTreeMap::new(),
+        })
+        .expect("clobber src");
+        src.run_frames(2, &[]);
+        assert_ne!(src.frame_counter(), frame);
+        (frame, snap)
+    };
+
+    // 1. Fresh in-process `MgbaMachine::open` with `state_path`.
+    let mut cfg = MgbaConfig::new(rom_path.clone());
+    cfg.state_path = Some(state_path.clone());
+    let mut restored = MgbaMachine::open(&cfg).expect("open from saved.ss1");
+    assert_eq!(restored.frame_counter(), expected_frame, "frame counter must restore from savestate");
+    let restored_snap = restored.snapshot(&q).expect("restored snapshot");
+    assert_eq!(restored_snap.regs, expected_snap.regs);
+    assert_eq!(restored_snap.mem, expected_snap.mem);
+
+    // 2. Fresh out-of-process `ir-mgba-adapter --state` over IRPB v8.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+        .arg("--rom")
+        .arg(&rom_path)
+        .arg("--state")
+        .arg(&state_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ir-mgba-adapter --state");
+    let contract = ImageContract {
+        target: ir_protocol::MachineTarget::GBA,
+        sha1: ImageDigest(ir_protocol::image_sha1(&rom_bytes)),
+        placement: Placement {
+            static_base: u64::from(GBA_ROM_BASE),
+            runtime_base: u64::from(GBA_ROM_BASE),
+            mapping_spans: vec![AddrSpan::new(u64::from(GBA_ROM_BASE), rom_bytes.len() as u64).unwrap()],
+        },
+    };
+    let mut client = TransportMachine::connect(
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+        &contract,
+    )
+    .expect("connect restored adapter");
+    let cli_snap = client.snapshot(&q).expect("cli restored snapshot");
+    assert_eq!(cli_snap.regs, expected_snap.regs);
+    assert_eq!(cli_snap.mem, expected_snap.mem);
+    drop(client);
+    let status = child.wait().expect("wait adapter");
+    assert!(status.success(), "adapter exited {status}");
 }
 
 #[cfg(unix)]

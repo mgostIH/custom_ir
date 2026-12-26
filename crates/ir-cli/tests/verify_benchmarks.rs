@@ -431,6 +431,7 @@ fn existing_benchmarks_csys_callback_auth_and_x64_avx2_fma_eval() {
     let csys_bytes = fs::read(&csys_elf).expect("read c_sys_medium.elf");
     let cmp_asc_pc = elf_sym_addr(&csys_bytes, "cmp_u32_asc");
     let cmp_asc_row = row_at(&csys_idx, cmp_asc_pc).expect("cmp_u32_asc present");
+    assert!(cmp_asc_row.failure().is_none(), "cmp_u32_asc analysis failure: {:?}", cmp_asc_row.failure());
     assert!(
         callback_notes(cmp_asc_row).is_empty(),
         "lazy PLT without DF_BIND_NOW must not emit authenticated import-callback note: {:?}",

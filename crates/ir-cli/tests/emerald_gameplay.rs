@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
 //! Real headless multi-frame Pokémon Emerald gameplay replay suite.
 //! Gated on `POKEEMERALD_DIR` (strictly required when `CUSTOM_IR_REQUIRE_LIVE=1`).
 //! Zero guest source files are read; symbols are discovered from `pokeemerald.elf` only.
@@ -368,6 +368,21 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     );
     assert!(err_both["output"].as_str().expect("err").contains("not both"), "{err_both}");
 
+    for empty_keys in ["", "   "] {
+        let err_empty = mcp.tool(
+            "runtime_session_start",
+            json!({
+                "backend": "gba",
+                "keys": empty_keys
+            }),
+            true,
+        );
+        assert!(
+            err_empty["output"].as_str().expect("err").contains("non-empty"),
+            "{err_empty}"
+        );
+    }
+
     let err_state = mcp.tool(
         "runtime_session_start",
         json!({
@@ -586,16 +601,23 @@ fn emerald_keys_file_and_state_negative_controls_fail_closed() {
         assert!(stderr.contains(needle), "{label}: expected {needle:?} in stderr: {stderr}");
     }
 
-    // `--keys-file` must be rejected cleanly on Linux ELF backend.
-    let linux_out = Command::new(CLI)
-        .args([
-            "runtime", "probe",
-            "--elf", dummy_elf.to_str().expect("utf8"),
-            "--keys-file", valid.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("linux keys-file rejection");
-    assert!(!linux_out.status.success(), "linux --keys-file must fail closed");
-    let linux_err = String::from_utf8_lossy(&linux_out.stderr);
-    assert!(linux_err.contains("GBA"), "unexpected linux rejection: {linux_err}");
+    // GBA-only flags must all be rejected cleanly on Linux ELF backend.
+    for (flag, val) in [
+        ("--save", valid.to_str().expect("utf8")),
+        ("--state", valid.to_str().expect("utf8")),
+        ("--keys", "0:A"),
+        ("--keys-file", valid.to_str().expect("utf8")),
+    ] {
+        let linux_out = Command::new(CLI)
+            .args([
+                "runtime", "probe",
+                "--elf", dummy_elf.to_str().expect("utf8"),
+                flag, val,
+            ])
+            .output()
+            .expect("linux gba-only flag rejection");
+        assert!(!linux_out.status.success(), "linux {flag} must fail closed");
+        let linux_err = String::from_utf8_lossy(&linux_out.stderr);
+        assert!(linux_err.contains("GBA"), "unexpected linux rejection for {flag}: {linux_err}");
+    }
 }

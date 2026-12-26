@@ -101,6 +101,12 @@ unsafe extern "C" {
     fn mgba_shim_frame_counter(shim: *const MgbaShim) -> u32;
     fn mgba_shim_state_size(shim: *const MgbaShim) -> usize;
     fn mgba_shim_save_state(shim: *mut MgbaShim, out: *mut std::ffi::c_void, len: usize) -> c_int;
+    fn mgba_shim_save_state_named(
+        shim: *mut MgbaShim,
+        out: *mut *mut u8,
+        out_len: *mut usize,
+        max_bytes: usize,
+    ) -> c_int;
     fn mgba_shim_load_state(shim: *mut MgbaShim, data: *const std::ffi::c_void, len: usize) -> c_int;
     fn mgba_shim_savedata_clone(shim: *mut MgbaShim, out: *mut *mut u8, out_len: *mut usize) -> c_int;
     fn mgba_shim_free_savedata(ptr: *mut u8);
@@ -328,6 +334,28 @@ impl MgbaCore {
         if rc == 0 { Ok((buf, size)) } else { Err(RuntimeError::RemoteIo) }
     }
 
+    pub fn save_state_named(&mut self, max_bytes: usize) -> Result<Vec<u8>, RuntimeError> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: `self.ptr` is uniquely borrowed, `ptr`/`len` are valid for writes,
+        // and any returned buffer was allocated with `malloc` (freed via `mgba_shim_free_savedata`).
+        let rc = unsafe {
+            mgba_shim_save_state_named(self.ptr.as_ptr(), &mut ptr, &mut len, max_bytes)
+        };
+        if rc != 0 || ptr.is_null() || len == 0 {
+            if !ptr.is_null() {
+                // SAFETY: `ptr` was allocated by `malloc` in `mgba_shim_save_state_named`.
+                unsafe { mgba_shim_free_savedata(ptr) };
+            }
+            return Err(RuntimeError::RemoteIo);
+        }
+        // SAFETY: `mgba_shim_save_state_named` returned `len` initialized bytes owned by us.
+        let copy = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        // SAFETY: `ptr` was allocated by `malloc` and is not used afterwards.
+        unsafe { mgba_shim_free_savedata(ptr) };
+        Ok(copy)
+    }
+
     pub fn load_state_aligned(&mut self, data: &[u64], size: usize) -> Result<(), RuntimeError> {
         if data.len().saturating_mul(size_of::<u64>()) < size {
             return Err(RuntimeError::RemoteIo);
@@ -431,6 +459,7 @@ impl MgbaCore {
     #[allow(dead_code)]
     pub fn state_size(&self) -> usize { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
+    pub fn save_state_named(&mut self, _max_bytes: usize) -> Result<Vec<u8>, RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn load_state_aligned(&mut self, _data: &[u64], _size: usize) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn rom_mutated_flags(&self) -> i32 { 0 }
     #[allow(dead_code)]

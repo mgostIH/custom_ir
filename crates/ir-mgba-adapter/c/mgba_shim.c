@@ -867,6 +867,43 @@ int mgba_shim_save_state(MgbaShim* shim, void* out, size_t len) {
 	return shim->core->saveState(shim->core, out) ? 0 : -1;
 }
 
+int mgba_shim_save_state_named(MgbaShim* shim, uint8_t** out, size_t* out_len, size_t max_bytes) {
+	if (!shim || !shim->core || !out || !out_len || max_bytes == 0) {
+		return -1;
+	}
+	*out = NULL;
+	*out_len = 0;
+	struct VFile* vf = VFileMemChunk(NULL, 0);
+	if (!vf) {
+		return -1;
+	}
+	bool ok = mCoreSaveStateNamed(shim->core, vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
+	if (!ok) {
+		vf->close(vf);
+		return -1;
+	}
+	ssize_t sz = vf->size(vf);
+	if (sz <= 0 || (size_t) sz > max_bytes) {
+		vf->close(vf);
+		return -1;
+	}
+	uint8_t* buf = malloc((size_t) sz);
+	if (!buf) {
+		vf->close(vf);
+		return -1;
+	}
+	vf->seek(vf, 0, SEEK_SET);
+	ssize_t got = vf->read(vf, buf, (size_t) sz);
+	vf->close(vf);
+	if (got != sz) {
+		free(buf);
+		return -1;
+	}
+	*out = buf;
+	*out_len = (size_t) sz;
+	return 0;
+}
+
 int mgba_shim_load_state(MgbaShim* shim, const void* data, size_t len) {
 	if (!data || len < shim->core->stateSize(shim->core)) {
 		return -1;

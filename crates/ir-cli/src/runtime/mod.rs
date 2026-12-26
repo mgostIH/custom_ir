@@ -752,8 +752,8 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             };
         }
     }
-    if keys_spec.is_some() || keys_file.is_some() {
-        return Err("--keys and --keys-file apply only to GBA runtime targets (--rom or --real)".into());
+    if keys_spec.is_some() || keys_file.is_some() || save_path.is_some() || state_path.is_some() {
+        return Err("--save, --state, --keys, and --keys-file apply only to GBA runtime targets (--rom or --real)".into());
     }
     let path = Path::new(path.as_deref().ok_or("select a live target with --elf FILE, --rom FILE, --real DIR or --gdb HOST:PORT and an image")?);
     if command == "diverge" && second_args.is_none() { return Err("Linux diverge requires --run-a ARGS... --run-b ARGS... after all options".into()); }

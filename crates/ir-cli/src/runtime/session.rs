@@ -561,8 +561,10 @@ impl SessionManager {
                 validate_opt_str(request.save_path.as_deref(), "save_path")?;
                 validate_opt_str(request.state_path.as_deref(), "state_path")?;
                 validate_opt_str(request.keys_file.as_deref(), "keys_file")?;
-                if request.keys.as_deref().is_some_and(|s| s.contains('\0')) {
-                    return Err("keys must contain no NUL bytes".into());
+                if let Some(keys) = request.keys.as_deref()
+                    && (keys.trim().is_empty() || keys.contains('\0'))
+                {
+                    return Err("keys must be non-empty and contain no NUL bytes".into());
                 }
                 // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
                 // save_path, state_path, and keys_file (matching `ir-mgba-adapter` for MCP safety).
