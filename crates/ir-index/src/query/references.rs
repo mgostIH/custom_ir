@@ -274,42 +274,26 @@ pub struct LiteralJoinIndex {
 }
 
 impl LiteralJoinIndex {
-    fn material_range(&self, lit_start: u64, lit_end: u64) -> (usize, usize, u128, u128) {
-        let start = u128::from(lit_start);
-        let end = u128::from(lit_end).max(start + 1);
-        let floor = lit_start.saturating_sub(self.max_span_back);
+    /// The end of an object (or a one-byte point at u64::MAX) need not fit in u64.
+    pub(super) fn material_overlaps(&self, start: u64, end: u128) -> impl Iterator<Item = &ReferencePoint> {
+        let floor = start.saturating_sub(self.max_span_back);
         let lo = self.references.partition_point(|r| r.address < floor);
-        let hi = self.references.partition_point(|r| u128::from(r.address) < end);
-        (lo, hi, start, end)
+        self.references[lo..].iter().take_while(move |r| u128::from(r.address) < end)
+            .filter(move |r| r.address >= start || start - r.address < material_width(r))
     }
 
     /// Check whether any material (direct, singleton, operand, or corroborated call-arg)
     /// reference overlaps `[lit_start, lit_end)` without cloning witness rows.
     pub fn has_material_reference(&self, lit_start: u64, lit_end: u64) -> bool {
-        let (lo, hi, start, end) = self.material_range(lit_start, lit_end);
-        self.references[lo..hi].iter().any(|point| {
-            let p_start = u128::from(point.address);
-            let p_end = u128::from(point.end).max(p_start + 1);
-            p_start < end && start < p_end
-        })
+        self.material_overlaps(lit_start, u128::from(lit_end).max(u128::from(lit_start) + 1)).next().is_some()
     }
 
     /// Collect up to `cap` material references overlapping `[lit_start, lit_end)`, returning
     /// `(witnesses, total_count)`. Only clones retained rows.
     pub fn material_references(&self, lit_start: u64, lit_end: u64, cap: usize) -> (Vec<ReferencePoint>, usize) {
-        let (lo, hi, start, end) = self.material_range(lit_start, lit_end);
-        let mut total = 0usize;
-        let mut kept = Vec::new();
-        for point in &self.references[lo..hi] {
-            let p_start = u128::from(point.address);
-            let p_end = u128::from(point.end).max(p_start + 1);
-            if p_start < end && start < p_end {
-                total += 1;
-                if kept.len() < cap {
-                    kept.push(point.clone());
-                }
-            }
-        }
+        let mut points = self.material_overlaps(lit_start, u128::from(lit_end).max(u128::from(lit_start) + 1));
+        let kept: Vec<_> = points.by_ref().take(cap).cloned().collect();
+        let total = kept.len() + points.count();
         (kept, total)
     }
 
@@ -323,10 +307,24 @@ impl LiteralJoinIndex {
         cap: usize,
         work_budget: &mut usize,
     ) -> (Vec<ReferencePoint>, usize, bool) {
-        let lit_end = lit_end.max(lit_start.saturating_add(1));
-        let span_len = lit_end.saturating_sub(lit_start).max(1);
         let mut total = 0usize;
         let mut kept = Vec::new();
+        let incomplete = self.visit_strided(lit_start, lit_end, work_budget, |point| {
+            total += 1;
+            if kept.len() < cap { kept.push(point.clone()); }
+        });
+        (kept, total, incomplete)
+    }
+
+    pub(super) fn strided_reads(&self) -> impl Iterator<Item = &ReferencePoint> {
+        self.strided.iter().filter(|(_, access)| !access.write).map(|(point, _)| point)
+    }
+
+    pub(super) fn visit_strided(
+        &self, lit_start: u64, lit_end: u64, work_budget: &mut usize, mut hit: impl FnMut(&ReferencePoint),
+    ) -> bool {
+        let lit_end = lit_end.max(lit_start.saturating_add(1));
+        let span_len = lit_end.saturating_sub(lit_start).max(1);
         let mut incomplete = false;
         for (point, access) in &self.strided {
             let Ok(form) = crate::globals::Form::validate(access) else { continue };
@@ -343,22 +341,29 @@ impl LiteralJoinIndex {
             }
             *work_budget -= cost;
             match form.strided_hits_range(access, lit_start, lit_end) {
-                Some(true) => {
-                    total += 1;
-                    if kept.len() < cap {
-                        kept.push(point.clone());
-                    }
-                }
+                Some(true) => hit(point),
                 Some(false) => {}
                 None => incomplete = true,
             }
         }
-        (kept, total, incomplete)
+        incomplete
     }
+}
+
+// `ReferencePoint::end` saturates for display. Keep the final byte of a
+// multi-byte access at the top of the address space in the interval join.
+fn material_width(point: &ReferencePoint) -> u64 {
+    u64::from(point.width.unwrap_or(8)).div_ceil(8).max(1)
 }
 
 impl Index {
     pub fn literal_join_index(&self) -> LiteralJoinIndex {
+        self.join_references(false, |_, _, _| "read")
+    }
+
+    /// Classify reads at the emitted address: the concrete cell for a
+    /// singleton, the zero-index coordinate for a non-singleton stride.
+    pub(super) fn join_references(&self, delegated: bool, read_kind: impl Fn(Pc, &crate::Access, u64) -> &'static str) -> LiteralJoinIndex {
         let mut references = Vec::new();
         let mut strided = Vec::new();
         let mut function_entries = BTreeSet::new();
@@ -369,7 +374,9 @@ impl Index {
             function_entries.insert(f.entry);
             if f.local().data_refs_truncated { truncated_functions += 1; }
             if f.local().call_args_truncated { call_args_truncated_functions += 1; }
-            for access in &f.local().accesses {
+            let local = f.local();
+            let projected = delegated.then_some(&local.delegated_accesses).into_iter().flatten().map(|d| &d.access);
+            for access in local.accesses.iter().chain(projected) {
                 if access.cell { continue; }
                 let Ok(form) = crate::globals::Form::validate(access) else { continue };
                 let addr = form.coordinate(access, access.offset);
@@ -399,7 +406,7 @@ impl Index {
                     },
                     owner: f.entry,
                     owner_name: f.name.clone(),
-                    kind: if access.write { "write" } else { "read" },
+                    kind: if access.write { "write" } else { read_kind(f.entry, access, concrete_addr) },
                     source: access.source,
                     block: None,
                     width: Some(access.width),
@@ -464,7 +471,7 @@ impl Index {
             }
         }
         references.sort_unstable_by_key(|r| (r.address, r.end, r.owner, r.source, r.kind));
-        let max_span_back = references.iter().map(|r| r.end.saturating_sub(r.address)).max().unwrap_or(1);
+        let max_span_back = references.iter().map(material_width).max().unwrap_or(1);
         let mut table_words = BTreeMap::<u64, Vec<(u64, u16, Pc)>>::new();
         for (table, slot_index, target) in self.slot_inventory() {
             if let Some(bytes) = step

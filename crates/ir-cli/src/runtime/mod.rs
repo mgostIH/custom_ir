@@ -63,6 +63,8 @@ pub(crate) struct StartRequest {
     #[serde(default)]
     pub boot_frames: Option<u32>,
     #[serde(default)]
+    pub rtc_epoch: Option<i64>,
+    #[serde(default)]
     pub state_path: Option<String>,
     #[serde(default)]
     pub save_path: Option<String>,
@@ -131,6 +133,17 @@ pub(crate) const MAX_CHASE_DEPTH: usize = 32;
 pub(crate) const MAX_ARGUMENTS: usize = 64;
 pub(crate) const MAX_ARGUMENT_BYTES: usize = 4096;
 pub(crate) const MAX_SPANS: usize = 64;
+
+// Match MgbaConfig: reserve enough of 2000..=2099 for every u32 frame.
+pub(crate) const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
+    946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
+
+fn validate_rtc_epoch(epoch: i64, name: &str) -> Result<i64, String> {
+    if !RTC_EPOCH_RANGE.contains(&epoch) {
+        return Err(format!("{name} must be in {RTC_EPOCH_RANGE:?}"));
+    }
+    Ok(epoch)
+}
 
 pub(super) const USAGE: &str = "\
 Plan probes offline, record a run, find the first observed difference, or check a return.
@@ -223,6 +236,9 @@ CAPTURE for diff-exec: run to the selected function, then compare live execution
 mGBA options:
   --save FILE loads a private save copy (up to 1 MiB); --state FILE restores emulator
     state after loading the save. --boot-frames N advances N frames first (default 0).
+  --rtc-epoch N sets UTC Unix seconds to N + frame_counter / 60 (integer division).
+    N: 946684800..=4030862011. Overrides saved clock settings; supply again with
+    --state. The default uses mGBA's normal clock.
   --keys SPEC schedules buttons by frame, e.g. 10:Start,20-24:A+B (inclusive).
     A bare MASK holds keys throughout. Use None, 0x0..0x3ff or names joined by +:
     A, B, Select, Start, Right, Left, Up, Down, R, L.
@@ -475,6 +491,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
     let mut save_path: Option<PathBuf> = None;
     let mut state_path: Option<PathBuf> = None;
     let mut boot_frames: u32 = 0;
+    let mut rtc_epoch = None;
     let mut keys_spec: Option<String> = None;
     let mut keys_file: Option<PathBuf> = None;
     let mut keys_a: Option<String> = None;
@@ -546,6 +563,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             "--save" => one(&mut save_path, value()?.into(), &flag)?,
             "--state" => one(&mut state_path, value()?.into(), &flag)?,
             "--boot-frames" => boot_frames = count(&value()?, &flag)?,
+            "--rtc-epoch" => one(&mut rtc_epoch, validate_rtc_epoch(count(&value()?, &flag)?, &flag)?, &flag)?,
             "--keys" => one(&mut keys_spec, value()?, &flag)?,
             "--keys-file" => one(&mut keys_file, value()?.into(), &flag)?,
             "--keys-a" if command == "diverge" => one(&mut keys_a, value()?, &flag)?,
@@ -584,6 +602,9 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
             "--chase-depth" if !observing => one(&mut diff_args.chase_depth, count(&value()?, &flag)?, &flag)?,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
+    }
+    if rtc_epoch.is_some() && (gdb_endpoint.is_some() || (rom_path.is_none() && real_dir.is_none())) {
+        return Err("--rtc-epoch applies only to local mGBA runtime targets (--rom or --real), not Linux or GDB".into());
     }
     if let Some(endpoint) = gdb_endpoint {
         #[cfg(not(unix))]
@@ -715,6 +736,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<std::proces
                 save: save_path,
                 state: state_path,
                 boot_frames,
+                rtc_epoch,
                 keys: keys_spec,
                 keys_file,
                 max_steps: gba_max_steps,

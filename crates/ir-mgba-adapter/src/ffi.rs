@@ -3,10 +3,9 @@
 //! behind the safe `MgbaCore` RAII wrapper.
 
 #[cfg(has_mgba)]
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 #[cfg(has_mgba)]
 use std::os::raw::{c_char, c_int};
-use std::path::Path;
 #[cfg(has_mgba)]
 use std::ptr::NonNull;
 
@@ -56,20 +55,21 @@ pub const fn is_available() -> bool {
     cfg!(has_mgba)
 }
 
+/// Whether the linked shim has a wide enough `time_t` for the pinned clock.
+pub fn supports_pinned_rtc() -> bool {
+    #[cfg(has_mgba)]
+    // SAFETY: the C query only compares compile-time type sizes.
+    unsafe { mgba_shim_supports_pinned_rtc() != 0 }
+    #[cfg(not(has_mgba))]
+    { false }
+}
+
 #[cfg(has_mgba)]
 enum MgbaShim {}
 
 #[cfg(has_mgba)]
 unsafe extern "C" {
-    fn mgba_shim_open(
-        rom_path: *const c_char,
-        save_path: *const c_char,
-        state_path: *const c_char,
-        skip_bios: c_int,
-        out: *mut *mut MgbaShim,
-        err: *mut c_char,
-        err_cap: usize,
-    ) -> c_int;
+    fn mgba_shim_supports_pinned_rtc() -> c_int;
     fn mgba_shim_open_buffer(
         rom_data: *const u8,
         rom_len: usize,
@@ -80,6 +80,7 @@ unsafe extern "C" {
         state_len: usize,
         has_state: c_int,
         skip_bios: c_int,
+        rtc_epoch: i64,
         out: *mut *mut MgbaShim,
         err: *mut c_char,
         err_cap: usize,
@@ -121,13 +122,6 @@ unsafe extern "C" {
 }
 
 #[cfg(has_mgba)]
-fn path_to_cstring(path: &Path) -> Result<CString, RuntimeError> {
-    use std::os::unix::ffi::OsStrExt;
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| RuntimeError::Trace(format!("path contains interior NUL: {}", path.display())))
-}
-
-#[cfg(has_mgba)]
 pub struct MgbaCore {
     ptr: NonNull<MgbaShim>,
 }
@@ -135,7 +129,7 @@ pub struct MgbaCore {
 #[cfg(has_mgba)]
 impl Drop for MgbaCore {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` was uniquely returned by `mgba_shim_open` and is
+        // SAFETY: `self.ptr` was uniquely returned by `mgba_shim_open_buffer` and is
         // never aliased or freed elsewhere.
         unsafe { mgba_shim_close(self.ptr.as_ptr()) };
     }
@@ -151,6 +145,7 @@ impl MgbaCore {
         save_data: Option<&[u8]>,
         state_data: Option<&[u8]>,
         skip_bios: bool,
+        rtc_epoch: Option<i64>,
     ) -> Result<Self, RuntimeError> {
         if rom_data.is_empty() {
             return Err(RuntimeError::Trace("ROM buffer is empty".into()));
@@ -179,6 +174,7 @@ impl MgbaCore {
                 state_len,
                 has_state,
                 c_int::from(skip_bios),
+                rtc_epoch.unwrap_or(0),
                 &mut raw,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -191,46 +187,6 @@ impl MgbaCore {
                 .into_owned();
             return Err(RuntimeError::Trace(if msg.is_empty() {
                 "mgba_shim_open_buffer failed".into()
-            } else {
-                msg
-            }));
-        }
-        let ptr = NonNull::new(raw).ok_or_else(|| RuntimeError::Trace("null mGBA handle".into()))?;
-        Ok(Self { ptr })
-    }
-
-    #[allow(dead_code)]
-    pub fn open(
-        rom_path: &Path,
-        save_path: Option<&Path>,
-        state_path: Option<&Path>,
-        skip_bios: bool,
-    ) -> Result<Self, RuntimeError> {
-        let rom_c = path_to_cstring(rom_path)?;
-        let save_c = save_path.map(path_to_cstring).transpose()?;
-        let state_c = state_path.map(path_to_cstring).transpose()?;
-        let mut raw: *mut MgbaShim = std::ptr::null_mut();
-        let mut err_buf = [0 as c_char; 512];
-        // SAFETY: all CString pointers stay alive for the call, `raw` and
-        // `err_buf` are valid writable buffers matching their declared sizes.
-        let rc = unsafe {
-            mgba_shim_open(
-                rom_c.as_ptr(),
-                save_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                state_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                c_int::from(skip_bios),
-                &mut raw,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-            )
-        };
-        if rc != 0 || raw.is_null() {
-            // SAFETY: `vsnprintf` always NUL-terminates `err_buf` when cap > 0.
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            return Err(RuntimeError::Trace(if msg.is_empty() {
-                "mgba_shim_open failed".into()
             } else {
                 msg
             }));
@@ -425,18 +381,7 @@ impl MgbaCore {
         _save_data: Option<&[u8]>,
         _state_data: Option<&[u8]>,
         _skip_bios: bool,
-    ) -> Result<Self, RuntimeError> {
-        Err(RuntimeError::Trace(
-            "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR). Point that variable at the mGBA CMake build directory and rebuild ir-mgba-adapter.".into(),
-        ))
-    }
-
-    #[allow(dead_code)]
-    pub fn open(
-        _rom_path: &Path,
-        _save_path: Option<&Path>,
-        _state_path: Option<&Path>,
-        _skip_bios: bool,
+        _rtc_epoch: Option<i64>,
     ) -> Result<Self, RuntimeError> {
         Err(RuntimeError::Trace(
             "ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR). Point that variable at the mGBA CMake build directory and rebuild ir-mgba-adapter.".into(),

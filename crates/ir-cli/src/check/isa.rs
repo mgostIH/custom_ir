@@ -170,10 +170,11 @@ fn write_text(out: &mut impl Write, r: &IsaSafetyReport) -> std::io::Result<()> 
         r.vacuous_guarded_sites
     )?;
     for s in &r.covered_sites {
-        write!(out, "  {} [{}]", s.pc, s.kind)?;
-        if let Some(req) = s.requirement {
-            write!(out, " requires {req}")?;
-        }
+        write!(
+            out,
+            "  {:#x} [{}] {} ({}) requires {}",
+            s.pc, s.kind, s.mnemonic, s.code, s.requirement
+        )?;
         if let Some(reachable) = s.reachable {
             write!(out, " reachable={reachable}")?;
         }

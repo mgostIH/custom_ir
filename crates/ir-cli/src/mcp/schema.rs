@@ -552,11 +552,30 @@ fn provenance() -> Value {
 }
 
 pub(super) fn annotate_symbol(name: &str) -> Value {
-    tool(name, "Update overlay fields for a function or hex global address. Supply a name, comment or function parameter metadata. Default provenance: agent.",
-        json!({"kind": {"type": "string", "enum": ["function", "global"]}, "target": string(),
-            "name": string(), "comment": string(), "param_names": {"type": "object", "additionalProperties": string()},
-            "param_types": {"type": "object", "additionalProperties": string()},
-            "provenance": provenance()}), &["kind", "target"])
+    let params = json!({"type":"object","minProperties":1,"additionalProperties":string()});
+    let hint = json!({"name":string(),"type_hint":string(),"enum_ref":string()});
+    let mut local = hint.clone();
+    local["comment"] = string();
+    local["body_id"] = json!({"type":"string","pattern":"^[0-9a-fA-F]+$"});
+    let coord = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+    local["anchor"] = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","entry_sp_offset","width_bits"],
+            "properties":{"kind":{"const":"frame"},"entry_sp_offset":{"type":"integer"},"scope_end_offset":{"type":"integer"},
+                "width_bits":{"type":"integer","minimum":8,"maximum":65528,"multipleOf":8}}},
+        {"type":"object","additionalProperties":false,"required":["kind","reg"],
+            "properties":{"kind":{"const":"abi-param"},"reg":string()}},
+        {"type":"object","additionalProperties":false,
+            "required":["kind","window_pc","window_ctx","local_site","phase","op_ordinal","width_bits"],
+            "properties":{"kind":{"const":"machine-origin"},"window_pc":{"type":"integer","minimum":0,"maximum":u64::MAX},
+                "window_ctx":coord,"local_site":coord,"phase":coord,"op_ordinal":coord,"width_bits":count(u16::MAX)}}
+    ]});
+    tool(name, "Set function parameters/locals/return_hint or global type_hint. Default provenance: agent.",
+        json!({"kind":{"type":"string","enum":["function","global"]},"target":string(),
+            "name":string(),"comment":string(),"param_names":params,"param_types":params,"type_hint":string(),
+            "return_hint":{"type":"object","minProperties":1,"properties":hint,"additionalProperties":false},
+            "locals":{"type":"array","minItems":1,"items":{"type":"object","properties":local,
+                "required":["anchor","name"],"additionalProperties":false}},
+            "provenance":provenance()}), &["kind", "target"])
 }
 
 pub(super) fn define_struct(name: &str) -> Value {
@@ -808,6 +827,13 @@ pub(super) fn patch_inspect(name: &str) -> Value {
         &["revision_id"])
 }
 
+pub(super) fn patch_impact(name: &str) -> Value {
+    tool(name, "Impact pages default to largest section. Join chunk strings via next_chunk_offset; parse page, follow next_member_offset then next_offset.",
+        json!({"revision_id": string(), "section": string(), "offset":{"type":"integer","minimum":0},
+            "limit":count(super::patch::MAX_IMPACT_ROWS), "member_offset":{"type":"integer","minimum":0},
+            "member_limit":count(super::patch::MAX_IMPACT_ROWS), "chunk_offset":{"type":"integer","minimum":0}}), &["revision_id"])
+}
+
 pub(super) fn patch_drop(name: &str) -> Value {
     tool(name, "Drop from memory by full revision ID; keep saved files.",
         json!({"revision_id": string()}),
@@ -816,14 +842,15 @@ pub(super) fn patch_drop(name: &str) -> Value {
 
 pub(super) fn runtime_session_start(name: &str) -> Value {
     let nonempty = || json!({"type": "string", "minLength": 1});
-    let mut def = tool(name, "Open one session (max 4). args: Linux only. max_steps, boot_frames, state_path, save_path, keys and keys_file: GBA only; omit max_events there. GDB needs loopback HOST:PORT.",
-        json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":108000},"state_path":nonempty(),"save_path":nonempty(),"keys":nonempty(),"keys_file":nonempty(),"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
+    let rtc = crate::runtime::RTC_EPOCH_RANGE;
+    let mut def = tool(name, "Max 4 sessions. Linux: args. GBA: max_steps, boot_frames, rtc_epoch (UTC s + frame/60), state_path, save_path, keys or keys_file; omit max_events. GDB: loopback HOST:PORT.",
+        json!({"backend":{"type":"string","enum":["linux","gba","gdb"]},"args":runtime_args(),"max_events":count(MAX_EVENTS),"max_steps":count(MAX_STEPS),"boot_frames":{"type":"integer","minimum":0,"maximum":108000},"rtc_epoch":{"type":"integer","minimum":rtc.start(),"maximum":rtc.end()},"state_path":nonempty(),"save_path":nonempty(),"keys":nonempty(),"keys_file":nonempty(),"timeout_ms":count(60000),"gdb_endpoint":string(),"runtime_base":string(),"allow_unverified":{"type":"boolean"},"revision_id":string()}),
         &[]);
     def["inputSchema"]["allOf"] = json!([
         {"not": {"required": ["keys", "keys_file"]}},
-        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}}},
-        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": 60000}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}}},
-        {"if": {"anyOf": [{"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, {"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}, "then": {"properties": {"timeout_ms": {"minimum": 100, "maximum": 60000}, "args": {"maxItems": 0}}, "not": {"anyOf": [{"required": ["max_steps"]}, {"required": ["boot_frames"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}, "required": ["gdb_endpoint"]}}
+        {"if": {"properties": {"backend": {"const": "linux"}}, "required": ["backend"]}, "then": {"properties": {"timeout_ms": {"maximum": MAX_TIMEOUT_MS}}, "not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}, {"required": ["rtc_epoch"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}}},
+        {"if": {"properties": {"backend": {"const": "gba"}}, "required": ["backend"]}, "then": {"not": {"anyOf": [{"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}}},
+        {"if": {"anyOf": [{"properties": {"backend": {"const": "gdb"}}, "required": ["backend"]}, {"required": ["gdb_endpoint"]}, {"required": ["runtime_base"]}, {"required": ["allow_unverified"]}, {"required": ["revision_id"]}]}, "then": {"properties": {"timeout_ms": {"minimum": 100}, "args": {"maxItems": 0}}, "not": {"anyOf": [{"required": ["max_steps"]}, {"required": ["boot_frames"]}, {"required": ["rtc_epoch"]}, {"required": ["state_path"]}, {"required": ["save_path"]}, {"required": ["keys"]}, {"required": ["keys_file"]}]}, "required": ["gdb_endpoint"]}}
     ]);
     def
 }

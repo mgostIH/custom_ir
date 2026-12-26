@@ -180,6 +180,55 @@ fn check_cone(edges: &Graph, changed: usize, marked: &Index, profile: &RunProfil
 }
 
 #[test]
+fn impact_closes_unpublished_replay_edges_before_live_callee_schemes() -> Result<(), String> {
+    // The archive saw 0 <-> 1. Only 0 -> 1 survives publication. 2 calls
+    // sibling 1, 3 consumes its proof without a call, and both have callers.
+    let edges = [vec![1], vec![0], vec![1], vec![], vec![3], vec![2], vec![7], vec![], vec![9], vec![]];
+    let (mut index, _) = run(&bodies(&edges, 0, None)?, 1, None)?;
+    index.functions[1].edit_call_facts().direct.clear();
+    index.functions[1].edit_joined().calls.clear();
+    index.functions[3].edit_local().delegated_accesses.push(crate::DelegatedAccess {
+        callee: address(1).into(), leaf: address(1).into(), tail: Vec::new(), block: 0, leaf_site: (0, 0),
+        leaf_source: None, leaf_field: None, access: crate::Access { base: 500, width: 8, address_bits: 32, ..Default::default() },
+    });
+    let check = |report: serde_json::Value, merged: bool| {
+        let groups = report["reuse_cone_sccs"].as_array().expect("cone");
+        let names = |group: &serde_json::Value| group.as_array().expect("members").iter()
+            .map(|f| f["name"].as_str().expect("function").to_owned()).collect::<Vec<_>>();
+        assert_eq!(groups.iter().flat_map(names).collect::<Vec<_>>(), ["n0", "n1", "n2", "n3", "n4", "n5"], "{report}");
+        assert_eq!(names(&groups[0]), if merged { vec!["n0", "n1", "n2"] } else { vec!["n0", "n1"] });
+        assert_eq!(report["transitive_callers"], serde_json::json!([]));
+        assert_eq!(report["evidence_dependents"], serde_json::json!([]));
+    };
+    let start = address(0).pc;
+    let scopes: Vec<_> = (0..N).map(|i| (address(i).into(), address(i).pc, address(i).pc + 4)).collect();
+    let impact = |index: &Index, edit, merged: bool| -> Result<serde_json::Value, String> {
+        let mut discover = |pc: Pc| {
+            let i = (0..N).find(|&i| pc == address(i).into()).expect("fixture entry");
+            // Only published direct transfers are visible. The 1 -> 0
+            // replay-only link must still come from the component ring.
+            let mut targets: Vec<_> = index.functions[i].global_callees().collect();
+            if merged && i == 0 { targets.push(address(2).into()); }
+            Ok(targets)
+        };
+        let report = index.patch_impact_with_probe(&[edit], &scopes, &[], Some(crate::ImpactProbe {
+            admission: Ok(()), loader_root: None, initial_bytes: Default::default(), discover: &mut discover,
+        }))?;
+        Ok(serde_json::to_value(report).expect("impact"))
+    };
+    for merged in [false, true] {
+        check(impact(&index, (start, start + 1, true), merged)?, merged);
+    }
+    // A site-less export loss starts the unwitnessed walk from scratch.
+    index.functions[0].edit_local().unknown_causes.read.insert(crate::UnknownCause::ExportTruncation);
+    let report = impact(&index, (900, 901, false), false)?;
+    assert_eq!(report["conservative_widening"][0]["reason"], "unknown_read");
+    assert_eq!(report["conservative_widening"][0]["functions"][0]["name"], "n0");
+    check(report, false);
+    Ok(())
+}
+
+#[test]
 fn seeded_dags_replay_exactly_outside_the_cone_and_match_cold_bytes() -> Result<(), String> {
     for seed in [2, 5] {
         let graph = graph(seed);

@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ir_image::{AdmittedImage, AdmissionPolicy, ImageRevision, ImageSource, PatchEdit, PatchSet, PlacementRequest, RevisionId};
+use ir_analysis::{Pc, discover::{self, DiagnosticKind}, extract::destination};
+use ir_core::ast::{Op, Term, TrapReason};
+use ir_image::{AdmittedImage, AdmissionPolicy, ImageBytes, ImageRevision, ImageSource, PatchEdit, PatchSet, PlacementRequest, RevisionId};
+use ir_index::{ImpactProbe, PatchImpact};
 use ir_workbench::workspace::patches::{
     self, PATCH_SET_VERSION, PatchEditFile, PatchSetFile, ReboundOverlay, decode_hex_bytes,
     export_patched_bytes, list_workspace_patches_tolerant, parse_hex_u64, read_patch_file,
@@ -22,6 +25,7 @@ pub(crate) const USAGE: &str = r#"Usage: custom-ir patch init (--file FILE [--na
        custom-ir patch list --workspace DIR [--format text|json]
        custom-ir patch show SET [--format text|json]
        custom-ir patch verify SET IMAGE [--format text|json]
+       custom-ir patch impact SET IMAGE --index FILE [--cache FILE] [--format text|json]
        custom-ir patch export SET IMAGE --out NEW_FILE
 
 Record fixed-length byte changes without editing the input binary.
@@ -53,6 +57,10 @@ list    Scan patches/*.json and report skipped files (256 sets, 1024 entries).
 show    Print the stored set without loading an image.
 verify  Check identity, placement and original bytes in memory, not behavioral
         equivalence. JSON also lists up to 64 affected function names.
+impact  Find patched functions, data readers, proof dependents, callers and
+        the reanalysis cone in the matching base index. A bounded revision
+        probe checks transfer coverage; gaps may invalidate the whole index.
+        --cache must be a query cache of that exact index.
 export  Write a new, private, non-executable --out file in an existing directory.
         ELF/PE edits need contiguous, unambiguous file backing. N64 output
         uses normalized z64 byte order.
@@ -250,6 +258,226 @@ pub(crate) fn load_raw_image(
     }
 }
 
+// Rediscover one changed function, not the entire downstream image. Calls
+// through the ABI (including tail calls) are canonicalized by the same
+// discovery pipeline as the index. Never infer a new edge from raw bytes
+// that might be an immediate, literal pool or unreachable alignment pad.
+fn patched_calls(
+    image: &AdmittedImage, pc: Pc, assumptions: ir_index::AnalysisAssumptions, budget: &mut usize,
+) -> Result<Vec<Pc>, &'static str> {
+    let entry = pc.into();
+    // In-memory patches may extend a body into padding. Export preserves
+    // loader metadata, so a branch inlined here can become a tail call
+    // there, even when a larger overlapping symbol covers the entire edit.
+    if let ImageBytes::Elf(elf) = image.bytes() && elf.decode_extent(entry) != elf.extent(entry) {
+        return Err("patched_decode_scope_mismatch");
+    }
+    // PE can extend any chained fragment, not just the primary range.
+    let pdata = matches!(image.bytes(), ImageBytes::Pe(pe) if pe.owner_of(entry).is_some());
+    let mut scope_mismatch = false;
+    let mxcsr = assumptions.assume_default_mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+    let mut blocker = None;
+    // A project may have excluded bytes from folding. Discover with no
+    // extra constants, even for the explanatory probe on an admission
+    // mismatch. An unpruned arm is a possible transfer, not proof of use.
+    let discovery = discover::discover_scoped(
+        &[entry], image.abi(), &[], discover::Limits { max_functions: 1, ..Default::default() },
+        |root, at| {
+            if root != entry { return Ok(None); }
+            if *budget == 0 {
+                blocker.get_or_insert("patched_decode_budget_hit");
+                return Ok(None);
+            }
+            *budget -= 1;
+            let unit = match image.bytes() {
+                ImageBytes::Elf(elf) => crate::inspect::executable::admitted_elf_decode(
+                    elf, root, at, &ir_image::elf::analysis_lifter(mxcsr)),
+                ImageBytes::Pe(pe) => {
+                    let unit = pe.decode_admitted(root, at, &ir_image::pe::analysis_lifter(mxcsr))?;
+                    if pdata && let Some(u) = &unit
+                        && pe.range_of(at).is_none_or(|(_, end, _)| u.len as u64 > end - at.pc) {
+                        scope_mismatch = true;
+                        return Ok(None);
+                    }
+                    Ok(unit)
+                }
+                ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
+                    let pc = image.target().pc(at.context, at.pc).map_err(|_| "invalid patched instruction PC")?;
+                    image.decode(pc).map_err(|e| e.to_string())
+                }
+            }?;
+            if let Some(unit) = &unit {
+                if unit.function.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(TrapReason::Unimplemented))
+                    || b.insts.iter().any(|i| matches!(i.op, Op::Trap(TrapReason::Unimplemented)))) {
+                    blocker.get_or_insert("patched_unmodeled");
+                }
+                if matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_))
+                    || unit.function.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none()) {
+                    blocker.get_or_insert("patched_unresolved_indirect");
+                }
+                // V34 omits rejected stores (including too-short table
+                // prefixes). A new installation need not have an old stamp.
+                // A direct x86 CALL's only store pushes its return address.
+                if unit.exits.direct_call().is_none()
+                    && unit.function.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::WriteMem(_))) {
+                    blocker.get_or_insert("unbounded_store_projection");
+                }
+            }
+            Ok(unit)
+        },
+        None, discover::Tails {
+            starts: &|at| match image.bytes() {
+                ImageBytes::Elf(elf) => crate::inspect::executable::elf_start(elf, at),
+                ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => image.symbols().functions().contains_key(&at),
+            },
+            contract: assumptions.frame,
+            ..discover::Tails::REFUSED
+        },
+    );
+    // Scope admission precedes any semantic blocker observed in the body.
+    if scope_mismatch { return Err("patched_decode_scope_mismatch"); }
+    if let Some(reason) = blocker { return Err(reason); }
+    let discovery = discovery.map_err(|_| "patched_decode_failure")?;
+    for diagnostic in &discovery.graph.diagnostics {
+        match diagnostic.kind {
+            // Callee summaries are checked in the impact graph instead.
+            DiagnosticKind::MachineReturn | DiagnosticKind::FunctionLimit => {}
+            DiagnosticKind::UnsupportedInstruction => return Err("patched_unmodeled"),
+            DiagnosticKind::ResidualIndirect | DiagnosticKind::IndirectLimit | DiagnosticKind::IndirectAnalysisLimit =>
+                return Err("patched_unresolved_indirect"),
+            DiagnosticKind::Unavailable | DiagnosticKind::DecodeFailed(_) | DiagnosticKind::InvalidLift(_)
+            | DiagnosticKind::InvalidTarget | DiagnosticKind::BlockLimit | DiagnosticKind::MxcsrControlGuard
+            | DiagnosticKind::ReadOnlyBytesUnavailable | DiagnosticKind::ValueBudgetExceeded | DiagnosticKind::ValueAnalysisFailed(_)
+            | DiagnosticKind::ResolverFailed(_) | DiagnosticKind::ResolverStopped(_) | DiagnosticKind::ObservedGuard
+            | DiagnosticKind::ObservedExternalEntry => return Err("patched_decode_failure"),
+        }
+    }
+    if !discovery.folded_computed_calls(entry).is_empty() || !discovery.indirect_jumps(entry).is_empty() {
+        return Err("patched_unresolved_indirect");
+    }
+    let body = discovery.function(&entry).ok_or("patched_decode_failure")?;
+    body.blocks.iter().filter(|b| matches!(b.term, Term::Call { .. }))
+        .map(|b| destination(&b.term).map(Pc::from).ok_or("patched_unresolved_indirect")).collect()
+}
+
+#[cfg(test)]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
+mod pe_fixture;
+
+#[test]
+fn patched_decode_budget_preserves_the_first_blocker() {
+    let mut bytes = pe_fixture::fixture(false);
+    let at = pe_fixture::file_offset(&bytes, pe_fixture::ENTRY_RVA);
+    // Discovery visits fallthrough first. SHA1MSG1 terminates that arm
+    // unmodeled; only the taken sibling can request a third decode.
+    bytes[at..at + 7].copy_from_slice(&[
+        0x74, 0x04,             // jz .return
+        0x0f, 0x38, 0xc9, 0xc0, // sha1msg1 %xmm0,%xmm0
+        0xc3,                   // .return: ret
+    ]);
+    let image = ir_image::admit(ImageSource::Pe(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("PE");
+    let pc = Pc(arch_common::registers::x86::LONG.0, image.load_base() + u64::from(pe_fixture::ENTRY_RVA));
+    for (mut budget, expected, remaining) in [
+        (1, "patched_decode_budget_hit", 0),
+        (2, "patched_unmodeled", 0), // the sibling's budget hit must not replace the first blocker
+        (4, "patched_unmodeled", 1), // both arms visited, exactly three decodes
+    ] {
+        assert_eq!(patched_calls(&image, pc, Default::default(), &mut budget), Err(expected));
+        assert_eq!(budget, remaining);
+    }
+}
+
+fn probe_admission(base: &AdmittedImage, index: &ir_index::Index) -> Result<(), &'static str> {
+    let contract = &index.header.semantic_contract;
+    // Only the scoped executable decoders above enforce a root boundary.
+    // Other profiles can also inline computed-link leaves across roots.
+    let loaded = match base.bytes() {
+        ImageBytes::Elf(elf) => ir_image::LoadedExecutable::Elf(elf),
+        ImageBytes::Pe(pe) => ir_image::LoadedExecutable::Pe(pe),
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => return Err("uncertified_decode_scopes"),
+    };
+    let code = base.executable();
+    let mut admission = ir_index::ImageAdmission::from_scoped_ranges(code.ranges(), code.scopes(), base.static_dispatch().spans());
+    if loaded.split_readonly() { admission = admission.with_eval_readonly(base.numeric().spans()); }
+    if admission.code_sha256 != contract.admission.code_sha256 { return Err("code_admission_mismatch"); }
+    if admission != contract.admission { return Err("readonly_admission_mismatch"); }
+    if !contract.declared.is_empty() || !contract.proved.is_empty() || !contract.linked_exports.is_empty()
+        || contract.assumptions.seed_parameter_tables || contract.assumptions.leaf_vtables {
+        return Err("unbounded_discovery_projection");
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct Revision<'a> {
+    revision_id: String,
+    base_sha1: &'a str,
+    effective_sha1: &'a str,
+    edit_count: usize,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ImpactReport<'a> {
+    #[serde(flatten)]
+    revision: Revision<'a>,
+    #[serde(flatten)]
+    impact: PatchImpact<'a>,
+}
+
+impl ImpactReport<'_> {
+    pub(crate) fn write_json(&self, out: &mut impl Write) -> Result<(), String> {
+        ir_index::display::write_address_json(out, self).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn write_page(&self, section: Option<&str>, offset: usize, limit: usize,
+        members: Option<(usize, usize)>, out: &mut impl Write) -> Result<(usize, bool), String> {
+        #[derive(serde::Serialize)]
+        struct Page<'a, T> {
+            #[serde(flatten)]
+            revision: &'a Revision<'a>,
+            #[serde(flatten)]
+            page: T,
+        }
+        let (count, nestable, page) = self.impact.page(section, offset, limit, members)?;
+        ir_index::display::write_address_json(out, &Page { revision: &self.revision, page }).map_err(|e| e.to_string())?;
+        Ok((count, nestable))
+    }
+}
+
+pub(crate) fn impact<'a>(
+    base: &'a Image, effective: &'a AdmittedImage, patches: &PatchSet, index: &'a ir_index::Index,
+) -> Result<ImpactReport<'a>, String> {
+    base.check_index(&index.header)?;
+    let mut initial_only = Vec::new();
+    let edits: Vec<_> = patches.edits().iter().map(|edit| {
+        if !base.immutable_bytes(edit.addr(), edit.len()) { initial_only.push(edit.addr()); }
+        let executable = base.executable().ranges().iter().any(|r| r.start < edit.end() && edit.addr() < r.end);
+        (edit.addr(), edit.end(), executable)
+    }).collect();
+    let mut budget = 32_768;
+    let mut discover = |pc| patched_calls(effective, pc, index.header.semantic_contract.assumptions, &mut budget);
+    // ELF root metadata is protected from patching. The loader gate is
+    // stable; the indexer's all-row eligibility tests are not. Treat every
+    // potentially exhaustive load as such even for a restricted base index.
+    let loader_root = |pc: Pc| matches!(base.bytes(), ImageBytes::Elf(elf) if crate::inspect::executable::elf_start(elf, pc.into()));
+    let probe = (!edits.is_empty()).then(|| ImpactProbe {
+        admission: probe_admission(base, index),
+        loader_root: matches!(base.bytes(), ImageBytes::Elf(elf) if elf.entry_coverage).then_some(&loader_root),
+        initial_bytes: [base, effective].map(|image: &AdmittedImage| image.mapped_spans(ir_image::SpanScope::InitialMapped)
+            .into_iter().map(|s| (s.start, s.bytes)).collect()),
+        discover: &mut discover,
+    });
+    let impact = index.patch_impact_with_probe(&edits, base.executable().scopes(), &initial_only, probe)?;
+    Ok(ImpactReport {
+        revision: Revision {
+            revision_id: effective.revision_id().to_id_string(), base_sha1: base.digest(), effective_sha1: effective.digest(),
+            edit_count: edits.len(),
+        },
+        impact,
+    })
+}
+
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut it = args.into_iter().peekable();
     let Some(sub) = it.next() else {
@@ -274,8 +502,17 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let mut label: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut format = TextFormat::Text;
+    let mut index = None;
+    let mut cache = None;
+    let mut seen = BTreeSet::new();
 
     while let Some(flag) = it.next() {
+        if sub == "impact" {
+            if matches!(flag.as_str(), "--addr" | "--original" | "--replacement" | "--label" | "--out") {
+                return Err(format!("patch impact does not accept {flag}"));
+            }
+            if !seen.insert(flag.clone()) { return Err(format!("patch impact: repeated {flag}")); }
+        }
         let mut take_val = || {
             it.next()
                 .filter(|v| !v.is_empty() && !v.starts_with("--"))
@@ -297,6 +534,8 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             "--replacement" => repl = Some(take_val()?),
             "--label" => label = Some(take_val()?),
             "--out" => out_path = Some(PathBuf::from(take_val()?)),
+            "--index" if sub == "impact" => index = Some(take_val()?),
+            "--cache" if sub == "impact" => cache = Some(take_val()?),
             "--format" => {
                 format = match take_val()?.as_str() {
                     "text" => TextFormat::Text,
@@ -518,6 +757,19 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 meta.patches.total_bytes()
             )
             .map_err(|e| e.to_string())
+        }
+        "impact" => {
+            let index = index.ok_or("patch impact requires --index FILE")?;
+            if file.is_some() && name.is_some() { return Err("patch impact: --name requires --workspace".into()); }
+            let patch_path = resolve_patch_path("impact")?;
+            let raw = load_img()?;
+            let revision = load_and_bind(&patch_path, &raw.image)?;
+            let mut session = crate::query::open(&index, cache.as_deref())?;
+            let report = impact(&raw.image, revision.admitted_image(), revision.patches(), session.report_snapshot()?)?;
+            if format == TextFormat::Json { return report.write_json(out); }
+            writeln!(out, "Patch impact revision={} ({} edits)", revision.revision_id().short(), report.revision.edit_count)
+                .map_err(|e| e.to_string())?;
+            report.impact.write_text(out).map_err(|e| e.to_string())
         }
         "export" => {
             let patch_path = resolve_patch_path("export")?;

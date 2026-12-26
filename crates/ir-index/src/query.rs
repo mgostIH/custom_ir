@@ -14,6 +14,8 @@ pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, Q
 pub use references::{LiteralJoinIndex, ReferencePoint};
 mod fields;
 pub use fields::FieldEvidence;
+mod impact;
+pub use impact::{ImpactProbe, PatchImpact};
 mod lookup;
 pub(crate) mod dependencies;
 pub(crate) mod objects;

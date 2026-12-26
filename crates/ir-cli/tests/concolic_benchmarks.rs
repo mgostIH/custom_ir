@@ -43,19 +43,44 @@ fn benchmarks_dir() -> Option<PathBuf> {
     if std::env::var("CUSTOM_IR_REQUIRE_LIVE").as_deref() == Ok("1") {
         panic!("CUSTOM_IR_REQUIRE_LIVE=1 requires CUSTOM_IR_BENCHMARKS_DIR to be set");
     }
+    eprintln!("skipping concolic_benchmarks: CUSTOM_IR_BENCHMARKS_DIR unset");
     None
 }
 
-fn temp_seed_path(tag: &str) -> PathBuf {
-    let unique = format!(
-        "custom_ir_concolic_{tag}_{}_{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    std::env::temp_dir().join(unique)
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let dir = std::env::temp_dir().join(format!(
+            "custom_ir_concolic_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).expect("create concolic test directory");
+        let guard = Self(dir);
+        #[cfg(unix)]
+        assert_eq!(guard.0.metadata().expect("scratch directory metadata").mode() & 0o777, 0o700);
+        guard
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn eval_reg_args(report: &Value) -> Vec<String> {
@@ -130,7 +155,8 @@ fn print_row(label: &str, report: &Value) {
 
 #[test]
 fn portable_cli_standalone_ir_and_budget_clipping() {
-    let ir_path = temp_seed_path("standalone_ir").with_extension("ir");
+    let tmp = TempDirGuard::new("standalone");
+    let ir_path = tmp.join("standalone.ir");
     std::fs::write(
         &ir_path,
         "fn @find_trap(%x: bv32) -> bv32 {
@@ -152,7 +178,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     assert_eq!(report["verdict"], "reached", "{report}");
     assert_eq!(report["winner"]["inputs"]["params"][0], "0xdeadbeef");
 
-    let mul_path = temp_seed_path("standalone_mul").with_extension("ir");
+    let mul_path = tmp.join("standalone_mul.ir");
     std::fs::write(
         &mul_path,
         "fn @mul_clip(%x: bv32, %y: bv32) -> bv32 {
@@ -227,7 +253,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     }
 
     // Fixed --mem bytes outside --sym-ram must NOT be mutated by the solver to reach a branch.
-    let fixed_mem_path = temp_seed_path("fixed_mem").with_extension("ir");
+    let fixed_mem_path = tmp.join("fixed_mem.ir");
     std::fs::write(
         &fixed_mem_path,
         "fn @fixed_mem() -> bv8 {
@@ -258,7 +284,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     assert_eq!(fixed_rep["runs"], 1, "{fixed_rep}");
 
     // Adjacent --sym-ram (0x100:1) and fixed --mem (0x101=ab) allow bv16 loads without mutating 0x101.
-    let adj_mem_path = temp_seed_path("adj_mem").with_extension("ir");
+    let adj_mem_path = tmp.join("adj_mem.ir");
     std::fs::write(
         &adj_mem_path,
         "fn @adj_mem() -> bv16 {
@@ -295,7 +321,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     );
 
     // Standalone architectural registers (--sym-reg / --reg) preserve declared width (bv32).
-    let reg_path = temp_seed_path("standalone_reg").with_extension("ir");
+    let reg_path = tmp.join("standalone_reg.ir");
     std::fs::write(
         &reg_path,
         "fn @reg_target() -> bv32 {
@@ -330,7 +356,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     assert_eq!(reg_rep["winner"]["inputs"]["registers"]["r2"], "0x1000", "{reg_rep}");
 
     // Shared-join coverage pruning must report `unknown` with `coverage_pruned` instead of false `not_reached`.
-    let prune_path = temp_seed_path("prune_join").with_extension("ir");
+    let prune_path = tmp.join("prune_join.ir");
     std::fs::write(
         &prune_path,
         "fn @join_prune(%a: bv1, %b: bv1) -> bv8 {
@@ -368,13 +394,6 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
             .any(|v| v == "coverage_pruned"),
         "{prune_rep}"
     );
-
-    let _ = std::fs::remove_file(&ir_path);
-    let _ = std::fs::remove_file(&mul_path);
-    let _ = std::fs::remove_file(&fixed_mem_path);
-    let _ = std::fs::remove_file(&adj_mem_path);
-    let _ = std::fs::remove_file(&reg_path);
-    let _ = std::fs::remove_file(&prune_path);
 }
 
 #[test]
@@ -476,8 +495,8 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
     assert_eq!(eval_magic["verdict"]["kind"], "Returned");
     assert_eq!(eval_magic["final_regs"]["rax"], "0x100");
 
-    let seed_magic = temp_seed_path("magic_seed");
-    let _ = std::fs::remove_file(&seed_magic);
+    let tmp = TempDirGuard::new("seeds");
+    let seed_magic = tmp.join("magic_seed.json");
     let seed_magic_s = seed_magic.to_str().expect("utf8 path");
     let magic_seed_rep = run_json(&[
         "concolic", "--elf", elf_s, "--symbol", "magic_and_bounds",
@@ -488,11 +507,9 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
     let seed_replay = run_json(&["eval", "--elf", elf_s, "--seed", seed_magic_s, "--format", "json"]);
     assert_eq!(seed_replay["verdict"], "reached", "{seed_replay}");
     assert_eq!(seed_replay["replayed"], true, "{seed_replay}");
-    let _ = std::fs::remove_file(&seed_magic);
 
     // --emit-seed must fail closed (and leave no file) for --include-initial-data and non-retained L1 PCs.
-    let bad_seed = temp_seed_path("bad_seed");
-    let _ = std::fs::remove_file(&bad_seed);
+    let bad_seed = tmp.join("bad_seed.json");
     let bad_seed_s = bad_seed.to_str().expect("utf8 path");
     let out = bin()
         .args([
@@ -558,8 +575,7 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
     assert_eq!(eval_buf["verdict"]["kind"], "Returned");
     assert_eq!(eval_buf["final_regs"]["rax"], "0x7777");
 
-    let seed_buf = temp_seed_path("buf_seed");
-    let _ = std::fs::remove_file(&seed_buf);
+    let seed_buf = tmp.join("buf_seed.json");
     let seed_buf_s = seed_buf.to_str().expect("utf8 path");
     let buf_seed_rep = run_json(&[
         "concolic", "--elf", elf_s, "--symbol", "buf_validator",
@@ -570,7 +586,6 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
     let buf_seed_replay = run_json(&["eval", "--elf", elf_s, "--seed", seed_buf_s, "--format", "json"]);
     assert_eq!(buf_seed_replay["verdict"], "reached", "{buf_seed_replay}");
     assert_eq!(buf_seed_replay["replayed"], true, "{buf_seed_replay}");
-    let _ = std::fs::remove_file(&seed_buf);
 
     let buf_trap = run_json(&[
         "concolic", "--elf", elf_s, "--symbol", "buf_validator",

@@ -1112,8 +1112,11 @@ impl<'a> PseudoPlan<'a> {
                     writeln!(out, "  // return hint: {} [overlay]", parts.join(" "))?;
                 }
             }
-            for hint in overlay.local_hints(self.entry) {
-                writeln!(out, "  // local hint: {}", note_text(&hint))?;
+            for local in &self.local_notes {
+                let (status, reason) = local.status();
+                write!(out, "  // local hint: {}; {status}", note_text(&local.hint()))?;
+                if let Some(reason) = reason { write!(out, " ({reason:?})")?; }
+                writeln!(out)?;
             }
         }
         if self.opts.strict && let Some(signature) = self.signature.capabilities {
@@ -1916,9 +1919,13 @@ impl<'a> PseudoPlan<'a> {
             align,
         } = view.access;
         if let Some(MemoryAddress::Local(offset)) = site.and_then(|site| self.addresses.get(&site)) {
-            let displacement = offset.abs_diff(self.local_anchor.expect("known local anchor"));
             if store { write!(out, "{width} ")?; }
-            write!(out, "local_{displacement:x}")?;
+            if let Some(name) = self.resolved_locals.get(offset) {
+                write!(out, "{name}")?;
+            } else {
+                let displacement = offset.abs_diff(self.local_anchor.expect("known local anchor"));
+                write!(out, "local_{displacement:x}")?;
+            }
         } else if let Some(&MemoryAddress::Stack(offset)) = site.and_then(|site| self.addresses.get(&site)) {
             if store { write!(out, "*({width}*)")?; }
             else { write!(out, "*")?; }
@@ -2822,11 +2829,13 @@ pub(super) fn note_text(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+pub(super) fn simple_identifier(part: &str) -> bool {
+    part.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 pub(super) fn identifier(name: &str) -> Cow<'_, str> {
-    if name.split("::").all(|part| {
-        part.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    }) {
+    if name.split("::").all(simple_identifier) {
         Cow::Borrowed(name)
     } else {
         Cow::Owned(format!("{:?}", note_text(name)))

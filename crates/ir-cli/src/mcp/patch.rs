@@ -264,7 +264,7 @@ struct InspectArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DropArgs {
+struct RevisionArgs {
     revision_id: String,
 }
 
@@ -607,12 +607,128 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
     Ok(res)
 }
 
+pub(super) const MAX_IMPACT_ROWS: usize = 4096;
+
+// Count the complete page even on resume. Page selection must not depend
+// on how much of its encoded prefix the client has already consumed.
+struct SkipBytes<'a> {
+    offset: usize,
+    out: &'a mut super::Bounded,
+}
+
+impl Write for SkipBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let skip = bytes.len().min(self.offset.saturating_sub(self.out.original_bytes));
+        self.out.original_bytes += skip;
+        self.out.extend(&bytes[skip..]);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
+    #[derive(serde::Serialize)]
+    struct Chunk<'a> {
+        chunk_offset: usize,
+        chunk_total: usize,
+        next_chunk_offset: Option<usize>,
+        chunk: &'a str,
+    }
+    let cap = out.cap;
+    let page = std::mem::replace(out, super::Bounded::new(cap));
+    // Bounded::text removes a partial last scalar. An invalid first byte
+    // means the caller supplied a cursor inside a UTF-8 scalar.
+    let mut chunk = page.text();
+    if chunk.is_empty() { return Err("chunk_offset must be a UTF-8 boundary within the page".into()); }
+    let total = page.original_bytes;
+    loop {
+        let next = offset + chunk.len();
+        let reply = Chunk {
+            chunk_offset: offset, chunk_total: total, next_chunk_offset: (next < total).then_some(next), chunk,
+        };
+        serde_json::to_writer(&mut *out, &reply).map_err(|e| e.to_string())?;
+        if out.original_bytes <= out.cap { return Ok(()); }
+        // Account for escaping the page JSON inside the chunk envelope.
+        let end = chunk.ceil_char_boundary(chunk.len() / 2);
+        if end == 0 || end == chunk.len() { return Err("--max-output-bytes too small for a patch impact chunk".into()); }
+        chunk = &chunk[..end];
+        out.bytes.clear();
+        out.original_bytes = 0;
+    }
+}
+
+pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        revision_id: String,
+        #[serde(default, deserialize_with = "super::present_string")]
+        section: Option<String>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        offset: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        limit: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        member_offset: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        member_limit: Option<usize>,
+        #[serde(default, deserialize_with = "super::present_number")]
+        chunk_offset: Option<usize>,
+    }
+    let Args { revision_id, section, offset, limit, member_offset, member_limit, chunk_offset } = parse(arguments)?;
+    let mut members = (member_offset.is_some() || member_limit.is_some())
+        .then_some((member_offset.unwrap_or_default(), member_limit.unwrap_or(MAX_IMPACT_ROWS)));
+    let paged = section.is_some() || offset.is_some() || limit.is_some() || members.is_some();
+    let offset = offset.unwrap_or_default();
+    for (name, value) in [("limit", limit), ("member_limit", member_limit)] {
+        if value.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
+            return Err(invalid(format!("patch_impact {name} must be 1..={MAX_IMPACT_ROWS}")));
+        }
+    }
+    Ok((|| {
+        let base = context.spec.target(context.bound)?.image;
+        let active = context.spec.index(context.active)?;
+        let revision = context.revisions.resolve(&revision_id)?;
+        let empty = PatchSet::empty();
+        let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
+        active.with_bound_session(|session| {
+            let report = crate::patch::impact(base, image, patches, session.report_snapshot()?)?;
+            if !paged && chunk_offset.is_none() {
+                report.write_json(&mut context.out)?;
+                if context.out.original_bytes <= context.cap { return Ok(()); }
+            }
+            // Replay the same row -> member -> byte choice on every chunk,
+            // including empty sections and rows without nested lists.
+            let at = chunk_offset.unwrap_or_default();
+            let mut rows = limit.unwrap_or(128);
+            loop {
+                context.out.bytes.clear();
+                context.out.original_bytes = 0;
+                let mut sink = SkipBytes { offset: at, out: &mut context.out };
+                let (count, nestable) = report.write_page(section.as_deref(), offset, rows, members, &mut sink)?;
+                let oversized = context.out.original_bytes > context.cap;
+                if oversized && count > 1 {
+                    if let Some((_, size)) = &mut members { *size = count / 2; }
+                    else { rows = count / 2; }
+                } else if oversized && nestable {
+                    members = Some((0, MAX_IMPACT_ROWS));
+                } else if oversized || chunk_offset.is_some() {
+                    return impact_chunk(&mut context.out, at);
+                } else {
+                    return Ok(());
+                }
+            }
+        })?
+    })())
+}
+
 pub(super) fn patch_drop(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
     };
-    let DropArgs { revision_id } = parse(arguments)?;
+    let RevisionArgs { revision_id } = parse(arguments)?;
     let res = (|| {
         let removed = context.revisions.drop_revision(&revision_id)?;
         emit(context, json!({ "revision_id": revision_id, "dropped": removed }))

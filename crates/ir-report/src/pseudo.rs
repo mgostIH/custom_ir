@@ -322,9 +322,9 @@ pub trait PresentationOverlay {
     fn return_hint(&self, _entry: Address) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
         None
     }
-    /// Optional display-only anchored local/stack/ABI/origin hints.
-    fn local_hints(&self, _entry: Address) -> Vec<String> {
-        Vec::new()
+    /// Persistent presentation coordinates, not proof or type evidence.
+    fn local_anchors(&self, _entry: Address) -> &[ir_index::overlay::AnchoredLocal] {
+        &[]
     }
     /// Optional exact-width enum/bitflag label when a unique matching overlay
     /// enum recognizes `value` at width `access_bits` (preserving residual bits).
@@ -388,12 +388,11 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
     }
 
     fn abi_local_type(&self, entry: Address, reg_name: &str, body_id: Option<&str>) -> Option<&str> {
-        let note = self.function(entry.into())?;
         let mut exact: Option<&str> = None;
         let mut exact_conflict = false;
         let mut unbound: Option<&str> = None;
         let mut unbound_conflict = false;
-        for local in &note.locals {
+        for local in self.local_anchors(entry) {
             let ir_index::overlay::LocalAnchor::AbiParam(p) = &local.anchor else { continue; };
             if p.reg != reg_name {
                 continue;
@@ -496,39 +495,8 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
         Some((hint.name.as_deref(), hint.type_hint.as_deref(), hint.enum_ref.as_deref()))
     }
 
-    fn local_hints(&self, entry: Address) -> Vec<String> {
-        let Some(note) = self.function(entry.into()) else { return Vec::new(); };
-        note.locals
-            .iter()
-            .map(|local| {
-                let anchor = match &local.anchor {
-                    ir_index::overlay::LocalAnchor::Frame(f) => {
-                        let off = ir_index::display::Offset(f.entry_sp_offset.into());
-                        let scope = f
-                            .scope_end_offset
-                            .map(|e| format!("..{}", ir_index::display::Offset(e.into())))
-                            .unwrap_or_default();
-                        format!("frame[entry_sp{off}{scope}:bv{}]", f.width_bits)
-                    }
-                    ir_index::overlay::LocalAnchor::AbiParam(p) => format!("abi[{}]", p.reg),
-                    ir_index::overlay::LocalAnchor::MachineOrigin(o) => format!(
-                        "origin[{:#x}/ctx{}@{}.{}.{}:bv{}]",
-                        o.window_pc, o.window_ctx, o.local_site, o.phase, o.op_ordinal, o.width_bits
-                    ),
-                };
-                let mut parts = vec![format!("{anchor} = {}", local.name.value)];
-                if let Some(ty) = &local.type_hint {
-                    parts.push(format!("type={}", ty.value));
-                }
-                if let Some(en) = &local.enum_ref {
-                    parts.push(format!("enum={en}"));
-                }
-                if let Some(body) = &local.body_id {
-                    parts.push(format!("body={}", &body[..body.len().min(8)]));
-                }
-                format!("{} [overlay:{}]", parts.join(" "), local.name.provenance)
-            })
-            .collect()
+    fn local_anchors(&self, entry: Address) -> &[ir_index::overlay::AnchoredLocal] {
+        self.function(entry.into()).map_or(&[], |note| note.locals.as_slice())
     }
 
     fn enum_hint(&self, value: u64, access_bits: u16) -> Option<(String, String)> {

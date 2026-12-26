@@ -458,7 +458,7 @@ pub(crate) fn open_partition(rows: &mut [PublishedSummary], abi: &Abi<'_>) {
 /// Section fences constrain typed loads, not the existence of pointer bytes.
 /// Merge the two ordered, disjoint mappings and carry a rolling word across
 /// adjacent fragments, even when a word spans more than two sections.
-fn pointer_words(rom: &ReadOnlyImage<'_>, data: Option<&ReadOnlyImage<'_>>, bits: u16, mut mark: impl FnMut(u64)) {
+pub(crate) fn pointer_words(rom: &ReadOnlyImage<'_>, data: Option<&ReadOnlyImage<'_>>, bits: u16, mut mark: impl FnMut(u64)) {
     let shift = 64 - bits;
     let mut word = 0u64;
     let mut next = None;

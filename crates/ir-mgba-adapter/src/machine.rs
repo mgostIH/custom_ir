@@ -16,6 +16,7 @@ use ir_protocol::{
 };
 
 use crate::decode::classify_instruction;
+pub use crate::ffi::supports_pinned_rtc;
 use crate::ffi::{
     MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, ROM_MUT_BYTES, ROM_MUT_GPIO, RawCpuState,
     RawWatchEvent, RawWatchSpec, STEP_IRQ, STEP_POST_IRQ, STEP_SWI,
@@ -253,12 +254,28 @@ pub struct MgbaConfig {
     pub state_path: Option<PathBuf>,
     pub skip_bios: bool,
     pub boot_frames: u32,
+    /// UTC Unix seconds at frame zero. The cartridge sees `epoch + frame_counter / 60`.
+    /// Start with `TZ=UTC0` and, on Unix, `TZDIR=/dev/null`: mGBA uses localtime_r.
+    /// This is session configuration; supply it again when reopening a named state.
+    pub rtc_epoch: Option<i64>,
     pub key_schedule: Vec<KeyEvent>,
     pub checkpoint_budget: CheckpointBudget,
     pub max_steps: u64,
 }
 
 impl MgbaConfig {
+    /// Keep the two-digit BCD year within 2000..=2099 even at the last u32 frame.
+    pub const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
+        946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
+
+    /// For unprivileged processes, `/dev/null/UTC0` fails with ENOTDIR so
+    /// glibc parses the POSIX rule instead of loading a zone file from its
+    /// configured datadir. Secure execution (`__libc_enable_secure`) ignores TZDIR.
+    pub fn has_pinned_rtc_env() -> bool {
+        std::env::var_os("TZ").as_deref() == Some(std::ffi::OsStr::new("UTC0"))
+            && std::env::var_os("TZDIR").as_deref() == cfg!(unix).then_some(std::ffi::OsStr::new("/dev/null"))
+    }
+
     pub fn new(rom_path: PathBuf) -> Self {
         Self {
             rom_path,
@@ -266,6 +283,7 @@ impl MgbaConfig {
             state_path: None,
             skip_bios: true,
             boot_frames: 0,
+            rtc_epoch: None,
             key_schedule: Vec::new(),
             checkpoint_budget: CheckpointBudget {
                 max_checkpoints: 32,
@@ -492,6 +510,15 @@ fn read_bounded_regular_file_opts(
 
 impl MgbaMachine {
     pub fn open(config: &MgbaConfig) -> Result<Self, RuntimeError> {
+        if let Some(epoch) = config.rtc_epoch {
+            if !MgbaConfig::RTC_EPOCH_RANGE.contains(&epoch) {
+                return Err(RuntimeError::Trace(format!("--rtc-epoch must be in {:?}", MgbaConfig::RTC_EPOCH_RANGE)));
+            }
+            if !MgbaConfig::has_pinned_rtc_env() {
+                let dir = if cfg!(unix) { "TZDIR=/dev/null" } else { "TZDIR unset" };
+                return Err(RuntimeError::Trace(format!("pinned in-process RTC requires TZ=UTC0 and {dir} at startup")));
+            }
+        }
         let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
@@ -520,6 +547,7 @@ impl MgbaMachine {
             save_bytes.as_deref(),
             state_bytes.as_deref(),
             config.skip_bios,
+            config.rtc_epoch,
         )?;
         let raw_size = core.rom_size();
         if raw_size > MAX_GBA_ROM_BYTES {
