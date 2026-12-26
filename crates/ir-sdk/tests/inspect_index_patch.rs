@@ -1,11 +1,21 @@
-//! Automated integration tests exercising Wave 1A `ir-sdk` APIs and all three
-//! runnable example scenarios without duplicating scenario logic.
+//! Automated integration tests exercising Wave 1A `ir-sdk` APIs, soundness
+//! regressions, and all three runnable example scenarios without duplicating
+//! scenario logic.
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
-use ir_image::n64::ByteOrder;
+use ir_analysis::discover::Limits;
+use ir_image::{AdmissionPolicy, PatchEdit, PatchSet, n64::ByteOrder};
+use ir_sdk::{
+    index::{build_index, IndexBuildOptions},
+    inspect::lift_function,
+    patch::{analyze_patch_impact, analyze_patch_impact_images},
+    prelude::*,
+};
+
+const HOST_ELF: &[u8] = include_bytes!("../../ir-cli/tests/fixtures/link/host.elf");
 
 #[allow(dead_code)]
 #[path = "../examples/01_inspect_and_annotate/main.rs"]
@@ -66,4 +76,125 @@ fn example_07_n64_normalization_and_boot_ranges() {
     assert!(summary.workspace_digest_match);
     assert!(summary.unmapped_range_rejected);
     assert!(summary.tampered_digest_rejected);
+    assert!(summary.different_rom_rejected);
+    assert!(summary.mismatched_ranges_sha1_rejected);
+    assert!(summary.mutable_with_rodata_rejected);
+}
+
+#[test]
+fn proof_lossless_retains_canonicality_guards_dropped_by_numeric() {
+    let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let func = program.function_by_name("host_peek").expect("host_peek");
+    let numeric = lift_function(func, LiftDiscipline::Numeric, Limits::default()).expect("numeric");
+    let lossless =
+        lift_function(func, LiftDiscipline::ProofLossless, Limits::default()).expect("lossless");
+    let count_traps = |lifted: &LiftedFunction| {
+        lifted
+            .function()
+            .expect("body")
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, ir_core::ast::Term::TrapExit(_)))
+            .count()
+            + lifted
+                .function()
+                .expect("body")
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i.op, ir_core::ast::Op::Trap(_)))
+                .count()
+    };
+    assert!(
+        count_traps(&lossless) > count_traps(&numeric),
+        "ProofLossless must retain canonicality trap guards dropped by Numeric (lossless={}, numeric={})",
+        count_traps(&lossless),
+        count_traps(&numeric)
+    );
+}
+
+#[test]
+fn specialize_rejects_static_dispatch_discipline() {
+    let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let func = program.function_by_name("host_fill").expect("host_fill");
+    let lifted =
+        lift_function(func, LiftDiscipline::StaticDispatch, Limits::default()).expect("static lift");
+    let err = lifted
+        .specialize(&[])
+        .expect_err("StaticDispatch bytes must never be fed into specialize");
+    assert!(err.to_string().contains("StaticDispatch"), "{err}");
+}
+
+#[test]
+fn patch_impact_rejects_mismatched_effective_image_and_foreign_index() {
+    let pe_bytes = ex02::build_synthetic_pe_dll();
+    let program = Program::<Pe64>::from_pe_bytes(pe_bytes).expect("admit pe");
+    let index = build_index(&program, &IndexBuildOptions::default()).expect("pe index");
+    let addr = 0x1_8000_1000_u64;
+    let edit = PatchEdit::new(
+        addr,
+        vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe],
+        vec![0x31, 0xc0, 0x90, 0x90, 0x90, 0xeb, 0xfe],
+        Some("noclip".to_owned()),
+    )
+    .expect("edit");
+    let patches = PatchSet::from_edits(vec![edit]).expect("patch set");
+
+    // Passing unpatched base as effective alongside non-empty PatchSet must fail.
+    let err = analyze_patch_impact_images(program.image(), program.image(), &patches, &index)
+        .err()
+        .expect("base passed as effective for non-empty patch");
+    assert!(err.to_string().contains("does not match base + PatchSet"), "{err}");
+
+    // Passing an unrelated image as effective must fail.
+    let unrelated = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("unrelated elf");
+    let err = analyze_patch_impact_images(program.image(), unrelated.image(), &patches, &index)
+        .err()
+        .expect("unrelated effective image");
+    assert!(err.to_string().contains("target or placement"), "{err}");
+
+    // Passing a foreign index (ELF index with PE Revision) must fail.
+    let elf_index = build_index(&unrelated, &IndexBuildOptions::default()).expect("elf index");
+    let rev = program.apply_patch(patches).expect("pe revision");
+    let err = analyze_patch_impact(&elf_index, &rev)
+        .err()
+        .expect("foreign index");
+    assert!(err.to_string().contains("Index identity mismatch"), "{err}");
+}
+
+#[test]
+fn gba_build_index_rejects_unimplemented_aligned_loads_flag() {
+    let rom = vec![0_u8; 260];
+    let gba = Program::<Gba>::from_gba_bytes(rom, None, AdmissionPolicy::AllowRawCartridge)
+        .expect("admit raw gba");
+    let opts = IndexBuildOptions {
+        assume_aligned_loads: true,
+        roots: vec![ir_core::provenance::Address {
+            context: arch_common::registers::gba::THUMB,
+            pc: 0x0800_00c0,
+        }],
+        ..IndexBuildOptions::default()
+    };
+    let err = build_index(&gba, &opts).expect_err("GBA assume_aligned_loads must be rejected");
+    assert!(err.to_string().contains("assume_aligned_loads"), "{err}");
+}
+
+#[test]
+fn n64_fr1_is_explicitly_rejected_in_lift_and_index() {
+    let n64 = Program::<N64>::from_n64_bytes(ex07::synthesize_z64()).expect("admit n64");
+    let fr1 = n64.fr1_function(0xffff_ffff_8000_1000).expect("fr1 func handle");
+    let lift_err = lift_function(fr1, LiftDiscipline::Numeric, Limits::default())
+        .err()
+        .expect("FR1 lift must be rejected explicitly");
+    assert!(lift_err.to_string().contains("FR1"), "{lift_err}");
+
+    let idx_err = build_index(
+        &n64,
+        &IndexBuildOptions {
+            roots: vec![fr1.address()],
+            ..IndexBuildOptions::default()
+        },
+    )
+    .expect_err("FR1 index must be rejected explicitly");
+    assert!(idx_err.to_string().contains("FR1"), "{idx_err}");
 }

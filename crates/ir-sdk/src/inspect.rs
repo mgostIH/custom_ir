@@ -3020,6 +3020,14 @@ pub fn lift_function<T: Target, K: CodeState>(
         }
     }
 
+    if matches!(image.bytes(), ImageBytes::N64(_))
+        && entry.context == arch_common::registers::mips::MIPS_FR1
+    {
+        return Err(SdkError::target(
+            "N64 FR1 (context 1) lifting/indexing is not yet supported",
+        ));
+    }
+
     let static_view = image.static_dispatch();
     let numeric_view = image.numeric();
     let (ro_slices, readonly_contract) = match discipline {
@@ -3074,18 +3082,32 @@ pub fn lift_function<T: Target, K: CodeState>(
         ro_slices,
         single_limit,
         |root, at| match image.bytes() {
-            ImageBytes::Elf(elf) => match discipline {
-                LiftDiscipline::ProofLossless | LiftDiscipline::LeanCanonical => {
-                    admitted_elf_decode(elf, root, at, &ir_image::elf::analysis_lifter(use_mxcsr))
-                }
-                LiftDiscipline::Numeric
-                | LiftDiscipline::StaticDispatch
-                | LiftDiscipline::MatchedCartridge => {
-                    admitted_elf_decode(elf, root, at, &ir_image::elf::analysis_lifter(use_mxcsr))
-                }
-            },
+            ImageBytes::Elf(elf) => {
+                // Proof and Lean-canonical disciplines retain canonicality guards (including RET).
+                let lifter = match discipline {
+                    LiftDiscipline::ProofLossless | LiftDiscipline::LeanCanonical => {
+                        ir_image::elf::proof_lifter(use_mxcsr)
+                    }
+                    LiftDiscipline::Numeric
+                    | LiftDiscipline::StaticDispatch
+                    | LiftDiscipline::MatchedCartridge => {
+                        ir_image::elf::analysis_lifter(use_mxcsr)
+                    }
+                };
+                admitted_elf_decode(elf, root, at, &lifter)
+            }
             ImageBytes::Pe(pe) => {
-                pe.decode_admitted(root, at, &ir_image::pe::analysis_lifter(use_mxcsr))
+                let lifter = match discipline {
+                    LiftDiscipline::ProofLossless | LiftDiscipline::LeanCanonical => {
+                        ir_image::elf::proof_lifter(use_mxcsr)
+                    }
+                    LiftDiscipline::Numeric
+                    | LiftDiscipline::StaticDispatch
+                    | LiftDiscipline::MatchedCartridge => {
+                        ir_image::elf::analysis_lifter(use_mxcsr)
+                    }
+                };
+                pe.decode_admitted(root, at, &lifter)
             }
             ImageBytes::Gba { .. } => {
                 let pc = image
@@ -3095,6 +3117,9 @@ pub fn lift_function<T: Target, K: CodeState>(
                 image.decode(pc).map_err(|e| e.to_string())
             }
             ImageBytes::N64(n64) => {
+                if at.context == arch_common::registers::mips::MIPS_FR1 {
+                    return Err("N64 FR1 (context 1) lifting/indexing is not yet supported".into());
+                }
                 let span = n64.kernel_range();
                 if at.context != arch_common::registers::mips::MIPS
                     || !at.pc.is_multiple_of(4)
@@ -3288,8 +3313,19 @@ impl LiftedFunction {
         })
     }
 
-    /// Run bounded constant specialization on this function under its read-only view.
+    /// Run bounded constant specialization on this function under its concrete numeric read-only view.
+    ///
+    /// Rejects [`LiftDiscipline::StaticDispatch`] and [`LiftDiscipline::MatchedCartridge`]
+    /// so static-dispatch bytes are never folded as concrete numeric inputs.
     pub fn specialize(&self, bindings: &[(String, String)]) -> Result<SpecializeReport> {
+        if matches!(
+            self.discipline,
+            LiftDiscipline::StaticDispatch | LiftDiscipline::MatchedCartridge
+        ) {
+            return Err(SdkError::invalid_argument(
+                "cannot specialize under LiftDiscipline::StaticDispatch or MatchedCartridge; lift with LiftDiscipline::Numeric",
+            ));
+        }
         let f = self.function()?;
         let source = self.provenance()?;
         let mut parsed = BTreeMap::new();

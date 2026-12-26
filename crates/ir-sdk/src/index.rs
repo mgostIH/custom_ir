@@ -250,6 +250,11 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 .collect();
         }
         ImageBytes::Gba { .. } => {
+            if opts.assume_aligned_loads {
+                return Err(SdkError::invalid_argument(
+                    "assume_aligned_loads is not supported for GBA index builds in ir-sdk (GBA lifting remains unaligned)",
+                ));
+            }
             if opts.roots.is_empty() {
                 for (&at, (name, _)) in image.symbols().functions() {
                     roots.insert(at, name.clone());
@@ -277,6 +282,11 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 unrestricted_catalog = false;
             } else {
                 for &at in &opts.roots {
+                    if at.context == arch_common::registers::mips::MIPS_FR1 {
+                        return Err(SdkError::target(
+                            "N64 FR1 (context 1) lifting/indexing is not yet supported",
+                        ));
+                    }
                     roots.insert(at, format!("sub_{:#x}", at.pc));
                 }
                 unrestricted_catalog = false;
@@ -384,7 +394,7 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
     semantic.assumptions = AnalysisAssumptions {
         frame: opts.frame,
         assume_aligned_loads: opts.assume_aligned_loads
-            && matches!(image.bytes(), ImageBytes::Gba { .. } | ImageBytes::N64(_)),
+            && matches!(image.bytes(), ImageBytes::N64(_)),
         assume_default_mxcsr: mxcsr,
         ..AnalysisAssumptions::default()
     };
@@ -461,6 +471,9 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                         image.decode(pc).map_err(|e| e.to_string())
                     }
                     ImageBytes::N64(n64) => {
+                        if at.context == arch_common::registers::mips::MIPS_FR1 {
+                            return Err("N64 FR1 (context 1) lifting/indexing is not yet supported".into());
+                        }
                         let span = n64.kernel_range();
                         if at.context != arch_common::registers::mips::MIPS
                             || !at.pc.is_multiple_of(4)
@@ -694,11 +707,56 @@ impl<'i> VerifiedBootRanges<'i> {
 }
 
 /// Verify N64 boot ranges declared in `header` against the admitted ROM payload
-/// via [`ir_workbench::claim::audit_boot_ranges`].
+/// via [`ir_workbench::claim::audit_boot_ranges`], after verifying image binding
+/// and `BootMemory::ImmutableRanges` geometry digest consistency.
 pub fn verify_boot_ranges<'i>(
     program: &'i Program<N64>,
     header: &Header,
 ) -> Result<VerifiedBootRanges<'i>> {
+    check_index_binding(program.image(), header)?;
+    let contract = &header.semantic_contract;
+    match contract.placement {
+        ImagePlacement::MappedBoot {
+            memory: BootMemory::ImmutableRanges { ranges_sha1 },
+            ..
+        } => {
+            let geometry: Vec<u8> = contract
+                .boot_rodata
+                .iter()
+                .flat_map(|&(start, end)| {
+                    start
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain(end.saturating_sub(start).to_le_bytes())
+                })
+                .collect();
+            if ranges_sha1 != arch_common::image_sha1(&geometry) {
+                return Err(SdkError::analysis(
+                    "boot memory ranges_sha1 disagrees with header boot_rodata geometry",
+                ));
+            }
+        }
+        ImagePlacement::MappedBoot {
+            memory: BootMemory::Mutable,
+            ..
+        } => {
+            if !contract.boot_rodata.is_empty() {
+                return Err(SdkError::analysis(
+                    "mutable boot memory contract cannot declare boot_rodata ranges",
+                ));
+            }
+        }
+        ImagePlacement::MappedBoot {
+            memory: BootMemory::ImmutablePayload,
+            ..
+        } => {}
+        ImagePlacement::Unmapped
+        | ImagePlacement::Elf64 { .. }
+        | ImagePlacement::Pe32Plus { .. }
+        | ImagePlacement::Cartridge { .. } => {
+            return Err(SdkError::target("expected N64 MappedBoot placement in index header"));
+        }
+    }
     let spans = audit_boot_ranges(program.image(), header)
         .map_err(SdkError::analysis)?
         .ok_or_else(|| SdkError::target("expected N64 boot image"))?;

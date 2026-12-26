@@ -316,6 +316,33 @@ pub fn analyze_patch_impact_images<'i>(
     Identity::image(base)
         .check_index(&index.header.semantic_contract)
         .map_err(SdkError::analysis)?;
+    if effective.target() != base.target()
+        || effective.mapping().placement() != base.mapping().placement()
+    {
+        return Err(SdkError::invalid_argument(
+            "effective image target or placement does not match base image",
+        ));
+    }
+    if patches.is_empty() {
+        if !effective.revision_id().is_base() || effective.digest() != base.digest() {
+            return Err(SdkError::invalid_argument(
+                "empty patch set requires effective image to match the unpatched base revision",
+            ));
+        }
+    } else {
+        let expected = base.with_patch_set(patches.clone())?;
+        if effective.revision_id() != expected.revision_id()
+            || effective.digest() != expected.effective_sha1()
+        {
+            return Err(SdkError::invalid_argument(format!(
+                "effective image (revision={}, digest={}) does not match base + PatchSet (revision={}, digest={})",
+                effective.revision_id().short(),
+                effective.digest(),
+                expected.revision_id().short(),
+                expected.effective_sha1(),
+            )));
+        }
+    }
     let mut initial_only = Vec::new();
     let edits: Vec<_> = patches
         .edits()

@@ -33,9 +33,12 @@ pub struct N64Summary {
     pub workspace_digest_match: bool,
     pub unmapped_range_rejected: bool,
     pub tampered_digest_rejected: bool,
+    pub different_rom_rejected: bool,
+    pub mismatched_ranges_sha1_rejected: bool,
+    pub mutable_with_rodata_rejected: bool,
 }
 
-fn synthesize_z64() -> Vec<u8> {
+pub fn synthesize_z64() -> Vec<u8> {
     let mut rom = vec![0_u8; BOOT_START + 0x20];
     rom[0..4].copy_from_slice(&0x8037_1240_u32.to_be_bytes());
     rom[8..12].copy_from_slice(&ENTRY_PC.to_be_bytes());
@@ -116,6 +119,30 @@ pub fn run_scenario() -> Result<N64Summary> {
     bad_digest.semantic_contract.admission.readonly_sha256 = Some([0xaa; 32]);
     let tampered_digest_rejected = verify_boot_ranges(&z64, &bad_digest).is_err();
 
+    // Negative control 3: different N64 ROM passed against the first ROM's header.
+    let mut other_bytes = synthesize_z64();
+    other_bytes[BOOT_START + RODATA_OFFSET] ^= 0xff;
+    let other_rom = Program::<N64>::from_n64_bytes(other_bytes)?;
+    let different_rom_rejected = verify_boot_ranges(&other_rom, &index.header).is_err();
+
+    // Negative control 4: mismatched BootMemory::ImmutableRanges geometry SHA-1.
+    let mut bad_ranges_sha1 = index.header.clone();
+    bad_ranges_sha1.semantic_contract.placement = ir_index::ImagePlacement::MappedBoot {
+        entry: z_info.effective_entry.pc,
+        memory: ir_index::BootMemory::ImmutableRanges {
+            ranges_sha1: [0x55; 20],
+        },
+    };
+    let mismatched_ranges_sha1_rejected = verify_boot_ranges(&z64, &bad_ranges_sha1).is_err();
+
+    // Negative control 5: BootMemory::Mutable carrying non-empty boot_rodata.
+    let mut mutable_rodata = index.header.clone();
+    mutable_rodata.semantic_contract.placement = ir_index::ImagePlacement::MappedBoot {
+        entry: z_info.effective_entry.pc,
+        memory: ir_index::BootMemory::Mutable,
+    };
+    let mutable_with_rodata_rejected = verify_boot_ranges(&z64, &mutable_rodata).is_err();
+
     Ok(N64Summary {
         z64_order: z_info.byte_order,
         v64_order: v_info.byte_order,
@@ -127,6 +154,9 @@ pub fn run_scenario() -> Result<N64Summary> {
         workspace_digest_match,
         unmapped_range_rejected,
         tampered_digest_rejected,
+        different_rom_rejected,
+        mismatched_ranges_sha1_rejected,
+        mutable_with_rodata_rejected,
     })
 }
 

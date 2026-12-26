@@ -67,7 +67,7 @@ fn align_up(value: usize, align: usize) -> usize {
 
 /// Build a minimal valid Win64 PE32+ DLL containing two `.pdata`-registered
 /// functions (`noclip_check` at `0x1000`, `sibling_helper` at `0x1040`).
-fn build_synthetic_pe_dll() -> Vec<u8> {
+pub fn build_synthetic_pe_dll() -> Vec<u8> {
     let mut text = vec![0xcc_u8; FILE_ALIGN];
     // Isolated leaves end with `jmp .` (eb fe) rather than `ret` because `ir-index`
     // honestly records `ret`'s `[rsp]` load in `unlisted.frame[0]` (widening reads).
@@ -235,6 +235,12 @@ pub fn run_synthetic_scenario() -> Result<SyntheticSummary> {
     )?;
     let cross_rev = program.apply_patch(PatchSet::from_edits(vec![cross_edit])?)?;
     let cross_impact = analyze_patch_impact(&index, &cross_rev)?;
+    if !cross_impact.is_exact_under_index() {
+        return Err(SdkError::analysis(format!(
+            "expected tail-jump to known .pdata root to stay ExactUnderIndex, got widened: {:?}",
+            cross_impact.widening()
+        )));
+    }
     if cross_impact.report().added_calls_count() == 0 {
         return Err(SdkError::analysis(
             "expected tail-jump patch to record a new call to sibling_helper",
@@ -312,8 +318,20 @@ fn opt_in_real_gd() -> Result<()> {
     let mut cocos = std::env::var_os("CUSTOM_IR_GD_COCOS").map(PathBuf::from);
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--gd-exe" => exe = args.next().map(PathBuf::from),
-            "--gd-cocos" => cocos = args.next().map(PathBuf::from),
+            "--gd-exe" => {
+                let val = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| SdkError::invalid_argument("--gd-exe requires a path argument"))?;
+                exe = Some(PathBuf::from(val));
+            }
+            "--gd-cocos" => {
+                let val = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| SdkError::invalid_argument("--gd-cocos requires a path argument"))?;
+                cocos = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(SdkError::invalid_argument(format!(
                     "unknown argument {other:?}; expected --gd-exe PATH or --gd-cocos PATH"
