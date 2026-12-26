@@ -1845,86 +1845,119 @@ fn pe_leaf_exclusion_rebuilds_callback_with_foreign_flow_loss() -> Result<()> {
     let cb_e_rva = 0x1290u32;
     let vtable_rva = 0x6000u32;
 
-    let mut code = CodeBuf::new(base + 0x1000);
-    code.emit(&[0x48, 0x83, 0xec, 0x28]);
-    code.call_rel(base + u64::from(ctor_rva));
-    code.lea_rcx(base + u64::from(cb_c_rva));
-    code.call_mem(iat_slot);
-    code.lea_rcx(base + u64::from(cb_d_rva));
-    code.call_mem(iat_slot);
-    code.lea_rcx(base + u64::from(cb_e_rva));
-    code.call_mem(iat_slot);
-    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
-    let entry_end = (code.pc() - base) as u32;
+    let build_pe = |with_leaf_conflict: bool| -> Vec<u8> {
+        let mut code = CodeBuf::new(base + 0x1000);
+        code.emit(&[0x48, 0x83, 0xec, 0x28]);
+        if with_leaf_conflict {
+            code.call_rel(base + u64::from(ctor_rva));
+        }
+        code.lea_rcx(base + u64::from(cb_c_rva));
+        code.call_mem(iat_slot);
+        code.lea_rcx(base + u64::from(cb_d_rva));
+        code.call_mem(iat_slot);
+        code.lea_rcx(base + u64::from(cb_e_rva));
+        code.call_mem(iat_slot);
+        code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        let entry_end = (code.pc() - base) as u32;
 
-    while code.pc() < base + u64::from(ctor_rva) { code.bytes.push(0x90); }
-    code.emit(&[0x48, 0x83, 0xec, 0x28]);
-    let d = code.disp(7, base + u64::from(vtable_rva));
-    code.emit(&[0x48, 0x8d, 0x05, d[0], d[1], d[2], d[3]]);
-    code.emit(&[0x48, 0x89, 0x01]);
-    code.emit(&[0x48, 0x8b, 0x01, 0xff, 0x50, 0x08]);
-    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
-    let ctor_end = (code.pc() - base) as u32;
+        while code.pc() < base + u64::from(ctor_rva) { code.bytes.push(0x90); }
+        code.emit(&[0x48, 0x83, 0xec, 0x28]);
+        let d = code.disp(7, base + u64::from(vtable_rva));
+        code.emit(&[0x48, 0x8d, 0x05, d[0], d[1], d[2], d[3]]);
+        code.emit(&[0x48, 0x89, 0x01]);
+        code.emit(&[0x48, 0x8b, 0x01, 0xff, 0x50, 0x08]);
+        code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        let ctor_end = (code.pc() - base) as u32;
 
-    while code.pc() < base + u64::from(member_rva) { code.bytes.push(0x90); }
-    code.emit(&[0x89, 0xc8, 0xc3]);
-    let member_end = (code.pc() - base) as u32;
+        while code.pc() < base + u64::from(member_rva) { code.bytes.push(0x90); }
+        code.emit(&[0x89, 0xc8, 0xc3]);
+        let member_end = (code.pc() - base) as u32;
 
-    while code.pc() < base + u64::from(leaf_rva) { code.bytes.push(0x90); }
-    code.jmp_rel(base + u64::from(cb_c_rva));
+        while code.pc() < base + u64::from(leaf_rva) { code.bytes.push(0x90); }
+        code.jmp_rel(base + u64::from(cb_c_rva));
 
-    // Excluded restricted leaf-target callback C reads the IAT and returns so
-    // `win64_leaf` accepts `leaf_rva -> cb_c_rva`.
-    while code.pc() < base + u64::from(cb_c_rva) { code.bytes.push(0x90); }
-    let d = code.disp(7, iat_slot);
-    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
-    code.emit(&[0xc3]);
+        // Restricted leaf-target callback C reads the IAT and returns so
+        // `win64_leaf` accepts `leaf_rva -> cb_c_rva`.
+        while code.pc() < base + u64::from(cb_c_rva) { code.bytes.push(0x90); }
+        let d = code.disp(7, iat_slot);
+        code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
+        code.emit(&[0xc3]);
 
-    // Restricted callback D calls excluded callback C (so D is excluded too) and
-    // calls callback E with an unresolved indirect target loaded from [rdx].
-    while code.pc() < base + u64::from(cb_d_rva) { code.bytes.push(0x90); }
-    code.emit(&[0x48, 0x83, 0xec, 0x28]);
-    let d = code.disp(7, iat_slot);
-    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
-    code.call_rel(base + u64::from(cb_c_rva));
-    code.emit(&[0x48, 0x8b, 0x0a]); // mov rcx, [rdx]
-    code.call_rel(base + u64::from(cb_e_rva));
-    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        // Restricted callback D forwards an unresolved table pointer loaded from
+        // its live incoming [rdx] into E before calling C (since Win64 calls
+        // clobber volatile rdx), then reads the IAT and calls C.
+        while code.pc() < base + u64::from(cb_d_rva) { code.bytes.push(0x90); }
+        code.emit(&[0x48, 0x83, 0xec, 0x28]);
+        code.emit(&[0x48, 0x8b, 0x0a]); // mov rcx, [rdx]
+        code.call_rel(base + u64::from(cb_e_rva));
+        let d = code.disp(7, iat_slot);
+        code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
+        code.call_rel(base + u64::from(cb_c_rva));
+        code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
 
-    // Callback E performs an unresolved indirect call on its incoming RCX parameter,
-    // so backward value-flow enters caller D (`flow_losses.owner == D`) before rebuild.
-    while code.pc() < base + u64::from(cb_e_rva) { code.bytes.push(0x90); }
-    code.emit(&[0x48, 0x83, 0xec, 0x28, 0xff, 0xd1, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        // Callback E performs a memory-indirect dispatch through its incoming RCX
+        // parameter (`call qword ptr [rcx]`), so backward value-flow enters caller D
+        // and records a foreign flow loss with `loss.owner == D`.
+        while code.pc() < base + u64::from(cb_e_rva) { code.bytes.push(0x90); }
+        code.emit(&[0x48, 0x83, 0xec, 0x28, 0xff, 0x11, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
 
-    let mut vtable = Vec::with_capacity(16);
-    vtable.extend((base + u64::from(member_rva)).to_le_bytes());
-    vtable.extend((base + u64::from(leaf_rva)).to_le_bytes());
+        let mut pe = PeBuilder::new(false);
+        pe.entry = 0x1000;
+        pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
+        pe.runtime_functions = vec![RuntimeFunction {
+            code: 0x1000..entry_end,
+            unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]),
+        }];
+        if with_leaf_conflict {
+            pe.runtime_functions.push(RuntimeFunction {
+                code: ctor_rva..ctor_end,
+                unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]),
+            });
+            pe.runtime_functions.push(RuntimeFunction {
+                code: member_rva..member_end,
+                unwind: Unwind::Info(&[1, 0, 0, 0]),
+            });
+            let mut vtable = Vec::with_capacity(16);
+            vtable.extend((base + u64::from(member_rva)).to_le_bytes());
+            vtable.extend((base + u64::from(leaf_rva)).to_le_bytes());
+            pe.dir64.push(vtable_rva);
+            pe.dir64.push(vtable_rva + 8);
+            pe.section(".rodata", vtable_rva, 0x1000, READ_ONLY, vtable);
+        }
+        pe.section(".text", 0x1000, 0x1000, CODE, code.bytes);
+        pe.build()
+    };
 
-    let mut pe = PeBuilder::new(false);
-    pe.entry = 0x1000;
-    pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
-    pe.runtime_functions = vec![
-        RuntimeFunction { code: 0x1000..entry_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
-        RuntimeFunction { code: ctor_rva..ctor_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
-        RuntimeFunction { code: member_rva..member_end, unwind: Unwind::Info(&[1, 0, 0, 0]) },
-    ];
-    pe.dir64.push(vtable_rva);
-    pe.dir64.push(vtable_rva + 8);
-    pe.section(".text", 0x1000, 0x1000, CODE, code.bytes);
-    pe.section(".rodata", vtable_rva, 0x1000, READ_ONLY, vtable);
+    // Positive control without leaf conflict: confirm E really records a foreign
+    // flow loss owned by D (`flow_losses.owner == D`).
+    let pos_path = scratch.path("pe-leaf-flow-loss-pos.exe");
+    let pos_out = scratch.path("pe-leaf-flow-loss-pos.index");
+    fs::write(&pos_path, build_pe(false))?;
+    custom_ir(&["pe", &pos_path, "--index-all", "--index-import-callbacks", "--index-out", &pos_out]);
+    let pos_idx = read(&pos_out)?;
+    assert!(row_at(&pos_idx, base + u64::from(cb_c_rva)).is_some(), "positive control C must exist");
+    assert!(row_at(&pos_idx, base + u64::from(cb_d_rva)).is_some(), "positive control D must exist");
+    let pos_e = row_at(&pos_idx, base + u64::from(cb_e_rva)).expect("positive control E must exist");
+    assert!(
+        pos_e.joined().flow_losses.iter().any(|loss| loss.owner.1 == base + u64::from(cb_d_rva)),
+        "positive control E must carry a foreign flow loss owned by D: {:?}",
+        pos_e.joined().flow_losses
+    );
 
+    // Conflict case: leaf tail-jumps to C, excluding C, D, and foreign-dependent E.
     let path = scratch.path("pe-leaf-flow-loss.exe");
     let out = scratch.path("pe-leaf-flow-loss.index");
-    fs::write(&path, pe.build())?;
+    fs::write(&path, build_pe(true))?;
     custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
     let idx = read(&out)?;
     let leaf = row_at(&idx, base + u64::from(leaf_rva)).expect("PE vtable leaf must be recovered");
     assert!(!leaf.authority().is_restricted(), "leaf stays unrestricted: {:?}", leaf.authority());
     assert!(row_at(&idx, base + u64::from(cb_c_rva)).is_none(), "conflicting callback C must be excluded");
     assert!(row_at(&idx, base + u64::from(cb_d_rva)).is_none(), "dependent callback D must be excluded");
+    assert!(row_at(&idx, base + u64::from(cb_e_rva)).is_none(), "foreign flow-loss dependent E must be excluded");
     assert!(
-        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority: excluded=")),
-        "exclusions must be reported honestly: {:?}",
+        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority: excluded=3 ")),
+        "all three exclusions must be reported honestly: {:?}",
         idx.header.contracts
     );
     assert!(
