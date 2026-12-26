@@ -97,6 +97,420 @@ fn callback_notes(row: &PublishedSummary) -> Vec<&str> {
         .collect()
 }
 
+/// Exercise the public claim boundary directly, without CLI lift-policy selection.
+fn check_receipt_comparison_boundary(
+    image: &ir_image::AdmittedImage, raw: &[u8], dir: &Path,
+    [gp_left, gp_right, overlap]: [ir_core::provenance::Address; 3],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use arch_common::{abi::SYSV, registers::x86::RSP};
+    use ir_core::ast::Width;
+    use ir_sat::{compare::{Contract, Side, Verdict, compare_with_stats}, equiv::PrivateStack, receipt::{RamHost, Refusal}};
+    use ir_workbench::claim::{ComparisonBody, MachineMemory, MachinePreparation, prepare_machine, receipts::Session};
+
+    let session = Session::load(dir, image, Some(raw), None, false)?;
+    let memory = MachineMemory::new(image, None)?;
+    let mut request = MachinePreparation::new(&memory, gp_right);
+    request.ordinary_ram = true;
+    request.include_exceptions = false;
+    let peer = prepare_machine(image, request).map_err(|e| e.to_string())?;
+    let rax = SYSV.results[0];
+    let mut c = Contract {
+        canonical_48: true, canonical_stack: true, registers: [rax].into(),
+        entry_widths: [(rax, Width::B64), (RSP, Width::B64)].into(),
+        private_stack: Some(PrivateStack { sp: RSP, frame: 64, alignment: 16 }), entry_stack_residue: 8,
+        sides: std::array::from_fn(|_| Side { image: peer.prepared.readonly().into(), ..Default::default() }),
+        ..Default::default()
+    };
+    let bind = |entry| session.ram(image, entry, RamHost::Comparison(&c, &c.sides[0]));
+    let gp = bind(gp_left)?;
+    let open = bind(overlap)?;
+    let bound = ComparisonBody::Originals(&gp);
+    let specialized = ComparisonBody::Machine(&peer);
+    for (left, right) in [(bound, specialized), (specialized, bound)] {
+        let (v, stats) = left.compare_with_stats(right, &mut c, Default::default())?;
+        assert!(matches!(v, Verdict::Unknown { kind: "contract", .. }), "{v:?}");
+        assert!(stats.projection_telemetry.sides.iter().all(|side| side.is_empty()));
+    }
+
+    // The Jcc includes the helper's extent in the root. The CALL has a
+    // valid slot and closes under SAT, but not under machine ownership.
+    let plan = open.plan();
+    assert_eq!(plan.check_control(), Err(Refusal::OpenControl));
+    let body = ComparisonBody::Originals(&open);
+    c.calls = [Some(plan); 2];
+    for force_original in [false, true] {
+        c.force_original = force_original;
+        let (v, stats) = compare_with_stats(plan.original(), plan.original(), &c, Default::default());
+        assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+        let sat = stats.projection_telemetry.totals();
+        assert_eq!((sat.projected_activations, sat.original_activations), if force_original { (0, 2) } else { (2, 0) });
+        let (v, stats) = body.compare_with_stats(body, &mut c, Default::default())?;
+        assert!(matches!(v, Verdict::Unknown { kind: "open_cfg", .. }), "{v:?}");
+        let t = stats.projection_telemetry.totals();
+        assert_eq!((t.attempted, t.failed_attempts()), (2, 2));
+        assert_eq!((t.projected_activations, t.original_activations), (0, 0));
+        assert!(t.refusals.is_empty(), "{t:?}");
+    }
+    Ok(())
+}
+
+/// Local, source-controlled ELF: both the receipts and the comparison
+/// subjects are freshly lifted from the very same executable mapping.
+#[test]
+fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::ast::{Bits, RegId, Width};
+    use ir_sat::{
+        receipt::{ExactMethod, Moment, Precondition, Predicate, Request, Requirement, ValueSource, publish},
+        spec::{Contract, Output, Source, WordInit},
+    };
+    let tmp = TempDirGuard::new("machine_leaf");
+    let asm = tmp.path().join("calls.s");
+    let path = tmp.path().join("calls.elf");
+    let dir = tmp.path().join("proofs");
+    fs::create_dir(&dir)?;
+    fs::write(&asm, r#"
+        .text
+        .macro fn name
+        .globl \name
+        .type \name,@function
+    \name:
+        .endm
+        .macro end name
+        .size \name,.-\name
+        .endm
+        .macro invoke callee
+        lea -8(%rsp),%rsp
+        call \callee
+        lea 8(%rsp),%rsp
+        .endm
+
+        fn inc1
+        mov $7,%edx
+        lea 1(%rax),%rax
+        ret
+        end inc1
+        fn inc2
+        mov $7,%edx
+        lea 2(%rax),%rax
+        ret
+        end inc2
+        fn identity
+        ret
+        end identity
+        fn guarded
+        lea 1(%rax),%rax
+        ret
+        end guarded
+        fn guarded_pred
+        lea 1(%rax),%rax
+        ret
+        end guarded_pred
+        fn reads
+        mov (%rsp),%rdx
+        lea 1(%rax),%rax
+        ret
+        end reads
+        fn trapping
+        cmp $0,%rax
+        jne 1f
+        lea 1(%rax),%rax
+        ret
+    1:  hlt
+        end trapping
+
+        fn root
+        invoke inc1
+        invoke inc2
+        ret
+        end root
+        fn mutant
+        invoke inc1
+        invoke inc1
+        ret
+        end mutant
+        fn live
+        invoke inc1
+        lea (%rax,%rdx),%rax
+        invoke inc2
+        lea (%rax,%rdx),%rax
+        ret
+        end live
+        fn gp_left
+        mov $1,%eax
+        movzbl (%rdi),%eax
+        invoke identity
+        ret
+        end gp_left
+        fn gp_right
+        movzbl (%rdi),%eax
+        ret
+        end gp_right
+        fn overlap
+        test %rdi,%rdi
+        je identity
+        invoke identity
+        ret
+        end overlap
+        fn outside
+        lea 24(%rsp),%rsp
+        call inc1
+        lea -24(%rsp),%rsp
+        ret
+        end outside
+        fn short_stack
+        call inc1
+        ret
+        end short_stack
+        fn corrupt
+        invoke inc1
+        movq $0,(%rsp)
+        ret
+        end corrupt
+        fn rom_stack
+        lea marker+8(%rip),%rsp
+        call inc1
+        ret
+        end rom_stack
+        fn constrained
+        invoke guarded
+        ret
+        end constrained
+        fn constrained_ok
+        mov $0,%eax
+        invoke guarded
+        ret
+        end constrained_ok
+        fn on_path
+        cmp $0,%rax
+        jne 7f
+        invoke guarded_pred
+    7:  ret
+        end on_path
+        fn plus_if_zero
+        cmp $0,%rax
+        jne 8f
+        mov $1,%eax
+    8:  ret
+        end plus_if_zero
+        fn mem
+        invoke reads
+        ret
+        end mem
+        fn with_trap
+        invoke trapping
+        ret
+        end with_trap
+
+        fn add3
+        lea 3(%rax),%rax
+        ret
+        end add3
+        fn add17
+        lea 17(%rax),%rax
+        ret
+        end add17
+        fn add1
+        lea 1(%rax),%rax
+        ret
+        end add1
+        fn constant
+        mov $1,%eax
+        ret
+        end constant
+
+        fn scalar
+        invoke inc1
+    2:  cmp $0,%rdi
+        je 3f
+        lea 3(%rax),%rax
+        lea -1(%rdi),%rdi
+        jmp 2b
+    3:  ret
+        end scalar
+        .macro unrolled name, helper, tail
+        fn \name
+        invoke \helper
+    4:  cmp $2,%rdi
+        jb 5f
+        lea 6(%rax),%rax
+        lea -2(%rdi),%rdi
+        jmp 4b
+    5:  cmp $0,%rdi
+        je 6f
+        lea \tail(%rax),%rax
+    6:  ret
+        end \name
+        .endm
+        unrolled paired,inc1,3
+        unrolled bad_tail,inc1,4
+        unrolled bad_helper,inc2,3
+        .section .rodata
+        .balign 16
+        .quad 0
+    marker:
+        .quad 0
+    "#)?;
+    let out = Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-e,root", "-o"])
+        .arg(&path).arg(&asm).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let raw = fs::read(&path)?;
+    let image = ir_image::admit(ImageSource::Elf(&raw), PlacementRequest::default(), AdmissionPolicy::default())?;
+    let ir_image::ImageBytes::Elf(img) = image.bytes() else { unreachable!() };
+    let symbol = |name: &str| img.functions.iter().find_map(|(&at, (n, _))| (n == name).then_some(at))
+        .ok_or_else(|| format!("missing ELF symbol {name}"));
+    let rax = RegId(0);
+    let mut requests = Vec::new();
+    for (name, increment, narrow) in [
+        ("inc1", 1, false), ("inc2", 2, false), ("identity", 0, false), ("guarded", 1, true),
+        ("reads", 1, false), ("trapping", 1, true), ("guarded_pred", 1, true),
+    ] {
+        let program = ir_workbench::claim::receipts::x86_program(img, &raw, symbol(name)?, false, 4096)?;
+        let mut init = WordInit::Full(Width::B64);
+        let mut requires = None;
+        if name == "guarded_pred" {
+            let body = ir_core::text::parse("fn @zero(%x:bv64) -> bv1 { entry: %ok:bv1 = eq %x,0:bv64\n ret %ok }")?;
+            let pred = Predicate::check(
+                std::sync::Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(body)?),
+                Box::new([ValueSource::Register { when: Moment::Entry, reg: rax }]),
+                Moment::Entry, &[(rax, Width::B64)].into(), &[],
+            )?;
+            requires = Some(Precondition { conjuncts: Box::new([Requirement::Predicate(pred)]) });
+        } else if narrow {
+            init = WordInit::Fixed(Bits::from_u64(Width::B64, 0));
+        }
+        let c = Contract {
+            registers: [(rax, init)].into(), requires,
+            outputs: vec![(Output::Register(rax), Output::Return(0))],
+            spec_args: vec![Source::Register(rax)],
+            ..Default::default()
+        };
+        let spec = if narrow {
+            "fn @one(%x:bv64) -> bv64 { entry: ret 1:bv64 }".to_string()
+        } else {
+            format!("fn @inc(%x:bv64) -> bv64 {{ entry: %y:bv64 = add %x, {increment}:bv64\n ret %y }}")
+        };
+        requests.push(Request::verification(program, ir_core::text::parse(&spec)?, c, ExactMethod::ExactSmtUnsat)?);
+    }
+    publish(&dir, &requests)?;
+    check_receipt_comparison_boundary(&image, &raw, &dir, [symbol("gp_left")?, symbol("gp_right")?, symbol("overlap")?])?;
+    let elf = path.to_str().expect("ELF path");
+    let package = dir.to_str().expect("receipt path");
+    let table = format!("{:#x}:1", elf_sym_addr(&raw, "marker"));
+    let compare = |lhs: &str, rhs: &str, extra: &[&str], expected: &str| {
+        let mut args = vec![
+            "compare", "--left-elf", elf, "--left-symbol", lhs, "--left-receipts", package,
+            "--right-elf", elf, "--right-symbol", rhs, "--format", "json",
+            "--private-stack", "rsp:64:16:8", "--left-table", &table, "--max-blocks", "32",
+        ];
+        args.extend_from_slice(extra);
+        let (rc, doc, stderr, ms) = run_json(&args);
+        let t = &doc["projection_telemetry"];
+        eprintln!("machine {lhs}/{rhs} {:?}: {} {} projected={} original={} attempted={} failed={} refusals={} ({ms}ms)",
+            extra.first(), doc["verdict"], doc["proof"]["method"], t["projected_activations"],
+            t["original_activations"], t["attempted"], t["failed_attempts"], t["refusals"]);
+        assert_eq!(doc["verdict"], expected, "{lhs}/{rhs}: {stderr} {doc}");
+        if expected == "Divergent" {
+            assert_eq!(rc, Some(1));
+            assert_eq!(doc["counterexample_kind"], "ReplayedCounterexample", "{doc}");
+            assert_eq!(doc["witness_provenance"], "original_body_replay");
+            for side in ["left", "right"] { assert_eq!(doc[side]["replayed_by"], "ir-eval"); }
+        }
+        doc
+    };
+    let canonical = ["--canonical-inputs"];
+    let success = compare("root", "add3", &canonical, "Equivalent");
+    let t = &success["projection_telemetry"];
+    assert_eq!(t["attempted"], 2, "{success}");
+    assert_eq!(t["projected_activations"], 2, "{success}");
+    assert_eq!(t["original_activations"], 0);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["refusals"], serde_json::json!({}));
+    let sites = t["sites"].as_array().expect("site counts");
+    assert_eq!(sites.len(), 2);
+    assert_ne!(sites[0]["entry"], sites[1]["entry"]);
+    assert!(sites.iter().all(|s| s["side"] == "left" && s["projected_activations"] == 1));
+    let forced = compare("root", "add3", &["--force-original", "--canonical-inputs"], "Equivalent");
+    assert_eq!(forced["subjects"][0]["applications"], success["subjects"][0]["applications"]);
+    let t = &forced["projection_telemetry"];
+    assert_eq!(t["attempted"], 2);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["projected_activations"], 0);
+    assert_eq!(t["original_activations"], 2);
+    assert_eq!(t["refusals"], serde_json::json!({"forced_original": 2}));
+    let mutant = compare("mutant", "add3", &canonical, "Divergent");
+    assert_eq!(mutant["projection_telemetry"]["projected_activations"], 2);
+
+    for (lhs, rhs, verdict, reason, n) in [
+        ("live", "add17", "Equivalent", "live_clobber", 2),
+        ("constrained", "constant", "Divergent", "entry_guard", 1),
+        ("mem", "add1", "Equivalent", "memory_effect", 1),
+        ("with_trap", "add1", "Divergent", "trap_op", 1),
+        ("root", "add3", "Equivalent", "address_mismatch", 2),
+    ] {
+        let flags: &[&str] = if reason == "address_mismatch" { &[] } else { &canonical };
+        let doc = compare(lhs, rhs, flags, verdict);
+        let t = &doc["projection_telemetry"];
+        assert_eq!(t["projected_activations"], 0, "{doc}");
+        assert_eq!(t["original_activations"], n, "{doc}");
+        assert_eq!(t["refusals"][reason], n, "{doc}");
+    }
+    for (lhs, rhs) in [("constrained_ok", "constant"), ("on_path", "plus_if_zero")] {
+        let covered = compare(lhs, rhs, &canonical, "Equivalent");
+        assert_eq!(covered["projection_telemetry"]["projected_activations"], 1, "{covered}");
+    }
+    // Both bodies must take #GP for a noncanonical RDI. Specializing only
+    // the unreceipted peer used to exclude that input from the joint query.
+    let gp = compare("gp_left", "gp_right", &["--canonical-inputs", "--zero-extend", "rax:1"], "Divergent");
+    assert_eq!(gp["first_difference"], "exit.reg0", "{gp}");
+    for side in ["left", "right"] {
+        assert_eq!(gp[side]["exit"], serde_json::json!({"kind":"trap","reason":"Arch(2)"}));
+    }
+    let word = |n| Bits::from_u64(Width::B64, n).to_string();
+    assert_eq!(gp["input"]["registers"]["reg0"]["value"], word(0));
+    assert_eq!(gp["left"]["registers"]["reg0"]["value"], word(1));
+    assert_eq!(gp["right"]["registers"]["reg0"]["value"], word(0));
+
+    // The slot at entry RSP+16 is aligned and clear of this ELF but is not
+    // in the [RSP-64, RSP) window that the projection is allowed to use.
+    let outside = compare("outside", "add1", &["--canonical-inputs", "--zero-extend", "rsp:16"], "Equivalent");
+    let t = &outside["projection_telemetry"];
+    assert_eq!(t["attempted"], 1);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["projected_activations"], 0);
+    assert_eq!(t["original_activations"], 1);
+    assert_eq!(t["refusals"], serde_json::json!({"slot_outside_private_stack": 1}));
+
+    for name in ["short_stack", "corrupt"] {
+        let doc = compare(name, "add1", &canonical, "Unknown");
+        assert_eq!(doc["blocker"]["kind"], "open_cfg", "{doc}");
+        let t = &doc["projection_telemetry"];
+        assert_eq!(t["failed_attempts"], 1, "{doc}");
+        assert_eq!(t["projected_activations"], 0);
+        assert_eq!(t["original_activations"], 0);
+    }
+    let fault = compare("rom_stack", "add1", &canonical, "Divergent");
+    assert_eq!(fault["left"]["exit"]["kind"], "fault", "{fault}");
+    assert_eq!(fault["projection_telemetry"]["attempted"], 0);
+
+    // One projected helper per side, then an arbitrary number of full
+    // iterations and (for odd n) one scalar tail. Replay both mutations.
+    let paired = ["--canonical-inputs", "--right-receipts", package];
+    let proof = compare("scalar", "paired", &paired, "Equivalent");
+    assert_eq!(proof["proof"]["method"], "phased_lockstep_induction", "{proof}");
+    let t = &proof["projection_telemetry"];
+    assert_eq!(t["attempted"], 4, "{proof}");
+    assert_eq!(t["failed_attempts"], 2);
+    assert_eq!(t["projected_activations"], 2);
+    assert_eq!(t["original_activations"], 0);
+    assert_eq!(t["refusals"], serde_json::json!({}));
+    for bad in ["bad_tail", "bad_helper"] {
+        let replay = compare("scalar", bad, &paired, "Divergent");
+        assert_eq!(replay["projection_telemetry"]["projected_activations"], 2, "{replay}");
+    }
+    Ok(())
+}
+
 #[test]
 fn verify_medium_isa_safety_dispatchers() {
     let Some(root) = benchmarks_dir() else {
@@ -159,6 +573,7 @@ fn verify_easy_stripped_callbacks_and_loop_compare() {
     let Some(root) = benchmarks_dir() else {
         return;
     };
+    let start = Instant::now();
     let elf = root.join("verify/bin/verify_easy.elf");
     let stripped = root.join("verify/bin/verify_easy.stripped.elf");
     assert!(elf.is_file() && stripped.is_file(), "missing verify_easy binaries");
@@ -207,42 +622,37 @@ fn verify_easy_stripped_callbacks_and_loop_compare() {
     );
     eprintln!("verify_easy.stripped callback note: {}", notes[0]);
 
-    // Negative control: CRC32C 1b vs buggy-tail 2b must be refuted with a replayed counterexample.
-    let (rc_bug, doc_bug, stderr_bug, ms_bug) = run_json(&[
+    let compare = |lhs: &str, rhs: &str| run_json(&[
         "compare",
-        "--left-elf", elf_s, "--left-symbol", "crc32c_loop_1b",
-        "--right-elf", elf_s, "--right-symbol", "crc32c_loop_2b_bug_tail",
+        "--left-elf", elf_s, "--left-symbol", lhs,
+        "--right-elf", elf_s, "--right-symbol", rhs,
         "--canonical-inputs", "--format", "json",
     ]);
-    assert_eq!(rc_bug, Some(1), "stderr={stderr_bug} doc={doc_bug}");
-    assert_eq!(doc_bug["verdict"], "Divergent", "{doc_bug}");
-    assert_eq!(doc_bug["counterexample_kind"], "ReplayedCounterexample", "{doc_bug}");
-    eprintln!(
-        "verify_easy crc32c_loop_1b vs crc32c_loop_2b_bug_tail: verdict=Divergent rc=1 cex={} ({ms_bug}ms)",
-        doc_bug["counterexample_kind"]
-    );
-
-    // Honest loop-equivalence probes: never assert false equivalence; allow Equivalent or Unknown.
-    for (lhs, rhs) in [
+    for (scalar, pair) in [
         ("sum_bytes_1b", "sum_bytes_2b"),
         ("crc32c_loop_1b", "crc32c_loop_2b"),
     ] {
-        let (rc, doc, stderr, ms) = run_json(&[
-            "compare",
-            "--left-elf", elf_s, "--left-symbol", lhs,
-            "--right-elf", elf_s, "--right-symbol", rhs,
-            "--canonical-inputs", "--format", "json",
-        ]);
-        let verdict = doc["verdict"].as_str().unwrap_or("<missing>");
-        assert!(
-            matches!((verdict, rc), ("Equivalent", Some(0)) | ("Unknown", Some(2))),
-            "{lhs} vs {rhs}: unexpected verdict/rc ({verdict:?}, {rc:?}) stderr={stderr} doc={doc}"
-        );
-        eprintln!(
-            "verify_easy {lhs} vs {rhs}: verdict={verdict} rc={rc:?} blocker={} ({ms}ms)",
-            doc["blocker"]
-        );
+        for (lhs, rhs, strides) in [(scalar, pair, [2, 1]), (pair, scalar, [1, 2])] {
+            let (rc, doc, stderr, ms) = compare(lhs, rhs);
+            assert_eq!(rc, Some(0), "{lhs} vs {rhs}: stderr={stderr} doc={doc}");
+            assert_eq!(doc["verdict"], "Equivalent", "{doc}");
+            assert_eq!(doc["proof"]["method"], "phased_lockstep_induction", "{doc}");
+            assert_eq!(doc["proof"]["strides"], serde_json::json!(strides), "{doc}");
+            eprintln!("verify_easy {lhs} vs {rhs}: Equivalent proof={} ({ms}ms)", doc["proof"]);
+        }
     }
+    for (lhs, rhs) in [
+        ("sum_bytes_1b", "sum_bytes_2b_bug_tail"),
+        ("sum_bytes_1b", "sum_bytes_2b_bug_second"),
+        ("crc32c_loop_1b", "crc32c_loop_2b_bug_tail"),
+    ] {
+        let (rc, doc, stderr, ms) = compare(lhs, rhs);
+        assert_eq!(rc, Some(1), "{lhs} vs {rhs}: stderr={stderr} doc={doc}");
+        assert_eq!(doc["verdict"], "Divergent", "{doc}");
+        assert_eq!(doc["counterexample_kind"], "ReplayedCounterexample", "{doc}");
+        eprintln!("verify_easy {lhs} vs {rhs}: Divergent cex={} ({ms}ms)", doc["counterexample_kind"]);
+    }
+    eprintln!("verify_easy total: {:?}", start.elapsed());
 }
 
 #[test]

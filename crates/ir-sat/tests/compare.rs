@@ -1,6 +1,6 @@
 use ir_core::{ast::{RegId, Width}, text::parse};
 use ir_sat::{
-    compare::{Contract, MAX_ROM_BYTES, Observe, Proof, SEGMENT_WORK, Side, Table, Verdict, compare},
+    compare::{Contract, MAX_ROM_BYTES, Observe, Proof, SEGMENT_WORK, Side, Table, Verdict, compare, compare_with_stats},
     equiv::{PrivateStack, RamExit, RamLimits},
 };
 
@@ -434,7 +434,8 @@ fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(
         let ranges = [(4096, bytes.as_slice())];
         let image = ir_passes::ReadOnlyImage::new(&ranges)?;
         let c = Contract { sides: [Side::default(), Side { image: (&image).into(), ..Side::default() }], ..Contract::default() };
-        let result = run(direct, lookup, &c)?;
+        let (result, stats) = compare_with_stats(&parse(direct)?, &parse(lookup)?, &c, RamLimits::default());
+        assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, u64::from(!changed)), "{stats:?}");
         if changed {
             let Verdict::Divergent(d) = result else { panic!("{result:?}") };
             assert_eq!(d.first, "return[0]");
@@ -443,6 +444,204 @@ fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(
             assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn affine_words_preserve_byte_order_stride_and_nonzero_origin() -> Result<(), String> {
+    for (count, stride) in [(1usize, 1), (2, 2), (4, 4), (8, 8), (2, 3)] {
+        let bits = count * 8;
+        let origin = 0xa581_4682_f044_b137u64 >> (64 - bits);
+        let direct = parse(&format!("fn @direct(%i:bv8) -> bv64 {{ entry:
+            %x:bv64 = zext[bv64] %i
+            %out:bv64 = xor %x, {origin}:bv64
+            ret %out
+        }}"))?;
+        for order in ["le", "be"] {
+            let mut bytes = vec![0x5a; 255 * stride + count];
+            for i in 0..256 {
+                let mut word = (origin ^ i as u64).to_le_bytes();
+                if order == "be" { word[..count].reverse(); }
+                bytes[i * stride..i * stride + count].copy_from_slice(&word[..count]);
+            }
+            let c = Contract { sides: [Side::default(), Side {
+                table: Some(Table { base: 27, bytes }), ..Side::default()
+            }], ..Contract::default() };
+            let result = if count == 8 { "ret %word" } else { "%out:bv64 = zext[bv64] %word\nret %out" };
+            let lookup = parse(&format!("fn @lookup(%i:bv8) -> bv64 {{ entry:
+                %x:bv64 = zext[bv64] %i
+                %offset:bv64 = mul %x, {stride}:bv64
+                %p:bv64 = add %offset, 27:bv64
+                %word:bv{bits} = read_mem[bv{bits}, {order}, align=1] %p
+                {result}
+            }}"))?;
+            let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+            assert!(matches!(verdict, Verdict::Equivalent(_)), "{count}/{stride}/{order} {verdict:?} {stats:?}");
+            assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, 1), "{count}/{stride}/{order}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn affine_cache_distinguishes_endian_and_reuses_only_verified_layouts() -> Result<(), String> {
+    let bytes: Vec<_> = (0..256u16).flat_map(u16::to_le_bytes).collect();
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let lookup = |order| parse(&format!("fn @lookup(%i:bv8) -> bv16 {{ entry:
+        %x:bv64 = zext[bv64] %i
+        %offset:bv64 = shl %x, 1:bv64
+        %word:bv16 = read_mem[bv16, {order}, align=2] %offset
+        ret %word
+    }}"));
+    let le = lookup("le")?;
+    let (verdict, stats) = compare_with_stats(&le, &le, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 1, 2));
+    let (verdict, stats) = compare_with_stats(&le, &lookup("be")?, &c, RamLimits::default());
+    let Verdict::Divergent(d) = verdict else { panic!("{verdict:?}") };
+    let left = returned(&d.replay.left.exit);
+    assert_eq!(u64::from((left as u16).swap_bytes()), returned(&d.replay.right.exit));
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 2, 2));
+    Ok(())
+}
+
+#[test]
+fn affine_congruence_subtracts_the_base_byte_across_zero() -> Result<(), String> {
+    // At 512 the extracted address byte is zero. Subtracting bias one
+    // produces index 255; even the zero low column must propagate a borrow.
+    let bytes = (0..256u16).flat_map(|i| (0x52a5 ^ (i & !1)).to_le_bytes()).collect();
+    let c = Contract { sides: [Side::default(), Side {
+        table: Some(Table { base: 2, bytes }), ..Side::default()
+    }], ..Contract::default() };
+    let lookup = parse("fn @lookup(%first:bv1) -> bv16 { entry:
+        %p:bv64 = select %first, 2:bv64, 512:bv64
+        %word:bv16 = read_mem[bv16, le, align=2] %p
+        ret %word
+    }")?;
+    let direct = parse("fn @direct(%first:bv1) -> bv16 { entry:
+        %word:bv16 = select %first, 0x52a5:bv16, 0x525b:bv16
+        ret %word
+    }")?;
+    let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?} {stats:?}");
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, 1));
+    Ok(())
+}
+
+#[test]
+fn affine_requires_byte_index_and_proved_stride_not_just_envelope() -> Result<(), String> {
+    let bytes: Vec<_> = (0..=256u16).flat_map(u16::to_le_bytes).collect();
+    let c = Contract { sides: [Side::default(), Side {
+        table: Some(Table { base: 0, bytes }), ..Side::default()
+    }], ..Contract::default() };
+    let direct = parse("fn @zero(%x:bv1, %y:bv1) -> bv16 { entry: ret 0:bv16 }")?;
+    // The first envelope fits a 256-entry table, but offset one can straddle
+    // entries. The second includes a 257th entry and must not alias index zero.
+    for (address, expected) in [(1, 0x100), (512, 0x100)] {
+        let lookup = parse(&format!("fn @bad(%x:bv1, %y:bv1) -> bv16 {{ entry:
+            %other:bv64 = select %y, 510:bv64, 0:bv64
+            %p:bv64 = select %x, {address}:bv64, %other
+            %word:bv16 = read_mem[bv16, le, align=1] %p
+            %out:bv16 = select %x, %word, 0:bv16
+            ret %out
+        }}"))?;
+        let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+        let Verdict::Divergent(d) = verdict else { panic!("{address}: {verdict:?} {stats:?}") };
+        assert_eq!(returned(&d.replay.right.exit), expected);
+        assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_rom_covers_one_effective_span_through_the_last_address() -> Result<(), String> {
+    let bytes = [0x81u8, 0x47, 0x62, 0xf0, 0x57, 0x02, 0x53, 0x94];
+    let spans = [(u64::MAX - 7, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let load = |n, order: &str, at| parse(&format!("fn @load() -> bv{n} {{ entry:
+        %v:bv{n} = read_mem[bv{n}, {order}, align=1] {at}:bv64
+        ret %v
+    }}"));
+    for count in 1..=8 {
+        let bits = count * 8;
+        let at = u64::MAX - (count as u64 - 1);
+        for order in ["le", "be"] {
+            let mut data = bytes[8 - count..].to_vec();
+            if order == "le" { data.reverse(); }
+            let word = data.into_iter().fold(0u64, |x, b| x << 8 | u64::from(b));
+            let literal = parse(&format!("fn @direct() -> bv{bits} {{ entry: ret {word}:bv{bits} }}"))?;
+            let c = Contract { sides: [Side::default(), Side {
+                image: (&image).into(), ..Side::default()
+            }], ..Contract::default() };
+            let (v, stats) = compare_with_stats(&literal, &load(bits, order, at)?, &c, RamLimits::default());
+            assert!(matches!(v, Verdict::Equivalent(_)), "{count}/{order}: {v:?}");
+            assert_eq!((stats.whole_reads, stats.affine_reads), (1, 0));
+        }
+    }
+    // A wrapping load remains a fault even under a canonical contract.
+    let c = Contract { canonical_48: true, sides: [Side::default(), Side {
+        image: (&image).into(), ..Side::default()
+    }], ..Contract::default() };
+    let literal = parse("fn @direct() -> bv16 { entry: ret 0:bv16 }")?;
+    let (v, stats) = compare_with_stats(&literal, &load(16, "le", u64::MAX)?, &c, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    assert_eq!(d.replay.right.exit, RamExit::Fault);
+    assert_eq!(stats.whole_reads, 0);
+    // A mixed domain still has a nonfaulting arm. Do not saturate the end
+    // and mistake it for proof that every full read is in the image.
+    let mixed = parse("fn @mixed(%p:bv64) -> bv16 { entry:
+        %at:bv64 = or %p, 0xfffffffffffffffe:bv64
+        %v:bv16 = read_mem[bv16, le, align=1] %at
+        ret %v
+    }")?;
+    let mut both = c;
+    both.sides[0].table = Some(Table { base: u64::MAX - 1, bytes: vec![0, 0] });
+    let (v, stats) = compare_with_stats(&mixed, &mixed, &both, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    assert_eq!(d.replay.inputs[0].low_u64() & 1, 0);
+    assert_eq!(returned(&d.replay.right.exit), 0x9453);
+    assert_eq!(stats.whole_reads, 0);
+    Ok(())
+}
+
+#[test]
+fn immutable_boundaries_do_not_hide_ram_or_join_adjacent_spans() -> Result<(), String> {
+    let ranges = [(32, &[1u8][..]), (33, &[2u8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    let direct = parse("fn @direct() -> bv16 { entry: ret 0x0102:bv16 }")?;
+    let lookup = parse("fn @load() -> bv16 { entry:
+        %v:bv16 = read_mem[bv16, be, align=1] 32:bv64
+        ret %v
+    }")?;
+    let mut c = Contract { sides: [Side::default(), Side {
+        image: (&image).into(), ..Side::default()
+    }], ..Contract::default() };
+    let (v, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+    assert_eq!(stats.whole_reads, 0);
+    c.sides[1] = Side { table: Some(Table { base: 32, bytes: vec![1] }), ..Side::default() };
+    let (v, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    let actual = returned(&d.replay.right.exit);
+    assert_eq!(actual >> 8, 1);
+    assert_ne!(actual & 255, 2);
+    assert_eq!(stats.whole_reads, 0);
+    let mut bytes = vec![0; 9];
+    bytes[0] = 1;
+    c.sides[1].table = Some(Table { base: 32, bytes });
+    let wide = parse("fn @wide() -> bv72 { entry:
+        %w:bv72 = read_mem[bv72, le, align=1] 32:bv64
+        ret %w
+    }")?;
+    let literal = parse("fn @direct() -> bv72 { entry: ret 1:bv72 }")?;
+    let (v, stats) = compare_with_stats(&literal, &wide, &c, RamLimits::default());
+    assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+    assert_eq!(stats.whole_reads, 0);
     Ok(())
 }
 
@@ -607,6 +806,51 @@ fn partial_writes_fault_atomically_on_large_images_and_overlay_extensions() -> R
 }
 
 #[test]
+fn constant_word_needs_no_slice_after_a_full_size_symbolic_read() -> Result<(), String> {
+    let mut bytes = vec![0; MAX_ROM_BYTES];
+    bytes[37] = 0xa5;
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let body = |constant| parse(&format!("fn @probe(%p:bv26) -> bv8 {{ entry:
+        %x:bv8 = read_mem[bv8, le, align=1] %p
+        %k:bv8 = {constant}
+        %out:bv8 = xor %x, %k
+        ret %out
+    }}"));
+    let left = body("read_mem[bv8, le, align=1] 37:bv64")?;
+    let right = body("xor 0xa5:bv8, 0:bv8")?;
+    let (verdict, stats) = compare_with_stats(&left, &right, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!(stats.whole_reads, 3);
+    Ok(())
+}
+
+#[test]
+fn constant_words_pay_the_byte_and_span_cost_once() -> Result<(), String> {
+    use std::fmt::Write;
+    let spans = [(32, &[1, 2, 3, 4, 5, 6, 7, 8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: [Side { image: (&image).into(), ..Side::default() }, Side::default()],
+        ..Contract::default()
+    };
+    let mut body = String::from("fn @many() -> bv64 { entry:\n");
+    for i in 0..14_000 {
+        writeln!(body, "%x{i}:bv64 = read_mem[bv64, be, align=8] 32:bv64").expect("write to string");
+    }
+    body.push_str("ret %x13999\n}");
+    let direct = parse("fn @direct() -> bv64 { entry: ret 0x0102030405060708:bv64 }")?;
+    let (verdict, stats) = compare_with_stats(&parse(&body)?, &direct, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!(stats.whole_reads, 14_000);
+    Ok(())
+}
+
+#[test]
 fn retained_byte_limit_counts_distinct_mappings_across_sides_and_cuts() -> Result<(), String> {
     let bytes = vec![0; MAX_ROM_BYTES / 2 + 1];
     let left = [(0, bytes.as_slice())];
@@ -760,6 +1004,415 @@ impl ir_eval::MachineEnv for TestHost {
             | ir_eval::Event::DeviceWrite(..)) => return Err(format!("unexpected event {other:?}")),
         })
     }
+}
+
+const POINTER_SUM: &str = "fn @sum(%p:bv64, %n:bv64) -> bv64 {
+    entry:
+      %end:bv64 = add %p, %n
+      %empty:bv1 = eq %n, 0:bv64
+      br_if %empty, exit(0:bv64), loop(%p, 0:bv64)
+    loop(%cur:bv64, %acc:bv64):
+      %b:bv8 = read_mem[bv8, le, align=1] %cur
+      %v:bv64 = zext[bv64] %b
+      %sum:bv64 = add %acc, %v
+      %next:bv64 = add %cur, 1:bv64
+      %more:bv1 = ne %next, %end
+      br_if %more, loop(%next, %sum), exit(%sum)
+    exit(%result:bv64): ret %result
+}";
+
+const POINTER_PAIR: &str = "fn @pair(%p:bv64, %n:bv64) -> bv64 {
+    entry:
+      %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+      %end:bv64 = add %p, %prefix
+      %small:bv1 = ule %n, 1:bv64
+      br_if %small, check(0:bv64), loop(0:bv64, %p)
+    loop(%acc:bv64, %cur:bv64):
+      %b0:bv8 = read_mem[bv8, le, align=1] %cur
+      %plus:bv64 = add %cur, 1:bv64
+      %b1:bv8 = read_mem[bv8, le, align=1] %plus
+      %v0:bv64 = zext[bv64] %b0
+      %v1:bv64 = zext[bv64] %b1
+      %both:bv64 = add %v0, %v1
+      %sum:bv64 = add %acc, %both
+      %next:bv64 = add %cur, 2:bv64
+      %more:bv1 = ne %next, %end
+      br_if %more, loop(%sum, %next), check(%sum)
+    check(%partial:bv64):
+      %done:bv1 = ule %n, %prefix
+      br_if %done, exit, tail
+    tail:
+      %b:bv8 = read_mem[bv8, le, align=1] %end
+      %v:bv64 = zext[bv64] %b
+      %out:bv64 = add %partial, %v
+      ret %out
+    exit: ret %partial
+}";
+
+#[test]
+fn pointer_end_induction_uses_distance_not_base_parity() -> Result<(), String> {
+    use ir_core::ast::Bits;
+    let scalar = parse(POINTER_SUM)?;
+    let pair = parse(POINTER_PAIR)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    let v = compare(&scalar, &pair, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // Byte accesses remain valid across the address-space boundary. Check
+    // both base parities, the short exits, odd tails and more than one cut.
+    for base in [0x1000, 0x1001, u64::MAX - 1, u64::MAX] {
+        for n in [0, 1, 2, 3, 16, 17] {
+            let mut host = TestHost::default();
+            for i in 0..n {
+                host.bytes.insert(base.wrapping_add(i), (i + 1) as u8);
+            }
+            let args = [base, n].map(|x| Bits::from_u64(Width::B64, x));
+            let expected = Bits::from_u64(Width::B64, n * (n + 1) / 2);
+            for f in [&scalar, &pair] {
+                let exit = ir_eval::Executable::new(f)?.start(&args)?.run(&mut host, 1024)?;
+                assert_eq!(exit, ir_eval::Exit::Return(vec![expected.clone()]), "{} p={base:#x} n={n}", f.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pointer_increment_scalar() -> Result<ir_core::ast::Function, String> {
+    parse("fn @scalar(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %end:bv64 = add %p, %n
+          %empty:bv1 = eq %n, 0:bv64
+          br_if %empty, exit(0:bv64), head(%p, 0:bv64)
+        head(%cur:bv64, %acc:bv64):
+          %sum:bv64 = add %acc, %k
+          %next:bv64 = add %cur, 1:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %sum), exit(%sum)
+        exit(%result:bv64): ret %result
+    }")
+}
+
+#[test]
+fn pointer_distances_and_sampled_accumulators_are_inductive_together() -> Result<(), String> {
+    let scalar = pointer_increment_scalar()?;
+    let paired = |base: &str, selected| parse(&format!("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {{
+        entry:
+          %five:bv1 = eq %p, 5:bv64
+          %q:bv64 = select %five, {selected}:bv64, %p
+          %init:bv64 = sub %q, %p
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add {base}, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(%init, {base})
+        head(%acc:bv64, %cur:bv64):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%sum, %next), check(%sum)
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }}"));
+    let c = Contract::default();
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    // q = p and q - p = 0 semantically. The accumulator equality is
+    // necessary whether or not the two cursor terms are identical.
+    for base in ["%q", "%p"] {
+        let pair = paired(base, 5)?;
+        for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+            let v = compare(left, right, &c, limits);
+            assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+                "base={base} strides={expected:?}: {v:?}");
+        }
+    }
+    // A match on sampled inputs alone must not justify coupling.
+    let v = compare(&scalar, &paired("%q", 6)?, &c, limits);
+    let Verdict::Divergent(d) = v else { panic!("expected wrong accumulator witness: {v:?}") };
+    assert_eq!(d.first, "return[0]");
+    assert_eq!(d.replay.inputs[0].low_u64(), 5);
+    assert!(d.replay.inputs[1].low_u64() >= 2);
+    Ok(())
+}
+
+#[test]
+fn sampled_coupling_excludes_a_spurious_backedge_bailout() -> Result<(), String> {
+    let scalar = pointer_increment_scalar()?;
+    // The accumulator and its duplicate start equal only semantically. Once
+    // mutable constants drop, independent cut values would reach the trap
+    // during step construction, before an exit miter could request sampling.
+    let pair = parse("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %five:bv1 = eq %p, 5:bv64
+          %q:bv64 = select %five, 5:bv64, %p
+          %init:bv64 = sub %q, %p
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(%init, 0:bv64, %p)
+        head(%acc:bv64, %dup:bv64, %cur:bv64):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %copy:bv64 = add %dup, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, flush, check(%sum)
+        flush:
+          %different:bv1 = ne %sum, %copy
+          br_if %different, bailout, head(%sum, %copy, %next)
+        bailout: trap_exit[unimplemented]
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }")?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+        let v = compare(left, right, &Contract::default(), limits);
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+            "strides={expected:?}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn short_pointer_witness_survives_a_later_snapshot_cap() -> Result<(), String> {
+    use std::fmt::Write;
+    let scalar = pointer_increment_scalar()?;
+    // The full path and the abstract step both visit `loud`, but a
+    // single completed pair already returns the wrong sum at n=2.
+    let mut paired = String::from("fn @pair(%p:bv64, %n:bv64, %k:bv64) -> bv64 {
+        entry:
+          %prefix:bv64 = and %n, 0xfffffffffffffffe:bv64
+          %end:bv64 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv64
+          br_if %small, check(0:bv64), head(0:bv64, %p, 0:bv3)
+        head(%acc:bv64, %cur:bv64, %age:bv3):
+          %both:bv64 = add %k, %k
+          %sum:bv64 = add %acc, %both
+          %next:bv64 = add %cur, 2:bv64
+          %more:bv1 = ne %next, %end
+          br_if %more, guard, wrong
+        guard:
+          %second:bv1 = eq %age, 1:bv3
+          br_if %second, loud, flush
+        loud:\n");
+    for i in 0..257 {
+        writeln!(paired, "  %input{i}:bv8 = read_input[{}, bv8]", i + 1).expect("write IR");
+    }
+    paired.push_str("  jump flush
+        flush:
+          %older:bv3 = add %age, 1:bv3
+          jump head(%sum, %next, %older)
+        wrong:
+          %bug:bv64 = add %sum, 1:bv64
+          jump check(%bug)
+        check(%partial:bv64):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv64 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }");
+    let pair = parse(&paired)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    for (left, right) in [(&scalar, &pair), (&pair, &scalar)] {
+        let v = compare(left, right, &Contract::default(), limits);
+        let Verdict::Divergent(d) = v else { panic!("expected replayed short mismatch: {v:?}") };
+        assert_eq!(d.first, "return[0]");
+        assert_eq!(d.replay.inputs[1].low_u64(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn pointer_end_sparse_image_does_not_exclude_ram_gaps() -> Result<(), String> {
+    let ranges = [(0, &[1_u8][..]), (u64::MAX, &[2_u8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    // Unrestricted execution can touch the first mapped byte. A canonical
+    // witness can instead use the gap, despite the hull covering all u64s.
+    for (canonical_48, address) in [(false, 0), (true, 4096)] {
+        let c = Contract {
+            canonical_48,
+            sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+            ..Contract::default()
+        };
+        let with_read = |body: &str| body.replace("entry:", &format!("entry:
+      %probe:bv8 = read_mem[bv8, le, align=1] {address}:bv64"));
+        let v = run(&with_read(POINTER_SUM), &with_read(POINTER_PAIR), &c)?;
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })),
+            "canonical={canonical_48}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sampled_one_bit_register_cannot_starve_pointer_distances() -> Result<(), String> {
+    // At x=y=0 the unobserved register agrees in the entry sample.
+    // Proving that false equality would blast a 512-bit comparison;
+    // neither the sum nor the pointer proof depends on it.
+    let scalar = parse("fn @scalar(%p:bv3, %n:bv3, %k:bv3, %x:bv512, %y:bv512) -> bv3 {
+        entry:
+          write_reg[7, bv1] 0:bv1
+          %end:bv3 = add %p, %n
+          %empty:bv1 = eq %n, 0:bv3
+          br_if %empty, exit(0:bv3), head(%p, 0:bv3)
+        head(%cur:bv3, %acc:bv3):
+          %sum:bv3 = add %acc, %k
+          %next:bv3 = add %cur, 1:bv3
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %sum), exit(%sum)
+        exit(%result:bv3): ret %result
+    }")?;
+    let pair = parse("fn @pair(%p:bv3, %n:bv3, %k:bv3, %x:bv512, %y:bv512) -> bv3 {
+        entry:
+          %lt:bv1 = ult %x, %y
+          write_reg[7, bv1] %lt
+          %prefix:bv3 = and %n, 6:bv3
+          %end:bv3 = add %p, %prefix
+          %small:bv1 = ule %n, 1:bv3
+          br_if %small, check(0:bv3), head(0:bv3, %p)
+        head(%acc:bv3, %cur:bv3):
+          %both:bv3 = add %k, %k
+          %sum:bv3 = add %acc, %both
+          %next:bv3 = add %cur, 2:bv3
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%sum, %next), check(%sum)
+        check(%partial:bv3):
+          %done:bv1 = ule %n, %prefix
+          br_if %done, exit, tail
+        tail:
+          %out:bv3 = add %partial, %k
+          ret %out
+        exit: ret %partial
+    }")?;
+    let limits = RamLimits { max_blocks: 4, max_gates: 128, ..RamLimits::default() };
+    for (left, right, expected) in [(&scalar, &pair, [2, 1]), (&pair, &scalar, [1, 2])] {
+        let v = compare(left, right, &Contract::default(), limits);
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides, .. }) if strides == expected),
+            "strides={expected:?}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn speculative_pointer_limit_preserves_lockstep_budget() -> Result<(), String> {
+    // The cursors advance at different rates but never reach !next. Both
+    // accumulators apply the same f once per iteration. A 2:1 hint compares
+    // f(f(a)) with f(a) after dropping a=0, whereas 1:1 shares f(a) directly.
+    let body = |step| parse(&format!("fn @spin(%k:bv512) -> bv512 {{
+        entry: jump head(0:bv3, 0:bv512)
+        head(%cur:bv3, %a:bv512):
+          %small:bv1 = ule %a, 1:bv512
+          %product:bv512 = mul %a, %k
+          %updated:bv512 = select %small, 1:bv512, %product
+          %next:bv3 = add %cur, {step}:bv3
+          %end:bv3 = not %next
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %updated), exit
+        exit: ret %updated
+    }}"));
+    let limits = RamLimits { max_blocks: 8, max_gates: 128, ..RamLimits::default() };
+    let v = compare(&body(1)?, &body(2)?, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::Lockstep { .. })), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn pointer_entry_tail_probe_respects_canonical_domain() -> Result<(), String> {
+    // A noncanonical read rules out the sole early exit on the other
+    // side. The excluded 512-bit ordering cannot fit in the gate budget.
+    let body = |step, entry| parse(&format!("fn @spin(%flag:bv1, %x:bv512, %y:bv512) -> () {{
+        entry:
+          {entry}
+        head(%cur:bv3):
+          %next:bv3 = add %cur, {step}:bv3
+          %end:bv3 = not %next
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next), exit
+        exit: ret
+    }}"));
+    let scalar = body(1, "%address:bv64 = select %flag, 0x800000000000:bv64, 0:bv64
+          %probe:bv8 = read_mem[bv8, le, align=1] %address
+          jump head(0:bv3)")?;
+    let pair = body(2, "%lt:bv1 = ult %x, %y
+          %early:bv1 = and %flag, %lt
+          br_if %early, exit, head(0:bv3)")?;
+    let limits = RamLimits { max_blocks: 8, max_gates: 128, ..RamLimits::default() };
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    let v = compare(&scalar, &pair, &c, limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // Without the contract the wide guard is live. Neither schedule can
+    // dispose of it within the global limit, and unrolling is incomplete.
+    let v = compare(&scalar, &pair, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Unknown { ref reason, .. } if reason.contains("gate limit")), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn pointer_end_shared_image_requires_a_real_canonical_execution() -> Result<(), String> {
+    // Abstract RAM alone could supply a canonical address. The actual
+    // immutable word makes the very next read noncanonical on every path.
+    let bytes = (1_u64 << 47).to_le_bytes();
+    let ranges = [(0x4000, &bytes[..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    let c = Contract {
+        canonical_48: true,
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let with_load = |body: &str| body.replace("entry:", "entry:
+      %address:bv64 = read_mem[bv64, le, align=1] 16384:bv64
+      %probe:bv8 = read_mem[bv8, le, align=1] %address");
+    let v = run(&with_load(POINTER_SUM), &with_load(POINTER_PAIR), &c)?;
+    assert!(matches!(v, Verdict::Unknown { ref reason, .. } if reason.contains("canonical")), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn pointer_end_unsigned_order_is_not_modular_equality() -> Result<(), String> {
+    // JAE is valid on the even prefix versus n, not as a substitute for
+    // exiting on pointer equality: p+n can wrap before the first backedge.
+    let ordered = POINTER_PAIR.replace("ne %next, %end", "ult %next, %end");
+    let v = run(POINTER_SUM, &ordered, &Contract::default())?;
+    let Verdict::Divergent(d) = v else { panic!("expected pointer-order witness: {v:?}") };
+    assert_eq!(d.first, "return[0]");
+    let p = d.replay.inputs[0].low_u64();
+    let n = d.replay.inputs[1].low_u64();
+    assert!(p.checked_add(n).is_none(), "p={p:#x} n={n}");
+    Ok(())
+}
+
+#[test]
+fn pointer_end_wide_load_faults_where_two_bytes_wrap() -> Result<(), String> {
+    let wide = POINTER_PAIR.replace(
+        "%b0:bv8 = read_mem[bv8, le, align=1] %cur
+      %plus:bv64 = add %cur, 1:bv64
+      %b1:bv8 = read_mem[bv8, le, align=1] %plus",
+        "%word:bv16 = read_mem[bv16, le, align=1] %cur
+      %b0:bv8 = trunc[bv8] %word
+      %high:bv16 = lshr %word, 8:bv16
+      %b1:bv8 = trunc[bv8] %high",
+    );
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    let v = run(POINTER_SUM, &wide, &c)?;
+    let Verdict::Divergent(d) = v else { panic!("expected wrapped-load witness: {v:?}") };
+    assert_eq!(d.first, "exit.fault");
+    assert_eq!(d.faults[0], None);
+    let fault = d.faults[1].expect("wide read must fault");
+    assert_eq!(fault.address, u64::MAX);
+    assert_eq!(fault.access.width, Width::B16);
+    assert!(!fault.write);
+    Ok(())
 }
 
 fn xor_1b_ir(bits: u32) -> String {
@@ -1239,7 +1892,7 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
     // a single distinct `Parity` or `GeTwo` predicate on its own register.
     // On a divergent pair guarded by `r_j == 1` (unreachable if false `GeTwo`
     // survives iteration 64), base Houdini must fail closed rather than fall through.
-    let build = |right_side: bool| -> Result<ir_core::ast::Function, String> {
+    let build = |right_side: bool, bug_from: Option<u32>| -> Result<ir_core::ast::Function, String> {
         let mut src = String::from("fn @sel_loop(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
         let base_off = if right_side { 200u32 } else { 0u32 };
         let sel_off = if right_side { 48u32 } else { 0u32 };
@@ -1255,7 +1908,7 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
             writeln!(src, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
             writeln!(src, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
             writeln!(src, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
-            if right_side {
+            if bug_from.is_some() {
                 writeln!(src, "  %is1_{j}:bv1 = eq %vr{j}, 1:bv32").expect("fmt");
                 any_one = Some(match any_one {
                     None => format!("%is1_{j}"),
@@ -1268,7 +1921,6 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
         }
         src.push_str("  jump header(%n)\n");
         if right_side {
-            let flag = any_one.expect("flag");
             src.push_str("header(%rem:bv32):\n");
             src.push_str("  %two:bv1 = ule 2:bv32, %rem\n");
             src.push_str("  br_if %two, body, check_odd\n");
@@ -1277,10 +1929,15 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
             src.push_str("  jump header(%r2)\n");
             src.push_str("check_odd:\n");
             src.push_str("  %odd:bv1 = eq %rem, 1:bv32\n");
-            src.push_str("  br_if %odd, exit, exit\n");
-            src.push_str("exit:\n");
-            writeln!(src, "  %out:bv32 = select {flag}, 99:bv32, 0:bv32").expect("fmt");
-            src.push_str("  ret %out\n}\n");
+            if let Some(min_len) = bug_from {
+                let flag = any_one.expect("selector predicate");
+                src.push_str("  br_if %odd, exit, exit\nexit:\n");
+                writeln!(src, "  %long:bv1 = ule {min_len}:bv32, %n").expect("fmt");
+                writeln!(src, "  %bug:bv1 = and %long, {flag}").expect("fmt");
+                src.push_str("  %out:bv32 = select %bug, 99:bv32, 0:bv32\n  ret %out\n}\n");
+            } else {
+                src.push_str("  br_if %odd, tail, exit\ntail: ret 0:bv32\nexit: ret 0:bv32\n}\n");
+            }
         } else {
             src.push_str("header(%rem:bv32):\n");
             src.push_str("  %done:bv1 = eq %rem, 0:bv32\n");
@@ -1293,51 +1950,23 @@ fn base_houdini_budget_exhaustion_fails_closed() -> Result<(), String> {
         }
         parse(&src)
     };
-    let left = build(false)?;
-    let right = build(true)?;
-    // Use a tight block limit so a sound refusal surfaces as Divergent or Unknown,
-    // never Equivalent (even if base Houdini exhausts its 64-iteration cap).
-    let v = compare(&left, &right, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+    let left = build(false, None)?;
+    let limits = RamLimits { max_blocks: 8, ..RamLimits::default() };
+    let check = |right: &ir_core::ast::Function| compare(&left, right, &Contract::default(), limits);
+    let v = check(&build(true, Some(0))?);
     assert!(!matches!(v, Verdict::Equivalent(_)), "unsound base Houdini fallthrough: {v:?}");
-    // Also test a pair where the divergence only triggers after >max_blocks so
-    // base Houdini exhaustion directly surfaces as Unknown with exhaustion reason.
-    let left_eq = build(false)?;
-    let right_eq = parse(&{
-        let mut s = String::from("fn @sel_loop_r(%sel:bv32, %n:bv32) -> bv32 {\nentry:\n");
-        for j in 0..24u32 {
-            let reg = 10 + j;
-            let odd_val = 3 + 4 * j + 200;
-            let even_val = 2 + 4 * j + 200;
-            let p_sel = 49 + j;
-            let g_sel = 73 + j;
-            writeln!(s, "  %cp{j}:bv1 = eq %sel, {p_sel}:bv32").expect("fmt");
-            writeln!(s, "  %vp{j}:bv32 = select %cp{j}, {even_val}:bv32, {odd_val}:bv32").expect("fmt");
-            writeln!(s, "  %cg{j}:bv1 = eq %sel, {g_sel}:bv32").expect("fmt");
-            writeln!(s, "  %vr{j}:bv32 = select %cg{j}, 1:bv32, %vp{j}").expect("fmt");
-            writeln!(s, "  write_reg[{reg}, bv32] %vr{j}").expect("fmt");
-        }
-        s.push_str(
-            "  jump header(%n)\n\
-             header(%rem:bv32):\n\
-               %two:bv1 = ule 2:bv32, %rem\n\
-               br_if %two, body, check_odd\n\
-             body:\n\
-               %r2:bv32 = sub %rem, 2:bv32\n\
-               jump header(%r2)\n\
-             check_odd:\n\
-               %odd:bv1 = eq %rem, 1:bv32\n\
-               br_if %odd, tail, exit\n\
-             tail:\n\
-               ret 0:bv32\n\
-             exit:\n\
-               ret 0:bv32\n}\n",
-        );
-        s
-    })?;
-    let v_eq = compare(&left_eq, &right_eq, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+
+    // Identical outputs need only the exact 2:1 counter relation. False
+    // sampled facts about unrelated selectors must not exhaust this proof.
+    let v = check(&build(true, None)?);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // A real difference beyond the unroll bound defeats the core relation.
+    // The stronger pass must fail closed if base refinement cannot finish.
+    let v = check(&build(true, Some(8))?);
     assert!(
-        matches!(v_eq, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("entry candidate refinement budget exhausted")),
-        "expected honest exhaustion Unknown, got {v_eq:?}"
+        matches!(v, Verdict::Unknown { kind: "loop", ref reason } if reason.contains("entry candidate refinement budget exhausted")),
+        "expected honest exhaustion Unknown, got {v:?}"
     );
     Ok(())
 }
@@ -1584,7 +2213,7 @@ fn uncoupled_1to1_fallback_budget_error_still_tries_phased() -> Result<(), Strin
          check_guard:\n",
     );
     // Invariant reg == 0 hides 257 host reads while coupled, but uncoupled
-    // 1:1 fallback visits `dead` and hits "term or host snapshot budget exhausted".
+    // 1:1 fallback visits `dead` and exceeds the host snapshot budget.
     writeln!(left_src, "  %g:bv32 = read_reg[{REG_GUARD}, bv32]").expect("fmt");
     left_src.push_str(
         "  %bad_g:bv1 = ne %g, 0:bv32\n\

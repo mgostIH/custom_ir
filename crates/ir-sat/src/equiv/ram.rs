@@ -31,7 +31,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, is_set};
-use crate::compare::{Fault, ReadTables, RomPool, SEGMENT_WORK, Side};
+use crate::compare::{Fault, Projection, ProjectionHost, ProjectionTelemetry, RomPool, SegmentWork, Side};
 
 pub(crate) mod relational;
 
@@ -213,7 +213,7 @@ fn solve_ram<'a>(left: &Function, right: &Function, contract: &RamContract, limi
     let s = &mut engine.s;
     let covered = s.and2(l.covered, r.covered);
     let incomplete = s.not(covered);
-    let different = engine_difference(s, l, r, engine.window);
+    let different = engine_difference(s, l, r, engine.window, unequal);
     let miter = s.or2(incomplete, different);
     s.assert(engine.domain);
     s.assert(miter);
@@ -274,6 +274,7 @@ fn is_false(s: &Terms, t: Term) -> bool {
     s.bool_value(t) == Some(false)
 }
 
+const SOLVER_TERM_BUDGET: &str = "solver term budget exhausted";
 const BYTE_STORE_BUDGET: &str = "RAM equivalence inconclusive: byte-store term budget exhausted";
 
 fn reserve_byte_stores(s: &Solver, count: u64) -> Result<(), String> {
@@ -561,6 +562,7 @@ impl Paths {
 }
 
 /// One side's exits merged over all paths.
+#[derive(Clone)]
 struct Summary {
     /// States stopped at a relational cut, separate from terminal observations.
     cut: Option<State>,
@@ -585,6 +587,10 @@ const TRAP: u64 = 3;
 struct Engine<'a> {
     s: Solver,
     roms: RomPool<'a>,
+    /// `Some` generalizes common read-only bytes. Only canonical contracts
+    /// need an image-avoiding witness; otherwise this stays true. Never a
+    /// proof premise.
+    outside_image: Option<Term>,
     params: Vec<Term>,
     initial: BTreeMap<RegId, Term>,
     memory: Term,
@@ -603,6 +609,8 @@ struct Engine<'a> {
     sp_reg: Option<RegId>,
     external: Option<&'a ExternalTransition>,
     run_id: usize,
+    force_original: bool,
+    projections: ProjectionTelemetry,
 }
 
 impl<'a> Engine<'a> {
@@ -652,10 +660,11 @@ impl<'a> Engine<'a> {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, responses: Responses::default(), tags: HashMap::new(), domain, window,
-            canonical_48: false, roms: RomPool::default(),
+            canonical_48: false, roms: RomPool::default(), outside_image: None,
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: stack.map(|stack| stack.sp),
             external: None, run_id: 0,
+            force_original: false, projections: ProjectionTelemetry::default(),
         })
     }
 
@@ -756,6 +765,7 @@ impl<'a> Engine<'a> {
     /// (a path condition need not fold to false where none does: merged states, or arms
     /// excluded only by the contract's domain); otherwise reports `what`.
     fn unreachable_or(&mut self, path: Term, what: &str) -> Result<(), String> {
+        if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
         match self.s.check_sat_assuming(&[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
             SolveResult::Sat(_) => Err(what.into()),
@@ -773,14 +783,26 @@ impl<'a> Engine<'a> {
         }
         let count = u64::from(access.width.bits() / 8);
         let s = &mut self.s;
-        let aligned = s.aligned(address, u64::from(access.align));
-        let wide = s.zext(address, 1);
-        let last = s.bv_u64(count - 1, 65);
-        let end = s.bvadd(wide, last);
-        let carry = s.extract(end, 64, 64);
-        let wraps = is_set(s, carry);
+        // Check the last legal *start* at address width. Widening the add
+        // to 65 bits loses the numeric domain, introducing a spurious fault
+        // arm around even a proved bounded, aligned table lookup.
+        let domain = s.domain(address).copied();
+        let align = u64::from(access.align);
+        let aligned = if domain.is_some_and(|d| d.zeros & (align - 1) == align - 1) {
+            s.tt()
+        } else {
+            s.aligned(address, align)
+        };
+        let limit = u64::MAX - (count - 1);
+        let wraps = if count == 1 || domain.is_some_and(|d| d.hi <= limit) {
+            s.ff()
+        } else {
+            let last_start = s.bv_u64(limit, 64);
+            s.bvult(last_start, address)
+        };
         if self.canonical_48 {
-            let last = s.extract(end, 63, 0);
+            let offset = s.bv_u64(count - 1, 64);
+            let last = s.bvadd(address, offset);
             let valid = canonical_interval(s, address, last);
             // Wrapping is an observable fault, not an excluded input.
             let valid = s.or2(wraps, valid);
@@ -848,8 +870,7 @@ impl<'a> Engine<'a> {
         };
         let depths = Depths::new(s, 1);
         paths.push(s, Cursor { state: start, block: first, depths, epoch: 0, cuts_remaining: stride, entering });
-        let mut roms = ReadTables::default();
-        let mut work = 0usize;
+        let mut work = SegmentWork::default();
         let root = f;
         'path: while let Some(Cursor { mut state, block, mut depths, epoch, mut cuts_remaining, entering }) = paths.pop(&mut self.s) {
             let f = state.frame.as_ref().map_or(root,|frame|plan.expect("bound callee").function(&frame.call));
@@ -870,10 +891,8 @@ impl<'a> Engine<'a> {
             }
             let body = &f.blocks[block];
             if comparison.is_some() {
-                work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
-                if work > SEGMENT_WORK || self.s.over_limit() {
-                    return Err("segment work budget exhausted".into());
-                }
+                if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                work.charge(body.insts.len() + state.events.len() + state.values.len() + state.registers.len())?;
             }
             for inst in &body.insts {
                 let s = &mut self.s;
@@ -889,20 +908,11 @@ impl<'a> Engine<'a> {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
                         let mut fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
-                        // The comparison domain excludes immutable bytes throughout
-                        // [entry SP - frame, entry SP + 8). Only skip image lookup
-                        // when the entire access has a proved constant displacement.
-                        let overlay = comparison.filter(|_| !self.window.is_some_and(|(lo, size, _)| {
-                            let offset = self.s.bvsub(address, lo);
-                            self.s.bv_value(offset).is_some_and(|v| {
-                                u128::from(v.low_u64()) + u128::from(access.width.bits() / 8) <= u128::from(size) + 8
-                            })
-                        }));
+                        let overlay = comparison.filter(|_| !in_stack_window(&mut self.s, self.window, address, *access));
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let count = usize::from(access.width.bits() / 8);
                         if write && let Some(side) = overlay {
-                            work = work.saturating_add(side.span_count());
-                            if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
+                            work.charge(side.span_count())?;
                             let overlap = side.overlap(&mut self.s, address, count);
                             fault = self.s.or2(fault, overlap);
                         }
@@ -939,26 +949,23 @@ impl<'a> Engine<'a> {
                             }
                         } else {
                             if comparison.is_some() {
-                                // Every read lowers one byte at a time, even at a constant
-                                // address or inside a proved image-free stack window.
-                                work = work.saturating_add(count + overlay.map_or(0, Side::span_count));
-                                if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
+                                // Charge before generalization or whole-word lowering.
+                                work.charge(count + overlay.map_or(0, Side::span_count))?;
                             }
-                            if let Some(side) = overlay {
-                                side.prepare_read(s, address, count, &mut self.roms, &mut roms, &mut work)?;
-                            }
-                            let mut value: Option<Term> = None;
-                            for i in (0..count).rev() {
-                                let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
-                                let offset = s.bv_u64(k, 64);
-                                let at = s.bvadd(address, offset);
-                                let byte = match overlay {
-                                    Some(side) => side.load(s, at, state.memory, &roms),
-                                    None => s.select(state.memory, at),
-                                };
-                                value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
-                            }
-                            let value = value.ok_or("empty memory access")?;
+                            let overlay = if let (Some(outside), Some(side)) = (self.outside_image, overlay) {
+                                if self.canonical_48 {
+                                    // `state.path` excludes wrapping reads. Gaps
+                                    // between immutable spans remain ordinary RAM.
+                                    let overlap = side.overlap(s, address, count);
+                                    let hit = s.and2(state.path, overlap);
+                                    let misses = s.not(hit);
+                                    self.outside_image = Some(s.and2(outside, misses));
+                                }
+                                None
+                            } else {
+                                overlay
+                            };
+                            let value = work.read(s, address, state.memory, *access, overlay, &mut self.roms)?;
                             state.values.insert(inst.results[0].id, value);
                         }
                     }
@@ -1006,6 +1013,11 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
+                    Op::Binary(ast::Binary::Add) if comparison.is_some() => {
+                        let lhs = state.operand(s, &inst.args[0]);
+                        let rhs = state.operand(s, &inst.args[1]);
+                        state.values.insert(inst.results[0].id, relational::add(s, lhs, rhs));
+                    }
                     pure @ (Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
                     | Op::Select | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_)
                     | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect) => {
@@ -1019,9 +1031,11 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if comparison.is_some() && (self.s.over_limit() || state.events.len() > 256
-                    || state.events.len().saturating_mul(state.registers.len()) > 65_536) {
-                    return Err("term or host snapshot budget exhausted".into());
+                if comparison.is_some() {
+                    if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                    if state.events.len() > 256 || state.events.len().saturating_mul(state.registers.len()) > 65_536 {
+                        return Err("host snapshot budget exhausted".into());
+                    }
                 }
                 if is_false(&self.s, state.path) {
                     continue 'path;
@@ -1101,16 +1115,13 @@ impl<'a> Engine<'a> {
                         let next = s.bvadd(entry,eight);
                         let adjusted = s.eq(state.registers[&sp],next);
                         let covered = self.sp_reg == Some(sp) && self.window.is_some();
-                        if !covered { side.prepare_read(s,entry,8,&mut self.roms,&mut roms,&mut work)?; }
-                        let mut valid = s.and2(room,adjusted);
-                        for i in 0..8 {
-                            let delta = s.bv_u64(i,64);
-                            let at = s.bvadd(entry,delta);
-                            let byte = if covered { s.select(self.memory,at) } else { side.load(s,at,self.memory,&roms) };
-                            let actual = s.extract(target,8*i as u32+7,8*i as u32);
-                            let same = s.eq(byte,actual);
-                            valid = s.and2(valid,same);
-                        }
+                        let overlay = (!covered).then_some(side);
+                        work.charge(8 + overlay.map_or(0, Side::span_count))?;
+                        let access = Access { width: Width::B64, endian: Endian::Little, align: 1 };
+                        let original = work.read(s, entry, self.memory, access, overlay, &mut self.roms)?;
+                        let same = s.eq(original, target);
+                        let valid = s.and2(room, adjusted);
+                        let valid = s.and2(valid, same);
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path,invalid);
                         if !is_false(s,bad) { self.unreachable_or(bad,"open machine transfer: original return token or SP not recovered")?; }
@@ -1157,13 +1168,28 @@ impl<'a> Engine<'a> {
                     if let Some(plan) = plan {
                         let owner = state.frame.as_ref().map_or(plan.root(),|f|f.call.target);
                         if let Some(call) = plan.enter(owner,BlockId(block as u32),&state.registers,state.memory) {
-                            let valid = call.entry_condition(plan,s,self.canonical_48);
+                            let key = (call.owner, call.block, call.target);
+                            if comparison.is_some() {
+                                let totals = self.projections.sides[self.run_id].entry(key).or_default();
+                                totals.attempted = totals.attempted.saturating_add(1);
+                            }
+                            // The host, not the receipt, owns effective entry
+                            // memory (including overlay precedence and work).
+                            let valid = call.entry_condition(plan, s, self.canonical_48, |s, address, ram, access| {
+                                let overlay = comparison.filter(|_| !in_stack_window(s, self.window, address, access));
+                                if comparison.is_some() {
+                                    work.charge(usize::from(access.width.bits() / 8) + overlay.map_or(0, Side::span_count))?;
+                                }
+                                work.read(s, address, ram, access, overlay, &mut self.roms)
+                            })?;
                             let invalid = s.not(valid);
                             let bad = s.and2(state.path,invalid);
                             if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
                             let s = &mut self.s;
                             let projected = if let Some(side) = comparison {
-                                if plan.has_producer(&call) {
+                                let decision = if self.force_original {
+                                    Projection::Original("forced_original")
+                                } else {
                                     let mut callers = Vec::new();
                                     let mut cur = state.frame.as_deref();
                                     while let Some(frame) = cur {
@@ -1171,20 +1197,14 @@ impl<'a> Engine<'a> {
                                         cur = frame.parent.as_deref();
                                     }
                                     callers.reverse();
-                                    plan.project_comparison(
-                                        &call,
-                                        &callers,
-                                        side,
-                                        self.canonical_48,
-                                        self.window.is_some(),
-                                        s,
-                                        state.path,
-                                        &mut state.registers,
-                                        state.memory,
-                                    )?
-                                } else {
-                                    false
-                                }
+                                    let host = ProjectionHost {
+                                        domain: self.domain, path: state.path, canonical_48: self.canonical_48,
+                                        window: self.window, has_overlay: side.span_count() != 0,
+                                    };
+                                    plan.project_comparison(&call, &callers, host, s, &mut state.registers)?
+                                };
+                                self.projections.sides[self.run_id].get_mut(&key).expect("attempt").finish(decision);
+                                decision == Projection::Applied
                             } else {
                                 self.window.is_none()
                                     && !self.canonical_48
@@ -1297,6 +1317,18 @@ impl<'a> Engine<'a> {
     }
 }
 
+/// The comparison domain excludes immutable bytes throughout
+/// [entry SP - frame, entry SP + 8). Only skip image lookup when
+/// the entire access has a proved constant displacement.
+fn in_stack_window(s: &mut Terms, window: Option<(Term, u64, Term)>, address: Term, access: Access) -> bool {
+    window.is_some_and(|(lo, size, _)| {
+        let offset = s.bvsub(address, lo);
+        s.bv_value(offset).is_some_and(|v| {
+            u128::from(v.low_u64()) + u128::from(access.width.bits() / 8) <= u128::from(size) + 8
+        })
+    })
+}
+
 // For a non-wrapping interval the endpoints must lie in the same canonical half.
 fn canonical_interval(s: &mut Terms, start: Term, end: Term) -> Term {
     let low_max = s.bv_u64((1 << 47) - 1, 64);
@@ -1367,28 +1399,31 @@ fn visible_difference(s: &mut Terms, a: Term, b: Term, window: Option<(Term, u64
     s.and2(visible, byte)
 }
 
-fn engine_difference(s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>) -> Term {
+fn engine_difference(
+    s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>,
+    value_difference: fn(&mut Terms, Term, Term) -> Term,
+) -> Term {
     let kind = unequal(s, l.kind, r.kind);
     let mut same_kind = Vec::new();
     let returned = {
         let ret = s.bv_u64(RETURN, 2);
         s.eq(l.kind, ret)
     };
-    let values: Vec<Term> = l.returns.iter().zip(&r.returns).map(|(&a, &b)| unequal(s, a, b)).collect();
+    let values: Vec<Term> = l.returns.iter().zip(&r.returns).map(|(&a, &b)| value_difference(s, a, b)).collect();
     let values = s.or(&values);
     same_kind.push(s.and2(returned, values));
     // Shared detail words: jump context/target, first access/address, or
     // architectural trap code. Kind equality prevents namespace collisions.
     let detailed = s.not(returned);
-    let context = unequal(s, l.context, r.context);
-    let target = unequal(s, l.target, r.target);
+    let context = value_difference(s, l.context, r.context);
+    let target = value_difference(s, l.target, r.target);
     let exit = s.or2(context, target);
     same_kind.push(s.and2(detailed, exit));
     let faulted = {
         let fault = s.bv_u64(FAULT, 2);
         s.eq(l.kind, fault)
     };
-    let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| unequal(s, a, b)).collect();
+    let regs: Vec<Term> = l.registers.iter().zip(&r.registers).map(|(&a, &b)| value_difference(s, a, b)).collect();
     let regs = s.or(&regs);
     let live = s.not(faulted);
     same_kind.push(s.and2(live, regs));
@@ -1567,6 +1602,17 @@ impl MachineEnv for Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_term_store_cannot_discharge_an_unreachable_path() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+        let config = Config { term_limit: 64, ..Config::default() };
+        let mut engine = Engine::new(Solver::with_config(config), &f, &BTreeMap::new(), None)?;
+        let path = engine.s.ff();
+        for _ in 0..65 { engine.s.declare_bool("padding"); }
+        assert_eq!(engine.unreachable_or(path, "invalid control"), Err(SOLVER_TERM_BUDGET.into()));
+        Ok(())
+    }
 
     #[test]
     fn byte_store_budget_is_checked_before_lowering_bytes() -> Result<(), String> {

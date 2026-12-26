@@ -2,22 +2,7 @@
 use super::predicates::parity_peel_guards;
 use super::*;
 
-fn clone_summary(summary: &Summary) -> Summary {
-    Summary {
-        cut: summary.cut.clone(),
-        covered: summary.covered,
-        clipped: summary.clipped,
-        kind: summary.kind,
-        returns: summary.returns.clone(),
-        context: summary.context,
-        target: summary.target,
-        registers: summary.registers.clone(),
-        memory: summary.memory,
-        events: summary.events.clone(),
-    }
-}
-
-pub(super) fn merge_summary(s: &mut Terms, dst: &mut Summary, src: Summary) -> Result<(), String> {
+fn merge_summary(s: &mut Terms, dst: &mut Summary, src: Summary) -> Result<(), String> {
     dst.clipped = s.or2(dst.clipped, src.clipped);
     if !is_false(s, src.covered) {
         let path = src.covered;
@@ -78,61 +63,86 @@ pub(super) struct ScheduleCtx<'a> {
     pub(super) strides: [usize; 2],
     pub(super) contract: &'a Contract<'a>,
     pub(super) limits: RamLimits,
+    pub(super) pointers: Option<Pair>,
+    pub(super) sampled: bool,
 }
 
-fn try_align_entry<'a>(
+impl<'a> ScheduleCtx<'a> {
+    /// The peer has already exited: another cut here is a failed alignment,
+    /// never a successor of the paired loop. Keep it as a proof obligation
+    /// instead of mixing an infeasible tail into the live cursor/CRC phis.
+    pub(super) fn finish_tail(
+        &self, e: &mut Engine<'a>, dst: &mut Summary, start: State, side: usize,
+    ) -> Result<(), String> {
+        let count = if self.pointers.is_some() { 1 } else { 2 };
+        let cut = Some((self.headers[side], count));
+        let mut tail = e.run_one(self.fs[side], self.contract, self.limits, cut, Some(start), side)?;
+        if let Some(unmatched) = tail.cut.take() {
+            tail.clipped = e.s.or2(tail.clipped, unmatched.path);
+        }
+        merge_summary(&mut e.s, dst, tail)
+    }
+}
+
+/// Advance the scalar side where its peer has exited, or peel a prologue
+/// under a candidate guard. The caller must check the complete alignment.
+pub(super) fn advance_entry<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
-    entry: &[Summary; 2],
-    pre_align_domain: Term,
+    entry: &mut [Summary; 2],
     two: usize,
     advance_exit: bool,
     peel_cond: Option<Term>,
-) -> Result<Option<[Summary; 2]>, String> {
-    e.domain = pre_align_domain;
-    let one = 1 - two;
-    let mut aligned_two = clone_summary(&entry[two]);
-    aligned_two.cut = None;
-    if let Some(base_cut) = &entry[two].cut {
-        let exit_guard = if advance_exit { entry[one].covered } else { e.s.ff() };
-        let not_exit = e.s.not(exit_guard);
-        let peel_guard = peel_cond.unwrap_or_else(|| e.s.ff());
-        let not_peel = e.s.not(peel_guard);
-        let stay_path = e.s.and(&[base_cut.path, not_exit, not_peel]);
-        if !is_false(&e.s, stay_path) {
-            let mut stay = base_cut.clone();
-            stay.path = stay_path;
-            aligned_two.cut = Some(stay);
-        }
-        if advance_exit {
-            let adv_path = e.s.and2(base_cut.path, exit_guard);
-            if !is_false(&e.s, adv_path) && solve(&mut e.s, &[e.domain, adv_path])?.is_some() {
-                let mut adv = base_cut.clone();
+) -> Result<(), String> {
+    let Some(mut base) = entry[two].cut.take() else { return Ok(()) };
+    if advance_exit {
+        let peer = 1 - two;
+        let adv_path = e.s.and2(base.path, entry[peer].covered);
+        if !is_false(&e.s, adv_path) {
+            if solve(&mut e.s, &[e.domain, adv_path])?.is_some() {
+                let mut adv = base.clone();
                 adv.path = adv_path;
-                let stepped = e.run_one(ctx.fs[two], ctx.contract, ctx.limits, Some((ctx.headers[two], 2)), Some(adv), two)?;
-                merge_summary(&mut e.s, &mut aligned_two, stepped)?;
-            }
-        }
-        if peel_cond.is_some() {
-            let peel_path = e.s.and(&[base_cut.path, not_exit, peel_guard]);
-            if !is_false(&e.s, peel_path) && solve(&mut e.s, &[e.domain, peel_path])?.is_some() {
-                let mut peel = base_cut.clone();
-                peel.path = peel_path;
-                let stepped = e.run_one(ctx.fs[two], ctx.contract, ctx.limits, Some((ctx.headers[two], 1)), Some(peel), two)?;
-                merge_summary(&mut e.s, &mut aligned_two, stepped)?;
+                ctx.finish_tail(e, &mut entry[two], adv, two)?;
+                let not_exit = e.s.not(entry[peer].covered);
+                base.path = e.s.and2(base.path, not_exit);
+            } else if let Some(cut) = &mut entry[peer].cut && cut.path == e.s.not(adv_path) {
+                // Both cuts exclude the infeasible tail. Do not bit-blast
+                // its already-proved complement again to sample a cut.
+                cut.path = e.s.tt();
             }
         }
     }
-    let aligned = if two == 0 {
-        [aligned_two, clone_summary(&entry[1])]
+    let peel_guard = peel_cond.unwrap_or_else(|| e.s.ff());
+    let not_peel = e.s.not(peel_guard);
+    let stay_path = e.s.and2(base.path, not_peel);
+    let peel_path = e.s.and2(base.path, peel_guard);
+    let peel = if !is_false(&e.s, peel_path) && solve(&mut e.s, &[e.domain, peel_path])?.is_some() {
+        Some(State { path: peel_path, ..base.clone() })
     } else {
-        [clone_summary(&entry[0]), aligned_two]
+        None
     };
-    let bad = e.violation(&aligned, ctx.contract);
-    if solve(&mut e.s, &[e.domain, bad])?.is_none() {
-        Ok(Some(aligned))
-    } else {
-        Ok(None)
+    if !is_false(&e.s, stay_path) {
+        base.path = stay_path;
+        entry[two].cut = Some(base);
+    }
+    if let Some(peel) = peel {
+        let stepped = e.run_one(ctx.fs[two], ctx.contract, ctx.limits, Some((ctx.headers[two], 1)), Some(peel), two)?;
+        merge_summary(&mut e.s, &mut entry[two], stepped)?;
+    }
+    Ok(())
+}
+
+/// The common entry was executed once. Only a speculative peel adds
+/// decisions that must wait for this particular alignment to win.
+pub(super) struct Alignment {
+    pub(super) domain: Term,
+    pub(super) entry: [Summary; 2],
+    pub(super) projections: ProjectionTelemetry,
+}
+
+impl Alignment {
+    pub(super) fn direct(domain: Term, entry: [Summary; 2]) -> Self {
+        Self { domain, entry, projections: ProjectionTelemetry::default() }
     }
 }
 
@@ -140,14 +150,14 @@ pub(super) fn align_entries<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
     entry: [Summary; 2],
-) -> Result<Vec<(Term, [Summary; 2])>, String> {
-    e.require_domain(&[])?;
+) -> Result<Vec<Alignment>, String> {
+    // `induct_aligned` checks non-vacuity on the selected alignment.
     let pre_align_domain = e.domain;
-    let bad = e.violation(&entry, ctx.contract);
+    let bad = e.violation(&entry, ctx.contract, unequal);
     let direct_ok = solve(&mut e.s, &[pre_align_domain, bad])?.is_none();
     if ctx.strides == [1, 1] {
         return if direct_ok {
-            Ok(vec![(pre_align_domain, entry)])
+            Ok(vec![Alignment::direct(pre_align_domain, entry)])
         } else {
             Err("entry segments did not align".into())
         };
@@ -157,54 +167,39 @@ pub(super) fn align_entries<'a>(
     let has_one_exit = !is_false(&e.s, entry[one].covered);
     let mut out = Vec::new();
     let mut last_align_err = None;
-    if !direct_ok && entry[two].cut.is_some() && has_one_exit {
-        match try_align_entry(e, ctx, &entry, pre_align_domain, two, true, None) {
-            Ok(Some(aligned)) => out.push((e.domain, aligned)),
-            Ok(None) => {}
-            Err(why) if hard_induction_error(&why) => return Err(why),
+    let mut attempt = |e: &mut Engine<'a>, guard| -> Result<(), String> {
+        e.domain = pre_align_domain;
+        let mut aligned = entry.clone();
+        let (advanced, projections) = e.stage_projections(|e| advance_entry(e, ctx, &mut aligned, two, has_one_exit, guard));
+        let checked = advanced.and_then(|()| {
+            let bad = e.violation(&aligned, ctx.contract, unequal);
+            solve(&mut e.s, &[e.domain, bad])
+        });
+        match checked {
+            Ok(None) => out.push(Alignment { domain: e.domain, entry: aligned, projections }),
+            Ok(Some(_)) => {}
+            // A speculative peel can exceed its own segment or snapshot
+            // budget without invalidating the direct alignment.
+            Err(why) if FailureScope::of(&why) != FailureScope::State => return Err(why),
             Err(why) => last_align_err = Some(why),
         }
+        Ok(())
+    };
+    if !direct_ok && entry[two].cut.is_some() && has_one_exit {
+        attempt(e, None)?;
     }
     if let (Some(two_cut), Some(one_cut)) = (&entry[two].cut, &entry[one].cut) {
-        let guards = parity_peel_guards(e, pre_align_domain, two_cut, one_cut)?;
-        for guard in guards {
-            match try_align_entry(e, ctx, &entry, pre_align_domain, two, has_one_exit, Some(guard)) {
-                Ok(Some(aligned)) => out.push((e.domain, aligned)),
-                Ok(None) => {}
-                Err(why) if hard_induction_error(&why) => return Err(why),
-                Err(why) => last_align_err = Some(why),
-            }
+        for guard in parity_peel_guards(e, pre_align_domain, two_cut, one_cut)? {
+            attempt(e, Some(guard))?;
         }
     }
     if direct_ok {
         // Prefer any parity-peeled alignment first so prologue-peeled loops
         // do not waste step budget on the unaligned direct cut.
-        out.push((pre_align_domain, entry));
+        out.push(Alignment::direct(pre_align_domain, entry));
     }
     if out.is_empty() {
         return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));
     }
     Ok(out)
-}
-
-pub(super) fn is_solver_limit(reason: &str) -> bool {
-    reason.contains("gate limit")
-        || reason.contains("tick limit")
-        || reason.contains("term limit")
-        || reason.contains("refinement limit")
-        || reason.contains("internal error")
-}
-
-pub(super) fn hard_induction_error(reason: &str) -> bool {
-    is_solver_limit(reason)
-        || reason.contains("retained ROM")
-        || reason.contains("byte-store term budget")
-        || reason.contains("solver term budget")
-        || reason.contains("segment work budget")
-        || reason.contains("table work budget")
-        || reason.contains("term or host snapshot budget")
-        || reason.contains("stack disjointness")
-        || reason.contains("empty paired step domain")
-        || reason.contains("empty stack domain")
-        || reason.contains("no joint canonical execution")
 }

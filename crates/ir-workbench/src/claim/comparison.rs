@@ -150,6 +150,14 @@ impl<'a> ComparisonBody<'a, '_> {
             Self::Originals(plan) => plan.0.original(),
         }
     }
+
+    /// Runtime diagnostics follow the same machine-control checks as `compare`.
+    /// They are not evidence and never affect the claim decision.
+    pub fn compare_with_stats(
+        self, right: ComparisonBody<'a, '_>, c: &mut Contract<'a>, limits: RamLimits,
+    ) -> Result<(Verdict, compare::CompareStats), String> {
+        compare_measured(self, right, c, limits)
+    }
 }
 
 pub fn compare<'a>(
@@ -158,16 +166,28 @@ pub fn compare<'a>(
     c: &mut Contract<'a>,
     limits: RamLimits,
 ) -> Result<Verdict, String> {
+    compare_measured(left, right, c, limits).map(|(verdict, _)| verdict)
+}
+
+fn compare_measured<'a>(
+    left: ComparisonBody<'a, '_>, right: ComparisonBody<'a, '_>, c: &mut Contract<'a>, limits: RamLimits,
+) -> Result<(Verdict, compare::CompareStats), String> {
+    let calls = [left.calls(), right.calls()];
     let specialized = |body: ComparisonBody<'_, '_>| matches!(body, ComparisonBody::Machine(s) if s.canonical_inputs);
-    if !c.canonical_48 && (specialized(left) || specialized(right)) {
-        return Ok(Verdict::Unknown {
-            kind: "contract", reason: "exception-inclusive comparison requires retained address guards".into(),
-        });
+    // Both sides constrain one domain. A specialized peer could exclude
+    // an exception encoded in the bound original even on canonical inputs.
+    if (!c.canonical_48 || calls.iter().any(Option::is_some)) && (specialized(left) || specialized(right)) {
+        let reason = if c.canonical_48 {
+            "comparison with bound originals requires retained address guards on both sides"
+        } else {
+            "exception-inclusive comparison requires retained address guards"
+        };
+        return Ok((Verdict::Unknown { kind: "contract", reason: reason.into() }, compare::CompareStats::default()));
     }
-    c.calls = [left.calls(), right.calls()];
+    c.calls = calls;
     c.assume_default_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
         || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
-    let verdict = compare::compare(left.function(), right.function(), c, limits);
+    let (verdict, mut stats) = compare::compare_with_stats(left.function(), right.function(), c, limits);
     let blocker = |index: usize, side: ComparisonBody<'_, '_>| -> Result<Option<String>, String> {
         let reason = match side {
             ComparisonBody::Ir(_) => return Ok(None),
@@ -217,13 +237,15 @@ pub fn compare<'a>(
         }
         Ok(Some(reason))
     };
-    if let Some(reason) = blocker(0, left)? {
-        return Ok(Verdict::Unknown { kind: "open_cfg", reason });
+    let blocked = match blocker(0, left)? {
+        Some(reason) => Some(reason),
+        None => blocker(1, right)?,
+    };
+    if let Some(reason) = blocked {
+        stats.projection_telemetry.discard_decisions();
+        return Ok((Verdict::Unknown { kind: "open_cfg", reason }, stats));
     }
-    if let Some(reason) = blocker(1, right)? {
-        return Ok(Verdict::Unknown { kind: "open_cfg", reason });
-    }
-    Ok(verdict)
+    Ok((verdict, stats))
 }
 
 /// Only a fresh lift from an admitted ELF can carry machine scope. Supplied

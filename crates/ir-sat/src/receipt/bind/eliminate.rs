@@ -308,7 +308,7 @@ impl Producer {
         s: &Terms,
         ctx: ScalarContext,
     ) -> Result<ScalarProjection<'a>, &'static str> {
-        use crate::spec::{Bus, Source, WordInit};
+        use crate::spec::Bus;
         if ctx.canonical_48 || owner.observation.host.address != AddressRule::Flat64 {
             return Err("canonical_address");
         }
@@ -318,18 +318,7 @@ impl Producer {
         if ctx.has_overlay {
             return Err("overlay");
         }
-        if site.boundary().continuation.caller != ctx.call.owner
-            || site.boundary().continuation.site != Site::Term(ctx.call.block)
-            || site.site().site != Site::Term(ctx.call.block)
-            || site.boundary().target != ctx.call.target
-            || site.site().linked_target != ctx.call.target
-        {
-            return Err("observer_mismatch");
-        }
-        let program = owner
-            .programs
-            .get(&site.site().linked_target)
-            .ok_or("observer_mismatch")?;
+        let program = ctx.call.program(owner, site)?;
         let claim = self.checked.statement().claim();
         let evidence = self.checked.evidence();
         let c = &self.interface.contract;
@@ -411,14 +400,121 @@ impl Producer {
         {
             return Err("memory_effect");
         }
-        let spec_fn = self.interface.spec.function();
-        if spec::pure_acyclic(spec_fn).is_err() {
-            return Err("unmodeled_op");
+        if c.registers.values().any(|init| !matches!(init, spec::WordInit::Full(_))) {
+            return Err("conditional_register");
         }
+        self.authorize_registers(owner, site, entry, live, s)
+    }
+
+    /// The producer constructor requires a closed, total proof including
+    /// control, coverage, frame, exit, fault, trace and postcondition. Narrow
+    /// that capability to this exact machine and its single ABI read. The
+    /// returned candidate still owes the host the dynamic entry guard.
+    pub(super) fn authorize_machine_leaf<'a>(
+        &'a self, owner: &'a OriginalBodies, site: &'a Invocation, entry: Snapshot<'a>,
+        live: impl FnOnce() -> Option<Demand>, s: &Terms, ctx: ScalarContext,
+    ) -> Result<ScalarProjection<'a>, &'static str> {
+        use ir_core::ast::{Endian, Term as Exit, TrapReason};
+        let program = ctx.call.program(owner, site)?;
+        let c = &self.interface.contract;
+        let claim = self.checked.statement().claim();
+        let body = program.machine_body().ok_or("machine_activation")?;
+        if !ctx.machine_call || program.machine() != MachineKind::X86SysVElf64
+            || c.binary_exit != BinaryExit::MachineReturn || c.binary_bus != spec::Bus::Flat
+            || c.machine.as_ref().is_none_or(|p| !std::ptr::eq(p.original(), program.original()))
+            || body.home != 0
+            || !matches!(program.boundary().map(|b| b.storage()),
+                Some(ReturnStorage::Stack { sp, offset: 0, width: Width::B64, adjust: 8, endian: Endian::Little })
+                    if sp == body.sp)
+        {
+            return Err("machine_abi");
+        }
+        if !ctx.canonical_48 || self.address != AddressRule::X86Canonical48 || c.address_rule() != self.address {
+            return Err("address_mismatch");
+        }
+        if !ctx.private_stack || !matches!(owner.observation.host.stack,
+            StackPolicy::HiddenWindow { sp, below, .. } if sp == body.sp && below.get() >= 8)
+        {
+            return Err("private_stack");
+        }
+        if self.input_events { return Err("eventful_callee"); }
+        if c.calls.is_some() || !body.calls.is_empty() { return Err("nested_call"); }
+        if let Some(pre) = &c.requires {
+            for requirement in &pre.conjuncts {
+                let Requirement::Predicate(p) = requirement else { return Err("precondition") };
+                if !p.arguments().iter().all(|arg| matches!(arg,
+                    ValueSource::Constant(_) | ValueSource::Register { when: Moment::Entry, .. }))
+                {
+                    return Err("precondition");
+                }
+            }
+        }
+        if c.outputs.iter().any(|(out, _)| matches!(out, Output::Register(r) if *r == body.sp)) {
+            return Err("stack_output");
+        }
+        let slot = |span: &ByteSpan| span.base == Base::EntrySp && span.displacement == 0 && span.len.get() == 8;
+        if !matches!(c.regions.as_slice(), [r] if slot(&r.span) && r.kind == spec::RegionKind::Ram
+            && r.bytes.iter().all(|b| b.free == 255))
+            || claim.effects.writes != WriteEffect::Preserve
+            || !matches!(&claim.effects.reads, ByteFootprint::Bounded(spans)
+                if !spans.is_empty() && spans.iter().all(slot))
+        {
+            return Err("memory_effect");
+        }
+        let mut returns = false;
+        // A lossless memory instruction has a separate address-trap block,
+        // often visited before the access. Diagnose the actual memory effect
+        // independently of block order, without licensing its trap.
+        let mut forbidden_trap = false;
+        for (i, block) in claim.model.function().blocks.iter().enumerate() {
+            let id = BlockId(i as u32);
+            let ret = body.ordinary_ret(Site::Term(id));
+            match block.term {
+                Exit::Jump(_) | Exit::BranchIf { .. } => (),
+                Exit::IndirectJump { .. } if ret => returns = true,
+                // LOSSLESS x86 RET raises #GP (2) or #SS (3) on bad addresses.
+                // Only those authenticated guards, not arbitrary Arch traps,
+                // are covered by the canonical slot and token obligation.
+                Exit::TrapExit(reason @ TrapReason::Arch(2 | 3)) if ret
+                    && matches!(block.insts.as_slice(), [inst] if inst.op == Op::Trap(reason))
+                    && body.ordinary_ret(Site::Inst(id, 0)) => continue,
+                Exit::TrapExit(_) => forbidden_trap = true,
+                Exit::Call { .. } => return Err("nested_call"),
+                Exit::Return(_) | Exit::IndirectJump { .. } => return Err("non_abi_return"),
+            }
+            for (j, inst) in block.insts.iter().enumerate() {
+                let from_ret = || body.ordinary_ret(Site::Inst(id, j));
+                match inst.op {
+                    Op::ReadMem(a) if from_ret() && a.width == Width::B64
+                        && a.endian == Endian::Little && a.align == 1 => (),
+                    Op::ReadMem(_) | Op::WriteMem(_) => return Err("memory_effect"),
+                    Op::Trap(_) => forbidden_trap = true,
+                    Op::WriteReg(r, _) if r == body.sp && !from_ret() => return Err("stack_output"),
+                    Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..)
+                    | Op::Observe(_) | Op::Havoc(_) | Op::Barrier(_) => return Err("eventful_callee"),
+                    Op::Fp(_) => return Err("unmodeled_op"),
+                    Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select
+                    | Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_)
+                    | Op::LaneMap { .. } | Op::ByteSelect | Op::ReadReg(..) | Op::WriteReg(..) => (),
+                }
+            }
+        }
+        if forbidden_trap { return Err("trap_op"); }
+        if !returns { return Err("non_abi_return"); }
+        self.authorize_registers(owner, site, entry, live, s)
+    }
+
+    fn authorize_registers<'a>(
+        &'a self, owner: &'a OriginalBodies, site: &'a Invocation, entry: Snapshot<'a>,
+        live: impl FnOnce() -> Option<Demand>, s: &Terms,
+    ) -> Result<ScalarProjection<'a>, &'static str> {
+        use spec::Source;
+        let c = &self.interface.contract;
+        let spec_fn = self.interface.spec.function();
         // `apply_pure` lowers every reachable block regardless of constant-false
         // branches. Preflight `word.rs` width-sensitive expansions and total
         // estimated lowering cost before allocating any terms or running liveness.
-        if !spec_lowering_supported(spec_fn, &c.spec_args) {
+        if !spec_lowering_supported(spec_fn, c) {
             return Err("spec_lowering_unsupported");
         }
         if c.spec_args.len() != spec_fn.params.len() {
@@ -430,9 +526,6 @@ impl Producer {
                 Source::Memory(_) => return Err("memory_effect"),
             }
         }
-        if c.registers.values().any(|init| !matches!(init, WordInit::Full(_))) {
-            return Err("conditional_register");
-        }
         let mut out_regs = BTreeSet::new();
         for &(out, rhs) in &c.outputs {
             let (Output::Register(r), Output::Return(idx)) = (out, rhs) else {
@@ -443,16 +536,8 @@ impl Producer {
             }
         }
         // Check body identity, inputs, and widths before invoking bounded liveness.
-        if !std::ptr::eq(claim.model.as_ref(), program.original())
-            || claim.exits.boundary != site.boundary().return_boundary
-            || self.address != owner.observation.host.address
-            || self.input_events
-        {
-            return Err("observer_mismatch");
-        }
-        if !self.required_entry_registers().iter().all(|r| entry.regs.contains_key(r)) {
-            return Err("missing_input");
-        }
+        let elimination = self.authorize(owner, site, entry, std::iter::empty(), false)?;
+        let entry = &elimination.entry;
         for (&r, init) in &c.registers {
             let Some(&term) = entry.regs.get(&r) else {
                 return Err("missing_input");
@@ -485,8 +570,7 @@ impl Producer {
         } else {
             live().ok_or("liveness_budget")?
         };
-        let clobbered = self.omitted.iter().copied().filter(|&r| demand.contains(r));
-        let elimination = self.authorize(owner, site, entry, clobbered, false)?;
+        if self.omitted.iter().any(|&r| demand.contains(r)) { return Err("live_clobber"); }
         Ok(ScalarProjection { elimination })
     }
 
@@ -677,9 +761,26 @@ fn binary_lowering_cost(op: ir_core::ast::Binary, limbs: u64) -> u64 {
 /// - bounds width-linear ops (`Popcnt`, `Clz`, `Ctz`, `LaneMap`, `ByteSelect`),
 ///   quadratic-limb ops (`Mul`/`Div`/`Rem`/`Rol`/`Ror`, including inside
 ///   `LaneMap`), and `Select`/`ZExt`/`SExt`/`Concat` leaf fanout across RPO.
-fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bool {
-    let mut total_cost = 0u64;
-    let mut total_limbs = 0u64;
+fn spec_lowering_supported(spec_fn: &Function, c: &Contract) -> bool {
+    // All predicates and the output formula share one lowering allowance.
+    let mut spent = (0, 0);
+    if let Some(pre) = &c.requires {
+        for requirement in &pre.conjuncts {
+            let Requirement::Predicate(pred) = requirement else { return false };
+            let constants = pred.arguments().iter().filter_map(|arg| {
+                if let ValueSource::Constant(bits) = arg { Some(bits.width()) } else { None }
+            });
+            if !formula_fits(pred.body().function(), constants, &mut spent) { return false; }
+        }
+    }
+    let constants = c.spec_args.iter().filter_map(|src| {
+        if let spec::Source::Constant(bits) = src { Some(bits.width()) } else { None }
+    });
+    formula_fits(spec_fn, constants, &mut spent)
+}
+
+fn formula_fits(spec_fn: &Function, constants: impl Iterator<Item = Width>, spent: &mut (u64, u64)) -> bool {
+    let (mut total_cost, mut total_limbs) = *spent;
     let check_width = |w: Width| -> bool { u32::from(w.bits()) <= MAX_SPEC_WIDTH };
     let charge_operand = |cost: &mut u64, limbs: &mut u64, op: &ir_core::ast::Operand| -> bool {
         match op {
@@ -695,12 +796,10 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
             return false;
         }
     }
-    for src in spec_args {
-        if let spec::Source::Constant(bits) = src {
-            let w = u32::from(bits.width().bits());
-            if w > MAX_SPEC_WIDTH || !charge_spec(&mut total_cost, &mut total_limbs, 1, bv_limbs(w)) {
-                return false;
-            }
+    for width in constants {
+        let w = u32::from(width.bits());
+        if w > MAX_SPEC_WIDTH || !charge_spec(&mut total_cost, &mut total_limbs, 1, bv_limbs(w)) {
+            return false;
         }
     }
     // Verify widths on every block, even unreachable ones.
@@ -948,6 +1047,7 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
             | ir_core::ast::Term::TrapExit(_) => return false,
         }
     }
+    *spent = (total_cost, total_limbs);
     true
 }
 
@@ -956,6 +1056,19 @@ pub(super) struct CallSiteId {
     pub owner: Address,
     pub block: BlockId,
     pub target: Address,
+}
+
+impl CallSiteId {
+    fn program<'a>(self, owner: &'a OriginalBodies, site: &Invocation) -> Result<&'a Program, &'static str> {
+        if site.boundary().continuation.caller != self.owner
+            || site.boundary().continuation.site != Site::Term(self.block)
+            || site.site().site != Site::Term(self.block)
+            || site.boundary().target != self.target || site.site().linked_target != self.target
+        {
+            return Err("observer_mismatch");
+        }
+        owner.programs.get(&self.target).ok_or("observer_mismatch")
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -967,15 +1080,54 @@ pub(super) struct ScalarContext {
     pub machine_call: bool,
 }
 
-/// Private, unforgeable capability authorizing exact register-only pure-spec
-/// projection for a single closed, flat, total, premise-free supplied-IR call
-/// site during relational RAM comparison. No `Clone`, public constructor, wire
-/// representation, or detached lookup.
+/// Private, site-bound register lowering. The post-CALL guard must be
+/// discharged before a machine candidate can commit any update.
 pub(super) struct ScalarProjection<'a> {
     elimination: Elimination<'a>,
 }
 
 impl ScalarProjection<'_> {
+    pub(super) fn register_guard(&self, s: &mut Terms) -> Result<Term, String> {
+        use spec::WordInit;
+        let mut guard = s.tt();
+        for (reg, init) in &self.elimination.contract().registers {
+            let value = self.elimination.entry.regs[reg];
+            let ok = match init {
+                WordInit::Full(_) => continue,
+                WordInit::Fixed(bits) => {
+                    let fixed = crate::word::constant(s, bits);
+                    s.eq(value, fixed)
+                }
+                WordInit::Range { lo, hi } => {
+                    let lo = crate::word::constant(s, lo);
+                    let hi = crate::word::constant(s, hi);
+                    let lower = s.bvule(lo, value);
+                    let upper = s.bvule(value, hi);
+                    s.and2(lower, upper)
+                }
+            };
+            guard = s.and2(guard, ok);
+        }
+        if let Some(pre) = &self.elimination.contract().requires {
+            for requirement in &pre.conjuncts {
+                let Requirement::Predicate(p) = requirement else { return Err("non-register guard".into()) };
+                let mut args = Vec::with_capacity(p.arguments().len());
+                for arg in p.arguments() {
+                    args.push(match arg {
+                        ValueSource::Register { when: Moment::Entry, reg } => self.elimination.entry.regs[reg],
+                        ValueSource::Constant(bits) => crate::word::constant(s, bits),
+                        ValueSource::Bytes { .. } | ValueSource::Parameter(_)
+                        | ValueSource::Register { when: Moment::Exit, .. } => return Err("non-register guard".into()),
+                    });
+                }
+                let bit = spec::apply_pure(s, p.body().function(), &args)?[0];
+                let ok = crate::word::is_set(s, bit);
+                guard = s.and2(guard, ok);
+            }
+        }
+        Ok(guard)
+    }
+
     pub(super) fn evaluate_registers(&self, s: &mut Terms) -> Result<Vec<(RegId, Term)>, String> {
         let c = self.elimination.contract();
         let mut args = Vec::with_capacity(c.spec_args.len());

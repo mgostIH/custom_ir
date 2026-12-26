@@ -32,6 +32,50 @@ pub(super) enum Pred {
     Offset(Slot, Slot, i64),
     NonZero(Slot),
     GeTwo(Slot),
+    DiffParity(Distance, u64),
+    DiffGeTwo(Distance),
+    /// A zero offset is equality of remaining distances.
+    DiffOffset(Distance, Distance, i64),
+    /// The low bit of the scalar entry distance is fixed across all steps.
+    DiffPhase(Distance, Distance, Term),
+}
+
+/// Cancel a common base in a small modular sum before bit-blasting. In
+/// particular (p + offset + k) - p is independent of every bit of p.
+fn without(s: &mut Terms, sum: Term, base: Term, depth: u8) -> Option<Term> {
+    if depth == 0 || !matches!(s.kind(sum), sat_smt::Kind::BvAdd) { return None; }
+    let &[x, y] = s.args(sum) else { return None };
+    if x == base { return Some(y); }
+    if y == base { return Some(x); }
+    if let Some(rest) = without(s, x, base, depth - 1) { return Some(s.bvadd(rest, y)); }
+    let rest = without(s, y, base, depth - 1)?;
+    Some(s.bvadd(x, rest))
+}
+
+impl Distance {
+    fn terms(self, s: &Terms, states: &[State; 2]) -> Option<(Term, Term)> {
+        let values = &states[self.side].values;
+        let (end, cur) = (*values.get(&self.end)?, *values.get(&self.cur)?);
+        (s.sort(end).is_bv() && s.sort(cur).is_bv()
+            && s.width(end) == s.width(cur) && (2..=64).contains(&s.width(end))).then_some((end, cur))
+    }
+
+    fn compared(self, other: Self, s: &mut Terms, states: &[State; 2]) -> Option<(Term, Term)> {
+        let (end, cur) = self.terms(s, states)?;
+        let (peer_end, peer_cur) = other.terms(s, states)?;
+        if s.width(end) != s.width(peer_end) { return None; }
+        // Cancel only *identical* terms, including those shared by checked
+        // equality coupling. This is modular subtraction, not pointer order.
+        Some(if let Some(x) = without(s, end, cur, 3)
+            && let Some(y) = without(s, peer_end, peer_cur, 3)
+        {
+            (x, y)
+        } else if cur == peer_cur {
+            (end, peer_end)
+        } else {
+            (s.bvsub(end, cur), s.bvsub(peer_end, peer_cur))
+        })
+    }
 }
 
 fn eval_offset_rhs(s: &mut Terms, base: Term, offset: i64, width: u32) -> Term {
@@ -78,6 +122,39 @@ impl Pred {
                 let two = s.bv_u64(2, s.width(ta));
                 s.bvuge(ta, two)
             }
+            Self::DiffParity(d, parity) => {
+                let (end, cur) = d.terms(s, states)?;
+                let remaining = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
+                parity_match(s, remaining, parity)
+            }
+            Self::DiffGeTwo(d) => {
+                let (end, cur) = d.terms(s, states)?;
+                if let Some(distance) = without(s, end, cur, 3) {
+                    let two = s.bv_u64(2, s.width(distance));
+                    return Some(s.bvuge(distance, two));
+                }
+                // Unsigned (end - cur) >= 2 iff end is neither cur nor cur+1,
+                // including when either addition wraps.
+                let one = s.bv_u64(1, s.width(cur));
+                let next = s.bvadd(cur, one);
+                let nonzero = unequal(s, end, cur);
+                let not_one = unequal(s, end, next);
+                s.and2(nonzero, not_one)
+            }
+            Self::DiffOffset(a, b, offset) => {
+                let (x, y) = a.compared(b, s, states)?;
+                let rhs = eval_offset_rhs(s, y, offset, s.width(x));
+                s.eq(x, rhs)
+            }
+            Self::DiffPhase(a, b, bit) => {
+                let (x, y) = a.compared(b, s, states)?;
+                let odd = is_set(s, bit);
+                let same = s.eq(x, y);
+                let one = s.bv_u64(1, s.width(y));
+                let next = s.bvadd(y, one);
+                let extra = s.eq(x, next);
+                s.ite(odd, extra, same)
+            }
         })
     }
 
@@ -90,7 +167,8 @@ impl Pred {
         let (a, b) = match self {
             Self::Eq(x, y) => (x.get(pre)?, y.get(pre)?),
             Self::Const(x, seed) => (x.get(pre)?, seed),
-            Self::Parity(..) | Self::Offset(..) | Self::NonZero(..) | Self::GeTwo(..) => return None,
+            Self::Parity(..) | Self::Offset(..) | Self::NonZero(..) | Self::GeTwo(..)
+            | Self::DiffParity(..) | Self::DiffGeTwo(..) | Self::DiffOffset(..) | Self::DiffPhase(..) => return None,
         };
         (s.sort(a).is_bv() && s.sort(b).is_bv() && s.width(a) == s.width(b)).then_some((a, b))
     }
@@ -157,17 +235,30 @@ fn collect_slots(states: &[State; 2]) -> Vec<(Slot, Term)> {
     out
 }
 
-pub(super) fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>) -> Vec<Pred> {
-    let seed_states = [seeds[0].clone(), seeds[1].clone()];
-    let slots = collect_slots(&seed_states);
+/// Return the current pass's candidates and whether a further pass can
+/// strengthen them. No sample-derived predicate enters the core proof.
+pub(super) fn candidates(
+    s: &mut Terms, seeds: &[State; 2], sample: &Model, ctx: &ScheduleCtx<'_>,
+) -> (Vec<Pred>, bool) {
+    let pointers = ctx.pointers;
+    let mut slots = collect_slots(seeds);
     let mut groups = HashMap::<Term, Vec<Slot>>::new();
     let mut seen = HashSet::<Pred>::new();
     let mut out = Vec::new();
     let mut push = |p: Pred| {
         if seen.insert(p) { out.push(p); }
     };
+    // The advancing cursors should agree with each other, not stay equal
+    // to the entry base. The scalar end is related by phase, so the step
+    // need not also expand it as a sum of the original inputs.
+    let by_distance = pointers.map(|Pair { scalar, unrolled }| [
+        Slot::Value(scalar.side, scalar.cur),
+        Slot::Value(unrolled.side, unrolled.cur),
+        Slot::Value(scalar.side, scalar.end),
+    ]);
     // Exact entry-term equality groups (loop constants and cross-side cells).
     for &(slot, base) in &slots {
+        if by_distance.is_some_and(|iv| iv.contains(&slot)) { continue; }
         let group = groups.entry(base).or_default();
         for &x in group.iter().take(16) {
             push(Pred::Eq(x, slot));
@@ -175,7 +266,42 @@ pub(super) fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>
         push(Pred::Const(slot, base));
         group.push(slot);
     }
-    let Some(sample) = extended else { return out; };
+    if ctx.strides == [1, 1] { return (out, false); }
+    if let Some(Pair { scalar, unrolled }) = pointers {
+        push(Pred::Eq(Slot::Value(scalar.side, scalar.cur), Slot::Value(unrolled.side, unrolled.cur)));
+        // A loop-local endpoint gives no entry distance. Keep the cheap
+        // cursor hypothesis without sampling unrelated entry expressions.
+        let (Some((end, cur)), Some((other_end, _))) = (scalar.terms(s, seeds), unrolled.terms(s, seeds))
+            else { return (out, false) };
+        if s.width(end) != s.width(other_end) { return (out, false); }
+        let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
+        let phase = s.extract(initial, 0, 0);
+        push(Pred::DiffPhase(scalar, unrolled, phase));
+        for offset in [0, 1] {
+            push(Pred::DiffOffset(scalar, unrolled, offset));
+        }
+        push(Pred::DiffGeTwo(unrolled));
+        for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
+    }
+    // A one-bit result can depend on arbitrarily wide operands. Defer
+    // *all* sampled guesses, including generic parity and offset guesses.
+    if !ctx.sampled { return (out, true); }
+    if let Some(Pair { scalar, unrolled }) = pointers {
+        // Cursor identity says nothing about accumulator identity. Sample
+        // carried equalities alongside the distances, prioritizing header
+        // phis over registers. Never reintroduce entry-only SSA guards.
+        slots.clear();
+        for d in [scalar, unrolled] {
+            let state = &seeds[d.side];
+            let header = &ctx.fs[d.side].blocks[ctx.headers[d.side]];
+            for param in &header.params {
+                if param.id != d.cur && param.id != d.end {
+                    slots.push((Slot::Value(d.side, param.id), state.values[&param.id]));
+                }
+            }
+            slots.extend(state.registers.iter().map(|(&id, &t)| (Slot::Register(d.side, id), t)));
+        }
+    }
     // Concrete entry-sample pruning only drops obviously false candidates;
     // base-case Houdini still proves every retained predicate on all inputs.
     let mut scalar = [Vec::new(), Vec::new()];
@@ -185,11 +311,13 @@ pub(super) fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>
         if width == 0 || width > 64 || scalar[slot.side()].len() >= 24 { continue; }
         let Some(val) = sample.eval_bv(s, term) else { continue; };
         let v = val.low_u64();
-        if width >= 2 {
-            push(Pred::Parity(slot, v & 1));
-            if v >= 2 { push(Pred::GeTwo(slot)); }
+        if pointers.is_none() {
+            if width >= 2 {
+                push(Pred::Parity(slot, v & 1));
+                if v >= 2 { push(Pred::GeTwo(slot)); }
+            }
+            if v != 0 { push(Pred::NonZero(slot)); }
         }
-        if v != 0 { push(Pred::NonZero(slot)); }
         scalar[slot.side()].push((slot, width, v));
     }
     let mut extra_eq = 0usize;
@@ -206,7 +334,7 @@ pub(super) fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>
                         out.push(Pred::Eq(s0, s1));
                         if !want_same_slot { extra_eq += 1; }
                     }
-                } else if w0 >= 2 && extra_off < 32 {
+                } else if pointers.is_none() && w0 >= 2 && extra_off < 32 {
                     let mask = if w0 == 64 { u64::MAX } else { (1u64 << w0) - 1 };
                     let d = v0.wrapping_sub(v1) & mask;
                     let neg = d.wrapping_neg() & mask;
@@ -225,7 +353,7 @@ pub(super) fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>
             }
         }
     }
-    out
+    (out, false)
 }
 
 fn parity_terms(s: &Terms, state: &State) -> Vec<(Slot, Term, u32)> {
