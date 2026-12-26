@@ -8,6 +8,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Write},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -111,15 +112,18 @@ fn lean_exists_on_path() -> bool {
 
 fn lean_exists_in_path_var(path_var: Option<&OsStr>) -> bool {
     #[cfg(unix)]
-    let fallback = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+    let effective = path_var.unwrap_or_else(|| OsStr::new("/usr/local/bin:/usr/bin:/bin"));
     #[cfg(not(unix))]
-    let fallback = OsStr::new("");
-    let effective = path_var.unwrap_or(fallback);
-    if effective.is_empty() {
+    let Some(effective) = path_var else {
         return false;
-    }
+    };
     std::env::split_paths(effective).any(|dir| {
-        let candidate = dir.join("lean");
+        let search_dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir.as_path()
+        };
+        let candidate = search_dir.join("lean");
         let Ok(meta) = fs::symlink_metadata(&candidate) else {
             return false;
         };
@@ -430,5 +434,22 @@ mod tests {
         let detected = lean_exists_in_path_var(Some(dir.as_os_str()));
         let _ = fs::remove_dir_all(&dir);
         assert!(detected);
+    }
+
+    #[test]
+    fn empty_path_searches_current_dir() {
+        let dir = std::env::temp_dir().join(format!("custom_ir_lean_empty_path_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).expect("create temp dir");
+        let link = dir.join("lean");
+        symlink("/nonexistent/lean-target", &link).expect("create dangling symlink");
+        let orig = std::env::current_dir().expect("get cwd");
+        std::env::set_current_dir(&dir).expect("enter temp dir");
+        let detected_empty = lean_exists_in_path_var(Some(OsStr::new("")));
+        let detected_leading_colon = lean_exists_in_path_var(Some(OsStr::new(":/nonexistent")));
+        let _ = std::env::set_current_dir(&orig);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(detected_empty);
+        assert!(detected_leading_colon);
     }
 }
