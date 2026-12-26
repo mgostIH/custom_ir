@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use ir_analysis::Pc;
 use ir_index::{WorkspaceSession, overlay::{
-    Overlay, OverlayProvenance, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
+    AnchoredLocal, LocalAnchor, Overlay, OverlayProvenance, ReturnLaneHint, SiteNote, Stamped, StructDef, StructField,
+    anchors::stamp_opt, parse_address, parse_pc, pc_key, site_key,
 }};
 use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, Revision};
 use serde::Deserialize;
@@ -342,26 +343,34 @@ impl State {
         if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let op = match edit {
             Edit::Annotate => {
-                let Annotate { kind, target, name, comment, param_names, param_types, provenance } = parse(arguments)?;
-                if name.is_none() && comment.is_none() && param_names.is_none() && param_types.is_none() {
-                    return Err(invalid("annotate_symbol needs a name, comment, or parameter metadata"));
+                let Annotate { kind, target, name, comment, param_names, param_types, locals, return_hint, type_hint, provenance } = parse(arguments)?;
+                let function_metadata = param_names.is_some() || param_types.is_some() || locals.is_some() || return_hint.is_some();
+                if name.is_none() && comment.is_none() && type_hint.is_none() && !function_metadata {
+                    return Err(invalid("annotate_symbol requires a name, comment, type or function metadata"));
+                }
+                if locals.as_ref().is_some_and(Vec::is_empty) || param_names.as_ref().is_some_and(BTreeMap::is_empty)
+                    || param_types.as_ref().is_some_and(BTreeMap::is_empty) {
+                    return Err(invalid("locals and parameter maps must be nonempty when supplied"));
                 }
                 let prov = provenance.unwrap_or(OverlayProvenance::Agent);
                 match kind {
                     SymbolKind::Function => {
+                        if type_hint.is_some() { return Err(invalid("type_hint is global-only; use return_hint for a function")); }
                         let entry = function(overlay, index, image, &target)?;
+                        let existing = overlay.function(entry).map_or(&[][..], |note| note.locals.as_slice());
+                        let locals = stamp_locals(locals.unwrap_or_default(), existing, prov)?;
                         EditOp::SetFunction {
                             key: pc_key(entry).to_string(),
-                            name: name.map(|v| Stamped::new(v, prov)),
-                            comment: comment.map(|v| Stamped::new(v, prov)),
-                            return_hint: None,
+                            name: stamp_opt(name, prov),
+                            comment: stamp_opt(comment, prov),
+                            return_hint: return_hint.map(|v| Stamped::new(v, prov)),
                             param_names: param_names.unwrap_or_default().into_iter().map(|(k, v)| (k, Stamped::new(v, prov))).collect(),
                             param_types: param_types.unwrap_or_default().into_iter().map(|(k, v)| (k, Stamped::new(v, prov))).collect(),
-                            locals: Vec::new(),
+                            locals,
                         }
                     }
                     SymbolKind::Global => {
-                        if param_names.is_some() || param_types.is_some() { return Err(invalid("parameter metadata is only valid for functions")); }
+                        if function_metadata { return Err(invalid("parameters, locals and return_hint are function-only")); }
                         let addr = parse_address(&target).ok_or_else(|| invalid("expected a hexadecimal global address"))?;
                         let addr = match abi {
                             Some(abi) => ir_index::GuestDataAddr::resolve(abi, addr).map_err(invalid)?.get(),
@@ -369,9 +378,9 @@ impl State {
                         };
                         EditOp::SetGlobal {
                             key: format!("{addr:#x}"),
-                            name: name.map(|v| Stamped::new(v, prov)),
-                            type_hint: None,
-                            comment: comment.map(|v| Stamped::new(v, prov)),
+                            name: stamp_opt(name, prov),
+                            type_hint: stamp_opt(type_hint, prov),
+                            comment: stamp_opt(comment, prov),
                         }
                     }
                 }
@@ -473,7 +482,50 @@ struct Annotate {
     comment: Option<String>,
     param_names: Option<BTreeMap<String, String>>,
     param_types: Option<BTreeMap<String, String>>,
+    return_hint: Option<ReturnLaneHint>,
+    locals: Option<Vec<LocalInput>>,
+    type_hint: Option<String>,
     provenance: Option<OverlayProvenance>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalInput {
+    body_id: Option<String>,
+    anchor: LocalAnchor,
+    name: String,
+    type_hint: Option<String>,
+    enum_ref: Option<String>,
+    comment: Option<String>,
+}
+
+fn stamp_locals(mut inputs: Vec<LocalInput>, existing: &[AnchoredLocal], prov: OverlayProvenance)
+    -> Result<Vec<AnchoredLocal>, InvalidParams>
+{
+    // Reject duplicate coordinates before Replace can hide a malformed
+    // earlier edit. Match the spelling of an existing transaction key.
+    let mut seen = std::collections::BTreeSet::new();
+    for input in &mut inputs {
+        if let Some(body) = &mut input.body_id { body.make_ascii_lowercase(); }
+        if !seen.insert((&input.anchor, &input.body_id)) {
+            return Err(invalid("duplicate local anchor and body_id"));
+        }
+    }
+    inputs.into_iter().map(|input| {
+        let mut body_id = input.body_id;
+        if let Some(body) = &mut body_id {
+            let mut matching = existing.iter().filter(|l| l.anchor == input.anchor
+                && l.body_id.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(body)));
+            if let Some(old) = matching.next() {
+                if matching.next().is_some() { return Err(invalid("ambiguous existing local anchor and body_id")); }
+                body_id.clone_from(&old.body_id);
+            }
+        }
+        Ok(AnchoredLocal {
+            body_id, anchor: input.anchor, name: Stamped::new(input.name, prov),
+            type_hint: stamp_opt(input.type_hint, prov), enum_ref: input.enum_ref, comment: stamp_opt(input.comment, prov),
+        })
+    }).collect()
 }
 
 #[derive(Deserialize)]

@@ -131,6 +131,9 @@ pub enum OrphanReason {
     UnsupportedRealignment,
     MissingBody,
     NotFound,
+    InvalidIdentifier,
+    ReservedName,
+    NameCollision,
 }
 
 /// Display-only outcome of resolving a persistent anchor.
@@ -185,51 +188,28 @@ pub fn resolve_local_anchor<'a>(
         }
     };
 
-    // 1. Exact BodyId match first.
-    if let (Some(want_body), Some(active)) = (local.body_id.as_deref(), active_body_id)
-        && want_body == active
-    {
-        let exact: Vec<_> = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.body_id == want_body && matches_geom(c))
-            .collect();
-        if exact.len() == 1 {
-            let (idx, cand) = exact[0];
-            if let Some(reason) = classify_single(cand) {
-                return (AnchorResolution::Orphaned(reason), None);
-            }
-            return (AnchorResolution::ExactBody, Some(idx));
-        }
-        if exact.len() > 1 {
-            return (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None);
-        }
+    // Exact and remapped labels have the same candidate set: geometry
+    // in the active body. A matching digest never breaks a geometric tie.
+    let mut matches = candidates.iter().enumerate().filter(|(_, c)| {
+        matches_geom(c) && active_body_id.is_none_or(|active| c.body_id.eq_ignore_ascii_case(active))
+    });
+    let Some((idx, candidate)) = matches.next() else {
+        let reason = if local.body_id.is_some() && active_body_id.is_none() {
+            OrphanReason::MissingBody
+        } else {
+            OrphanReason::NotFound
+        };
+        return (AnchorResolution::Orphaned(reason), None);
+    };
+    if matches.next().is_some() {
+        return (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None);
     }
-
-    // 2. Display-only unique machine-origin / geometric remap within the active body
-    // (never remap a candidate from an unrelated body when active_body_id is known).
-    let matches: Vec<_> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| active_body_id.is_none_or(|active| c.body_id == active) && matches_geom(c))
-        .collect();
-    match matches.as_slice() {
-        [] => {
-            if local.body_id.is_some() && active_body_id.is_none() {
-                (AnchorResolution::Orphaned(OrphanReason::MissingBody), None)
-            } else {
-                (AnchorResolution::Orphaned(OrphanReason::NotFound), None)
-            }
-        }
-        [(idx, cand)] => {
-            if let Some(reason) = classify_single(cand) {
-                (AnchorResolution::Orphaned(reason), None)
-            } else {
-                (AnchorResolution::UniqueDisplayRemap, Some(*idx))
-            }
-        }
-        _ => (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None),
+    if let Some(reason) = classify_single(candidate) {
+        return (AnchorResolution::Orphaned(reason), None);
     }
+    let exact = local.body_id.as_deref().zip(active_body_id)
+        .is_some_and(|(want, active)| want.eq_ignore_ascii_case(active));
+    (if exact { AnchorResolution::ExactBody } else { AnchorResolution::UniqueDisplayRemap }, Some(idx))
 }
 
 /// Optional display-only return-lane hint on a function (e.g. type or enum label).

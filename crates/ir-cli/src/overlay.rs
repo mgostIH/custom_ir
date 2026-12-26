@@ -1,13 +1,13 @@
 use ir_image::ImageBytes;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
 };
 
 use ir_index::overlay::{
     AbiParamAnchor, AnchoredLocal, EnumDef, FrameSlotAnchor, LocalAnchor, Overlay,
-    OverlayProvenance, ReturnLaneHint, SiteNote, Stamped, parse_address, parse_pc, pc_key, site_key,
+    OverlayProvenance, ReturnLaneHint, SiteNote, Stamped, StructDef, StructField, parse_address, parse_pc, pc_key, site_key,
 };
 use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, Revision};
 
@@ -45,6 +45,7 @@ Edits: custom-ir overlay COMMAND --overlay PATH [--revision N] [--dry-run]
   delete-fn --entry PC
   set-global --addr HEX [--name NAME] [--type TYPE] [--comment TEXT]
   delete-global --addr HEX
+  set-struct --name NAME [--size N] --field OFFSET:WIDTH:NAME[:TYPE]...
   delete-struct --name NAME
   set-enum --name NAME --width 8|16|32|64 [--bitflags] [--member HEX=LABEL]...
   delete-enum --name NAME
@@ -57,6 +58,9 @@ Edits: custom-ir overlay COMMAND --overlay PATH [--revision N] [--dry-run]
   a local by argument register. --frame-local uses a signed byte offset from
   entry SP (decimal or 0x) and a positive bit width divisible by 8.
   Return name, type and enum form one hint; replacing it clears omitted parts.
+  set-struct replaces a layout. Offsets and size are bytes (decimal or 0x);
+  widths are positive decimal bit counts divisible by 8. Fields must have
+  distinct names and nonoverlapping extents within the optional size.
   Enum values must fit --width bits. --bitflags marks a set of combinable flags.
   delete-fn leaves site notes intact. delete-site-note also removes evaluated data.
 
@@ -194,6 +198,44 @@ fn parse_frame_local(text: &str) -> Result<AnchoredLocal, String> {
     })
 }
 
+fn parse_struct(size: Option<&str>, specs: &[String]) -> Result<StructDef, String> {
+    if specs.is_empty() { return Err("overlay set-struct requires at least one --field".into()); }
+    let size = size.map(|s| {
+        let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16),
+            None => s.parse(),
+        };
+        n.ok().filter(|&v| v != 0).ok_or("--size expects a positive byte count")
+    }).transpose()?;
+    let provenance = OverlayProvenance::Analyst;
+    let mut fields = Vec::with_capacity(specs.len());
+    let mut names = BTreeSet::new();
+    for spec in specs {
+        let mut parts = spec.split(':').map(str::trim);
+        let invalid = || format!("--field expects OFFSET:WIDTH:NAME[:TYPE], got {spec:?}");
+        let offset = parts.next().and_then(parse_signed_coord).filter(|&v| v >= 0)
+            .ok_or_else(|| format!("invalid --field byte offset in {spec:?}"))?;
+        let width = parts.next().and_then(|s| s.parse::<u16>().ok()).filter(|&w| w != 0 && w.is_multiple_of(8))
+            .ok_or_else(|| format!("--field width must be a positive multiple of 8 bits in {spec:?}"))?;
+        let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+        let ty = parts.next();
+        if ty == Some("") || parts.next().is_some() { return Err(invalid()); }
+        if !names.insert(name) { return Err(format!("duplicate --field name {name:?}")); }
+        fields.push(StructField { offset, width, name: name.into(), type_hint: ty.map(str::to_owned),
+            enum_ref: None, comment: None, provenance });
+    }
+    // Sort before comparing with the canonical on-disk definition. Reordering
+    // arguments alone must not create a revision or a conflict.
+    fields.sort_unstable_by_key(|f| f.offset);
+    let mut end = 0;
+    for field in &fields {
+        if field.offset < end { return Err(format!("overlapping --field {:?}", field.name)); }
+        end = field.offset.checked_add(i64::from(field.width / 8)).ok_or("--field extent overflow")?;
+        if size.is_some_and(|n| end as u64 > n) { return Err(format!("--field {:?} exceeds --size", field.name)); }
+    }
+    Ok(StructDef { size: size.map(|n| Stamped::new(n, provenance)), fields })
+}
+
 fn parse_revision(raw: Option<&str>) -> Result<Option<Revision>, String> {
     raw.map(|s| s.parse::<u64>().map(Revision).map_err(|_| "--revision expects a nonnegative integer".into()))
         .transpose()
@@ -272,7 +314,7 @@ fn run_tx(
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter().peekable();
     let Some(command) = args.next() else { return Err(USAGE.into()); };
-    if matches!(command.as_str(), "-h" | "--help") {
+    if matches!(command.as_str(), "-h" | "--help") || matches!(args.peek().map(String::as_str), Some("-h" | "--help")) {
         return writeln!(out, "{USAGE}").map_err(|e| e.to_string());
     }
     let (mut output, mut path, mut header, mut elf, mut sha1, mut ptr_bits) = (None, None, None, None, None, None);
@@ -280,6 +322,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
     let (mut entry_arg, mut addr_arg, mut name_arg, mut type_arg, mut comment_arg) = (None, None, None, None, None);
     let (mut ret_name, mut ret_type, mut ret_enum, mut width_arg) = (None, None, None, None);
     let mut pc_arg = None;
+    let (mut size_arg, mut fields) = (None, Vec::new());
     let (mut params, mut param_types, mut members, mut frame_locals, mut abi_locals) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut dry_run, mut bitflags) = (false, false);
@@ -299,12 +342,13 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("set-fn", "--frame-local") => { frame_locals.push(argument(&flag, &mut args)?); continue; }
             ("set-fn", "--abi-local") => { abi_locals.push(argument(&flag, &mut args)?); continue; }
             ("set-enum", "--member") => { members.push(argument(&flag, &mut args)?); continue; }
+            ("set-struct", "--field") => { fields.push(argument(&flag, &mut args)?); continue; }
             _ => {}
         }
         let slot = match (command.as_str(), flag.as_str()) {
             ("init", "--output") => &mut output,
             (
-                "undo" | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "delete-struct"
+                "undo" | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "set-struct" | "delete-struct"
                 | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note"
                 | "import-c" | "import-dwarf" | "import-trace" | "apply-batch",
                 "--revision",
@@ -316,10 +360,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("set-fn", "--return-enum") => &mut ret_enum,
             ("set-global" | "delete-global", "--addr") => &mut addr_arg,
             ("set-global", "--type") => &mut type_arg,
-            ("set-fn" | "set-global" | "set-enum" | "delete-struct" | "delete-enum", "--name") => &mut name_arg,
+            ("set-fn" | "set-global" | "set-enum" | "set-struct" | "delete-struct" | "delete-enum", "--name") => &mut name_arg,
+            ("set-struct", "--size") => &mut size_arg,
             ("set-fn" | "set-global" | "set-site-note", "--comment") => &mut comment_arg,
             ("set-enum", "--width") => &mut width_arg,
-            ("set-fn" | "set-global" | "set-enum" | "set-site-note" | "import-c" | "import-dwarf" | "import-trace" | "apply-batch", "--conflict") => &mut conflict,
+            ("set-fn" | "set-global" | "set-enum" | "set-struct" | "set-site-note" | "import-c" | "import-dwarf" | "import-trace" | "apply-batch", "--conflict") => &mut conflict,
             ("apply-batch", "--batch") => &mut batch_path,
             ("apply-batch", "--image-sha1") => &mut sha1,
             ("import-c", "--header") => &mut header,
@@ -332,7 +377,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             ("search", "--limit") => &mut limit_arg,
             (
                 "import-c" | "import-dwarf" | "import-trace" | "apply-batch" | "migrate" | "undo"
-                | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "delete-struct"
+                | "set-fn" | "delete-fn" | "set-global" | "delete-global" | "set-struct" | "delete-struct"
                 | "set-enum" | "delete-enum" | "set-site-note" | "delete-site-note" | "search",
                 "--overlay",
             ) => &mut path,
@@ -499,14 +544,20 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             Ok(())
         }
-        "delete-struct" => {
-            let path = PathBuf::from(path.ok_or("overlay delete-struct requires --overlay")?);
-            let name = name_arg.ok_or("overlay delete-struct requires --name")?;
+        "set-struct" | "delete-struct" => {
+            let path = PathBuf::from(path.ok_or_else(|| format!("overlay {command} requires --overlay"))?);
+            let name = name_arg.ok_or_else(|| format!("overlay {command} requires --name"))?;
+            let (op, action) = if command == "set-struct" {
+                let def = parse_struct(size_arg.as_deref(), &fields)?;
+                (EditOp::SetStruct { name: name.clone(), def }, "updated")
+            } else {
+                (EditOp::DeleteStruct { name: name.clone() }, "deleted")
+            };
             let existing = read_existing_overlay(&path, dry_run)?;
-            let op = EditOp::DeleteStruct { name: name.clone() };
-            let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy: ConflictPolicy::Replace, dry_run };
+            let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Replace)?;
+            let req = TxRequest { path: &path, sha1: &existing.image_sha1, base: existing.image_base, expected_rev, policy, dry_run };
             if let Some(res) = run_tx(req, &[op], out)? {
-                let verb = if res.changed { "deleted" } else { "unchanged" };
+                let verb = if res.changed { action } else { "unchanged" };
                 writeln!(out, "{verb} struct {name} (revision {})", res.revision.get()).map_err(|e| e.to_string())?;
             }
             Ok(())

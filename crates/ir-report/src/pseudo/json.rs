@@ -18,7 +18,7 @@ use super::{
     PseudoOptions, SiteReceiptAnnotation,
     facts::{CallFlagReads, FlagObservations},
     indexed, locally_unmodeled,
-    plan::{AccessView, FieldLabel, PseudoPlan},
+    plan::{AccessView, FieldLabel, MemoryAddress, PseudoPlan},
     render::note_text,
 };
 use crate::dossier::Input;
@@ -137,14 +137,22 @@ fn plan_to_json(
         None
     } else {
         overlay.map(|ov| {
-            let mut locals = ov.local_hints(plan.entry);
+            let mut locals: Vec<_> = plan.local_notes.iter().map(|n| n.hint()).collect();
             locals.sort();
-            json!({
+            let mut metadata = json!({
                 "name": ov.function_name(plan.entry),
                 "comment": ov.function_comment(plan.entry),
                 "return_hint": ov.return_hint(plan.entry),
                 "locals": locals,
-            })
+            });
+            if !plan.local_notes.is_empty() {
+                metadata["local_resolutions"] = Value::Array(plan.local_notes.iter().map(|note| {
+                    let (status, reason) = note.status();
+                    json!({"anchor":note.local.anchor, "name":note.local.name.value, "body_id":note.local.body_id,
+                        "provenance":note.local.name.provenance, "status":status, "reason":reason})
+                }).collect());
+            }
+            metadata
         })
     };
     let capabilities = plan.signature.capabilities.map(|sig| {
@@ -164,7 +172,7 @@ fn plan_to_json(
                 .and_then(|f| f(reg))
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("r{}", reg.0));
-            let alias = plan.entry_aliases.get(&reg).cloned();
+            let alias = plan.entry_aliases.get(&reg);
             let param_type = if strict {
                 None
             } else {
@@ -202,7 +210,12 @@ fn plan_to_json(
             let site = Site::Inst(b_id, i);
             let mut rendered = String::new();
             let _ = std::fmt::Write::write_fmt(&mut rendered, format_args!("{}", display_inst(inst, plan.input.supplements.reg_names)));
-            let access = plan.accesses.get(&site).map(access_view_json);
+            let mut access = plan.accesses.get(&site).map(access_view_json);
+            if let Some(access) = &mut access
+                && let Some(MemoryAddress::Local(off)) = plan.addresses.get(&site)
+                && let Some(name) = plan.resolved_locals.get(off) {
+                access["local_name"] = json!(name);
+            }
             let dead = plan.dead.get(n).and_then(|row| row.get(i)).copied().unwrap_or(false);
             let op_kind = match &inst.op {
                 Op::ReadMem(_) => "read_mem",

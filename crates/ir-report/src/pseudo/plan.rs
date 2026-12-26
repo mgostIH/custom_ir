@@ -23,7 +23,9 @@ use ir_core::{
     ast::*,
     provenance::{Address, Provenance, Site},
 };
-use ir_index::display::Offset;
+use ir_index::{display::Offset, overlay::{
+    AnchorResolution, AnchoredLocal, FrameSlotAnchor, LocalAnchor, OrphanReason, SiteCandidate, resolve_local_anchor,
+}};
 use ir_passes::ReadOnlyImage;
 use std::{
     borrow::Cow,
@@ -145,6 +147,41 @@ pub(super) struct Annotations<'a> {
     pub trace: Option<super::TracePresentation<'a>>,
 }
 
+pub(super) struct LocalNote<'a> {
+    pub local: &'a AnchoredLocal,
+    pub resolution: AnchorResolution,
+}
+
+impl LocalNote<'_> {
+    pub fn status(&self) -> (&'static str, Option<OrphanReason>) {
+        match self.resolution {
+            AnchorResolution::ExactBody => ("exact", None),
+            AnchorResolution::UniqueDisplayRemap => ("remapped", None),
+            AnchorResolution::Orphaned(reason) => ("orphaned", Some(reason)),
+        }
+    }
+
+    pub fn hint(&self) -> String {
+        use std::fmt::Write;
+        let local = self.local;
+        let mut hint = match &local.anchor {
+            LocalAnchor::Frame(f) => {
+                let scope = f.scope_end_offset.map(|e| format!("..{}", Offset(e.into()))).unwrap_or_default();
+                format!("frame[entry_sp{}{scope}:bv{}]", Offset(f.entry_sp_offset.into()), f.width_bits)
+            }
+            LocalAnchor::AbiParam(p) => format!("abi[{}]", p.reg),
+            LocalAnchor::MachineOrigin(o) => format!("origin[{:#x}/ctx{}@{}.{}.{}:bv{}]",
+                o.window_pc, o.window_ctx, o.local_site, o.phase, o.op_ordinal, o.width_bits),
+        };
+        let _ = write!(hint, " = {}", local.name.value);
+        if let Some(ty) = &local.type_hint { let _ = write!(hint, " type={}", ty.value); }
+        if let Some(en) = &local.enum_ref { let _ = write!(hint, " enum={en}"); }
+        if let Some(body) = &local.body_id { let _ = write!(hint, " body={body:.8}"); }
+        let _ = write!(hint, " [overlay:{}]", local.name.provenance);
+        hint
+    }
+}
+
 pub(super) struct PseudoPlan<'a> {
     pub input: &'a Input<'a>,
     pub entry: Address,
@@ -176,7 +213,9 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) aliases: HashMap<ValueId, &'a Operand>,
     pub(super) rewrites: HashMap<Site, expr::Rewrite<'a>>,
     pub(super) entry_params: BTreeMap<RegId, Option<Width>>,
-    pub(super) entry_aliases: HashMap<RegId, String>,
+    pub(super) entry_aliases: HashMap<RegId, Cow<'a, str>>,
+    pub(super) resolved_locals: HashMap<i64, &'a str>,
+    pub(super) local_notes: Vec<LocalNote<'a>>,
     pub(super) elided_status: super::facts::ElidedStatus,
     pub(super) folded_call_reads: bool,
     pub(super) signature: Signature<'a>,
@@ -346,6 +385,8 @@ impl<'a> PseudoPlan<'a> {
             rewrites: HashMap::new(),
             entry_params: BTreeMap::new(),
             entry_aliases: HashMap::new(),
+            resolved_locals: HashMap::new(),
+            local_notes: Vec::new(),
             elided_status: super::facts::ElidedStatus::default(),
             folded_call_reads: false,
             signature: Signature::default(),
@@ -379,6 +420,12 @@ impl<'a> PseudoPlan<'a> {
         if !opts.strict {
             let host_observed = observations.reads.retains_state(entry);
             let coordinates = listing.frame_coordinates(observations.reads);
+            let body_id = overlay.and_then(|_| input.functions.body_id(&entry)).map(|id| {
+                use std::fmt::Write;
+                let mut s = String::with_capacity(64);
+                for b in id.digest() { let _ = write!(s, "{b:02x}"); }
+                s
+            });
             if let Some(overlay) = listing.overlay {
                 let first_site = (entry, Site::Inst(BlockId(0), 0));
                 let last_site = (entry, Site::Term(BlockId(u32::MAX)));
@@ -396,14 +443,6 @@ impl<'a> PseudoPlan<'a> {
                     arch_common::PointerDisplacement::Native => input.abi.pointer_width,
                     arch_common::PointerDisplacement::SignExtended(w) => w,
                 };
-                let body_id_hex = input.functions.body_id(&entry).map(|id| {
-                    let mut s = String::with_capacity(64);
-                    for b in id.digest() {
-                        use std::fmt::Write;
-                        let _ = write!(s, "{b:02x}");
-                    }
-                    s
-                });
                 listing.display_types = super::display_types::PropagatedTypes::compute(
                     entry,
                     body,
@@ -415,7 +454,7 @@ impl<'a> PseudoPlan<'a> {
                     overlay,
                     input.abi.pointer_width,
                     ptr_storage_width,
-                    body_id_hex.as_deref(),
+                    body_id.as_deref(),
                     |inst, site| listing.param_origin(inst, site),
                     |reg| listing.reg(reg).into_owned(),
                 );
@@ -473,7 +512,7 @@ impl<'a> PseudoPlan<'a> {
                 if let Some((base, _)) = arg { listing.rendered[n].push(base); }
             }
             let old_aliases = listing.aliases.len();
-            if let Some(coordinates) = coordinates { listing.forward_loads(&coordinates); }
+            if let Some(coordinates) = &coordinates { listing.forward_loads(coordinates); }
             listing.forward_parameters();
             listing.compress_aliases();
             listing.plan_expressions(&hidden);
@@ -487,6 +526,12 @@ impl<'a> PseudoPlan<'a> {
                 let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
                 listing.visible(index(block), i, &body.blocks[index(block)].insts[i]).then_some(*offset)
             }).min();
+            if let Some(overlay) = overlay {
+                let locals = overlay.local_anchors(entry);
+                if !locals.is_empty() {
+                    listing.plan_locals(locals, body_id.as_deref(), coordinates.map(|c| c.frame), register_names);
+                }
+            }
         }
         listing.signature = Signature {
             regs: calls::ordered_args(input.abi, |r| listing.entry_params.contains_key(&r)),
@@ -857,14 +902,18 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
+    fn register_names<'r>(&self, cell: &'r OnceCell<HashSet<&'static str>>) -> &'r HashSet<&'static str> {
+        cell.get_or_init(|| self.input.supplements.reg_names
+            .into_iter().flat_map(|names| (0..=u16::MAX).filter_map(move |id| names(RegId(id)))).collect())
+    }
+
     fn plan_entry_aliases(&mut self, register_names: &OnceCell<HashSet<&'static str>>) {
         if self.overlay.is_none() { return; }
         for &reg in self.entry_params.keys() {
             let name = self.reg(reg);
             let Some(label) = self.param_label(&name, false) else { continue; };
             let alias = identifier(label);
-            let reserved = register_names.get_or_init(|| self.input.supplements.reg_names
-                .into_iter().flat_map(|names| (0..=u16::MAX).filter_map(move |id| names(RegId(id)))).collect());
+            let reserved = self.register_names(register_names);
             if reserved.contains(alias.as_ref())
                 || label.strip_prefix("entry_") == Some(&*self.reg(self.input.abi.stack_pointer)) && self.has_entry_stack()
                 || self.input.abi.all_arg_registers().any(|other| other != reg && {
@@ -874,9 +923,112 @@ impl<'a> PseudoPlan<'a> {
             {
                 continue;
             }
-            self.entry_aliases.insert(reg, alias.into_owned());
+            self.entry_aliases.insert(reg, alias);
         }
     }
+
+    fn plan_locals(&mut self, locals: &'a [AnchoredLocal], body_id: Option<&str>,
+        frame: Option<&ir_analysis::frame::Frame>, register_names: &OnceCell<HashSet<&'static str>>) {
+        use ir_analysis::frame::{SlotKind, SlotLifetime};
+        let candidate = SiteCandidate {
+            body_id: body_id.unwrap_or_default(), origin: None, frame: None, abi_reg: None, synthetic: false,
+            overlapping_lifetime: false, ambiguous_derived: false, unsupported_realignment: false,
+        };
+        let regs: Vec<_> = self.entry_params.keys().map(|&reg| (reg, self.reg(reg))).collect();
+        let mut sites: Vec<_> = regs.iter().map(|(_, reg)| SiteCandidate { abi_reg: Some(reg), ..candidate }).collect();
+        let mut frames = HashMap::new();
+        if let Some(frame) = frame {
+            // Escaping is not a lifetime count. Separate intersecting byte
+            // extents from distinct def-use webs reusing one physical slot.
+            let mut webs = HashMap::<_, usize>::new();
+            for web in frame.scoped.iter().filter(|w| w.realigned.is_none()) {
+                *webs.entry((web.offset, web.width)).or_default() += 1;
+            }
+            let mut slots = frame.slots.values().peekable();
+            let mut previous_end = i128::MIN;
+            while let Some(slot) = slots.next() {
+                let start = i128::from(slot.offset);
+                let end = start + i128::from(slot.width.bits().div_ceil(8));
+                let overlaps = start < previous_end || slots.peek().is_some_and(|s| i128::from(s.offset) < end);
+                previous_end = previous_end.max(end);
+                if slot.kind != SlotKind::Local { continue; }
+                let count = webs.get(&(slot.offset, slot.width)).copied().unwrap_or_default();
+                let projected = slot.reads.iter().chain(&slot.writes).any(|site| {
+                    let Site::Inst(b, i) = *site else { return false; };
+                    matches!(self.addresses.get(site), Some(MemoryAddress::Local(_)))
+                        && self.visible(index(b), i, &self.body.blocks[index(b)].insts[i])
+                });
+                let key = FrameSlotAnchor { entry_sp_offset: slot.offset, width_bits: slot.width.bits(), scope_end_offset: None };
+                frames.insert(key, sites.len());
+                sites.push(SiteCandidate {
+                    frame: Some(key), overlapping_lifetime: overlaps || count > 1,
+                    ambiguous_derived: slot.lifetime == SlotLifetime::Escaping || count == 0 || !projected,
+                    ..candidate
+                });
+            }
+        }
+
+        // Count all competing claims before binding any of them. Overlay
+        // order must not decide who owns an alias or a storage location.
+        let mut hits = vec![0usize; sites.len()];
+        let mut names = HashMap::<&str, usize>::new();
+        let mut bindings = Vec::with_capacity(locals.len());
+        for local in locals {
+            let range = match &local.anchor {
+                LocalAnchor::AbiParam(_) => 0..regs.len(),
+                LocalAnchor::Frame(key) => frames.get(key).map_or(0..0, |&i| i..i + 1),
+                // L1 site provenance is not an authenticated instruction-local op ordinal.
+                LocalAnchor::MachineOrigin(_) => {
+                    self.local_notes.push(LocalNote { local, resolution: AnchorResolution::Orphaned(OrphanReason::NotFound) });
+                    continue;
+                }
+            };
+            let (resolution, found) = resolve_local_anchor(local, body_id, &sites[range.clone()]);
+            if let Some(n) = found {
+                let site = range.start + n;
+                hits[site] += 1;
+                *names.entry(&local.name.value).or_default() += 1;
+                bindings.push((self.local_notes.len(), site));
+            }
+            self.local_notes.push(LocalNote { local, resolution });
+        }
+        if bindings.is_empty() { return; }
+        let registers = self.register_names(register_names);
+        for (note, site) in bindings {
+            let note = &mut self.local_notes[note];
+            let name = note.local.name.value.as_str();
+            let reg = regs.get(site).map(|(r, _)| *r);
+            let rejection = if !super::render::simple_identifier(name) {
+                Some(OrphanReason::InvalidIdentifier)
+            } else if registers.contains(name) || name.strip_prefix("entry_").is_some_and(|r| registers.contains(r))
+                || reserved_local(name) {
+                Some(OrphanReason::ReservedName)
+            } else if hits[site] != 1 || names[name] != 1 || reg.is_some_and(|r| self.entry_aliases.contains_key(&r))
+                || self.entry_aliases.values().any(|alias| alias == name) {
+                Some(OrphanReason::NameCollision)
+            } else {
+                None
+            };
+            if let Some(reason) = rejection {
+                note.resolution = AnchorResolution::Orphaned(reason);
+            } else if let Some(reg) = reg {
+                self.entry_aliases.insert(reg, Cow::Borrowed(name));
+            } else if let Some(frame) = sites[site].frame {
+                self.resolved_locals.insert(frame.entry_sp_offset, name);
+            }
+        }
+    }
+}
+
+fn reserved_local(name: &str) -> bool {
+    matches!(name, "fn" | "let" | "if" | "else" | "while" | "for" | "do" | "loop" | "switch" | "case" | "default"
+        | "goto" | "break" | "continue" | "return" | "ret" | "call" | "tailcall" | "jump" | "trap" | "trap_exit"
+        | "true" | "false" | "struct" | "enum" | "union" | "typedef" | "const" | "static" | "extern" | "volatile"
+        | "void" | "char" | "int" | "float" | "double" | "short" | "long" | "signed" | "unsigned" | "sizeof"
+        | "auto" | "register" | "restrict" | "inline" | "bool" | "NULL")
+        || name.strip_prefix("local_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || ["bb", "bv"].into_iter().any(|p| name.strip_prefix(p)
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
 
 impl<'a> PseudoPlan<'a> {

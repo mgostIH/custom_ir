@@ -552,11 +552,24 @@ fn provenance() -> Value {
 }
 
 pub(super) fn annotate_symbol(name: &str) -> Value {
-    tool(name, "Update overlay fields for a function or hex global address. Supply a name, comment or function parameter metadata. Default provenance: agent.",
-        json!({"kind": {"type": "string", "enum": ["function", "global"]}, "target": string(),
-            "name": string(), "comment": string(), "param_names": {"type": "object", "additionalProperties": string()},
-            "param_types": {"type": "object", "additionalProperties": string()},
-            "provenance": provenance()}), &["kind", "target"])
+    let params = json!({"type":"object","minProperties":1,"additionalProperties":string()});
+    let hint = json!({"name":string(),"type_hint":string(),"enum_ref":string()});
+    let mut local = hint.clone();
+    local["comment"] = string();
+    local["body_id"] = json!({"type":"string","pattern":"^[0-9a-fA-F]+$"});
+    local["anchor"] = json!({"type":"object","required":["kind"],"properties":{
+        "kind":{"enum":["frame","abi-param","machine-origin"]}, "entry_sp_offset":{"type":"integer"},
+        "width_bits":{"type":"integer","minimum":1,"maximum":65535},"scope_end_offset":{"type":"integer"},
+        "reg":string(),"window_pc":{"type":"integer"},"window_ctx":{"type":"integer"},
+        "local_site":{"type":"integer"},"phase":{"type":"integer"},"op_ordinal":{"type":"integer"}
+    },"additionalProperties":false});
+    tool(name, "Set function parameters/locals/return_hint or global type_hint. Default provenance: agent.",
+        json!({"kind":{"type":"string","enum":["function","global"]},"target":string(),
+            "name":string(),"comment":string(),"param_names":params,"param_types":params,"type_hint":string(),
+            "return_hint":{"type":"object","minProperties":1,"properties":hint,"additionalProperties":false},
+            "locals":{"type":"array","minItems":1,"items":{"type":"object","properties":local,
+                "required":["anchor","name"],"additionalProperties":false}},
+            "provenance":provenance()}), &["kind", "target"])
 }
 
 pub(super) fn define_struct(name: &str) -> Value {

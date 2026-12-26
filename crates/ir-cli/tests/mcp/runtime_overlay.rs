@@ -319,6 +319,148 @@ fn overlay_tools_are_opt_in_image_bound_and_reflect_updates_live() {
 }
 
 #[test]
+fn set_struct_validates_layout_before_journaling_and_respects_revision() {
+    use ir_index::overlay::{Overlay, OverlayProvenance};
+    let dir = TempDir::new();
+    let elf = dir.join("layout.elf");
+    let path = dir.join("overlay.json");
+    let sidecar = path_text(&path);
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let help = cli_output(&["overlay", "set-struct", "--help"]);
+    assert!(help.contains("--field OFFSET:WIDTH:NAME[:TYPE]"));
+    cli_output(&["overlay", "init", "--elf", path_text(&elf), "--output", sidecar]);
+    let read = || Overlay::read(&path).expect("canonical overlay");
+    let rev = read().revision.to_string();
+    let base = ["overlay", "set-struct", "--overlay", sidecar, "--name", "Packet"];
+    let valid = ["--size", "0x10", "--field", "0x8:64:payload:Ptr", "--field", "0:32:kind"];
+    let saved = fs::read(&path).expect("initial bytes");
+    cli_output(&[&base[..], &valid, &["--dry-run", "--revision", &rev]].concat());
+    assert_eq!(fs::read(&path).expect("unchanged"), saved);
+    cli_output(&[&base[..], &valid, &["--revision", &rev]].concat());
+    let committed = read();
+    let def = &committed.structs["Packet"];
+    let size = def.size.as_ref().expect("explicit size");
+    assert_eq!((size.value, size.provenance), (16, OverlayProvenance::Analyst));
+    assert_eq!(def.fields.len(), 2);
+    assert_eq!((def.fields[0].name.as_str(), def.fields[0].width, def.fields[0].offset), ("kind", 32, 0));
+    assert_eq!(def.fields[1].type_hint.as_deref(), Some("Ptr"));
+    assert_eq!(def.fields[1].offset, 8);
+    assert_eq!(def.fields[1].provenance, OverlayProvenance::Analyst);
+    let saved = fs::read(&path).expect("committed bytes");
+    let unchanged = cli_output(&[&base[..], &["--size", "16", "--field", "0:32:kind", "--field", "8:64:payload:Ptr"]].concat());
+    assert!(unchanged.contains("unchanged"), "{unchanged}");
+    for args in [
+        &[][..], &["--field", "0:8"], &["--field", "-1:8:x"], &["--field", "0:0:x"], &["--field", "0:7:x"],
+        &["--field", "0:65536:x"], &["--field", "9223372036854775807:8:x"], &["--field", "0:8:x:"],
+        &["--field", "0:8: "], &["--field", "0:8:x:T:extra"], &["--size", "0", "--field", "0:8:x"],
+        &["--size", "4", "--field", "1:32:x"], &["--field", "8:16:b", "--field", "7:16:a"],
+        &["--field", "0:8:x", "--field", "1:8:x"], &["--field", "0:8:x", "--field", "0:8:y"],
+        &["--field", "1:8:x", "--revision", &rev], &["--conflict", "fail", "--field", "0:8:x"],
+    ] {
+        let result = eval_elf::invoke(&[&base[..], args].concat());
+        assert!(!result.status.success(), "accepted invalid edit: {args:?}");
+        assert_eq!(fs::read(&path).expect("atomic rejection"), saved, "{args:?}");
+    }
+    let next = committed.revision.to_string();
+    cli_output(&[&base[..], &["--revision", &next, "--field", "0:8:a", "--field", "1:8:b"]].concat());
+    assert!(read().structs["Packet"].size.is_none());
+    cli_output(&["overlay", "undo", "--overlay", sidecar]);
+    assert_eq!(&read().structs["Packet"], def);
+}
+
+#[test]
+fn annotate_symbol_persists_typed_locals_returns_and_globals_as_one_transaction_per_call() {
+    use ir_index::overlay::{LocalAnchor, Overlay, OverlayProvenance};
+    let dir = TempDir::new();
+    let elf = dir.join("locals.elf");
+    let archive = dir.join("locals.index");
+    let path = dir.join("overlay.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&path));
+    fs::write(elf, eval_elf::image()).expect("fixture");
+    eval_elf::build_index(elf, archive);
+    let mut client = Client::start(&["--elf", elf, "--index", archive, "--overlay", sidecar, "--writable-overlay"]);
+    let list = client.request("tools/list", json!({}));
+    let tool = list["result"]["tools"].as_array().expect("tools").iter()
+        .find(|t| t["name"] == "annotate_symbol").expect("writable annotations");
+    let props = &tool["inputSchema"]["properties"];
+    assert_eq!(props["return_hint"]["properties"]["type_hint"]["type"], "string");
+    assert_eq!(props["locals"]["items"]["required"], json!(["anchor","name"]));
+    assert_eq!(props["type_hint"]["type"], "string");
+    let param = json!({"anchor":{"kind":"abi-param","reg":"rdi"},"name":"encoded_buf","type_hint":"Buffer",
+        "comment":"input", "enum_ref":"Kind"});
+    let stack = json!({"anchor":{"kind":"frame","entry_sp_offset":-16,"width_bits":32},"name":"counter","body_id":"Aa01"});
+    let function = json!({"kind":"function","target":"decrypt","return_hint":{"name":"done","type_hint":"u32","enum_ref":"Status"},
+        "locals":[param,stack]});
+    let global = json!({"kind":"global","target":"0x403000","type_hint":"Packet","provenance":"analyst"});
+    let read = || Overlay::read(&path).expect("read overlay");
+    client.tool("annotate_symbol", function.clone(), false);
+    let first = read();
+    let note = &first.functions["0x4010c0"];
+    let ret = note.return_hint.as_ref().expect("return hint");
+    assert_eq!(ret.value.name.as_deref(), Some("done"));
+    assert_eq!(ret.value.type_hint.as_deref(), Some("u32"));
+    assert_eq!(ret.value.enum_ref.as_deref(), Some("Status"));
+    assert_eq!(ret.provenance, OverlayProvenance::Agent);
+    assert_eq!(note.locals.len(), 2);
+    assert_eq!(note.locals[0].name.value, "encoded_buf");
+    assert_eq!(note.locals[0].type_hint.as_ref().expect("type").value, "Buffer");
+    assert_eq!(note.locals[0].comment.as_ref().expect("comment").value, "input");
+    assert_eq!(note.locals[0].enum_ref.as_deref(), Some("Kind"));
+    assert!(matches!(note.locals[1].anchor, LocalAnchor::Frame(f) if f.entry_sp_offset == -16 && f.width_bits == 32));
+    let listing = client.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&listing).contains("return hint: name=done type=u32 enum=Status") && output(&listing).contains("encoded_buf: bv64"), "{listing}");
+    client.tool("annotate_symbol", global.clone(), false);
+    let second = read();
+    assert_eq!(second.revision, first.revision + 1);
+    let ty = second.globals["0x403000"].type_hint.as_ref().expect("type");
+    assert_eq!(ty.value, "Packet");
+    assert_eq!(ty.provenance, OverlayProvenance::Analyst);
+    assert_eq!(&second.functions["0x4010c0"], note);
+    let saved = fs::read(&path).expect("before invalid edits");
+    for arguments in [
+        json!({"kind":"function","target":"decrypt","type_hint":"Packet"}),
+        json!({"kind":"global","target":"0x403000","return_hint":{"name":"x"}}),
+        json!({"kind":"global","target":"0x403000","locals":[param]}),
+        json!({"kind":"global","target":"0x403000","type_hint":" "}),
+        json!({"kind":"function","target":"decrypt","return_hint":{}}),
+        json!({"kind":"function","target":"decrypt","return_hint":{"name":null}}),
+        json!({"kind":"function","target":"decrypt","locals":[]}),
+        json!({"kind":"function","target":"decrypt","locals":[{"anchor":{"kind":"frame","entry_sp_offset":-8,"width_bits":0},"name":"x"}]}),
+        json!({"kind":"function","target":"decrypt","locals":[{"anchor":{"kind":"abi-param","reg":"rdi"},"name":"x","body_id":"!bad"}]}),
+        json!({"kind":"function","target":"decrypt","locals":[stack,{"anchor":stack["anchor"],"name":"dup","body_id":"aa01"}]}),
+        json!({"kind":"function","target":"decrypt","locals":[{"anchor":param["anchor"],"name":"x","bogus":true}]}),
+    ] {
+        let result = client.request("tools/call", json!({"name":"annotate_symbol","arguments":arguments}));
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+        assert_eq!(fs::read(&path).expect("unchanged"), saved);
+    }
+    client.tool("workspace_undo", json!({"expected_revision":second.revision}), false);
+    assert_eq!(read().functions, first.functions);
+    assert!(read().globals.is_empty());
+    let changed = json!({"kind":"function","target":"decrypt","locals":[{"anchor":stack["anchor"],"name":"replaced","body_id":"AA01"}]});
+    cli_output(&["overlay", "set-global", "--overlay", sidecar, "--addr", "0x403000", "--name", "outside"]);
+    let stale = client.request("tools/call", json!({"name":"annotate_symbol","arguments":changed}));
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert_eq!(read().functions, first.functions);
+    client.tool("workspace_reload", json!({}), false);
+    client.tool("annotate_symbol", changed, false);
+    let updated = read();
+    assert_eq!(updated.functions["0x4010c0"].locals.len(), 2);
+    assert_eq!(updated.functions["0x4010c0"].locals[1].name.value, "replaced");
+    client.tool("workspace_undo", json!({}), false);
+    assert_eq!(read().functions, first.functions);
+    client.finish();
+
+    let mut readonly = Client::start(&["--elf", elf, "--index", archive, "--overlay", sidecar]);
+    let listing = readonly.tool("decompile_pseudo", json!({"target":"decrypt"}), false);
+    assert!(output(&listing).contains("encoded_buf: bv64") && output(&listing).contains("return hint: name=done"), "{listing}");
+    for arguments in [function, global] {
+        assert_eq!(readonly.request("tools/call", json!({"name":"annotate_symbol","arguments":arguments}))["error"]["code"], -32602);
+    }
+    readonly.finish();
+    assert_eq!(read().functions, first.functions);
+}
+#[test]
 fn mcp_new_overlay_rejects_reopening_at_another_load_base() {
     let dir = TempDir::new();
     let elf = dir.join("fixture.elf");
