@@ -380,14 +380,17 @@ impl ByteIndex {
     /// can rebuild every operand, even when two operands share a subterm.
     fn emission_bound(&self, s: &Solver, work: &mut SegmentWork) -> Option<usize> {
         const MAX_NODES: usize = 64;
-        fn supported(s: &Terms, t: Term, nodes: &mut usize) -> bool {
+        fn supported(s: &Terms, t: Term, nodes: &mut usize, guard: &mut Option<Term>) -> bool {
             if *nodes == MAX_NODES { return false; }
             *nodes += 1;
             let kind = s.kind(t);
             if matches!(kind, Kind::Const(_) | Kind::Var(_)) { return true; }
-            // A slice through a constant-arm select can only select two
-            // literal bits. The Boolean guard itself is never sliced.
+            // Lifting two independent choices multiplies their leaf counts.
+            // A shared guard instead selects both operands' arms together.
             if kind == Kind::Ite {
+                let c = s.arg(t, 0);
+                if guard.is_some_and(|prior| prior != c) { return false; }
+                *guard = Some(c);
                 return s.args(t)[1..].iter().all(|&x| s.bv_value(x).is_some());
             }
             // No products, carries, or other rewrites of wider operands.
@@ -398,22 +401,23 @@ impl ByteIndex {
             {
                 return false;
             }
-            s.args(t).iter().all(|&x| supported(s, x, nodes))
+            s.args(t).iter().all(|&x| supported(s, x, nodes, guard))
         }
 
         if SEGMENT_WORK - work.used < MAX_NODES { return None; }
         let mut nodes = 0;
-        let ok = supported(s, self.word, &mut nodes);
+        let mut guard = None;
+        let ok = supported(s, self.word, &mut nodes, &mut guard);
         work.used += nodes;
         if !ok { return None; }
-        // Per bit, allow an extract, two literals and a result per visited
-        // node (including constant-arm selects); binary combines of flattened
-        // operators are bounded by the tree's edges. Then one bv1 literal and
-        // test, mask and ite, and up to eight XORs plus a folded constant.
-        // Subtracting a bias adds at most XOR, two NOTs and AND/OR per bit.
-        let slice = 4 * nodes;
-        let borrow = if self.bias == 0 { 0 } else { 4 };
-        let emit = 3 + 8 * (slice + 2 + 2 + 8 + 1 + borrow); // origin, zero, initial borrow
+        // apply introduces no new guards. Each one-bit slice node or bitwise
+        // operation emits at most one term, or two literals and their single
+        // shared-guard select when lifted. This includes the accumulator XOR.
+        let per_op = if guard.is_some() { 3 } else { 1 };
+        let borrow = if self.bias == 0 { 0 } else { 4 }; // XOR, two NOTs, AND/OR
+        // Origin and initial borrow; per column one literal, slice, optional
+        // subtract, sign extension, mask AND and XOR.
+        let emit = 2 + 8 * (1 + per_op * (nodes + borrow + 3));
         let terms_left = s.config().term_limit.saturating_sub(s.len() as u64);
         (terms_left >= emit as u64 && SEGMENT_WORK - work.used >= emit).then_some(emit)
     }
@@ -444,29 +448,30 @@ impl Affine {
 
     fn apply(&self, s: &mut Terms, index: ByteIndex, width: u32) -> Term {
         let mut out = s.bv_u64(self.origin, width);
-        let zero = s.bv_zero(width);
-        let mut borrow = s.ff();
+        let mut borrow = s.bv_zero(1);
         for (i, &column) in self.basis.iter().enumerate() {
             if column == 0 && index.bias == 0 { continue; }
             let pos = index.shift + i as u32;
-            let bit = s.extract(index.word, pos, pos);
-            let mut set = crate::word::is_set(s, bit);
+            let mut bit = s.extract(index.word, pos, pos);
             if index.bias != 0 {
                 // Subtract the constant modulo 256 without ever slicing a
                 // freshly built arithmetic DAG. Even a zero column borrows.
-                let difference = s.xor(set, borrow);
-                let clear = s.not(set);
+                let difference = s.bvxor(bit, borrow);
+                let clear = s.bvnot(bit);
                 if index.bias & (1 << i) == 0 {
-                    borrow = s.and2(clear, borrow);
-                    set = difference;
+                    borrow = s.bvand(clear, borrow);
+                    bit = difference;
                 } else {
-                    borrow = s.or2(clear, borrow);
-                    set = s.not(difference);
+                    borrow = s.bvor(clear, borrow);
+                    bit = s.bvnot(difference);
                 }
                 if column == 0 { continue; }
             }
+            // Broadcast bv1 to all zeros/ones. An ITE on each bit instead
+            // lets the solver distribute every XOR over a growing choice tree.
+            let spread = s.sext(bit, width - 1);
             let mask = s.bv_u64(column, width);
-            let contribution = s.ite(set, mask, zero);
+            let contribution = s.bvand(spread, mask);
             out = s.bvxor(out, contribution);
         }
         out
@@ -689,6 +694,72 @@ mod tests {
             assert_eq!(word, exact);
             assert_eq!((pool.whole_reads, pool.affine_checks, pool.affine_reads), (1, 0, 0));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn affine_accumulation_stays_bounded_when_high_bit_tests_fold_to_true() -> Result<(), String> {
+        let mut s = Solver::with_config(sat_smt::Config { term_limit: 256, ..Default::default() });
+        let ram = s.declare_array("ram", 64, 8);
+        let x = s.declare_bv("x", 8);
+        let clear = [4, 5, 6, 7].map(|i| {
+            let bit = s.extract(x, i, i);
+            let set = crate::word::is_set(&mut s, bit);
+            s.not(set)
+        });
+        let g = s.or(&clear);
+        let high = s.bv_u64(0xf0, 8);
+        let low = s.bv_u64(0x0f, 8);
+        let choice = s.ite(g, high, low);
+        let index = s.bvor(x, choice);
+        let address = s.zext(index, 56);
+        let table = Table { base: 0, bytes: (0..=255).map(|i| i ^ 0xa0).collect() };
+        let side = Side { table: Some(table), ..Side::default() };
+        let access = Access { width: Width::B8, endian: Endian::Little, align: 1 };
+        for _ in s.len()..256 - 203 { s.declare_bool("padding"); }
+        let before = s.len();
+        assert_eq!(256 - before, 203);
+        let mut pool = RomPool::default();
+        let mut work = SegmentWork::default();
+        let bound = ByteIndex::recover(&s, address, 0, 1).expect("byte index")
+            .emission_bound(&s, &mut work).expect("bounded single choice");
+        let word = work.read(&mut s, address, ram, access, Some(&side), &mut pool)?;
+        assert_eq!((pool.whole_reads, pool.affine_checks, pool.affine_reads), (1, 1, 1));
+        assert!(s.len() - before <= bound && !s.over_limit());
+        let origin = s.bv_u64(0xa0, 8);
+        let expected = s.bvxor(index, origin);
+        let same = s.eq(word, expected);
+        let differs = s.not(same);
+        assert!(matches!(s.check_sat_assuming(&[differs]), sat_smt::SolveResult::Unsat(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn affine_cache_does_not_authorize_independent_index_choices() -> Result<(), String> {
+        let mut s = Solver::new();
+        let ram = s.declare_array("ram", 64, 8);
+        let x = s.declare_bv("x", 8);
+        let a = s.declare_bool("a");
+        let b = s.declare_bool("b");
+        let high = s.bv_u64(0xf0, 8);
+        let low = s.bv_u64(0x0f, 8);
+        let first = s.ite(a, high, low);
+        let second = s.ite(b, low, high);
+        let mixed = s.bvor(x, first);
+        let one = s.zext(mixed, 56);
+        let both = s.bvxor(mixed, second);
+        let two = s.zext(both, 56);
+        let table = Table { base: 0, bytes: (0..=255).collect() };
+        let side = Side { table: Some(table), ..Side::default() };
+        let access = Access { width: Width::B8, endian: Endian::Little, align: 1 };
+        let mut pool = RomPool::default();
+        let mut work = SegmentWork::default();
+        work.read(&mut s, one, ram, access, Some(&side), &mut pool)?;
+        let before = s.len();
+        let word = work.read(&mut s, two, ram, access, Some(&side), &mut pool)?;
+        assert_eq!(s.len(), before + 1);
+        assert_eq!(word, s.rom_read(work.cache[&(0, 255)], two, 1, sat_smt::Endian::Little));
+        assert_eq!((pool.whole_reads, pool.affine_checks, pool.affine_reads), (2, 1, 1));
         Ok(())
     }
 
