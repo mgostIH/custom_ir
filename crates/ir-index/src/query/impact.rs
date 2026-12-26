@@ -245,7 +245,7 @@ impl<'a> Seeds<'a> {
         // An unknown ABI still admits exact location hits. Only look back
         // for interior bytes when the storage width is known.
         let back = Index::slot_word_bytes(&index.header).map_or(0, |step| step - 1);
-        let mut loads = DispatchLoads::collect(index, edits, back);
+        let loads = DispatchLoads::collect(index, edits, back);
         let join = index.join_references(true, |owner, access, addr| loads.read_kind(owner, access, addr));
         let mut incomplete = false;
         // Code is also addressable as data. Never make these two joins
@@ -265,15 +265,9 @@ impl<'a> Seeds<'a> {
             }
             gap.functions.extend(index.functions.iter().filter(|row| readers.contains(&row.entry)).map(identity));
         }
-        // A load may only leave an address materialization of the object
-        // base. Join every overlapping extent, not just the closest label.
+        // A materialized base can name the whole object. Names add possible
+        // hits, never bounds: even a sized symbol may label just one slot.
         for object in index.objects.iter().filter(|o| o.size != 0) {
-            // The object join accounts for every edit inside this extent.
-            // A zero-size label (including RTTI) cannot bound a table.
-            while let Some((&loc, _)) = loads.unknown_extents.range(object.base..).next()
-                && u128::from(loc) < object.end() {
-                loads.unknown_extents.remove(&loc);
-            }
             let first = edits.partition_point(|&(_, end, _)| end <= object.base);
             for &(addr, _, _) in edits[first..].iter().take_while(|e| u128::from(e.0) < object.end()) {
                 for point in join.material_overlaps(object.base, object.end()) {
@@ -686,17 +680,21 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_table_extents_are_not_inferred_from_the_word_size_or_target_count() -> Result<(), String> {
+    fn table_extents_are_not_inferred_from_word_size_target_count_or_names() -> Result<(), String> {
         for origin in [SiteOrigin::Table, SiteOrigin::TableRun] {
             let mut index = dispatch_index(origin, Some(1000));
             assert_dispatch(&index, 1007, "dispatch_load")?;
             assert_dispatch(&index, 1009, "dispatch_extent_unknown")?;
             assert!(index.patch_impact(&[(999, 1000, false)], &[])?.reuse_cone_sccs.is_empty());
-            index.objects.push(ObjectName { base: 1000, size: 0, ..Default::default() });
-            assert_dispatch(&index, 1017, "dispatch_extent_unknown")?;
-            index.objects.push(ObjectName { base: 1000, size: 24, ..Default::default() });
+            for (base, size) in [(1000, 0), (1000, 1), (1000, 8), (992, 16)] {
+                index.objects = vec![ObjectName { base, size, ..Default::default() }];
+                for addr in [1009, 1016] {
+                    assert_dispatch(&index, addr, "dispatch_extent_unknown")?;
+                }
+            }
+            index.objects[0] = ObjectName { base: 1000, size: 24, ..Default::default() };
             assert_dispatch(&index, 1017, "dispatch_load")?;
-            assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
+            assert_dispatch(&index, 1024, "dispatch_extent_unknown")?;
         }
         let mut unknown = dispatch_index(SiteOrigin::Field, Some(1000));
         unknown.header = Default::default();
@@ -739,6 +737,22 @@ mod tests {
         // A singleton takes the material join, not visit_strided.
         field.functions[0].edit_local().accesses[0].bounds = Some((1, 1));
         assert_dispatch(&field, 1017, "dispatch_load")
+    }
+
+    #[test]
+    fn shifted_singleton_is_classified_at_the_concrete_dispatch_cell() -> Result<(), String> {
+        let mut index = dispatch_index(SiteOrigin::Field, Some(1016));
+        let source = Pc(0, 12);
+        index.functions[0].edit_local().accesses.push(Access {
+            base: 1000, offset: 8, stride: 8, bounds: Some((1, 1)), width: 64, address_bits: 64,
+            source: Some(source), ..Default::default()
+        });
+        let report = index.patch_impact(&[(1017, 1018, false)], &[])?;
+        // The site's separate location witness has no load PC.
+        let load = report.data_reader_functions[0].witnesses.iter()
+            .find(|w| w.source_pc == Some(source)).expect("singleton read");
+        assert_eq!((load.address, load.ref_kind), (1016, "dispatch_load"));
+        Ok(())
     }
 
     #[test]

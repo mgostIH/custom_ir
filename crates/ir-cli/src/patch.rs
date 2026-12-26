@@ -329,13 +329,23 @@ mod pe_fixture;
 fn patched_decode_budget_preserves_the_first_blocker() {
     let mut bytes = pe_fixture::fixture(false);
     let at = pe_fixture::file_offset(&bytes, pe_fixture::ENTRY_RVA);
-    bytes[at..at + 4].copy_from_slice(&[0x90, 0xff, 0xd0, 0xc3]); // nop; call *%rax; ret
+    // Discovery visits fallthrough first. SHA1MSG1 terminates that arm
+    // unmodeled; only the taken sibling can request a third decode.
+    bytes[at..at + 7].copy_from_slice(&[
+        0x74, 0x04,             // jz .return
+        0x0f, 0x38, 0xc9, 0xc0, // sha1msg1 %xmm0,%xmm0
+        0xc3,                   // .return: ret
+    ]);
     let image = ir_image::admit(ImageSource::Pe(&bytes), PlacementRequest::default(), AdmissionPolicy::default()).expect("PE");
     let pc = Pc(arch_common::registers::x86::LONG.0, image.load_base() + u64::from(pe_fixture::ENTRY_RVA));
     let readonly = image.static_dispatch();
-    for (mut budget, expected) in [(1, "patched_decode_budget_hit"), (2, "patched_unresolved_indirect")] {
+    for (mut budget, expected, remaining) in [
+        (1, "patched_decode_budget_hit", 0),
+        (2, "patched_unmodeled", 0), // the sibling's budget hit must not replace the first blocker
+        (4, "patched_unmodeled", 1), // both arms visited, exactly three decodes
+    ] {
         assert_eq!(patched_calls(&image, pc, readonly.spans(), &mut budget), Err(expected));
-        assert_eq!(budget, 0);
+        assert_eq!(budget, remaining);
     }
 }
 

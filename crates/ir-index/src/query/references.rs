@@ -361,8 +361,8 @@ impl Index {
         self.join_references(false, |_, _, _| "read")
     }
 
-    /// Classify reads before splitting off singleton strides: both joins
-    /// need the physical base, access metadata and zero-index coordinate.
+    /// Classify reads at the emitted address: the concrete cell for a
+    /// singleton, the zero-index coordinate for a non-singleton stride.
     pub(super) fn join_references(&self, delegated: bool, read_kind: impl Fn(Pc, &crate::Access, u64) -> &'static str) -> LiteralJoinIndex {
         let mut references = Vec::new();
         let mut strided = Vec::new();
@@ -406,7 +406,7 @@ impl Index {
                     },
                     owner: f.entry,
                     owner_name: f.name.clone(),
-                    kind: if access.write { "write" } else { read_kind(f.entry, access, addr) },
+                    kind: if access.write { "write" } else { read_kind(f.entry, access, concrete_addr) },
                     source: access.source,
                     block: None,
                     width: Some(access.width),
