@@ -771,11 +771,13 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
     assert!(!non_isa_err.contains("cannot be used with --isa-safety"), "{non_isa_err}");
     assert_eq!(non_isa.status.code(), Some(2));
 
-    // Unmodeled guarded encoding (legacy PCLMULQDQ)
+    // Merged Wave 4: Round 83B models legacy PCLMULQDQ, so the guarded dispatch
+    // now proves SAFE with the accelerated site confirmed reachable.
     let (code, doc) = run_json(&elf, "refuse_unmodeled_pclmulqdq", &[]);
-    assert_eq!(code, Some(2), "{doc}");
-    assert_eq!(doc["verdict"], "unknown", "{doc}");
-    assert_eq!(doc["refusal_reason"], "open_cfg", "{doc}");
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["verdict"], "safe", "{doc}");
+    assert_eq!(doc["guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 1, "{doc}");
 
     // Loop refused
     let (code, doc) = run_json(&elf, "refuse_loop", &[]);
