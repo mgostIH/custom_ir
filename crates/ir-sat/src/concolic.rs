@@ -1,4 +1,5 @@
-//! Execute one verified function concretely and shadow selected inputs with bitvectors.
+//! Execute one verified function (and optional mapped callees) concretely while
+//! shadowing selected inputs with `sat-smt` bitvectors.
 //!
 //! The host must implement stable registers and ordinary, nonaliasing byte RAM for
 //! the declared ranges, with the requested byte order. Selected ordered memory
@@ -10,28 +11,46 @@
 //! only for the exact requests and exit of a previously recorded execution.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use ir_core::ast::{
-    Access, Binding, Bits, ContextId, Edge, Endian, Function, Inst, Op, Operand, RegId, Term,
-    ValueId, Width,
-};
+use ir_core::ast::{Access, Bits, BlockId, Function, RegId, Term, TrapReason, Width};
 use ir_core::provenance::{Address, Site};
 use ir_eval::trace::{Record, Recorder, Replay};
-use ir_eval::{Executable, Exit, Machine, MachineEnv, Step};
+use ir_eval::{Executable, Exit, MachineEnv, Step};
 
-use crate::{Aig, Cdcl, Encoded, Lit, Model, Word, blast};
+mod shadow;
+mod solve;
+mod target;
+
+pub use solve::SolverStats;
+pub use target::TargetGoal;
+
+use shadow::Shadow;
+use solve::Analysis;
+use target::DistanceMap;
+
+/// Default deterministic work budget per `alternatives()` call (CDCL ticks + 4 per gate).
+pub const DEFAULT_MAX_TICKS: u64 = 200_000_000;
+/// Default gate-allocation cap per analyzed run.
+pub const DEFAULT_MAX_GATES: usize = 500_000;
+/// Default term-store cap per analyzed run.
+pub const DEFAULT_TERM_LIMIT: u64 = 4_000_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     /// Zero-based function parameter indexes.
     pub parameters: BTreeSet<usize>,
+    /// Architectural registers symbolized lazily on first read before any write.
+    pub registers: BTreeSet<RegId>,
     /// ReadInput source IDs, not device IDs. Every dynamic read of a selected ID is independent.
     pub read_inputs: BTreeSet<u32>,
     /// Ordinary byte-addressed RAM ranges, inclusive. All other memory is opaque.
     pub ram: Vec<RangeInclusive<u64>>,
+    /// Record traps (`Op::Trap`, `Term::TrapExit`, pure traps) as completed `Exit::Trap`
+    /// executions instead of returning an error.
+    pub record_traps: bool,
 }
 
 /// One dynamic ReadInput, indexed by occurrence within its source ID, from zero.
@@ -73,6 +92,8 @@ impl PartialOrd for OrderedRead {
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Inputs {
     pub params: Vec<Bits>,
+    /// Entry values for selected symbolic registers. Missing entries use and capture live replies.
+    pub registers: BTreeMap<RegId, Bits>,
     /// Initial values of selected RAM bytes. The live host must initialize them accordingly.
     pub memory: BTreeMap<u64, u8>,
     /// Values the host must return for these reads. Missing entries use and capture the live reply.
@@ -100,23 +121,115 @@ pub enum Goal {
     Indirect(Indirect),
 }
 
+/// Recorded trap site inside either the root function (`None`) or a mapped callee.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TrapHit {
+    pub function: Option<Address>,
+    pub site: Site,
+    pub reason: TrapReason,
+}
+
+impl Ord for TrapHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let key = |hit: &Self| {
+            let reason_key = match hit.reason {
+                TrapReason::Unimplemented => (0u8, 0u32),
+                TrapReason::FpSubnormal => (1, 0),
+                TrapReason::FpRoundingMode => (2, 0),
+                TrapReason::FpControlState => (3, 0),
+                TrapReason::Arch(code) => (4, code),
+            };
+            (hit.function, hit.site, reason_key)
+        };
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for TrapHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Coverage {
+    /// Branches executed in the root function (preserved for single-function callers).
     pub branches: BTreeSet<Branch>,
+    /// Branches executed across the root function (`None`) and mapped callees (`Some(addr)`).
+    pub scoped_branches: BTreeSet<(Option<Address>, Branch)>,
+    /// Indirect jumps executed in the root function.
     pub indirect: BTreeSet<Indirect>,
+    /// Indirect jumps executed across the root function and mapped callees.
+    pub scoped_indirect: BTreeSet<(Option<Address>, Indirect)>,
+    /// Trap sites reached when `Config::record_traps` is enabled.
+    pub traps: BTreeSet<TrapHit>,
 }
 
 impl Coverage {
     pub fn record(&mut self, execution: &Execution) {
-        self.branches.extend(execution.branches().iter().copied());
-        self.indirect.extend(execution.indirect);
+        for (i, &branch) in execution.branches().iter().enumerate() {
+            let scope = execution.branch_function(i);
+            if scope.is_none() {
+                self.branches.insert(branch);
+            }
+            self.scoped_branches.insert((scope, branch));
+        }
+        if let Some(indirect) = execution.indirect {
+            let scope = execution.indirect_function;
+            if scope.is_none() {
+                self.indirect.insert(indirect);
+            }
+            self.scoped_indirect.insert((scope, indirect));
+        }
+        if let Some(trap) = execution.trap {
+            self.traps.insert(trap);
+        }
     }
 
-    fn contains(&self, goal: Goal) -> bool {
+    pub fn total_branches(&self) -> usize {
+        self.scoped_branches.len()
+    }
+
+    pub fn contains_scoped(&self, function: Option<Address>, goal: Goal) -> bool {
         match goal {
-            Goal::Branch(branch) => self.branches.contains(&branch),
-            Goal::Indirect(indirect) => self.indirect.contains(&indirect),
+            Goal::Branch(branch) => {
+                self.scoped_branches.contains(&(function, branch))
+                    || (function.is_none() && self.branches.contains(&branch))
+            }
+            Goal::Indirect(indirect) => {
+                self.scoped_indirect.contains(&(function, indirect))
+                    || (function.is_none() && self.indirect.contains(&indirect))
+            }
         }
+    }
+
+    pub(crate) fn indirect_range_for(
+        &self,
+        function: Option<Address>,
+        site: Site,
+    ) -> Vec<Address> {
+        let first = Indirect {
+            site,
+            address: Address {
+                context: ir_core::ast::ContextId(0),
+                pc: 0,
+            },
+        };
+        let mut addrs: BTreeSet<Address> = self
+            .scoped_indirect
+            .range((function, first)..)
+            .take_while(|(scope, entry)| *scope == function && entry.site == site)
+            .map(|(_, entry)| entry.address)
+            .collect();
+        if function.is_none() {
+            addrs.extend(
+                self.indirect
+                    .range(first..)
+                    .take_while(|entry| entry.site == site)
+                    .map(|entry| entry.address),
+            );
+        }
+        addrs.into_iter().collect()
     }
 }
 
@@ -125,7 +238,11 @@ pub struct Execution {
     pub inputs: Arc<Inputs>,
     pub exit: Exit,
     pub indirect: Option<Indirect>,
+    pub indirect_function: Option<Address>,
+    pub trap: Option<TrapHit>,
+    pub target_reached: bool,
     branches: Arc<Vec<Branch>>,
+    branch_scopes: Arc<Vec<Option<Address>>>,
 }
 
 impl Execution {
@@ -133,13 +250,20 @@ impl Execution {
     pub fn branches(&self) -> &[Branch] {
         &self.branches
     }
+
+    /// Callee entry address owning the dynamic branch at `index` (`None` for the root function).
+    pub fn branch_function(&self, index: usize) -> Option<Address> {
+        self.branch_scopes.get(index).copied().flatten()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
     pub inputs: Arc<Inputs>,
     pub goal: Goal,
+    pub goal_function: Option<Address>,
     prefix: Arc<Vec<Branch>>,
+    prefix_scopes: Arc<Vec<Option<Address>>>,
     prefix_len: usize,
 }
 
@@ -147,14 +271,25 @@ impl Candidate {
     /// Verify the proposed goal was reached after the same ordered branch prefix.
     pub fn reaches(&self, execution: &Execution) -> bool {
         let prefix = &self.prefix[..self.prefix_len];
+        let prefix_scopes = &self.prefix_scopes[..self.prefix_len];
         let path = execution.branches();
         if !path.starts_with(prefix) {
             return false;
         }
+        for (i, &expected_scope) in prefix_scopes.iter().enumerate() {
+            if execution.branch_function(i) != expected_scope {
+                return false;
+            }
+        }
         match self.goal {
-            Goal::Branch(branch) => path.get(prefix.len()) == Some(&branch),
+            Goal::Branch(branch) => {
+                path.get(prefix.len()) == Some(&branch)
+                    && execution.branch_function(prefix.len()) == self.goal_function
+            }
             Goal::Indirect(indirect) => {
-                path.len() == prefix.len() && execution.indirect == Some(indirect)
+                path.len() == prefix.len()
+                    && execution.indirect == Some(indirect)
+                    && execution.indirect_function == self.goal_function
             }
         }
     }
@@ -165,8 +300,10 @@ pub struct Alternatives {
     pub branches: Vec<Candidate>,
     pub indirect: Vec<Candidate>,
     /// Whether all uncovered targets satisfying this run's full prefix and concretizations
-    /// were enumerated. This is not a claim about targets on other paths.
+    /// were enumerated. False if `indirect_limit` was reached or the solver hit a budget limit.
     pub indirect_complete: bool,
+    /// Solver work and clipping summary for this `alternatives()` invocation.
+    pub solver_stats: SolverStats,
 }
 
 pub struct Run {
@@ -195,86 +332,12 @@ impl Run {
             branches: Vec::new(),
             indirect: Vec::new(),
             indirect_complete: true,
+            solver_stats: SolverStats::default(),
         };
         let Some(analysis) = self.analysis.as_ref() else {
             return Ok(result);
         };
-        if analysis.flips.is_empty() && analysis.dispatch.is_none() {
-            return Ok(result);
-        }
-        let execution = &self.execution;
-        let mut found: BTreeSet<_> = execution.branches().iter().copied().collect();
-        let mut assertions = Vec::new();
-        let mut encoded = None;
-        let mut prefix = 0;
-        for flip in &analysis.flips {
-            let branch = execution.branches()[flip.index];
-            let opposite = Branch {
-                taken: !branch.taken,
-                ..branch
-            };
-            if covered.branches.contains(&opposite) || found.contains(&opposite) {
-                continue;
-            }
-            assertions.extend_from_slice(&analysis.path[prefix..flip.prefix]);
-            prefix = flip.prefix;
-            assertions.push(!analysis.path[prefix]);
-            if let Some(model) = solver(analysis, &mut encoded)?.solve(&assertions)? {
-                found.insert(opposite);
-                result.branches.push(candidate(
-                    execution,
-                    analysis,
-                    &model,
-                    Goal::Branch(opposite),
-                    flip.index,
-                    flip.sources,
-                ));
-            }
-            assertions.pop();
-        }
-
-        let (Some(indirect), Some(dispatch)) = (execution.indirect, analysis.dispatch.as_ref())
-        else {
-            return Ok(result);
-        };
-        let solver = solver(analysis, &mut encoded)?;
-        let mut block = Vec::new();
-        let first = Indirect {
-            site: indirect.site,
-            address: Address {
-                context: ContextId(0),
-                pc: 0,
-            },
-        };
-        for address in covered
-            .indirect
-            .range(first..)
-            .take_while(|entry| entry.site == indirect.site)
-            .map(|entry| entry.address)
-            .chain([indirect.address])
-        {
-            dispatch.exclude(solver, &mut block, indirect.address, address)?;
-        }
-        while let Some(model) = solver.solve(&analysis.path)? {
-            if result.indirect.len() == indirect_limit {
-                result.indirect_complete = false;
-                break;
-            }
-            let address = dispatch.decode(&model, indirect.address);
-            let goal = Goal::Indirect(Indirect {
-                address,
-                ..indirect
-            });
-            result.indirect.push(candidate(
-                execution,
-                analysis,
-                &model,
-                goal,
-                execution.branches().len(),
-                analysis.sources.len(),
-            ));
-            dispatch.exclude(solver, &mut block, indirect.address, address)?;
-        }
+        solve::alternatives(&self.execution, analysis, covered, indirect_limit, &mut result)?;
         Ok(result)
     }
 }
@@ -302,15 +365,52 @@ pub struct Exploration {
     /// Failed runs do not add coverage or generate further candidates.
     pub failures: Vec<Failure>,
     pub run_limit_reached: bool,
-    /// False if any analyzed successful path hit its indirect enumeration limit.
+    /// False if any analyzed successful path hit its indirect enumeration or solver budget limit.
     pub indirect_complete: bool,
+    /// True when a configured `TargetGoal` was reached on a verified run.
+    pub target_reached: bool,
+    /// Index into `runs` of the first verified execution reaching the target goal.
+    pub winning_run: Option<usize>,
+    /// Aggregate solver statistics across all analyzed runs.
+    pub solver_stats: SolverStats,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SolverLimits {
+    max_ticks: u64,
+    max_gates: usize,
+    term_limit: u64,
+}
+
+impl Default for SolverLimits {
+    fn default() -> Self {
+        Self {
+            max_ticks: DEFAULT_MAX_TICKS,
+            max_gates: DEFAULT_MAX_GATES,
+            term_limit: DEFAULT_TERM_LIMIT,
+        }
+    }
 }
 
 pub struct Concolic<'a> {
     function: &'a Function,
     executable: Executable<'a>,
     config: Config,
+    solver_limits: SolverLimits,
     ordered_read_masks: HashMap<(u64, Access), Bits>,
+    callees: Option<&'a BTreeMap<Address, Function>>,
+    callee_execs: BTreeMap<Address, Executable<'a>>,
+    call_returns: BTreeMap<(Option<Address>, Site), Address>,
+    rom_regions: Vec<sat_smt::RomTable>,
+    max_call_depth: usize,
+    target: Option<TargetGoal>,
+}
+
+struct ActiveFrame<'a> {
+    function: &'a Function,
+    scope: Option<Address>,
+    machine: ir_eval::Machine<'a>,
+    return_to: Option<Address>,
 }
 
 impl<'a> Concolic<'a> {
@@ -328,8 +428,87 @@ impl<'a> Concolic<'a> {
             function,
             executable,
             config,
+            solver_limits: SolverLimits::default(),
             ordered_read_masks: HashMap::new(),
+            callees: None,
+            callee_execs: BTreeMap::new(),
+            call_returns: BTreeMap::new(),
+            rom_regions: Vec::new(),
+            max_call_depth: 0,
+            target: None,
         })
+    }
+
+    /// Supply immutable read-only regions (disjoint from declared RAM) so
+    /// symbolically addressed loads (such as jump tables) lower to `sat-smt`
+    /// `RomRead` terms instead of pinning the index to its observed value.
+    pub fn with_rom_regions(
+        mut self,
+        regions: Vec<(u64, Arc<[u8]>)>,
+    ) -> Result<Self, String> {
+        let mut tables = Vec::with_capacity(regions.len());
+        for (base, bytes) in regions {
+            if bytes.is_empty() {
+                continue;
+            }
+            let len = u64::try_from(bytes.len()).map_err(|_| "ROM region too large")?;
+            let end = base
+                .checked_add(len - 1)
+                .ok_or("ROM region overflows address space")?;
+            if self.config.ram.iter().any(|r| *r.start() <= end && *r.end() >= base) {
+                return Err(format!("ROM region {base:#x}..={end:#x} overlaps declared RAM"));
+            }
+            tables.push(sat_smt::RomTable::new(base, bytes));
+        }
+        self.rom_regions = tables;
+        Ok(self)
+    }
+
+    /// Override deterministic `sat-smt` tick and gate caps.
+    pub fn with_solver_limits(mut self, max_ticks: u64, max_gates: usize) -> Self {
+        self.solver_limits.max_ticks = max_ticks;
+        self.solver_limits.max_gates = max_gates;
+        self
+    }
+
+    /// Control whether traps record as completed `Exit::Trap` executions.
+    pub fn with_record_traps(mut self, record_traps: bool) -> Self {
+        self.config.record_traps = record_traps;
+        self
+    }
+
+    /// Enable bounded interprocedural dispatch for `Term::Call` into `callees`.
+    /// Passing `max_call_depth == 0` disables dispatch (preserving existing error behavior).
+    pub fn with_callees(
+        mut self,
+        callees: &'a BTreeMap<Address, Function>,
+        max_call_depth: usize,
+    ) -> Result<Self, String> {
+        let mut execs = BTreeMap::new();
+        for (&addr, callee) in callees {
+            if !callee.params.is_empty() {
+                return Err(format!("mapped callee {addr:?} must not take SSA parameters"));
+            }
+            execs.insert(addr, Executable::new(callee)?);
+        }
+        self.callees = Some(callees);
+        self.callee_execs = execs;
+        self.max_call_depth = max_call_depth;
+        Ok(self)
+    }
+
+    /// Supply machine return addresses for `Term::Call` sites whose callees exit
+    /// via `Term::IndirectJump` (such as lifted x86 `ret` instructions).
+    pub fn with_call_returns(mut self, returns: BTreeMap<(Option<Address>, Site), Address>) -> Self {
+        self.call_returns = returns;
+        self
+    }
+
+    /// Steer exploration using reverse-CFG BFS distance toward `target` and stop
+    /// early once a concretely verified execution reaches it.
+    pub fn with_target(mut self, target: TargetGoal) -> Self {
+        self.target = Some(target);
+        self
     }
 
     /// Symbolize the masked bits of each successful ReadMem reply matching the
@@ -376,47 +555,143 @@ impl<'a> Concolic<'a> {
         host: &mut impl MachineEnv,
         fuel: usize,
     ) -> Result<Run, String> {
-        let mut machine = self.executable.start(&inputs.params)?;
-        let mut shadow = Shadow::new(&self.config, &self.ordered_read_masks, self.function, inputs)?;
+        let mut frames = vec![ActiveFrame {
+            function: self.function,
+            scope: None,
+            machine: self.executable.start(&inputs.params)?,
+            return_to: None,
+        }];
+        let mut shadow = Shadow::new(
+            &self.config,
+            self.solver_limits,
+            &self.ordered_read_masks,
+            &self.rom_regions,
+            self.function,
+            inputs,
+            self.target,
+        )?;
         for _ in 0..fuel {
-            let site = machine
-                .site()
-                .ok_or("concolic machine stopped without an exit")?;
+            let (site, scope, cur_fn) = {
+                let top = frames.last().ok_or("concolic frame stack unexpectedly empty")?;
+                let site = top
+                    .machine
+                    .site()
+                    .ok_or("concolic machine stopped without an exit")?;
+                (site, top.scope, top.function)
+            };
+            shadow.observe_site(scope, site);
             let mut taken = None;
-            let step = machine
-                .step_with_branch(host, |branch| taken = Some(branch.taken))
-                .map_err(|error| format!("{site:?}: {error}"))?;
+            let step = {
+                let top = frames.last_mut().expect("non-empty frame stack");
+                top.machine
+                    .step_with_branch(host, |branch| taken = Some(branch.taken))
+                    .map_err(|error| format!("{site:?}: {error}"))?
+            };
             match site {
                 Site::Inst(block, index) => {
-                    let inst = &self.function.blocks[block.0 as usize].insts[index];
+                    let inst = &cur_fn.blocks[block.0 as usize].insts[index];
                     match step {
                         Step::Advanced(_) => {}
+                        Step::Exit(Exit::Trap(reason)) if self.config.record_traps => {
+                            let trap = TrapHit {
+                                function: scope,
+                                site,
+                                reason,
+                            };
+                            return shadow.finish_trap(trap);
+                        }
                         Step::Exit(exit) => {
                             return Err(format!("concolic instruction exited at {site:?}: {exit:?}"));
                         }
                     }
+                    let top = frames.last().expect("non-empty frame stack");
                     shadow
-                        .inst(&machine, inst)
+                        .inst(&top.machine, inst, scope, site)
                         .map_err(|error| format!("{site:?}: {error}"))?;
                 }
-                Site::Term(block) => match &self.function.blocks[block.0 as usize].term {
-                    Term::Jump(edge) => shadow.enter(self.function, edge),
+                Site::Term(block) => match &cur_fn.blocks[block.0 as usize].term {
+                    Term::Jump(edge) => shadow.enter(cur_fn, edge),
                     Term::BranchIf { cond, yes, no } => {
                         let taken = taken.ok_or("missing concrete branch decision")?;
-                        shadow.branch(Branch { site, taken }, cond);
-                        shadow.enter(self.function, if taken { yes } else { no });
+                        shadow.branch(scope, Branch { site, taken }, cond)?;
+                        shadow.enter(cur_fn, if taken { yes } else { no });
                     }
-                    Term::Return(operands) => return shadow.finish(step, None, operands),
+                    Term::Return(operands) => {
+                        if frames.len() > 1 {
+                            if !operands.is_empty() {
+                                return Err(format!(
+                                    "callee {scope:?} returned values across Term::Call at {site:?}"
+                                ));
+                            }
+                            frames.pop();
+                            shadow.pop_frame()?;
+                        } else {
+                            return shadow.finish(step, scope, None, operands);
+                        }
+                    }
                     Term::IndirectJump { context, target } => {
-                        shadow.dispatch(context, target);
-                        return shadow.finish(step, Some(site), &[]);
+                        let Step::Exit(Exit::IndirectJump(address)) = step else {
+                            return Err("concolic indirect jump did not exit".into());
+                        };
+                        let return_to = frames.last().and_then(|f| f.return_to);
+                        if frames.len() > 1 && return_to == Some(address) {
+                            shadow.concretize_address(context, target, address)?;
+                            frames.pop();
+                            shadow.pop_frame()?;
+                        } else {
+                            shadow.dispatch(context, target);
+                            return shadow.finish(step, scope, Some(site), &[]);
+                        }
                     }
-                    Term::Call { .. } => {
-                        return Err(format!(
-                            "concolic call at {site:?} requires external dispatch"
-                        ));
+                    Term::Call {
+                        context,
+                        target,
+                        continuation,
+                    } => {
+                        let Step::Exit(Exit::Call(callee_addr)) = step else {
+                            return Err("concolic call did not return Exit::Call".into());
+                        };
+                        if self.max_call_depth == 0 {
+                            return Err(format!(
+                                "concolic call at {site:?} requires external dispatch"
+                            ));
+                        }
+                        let Some(callee_exec) = self.callee_execs.get(&callee_addr) else {
+                            return Err(format!(
+                                "concolic unmapped call target {callee_addr:?} at {site:?}"
+                            ));
+                        };
+                        let callee_fn = self
+                            .callees
+                            .and_then(|map| map.get(&callee_addr))
+                            .ok_or_else(|| format!("missing callee body for {callee_addr:?}"))?;
+                        if frames.len() > self.max_call_depth {
+                            return Err(format!(
+                                "concolic call depth exceeded {} at {site:?}",
+                                self.max_call_depth
+                            ));
+                        }
+                        shadow.concretize_address(context, target, callee_addr)?;
+                        shadow.enter(cur_fn, continuation);
+                        let return_to = self.call_returns.get(&(scope, site)).copied();
+                        let callee_machine = callee_exec.start(&[])?;
+                        frames.push(ActiveFrame {
+                            function: callee_fn,
+                            scope: Some(callee_addr),
+                            machine: callee_machine,
+                            return_to,
+                        });
+                        shadow.push_frame();
                     }
                     Term::TrapExit(reason) => {
+                        if self.config.record_traps {
+                            let trap = TrapHit {
+                                function: scope,
+                                site,
+                                reason: *reason,
+                            };
+                            return shadow.finish_trap(trap);
+                        }
                         return Err(format!("concolic trap at {site:?}: {reason}"));
                     }
                 },
@@ -481,14 +756,36 @@ impl<'a> Concolic<'a> {
             failures: Vec::new(),
             run_limit_reached: false,
             indirect_complete: true,
+            target_reached: false,
+            winning_run: None,
+            solver_stats: SolverStats::default(),
         };
-        let mut queue = VecDeque::new();
+        let distances = self.target.map(|goal| {
+            let callees = if self.max_call_depth > 0 {
+                self.callees
+            } else {
+                None
+            };
+            target::compute_distances(self.function, callees, &self.call_returns, goal)
+        });
+        let mut queue = Worklist::new(distances.is_some());
+        let mut seq = 0usize;
         let initial = self.run(&seed, &mut host(&seed)?, limits.fuel)?;
         let mut attempted = HashSet::from([Arc::new(seed), Arc::clone(&initial.execution.inputs)]);
-        result.add(initial, &mut queue, limits.indirect_targets)?;
-        while result.runs.len() + result.failures.len() < limits.runs {
-            let Some(next) = queue.pop_front() else { break };
-            if result.coverage.contains(next.goal) || !attempted.insert(Arc::clone(&next.inputs)) {
+        result.add(
+            initial,
+            &mut queue,
+            limits.indirect_targets,
+            self.function,
+            self.callees,
+            distances.as_ref(),
+            &mut seq,
+        )?;
+        while !result.target_reached && result.runs.len() + result.failures.len() < limits.runs {
+            let Some(next) = queue.pop() else { break };
+            if result.coverage.contains_scoped(next.goal_function, next.goal)
+                || !attempted.insert(Arc::clone(&next.inputs))
+            {
                 continue;
             }
             let run = host(&next.inputs)
@@ -496,7 +793,15 @@ impl<'a> Concolic<'a> {
             match run {
                 Ok(run) if next.reaches(run.execution()) => {
                     attempted.insert(Arc::clone(&run.execution.inputs));
-                    result.add(run, &mut queue, limits.indirect_targets)?;
+                    result.add(
+                        run,
+                        &mut queue,
+                        limits.indirect_targets,
+                        self.function,
+                        self.callees,
+                        distances.as_ref(),
+                        &mut seq,
+                    )?;
                 }
                 Ok(_) => result.failures.push(Failure {
                     candidate: next,
@@ -508,706 +813,116 @@ impl<'a> Concolic<'a> {
                 }),
             }
         }
-        result.run_limit_reached = queue
-            .iter()
-            .any(|next| !result.coverage.contains(next.goal) && !attempted.contains(&next.inputs));
+        result.run_limit_reached = !result.target_reached
+            && queue.any_unexplored(&result.coverage, &attempted);
         Ok(result)
     }
 }
 
+struct Prioritized {
+    distance: usize,
+    seq: usize,
+    candidate: Candidate,
+}
+
+impl Eq for Prioritized {}
+
+impl PartialEq for Prioritized {
+    fn eq(&self, other: &Self) -> bool {
+        (self.distance, self.seq) == (other.distance, other.seq)
+    }
+}
+
+impl Ord for Prioritized {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order so `BinaryHeap` acts as a min-heap by (distance, seq).
+        (other.distance, other.seq).cmp(&(self.distance, self.seq))
+    }
+}
+
+impl PartialOrd for Prioritized {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+enum Worklist {
+    Fifo(VecDeque<Candidate>),
+    Guided(BinaryHeap<Prioritized>),
+}
+
+impl Worklist {
+    fn new(guided: bool) -> Self {
+        if guided {
+            Self::Guided(BinaryHeap::new())
+        } else {
+            Self::Fifo(VecDeque::new())
+        }
+    }
+
+    fn push(&mut self, candidate: Candidate, distance: usize, seq: &mut usize) {
+        match self {
+            Self::Fifo(queue) => queue.push_back(candidate),
+            Self::Guided(heap) => {
+                let id = *seq;
+                *seq += 1;
+                heap.push(Prioritized {
+                    distance,
+                    seq: id,
+                    candidate,
+                });
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<Candidate> {
+        match self {
+            Self::Fifo(queue) => queue.pop_front(),
+            Self::Guided(heap) => heap.pop().map(|entry| entry.candidate),
+        }
+    }
+
+    fn any_unexplored(&self, coverage: &Coverage, attempted: &HashSet<Arc<Inputs>>) -> bool {
+        let pending = |next: &Candidate| {
+            !coverage.contains_scoped(next.goal_function, next.goal)
+                && !attempted.contains(&next.inputs)
+        };
+        match self {
+            Self::Fifo(queue) => queue.iter().any(pending),
+            Self::Guided(heap) => heap.iter().any(|entry| pending(&entry.candidate)),
+        }
+    }
+}
+
 impl Exploration {
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         run: Run,
-        queue: &mut VecDeque<Candidate>,
+        queue: &mut Worklist,
         indirect_limit: usize,
+        root: &Function,
+        callees: Option<&BTreeMap<Address, Function>>,
+        distances: Option<&DistanceMap>,
+        seq: &mut usize,
     ) -> Result<(), String> {
         self.coverage.record(run.execution());
+        if run.execution().target_reached && !self.target_reached {
+            self.target_reached = true;
+            self.winning_run = Some(self.runs.len());
+            self.runs.push(run.execution);
+            return Ok(());
+        }
         let alternatives = run.alternatives(&self.coverage, indirect_limit)?;
+        self.solver_stats.merge(alternatives.solver_stats);
         self.indirect_complete &= alternatives.indirect_complete;
-        queue.extend(alternatives.branches);
-        queue.extend(alternatives.indirect);
+        for cand in alternatives.branches.into_iter().chain(alternatives.indirect) {
+            let dist = distances.map_or(0, |map| target::candidate_distance(root, callees, map, &cand));
+            queue.push(cand, dist, seq);
+        }
         self.runs.push(run.execution);
         Ok(())
     }
-}
-
-// A symbolic word may be shared by parallel edge assignments and register reads.
-type Symbol = Arc<Word>;
-
-struct Flip {
-    index: usize,
-    prefix: usize,
-    sources: usize,
-}
-
-#[derive(Default)]
-struct Analysis {
-    aig: Aig,
-    sources: Vec<(Source, Symbol)>,
-    path: Vec<Lit>,
-    flips: Vec<Flip>,
-    dispatch: Option<Dispatch>,
-}
-
-#[derive(Clone, Copy)]
-enum Source {
-    Param(usize),
-    Byte(u64),
-    Read { read: InputRead, supplied: bool },
-    OrderedRead { read: OrderedRead, supplied: bool },
-}
-
-struct Dispatch {
-    context: Option<Symbol>,
-    target: Option<Symbol>,
-}
-
-impl Dispatch {
-    fn decode(&self, model: &Model, concrete: Address) -> Address {
-        let low = |bits: &Word| {
-            bits.iter()
-                .enumerate()
-                .fold(0, |acc, (i, &lit)| acc | (u64::from(model.get(lit)) << i))
-        };
-        Address {
-            context: self
-                .context
-                .as_deref()
-                .map_or(concrete.context, |word| ContextId(low(word) as u32)),
-            pc: self.target.as_deref().map_or(concrete.pc, low),
-        }
-    }
-
-    fn exclude(
-        &self,
-        solver: &mut Encoded<Cdcl>,
-        block: &mut Vec<Lit>,
-        concrete: Address,
-        excluded: Address,
-    ) -> Result<(), String> {
-        block.clear();
-        if differences(
-            block,
-            self.context.as_deref(),
-            u64::from(concrete.context.0),
-            u64::from(excluded.context.0),
-        ) && differences(block, self.target.as_deref(), concrete.pc, excluded.pc)
-        {
-            solver.add_clause(block)?;
-        }
-        Ok(())
-    }
-}
-
-fn solver<'a>(
-    analysis: &Analysis,
-    encoded: &'a mut Option<Encoded<Cdcl>>,
-) -> Result<&'a mut Encoded<Cdcl>, String> {
-    if encoded.is_none() {
-        *encoded = Some(analysis.aig.encode::<Cdcl>()?);
-    }
-    encoded
-        .as_mut()
-        .ok_or_else(|| "missing encoded concolic graph".into())
-}
-
-// Return false when this field alone is necessarily distinct from the excluded target.
-fn differences(clause: &mut Vec<Lit>, word: Option<&Word>, concrete: u64, excluded: u64) -> bool {
-    let Some(word) = word else {
-        return concrete == excluded;
-    };
-    if word.len() < 64 && excluded >> word.len() != 0 {
-        return false;
-    }
-    for (i, &lit) in word.iter().enumerate() {
-        let different = if excluded & (1 << i) != 0 { !lit } else { lit };
-        match different.as_const() {
-            Some(true) => return false,
-            Some(false) => {}
-            None => clause.push(different),
-        }
-    }
-    true
-}
-
-fn candidate(
-    execution: &Execution,
-    analysis: &Analysis,
-    model: &Model,
-    goal: Goal,
-    prefix_len: usize,
-    source_len: usize,
-) -> Candidate {
-    let mut inputs = execution.inputs.as_ref().clone();
-    for (source, word) in &analysis.sources[..source_len] {
-        let bits = model.bits(word);
-        match *source {
-            Source::Param(index) => inputs.params[index] = bits,
-            Source::Byte(address) => {
-                inputs.memory.insert(address, bits.low_u64() as u8);
-            }
-            Source::Read { read, .. } => {
-                inputs.reads.insert(read, bits);
-            }
-            Source::OrderedRead { read, .. } => {
-                inputs.ordered_reads.insert(read, bits);
-            }
-        }
-    }
-    for (source, _) in &analysis.sources[source_len..] {
-        match source {
-            Source::Read {
-                read,
-                supplied: false,
-            } => {
-                inputs.reads.remove(read);
-            }
-            Source::OrderedRead {
-                read,
-                supplied: false,
-            } => {
-                inputs.ordered_reads.remove(read);
-            }
-            Source::Param(_)
-            | Source::Byte(_)
-            | Source::Read { supplied: true, .. }
-            | Source::OrderedRead { supplied: true, .. } => {}
-        }
-    }
-    Candidate {
-        inputs: Arc::new(inputs),
-        goal,
-        prefix: Arc::clone(&execution.branches),
-        prefix_len,
-    }
-}
-
-fn constant_byte(byte: u8) -> [Lit; 8] {
-    std::array::from_fn(|bit| Lit::constant(byte & (1 << bit) != 0))
-}
-
-struct Register {
-    bits: Symbol,
-    concrete: Bits,
-}
-
-struct Shadow<'a> {
-    config: &'a Config,
-    ordered_read_masks: &'a HashMap<(u64, Access), Bits>,
-    inputs: Inputs,
-    seeds: Vec<bool>,
-    analysis: Option<Analysis>,
-    values: HashMap<ValueId, Symbol>,
-    bytes: HashMap<u64, [Lit; 8]>,
-    // Both unmaterialized inputs and symbolic stores have expected host bytes.
-    expected: HashMap<u64, u8>,
-    registers: HashMap<RegId, Register>,
-    reads: HashMap<u32, usize>,
-    ordered_reads: HashMap<(u64, Access), usize>,
-    branches: Vec<Branch>,
-    edge_args: Vec<Option<Symbol>>,
-}
-
-impl<'a> Shadow<'a> {
-    fn new(
-        config: &'a Config,
-        ordered_read_masks: &'a HashMap<(u64, Access), Bits>,
-        function: &Function,
-        inputs: &Inputs,
-    ) -> Result<Self, String> {
-        let mut expected = HashMap::with_capacity(inputs.memory.len());
-        for (&address, &byte) in &inputs.memory {
-            if !ram_access(&config.ram, address, Width::B8)? {
-                return Err(format!(
-                    "symbolic byte {address:#x} is outside declared RAM"
-                ));
-            }
-            expected.insert(address, byte);
-        }
-        if inputs
-            .reads
-            .keys()
-            .any(|read| !config.read_inputs.contains(&read.id))
-        {
-            return Err("input values specified for an unselected ReadInput source".into());
-        }
-        for (read, reply) in &inputs.ordered_reads {
-            if !ordered_read_masks.contains_key(&(read.address, read.access)) {
-                return Err(format!(
-                    "input value specified for unselected ordered read {read:?}"
-                ));
-            }
-            if reply.width() != read.access.width {
-                return Err(format!("incorrect input width for ordered read {read:?}"));
-            }
-        }
-        let mut shadow = Self {
-            config,
-            ordered_read_masks,
-            inputs: inputs.clone(),
-            seeds: Vec::new(),
-            analysis: None,
-            values: HashMap::new(),
-            bytes: HashMap::new(),
-            expected,
-            registers: HashMap::new(),
-            reads: HashMap::new(),
-            ordered_reads: HashMap::new(),
-            branches: Vec::new(),
-            edge_args: Vec::new(),
-        };
-        for &index in &config.parameters {
-            let word = shadow.fresh(Source::Param(index), &inputs.params[index], None);
-            shadow.values.insert(function.params[index].id, word);
-        }
-        Ok(shadow)
-    }
-
-    fn fresh(&mut self, source: Source, concrete: &Bits, mask: Option<&Bits>) -> Symbol {
-        let analysis = self.analysis.get_or_insert_with(Analysis::default);
-        let word = if let Some(mask) = mask {
-            (0..usize::from(concrete.width().bits()))
-                .map(|i| {
-                    let value = bit(concrete, i);
-                    if bit(mask, i) {
-                        self.seeds.push(value);
-                        analysis.aig.input()
-                    } else {
-                        Lit::constant(value)
-                    }
-                })
-                .collect()
-        } else {
-            let word = analysis.aig.fresh(concrete.width());
-            self.seeds.extend((0..word.len()).map(|i| bit(concrete, i)));
-            word
-        };
-        let word = Arc::new(word);
-        analysis.sources.push((source, Arc::clone(&word)));
-        word
-    }
-
-    fn inst(&mut self, machine: &Machine<'_>, inst: &Inst) -> Result<(), String> {
-        match &inst.op {
-            Op::Const(_)
-            | Op::Unary(_)
-            | Op::Binary(_)
-            | Op::Adc
-            | Op::Sbb
-            | Op::Select
-            | Op::Extract { .. }
-            | Op::Concat
-            | Op::ZExt(_)
-            | Op::SExt(_)
-            | Op::Trunc(_)
-            | Op::LaneMap { .. }
-            | Op::ByteSelect
-            | Op::Fp(_) => self.pure(machine, inst)?,
-            Op::ReadReg(id, _) => {
-                let binding = inst.results[0];
-                if let Some(register) = self.registers.get(id) {
-                    if &register.concrete != bound(machine, binding)? {
-                        return Err(format!("host changed modeled register {}", id.0));
-                    }
-                    self.values.insert(binding.id, Arc::clone(&register.bits));
-                } else {
-                    self.values.remove(&binding.id);
-                }
-            }
-            Op::WriteReg(id, _) => {
-                let operand = &inst.args[0];
-                if let Some(bits) = symbol(&self.values, operand) {
-                    let concrete = concrete(machine, operand)?.clone();
-                    self.registers.insert(
-                        *id,
-                        Register {
-                            bits: Arc::clone(bits),
-                            concrete,
-                        },
-                    );
-                } else {
-                    self.registers.remove(id);
-                }
-            }
-            Op::ReadMem(access) => {
-                let binding = inst.results[0];
-                let address = self.address(machine, &inst.args[0])?;
-                self.values.remove(&binding.id);
-                if ram_access(&self.config.ram, address, access.width)? {
-                    self.load(address, *access, binding, machine)?;
-                } else if let Some(mask) = self.ordered_read_masks.get(&(address, *access)) {
-                    self.read_ordered(address, *access, mask, binding, machine)?;
-                }
-            }
-            Op::WriteMem(access) => {
-                let address = self.address(machine, &inst.args[0])?;
-                let value = &inst.args[1];
-                if ram_access(&self.config.ram, address, access.width)? {
-                    self.store(address, *access, value, machine)?;
-                } else {
-                    self.concretize(machine, value)?;
-                }
-            }
-            Op::ReadInput(id, _) => {
-                let binding = inst.results[0];
-                if self.config.read_inputs.contains(id) {
-                    let next = self.reads.entry(*id).or_default();
-                    let read = InputRead {
-                        id: *id,
-                        occurrence: *next,
-                    };
-                    *next += 1;
-                    let bits = bound(machine, binding)?;
-                    let (seed, supplied) = match self.inputs.reads.entry(read) {
-                        std::collections::btree_map::Entry::Occupied(entry) => {
-                            (entry.into_mut(), true)
-                        }
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            (entry.insert(bits.clone()), false)
-                        }
-                    };
-                    if &*seed != bits {
-                        return Err(format!("host did not supply selected input {read:?}"));
-                    }
-                    let word = self.fresh(Source::Read { read, supplied }, bits, None);
-                    self.values.insert(binding.id, word);
-                } else {
-                    self.values.remove(&binding.id);
-                }
-            }
-            Op::DeviceRead(..) => {
-                self.values.remove(&inst.results[0].id);
-            }
-            Op::DeviceWrite(..) => self.concretize(machine, &inst.args[0])?,
-            Op::Barrier(_) => {}
-            Op::Trap(reason) => return Err(format!("concolic trap: {reason}")),
-            Op::Observe(_) => return Err("SAT execution does not support replay observers".into()),
-            Op::Havoc(_) => return Err("concolic execution cannot run havoc: no execution determines its value".into()),
-        }
-        Ok(())
-    }
-
-    fn pure(&mut self, machine: &Machine<'_>, inst: &Inst) -> Result<(), String> {
-        if !inst
-            .args
-            .iter()
-            .any(|operand| symbol(&self.values, operand).is_some())
-        {
-            for binding in &inst.results {
-                self.values.remove(&binding.id);
-            }
-            return Ok(());
-        }
-        let mut constants = [const { Vec::new() }; 4];
-        let mut args: [&[Lit]; 4] = [&[]; 4];
-        for (i, operand) in inst.args.iter().enumerate() {
-            if let Some(word) = symbol(&self.values, operand) {
-                args[i] = word;
-            } else {
-                constants[i] = Aig::constant(concrete(machine, operand)?);
-            }
-        }
-        for (index, word) in constants.iter().enumerate() {
-            if !word.is_empty() {
-                args[index] = word;
-            }
-        }
-        let analysis = self.analysis.as_mut().ok_or("missing symbolic graph")?;
-        let results = blast(&mut analysis.aig, &inst.op, &args[..inst.args.len()])?;
-        if results.len() != inst.results.len() {
-            return Err("incorrect symbolic result count".into());
-        }
-        for (&binding, word) in inst.results.iter().zip(results) {
-            if word.len() != usize::from(binding.width.bits()) {
-                return Err("incorrect symbolic result width".into());
-            }
-            if word.iter().all(|lit| lit.as_const().is_some()) {
-                let bits = bound(machine, binding)?;
-                if word
-                    .iter()
-                    .enumerate()
-                    .any(|(i, lit)| lit.as_const() != Some(bit(bits, i)))
-                {
-                    return Err("symbolic constant differs from concrete result".into());
-                }
-                self.values.remove(&binding.id);
-            } else {
-                self.values.insert(binding.id, Arc::new(word));
-            }
-        }
-        Ok(())
-    }
-
-    fn address(&mut self, machine: &Machine<'_>, operand: &Operand) -> Result<u64, String> {
-        self.concretize(machine, operand)?;
-        Ok(concrete(machine, operand)?.low_u64())
-    }
-
-    fn concretize(&mut self, machine: &Machine<'_>, operand: &Operand) -> Result<(), String> {
-        if let Some(word) = symbol(&self.values, operand) {
-            let analysis = self.analysis.as_mut().ok_or("missing symbolic graph")?;
-            let concrete = concrete(machine, operand)?;
-            // Assert each bit directly, without introducing gates for equality guards.
-            analysis
-                .path
-                .extend(word.iter().enumerate().filter_map(|(i, &lit)| {
-                    let expected = if bit(concrete, i) { lit } else { !lit };
-                    (expected.as_const() != Some(true)).then_some(expected)
-                }));
-        }
-        Ok(())
-    }
-
-    fn read_ordered(
-        &mut self,
-        address: u64,
-        access: Access,
-        mask: &Bits,
-        binding: Binding,
-        machine: &Machine<'_>,
-    ) -> Result<(), String> {
-        let next = self.ordered_reads.entry((address, access)).or_default();
-        let read = OrderedRead {
-            address,
-            access,
-            occurrence: *next,
-        };
-        *next += 1;
-        let bits = bound(machine, binding)?;
-        let supplied = match self.inputs.ordered_reads.entry(read) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                if entry.get() != bits {
-                    return Err(format!(
-                        "host did not supply selected ordered read {read:?}"
-                    ));
-                }
-                true
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(bits.clone());
-                false
-            }
-        };
-        let word = self.fresh(Source::OrderedRead { read, supplied }, bits, Some(mask));
-        self.values.insert(binding.id, word);
-        Ok(())
-    }
-
-    fn load(
-        &mut self,
-        address: u64,
-        access: Access,
-        binding: Binding,
-        machine: &Machine<'_>,
-    ) -> Result<(), String> {
-        if self.expected.is_empty() {
-            return Ok(());
-        }
-        let end = last_byte(address, access.width)?;
-        let mut addresses = byte_addresses(address, end, access.endian).enumerate();
-        let Some(first) = addresses.find(|(_, addr)| self.expected.contains_key(addr)) else {
-            return Ok(());
-        };
-        let concrete = bound(machine, binding)?;
-        let mut word = Vec::with_capacity(usize::from(access.width.bits()));
-        for i in 0..first.0 {
-            word.extend_from_slice(&constant_byte(byte(concrete, i)));
-        }
-        for (i, addr) in std::iter::once(first).chain(addresses) {
-            let observed = byte(concrete, i);
-            let bits = if let Some(&expected) = self.expected.get(&addr) {
-                if expected != observed {
-                    return Err(format!("host RAM differs from shadow at {addr:#x}"));
-                }
-                if let Some(&bits) = self.bytes.get(&addr) {
-                    bits
-                } else {
-                    let input = Bits::from_u64(Width::B8, u64::from(expected));
-                    let symbol = self.fresh(Source::Byte(addr), &input, None);
-                    let bits: [Lit; 8] = symbol
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| "incorrect symbolic byte width")?;
-                    self.bytes.insert(addr, bits);
-                    bits
-                }
-            } else {
-                constant_byte(observed)
-            };
-            word.extend_from_slice(&bits);
-        }
-        self.values.insert(binding.id, Arc::new(word));
-        Ok(())
-    }
-
-    fn store(
-        &mut self,
-        address: u64,
-        access: Access,
-        operand: &Operand,
-        machine: &Machine<'_>,
-    ) -> Result<(), String> {
-        let end = last_byte(address, access.width)?;
-        if let Some(word) = symbol(&self.values, operand) {
-            let concrete = concrete(machine, operand)?;
-            for (i, (addr, bits)) in byte_addresses(address, end, access.endian)
-                .zip(word.as_chunks::<8>().0)
-                .enumerate()
-            {
-                if bits.iter().all(|lit| lit.as_const().is_some()) {
-                    if self.expected.remove(&addr).is_some() {
-                        self.bytes.remove(&addr);
-                    }
-                } else {
-                    self.bytes.insert(addr, *bits);
-                    self.expected.insert(addr, byte(concrete, i));
-                }
-            }
-        } else if !self.expected.is_empty() {
-            for addr in address..=end {
-                if self.expected.remove(&addr).is_some() {
-                    self.bytes.remove(&addr);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn branch(&mut self, branch: Branch, operand: &Operand) {
-        if let (Some(word), Some(analysis)) = (symbol(&self.values, operand), &mut self.analysis) {
-            let lit = if branch.taken { word[0] } else { !word[0] };
-            analysis.flips.push(Flip {
-                index: self.branches.len(),
-                prefix: analysis.path.len(),
-                sources: analysis.sources.len(),
-            });
-            analysis.path.push(lit);
-        }
-        self.branches.push(branch);
-    }
-
-    fn enter(&mut self, function: &Function, edge: &Edge) {
-        self.edge_args.extend(
-            edge.args
-                .iter()
-                .map(|operand| symbol(&self.values, operand).cloned()),
-        );
-        for (binding, word) in function.blocks[edge.block.0 as usize]
-            .params
-            .iter()
-            .zip(self.edge_args.drain(..))
-        {
-            if let Some(word) = word {
-                self.values.insert(binding.id, word);
-            } else {
-                self.values.remove(&binding.id);
-            }
-        }
-    }
-
-    fn dispatch(&mut self, context: &Operand, target: &Operand) {
-        let context = symbol(&self.values, context).cloned();
-        let target = symbol(&self.values, target).cloned();
-        if let Some(analysis) = &mut self.analysis
-            && (context.is_some() || target.is_some())
-        {
-            analysis.dispatch = Some(Dispatch { context, target });
-        }
-    }
-
-    fn finish(self, step: Step, site: Option<Site>, returns: &[Operand]) -> Result<Run, String> {
-        let exit = match step {
-            Step::Advanced(_) => return Err("concolic terminator did not exit".into()),
-            Step::Exit(exit) => exit,
-        };
-        let indirect = if let (Some(site), Exit::IndirectJump(address)) = (site, &exit) {
-            Some(Indirect {
-                site,
-                address: *address,
-            })
-        } else {
-            None
-        };
-        if let Some(analysis) = &self.analysis {
-            let model = analysis.aig.evaluate(&self.seeds)?;
-            if !analysis.path.iter().all(|&lit| model.get(lit)) {
-                return Err("symbolic path disagrees with concrete execution".into());
-            }
-            if let (Some(dispatch), Some(observed)) = (&analysis.dispatch, indirect)
-                && dispatch.decode(&model, observed.address) != observed.address
-            {
-                return Err("symbolic indirect target disagrees with concrete execution".into());
-            }
-            if let Exit::Return(bits) = &exit {
-                for (operand, concrete) in returns.iter().zip(bits) {
-                    if let Some(word) = symbol(&self.values, operand)
-                        && word
-                            .iter()
-                            .enumerate()
-                            .any(|(i, &lit)| model.get(lit) != bit(concrete, i))
-                    {
-                        return Err("symbolic return disagrees with concrete execution".into());
-                    }
-                }
-            }
-        }
-        Ok(Run {
-            execution: Execution {
-                inputs: Arc::new(self.inputs),
-                exit,
-                indirect,
-                branches: Arc::new(self.branches),
-            },
-            analysis: self.analysis,
-        })
-    }
-}
-
-fn symbol<'a>(values: &'a HashMap<ValueId, Symbol>, operand: &Operand) -> Option<&'a Symbol> {
-    match operand {
-        Operand::Value(id) => values.get(id),
-        Operand::Imm(_) => None,
-    }
-}
-
-fn concrete<'a>(machine: &'a Machine<'_>, operand: &'a Operand) -> Result<&'a Bits, String> {
-    match operand {
-        Operand::Value(id) => machine
-            .value(*id)
-            .ok_or_else(|| format!("unbound concrete operand {id:?}")),
-        Operand::Imm(bits) => Ok(bits),
-    }
-}
-
-fn bound<'a>(machine: &'a Machine<'_>, binding: Binding) -> Result<&'a Bits, String> {
-    machine
-        .value(binding.id)
-        .ok_or_else(|| format!("unbound concrete result {:?}", binding.id))
-}
-
-fn bit(bits: &Bits, index: usize) -> bool {
-    bits.as_biguint().map_or_else(
-        || bits.low_u64() & (1 << index) != 0,
-        |value| value.bit(index as u64),
-    )
-}
-
-fn byte(bits: &Bits, index: usize) -> u8 {
-    match bits.as_biguint() {
-        None => (bits.low_u64() >> (index * 8)) as u8,
-        Some(value) => (0..8).fold(0, |acc, b| {
-            acc | (u8::from(value.bit((index * 8 + b) as u64)) << b)
-        }),
-    }
-}
-
-fn byte_addresses(address: u64, end: u64, endian: Endian) -> impl Iterator<Item = u64> {
-    let count = end - address;
-    (0..=count).map(move |i| match endian {
-        Endian::Little => address + i,
-        Endian::Big => end - i,
-    })
 }
 
 fn normalize_ram(mut ranges: Vec<RangeInclusive<u64>>) -> Result<Vec<RangeInclusive<u64>>, String> {
@@ -1251,5 +966,11 @@ fn ram_access(ranges: &[RangeInclusive<u64>], address: u64, width: Width) -> Res
         Err(format!(
             "access {address:#x}..={end:#x} crosses a declared RAM boundary"
         ))
+    }
+}
+
+fn block_of(site: Site) -> BlockId {
+    match site {
+        Site::Inst(block, _) | Site::Term(block) => block,
     }
 }

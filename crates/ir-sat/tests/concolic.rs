@@ -577,6 +577,7 @@ fn nonmatching_memory_accesses_stay_concrete_and_selectors_cannot_collide() -> R
         parameters: BTreeSet::new(),
         read_inputs: BTreeSet::new(),
         ram: vec![range],
+        ..Config::default()
     };
     assert!(
         matches!(select(new(ram_config(16..=31))?), Err(error) if error.contains("overlaps declared RAM"))
@@ -734,5 +735,285 @@ fn traps_host_failures_and_fuel_do_not_generate_coverage() -> Result<(), String>
     assert!(
         matches!(spins.run(&Inputs::default(), &mut Ram::default(), 5), Err(error) if error.contains("fuel exhausted"))
     );
+    Ok(())
+}
+
+struct RegHost {
+    regs: BTreeMap<ir_core::ast::RegId, Bits>,
+}
+
+impl RegHost {
+    fn from_inputs(inputs: &Inputs) -> Self {
+        Self {
+            regs: inputs.registers.clone(),
+        }
+    }
+}
+
+impl MachineEnv for RegHost {
+    fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+        match event {
+            Event::ReadReg(id, width) => Ok(Some(
+                self.regs
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| Bits::from_u64(width, 0)),
+            )),
+            Event::WriteReg(id, val) => {
+                self.regs.insert(id, val.clone());
+                Ok(None)
+            }
+            Event::Trap(_) => Ok(None),
+            Event::Barrier(_) => Ok(None),
+            Event::ReadMem(..)
+            | Event::WriteMem(..)
+            | Event::ReadInput(..)
+            | Event::DeviceRead(..)
+            | Event::DeviceWrite(..) => Err(format!("unexpected event {event:?}")),
+        }
+    }
+}
+
+#[test]
+fn symbolic_entry_registers_and_concrete_overwrite_stay_sound() -> Result<(), String> {
+    use ir_core::ast::RegId;
+    use ir_sat::concolic::TargetGoal;
+    let f = parse(
+        "fn @regs() -> bv32 {
+        entry:
+            %a: bv32 = read_reg[2, bv32]
+            %is_magic: bv1 = eq %a, 0x12345678:bv32
+            br_if %is_magic, hit, miss
+        hit:
+            write_reg[2, bv32] 7:bv32
+            %after: bv32 = read_reg[2, bv32]
+            %is_seven: bv1 = eq %after, 7:bv32
+            br_if %is_seven, trap_blk, miss
+        trap_blk:
+            trap[5]
+            trap_exit[5]
+        miss:
+            ret 0:bv32
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            registers: BTreeSet::from([RegId(2)]),
+            record_traps: true,
+            ..Config::default()
+        },
+    )?
+    .with_target(TargetGoal::Trap);
+    let explored = engine.explore(
+        Inputs::default(),
+        Limits {
+            fuel: 32,
+            runs: 8,
+            indirect_targets: 0,
+        },
+        |inputs| Ok(RegHost::from_inputs(inputs)),
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(explored.target_reached);
+    let win = &explored.runs[explored.winning_run.ok_or("missing winning run")?];
+    assert_eq!(win.exit, Exit::Trap(ir_core::ast::TrapReason::Arch(5)));
+    assert_eq!(
+        win.inputs.registers.get(&RegId(2)),
+        Some(&Bits::from_u64(Width::B32, 0x1234_5678))
+    );
+    Ok(())
+}
+
+#[test]
+fn interprocedural_calls_preserve_state_and_scope_coverage() -> Result<(), String> {
+    use ir_core::ast::{ContextId, RegId};
+    use ir_sat::concolic::TargetGoal;
+    let callee_addr = Address {
+        context: ContextId(0),
+        pc: 0x2000,
+    };
+    let caller = parse(
+        "fn @caller() -> bv32 {
+        entry:
+            %x: bv32 = read_reg[1, bv32]
+            write_reg[1, bv32] %x
+            call 0:bv32, 0x2000:bv64, after
+        after:
+            %y: bv32 = read_reg[0, bv32]
+            %ok: bv1 = eq %y, 0x42:bv32
+            br_if %ok, bad, good
+        bad:
+            trap[9]
+            trap_exit[9]
+        good:
+            ret %y
+    }",
+    )?;
+    let callee = parse(
+        "fn @callee() -> () {
+        entry:
+            %v: bv32 = read_reg[1, bv32]
+            %bumped: bv32 = add %v, 2:bv32
+            %eq42: bv1 = eq %bumped, 0x42:bv32
+            br_if %eq42, set_hit, set_miss
+        set_hit:
+            write_reg[0, bv32] %bumped
+            ret
+        set_miss:
+            write_reg[0, bv32] 0:bv32
+            ret
+    }",
+    )?;
+    let callees = BTreeMap::from([(callee_addr, callee)]);
+    let config = Config {
+        registers: BTreeSet::from([RegId(1)]),
+        record_traps: true,
+        ..Config::default()
+    };
+    // Depth 0 must fail closed on Term::Call.
+    let no_calls = Concolic::new(&caller, config.clone())?.with_callees(&callees, 0)?;
+    assert!(
+        matches!(no_calls.run(&Inputs::default(), &mut RegHost::from_inputs(&Inputs::default()), 32),
+            Err(error) if error.contains("external dispatch"))
+    );
+    // Unmapped callee must fail closed.
+    let empty = BTreeMap::new();
+    let unmapped = Concolic::new(&caller, config.clone())?.with_callees(&empty, 2)?;
+    assert!(
+        matches!(unmapped.run(&Inputs::default(), &mut RegHost::from_inputs(&Inputs::default()), 32),
+            Err(error) if error.contains("unmapped call target"))
+    );
+    let engine = Concolic::new(&caller, config)?
+        .with_callees(&callees, 2)?
+        .with_target(TargetGoal::Trap);
+    let explored = engine.explore(
+        Inputs::default(),
+        Limits {
+            fuel: 64,
+            runs: 8,
+            indirect_targets: 0,
+        },
+        |inputs| Ok(RegHost::from_inputs(inputs)),
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(explored.target_reached);
+    assert!(explored.coverage.total_branches() > explored.coverage.branches.len());
+    let win = &explored.runs[explored.winning_run.ok_or("missing winning run")?];
+    assert_eq!(
+        win.inputs.registers.get(&RegId(1)),
+        Some(&Bits::from_u64(Width::B32, 0x40))
+    );
+    Ok(())
+}
+
+#[test]
+fn rom_table_reads_enumerate_indirect_targets_without_pinning_index() -> Result<(), String> {
+    struct RomHost {
+        table: Vec<u8>,
+        base: u64,
+    }
+    impl MachineEnv for RomHost {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            match event {
+                Event::ReadMem(addr, access) => {
+                    let off = usize::try_from(addr - self.base).map_err(|_| "oob")?;
+                    let size = usize::from(access.width.bits() / 8);
+                    Ok(Some(Bits::from_le_bytes(access.width, &self.table[off..off + size])))
+                }
+                Event::WriteMem(..)
+                | Event::ReadReg(..)
+                | Event::WriteReg(..)
+                | Event::ReadInput(..)
+                | Event::DeviceRead(..)
+                | Event::DeviceWrite(..)
+                | Event::Trap(_)
+                | Event::Barrier(_) => Err(format!("unexpected event {event:?}")),
+            }
+        }
+    }
+    let f = parse(
+        "fn @tbl(%idx: bv64) -> () {
+        entry:
+            %m: bv64 = and %idx, 3:bv64
+            %off: bv64 = shl %m, 3:bv64
+            %addr: bv64 = add 0x1000:bv64, %off
+            %tgt: bv64 = read_mem[bv64, le, align=8] %addr
+            indirect_jump 0:bv32, %tgt
+    }",
+    )?;
+    let mut table = Vec::new();
+    for target in [0x2010u64, 0x2020, 0x2030, 0x2040] {
+        table.extend_from_slice(&target.to_le_bytes());
+    }
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            ..Config::default()
+        },
+    )?
+    .with_rom_regions(vec![(0x1000, std::sync::Arc::from(table.as_slice()))])?;
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B64, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 8,
+            indirect_targets: 8,
+        },
+        |_| {
+            Ok(RomHost {
+                table: table.clone(),
+                base: 0x1000,
+            })
+        },
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(explored.indirect_complete);
+    let pcs: BTreeSet<u64> = explored
+        .coverage
+        .indirect
+        .iter()
+        .map(|ind| ind.address.pc)
+        .collect();
+    assert_eq!(pcs, BTreeSet::from([0x2010, 0x2020, 0x2030, 0x2040]));
+    Ok(())
+}
+
+#[test]
+fn budget_clipping_reports_unknown_and_incomplete_without_hanging() -> Result<(), String> {
+    let f = parse(
+        "fn @hard(%x: bv32, %y: bv32) -> bv32 {
+        entry:
+            %p: bv32 = mul %x, %y
+            %ok: bv1 = eq %p, 0x17f1a123:bv32
+            br_if %ok, hit, miss
+        hit:
+            ret 1:bv32
+        miss:
+            ret 0:bv32
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0, 1]),
+            ..Config::default()
+        },
+    )?
+    .with_solver_limits(2, 16);
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B32, 3), Bits::from_u64(Width::B32, 5)],
+        ..Inputs::default()
+    };
+    let run = engine.run(&seed, &mut Ram::default(), 16)?;
+    let alts = run.alternatives(&Coverage::default(), 0)?;
+    assert!(alts.branches.is_empty());
+    assert!(alts.solver_stats.clipped_queries > 0);
+    assert!(alts.solver_stats.unknown > 0);
     Ok(())
 }
