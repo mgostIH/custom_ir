@@ -55,11 +55,21 @@ pub const fn is_available() -> bool {
     cfg!(has_mgba)
 }
 
+/// Whether the linked shim has a wide enough `time_t` for the pinned clock.
+pub fn supports_pinned_rtc() -> bool {
+    #[cfg(has_mgba)]
+    // SAFETY: the C query only compares compile-time type sizes.
+    unsafe { mgba_shim_supports_pinned_rtc() != 0 }
+    #[cfg(not(has_mgba))]
+    { false }
+}
+
 #[cfg(has_mgba)]
 enum MgbaShim {}
 
 #[cfg(has_mgba)]
 unsafe extern "C" {
+    fn mgba_shim_supports_pinned_rtc() -> c_int;
     fn mgba_shim_open_buffer(
         rom_data: *const u8,
         rom_len: usize,

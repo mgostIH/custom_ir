@@ -16,6 +16,7 @@ use ir_protocol::{
 };
 
 use crate::decode::classify_instruction;
+pub use crate::ffi::supports_pinned_rtc;
 use crate::ffi::{
     MAX_WATCH_EVENTS, MAX_WATCHES, MgbaCore, ROM_MUT_BYTES, ROM_MUT_GPIO, RawCpuState,
     RawWatchEvent, RawWatchSpec, STEP_IRQ, STEP_POST_IRQ, STEP_SWI,
@@ -254,7 +255,7 @@ pub struct MgbaConfig {
     pub skip_bios: bool,
     pub boot_frames: u32,
     /// UTC Unix seconds at frame zero. The cartridge sees `epoch + frame_counter / 60`.
-    /// In-process callers must start with `TZ=UTC0`: mGBA uses localtime_r.
+    /// In-process callers must start with `TZ=UTC0` and `TZDIR` unset: mGBA uses localtime_r.
     /// This is session configuration; supply it again when reopening a named state.
     pub rtc_epoch: Option<i64>,
     pub key_schedule: Vec<KeyEvent>,
@@ -266,6 +267,12 @@ impl MgbaConfig {
     /// Keep the two-digit BCD year within 2000..=2099 even at the last u32 frame.
     pub const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
         946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
+
+    /// A named zone file takes precedence over the POSIX `UTC0` rule.
+    pub fn has_pinned_rtc_env() -> bool {
+        std::env::var_os("TZ").as_deref() == Some(std::ffi::OsStr::new("UTC0"))
+            && std::env::var_os("TZDIR").is_none()
+    }
 
     pub fn new(rom_path: PathBuf) -> Self {
         Self {
@@ -505,8 +512,14 @@ impl MgbaMachine {
             if !MgbaConfig::RTC_EPOCH_RANGE.contains(&epoch) {
                 return Err(RuntimeError::Trace(format!("--rtc-epoch must be in {:?}", MgbaConfig::RTC_EPOCH_RANGE)));
             }
-            if std::env::var("TZ").as_deref() != Ok("UTC0") {
-                return Err(RuntimeError::Trace("pinned in-process RTC requires TZ=UTC0 at startup".into()));
+            if !MgbaConfig::has_pinned_rtc_env() {
+                return Err(RuntimeError::Trace("pinned in-process RTC requires TZ=UTC0 and TZDIR unset at startup".into()));
+            }
+            // Even with TZDIR unset, glibc tries this name before parsing the
+            // POSIX rule. Restarting cannot fix a system-wide shadow.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if !matches!(Path::new("/usr/share/zoneinfo/UTC0").try_exists(), Ok(false)) {
+                return Err(RuntimeError::Trace("cannot pin RTC: /usr/share/zoneinfo/UTC0 may shadow TZ=UTC0".into()));
             }
         }
         let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;

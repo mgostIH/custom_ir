@@ -154,12 +154,13 @@ fn run() -> Result<(), (u8, String)> {
     // mGBA converts RTC seconds with localtime_r. Never mutate the process
     // environment from the library, or change the host's unpinned timezone.
     #[cfg(unix)]
-    if config.rtc_epoch.is_some() && std::env::var("TZ").as_deref() != Ok("UTC0") {
+    if config.rtc_epoch.is_some() && !MgbaConfig::has_pinned_rtc_env() {
         use std::os::unix::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| (1, format!("cannot locate adapter: {e}")))?;
         let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
             .env("TZ", "UTC0")
+            .env_remove("TZDIR")
             .exec();
         return Err((1, format!("cannot restart adapter in UTC: {err}")));
     }

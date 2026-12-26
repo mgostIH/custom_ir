@@ -38,6 +38,8 @@ typedef struct MgbaCpuState {
 	uint32_t thumb; /* 0 = ARM, 1 = Thumb */
 } MgbaCpuState;
 
+int mgba_shim_supports_pinned_rtc(void);
+
 /* rtc_epoch: 0 for mGBA's normal clock, otherwise a validated UTC epoch
  * (seconds since 1970) with room for UINT32_MAX / 60 seconds before 2100. */
 int mgba_shim_open_buffer(

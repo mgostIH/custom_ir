@@ -219,6 +219,12 @@ fn rtc_epoch_rejects_invalid_or_repeated_values_before_loading_the_rom() {
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
 mod rtc {
     use super::*;
+    use ir_mgba_adapter::machine::supports_pinned_rtc;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const NARROW_TIME: &str = "--rtc-epoch requires 64-bit time_t";
 
     const EPOCH: i64 = 1_710_053_999; // One second before US spring DST, in UTC.
     const BEFORE: [u8; 7] = [0x24, 3, 0x10, 0, 6, 0x59, 0x59];
@@ -293,15 +299,63 @@ mod rtc {
         finish(machine)
     }
 
+    fn shadow_utc(dir: &Path) {
+        // TZif v1: no transitions, one UTC-04:00 type, four abbreviation bytes.
+        let mut tz = [0; 54];
+        tz[..4].copy_from_slice(b"TZif");
+        tz[39] = 1;
+        tz[43] = 4;
+        tz[44..48].copy_from_slice(&(-14_400_i32).to_be_bytes());
+        tz[50..].copy_from_slice(b"EDT\0");
+        fs::write(dir.join("UTC0"), tz).unwrap();
+    }
+
+    #[test]
+    fn in_process_refuses_shadowable_or_non_utf8_timezone() {
+        const ROM: &str = "IR_MGBA_REJECT_TZ_ROM";
+        if let Some(path) = std::env::var_os(ROM) {
+            let mut cfg = MgbaConfig::new(path.into());
+            cfg.rtc_epoch = Some(EPOCH);
+            let err = MgbaMachine::open(&cfg).err().expect("unsafe timezone must be refused");
+            assert!(err.to_string().contains("TZ=UTC0 and TZDIR unset"), "{err}");
+            return;
+        }
+        let path = write_custom_rom("rtc_env", &cartridge());
+        let dir = path.parent().unwrap();
+        let _guard = TempDirGuard(dir.to_path_buf());
+        shadow_utc(dir);
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "rtc::in_process_refuses_shadowable_or_non_utf8_timezone"]).env(ROM, &path);
+        for out in [
+            cmd.env("TZ", "UTC0").env("TZDIR", dir).output().unwrap(),
+            cmd.env("TZ", OsStr::from_bytes(b"UTC0\xff")).env_remove("TZDIR").output().unwrap(),
+        ] {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
     #[test]
     fn adapter_uses_utc_at_calendar_bounds_and_across_dst_transitions() {
         if !is_available() {
+            assert!(!supports_pinned_rtc());
             assert!(!require_live(), "CUSTOM_IR_REQUIRE_LIVE=1 requires libmgba");
             return;
         }
         let rom = cartridge();
         let path = write_custom_rom("rtc_cli", &rom);
-        let _dir = TempDirGuard(path.parent().unwrap().to_path_buf());
+        let dir = path.parent().unwrap();
+        let _guard = TempDirGuard(dir.to_path_buf());
+        if !supports_pinned_rtc() {
+            let out = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
+                .arg("--rom").arg(&path).args(["--rtc-epoch", &EPOCH.to_string()]).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr).trim_end(),
+                format!("ir-mgba-adapter: cannot start mGBA with --rom {}: {NARROW_TIME}", path.display())
+            );
+            return;
+        }
         let base = u64::from(GBA_ROM_BASE);
         let contract = ImageContract {
             target: ir_protocol::MachineTarget::GBA,
@@ -311,9 +365,13 @@ mod rtc {
                 mapping_spans: vec![AddrSpan::new(base, rom.len() as u64).unwrap()],
             },
         };
-        let read = |zone: &str, epoch: i64, frames: u32| {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
-                .env("TZ", zone).arg("--rom").arg(&path)
+        let read_env = |zone: &OsStr, tzdir: Option<&Path>, epoch: i64, frames: u32| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"));
+            cmd.env("TZ", zone).env_remove("TZDIR");
+            if let Some(dir) = tzdir {
+                cmd.env("TZDIR", dir);
+            }
+            let mut child = cmd.arg("--rom").arg(&path)
                 .args(["--rtc-epoch", &epoch.to_string(), "--boot-frames", &frames.to_string()])
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut machine = TransportMachine::connect(
@@ -324,6 +382,10 @@ mod rtc {
             assert!(child.wait().unwrap().success());
             time
         };
+        shadow_utc(dir);
+        assert_eq!(read_env(OsStr::new("UTC0"), Some(dir), EPOCH, 60), AFTER);
+        assert_eq!(read_env(OsStr::from_bytes(b"UTC0\xff"), None, EPOCH, 60), AFTER);
+        let read = |zone: &str, epoch, frames| read_env(OsStr::new(zone), None, epoch, frames);
         assert_eq!(read("America/New_York", 946_684_800, 0), Y2K);
         assert_eq!(read("Europe/Berlin", 4_030_862_011, 0), [0x97, 9, 0x24, 2, 0x11, 0x53, 0x31]);
         for zone in ["America/New_York", "Europe/Berlin", "UTC0"] {
@@ -342,10 +404,10 @@ mod rtc {
         }
         // Run direct library calls in an isolated UTC process, never set TZ in
         // a running test harness (localtime_r is process-global).
-        if std::env::var("TZ").as_deref() != Ok("UTC0") {
+        if !MgbaConfig::has_pinned_rtc_env() {
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "rtc::pinned_checkpoint_rewinds_frame_and_preserves_partial_gpio_read"])
-                .env("TZ", "UTC0").output().unwrap();
+                .env("TZ", "UTC0").env_remove("TZDIR").output().unwrap();
             let stdout = String::from_utf8_lossy(&child.stdout);
             assert!(child.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&child.stderr));
             return;
@@ -364,6 +426,11 @@ mod rtc {
         cfg.save_path = Some(save);
         cfg.rtc_epoch = Some(EPOCH);
         cfg.boot_frames = 59;
+        if !supports_pinned_rtc() {
+            let err = MgbaMachine::open(&cfg).err().expect("narrow time_t must refuse pinning");
+            assert_eq!(err.to_string(), NARROW_TIME);
+            return;
+        }
         let mut machine = MgbaMachine::open(&cfg).unwrap();
         begin(&mut machine);
         let cp = machine.checkpoint().unwrap();

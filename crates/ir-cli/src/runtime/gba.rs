@@ -372,7 +372,7 @@ pub(super) fn adapter_command(adapter: &Path, rom: &Path, rtc_epoch: Option<i64>
     cmd.arg("--rom").arg(rom);
     if let Some(epoch) = rtc_epoch {
         // mGBA's GPIO RTC converts Unix seconds using localtime_r.
-        cmd.env("TZ", "UTC0").arg("--rtc-epoch").arg(epoch.to_string());
+        cmd.env("TZ", "UTC0").env_remove("TZDIR").arg("--rtc-epoch").arg(epoch.to_string());
     }
     cmd
 }
@@ -1163,4 +1163,14 @@ pub(super) fn run_diff(
         out,
     )?;
     Ok(super::render::diff_exit_code(&report))
+}
+
+#[test]
+fn adapter_command_isolates_only_pinned_rtc_sessions() {
+    use std::ffi::OsStr;
+    let command = |epoch| adapter_command(Path::new("ir-mgba-adapter"), Path::new("cart.gba"), epoch);
+    let pinned = command(Some(1_710_053_999));
+    assert!(pinned.get_envs().any(|(k, v)| k == "TZ" && v == Some(OsStr::new("UTC0"))));
+    assert!(pinned.get_envs().any(|(k, v)| k == "TZDIR" && v.is_none()));
+    assert!(!command(None).get_envs().any(|(k, _)| k == "TZ" || k == "TZDIR"));
 }

@@ -119,6 +119,27 @@ fn locate_emerald_and_adapter() -> Option<(PathBuf, PathBuf, PathBuf)> {
         .clone()
 }
 
+fn narrow_time_refused(adapter: &Path, rom: &Path) -> bool {
+    if cfg!(target_pointer_width = "64") {
+        return false;
+    }
+    // A 32-bit host can have time64. Only the exact startup refusal, never
+    // an IRPB error on closed stdin or a missing live build, replaces replay.
+    let out = Command::new(adapter)
+        .arg("--rom").arg(rom).args(["--rtc-epoch", &RTC_EPOCH.to_string()])
+        .output().expect("probe adapter time_t");
+    let refusal = format!(
+        "ir-mgba-adapter: cannot start mGBA with --rom {}: --rtc-epoch requires 64-bit time_t\n",
+        rom.display()
+    );
+    if out.stderr != refusal.as_bytes() {
+        return false;
+    }
+    assert_eq!(out.status.code(), Some(1), "expected explicit narrow-time_t refusal");
+    eprintln!("Verified --rtc-epoch refusal on a 32-bit time_t adapter");
+    true
+}
+
 fn elf_sym_ram_unique(elf_bytes: &[u8], name: &str) -> (u64, u64) {
     let parsed = object::File::parse(elf_bytes).expect("parse pokeemerald.elf");
     let mut matches: Vec<(u64, u64)> = Vec::new();
@@ -232,6 +253,9 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     let Some((dir, rom, adapter)) = locate_emerald_and_adapter() else {
         return;
     };
+    if narrow_time_refused(&adapter, &rom) {
+        return;
+    }
     let tmp = TempDirGuard::new("replay");
     let keys_path = tmp.path().join("emerald.keys");
     write_gameplay_keys_file(&keys_path);
@@ -415,9 +439,12 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
 
 #[test]
 fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
-    let Some((dir, _rom, adapter)) = locate_emerald_and_adapter() else {
+    let Some((dir, rom, adapter)) = locate_emerald_and_adapter() else {
         return;
     };
+    if narrow_time_refused(&adapter, &rom) {
+        return;
+    }
     let dir_s = dir.to_str().expect("utf8");
     let adapter_s = adapter.to_str().expect("utf8");
     let tmp = TempDirGuard::new("trace_diff");

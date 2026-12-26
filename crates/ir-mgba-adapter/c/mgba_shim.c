@@ -497,6 +497,10 @@ static int state_flags(const MgbaShim* shim) {
 	return SAVESTATE_SAVEDATA | (shim->rtc_epoch ? 0 : SAVESTATE_RTC);
 }
 
+int mgba_shim_supports_pinned_rtc(void) {
+	return sizeof(time_t) >= sizeof(int64_t);
+}
+
 int mgba_shim_open_buffer(
 	const uint8_t* rom_data,
 	size_t rom_len,
@@ -517,7 +521,7 @@ int mgba_shim_open_buffer(
 		return -1;
 	}
 	*out = NULL;
-	if (rtc_epoch && sizeof(time_t) < sizeof(int64_t)) {
+	if (rtc_epoch && !mgba_shim_supports_pinned_rtc()) {
 		set_err(err, err_cap, "--rtc-epoch requires 64-bit time_t");
 		return -1;
 	}
