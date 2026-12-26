@@ -51,6 +51,9 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
         let dir = std::env::temp_dir().join(format!(
             "custom_ir_concolic_{tag}_{}_{}",
             std::process::id(),
@@ -59,8 +62,14 @@ impl TempDirGuard {
                 .expect("clock")
                 .as_nanos()
         ));
-        std::fs::create_dir(&dir).expect("create concolic test directory");
-        Self(dir)
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir).expect("create concolic test directory");
+        let guard = Self(dir);
+        #[cfg(unix)]
+        assert_eq!(guard.0.metadata().expect("scratch directory metadata").mode() & 0o777, 0o700);
+        guard
     }
 
     fn join(&self, name: &str) -> PathBuf {
