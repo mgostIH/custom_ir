@@ -1178,6 +1178,31 @@ impl PublishedSummary {
         }
         reads
     }
+
+    /// Visits every other row whose summary this row's proofs, flow losses,
+    /// fresh/ownership witnesses, delegated accesses, or transitive global
+    /// closure depend on.
+    pub fn evidence_dependencies(&self, mut add: impl FnMut(Pc)) {
+        self.proof_dependencies(&mut add);
+        for loss in &self.joined().flow_losses {
+            add(loss.owner);
+        }
+        for site in self.joined().indirect_sites.iter().flatten() {
+            if let Some((writer, _)) = site.fresh_writer() {
+                add(writer);
+            }
+            site.ownership_dependencies(&mut add);
+        }
+        for d in &self.local().delegated_accesses {
+            add(d.callee);
+            for hop in &d.tail {
+                add(hop.0);
+            }
+        }
+        if !self.globals_opaque() {
+            self.global_callees().for_each(&mut add);
+        }
+    }
 }
 
 // Keep register IDs numeric in JSON, including inside the tagged record envelope.
@@ -2420,3 +2445,153 @@ impl PublishedSummary {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evidence_dependencies_tests {
+    use super::*;
+
+    #[test]
+    fn visits_all_channels_and_skips_global_callees_when_opaque() {
+        let mut row = PublishedSummary::fixture();
+        row.edit_joined().flow_losses.push(FlowLoss {
+            source: Some(Pc(0, 0x10)),
+            block: Some(0),
+            kind: SiteKind::ComputedCall,
+            blocker: ir_analysis::codeptr::flow::Blocker::BudgetExhausted,
+            owner: Pc(0, 0x20),
+            at_block: None,
+            instruction: None,
+            receiver: None,
+            field: None,
+            publications: 0,
+            coordinate: None,
+            callee: None,
+            store: None,
+            stack_interval: None,
+            budget: Some(BudgetKind::Providers),
+        });
+        row.edit_joined().indirect_sites = Some(vec![
+            IndirectRecord {
+                block: Some(0),
+                source: Some(Pc(0, 0x11)),
+                kind: SiteKind::ComputedCall,
+                origin: SiteOrigin::Field,
+                completeness: Completeness::Corroborated,
+                location: Some(0x5000),
+                reason: None,
+                targets: vec![Pc(0, 0x30)],
+                evidence: IndirectEvidence {
+                    writers: vec![FieldWriter {
+                        function: Pc(0, 0x40),
+                        source: Some(Pc(0, 0x41)),
+                        block: 0,
+                        instruction: 0,
+                        target: Pc(0, 0x30),
+                        base: 0x5000,
+                        stride: 0,
+                        count: Some(1),
+                        parameter: None,
+                        conditions: CodePtrConditions::default(),
+                    }],
+                    writer_accounting: Some(WriterAccounting {
+                        field: FieldKey {
+                            base: FieldBase::GlobalBase(0x5000),
+                            byte_offset: 0,
+                        },
+                        coverage: WriterCoverage::OpaqueOrExternal,
+                        installation: Some((
+                            Pc(0, 0x42),
+                            FreshStore {
+                                block: 0,
+                                instruction: 0,
+                                source: Pc(0, 0x43),
+                                table: 0x5000,
+                                receiver_offset: 0,
+                            },
+                        )),
+                    }),
+                    secondary_rtti: vec![SecondaryRttiWitness {
+                        primary_table: 0x6000,
+                        secondary_table: 0x6020,
+                        primary_store: (Pc(0, 0x50), 0, 0),
+                        secondary_store: (Pc(0, 0x51), 0, 1),
+                        constructor: Pc(0, 0x52),
+                        displacement: 8,
+                        type_descriptor: 0x7000,
+                        target: Pc(0, 0x53),
+                        conditions: CodePtrConditions::default(),
+                    }],
+                    ..IndirectEvidence::default()
+                },
+            },
+            IndirectRecord {
+                block: Some(1),
+                source: Some(Pc(0, 0x12)),
+                kind: SiteKind::ComputedCall,
+                origin: SiteOrigin::TableRun,
+                completeness: Completeness::Corroborated,
+                location: None,
+                reason: None,
+                targets: vec![Pc(0, 0x31)],
+                evidence: IndirectEvidence {
+                    slot: Some(DispatchSlot { offset: 8, vptr: Some(0) }),
+                    fresh: Some(ir_analysis::memory::Freshness {
+                        allocator: Pc(0, 0x44),
+                        fresh_unaliased: true,
+                        bits: 64,
+                        register: 0,
+                        min_bytes: 16,
+                        nullable: false,
+                        aliases: 0,
+                        depth: 0,
+                        fresh_except_escaped_to: None,
+                    }),
+                    writers: vec![FieldWriter {
+                        function: Pc(0, 0x45),
+                        source: Some(Pc(0, 0x46)),
+                        block: 0,
+                        instruction: 0,
+                        target: Pc(0, 0x31),
+                        base: 0x8008,
+                        stride: 0,
+                        count: Some(1),
+                        parameter: None,
+                        conditions: CodePtrConditions::default(),
+                    }],
+                    ..IndirectEvidence::default()
+                },
+            },
+        ]);
+        row.edit_local().delegated_accesses.push(DelegatedAccess {
+            access: Access::default(),
+            block: 0,
+            callee: Pc(0, 0x60),
+            leaf: Pc(0, 0x61),
+            leaf_site: (0, 0),
+            leaf_source: None,
+            leaf_field: None,
+            tail: vec![(Pc(0, 0x61), 0, None)],
+        });
+        row.edit_call_facts().direct.push((0, Pc(0, 0x70), None));
+
+        let collect = |r: &PublishedSummary| {
+            let mut deps = BTreeSet::new();
+            r.evidence_dependencies(|pc| {
+                deps.insert(pc);
+            });
+            deps
+        };
+        let deps = collect(&row);
+        for expected in [0x20, 0x40, 0x42, 0x45, 0x52, 0x53, 0x60, 0x61, 0x70] {
+            assert!(deps.contains(&Pc(0, expected)), "missing {expected:#x} in {deps:?}");
+        }
+
+        row.edit_joined().transitive_globals.reads.push(GlobalSpan::UnknownGlobal);
+        row.edit_joined().transitive_globals.writes.push(GlobalSpan::UnknownGlobal);
+        let opaque_deps = collect(&row);
+        assert!(!opaque_deps.contains(&Pc(0, 0x70)), "opaque globals must skip global_callees: {opaque_deps:?}");
+        for expected in [0x20, 0x40, 0x42, 0x45, 0x52, 0x53, 0x60, 0x61] {
+            assert!(opaque_deps.contains(&Pc(0, expected)), "missing {expected:#x} in {opaque_deps:?}");
+        }
+    }
+}
