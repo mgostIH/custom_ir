@@ -52,6 +52,7 @@ const SAT_LIMITS: path::Limits = path::Limits {
 
 const AUTHORITY_NOTE_PREFIX: &str = "import-callback-authority: ";
 const MAX_AUTHORITY_PREVIEW: usize = 8;
+const MAX_AUTHORITY_REBUILDS: usize = 4;
 
 const DT_NULL: i64 = 0;
 const DT_PLTRELSZ: i64 = 2;
@@ -412,37 +413,74 @@ where
         };
         // Secondary partition runs with no replay input or reuse output so
         // opt-in callback rows never collide with primary or leaf reuse archives.
-        let options = whole::BuildOptions {
-            frame_contract: self.frame,
-            all_image_roots: Some(false),
-            numeric_readonly: build.numeric_readonly,
-            pe_loader: build.pe_loader,
-            guard_dispatch: build.guard_dispatch,
-            initial_thunk: build.initial_thunk,
-            elf_imports: build.elf_imports,
-            initial_data,
-            jobs: build.jobs,
-            data_ranges: build.data_ranges,
-            memory_regions: build.memory_regions,
-            object_bases: Some(object_bases),
-            layout_loader,
-            discover: concurrent.then_some(whole::Discoverer(&discover)),
-            reusable: None,
-            reuse: None,
-            replay_input: None,
-            import_callbacks: None,
-            ..Default::default()
-        };
-        let callback_limits = Limits {
-            max_functions: entries.len(),
-            ..limits
-        };
-        let (mut rows, callback_profile, _products) =
-            whole::build_exporting(&entries, self.abi, self.readonly, callback_limits, options, &discover)?;
-        if let Some(authority_note) = exclude_authority_conflicts(functions, &mut rows) {
+        // If any row is excluded for authority conflicts, rebuild the surviving
+        // entries from scratch so no foreign flow-loss, ownership, writer,
+        // delegation, or global-closure summary can reference an excluded row.
+        let mut entries = entries;
+        let mut excluded_all: BTreeMap<Pc, &'static str> = BTreeMap::new();
+        let mut rows: Vec<PublishedSummary> = Vec::new();
+        let mut total_profile: Option<whole::RunProfile> = None;
+        let mut converged = false;
+        for _attempt in 0..=MAX_AUTHORITY_REBUILDS {
+            if entries.is_empty() {
+                converged = true;
+                break;
+            }
+            let options = whole::BuildOptions {
+                frame_contract: self.frame,
+                all_image_roots: Some(false),
+                numeric_readonly: build.numeric_readonly,
+                pe_loader: build.pe_loader,
+                guard_dispatch: build.guard_dispatch,
+                initial_thunk: build.initial_thunk,
+                elf_imports: build.elf_imports,
+                initial_data,
+                jobs: build.jobs,
+                data_ranges: build.data_ranges,
+                memory_regions: build.memory_regions,
+                object_bases: Some(object_bases),
+                layout_loader,
+                discover: concurrent.then_some(whole::Discoverer(&discover)),
+                reusable: None,
+                reuse: None,
+                replay_input: None,
+                import_callbacks: None,
+                ..Default::default()
+            };
+            let callback_limits = Limits {
+                max_functions: entries.len(),
+                ..limits
+            };
+            let (mut built, callback_profile, _products) =
+                whole::build_exporting(&entries, self.abi, self.readonly, callback_limits, options, &discover)?;
+            match &mut total_profile {
+                Some(acc) => acc.absorb_leaf_pass(callback_profile),
+                None => total_profile = Some(callback_profile),
+            }
+            let round_excluded = exclude_authority_conflicts(functions, &mut built);
+            if round_excluded.is_empty() {
+                rows = built;
+                converged = true;
+                break;
+            }
+            for (pc, reason) in round_excluded {
+                entries.remove(&Address::from(pc));
+                excluded_all.entry(pc).or_insert(reason);
+            }
+        }
+        if !converged {
+            for &addr in entries.keys() {
+                excluded_all.entry(Pc::from(addr)).or_insert("authority-rebuild-limit");
+            }
+            rows.clear();
+        }
+        if let Some(authority_note) = format_authority_note(&excluded_all) {
             notes.push(authority_note);
         }
         if rows.is_empty() {
+            if let Some(callback_profile) = total_profile {
+                profile.absorb_leaf_pass(callback_profile);
+            }
             return Ok(notes);
         }
         for row in &mut rows {
@@ -457,7 +495,9 @@ where
             }
         }
         whole::append_partition(functions, rows, self.abi);
-        profile.absorb_leaf_pass(callback_profile);
+        if let Some(callback_profile) = total_profile {
+            profile.absorb_leaf_pass(callback_profile);
+        }
         Ok(notes)
     }
 
@@ -1211,15 +1251,19 @@ fn direct_callees(row: &PublishedSummary) -> impl Iterator<Item = Pc> + '_ {
         )
 }
 
-/// Drop secondary callback rows that would violate `validate_static_closure` or
-/// `validate_static_components` against the existing primary/leaf partition, leaving
-/// primary and leaf rows completely untouched.
+/// Identify secondary callback rows that would violate `validate_static_closure`,
+/// `validate_static_components`, or accessible foreign evidence dependencies against
+/// the existing primary/leaf partition, leaving primary and leaf rows untouched.
+///
+/// The caller rebuilds any surviving entries whenever the returned map is non-empty
+/// so private evidence channels (`proof_dependencies`, `fresh_writer`,
+/// `ownership_dependencies`, `transitive_globals`) cannot retain stale references.
 fn exclude_authority_conflicts(
     primary: &[PublishedSummary],
     rows: &mut Vec<PublishedSummary>,
-) -> Option<String> {
+) -> BTreeMap<Pc, &'static str> {
     if rows.is_empty() {
-        return None;
+        return BTreeMap::new();
     }
     let primary_map: BTreeMap<Pc, &PublishedSummary> = primary.iter().map(|r| (r.entry, r)).collect();
     let mut excluded: BTreeMap<Pc, &'static str> = BTreeMap::new();
@@ -1249,13 +1293,21 @@ fn exclude_authority_conflicts(
             if row.authority().is_opaque() && !direct_callees(row).any(|c| restricted.contains(&c)) {
                 drop_now.entry(row.entry).or_insert("opaque-without-restricted-callee");
             }
+            let flow_owners = row.joined().flow_losses.iter().map(|loss| loss.owner);
+            let delegated_deps = row
+                .local()
+                .delegated_accesses
+                .iter()
+                .flat_map(|d| std::iter::once(d.callee).chain(d.tail.iter().map(|hop| hop.0)));
+            let redirect_deps = row
+                .call_facts()
+                .redirects
+                .iter()
+                .flat_map(|&(_, linked, original)| [linked, original]);
             if direct_callees(row)
-                .chain(
-                    row.call_facts()
-                        .redirects
-                        .iter()
-                        .flat_map(|&(_, linked, original)| [linked, original]),
-                )
+                .chain(redirect_deps)
+                .chain(flow_owners)
+                .chain(delegated_deps)
                 .any(|c| excluded.contains_key(&c) || drop_now.contains_key(&c))
             {
                 drop_now.entry(row.entry).or_insert("depends-on-excluded-callback");
@@ -1291,6 +1343,10 @@ fn exclude_authority_conflicts(
             excluded.entry(pc).or_insert(reason);
         }
     }
+    excluded
+}
+
+fn format_authority_note(excluded: &BTreeMap<Pc, &'static str>) -> Option<String> {
     if excluded.is_empty() {
         return None;
     }

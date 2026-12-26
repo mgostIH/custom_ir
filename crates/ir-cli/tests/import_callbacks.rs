@@ -1608,7 +1608,9 @@ fn incomplete_sibling_tail_jump_to_excluded_code_rejects_singleton() -> Result<(
 
     let mut code = CodeBuf::new(base + TEXT_OFF);
     let main_pc = code.pc();
-    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    // Keep entry RSP intact (stack_at_exit == Some(0)) across both sibling branches;
+    // move frame allocation to the common call_site so `jmp excluded_stub` genuinely
+    // qualifies for tail rewriting when `Tails::enabled` is true.
     // test edi, edi; jz arm2; lea rcx, [cb_a]; jmp call_site
     code.emit(&[0x85, 0xff, 0x74, 0x00]);
     let jz_patch = code.bytes.len() - 1;
@@ -1618,11 +1620,10 @@ fn incomplete_sibling_tail_jump_to_excluded_code_rejects_singleton() -> Result<(
     let jmp_patch = code.bytes.len() - 1;
     let arm2_start = code.pc();
     code.bytes[jz_patch] = (arm2_start - arm1_start) as u8;
-    // Intact frame jump to project-excluded code; with tail rewriting enabled this
-    // became a tail call and slipped past `has_incomplete_local_cfg`.
     code.jmp_rel(excluded_stub);
     let call_site = code.pc();
     code.bytes[jmp_patch] = (call_site - arm2_start) as u8;
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
     code.call_mem(qsort_slot);
     code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
     let main_end = code.pc();
@@ -1827,6 +1828,111 @@ fn truncated_first_instruction_in_project_code_spends_no_root_slot() -> Result<(
         !idx.header.contracts.iter().any(|c| c.starts_with("import-callback-budget:")),
         "truncated candidate must not consume the root slot: {:?}",
         idx.header.contracts
+    );
+    Ok(())
+}
+
+#[test]
+fn pe_leaf_exclusion_rebuilds_callback_with_foreign_flow_loss() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = pe_fixture::IMAGE_BASE;
+    let iat_slot = base + u64::from(NAMED_IAT_RVA);
+    let ctor_rva = 0x1080u32;
+    let member_rva = 0x1100u32;
+    let leaf_rva = 0x1200u32;
+    let cb_c_rva = 0x1240u32;
+    let cb_d_rva = 0x1260u32;
+    let cb_e_rva = 0x1290u32;
+    let vtable_rva = 0x6000u32;
+
+    let mut code = CodeBuf::new(base + 0x1000);
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code.call_rel(base + u64::from(ctor_rva));
+    code.lea_rcx(base + u64::from(cb_c_rva));
+    code.call_mem(iat_slot);
+    code.lea_rcx(base + u64::from(cb_d_rva));
+    code.call_mem(iat_slot);
+    code.lea_rcx(base + u64::from(cb_e_rva));
+    code.call_mem(iat_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let entry_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(ctor_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    let d = code.disp(7, base + u64::from(vtable_rva));
+    code.emit(&[0x48, 0x8d, 0x05, d[0], d[1], d[2], d[3]]);
+    code.emit(&[0x48, 0x89, 0x01]);
+    code.emit(&[0x48, 0x8b, 0x01, 0xff, 0x50, 0x08]);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let ctor_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(member_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x89, 0xc8, 0xc3]);
+    let member_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(leaf_rva) { code.bytes.push(0x90); }
+    code.jmp_rel(base + u64::from(cb_c_rva));
+
+    // Excluded restricted leaf-target callback C reads the IAT and returns so
+    // `win64_leaf` accepts `leaf_rva -> cb_c_rva`.
+    while code.pc() < base + u64::from(cb_c_rva) { code.bytes.push(0x90); }
+    let d = code.disp(7, iat_slot);
+    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
+    code.emit(&[0xc3]);
+
+    // Restricted callback D calls excluded callback C (so D is excluded too) and
+    // calls callback E with an unresolved indirect target loaded from [rdx].
+    while code.pc() < base + u64::from(cb_d_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    let d = code.disp(7, iat_slot);
+    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
+    code.call_rel(base + u64::from(cb_c_rva));
+    code.emit(&[0x48, 0x8b, 0x0a]); // mov rcx, [rdx]
+    code.call_rel(base + u64::from(cb_e_rva));
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+
+    // Callback E performs an unresolved indirect call on its incoming RCX parameter,
+    // so backward value-flow enters caller D (`flow_losses.owner == D`) before rebuild.
+    while code.pc() < base + u64::from(cb_e_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x48, 0x83, 0xec, 0x28, 0xff, 0xd1, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+
+    let mut vtable = Vec::with_capacity(16);
+    vtable.extend((base + u64::from(member_rva)).to_le_bytes());
+    vtable.extend((base + u64::from(leaf_rva)).to_le_bytes());
+
+    let mut pe = PeBuilder::new(false);
+    pe.entry = 0x1000;
+    pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
+    pe.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..entry_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
+        RuntimeFunction { code: ctor_rva..ctor_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
+        RuntimeFunction { code: member_rva..member_end, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+    ];
+    pe.dir64.push(vtable_rva);
+    pe.dir64.push(vtable_rva + 8);
+    pe.section(".text", 0x1000, 0x1000, CODE, code.bytes);
+    pe.section(".rodata", vtable_rva, 0x1000, READ_ONLY, vtable);
+
+    let path = scratch.path("pe-leaf-flow-loss.exe");
+    let out = scratch.path("pe-leaf-flow-loss.index");
+    fs::write(&path, pe.build())?;
+    custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+    let idx = read(&out)?;
+    let leaf = row_at(&idx, base + u64::from(leaf_rva)).expect("PE vtable leaf must be recovered");
+    assert!(!leaf.authority().is_restricted(), "leaf stays unrestricted: {:?}", leaf.authority());
+    assert!(row_at(&idx, base + u64::from(cb_c_rva)).is_none(), "conflicting callback C must be excluded");
+    assert!(row_at(&idx, base + u64::from(cb_d_rva)).is_none(), "dependent callback D must be excluded");
+    assert!(
+        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority: excluded=")),
+        "exclusions must be reported honestly: {:?}",
+        idx.header.contracts
+    );
+    assert!(
+        idx.functions
+            .iter()
+            .flat_map(|row| &row.joined().flow_losses)
+            .all(|loss| loss.owner.1 != base + u64::from(cb_c_rva) && loss.owner.1 != base + u64::from(cb_d_rva)),
+        "no surviving row may retain a foreign flow loss owned by excluded callback C or D"
     );
     Ok(())
 }
