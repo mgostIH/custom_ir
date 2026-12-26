@@ -3890,6 +3890,41 @@ entry:
     }
 
     #[test]
+    fn synthesized_loop_control_cannot_be_shadowed_by_an_anchor_or_parameter_alias() {
+        let f = Fixture::new("fn @count() -> bv64 {
+entry:
+    %initial: bv64 = read_reg[1, bv64]
+    jump head(%initial)
+head(%i: bv64):
+    %next: bv64 = sub %i, 1:bv64
+    %more: bv1 = ne %next, 0:bv64
+    br_if %more, head(%next), done(%i)
+done(%last: bv64):
+    ret %last
+}");
+        f.with_prepared(MemoryContract::Normal, None, |input| {
+            let bound = overlay(vec![param("loop_more_bb1")]);
+            let (text, json) = render(input, Some(&bound), false);
+            let doc = function(&json);
+            let note = &doc["overlay"]["local_resolutions"][0];
+            assert_eq!(note["status"], "orphaned", "{text}");
+            assert_eq!(note["reason"], "reserved-name");
+            assert!(text.contains("orphaned (ReservedName)") && text.contains("entry_rcx: bv64"), "{text}");
+            assert!(text.contains("loop_more_bb1: bv1 = ") && text.contains("} while (loop_more_bb1);"), "{text}");
+            assert_eq!(render(input, Some(&bound), true), render(input, None, true));
+
+            let mut alias = overlay(Vec::new());
+            alias.functions.get_mut(&pc_key(ENTRY.into()).to_string()).unwrap()
+                .param_names.insert("rcx".into(), Stamped::new("loop_more_bb1".into(), OverlayProvenance::Analyst));
+            let (text, json) = render(input, Some(&alias), false);
+            assert!(text.contains("entry_rcx: bv64") && !text.contains("loop_more_bb1: bv64"), "{text}");
+            assert!(function(&json)["params"][0]["alias"].is_null());
+            let distinct = overlay(vec![param("loop_more_bb1x")]);
+            assert!(render(input, Some(&distinct), false).0.contains("loop_more_bb1x: bv64"));
+        });
+    }
+
+    #[test]
     fn ambiguous_names_and_storage_claims_never_bind_by_input_order() {
         fixture().with_prepared(MemoryContract::Normal, None, |input| {
             let mut competing = local(-16, "stale");

@@ -918,7 +918,7 @@ impl<'a> PseudoPlan<'a> {
             let Some(label) = self.param_label(&name, false) else { continue; };
             let alias = identifier(label);
             let reserved = self.register_names(register_names);
-            if reserved.contains(alias.as_ref())
+            if reserved.contains(alias.as_ref()) || reserved_local(&alias)
                 || label.strip_prefix("entry_") == Some(&*self.reg(self.input.abi.stack_pointer)) && self.has_entry_stack()
                 || self.input.abi.all_arg_registers().any(|other| other != reg && {
                     let other = self.reg(other);
@@ -1038,7 +1038,7 @@ fn reserved_local(name: &str) -> bool {
         | "_Complex" | "_Imaginary" | "_Noreturn" | "_BitInt" | "_Decimal32" | "_Decimal64" | "_Decimal128"
         | "alignas" | "alignof" | "static_assert" | "thread_local" | "constexpr" | "nullptr" | "typeof" | "typeof_unqual")
         || name.strip_prefix("local_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || ["bb", "bv"].into_iter().any(|p| name.strip_prefix(p)
+        || ["bb", "bv", "loop_more_bb"].into_iter().any(|p| name.strip_prefix(p)
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
 

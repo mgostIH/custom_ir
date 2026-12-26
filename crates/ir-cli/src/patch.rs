@@ -7,7 +7,7 @@ use std::{
 };
 
 use ir_analysis::{Pc, discover::{self, DiagnosticKind}, extract::destination};
-use ir_core::ast::{Op, Term, TrapReason};
+use ir_core::{ast::{Op, Term, TrapReason}, provenance::Address};
 use ir_image::{AdmittedImage, AdmissionPolicy, ImageBytes, ImageRevision, ImageSource, PatchEdit, PatchSet, PlacementRequest, RevisionId};
 use ir_index::{ImpactProbe, PatchImpact};
 use ir_workbench::workspace::patches::{
@@ -258,12 +258,20 @@ pub(crate) fn load_raw_image(
     }
 }
 
+fn probe_start(image: &AdmittedImage, at: Address) -> bool {
+    match image.bytes() {
+        ImageBytes::Elf(elf) => crate::inspect::executable::elf_start(elf, at),
+        ImageBytes::Pe(pe) => pe.roots.contains(&at),
+        ImageBytes::Gba { .. } | ImageBytes::N64(_) => image.symbols().functions().contains_key(&at),
+    }
+}
+
 // Rediscover one changed function, not the entire downstream image. Calls
 // through the ABI (including tail calls) are canonicalized by the same
 // discovery pipeline as the index. Never infer a new edge from raw bytes
 // that might be an immediate, literal pool or unreachable alignment pad.
 fn patched_calls(
-    image: &AdmittedImage, pc: Pc, assumptions: ir_index::AnalysisAssumptions, budget: &mut usize,
+    image: &AdmittedImage, pc: Pc, assumptions: ir_index::AnalysisAssumptions, extra_roots: &BTreeSet<Address>, budget: &mut usize,
 ) -> Result<Vec<Pc>, &'static str> {
     let entry = pc.into();
     // In-memory patches may extend a body into padding. Export preserves
@@ -307,6 +315,11 @@ fn patched_calls(
                 }
             }?;
             if let Some(unit) = &unit {
+                // Pruning a stack-changing arm can prove entry SP and turn
+                // this local window into a tail call in the cold index.
+                if at != entry && (probe_start(image, at) || extra_roots.contains(&at)) {
+                    blocker.get_or_insert("locally_admitted_root");
+                }
                 if unit.function.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(TrapReason::Unimplemented))
                     || b.insts.iter().any(|i| matches!(i.op, Op::Trap(TrapReason::Unimplemented)))) {
                     blocker.get_or_insert("patched_unmodeled");
@@ -326,10 +339,7 @@ fn patched_calls(
             Ok(unit)
         },
         None, discover::Tails {
-            starts: &|at| match image.bytes() {
-                ImageBytes::Elf(elf) => crate::inspect::executable::elf_start(elf, at),
-                ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => image.symbols().functions().contains_key(&at),
-            },
+            starts: &|at| probe_start(image, at),
             contract: assumptions.frame,
             ..discover::Tails::REFUSED
         },
@@ -382,7 +392,7 @@ fn patched_decode_budget_preserves_the_first_blocker() {
         (2, "patched_unmodeled", 0), // the sibling's budget hit must not replace the first blocker
         (4, "patched_unmodeled", 1), // both arms visited, exactly three decodes
     ] {
-        assert_eq!(patched_calls(&image, pc, Default::default(), &mut budget), Err(expected));
+        assert_eq!(patched_calls(&image, pc, Default::default(), &BTreeSet::new(), &mut budget), Err(expected));
         assert_eq!(budget, remaining);
     }
 }
@@ -455,8 +465,24 @@ pub(crate) fn impact<'a>(
         let executable = base.executable().ranges().iter().any(|r| r.start < edit.end() && edit.addr() < r.end);
         (edit.addr(), edit.end(), executable)
     }).collect();
+    // Selected, project and discovered entries need not be loader symbols.
+    // They block local admission but do not authorize a tail-call rewrite.
+    let mut extra_roots = BTreeSet::new();
+    if !edits.is_empty() {
+        let mut remember = |at| {
+            if !probe_start(effective, at) { extra_roots.insert(at); }
+        };
+        for row in &index.functions { remember(row.entry.into()); }
+        // inspect also admits executable dynamic exports independently of
+        // the ordinary symbol list, even for a restricted root selection.
+        if let ImageBytes::Elf(elf) = effective.bytes() {
+            for &pc in elf.exports.values().flatten() {
+                remember(Address { context: arch_common::registers::x86::LONG, pc });
+            }
+        }
+    }
     let mut budget = 32_768;
-    let mut discover = |pc| patched_calls(effective, pc, index.header.semantic_contract.assumptions, &mut budget);
+    let mut discover = |pc| patched_calls(effective, pc, index.header.semantic_contract.assumptions, &extra_roots, &mut budget);
     // ELF root metadata is protected from patching. The loader gate is
     // stable; the indexer's all-row eligibility tests are not. Treat every
     // potentially exhaustive load as such even for a restricted base index.
