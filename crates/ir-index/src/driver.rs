@@ -915,7 +915,7 @@ impl IndexOptions {
                     | "--index-reusable" | "--reuse-index" | "--jobs" | "--real" | "--rom" | "--fixture" | "--elf" | "--pe"
                     | "--n64" | "--hardware" | "--checkout" | "--base" | "--entry" | "--arm" | "--thumb"
                     | "--dossier" | "--emit-ir" | "--export-ir" | "--include-initial-data" | "--index" | "--index-exports"
-                    | "--index-sat-indirect" | "--index-seed-parameter-tables" | "--link" | "--max-functions"
+                    | "--index-sat-indirect" | "--index-seed-parameter-tables" | "--index-import-callbacks" | "--link" | "--max-functions"
                     | "--assume-aligned-loads" | "--assume-default-mxcsr" | "--immutable-boot-payload"
                     | "--mem2reg" | "--pseudo-strict" | "--root-only" | "--slice" | "--slice-from" | "--slice-only" | "--slice-to"
                     | "--smt-prune" | "--specialize" | "--summary-only" | "--verbose" | "--view"

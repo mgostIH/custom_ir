@@ -1,18 +1,19 @@
+mod discovery;
+
 use super::Options;
 use arch_common::MachineTarget;
 use arch_common::{Abi, Lifted};
-use ir_analysis::{discover::{IndirectResolver, Limits, discover_scoped}, effects::{ExportSummary, Placement}, frame::FrameContract};
+use ir_analysis::{discover::Limits, effects::{ExportSummary, Placement}, frame::FrameContract};
 use ir_report::dossier::Image;
 use ir_index::{AnalysisAssumptions, DispatchTable, Export, ExportTable, Header, Index, ObjectName, ReuseTable, SemanticContract, driver::DriverTiming, whole::{self, LinkedLibrary}};
 use ir_core::provenance::Address;
 use ir_workbench::workspace::Identity;
-use ir_sat::{path, resolve::PathSatResolver};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub(super) struct Input<'a> {
@@ -62,6 +63,9 @@ struct Linking {
     imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
     sources: BTreeMap<Address, String>,
     entries: BTreeMap<Address, Address>,
+    /// Every import matched by a linked library export, including forwarders
+    /// and exports without summaries.
+    linked_overrides: BTreeSet<Address>,
     methods: Vec<(Address, ExportSummary)>,
     libraries: Vec<LinkedLibrary>,
     tables: BTreeMap<u64, DispatchTable>,
@@ -290,14 +294,17 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
                 return Err(format!("import {:?} is defined by more than one linked library", import.name));
             }
         }
-        if let Some((n, Export { summary: Some(summary), entry, .. })) = found {
-            linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
-            if let Some(entry) = entry { linking.entries.insert(import.at, (*entry).into()); }
-            let uses_declared = summary.uses_declared_contract();
-            let (library, _) = &mut libraries[n];
-            linking.sources.insert(import.at, library.sha1.clone());
-            library.declared |= uses_declared;
-            library.bound += 1;
+        if let Some((n, export)) = found {
+            linking.linked_overrides.insert(import.at);
+            if let Export { summary: Some(summary), entry, .. } = export {
+                linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
+                if let Some(entry) = entry { linking.entries.insert(import.at, (*entry).into()); }
+                let uses_declared = summary.uses_declared_contract();
+                let (library, _) = &mut libraries[n];
+                linking.sources.insert(import.at, library.sha1.clone());
+                library.declared |= uses_declared;
+                library.bound += 1;
+            }
         }
     }
     // A table word may name a method the consumer never imports. Resolve
@@ -381,11 +388,12 @@ pub(super) fn build(
         "tail calls: a constant transfer to another root or to an address the decoder refuses, with the entry stack pointer and return address in place (the same frame contract), is a call whose continuation returns".into(),
         "canonical L1 outside explicitly listed body replacements; no egglog packs, entry-SP specialization or private-stack promotion; indirect closure only where statically established".into(),
         ir_index::CALL_FACT_SCOPE.into()];
-    if rtti_truncated {
-        contracts.push(whole::rtti::TRUNCATED_NOTE.into());
-    }
+    discovery::append_rtti_note(&mut contracts, rtti_truncated);
     if leaf_vtables.is_some() {
         contracts.push("PE leaf-vtable rows: bounded Win64 bodies at receiver-corroborated relocated entries; structural roots are analyzed separately and receiver matches are not exhaustive".into());
+    }
+    if options.index_import_callbacks {
+        contracts.push(whole::registrations::CONTRACT.into());
     }
     if options.observed_vptr_stability {
         contracts.push(ir_index::InstalledLoad::PREMISE.into());
@@ -454,7 +462,7 @@ pub(super) fn build(
     }
     linking.admit_factories(&mut semantic, abi);
     semantic.linked_exports = linking.libraries;
-    let header = Header { semantic_contract: semantic, contracts };
+    let mut header = Header { semantic_contract: semantic, contracts };
     ir_index::driver::header_preflight(&header, project)?;
     let reuse = options.index.reuse(&header)?;
     build.reusable = reuse.fingerprint.as_deref();
@@ -474,6 +482,46 @@ pub(super) fn build(
         Some(LoadedExecutable::Pe(pe)) if !pe.import_table().is_empty() => Some((pe, ir_passes::ReadOnlyImage::new(readonly)?)),
         _ => None,
     };
+    let prepared_callbacks = options
+        .index_import_callbacks
+        .then(|| -> Result<_, String> {
+            let max_roots = if options.index.max_functions_explicit {
+                limits.max_functions.min(whole::registrations::MAX_CALLBACK_ROOTS)
+            } else {
+                whole::registrations::MAX_CALLBACK_ROOTS
+            };
+            let raw_path = options
+                .image_path
+                .as_deref()
+                .ok_or("missing executable path for --index-import-callbacks")?;
+            let raw_bytes = ir_core::io::read_file(raw_path, ir_core::io::MAX_EXECUTABLE_BYTES)
+                .map_err(|e| format!("{}: {e}", raw_path.display()))?;
+            let actual_sha1: String = arch_common::image_sha1(&raw_bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !actual_sha1.eq_ignore_ascii_case(sha1) {
+                return Err(format!(
+                    "{}: image bytes changed during build; refusing import-callback discovery",
+                    raw_path.display()
+                ));
+            }
+            let mut linked_overrides = linking.linked_overrides.clone();
+            linked_overrides.extend(linking.imports.keys().copied());
+            linked_overrides.extend(linking.entries.keys().copied());
+            linked_overrides.extend(linking.sources.keys().copied());
+            discovery::prepare_import_callbacks(
+                decode_admission.executable,
+                &raw_bytes,
+                abi,
+                readonly,
+                &declared,
+                &linked_overrides,
+                max_roots,
+            )
+        })
+        .transpose()?;
+    build.import_callbacks = prepared_callbacks.as_ref().map(|p| &p.replay_input);
     build.guard_dispatch = decode_admission.guard_dispatch;
     build.initial_thunk = decode_admission.initial_thunk;
     build.dispatch_data = dispatch_data;
@@ -494,60 +542,24 @@ pub(super) fn build(
     let exported_entries = options.index_exports.then(|| exports.iter().filter_map(|export| export.entry.map(Address::from)).collect());
     build.exports = exported_entries.as_ref();
     let load_us = start.elapsed().as_micros() as u64;
-    let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-    let decode_time = AtomicU64::new(0);
-    let canonical_time = AtomicU64::new(0);
-    let sat_limits = path::Limits {
-        max_blocks: 48,
-        max_ops: 384,
-        max_gates: 25_000,
-        max_calls: 160,
-        max_ticks: 2_000_000,
-        max_table_cells: 4096,
+    let discovery_ctx = discovery::DiscoveryContext {
+        abi,
+        readonly,
+        decode_admission,
+        project,
+        verified_entry,
+        local_tables,
+        frame,
+        one,
+        sat_indirect: options.index_sat_indirect,
+        pe_calls,
+        linking_imports: &linking.imports,
+        declared: &declared,
+        decode_time: AtomicU64::new(0),
+        canonical_time: AtomicU64::new(0),
+        lift,
     };
-    // One root's canonical discovery. Every call is independent (the SAT
-    // resolver keeps no state between resolutions), so threads may share it.
-    let sat_indirect = options.index_sat_indirect;
-    let modeled = |target: Address| linking.imports.contains_key(&target) || declared.contains_key(&target);
-    let hinted = |at| project.is_some_and(|p| p.targets.binary_search_by_key(&at, |hint| hint.source).is_ok());
-    let discover_scoped_root = |root: Address, leaf_end: Option<u64>| {
-        let mut decoder = |scope, at: Address| {
-            if leaf_end.is_some_and(|end| at.context != root.context || !(root.pc..end).contains(&at.pc)) {
-                return Ok(None);
-            }
-            let start = Instant::now();
-            let mut unit = lift(scope, at);
-            if let Some((pe, dispatch)) = &pe_calls && let Ok(Some(unit)) = &mut unit
-                && matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_)) && !hinted(at) {
-                ir_analysis::discover::bind_external_call(unit, abi, dispatch, |slot, pc|
-                    pe.eager_binding(slot) == Some(pc) && !modeled(Address { context: arch_common::registers::x86::LONG, pc }));
-            }
-            decode_time.fetch_add(nanos(start.elapsed()), Ordering::Relaxed);
-            unit
-        };
-        let mut resolver = sat_indirect.then(|| PathSatResolver::new(sat_limits).with_discovery_projection());
-        let resolver = resolver.as_mut().map(|resolver| resolver as &mut dyn IndirectResolver);
-        let scopes = decode_admission.scopes;
-        let same_function_check = |entry: Address, target: Address| super::scopes_contain(scopes, entry, target);
-        let same_function = (!scopes.is_empty()).then_some(&same_function_check as &(dyn Fn(Address, Address) -> bool + Sync));
-        let tails = ir_analysis::discover::Tails { starts: verified_entry, contract: frame, local_tables,
-            numeric_readonly: decode_admission.numeric_readonly, same_function, ..ir_analysis::discover::Tails::REFUSED };
-        let mut d = if let Some(p) = project {
-            p.discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
-        } else {
-            discover_scoped(&[root], abi, readonly, one, &mut decoder, resolver, tails)?
-        };
-        // Inspect canonical calls, not just decoder redirects. A literal,
-        // propagated operand or project resolution can also name a synthetic
-        // binding and thereby import a modeled transfer.
-        if !d.graph.static_only_reads && let Some((pe, _)) = &pe_calls && let Some(body) = d.function(&root) {
-            d.graph.static_only_reads = body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term))
-                .any(|target| pe.synthetic_import(target.pc) && modeled(target));
-        }
-        canonical_time.fetch_add(nanos(d.graph.canonical_time), Ordering::Relaxed);
-        Ok(d)
-    };
-    let discover = |root| discover_scoped_root(root, None);
+    let discover = |root| discovery_ctx.discover_scoped_root(root, None);
     build.discover = concurrent.then_some(whole::Discoverer(&discover));
     let (mut functions, mut profile, mut products) = whole::build_exporting(&roots, abi, readonly, limits, build, &discover)?;
     for f in &mut functions {
@@ -561,71 +573,38 @@ pub(super) fn build(
             f.set_name(name);
         }
     }
+    let primary_len = functions.len();
+    let partition_args = discovery::PartitionArgs {
+        limits,
+        max_functions_explicit: options.index.max_functions_explicit,
+        build: &build,
+        object_bases: &object_bases,
+        initial_data,
+        layout_loader,
+        concurrent,
+    };
     let mut leaf_reuse = None;
     if !products.leaf_vtables.is_empty() {
-        let leaves = &products.leaf_vtables;
-        let entries = leaves.keys().map(|&at| (at, format!("{:#x}", at.pc))).collect::<BTreeMap<_, _>>();
-        // Structural roots are a separate SCC partition. A tail into the
-        // primary catalog must inherit its numeric restrictions even though
-        // this pass treats the target's body as external.
-        let static_targets: BTreeSet<_> = functions.iter().filter(|row| row.authority().is_restricted())
-            .map(|row| Address::from(row.entry)).collect();
-        let discover = |root| {
-            let mut found = discover_scoped_root(root, Some(leaves[&root].end))?;
-            found.graph.static_only_reads |= !static_targets.is_empty() && found.function(&root).is_some_and(|body|
-                body.blocks.iter().filter_map(|b| ir_analysis::extract::destination(&b.term)).any(|a| static_targets.contains(&a)));
-            Ok(found)
-        };
-        // These roots are not fed back into the original catalog, effect
-        // summaries, immutable loads or export table. Their window is validated
-        // independently and their rows state why the entry was analyzed.
-        let options = whole::BuildOptions {
-            frame_contract: frame,
-            all_image_roots: Some(false),
-            numeric_readonly: build.numeric_readonly,
-            pe_loader: build.pe_loader,
-            guard_dispatch: build.guard_dispatch,
-            initial_thunk: build.initial_thunk,
-            initial_data,
-            jobs: build.jobs,
-            data_ranges,
-            memory_regions: build.memory_regions,
-            object_bases: Some(&object_bases),
-            layout_loader,
-            discover: concurrent.then_some(whole::Discoverer(&discover)),
-            reusable: build.reusable,
-            reuse: reuse.old.as_ref().map(|input| input.load(build.jobs)).transpose()?.and_then(|table| table.leaf.as_deref().or_else(|| {
-                (Some(table.fingerprint.as_str()) != build.reusable).then_some(table)
-            })),
-            ..Default::default()
-        };
-        let leaf_limits = Limits { max_functions: entries.len(), ..limits };
-        let (mut rows, leaf_profile, leaf_products) = whole::build_exporting(&entries, abi, readonly, leaf_limits, options, &discover)?;
-        leaf_reuse = build.reusable.map(|fingerprint| Box::new(ReuseTable {
-            fingerprint: fingerprint.to_owned(), schedule: leaf_products.schedule, evicted: leaf_products.evicted,
-            evaluations_refused: leaf_products.evaluations_refused, components: leaf_products.components, leaf: None,
-        }));
-        let leaves = &mut products.leaf_vtables;
-        for row in &mut rows {
-            let leaf = leaves.get_mut(&Address::from(row.entry)).expect("structural leaf");
-            if row.failure().is_none() {
-                row.merge_method_slots(&mut leaf.method_slots, leaf.method_slots_truncated);
-            }
-            let writer = leaf.writer.source.expect("structural entry has a sourced store");
-            let (kind, store) = if leaf.writer.parameter.is_some() { ("callback", "copy-store") } else { ("vtable", "vptr-store") };
-            row.add_publication_note(format!("pe-leaf-{kind}: table={:#x} slot={:#x} {store}={:#x} body-end={:#x}",
-                leaf.table, leaf.writer.base, writer.1, leaf.end));
+        leaf_reuse = discovery_ctx.run_leaf_partition(
+            &mut functions,
+            &mut profile,
+            &mut products,
+            &partition_args,
+            reuse.old.as_ref(),
+        )?;
+    }
+    if let Some(prepared) = &prepared_callbacks {
+        let notes = discovery_ctx.run_import_callback_partition(
+            prepared,
+            &mut functions,
+            primary_len,
+            &mut profile,
+            &partition_args,
+        )?;
+        if !notes.is_empty() {
+            header.contracts.extend(notes);
+            ir_index::driver::header_preflight(&header, project)?;
         }
-        if !products.dispatch_tables.is_empty() {
-            let successful: BTreeSet<_> = rows.iter().filter(|row| row.failure().is_none()).map(|row| row.entry).collect();
-            reconcile_leaves(&mut products.dispatch_tables, products.exports.values_mut().filter_map(|s| s.flow.as_deref_mut()),
-                |pc| !leaves.contains_key(&Address::from(pc)) || successful.contains(&pc));
-            for summary in products.exports.values_mut() {
-                if summary.flow.as_ref().is_some_and(|f| f.stamps.is_empty() && f.extents.is_empty()) { summary.flow = None; }
-            }
-        }
-        whole::append_partition(&mut functions, rows, abi);
-        profile.absorb_leaf_pass(leaf_profile);
     }
     for f in &mut profile.functions {
         if let Some(name) = roots
@@ -681,8 +660,8 @@ pub(super) fn build(
     };
     let timing = DriverTiming {
         load_us,
-        decode_us: decode_time.load(Ordering::Relaxed) / 1000,
-        canonical_us: canonical_time.load(Ordering::Relaxed) / 1000,
+        decode_us: discovery_ctx.decode_time.load(Ordering::Relaxed) / 1000,
+        canonical_us: discovery_ctx.canonical_time.load(Ordering::Relaxed) / 1000,
     };
     let index_out = options.index.index_out.as_deref().ok_or("missing index destination")?;
     let pinned_index = options

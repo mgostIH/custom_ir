@@ -16,6 +16,7 @@ pub(crate) use codeptr::{MAX_DISPATCH_WORDS, MAX_FIELD_COMPARISONS, MAX_FUNCTION
 mod planning;
 mod publication;
 mod record;
+pub mod registrations;
 mod reuse;
 pub(crate) use reuse::archive;
 pub mod rtti;
@@ -602,6 +603,9 @@ pub struct BuildOptions<'a> {
     /// Loader word admission applies to restricted catalogs and leaf passes
     /// too, independently of whether discovering new roots is permitted.
     pub layout_loader: Option<LeafVtables<'a>>,
+    /// Opt-in import-callback registration inputs digested for SCC replay separation.
+    /// Never fed into `Tails::starts`, `CalleeContract`, or `leaf_vtables`.
+    pub import_callbacks: Option<&'a registrations::RegistrationInput>,
 }
 
 /// A [`Discover`] callback in [`BuildOptions`].
