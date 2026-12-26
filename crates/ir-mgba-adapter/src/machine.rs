@@ -616,6 +616,7 @@ impl MgbaMachine {
     /// Serialize the current emulator state in mGBA's named savestate format,
     /// capped at [`MAX_GBA_STATE_BYTES`].
     pub fn save_state_bytes(&mut self) -> Result<Vec<u8>, RuntimeError> {
+        self.check_poisoned()?;
         self.core.save_state_named(MAX_GBA_STATE_BYTES)
     }
 
