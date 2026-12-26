@@ -68,6 +68,10 @@ Assumptions and analysis:
   --assume-default-mxcsr  ELF/PE: mask SSE exceptions, clear DAZ, FTZ and reserved
                        bits at modeled instructions. Rounding and flags stay dynamic.
   --assume-aligned-loads  N64: assume natural alignment for dynamic loads.
+  --isa-safety                    Check conditional CPUID/XGETBV ISA-feature dispatch safety
+                                  for one closed, acyclic x86-64 ELF/PE function (opt-in proof
+                                  model; never an unconditional native-machine certificate).
+                                  Exits 0 safe, 1 violation, 2 unknown/refused/error.
   --inline-depth N     GBA only, without overrides. Inline direct calls up to N levels
                        (default 0). Acyclic callees up to 64 blocks; expansion stops at
                        512 blocks or 8192 instructions. Retained calls are reported.
@@ -134,6 +138,9 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     if args.is_empty() || matches!(args, [only] if matches!(only.as_ref(), "--help" | "-h")) {
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(Outcome::Holds);
+    }
+    if has_isa_safety_flag(args) {
+        return isa::run_to(args, out);
     }
     let mut cli = match parse(args) {
         Ok(cli) => cli,
@@ -419,14 +426,14 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<CliArgs<'_>, String> {
     Ok(cli)
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+pub(super) fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
     if slot.replace(value).is_some() {
         return Err(format!("repeated {flag}"));
     }
     Ok(())
 }
 
-fn entry_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, String> {
+pub(super) fn entry_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, String> {
     if text.starts_with("0x") || text.starts_with("0X") {
         return guest_site(abi, text);
     }
@@ -434,10 +441,53 @@ fn entry_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, Strin
     GuestSite::resolve(abi, PcSelector { pc, context: None })
 }
 
-fn size(text: &str, flag: &str) -> Result<usize, String> {
+pub(super) fn size(text: &str, flag: &str) -> Result<usize, String> {
     host_size(positive(text, flag)?, flag)
 }
 
-fn host_size(value: u64, flag: &str) -> Result<usize, String> {
+pub(super) fn host_size(value: u64, flag: &str) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("{flag} does not fit the host size"))
+}
+
+fn has_isa_safety_flag<T: AsRef<str>>(args: &[T]) -> bool {
+    let mut iter = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = iter.next() {
+        if arg == "--isa-safety" {
+            return true;
+        }
+        if matches!(
+            arg,
+            "--ir"
+                | "--index"
+                | "--n64"
+                | "--elf"
+                | "--pe"
+                | "--base"
+                | "--patch"
+                | "--entry"
+                | "--symbol"
+                | "--project"
+                | "--checkout"
+                | "--callee-summary"
+                | "--format"
+                | "--inline-depth"
+                | "--emit-seed"
+                | "--tactic-telemetry"
+                | "--reach"
+                | "--bounds"
+                | "--assert"
+                | "--sink"
+                | "--depends-on"
+                | "--max-steps"
+                | "--max-blocks"
+                | "--max-ops"
+                | "--max-gates"
+                | "--max-calls"
+                | "--max-ticks"
+                | "--max-table-bytes"
+        ) {
+            let _ = iter.next();
+        }
+    }
+    false
 }

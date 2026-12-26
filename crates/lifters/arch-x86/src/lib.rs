@@ -7,6 +7,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, EncodingKind, Formatter, IntelForm
 use ir_core::{ast::*, provenance::*};
 mod bmi;
 mod build;
+pub mod feature;
 mod float;
 mod integer;
 mod packed;
