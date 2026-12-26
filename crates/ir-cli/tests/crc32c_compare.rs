@@ -222,6 +222,78 @@ fn run_cli_compare(left: &Function, right: &Function, tag: &str) -> (i32, serde_
 }
 
 #[test]
+fn crc32c_table_against_lifted_crc32b() -> Result<(), String> {
+    let hardware = lift_crc32("crc32b", CRC32_R32_R8);
+    for order in ["le", "be"] {
+        let lookup = ir_core::text::parse(&format!("fn @lookup() -> () {{
+          entry:
+            %rax:bv64 = read_reg[0, bv64]
+            %rsi:bv64 = read_reg[6, bv64]
+            %mix:bv64 = xor %rax, %rsi
+            %index:bv64 = and %mix, 255:bv64
+            %offset:bv64 = shl %index, 2:bv64
+            %address:bv64 = add %offset, 4096:bv64
+            %word:bv32 = read_mem[bv32, {order}, align=4] %address
+            %acc:bv32 = trunc[bv32] %rax
+            %high:bv32 = lshr %acc, 8:bv32
+            %crc:bv32 = xor %word, %high
+            %out:bv64 = zext[bv64] %crc
+            write_reg[0, bv64] %out
+            ret
+        }}"))?;
+        let bytes: Vec<_> = (0..256).flat_map(|i| {
+            let word = crc_step(0, i, 1, CRC32C_POLY);
+            if order == "le" { word.to_le_bytes() } else { word.to_be_bytes() }
+        }).collect();
+        let entry = 247 * 4;
+        let high = entry + if order == "le" { 3 } else { 0 };
+        let mut bad = bytes.clone();
+        bad[high] ^= 0x80;
+        for (case, image_bytes, patch) in [
+            ("original", &bytes, None),
+            ("changed", &bad, None),
+            ("entry", &bytes, Some(entry..entry + 4)),
+            ("byte", &bytes, Some(high..high + 1)),
+        ] {
+            let ranges = [(4096, image_bytes.as_slice())];
+            let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+            let table = patch.map(|r| compare::Table { base: 4096 + r.start as u64, bytes: bad[r].to_vec() });
+            let c = Contract {
+                registers: BTreeSet::from([REG_RAX]),
+                sides: [compare::Side::default(), compare::Side { image: (&image).into(), table }],
+                ..Contract::default()
+            };
+            let mut limits = RamLimits::default();
+            if case == "original" { limits.max_gates = 0; }
+            let start = Instant::now();
+            let (verdict, stats) = compare::compare_with_stats(&hardware, &lookup, &c, limits);
+            let elapsed = start.elapsed();
+            if case == "original" {
+                eprintln!("[crc32b table {order}] {verdict:?} {stats:?} {elapsed:?}");
+                assert!(matches!(verdict, Verdict::Equivalent(Proof::Complete)), "{verdict:?}");
+                assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads, stats.gates), (1, 1, 1, 0));
+                continue;
+            }
+            let Verdict::Divergent(d) = verdict else { panic!("{order}/{case}: {verdict:?} {stats:?}") };
+            let replay = &d.replay;
+            let acc = replay.registers[&REG_RAX].low_u64();
+            let src = replay.registers[&REG_RSI].low_u64();
+            let index = (acc ^ src) & 255;
+            let left = replay.left.registers[&REG_RAX].low_u64();
+            let right = replay.right.registers[&REG_RAX].low_u64();
+            eprintln!("[crc32b table {order}/{case}] Divergent replay {} index={index} hardware={left:#010x} lookup={right:#010x} {stats:?} {elapsed:?}", d.first);
+            assert_eq!(d.first, "exit.reg0");
+            assert_eq!(index, 247);
+            assert_eq!(left, u64::from(crc_step(acc as u32, src, 1, CRC32C_POLY)));
+            assert_eq!(left ^ right, 0x8000_0000);
+            let whole = u64::from(case == "changed");
+            assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (whole, whole, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn lifted_x86_crc32c_compare_and_wrong_poly_negative_control() {
     let cases = [
         ("crc32_r32_r8", &[0xf2u8, 0x40, 0x0f, 0x38, 0xf0, 0xc6][..], 1u32), // crc32 eax, sil

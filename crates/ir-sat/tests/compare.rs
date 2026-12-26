@@ -1,6 +1,6 @@
 use ir_core::{ast::{RegId, Width}, text::parse};
 use ir_sat::{
-    compare::{Contract, MAX_ROM_BYTES, Observe, Proof, SEGMENT_WORK, Side, Table, Verdict, compare},
+    compare::{Contract, MAX_ROM_BYTES, Observe, Proof, SEGMENT_WORK, Side, Table, Verdict, compare, compare_with_stats},
     equiv::{PrivateStack, RamExit, RamLimits},
 };
 
@@ -434,7 +434,8 @@ fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(
         let ranges = [(4096, bytes.as_slice())];
         let image = ir_passes::ReadOnlyImage::new(&ranges)?;
         let c = Contract { sides: [Side::default(), Side { image: (&image).into(), ..Side::default() }], ..Contract::default() };
-        let result = run(direct, lookup, &c)?;
+        let (result, stats) = compare_with_stats(&parse(direct)?, &parse(lookup)?, &c, RamLimits::default());
+        assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, u64::from(!changed)), "{stats:?}");
         if changed {
             let Verdict::Divergent(d) = result else { panic!("{result:?}") };
             assert_eq!(d.first, "return[0]");
@@ -443,6 +444,180 @@ fn symbolic_word_table_matches_arithmetic_until_high_entry_changes() -> Result<(
             assert!(matches!(result, Verdict::Equivalent(_)), "{result:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn affine_words_preserve_byte_order_stride_and_nonzero_origin() -> Result<(), String> {
+    for (count, stride) in [(1usize, 1), (2, 2), (4, 4), (8, 8), (2, 3)] {
+        let bits = count * 8;
+        let origin = 0xa581_4682_f044_b137u64 >> (64 - bits);
+        let direct = parse(&format!("fn @direct(%i:bv8) -> bv64 {{ entry:
+            %x:bv64 = zext[bv64] %i
+            %out:bv64 = xor %x, {origin}:bv64
+            ret %out
+        }}"))?;
+        for order in ["le", "be"] {
+            let mut bytes = vec![0x5a; 255 * stride + count];
+            for i in 0..256 {
+                let mut word = (origin ^ i as u64).to_le_bytes();
+                if order == "be" { word[..count].reverse(); }
+                bytes[i * stride..i * stride + count].copy_from_slice(&word[..count]);
+            }
+            let c = Contract { sides: [Side::default(), Side {
+                table: Some(Table { base: 27, bytes }), ..Side::default()
+            }], ..Contract::default() };
+            let result = if count == 8 { "ret %word" } else { "%out:bv64 = zext[bv64] %word\nret %out" };
+            let lookup = parse(&format!("fn @lookup(%i:bv8) -> bv64 {{ entry:
+                %x:bv64 = zext[bv64] %i
+                %offset:bv64 = mul %x, {stride}:bv64
+                %p:bv64 = add %offset, 27:bv64
+                %word:bv{bits} = read_mem[bv{bits}, {order}, align=1] %p
+                {result}
+            }}"))?;
+            let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+            assert!(matches!(verdict, Verdict::Equivalent(_)), "{count}/{stride}/{order} {verdict:?} {stats:?}");
+            assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 1, 1), "{count}/{stride}/{order}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn affine_cache_distinguishes_endian_and_reuses_only_verified_layouts() -> Result<(), String> {
+    let bytes: Vec<_> = (0..256u16).flat_map(u16::to_le_bytes).collect();
+    let spans = [(0, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let c = Contract {
+        sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+        ..Contract::default()
+    };
+    let lookup = |order| parse(&format!("fn @lookup(%i:bv8) -> bv16 {{ entry:
+        %x:bv64 = zext[bv64] %i
+        %offset:bv64 = shl %x, 1:bv64
+        %word:bv16 = read_mem[bv16, {order}, align=2] %offset
+        ret %word
+    }}"));
+    let le = lookup("le")?;
+    let (verdict, stats) = compare_with_stats(&le, &le, &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 1, 2));
+    let (verdict, stats) = compare_with_stats(&le, &lookup("be")?, &c, RamLimits::default());
+    let Verdict::Divergent(d) = verdict else { panic!("{verdict:?}") };
+    assert_eq!(returned(&d.replay.left.exit) << 8, returned(&d.replay.right.exit));
+    assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (2, 2, 2));
+    Ok(())
+}
+
+#[test]
+fn affine_requires_byte_index_and_proved_stride_not_just_envelope() -> Result<(), String> {
+    let bytes: Vec<_> = (0..=256u16).flat_map(u16::to_le_bytes).collect();
+    let c = Contract { sides: [Side::default(), Side {
+        table: Some(Table { base: 0, bytes }), ..Side::default()
+    }], ..Contract::default() };
+    let direct = parse("fn @zero(%x:bv1, %y:bv1) -> bv16 { entry: ret 0:bv16 }")?;
+    // The first envelope fits a 256-entry table, but offset one can straddle
+    // entries. The second includes a 257th entry and must not alias index zero.
+    for (address, expected) in [(1, 0x100), (512, 0x100)] {
+        let lookup = parse(&format!("fn @bad(%x:bv1, %y:bv1) -> bv16 {{ entry:
+            %other:bv64 = select %y, 510:bv64, 0:bv64
+            %p:bv64 = select %x, {address}:bv64, %other
+            %word:bv16 = read_mem[bv16, le, align=1] %p
+            %out:bv16 = select %x, %word, 0:bv16
+            ret %out
+        }}"))?;
+        let (verdict, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+        let Verdict::Divergent(d) = verdict else { panic!("{address}: {verdict:?} {stats:?}") };
+        assert_eq!(returned(&d.replay.right.exit), expected);
+        assert_eq!((stats.whole_reads, stats.affine_checks, stats.affine_reads), (1, 0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_rom_covers_one_effective_span_through_the_last_address() -> Result<(), String> {
+    let bytes = [0x81u8, 0x47, 0x62, 0xf0, 0x57, 0x02, 0x53, 0x94];
+    let spans = [(u64::MAX - 7, bytes.as_slice())];
+    let image = ir_passes::ReadOnlyImage::new(&spans)?;
+    let load = |n, order: &str, at| parse(&format!("fn @load() -> bv{n} {{ entry:
+        %v:bv{n} = read_mem[bv{n}, {order}, align=1] {at}:bv64
+        ret %v
+    }}"));
+    for count in 1..=8 {
+        let bits = count * 8;
+        let at = u64::MAX - (count as u64 - 1);
+        for order in ["le", "be"] {
+            let mut data = bytes[8 - count..].to_vec();
+            if order == "le" { data.reverse(); }
+            let word = data.into_iter().fold(0u64, |x, b| x << 8 | u64::from(b));
+            let literal = parse(&format!("fn @direct() -> bv{bits} {{ entry: ret {word}:bv{bits} }}"))?;
+            let c = Contract { sides: [Side::default(), Side {
+                image: (&image).into(), ..Side::default()
+            }], ..Contract::default() };
+            let (v, stats) = compare_with_stats(&literal, &load(bits, order, at)?, &c, RamLimits::default());
+            assert!(matches!(v, Verdict::Equivalent(_)), "{count}/{order}: {v:?}");
+            assert_eq!((stats.whole_reads, stats.affine_reads), (1, 0));
+        }
+    }
+    // A wrapping load remains a fault even under a canonical contract.
+    let c = Contract { canonical_48: true, sides: [Side::default(), Side {
+        image: (&image).into(), ..Side::default()
+    }], ..Contract::default() };
+    let literal = parse("fn @direct() -> bv16 { entry: ret 0:bv16 }")?;
+    let (v, stats) = compare_with_stats(&literal, &load(16, "le", u64::MAX)?, &c, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    assert_eq!(d.replay.right.exit, RamExit::Fault);
+    assert_eq!(stats.whole_reads, 0);
+    // A mixed domain still has a nonfaulting arm. Do not saturate the end
+    // and mistake it for proof that every full read is in the image.
+    let mixed = parse("fn @mixed(%p:bv64) -> bv16 { entry:
+        %at:bv64 = or %p, 0xfffffffffffffffe:bv64
+        %v:bv16 = read_mem[bv16, le, align=1] %at
+        ret %v
+    }")?;
+    let mut both = c;
+    both.sides[0].table = Some(Table { base: u64::MAX - 1, bytes: vec![0, 0] });
+    let (v, stats) = compare_with_stats(&mixed, &mixed, &both, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    assert_eq!(d.replay.inputs[0].low_u64() & 1, 0);
+    assert_eq!(returned(&d.replay.right.exit), 0x9453);
+    assert_eq!(stats.whole_reads, 0);
+    Ok(())
+}
+
+#[test]
+fn immutable_boundaries_do_not_hide_ram_or_join_adjacent_spans() -> Result<(), String> {
+    let ranges = [(32, &[1u8][..]), (33, &[2u8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    let direct = parse("fn @direct() -> bv16 { entry: ret 0x0102:bv16 }")?;
+    let lookup = parse("fn @load() -> bv16 { entry:
+        %v:bv16 = read_mem[bv16, be, align=1] 32:bv64
+        ret %v
+    }")?;
+    let mut c = Contract { sides: [Side::default(), Side {
+        image: (&image).into(), ..Side::default()
+    }], ..Contract::default() };
+    let (v, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+    assert_eq!(stats.whole_reads, 0);
+    c.sides[1] = Side { table: Some(Table { base: 32, bytes: vec![1] }), ..Side::default() };
+    let (v, stats) = compare_with_stats(&direct, &lookup, &c, RamLimits::default());
+    let Verdict::Divergent(d) = v else { panic!("{v:?}") };
+    let actual = returned(&d.replay.right.exit);
+    assert_eq!(actual >> 8, 1);
+    assert_ne!(actual & 255, 2);
+    assert_eq!(stats.whole_reads, 0);
+    let mut bytes = vec![0; 9];
+    bytes[0] = 1;
+    c.sides[1].table = Some(Table { base: 32, bytes });
+    let wide = parse("fn @wide() -> bv72 { entry:
+        %w:bv72 = read_mem[bv72, le, align=1] 32:bv64
+        ret %w
+    }")?;
+    let literal = parse("fn @direct() -> bv72 { entry: ret 1:bv72 }")?;
+    let (v, stats) = compare_with_stats(&literal, &wide, &c, RamLimits::default());
+    assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+    assert_eq!(stats.whole_reads, 0);
     Ok(())
 }
 

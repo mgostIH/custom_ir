@@ -31,7 +31,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, is_set};
-use crate::compare::{Fault, ReadTables, RomPool, SEGMENT_WORK, Side};
+use crate::compare::{Fault, RomPool, SegmentWork, Side};
 
 pub(crate) mod relational;
 
@@ -779,14 +779,26 @@ impl<'a> Engine<'a> {
         }
         let count = u64::from(access.width.bits() / 8);
         let s = &mut self.s;
-        let aligned = s.aligned(address, u64::from(access.align));
-        let wide = s.zext(address, 1);
-        let last = s.bv_u64(count - 1, 65);
-        let end = s.bvadd(wide, last);
-        let carry = s.extract(end, 64, 64);
-        let wraps = is_set(s, carry);
+        // Check the last legal *start* at address width. Widening the add
+        // to 65 bits loses the numeric domain, introducing a spurious fault
+        // arm around even a proved bounded, aligned table lookup.
+        let domain = s.domain(address).copied();
+        let align = u64::from(access.align);
+        let aligned = if domain.is_some_and(|d| d.zeros & (align - 1) == align - 1) {
+            s.tt()
+        } else {
+            s.aligned(address, align)
+        };
+        let limit = u64::MAX - (count - 1);
+        let wraps = if count == 1 || domain.is_some_and(|d| d.hi <= limit) {
+            s.ff()
+        } else {
+            let last_start = s.bv_u64(limit, 64);
+            s.bvult(last_start, address)
+        };
         if self.canonical_48 {
-            let last = s.extract(end, 63, 0);
+            let offset = s.bv_u64(count - 1, 64);
+            let last = s.bvadd(address, offset);
             let valid = canonical_interval(s, address, last);
             // Wrapping is an observable fault, not an excluded input.
             let valid = s.or2(wraps, valid);
@@ -854,8 +866,7 @@ impl<'a> Engine<'a> {
         };
         let depths = Depths::new(s, 1);
         paths.push(s, Cursor { state: start, block: first, depths, epoch: 0, cuts_remaining: stride, entering });
-        let mut roms = ReadTables::default();
-        let mut work = 0usize;
+        let mut work = SegmentWork::default();
         let root = f;
         'path: while let Some(Cursor { mut state, block, mut depths, epoch, mut cuts_remaining, entering }) = paths.pop(&mut self.s) {
             let f = state.frame.as_ref().map_or(root,|frame|plan.expect("bound callee").function(&frame.call));
@@ -876,9 +887,8 @@ impl<'a> Engine<'a> {
             }
             let body = &f.blocks[block];
             if comparison.is_some() {
-                work = work.saturating_add(body.insts.len() + state.events.len() + state.values.len() + state.registers.len());
                 if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
-                if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
+                work.charge(body.insts.len() + state.events.len() + state.values.len() + state.registers.len())?;
             }
             for inst in &body.insts {
                 let s = &mut self.s;
@@ -906,8 +916,7 @@ impl<'a> Engine<'a> {
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let count = usize::from(access.width.bits() / 8);
                         if write && let Some(side) = overlay {
-                            work = work.saturating_add(side.span_count());
-                            if work > SEGMENT_WORK { return Err("table work budget exhausted".into()); }
+                            work.charge(side.span_count())?;
                             let overlap = side.overlap(&mut self.s, address, count);
                             fault = self.s.or2(fault, overlap);
                         }
@@ -944,10 +953,8 @@ impl<'a> Engine<'a> {
                             }
                         } else {
                             if comparison.is_some() {
-                                // Every read lowers one byte at a time, even at a constant
-                                // address or inside a proved image-free stack window.
-                                work = work.saturating_add(count + overlay.map_or(0, Side::span_count));
-                                if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
+                                // Charge before generalization or whole-word lowering.
+                                work.charge(count + overlay.map_or(0, Side::span_count))?;
                             }
                             let overlay = if let (Some(outside), Some(side)) = (self.outside_image, overlay) {
                                 if self.canonical_48 {
@@ -962,21 +969,7 @@ impl<'a> Engine<'a> {
                             } else {
                                 overlay
                             };
-                            if let Some(side) = overlay {
-                                side.prepare_read(s, address, count, &mut self.roms, &mut roms, &mut work)?;
-                            }
-                            let mut value: Option<Term> = None;
-                            for i in (0..count).rev() {
-                                let k = match access.endian { Endian::Little => i, Endian::Big => count - 1 - i } as u64;
-                                let offset = s.bv_u64(k, 64);
-                                let at = s.bvadd(address, offset);
-                                let byte = match overlay {
-                                    Some(side) => side.load(s, at, state.memory, &roms),
-                                    None => s.select(state.memory, at),
-                                };
-                                value = Some(match value { None => byte, Some(high) => s.concat(high, byte) });
-                            }
-                            let value = value.ok_or("empty memory access")?;
+                            let value = work.read(s, address, state.memory, *access, overlay, &mut self.roms)?;
                             state.values.insert(inst.results[0].id, value);
                         }
                     }
@@ -1126,16 +1119,13 @@ impl<'a> Engine<'a> {
                         let next = s.bvadd(entry,eight);
                         let adjusted = s.eq(state.registers[&sp],next);
                         let covered = self.sp_reg == Some(sp) && self.window.is_some();
-                        if !covered { side.prepare_read(s,entry,8,&mut self.roms,&mut roms,&mut work)?; }
-                        let mut valid = s.and2(room,adjusted);
-                        for i in 0..8 {
-                            let delta = s.bv_u64(i,64);
-                            let at = s.bvadd(entry,delta);
-                            let byte = if covered { s.select(self.memory,at) } else { side.load(s,at,self.memory,&roms) };
-                            let actual = s.extract(target,8*i as u32+7,8*i as u32);
-                            let same = s.eq(byte,actual);
-                            valid = s.and2(valid,same);
-                        }
+                        let overlay = (!covered).then_some(side);
+                        work.charge(8 + overlay.map_or(0, Side::span_count))?;
+                        let access = Access { width: Width::B64, endian: Endian::Little, align: 1 };
+                        let original = work.read(s, entry, self.memory, access, overlay, &mut self.roms)?;
+                        let same = s.eq(original, target);
+                        let valid = s.and2(room, adjusted);
+                        let valid = s.and2(valid, same);
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path,invalid);
                         if !is_false(s,bad) { self.unreachable_or(bad,"open machine transfer: original return token or SP not recovered")?; }

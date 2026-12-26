@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::compare::{Contract, Divergence, Observe, Proof, Verdict, first_difference};
+use crate::compare::{CompareStats, Contract, Divergence, Observe, Proof, SEGMENT_WORK, Verdict, first_difference};
 
 mod align;
 mod predicates;
@@ -68,10 +68,11 @@ struct EnginePlan<'a> {
     contract: &'a Contract<'a>,
     bank: BTreeMap<RegId, Width>,
     config: Config,
+    stats: &'a mut CompareStats,
 }
 
 impl<'a> EnginePlan<'a> {
-    fn new(fs: [&'a Function; 2], c: &'a Contract<'a>) -> Result<Self, String> {
+    fn new(fs: [&'a Function; 2], c: &'a Contract<'a>, stats: &'a mut CompareStats) -> Result<Self, String> {
         let mut bank = register_widths(fs)?;
         plan_registers(fs, c.calls, c.sides.each_ref().map(|side| receipt::RamHost::Comparison(c, side)), &mut bank)?;
         for (&id, &width) in &c.entry_widths {
@@ -87,13 +88,13 @@ impl<'a> EnginePlan<'a> {
         {
             return Err("contract: expected a declared SP, power-of-two alignment, and residue < alignment".into());
         }
-        Ok(Self { fs, contract: c, bank, config: Config::default() })
+        Ok(Self { fs, contract: c, bank, config: Config::default(), stats })
     }
 
     /// Only term declarations precede accounting. Private-stack admission
     /// already runs a SAT query and can exhaust a retry before `run` starts.
     fn with_engine<T, E: From<String>>(
-        &self, remaining: &mut RamLimits, tick_cap: Option<u64>,
+        &mut self, remaining: &mut RamLimits, tick_cap: Option<u64>,
         run: impl FnOnce(&mut Engine<'a>, RamLimits) -> Result<T, E>,
     ) -> Result<T, E> {
         let c = self.contract;
@@ -104,7 +105,8 @@ impl<'a> EnginePlan<'a> {
             Solver::with_config(config), self.fs[0], &self.bank, c.private_stack, c.entry_stack_residue,
         )?;
         let result = admit_domain(&mut e, c).map_err(E::from).and_then(|()| run(&mut e, limits));
-        debit_solver(remaining, &e.s);
+        let gates = debit_solver(remaining, &e.s);
+        self.stats.record(&e.roms, gates);
         result
     }
 }
@@ -265,8 +267,10 @@ fn expand(f: &Function, sp: Option<RegId>, limits: RamLimits) -> Result<Option<F
     Ok((!residual.stats.budget_hit && matches!(header(&residual.function), Ok(None))).then_some(residual.function))
 }
 
-pub(crate) fn complete(fs: [&Function; 2], c: &Contract, mut limits: RamLimits, loops: bool) -> Result<Verdict, String> {
-    EnginePlan::new(fs, c)?.with_engine(&mut limits, None, |e, limits| {
+pub(crate) fn complete(
+    fs: [&Function; 2], c: &Contract, mut limits: RamLimits, loops: bool, stats: &mut CompareStats,
+) -> Result<Verdict, String> {
+    EnginePlan::new(fs, c, stats)?.with_engine(&mut limits, None, |e, limits| {
         // Keep the original joint entry bank and replay both original functions,
         // even if specialization removes a register read or a branch.
         let sp = c.private_stack.map(|p| p.sp).filter(|r| e.s.width(e.initial[r]) == 64);
@@ -323,17 +327,18 @@ fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
 
 /// Charge the same units as sat-smt. A wide operation can overshoot a
 /// solver limit, but cannot spend another schedule's reserved allowance.
-fn debit_solver(remaining: &mut RamLimits, s: &Solver) {
+fn debit_solver(remaining: &mut RamLimits, s: &Solver) -> u64 {
     let stats = s.stats();
     let used = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
     remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
     remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
+    stats.gates
 }
 
 /// A failed induction step is not a witness. Try the short completed paths
 /// from entry (zero, one or two scalar iterations) before the full fallback.
 fn short_replay(
-    plan: &EnginePlan<'_>, remaining: &mut RamLimits, cuts: [(usize, usize); 2],
+    plan: &mut EnginePlan<'_>, remaining: &mut RamLimits, cuts: [(usize, usize); 2],
 ) -> Result<Option<Verdict>, String> {
     let (fs, c) = (plan.fs, plan.contract);
     plan.with_engine(remaining, Some(20_000_000), |e, limits| {
@@ -771,7 +776,7 @@ fn induct_aligned<'a>(
 /// A hint, any fresh sampled pass, and a short replay own one allowance.
 /// Return only unspent gates and ticks, even on an early admission failure.
 fn try_schedule(
-    plan: &EnginePlan<'_>, headers: [usize; 2], strides: [usize; 2], pointers: Option<Pair>, remaining: &mut RamLimits,
+    plan: &mut EnginePlan<'_>, headers: [usize; 2], strides: [usize; 2], pointers: Option<Pair>, remaining: &mut RamLimits,
 ) -> Result<Verdict, AlignFailure> {
     let mut allowance = *remaining;
     if pointers.is_some() {
@@ -781,9 +786,10 @@ fn try_schedule(
         allowance.max_gates /= 2;
     }
     let mut budget = allowance;
-    let attempt = |budget: &mut RamLimits, sampled| {
+    let (fs, contract) = (plan.fs, plan.contract);
+    let mut attempt = |budget: &mut RamLimits, sampled| {
         plan.with_engine(budget, None, |e, limits| {
-            let ctx = ScheduleCtx { fs: plan.fs, headers, strides, contract: plan.contract, limits, pointers, sampled };
+            let ctx = ScheduleCtx { fs, headers, strides, contract, limits, pointers, sampled };
             induct_schedule(e, &ctx)
         })
     };
@@ -819,15 +825,16 @@ pub(crate) fn induct_phased(
     headers: [usize; 2],
     c: &Contract,
     limits: RamLimits,
+    stats: &mut CompareStats,
 ) -> Result<Verdict, String> {
-    let plan = EnginePlan::new(fs, c)?;
+    let mut plan = EnginePlan::new(fs, c, stats)?;
     let mut remaining = limits;
     let mut first_err: Option<String> = None;
     let mut extra_errs = Vec::new();
     let hint = Pair::discover(fs, headers).map(|p| (p.schedule(), Some(p)));
     for (strides, pointers) in hint.into_iter().chain([[1, 1], [2, 1], [1, 2]].map(|s| (s, None))) {
         if pointers.is_some() && (remaining.max_ticks < 2 || remaining.max_gates < 2) { continue; }
-        match try_schedule(&plan, headers, strides, pointers, &mut remaining) {
+        match try_schedule(&mut plan, headers, strides, pointers, &mut remaining) {
             Ok(verdict) => return Ok(verdict),
             Err(AlignFailure { reason, scope, retry }) => {
                 if strides == [1, 1] && scope != FailureScope::State && retry != Retry::Phased {
@@ -897,7 +904,8 @@ mod tests {
         let headers = [1, 1];
         let pointers = Pair::discover(fs, headers).ok_or("missing pointer schedule")?;
         let c = Contract::default();
-        let mut plan = EnginePlan::new(fs, &c)?;
+        let mut stats = CompareStats::default();
+        let mut plan = EnginePlan::new(fs, &c, &mut stats)?;
         plan.config.prop_steps = 0;
         plan.config.exhaustive_limit = 0;
         for (terms, gates, expected) in [(256, 20_000, SOLVER_TERM_BUDGET), (20_000, 256, "gate limit")] {
@@ -905,8 +913,8 @@ mod tests {
             let mut limits = RamLimits { max_blocks: 8, max_gates: gates, ..RamLimits::default() };
             // A replay would succeed on this input even under the same cap.
             let mut probe = RamLimits { max_gates: gates / 2, ..limits };
-            assert!(matches!(short_replay(&plan, &mut probe, [(1, 3), (1, 2)])?, Some(Verdict::Divergent(_))));
-            let err = try_schedule(&plan, headers, pointers.schedule(), Some(pointers), &mut limits)
+            assert!(matches!(short_replay(&mut plan, &mut probe, [(1, 3), (1, 2)])?, Some(Verdict::Divergent(_))));
+            let err = try_schedule(&mut plan, headers, pointers.schedule(), Some(pointers), &mut limits)
                 .err().ok_or("exhausted solver must not start a fresh replay")?;
             assert!(err.reason.contains(expected), "expected {expected}: {}", err.reason);
             assert!(limits.max_gates >= gates / 2);
@@ -940,7 +948,8 @@ mod tests {
             sides: [Side { image: (&image).into(), ..Side::default() }, Side::default()],
             ..Contract::default()
         };
-        let mut plan = EnginePlan::new(fs, &c)?;
+        let mut stats = CompareStats::default();
+        let mut plan = EnginePlan::new(fs, &c, &mut stats)?;
         // Force actual lowering, not a zero-gate propagation witness.
         plan.config.prop_steps = 0;
         plan.config.exhaustive_limit = 0;
@@ -960,7 +969,7 @@ mod tests {
         assert!(spare > 0, "stack admitted with {admission} gates, core budget left: {measured:?}");
         let allowance = (limits.max_gates - measured.max_gates) + spare;
         let mut remaining = RamLimits { max_gates: 2 * allowance, ..limits };
-        let err = try_schedule(&plan, headers, strides, Some(pointers), &mut remaining)
+        let err = try_schedule(&mut plan, headers, strides, Some(pointers), &mut remaining)
             .err().ok_or("expected sampled admission failure")?;
         assert!(err.reason.contains("gate limit"), "{}", err.reason);
         assert_eq!(remaining.max_gates, allowance, "only the 1:1 reserve should remain");
@@ -968,7 +977,7 @@ mod tests {
 
         // A short replay also starts from the original stack domain.
         let mut replay = RamLimits { max_gates: spare, ..limits };
-        let err = short_replay(&plan, &mut replay, [(1, 3), (1, 2)])
+        let err = short_replay(&mut plan, &mut replay, [(1, 3), (1, 2)])
             .expect_err("short replay cannot afford stack admission");
         assert!(err.contains("gate limit"), "{err}");
         assert_eq!(replay.max_gates, 0);
