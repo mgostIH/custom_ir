@@ -1497,3 +1497,65 @@ fn parity_peel_survives_decoy_constant_before_real_guard() -> Result<(), String>
     assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
     Ok(())
 }
+
+#[test]
+fn cascading_shift_1to1_loop_falls_back_to_uncoupled_houdini() -> Result<(), String> {
+    use std::fmt::Write;
+    const STAGES: u32 = 20;
+    const TRIGGER: u32 = 99;
+    let build = |tail_val: u32| -> Result<ir_core::ast::Function, String> {
+        let mut src = String::from("fn @cascade(%n:bv32) -> bv32 {\nentry:\n");
+        for k in 0..STAGES {
+            let reg = 10 + k;
+            writeln!(src, "  write_reg[{reg}, bv32] {k}:bv32").expect("fmt");
+        }
+        src.push_str(
+            "  jump header(%n)\n\
+             header(%rem:bv32):\n\
+               %done:bv1 = eq %rem, 0:bv32\n\
+               br_if %done, exit, body\n\
+             body:\n",
+        );
+        // Read all stages before writing so each step shifts strictly one stage down.
+        for k in 0..STAGES {
+            let reg = 10 + k;
+            writeln!(src, "  %cur{k}:bv32 = read_reg[{reg}, bv32]").expect("fmt");
+        }
+        for k in 0..STAGES - 1 {
+            let reg = 10 + k;
+            let next = k + 1;
+            writeln!(src, "  %hit{k}:bv1 = eq %cur{next}, {TRIGGER}:bv32").expect("fmt");
+            writeln!(src, "  %nxt{k}:bv32 = select %hit{k}, {TRIGGER}:bv32, %cur{k}").expect("fmt");
+            writeln!(src, "  write_reg[{reg}, bv32] %nxt{k}").expect("fmt");
+        }
+        let last_reg = 10 + STAGES - 1;
+        writeln!(src, "  write_reg[{last_reg}, bv32] {tail_val}:bv32").expect("fmt");
+        src.push_str(
+            "  %r1:bv32 = sub %rem, 1:bv32\n\
+               jump header(%r1)\n\
+             exit:\n\
+               %out:bv32 = read_reg[10, bv32]\n\
+               ret %out\n}\n",
+        );
+        parse(&src)
+    };
+    let left = build(TRIGGER)?;
+    let right_bad = build(TRIGGER - 1)?;
+    // With max_blocks=8, equivalence cannot be proved by unrolling all 20 stages;
+    // it requires >16 Houdini pruning rounds (one constant predicate dropped per stage).
+    let eq = compare(&left, &left, &Contract::default(), RamLimits { max_blocks: 8, ..RamLimits::default() });
+    // 20 stage register equalities + `%n` (2 Const + 1 Eq) + `%rem` (1 Eq).
+    assert!(
+        matches!(eq, Verdict::Equivalent(Proof::Lockstep { equalities, .. }) if equalities == STAGES as usize + 4),
+        "expected Lockstep with {} equalities, got {eq:?}",
+        STAGES as usize + 4
+    );
+    // Mutating the last stage must propagate through all 20 stages and replay Divergent.
+    let bad = compare(&left, &right_bad, &Contract::default(), RamLimits { max_blocks: 64, ..RamLimits::default() });
+    let Verdict::Divergent(d) = bad else {
+        panic!("expected Divergent on mutated tail stage, got {bad:?}");
+    };
+    assert_eq!(d.first, "return[0]");
+    assert!(d.replay.inputs[0].low_u64() >= u64::from(STAGES), "unexpected witness n={}", d.replay.inputs[0].low_u64());
+    Ok(())
+}

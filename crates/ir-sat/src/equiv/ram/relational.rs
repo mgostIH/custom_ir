@@ -1,7 +1,15 @@
 //! Paired acyclic segments over the RAM executor. Cut states are not terminal
 //! states: a proof covers every path to either an exit or the next paired cut.
+use std::collections::HashSet;
+
 use super::*;
 use crate::compare::{Contract, Divergence, Observe, Proof, Verdict, first_difference};
+
+mod align;
+mod predicates;
+
+use align::{ScheduleCtx, align_entries, hard_induction_error, merge_summary};
+use predicates::{Pred, apply_subst, candidates, find_root, union_cut};
 
 pub(crate) fn header(f: &Function) -> Result<Option<usize>, ()> {
     let ranks = rpo_ranks(f);
@@ -94,8 +102,6 @@ fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> 
         SolveResult::Unknown(reason) => Err(format!("solver inconclusive: {reason}")),
     }
 }
-
-use std::collections::HashSet;
 
 impl<'a> Engine<'a> {
     fn run_one(
@@ -223,215 +229,6 @@ pub(crate) fn complete(fs: [&Function; 2], c: &Contract, limits: RamLimits, loop
     })
 }
 
-fn clone_summary(summary: &Summary) -> Summary {
-    Summary {
-        cut: summary.cut.clone(),
-        covered: summary.covered,
-        clipped: summary.clipped,
-        kind: summary.kind,
-        returns: summary.returns.clone(),
-        context: summary.context,
-        target: summary.target,
-        registers: summary.registers.clone(),
-        memory: summary.memory,
-        events: summary.events.clone(),
-    }
-}
-
-fn merge_summary(s: &mut Terms, dst: &mut Summary, src: Summary) -> Result<(), String> {
-    dst.clipped = s.or2(dst.clipped, src.clipped);
-    if !is_false(s, src.covered) {
-        let path = src.covered;
-        if is_false(s, dst.covered) {
-            dst.kind = src.kind;
-            dst.memory = src.memory;
-            dst.registers = src.registers;
-            dst.returns = src.returns;
-            dst.context = src.context;
-            dst.target = src.target;
-            dst.events = src.events;
-        } else {
-            merge(s, path, &mut dst.kind, src.kind);
-            merge(s, path, &mut dst.memory, src.memory);
-            for (out, value) in dst.registers.iter_mut().zip(src.registers) {
-                merge(s, path, out, value);
-            }
-            if dst.returns.is_empty() {
-                dst.returns = src.returns;
-            } else {
-                for (out, value) in dst.returns.iter_mut().zip(src.returns) {
-                    merge(s, path, out, value);
-                }
-            }
-            merge(s, path, &mut dst.context, src.context);
-            merge(s, path, &mut dst.target, src.target);
-            for (i, (present, event)) in src.events.into_iter().enumerate() {
-                if let Some((out_present, out_event)) = dst.events.get_mut(i) {
-                    *out_present = s.or2(*out_present, present);
-                    out_event.merge(s, present, event);
-                } else {
-                    dst.events.push((present, event));
-                }
-            }
-        }
-        dst.covered = s.or2(dst.covered, path);
-    }
-    if let Some(incoming) = src.cut && !is_false(s, incoming.path) {
-        if let Some(existing) = &mut dst.cut {
-            if is_false(s, existing.path) {
-                *existing = incoming;
-            } else {
-                if !existing.can_join(&incoming) {
-                    return Err("non-lockstep paths to cut".into());
-                }
-                existing.join(s, incoming);
-            }
-        } else {
-            dst.cut = Some(incoming);
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Slot {
-    Register(usize, RegId),
-    Value(usize, ValueId),
-}
-
-impl Slot {
-    fn side(self) -> usize {
-        match self {
-            Self::Register(side, _) | Self::Value(side, _) => side,
-        }
-    }
-
-    fn get(self, states: &[State; 2]) -> Option<Term> {
-        match self {
-            Self::Register(side, id) => states[side].registers.get(&id).copied(),
-            Self::Value(side, id) => states[side].values.get(&id).copied(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Pred {
-    Eq(Slot, Slot),
-    Const(Slot, Term),
-    Parity(Slot, u64),
-    Offset(Slot, Slot, i64),
-    NonZero(Slot),
-    GeTwo(Slot),
-}
-
-fn eval_offset_rhs(s: &mut Terms, base: Term, offset: i64, width: u32) -> Term {
-    if offset > 0 {
-        let delta = s.bv_u64(offset as u64, width);
-        s.bvadd(base, delta)
-    } else {
-        let delta = s.bv_u64((-offset) as u64, width);
-        s.bvsub(base, delta)
-    }
-}
-
-impl Pred {
-    fn holds(self, s: &mut Terms, states: &[State; 2]) -> Option<Term> {
-        Some(match self {
-            Self::Eq(a, b) => {
-                let (ta, tb) = widen(s, a.get(states)?, b.get(states)?);
-                s.eq(ta, tb)
-            }
-            Self::Const(a, seed) => {
-                let (ta, tb) = widen(s, a.get(states)?, seed);
-                s.eq(ta, tb)
-            }
-            Self::Parity(a, p) => {
-                let bit = s.extract(a.get(states)?, 0, 0);
-                let want = s.bv_u64(p, 1);
-                s.eq(bit, want)
-            }
-            Self::Offset(a, b, off) => {
-                let (ta, tb) = (a.get(states)?, b.get(states)?);
-                let w = s.width(ta);
-                if w != s.width(tb) { return None; }
-                let rhs = eval_offset_rhs(s, tb, off, w);
-                s.eq(ta, rhs)
-            }
-            Self::NonZero(a) => {
-                let ta = a.get(states)?;
-                let zero = s.bv_zero(s.width(ta));
-                let eq = s.eq(ta, zero);
-                s.not(eq)
-            }
-            Self::GeTwo(a) => {
-                let ta = a.get(states)?;
-                let two = s.bv_u64(2, s.width(ta));
-                s.bvuge(ta, two)
-            }
-        })
-    }
-
-    fn fails(self, s: &mut Terms, states: &[State; 2]) -> Option<Term> {
-        let h = self.holds(s, states)?;
-        Some(s.not(h))
-    }
-
-    fn coupling_pair(self, s: &Terms, pre: &[State; 2]) -> Option<(Term, Term)> {
-        let (a, b) = match self {
-            Self::Eq(x, y) => (x.get(pre)?, y.get(pre)?),
-            Self::Const(x, seed) => (x.get(pre)?, seed),
-            Self::Parity(..) | Self::Offset(..) | Self::NonZero(..) | Self::GeTwo(..) => return None,
-        };
-        (s.sort(a).is_bv() && s.sort(b).is_bv() && s.width(a) == s.width(b)).then_some((a, b))
-    }
-}
-
-fn find_root(parent: &mut HashMap<Term, Term>, mut x: Term) -> Term {
-    let mut root = x;
-    while let Some(&p) = parent.get(&root) {
-        if p == root { break; }
-        root = p;
-    }
-    while let Some(&p) = parent.get(&x) {
-        if p == root { break; }
-        parent.insert(x, root);
-        x = p;
-    }
-    root
-}
-
-/// Union two terms in the substitution graph. Non-cut terms remain roots and
-/// are never merged with one another so entry constraints remain untouched.
-fn union_cut(parent: &mut HashMap<Term, Term>, cut_terms: &HashSet<Term>, a: Term, b: Term) -> bool {
-    let ra = find_root(parent, a);
-    let rb = find_root(parent, b);
-    if ra == rb { return true; }
-    match (cut_terms.contains(&ra), cut_terms.contains(&rb)) {
-        (false, false) => false,
-        (false, true) => { parent.insert(rb, ra); true }
-        (true, false) => { parent.insert(ra, rb); true }
-        (true, true) => {
-            if ra <= rb { parent.insert(rb, ra); } else { parent.insert(ra, rb); }
-            true
-        }
-    }
-}
-
-fn apply_subst(state: &State, parent: &mut HashMap<Term, Term>) -> State {
-    let registers = state.registers.iter().map(|(&id, &t)| (id, find_root(parent, t))).collect();
-    let values = state.values.iter().map(|(&id, &t)| (id, find_root(parent, t))).collect();
-    State {
-        path: state.path,
-        frame: state.frame.clone(),
-        draws: state.draws,
-        values,
-        registers,
-        memory: state.memory,
-        events: state.events.clone(),
-        sp_branched: state.sp_branched,
-    }
-}
-
 fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
     let mut new = |name: String, term| {
         let width = s.width(term);
@@ -444,311 +241,12 @@ fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
     State { path: s.tt(), registers, values, memory, sp_branched: false, events: Vec::new(), frame: None, draws: 0 }
 }
 
-fn collect_slots(states: &[State; 2]) -> Vec<(Slot, Term)> {
-    let mut out = Vec::new();
-    for (side, state) in states.iter().enumerate() {
-        for (&id, &t) in &state.registers {
-            out.push((Slot::Register(side, id), t));
-        }
-        let mut keys: Vec<_> = state.values.keys().copied().collect();
-        keys.sort_unstable();
-        for id in keys {
-            out.push((Slot::Value(side, id), state.values[&id]));
-        }
-    }
-    out
-}
-
-fn candidates(s: &Terms, seeds: [&State; 2], extended: Option<&Model>) -> Vec<Pred> {
-    let seed_states = [seeds[0].clone(), seeds[1].clone()];
-    let slots = collect_slots(&seed_states);
-    let mut groups = HashMap::<Term, Vec<Slot>>::new();
-    let mut seen = HashSet::<Pred>::new();
-    let mut out = Vec::new();
-    let mut push = |p: Pred| {
-        if seen.insert(p) { out.push(p); }
-    };
-    // Exact entry-term equality groups (loop constants and cross-side cells).
-    for &(slot, base) in &slots {
-        let group = groups.entry(base).or_default();
-        for &x in group.iter().take(16) {
-            push(Pred::Eq(x, slot));
-        }
-        push(Pred::Const(slot, base));
-        group.push(slot);
-    }
-    let Some(sample) = extended else { return out; };
-    // Concrete entry-sample pruning only drops obviously false candidates;
-    // base-case Houdini still proves every retained predicate on all inputs.
-    let mut scalar = [Vec::new(), Vec::new()];
-    for &(slot, term) in &slots {
-        if !s.sort(term).is_bv() { continue; }
-        let width = s.width(term);
-        if width == 0 || width > 64 || scalar[slot.side()].len() >= 24 { continue; }
-        let Some(val) = sample.eval_bv(s, term) else { continue; };
-        let v = val.low_u64();
-        if width >= 2 {
-            push(Pred::Parity(slot, v & 1));
-            if v >= 2 { push(Pred::GeTwo(slot)); }
-        }
-        if v != 0 { push(Pred::NonZero(slot)); }
-        scalar[slot.side()].push((slot, width, v));
-    }
-    let mut extra_eq = 0usize;
-    let mut extra_off = 0usize;
-    // Propose matching register/value IDs before arbitrary cross-name pairs so
-    // an all-zero sample model cannot starve loop-carried phis out of the cap.
-    for want_same_slot in [true, false] {
-        for &(s0, w0, v0) in &scalar[0] {
-            for &(s1, w1, v1) in &scalar[1] {
-                if w0 != w1 || same_slot(s0, s1) != want_same_slot { continue; }
-                if v0 == v1 {
-                    if !want_same_slot && extra_eq >= 32 { continue; }
-                    if seen.insert(Pred::Eq(s0, s1)) {
-                        out.push(Pred::Eq(s0, s1));
-                        if !want_same_slot { extra_eq += 1; }
-                    }
-                } else if w0 >= 2 && extra_off < 32 {
-                    let mask = if w0 == 64 { u64::MAX } else { (1u64 << w0) - 1 };
-                    let d = v0.wrapping_sub(v1) & mask;
-                    let neg = d.wrapping_neg() & mask;
-                    let off = if (1..=4).contains(&d) {
-                        Some(d as i64)
-                    } else if (1..=4).contains(&neg) {
-                        Some(-(neg as i64))
-                    } else {
-                        None
-                    };
-                    if let Some(off) = off && seen.insert(Pred::Offset(s0, s1, off)) {
-                        out.push(Pred::Offset(s0, s1, off));
-                        extra_off += 1;
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn parity_terms(s: &Terms, state: &State) -> Vec<(Slot, Term, u32)> {
-    let mut out = Vec::new();
-    for (&id, &t) in &state.registers {
-        if s.sort(t).is_bv() && (2..=64).contains(&s.width(t)) {
-            out.push((Slot::Register(0, id), t, s.width(t)));
-        }
-        if out.len() >= 16 { return out; }
-    }
-    let mut keys: Vec<_> = state.values.keys().copied().collect();
-    keys.sort_unstable();
-    for id in keys {
-        let t = state.values[&id];
-        if s.sort(t).is_bv() && (2..=64).contains(&s.width(t)) {
-            out.push((Slot::Value(0, id), t, s.width(t)));
-        }
-        if out.len() >= 16 { break; }
-    }
-    out
-}
-
-fn same_slot(a: Slot, b: Slot) -> bool {
-    match (a, b) {
-        (Slot::Register(_, x), Slot::Register(_, y)) => x == y,
-        (Slot::Value(_, x), Slot::Value(_, y)) => x == y,
-        _ => false,
-    }
-}
-
-fn parity_mismatch(s: &mut Terms, term: Term, parity: u64) -> Term {
-    let bit = s.extract(term, 0, 0);
-    let want = s.bv_u64(parity, 1);
-    let eq = s.eq(bit, want);
-    s.not(eq)
-}
-
-fn parity_match(s: &mut Terms, term: Term, parity: u64) -> Term {
-    let bit = s.extract(term, 0, 0);
-    let want = s.bv_u64(parity, 1);
-    s.eq(bit, want)
-}
-
-fn parity_peel_guards(
-    e: &mut Engine<'_>,
-    pre_align_domain: Term,
-    two_cut: &State,
-    one_cut: &State,
-) -> Result<Vec<Term>, String> {
-    let one_vars = parity_terms(&e.s, one_cut);
-    let two_vars = parity_terms(&e.s, two_cut);
-    let mut seen = HashSet::<(Term, u64)>::new();
-    let mut guards = Vec::new();
-    for (one_slot, one_term, one_w) in one_vars {
-        for parity in [0u64, 1u64] {
-            let bad_p = parity_mismatch(&mut e.s, one_term, parity);
-            if solve(&mut e.s, &[pre_align_domain, one_cut.path, bad_p])?.is_some() {
-                continue;
-            }
-            // Match variables on the 2-step side that agree with `one_term`
-            // whenever they already have the target parity (preferring same ID).
-            let mut matched: Vec<_> = two_vars.iter().copied().filter(|&(_, _, w)| w == one_w).collect();
-            matched.sort_by_key(|&(slot, _, _)| !same_slot(slot, one_slot));
-            for (_, two_term, _) in matched {
-                if seen.contains(&(two_term, parity)) { continue; }
-                let two_bad = parity_mismatch(&mut e.s, two_term, parity);
-                if solve(&mut e.s, &[pre_align_domain, two_cut.path, two_bad])?.is_none() {
-                    continue;
-                }
-                let two_ok = parity_match(&mut e.s, two_term, parity);
-                let diff = unequal(&mut e.s, two_term, one_term);
-                if solve(&mut e.s, &[pre_align_domain, two_cut.path, one_cut.path, two_ok, diff])?.is_none() {
-                    seen.insert((two_term, parity));
-                    guards.push(two_bad);
-                    if guards.len() >= 4 { return Ok(guards); }
-                }
-            }
-        }
-    }
-    Ok(guards)
-}
-
-struct ScheduleCtx<'a> {
-    fs: [&'a Function; 2],
-    headers: [usize; 2],
-    strides: [usize; 2],
-    contract: &'a Contract<'a>,
-    limits: RamLimits,
-}
-
 struct StepCache {
     domain: Term,
     bad: Term,
     again: Term,
     pre: [State; 2],
     post: Option<[State; 2]>,
-}
-
-fn try_align_entry<'a>(
-    e: &mut Engine<'a>,
-    ctx: &ScheduleCtx<'a>,
-    entry: &[Summary; 2],
-    pre_align_domain: Term,
-    two: usize,
-    advance_exit: bool,
-    peel_cond: Option<Term>,
-) -> Result<Option<[Summary; 2]>, String> {
-    e.domain = pre_align_domain;
-    let one = 1 - two;
-    let mut aligned_two = clone_summary(&entry[two]);
-    aligned_two.cut = None;
-    if let Some(base_cut) = &entry[two].cut {
-        let exit_guard = if advance_exit { entry[one].covered } else { e.s.ff() };
-        let not_exit = e.s.not(exit_guard);
-        let peel_guard = peel_cond.unwrap_or_else(|| e.s.ff());
-        let not_peel = e.s.not(peel_guard);
-        let stay_path = e.s.and(&[base_cut.path, not_exit, not_peel]);
-        if !is_false(&e.s, stay_path) {
-            let mut stay = base_cut.clone();
-            stay.path = stay_path;
-            aligned_two.cut = Some(stay);
-        }
-        if advance_exit {
-            let adv_path = e.s.and2(base_cut.path, exit_guard);
-            if !is_false(&e.s, adv_path) && solve(&mut e.s, &[e.domain, adv_path])?.is_some() {
-                let mut adv = base_cut.clone();
-                adv.path = adv_path;
-                let stepped = e.run_one(ctx.fs[two], ctx.contract, ctx.limits, Some((ctx.headers[two], 2)), Some(adv), two)?;
-                merge_summary(&mut e.s, &mut aligned_two, stepped)?;
-            }
-        }
-        if peel_cond.is_some() {
-            let peel_path = e.s.and(&[base_cut.path, not_exit, peel_guard]);
-            if !is_false(&e.s, peel_path) && solve(&mut e.s, &[e.domain, peel_path])?.is_some() {
-                let mut peel = base_cut.clone();
-                peel.path = peel_path;
-                let stepped = e.run_one(ctx.fs[two], ctx.contract, ctx.limits, Some((ctx.headers[two], 1)), Some(peel), two)?;
-                merge_summary(&mut e.s, &mut aligned_two, stepped)?;
-            }
-        }
-    }
-    let aligned = if two == 0 {
-        [aligned_two, clone_summary(&entry[1])]
-    } else {
-        [clone_summary(&entry[0]), aligned_two]
-    };
-    let bad = e.violation(&aligned, ctx.contract);
-    if solve(&mut e.s, &[e.domain, bad])?.is_none() {
-        Ok(Some(aligned))
-    } else {
-        Ok(None)
-    }
-}
-
-fn align_entries<'a>(
-    e: &mut Engine<'a>,
-    ctx: &ScheduleCtx<'a>,
-    entry: [Summary; 2],
-) -> Result<Vec<(Term, [Summary; 2])>, String> {
-    e.require_domain(&[])?;
-    let pre_align_domain = e.domain;
-    let bad = e.violation(&entry, ctx.contract);
-    let direct_ok = solve(&mut e.s, &[pre_align_domain, bad])?.is_none();
-    if ctx.strides == [1, 1] {
-        return if direct_ok {
-            Ok(vec![(pre_align_domain, entry)])
-        } else {
-            Err("entry segments did not align".into())
-        };
-    }
-    let two = if ctx.strides[0] == 2 { 0 } else { 1 };
-    let one = 1 - two;
-    let has_one_exit = !is_false(&e.s, entry[one].covered);
-    let mut out = Vec::new();
-    let mut last_align_err = None;
-    if !direct_ok && entry[two].cut.is_some() && has_one_exit {
-        match try_align_entry(e, ctx, &entry, pre_align_domain, two, true, None) {
-            Ok(Some(aligned)) => out.push((e.domain, aligned)),
-            Ok(None) => {}
-            Err(why) if hard_induction_error(&why) => return Err(why),
-            Err(why) => last_align_err = Some(why),
-        }
-    }
-    if let (Some(two_cut), Some(one_cut)) = (&entry[two].cut, &entry[one].cut) {
-        let guards = parity_peel_guards(e, pre_align_domain, two_cut, one_cut)?;
-        for guard in guards {
-            match try_align_entry(e, ctx, &entry, pre_align_domain, two, has_one_exit, Some(guard)) {
-                Ok(Some(aligned)) => out.push((e.domain, aligned)),
-                Ok(None) => {}
-                Err(why) if hard_induction_error(&why) => return Err(why),
-                Err(why) => last_align_err = Some(why),
-            }
-        }
-    }
-    if direct_ok {
-        // Prefer any parity-peeled alignment first so prologue-peeled loops
-        // do not waste step budget on the unaligned direct cut.
-        out.push((pre_align_domain, entry));
-    }
-    if out.is_empty() {
-        return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));
-    }
-    Ok(out)
-}
-
-fn hard_induction_error(reason: &str) -> bool {
-    reason.contains("retained ROM")
-        || reason.contains("byte-store term budget")
-        || reason.contains("solver term budget")
-        || reason.contains("segment work budget")
-        || reason.contains("table work budget")
-        || reason.contains("term or host snapshot budget")
-        || reason.contains("stack disjointness")
-        || reason.contains("gate limit")
-        || reason.contains("tick limit")
-        || reason.contains("term limit")
-        || reason.contains("refinement limit")
-        || reason.contains("internal error")
-        || reason.contains("empty paired step domain")
-        || reason.contains("empty stack domain")
-        || reason.contains("no joint canonical execution")
 }
 
 fn induct_schedule(
@@ -881,37 +379,61 @@ fn induct_aligned<'a>(
     let step_cuts = [(headers[0], strides[0]), (headers[1], strides[1])];
     let mut prev_subst: Option<Vec<(Term, Term)>> = None;
     let mut pair_runs = 0usize;
+    let mut uncoupled = false;
+    let mut uncoupled_iters = 0usize;
     let mut cached: Option<StepCache> = None;
     // Houdini with sound equality coupling: surviving same-width `Eq`/`Const`
     // predicates share one canonical `Term` across both sides so GF(2)-linear
     // recurrences cancel directly, while every equality stays in `fails` and
     // broken equalities are dropped and uncoupled on the next iteration.
+    // For 1:1 schedules, once 16 coupled rebuilds are exhausted, fall back to
+    // one uncoupled step run with up to 32 Houdini rounds (pre-81B semantics).
     for _ in 0..64 {
         let mut parent = HashMap::<Term, Term>::new();
         let mut residual = Vec::<Pred>::new();
-        for &pred in &facts {
-            if let Some((ta, tb)) = pred.coupling_pair(&e.s, &pre) {
-                if !union_cut(&mut parent, &cut_terms, ta, tb) {
+        let mut subst = Vec::<(Term, Term)>::new();
+        if uncoupled {
+            residual.clone_from(&facts);
+        } else {
+            for &pred in &facts {
+                if let Some((ta, tb)) = pred.coupling_pair(&e.s, &pre) {
+                    if !union_cut(&mut parent, &cut_terms, ta, tb) {
+                        residual.push(pred);
+                    }
+                } else {
                     residual.push(pred);
                 }
-            } else {
-                residual.push(pred);
             }
+            subst = cut_terms.iter().copied()
+                .filter_map(|t| {
+                    let r = find_root(&mut parent, t);
+                    (r != t).then_some((t, r))
+                })
+                .collect();
+            subst.sort_unstable();
         }
-        let mut subst: Vec<(Term, Term)> = cut_terms.iter().copied()
-            .filter_map(|t| {
-                let r = find_root(&mut parent, t);
-                (r != t).then_some((t, r))
-            })
-            .collect();
-        subst.sort_unstable();
-        if prev_subst.as_ref() != Some(&subst) {
-            pair_runs += 1;
-            if pair_runs > 16 {
+        if !uncoupled && prev_subst.as_ref() != Some(&subst) && pair_runs >= 16 {
+            if strides == [1, 1] {
+                uncoupled = true;
+                parent.clear();
+                residual.clone_from(&facts);
+                subst.clear();
+            } else {
                 return Err("induction coupling budget exhausted".into());
             }
+        }
+        if uncoupled {
+            uncoupled_iters += 1;
+            if uncoupled_iters > 32 {
+                return Err("induction refinement budget exhausted".into());
+            }
+        }
+        if prev_subst.as_ref() != Some(&subst) {
+            if !uncoupled {
+                pair_runs += 1;
+            }
             let pre_coupled = [apply_subst(&pre[0], &mut parent), apply_subst(&pre[1], &mut parent)];
-            // Reset domain and cut responses before each coupled step so earlier
+            // Reset domain and cut responses before each step build so earlier
             // dropped equalities cannot constrain a wider later step domain.
             e.domain = base_domain;
             e.responses.reset_cut();
