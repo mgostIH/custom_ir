@@ -248,10 +248,30 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         });
     }
     let sym_ram = parse_sym_ram(&req.sym_ram)?;
-    let mem_regions = parse_mem_regions(&req.mem)?;
-    // Only `--sym-ram` goes into `Config.ram`. Fixed `--mem` bytes stay concrete in `StandaloneHost`
-    // unless contained within a `--sym-ram` range (acting as initializers, matching guest mode);
-    // partial overlaps are rejected.
+    let mut mem_regions = parse_mem_regions(&req.mem)?;
+    // Reject overlapping supplied `--mem` regions instead of letting order silently overwrite.
+    let mut mem_spans: Vec<(u64, u64)> = mem_regions
+        .iter()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(start, bytes)| {
+            let end = start
+                .checked_add((bytes.len() - 1) as u64)
+                .ok_or("--mem range overflows address space")?;
+            Ok((*start, end))
+        })
+        .collect::<Result<_, String>>()?;
+    mem_spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in mem_spans.windows(2) {
+        if pair[0].1 >= pair[1].0 {
+            return Err(format!(
+                "overlapping --mem regions {:#x}..={:#x} and {:#x}..={:#x}",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            ));
+        }
+    }
+    // Declare both `--sym-ram` and fixed `--mem` in `Config.ram` so multi-byte loads spanning
+    // adjacent symbolic and concrete bytes pass RAM bounds, while `Config.symbolic_ram` keeps
+    // fixed `--mem` bytes concrete and immutable as inputs.
     let mut ram_ranges = Vec::new();
     let mut memory = BTreeMap::new();
     let mut fixed_mem = Vec::new();
@@ -266,7 +286,7 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         }
     }
     let mut all_ranges = ram_ranges.clone();
-    for (start, bytes) in mem_regions {
+    for (start, bytes) in mem_regions.drain(..) {
         if bytes.is_empty() {
             continue;
         }
@@ -308,7 +328,8 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
     let config = Config {
         parameters: params,
         registers,
-        ram: ram_ranges.clone(),
+        ram: all_ranges,
+        symbolic_ram: Some(ram_ranges),
         record_traps: true,
         ..Config::default()
     };
@@ -460,6 +481,7 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
         true,
     )?;
     let program = lift_program(image, &guest, entry, req.inline_depth)?;
+    program.check_writable_code_overlap(&layout)?;
     let config = Config {
         registers: layout.sym_regs.clone(),
         ram: layout.ram_ranges.clone(),
@@ -519,7 +541,11 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
             let pc = program
                 .pc_of_site(trap.function, trap.site)
                 .ok_or("cannot map trap site back to guest PC for --emit-seed")?;
-            format!("{:#x}", pc.pc)
+            if pc.context.0 != 0 {
+                format!("{:#x}/ctx{}", pc.pc, pc.context.0)
+            } else {
+                format!("{:#x}", pc.pc)
+            }
         } else {
             target_label
                 .clone()
@@ -654,8 +680,14 @@ fn render_json(
     if exploration.fp_non_trapping_pins > 0 {
         incomplete_reasons.push("fp_non_trapping_assumed");
     }
+    if exploration.fp_trap_exit_pruned > 0 {
+        incomplete_reasons.push("fp_trap_exit_pruned");
+    }
     if exploration.rom_table_restricted > 0 {
         incomplete_reasons.push("rom_table_restricted");
+    }
+    if exploration.rom_address_class_restricted > 0 {
+        incomplete_reasons.push("rom_address_class_restricted");
     }
     if exploration.unimplemented_traps > 0 {
         incomplete_reasons.push("unimplemented_instruction_hit");
@@ -687,7 +719,9 @@ fn render_json(
         "indirect_complete": exploration.indirect_complete,
         "incomplete_reasons": incomplete_reasons,
         "coverage_pruned": exploration.coverage_pruned,
+        "fp_trap_exit_pruned": exploration.fp_trap_exit_pruned,
         "rom_table_restricted": exploration.rom_table_restricted,
+        "rom_address_class_restricted": exploration.rom_address_class_restricted,
         "unimplemented_traps": exploration.unimplemented_traps,
         "undefined_flags_reads": undefined_flags_reads,
         "concretizations": exploration.concretizations,

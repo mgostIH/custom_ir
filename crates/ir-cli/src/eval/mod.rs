@@ -392,6 +392,7 @@ use guest::interwork_return;
 use render::record_overlay;
 use render::{bits_text, buffers, contracts, declared_verdict, memory, record_overlay_ops, registrations};
 use resolver::Resolver;
+pub(crate) use seed::validate_seed_json;
 use seed::replay_seed;
 use single::{RunOptions, number, single_run};
 use snapshot::{check_boot_code, check_captured_code, check_image_code, prepare_capture};

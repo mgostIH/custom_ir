@@ -679,10 +679,51 @@ impl LiftedProgram {
                 ));
             }
             1 => matches.pop().expect("one match"),
-            _ => TargetGoal::Any(matches),
+            2.. => TargetGoal::Any(matches),
         };
         let label = format_target_pc(target_addr, sel.context.is_some());
         Ok((goal, label))
+    }
+
+    pub(super) fn check_writable_code_overlap(&self, layout: &GuestLayout) -> Result<(), String> {
+        let writable: Vec<(u64, u64)> = layout
+            .writable_base
+            .iter()
+            .filter_map(|r| Some((r.start, r.end_inclusive()?)))
+            .collect();
+        let norm = |pc: u64| {
+            if layout.sign_extended_pointers {
+                pc as i32 as i64 as u64
+            } else {
+                pc
+            }
+        };
+        let check_prov = |prov: &Provenance| -> Result<(), String> {
+            for bundle in prov.values() {
+                for src in bundle.iter() {
+                    if src.bytes.is_empty() {
+                        continue;
+                    }
+                    let start = norm(src.address.pc);
+                    let end = start
+                        .checked_add((src.bytes.len() - 1) as u64)
+                        .ok_or("lifted instruction span overflows address space")?;
+                    for &(ws, we) in &writable {
+                        if start <= we && end >= ws {
+                            return Err(format!(
+                                "writable memory {ws:#x}..={we:#x} overlaps executable code at {start:#x}..={end:#x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        check_prov(&self.root.provenance)?;
+        for prov in self.callee_provenance.values() {
+            check_prov(prov)?;
+        }
+        Ok(())
     }
 
     pub(super) fn pc_of_site(&self, function: Option<Address>, site: Site) -> Option<Address> {
@@ -803,5 +844,31 @@ mod tests {
         assert_eq!(program.call_returns.len(), 1, "{:?}", program.call_returns);
         let &resume = program.call_returns.values().next().expect("resume");
         assert_eq!(resume.pc, 0x401005, "call must resume at nop (0x401005), not mov");
+
+        let layout = GuestLayout {
+            initial_regs: BTreeMap::new(),
+            immutable: Arc::new(Vec::new()),
+            writable_base: vec![MemRegion {
+                start: 0x401004,
+                bytes: vec![0; 4],
+                writable: true,
+            }],
+            ram_ranges: Vec::new(),
+            sym_ram_addrs: Vec::new(),
+            seed_memory: BTreeMap::new(),
+            sign_extended_pointers: false,
+            link_reg: None,
+            pc_reg: None,
+            assume_default_mxcsr: false,
+            record_traps: false,
+            x86_undefined_flags: false,
+            undefined_flags_reads: Arc::new(AtomicU64::new(0)),
+            sym_regs: BTreeSet::new(),
+            sym_reg_widths: BTreeMap::new(),
+        };
+        let err = program
+            .check_writable_code_overlap(&layout)
+            .expect_err("expected writable code overlap rejection");
+        assert!(err.contains("overlaps executable code"), "unexpected error: {err}");
     }
 }

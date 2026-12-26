@@ -15,6 +15,7 @@ use super::{
 use crate::word;
 
 const TICKS_PER_GATE: u64 = 4;
+const DEFAULT_EXHAUSTIVE_LIMIT: u128 = 65_536;
 
 /// Deterministic solver accounting across one or more `alternatives()` calls.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -240,9 +241,10 @@ fn run_query(
     }
     stats.queries += 1;
     solver.set_tick_limit(Some(remaining));
+    // Cap exhaustive domain evaluation to the remaining tick budget so small-tick
+    // queries cannot scan an entire bv8/bv16 domain before reporting TickLimit.
+    solver.set_exhaustive_limit(u128::from(remaining).min(DEFAULT_EXHAUSTIVE_LIMIT));
     let before = solver_work(solver);
-    // Note: `sat-smt`'s exhaustive small-domain backend completes a full domain
-    // pass before returning, so we enforce `spent > remaining` post-query here.
     let res = solver.check_sat_assuming(assumptions);
     let spent = solver_work(solver).saturating_sub(before);
     if spent > remaining {
@@ -275,16 +277,24 @@ fn run_query(
     }
 }
 
+pub(super) trait AlternativesSink {
+    fn can_admit(&self, goal_function: Option<Address>, goal: Goal) -> bool;
+    fn accept(&mut self, candidate: Candidate) -> bool;
+    fn stop_when_full(&self) -> bool;
+}
+
 pub(super) fn alternatives(
     execution: &Execution,
     analysis: &Analysis,
     covered: &Coverage,
     indirect_limit: usize,
     result: &mut Alternatives,
-) -> Result<(), String> {
+    mut sink: Option<&mut dyn AlternativesSink>,
+) -> Result<bool, String> {
     if analysis.flips.is_empty() && analysis.dispatch.is_none() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut dropped = false;
     let mut solver = analysis.solver.borrow_mut();
     let start_work = solver_work(&solver);
     let start_stats = solver.stats().clone();
@@ -312,15 +322,22 @@ pub(super) fn alternatives(
                 taken: !branch.taken,
                 ..branch
             };
-            if covered.contains_scoped(flip.function, Goal::Branch(opposite)) {
-                if !found.contains(&(flip.function, opposite)) {
-                    // Track flips skipped due to global coverage so reachability queries
-                    // never mistake coverage pruning for an exhaustive path proof.
-                    result.coverage_pruned = result.coverage_pruned.saturating_add(1);
-                }
+            let goal = Goal::Branch(opposite);
+            // Count any flip skipped because the static branch outcome was already
+            // observed globally OR in another iteration/prefix of this same run.
+            if covered.contains_scoped(flip.function, goal)
+                || found.contains(&(flip.function, opposite))
+            {
+                result.coverage_pruned = result.coverage_pruned.saturating_add(1);
                 continue;
             }
-            if found.contains(&(flip.function, opposite)) {
+            if let Some(s) = sink.as_deref()
+                && !s.can_admit(flip.function, goal)
+            {
+                dropped = true;
+                if s.stop_when_full() {
+                    break;
+                }
                 continue;
             }
             assumptions.clear();
@@ -335,12 +352,21 @@ pub(super) fn alternatives(
                         analysis,
                         scope.solver.terms(),
                         &model,
-                        Goal::Branch(opposite),
+                        goal,
                         flip.function,
                         flip.index,
                         flip.sources,
                     )?;
-                    result.branches.push(cand);
+                    if let Some(s) = sink.as_deref_mut() {
+                        if !s.accept(cand) {
+                            dropped = true;
+                            if s.stop_when_full() {
+                                break;
+                            }
+                        }
+                    } else {
+                        result.branches.push(cand);
+                    }
                 }
                 QueryOutcome::Unsat => {}
                 QueryOutcome::Clipped { stop_family: true } => break,
@@ -350,64 +376,98 @@ pub(super) fn alternatives(
     }
 
     if let (Some(indirect), Some(dispatch)) = (execution.indirect, analysis.dispatch) {
-        let scope = FamilyScope::new(&mut solver);
-        for &term in &analysis.path {
-            scope.solver.assert(term);
-        }
-        let mut pre_excluded = covered.indirect_range_for(execution.indirect_function, indirect.site);
-        pre_excluded.push(indirect.address);
-        for excluded in pre_excluded {
-            let clause =
-                dispatch.distinct_from(scope.solver.terms_mut(), indirect.address, excluded);
-            if scope.solver.terms().bool_value(clause) != Some(true) {
-                scope.solver.assert(clause);
+        let mut indirect_emitted = 0usize;
+        let stop_early = sink.as_deref().is_some_and(|s| s.stop_when_full() && dropped);
+        if !stop_early {
+            let scope = FamilyScope::new(&mut solver);
+            for &term in &analysis.path {
+                scope.solver.assert(term);
             }
-        }
-        scope.solver.begin_family();
-        let mut extra_assumptions = Vec::new();
-        loop {
-            match run_query(
-                scope.solver,
-                &extra_assumptions,
-                max_ticks,
-                start_work,
-                &mut stats,
-            )? {
-                QueryOutcome::Sat(model) => {
-                    if result.indirect.len() == indirect_limit {
+            let mut pre_excluded =
+                covered.indirect_range_for(execution.indirect_function, indirect.site);
+            pre_excluded.push(indirect.address);
+            for excluded in pre_excluded {
+                let clause =
+                    dispatch.distinct_from(scope.solver.terms_mut(), indirect.address, excluded);
+                if scope.solver.terms().bool_value(clause) != Some(true) {
+                    scope.solver.assert(clause);
+                }
+            }
+            scope.solver.begin_family();
+            let mut extra_assumptions = Vec::new();
+            loop {
+                match run_query(
+                    scope.solver,
+                    &extra_assumptions,
+                    max_ticks,
+                    start_work,
+                    &mut stats,
+                )? {
+                    QueryOutcome::Sat(model) => {
+                        if indirect_emitted == indirect_limit {
+                            result.indirect_complete = false;
+                            break;
+                        }
+                        let address =
+                            dispatch.decode(scope.solver.terms(), &model, indirect.address);
+                        let goal = Goal::Indirect(Indirect {
+                            address,
+                            ..indirect
+                        });
+                        if let Some(s) = sink.as_deref()
+                            && !s.can_admit(execution.indirect_function, goal)
+                        {
+                            dropped = true;
+                            result.indirect_complete = false;
+                            if s.stop_when_full() {
+                                break;
+                            }
+                            let clause = dispatch.distinct_from(
+                                scope.solver.terms_mut(),
+                                indirect.address,
+                                address,
+                            );
+                            if scope.solver.terms().bool_value(clause) != Some(true) {
+                                extra_assumptions.push(clause);
+                            }
+                            continue;
+                        }
+                        let cand = build_candidate(
+                            execution,
+                            analysis,
+                            scope.solver.terms(),
+                            &model,
+                            goal,
+                            execution.indirect_function,
+                            execution.branches().len(),
+                            analysis.sources.len(),
+                        )?;
+                        indirect_emitted += 1;
+                        if let Some(s) = sink.as_deref_mut() {
+                            if !s.accept(cand) {
+                                dropped = true;
+                                result.indirect_complete = false;
+                                if s.stop_when_full() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            result.indirect.push(cand);
+                        }
+                        let clause = dispatch.distinct_from(
+                            scope.solver.terms_mut(),
+                            indirect.address,
+                            address,
+                        );
+                        if scope.solver.terms().bool_value(clause) != Some(true) {
+                            extra_assumptions.push(clause);
+                        }
+                    }
+                    QueryOutcome::Unsat => break,
+                    QueryOutcome::Clipped { .. } => {
                         result.indirect_complete = false;
                         break;
                     }
-                    let address =
-                        dispatch.decode(scope.solver.terms(), &model, indirect.address);
-                    let goal = Goal::Indirect(Indirect {
-                        address,
-                        ..indirect
-                    });
-                    let cand = build_candidate(
-                        execution,
-                        analysis,
-                        scope.solver.terms(),
-                        &model,
-                        goal,
-                        execution.indirect_function,
-                        execution.branches().len(),
-                        analysis.sources.len(),
-                    )?;
-                    result.indirect.push(cand);
-                    let clause = dispatch.distinct_from(
-                        scope.solver.terms_mut(),
-                        indirect.address,
-                        address,
-                    );
-                    if scope.solver.terms().bool_value(clause) != Some(true) {
-                        extra_assumptions.push(clause);
-                    }
-                }
-                QueryOutcome::Unsat => break,
-                QueryOutcome::Clipped { .. } => {
-                    result.indirect_complete = false;
-                    break;
                 }
             }
         }
@@ -422,25 +482,37 @@ pub(super) fn alternatives(
     stats.conflicts = end_stats.conflicts.saturating_sub(start_stats.conflicts);
     stats.decisions = end_stats.decisions.saturating_sub(start_stats.decisions);
     result.solver_stats = stats;
-    Ok(())
+    Ok(dropped)
 }
 
-pub(super) fn has_pending_flips(
+pub(super) fn pruning_summary(
     execution: &Execution,
     analysis: &Analysis,
     covered: &Coverage,
-) -> bool {
-    if analysis.dispatch.is_some() && execution.indirect.is_some() {
-        return true;
-    }
-    analysis.flips.iter().any(|flip| {
+) -> (bool, u64) {
+    let found: BTreeSet<(Option<Address>, Branch)> = execution
+        .branches()
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (execution.branch_function(i), b))
+        .collect();
+    let mut pending = analysis.dispatch.is_some() && execution.indirect.is_some();
+    let mut pruned = 0u64;
+    for flip in &analysis.flips {
         let branch = execution.branches()[flip.index];
         let opposite = Branch {
             taken: !branch.taken,
             ..branch
         };
-        !covered.contains_scoped(flip.function, Goal::Branch(opposite))
-    })
+        if covered.contains_scoped(flip.function, Goal::Branch(opposite))
+            || found.contains(&(flip.function, opposite))
+        {
+            pruned = pruned.saturating_add(1);
+        } else {
+            pending = true;
+        }
+    }
+    (pending, pruned)
 }
 
 #[allow(clippy::too_many_arguments)]

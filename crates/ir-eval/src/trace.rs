@@ -93,6 +93,10 @@ where
         self.host.observations()
     }
 
+    fn memory_address(&self, operand: &Bits) -> u64 {
+        self.host.memory_address(operand)
+    }
+
     fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
         let outcome = self.host.event(event);
         (self.sink)(event, &outcome)?;
@@ -106,6 +110,7 @@ pub struct Replay<I> {
     records: I,
     index: usize,
     diverged: bool,
+    sign_extend_addresses: bool,
     observations: Option<crate::ObservationState>,
 }
 
@@ -115,8 +120,14 @@ impl<I: Iterator<Item = Record>> Replay<I> {
             records,
             index: 0,
             diverged: false,
+            sign_extend_addresses: false,
             observations: None,
         }
+    }
+
+    pub fn with_sign_extend_addresses(mut self, enabled: bool) -> Self {
+        self.sign_extend_addresses = enabled;
+        self
     }
 
     pub fn with_observations(mut self, observations: crate::ObservationState) -> Self {
@@ -140,6 +151,14 @@ impl<I: Iterator<Item = Record>> Replay<I> {
 impl<I: Iterator<Item = Record>> MachineEnv for Replay<I> {
     fn observations(&mut self) -> Option<&mut crate::ObservationState> {
         self.observations.as_mut()
+    }
+
+    fn memory_address(&self, operand: &Bits) -> u64 {
+        if self.sign_extend_addresses {
+            operand.low_u64() as i32 as i64 as u64
+        } else {
+            operand.low_u64()
+        }
     }
 
     fn event(&mut self, actual: Event<'_>) -> Result<Option<Bits>, String> {

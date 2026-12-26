@@ -32,15 +32,11 @@ struct Seed {
     inline_depth: usize,
 }
 
-pub(super) fn replay_seed(
-    path: &str,
-    image: Options,
-    entry: Option<&Literal>,
-    max_steps: usize,
-) -> Result<Value, String> {
-    bounded("max_steps", max_steps, MAX_STEPS)?;
-    let data = ir_core::io::read_file(path.as_ref(), 16 << 20).map_err(|e| format!("{path}: {e}"))?;
-    let seed: Seed = serde_json::from_slice(&data).map_err(|e| format!("{path}: invalid reach seed: {e}"))?;
+pub(crate) fn validate_seed_json(data: &[u8]) -> Result<(), String> {
+    if data.len() > 16 << 20 {
+        return Err("oversized reach seed; exceeds 16 MiB limit".into());
+    }
+    let seed: Seed = serde_json::from_slice(data).map_err(|e| format!("invalid reach seed: {e}"))?;
     if seed.seed_version != 1
         || seed.provenance != crate::check::SEED_PROVENANCE
         || !seed.replayed
@@ -49,8 +45,21 @@ pub(super) fn replay_seed(
         || seed.memory.len() > 1 << 20
         || seed.inputs.len() > MAX_STEPS
     {
-        return Err(format!("{path}: unsupported or oversized reach seed; use a replayed version 1 witness from check"));
+        return Err("unsupported or oversized reach seed; use a replayed version 1 witness from check".into());
     }
+    Ok(())
+}
+
+pub(super) fn replay_seed(
+    path: &str,
+    image: Options,
+    entry: Option<&Literal>,
+    max_steps: usize,
+) -> Result<Value, String> {
+    bounded("max_steps", max_steps, MAX_STEPS)?;
+    let data = ir_core::io::read_file(path.as_ref(), 16 << 20).map_err(|e| format!("{path}: {e}"))?;
+    validate_seed_json(&data).map_err(|e| format!("{path}: {e}"))?;
+    let seed: Seed = serde_json::from_slice(&data).map_err(|e| format!("{path}: invalid reach seed: {e}"))?;
     let pc = image_bytes::parse_address(&seed.entry).ok_or("invalid seed entry")?;
     let base = image_bytes::parse_address(&seed.image_base).ok_or("invalid seed base")?;
     if image.base().is_some_and(|b| b != base) {

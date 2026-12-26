@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use ir_core::ast::{BlockId, ContextId, Function, Op, Operand, Term, TrapReason};
 use ir_core::provenance::{Address, Site};
 
-use super::{Candidate, Goal, block_of};
+use super::{Goal, block_of};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TargetGoal {
@@ -182,20 +182,21 @@ pub(crate) fn compute_distances(
     distances
 }
 
-pub(crate) fn candidate_distance(
+pub(crate) fn goal_distance(
     root: &Function,
     callees: Option<&BTreeMap<Address, Function>>,
     distances: &DistanceMap,
-    candidate: &Candidate,
+    goal_function: Option<Address>,
+    goal: Goal,
 ) -> usize {
-    let function = match candidate.goal_function {
+    let function = match goal_function {
         None => Some(root),
         Some(addr) => callees.and_then(|map| map.get(&addr)),
     };
     let Some(function) = function else {
         return usize::MAX;
     };
-    match candidate.goal {
+    match goal {
         Goal::Branch(branch) => {
             let block_id = block_of(branch.site);
             let Some(block) = function.blocks.get(block_id.0 as usize) else {
@@ -216,12 +217,12 @@ pub(crate) fn candidate_distance(
                 | Term::TrapExit(_) => block_id,
             };
             distances
-                .get(&(candidate.goal_function, dest))
+                .get(&(goal_function, dest))
                 .copied()
                 .unwrap_or(usize::MAX)
         }
         Goal::Indirect(indirect) => distances
-            .get(&(candidate.goal_function, block_of(indirect.site)))
+            .get(&(goal_function, block_of(indirect.site)))
             .copied()
             .unwrap_or(usize::MAX),
     }

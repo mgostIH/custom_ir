@@ -14,8 +14,6 @@ use crate::image_bytes::Image;
 
 use super::host::{GuestLayout, isa_name};
 
-const MAX_SEED_BYTES: usize = 16 << 20;
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_verify_seed(
     image: &Image,
@@ -124,15 +122,10 @@ pub(super) fn build_and_verify_seed(
         "mxcsr": layout.assume_default_mxcsr,
         "inline_depth": inline_depth,
     });
-    let encoded_len = serde_json::to_vec(&payload)
-        .map_err(|e| e.to_string())?
-        .len()
-        .saturating_add(1);
-    if encoded_len > MAX_SEED_BYTES {
-        return Err(format!(
-            "seed payload ({encoded_len} bytes) exceeds the {MAX_SEED_BYTES}-byte eval --seed limit"
-        ));
-    }
+    let mut encoded = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    encoded.push(b'\n');
+    crate::eval::validate_seed_json(&encoded)
+        .map_err(|e| format!("emitted seed failed eval --seed admission check: {e}"))?;
     Ok(payload)
 }
 

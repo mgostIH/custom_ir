@@ -207,6 +207,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
         ("sym_ram u64::MAX len 2", vec!["--sym-ram", "0xffffffffffffffff:2"], "overflows address space"),
         ("mem u64::MAX len 2", vec!["--mem", "0xffffffffffffffff=aabb"], "overflows address space"),
         ("p+0 rejected", vec!["--reg", "p+0=1"], "invalid standalone register ID"),
+        ("overlapping --mem rejected", vec!["--mem", "0x100=0102", "--mem", "0x101=03"], "overlapping --mem regions"),
     ] {
         let mut args = vec!["concolic", "--ir", ir_s];
         args.extend(extra);
@@ -253,6 +254,43 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     ]);
     assert_eq!(fixed_rep["verdict"], "not_reached", "{fixed_rep}");
     assert_eq!(fixed_rep["runs"], 1, "{fixed_rep}");
+
+    // Adjacent --sym-ram (0x100:1) and fixed --mem (0x101=ab) allow bv16 loads without mutating 0x101.
+    let adj_mem_path = temp_seed_path("adj_mem").with_extension("ir");
+    std::fs::write(
+        &adj_mem_path,
+        "fn @adj_mem() -> bv16 {
+        entry:
+            %w: bv16 = read_mem[bv16, le, align=1] 0x100:bv64
+            %ok: bv1 = eq %w, 0xab42:bv16
+            br_if %ok, hit, miss
+        hit:
+            ret %w
+        miss:
+            ret 0:bv16
+    }\n",
+    )
+    .expect("write adj_mem ir");
+    let adj_mem_s = adj_mem_path.to_str().expect("utf8 path");
+    let adj_rep = run_json(&[
+        "concolic",
+        "--ir",
+        adj_mem_s,
+        "--sym-ram",
+        "0x100:1",
+        "--mem",
+        "0x101=ab",
+        "--reach",
+        "bb1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(adj_rep["verdict"], "reached", "{adj_rep}");
+    assert_eq!(adj_rep["winner"]["inputs"]["memory"]["0x100"], "42", "{adj_rep}");
+    assert!(
+        adj_rep["winner"]["inputs"]["memory"]["0x101"].is_null(),
+        "fixed byte 0x101 must not enter symbolic witness memory: {adj_rep}"
+    );
 
     // Standalone architectural registers (--sym-reg / --reg) preserve declared width (bv32).
     let reg_path = temp_seed_path("standalone_reg").with_extension("ir");
@@ -332,6 +370,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     let _ = std::fs::remove_file(&ir_path);
     let _ = std::fs::remove_file(&mul_path);
     let _ = std::fs::remove_file(&fixed_mem_path);
+    let _ = std::fs::remove_file(&adj_mem_path);
     let _ = std::fs::remove_file(&reg_path);
     let _ = std::fs::remove_file(&prune_path);
 }
@@ -687,11 +726,28 @@ fn live_concolic_medium_and_hard_and_bonus_benchmarks() {
     print_row("bonus::c_sys_easy::tlv_feed_byte", &tlv);
     assert_eq!(tlv["failures_count"], 0, "{tlv}");
     assert_eq!(tlv["undefined_flags_reads"], 0, "{tlv}");
+    assert!(tlv["runs"].as_u64().unwrap_or(0) > 1, "{tlv}");
+    assert!(tlv["branches_covered"].as_u64().unwrap_or(0) > 1, "{tlv}");
+    assert!(
+        tlv["indirect_targets"].as_array().map_or(0, Vec::len) > 1,
+        "{tlv}"
+    );
 
+    // Under `--include-initial-data`, the global state at 0x403008 is concrete 0,
+    // so `step_global_fsm` takes its state-0 jump-table exit to `g_st_idle` (0x4011e0).
     let fsm = run_json(&[
         "concolic", "--elf", csys_s, "--symbol", "step_global_fsm",
         "--sym-reg", "rdi", "--include-initial-data", "--max-runs", "16", "--format", "json",
     ]);
     print_row("bonus::c_sys_easy::step_global_fsm", &fsm);
     assert_eq!(fsm["failures_count"], 0, "{fsm}");
+    assert!(fsm["branches_covered"].as_u64().unwrap_or(0) >= 4, "{fsm}");
+    assert!(
+        fsm["indirect_targets"]
+            .as_array()
+            .expect("fsm indirect_targets")
+            .iter()
+            .any(|t| t["target"] == "0x4011e0"),
+        "{fsm}"
+    );
 }

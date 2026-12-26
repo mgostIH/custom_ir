@@ -48,6 +48,9 @@ pub struct Config {
     pub read_inputs: BTreeSet<u32>,
     /// Ordinary byte-addressed RAM ranges, inclusive. All other memory is opaque.
     pub ram: Vec<RangeInclusive<u64>>,
+    /// Optional subset of `ram` whose unwritten entry bytes are symbolic inputs.
+    /// `None` treats all of `ram` as symbolic (default for backwards compatibility).
+    pub symbolic_ram: Option<Vec<RangeInclusive<u64>>>,
     /// Sign-extend 32-bit addresses to 64 bits (for MIPS/N64 guests), matching the host.
     pub sign_extend_addresses: bool,
     /// Record traps (`Op::Trap`, `Term::TrapExit`, pure traps) as completed `Exit::Trap`
@@ -318,7 +321,9 @@ pub struct Run {
     analysis: Option<Analysis>,
     concretizations: u64,
     fp_non_trapping_pins: u64,
+    fp_trap_exit_pruned: u64,
     rom_table_restricted: u64,
+    rom_address_class_restricted: u64,
     unimplemented_traps: u64,
 }
 
@@ -349,14 +354,23 @@ impl Run {
         let Some(analysis) = self.analysis.as_ref() else {
             return Ok(result);
         };
-        solve::alternatives(&self.execution, analysis, covered, indirect_limit, &mut result)?;
+        solve::alternatives(
+            &self.execution,
+            analysis,
+            covered,
+            indirect_limit,
+            &mut result,
+            None,
+        )?;
         Ok(result)
     }
 
-    fn has_pending_flips(&self, covered: &Coverage) -> bool {
+    fn pruning_summary(&self, covered: &Coverage) -> (bool, u64) {
         self.analysis
             .as_ref()
-            .is_some_and(|analysis| solve::has_pending_flips(&self.execution, analysis, covered))
+            .map_or((false, 0), |analysis| {
+                solve::pruning_summary(&self.execution, analysis, covered)
+            })
     }
 }
 
@@ -393,10 +407,14 @@ pub struct Exploration {
     pub concretizations: u64,
     /// Count of non-trapping FP guard pins (`!rounding_trap`, `!subnormal_trap`) across successful runs.
     pub fp_non_trapping_pins: u64,
-    /// Branch flips/candidates skipped because global coverage already observed the outcome.
+    /// Executions exiting on an `Op::Fp` trap with symbolic operands (non-trapping modes unmodeled).
+    pub fp_trap_exit_pruned: u64,
+    /// Branch flips/candidates skipped because global or same-run coverage already observed the outcome.
     pub coverage_pruned: u64,
     /// Symbolic ROM reads restricted to the seed table when table count exceeded the union cap.
     pub rom_table_restricted: u64,
+    /// Symbolic ROM reads where non-ROM RAM or ordered-read regions existed (alternatives discarded).
+    pub rom_address_class_restricted: u64,
     /// Executions hitting `TrapReason::Unimplemented` (analysis gap, never a guest trap hit).
     pub unimplemented_traps: u64,
     /// Aggregate solver statistics across all analyzed runs.
@@ -452,6 +470,23 @@ impl<'a> Concolic<'a> {
             return Err("symbolic parameter index out of bounds".into());
         }
         config.ram = normalize_ram(config.ram)?;
+        if let Some(sym) = config.symbolic_ram.take() {
+            let sym = normalize_ram(sym)?;
+            for range in &sym {
+                if !config
+                    .ram
+                    .iter()
+                    .any(|outer| *outer.start() <= *range.start() && *range.end() <= *outer.end())
+                {
+                    return Err(format!(
+                        "symbolic RAM range {:#x}..={:#x} is outside declared RAM",
+                        range.start(),
+                        range.end()
+                    ));
+                }
+            }
+            config.symbolic_ram = Some(sym);
+        }
         Ok(Self {
             function,
             executable,
@@ -657,6 +692,9 @@ impl<'a> Concolic<'a> {
                     match step {
                         Step::Advanced(_) => {}
                         Step::Exit(Exit::Trap(reason)) if self.config.record_traps => {
+                            if matches!(inst.op, Op::Fp(_)) && shadow.has_symbolic_operand(inst) {
+                                shadow.record_fp_trap_exit();
+                            }
                             let trap = TrapHit {
                                 function: scope,
                                 site,
@@ -800,7 +838,8 @@ impl<'a> Concolic<'a> {
         expected: &Exit,
         fuel: usize,
     ) -> Result<Run, String> {
-        let mut replay = Replay::new(records.into_iter());
+        let mut replay =
+            Replay::new(records.into_iter()).with_sign_extend_addresses(self.config.sign_extend_addresses);
         let run = self.run(inputs, &mut replay, fuel)?;
         replay.finish()?;
         if &run.execution.exit != expected {
@@ -834,8 +873,10 @@ impl<'a> Concolic<'a> {
             winning_run: None,
             concretizations: 0,
             fp_non_trapping_pins: 0,
+            fp_trap_exit_pruned: 0,
             coverage_pruned: 0,
             rom_table_restricted: 0,
+            rom_address_class_restricted: 0,
             unimplemented_traps: 0,
             solver_stats: SolverStats::default(),
         };
@@ -963,6 +1004,18 @@ impl Worklist {
         }
     }
 
+    fn can_admit(&self, distance: usize) -> bool {
+        match self {
+            Self::Fifo { queue, cap } => queue.len() < *cap,
+            Self::Guided { set, cap } => {
+                set.len() < *cap
+                    || set
+                        .last()
+                        .is_some_and(|worst| distance < worst.distance)
+            }
+        }
+    }
+
     fn push(&mut self, candidate: Candidate, distance: usize, seq: &mut usize) -> bool {
         match self {
             Self::Fifo { queue, cap } => {
@@ -1034,9 +1087,15 @@ impl Exploration {
         self.fp_non_trapping_pins = self
             .fp_non_trapping_pins
             .saturating_add(run.fp_non_trapping_pins);
+        self.fp_trap_exit_pruned = self
+            .fp_trap_exit_pruned
+            .saturating_add(run.fp_trap_exit_pruned);
         self.rom_table_restricted = self
             .rom_table_restricted
             .saturating_add(run.rom_table_restricted);
+        self.rom_address_class_restricted = self
+            .rom_address_class_restricted
+            .saturating_add(run.rom_address_class_restricted);
         self.unimplemented_traps = self
             .unimplemented_traps
             .saturating_add(run.unimplemented_traps);
@@ -1046,26 +1105,83 @@ impl Exploration {
             self.runs.push(run.execution);
             return Ok(());
         }
-        // Avoid solving and cloning candidate input maps once the run budget is full.
+        // Avoid solving and cloning candidate input maps once the run budget is full,
+        // while still accounting for coverage-pruned flips.
         if self.runs.len() + self.failures.len() + 1 >= run_limit {
-            if run.has_pending_flips(&self.coverage) {
+            let (pending, pruned) = run.pruning_summary(&self.coverage);
+            if pending {
                 *pending_at_limit = true;
             }
+            self.coverage_pruned = self.coverage_pruned.saturating_add(pruned);
             self.runs.push(run.execution);
             return Ok(());
         }
-        let alternatives = run.alternatives(&self.coverage, indirect_limit)?;
-        self.solver_stats.merge(alternatives.solver_stats);
-        self.indirect_complete &= alternatives.indirect_complete;
+        let mut alts = Alternatives {
+            branches: Vec::new(),
+            indirect: Vec::new(),
+            indirect_complete: true,
+            coverage_pruned: 0,
+            solver_stats: SolverStats::default(),
+        };
+        let dropped = if let Some(analysis) = run.analysis.as_ref() {
+            struct QueueSink<'q> {
+                queue: &'q mut Worklist,
+                seq: &'q mut usize,
+                root: &'q Function,
+                callees: Option<&'q BTreeMap<Address, Function>>,
+                distances: Option<&'q DistanceMap>,
+            }
+            impl solve::AlternativesSink for QueueSink<'_> {
+                fn can_admit(&self, goal_function: Option<Address>, goal: Goal) -> bool {
+                    let dist = self.distances.map_or(0, |map| {
+                        target::goal_distance(self.root, self.callees, map, goal_function, goal)
+                    });
+                    self.queue.can_admit(dist)
+                }
+
+                fn accept(&mut self, cand: Candidate) -> bool {
+                    let dist = self.distances.map_or(0, |map| {
+                        target::goal_distance(
+                            self.root,
+                            self.callees,
+                            map,
+                            cand.goal_function,
+                            cand.goal,
+                        )
+                    });
+                    self.queue.push(cand, dist, self.seq)
+                }
+
+                fn stop_when_full(&self) -> bool {
+                    matches!(self.queue, Worklist::Fifo { .. })
+                }
+            }
+            let mut sink = QueueSink {
+                queue,
+                seq,
+                root,
+                callees,
+                distances,
+            };
+            solve::alternatives(
+                &run.execution,
+                analysis,
+                &self.coverage,
+                indirect_limit,
+                &mut alts,
+                Some(&mut sink),
+            )?
+        } else {
+            false
+        };
+        if dropped {
+            *queue_dropped = true;
+        }
+        self.solver_stats.merge(alts.solver_stats);
+        self.indirect_complete &= alts.indirect_complete;
         self.coverage_pruned = self
             .coverage_pruned
-            .saturating_add(alternatives.coverage_pruned);
-        for cand in alternatives.branches.into_iter().chain(alternatives.indirect) {
-            let dist = distances.map_or(0, |map| target::candidate_distance(root, callees, map, &cand));
-            if !queue.push(cand, dist, seq) {
-                *queue_dropped = true;
-            }
-        }
+            .saturating_add(alts.coverage_pruned);
         self.runs.push(run.execution);
         Ok(())
     }

@@ -47,7 +47,9 @@ pub(super) struct Shadow<'a> {
     trap_events: Vec<TrapHit>,
     concretizations: u64,
     fp_non_trapping_pins: u64,
+    fp_trap_exit_pruned: u64,
     rom_table_restricted: u64,
+    rom_address_class_restricted: u64,
     unimplemented_traps: u64,
 }
 
@@ -62,9 +64,10 @@ impl<'a> Shadow<'a> {
         inputs: &Inputs,
         target: Option<&'a TargetGoal>,
     ) -> Result<Self, String> {
+        let sym_ram = config.symbolic_ram.as_deref().unwrap_or(&config.ram);
         let mut expected = HashMap::with_capacity(inputs.memory.len());
         for (&address, &byte) in &inputs.memory {
-            if !ram_access(&config.ram, address, Width::B8)? {
+            if !ram_access(sym_ram, address, Width::B8)? {
                 return Err(format!(
                     "symbolic byte {address:#x} is outside declared RAM"
                 ));
@@ -118,7 +121,9 @@ impl<'a> Shadow<'a> {
             trap_events: Vec::new(),
             concretizations: 0,
             fp_non_trapping_pins: 0,
+            fp_trap_exit_pruned: 0,
             rom_table_restricted: 0,
+            rom_address_class_restricted: 0,
             unimplemented_traps: 0,
         };
         for &index in &config.parameters {
@@ -158,6 +163,16 @@ impl<'a> Shadow<'a> {
         {
             self.target_reached = true;
         }
+    }
+
+    pub(super) fn has_symbolic_operand(&self, inst: &Inst) -> bool {
+        inst.args
+            .iter()
+            .any(|operand| symbol(self.current_values(), operand).is_some())
+    }
+
+    pub(super) fn record_fp_trap_exit(&mut self) {
+        self.fp_trap_exit_pruned = self.fp_trap_exit_pruned.saturating_add(1);
     }
 
     pub(super) fn clear_pending_trap_inst(&mut self) {
@@ -504,6 +519,12 @@ impl<'a> Shadow<'a> {
         else {
             return Ok(false);
         };
+        if !self.config.ram.is_empty() || !self.ordered_read_masks.is_empty() {
+            // Lowering a symbolic-address load solely through ROM tables drops RAM/MMIO
+            // address alternatives, so downgrade `not_reached` to `unknown`.
+            self.rom_address_class_restricted =
+                self.rom_address_class_restricted.saturating_add(1);
+        }
         let endian = match access.endian {
             Endian::Little => sat_smt::Endian::Little,
             Endian::Big => sat_smt::Endian::Big,
@@ -864,7 +885,9 @@ impl<'a> Shadow<'a> {
         self.verify_consistency(None, &[])?;
         let concretizations = self.concretizations;
         let fp_non_trapping_pins = self.fp_non_trapping_pins;
+        let fp_trap_exit_pruned = self.fp_trap_exit_pruned;
         let rom_table_restricted = self.rom_table_restricted;
+        let rom_address_class_restricted = self.rom_address_class_restricted;
         let unimplemented_traps = self.unimplemented_traps;
         Ok(Run {
             execution: Execution {
@@ -881,7 +904,9 @@ impl<'a> Shadow<'a> {
             analysis: self.analysis,
             concretizations,
             fp_non_trapping_pins,
+            fp_trap_exit_pruned,
             rom_table_restricted,
+            rom_address_class_restricted,
             unimplemented_traps,
         })
     }
@@ -908,7 +933,9 @@ impl<'a> Shadow<'a> {
         self.verify_consistency(indirect.map(|i| i.address), &returns_of(&exit, returns))?;
         let concretizations = self.concretizations;
         let fp_non_trapping_pins = self.fp_non_trapping_pins;
+        let fp_trap_exit_pruned = self.fp_trap_exit_pruned;
         let rom_table_restricted = self.rom_table_restricted;
+        let rom_address_class_restricted = self.rom_address_class_restricted;
         let unimplemented_traps = self.unimplemented_traps;
         Ok(Run {
             execution: Execution {
@@ -925,7 +952,9 @@ impl<'a> Shadow<'a> {
             analysis: self.analysis,
             concretizations,
             fp_non_trapping_pins,
+            fp_trap_exit_pruned,
             rom_table_restricted,
+            rom_address_class_restricted,
             unimplemented_traps,
         })
     }
@@ -965,14 +994,14 @@ impl<'a> Shadow<'a> {
         if check_roots.is_empty() {
             return Ok(());
         }
-        // Substitute concrete seed assignments into a lightweight clone-free check via
-        // `substitute_pairs` on the solver's term store.
-        let (path_ok, dispatch_ok, ret_ok) = analysis.with_terms_mut(|t| {
-            let folded = t.substitute_pairs(&check_roots, seeds);
+        // Evaluate concrete seed assignments without mutating or growing the term store,
+        // so consistency checking is strictly bounded by `terms.len()`.
+        let (path_ok, dispatch_ok, ret_ok) = analysis.with_terms(|t| {
+            let folded = eval_under_seeds(t, &check_roots, seeds);
             let mut idx = 0;
             let mut path_ok = true;
             for _ in path {
-                if t.bool_value(folded[idx]) == Some(false) {
+                if matches!(folded[idx], Some(EvalVal::Bool(false))) {
                     path_ok = false;
                 }
                 idx += 1;
@@ -980,7 +1009,7 @@ impl<'a> Shadow<'a> {
             let mut dispatch_ok = true;
             if let (Some(d), Some(observed)) = (dispatch, indirect_addr) {
                 if d.context.is_some() {
-                    if let Some(val) = t.bv_value(folded[idx])
+                    if let Some(EvalVal::Bv(val)) = &folded[idx]
                         && val.low_u64() as u32 != observed.context.0
                     {
                         dispatch_ok = false;
@@ -988,7 +1017,7 @@ impl<'a> Shadow<'a> {
                     idx += 1;
                 }
                 if d.target.is_some() {
-                    if let Some(val) = t.bv_value(folded[idx])
+                    if let Some(EvalVal::Bv(val)) = &folded[idx]
                         && val.low_u64() != observed.pc
                     {
                         dispatch_ok = false;
@@ -998,7 +1027,7 @@ impl<'a> Shadow<'a> {
             }
             let mut ret_ok = true;
             for (_, expected) in &ret_terms {
-                if let Some(val) = t.bv_value(folded[idx])
+                if let Some(EvalVal::Bv(val)) = &folded[idx]
                     && val != expected
                 {
                     ret_ok = false;
@@ -1034,6 +1063,225 @@ fn concat_lsb_first(t: &mut Terms, bytes: &[SmtTerm]) -> SmtTerm {
         acc = t.concat(acc, byte);
     }
     acc
+}
+
+#[derive(Clone)]
+enum EvalVal {
+    Bool(bool),
+    Bv(BvVal),
+}
+
+impl EvalVal {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::Bv(_) => None,
+        }
+    }
+
+    fn as_bv(&self) -> Option<&BvVal> {
+        match self {
+            Self::Bv(v) => Some(v),
+            Self::Bool(_) => None,
+        }
+    }
+}
+
+fn eval_under_seeds(
+    terms: &Terms,
+    roots: &[SmtTerm],
+    seeds: &[(SmtTerm, SmtTerm)],
+) -> Vec<Option<EvalVal>> {
+    let mut memo: HashMap<SmtTerm, Option<EvalVal>> =
+        HashMap::with_capacity(seeds.len() + roots.len());
+    for &(var, val) in seeds {
+        if let Some(b) = terms.bool_value(val) {
+            memo.insert(var, Some(EvalVal::Bool(b)));
+        } else if let Some(bv) = terms.bv_value(val) {
+            memo.insert(var, Some(EvalVal::Bv(bv.clone())));
+        }
+    }
+    let mut stack = Vec::new();
+    for &root in roots {
+        if memo.contains_key(&root) {
+            continue;
+        }
+        stack.push((root, false));
+        while let Some((node, ready)) = stack.pop() {
+            if memo.contains_key(&node) {
+                continue;
+            }
+            if !ready {
+                stack.push((node, true));
+                for &arg in terms.args(node).iter().rev() {
+                    if !memo.contains_key(&arg) {
+                        stack.push((arg, false));
+                    }
+                }
+                continue;
+            }
+            let val = eval_node(terms, node, &memo);
+            memo.insert(node, val);
+        }
+    }
+    roots
+        .iter()
+        .map(|r| memo.get(r).cloned().flatten())
+        .collect()
+}
+
+fn eval_node(
+    terms: &Terms,
+    node: SmtTerm,
+    memo: &HashMap<SmtTerm, Option<EvalVal>>,
+) -> Option<EvalVal> {
+    use sat_smt::Kind;
+    let args = terms.args(node);
+    let bool_arg = |i: usize| memo.get(&args[i]).and_then(Option::as_ref)?.as_bool();
+    let bv_arg = |i: usize| memo.get(&args[i]).and_then(Option::as_ref)?.as_bv();
+    match terms.kind(node) {
+        Kind::Bool(b) => Some(EvalVal::Bool(b)),
+        Kind::Const(_) => terms.bv_value(node).cloned().map(EvalVal::Bv),
+        Kind::Var(_) => None,
+        Kind::Not => Some(EvalVal::Bool(!bool_arg(0)?)),
+        Kind::And => {
+            let mut unknown = false;
+            for &a in args {
+                match memo
+                    .get(&a)
+                    .and_then(Option::as_ref)
+                    .and_then(EvalVal::as_bool)
+                {
+                    Some(false) => return Some(EvalVal::Bool(false)),
+                    Some(true) => {}
+                    None => unknown = true,
+                }
+            }
+            (!unknown).then_some(EvalVal::Bool(true))
+        }
+        Kind::Or => {
+            let mut unknown = false;
+            for &a in args {
+                match memo
+                    .get(&a)
+                    .and_then(Option::as_ref)
+                    .and_then(EvalVal::as_bool)
+                {
+                    Some(true) => return Some(EvalVal::Bool(true)),
+                    Some(false) => {}
+                    None => unknown = true,
+                }
+            }
+            (!unknown).then_some(EvalVal::Bool(false))
+        }
+        Kind::Xor => {
+            let mut acc = false;
+            for i in 0..args.len() {
+                acc ^= bool_arg(i)?;
+            }
+            Some(EvalVal::Bool(acc))
+        }
+        Kind::Ite => {
+            let cond = bool_arg(0)?;
+            let branch = if cond { args[1] } else { args[2] };
+            memo.get(&branch)?.clone()
+        }
+        Kind::Eq => {
+            let a = memo.get(&args[0])?.as_ref()?;
+            let b = memo.get(&args[1])?.as_ref()?;
+            let eq = match (a, b) {
+                (EvalVal::Bool(x), EvalVal::Bool(y)) => x == y,
+                (EvalVal::Bv(x), EvalVal::Bv(y)) => x == y,
+                (EvalVal::Bool(_), EvalVal::Bv(_)) | (EvalVal::Bv(_), EvalVal::Bool(_)) => {
+                    return None;
+                }
+            };
+            Some(EvalVal::Bool(eq))
+        }
+        Kind::BvNot => Some(EvalVal::Bv(bv_arg(0)?.not())),
+        Kind::BvNeg => Some(EvalVal::Bv(bv_arg(0)?.neg())),
+        Kind::BvAnd => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.and(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::BvOr => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.or(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::BvXor => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.xor(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::BvAdd => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.add(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::BvSub => Some(EvalVal::Bv(bv_arg(0)?.sub(bv_arg(1)?))),
+        Kind::BvMul => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.mul(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::BvUdiv => Some(EvalVal::Bv(bv_arg(0)?.udiv(bv_arg(1)?))),
+        Kind::BvUrem => Some(EvalVal::Bv(bv_arg(0)?.urem(bv_arg(1)?))),
+        Kind::BvSdiv => Some(EvalVal::Bv(bv_arg(0)?.sdiv(bv_arg(1)?))),
+        Kind::BvSrem => Some(EvalVal::Bv(bv_arg(0)?.srem(bv_arg(1)?))),
+        Kind::BvSmod => Some(EvalVal::Bv(bv_arg(0)?.smod(bv_arg(1)?))),
+        Kind::BvShl => Some(EvalVal::Bv(bv_arg(0)?.shl(bv_arg(1)?))),
+        Kind::BvLshr => Some(EvalVal::Bv(bv_arg(0)?.lshr(bv_arg(1)?))),
+        Kind::BvAshr => Some(EvalVal::Bv(bv_arg(0)?.ashr(bv_arg(1)?))),
+        Kind::BvRol => Some(EvalVal::Bv(bv_arg(0)?.rotate_left(bv_arg(1)?))),
+        Kind::BvRor => Some(EvalVal::Bv(bv_arg(0)?.rotate_right(bv_arg(1)?))),
+        Kind::BvUlt => Some(EvalVal::Bool(bv_arg(0)?.ult(bv_arg(1)?))),
+        Kind::BvSlt => Some(EvalVal::Bool(bv_arg(0)?.slt(bv_arg(1)?))),
+        Kind::Extract { hi, lo } => Some(EvalVal::Bv(bv_arg(0)?.extract(hi, lo))),
+        Kind::Concat => {
+            let mut acc = bv_arg(0)?.clone();
+            for i in 1..args.len() {
+                acc = acc.concat(bv_arg(i)?);
+            }
+            Some(EvalVal::Bv(acc))
+        }
+        Kind::SignExt(extra) => Some(EvalVal::Bv(bv_arg(0)?.sign_extend(extra))),
+        Kind::RomRead { rom, bytes, endian } => {
+            let addr = bv_arg(0)?;
+            let aw = addr.width();
+            if aw > 64 {
+                return None;
+            }
+            let mask = if aw == 64 { u64::MAX } else { (1u64 << aw) - 1 };
+            let base = addr.low_u64() & mask;
+            let table = terms.rom(rom);
+            let mut raw = Vec::with_capacity(bytes as usize);
+            for k in 0..u64::from(bytes) {
+                raw.push(table.byte(base.wrapping_add(k) & mask));
+            }
+            if endian == sat_smt::Endian::Big {
+                raw.reverse();
+            }
+            Some(EvalVal::Bv(BvVal::from_le_bytes(&raw, bytes * 8)))
+        }
+        Kind::Select
+        | Kind::Store
+        | Kind::ConstArray
+        | Kind::RomArray { .. }
+        | Kind::Apply(_)
+        | Kind::Fp(_) => None,
+    }
 }
 
 fn symbol(values: &HashMap<ValueId, SmtTerm>, operand: &Operand) -> Option<SmtTerm> {
