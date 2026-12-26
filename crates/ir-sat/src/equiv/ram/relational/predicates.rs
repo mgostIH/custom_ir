@@ -56,7 +56,8 @@ impl Distance {
     fn terms(self, s: &Terms, states: &[State; 2]) -> Option<(Term, Term)> {
         let values = &states[self.side].values;
         let (end, cur) = (*values.get(&self.end)?, *values.get(&self.cur)?);
-        (s.width(end) == s.width(cur) && (2..=64).contains(&s.width(end))).then_some((end, cur))
+        (s.sort(end).is_bv() && s.sort(cur).is_bv()
+            && s.width(end) == s.width(cur) && (2..=64).contains(&s.width(end))).then_some((end, cur))
     }
 
     fn compared(self, other: Self, s: &mut Terms, states: &[State; 2]) -> Option<(Term, Term)> {
@@ -260,25 +261,27 @@ pub(super) fn candidates(s: &mut Terms, seeds: &[State; 2], extended: Option<&Mo
         push(Pred::Const(slot, base));
         group.push(slot);
     }
-    let Some(sample) = extended else { return out; };
-    if let Some(Pair { scalar, unrolled }) = pointers
-        && let Some((end, cur)) = scalar.terms(s, seeds)
-        && let Some((other_end, other_cur)) = unrolled.terms(s, seeds)
-        && s.width(end) == s.width(other_end)
-    {
+    if let Some(Pair { scalar, unrolled }) = pointers {
         push(Pred::Eq(Slot::Value(scalar.side, scalar.cur), Slot::Value(unrolled.side, unrolled.cur)));
-        let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
-        let phase = s.extract(initial, 0, 0);
-        push(Pred::DiffPhase(scalar, unrolled, phase));
-        for offset in [0, 1] {
-            push(Pred::DiffOffset(scalar, unrolled, offset));
+        if let Some((end, cur)) = scalar.terms(s, seeds)
+            && let Some((other_end, _)) = unrolled.terms(s, seeds)
+            && s.width(end) == s.width(other_end)
+        {
+            let initial = without(s, end, cur, 3).unwrap_or_else(|| s.bvsub(end, cur));
+            let phase = s.extract(initial, 0, 0);
+            push(Pred::DiffPhase(scalar, unrolled, phase));
+            for offset in [0, 1] {
+                push(Pred::DiffOffset(scalar, unrolled, offset));
+            }
+            push(Pred::DiffGeTwo(unrolled));
+            for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
         }
-        push(Pred::DiffGeTwo(unrolled));
-        for parity in [0, 1] { push(Pred::DiffParity(unrolled, parity)); }
-        // An aligned pointer pair needs no cross-product of sampled GPRs.
-        // Exact entry groups above already include renamed accumulators.
-        if cur == other_cur { return out; }
+        // Leave broad sample matching to the generic schedules. Even if
+        // an end is loop-local, pairing arbitrary temporaries here could
+        // reintroduce a wide comparison from an excluded entry path.
+        return out;
     }
+    let Some(sample) = extended else { return out; };
     // Concrete entry-sample pruning only drops obviously false candidates;
     // base-case Houdini still proves every retained predicate on all inputs.
     let mut scalar = [Vec::new(), Vec::new()];

@@ -94,22 +94,27 @@ pub(super) fn advance_entry<'a>(
     peel_cond: Option<Term>,
 ) -> Result<(), String> {
     let Some(mut base) = entry[two].cut.take() else { return Ok(()) };
-    let exit_guard = if advance_exit { entry[1 - two].covered } else { e.s.ff() };
-    let not_exit = e.s.not(exit_guard);
-    let peel_guard = peel_cond.unwrap_or_else(|| e.s.ff());
-    let not_peel = e.s.not(peel_guard);
-    let stay_path = e.s.and(&[base.path, not_exit, not_peel]);
     if advance_exit {
-        let adv_path = e.s.and2(base.path, exit_guard);
-        // A cheap path-only UNSAT check may avoid building the tail. It
-        // does not restrict the subsequent check under the full domain.
-        if !is_false(&e.s, adv_path) && solve(&mut e.s, &[adv_path])?.is_some() {
-            let mut adv = base.clone();
-            adv.path = adv_path;
-            ctx.finish_tail(e, &mut entry[two], adv, two)?;
+        let peer = 1 - two;
+        let adv_path = e.s.and2(base.path, entry[peer].covered);
+        if !is_false(&e.s, adv_path) {
+            if solve(&mut e.s, &[e.domain, adv_path])?.is_some() {
+                let mut adv = base.clone();
+                adv.path = adv_path;
+                ctx.finish_tail(e, &mut entry[two], adv, two)?;
+                let not_exit = e.s.not(entry[peer].covered);
+                base.path = e.s.and2(base.path, not_exit);
+            } else if let Some(cut) = &mut entry[peer].cut && cut.path == e.s.not(adv_path) {
+                // Both cuts exclude the infeasible tail. Do not bit-blast
+                // its already-proved complement again to sample a cut.
+                cut.path = e.s.tt();
+            }
         }
     }
-    let peel_path = e.s.and(&[base.path, not_exit, peel_guard]);
+    let peel_guard = peel_cond.unwrap_or_else(|| e.s.ff());
+    let not_peel = e.s.not(peel_guard);
+    let stay_path = e.s.and2(base.path, not_peel);
+    let peel_path = e.s.and2(base.path, peel_guard);
     let peel = if !is_false(&e.s, peel_path) && solve(&mut e.s, &[e.domain, peel_path])?.is_some() {
         Some(State { path: peel_path, ..base.clone() })
     } else {

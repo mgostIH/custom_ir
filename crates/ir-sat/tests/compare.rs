@@ -834,6 +834,82 @@ fn pointer_end_induction_uses_distance_not_base_parity() -> Result<(), String> {
 }
 
 #[test]
+fn pointer_end_sparse_image_does_not_exclude_ram_gaps() -> Result<(), String> {
+    let ranges = [(0, &[1_u8][..]), (u64::MAX, &[2_u8][..])];
+    let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+    // Unrestricted execution can touch the first mapped byte. A canonical
+    // witness can instead use the gap, despite the hull covering all u64s.
+    for (canonical_48, address) in [(false, 0), (true, 4096)] {
+        let c = Contract {
+            canonical_48,
+            sides: std::array::from_fn(|_| Side { image: (&image).into(), ..Side::default() }),
+            ..Contract::default()
+        };
+        let with_read = |body: &str| body.replace("entry:", &format!("entry:
+      %probe:bv8 = read_mem[bv8, le, align=1] {address}:bv64"));
+        let v = run(&with_read(POINTER_SUM), &with_read(POINTER_PAIR), &c)?;
+        assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })),
+            "canonical={canonical_48}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn speculative_pointer_limit_preserves_lockstep_budget() -> Result<(), String> {
+    // The cursors advance at different rates but never reach !next. Both
+    // accumulators apply the same f once per iteration. A 2:1 hint compares
+    // f(f(a)) with f(a) after dropping a=0, whereas 1:1 shares f(a) directly.
+    let body = |step| parse(&format!("fn @spin(%k:bv512) -> bv512 {{
+        entry: jump head(0:bv3, 0:bv512)
+        head(%cur:bv3, %a:bv512):
+          %small:bv1 = ule %a, 1:bv512
+          %product:bv512 = mul %a, %k
+          %updated:bv512 = select %small, 1:bv512, %product
+          %next:bv3 = add %cur, {step}:bv3
+          %end:bv3 = not %next
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next, %updated), exit
+        exit: ret %updated
+    }}"));
+    let limits = RamLimits { max_blocks: 8, max_gates: 128, ..RamLimits::default() };
+    let v = compare(&body(1)?, &body(2)?, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::Lockstep { .. })), "{v:?}");
+    Ok(())
+}
+
+#[test]
+fn pointer_entry_tail_probe_respects_canonical_domain() -> Result<(), String> {
+    // A noncanonical read rules out the sole early exit on the other
+    // side. The excluded 512-bit ordering cannot fit in the gate budget.
+    let body = |step, entry| parse(&format!("fn @spin(%flag:bv1, %x:bv512, %y:bv512) -> () {{
+        entry:
+          {entry}
+        head(%cur:bv3):
+          %next:bv3 = add %cur, {step}:bv3
+          %end:bv3 = not %next
+          %more:bv1 = ne %next, %end
+          br_if %more, head(%next), exit
+        exit: ret
+    }}"));
+    let scalar = body(1, "%address:bv64 = select %flag, 0x800000000000:bv64, 0:bv64
+          %probe:bv8 = read_mem[bv8, le, align=1] %address
+          jump head(0:bv3)")?;
+    let pair = body(2, "%lt:bv1 = ult %x, %y
+          %early:bv1 = and %flag, %lt
+          br_if %early, exit, head(0:bv3)")?;
+    let limits = RamLimits { max_blocks: 8, max_gates: 128, ..RamLimits::default() };
+    let c = Contract { canonical_48: true, ..Contract::default() };
+    let v = compare(&scalar, &pair, &c, limits);
+    assert!(matches!(v, Verdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+
+    // Without the contract the wide guard is live. Neither schedule can
+    // dispose of it within the global limit, and unrolling is incomplete.
+    let v = compare(&scalar, &pair, &Contract::default(), limits);
+    assert!(matches!(v, Verdict::Unknown { ref reason, .. } if reason.contains("gate limit")), "{v:?}");
+    Ok(())
+}
+
+#[test]
 fn pointer_end_shared_image_requires_a_real_canonical_execution() -> Result<(), String> {
     // Abstract RAM alone could supply a canonical address. The actual
     // immutable word makes the very next read noncanonical on every path.

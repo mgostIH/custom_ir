@@ -268,7 +268,7 @@ fn replay(e: &Engine<'_>, model: &Model, fs: [&Function; 2], c: &Contract, limit
 
 /// Without stores or calls, an identical immutable image is one possible
 /// initial byte array. Prove the stronger statement for *all* shared arrays.
-/// For non-vacuity require a witness avoiding the omitted bytes, and replay
+/// Require a canonical-domain witness to avoid the omitted bytes. Replay
 /// any proposed counterexample against the original images.
 fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
     let spans = c.sides[0].image.0;
@@ -695,7 +695,7 @@ fn induct_aligned<'a>(
             // satisfiability only, not termination or multi-iteration canonical-trace
             // existence from entry.
             if solve(&mut e.s, &[*step_domain, hypothesis, *bad]).map_err(AlignFailure::from_reason)?.is_none() {
-                let witness = e.outside_image.unwrap_or_else(|| e.s.tt());
+                let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
                 if solve(&mut e.s, &[*step_domain, hypothesis, witness]).map_err(AlignFailure::from_reason)?.is_none() {
                     return Err(AlignFailure::from_reason("contract: empty paired step domain".into()));
                 }
@@ -718,10 +718,9 @@ fn induct_aligned<'a>(
 /// Try the schedule suggested by the loop increments before the generic
 /// lockstep and phased search. `sat-smt` enforces `max_ticks`
 /// (`cdcl_ticks + 4 * gates`) per `check_sat` call and `max_gates` over each
-/// solver's lifetime; this loop debits each failed schedule's cumulative
-/// `cdcl_ticks + 4 * gates` and `gates` from the budget passed to later
-/// schedules (so ticks are not a hard aggregate cap across queries within one
-/// schedule).
+/// solver's lifetime. Debit cumulative ticks and gates up to the schedule's
+/// allowance, returning unused budget to later schedules. Ticks are not a
+/// hard aggregate cap across queries within one schedule.
 pub(crate) fn induct_phased(
     fs: [&Function; 2],
     headers: [usize; 2],
@@ -733,21 +732,35 @@ pub(crate) fn induct_phased(
     let mut extra_errs = Vec::new();
     let hint = Pair::discover(fs, headers).map(|p| (p.schedule(), Some(p)));
     for (strides, pointers) in hint.into_iter().chain([[1, 1], [2, 1], [1, 2]].map(|s| (s, None))) {
-        let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits: remaining, pointers };
+        let mut budget = remaining;
+        if pointers.is_some() {
+            // The hint and its replay share half the budget. Reserve the
+            // rest for 1:1, even if lowering a single wide word overshoots
+            // the hint's gate limit before the solver reports exhaustion.
+            budget.max_ticks /= 2;
+            budget.max_gates /= 2;
+            if budget.max_ticks == 0 || budget.max_gates == 0 { continue; }
+        }
+        let ctx = ScheduleCtx { fs, headers, strides, contract: c, limits: budget, pointers };
         match induct_schedule(&ctx) {
             Ok(verdict) => return Ok(verdict),
             Err(ScheduleFailure { reason, used_ticks, used_gates, allow_phased }) => {
-                remaining.max_ticks = remaining.max_ticks.saturating_sub(used_ticks);
-                remaining.max_gates = remaining.max_gates.saturating_sub(used_gates);
-                if pointers.is_some() && remaining.max_ticks > 0 && remaining.max_gates > 0
-                    && let Some(v @ Verdict::Divergent(_)) = short_replay(&ctx, &mut remaining)
+                budget.max_ticks = budget.max_ticks.saturating_sub(used_ticks);
+                budget.max_gates = budget.max_gates.saturating_sub(used_gates);
+                let solver_limit = is_solver_limit(&reason);
+                if pointers.is_some() && !solver_limit && budget.max_ticks > 0 && budget.max_gates > 0
+                    && let Some(v @ Verdict::Divergent(_)) = short_replay(&ctx, &mut budget)
                 {
                     return Ok(v);
                 }
+                remaining.max_ticks -= ctx.limits.max_ticks - budget.max_ticks;
+                remaining.max_gates -= ctx.limits.max_gates - budget.max_gates;
                 if strides == [1, 1] && hard_induction_error(&reason) && !allow_phased {
                     return Err(reason);
                 }
-                if is_solver_limit(&reason) {
+                // A local limit on a speculative schedule says nothing about
+                // lockstep. The global debit and exhaustion check still apply.
+                if solver_limit && (pointers.is_none() || reason.contains("internal error")) {
                     return Err(match first_err {
                         Some(first) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
                         None => reason,

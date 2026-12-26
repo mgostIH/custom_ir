@@ -586,8 +586,9 @@ const TRAP: u64 = 3;
 struct Engine<'a> {
     s: Solver,
     roms: RomPool<'a>,
-    /// For an induction over arbitrary common read-only bytes, collect a
-    /// sufficient condition for a *real* domain witness. Never a proof premise.
+    /// `Some` generalizes common read-only bytes. Only canonical contracts
+    /// need an image-avoiding witness; otherwise this stays true. Never a
+    /// proof premise.
     outside_image: Option<Term>,
     params: Vec<Term>,
     initial: BTreeMap<RegId, Term>,
@@ -949,18 +950,14 @@ impl<'a> Engine<'a> {
                                 if work > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
                             }
                             let overlay = if let (Some(outside), Some(side)) = (self.outside_image, overlay) {
-                                // For an existence witness it suffices to miss
-                                // the entire sorted image, including its gaps.
-                                // `state.path` already excludes wrapping reads.
-                                let spans = side.image.0;
-                                let (last, bytes) = spans[spans.len() - 1];
-                                let hi = s.bv_u64(last + (bytes.len() - 1) as u64, 64);
-                                let lo = s.bv_u64(spans[0].0.saturating_sub((count - 1) as u64), 64);
-                                let below = s.bvult(address, lo);
-                                let above = s.bvult(hi, address);
-                                let misses = s.or2(below, above);
-                                let valid = s.implies(state.path, misses);
-                                self.outside_image = Some(s.and2(outside, valid));
+                                if self.canonical_48 {
+                                    // `state.path` excludes wrapping reads. Gaps
+                                    // between immutable spans remain ordinary RAM.
+                                    let overlap = side.overlap(s, address, count);
+                                    let hit = s.and2(state.path, overlap);
+                                    let misses = s.not(hit);
+                                    self.outside_image = Some(s.and2(outside, misses));
+                                }
                                 None
                             } else {
                                 overlay
