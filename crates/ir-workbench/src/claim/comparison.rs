@@ -470,7 +470,9 @@ fn derive_spec_contract(
     }
     let observe = if all_ram_covered {
         Observe::Ram
-    } else if contract.regions.iter().any(|r| r.kind == ir_sat::spec::RegionKind::ObservedRam) {
+    } else if contract.regions.iter().any(|r| {
+        matches!(r.kind, ir_sat::spec::RegionKind::ObservedRam | ir_sat::spec::RegionKind::MmioWrite)
+    }) {
         Observe::Events
     } else {
         Observe::Return
@@ -511,26 +513,32 @@ fn all_ram_bytes_observed(contract: &SpecContract) -> bool {
     if ram_regions.peek().is_none() {
         return false;
     }
+    let machine_sp = contract.machine.as_ref().and_then(|p| p.machine_body()).map(|b| b.sp);
     let key = |span: ir_sat::spec::ByteSpan| -> (Option<ir_sat::spec::Base>, i128, i128) {
         match span.base {
             ir_sat::spec::Base::Absolute(base) => {
                 let start = i128::from(base) + i128::from(span.displacement);
                 (None, start, start + i128::from(span.len.get()))
             }
-            rel @ (ir_sat::spec::Base::EntryReg(_) | ir_sat::spec::Base::EntrySp) => {
+            ir_sat::spec::Base::EntrySp => {
+                let base = machine_sp.map_or(ir_sat::spec::Base::EntrySp, ir_sat::spec::Base::EntryReg);
+                let start = i128::from(span.displacement);
+                (Some(base), start, start + i128::from(span.len.get()))
+            }
+            rel @ ir_sat::spec::Base::EntryReg(_) => {
                 let start = i128::from(span.displacement);
                 (Some(rel), start, start + i128::from(span.len.get()))
             }
         }
     };
-    // Collect symmetric (left == right) memory output intervals.
+    // Collect symmetric (left == right after normalization) memory output intervals.
     let mut covered: Vec<(Option<ir_sat::spec::Base>, i128, i128)> = Vec::new();
     for &(l, r) in &contract.outputs {
-        if let (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) = (l, r)
-            && a.span == b.span
-            && a.endian == b.endian
-        {
-            covered.push(key(a.span));
+        if let (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) = (l, r) {
+            let ka = key(a.span);
+            if ka == key(b.span) && a.endian == b.endian {
+                covered.push(ka);
+            }
         }
     }
     for region in ram_regions {
@@ -1680,7 +1688,15 @@ mod tests {
         };
         assert!(!all_ram_bytes_observed(&spec_c));
         let w2 = ir_sat::spec::MemoryWord::absolute(0x1008, ir_core::ast::Width::B64, ir_core::ast::Endian::Little).expect("word2");
-        spec_c.outputs.push((ir_sat::spec::Output::Memory(w2), ir_sat::spec::Output::Memory(w2)));
+        let w2_alt = ir_sat::spec::MemoryWord {
+            span: ir_sat::spec::ByteSpan {
+                base: ir_sat::spec::Base::Absolute(0x1000),
+                displacement: 8,
+                len: std::num::NonZeroU64::new(8).expect("len"),
+            },
+            endian: ir_core::ast::Endian::Little,
+        };
+        spec_c.outputs.push((ir_sat::spec::Output::Memory(w2), ir_sat::spec::Output::Memory(w2_alt)));
         assert!(all_ram_bytes_observed(&spec_c));
 
         // Different subject IDs fail require_under even with identical scopes and premises.
