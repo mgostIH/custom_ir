@@ -76,7 +76,9 @@ unsafe extern "C" {
         save_data: *const u8,
         save_len: usize,
         has_save: c_int,
-        state_path: *const c_char,
+        state_data: *const u8,
+        state_len: usize,
+        has_state: c_int,
         skip_bios: c_int,
         out: *mut *mut MgbaShim,
         err: *mut c_char,
@@ -135,27 +137,31 @@ impl Drop for MgbaCore {
 
 #[cfg(has_mgba)]
 impl MgbaCore {
-    /// Open an mGBA core directly from an already-read, immutable ROM buffer
-    /// (and optional read-only save buffer copied into an emulator-owned memory VFile)
-    /// so neither ROM nor save path is reopened or mutated on disk.
+    /// Open an mGBA core directly from already-read, immutable ROM, save, and
+    /// savestate buffers (copied into emulator-owned/const memory VFiles) so no
+    /// caller path is reopened or mutated on disk.
     pub fn open_buffer(
         rom_data: &[u8],
         save_data: Option<&[u8]>,
-        state_path: Option<&Path>,
+        state_data: Option<&[u8]>,
         skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         if rom_data.is_empty() {
             return Err(RuntimeError::Trace("ROM buffer is empty".into()));
         }
-        let state_c = state_path.map(path_to_cstring).transpose()?;
         let (has_save, save_ptr, save_len) = match save_data {
+            Some(bytes) => (1, if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }, bytes.len()),
+            None => (0, std::ptr::null(), 0),
+        };
+        let (has_state, state_ptr, state_len) = match state_data {
             Some(bytes) => (1, if bytes.is_empty() { std::ptr::null() } else { bytes.as_ptr() }, bytes.len()),
             None => (0, std::ptr::null(), 0),
         };
         let mut raw: *mut MgbaShim = std::ptr::null_mut();
         let mut err_buf = [0 as c_char; 512];
-        // SAFETY: `rom_data` and `save_data` stay live for the call, all CString
-        // pointers stay alive, and `raw`/`err_buf` match their declared sizes.
+        // SAFETY: `rom_data`, `save_data`, and `state_data` stay live for the
+        // entire call (the C shim closes `state_vf` before returning), and
+        // `raw`/`err_buf` match their declared sizes.
         let rc = unsafe {
             mgba_shim_open_buffer(
                 rom_data.as_ptr(),
@@ -163,7 +169,9 @@ impl MgbaCore {
                 save_ptr,
                 save_len,
                 has_save,
-                state_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                state_ptr,
+                state_len,
+                has_state,
                 c_int::from(skip_bios),
                 &mut raw,
                 err_buf.as_mut_ptr(),
@@ -387,7 +395,7 @@ impl MgbaCore {
     pub fn open_buffer(
         _rom_data: &[u8],
         _save_data: Option<&[u8]>,
-        _state_path: Option<&Path>,
+        _state_data: Option<&[u8]>,
         _skip_bios: bool,
     ) -> Result<Self, RuntimeError> {
         Err(RuntimeError::Trace(

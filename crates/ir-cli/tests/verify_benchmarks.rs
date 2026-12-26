@@ -235,8 +235,8 @@ fn verify_easy_stripped_callbacks_and_loop_compare() {
         ]);
         let verdict = doc["verdict"].as_str().unwrap_or("<missing>");
         assert!(
-            verdict == "Equivalent" || verdict == "Unknown",
-            "{lhs} vs {rhs}: unexpected verdict {verdict:?} rc={rc:?} stderr={stderr} doc={doc}"
+            matches!((verdict, rc), ("Equivalent", Some(0)) | ("Unknown", Some(2))),
+            "{lhs} vs {rhs}: unexpected verdict/rc ({verdict:?}, {rc:?}) stderr={stderr} doc={doc}"
         );
         eprintln!(
             "verify_easy {lhs} vs {rhs}: verdict={verdict} rc={rc:?} blocker={} ({ms}ms)",

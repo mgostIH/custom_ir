@@ -1161,14 +1161,156 @@ fn mgba_adapter_cli_keys_file_replay_and_rejections() {
         let fifo_path = dir.join("pipe.keys");
         let mkfifo = Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo");
         assert!(mkfifo.success());
-        let fifo = Command::new(adapter_bin)
-            .args(["--rom"])
-            .arg(&rom_path)
-            .args(["--keys-file"])
-            .arg(&fifo_path)
-            .output()
-            .expect("fifo cli");
+        let fifo = run_with_deadline(
+            Command::new(adapter_bin)
+                .args(["--rom"])
+                .arg(&rom_path)
+                .args(["--keys-file"])
+                .arg(&fifo_path),
+            std::time::Duration::from_secs(5),
+        );
         assert_eq!(fifo.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&fifo.stderr).contains("regular file"));
+
+        // Direct `--state` admission checks: missing, empty, symlink, directory, FIFO, oversized.
+        use ir_mgba_adapter::MAX_GBA_STATE_BYTES;
+        let state_missing = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(dir.join("nope.ss1")),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_missing.status.code(), Some(1));
+
+        let empty_state = dir.join("empty.ss1");
+        fs::write(&empty_state, b"").expect("write empty state");
+        let state_empty = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&empty_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_empty.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_empty.stderr).contains("empty"));
+
+        let state_link = dir.join("link.ss1");
+        std::os::unix::fs::symlink(&empty_state, &state_link).expect("symlink state");
+        let state_sym = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&state_link),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_sym.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_sym.stderr).contains("symlink"));
+
+        let state_dir = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&dir),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_dir.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_dir.stderr).contains("regular file"));
+
+        let state_fifo_path = dir.join("pipe.ss1");
+        let mkfifo_s = Command::new("mkfifo").arg(&state_fifo_path).status().expect("mkfifo state");
+        assert!(mkfifo_s.success());
+        let state_fifo = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&state_fifo_path),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_fifo.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_fifo.stderr).contains("regular file"));
+
+        let big_state = dir.join("big.ss1");
+        let f = fs::File::create(&big_state).expect("create big state");
+        f.set_len((MAX_GBA_STATE_BYTES + 1) as u64).expect("set_len big state");
+        drop(f);
+        let state_big = run_with_deadline(
+            Command::new(adapter_bin).arg("--rom").arg(&rom_path).arg("--state").arg(&big_state),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(state_big.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&state_big.stderr).contains("limit"));
     }
+}
+
+#[cfg(unix)]
+fn run_with_deadline(cmd: &mut Command, timeout: std::time::Duration) -> std::process::Output {
+    use std::io::Read as _;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn command");
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command exceeded {:?} deadline (likely blocked on FIFO)", timeout);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_end(&mut stdout);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_end(&mut stderr);
+    }
+    std::process::Output { status, stdout, stderr }
+}
+
+#[test]
+fn compiled_key_schedule_merges_overlaps_rewinds_and_scales() {
+    use ir_mgba_adapter::{CompiledKeySchedule, KeyEvent, keys_at_frame};
+
+    let events = vec![
+        KeyEvent { start_frame: 10, end_frame: 20, keys: 1 << 0 },       // A
+        KeyEvent { start_frame: 15, end_frame: 25, keys: 1 << 3 },       // Start (overlap)
+        KeyEvent { start_frame: 26, end_frame: 30, keys: 1 << 3 },       // Start (adjacent coalesce)
+        KeyEvent { start_frame: 40, end_frame: 45, keys: 0 },            // ignored zero mask
+        KeyEvent { start_frame: 50, end_frame: 48, keys: 1 << 1 },       // ignored inverted
+        KeyEvent { start_frame: u32::MAX - 1, end_frame: u32::MAX, keys: 1 << 9 }, // L at u32::MAX
+    ];
+    let compiled = CompiledKeySchedule::compile(&events);
+    let mut cursor = 0usize;
+    for frame in [0, 9, 10, 14, 15, 20, 21, 25, 26, 30, 31, 42, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+        assert_eq!(
+            compiled.keys_at(frame, &mut cursor),
+            keys_at_frame(&events, frame),
+            "mismatch at frame {frame}"
+        );
+    }
+    // Rewind cursor backward and confirm binary-search reposition stays exact.
+    assert_eq!(compiled.keys_at(16, &mut cursor), (1 << 0) | (1 << 3));
+    assert_eq!(compiled.keys_at(28, &mut cursor), 1 << 3);
+    assert_eq!(compiled.keys_at(0, &mut cursor), 0);
+    // Adjacent Start ranges [21..=25] and [26..=30] coalesce into one interval.
+    assert_eq!(
+        compiled.intervals().len(),
+        4,
+        "expected [10..=14:A, 15..=20:A|Start, 21..=30:Start, MAX-1..=MAX:L], got {:?}",
+        compiled.intervals()
+    );
+
+    // Scale test: 50,000 overlapping events across 108,000 frames (30 min @ 60 fps).
+    let large: Vec<KeyEvent> = (0u32..50_000)
+        .map(|i| KeyEvent {
+            start_frame: i * 2,
+            end_frame: i * 2 + 3,
+            keys: 1 << (i % 10),
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let compiled_large = CompiledKeySchedule::compile(&large);
+    let mut cur = 0usize;
+    let mut active_frames = 0usize;
+    for f in 0u32..108_000 {
+        if compiled_large.keys_at(f, &mut cur) != 0 {
+            active_frames += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(2), "large key schedule took {elapsed:?}");
+    assert_eq!(active_frames, 100_002, "expected frames 0..=100_001 active across 108k frames");
 }

@@ -565,14 +565,18 @@ impl SessionManager {
                     return Err("keys must contain no NUL bytes".into());
                 }
                 if let Some(save) = request.save_path.as_deref() {
-                    let save_p = std::path::Path::new(save);
-                    let _ = ir_core::io::read_file(save_p, super::gba::MAX_GBA_SAVE_BYTES)
-                        .map_err(|e| format!("save_path {save}: {e}"))?;
+                    super::gba::validate_no_symlink_regular_file(
+                        std::path::Path::new(save),
+                        super::gba::MAX_GBA_SAVE_BYTES,
+                        "save_path",
+                    )?;
                 }
                 if let Some(state) = request.state_path.as_deref() {
-                    let state_p = std::path::Path::new(state);
-                    let _ = ir_core::io::read_file(state_p, super::gba::MAX_GBA_STATE_BYTES)
-                        .map_err(|e| format!("state_path {state}: {e}"))?;
+                    super::gba::validate_no_symlink_regular_file(
+                        std::path::Path::new(state),
+                        super::gba::MAX_GBA_STATE_BYTES,
+                        "state_path",
+                    )?;
                 }
                 if let Some(keys_file) = request.keys_file.as_deref() {
                     super::gba::validate_no_symlink_regular_file(
@@ -2677,36 +2681,41 @@ mod tests {
     }
 
     #[test]
-    fn start_rejects_gba_only_fields_on_gdb_backend() {
+    fn start_rejects_gba_only_fields_on_linux_and_gdb_backends() {
         let mut mgr = SessionManager::new();
-        for req in [
-            StartRequest {
-                backend: Some("gdb".into()),
-                gdb_endpoint: Some("127.0.0.1:1234".into()),
-                state_path: Some("state.ss1".into()),
-                ..StartRequest::default()
-            },
-            StartRequest {
-                backend: Some("gdb".into()),
-                gdb_endpoint: Some("127.0.0.1:1234".into()),
-                save_path: Some("game.sav".into()),
-                ..StartRequest::default()
-            },
-            StartRequest {
-                backend: Some("gdb".into()),
-                gdb_endpoint: Some("127.0.0.1:1234".into()),
-                keys: Some("10:Start".into()),
-                ..StartRequest::default()
-            },
-            StartRequest {
-                backend: Some("gdb".into()),
-                gdb_endpoint: Some("127.0.0.1:1234".into()),
-                keys_file: Some("movie.keys".into()),
-                ..StartRequest::default()
-            },
-        ] {
-            let err = mgr.start(None, None, None, req, None).expect_err("gba-only option on gdb");
-            assert!(err.contains("GBA runtime sessions"), "{err}");
+        for backend in ["linux", "gdb"] {
+            let endpoint = (backend == "gdb").then(|| "127.0.0.1:1234".into());
+            for req in [
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    state_path: Some("state.ss1".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    save_path: Some("game.sav".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    keys: Some("10:Start".into()),
+                    ..StartRequest::default()
+                },
+                StartRequest {
+                    backend: Some(backend.into()),
+                    gdb_endpoint: endpoint.clone(),
+                    keys_file: Some("movie.keys".into()),
+                    ..StartRequest::default()
+                },
+            ] {
+                let err = mgr
+                    .start(None, None, None, req, None)
+                    .expect_err("gba-only option must be rejected");
+                assert!(err.contains("GBA runtime sessions"), "{backend}: {err}");
+            }
         }
         const { assert!(MAX_GBA_BOOT_FRAMES >= 108_000); }
     }

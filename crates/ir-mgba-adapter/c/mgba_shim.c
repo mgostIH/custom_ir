@@ -482,7 +482,9 @@ static int mgba_shim_open_vfs(
 	const uint8_t* save_data,
 	size_t save_len,
 	int has_save,
-	const char* state_path,
+	const uint8_t* state_data,
+	size_t state_len,
+	int has_state,
 	int skip_bios,
 	MgbaShim** out,
 	char* err,
@@ -568,13 +570,22 @@ static int mgba_shim_open_vfs(
 	shim->gba->idleOptimization = IDLE_LOOP_IGNORE;
 	core->reset(core);
 
-	if (state_path && state_path[0] != '\0') {
-		struct VFile* state_vf = VFileOpen(state_path, O_RDONLY);
+	if (has_state) {
+		if (!state_data || state_len == 0) {
+			core->deinit(core);
+			free(shim->rom_buf);
+			free(shim);
+			set_err(err, err_cap, "empty or missing savestate buffer");
+			return -1;
+		}
+		/* Load savestate exclusively from the bounded, caller-owned memory buffer
+		 * so the C shim never reopens `state_path` via VFileOpen (no TOCTOU/FIFO). */
+		struct VFile* state_vf = VFileFromConstMemory(state_data, state_len);
 		if (!state_vf) {
 			core->deinit(core);
 			free(shim->rom_buf);
 			free(shim);
-			set_err(err, err_cap, "failed to open state file: %s", state_path);
+			set_err(err, err_cap, "VFileFromConstMemory failed for savestate data");
 			return -1;
 		}
 		bool ok = mCoreLoadStateNamed(core, state_vf, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
@@ -583,7 +594,7 @@ static int mgba_shim_open_vfs(
 			core->deinit(core);
 			free(shim->rom_buf);
 			free(shim);
-			set_err(err, err_cap, "mCoreLoadStateNamed failed: %s", state_path);
+			set_err(err, err_cap, "mCoreLoadStateNamed failed on in-memory savestate buffer");
 			return -1;
 		}
 	}
@@ -608,13 +619,17 @@ int mgba_shim_open(
 		set_err(err, err_cap, "missing rom path or out pointer");
 		return -1;
 	}
+	if (state_path && state_path[0] != '\0') {
+		set_err(err, err_cap, "state_path unsupported via mgba_shim_open; use mgba_shim_open_buffer");
+		return -1;
+	}
 	*out = NULL;
 	struct VFile* rom_vf = VFileOpen(rom_path, O_RDONLY);
 	if (!rom_vf) {
 		set_err(err, err_cap, "failed to open ROM: %s", rom_path);
 		return -1;
 	}
-	return mgba_shim_open_vfs(rom_vf, NULL, 0, rom_path, NULL, 0, 0, state_path, skip_bios, out, err, err_cap);
+	return mgba_shim_open_vfs(rom_vf, NULL, 0, rom_path, NULL, 0, 0, NULL, 0, 0, skip_bios, out, err, err_cap);
 }
 
 int mgba_shim_open_buffer(
@@ -623,7 +638,9 @@ int mgba_shim_open_buffer(
 	const uint8_t* save_data,
 	size_t save_len,
 	int has_save,
-	const char* state_path,
+	const uint8_t* state_data,
+	size_t state_len,
+	int has_state,
 	int skip_bios,
 	MgbaShim** out,
 	char* err,
@@ -655,7 +672,9 @@ int mgba_shim_open_buffer(
 		save_data,
 		save_len,
 		has_save,
-		state_path,
+		state_data,
+		state_len,
+		has_state,
 		skip_bios,
 		out,
 		err,

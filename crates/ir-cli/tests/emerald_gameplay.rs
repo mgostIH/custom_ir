@@ -140,20 +140,27 @@ fn locate_emerald_and_adapter() -> Option<(PathBuf, PathBuf, PathBuf)> {
         .clone()
 }
 
-fn elf_sym_in(elf_bytes: &[u8], name: &str, ram_only: bool) -> u64 {
+fn elf_sym_ram_unique(elf_bytes: &[u8], name: &str) -> (u64, u64) {
     let parsed = object::File::parse(elf_bytes).expect("parse pokeemerald.elf");
-    parsed
-        .symbols()
-        .find(|s| {
-            s.name() == Ok(name) && (!ram_only || (s.address() & !1) < GBA_ROM_BASE)
-        })
-        .unwrap_or_else(|| panic!("missing symbol {name}"))
-        .address()
-        & !1
-}
-
-fn elf_sym(elf_bytes: &[u8], name: &str) -> u64 {
-    elf_sym_in(elf_bytes, name, false)
+    let mut matches: Vec<(u64, u64)> = Vec::new();
+    for s in parsed.symbols() {
+        let addr = s.address();
+        if s.is_definition()
+            && s.name() == Ok(name)
+            && (GBA_EWRAM_BASE..0x0400_0000).contains(&addr)
+        {
+            let entry = (addr, s.size());
+            if !matches.contains(&entry) {
+                matches.push(entry);
+            }
+        }
+    }
+    assert_eq!(
+        matches.len(),
+        1,
+        "expected exactly one RAM definition for {name}, found {matches:?}"
+    );
+    matches[0]
 }
 
 fn state_sha1_excluding_rtc(
@@ -161,12 +168,13 @@ fn state_sha1_excluding_rtc(
     iwram: &[u8],
     ewram: &[u8],
     rtc_off: usize,
+    rtc_len: usize,
 ) -> [u8; 20] {
     // mGBA advances cartridge RTC from host wall-clock time because ir-mgba-adapter
-    // does not yet pin an emulated RTC epoch. Zero only the 12-byte `sRtc` window
-    // (`0x03000dc0..0x03000dcc`) while hashing every other register and RAM byte.
+    // does not yet pin an emulated RTC epoch. Zero only `sRtc` (`0x03000dc0`, 12 B)
+    // while hashing all 21 CPU regs, remaining (32 KiB - 12 B) IWRAM, and first 16 KiB EWRAM.
     let mut masked_iwram = iwram.to_vec();
-    masked_iwram[rtc_off..rtc_off + 12].fill(0);
+    masked_iwram[rtc_off..rtc_off + rtc_len].fill(0);
     state_sha1(regs, &masked_iwram, ewram)
 }
 
@@ -260,9 +268,15 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     let rom_bytes = fs::read(&rom).expect("read rom");
     let rom_sha1 = arch_common::image_sha1(&rom_bytes);
     let elf_bytes = fs::read(dir.join("pokeemerald.elf")).expect("read elf");
-    let sym_gmain = elf_sym(&elf_bytes, "gMain");
-    let sym_srtc = elf_sym_in(&elf_bytes, "sRtc", true);
-    let rtc_off = usize::try_from(sym_srtc - GBA_IWRAM_BASE).expect("sRtc in IWRAM");
+    let (sym_gmain, _) = elf_sym_ram_unique(&elf_bytes, "gMain");
+    let (sym_srtc, srtc_size) = elf_sym_ram_unique(&elf_bytes, "sRtc");
+    assert_eq!(srtc_size, 12, "expected 12-byte sRtc buffer, got {srtc_size}");
+    assert!(
+        sym_srtc >= GBA_IWRAM_BASE && sym_srtc + srtc_size <= GBA_IWRAM_BASE + GBA_IWRAM_SIZE,
+        "sRtc ({sym_srtc:#x}+{srtc_size}) must lie within IWRAM"
+    );
+    let rtc_off = usize::try_from(sym_srtc - GBA_IWRAM_BASE).expect("sRtc offset");
+    let rtc_len = usize::try_from(srtc_size).expect("sRtc length");
     let contract = ImageContract {
         target: MachineTarget::GBA,
         sha1: ImageDigest(rom_sha1),
@@ -277,12 +291,12 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     let snap_b = snapshot_state_detail(&adapter, &rom, &contract, 450, Some(&keys_path), sym_gmain);
     let snap_idle = snapshot_state_detail(&adapter, &rom, &contract, 450, None, sym_gmain);
 
-    let hash_a = state_sha1_excluding_rtc(&snap_a.regs, &snap_a.iwram, &snap_a.ewram, rtc_off);
-    let hash_b = state_sha1_excluding_rtc(&snap_b.regs, &snap_b.iwram, &snap_b.ewram, rtc_off);
-    let hash_idle = state_sha1_excluding_rtc(&snap_idle.regs, &snap_idle.iwram, &snap_idle.ewram, rtc_off);
-    let rtc_bytes_diff = snap_a.iwram[rtc_off..rtc_off + 12] != snap_b.iwram[rtc_off..rtc_off + 12];
+    let hash_a = state_sha1_excluding_rtc(&snap_a.regs, &snap_a.iwram, &snap_a.ewram, rtc_off, rtc_len);
+    let hash_b = state_sha1_excluding_rtc(&snap_b.regs, &snap_b.iwram, &snap_b.ewram, rtc_off, rtc_len);
+    let hash_idle = state_sha1_excluding_rtc(&snap_idle.regs, &snap_idle.iwram, &snap_idle.ewram, rtc_off, rtc_len);
+    let rtc_bytes_diff = snap_a.iwram[rtc_off..rtc_off + rtc_len] != snap_b.iwram[rtc_off..rtc_off + rtc_len];
     eprintln!(
-        "emerald 450-frame replay: regs_eq={} gmain_eq={} non_rtc_sha1_eq={} rtc_wallclock_changed={rtc_bytes_diff}",
+        "emerald 450-frame replay (21 regs + (32KiB-{rtc_len}B) IWRAM + 16KiB EWRAM): regs_eq={} gmain_eq={} non_rtc_sha1_eq={} rtc_wallclock_changed={rtc_bytes_diff}",
         snap_a.regs == snap_b.regs,
         snap_a.gmain == snap_b.gmain,
         hash_a == hash_b,
@@ -451,11 +465,18 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
     assert_eq!(audit_doc["status"], "ok", "{audit_doc}");
     assert_eq!(audit_doc["counts"]["discrepancies"], 0, "{audit_doc}");
     assert_eq!(audit_doc["counts"]["ambiguous"], 0, "{audit_doc}");
+    let matched_or_witnessed = audit_doc["counts"]["matched_closed"].as_u64().unwrap_or(0)
+        + audit_doc["counts"]["matched_corroborated"].as_u64().unwrap_or(0)
+        + audit_doc["counts"]["newly_witnessed_open"].as_u64().unwrap_or(0);
+    assert!(
+        matched_or_witnessed > 0,
+        "expected trace-audit to match or witness at least one transfer edge: {audit_doc}"
+    );
 
     // 2. Mid-gameplay diff-exec on real Emerald helper functions discovered from ELF symbols only.
     let elf_bytes = fs::read(dir.join("pokeemerald.elf")).expect("read elf");
-    let sym_rng_val = elf_sym(&elf_bytes, "gRngValue");
-    let sym_rand_count = elf_sym(&elf_bytes, "sRandCount");
+    let (sym_rng_val, _) = elf_sym_ram_unique(&elf_bytes, "gRngValue");
+    let (sym_rand_count, _) = elf_sym_ram_unique(&elf_bytes, "sRandCount");
     let de_rand = Command::new(CLI)
         .args([
             "runtime", "diff-exec", "--real", dir_s,
@@ -478,7 +499,7 @@ fn emerald_gameplay_trace_export_audit_and_mid_gameplay_diff_exec() {
 
     // Also verify `runtime diff-exec` on `SeedRng` mid-gameplay (filter RAM-resident `sUnknown`,
     // since the ELF also has a separate ROM symbol with the same local name).
-    let sym_unknown = elf_sym_in(&elf_bytes, "sUnknown", true);
+    let (sym_unknown, _) = elf_sym_ram_unique(&elf_bytes, "sUnknown");
     let de_seed = Command::new(CLI)
         .args([
             "runtime", "diff-exec", "--real", dir_s,

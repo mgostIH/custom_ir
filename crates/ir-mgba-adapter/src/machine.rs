@@ -141,6 +141,101 @@ pub fn parse_key_schedule_file(path: &Path) -> Result<Vec<KeyEvent>, String> {
     Ok(events)
 }
 
+/// Disjoint, sorted, coalesced frame intervals with non-zero GBA key masks
+/// for `O(1)` amortized sequential frame lookup (and `O(log n)` after rewind).
+#[derive(Clone, Debug, Default)]
+pub struct CompiledKeySchedule {
+    intervals: Vec<KeyEvent>,
+}
+
+impl CompiledKeySchedule {
+    pub fn compile(schedule: &[KeyEvent]) -> Self {
+        let mut edges: Vec<(u64, u16, bool)> = Vec::with_capacity(schedule.len().saturating_mul(2));
+        for ev in schedule {
+            let mask = (ev.keys & 0x3ff) as u16;
+            if mask == 0 || ev.end_frame < ev.start_frame {
+                continue;
+            }
+            edges.push((u64::from(ev.start_frame), mask, true));
+            edges.push((u64::from(ev.end_frame) + 1, mask, false));
+        }
+        if edges.is_empty() {
+            return Self::default();
+        }
+        edges.sort_unstable_by_key(|&(frame, _, _)| frame);
+
+        let mut intervals: Vec<KeyEvent> = Vec::new();
+        let mut counts = [0u32; 10];
+        let mut active_mask = 0u32;
+        let mut cur_frame = 0u64;
+        let mut idx = 0usize;
+        while idx < edges.len() {
+            let frame = edges[idx].0;
+            if active_mask != 0 && cur_frame < frame {
+                let start = cur_frame as u32;
+                let end = (frame - 1) as u32;
+                if let Some(last) = intervals.last_mut()
+                    && last.keys == active_mask
+                    && u64::from(last.end_frame) + 1 == cur_frame
+                {
+                    last.end_frame = end;
+                } else {
+                    intervals.push(KeyEvent { start_frame: start, end_frame: end, keys: active_mask });
+                }
+            }
+            while idx < edges.len() && edges[idx].0 == frame {
+                let (_, mask, is_add) = edges[idx];
+                for (bit, count) in counts.iter_mut().enumerate() {
+                    if (mask & (1 << bit)) != 0 {
+                        if is_add {
+                            *count += 1;
+                            active_mask |= 1 << bit;
+                        } else {
+                            *count -= 1;
+                            if *count == 0 {
+                                active_mask &= !(1 << bit);
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            cur_frame = frame;
+        }
+        Self { intervals }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
+    pub fn intervals(&self) -> &[KeyEvent] {
+        &self.intervals
+    }
+
+    pub fn cursor_for(&self, frame: u32) -> usize {
+        self.intervals.partition_point(|iv| iv.end_frame < frame)
+    }
+
+    pub fn keys_at(&self, frame: u32, cursor: &mut usize) -> u32 {
+        if *cursor > self.intervals.len()
+            || (*cursor > 0 && self.intervals[*cursor - 1].end_frame >= frame)
+        {
+            *cursor = self.cursor_for(frame);
+        }
+        while *cursor < self.intervals.len() && self.intervals[*cursor].end_frame < frame {
+            *cursor += 1;
+        }
+        if let Some(iv) = self.intervals.get(*cursor)
+            && iv.start_frame <= frame
+        {
+            iv.keys
+        } else {
+            0
+        }
+    }
+}
+
 pub fn keys_at_frame(schedule: &[KeyEvent], frame: u32) -> u32 {
     let mut mask = 0u32;
     for ev in schedule {
@@ -224,7 +319,8 @@ pub struct MgbaMachine {
     events: Vec<RuntimeEvent>,
     event_bytes: usize,
     checkpoints: CheckpointStore<GbaCheckpoint>,
-    key_schedule: Vec<KeyEvent>,
+    key_schedule: CompiledKeySchedule,
+    key_cursor: usize,
     keys_overridden: bool,
     last_frame: u32,
     pending_bl: BTreeMap<u8, PendingThumbBl>,
@@ -320,6 +416,7 @@ fn apply_reg_to_cpu(cpu: &mut RawCpuState, reg: RegId, value: &Bits) -> Result<(
 
 const MAX_GBA_ROM_BYTES: usize = 0x0200_0000;
 const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
+pub const MAX_GBA_STATE_BYTES: usize = 16 * 1024 * 1024;
 
 fn read_bounded_regular_file(path: &std::path::Path, limit: usize, label: &str) -> Result<Vec<u8>, RuntimeError> {
     read_bounded_regular_file_opts(path, limit, label, false)
@@ -332,10 +429,10 @@ fn read_bounded_regular_file_opts(
     reject_symlinks: bool,
 ) -> Result<Vec<u8>, RuntimeError> {
     use std::io::Read as _;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    if reject_symlinks && fs::symlink_metadata(path)?.file_type().is_symlink() {
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
+    if reject_symlinks {
         return Err(RuntimeError::Trace(format!(
-            "{}: refusing symlink for {label}",
+            "{}: unsupported platform for race-free no-symlink/non-blocking {label} open",
             path.display()
         )));
     }
@@ -367,7 +464,7 @@ fn read_bounded_regular_file_opts(
         }
     };
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(RuntimeError::Trace(format!("{}: expected a regular file", path.display())));
     }
     if meta.len() > limit as u64 {
@@ -402,13 +499,24 @@ impl MgbaMachine {
         let save_bytes = config
             .save_path
             .as_deref()
-            .map(|p| read_bounded_regular_file(p, MAX_GBA_SAVE_BYTES, "GBA save"))
+            .map(|p| read_bounded_regular_file_opts(p, MAX_GBA_SAVE_BYTES, "GBA save", true))
+            .transpose()?;
+        let state_bytes = config
+            .state_path
+            .as_deref()
+            .map(|p| {
+                let bytes = read_bounded_regular_file_opts(p, MAX_GBA_STATE_BYTES, "GBA state", true)?;
+                if bytes.is_empty() {
+                    return Err(RuntimeError::Trace(format!("{}: state file is empty", p.display())));
+                }
+                Ok(bytes)
+            })
             .transpose()?;
         let digest = ImageDigest(image_sha1(&rom_bytes));
         let mut core = MgbaCore::open_buffer(
             &rom_bytes,
             save_bytes.as_deref(),
-            config.state_path.as_deref(),
+            state_bytes.as_deref(),
             config.skip_bios,
         )?;
         let raw_size = core.rom_size();
@@ -430,16 +538,18 @@ impl MgbaMachine {
             placement,
         };
 
+        let key_schedule = CompiledKeySchedule::compile(&config.key_schedule);
+        let mut key_cursor = key_schedule.cursor_for(core.frame_counter());
         for _ in 0..config.boot_frames {
             let f = core.frame_counter();
-            let keys = keys_at_frame(&config.key_schedule, f);
+            let keys = key_schedule.keys_at(f, &mut key_cursor);
             core.set_keys(keys);
             core.run_frame();
         }
         let last_frame = core.frame_counter();
         // Leave the keys configured for the current frame active after fast-forward.
-        if !config.key_schedule.is_empty() {
-            let keys = keys_at_frame(&config.key_schedule, last_frame);
+        if !key_schedule.is_empty() {
+            let keys = key_schedule.keys_at(last_frame, &mut key_cursor);
             core.set_keys(keys);
         }
 
@@ -459,7 +569,8 @@ impl MgbaMachine {
             events: Vec::new(),
             event_bytes: 0,
             checkpoints: CheckpointStore::new(config.checkpoint_budget),
-            key_schedule: config.key_schedule.clone(),
+            key_schedule,
+            key_cursor,
             keys_overridden: false,
             last_frame,
             pending_bl: BTreeMap::new(),
@@ -480,9 +591,11 @@ impl MgbaMachine {
     }
 
     pub fn run_frames(&mut self, frames: u32, schedule: &[KeyEvent]) {
+        let compiled = CompiledKeySchedule::compile(schedule);
+        let mut cursor = compiled.cursor_for(self.core.frame_counter());
         for _ in 0..frames {
             let f = self.core.frame_counter();
-            self.core.set_keys(keys_at_frame(schedule, f));
+            self.core.set_keys(compiled.keys_at(f, &mut cursor));
             self.core.run_frame();
         }
     }
@@ -591,7 +704,8 @@ impl MgbaMachine {
         if frame != self.last_frame {
             self.last_frame = frame;
             if !self.keys_overridden && !self.key_schedule.is_empty() {
-                self.core.set_keys(keys_at_frame(&self.key_schedule, frame));
+                let keys = self.key_schedule.keys_at(frame, &mut self.key_cursor);
+                self.core.set_keys(keys);
             }
         }
     }
@@ -1441,6 +1555,7 @@ impl ReversibleMachine for MgbaMachine {
         self.core.set_keys(keys);
         self.keys_overridden = keys_overridden;
         self.last_frame = last_frame;
+        self.key_cursor = self.key_schedule.cursor_for(last_frame);
         self.pending_bl = pending_bl;
         self.consumed_exec_bp = consumed_exec_bp;
         self.active_return_goal = active_return_goal;

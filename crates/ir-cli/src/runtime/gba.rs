@@ -303,16 +303,14 @@ fn infer_sym_mode(elf: &gba_image::Elf<'_>, addr: u64) -> ContextId {
 
 pub(super) fn validate_no_symlink_regular_file(path: &Path, limit: usize, flag: &str) -> Result<(), String> {
     use std::io::Read as _;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    if std::fs::symlink_metadata(path)
-        .map_err(|e| format!("{flag} {}: {e}", path.display()))?
-        .file_type()
-        .is_symlink()
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
     {
-        return Err(format!("{flag} {}: refusing symlink", path.display()));
+        let _ = (limit,);
+        return Err(format!(
+            "{flag} {}: unsupported platform for race-free no-symlink/non-blocking open",
+            path.display()
+        ));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -320,37 +318,41 @@ pub(super) fn validate_no_symlink_regular_file(path: &Path, limit: usize, flag: 
         const LINUX_O_NOFOLLOW: i32 = 0o400000;
         #[cfg(target_arch = "aarch64")]
         const LINUX_O_NOFOLLOW: i32 = 0o100000;
-        opts.custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-    }
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!("{flag} {}: refusing symlink", path.display()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{flag} {}: refusing symlink", path.display()));
+                }
+                return Err(format!("{flag} {}: {e}", path.display()));
             }
-            return Err(format!("{flag} {}: {e}", path.display()));
+        };
+        let meta = file.metadata().map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{flag} {}: expected a regular file", path.display()));
         }
-    };
-    let meta = file.metadata().map_err(|e| format!("{flag} {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{flag} {}: expected a regular file", path.display()));
-    }
-    if meta.len() > limit as u64 {
-        return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    (&mut file)
-        .take(limit as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
-    if bytes.len() == limit {
-        match file.read_exact(&mut [0]) {
-            Ok(()) => return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-            Err(e) => return Err(format!("{flag} {}: {e}", path.display())),
+        if meta.len() > limit as u64 {
+            return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
         }
+        // Stream into a fixed stack buffer to enforce the byte cap without allocating up to 16 MiB.
+        let mut scratch = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = file
+                .read(&mut scratch)
+                .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > limit as u64 {
+                return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) struct GbaSessionArgs {
@@ -379,13 +381,11 @@ fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterPro
     let mut cmd = Command::new(&adapter_path);
     cmd.arg("--rom").arg(&target.rom_path);
     if let Some(save) = &args.save {
-        let _ = ir_core::io::read_file(save, MAX_GBA_SAVE_BYTES)
-            .map_err(|e| format!("--save {}: {e}", save.display()))?;
+        validate_no_symlink_regular_file(save, MAX_GBA_SAVE_BYTES, "--save")?;
         cmd.arg("--save").arg(save);
     }
     if let Some(state) = &args.state {
-        let _ = ir_core::io::read_file(state, MAX_GBA_STATE_BYTES)
-            .map_err(|e| format!("--state {}: {e}", state.display()))?;
+        validate_no_symlink_regular_file(state, MAX_GBA_STATE_BYTES, "--state")?;
         cmd.arg("--state").arg(state);
     }
     if args.boot_frames > 0 {
