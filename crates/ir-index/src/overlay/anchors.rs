@@ -161,13 +161,17 @@ pub struct SiteCandidate<'a> {
 }
 
 /// Resolve a persistent [`AnchoredLocal`] deterministically for display only.
-/// Exact `BodyId` matches first; otherwise requires a unique non-synthetic,
-/// non-overlapping, non-ambiguous, non-realigned match.
+/// A bound anchor requires an identified active body, even for remapping.
+/// Both outcomes require a unique non-synthetic, non-overlapping,
+/// non-ambiguous, non-realigned match.
 pub fn resolve_local_anchor<'a>(
     local: &AnchoredLocal,
     active_body_id: Option<&str>,
     candidates: &'a [SiteCandidate<'a>],
 ) -> (AnchorResolution, Option<usize>) {
+    if local.body_id.is_some() && active_body_id.is_none() {
+        return (AnchorResolution::Orphaned(OrphanReason::MissingBody), None);
+    }
     let matches_geom = |c: &SiteCandidate<'_>| match &local.anchor {
         LocalAnchor::Frame(want) => c.frame == Some(*want),
         LocalAnchor::MachineOrigin(want) => c.origin == Some(*want),
@@ -194,12 +198,7 @@ pub fn resolve_local_anchor<'a>(
         matches_geom(c) && active_body_id.is_none_or(|active| c.body_id.eq_ignore_ascii_case(active))
     });
     let Some((idx, candidate)) = matches.next() else {
-        let reason = if local.body_id.is_some() && active_body_id.is_none() {
-            OrphanReason::MissingBody
-        } else {
-            OrphanReason::NotFound
-        };
-        return (AnchorResolution::Orphaned(reason), None);
+        return (AnchorResolution::Orphaned(OrphanReason::NotFound), None);
     };
     if matches.next().is_some() {
         return (AnchorResolution::Orphaned(OrphanReason::AmbiguousDerived), None);
@@ -242,4 +241,28 @@ impl ReturnLaneHint {
 /// Helper constructor for stamped presentation entries.
 pub fn stamp_opt(value: Option<String>, provenance: OverlayProvenance) -> Option<Stamped<String>> {
     value.map(|value| Stamped::new(value, provenance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_geometry_cannot_identify_a_missing_active_body() {
+        let mut local = AnchoredLocal {
+            body_id: Some("AA01".into()),
+            anchor: LocalAnchor::AbiParam(AbiParamAnchor { reg: "rcx".into() }),
+            name: Stamped::new("context".into(), OverlayProvenance::Analyst),
+            type_hint: None, enum_ref: None, comment: None,
+        };
+        let candidates = [SiteCandidate {
+            body_id: "aa01", origin: None, frame: None, abi_reg: Some("rcx"),
+            synthetic: false, overlapping_lifetime: false, ambiguous_derived: false, unsupported_realignment: false,
+        }];
+        assert_eq!(resolve_local_anchor(&local, None, &candidates),
+            (AnchorResolution::Orphaned(OrphanReason::MissingBody), None));
+        assert_eq!(resolve_local_anchor(&local, Some("Aa01"), &candidates), (AnchorResolution::ExactBody, Some(0)));
+        local.body_id = None;
+        assert_eq!(resolve_local_anchor(&local, None, &candidates), (AnchorResolution::UniqueDisplayRemap, Some(0)));
+    }
 }

@@ -460,6 +460,44 @@ fn annotate_symbol_persists_typed_locals_returns_and_globals_as_one_transaction_
     readonly.finish();
     assert_eq!(read().functions, first.functions);
 }
+
+#[test]
+fn annotate_symbol_updates_the_original_digest_spelling_and_refuses_ambiguous_keys() {
+    use ir_index::overlay::Overlay;
+    let dir = TempDir::new();
+    let elf = dir.join("legacy.elf");
+    let path = dir.join("overlay.json");
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let mut client = Client::start(&["--elf", path_text(&elf), "--overlay", path_text(&path), "--writable-overlay"]);
+    let anchor = json!({"kind":"frame","entry_sp_offset":-16,"width_bits":32});
+    // Batch accepts durable keys verbatim, unlike annotate_symbol's input normalization.
+    let seed = |id: &str| json!({"ops":[{"op":"set-function","key":"0x4010c0","locals":[{
+        "anchor":anchor,"body_id":id,"name":{"value":"original","provenance":"analyst"}
+    }]}]});
+    client.tool("overlay_apply_batch", seed("AA01"), false);
+    let read = || Overlay::read(&path).expect("canonical overlay");
+    assert_eq!(read().functions["0x4010c0"].locals[0].body_id.as_deref(), Some("AA01"));
+    let update = json!({"kind":"function","target":"0x4010c0",
+        "locals":[{"anchor":anchor,"body_id":"aa01","name":"updated"}]});
+    client.tool("annotate_symbol", update.clone(), false);
+    let after = read();
+    let locals = &after.functions["0x4010c0"].locals;
+    assert_eq!(locals.len(), 1);
+    assert_eq!(locals[0].body_id.as_deref(), Some("AA01"));
+    assert_eq!(locals[0].name.value, "updated");
+
+    client.tool("overlay_apply_batch", seed("aa01"), false);
+    let ambiguous = read();
+    assert_eq!(ambiguous.functions["0x4010c0"].locals.iter().map(|l| l.body_id.as_deref()).collect::<Vec<_>>(),
+        [Some("AA01"), Some("aa01")]);
+    let saved = fs::read(&path).expect("ambiguous overlay");
+    let response = client.request("tools/call", json!({"name":"annotate_symbol","arguments":update}));
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert!(response["error"]["message"].as_str().is_some_and(|s| s.contains("ambiguous existing local")), "{response}");
+    assert_eq!(fs::read(&path).expect("rejected overlay"), saved);
+    client.finish();
+}
+
 #[test]
 fn mcp_new_overlay_rejects_reopening_at_another_load_base() {
     let dir = TempDir::new();

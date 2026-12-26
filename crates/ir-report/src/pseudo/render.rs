@@ -1141,7 +1141,8 @@ impl<'a> PseudoPlan<'a> {
             writeln!(out)?;
         }
         if let Some(anchor) = self.local_anchor && (self.resolved_locals.is_empty()
-            || self.addresses.values().any(|a| matches!(a, MemoryAddress::Local(off) if !self.resolved_locals.contains_key(off)))) {
+            || self.addresses.iter().any(|(&site, addr)| self.visible_local(site, addr)
+                .is_some_and(|off| !self.resolved_locals.contains_key(&off)))) {
             writeln!(out, "  // local_N: entry {}{} + hex byte offset N", self.reg(self.input.abi.stack_pointer), Offset(anchor.into()))?;
         }
         if !self.opts.strict {

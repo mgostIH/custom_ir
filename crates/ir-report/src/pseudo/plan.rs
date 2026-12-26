@@ -522,10 +522,8 @@ impl<'a> PseudoPlan<'a> {
             listing.plan_entry_aliases(register_names);
             listing.push_live_edges(&hidden);
             listing.fold(!host_observed && abi_elisions(input));
-            listing.local_anchor = listing.addresses.iter().filter_map(|(&site, address)| {
-                let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
-                listing.visible(index(block), i, &body.blocks[index(block)].insts[i]).then_some(*offset)
-            }).min();
+            // Naming a lower slot must not renumber the remaining local_N offsets.
+            listing.local_anchor = listing.addresses.iter().filter_map(|(&site, addr)| listing.visible_local(site, addr)).min();
             if let Some(overlay) = overlay {
                 let locals = overlay.local_anchors(entry);
                 if !locals.is_empty() {
@@ -927,6 +925,12 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
+    pub(super) fn visible_local(&self, site: Site, address: &MemoryAddress<'_>) -> Option<i64> {
+        let (Site::Inst(block, i), MemoryAddress::Local(offset)) = (site, address) else { return None; };
+        let n = index(block);
+        self.visible(n, i, &self.body.blocks[n].insts[i]).then_some(*offset)
+    }
+
     fn plan_locals(&mut self, locals: &'a [AnchoredLocal], body_id: Option<&str>,
         frame: Option<&ir_analysis::frame::Frame>, register_names: &OnceCell<HashSet<&'static str>>) {
         use ir_analysis::frame::{SlotKind, SlotLifetime};
@@ -953,10 +957,8 @@ impl<'a> PseudoPlan<'a> {
                 previous_end = previous_end.max(end);
                 if slot.kind != SlotKind::Local { continue; }
                 let count = webs.get(&(slot.offset, slot.width)).copied().unwrap_or_default();
-                let projected = slot.reads.iter().chain(&slot.writes).any(|site| {
-                    let Site::Inst(b, i) = *site else { return false; };
-                    matches!(self.addresses.get(site), Some(MemoryAddress::Local(_)))
-                        && self.visible(index(b), i, &self.body.blocks[index(b)].insts[i])
+                let projected = slot.reads.iter().chain(&slot.writes).any(|&site| {
+                    self.addresses.get(&site).and_then(|addr| self.visible_local(site, addr)) == Some(slot.offset)
                 });
                 let key = FrameSlotAnchor { entry_sp_offset: slot.offset, width_bits: slot.width.bits(), scope_end_offset: None };
                 frames.insert(key, sites.len());
@@ -1025,7 +1027,9 @@ fn reserved_local(name: &str) -> bool {
         | "goto" | "break" | "continue" | "return" | "ret" | "call" | "tailcall" | "jump" | "trap" | "trap_exit"
         | "true" | "false" | "struct" | "enum" | "union" | "typedef" | "const" | "static" | "extern" | "volatile"
         | "void" | "char" | "int" | "float" | "double" | "short" | "long" | "signed" | "unsigned" | "sizeof"
-        | "auto" | "register" | "restrict" | "inline" | "bool" | "NULL")
+        | "auto" | "register" | "restrict" | "inline" | "bool" | "NULL"
+        | "_Bool" | "_Atomic" | "_Alignas" | "_Alignof" | "_Static_assert" | "_Thread_local" | "_Generic"
+        | "alignas" | "alignof" | "static_assert" | "thread_local" | "constexpr" | "nullptr" | "typeof")
         || name.strip_prefix("local_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
         || ["bb", "bv"].into_iter().any(|p| name.strip_prefix(p)
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
