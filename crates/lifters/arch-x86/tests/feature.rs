@@ -173,16 +173,23 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
     assert!(vpclmul.cpuid_features().contains(&CpuidFeature::VPCLMULQDQ)
         || vpclmul.cpuid_features().contains(&CpuidFeature::PCLMULQDQ));
 
-    // 5. LAHF/SAHF (require CPUID.80000001H:ECX[0] in 64-bit mode) and privileged/trapping
-    //    legacy encodings (HLT, UD2, INT3, CLI, STI) MUST fail closed instead of BaselineSafe.
+    // 5. LAHF/SAHF (require CPUID.80000001H:ECX[0] in 64-bit mode) and privileged/trapping/UMIP
+    //    legacy encodings (HLT, UD2, INT3, CLI, STI, INVD, WBINVD, MOV CR0, LMSW, SGDT, SIDT)
+    //    MUST fail closed instead of BaselineSafe.
     for bytes in [
-        &[0x9f][..],       // lahf
-        &[0x9e][..],       // sahf
-        &[0xf4][..],       // hlt
-        &[0x0f, 0x0b][..], // ud2
-        &[0xcc][..],       // int3
-        &[0xfa][..],       // cli
-        &[0xfb][..],       // sti
+        &[0x9f][..],             // lahf
+        &[0x9e][..],             // sahf
+        &[0xf4][..],             // hlt
+        &[0x0f, 0x0b][..],       // ud2
+        &[0xcc][..],             // int3
+        &[0xfa][..],             // cli
+        &[0xfb][..],             // sti
+        &[0x0f, 0x08][..],       // invd
+        &[0x0f, 0x09][..],       // wbinvd
+        &[0x0f, 0x20, 0xc0][..], // mov rax, cr0
+        &[0x0f, 0x01, 0xf0][..], // lmsw ax
+        &[0x0f, 0x01, 0x07][..], // sgdt [rdi]
+        &[0x0f, 0x01, 0x0f][..], // sidt [rdi]
     ] {
         assert!(
             matches!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }),

@@ -93,7 +93,7 @@ fn parse_args<T: AsRef<str>>(args: &[T]) -> Result<IsaArgs<'_>, String> {
                     return Err("--max-table-bytes must be positive".into());
                 }
             }
-            "--help" | "-h" => return Err(format!("help requested for {flag}")),
+            "--help" | "-h" => return Err(format!("unknown option {flag}")),
             _ => {
                 return Err(format!(
                     "{flag} cannot be used with --isa-safety (supported: --elf/--pe, --symbol/--entry, --base, --format, --emit-ir, --max-*)"

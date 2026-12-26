@@ -329,7 +329,7 @@ pub fn classify(inst: &Instruction) -> InstructionClass {
         }
         return class;
     }
-    if is_denied_baseline_code(code) {
+    if inst.is_privileged() || is_denied_baseline_code(code) {
         return InstructionClass::UnsupportedFeature {
             code: format!("{code:?}"),
             encoding: format!("{:?}", inst.encoding()),
@@ -420,6 +420,34 @@ fn is_denied_baseline_code(code: Code) -> bool {
             | Code::Ltr_rm16
             | Code::Ltr_r32m16
             | Code::Ltr_r64m16
+            | Code::Sgdt_m1632_16
+            | Code::Sgdt_m1632
+            | Code::Sgdt_m1664
+            | Code::Sidt_m1632_16
+            | Code::Sidt_m1632
+            | Code::Sidt_m1664
+            | Code::Sldt_rm16
+            | Code::Sldt_r32m16
+            | Code::Sldt_r64m16
+            | Code::Smsw_rm16
+            | Code::Smsw_r32m16
+            | Code::Smsw_r64m16
+            | Code::Str_rm16
+            | Code::Str_r32m16
+            | Code::Str_r64m16
+            | Code::Lmsw_rm16
+            | Code::Lmsw_r32m16
+            | Code::Lmsw_r64m16
+            | Code::Invd
+            | Code::Wbinvd
+            | Code::Mov_r32_cr
+            | Code::Mov_r64_cr
+            | Code::Mov_cr_r32
+            | Code::Mov_cr_r64
+            | Code::Mov_r32_dr
+            | Code::Mov_r64_dr
+            | Code::Mov_dr_r32
+            | Code::Mov_dr_r64
     )
 }
 

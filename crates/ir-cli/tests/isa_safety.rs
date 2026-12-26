@@ -491,6 +491,40 @@ refuse_vacuous_dispatch:
 .Lvac_dead:
     vpaddd ymm0, ymm0, ymm1
     ret
+
+# Regression (Astra High #1): dead crc32 whose empty exit merges into shared `done`.
+.globl vacuous_shared_done_crc32
+.type vacuous_shared_done_crc32, @function
+vacuous_shared_done_crc32:
+    mov eax, 0
+    test edi, edi
+    jz .Lvsd_done
+    jnz .Lvsd_done
+    crc32 eax, eax
+.Lvsd_done:
+    mov eax, 0
+    ret
+
+# Regression (Astra Medium #3): dispatch gated on CPUID.0:EAX == 0 must be vacuous under leaf-1 premise.
+.globl vacuous_cpuid0_zero_crc32
+.type vacuous_cpuid0_zero_crc32, @function
+vacuous_cpuid0_zero_crc32:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    test eax, eax
+    jnz .Lvc0_skip
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, 0x00100000
+    jz .Lvc0_skip
+    xor eax, eax
+    crc32 eax, edi
+.Lvc0_skip:
+    pop rbx
+    ret
 "#;
 
 #[test]
@@ -707,6 +741,29 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
     assert_eq!(doc["guarded_sites"], 1, "{doc}");
     assert_eq!(doc["reachable_guarded_sites"], 0, "{doc}");
     assert_eq!(doc["vacuous_guarded_sites"], 1, "{doc}");
+
+    // Astra High #1 regression: shared `done` destination must NOT witness dead crc32.
+    let (code, doc) = run_json(&elf, "vacuous_shared_done_crc32", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "vacuous_dispatch", "{doc}");
+    assert_eq!(doc["guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 0, "{doc}");
+    assert_eq!(doc["vacuous_guarded_sites"], 1, "{doc}");
+
+    // Astra Medium #3 regression: CPUID.0:EAX == 0 path is inconsistent with declared leaf-1 premise.
+    let (code, doc) = run_json(&elf, "vacuous_cpuid0_zero_crc32", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "vacuous_dispatch", "{doc}");
+    assert_eq!(doc["guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 0, "{doc}");
+    assert_eq!(doc["vacuous_guarded_sites"], 1, "{doc}");
+
+    // Astra Low #5 regression: `check --isa-safety --help` exits 0 and prints usage.
+    let isa_help = run(&["check", "--isa-safety", "--help"]);
+    assert_eq!(isa_help.status.code(), Some(0), "{}", String::from_utf8_lossy(&isa_help.stderr));
+    assert!(String::from_utf8_lossy(&isa_help.stdout).contains("--isa-safety"));
 
     // Flag-position check: `--elf --isa-safety` must NOT enter --isa-safety mode.
     let non_isa = run(&["check", "--elf", "--isa-safety"]);

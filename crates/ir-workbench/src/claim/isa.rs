@@ -198,7 +198,7 @@ fn declared_premises() -> Vec<&'static str> {
         "single closed acyclic x86-64 function under lossless lifting (canonical memory and control guards retained)",
         "strict flat-memory return recovery (no AbiPrivateLocals alias premise); ordinary non-stack RAM loads stay unmodeled and fail closed",
         "CPUID basic leaves 0, 1, and (7, 0) modeled as consistent read-only entry lanes; other leaves/subleaves trap pre-effect",
-        "x86-64 baseline assumes CPUID basic leaf 1 is defined; CPUID.(EAX=7,ECX=0) requires CPUID.0:EAX >= 7",
+        "x86-64 baseline assumes CPUID.0:EAX >= 1 (basic leaf 1 defined, enforced in solver & replay); CPUID.(EAX=7,ECX=0) requires CPUID.0:EAX >= 7",
         "XGETBV index 0 modeled as read-only XCR0 entry lane with ECX == 0, OSXSAVE, and XSAVE pre-effect guards",
         "XSAVE (CPUID.1:ECX[26]), OSXSAVE ([27]), AVX ([28]), CPUID.0:EAX, CPUID.7.0:EBX[5], and XCR0 are independent symbolic fields",
         "unknown feature-bearing encodings and non-legacy encodings outside the exact iced_x86::Code allowlist fail closed",
@@ -545,9 +545,15 @@ pub fn check_isa_safety(
     trap_sites.sort_by_key(|&(pc, kind, id)| (pc, kind, id.0));
 
     // 7. Bounded reachability check on every ISA trap exit (without ordinary RAM modeling).
+    // Enforce the declared premise CPUID.0:EAX >= 1 in both SMT solving and replay.
+    let cpuid_0_min = ir_analysis::value::AbsVal::top(ir_core::ast::Width::B32)
+        .restrict_unsigned(1, u64::from(u32::MAX))
+        .ok_or("failed to build CPUID.0:EAX >= 1 premise range")?;
+    let entry_ranges = [(ENV_CPUID_0_EAX, cpuid_0_min)];
     let scope = ir_sat::check::Scope::new(&subject.prepared, options.limits)
         .with_solver_budget(&budget)
         .with_replay_steps(options.replay_steps)
+        .with_entry_ranges(&entry_ranges)?
         .without_ram_values();
 
     let mut violations = Vec::new();
@@ -638,12 +644,10 @@ pub fn check_isa_safety(
             }
             Verdict::Unknown(why) => {
                 let detail = format!("guarded site {} reachability inconclusive: {why}", site.pc);
-                return Ok(refuse(
-                    base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir),
-                    "reachability_unknown",
-                    detail,
-                    None,
-                ));
+                let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
+                out.reachable_guarded_sites = reachable_guarded_sites;
+                out.vacuous_guarded_sites = vacuous_guarded_sites;
+                return Ok(refuse(out, "reachability_unknown", detail, None));
             }
         }
     }
@@ -762,7 +766,7 @@ fn is_isa_guard_branch(function: &Function, bb: &ir_core::ast::Block) -> bool {
 
 fn find_post_guard_site(function: &Function, provenance: &Provenance, target_pc: u64) -> Option<Site> {
     let mut guard_blocks = BTreeSet::new();
-    let mut yes_targets = Vec::new();
+    let mut guard_edges = Vec::new();
     for (n, bb) in function.blocks.iter().enumerate() {
         let id = BlockId(n as u32);
         if is_isa_guard_branch(function, bb)
@@ -770,12 +774,15 @@ fn find_post_guard_site(function: &Function, provenance: &Provenance, target_pc:
             && let Term::BranchIf { yes, .. } = &bb.term
         {
             guard_blocks.insert(id);
-            yes_targets.push(yes.block);
+            guard_edges.push((id, yes.block));
         }
     }
-    // The `yes` edge exiting the last pre-effect guard branch for `target_pc` is the
-    // exact post-guard body block, even when canonicalization merged its writes forward.
-    for target in yes_targets {
+    // Check reachability of the final pre-effect guard block itself (never its
+    // possibly-shared `yes` destination, which CFG forwarding can merge with a
+    // bypass path). Since every ISA violation trap arm of `target_pc` was already
+    // proved unreachable before this check runs, reaching `Site::Term(guard_id)`
+    // guarantees the successful guard edge for `target_pc` is genuinely traversed.
+    for (guard_id, target) in guard_edges {
         if guard_blocks.contains(&target) {
             continue;
         }
@@ -783,32 +790,9 @@ fn find_post_guard_site(function: &Function, provenance: &Provenance, target_pc:
         if matches!(bb.term, Term::TrapExit(r) if is_isa_trap(r)) {
             continue;
         }
-        return Some(if bb.insts.is_empty() {
-            Site::Term(target)
-        } else {
-            Site::Inst(target, 0)
-        });
+        return Some(Site::Term(guard_id));
     }
-    let mut fallback = None;
-    for (n, bb) in function.blocks.iter().enumerate() {
-        let id = BlockId(n as u32);
-        if matches!(bb.term, Term::TrapExit(r) if is_isa_trap(r)) || guard_blocks.contains(&id) {
-            continue;
-        }
-        if unambiguous_term_pc(provenance, id) != Some(target_pc) {
-            continue;
-        }
-        for (j, inst) in bb.insts.iter().enumerate() {
-            let site = Site::Inst(id, j);
-            if matches!(inst.op, Op::WriteReg(r, _) if !is_env_reg(r)) || matches!(inst.op, Op::WriteMem(_)) {
-                return Some(site);
-            }
-        }
-        if fallback.is_none() {
-            fallback = Some(Site::Term(id));
-        }
-    }
-    fallback
+    None
 }
 
 fn bit_set(word: u32, bit: u16) -> bool {
