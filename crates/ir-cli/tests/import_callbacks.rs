@@ -249,6 +249,10 @@ impl ElfSpec {
     }
 
     fn build(self) -> Vec<u8> {
+        self.build_with_extra_dyn(&[])
+    }
+
+    fn build_with_extra_dyn(self, extra_dyn: &[(i64, u64)]) -> Vec<u8> {
         let link = self.link_base();
         let file_size = 0x5000usize;
         let mut buf = vec![0u8; file_size];
@@ -359,6 +363,7 @@ impl ElfSpec {
                 dyn_entries.push((DT_BIND_NOW, 0));
                 dyn_entries.push((DT_FLAGS, DF_BIND_NOW));
             }
+            dyn_entries.extend_from_slice(extra_dyn);
             dyn_entries.push((DT_NULL, 0));
             let mut off = 0x3100usize;
             for (tag, val) in &dyn_entries {
@@ -1368,12 +1373,15 @@ fn pe_leaf_tail_to_iat_reading_callback_preserves_valid_archive() -> Result<()> 
     let member_rva = 0x1100u32;
     let leaf_rva = 0x1200u32;
     let cb_rva = 0x1240u32;
+    let cb_d_rva = 0x1260u32;
     let vtable_rva = 0x6000u32;
 
     let mut code = CodeBuf::new(base + 0x1000);
     code.emit(&[0x48, 0x83, 0xec, 0x28]);
     code.call_rel(base + u64::from(ctor_rva));
     code.lea_rcx(base + u64::from(cb_rva));
+    code.call_mem(iat_slot);
+    code.lea_rcx(base + u64::from(cb_d_rva));
     code.call_mem(iat_slot);
     code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
     let entry_end = (code.pc() - base) as u32;
@@ -1399,6 +1407,14 @@ fn pe_leaf_tail_to_iat_reading_callback_preserves_valid_archive() -> Result<()> 
     code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]); // mov rax, [iat_slot]
     code.emit(&[0xc3]);
 
+    // Second restricted callback D reads the IAT and directly calls excluded callback C.
+    while code.pc() < base + u64::from(cb_d_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    let d = code.disp(7, iat_slot);
+    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]); // mov rax, [iat_slot]
+    code.call_rel(base + u64::from(cb_rva));
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+
     let mut vtable = Vec::with_capacity(16);
     vtable.extend((base + u64::from(member_rva)).to_le_bytes());
     vtable.extend((base + u64::from(leaf_rva)).to_le_bytes());
@@ -1417,10 +1433,20 @@ fn pe_leaf_tail_to_iat_reading_callback_preserves_valid_archive() -> Result<()> 
     pe.section(".rodata", vtable_rva, 0x1000, READ_ONLY, vtable);
 
     let path = scratch.path("pe-leaf-tail-cb.exe");
-    let out = scratch.path("pe-leaf-tail-cb.index");
+    let default_out = scratch.path("pe-leaf-tail-default.index");
+    let d2o_out = scratch.path("pe-leaf-tail-d2o.index");
+    let d2o_prof = scratch.path("pe-leaf-tail-d2o.json");
+    let o2d_out = scratch.path("pe-leaf-tail-o2d.index");
+    let o2d_prof = scratch.path("pe-leaf-tail-o2d.json");
     fs::write(&path, pe.build())?;
-    custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
-    let idx = read(&out)?;
+    custom_ir(&["pe", &path, "--index-all", "--index-reusable", "--index-out", &default_out]);
+    let default_idx = read(&default_out)?;
+    assert!(row_at(&default_idx, base + u64::from(leaf_rva)).is_some(), "default PE index must recover leaf");
+    custom_ir(&[
+        "pe", &path, "--index-all", "--index-import-callbacks", "--index-reusable",
+        "--reuse-index", &default_out, "--index-out", &d2o_out, "--profile-out", &d2o_prof,
+    ]);
+    let idx = read(&d2o_out)?;
     let leaf = row_at(&idx, base + u64::from(leaf_rva)).expect("PE vtable leaf must be recovered");
     assert!(!leaf.authority().is_restricted(), "leaf stays unrestricted: {:?}", leaf.authority());
     assert!(
@@ -1428,12 +1454,21 @@ fn pe_leaf_tail_to_iat_reading_callback_preserves_valid_archive() -> Result<()> 
         "leaf should carry pe-leaf-vtable diagnostic: {:?}",
         leaf.diagnostics()
     );
-    assert!(row_at(&idx, base + u64::from(cb_rva)).is_none(), "conflicting restricted callback must be excluded");
+    assert!(row_at(&idx, base + u64::from(cb_rva)).is_none(), "conflicting restricted callback C must be excluded");
+    assert!(row_at(&idx, base + u64::from(cb_d_rva)).is_none(), "dependent restricted callback D must be excluded");
     assert!(
-        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority:")),
-        "exclusion must be reported honestly: {:?}",
+        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority: excluded=2 ")),
+        "both exclusions must be reported honestly: {:?}",
         idx.header.contracts
     );
+    let d2o: serde_json::Value = serde_json::from_slice(&fs::read(&d2o_prof)?)?;
+    assert_eq!(d2o["run"]["reused_sccs"].as_u64(), Some(0), "PE leaf default->optin must miss: {d2o}");
+    custom_ir(&[
+        "pe", &path, "--index-all", "--index-reusable",
+        "--reuse-index", &d2o_out, "--index-out", &o2d_out, "--profile-out", &o2d_prof,
+    ]);
+    let o2d: serde_json::Value = serde_json::from_slice(&fs::read(&o2d_prof)?)?;
+    assert_eq!(o2d["run"]["reused_sccs"].as_u64(), Some(0), "PE leaf optin->default must miss: {o2d}");
     Ok(())
 }
 
@@ -1502,12 +1537,202 @@ fn incomplete_local_cfg_cpuid_sibling_arm_rejects_singleton() -> Result<()> {
     let scratch = Scratch::new()?;
     let base = EXEC_BASE;
     let qsort_slot = base + RW_OFF + 0x18;
-    let cb = base + TEXT_OFF + 0xa0;
+    let cb_a = base + TEXT_OFF + 0xa0;
+    let cb_b = base + TEXT_OFF + 0xc0;
+
+    for (label, use_cpuid, arm2_cb, expect_found) in [
+        ("cpuid-distinct", true, cb_b, false),
+        ("complete-agreeing", false, cb_a, true),
+    ] {
+        let mut code = CodeBuf::new(base + TEXT_OFF);
+        let main_pc = code.pc();
+        code.emit(&[0x48, 0x83, 0xec, 0x28]);
+        // test edi, edi; jz arm2; lea rcx, [cb_a]; jmp call_site
+        code.emit(&[0x85, 0xff, 0x74, 0x00]);
+        let jz_patch = code.bytes.len() - 1;
+        let arm1_start = code.pc();
+        code.lea_rcx(cb_a);
+        code.emit(&[0xeb, 0x00]);
+        let jmp_patch = code.bytes.len() - 1;
+        let arm2_start = code.pc();
+        code.bytes[jz_patch] = (arm2_start - arm1_start) as u8;
+        if use_cpuid {
+            code.emit(&[0x0f, 0xa2]); // cpuid (unsupported -> TrapExit)
+        } else {
+            code.emit(&[0x90, 0x90]); // same length complete sibling arm
+        }
+        code.lea_rcx(arm2_cb);
+        let call_site = code.pc();
+        code.bytes[jmp_patch] = (call_site - arm2_start) as u8;
+        code.call_mem(qsort_slot);
+        code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        while code.pc() < cb_a { code.bytes.push(0x90); }
+        code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        while code.pc() < cb_b { code.bytes.push(0x90); }
+        code.emit(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+
+        let elf = ElfSpec {
+            pie: false, interp: true, relro: true, bind_now: true, dynamic: true,
+            entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
+            dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
+            rela_dyn: vec![],
+            rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
+            static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
+        }.build();
+        let path = scratch.path(&format!("sibling-{label}.elf"));
+        let out = scratch.path(&format!("sibling-{label}.index"));
+        fs::write(&path, elf)?;
+        custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+        let idx = read(&out)?;
+        if expect_found {
+            assert!(row_at(&idx, cb_a).is_some(), "{label}: agreeing complete sibling arm must recover cb_a");
+            assert!(row_at(&idx, cb_b).is_none());
+            assert!(idx.functions.iter().any(|row| !callback_notes(row).is_empty()));
+        } else {
+            assert!(row_at(&idx, cb_a).is_none(), "{label}: stopped CPUID sibling arm must not emit singleton cb_a");
+            assert!(row_at(&idx, cb_b).is_none(), "{label}: stopped CPUID sibling arm must not emit cb_b");
+            assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_sibling_tail_jump_to_excluded_code_rejects_singleton() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = EXEC_BASE;
+    let qsort_slot = base + RW_OFF + 0x18;
+    let cb_a = base + TEXT_OFF + 0xa0;
+    let cb_b = base + TEXT_OFF + 0xc0;
+    let excluded_stub = base + TEXT_OFF + 0xe0;
+
     let mut code = CodeBuf::new(base + TEXT_OFF);
     let main_pc = code.pc();
     code.emit(&[0x48, 0x83, 0xec, 0x28]);
-    // test edi, edi; jz good_arm; cpuid (unsupported -> TrapExit); good_arm: lea rcx, [cb]; call [qsort_slot]; ret
-    code.emit(&[0x85, 0xff, 0x74, 0x02, 0x0f, 0xa2]);
+    // test edi, edi; jz arm2; lea rcx, [cb_a]; jmp call_site
+    code.emit(&[0x85, 0xff, 0x74, 0x00]);
+    let jz_patch = code.bytes.len() - 1;
+    let arm1_start = code.pc();
+    code.lea_rcx(cb_a);
+    code.emit(&[0xeb, 0x00]);
+    let jmp_patch = code.bytes.len() - 1;
+    let arm2_start = code.pc();
+    code.bytes[jz_patch] = (arm2_start - arm1_start) as u8;
+    // Intact frame jump to project-excluded code; with tail rewriting enabled this
+    // became a tail call and slipped past `has_incomplete_local_cfg`.
+    code.jmp_rel(excluded_stub);
+    let call_site = code.pc();
+    code.bytes[jmp_patch] = (call_site - arm2_start) as u8;
+    code.call_mem(qsort_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let main_end = code.pc();
+
+    while code.pc() < cb_a { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    let cb_a_end = code.pc();
+
+    while code.pc() < cb_b { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+    let cb_b_end = code.pc();
+
+    while code.pc() < excluded_stub { code.bytes.push(0x90); }
+    code.lea_rcx(cb_b);
+    code.jmp_rel(call_site);
+
+    let elf = ElfSpec {
+        pie: false, interp: true, relro: true, bind_now: true, dynamic: true,
+        entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
+        dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
+        rela_dyn: vec![],
+        rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
+        static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
+    }.build();
+    let path = scratch.path("excluded-tail.elf");
+    fs::write(&path, elf)?;
+    let default_idx = scratch.path("excluded-tail-default.index");
+    custom_ir(&["elf", &path, "--index-all", "--index-out", &default_idx]);
+    let default = read(&default_idx)?;
+
+    let project = scratch.0.join("proj-excluded-tail");
+    fs::create_dir(&project)?;
+    fs::write(
+        project.join("manifest.json"),
+        serde_json::json!({
+            "version": 1,
+            "sha1": default.header.semantic_contract.sha1,
+            "isa": "x86",
+            "abi": "sysv",
+            "load_base": 0,
+            "code": [
+                {"context": 0, "start": main_pc, "end": main_end},
+                {"context": 0, "start": cb_a, "end": cb_a_end},
+                {"context": 0, "start": cb_b, "end": cb_b_end},
+            ],
+        })
+        .to_string(),
+    )?;
+
+    let out = scratch.path("excluded-tail-optin.index");
+    custom_ir(&[
+        "elf", &path, "--project", project.to_str().expect("UTF-8"), "--index-all",
+        "--index-import-callbacks", "--index-out", &out,
+    ]);
+    let idx = read(&out)?;
+    assert!(row_at(&idx, cb_a).is_none(), "refused sibling tail jump must not emit singleton cb_a");
+    assert!(row_at(&idx, cb_b).is_none(), "excluded sibling target cb_b must not be emitted");
+    assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
+    Ok(())
+}
+
+#[test]
+fn elf_unverified_plt_displacement_overlap_rejects_witness() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = EXEC_BASE;
+    let qsort_slot = base + RW_OFF + 0x18;
+    let cb = base + TEXT_OFF + 0xa0;
+    let plt_pc = base + TEXT_OFF + 0xc0;
+
+    let mut code = CodeBuf::new(base + TEXT_OFF);
+    let main_pc = code.pc();
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code.lea_rcx(cb);
+    code.call_rel(plt_pc);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    while code.pc() < cb { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    while code.pc() < plt_pc { code.bytes.push(0x90); }
+    let plt_end = code.plt_stub(qsort_slot) + 10;
+
+    let elf = ElfSpec {
+        pie: false, interp: true, relro: true, bind_now: true, dynamic: true,
+        entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
+        dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
+        // Unresolved IRELATIVE overlaps the disp32 of `jmp [rip + qsort_slot]` after admitted `ENDBR64`.
+        rela_dyn: vec![ElfRel { offset: plt_pc + 6, sym: 0, kind: R_X86_64_IRELATIVE, addend: 0 }],
+        rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
+        static_irelative_slots: Vec::new(), text_flags: 0, plt_range: Some((plt_pc - base, plt_end - base)),
+    }.build();
+    let path = scratch.path("plt-irel-overlap.elf");
+    let out = scratch.path("plt-irel-overlap.index");
+    fs::write(&path, elf)?;
+    custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+    let idx = read(&out)?;
+    assert!(row_at(&idx, cb).is_none(), "PLT stub overlapping unverified IRELATIVE must not discover cb");
+    assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
+    Ok(())
+}
+
+#[test]
+fn duplicate_dt_pltgot_rejects_witness() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = EXEC_BASE;
+    // Outside the first DT_PLTGOT header [0x3000, 0x3018), inside the second [0x3018, 0x3030).
+    let qsort_slot = base + RW_OFF + 0x20;
+    let cb = base + TEXT_OFF + 0xa0;
+
+    let mut code = CodeBuf::new(base + TEXT_OFF);
+    let main_pc = code.pc();
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
     code.lea_rcx(cb);
     code.call_mem(qsort_slot);
     code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
@@ -1521,13 +1746,13 @@ fn incomplete_local_cfg_cpuid_sibling_arm_rejects_singleton() -> Result<()> {
         rela_dyn: vec![],
         rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
         static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
-    }.build();
-    let path = scratch.path("cpuid-sibling.elf");
-    let out = scratch.path("cpuid-sibling.index");
+    }.build_with_extra_dyn(&[(DT_PLTGOT, base + RW_OFF + 0x18)]);
+    let path = scratch.path("dup-pltgot.elf");
+    let out = scratch.path("dup-pltgot.index");
     fs::write(&path, elf)?;
     custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
     let idx = read(&out)?;
-    assert!(row_at(&idx, cb).is_none(), "caller with stopped CPUID sibling arm must not emit singleton callback");
+    assert!(row_at(&idx, cb).is_none(), "duplicate DT_PLTGOT must fail closed and reject cb");
     assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
     Ok(())
 }

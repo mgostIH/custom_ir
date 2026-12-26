@@ -175,9 +175,9 @@ where
         Ok(d)
     }
 
-    /// Discover one registrar root using concrete-only bytes (`numeric_readonly`)
-    /// and without `bind_external_call`, so synthetic import words cannot fold
-    /// branches during callback argument proofs.
+    /// Discover one registrar root using concrete-only bytes (`numeric_readonly`),
+    /// without `bind_external_call` or tail-call rewriting, so synthetic import
+    /// words cannot fold branches and refused sibling jumps cannot hide incomplete CFGs.
     fn discover_concrete_root(&self, root: Address, eval_spans: &[(u64, &[u8])]) -> Result<Discovery, String> {
         let mut decoder = |scope, at: Address| (self.lift)(scope, at);
         let scopes = self.decode_admission.scopes;
@@ -189,7 +189,7 @@ where
             local_tables: self.local_tables,
             numeric_readonly: Some(eval_spans),
             same_function,
-            ..Tails::REFUSED
+            enabled: false,
         };
         if let Some(p) = self.project {
             p.discover_scoped(&[root], self.abi, eval_spans, self.one, &mut decoder, None, tails)
@@ -265,6 +265,7 @@ where
                         (Some(table.fingerprint.as_str()) != build.reusable).then_some(table)
                     })
                 }),
+            import_callbacks: build.import_callbacks,
             ..Default::default()
         };
         let leaf_limits = Limits {
@@ -598,6 +599,7 @@ where
             len > 0
                 && span_in_code_ranges(code_ranges, source_pc.pc, len)
                 && prepared.raw_auth.is_immutable_exec(source_pc.pc, len)
+                && !elf_span_unverified(executable, source_pc.pc, len)
         };
         let lift_site_len = || -> Option<u64> {
             let Ok(Some(unit)) = (self.lift)(caller, source_pc) else {
@@ -715,7 +717,22 @@ impl RawImageAuth {
                     break;
                 }
                 let val = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
-                tags.entry(tag).or_insert(val);
+                if tags.insert(tag, val).is_some()
+                    && matches!(
+                        tag,
+                        DT_PLTGOT
+                            | DT_SYMTAB
+                            | DT_RELA
+                            | DT_RELASZ
+                            | DT_RELAENT
+                            | DT_SYMENT
+                            | DT_JMPREL
+                            | DT_PLTRELSZ
+                            | DT_PLTREL
+                    )
+                {
+                    return Ok(Self::None);
+                }
             }
             if let Some(&raw_pltgot) = tags.get(&DT_PLTGOT) {
                 match load_base
@@ -1089,6 +1106,16 @@ fn decode_rip_relative_slot(bytes: &[u8], pc: u64, end: u64, allow_call: bool) -
     Some((next.wrapping_add_signed(i64::from(disp)), consumed))
 }
 
+fn elf_span_unverified(executable: LoadedExecutable<'_>, addr: u64, len: u64) -> bool {
+    match executable {
+        LoadedExecutable::Elf(elf) => match usize::try_from(len) {
+            Ok(n) => elf.overlaps_unverified_bytes(addr, n),
+            Err(_) => true,
+        },
+        LoadedExecutable::Pe(_) => false,
+    }
+}
+
 fn collect_elf_plt_stubs(
     elf: &ir_image::elf::Executable,
     primary_rows: &[PublishedSummary],
@@ -1111,6 +1138,7 @@ fn collect_elf_plt_stubs(
         if let Some((slot, stub_len)) = decode_rip_relative_slot(bytes, entry.pc, end, false)
             && span_in_code_ranges(code_ranges, entry.pc, stub_len)
             && raw_auth.is_immutable_exec(entry.pc, stub_len)
+            && !elf_span_unverified(LoadedExecutable::Elf(elf), entry.pc, stub_len)
             && let Some(imp) = slots.get(&slot)
         {
             stubs.insert(entry, imp.clone());
@@ -1220,6 +1248,17 @@ fn exclude_authority_conflicts(
         for row in rows.iter() {
             if row.authority().is_opaque() && !direct_callees(row).any(|c| restricted.contains(&c)) {
                 drop_now.entry(row.entry).or_insert("opaque-without-restricted-callee");
+            }
+            if direct_callees(row)
+                .chain(
+                    row.call_facts()
+                        .redirects
+                        .iter()
+                        .flat_map(|&(_, linked, original)| [linked, original]),
+                )
+                .any(|c| excluded.contains_key(&c) || drop_now.contains_key(&c))
+            {
+                drop_now.entry(row.entry).or_insert("depends-on-excluded-callback");
             }
         }
         let all: Vec<&PublishedSummary> = primary.iter().chain(rows.iter()).collect();

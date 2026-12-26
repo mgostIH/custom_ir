@@ -338,4 +338,54 @@ mod tests {
         let note = plan.budget_note().expect("budget note");
         assert!(note.contains("admitted=1 deferred=1 limit=1 sample=[0x401300]"), "{note}");
     }
+
+    #[test]
+    fn plan_partition_caps_witnesses_at_64_per_target() {
+        let addr = |pc| Address { context: LONG, pc };
+        let target = addr(0x402000);
+        let witnesses: Vec<CallbackWitness> = (0..(MAX_WITNESSES_PER_TARGET + 1))
+            .map(|i| CallbackWitness {
+                resolved_candidate: target,
+                caller: addr(0x401000 + (i as u64) * 0x10),
+                source_pc: addr(0x401004 + (i as u64) * 0x10),
+                import_name: "qsort".into(),
+                slot: 0x403ff8,
+                role: "qsort.comparator",
+                arg_ordinal: 3,
+                raw_ptr: target.pc,
+            })
+            .collect();
+        let plan = plan_partition(witnesses, &BTreeSet::new(), MAX_CALLBACK_ROOTS);
+        assert_eq!(plan.selected[&target].len(), MAX_WITNESSES_PER_TARGET);
+        assert_eq!(plan.omitted_witnesses.get(&target).copied(), Some(1));
+        let omitted = plan.omitted_note(target).expect("omitted witness note");
+        assert!(omitted.contains("omitted-witnesses=1"), "{omitted}");
+        assert!(omitted.contains("target=0x402000"), "{omitted}");
+    }
+
+    #[test]
+    fn plan_partition_caps_roots_at_1024() {
+        let addr = |pc| Address { context: LONG, pc };
+        let witnesses: Vec<CallbackWitness> = (0..(MAX_CALLBACK_ROOTS + 1))
+            .map(|i| {
+                let target = addr(0x500000 + (i as u64) * 0x10);
+                CallbackWitness {
+                    resolved_candidate: target,
+                    caller: addr(0x401000),
+                    source_pc: addr(0x401004 + (i as u64) * 4),
+                    import_name: "qsort".into(),
+                    slot: 0x403ff8,
+                    role: "qsort.comparator",
+                    arg_ordinal: 3,
+                    raw_ptr: target.pc,
+                }
+            })
+            .collect();
+        let plan = plan_partition(witnesses, &BTreeSet::new(), MAX_CALLBACK_ROOTS);
+        assert_eq!(plan.selected.len(), MAX_CALLBACK_ROOTS);
+        assert!(plan.truncated_by_budget);
+        assert_eq!(plan.budget_deferred, vec![addr(0x500000 + (MAX_CALLBACK_ROOTS as u64) * 0x10)]);
+        let note = plan.budget_note().expect("budget note");
+        assert!(note.contains("admitted=1024 deferred=1 limit=1024"), "{note}");
+    }
 }
