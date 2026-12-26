@@ -13,6 +13,7 @@ mod audit;
 mod challenge;
 pub mod check;
 mod compare;
+mod concolic;
 mod diff;
 mod disasm;
 mod emit;
@@ -94,6 +95,7 @@ Run and check functions:
   eval          Interpret guest functions, recorded call sites or standalone IR
   opt           Verify and optionally optimize a standalone L1 function
   check         Query reachability, bounds, assertions, dependencies or sinks
+  concolic      Explore paths, indirect targets and traps with sat-smt bitvectors
   compare       Check a shared property or compare two functions under a contract
   verify        Prove or test a guest against an IR spec and explicit interface
   proof         Check lemmas, cross call frames, propose premises or compare functions
@@ -333,6 +335,10 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some((Some("concolic"), _)) if rest.is_empty() || first_is_help => help(command.as_ref()),
+        Some((Some("concolic"), _)) => {
+            finish("concolic", strings(rest).and_then(|args| stdout(|out| concolic::run(args, out))))
+        }
         Some((Some("proof"), _)) => match strings(rest).and_then(|args|
             CliOutput::run_to_verdict(io::stdout().lock(), |out| proof::run_to(&args, out))) {
             Ok(code) => ExitCode::from(code),
@@ -410,6 +416,7 @@ fn help(command: Option<&OsString>) -> ExitCode {
             };
         }
         Some((Some("check"), _)) => check::USAGE,
+        Some((Some("concolic"), _)) => concolic::USAGE,
         Some((Some("compare"), _)) => compare::USAGE,
         Some((Some("proof"), _)) => proof::USAGE,
         Some((Some("challenge"), _)) => challenge::USAGE,

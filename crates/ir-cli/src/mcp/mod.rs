@@ -18,6 +18,7 @@ use registry::{Metadata, Options, StartupCapabilities, ToolSpec};
 
 mod audit;
 mod check;
+mod concolic;
 mod evaluate;
 mod explain;
 mod inspect;

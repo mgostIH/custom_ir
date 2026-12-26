@@ -177,5 +177,5 @@ pub(crate) use request::{
     BoundOptions, CheckConfig, CheckMode, CheckRequest, DEFAULT_REPLAY_STEPS, MAX_INLINE_DEPTH, ProofPolicy,
     SeedOutput, ValidatedImageCheck, ValidatedInlineCheck, validate_limits,
 };
-pub(crate) use seed::{SEED_PROVENANCE, replay_seed};
-use seed::{publish_seed, reach_seed};
+pub(crate) use seed::{SEED_PROVENANCE, publish_seed, replay_seed};
+use seed::reach_seed;

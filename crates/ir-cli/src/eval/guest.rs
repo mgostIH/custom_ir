@@ -49,7 +49,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         Ok(Self { image, cartridge, lifter, abi })
     }
 
-    pub(super) fn register(&self, text: &str) -> Result<RegDesc, String> {
+    pub(crate) fn register(&self, text: &str) -> Result<RegDesc, String> {
         let needle = text.trim_start_matches('$');
         if let Some(reg) = (0..=u16::from(u8::MAX))
             .filter_map(|id| self.lifter.register(RegId(id)))
@@ -65,11 +65,11 @@ impl<'a, 'e> Guest<'a, 'e> {
         Err(format!("unknown architectural register {text:?}"))
     }
 
-    pub(super) fn reg_name(&self, id: RegId) -> Result<&'static str, String> {
+    pub(crate) fn reg_name(&self, id: RegId) -> Result<&'static str, String> {
         self.lifter.register(id).map(|reg| reg.name).ok_or_else(|| format!("unknown register ID {}", id.0))
     }
 
-    pub(super) fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
+    pub(crate) fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
         ir_index::GuestCodePc::resolve(self.abi, ir_index::overlay::PcSelector { pc: raw, context })
             .map(ir_index::GuestCodePc::address)
     }
@@ -297,7 +297,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         self.code_pc(pc, context)
     }
 
-    pub(super) fn x86(&self) -> bool {
+    pub(crate) fn x86(&self) -> bool {
         matches!(self.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
     }
 
