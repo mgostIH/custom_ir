@@ -475,7 +475,9 @@ impl Producer {
                 // LOSSLESS x86 RET raises #GP (2) or #SS (3) on bad addresses.
                 // Only those authenticated guards, not arbitrary Arch traps,
                 // are covered by the canonical slot and token obligation.
-                Exit::TrapExit(TrapReason::Arch(2 | 3)) if ret && block.insts.len() == 1 => (),
+                Exit::TrapExit(reason @ TrapReason::Arch(2 | 3)) if ret
+                    && matches!(block.insts.as_slice(), [inst] if inst.op == Op::Trap(reason))
+                    && body.ordinary_ret(Site::Inst(id, 0)) => continue,
                 Exit::TrapExit(_) => forbidden_trap = true,
                 Exit::Call { .. } => return Err("nested_call"),
                 Exit::Return(_) | Exit::IndirectJump { .. } => return Err("non_abi_return"),
@@ -486,8 +488,6 @@ impl Producer {
                     Op::ReadMem(a) if from_ret() && a.width == Width::B64
                         && a.endian == Endian::Little && a.align == 1 => (),
                     Op::ReadMem(_) | Op::WriteMem(_) => return Err("memory_effect"),
-                    Op::Trap(reason @ TrapReason::Arch(2 | 3)) if from_ret() && ret
-                        && block.term == Exit::TrapExit(reason) => (),
                     Op::Trap(_) => forbidden_trap = true,
                     Op::WriteReg(r, _) if r == body.sp && !from_ret() => return Err("stack_output"),
                     Op::ReadInput(..) | Op::DeviceRead(..) | Op::DeviceWrite(..)

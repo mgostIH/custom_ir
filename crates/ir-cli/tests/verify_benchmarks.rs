@@ -97,6 +97,63 @@ fn callback_notes(row: &PublishedSummary) -> Vec<&str> {
         .collect()
 }
 
+/// Exercise the public claim boundary directly, without CLI lift-policy selection.
+fn check_receipt_comparison_boundary(
+    image: &ir_image::AdmittedImage, raw: &[u8], dir: &Path,
+    [gp_left, gp_right, overlap]: [ir_core::provenance::Address; 3],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use arch_common::{abi::SYSV, registers::x86::RSP};
+    use ir_core::ast::Width;
+    use ir_sat::{compare::{Contract, Side, Verdict, compare_with_stats}, equiv::PrivateStack, receipt::{RamHost, Refusal}};
+    use ir_workbench::claim::{ComparisonBody, MachineMemory, MachinePreparation, prepare_machine, receipts::Session};
+
+    let session = Session::load(dir, image, Some(raw), None, false)?;
+    let memory = MachineMemory::new(image, None)?;
+    let mut request = MachinePreparation::new(&memory, gp_right);
+    request.ordinary_ram = true;
+    request.include_exceptions = false;
+    let peer = prepare_machine(image, request).map_err(|e| e.to_string())?;
+    let rax = SYSV.results[0];
+    let mut c = Contract {
+        canonical_48: true, canonical_stack: true, registers: [rax].into(),
+        entry_widths: [(rax, Width::B64), (RSP, Width::B64)].into(),
+        private_stack: Some(PrivateStack { sp: RSP, frame: 64, alignment: 16 }), entry_stack_residue: 8,
+        sides: std::array::from_fn(|_| Side { image: peer.prepared.readonly().into(), ..Default::default() }),
+        ..Default::default()
+    };
+    let bind = |entry| session.ram(image, entry, RamHost::Comparison(&c, &c.sides[0]));
+    let gp = bind(gp_left)?;
+    let open = bind(overlap)?;
+    let bound = ComparisonBody::Originals(&gp);
+    let specialized = ComparisonBody::Machine(&peer);
+    for (left, right) in [(bound, specialized), (specialized, bound)] {
+        let (v, stats) = left.compare_with_stats(right, &mut c, Default::default())?;
+        assert!(matches!(v, Verdict::Unknown { kind: "contract", .. }), "{v:?}");
+        assert!(stats.projection_telemetry.sides.iter().all(|side| side.is_empty()));
+    }
+
+    // The Jcc includes the helper's extent in the root. The CALL has a
+    // valid slot and closes under SAT, but not under machine ownership.
+    let plan = open.plan();
+    assert_eq!(plan.check_control(), Err(Refusal::OpenControl));
+    let body = ComparisonBody::Originals(&open);
+    c.calls = [Some(plan); 2];
+    for force_original in [false, true] {
+        c.force_original = force_original;
+        let (v, stats) = compare_with_stats(plan.original(), plan.original(), &c, Default::default());
+        assert!(matches!(v, Verdict::Equivalent(_)), "{v:?}");
+        let sat = stats.projection_telemetry.totals();
+        assert_eq!((sat.projected_activations, sat.original_activations), if force_original { (0, 2) } else { (2, 0) });
+        let (v, stats) = body.compare_with_stats(body, &mut c, Default::default())?;
+        assert!(matches!(v, Verdict::Unknown { kind: "open_cfg", .. }), "{v:?}");
+        let t = stats.projection_telemetry.totals();
+        assert_eq!((t.attempted, t.failed_attempts()), (2, 2));
+        assert_eq!((t.projected_activations, t.original_activations), (0, 0));
+        assert!(t.refusals.is_empty(), "{t:?}");
+    }
+    Ok(())
+}
+
 /// Local, source-controlled ELF: both the receipts and the comparison
 /// subjects are freshly lifted from the very same executable mapping.
 #[test]
@@ -188,6 +245,12 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         movzbl (%rdi),%eax
         ret
         end gp_right
+        fn overlap
+        test %rdi,%rdi
+        je identity
+        invoke identity
+        ret
+        end overlap
         fn outside
         lea 24(%rsp),%rsp
         call inc1
@@ -292,15 +355,17 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         .arg(&path).arg(&asm).output()?;
     assert!(out.status.success(), "{out:?}");
     let raw = fs::read(&path)?;
-    let img = ir_image::elf::Executable::load(&raw, None)?;
+    let image = ir_image::admit(ImageSource::Elf(&raw), PlacementRequest::default(), AdmissionPolicy::default())?;
+    let ir_image::ImageBytes::Elf(img) = image.bytes() else { unreachable!() };
+    let symbol = |name: &str| img.functions.iter().find_map(|(&at, (n, _))| (n == name).then_some(at))
+        .ok_or_else(|| format!("missing ELF symbol {name}"));
     let rax = RegId(0);
     let mut requests = Vec::new();
     for (name, increment, narrow) in [
         ("inc1", 1, false), ("inc2", 2, false), ("identity", 0, false), ("guarded", 1, true),
         ("reads", 1, false), ("trapping", 1, true), ("guarded_pred", 1, true),
     ] {
-        let (&entry, _) = img.functions.iter().find(|(_, (n, _))| n == name).ok_or("missing ELF symbol")?;
-        let program = ir_workbench::claim::receipts::x86_program(&img, &raw, entry, false, 4096)?;
+        let program = ir_workbench::claim::receipts::x86_program(img, &raw, symbol(name)?, false, 4096)?;
         let mut init = WordInit::Full(Width::B64);
         let mut requires = None;
         if name == "guarded_pred" {
@@ -328,6 +393,7 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         requests.push(Request::verification(program, ir_core::text::parse(&spec)?, c, ExactMethod::ExactSmtUnsat)?);
     }
     publish(&dir, &requests)?;
+    check_receipt_comparison_boundary(&image, &raw, &dir, [symbol("gp_left")?, symbol("gp_right")?, symbol("overlap")?])?;
     let elf = path.to_str().expect("ELF path");
     let package = dir.to_str().expect("receipt path");
     let table = format!("{:#x}:1", elf_sym_addr(&raw, "marker"));

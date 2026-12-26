@@ -236,6 +236,14 @@ impl ProjectionTelemetry {
         totals
     }
 
+    /// A host can reject the proof after SAT closes it. Keep the work
+    /// performed at every site, but no decisions from the rejected result.
+    pub fn discard_decisions(&mut self) {
+        for counts in self.sides.iter_mut().flat_map(BTreeMap::values_mut) {
+            *counts = ProjectionCounts { attempted: counts.attempted, ..Default::default() };
+        }
+    }
+
     pub(crate) fn merge(&mut self, other: &Self, part: ProjectionPart) {
         for (dst, src) in self.sides.iter_mut().zip(&other.sides) {
             for (&key, counts) in src {
