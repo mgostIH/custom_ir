@@ -1162,8 +1162,35 @@ impl<'a> Engine<'a> {
                             let bad = s.and2(state.path,invalid);
                             if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
                             let s = &mut self.s;
-                            if comparison.is_none() && self.window.is_none() && !self.canonical_48
-                                && plan.project(&call, s, state.path, &mut state.registers, &mut state.memory)? {
+                            let projected = if let Some(side) = comparison {
+                                if plan.has_producer(&call) {
+                                    let mut callers = Vec::new();
+                                    let mut cur = state.frame.as_deref();
+                                    while let Some(frame) = cur {
+                                        callers.push((frame.call.owner, frame.call.block));
+                                        cur = frame.parent.as_deref();
+                                    }
+                                    callers.reverse();
+                                    plan.project_comparison(
+                                        &call,
+                                        &callers,
+                                        side,
+                                        self.canonical_48,
+                                        self.window.is_some(),
+                                        s,
+                                        state.path,
+                                        &mut state.registers,
+                                        state.memory,
+                                    )?
+                                } else {
+                                    false
+                                }
+                            } else {
+                                self.window.is_none()
+                                    && !self.canonical_48
+                                    && plan.project(&call, s, state.path, &mut state.registers, &mut state.memory)?
+                            };
+                            if projected {
                                 paths.enter(s, f, (block, epoch, depths), state, continuation, cuts_remaining);
                                 continue;
                             }
