@@ -1,17 +1,16 @@
 //! Agent-reachable Lean 4 export (`custom-ir export-lean` and MCP `export_lean`).
-//! Reuses `BoundImage::with_subject` + `ir_analysis::view::prepare` + `ir_lean`.
+//! Thin front-end delegating formatting and assembly to `ir_sdk::lean`.
 use std::{io::Write, path::Path};
 
-use ir_analysis::{frame::FrameContract, view::IrView};
 use ir_core::observation::CommitPoint;
-use ir_lean::{PRELUDE, SEMANTICS, definition};
 use serde::Deserialize;
 
 use crate::{
     check::{BoundImage, BoundOptions, BoundRoot, ElfRoot},
     image_bytes::Options as ImageOptions,
-    inspect::target::rule_packs,
 };
+
+pub(crate) use ir_sdk::lean::LeanView;
 
 pub(crate) const USAGE: &str = "\
 Export one or two lifted functions as Lean 4 definitions in namespace CustomIR.
@@ -60,21 +59,11 @@ pub(crate) struct ExportLeanSide {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum LeanView {
-    #[default]
-    Canonical,
-    Clean,
-}
-
-impl LeanView {
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "canonical" => Ok(Self::Canonical),
-            "clean" => Ok(Self::Clean),
-            other => Err(format!("unknown --view {other:?}; expected canonical or clean")),
-        }
+fn parse_lean_view(raw: &str) -> Result<LeanView, String> {
+    match raw {
+        "canonical" => Ok(LeanView::Canonical),
+        "clean" => Ok(LeanView::Clean),
+        other => Err(format!("unknown --view {other:?}; expected canonical or clean")),
     }
 }
 
@@ -103,11 +92,6 @@ fn lift_one(
         (None, None) => return Err("each exported function needs a symbol or entry; for a second function use --right-symbol NAME or --right-entry 0xPC".into()),
         (Some(_), Some(_)) => return Err("select each function by symbol or entry, not both".into()),
     };
-    let effective_view = if opts.mem2reg {
-        LeanView::Clean
-    } else {
-        opts.view
-    };
     let ident = side.name.as_deref().unwrap_or(default_name);
     let settings = BoundOptions {
         mxcsr: opts.assume_default_mxcsr,
@@ -115,26 +99,15 @@ fn lift_one(
         ..BoundOptions::default()
     };
     bound.with_subject(root, settings, CommitPoint::Exit, |subject, _, _| {
-        let ir_view = match effective_view {
-            LeanView::Canonical => IrView::Canonical,
-            LeanView::Clean => IrView::Clean {
-                packs: rule_packs(bound.image.target()),
-                private_stack: opts.mem2reg,
-            },
-        };
-        let frame = if opts.mem2reg {
-            FrameContract::AbiPrivateLocals
-        } else {
-            FrameContract::StrictFlatMemory
-        };
-        let (func, _) = ir_analysis::view::prepare(
-            subject.prepared.function(),
-            &subject.provenance,
+        ir_sdk::lean::format_prepared_definition(
+            subject,
             bound.abi(),
-            frame,
-            ir_view,
-        )?;
-        definition(&func, ident)
+            bound.image.target(),
+            ident,
+            opts.view,
+            opts.mem2reg,
+        )
+        .map_err(|e| e.to_string())
     })
 }
 
@@ -157,38 +130,20 @@ pub(crate) fn render_bound(
         }
     }
     let left_def = lift_one(left_bound, left, default_left, opts)?;
-    let mut source = String::with_capacity(PRELUDE.len() + left_def.len() + 128);
-    let mut notes = Vec::new();
-    let effective_view = if opts.mem2reg { LeanView::Clean } else { opts.view };
-    if effective_view == LeanView::Clean {
-        notes.push("view=clean");
-    }
-    if opts.mem2reg {
-        notes.push("mem2reg=true (AbiPrivateLocals)");
-    }
-    if opts.assume_default_mxcsr {
-        notes.push("assume_default_mxcsr=true");
-    }
-    if left_bound.image.is_patched() || right.is_some_and(|(b, _)| b.image.is_patched()) {
-        notes.push("patched=true");
-    }
-    if !notes.is_empty() {
-        source.push_str("-- custom-ir export-lean premises: ");
-        source.push_str(&notes.join(", "));
-        source.push('\n');
-    }
-    source.push_str(PRELUDE);
-    source.push_str(&left_def);
-    if let Some((right_bound, right_side)) = right {
-        let right_def = lift_one(right_bound, right_side, "rightFunction", opts)?;
-        source.push('\n');
-        source.push_str(&right_def);
-    }
-    source.push_str("\nend CustomIR\n");
-    if opts.with_semantics {
-        source.push('\n');
-        source.push_str(SEMANTICS);
-    }
+    let right_def = match right {
+        Some((right_bound, right_side)) => Some(lift_one(right_bound, right_side, "rightFunction", opts)?),
+        None => None,
+    };
+    let patched = left_bound.image.is_patched() || right.is_some_and(|(b, _)| b.image.is_patched());
+    let (source, _) = ir_sdk::lean::assemble_module(
+        &left_def,
+        right_def.as_deref(),
+        opts.view,
+        opts.mem2reg,
+        opts.assume_default_mxcsr,
+        patched,
+        opts.with_semantics,
+    );
     Ok(source)
 }
 
@@ -312,7 +267,7 @@ pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             "--view" => {
                 let v = crate::image_bytes::value(&flag, &mut it)?;
-                view = LeanView::parse(&v)?;
+                view = parse_lean_view(&v)?;
             }
             "--mem2reg" => mem2reg = true,
             "--assume-default-mxcsr" => assume_default_mxcsr = true,

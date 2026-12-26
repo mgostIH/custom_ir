@@ -434,9 +434,9 @@ pub(super) fn bound(image: &BoundImage<'_, '_>, target: crate::check::BoundRoot<
         data["site"] = json!(site);
         data["address"] = json!(address);
         data["phase"] = "pre_effect".into();
-        let result = claim::check_registers(subject,site,&atoms,claim::QueryLimits {
+        let result = ir_sdk::verify::challenge_registers(subject, site, &atoms, claim::QueryLimits {
             limits, budget:Some(budget),replay_steps:Some(replay_steps),require_reachable:required,..Default::default()
-        })?;
+        }).map_err(|e| e.to_string())?;
         let outcome = result.outcome();
         let issue = result.decision().issue();
         let Value::Object(fields) = result.into_record() else { unreachable!("check record") };

@@ -127,7 +127,8 @@ impl AuditRequest {
                     per_function_ticks:self.per_function_ticks, divisions_only:self.divisions_only,
                     include_trap_guards:self.include_trap_guards,
                 };
-                let report = arithmetic::branches(session, image.image, &request, limit)?;
+                let report = ir_sdk::verify::audit_arithmetic(session, image.image, &request, limit)
+                    .map_err(|e| e.to_string())?;
                 render::arithmetic(out, self.format, report)
             }
             Mode::RomTableTargets => {

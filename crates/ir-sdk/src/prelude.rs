@@ -1,11 +1,23 @@
 //! Convenience re-exports for `ir-sdk` programs and examples.
 
 pub use crate::{
+    check::{
+        CheckBuilder, CheckReport, CheckResult, CheckVerdict, ConditionalClaim, IsaCheckOptions,
+        IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
+        NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits, WitnessClaim,
+    },
+    compare::{CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs},
     error::{Result, SdkError},
     program::{Base, Code, CodeState, Patched, Program, Revision},
     target::{Elf64, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target},
+    verify::ReceiptSession,
     view::{FuncRef, LiftDiscipline},
     workspace::{Workspace, WorkspaceOptions},
+};
+#[cfg(feature = "lean")]
+pub use crate::lean::{
+    LeanExport, LeanExportOptions, LeanKernelStatus, LeanView, check_lean_source_with_kernel,
+    check_with_lean_kernel, export_lean, export_lean_pair,
 };
 pub use ir_workbench::claim::{
     ClosedEquivalence, CompareBlocker, CompareExpectationError, ComparisonContract,
