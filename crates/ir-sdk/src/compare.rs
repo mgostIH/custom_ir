@@ -111,6 +111,7 @@ pub struct CompareRequest<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> {
     assume_default_mxcsr: bool,
     force_original: bool,
     limits: RamLimits,
+    limits_override: bool,
     max_blocks_override: Option<usize>,
     init_regs: Vec<(RegId, u64)>,
     ram_spans: Vec<(u64, usize)>,
@@ -138,6 +139,7 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
             assume_default_mxcsr: false,
             force_original: false,
             limits: RamLimits::default(),
+            limits_override: false,
             max_blocks_override: None,
             init_regs: Vec::new(),
             ram_spans: Vec::new(),
@@ -234,9 +236,10 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
         self
     }
 
-    /// Override relational solver and state limits.
+    /// Override relational solver and state limits (ordinary behavioral mode only).
     pub fn limits(mut self, limits: RamLimits) -> Self {
         self.limits = limits;
+        self.limits_override = true;
         self
     }
 
@@ -297,6 +300,11 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
         if !self.zero_extend.is_empty() || self.left_table.is_some() || self.right_table.is_some() {
             return Err(SdkError::invalid_argument(
                 "pinned RAM, init_reg, and axioms cannot be combined with zero_extend or table overlays",
+            ));
+        }
+        if self.limits_override {
+            return Err(SdkError::invalid_argument(
+                "custom RamLimits are not supported in pinned-RAM or call-site-axiom mode; use max_blocks instead",
             ));
         }
         let left_img = self.left.code().image();
@@ -556,6 +564,7 @@ impl<'a, 'b, 'w, T: Target, R: CodeState> CompareRequest<'a, 'b, 'w, T, Base, R>
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
+            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
             init_regs: self.init_regs,
             ram_spans: self.ram_spans,
@@ -593,6 +602,7 @@ impl<'a, 'b, 'w, T: Target, K: CodeState> CompareRequest<'a, 'b, 'w, T, K, Base>
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
+            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
             init_regs: self.init_regs,
             ram_spans: self.ram_spans,
@@ -629,6 +639,7 @@ impl<'a, 'b, 'w, T: Target> CompareRequest<'a, 'b, 'w, T, Base, Base> {
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
+            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
             init_regs: self.init_regs,
             ram_spans: self.ram_spans,

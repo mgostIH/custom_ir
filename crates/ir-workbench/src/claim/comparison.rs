@@ -471,6 +471,37 @@ fn derive_spec_contract(
     if mem_outputs > 0 && !all_ram_covered {
         spec_constraints.insert(format!("partial_memory_outputs:{mem_outputs}"));
     }
+    let mut observed_registers = BTreeSet::new();
+    for &(l, r) in &contract.outputs {
+        if let ir_sat::spec::Output::Register(reg) = l {
+            observed_registers.insert(reg);
+        }
+        if let ir_sat::spec::Output::Register(reg) = r {
+            observed_registers.insert(reg);
+        }
+        match (l, r) {
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) if a == b => {
+                spec_constraints.insert(format!("observed_ram:{}", format_span(a.span)));
+            }
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Memory(b)) => {
+                spec_constraints.insert(format!("observed_ram_left:{}", format_span(a.span)));
+                spec_constraints.insert(format!("observed_ram_right:{}", format_span(b.span)));
+            }
+            (ir_sat::spec::Output::Memory(a), ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_)) => {
+                spec_constraints.insert(format!("observed_ram_left:{}", format_span(a.span)));
+            }
+            (ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_), ir_sat::spec::Output::Memory(b)) => {
+                spec_constraints.insert(format!("observed_ram_right:{}", format_span(b.span)));
+            }
+            (
+                ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_),
+                ir_sat::spec::Output::Return(_) | ir_sat::spec::Output::Register(_),
+            ) => {}
+        }
+    }
+    // `Observe::Ram` is reserved for contracts that observe every byte of every
+    // `RegionKind::Ram` region (including private stack). Partial memory output
+    // spans are recorded explicitly in `spec_constraints` as `observed_ram:...`.
     let observe = if all_ram_covered {
         Observe::Ram
     } else if contract.regions.iter().any(|r| {
@@ -501,7 +532,7 @@ fn derive_spec_contract(
         side_tables: [None, None],
         side_images: [None, None],
         unverified_machine_image: [false, false],
-        registers: contract.registers.keys().copied().collect(),
+        registers: observed_registers,
         init_regs,
         ram_spans,
         spec_constraints,
@@ -1023,6 +1054,18 @@ pub fn compare_spec_sealed_with_diagnostics(
     if left.mxcsr != right.mxcsr {
         return Err("left and right AxiomSubject MXCSR policies must match".into());
     }
+    if left.mxcsr || right.mxcsr {
+        let valid_mxcsr = matches!(
+            contract.registers.get(&arch_common::registers::x86::MXCSR),
+            Some(ir_sat::spec::WordInit::Fixed(bits))
+                if bits.width() == Width::B32 && (bits.low_u64() & !0x603f) == 0x1f80
+        );
+        if !valid_mxcsr {
+            return Err(
+                "default-MXCSR comparison requires an explicit fixed 32-bit MXCSR matching MXCSR & !0x603f == 0x1f80".into(),
+            );
+        }
+    }
     if contract.calls.is_some() {
         return Ok((
             RelationalVerdict::Inconclusive(CompareBlocker::Unsupported(
@@ -1069,6 +1112,7 @@ pub fn compare_spec_sealed_with_diagnostics(
         if machine.machine() != auth.machine()
             || machine.entry() != auth.entry()
             || machine.boundary() != auth.boundary()
+            || machine.lift_policy().default_mxcsr != left.mxcsr
             || machine.original().function() != auth.original().function()
             || !ret_meta_matches
         {
@@ -1995,6 +2039,9 @@ pub fn compare_axioms(
     if left.mxcsr != right.mxcsr {
         return Err("left and right AxiomSubject MXCSR policies must match".into());
     }
+    if left.mxcsr || right.mxcsr {
+        return Err("call-site axioms do not support default-MXCSR lifting".into());
+    }
     let mut bound = std::collections::BTreeSet::new();
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
@@ -2323,19 +2370,53 @@ mod tests {
             .expect("must reject mxcsr=true subjects when opts.assume_default_mxcsr=false");
         assert!(err.contains("assume_default_mxcsr"), "{err}");
 
-        // #7: compare_axioms rejects mismatched left/right MXCSR policies.
+        // #7 / HIGH: compare_axioms rejects default-MXCSR lifting as well as mismatched policies.
         let ax_err = compare_axioms(&l_mx, &r_no, &SpecContract::default(), None, ExactLimits::default())
             .err()
             .expect("compare_axioms must reject mismatched mxcsr policies");
         assert!(ax_err.contains("MXCSR"), "{ax_err}");
+        let ax_mx_err = compare_axioms(&l_mx, &r_mx, &SpecContract::default(), None, ExactLimits::default())
+            .err()
+            .expect("compare_axioms must reject default-MXCSR lifting");
+        assert!(ax_mx_err.contains("default-MXCSR"), "{ax_mx_err}");
 
-        // #3: spec_fingerprint distinguishes mxcsr=false vs mxcsr=true when contract.machine is None.
-        let spec_c = SpecContract::default();
+        // MEDIUM: compare_spec_sealed_with_diagnostics requires fixed default MXCSR when lifted with mxcsr=true.
+        let spec_mx_missing = compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &SpecContract::default(), None, ExactLimits::default())
+            .expect_err("must reject missing fixed MXCSR");
+        assert!(spec_mx_missing.contains("MXCSR"), "{spec_mx_missing}");
+        let mut spec_mx_bad = SpecContract::default();
+        spec_mx_bad.registers.insert(
+            arch_common::registers::x86::MXCSR,
+            ir_sat::spec::WordInit::Fixed(ir_core::ast::Bits::from_u64(Width::B32, 0)),
+        );
+        let spec_mx_bad_err = compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &spec_mx_bad, None, ExactLimits::default())
+            .expect_err("must reject non-default MXCSR");
+        assert!(spec_mx_bad_err.contains("MXCSR"), "{spec_mx_bad_err}");
+        let mut spec_machine_mismatch = spec_mx_bad.clone();
+        spec_machine_mismatch.registers.insert(
+            arch_common::registers::x86::MXCSR,
+            ir_sat::spec::WordInit::Fixed(ir_core::ast::Bits::from_u64(Width::B32, 0x1f80)),
+        );
+        spec_machine_mismatch.machine = Some(l_no.program().clone());
+        let (mismatch_verdict, _, _) =
+            compare_spec_sealed_with_diagnostics(&l_mx, &r_mx, &spec_machine_mismatch, None, ExactLimits::default())?;
+        assert!(matches!(mismatch_verdict, RelationalVerdict::Inconclusive(_)));
+
+        // #3: spec_fingerprint distinguishes mxcsr=false vs mxcsr=true when contract.machine is None,
+        // registers contains only observed Output::Register(r), and memory outputs appear in spec_constraints.
+        let mut spec_c = SpecContract::default();
+        spec_c.registers.insert(RegId(0), ir_sat::spec::WordInit::Full(Width::B64));
+        spec_c.registers.insert(RegId(7), ir_sat::spec::WordInit::Full(Width::B64));
+        let w = ir_sat::spec::MemoryWord::absolute(0x500000, Width::B64, ir_core::ast::Endian::Little)?;
+        spec_c.outputs.push((ir_sat::spec::Output::Register(RegId(7)), ir_sat::spec::Output::Register(RegId(7))));
+        spec_c.outputs.push((ir_sat::spec::Output::Memory(w), ir_sat::spec::Output::Memory(w)));
         let c_no = derive_spec_contract(&l_no, &r_no, &spec_c, None, BTreeSet::new(), BTreeSet::new());
         let c_mx = derive_spec_contract(&l_mx, &r_mx, &spec_c, None, BTreeSet::new(), BTreeSet::new());
         assert_ne!(c_no.spec_fingerprint, c_mx.spec_fingerprint);
         assert!(!c_no.assume_default_mxcsr);
         assert!(c_mx.assume_default_mxcsr);
+        assert_eq!(c_no.registers, BTreeSet::from([RegId(7)]));
+        assert!(c_no.spec_constraints.contains("observed_ram:abs:0x500000+0:8"));
         Ok(())
     }
 }

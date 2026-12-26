@@ -10,11 +10,14 @@
 //!
 //! When `lean` is absent, reports an honest [`LeanKernelStatus::SkippedMissingLean`].
 
+#[cfg(feature = "lean")]
 use ir_sdk::prelude::*;
 
+#[cfg(feature = "lean")]
 const TEXT_BASE: u64 = 0x401000;
 
 /// Outcome of running [`run_scenario`].
+#[cfg(feature = "lean")]
 #[derive(Debug)]
 pub struct ScenarioSummary {
     pub exported_bytes: usize,
@@ -24,14 +27,17 @@ pub struct ScenarioSummary {
     pub negative_control_status: LeanKernelStatus,
 }
 
+#[cfg(feature = "lean")]
 fn u32_at(buf: &mut [u8], at: usize, value: u32) {
     buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "lean")]
 fn u64_at(buf: &mut [u8], at: usize, value: u64) {
     buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "lean")]
 fn build_elf(code: &[u8]) -> Vec<u8> {
     let text_file = 0x1000usize;
     let text_size = 0x200usize;
@@ -55,6 +61,7 @@ fn build_elf(code: &[u8]) -> Vec<u8> {
 }
 
 /// Export `add_and_mask(rdi, rsi) = (rdi + rsi) & 0xff` and optionally run Lean 4.
+#[cfg(feature = "lean")]
 pub fn run_scenario() -> Result<ScenarioSummary> {
     // lea eax, [rdi + rsi]; and eax, 0xff; ret (imm32 so high bytes are masked)
     let elf = build_elf(&[0x8d, 0x04, 0x37, 0x25, 0xff, 0x00, 0x00, 0x00, 0xc3]);
@@ -128,6 +135,7 @@ example : runRax = some 0x0e := by decide
     })
 }
 
+#[cfg(feature = "lean")]
 fn main() -> Result<()> {
     let s = run_scenario()?;
     println!("06_lean_export:");
@@ -137,4 +145,9 @@ fn main() -> Result<()> {
     println!("  concrete some = 0x0d:    {:?}", s.concrete_some_status);
     println!("  negative some = 0x0e:    {:?}", s.negative_control_status);
     Ok(())
+}
+
+#[cfg(not(feature = "lean"))]
+fn main() {
+    eprintln!("06_lean_export requires the `lean` feature");
 }

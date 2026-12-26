@@ -108,31 +108,39 @@ pub enum LeanKernelStatus {
 }
 
 struct TempLeanFile {
+    dir: PathBuf,
     path: PathBuf,
 }
 
 impl TempLeanFile {
     fn write(source: &str) -> io::Result<Self> {
-        let dir = std::env::temp_dir();
+        let base = std::env::temp_dir();
         let pid = std::process::id();
         for _ in 0..64 {
             let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("custom_ir_lean_check_{pid}_{id}.lean"));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
+            let dir = base.join(format!("custom_ir_lean_check_{pid}_{id}"));
+            let mut dir_builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                use std::os::unix::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
             }
-            match opts.open(&path) {
-                Ok(mut file) => {
-                    if let Err(err) = file.write_all(source.as_bytes()) {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
+            match dir_builder.create(&dir) {
+                Ok(()) => {
+                    let path = dir.join("module.lean");
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let res = opts.open(&path).and_then(|mut file| file.write_all(source.as_bytes()));
+                    if let Err(err) = res {
+                        let _ = fs::remove_dir_all(&dir);
                         return Err(err);
                     }
-                    return Ok(Self { path });
+                    return Ok(Self { dir, path });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
@@ -140,7 +148,7 @@ impl TempLeanFile {
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "exhausted unique temp Lean file attempts",
+            "exhausted unique temp Lean directory attempts",
         ))
     }
 }
@@ -148,7 +156,32 @@ impl TempLeanFile {
 impl Drop for TempLeanFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn lean_exists_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join("lean");
+        let Ok(meta) = fs::metadata(&candidate) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
 }
 
 fn rule_packs(target: MachineTarget) -> RulePacks {
@@ -366,6 +399,11 @@ pub fn check_lean_source_with_kernel(source: &str) -> LeanKernelStatus {
     let output = match Command::new("lean").arg(&temp.path).output() {
         Ok(output) => output,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if lean_exists_on_path() {
+                return LeanKernelStatus::Failed(
+                    "lean executable found in PATH but failed to launch (missing interpreter or loader?)".to_owned(),
+                );
+            }
             return LeanKernelStatus::SkippedMissingLean;
         }
         Err(err) => return LeanKernelStatus::Failed(format!("failed to invoke lean: {err}")),
