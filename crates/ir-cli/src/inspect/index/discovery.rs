@@ -13,18 +13,21 @@ use std::{
 
 use arch_common::{Abi, Lifted, registers::x86::LONG};
 use ir_analysis::{
-    discover::{Discovery, IndirectResolver, Limits, LocalTables, Tails, discover_scoped},
+    discover::{DiagnosticKind, Discovery, IndirectResolver, Limits, LocalTables, Tails, discover_scoped},
+    elf as elf_layout,
     extract::destination,
     frame::FrameContract,
+    geometry::Permissions,
+    pe as pe_layout,
     project::{CodeRange, Project},
 };
 use ir_core::{
-    ast::{BlockId, RegId, Term},
+    ast::{BlockId, Op, RegId, Term, TrapReason},
     provenance::{Address, Site},
 };
 use ir_image::LoadedExecutable;
 use ir_index::{
-    PublishedSummary, ReuseTable,
+    EdgeKind, Pc, PublishedSummary, ReuseTable,
     whole::{
         self,
         registrations::{
@@ -46,6 +49,25 @@ const SAT_LIMITS: path::Limits = path::Limits {
     max_ticks: 2_000_000,
     max_table_cells: 4096,
 };
+
+const AUTHORITY_NOTE_PREFIX: &str = "import-callback-authority: ";
+const MAX_AUTHORITY_PREVIEW: usize = 8;
+
+const DT_NULL: i64 = 0;
+const DT_PLTRELSZ: i64 = 2;
+const DT_PLTGOT: i64 = 3;
+const DT_SYMTAB: i64 = 6;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+const DT_SYMENT: i64 = 11;
+const DT_PLTREL: i64 = 20;
+const DT_JMPREL: i64 = 23;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_JUMP_SLOT: u32 = 7;
+const STB_GLOBAL: u8 = 1;
+const STT_FUNC: u8 = 2;
+const SHN_UNDEF: u16 = 0;
 
 /// Shared discovery context for primary roots and bounded secondary partitions.
 pub(super) struct DiscoveryContext<'a, L> {
@@ -151,6 +173,29 @@ where
         self.canonical_time
             .fetch_add(Self::nanos(d.graph.canonical_time), Ordering::Relaxed);
         Ok(d)
+    }
+
+    /// Discover one registrar root using concrete-only bytes (`numeric_readonly`)
+    /// and without `bind_external_call`, so synthetic import words cannot fold
+    /// branches during callback argument proofs.
+    fn discover_concrete_root(&self, root: Address, eval_spans: &[(u64, &[u8])]) -> Result<Discovery, String> {
+        let mut decoder = |scope, at: Address| (self.lift)(scope, at);
+        let scopes = self.decode_admission.scopes;
+        let same_function_check = |entry: Address, target: Address| scopes_contain(scopes, entry, target);
+        let same_function = (!scopes.is_empty()).then_some(&same_function_check as &(dyn Fn(Address, Address) -> bool + Sync));
+        let tails = Tails {
+            starts: self.verified_entry,
+            contract: self.frame,
+            local_tables: self.local_tables,
+            numeric_readonly: Some(eval_spans),
+            same_function,
+            ..Tails::REFUSED
+        };
+        if let Some(p) = self.project {
+            p.discover_scoped(&[root], self.abi, eval_spans, self.one, &mut decoder, None, tails)
+        } else {
+            discover_scoped(&[root], self.abi, eval_spans, self.one, &mut decoder, None, tails)
+        }
     }
 
     pub(super) fn run_leaf_partition(
@@ -288,7 +333,7 @@ where
         primary_len: usize,
         profile: &mut whole::RunProfile,
         args: &PartitionArgs<'_, '_>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Vec<String>, String> {
         let PartitionArgs {
             limits,
             max_functions_explicit,
@@ -299,13 +344,21 @@ where
             concurrent,
         } = *args;
         let Some(executable) = self.decode_admission.executable else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let eval_spans = self.decode_admission.numeric_readonly.unwrap_or(self.readonly);
+        // Concrete-only image bytes for argument proofs: never fall back to
+        // StaticDispatch bytes containing synthetic import words.
+        let eval_spans = self.decode_admission.numeric_readonly.unwrap_or(&[]);
         let eval_image = ReadOnlyImage::new(eval_spans)?;
         let code_ranges = self.decode_admission.code(self.project);
         let plt_stubs = match executable {
-            LoadedExecutable::Elf(elf) => collect_elf_plt_stubs(elf, &functions[..primary_len], &prepared.slots),
+            LoadedExecutable::Elf(elf) => collect_elf_plt_stubs(
+                elf,
+                &functions[..primary_len],
+                &prepared.slots,
+                &prepared.raw_auth,
+                &code_ranges,
+            ),
             LoadedExecutable::Pe(_) => BTreeMap::new(),
         };
         let witnesses = self.collect_import_callback_witnesses(
@@ -313,6 +366,7 @@ where
             prepared,
             &plt_stubs,
             &functions[..primary_len],
+            eval_spans,
             &eval_image,
             &code_ranges,
         )?;
@@ -327,9 +381,12 @@ where
         };
         let plan = registrations::plan_partition(witnesses, &known, remaining);
         annotate_known_targets(functions, &plan);
-        let budget_note = plan.budget_note();
+        let mut notes = Vec::new();
+        if let Some(budget_note) = plan.budget_note() {
+            notes.push(budget_note);
+        }
         if plan.selected.is_empty() {
-            return Ok(budget_note);
+            return Ok(notes);
         }
         let entries: BTreeMap<Address, String> = plan
             .selected
@@ -381,6 +438,12 @@ where
         };
         let (mut rows, callback_profile, _products) =
             whole::build_exporting(&entries, self.abi, self.readonly, callback_limits, options, &discover)?;
+        if let Some(authority_note) = exclude_authority_conflicts(functions, &mut rows) {
+            notes.push(authority_note);
+        }
+        if rows.is_empty() {
+            return Ok(notes);
+        }
         for row in &mut rows {
             let target = Address::from(row.entry);
             if let Some(witnesses) = plan.selected.get(&target) {
@@ -394,15 +457,17 @@ where
         }
         whole::append_partition(functions, rows, self.abi);
         profile.absorb_leaf_pass(callback_profile);
-        Ok(budget_note)
+        Ok(notes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_import_callback_witnesses(
         &self,
         executable: LoadedExecutable<'_>,
         prepared: &AuthenticatedImports,
         plt_stubs: &BTreeMap<Address, AuthenticatedImport>,
         primary_rows: &[PublishedSummary],
+        eval_spans: &[(u64, &[u8])],
         eval_image: &ReadOnlyImage<'_>,
         code_ranges: &[CodeRange],
     ) -> Result<Vec<CallbackWitness>, String> {
@@ -432,7 +497,7 @@ where
             if !references_import {
                 continue;
             }
-            let mut found = self.discover_scoped_root(caller, None)?;
+            let mut found = self.discover_concrete_root(caller, eval_spans)?;
             let redirects: BTreeMap<(Address, Address), Address> = found
                 .take_redirected_calls(caller)
                 .into_iter()
@@ -445,21 +510,15 @@ where
             let Ok(ranges) = ir_analysis::value::analyze_call_registers(body, eval_image, &|_, _| false) else {
                 continue;
             };
+            if has_incomplete_local_cfg(&found, caller, body, prov, &ranges) {
+                continue;
+            }
             for (idx, block) in body.blocks.iter().enumerate() {
                 let block_id = BlockId(idx as u32);
-                if !ranges.reachable(block_id) {
+                if !ranges.reachable(block_id) || !matches!(block.term, Term::Call { .. }) {
                     continue;
                 }
-                let Some(callee) = (match &block.term {
-                    Term::Call { .. } => destination(&block.term),
-                    Term::Jump(_)
-                    | Term::BranchIf { .. }
-                    | Term::IndirectJump { .. }
-                    | Term::Return(_)
-                    | Term::TrapExit(_) => continue,
-                }) else {
-                    continue;
-                };
+                let callee = destination(&block.term);
                 let Some(source_pc) = prov
                     .and_then(|p| p.get(&Site::Term(block_id)))
                     .and_then(|bundle| bundle.first())
@@ -467,13 +526,15 @@ where
                 else {
                     continue;
                 };
-                let Some(imp) = match_authenticated_call(
+                let Some(imp) = self.match_authenticated_call(
                     executable,
+                    caller,
                     callee,
                     source_pc,
                     &redirects,
                     plt_stubs,
-                    &prepared.by_synthetic,
+                    prepared,
+                    code_ranges,
                 ) else {
                     continue;
                 };
@@ -491,10 +552,19 @@ where
                 let Some(candidate) = self.abi.code_pointer.decode(raw_ptr) else {
                     continue;
                 };
-                if !in_code_ranges(code_ranges, candidate) || is_synthetic_import(executable, candidate.pc) {
+                if is_synthetic_import(executable, candidate.pc) {
                     continue;
                 }
-                if !matches!((self.lift)(candidate, candidate), Ok(Some(_))) {
+                let Ok(Some(unit)) = (self.lift)(candidate, candidate) else {
+                    continue;
+                };
+                let Ok(insn_len) = u64::try_from(unit.len) else {
+                    continue;
+                };
+                if insn_len == 0
+                    || !span_in_code_ranges(code_ranges, candidate.pc, insn_len)
+                    || !prepared.raw_auth.is_immutable_exec(candidate.pc, insn_len)
+                {
                     continue;
                 }
                 witnesses.push(CallbackWitness {
@@ -511,6 +581,66 @@ where
         }
         Ok(witnesses)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_authenticated_call<'p>(
+        &self,
+        executable: LoadedExecutable<'_>,
+        caller: Address,
+        callee: Option<Address>,
+        source_pc: Address,
+        redirects: &BTreeMap<(Address, Address), Address>,
+        plt_stubs: &'p BTreeMap<Address, AuthenticatedImport>,
+        prepared: &'p AuthenticatedImports,
+        code_ranges: &[CodeRange],
+    ) -> Option<&'p AuthenticatedImport> {
+        let verified_site_len = |len: u64| {
+            len > 0
+                && span_in_code_ranges(code_ranges, source_pc.pc, len)
+                && prepared.raw_auth.is_immutable_exec(source_pc.pc, len)
+        };
+        let lift_site_len = || -> Option<u64> {
+            let Ok(Some(unit)) = (self.lift)(caller, source_pc) else {
+                return None;
+            };
+            u64::try_from(unit.len).ok().filter(|&len| verified_site_len(len))
+        };
+        if let Some(callee) = callee {
+            if let Some(imp) = plt_stubs.get(&callee) {
+                lift_site_len()?;
+                return Some(imp);
+            }
+            let candidates = prepared.by_synthetic.get(&callee)?;
+            // 1. PE redirected import thunk (`call thunk` -> `synthetic_addr`).
+            if let Some(&thunk) = redirects.get(&(source_pc, callee))
+                && let Some((bytes, end)) = code_bytes_at(executable, thunk.pc)
+                && let Some((slot, thunk_len)) = decode_rip_relative_slot(bytes, thunk.pc, end, false)
+                && span_in_code_ranges(code_ranges, thunk.pc, thunk_len)
+                && prepared.raw_auth.is_immutable_exec(thunk.pc, thunk_len)
+                && let Some(imp) = candidates.iter().find(|imp| imp.slot == slot)
+            {
+                lift_site_len()?;
+                return Some(imp);
+            }
+            // 2. Direct RIP-relative call or tail jump through the authenticated slot.
+            if let Some((bytes, end)) = code_bytes_at(executable, source_pc.pc)
+                && let Some((slot, insn_len)) = decode_rip_relative_slot(bytes, source_pc.pc, end, true)
+                && verified_site_len(insn_len)
+                && let Some(imp) = candidates.iter().find(|imp| imp.slot == slot)
+            {
+                return Some(imp);
+            }
+            return None;
+        }
+        // Concrete-only discovery leaves direct `call [rip + slot]` unresolved
+        // because synthetic import slots are excluded from `eval_spans`.
+        let (bytes, end) = code_bytes_at(executable, source_pc.pc)?;
+        let (slot, insn_len) = decode_rip_relative_slot(bytes, source_pc.pc, end, true)?;
+        if !verified_site_len(insn_len) {
+            return None;
+        }
+        prepared.slots.get(&slot)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -525,20 +655,239 @@ pub(super) struct AuthenticatedImport {
 pub(super) struct AuthenticatedImports {
     pub slots: BTreeMap<u64, AuthenticatedImport>,
     pub by_synthetic: BTreeMap<Address, Vec<AuthenticatedImport>>,
+    pub raw_auth: RawImageAuth,
     pub replay_input: RegistrationInput,
 }
 
-/// Collect authenticated registration imports from the loader's verified slot tables.
-///
-/// ELF accepts only strong, non-weak, non-IFUNC, undefined, non-overlapping
-/// `GLOB_DAT`/`JUMP_SLOT` bindings retained in `elf.import_words` and `readonly`.
-/// PE accepts only named eager bindings retained in `pe.import_table()` and `readonly`
-/// (never ordinal-only or delay imports).
+/// Raw ELF/PE metadata certificates read directly from the SHA-1-verified input bytes.
+pub(super) enum RawImageAuth {
+    Elf {
+        exec_segments: Vec<(u64, u64)>,
+        pltgot_header: Option<(u64, u64)>,
+        pltgot_overflow: bool,
+        reloc_syms: BTreeMap<u64, bool>,
+    },
+    Pe {
+        base: u64,
+        sections: Vec<PeRawSection>,
+    },
+    None,
+}
+
+pub(super) struct PeRawSection {
+    start: u32,
+    virtual_end: u32,
+    backed_end: u32,
+    flags: u32,
+}
+
+impl RawImageAuth {
+    fn from_elf(raw: &[u8], load_base: u64) -> Result<Self, String> {
+        let layout = elf_layout::layout(raw, load_base)?;
+        let exec_segments: Vec<(u64, u64)> = layout
+            .loads
+            .iter()
+            .filter(|seg| seg.flags & elf_layout::PF_X != 0 && seg.flags & elf_layout::PF_W == 0 && seg.filesz > 0)
+            .filter_map(|seg| Some((seg.vaddr, seg.vaddr.checked_add(seg.filesz)?)))
+            .collect();
+        let read_seg = |addr: u64, len: u64| -> Option<&[u8]> {
+            let end = addr.checked_add(len)?;
+            for seg in &layout.loads {
+                let seg_end = seg.vaddr.checked_add(seg.filesz)?;
+                if seg.vaddr <= addr && end <= seg_end {
+                    let start = usize::try_from(addr - seg.vaddr).ok()?;
+                    let size = usize::try_from(len).ok()?;
+                    return seg.data.get(start..start.checked_add(size)?);
+                }
+            }
+            None
+        };
+        let mut pltgot_header = None;
+        let mut pltgot_overflow = false;
+        let mut reloc_syms: BTreeMap<u64, bool> = BTreeMap::new();
+        if let Some(dyn_span) = layout.dynamic
+            && let Some(dyn_bytes) = read_seg(dyn_span.start().get(), dyn_span.len())
+        {
+            let mut tags = BTreeMap::new();
+            for entry in dyn_bytes.as_chunks::<16>().0 {
+                let tag = i64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+                if tag == DT_NULL {
+                    break;
+                }
+                let val = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+                tags.entry(tag).or_insert(val);
+            }
+            if let Some(&raw_pltgot) = tags.get(&DT_PLTGOT) {
+                match load_base
+                    .checked_add(raw_pltgot)
+                    .and_then(|start| Some((start, start.checked_add(24)?)))
+                {
+                    Some(span) => pltgot_header = Some(span),
+                    None => pltgot_overflow = true,
+                }
+            }
+            let syment_ok = tags.get(&DT_SYMENT).is_none_or(|&n| n == 24);
+            let relaent_ok = tags.get(&DT_RELAENT).is_none_or(|&n| n == 24);
+            let pltrel_ok = tags.get(&DT_PLTREL).is_none_or(|&k| k == DT_RELA as u64);
+            let symtab = tags.get(&DT_SYMTAB).and_then(|&v| load_base.checked_add(v));
+            if syment_ok && relaent_ok && pltrel_ok && let Some(symtab) = symtab {
+                for (addr_tag, size_tag) in [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)] {
+                    let (Some(&raw_addr), Some(&size)) = (tags.get(&addr_tag), tags.get(&size_tag)) else {
+                        continue;
+                    };
+                    let Some(table_addr) = load_base.checked_add(raw_addr) else {
+                        continue;
+                    };
+                    if !size.is_multiple_of(24) {
+                        continue;
+                    }
+                    let Some(table_bytes) = read_seg(table_addr, size) else {
+                        continue;
+                    };
+                    for entry in table_bytes.as_chunks::<24>().0 {
+                        let r_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+                        let r_info = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+                        let r_type = (r_info & 0xffff_ffff) as u32;
+                        if !matches!(r_type, R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT) {
+                            continue;
+                        }
+                        let slot = load_base.wrapping_add(r_offset);
+                        let sym_idx = r_info >> 32;
+                        let valid_sym = sym_idx != 0
+                            && sym_idx
+                                .checked_mul(24)
+                                .and_then(|off| symtab.checked_add(off))
+                                .and_then(|at| read_seg(at, 24))
+                                .is_some_and(|sym| {
+                                    let st_info = sym[4];
+                                    let st_bind = st_info >> 4;
+                                    let st_type = st_info & 0x0f;
+                                    let st_shndx = u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
+                                    st_bind == STB_GLOBAL && st_type == STT_FUNC && st_shndx == SHN_UNDEF
+                                });
+                        reloc_syms
+                            .entry(slot)
+                            .and_modify(|prev| *prev = false)
+                            .or_insert(valid_sym);
+                    }
+                }
+            }
+        }
+        Ok(Self::Elf {
+            exec_segments,
+            pltgot_header,
+            pltgot_overflow,
+            reloc_syms,
+        })
+    }
+
+    fn from_pe(raw: &[u8], base: u64) -> Result<Self, String> {
+        let layout = pe_layout::layout(raw, Some(base))?;
+        let sections = layout
+            .sections
+            .into_iter()
+            .filter(|s| s.start != 0)
+            .filter_map(|s| {
+                let virtual_end = s.start.checked_add(s.size)?;
+                let backed_len = u32::try_from(s.data.len()).ok()?;
+                let backed_end = s.start.checked_add(backed_len)?;
+                Some(PeRawSection {
+                    start: s.start,
+                    virtual_end,
+                    backed_end,
+                    flags: s.flags,
+                })
+            })
+            .collect();
+        Ok(Self::Pe { base, sections })
+    }
+
+    fn is_immutable_exec(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        match self {
+            Self::Elf { exec_segments, .. } => exec_segments.iter().any(|&(lo, hi)| lo <= addr && end <= hi),
+            Self::Pe { base, sections } => {
+                let (Ok(rva), Ok(rva_end)) = (
+                    addr.checked_sub(*base).ok_or(()).and_then(|v| u32::try_from(v).map_err(|_| ())),
+                    end.checked_sub(*base).ok_or(()).and_then(|v| u32::try_from(v).map_err(|_| ())),
+                ) else {
+                    return false;
+                };
+                sections.iter().any(|s| {
+                    s.start <= rva
+                        && rva_end <= s.virtual_end
+                        && rva_end <= s.backed_end
+                        && s.flags & pe_layout::EXECUTE != 0
+                        && s.flags & pe_layout::WRITE == 0
+                })
+            }
+            Self::None => false,
+        }
+    }
+
+    fn elf_slot_certified(&self, slot: u64) -> bool {
+        let Some(slot_end) = slot.checked_add(8) else {
+            return false;
+        };
+        let Self::Elf {
+            pltgot_header,
+            pltgot_overflow,
+            reloc_syms,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *pltgot_overflow {
+            return false;
+        }
+        if let Some((lo, hi)) = *pltgot_header
+            && slot < hi
+            && lo < slot_end
+        {
+            return false;
+        }
+        reloc_syms.get(&slot).copied() == Some(true)
+    }
+
+    fn pe_slot_certified(&self, slot: u64) -> bool {
+        let Some(slot_end) = slot.checked_add(8) else {
+            return false;
+        };
+        let Self::Pe { base, sections } = self else {
+            return false;
+        };
+        let (Ok(rva), Ok(rva_end)) = (
+            slot.checked_sub(*base).ok_or(()).and_then(|v| u32::try_from(v).map_err(|_| ())),
+            slot_end.checked_sub(*base).ok_or(()).and_then(|v| u32::try_from(v).map_err(|_| ())),
+        ) else {
+            return false;
+        };
+        sections.iter().any(|s| {
+            s.start <= rva
+                && rva_end <= s.virtual_end
+                && rva_end <= s.backed_end
+                && s.flags & Permissions::PE_READ != 0
+                && s.flags & pe_layout::WRITE == 0
+                && s.flags & pe_layout::EXECUTE == 0
+        })
+    }
+}
+
+/// Collect authenticated registration imports from the loader's verified slot tables
+/// and SHA-1-verified raw ELF/PE metadata.
 pub(super) fn prepare_import_callbacks(
     executable: Option<LoadedExecutable<'_>>,
+    raw: &[u8],
     abi: &Abi<'_>,
     readonly: &[(u64, &[u8])],
     declared: &BTreeMap<Address, ir_core::ast::Function>,
+    linked_overrides: &BTreeSet<Address>,
     max_roots: usize,
 ) -> Result<AuthenticatedImports, String> {
     let ro = ReadOnlyImage::new(readonly)?;
@@ -556,13 +905,16 @@ pub(super) fn prepare_import_callbacks(
         slots.insert(imp.slot, imp.clone());
         by_synthetic.entry(synthetic).or_default().push(imp);
     };
-    match executable {
+    let raw_auth = match executable {
         Some(LoadedExecutable::Elf(elf)) => {
+            let auth = RawImageAuth::from_elf(raw, elf.base)?;
             for (&slot, &synthetic) in &elf.import_words {
                 if synthetic.context != LONG
                     || declared.contains_key(&synthetic)
+                    || linked_overrides.contains(&synthetic)
                     || !span_in_readonly(&ro, slot, 8)
                     || !elf_slot_is_bound_relro(elf, slot)
+                    || !auth.elf_slot_certified(slot)
                 {
                     continue;
                 }
@@ -583,8 +935,10 @@ pub(super) fn prepare_import_callbacks(
                     },
                 );
             }
+            auth
         }
         Some(LoadedExecutable::Pe(pe)) => {
+            let auth = RawImageAuth::from_pe(raw, pe.base())?;
             for import in pe.import_table() {
                 // Reject ordinal-only imports; delay imports are absent from `import_table()`.
                 let ir_image::pe::ImportName::Name(symbol) = &import.name else {
@@ -598,8 +952,10 @@ pub(super) fn prepare_import_callbacks(
                     pc: import.address,
                 };
                 if declared.contains_key(&synthetic)
+                    || linked_overrides.contains(&synthetic)
                     || !span_in_readonly(&ro, import.slot, 8)
                     || !pe_slot_is_readonly(pe, import.slot)
+                    || !auth.pe_slot_certified(import.slot)
                 {
                     continue;
                 }
@@ -617,13 +973,15 @@ pub(super) fn prepare_import_callbacks(
                     },
                 );
             }
+            auth
         }
-        None => {}
-    }
+        None => RawImageAuth::None,
+    };
     let replay_input = RegistrationInput::new(max_roots, bindings);
     Ok(AuthenticatedImports {
         slots,
         by_synthetic,
+        raw_auth,
         replay_input,
     })
 }
@@ -662,10 +1020,16 @@ fn span_in_readonly(ro: &ReadOnlyImage<'_>, addr: u64, len: u64) -> bool {
     })
 }
 
-fn in_code_ranges(ranges: &[CodeRange], addr: Address) -> bool {
+fn span_in_code_ranges(ranges: &[CodeRange], addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
     ranges
         .iter()
-        .any(|r| r.context == addr.context.0 && r.start <= addr.pc && addr.pc < r.end)
+        .any(|r| r.context == LONG.0 && r.start <= addr && end <= r.end)
 }
 
 fn is_synthetic_import(executable: LoadedExecutable<'_>, pc: u64) -> bool {
@@ -693,7 +1057,8 @@ fn code_bytes_at<'a>(executable: LoadedExecutable<'a>, pc: u64) -> Option<(&'a [
 }
 
 /// Decode an exact x86-64 RIP-relative indirect jump thunk or call/tail-jump slot.
-fn decode_rip_relative_slot(bytes: &[u8], pc: u64, end: u64, allow_call: bool) -> Option<u64> {
+/// Returns `(slot_va, instruction_len)`.
+fn decode_rip_relative_slot(bytes: &[u8], pc: u64, end: u64, allow_call: bool) -> Option<(u64, u64)> {
     let mut rest = bytes;
     let mut consumed = 0u64;
     if let Some(after) = rest.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]) {
@@ -721,13 +1086,15 @@ fn decode_rip_relative_slot(bytes: &[u8], pc: u64, end: u64, allow_call: bool) -
         return None;
     }
     let disp = i32::from_le_bytes([d0, d1, d2, d3]);
-    Some(next.wrapping_add_signed(i64::from(disp)))
+    Some((next.wrapping_add_signed(i64::from(disp)), consumed))
 }
 
 fn collect_elf_plt_stubs(
     elf: &ir_image::elf::Executable,
     primary_rows: &[PublishedSummary],
     slots: &BTreeMap<u64, AuthenticatedImport>,
+    raw_auth: &RawImageAuth,
+    code_ranges: &[CodeRange],
 ) -> BTreeMap<Address, AuthenticatedImport> {
     let mut stubs = BTreeMap::new();
     if slots.is_empty() {
@@ -741,7 +1108,9 @@ fn collect_elf_plt_stubs(
         let Some((bytes, end)) = code_bytes_at(LoadedExecutable::Elf(elf), entry.pc) else {
             continue;
         };
-        if let Some(slot) = decode_rip_relative_slot(bytes, entry.pc, end, false)
+        if let Some((slot, stub_len)) = decode_rip_relative_slot(bytes, entry.pc, end, false)
+            && span_in_code_ranges(code_ranges, entry.pc, stub_len)
+            && raw_auth.is_immutable_exec(entry.pc, stub_len)
             && let Some(imp) = slots.get(&slot)
         {
             stubs.insert(entry, imp.clone());
@@ -750,34 +1119,158 @@ fn collect_elf_plt_stubs(
     stubs
 }
 
-fn match_authenticated_call<'a>(
-    executable: LoadedExecutable<'_>,
-    callee: Address,
-    source_pc: Address,
-    redirects: &BTreeMap<(Address, Address), Address>,
-    plt_stubs: &'a BTreeMap<Address, AuthenticatedImport>,
-    by_synthetic: &'a BTreeMap<Address, Vec<AuthenticatedImport>>,
-) -> Option<&'a AuthenticatedImport> {
-    if let Some(imp) = plt_stubs.get(&callee) {
-        return Some(imp);
+/// Reject callers whose local CFG may have dropped or stopped a sibling path
+/// before reaching a registration call (while permitting ordinary opaque calls).
+fn has_incomplete_local_cfg(
+    found: &Discovery,
+    caller: Address,
+    body: &ir_core::ast::Function,
+    prov: Option<&ir_core::provenance::Provenance>,
+    ranges: &ir_analysis::value::ValueAnalysis,
+) -> bool {
+    let mut call_sources = BTreeSet::new();
+    for (idx, block) in body.blocks.iter().enumerate() {
+        let block_id = BlockId(idx as u32);
+        if !ranges.reachable(block_id) {
+            continue;
+        }
+        if matches!(block.term, Term::TrapExit(TrapReason::Unimplemented))
+            || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(TrapReason::Unimplemented)))
+        {
+            return true;
+        }
+        if matches!(block.term, Term::Call { .. })
+            && let Some(source) = prov.and_then(|p| p.get(&Site::Term(block_id))).and_then(|b| b.first())
+        {
+            call_sources.insert(source.address);
+        }
     }
-    let candidates = by_synthetic.get(&callee)?;
-    // 1. PE redirected import thunk (`call thunk` -> `synthetic_addr`).
-    if let Some(&thunk) = redirects.get(&(source_pc, callee))
-        && let Some((bytes, end)) = code_bytes_at(executable, thunk.pc)
-        && let Some(slot) = decode_rip_relative_slot(bytes, thunk.pc, end, false)
-        && let Some(imp) = candidates.iter().find(|imp| imp.slot == slot)
-    {
-        return Some(imp);
+    found.graph.diagnostics.iter().filter(|d| d.function == caller).any(|d| match &d.kind {
+        DiagnosticKind::MxcsrControlGuard
+        | DiagnosticKind::MachineReturn
+        | DiagnosticKind::ObservedGuard
+        | DiagnosticKind::ObservedExternalEntry => false,
+        DiagnosticKind::FunctionLimit => d.target.is_none() || !call_sources.contains(&d.source),
+        DiagnosticKind::ReadOnlyBytesUnavailable | DiagnosticKind::ResidualIndirect => {
+            !call_sources.contains(&d.source)
+        }
+        DiagnosticKind::Unavailable
+        | DiagnosticKind::DecodeFailed(_)
+        | DiagnosticKind::InvalidLift(_)
+        | DiagnosticKind::UnsupportedInstruction
+        | DiagnosticKind::InvalidTarget
+        | DiagnosticKind::BlockLimit
+        | DiagnosticKind::IndirectLimit
+        | DiagnosticKind::IndirectAnalysisLimit
+        | DiagnosticKind::ValueBudgetExceeded
+        | DiagnosticKind::ValueAnalysisFailed(_)
+        | DiagnosticKind::ResolverFailed(_)
+        | DiagnosticKind::ResolverStopped(_) => true,
+    })
+}
+
+fn direct_callees(row: &PublishedSummary) -> impl Iterator<Item = Pc> + '_ {
+    row.call_facts()
+        .direct
+        .iter()
+        .map(|s| s.1)
+        .chain(
+            row.joined()
+                .calls
+                .iter()
+                .filter(|e| matches!(e.kind, EdgeKind::Direct | EdgeKind::DirectExternal))
+                .map(|e| e.target),
+        )
+}
+
+/// Drop secondary callback rows that would violate `validate_static_closure` or
+/// `validate_static_components` against the existing primary/leaf partition, leaving
+/// primary and leaf rows completely untouched.
+fn exclude_authority_conflicts(
+    primary: &[PublishedSummary],
+    rows: &mut Vec<PublishedSummary>,
+) -> Option<String> {
+    if rows.is_empty() {
+        return None;
     }
-    // 2. Direct RIP-relative call or tail jump through the authenticated slot.
-    if let Some((bytes, end)) = code_bytes_at(executable, source_pc.pc)
-        && let Some(slot) = decode_rip_relative_slot(bytes, source_pc.pc, end, true)
-        && let Some(imp) = candidates.iter().find(|imp| imp.slot == slot)
-    {
-        return Some(imp);
+    let primary_map: BTreeMap<Pc, &PublishedSummary> = primary.iter().map(|r| (r.entry, r)).collect();
+    let mut excluded: BTreeMap<Pc, &'static str> = BTreeMap::new();
+    loop {
+        let mut drop_now: BTreeMap<Pc, &'static str> = BTreeMap::new();
+        let restricted: BTreeSet<Pc> = primary
+            .iter()
+            .chain(rows.iter())
+            .filter(|r| r.authority().is_restricted())
+            .map(|r| r.entry)
+            .collect();
+        let callback_restricted: BTreeSet<Pc> = rows
+            .iter()
+            .filter(|r| r.authority().is_restricted())
+            .map(|r| r.entry)
+            .collect();
+        for p in primary {
+            if !p.authority().is_restricted() && !p.authority().is_opaque() {
+                for callee in direct_callees(p) {
+                    if callback_restricted.contains(&callee) {
+                        drop_now.entry(callee).or_insert("restricted-callee-of-nonrestricted-row");
+                    }
+                }
+            }
+        }
+        for row in rows.iter() {
+            if row.authority().is_opaque() && !direct_callees(row).any(|c| restricted.contains(&c)) {
+                drop_now.entry(row.entry).or_insert("opaque-without-restricted-callee");
+            }
+        }
+        let all: Vec<&PublishedSummary> = primary.iter().chain(rows.iter()).collect();
+        let by_entry: BTreeMap<Pc, usize> = all.iter().enumerate().map(|(i, r)| (r.entry, i)).collect();
+        let edges: Vec<Vec<usize>> = all
+            .iter()
+            .map(|r| direct_callees(r).filter_map(|pc| by_entry.get(&pc).copied()).collect())
+            .collect();
+        for members in ir_analysis::module::components::callee_first(&edges) {
+            if let [first, rest @ ..] = members.as_slice()
+                && !rest.is_empty()
+                && rest.iter().any(|&i| {
+                    let (a, b) = (all[i].authority(), all[*first].authority());
+                    (a.is_restricted() || b.is_restricted()) && a != b
+                })
+            {
+                for &idx in &members {
+                    let pc = all[idx].entry;
+                    if !primary_map.contains_key(&pc) {
+                        drop_now.entry(pc).or_insert("mixed-authority-scc");
+                    }
+                }
+            }
+        }
+        if drop_now.is_empty() {
+            break;
+        }
+        rows.retain(|row| !drop_now.contains_key(&row.entry));
+        for (pc, reason) in drop_now {
+            excluded.entry(pc).or_insert(reason);
+        }
     }
-    None
+    if excluded.is_empty() {
+        return None;
+    }
+    let preview: Vec<String> = excluded
+        .iter()
+        .take(MAX_AUTHORITY_PREVIEW)
+        .map(|(pc, reason)| format!("{:#x}:{reason}", pc.1))
+        .collect();
+    let more = excluded.len().saturating_sub(preview.len());
+    let suffix = if more == 0 {
+        String::new()
+    } else {
+        format!(",+{more}")
+    };
+    Some(format!(
+        "{AUTHORITY_NOTE_PREFIX}excluded={} sample=[{}{suffix}]",
+        excluded.len(),
+        preview.join(","),
+    ))
 }
 
 fn annotate_known_targets(functions: &mut [PublishedSummary], plan: &PartitionPlan) {

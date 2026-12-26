@@ -254,6 +254,8 @@ pub(crate) struct Options {
     pub checkout: Option<PathBuf>,
     /// Alternate load address of an `--elf` or `--pe` executable.
     pub base: Option<u64>,
+    /// Input path of an `--elf` or `--pe` executable (read on demand by opt-in passes).
+    pub image_path: Option<PathBuf>,
     /// `--index-exports`: record export summaries in the index.
     pub index_exports: bool,
     /// `--link NAME=INDEX`, in order.
@@ -750,6 +752,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         Some(flag @ ("--elf" | "--pe")) => {
             options.validate_x86_mode(flag)?;
             let path = values.next().map(PathBuf::from).ok_or_else(|| format!("{flag} requires a path"))?;
+            options.image_path = Some(path.clone());
             Source::Executable(if flag == "--elf" { Kind::Elf } else { Kind::Pe }, path)
         }
         Some("--hardware") => {

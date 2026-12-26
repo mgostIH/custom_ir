@@ -63,6 +63,9 @@ struct Linking {
     imports: BTreeMap<Address, (ExportSummary, Vec<Placement>)>,
     sources: BTreeMap<Address, String>,
     entries: BTreeMap<Address, Address>,
+    /// Every import matched by a linked library export, including forwarders
+    /// and exports without summaries.
+    linked_overrides: BTreeSet<Address>,
     methods: Vec<(Address, ExportSummary)>,
     libraries: Vec<LinkedLibrary>,
     tables: BTreeMap<u64, DispatchTable>,
@@ -291,14 +294,17 @@ fn link(links: &[(String, PathBuf)], semantic: &SemanticContract, extent: (u64, 
                 return Err(format!("import {:?} is defined by more than one linked library", import.name));
             }
         }
-        if let Some((n, Export { summary: Some(summary), entry, .. })) = found {
-            linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
-            if let Some(entry) = entry { linking.entries.insert(import.at, (*entry).into()); }
-            let uses_declared = summary.uses_declared_contract();
-            let (library, _) = &mut libraries[n];
-            linking.sources.insert(import.at, library.sha1.clone());
-            library.declared |= uses_declared;
-            library.bound += 1;
+        if let Some((n, export)) = found {
+            linking.linked_overrides.insert(import.at);
+            if let Export { summary: Some(summary), entry, .. } = export {
+                linking.imports.insert(import.at, (summary.clone(), placements[n].clone()));
+                if let Some(entry) = entry { linking.entries.insert(import.at, (*entry).into()); }
+                let uses_declared = summary.uses_declared_contract();
+                let (library, _) = &mut libraries[n];
+                linking.sources.insert(import.at, library.sha1.clone());
+                library.declared |= uses_declared;
+                library.bound += 1;
+            }
         }
     }
     // A table word may name a method the consumer never imports. Resolve
@@ -478,13 +484,41 @@ pub(super) fn build(
     };
     let prepared_callbacks = options
         .index_import_callbacks
-        .then(|| {
+        .then(|| -> Result<_, String> {
             let max_roots = if options.index.max_functions_explicit {
                 limits.max_functions.min(whole::registrations::MAX_CALLBACK_ROOTS)
             } else {
                 whole::registrations::MAX_CALLBACK_ROOTS
             };
-            discovery::prepare_import_callbacks(decode_admission.executable, abi, readonly, &declared, max_roots)
+            let raw_path = options
+                .image_path
+                .as_deref()
+                .ok_or("missing executable path for --index-import-callbacks")?;
+            let raw_bytes = ir_core::io::read_file(raw_path, ir_core::io::MAX_EXECUTABLE_BYTES)
+                .map_err(|e| format!("{}: {e}", raw_path.display()))?;
+            let actual_sha1: String = arch_common::image_sha1(&raw_bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !actual_sha1.eq_ignore_ascii_case(sha1) {
+                return Err(format!(
+                    "{}: image bytes changed during build; refusing import-callback discovery",
+                    raw_path.display()
+                ));
+            }
+            let mut linked_overrides = linking.linked_overrides.clone();
+            linked_overrides.extend(linking.imports.keys().copied());
+            linked_overrides.extend(linking.entries.keys().copied());
+            linked_overrides.extend(linking.sources.keys().copied());
+            discovery::prepare_import_callbacks(
+                decode_admission.executable,
+                &raw_bytes,
+                abi,
+                readonly,
+                &declared,
+                &linked_overrides,
+                max_roots,
+            )
         })
         .transpose()?;
     build.import_callbacks = prepared_callbacks.as_ref().map(|p| &p.replay_input);
@@ -559,17 +593,18 @@ pub(super) fn build(
             reuse.old.as_ref(),
         )?;
     }
-    if let Some(prepared) = &prepared_callbacks
-        && let Some(budget_note) = discovery_ctx.run_import_callback_partition(
+    if let Some(prepared) = &prepared_callbacks {
+        let notes = discovery_ctx.run_import_callback_partition(
             prepared,
             &mut functions,
             primary_len,
             &mut profile,
             &partition_args,
-        )?
-    {
-        header.contracts.push(budget_note);
-        ir_index::driver::header_preflight(&header, project)?;
+        )?;
+        if !notes.is_empty() {
+            header.contracts.extend(notes);
+            ir_index::driver::header_preflight(&header, project)?;
+        }
     }
     for f in &mut profile.functions {
         if let Some(name) = roots

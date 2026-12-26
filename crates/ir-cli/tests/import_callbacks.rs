@@ -16,8 +16,8 @@ use std::{
 
 use ir_index::{Index, PublishedSummary};
 use pe_fixture::{
-    CODE, DelayImportModule, ImportModule, ImportSymbol, NAMED_IAT_RVA, PeBuilder, READ_ONLY,
-    READ_WRITE, RuntimeFunction, Unwind,
+    CODE, DelayImportModule, Export, ExportTarget, ImportModule, ImportSymbol, NAMED_IAT_RVA,
+    PeBuilder, READ_ONLY, READ_WRITE, RuntimeFunction, Unwind,
 };
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
@@ -52,8 +52,10 @@ const R_X86_64_JUMP_SLOT: u32 = 7;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_IRELATIVE: u32 = 37;
 
+const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STB_GNU_UNIQUE: u8 = 10;
 const STT_FUNC: u8 = 2;
 const STT_GNU_IFUNC: u8 = 10;
 const SHN_UNDEF: u16 = 0;
@@ -237,6 +239,7 @@ struct ElfSpec {
     rela_dyn: Vec<ElfRel>,
     rela_plt: Vec<ElfRel>,
     static_irelative_slots: Vec<u64>,
+    text_flags: u32,
     plt_range: Option<(u64, u64)>,
 }
 
@@ -367,9 +370,10 @@ impl ElfSpec {
         let dyn_sz = (dyn_entries.len() * 16) as u64;
 
         // Program headers at offset 0x40 (56 bytes each).
+        let text_flags = if self.text_flags == 0 { 5 } else { self.text_flags };
         let mut phdrs: Vec<(u32, u32, u64, u64, u64, u64, u64)> = vec![
-            // PT_LOAD[0]: R | X covering header + .text
-            (1, 5, 0, link, 0x2000, 0x2000, PAGE),
+            // PT_LOAD[0]: R | X (or overridden flags for RWX negative test) covering header + .text
+            (1, text_flags, 0, link, 0x2000, 0x2000, PAGE),
             // PT_LOAD[1]: R covering .rodata
             (1, 4, RODATA_OFF, link + RODATA_OFF, PAGE, PAGE, PAGE),
             // PT_LOAD[2]: R | W covering .got/.got.plt/.dynamic/.dynsym/.dynstr/.rela*
@@ -510,6 +514,7 @@ fn elf_non_pie_discovers_qsort_and_pthread_create_deterministically_with_replay_
             ElfRel { offset: pthread_slot, sym: 2, kind: R_X86_64_JUMP_SLOT, addend: 0 },
         ],
         static_irelative_slots: Vec::new(),
+        text_flags: 0,
         plt_range: Some((qsort_plt - base, plt_end - base)),
     }
     .build();
@@ -567,28 +572,98 @@ fn elf_non_pie_discovers_qsort_and_pthread_create_deterministically_with_replay_
     assert!(!has_edge_to(&optin, main_pc, worker_pc));
     assert!(!has_edge_to(&optin, qsort_plt, cmp_pc));
 
-    // Replay safety: default -> optin, optin -> default, and optin -> optin.
+    // Replay safety: default -> optin (miss), optin -> default (miss), optin -> optin (hit),
+    // and changed --max-functions limit (miss).
     let optin_from_default = scratch.path("optin-from-default.index");
+    let optin_from_default_prof = scratch.path("optin-from-default.json");
     let default_from_optin = scratch.path("default-from-optin.index");
+    let default_from_optin_prof = scratch.path("default-from-optin.json");
     let optin_from_optin = scratch.path("optin-from-optin.index");
     let optin_profile = scratch.path("optin-profile.json");
+    let optin_capped = scratch.path("optin-capped.index");
+    let optin_capped_prof = scratch.path("optin-capped.json");
     custom_ir(&[
         "elf", &elf_path, "--index-all", "--index-import-callbacks", "--index-reusable",
         "--reuse-index", &default_idx, "--index-out", &optin_from_default,
+        "--profile-out", &optin_from_default_prof,
     ]);
     custom_ir(&[
         "elf", &elf_path, "--index-all", "--index-reusable",
         "--reuse-index", &optin_j1, "--index-out", &default_from_optin,
+        "--profile-out", &default_from_optin_prof,
     ]);
     custom_ir(&[
         "elf", &elf_path, "--index-all", "--index-import-callbacks", "--index-reusable",
         "--reuse-index", &optin_j1, "--index-out", &optin_from_optin, "--profile-out", &optin_profile,
     ]);
+    custom_ir(&[
+        "elf", &elf_path, "--index-all", "--index-import-callbacks", "--index-reusable",
+        "--max-functions", "16", "--reuse-index", &optin_j1,
+        "--index-out", &optin_capped, "--profile-out", &optin_capped_prof,
+    ]);
     assert_eq!(fs::read(&optin_from_default)?, fs::read(&optin_j1)?, "default->optin replay must match fresh optin");
     assert_eq!(fs::read(&default_from_optin)?, fs::read(&default_idx)?, "optin->default replay must match fresh default");
     assert_eq!(fs::read(&optin_from_optin)?, fs::read(&optin_j1)?, "optin->optin replay must match fresh optin");
+    let d2o: serde_json::Value = serde_json::from_slice(&fs::read(&optin_from_default_prof)?)?;
+    assert_eq!(d2o["run"]["reused_sccs"].as_u64(), Some(0), "default->optin must miss: {d2o}");
+    let o2d: serde_json::Value = serde_json::from_slice(&fs::read(&default_from_optin_prof)?)?;
+    assert_eq!(o2d["run"]["reused_sccs"].as_u64(), Some(0), "optin->default must miss: {o2d}");
     let profile: serde_json::Value = serde_json::from_slice(&fs::read(&optin_profile)?)?;
     assert!(profile["run"]["reused_sccs"].as_u64().unwrap_or(0) > 0, "{profile}");
+    let capped_prof: serde_json::Value = serde_json::from_slice(&fs::read(&optin_capped_prof)?)?;
+    assert_eq!(capped_prof["run"]["reused_sccs"].as_u64(), Some(0), "changed --max-functions must miss: {capped_prof}");
+
+    // Changed registration binding (pthread_create dropped while main bytes stay identical) must miss replay.
+    let mut code_no_pthread = CodeBuf::new(base + TEXT_OFF);
+    code_no_pthread.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code_no_pthread.lea_rcx(cmp_pc);
+    code_no_pthread.call_rel(qsort_plt);
+    code_no_pthread.lea_rcx(cmp_pc);
+    code_no_pthread.call_mem(qsort_slot);
+    code_no_pthread.lea_rdx(worker_pc);
+    code_no_pthread.call_mem(pthread_slot);
+    code_no_pthread.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    while code_no_pthread.pc() < cmp_pc { code_no_pthread.bytes.push(0x90); }
+    code_no_pthread.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    while code_no_pthread.pc() < worker_pc { code_no_pthread.bytes.push(0x90); }
+    code_no_pthread.emit(&[0x31, 0xc0, 0xc3]);
+    while code_no_pthread.pc() < qsort_plt { code_no_pthread.bytes.push(0x90); }
+    let plt_end2 = code_no_pthread.plt_stub(qsort_slot) + 10;
+    let elf_changed_bind = ElfSpec {
+        pie: false,
+        interp: true,
+        relro: true,
+        bind_now: true,
+        dynamic: true,
+        entry_off: main_pc - base,
+        text: code_no_pthread.bytes,
+        rodata: Vec::new(),
+        data: Vec::new(),
+        dynsyms: vec![
+            ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 },
+            ElfSym { name: "other_fn", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 },
+        ],
+        rela_dyn: vec![],
+        rela_plt: vec![
+            ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 },
+            ElfRel { offset: pthread_slot, sym: 2, kind: R_X86_64_JUMP_SLOT, addend: 0 },
+        ],
+        static_irelative_slots: Vec::new(),
+        text_flags: 0,
+        plt_range: Some((qsort_plt - base, plt_end2 - base)),
+    }
+    .build();
+    let changed_path = scratch.path("nonpie-changed-binding.elf");
+    let changed_idx = scratch.path("nonpie-changed-binding.index");
+    let changed_prof = scratch.path("nonpie-changed-binding.json");
+    fs::write(&changed_path, elf_changed_bind)?;
+    custom_ir(&[
+        "elf", &changed_path, "--index-all", "--index-import-callbacks", "--index-reusable",
+        "--reuse-index", &optin_j1, "--index-out", &changed_idx, "--profile-out", &changed_prof,
+    ]);
+    let cb_prof: serde_json::Value = serde_json::from_slice(&fs::read(&changed_prof)?)?;
+    assert_eq!(cb_prof["run"]["reused_sccs"].as_u64(), Some(0), "changed binding must miss: {cb_prof}");
+    assert!(row_at(&read(&changed_idx)?, worker_pc).is_none(), "replaced import must not discover worker");
     Ok(())
 }
 
@@ -628,6 +703,7 @@ fn elf_pie_and_rebased_pie_resolve_runtime_addresses() -> Result<()> {
         rela_dyn: vec![],
         rela_plt: vec![ElfRel { offset: slot_off, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
         static_irelative_slots: Vec::new(),
+        text_flags: 0,
         plt_range: Some((plt_off, plt_end_off)),
     }
     .build();
@@ -785,7 +861,7 @@ fn negative_controls_elf() -> Result<()> {
             dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: 1, value: fake_qsort }],
             rela_dyn: vec![],
             rela_plt: vec![ElfRel { offset: slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
-            static_irelative_slots: Vec::new(), plt_range: None,
+            static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
         }.build();
         let path = scratch.path("lookalike.elf");
         let out = scratch.path("lookalike.index");
@@ -794,57 +870,72 @@ fn negative_controls_elf() -> Result<()> {
         assert!(row_at(&read(&out)?, cb).is_none(), "lookalike local qsort must be rejected");
     }
 
-    // 1b. Static ELF without PT_DYNAMIC must also reject a local qsort.
+    // 1b. Static ELF without PT_DYNAMIC actually calling through a static R_X86_64_IRELATIVE slot.
     {
         let base = EXEC_BASE;
-        let fake_qsort = base + TEXT_OFF + 0x80;
+        let irel_slot = base + DATA_OFF;
         let cb = base + TEXT_OFF + 0xa0;
         let mut code = CodeBuf::new(base + TEXT_OFF);
         let main_pc = code.pc();
         code.lea_rcx(cb);
-        code.call_rel(fake_qsort);
-        code.emit(&[0xc3]);
-        while code.pc() < fake_qsort { code.bytes.push(0x90); }
+        code.call_mem(irel_slot);
         code.emit(&[0xc3]);
         while code.pc() < cb { code.bytes.push(0x90); }
         code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
-        // 5. Also include a static R_X86_64_IRELATIVE slot in the static ELF.
-        let irel_slot = base + RW_OFF + 0x20;
         let elf = ElfSpec {
             pie: false, interp: false, relro: false, bind_now: false, dynamic: false,
             entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
             dynsyms: Vec::new(), rela_dyn: Vec::new(), rela_plt: Vec::new(),
-            static_irelative_slots: vec![irel_slot], plt_range: None,
+            static_irelative_slots: vec![irel_slot], text_flags: 0, plt_range: None,
         }.build();
         let path = scratch.path("static-irel.elf");
         let out = scratch.path("static-irel.index");
         fs::write(&path, elf)?;
         custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
-        assert!(row_at(&read(&out)?, cb).is_none(), "static ELF / IRELATIVE must not discover cb");
+        let idx = read(&out)?;
+        assert!(row_at(&idx, cb).is_none(), "static ELF / IRELATIVE must not discover cb");
+        assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
     }
 
-    // 4. Mutable uncertified GLOB_DAT slot (no PT_GNU_RELRO), weak import,
+    // 4. Mutable uncertified GLOB_DAT slot, weak/local/unique imports,
+    // DT_PLTGOT reserved header overlap, RWX text/PLT segment,
     // unprotected/lazy JUMP_SLOT variants, dynamic IFUNC, and overlapping reloc.
-    for (name, interp, relro, bind_now, slot_off, sym_info, kind, overlap) in [
-        ("mutable-got", true, false, false, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_GLOB_DAT, false),
-        ("weak-import", true, true, true, RW_OFF + 0x18, (STB_WEAK << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
-        ("jump-slot-no-relro", true, false, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
-        ("jump-slot-outside-relro", true, true, true, DATA_OFF, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
-        ("jump-slot-lazy", true, true, false, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
-        ("jump-slot-no-interp", false, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
-        ("dynamic-ifunc", true, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_GNU_IFUNC, R_X86_64_JUMP_SLOT, false),
-        ("overlap-reloc", true, true, true, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, true),
+    for (name, interp, relro, bind_now, text_flags, slot_off, sym_info, kind, overlap) in [
+        ("mutable-got", true, false, false, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_GLOB_DAT, false),
+        ("weak-import", true, true, true, 0, RW_OFF + 0x18, (STB_WEAK << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("local-undef-import", true, true, true, 0, RW_OFF + 0x18, (STB_LOCAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("unique-undef-import", true, true, true, 0, RW_OFF + 0x18, (STB_GNU_UNIQUE << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("pltgot-header-overlap", true, true, true, 0, RW_OFF + 0x08, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("rwx-plt-exec", true, true, true, 7, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-no-relro", true, false, true, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-outside-relro", true, true, true, 0, DATA_OFF, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-lazy", true, true, false, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("jump-slot-no-interp", false, true, true, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, false),
+        ("dynamic-ifunc", true, true, true, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_GNU_IFUNC, R_X86_64_JUMP_SLOT, false),
+        ("overlap-reloc", true, true, true, 0, RW_OFF + 0x18, (STB_GLOBAL << 4) | STT_FUNC, R_X86_64_JUMP_SLOT, true),
     ] {
         let base = EXEC_BASE;
         let slot = base + slot_off;
         let cb = base + TEXT_OFF + 0xa0;
+        let plt_pc = base + TEXT_OFF + 0xc0;
         let mut code = CodeBuf::new(base + TEXT_OFF);
         let main_pc = code.pc();
         code.lea_rcx(cb);
-        code.call_mem(slot);
-        code.emit(&[0xc3]);
-        while code.pc() < cb { code.bytes.push(0x90); }
-        code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        let plt_range = if text_flags == 7 {
+            code.call_rel(plt_pc);
+            code.emit(&[0xc3]);
+            while code.pc() < cb { code.bytes.push(0x90); }
+            code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+            while code.pc() < plt_pc { code.bytes.push(0x90); }
+            let end = code.plt_stub(slot) + 10;
+            Some((plt_pc - base, end - base))
+        } else {
+            code.call_mem(slot);
+            code.emit(&[0xc3]);
+            while code.pc() < cb { code.bytes.push(0x90); }
+            code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+            None
+        };
         let mut rela_dyn = Vec::new();
         let mut rela_plt = Vec::new();
         if kind == R_X86_64_GLOB_DAT {
@@ -859,7 +950,7 @@ fn negative_controls_elf() -> Result<()> {
             pie: false, interp, relro, bind_now, dynamic: true,
             entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
             dynsyms: vec![ElfSym { name: "qsort", info: sym_info, shndx: SHN_UNDEF, value: 0 }],
-            rela_dyn, rela_plt, static_irelative_slots: Vec::new(), plt_range: None,
+            rela_dyn, rela_plt, static_irelative_slots: Vec::new(), text_flags, plt_range,
         }.build();
         let path = scratch.path(&format!("{name}.elf"));
         let out = scratch.path(&format!("{name}.index"));
@@ -931,7 +1022,7 @@ fn negative_controls_elf() -> Result<()> {
             dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
             rela_dyn: vec![],
             rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
-            static_irelative_slots: Vec::new(), plt_range: None,
+            static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
         }.build();
         let path = scratch.path("arg-controls.elf");
         let out = scratch.path("arg-controls.index");
@@ -988,7 +1079,7 @@ fn negative_controls_elf() -> Result<()> {
             dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
             rela_dyn: vec![],
             rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
-            static_irelative_slots: Vec::new(), plt_range: None,
+            static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
         }.build();
         let path = scratch.path("interior-known-budget.elf");
         fs::write(&path, elf)?;
@@ -1168,6 +1259,7 @@ fn negative_controls_pe() -> Result<()> {
     for (label, flags) in [
         ("writable-data-iat", READ_WRITE),
         ("rwx-iat", CODE | READ_WRITE),
+        ("no-read-iat", 0x0000_0040),
     ] {
         let mut patched = iat_bytes.clone();
         set_rdata_flags(&mut patched, flags);
@@ -1204,5 +1296,312 @@ fn cli_rejects_invalid_import_callbacks_combinations() -> Result<()> {
     let query_rejected = invoke(&["query", &idx, "--stats", "--index-import-callbacks"]);
     assert!(!query_rejected.status.success());
     assert!(String::from_utf8_lossy(&query_rejected.stderr).contains("--index-import-callbacks"));
+    Ok(())
+}
+
+#[test]
+fn pe_synthetic_dispatch_branch_cannot_hide_alternate_callback() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = pe_fixture::IMAGE_BASE;
+    let iat_slot = base + u64::from(NAMED_IAT_RVA);
+    let cb_decoy = base + 0x1100;
+    let cb_real = base + 0x1120;
+
+    // Build once to learn the exact synthetic address PE assigns to EnumWindows.
+    let build_with_synth = |synth: u64| -> Vec<u8> {
+        let mut code = CodeBuf::new(base + 0x1000);
+        code.emit(&[0x48, 0x83, 0xec, 0x28]);
+        // mov rax, qword ptr [rip + iat_slot]
+        let d = code.disp(7, iat_slot);
+        code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]);
+        // mov rdx, imm64 (synthetic import address)
+        code.emit(&[0x48, 0xba]);
+        code.emit(&synth.to_le_bytes());
+        // cmp rax, rdx; je real_arm
+        code.emit(&[0x48, 0x39, 0xd0, 0x74, 0x09]);
+        let patch_at = code.bytes.len() - 1;
+        let then_start = code.pc();
+        code.lea_rcx(cb_decoy);
+        code.emit(&[0xeb, 0x07]); // jmp past lea cb_real
+        let real_arm = code.pc();
+        code.bytes[patch_at] = (real_arm - then_start) as u8;
+        code.lea_rcx(cb_real);
+        code.call_mem(iat_slot);
+        code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        let entry_end = (code.pc() - base) as u32;
+        while code.pc() < cb_decoy { code.bytes.push(0x90); }
+        code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        while code.pc() < cb_real { code.bytes.push(0x90); }
+        code.emit(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+
+        let mut pe = PeBuilder::new(false);
+        pe.entry = 0x1000;
+        pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
+        pe.runtime_functions = vec![RuntimeFunction { code: 0x1000..entry_end, unwind: Unwind::Info(&[1, 0, 0, 0]) }];
+        pe.section(".text", 0x1000, 0x1000, CODE, code.bytes);
+        pe.build()
+    };
+
+    let probe = build_with_synth(0);
+    let size_of_image = {
+        let pe_off = u32::from_le_bytes(probe[0x3c..0x40].try_into().expect("e_lfanew")) as usize;
+        u32::from_le_bytes(probe[pe_off + 24 + 56..pe_off + 24 + 60].try_into().expect("SizeOfImage"))
+    };
+    let synthetic = base + u64::from(size_of_image);
+    let path = scratch.path("pe-synth-branch.exe");
+    let out = scratch.path("pe-synth-branch.index");
+    fs::write(&path, build_with_synth(synthetic))?;
+    custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+    let idx = read(&out)?;
+    assert!(row_at(&idx, cb_decoy).is_none(), "decoy callback must not be discovered");
+    assert!(row_at(&idx, cb_real).is_none(), "synthetic-branch comparison must not isolate cb_real");
+    assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
+    Ok(())
+}
+
+#[test]
+fn pe_leaf_tail_to_iat_reading_callback_preserves_valid_archive() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = pe_fixture::IMAGE_BASE;
+    let iat_slot = base + u64::from(NAMED_IAT_RVA);
+    let ctor_rva = 0x1080u32;
+    let member_rva = 0x1100u32;
+    let leaf_rva = 0x1200u32;
+    let cb_rva = 0x1240u32;
+    let vtable_rva = 0x6000u32;
+
+    let mut code = CodeBuf::new(base + 0x1000);
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code.call_rel(base + u64::from(ctor_rva));
+    code.lea_rcx(base + u64::from(cb_rva));
+    code.call_mem(iat_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let entry_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(ctor_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
+    let d = code.disp(7, base + u64::from(vtable_rva));
+    code.emit(&[0x48, 0x8d, 0x05, d[0], d[1], d[2], d[3]]); // lea rax, [vtable]
+    code.emit(&[0x48, 0x89, 0x01]); // mov [rcx], rax
+    code.emit(&[0x48, 0x8b, 0x01, 0xff, 0x50, 0x08]); // mov rax, [rcx]; call [rax + 8]
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]); // add rsp, 0x28; ret
+    let ctor_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(member_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x89, 0xc8, 0xc3]); // mov eax, ecx; ret
+    let member_end = (code.pc() - base) as u32;
+
+    while code.pc() < base + u64::from(leaf_rva) { code.bytes.push(0x90); }
+    code.jmp_rel(base + u64::from(cb_rva)); // leaf tail-jumps to cb
+
+    while code.pc() < base + u64::from(cb_rva) { code.bytes.push(0x90); }
+    let d = code.disp(7, iat_slot);
+    code.emit(&[0x48, 0x8b, 0x05, d[0], d[1], d[2], d[3]]); // mov rax, [iat_slot]
+    code.emit(&[0xc3]);
+
+    let mut vtable = Vec::with_capacity(16);
+    vtable.extend((base + u64::from(member_rva)).to_le_bytes());
+    vtable.extend((base + u64::from(leaf_rva)).to_le_bytes());
+
+    let mut pe = PeBuilder::new(false);
+    pe.entry = 0x1000;
+    pe.imports = vec![ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] }];
+    pe.runtime_functions = vec![
+        RuntimeFunction { code: 0x1000..entry_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
+        RuntimeFunction { code: ctor_rva..ctor_end, unwind: Unwind::Info(&[1, 4, 1, 0, 4, 0x42, 0, 0]) },
+        RuntimeFunction { code: member_rva..member_end, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+    ];
+    pe.dir64.push(vtable_rva);
+    pe.dir64.push(vtable_rva + 8);
+    pe.section(".text", 0x1000, 0x1000, CODE, code.bytes);
+    pe.section(".rodata", vtable_rva, 0x1000, READ_ONLY, vtable);
+
+    let path = scratch.path("pe-leaf-tail-cb.exe");
+    let out = scratch.path("pe-leaf-tail-cb.index");
+    fs::write(&path, pe.build())?;
+    custom_ir(&["pe", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+    let idx = read(&out)?;
+    let leaf = row_at(&idx, base + u64::from(leaf_rva)).expect("PE vtable leaf must be recovered");
+    assert!(!leaf.authority().is_restricted(), "leaf stays unrestricted: {:?}", leaf.authority());
+    assert!(
+        leaf.diagnostics().iter().any(|d| d.starts_with("pe-leaf-vtable:")),
+        "leaf should carry pe-leaf-vtable diagnostic: {:?}",
+        leaf.diagnostics()
+    );
+    assert!(row_at(&idx, base + u64::from(cb_rva)).is_none(), "conflicting restricted callback must be excluded");
+    assert!(
+        idx.header.contracts.iter().any(|c| c.starts_with("import-callback-authority:")),
+        "exclusion must be reported honestly: {:?}",
+        idx.header.contracts
+    );
+    Ok(())
+}
+
+#[test]
+fn link_override_and_forwarder_exclude_import_callback_recovery() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = pe_fixture::IMAGE_BASE;
+    let enum_slot = base + u64::from(NAMED_IAT_RVA);
+    let thread_slot = base + u64::from(NAMED_IAT_RVA + 0x10);
+    let enum_cb_rva = 0x1100u32;
+    let thread_cb_rva = 0x1120u32;
+
+    let mut code = CodeBuf::new(base + 0x1000);
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code.lea_rcx(base + u64::from(enum_cb_rva));
+    code.call_mem(enum_slot);
+    code.lea_r8(base + u64::from(thread_cb_rva));
+    code.call_mem(thread_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let entry_end = (code.pc() - base) as u32;
+    while code.pc() < base + u64::from(enum_cb_rva) { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    while code.pc() < base + u64::from(thread_cb_rva) { code.bytes.push(0x90); }
+    code.emit(&[0x31, 0xc0, 0xc3]);
+
+    let mut host = PeBuilder::new(false);
+    host.entry = 0x1000;
+    host.imports = vec![
+        ImportModule { name: "USER32.dll", symbols: &[ImportSymbol::Name("EnumWindows")] },
+        ImportModule { name: "KERNEL32.dll", symbols: &[ImportSymbol::Name("CreateThread")] },
+    ];
+    host.runtime_functions = vec![RuntimeFunction { code: 0x1000..entry_end, unwind: Unwind::Info(&[1, 0, 0, 0]) }];
+    host.section(".text", 0x1000, 0x1000, CODE, code.bytes);
+    let host_path = scratch.path("link-host.exe");
+    fs::write(&host_path, host.build())?;
+
+    // Build linked library DLLs: one with a real summary for EnumWindows, one with a forwarder (summary = None).
+    for (label, target) in [
+        ("summary", ExportTarget::Code(0x1000)),
+        ("forwarder", ExportTarget::Forwarder("other.EnumWindowsImpl")),
+    ] {
+        let mut dll = PeBuilder::new(true);
+        dll.base = 0x1_8000_0000;
+        dll.module_name = "user32.dll";
+        dll.exports = vec![Export { ordinal: 1, name: Some("EnumWindows"), target }];
+        dll.section(".text", 0x1000, 0x1000, CODE, vec![0x31, 0xc0, 0xc3]);
+        dll.runtime_functions = vec![RuntimeFunction { code: 0x1000..0x1003, unwind: Unwind::Info(&[1, 0, 0, 0]) }];
+        let dll_path = scratch.path(&format!("user32-{label}.dll"));
+        let dll_idx = scratch.path(&format!("user32-{label}.index"));
+        let out = scratch.path(&format!("linked-{label}.index"));
+        fs::write(&dll_path, dll.build())?;
+        custom_ir(&["pe", &dll_path, "--index-all", "--index-exports", "--index-out", &dll_idx]);
+        let link = format!("user32.dll={dll_idx}");
+        custom_ir(&[
+            "pe", &host_path, "--link", &link, "--index-all", "--index-import-callbacks", "--index-out", &out,
+        ]);
+        let idx = read(&out)?;
+        assert!(row_at(&idx, base + u64::from(enum_cb_rva)).is_none(), "{label}: linked EnumWindows must be excluded");
+        assert!(row_at(&idx, base + u64::from(thread_cb_rva)).is_some(), "{label}: unlinked CreateThread must remain");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_local_cfg_cpuid_sibling_arm_rejects_singleton() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = EXEC_BASE;
+    let qsort_slot = base + RW_OFF + 0x18;
+    let cb = base + TEXT_OFF + 0xa0;
+    let mut code = CodeBuf::new(base + TEXT_OFF);
+    let main_pc = code.pc();
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    // test edi, edi; jz good_arm; cpuid (unsupported -> TrapExit); good_arm: lea rcx, [cb]; call [qsort_slot]; ret
+    code.emit(&[0x85, 0xff, 0x74, 0x02, 0x0f, 0xa2]);
+    code.lea_rcx(cb);
+    code.call_mem(qsort_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    while code.pc() < cb { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+
+    let elf = ElfSpec {
+        pie: false, interp: true, relro: true, bind_now: true, dynamic: true,
+        entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
+        dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
+        rela_dyn: vec![],
+        rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
+        static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
+    }.build();
+    let path = scratch.path("cpuid-sibling.elf");
+    let out = scratch.path("cpuid-sibling.index");
+    fs::write(&path, elf)?;
+    custom_ir(&["elf", &path, "--index-all", "--index-import-callbacks", "--index-out", &out]);
+    let idx = read(&out)?;
+    assert!(row_at(&idx, cb).is_none(), "caller with stopped CPUID sibling arm must not emit singleton callback");
+    assert!(idx.functions.iter().all(|row| callback_notes(row).is_empty()));
+    Ok(())
+}
+
+#[test]
+fn truncated_first_instruction_in_project_code_spends_no_root_slot() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let base = EXEC_BASE;
+    let qsort_slot = base + RW_OFF + 0x18;
+    let cb_trunc = base + TEXT_OFF + 0x80;
+    let cb_valid = base + TEXT_OFF + 0xa0;
+    let mut code = CodeBuf::new(base + TEXT_OFF);
+    let main_pc = code.pc();
+    code.emit(&[0x48, 0x83, 0xec, 0x28]);
+    code.lea_rcx(cb_trunc);
+    code.call_mem(qsort_slot);
+    code.lea_rcx(cb_valid);
+    code.call_mem(qsort_slot);
+    code.emit(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let main_end = code.pc();
+    while code.pc() < cb_trunc { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // 5-byte mov eax, 1 + ret
+    while code.pc() < cb_valid { code.bytes.push(0x90); }
+    code.emit(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+    let valid_end = code.pc();
+
+    let elf = ElfSpec {
+        pie: false, interp: true, relro: true, bind_now: true, dynamic: true,
+        entry_off: main_pc - base, text: code.bytes, rodata: Vec::new(), data: Vec::new(),
+        dynsyms: vec![ElfSym { name: "qsort", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SHN_UNDEF, value: 0 }],
+        rela_dyn: vec![],
+        rela_plt: vec![ElfRel { offset: qsort_slot, sym: 1, kind: R_X86_64_JUMP_SLOT, addend: 0 }],
+        static_irelative_slots: Vec::new(), text_flags: 0, plt_range: None,
+    }.build();
+    let path = scratch.path("trunc-insn.elf");
+    fs::write(&path, elf)?;
+
+    let default_idx = scratch.path("trunc-default.index");
+    custom_ir(&["elf", &path, "--index-all", "--index-out", &default_idx]);
+    let default = read(&default_idx)?;
+    let primary_count = default.functions.len();
+
+    let project = scratch.0.join("proj");
+    fs::create_dir(&project)?;
+    fs::write(
+        project.join("manifest.json"),
+        serde_json::json!({
+            "version": 1,
+            "sha1": default.header.semantic_contract.sha1,
+            "isa": "x86",
+            "abi": "sysv",
+            "load_base": 0,
+            "code": [
+                {"context": 0, "start": main_pc, "end": main_end},
+                {"context": 0, "start": cb_trunc, "end": cb_trunc + 1},
+                {"context": 0, "start": cb_valid, "end": valid_end},
+            ],
+        })
+        .to_string(),
+    )?;
+
+    let out = scratch.path("trunc-optin.index");
+    let max_fn = (primary_count + 1).to_string();
+    custom_ir(&[
+        "elf", &path, "--project", project.to_str().expect("UTF-8"), "--index-all",
+        "--index-import-callbacks", "--max-functions", &max_fn, "--index-out", &out,
+    ]);
+    let idx = read(&out)?;
+    assert!(row_at(&idx, cb_trunc).is_none(), "truncated 1-byte instruction must be rejected");
+    assert!(row_at(&idx, cb_valid).is_some(), "valid callback must receive the unspent root slot");
+    assert!(
+        !idx.header.contracts.iter().any(|c| c.starts_with("import-callback-budget:")),
+        "truncated candidate must not consume the root slot: {:?}",
+        idx.header.contracts
+    );
     Ok(())
 }
