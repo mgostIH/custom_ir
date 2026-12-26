@@ -186,13 +186,13 @@ has_cpuid:
     let elf = compile_elf(dir.path(), "misc", src);
     let elf_s = elf.to_str().unwrap();
 
-    // D3: tools/list compact JSON <= 55 KB (with export_lean included!)
+    // D3: tools/list compact JSON <= 58 KB (55 KB pre-R85 + concolic_explore and 4 GBA session fields)
     let mut mcp = McpClient::start(&["--elf", elf_s, "--allow-live-runtime"]);
     let list = mcp.request("tools/list", json!({}));
     let compact = serde_json::to_string(&list["result"]).unwrap();
     assert!(
-        compact.len() <= 55_000,
-        "MCP tools/list exceeded 55 KB budget: {} bytes",
+        compact.len() <= 58_000,
+        "MCP tools/list exceeded 58 KB budget: {} bytes",
         compact.len()
     );
     let tools = list["result"]["tools"].as_array().unwrap();

@@ -295,9 +295,10 @@ target_fn:
         serde_json::from_str(lines[1]).unwrap()
     };
 
+    // 55 KB pre-R85 + concolic_explore and 4 GBA session fields (56.8 KB actual).
     let elf_live = list_tools(&["mcp", "--elf", elf.to_str().unwrap(), "--allow-live-runtime"]);
     let result_bytes = serde_json::to_vec(&elf_live["result"]).unwrap().len();
-    assert!(result_bytes <= 55_000, "elf+live tools/list exceeded 55000B: {result_bytes}");
+    assert!(result_bytes <= 58_000, "elf+live tools/list exceeded 58000B: {result_bytes}");
 
     let writable = list_tools(&[
         "mcp", "--elf", elf.to_str().unwrap(), "--overlay", ov.to_str().unwrap(),
