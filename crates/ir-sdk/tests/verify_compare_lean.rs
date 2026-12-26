@@ -75,6 +75,11 @@ fn simd_and_crc32c_equivalence_example_scenario() {
     );
 }
 
+#[test]
+fn receipt_mxcsr_policy_mismatch_is_rejected() {
+    ex04::check_receipt_mxcsr_mismatch().expect("mismatched receipt MXCSR policies must be rejected");
+}
+
 #[cfg(feature = "lean")]
 #[test]
 fn lean_export_example_scenario() {

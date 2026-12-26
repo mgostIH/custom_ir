@@ -465,19 +465,33 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
             ..Contract::default()
         };
         let left_calls = match self.left_receipts {
-            Some(session) => Some(
-                session
-                    .ram(left_img, self.left.address(), RamHost::Comparison(&contract, &left_side))
-                    .map_err(|e| SdkError::analysis(e.to_string()))?,
-            ),
+            Some(session) => {
+                if session.assumes_default_mxcsr() != self.assume_default_mxcsr {
+                    return Err(SdkError::invalid_argument(
+                        "left receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
+                    ));
+                }
+                Some(
+                    session
+                        .ram(left_img, self.left.address(), RamHost::Comparison(&contract, &left_side))
+                        .map_err(|e| SdkError::analysis(e.to_string()))?,
+                )
+            }
             None => None,
         };
         let right_calls = match self.right_receipts {
-            Some(session) => Some(
-                session
-                    .ram(right_img, self.right.address(), RamHost::Comparison(&contract, &right_side))
-                    .map_err(|e| SdkError::analysis(e.to_string()))?,
-            ),
+            Some(session) => {
+                if session.assumes_default_mxcsr() != self.assume_default_mxcsr {
+                    return Err(SdkError::invalid_argument(
+                        "right receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
+                    ));
+                }
+                Some(
+                    session
+                        .ram(right_img, self.right.address(), RamHost::Comparison(&contract, &right_side))
+                        .map_err(|e| SdkError::analysis(e.to_string()))?,
+                )
+            }
             None => None,
         };
         let left_body = match left_calls.as_ref() {

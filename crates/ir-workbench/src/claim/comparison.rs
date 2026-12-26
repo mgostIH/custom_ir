@@ -383,7 +383,7 @@ fn derive_spec_contract(
     }
     // Canonical deterministic encoding (no Debug formatting of randomized maps).
     let mut fp_buf = Vec::new();
-    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v2\0");
+    fp_buf.extend_from_slice(b"custom-ir-spec-contract-v3\0");
     for subject in [left, right] {
         let dig = subject.image_digest().as_bytes();
         fp_buf.extend_from_slice(&(dig.len() as u64).to_le_bytes());
@@ -393,6 +393,7 @@ fn derive_spec_contract(
         fp_buf.extend_from_slice(placement.as_bytes());
         push_addr(&mut fp_buf, subject.program().entry());
         fp_buf.push(subject.program().machine() as u8);
+        fp_buf.push(u8::from(subject.mxcsr));
     }
     fp_buf.extend_from_slice(&(contract.registers.len() as u64).to_le_bytes());
     for (&reg, init) in &contract.registers {
@@ -954,8 +955,8 @@ pub fn compare_sealed<'a>(
     c: &mut Contract<'a>,
     limits: RamLimits,
 ) -> Result<(RelationalVerdict, compare::CompareStats), String> {
-    let any_machine_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
-        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
+    let any_machine_mxcsr = left.assumes_default_mxcsr().unwrap_or(false)
+        || right.assumes_default_mxcsr().unwrap_or(false);
     let aligned_loads = matches!(left, ComparisonBody::Machine(s) if s.aligned)
         || matches!(right, ComparisonBody::Machine(s) if s.aligned);
     if c.assume_default_mxcsr && !any_machine_mxcsr {
@@ -1298,6 +1299,9 @@ pub fn build_pinned_comparison(
 
     if left.mxcsr != right.mxcsr {
         return Err("left and right AxiomSubject MXCSR policies must match".into());
+    }
+    if left.mxcsr != opts.assume_default_mxcsr {
+        return Err("AxiomSubject default-MXCSR policy does not match PinnedComparisonOptions::assume_default_mxcsr".into());
     }
     let has_axioms = l_plan.is_some() || r_plan.is_some();
     let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
@@ -1739,10 +1743,19 @@ pub fn compare_properties(kind: CheckKind, l: Option<&PropertySummary>, r: Optio
 
 /// RAM originals are relifted and preflighted as a unit. The RAM comparator
 /// additionally checks SP and return-token recovery along feasible paths.
-pub struct Originals(pub(super) RamPlan);
+pub struct Originals {
+    plan: RamPlan,
+    mxcsr: bool,
+}
 impl Originals {
+    pub(super) fn new(plan: RamPlan, mxcsr: bool) -> Self {
+        Self { plan, mxcsr }
+    }
     pub fn plan(&self) -> &RamPlan {
-        &self.0
+        &self.plan
+    }
+    pub fn assumes_default_mxcsr(&self) -> bool {
+        self.mxcsr
     }
 }
 #[derive(Clone, Copy)]
@@ -1753,17 +1766,24 @@ pub enum ComparisonBody<'a, 'i> {
 }
 impl<'a> ComparisonBody<'a, '_> {
     fn calls(self) -> Option<&'a RamPlan> {
-        if let Self::Originals(plan) = self {
-            Some(&plan.0)
+        if let Self::Originals(orig) = self {
+            Some(&orig.plan)
         } else {
             None
+        }
+    }
+    fn assumes_default_mxcsr(self) -> Option<bool> {
+        match self {
+            Self::Ir(_) => None,
+            Self::Machine(s) => Some(s.mxcsr),
+            Self::Originals(orig) => Some(orig.mxcsr),
         }
     }
     pub fn function(self) -> &'a Function {
         match self {
             Self::Ir(f) => f,
             Self::Machine(s) => s.prepared.function(),
-            Self::Originals(plan) => plan.0.original(),
+            Self::Originals(orig) => orig.plan.original(),
         }
     }
 
@@ -1800,15 +1820,20 @@ fn compare_measured<'a>(
         };
         return Ok((Verdict::Unknown { kind: "contract", reason: reason.into() }, compare::CompareStats::default()));
     }
+    if let (Some(l_mxcsr), Some(r_mxcsr)) = (left.assumes_default_mxcsr(), right.assumes_default_mxcsr())
+        && l_mxcsr != r_mxcsr
+    {
+        return Err("left and right comparison subjects have mismatched default-MXCSR policies".into());
+    }
     c.calls = calls;
-    c.assume_default_mxcsr = matches!(left, ComparisonBody::Machine(s) if s.mxcsr)
-        || matches!(right, ComparisonBody::Machine(s) if s.mxcsr);
+    c.assume_default_mxcsr = left.assumes_default_mxcsr().unwrap_or(false)
+        || right.assumes_default_mxcsr().unwrap_or(false);
     let (verdict, mut stats) = compare::compare_with_stats(left.function(), right.function(), c, limits);
     let blocker = |index: usize, side: ComparisonBody<'_, '_>| -> Result<Option<String>, String> {
         let reason = match side {
             ComparisonBody::Ir(_) => return Ok(None),
-            ComparisonBody::Originals(plan) => {
-                let Err(why) = plan.0.check_control() else { return Ok(None) };
+            ComparisonBody::Originals(orig) => {
+                let Err(why) = orig.plan.check_control() else { return Ok(None) };
                 why.to_string()
             }
             ComparisonBody::Machine(s) => {
@@ -1967,6 +1992,9 @@ pub fn compare_axioms(
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<Comparison, String> {
+    if left.mxcsr != right.mxcsr {
+        return Err("left and right AxiomSubject MXCSR policies must match".into());
+    }
     let mut bound = std::collections::BTreeSet::new();
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
@@ -2211,5 +2239,103 @@ mod tests {
         // Different subject IDs fail require_under even with identical scopes and premises.
         let other_ids = ComparisonContract::closed_for(["machine:a".into(), "machine:b".into()], closed_c.registers.clone());
         assert!(matches!(closed_v.require_under(&other_ids), Err(CompareExpectationError::ContractMismatch { .. })));
+    }
+
+    #[test]
+    fn mxcsr_policy_mismatches_and_spec_fingerprint_domain_separation() -> Result<(), String> {
+        // Minimal valid ET_EXEC x86-64 ELF64 containing a single `ret` function at 0x401000.
+        let text_base = 0x401000u64;
+        let text_file = 0x1000usize;
+        let text_size = 0x100usize;
+        let shoff = 0x1200usize;
+        let symtab_off = 0x1380usize;
+        let strtab_off = 0x1400usize;
+        let shstrtab_off = 0x1440usize;
+        let mut elf = vec![0u8; 0x1500usize];
+        let u32_at = |buf: &mut [u8], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let u64_at = |buf: &mut [u8], at: usize, v: u64| buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..20].copy_from_slice(&[2, 0, 62, 0]);
+        u32_at(&mut elf, 20, 1);
+        u64_at(&mut elf, 24, text_base);
+        u64_at(&mut elf, 32, 64);
+        u64_at(&mut elf, 40, shoff as u64);
+        elf[52..64].copy_from_slice(&[64, 0, 56, 0, 1, 0, 64, 0, 5, 0, 4, 0]);
+        u32_at(&mut elf, 64, 1);
+        u32_at(&mut elf, 68, 5);
+        u64_at(&mut elf, 72, text_file as u64);
+        u64_at(&mut elf, 80, text_base);
+        u64_at(&mut elf, 88, text_base);
+        u64_at(&mut elf, 96, text_size as u64);
+        u64_at(&mut elf, 104, text_size as u64);
+        u64_at(&mut elf, 112, 0x1000);
+        elf[text_file] = 0xc3; // ret
+        let mut symbols = vec![0u8; 24];
+        symbols.extend_from_slice(&1u32.to_le_bytes());
+        symbols.extend_from_slice(&[0x12, 0, 1, 0]);
+        symbols.extend_from_slice(&text_base.to_le_bytes());
+        symbols.extend_from_slice(&1u64.to_le_bytes());
+        let strings = b"\0f\0";
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+        elf[symtab_off..symtab_off + symbols.len()].copy_from_slice(&symbols);
+        elf[strtab_off..strtab_off + strings.len()].copy_from_slice(strings);
+        elf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+        for (i, (name, kind, flags, addr, off, size, link, info, align, entsize)) in [
+            (1u32, 1u32, 6u64, text_base, text_file as u64, text_size as u64, 0u32, 0u32, 16u64, 0u64),
+            (7, 2, 0, 0, symtab_off as u64, symbols.len() as u64, 3, 1, 8, 24),
+            (15, 3, 0, 0, strtab_off as u64, strings.len() as u64, 0, 0, 1, 0),
+            (23, 3, 0, 0, shstrtab_off as u64, shstrtab.len() as u64, 0, 0, 1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = shoff + 64 * (i + 1);
+            u32_at(&mut elf, at, name);
+            u32_at(&mut elf, at + 4, kind);
+            u64_at(&mut elf, at + 8, flags);
+            u64_at(&mut elf, at + 16, addr);
+            u64_at(&mut elf, at + 24, off);
+            u64_at(&mut elf, at + 32, size);
+            u32_at(&mut elf, at + 40, link);
+            u32_at(&mut elf, at + 44, info);
+            u64_at(&mut elf, at + 48, align);
+            u64_at(&mut elf, at + 56, entsize);
+        }
+        let entry = Address { context: arch_common::registers::x86::LONG, pc: text_base };
+        let make_subj = |mxcsr: bool| -> Result<AxiomSubject, String> {
+            let admitted = ir_image::admit(
+                ir_image::ImageSource::Elf(&elf),
+                ir_image::PlacementRequest::default(),
+                ir_image::AdmissionPolicy::AllowRawCartridge,
+            )
+            .map_err(|e| e.to_string())?;
+            AxiomSubject::elf_with_mxcsr(admitted, elf.clone(), entry, mxcsr)
+        };
+        let l_mx = make_subj(true)?;
+        let r_mx = make_subj(true)?;
+        let l_no = make_subj(false)?;
+        let r_no = make_subj(false)?;
+
+        // #2: both AxiomSubjects lifted with mxcsr=true must be rejected when opts.assume_default_mxcsr=false.
+        let opts_false = PinnedComparisonOptions::default();
+        let err = build_pinned_comparison(&l_mx, &r_mx, None, None, &opts_false)
+            .err()
+            .expect("must reject mxcsr=true subjects when opts.assume_default_mxcsr=false");
+        assert!(err.contains("assume_default_mxcsr"), "{err}");
+
+        // #7: compare_axioms rejects mismatched left/right MXCSR policies.
+        let ax_err = compare_axioms(&l_mx, &r_no, &SpecContract::default(), None, ExactLimits::default())
+            .err()
+            .expect("compare_axioms must reject mismatched mxcsr policies");
+        assert!(ax_err.contains("MXCSR"), "{ax_err}");
+
+        // #3: spec_fingerprint distinguishes mxcsr=false vs mxcsr=true when contract.machine is None.
+        let spec_c = SpecContract::default();
+        let c_no = derive_spec_contract(&l_no, &r_no, &spec_c, None, BTreeSet::new(), BTreeSet::new());
+        let c_mx = derive_spec_contract(&l_mx, &r_mx, &spec_c, None, BTreeSet::new(), BTreeSet::new());
+        assert_ne!(c_no.spec_fingerprint, c_mx.spec_fingerprint);
+        assert!(!c_no.assume_default_mxcsr);
+        assert!(c_mx.assume_default_mxcsr);
+        Ok(())
     }
 }

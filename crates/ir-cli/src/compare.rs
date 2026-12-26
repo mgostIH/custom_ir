@@ -1196,8 +1196,8 @@ fn compare_with_axioms_cli(
                 claim::CompareVerdict::Equivalent,
                 json!({
                     "verdict": "Equivalent",
-                    "trust": "Conditional",
-                    "status": "conditional",
+                    "trust": "Closed",
+                    "status": "closed",
                     "scope": "machine_pinned_ram",
                     "premises": result.metadata.premises,
                     "contract": contract_json,

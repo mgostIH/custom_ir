@@ -351,7 +351,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
     Ok((stats.gates, stats.affine_reads, bad_diverged))
 }
 
-fn build_leaf_receipt_dir(elf_bytes: &[u8]) -> Result<TempDir> {
+fn build_leaf_receipt_dir(elf_bytes: &[u8], mxcsr: bool) -> Result<TempDir> {
     let dir = TempDir::new("leaf_receipt")
         .map_err(|e| SdkError::io("leaf_receipt tempdir", e))?;
     let exe = ir_image::elf::Executable::load(elf_bytes, None).map_err(SdkError::analysis)?;
@@ -360,7 +360,7 @@ fn build_leaf_receipt_dir(elf_bytes: &[u8]) -> Result<TempDir> {
         &exe,
         elf_bytes,
         leaf_addr,
-        false,
+        mxcsr,
         ir_sdk::verify::DEFAULT_LIFT_BUDGET,
     )
     .map_err(|e| SdkError::analysis(e.to_string()))?;
@@ -394,6 +394,56 @@ fn build_leaf_receipt_dir(elf_bytes: &[u8]) -> Result<TempDir> {
     let _ = receipt::publish_with_options(&dir.0, &[req], false)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
     Ok(dir)
+}
+
+/// Verify that mismatched receipt-session and compare-request default-MXCSR
+/// policies are rejected before projecting callees.
+pub fn check_receipt_mxcsr_mismatch() -> Result<()> {
+    let caller_leaf = caller_leaf_bytes(CALLER_LEAF_PC, LEAF_ADD_PC);
+    let elf = build_elf(&[
+        (LEAF_ADD_PC, "leaf_add", &[0x8d, 0x47, 0x07, 0xc3]),
+        (CALLER_LEAF_PC, "caller_leaf", &caller_leaf),
+        (CALLER_INLINE_PC, "caller_inline", &[0x8d, 0x47, 0x07, 0xc3]),
+    ]);
+    let program = Program::<Elf64>::from_elf_bytes(elf.clone())?;
+    let rsp = X86Reg::from_id(arch_common::registers::x86::RSP)
+        .ok_or_else(|| SdkError::target("missing rsp"))?;
+    let rax = X86Reg::from_id(REG_RAX).ok_or_else(|| SdkError::target("missing rax"))?;
+    let mxcsr_receipt_dir = build_leaf_receipt_dir(&elf, true)?;
+    let mxcsr_session = ReceiptSession::load_program(&mxcsr_receipt_dir.0, &program, true)
+        .map_err(|e| SdkError::analysis(e.to_string()))?;
+    let err_missing_flag = program
+        .function(CALLER_LEAF_PC)?
+        .compare(program.function(CALLER_INLINE_PC)?)
+        .canonical_inputs()
+        .private_stack(rsp, 256, 16, 8)
+        .register(rax)
+        .with_left_receipts(&mxcsr_session)
+        .run()
+        .err()
+        .ok_or_else(|| SdkError::analysis("expected MXCSR mismatch error (session=true, compare=false)"))?;
+    if !err_missing_flag.to_string().contains("MXCSR policy") {
+        return Err(SdkError::analysis(format!("unexpected error: {err_missing_flag}")));
+    }
+
+    let plain_receipt_dir = build_leaf_receipt_dir(&elf, false)?;
+    let plain_session = ReceiptSession::load_program(&plain_receipt_dir.0, &program, false)
+        .map_err(|e| SdkError::analysis(e.to_string()))?;
+    let err_extra_flag = program
+        .function(CALLER_LEAF_PC)?
+        .compare(program.function(CALLER_INLINE_PC)?)
+        .canonical_inputs()
+        .assume_default_mxcsr()
+        .private_stack(rsp, 256, 16, 8)
+        .register(rax)
+        .with_right_receipts(&plain_session)
+        .run()
+        .err()
+        .ok_or_else(|| SdkError::analysis("expected MXCSR mismatch error (session=false, compare=true)"))?;
+    if !err_extra_flag.to_string().contains("MXCSR policy") {
+        return Err(SdkError::analysis(format!("unexpected error: {err_extra_flag}")));
+    }
+    Ok(())
 }
 
 /// Run all six SDK equivalence scenarios.
@@ -588,7 +638,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     };
 
     // 5. SysV ELF64 machine leaf projection telemetry.
-    let receipt_dir = build_leaf_receipt_dir(&elf)?;
+    let receipt_dir = build_leaf_receipt_dir(&elf, false)?;
     let session = ReceiptSession::load_program(&receipt_dir.0, &program, false)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
     let proj_out = program

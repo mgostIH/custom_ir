@@ -5,8 +5,8 @@
 //! [`check_with_lean_kernel`] to invoke `lean` when available on `$PATH`.
 
 use std::{
-    fs,
-    io,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -113,14 +113,35 @@ struct TempLeanFile {
 
 impl TempLeanFile {
     fn write(source: &str) -> io::Result<Self> {
-        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "custom_ir_lean_check_{}_{}.lean",
-            std::process::id(),
-            id
-        ));
-        fs::write(&path, source)?;
-        Ok(Self { path })
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("custom_ir_lean_check_{pid}_{id}.lean"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    if let Err(err) = file.write_all(source.as_bytes()) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(Self { path });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique temp Lean file attempts",
+        ))
     }
 }
 
