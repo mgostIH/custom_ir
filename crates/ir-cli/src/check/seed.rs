@@ -5,7 +5,7 @@ pub(crate) const SEED_PROVENANCE: &str = "smt-replayed-witness";
 
 /// Same-directory hard links publish a complete file without replacing an
 /// existing destination. Never remove the destination, even on an I/O error.
-pub(super) fn publish_seed(path: &Path, payload: &Value) -> Result<(), String> {
+pub(crate) fn publish_seed(path: &Path, payload: &Value) -> Result<(), String> {
     let mut name = path.file_name().ok_or("seed output needs a filename")?.to_owned();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);

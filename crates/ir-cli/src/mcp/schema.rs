@@ -435,6 +435,36 @@ pub(super) fn scaffold_machine(name: &str) -> Value {
     definition
 }
 
+pub(super) fn concolic_explore(name: &str) -> Value {
+    let mut def = tool(name,
+        "Explore paths, indirect targets and traps concretely with sat-smt bitvectors. Set ir or entry/target.",
+        json!({
+            "ir": inline_ir(),
+            "entry": entry(),
+            "target": entry(),
+            "sym_regs": {"type": "array", "maxItems": crate::concolic::MAX_SYM_REGS, "items": string()},
+            "sym_ram": {"type": "array", "maxItems": crate::concolic::MAX_SYM_RAM_REGIONS, "items": string(),
+                "description": "ADDR:LEN hexadecimal address and byte length."},
+            "regs": regs(),
+            "memory": memory(),
+            "reach": string(),
+            "sink": {"type": "string", "enum": ["trap"]},
+            "inline_depth": {"type": "integer", "minimum": 0, "maximum": crate::concolic::MAX_INLINE_DEPTH},
+            "max_runs": count(crate::concolic::MAX_RUNS),
+            "max_steps": count(crate::concolic::MAX_STEPS),
+            "max_ticks": {"type": "integer", "minimum": 1, "maximum": crate::concolic::MAX_TICKS},
+            "max_gates": count(crate::concolic::MAX_GATES),
+            "indirect_targets": {"type": "integer", "minimum": 0, "maximum": crate::concolic::MAX_INDIRECT_TARGETS},
+            "assume_default_mxcsr": boolean(),
+            "include_initial_data": boolean(),
+            "format": text_format(),
+        }),
+        &[]);
+    def["inputSchema"]["oneOf"] = json!([{"required": ["ir"]}, {"required": ["entry"]}, {"required": ["target"]}]);
+    def["inputSchema"]["allOf"] = json!([{"not": {"required": ["reach", "sink"]}}]);
+    def
+}
+
 fn proof_tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     let limits = ir_sat::path::Limits::default();
     let count = |maximum| json!({"type": "integer", "minimum": 1, "maximum": maximum});

@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::{check::CheckKind, runtime::LiveImage, target::TargetBindError};
 
-use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, evaluate, explain, inspect, invalid, learn, overlay, patch, proof, query, runtime, schema, standalone};
+use super::{Active, InvalidParams, ToolContext, ToolResult, audit, check, concolic, evaluate, explain, inspect, invalid, learn, overlay, patch, proof, query, runtime, schema, standalone};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
@@ -177,6 +177,7 @@ pub(super) fn specs() -> &'static [ToolSpec] {
         check_tool!(check_assert, Assert, "Test BLOCK:FORMULA, e.g. return:rax<=31."),
         check_tool!(check_depends_on, DependsOn, "Test dependence: BLOCK:OPERAND:INPUT."),
         check_tool!(check_sink, Sink, "Check sink reachability: trap, device, indirect or block:bbN."),
+        tool!(concolic_explore, concolic::concolic_explore),
         tool!(annotate_symbol, |args, ctx| overlay::write(overlay::Edit::Annotate, args, ctx))
             .requires(&[RequiresWritableOverlay]).startup_only(),
         tool!(define_struct, |args, ctx| overlay::write(overlay::Edit::Define, args, ctx))
