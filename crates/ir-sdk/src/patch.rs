@@ -156,23 +156,63 @@ impl IntoIterator for WideningReasons {
     }
 }
 
+/// Sealed payload for a [`PatchImpact::Widened`] report.
+///
+/// Both fields are private with read-only accessors so external callers cannot
+/// pair genuine widening reasons with an unrelated exact report.
+pub struct WidenedPatchImpact<'i> {
+    report: ir_index::PatchImpact<'i>,
+    reasons: WideningReasons,
+}
+
+impl<'i> WidenedPatchImpact<'i> {
+    /// Borrow the underlying widened index impact report.
+    pub fn report(&self) -> &ir_index::PatchImpact<'i> {
+        &self.report
+    }
+
+    /// Borrow all recorded conservative widening reasons (guaranteed non-empty).
+    pub fn reasons(&self) -> &[OwnedImpactWidening] {
+        self.reasons.as_slice()
+    }
+
+    /// Borrow the first recorded conservative widening reason (always present).
+    pub fn first_reason(&self) -> &OwnedImpactWidening {
+        self.reasons.first()
+    }
+
+    /// Consume this wrapper and return the underlying report and reasons.
+    pub fn into_parts(self) -> (ir_index::PatchImpact<'i>, WideningReasons) {
+        (self.report, self.reasons)
+    }
+
+    /// Consume this wrapper and return the underlying report.
+    pub fn into_inner(self) -> ir_index::PatchImpact<'i> {
+        self.report
+    }
+}
+
+impl<'i> Deref for WidenedPatchImpact<'i> {
+    type Target = ir_index::PatchImpact<'i>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.report
+    }
+}
+
 /// Sealed outcome of analyzing a patch set against a matching base index.
 ///
 /// Pattern-match directly to inspect exactness versus conservative widening;
-/// callers cannot construct [`Self::ExactUnderIndex`] when widening occurred or
-/// construct [`Self::Widened`] with an empty reason list.
+/// callers cannot construct [`Self::ExactUnderIndex`] when widening occurred,
+/// construct [`Self::Widened`] with an empty reason list, or pair genuine
+/// widening reasons with an unrelated exact report.
 #[must_use]
 pub enum PatchImpact<'i> {
     /// All post-edit transfers and admission checks stayed closed under the index.
     ExactUnderIndex(ExactPatchImpact<'i>),
     /// One or more probe gaps, admission mismatches, or root crossings forced
-    /// conservative widening. `reasons` is guaranteed non-empty.
-    Widened {
-        /// Underlying index impact report (including widened components).
-        report: ir_index::PatchImpact<'i>,
-        /// Non-empty list of widening reasons emitted by the index and probe.
-        reasons: WideningReasons,
-    },
+    /// conservative widening.
+    Widened(WidenedPatchImpact<'i>),
 }
 
 impl<'i> PatchImpact<'i> {
@@ -198,10 +238,10 @@ impl<'i> PatchImpact<'i> {
             } else {
                 reasons
             };
-            Self::Widened {
+            Self::Widened(WidenedPatchImpact {
                 report,
                 reasons: WideningReasons(guaranteed),
-            }
+            })
         }
     }
 
@@ -209,7 +249,7 @@ impl<'i> PatchImpact<'i> {
     pub fn is_exact_under_index(&self) -> bool {
         match self {
             Self::ExactUnderIndex(_) => true,
-            Self::Widened { .. } => false,
+            Self::Widened(_) => false,
         }
     }
 
@@ -217,7 +257,7 @@ impl<'i> PatchImpact<'i> {
     pub fn report(&self) -> &ir_index::PatchImpact<'i> {
         match self {
             Self::ExactUnderIndex(exact) => exact.report(),
-            Self::Widened { report, .. } => report,
+            Self::Widened(widened) => widened.report(),
         }
     }
 
@@ -225,7 +265,7 @@ impl<'i> PatchImpact<'i> {
     pub fn widening(&self) -> &[OwnedImpactWidening] {
         match self {
             Self::ExactUnderIndex(_) => &[],
-            Self::Widened { reasons, .. } => reasons.as_slice(),
+            Self::Widened(widened) => widened.reasons(),
         }
     }
 
@@ -233,7 +273,7 @@ impl<'i> PatchImpact<'i> {
     pub fn into_inner(self) -> ir_index::PatchImpact<'i> {
         match self {
             Self::ExactUnderIndex(exact) => exact.into_inner(),
-            Self::Widened { report, .. } => report,
+            Self::Widened(widened) => widened.into_inner(),
         }
     }
 }
@@ -327,18 +367,26 @@ pub fn analyze_patch_impact_images<'i>(
         ));
     }
     if patches.is_empty() {
-        if !effective.revision_id().is_base() || effective.digest() != base.digest() {
+        if !effective.revision_id().is_base()
+            || effective.digest() != base.digest()
+            || effective.static_dispatch().into_spans() != base.static_dispatch().into_spans()
+            || effective.numeric().into_spans() != base.numeric().into_spans()
+        {
             return Err(SdkError::invalid_argument(
-                "empty patch set requires effective image to match the unpatched base revision",
+                "empty patch set requires effective image and read-only spans to match the unpatched base revision",
             ));
         }
     } else {
         let expected = base.with_patch_set(patches.clone())?;
+        let expected_img = expected.admitted_image();
         if effective.revision_id() != expected.revision_id()
             || effective.digest() != expected.effective_sha1()
+            || effective.static_dispatch().into_spans()
+                != expected_img.static_dispatch().into_spans()
+            || effective.numeric().into_spans() != expected_img.numeric().into_spans()
         {
             return Err(SdkError::invalid_argument(format!(
-                "effective image (revision={}, digest={}) does not match base + PatchSet (revision={}, digest={})",
+                "effective image (revision={}, digest={}) or its read-only spans do not match base + PatchSet (revision={}, digest={})",
                 effective.revision_id().short(),
                 effective.digest(),
                 expected.revision_id().short(),

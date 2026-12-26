@@ -214,10 +214,10 @@ pub fn run_synthetic_scenario() -> Result<SyntheticSummary> {
         PatchImpact::ExactUnderIndex(exact) => {
             exact.widening().is_empty() && clean_impact.is_exact_under_index()
         }
-        PatchImpact::Widened { reasons, .. } => {
+        PatchImpact::Widened(widened) => {
             return Err(SdkError::analysis(format!(
                 "expected ExactUnderIndex for isolated noclip edit, got widened: {:?}",
-                reasons.as_slice()
+                widened.reasons()
             )));
         }
     };
@@ -268,7 +268,7 @@ pub fn run_synthetic_scenario() -> Result<SyntheticSummary> {
     let interior_root_index = build_index(&program, &interior_root_opts)?;
     let root_cross_impact = analyze_patch_impact(&interior_root_index, &clean_rev)?;
     let root_cross_widened_reason = match root_cross_impact {
-        PatchImpact::Widened { reasons, .. } => reasons.first().reason.to_owned(),
+        PatchImpact::Widened(widened) => widened.first_reason().reason.to_owned(),
         PatchImpact::ExactUnderIndex(_) => {
             return Err(SdkError::analysis(
                 "expected Widened (locally_admitted_root) when patch crosses an extra index root",
@@ -296,7 +296,7 @@ pub fn run_synthetic_scenario() -> Result<SyntheticSummary> {
         });
     let linked_impact = analyze_patch_impact(&linked_index, &clean_rev)?;
     let linked_export_widened_reason = match linked_impact {
-        PatchImpact::Widened { reasons, .. } => reasons.first().reason.to_owned(),
+        PatchImpact::Widened(widened) => widened.first_reason().reason.to_owned(),
         PatchImpact::ExactUnderIndex(_) => {
             return Err(SdkError::analysis(
                 "expected Widened when index declares linked_exports",

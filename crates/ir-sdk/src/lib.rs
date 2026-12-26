@@ -44,7 +44,7 @@ pub use inspect::{
 };
 pub use patch::{
     AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
-    WideningReasons,
+    WidenedPatchImpact, WideningReasons,
 };
 pub use program::{Base, Code, CodeState, Patched, Program, Revision};
 pub use target::{Elf64, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target};

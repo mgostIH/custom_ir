@@ -144,7 +144,7 @@ fn patch_impact_rejects_mismatched_effective_image_and_foreign_index() {
     let err = analyze_patch_impact_images(program.image(), program.image(), &patches, &index)
         .err()
         .expect("base passed as effective for non-empty patch");
-    assert!(err.to_string().contains("does not match base + PatchSet"), "{err}");
+    assert!(err.to_string().contains("do not match base + PatchSet"), "{err}");
 
     // Passing an unrelated image as effective must fail.
     let unrelated = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("unrelated elf");
