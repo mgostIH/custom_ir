@@ -378,7 +378,9 @@ pub(super) fn alternatives(
     if let (Some(indirect), Some(dispatch)) = (execution.indirect, analysis.dispatch) {
         let mut indirect_emitted = 0usize;
         let stop_early = sink.as_deref().is_some_and(|s| s.stop_when_full() && dropped);
-        if !stop_early {
+        if stop_early {
+            result.indirect_complete = false;
+        } else {
             let scope = FamilyScope::new(&mut solver);
             for &term in &analysis.path {
                 scope.solver.assert(term);
@@ -417,20 +419,11 @@ pub(super) fn alternatives(
                         if let Some(s) = sink.as_deref()
                             && !s.can_admit(execution.indirect_function, goal)
                         {
+                            // All indirect targets from one site share the same steering
+                            // distance, so stop immediately on the first queue rejection.
                             dropped = true;
                             result.indirect_complete = false;
-                            if s.stop_when_full() {
-                                break;
-                            }
-                            let clause = dispatch.distinct_from(
-                                scope.solver.terms_mut(),
-                                indirect.address,
-                                address,
-                            );
-                            if scope.solver.terms().bool_value(clause) != Some(true) {
-                                extra_assumptions.push(clause);
-                            }
-                            continue;
+                            break;
                         }
                         let cand = build_candidate(
                             execution,
@@ -447,9 +440,7 @@ pub(super) fn alternatives(
                             if !s.accept(cand) {
                                 dropped = true;
                                 result.indirect_complete = false;
-                                if s.stop_when_full() {
-                                    break;
-                                }
+                                break;
                             }
                         } else {
                             result.indirect.push(cand);

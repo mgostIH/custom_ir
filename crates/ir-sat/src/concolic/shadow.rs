@@ -51,6 +51,7 @@ pub(super) struct Shadow<'a> {
     rom_table_restricted: u64,
     rom_address_class_restricted: u64,
     unimplemented_traps: u64,
+    consistency_unevaluated: u64,
 }
 
 impl<'a> Shadow<'a> {
@@ -125,6 +126,7 @@ impl<'a> Shadow<'a> {
             rom_table_restricted: 0,
             rom_address_class_restricted: 0,
             unimplemented_traps: 0,
+            consistency_unevaluated: 0,
         };
         for &index in &config.parameters {
             let term = shadow.fresh(Source::Param(index), &inputs.params[index], None)?;
@@ -889,6 +891,7 @@ impl<'a> Shadow<'a> {
         let rom_table_restricted = self.rom_table_restricted;
         let rom_address_class_restricted = self.rom_address_class_restricted;
         let unimplemented_traps = self.unimplemented_traps;
+        let consistency_unevaluated = self.consistency_unevaluated;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -908,11 +911,12 @@ impl<'a> Shadow<'a> {
             rom_table_restricted,
             rom_address_class_restricted,
             unimplemented_traps,
+            consistency_unevaluated,
         })
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         step: Step,
         scope: Option<Address>,
         site: Option<Site>,
@@ -937,6 +941,7 @@ impl<'a> Shadow<'a> {
         let rom_table_restricted = self.rom_table_restricted;
         let rom_address_class_restricted = self.rom_address_class_restricted;
         let unimplemented_traps = self.unimplemented_traps;
+        let consistency_unevaluated = self.consistency_unevaluated;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -956,11 +961,12 @@ impl<'a> Shadow<'a> {
             rom_table_restricted,
             rom_address_class_restricted,
             unimplemented_traps,
+            consistency_unevaluated,
         })
     }
 
     fn verify_consistency(
-        &self,
+        &mut self,
         indirect_addr: Option<Address>,
         returns: &[(&Operand, &Bits)],
     ) -> Result<(), String> {
@@ -995,47 +1001,57 @@ impl<'a> Shadow<'a> {
             return Ok(());
         }
         // Evaluate concrete seed assignments without mutating or growing the term store,
-        // so consistency checking is strictly bounded by `terms.len()`.
-        let (path_ok, dispatch_ok, ret_ok) = analysis.with_terms(|t| {
+        // so consistency checking is strictly bounded by `terms.len()`. Any root containing
+        // unevaluated operators (e.g. `Kind::Fp`, arrays, UF) is counted explicitly so it
+        // never masquerades as a verified consistency check or a sound `not_reached`.
+        let (path_ok, dispatch_ok, ret_ok, unevaluated) = analysis.with_terms(|t| {
             let folded = eval_under_seeds(t, &check_roots, seeds);
             let mut idx = 0;
             let mut path_ok = true;
+            let mut unevaluated = 0u64;
             for _ in path {
-                if matches!(folded[idx], Some(EvalVal::Bool(false))) {
-                    path_ok = false;
+                match &folded[idx] {
+                    Some(EvalVal::Bool(false)) => path_ok = false,
+                    Some(_) => {}
+                    None => unevaluated = unevaluated.saturating_add(1),
                 }
                 idx += 1;
             }
             let mut dispatch_ok = true;
             if let (Some(d), Some(observed)) = (dispatch, indirect_addr) {
                 if d.context.is_some() {
-                    if let Some(EvalVal::Bv(val)) = &folded[idx]
-                        && val.low_u64() as u32 != observed.context.0
-                    {
-                        dispatch_ok = false;
+                    match &folded[idx] {
+                        Some(EvalVal::Bv(val)) if val.low_u64() as u32 != observed.context.0 => {
+                            dispatch_ok = false;
+                        }
+                        Some(_) => {}
+                        None => unevaluated = unevaluated.saturating_add(1),
                     }
                     idx += 1;
                 }
                 if d.target.is_some() {
-                    if let Some(EvalVal::Bv(val)) = &folded[idx]
-                        && val.low_u64() != observed.pc
-                    {
-                        dispatch_ok = false;
+                    match &folded[idx] {
+                        Some(EvalVal::Bv(val)) if val.low_u64() != observed.pc => {
+                            dispatch_ok = false;
+                        }
+                        Some(_) => {}
+                        None => unevaluated = unevaluated.saturating_add(1),
                     }
                     idx += 1;
                 }
             }
             let mut ret_ok = true;
             for (_, expected) in &ret_terms {
-                if let Some(EvalVal::Bv(val)) = &folded[idx]
-                    && val != expected
-                {
-                    ret_ok = false;
+                match &folded[idx] {
+                    Some(EvalVal::Bv(val)) if val != expected => ret_ok = false,
+                    Some(_) => {}
+                    None => unevaluated = unevaluated.saturating_add(1),
                 }
                 idx += 1;
             }
-            (path_ok, dispatch_ok, ret_ok)
+            (path_ok, dispatch_ok, ret_ok, unevaluated)
         });
+        self.consistency_unevaluated = self.consistency_unevaluated.saturating_add(unevaluated);
         if !path_ok {
             return Err("symbolic path disagrees with concrete execution".into());
         }

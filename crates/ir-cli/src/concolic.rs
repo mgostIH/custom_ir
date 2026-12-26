@@ -249,26 +249,7 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
     }
     let sym_ram = parse_sym_ram(&req.sym_ram)?;
     let mut mem_regions = parse_mem_regions(&req.mem)?;
-    // Reject overlapping supplied `--mem` regions instead of letting order silently overwrite.
-    let mut mem_spans: Vec<(u64, u64)> = mem_regions
-        .iter()
-        .filter(|(_, bytes)| !bytes.is_empty())
-        .map(|(start, bytes)| {
-            let end = start
-                .checked_add((bytes.len() - 1) as u64)
-                .ok_or("--mem range overflows address space")?;
-            Ok((*start, end))
-        })
-        .collect::<Result<_, String>>()?;
-    mem_spans.sort_unstable_by_key(|&(start, _)| start);
-    for pair in mem_spans.windows(2) {
-        if pair[0].1 >= pair[1].0 {
-            return Err(format!(
-                "overlapping --mem regions {:#x}..={:#x} and {:#x}..={:#x}",
-                pair[0].0, pair[0].1, pair[1].0, pair[1].1
-            ));
-        }
-    }
+    host::validate_memory_inputs(&sym_ram, &mem_regions)?;
     // Declare both `--sym-ram` and fixed `--mem` in `Config.ram` so multi-byte loads spanning
     // adjacent symbolic and concrete bytes pass RAM bounds, while `Config.symbolic_ram` keeps
     // fixed `--mem` bytes concrete and immutable as inputs.
@@ -541,7 +522,7 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
             let pc = program
                 .pc_of_site(trap.function, trap.site)
                 .ok_or("cannot map trap site back to guest PC for --emit-seed")?;
-            if pc.context.0 != 0 {
+            if pc.context.0 != 0 || matches!(image.bytes(), ir_image::ImageBytes::Gba { .. }) {
                 format!("{:#x}/ctx{}", pc.pc, pc.context.0)
             } else {
                 format!("{:#x}", pc.pc)
@@ -692,6 +673,9 @@ fn render_json(
     if exploration.unimplemented_traps > 0 {
         incomplete_reasons.push("unimplemented_instruction_hit");
     }
+    if exploration.consistency_unevaluated > 0 {
+        incomplete_reasons.push("consistency_check_unevaluated");
+    }
     if undefined_flags_reads > 0 {
         incomplete_reasons.push("x86_undefined_flags_fixed_zero");
     }
@@ -723,6 +707,7 @@ fn render_json(
         "rom_table_restricted": exploration.rom_table_restricted,
         "rom_address_class_restricted": exploration.rom_address_class_restricted,
         "unimplemented_traps": exploration.unimplemented_traps,
+        "consistency_unevaluated": exploration.consistency_unevaluated,
         "undefined_flags_reads": undefined_flags_reads,
         "concretizations": exploration.concretizations,
         "branches_covered": exploration.coverage.branches.len(),

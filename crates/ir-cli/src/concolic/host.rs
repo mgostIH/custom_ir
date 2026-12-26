@@ -66,6 +66,63 @@ pub(super) struct GuestLayout {
     pub(super) sym_reg_widths: BTreeMap<RegId, Width>,
 }
 
+/// Validate `--sym-ram` and `--mem` overlap rules shared by standalone and guest modes:
+/// no overlapping `--sym-ram` regions, no overlapping `--mem` regions (even inside one
+/// `--sym-ram` initializer), and no partial overlap between `--mem` and `--sym-ram`.
+pub(super) fn validate_memory_inputs(
+    sym_ram: &[SymRamSpec],
+    mem_regions: &[(u64, Vec<u8>)],
+) -> Result<(), String> {
+    let mut sym_spans = Vec::with_capacity(sym_ram.len());
+    for spec in sym_ram {
+        let end = spec
+            .start
+            .checked_add((spec.len - 1) as u64)
+            .ok_or("--sym-ram range overflows address space")?;
+        sym_spans.push((spec.start, end));
+    }
+    sym_spans.sort_unstable_by_key(|&(s, _)| s);
+    for pair in sym_spans.windows(2) {
+        if pair[0].1 >= pair[1].0 {
+            return Err(format!(
+                "overlapping --sym-ram regions {:#x}..={:#x} and {:#x}..={:#x}",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            ));
+        }
+    }
+
+    let mut mem_spans: Vec<(u64, u64)> = mem_regions
+        .iter()
+        .filter(|(_, bytes)| !bytes.is_empty())
+        .map(|(start, bytes)| {
+            let end = start
+                .checked_add((bytes.len() - 1) as u64)
+                .ok_or("--mem range overflows address space")?;
+            Ok((*start, end))
+        })
+        .collect::<Result<_, String>>()?;
+    mem_spans.sort_unstable_by_key(|&(s, _)| s);
+    for pair in mem_spans.windows(2) {
+        if pair[0].1 >= pair[1].0 {
+            return Err(format!(
+                "overlapping --mem regions {:#x}..={:#x} and {:#x}..={:#x}",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            ));
+        }
+    }
+
+    for &(ms, me) in &mem_spans {
+        for &(ss, se) in &sym_spans {
+            if ms <= se && me >= ss && !(ss <= ms && me <= se) {
+                return Err(format!(
+                    "--mem {ms:#x}..={me:#x} partially overlaps --sym-ram {ss:#x}..={se:#x}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl GuestLayout {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
@@ -148,6 +205,8 @@ impl GuestLayout {
             });
         }
 
+        validate_memory_inputs(&sym_ram, &mem_regions)?;
+
         // Validate and install symbolic RAM regions (default zeroed).
         let mut sym_regions: Vec<MemRegion> = Vec::new();
         for spec in &sym_ram {
@@ -163,12 +222,6 @@ impl GuestLayout {
                 bytes: vec![0u8; spec.len],
                 writable: true,
             });
-        }
-        sym_regions.sort_unstable_by_key(|r| r.start);
-        for pair in sym_regions.windows(2) {
-            if pair[0].end_inclusive().is_some_and(|e| e >= pair[1].start) {
-                return Err("overlapping --sym-ram regions".into());
-            }
         }
 
         // Apply --mem regions: initializers when completely inside one --sym-ram,
@@ -347,6 +400,15 @@ pub(super) struct GuestHost {
 }
 
 impl GuestHost {
+    fn resolve_writable_byte(&self, addr: u64) -> Option<(usize, usize)> {
+        for (ri, region) in self.writable.iter().enumerate() {
+            if let Some(off) = region.contains(addr, 1) {
+                return Some((ri, off));
+            }
+        }
+        None
+    }
+
     fn read_mem(&self, addr: u64, access: Access) -> Result<Bits, String> {
         let size = usize::from(access.width.bits() / 8);
         if access.align > 1 && !addr.is_multiple_of(u64::from(access.align)) {
@@ -361,7 +423,19 @@ impl GuestHost {
                 ));
             }
         }
-        Err(format!("unmapped memory read at {addr:#x} ({size} bytes)"))
+        // Support multi-byte reads spanning contiguous adjacent writable regions
+        // (such as adjacent `--sym-ram` and `--mem`), matching `Shadow::ram_access`.
+        let mut buf = Vec::with_capacity(size);
+        for i in 0..size {
+            let byte_addr = addr
+                .checked_add(i as u64)
+                .ok_or_else(|| format!("memory read overflows at {addr:#x}"))?;
+            let (ri, off) = self
+                .resolve_writable_byte(byte_addr)
+                .ok_or_else(|| format!("unmapped memory read at {addr:#x} ({size} bytes)"))?;
+            buf.push(self.writable[ri].bytes[off]);
+        }
+        Ok(read_bits_slice(&buf, access.width, access.endian))
     }
 
     fn write_mem(&mut self, addr: u64, access: Access, value: &Bits) -> Result<(), String> {
@@ -375,7 +449,26 @@ impl GuestHost {
                 return Ok(());
             }
         }
-        Err(format!("unmapped or read-only memory write at {addr:#x} ({size} bytes)"))
+        // Validate every byte maps to writable memory before mutating any byte so
+        // partial writes across contiguous adjacent regions never corrupt state.
+        let mut slots = Vec::with_capacity(size);
+        for i in 0..size {
+            let byte_addr = addr
+                .checked_add(i as u64)
+                .ok_or_else(|| format!("memory write overflows at {addr:#x}"))?;
+            let slot = self
+                .resolve_writable_byte(byte_addr)
+                .ok_or_else(|| {
+                    format!("unmapped or read-only memory write at {addr:#x} ({size} bytes)")
+                })?;
+            slots.push(slot);
+        }
+        let mut tmp = vec![0u8; size];
+        write_bits_slice(&mut tmp, value, access.endian);
+        for ((ri, off), byte) in slots.into_iter().zip(tmp) {
+            self.writable[ri].bytes[off] = byte;
+        }
+        Ok(())
     }
 }
 
@@ -453,6 +546,9 @@ pub(super) struct LiftedProgram {
     pub(super) callees: BTreeMap<Address, Function>,
     pub(super) callee_provenance: BTreeMap<Address, Arc<Provenance>>,
     pub(super) call_returns: BTreeMap<(Option<Address>, Site), Address>,
+    /// Pre-link decoded `(pc, byte_len)` windows across root and callees, preserving
+    /// instructions such as branch delay slots even when linking drops their provenance.
+    pub(super) decoded_windows: Vec<(u64, usize)>,
 }
 
 fn normalize_zero_idioms(unit: &mut arch_common::Lifted) -> Result<(), String> {
@@ -483,18 +579,20 @@ fn lift_one(
     guest: &Guest<'_, '_>,
     entry: Address,
     call_resume_by_pc: &mut BTreeMap<Address, Address>,
+    decoded_windows: &mut Vec<(u64, usize)>,
 ) -> Result<ResolvedFunction, String> {
     // Lift raw machine IR without replay observers (`Op::Observe`), matching `eval`'s SMT path,
     // while canonicalizing per-instruction zeroing idioms (`xor reg, reg`) without a replay
     // contract so `GuestHost::read_reg` can fail closed on genuinely uninitialized registers.
-    // Record each call instruction's exact architectural fallthrough/resume PC before linking
-    // so `call; nop; mov` always resumes at `nop`, never past empty forwarding blocks.
+    // Record each call instruction's exact architectural fallthrough/resume PC and decoded
+    // window bytes before linking so `call; nop; mov` resumes at `nop` and delay-slot windows
+    // dropped during linking are still checked against writable memory.
     let x86 = guest.x86();
     eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
         if at.pc == RETURN_SENTINEL {
             return Ok(None);
         }
-        eval::guard_loader_bytes(
+        let unit = eval::guard_loader_bytes(
             image,
             at,
             || {
@@ -519,7 +617,13 @@ fn lift_one(
                 Ok(unit)
             },
             |bundle, len| Ok(Some(eval::unverified_instruction(bundle, len))),
-        )
+        )?;
+        if let Some(unit) = &unit
+            && unit.len > 0
+        {
+            decoded_windows.push((at.pc, unit.len));
+        }
+        Ok(unit)
     })?
     .ok_or_else(|| format!("no executable body at {:#x}", entry.pc))
 }
@@ -541,7 +645,8 @@ pub(super) fn lift_program(
     inline_depth: usize,
 ) -> Result<LiftedProgram, String> {
     let mut call_resume_by_pc = BTreeMap::new();
-    let root = lift_one(image, guest, entry, &mut call_resume_by_pc)?;
+    let mut decoded_windows = Vec::new();
+    let root = lift_one(image, guest, entry, &mut call_resume_by_pc, &mut decoded_windows)?;
     let mut callees = BTreeMap::new();
     let mut callee_provenance = BTreeMap::new();
     let mut call_returns = BTreeMap::new();
@@ -551,6 +656,7 @@ pub(super) fn lift_program(
             callees,
             callee_provenance,
             call_returns,
+            decoded_windows,
         });
     }
 
@@ -603,7 +709,13 @@ pub(super) fn lift_program(
             if callees.len() >= MAX_CALLEES {
                 return Err(format!("exceeded {MAX_CALLEES} lifted callees"));
             }
-            if let Ok(resolved) = lift_one(image, guest, callee_addr, &mut call_resume_by_pc) {
+            if let Ok(resolved) = lift_one(
+                image,
+                guest,
+                callee_addr,
+                &mut call_resume_by_pc,
+                &mut decoded_windows,
+            ) {
                 callees.insert(callee_addr, resolved.function.as_ref().clone());
                 callee_provenance.insert(callee_addr, Arc::clone(&resolved.provenance));
                 queue.push_back(PendingLift {
@@ -621,6 +733,7 @@ pub(super) fn lift_program(
         callees,
         callee_provenance,
         call_returns,
+        decoded_windows,
     })
 }
 
@@ -698,23 +811,30 @@ impl LiftedProgram {
                 pc
             }
         };
+        let check_span = |pc: u64, len: usize| -> Result<(), String> {
+            if len == 0 {
+                return Ok(());
+            }
+            let start = norm(pc);
+            let end = start
+                .checked_add((len - 1) as u64)
+                .ok_or("lifted instruction span overflows address space")?;
+            for &(ws, we) in &writable {
+                if start <= we && end >= ws {
+                    return Err(format!(
+                        "writable memory {ws:#x}..={we:#x} overlaps executable code at {start:#x}..={end:#x}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+        for &(pc, len) in &self.decoded_windows {
+            check_span(pc, len)?;
+        }
         let check_prov = |prov: &Provenance| -> Result<(), String> {
             for bundle in prov.values() {
                 for src in bundle.iter() {
-                    if src.bytes.is_empty() {
-                        continue;
-                    }
-                    let start = norm(src.address.pc);
-                    let end = start
-                        .checked_add((src.bytes.len() - 1) as u64)
-                        .ok_or("lifted instruction span overflows address space")?;
-                    for &(ws, we) in &writable {
-                        if start <= we && end >= ws {
-                            return Err(format!(
-                                "writable memory {ws:#x}..={we:#x} overlaps executable code at {start:#x}..={end:#x}"
-                            ));
-                        }
-                    }
+                    check_span(src.address.pc, src.bytes.len())?;
                 }
             }
             Ok(())
@@ -870,5 +990,74 @@ mod tests {
             .check_writable_code_overlap(&layout)
             .expect_err("expected writable code overlap rejection");
         assert!(err.contains("overlaps executable code"), "unexpected error: {err}");
+
+        // Pre-link decoded window (with empty surviving provenance) must still fail closed.
+        let mut prov_empty = program;
+        prov_empty.root = ResolvedFunction {
+            function: prov_empty.root.function,
+            provenance: Arc::new(Provenance::new()),
+        };
+        prov_empty.callee_provenance.clear();
+        prov_empty.decoded_windows = vec![(0x500000, 8)];
+        let window_layout = GuestLayout {
+            writable_base: vec![MemRegion {
+                start: 0x500004,
+                bytes: vec![0; 4],
+                writable: true,
+            }],
+            ..layout
+        };
+        let err = prov_empty
+            .check_writable_code_overlap(&window_layout)
+            .expect_err("expected pre-link decoded window overlap rejection");
+        assert!(err.contains("0x500004"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn guest_host_spans_adjacent_writable_regions_and_rejects_nested_mem_overlap() {
+        let err = validate_memory_inputs(
+            &[SymRamSpec { start: 0x100, len: 2 }],
+            &[(0x100, vec![1, 2]), (0x101, vec![3])],
+        )
+        .expect_err("expected overlapping --mem inside --sym-ram rejection");
+        assert!(err.contains("overlapping --mem"), "unexpected error: {err}");
+
+        let mut host = GuestHost {
+            regs: BTreeMap::new(),
+            immutable: Arc::new(Vec::new()),
+            writable: vec![
+                MemRegion {
+                    start: 0x2000,
+                    bytes: vec![0x42],
+                    writable: true,
+                },
+                MemRegion {
+                    start: 0x2001,
+                    bytes: vec![0xab],
+                    writable: true,
+                },
+            ],
+            sign_extended_pointers: false,
+            record_traps: false,
+            x86_undefined_flags: false,
+            undefined_flags_reads: Arc::new(AtomicU64::new(0)),
+        };
+        let access = Access {
+            width: Width::B16,
+            endian: Endian::Little,
+            align: 1,
+        };
+        let got = host.read_mem(0x2000, access).expect("spanning read");
+        assert_eq!(got, Bits::from_u64(Width::B16, 0xab42));
+        host.write_mem(0x2000, access, &Bits::from_u64(Width::B16, 0xcdef))
+            .expect("spanning write");
+        assert_eq!(host.writable[0].bytes, vec![0xef]);
+        assert_eq!(host.writable[1].bytes, vec![0xcd]);
+        // Partial unmapped spanning write must fail without mutating byte 0x2001.
+        assert!(
+            host.write_mem(0x2001, access, &Bits::from_u64(Width::B16, 0x1234))
+                .is_err()
+        );
+        assert_eq!(host.writable[1].bytes, vec![0xcd]);
     }
 }

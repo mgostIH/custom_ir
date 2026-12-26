@@ -1838,3 +1838,90 @@ fn adjacent_symbolic_and_fixed_ram_supports_multibyte_load() -> Result<(), Strin
     assert!(!win.inputs.memory.contains_key(&0x101));
     Ok(())
 }
+
+#[test]
+fn guided_indirect_enumeration_stops_on_first_queue_rejection() -> Result<(), String> {
+    use ir_sat::concolic::TargetGoal;
+    let f = parse(
+        "fn @wide_indirect(%x: bv8) -> () {
+        entry:
+            %m: bv8 = and %x, 127:bv8
+            %pc: bv64 = zext[bv64] %m
+            indirect_jump 0:bv32, %pc
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            ..Config::default()
+        },
+    )?
+    .with_target(TargetGoal::Trap);
+    let seed = Inputs {
+        params: vec![u8_bits(0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 2,
+            indirect_targets: 100,
+        },
+        ram,
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(!explored.indirect_complete);
+    assert!(explored.run_limit_reached);
+    // Queue cap for runs=2 is 64; enumeration must stop on target 65 instead of scanning all 128.
+    assert!(
+        explored.solver_stats.queries <= 66,
+        "expected guided indirect loop to stop on first rejection, got {} queries",
+        explored.solver_stats.queries
+    );
+    Ok(())
+}
+
+#[test]
+fn nontrapping_symbolic_fp_marks_consistency_unevaluated() -> Result<(), String> {
+    let f = parse(
+        "fn @fp_ok(%rm: bv3) -> bv32 {
+        entry:
+            %y: bv32, %flags: bv5 = ffma[f32, daz=off, ftz=off, nan=first, tininess=after, trap_subnormal=off] 0x3f800000:bv32, 0x3f800000:bv32, 0x40000000:bv32, %rm
+            %ok: bv1 = eq %y, 0x40400000:bv32
+            br_if %ok, hit, miss
+        hit:
+            ret %y
+        miss:
+            ret 0:bv32
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            record_traps: true,
+            ..Config::default()
+        },
+    )?;
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B3, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 2,
+            indirect_targets: 0,
+        },
+        |inputs| Ok(RegHost::from_inputs(inputs)),
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(
+        explored.consistency_unevaluated > 0,
+        "expected Kind::Fp root to mark consistency_unevaluated > 0"
+    );
+    Ok(())
+}

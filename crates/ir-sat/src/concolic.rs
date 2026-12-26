@@ -325,6 +325,7 @@ pub struct Run {
     rom_table_restricted: u64,
     rom_address_class_restricted: u64,
     unimplemented_traps: u64,
+    consistency_unevaluated: u64,
 }
 
 impl Run {
@@ -417,6 +418,8 @@ pub struct Exploration {
     pub rom_address_class_restricted: u64,
     /// Executions hitting `TrapReason::Unimplemented` (analysis gap, never a guest trap hit).
     pub unimplemented_traps: u64,
+    /// Consistency-check roots (e.g. `Kind::Fp`, arrays, UF) that could not be concretely folded.
+    pub consistency_unevaluated: u64,
     /// Aggregate solver statistics across all analyzed runs.
     pub solver_stats: SolverStats,
 }
@@ -878,6 +881,7 @@ impl<'a> Concolic<'a> {
             rom_table_restricted: 0,
             rom_address_class_restricted: 0,
             unimplemented_traps: 0,
+            consistency_unevaluated: 0,
             solver_stats: SolverStats::default(),
         };
         let distances = self.target.as_ref().map(|goal| {
@@ -1099,6 +1103,9 @@ impl Exploration {
         self.unimplemented_traps = self
             .unimplemented_traps
             .saturating_add(run.unimplemented_traps);
+        self.consistency_unevaluated = self
+            .consistency_unevaluated
+            .saturating_add(run.consistency_unevaluated);
         if run.execution().target_reached && !self.target_reached {
             self.target_reached = true;
             self.winning_run = Some(self.runs.len());

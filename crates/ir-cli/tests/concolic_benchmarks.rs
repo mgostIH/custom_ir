@@ -208,6 +208,8 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
         ("mem u64::MAX len 2", vec!["--mem", "0xffffffffffffffff=aabb"], "overflows address space"),
         ("p+0 rejected", vec!["--reg", "p+0=1"], "invalid standalone register ID"),
         ("overlapping --mem rejected", vec!["--mem", "0x100=0102", "--mem", "0x101=03"], "overlapping --mem regions"),
+        ("overlapping --sym-ram rejected", vec!["--sym-ram", "0x100:2", "--sym-ram", "0x101:2"], "overlapping --sym-ram regions"),
+        ("overlapping --mem inside --sym-ram rejected", vec!["--sym-ram", "0x100:2", "--mem", "0x100=0102", "--mem", "0x101=03"], "overlapping --mem regions"),
     ] {
         let mut args = vec!["concolic", "--ir", ir_s];
         args.extend(extra);
