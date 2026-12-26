@@ -292,21 +292,8 @@ pub(super) fn prepare<'i>(
                 } else {
                     ir_image::elf::analysis_lifter(r.mxcsr)
                 };
-                let restricted = project.filter(|p| !p.manifest.code.is_empty());
                 discover_body(r, audit, |root, at| {
-                    if restricted.is_some_and(|p| !p.admits_code(at, 1)) {
-                        return Ok(None);
-                    }
-                    let unit = ir_image::guard_instruction(
-                        |len| image.overlaps_unverified_bytes(at.pc, len),
-                        || match image.bytes() {
-                            ImageBytes::Elf(elf) => receipts::elf_decode(elf, root, at, &lifter),
-                            ImageBytes::Pe(pe) => pe.decode_scoped(root, at, &lifter),
-                            ImageBytes::N64(_) | ImageBytes::Gba { .. } => unreachable!("x86 image"),
-                        },
-                        |_| Err("instruction overlaps unverified loader bytes".into()),
-                    )?;
-                    Ok(unit.filter(|u| restricted.is_none_or(|p| p.admits_code(at, u.len as u64))))
+                    decode_x86_with_lifter(image, project, &lifter, root, at)
                 })?
             }
         };
@@ -391,6 +378,29 @@ pub(super) fn prepare<'i>(
         canonical_inputs: matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
             && !r.include_exceptions && r.receipts.is_none(),
     })
+}
+
+pub(super) fn decode_x86_with_lifter(
+    image: &AdmittedImage,
+    project: Option<&Project>,
+    lifter: &dyn Lifter,
+    root: Address,
+    at: Address,
+) -> Result<Option<arch_common::Lifted>, String> {
+    let restricted = project.filter(|p| !p.manifest.code.is_empty());
+    if restricted.is_some_and(|p| !p.admits_code(at, 1)) {
+        return Ok(None);
+    }
+    let unit = ir_image::guard_instruction(
+        |len| image.overlaps_unverified_bytes(at.pc, len),
+        || match image.bytes() {
+            ImageBytes::Elf(elf) => receipts::elf_decode(elf, root, at, lifter),
+            ImageBytes::Pe(pe) => pe.decode_scoped(root, at, lifter),
+            ImageBytes::N64(_) | ImageBytes::Gba { .. } => unreachable!("x86 image"),
+        },
+        |_| Err("instruction overlaps unverified loader bytes".into()),
+    )?;
+    Ok(unit.filter(|u| restricted.is_none_or(|p| p.admits_code(at, u.len as u64))))
 }
 
 fn discover_body(

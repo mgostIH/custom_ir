@@ -155,6 +155,7 @@ pub(super) struct BoundImage<'a, 'elf> {
 }
 
 mod cli;
+mod isa;
 mod lift;
 mod premise;
 mod receipts;

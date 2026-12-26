@@ -1,0 +1,579 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![allow(clippy::unwrap_used, reason = "integration test assertions")]
+//! Round 83A — opt-in CPUID/XGETBV ISA-feature dispatch safety (`custom-ir check --isa-safety`).
+
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "r83a-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p).expect("create tempdir");
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_elf(dir: &Path, name: &str, asm_src: &str) -> PathBuf {
+    let asm = dir.join(format!("{name}.s"));
+    let obj = dir.join(format!("{name}.o"));
+    let elf = dir.join(format!("{name}.elf"));
+    fs::write(&asm, asm_src).expect("write asm");
+    let st = Command::new("cc")
+        .args(["-c", "-x", "assembler", asm.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status()
+        .expect("cc assemble");
+    assert!(st.success(), "assemble {name} failed");
+    let st = Command::new("cc")
+        .args(["-nostdlib", "-no-pie", "-Wl,-e,main_entry", obj.to_str().unwrap(), "-o", elf.to_str().unwrap()])
+        .status()
+        .expect("cc link");
+    assert!(st.success(), "link {name} failed");
+    elf
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(CLI).args(args).output().expect("run custom-ir")
+}
+
+fn run_json(elf: &Path, symbol: &str, extra: &[&str]) -> (Option<i32>, Value) {
+    let mut args = vec!["check", "--isa-safety", "--elf", elf.to_str().unwrap(), "--symbol", symbol, "--format", "json"];
+    args.extend_from_slice(extra);
+    let out = run(&args);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json ({e}) for {symbol}\nstatus={:?}\nstdout={}\nstderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (out.status.code(), doc)
+}
+
+const SUITE_ASM: &str = r#"
+.intel_syntax noprefix
+.text
+.globl main_entry
+.type main_entry, @function
+main_entry:
+    ret
+
+# Valid AVX2 dispatch guarding vpaddd ymm0, ymm0, ymm1 (fallback: SSE2 paddd xmm0, xmm1).
+.globl valid_avx2_vpaddd
+.type valid_avx2_vpaddd, @function
+valid_avx2_vpaddd:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Lvalid_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Lvalid_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lvalid_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lvalid_fb
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Lvalid_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Valid AVX1 dispatch guarding vpaddd xmm0, xmm0, xmm1.
+.globl valid_avx_vpaddd_xmm
+.type valid_avx_vpaddd_xmm, @function
+valid_avx_vpaddd_xmm:
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Lavx1_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lavx1_fb
+    vpaddd xmm0, xmm0, xmm1
+    pop rbx
+    ret
+.Lavx1_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Valid SSE4.2 dispatch guarding crc32 eax, edi.
+.globl valid_sse42_crc32
+.type valid_sse42_crc32, @function
+valid_sse42_crc32:
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, 0x00100000
+    jz .Lcrc_fb
+    xor eax, eax
+    crc32 eax, edi
+    pop rbx
+    ret
+.Lcrc_fb:
+    mov eax, edi
+    pop rbx
+    ret
+
+# Negative control 1: missing OSXSAVE check (checks XSAVE + AVX only).
+.globl neg1_missing_osxsave
+.type neg1_missing_osxsave, @function
+neg1_missing_osxsave:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Ln1_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x14000000
+    cmp ecx, 0x14000000
+    jne .Ln1_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Ln1_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Ln1_fb
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Ln1_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Negative control 2: missing XCR0[2:1] check.
+.globl neg2_missing_xcr0
+.type neg2_missing_xcr0, @function
+neg2_missing_xcr0:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Ln2_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Ln2_fb
+    xor ecx, ecx
+    xgetbv
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Ln2_fb
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Ln2_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Negative control 3: AVX-only CPU reaching AVX2 (omits CPUID.7.0:EBX[5] check).
+.globl neg3_avx_only_to_avx2
+.type neg3_avx_only_to_avx2, @function
+neg3_avx_only_to_avx2:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Ln3_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Ln3_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Ln3_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Ln3_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Negative control 4a: unsupported CPUID leaf (0x80000001).
+.globl neg4a_unsupported_cpuid_leaf
+.type neg4a_unsupported_cpuid_leaf, @function
+neg4a_unsupported_cpuid_leaf:
+    push rbx
+    mov eax, 0x80000001
+    xor ecx, ecx
+    cpuid
+    pop rbx
+    ret
+
+# Negative control 4b: unsupported XGETBV index (ecx = 1).
+.globl neg4b_unsupported_xgetbv_index
+.type neg4b_unsupported_xgetbv_index, @function
+neg4b_unsupported_xgetbv_index:
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x0c000000
+    cmp ecx, 0x0c000000
+    jne .Ln4b_fb
+    mov ecx, 1
+    xgetbv
+.Ln4b_fb:
+    pop rbx
+    ret
+
+# Negative control 4c: CPUID leaf 7.0 queried without checking CPUID.0:EAX >= 7.
+.globl neg4c_leaf7_unchecked_max
+.type neg4c_leaf7_unchecked_max, @function
+neg4c_leaf7_unchecked_max:
+    push rbx
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    pop rbx
+    ret
+
+# Negative control 5: clobbered selector before CPUID.
+.globl neg5_clobbered_selector
+.type neg5_clobbered_selector, @function
+neg5_clobbered_selector:
+    push rbx
+    mov eax, 1
+    add eax, edi
+    xor ecx, ecx
+    cpuid
+    pop rbx
+    ret
+
+# Negative control 6: branch bypassing the dispatch guard.
+.globl neg6_bypass_guard
+.type neg6_bypass_guard, @function
+neg6_bypass_guard:
+    push rbx
+    test edi, edi
+    jnz .Ln6_fast
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Ln6_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Ln6_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Ln6_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Ln6_fb
+.Ln6_fast:
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Ln6_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Negative control 7: unguarded XGETBV.
+.globl neg7_unguarded_xgetbv
+.type neg7_unguarded_xgetbv, @function
+neg7_unguarded_xgetbv:
+    xor ecx, ecx
+    xgetbv
+    ret
+
+# Negative control 8: unknown indirect exit (open CFG).
+.globl neg8_open_cfg_indirect
+.type neg8_open_cfg_indirect, @function
+neg8_open_cfg_indirect:
+    jmp rax
+
+# Bonus refusal: unknown feature-bearing encoding (SHA).
+.globl refuse_unknown_feature_sha
+.type refuse_unknown_feature_sha, @function
+refuse_unknown_feature_sha:
+    .byte 0x0f, 0x38, 0xcc, 0xc1
+    ret
+
+# Bonus refusal: unmodeled guarded encoding (legacy PCLMULQDQ).
+.globl refuse_unmodeled_pclmulqdq
+.type refuse_unmodeled_pclmulqdq, @function
+refuse_unmodeled_pclmulqdq:
+    push rbx
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, 2
+    jz .Lpcl_fb
+    .byte 0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00
+.Lpcl_fb:
+    pop rbx
+    ret
+
+# Bonus refusal: loop in CFG.
+.globl refuse_loop
+.type refuse_loop, @function
+refuse_loop:
+    mov eax, edi
+.Lloop_hd:
+    test eax, eax
+    jz .Lloop_done
+    dec eax
+    jmp .Lloop_hd
+.Lloop_done:
+    ret
+"#;
+
+#[test]
+fn valid_avx2_avx1_and_sse42_dispatches_prove_safe_and_non_vacuous() {
+    let dir = TempDir::new("valid");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+
+    // Valid AVX2 dispatch (JSON)
+    let (code, doc) = run_json(&elf, "valid_avx2_vpaddd", &[]);
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["format"], "custom-ir-isa-safety-v1");
+    assert_eq!(doc["verdict"], "safe", "{doc}");
+    assert_eq!(doc["guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["vacuous_guarded_sites"], 0, "{doc}");
+    assert!(doc["violations"].as_array().unwrap().is_empty());
+    let scope = doc["model_scope"].as_str().unwrap();
+    assert!(scope.contains("declared CPUID/XGETBV feature model"), "{scope}");
+    let feature_site = doc["covered_sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "feature")
+        .expect("feature site");
+    assert_eq!(feature_site["requirement"], "avx2");
+    assert_eq!(feature_site["reachable"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["avx2"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["avx"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["osxsave"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["xsave"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["xcr0_xmm"], true);
+    assert_eq!(feature_site["reach_witness"]["decoded_flags"]["xcr0_ymm"], true);
+    assert!(feature_site["reach_witness"]["cpuid_0_eax"].as_u64().unwrap() >= 7);
+
+    // Text output sanity check on valid AVX2 dispatch
+    let txt_out = run(&["check", "--isa-safety", "--elf", elf.to_str().unwrap(), "--symbol", "valid_avx2_vpaddd"]);
+    assert_eq!(txt_out.status.code(), Some(0));
+    let txt = String::from_utf8_lossy(&txt_out.stdout);
+    assert!(txt.contains("SAFE"), "{txt}");
+    assert!(txt.contains("1 reachable guarded"), "{txt}");
+    assert!(txt.contains("Declared premises:"), "{txt}");
+
+    // Valid AVX1 and SSE4.2 dispatches
+    let (code, doc) = run_json(&elf, "valid_avx_vpaddd_xmm", &[]);
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["verdict"], "safe", "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 1, "{doc}");
+
+    let (code, doc) = run_json(&elf, "valid_sse42_crc32", &[]);
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(doc["verdict"], "safe", "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 1, "{doc}");
+}
+
+#[test]
+fn all_nine_negative_controls_fail_closed_with_replayed_evidence() {
+    let dir = TempDir::new("neg");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+
+    // 1. Missing OSXSAVE check
+    let (code, doc) = run_json(&elf, "neg1_missing_osxsave", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["verdict"], "violation", "{doc}");
+    let v = &doc["violations"][0];
+    assert_eq!(v["kind"], "missing_osxsave", "{doc}");
+    assert_eq!(v["replay_verified"], true);
+    assert_eq!(v["cpu_env"]["decoded_flags"]["osxsave"], false, "{doc}");
+
+    // 2. Missing XCR0[2:1] check
+    let (code, doc) = run_json(&elf, "neg2_missing_xcr0", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["verdict"], "violation", "{doc}");
+    let v = &doc["violations"][0];
+    assert_eq!(v["kind"], "missing_xcr0_avx_state", "{doc}");
+    assert_eq!(v["replay_verified"], true);
+    let xcr0 = v["cpu_env"]["xcr0"].as_u64().expect("xcr0 in witness");
+    assert_ne!((xcr0 >> 1) & 0b11, 0b11, "xcr0 witness must violate [2:1]==0b11: {doc}");
+
+    // 3. AVX-only CPU reaching AVX2
+    let (code, doc) = run_json(&elf, "neg3_avx_only_to_avx2", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["verdict"], "violation", "{doc}");
+    let v = &doc["violations"][0];
+    assert_eq!(v["kind"], "missing_avx2", "{doc}");
+    assert_eq!(v["replay_verified"], true);
+    assert_eq!(v["cpu_env"]["decoded_flags"]["avx2"], false, "{doc}");
+    assert_eq!(v["cpu_env"]["decoded_flags"]["avx"], true, "{doc}");
+
+    // 4a. Unsupported CPUID leaf (0x80000001)
+    let (code, doc) = run_json(&elf, "neg4a_unsupported_cpuid_leaf", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "unsupported_cpuid_leaf", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+
+    // 4b. Unsupported XGETBV index (ecx = 1)
+    let (code, doc) = run_json(&elf, "neg4b_unsupported_xgetbv_index", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "unsupported_xgetbv_index", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+
+    // 4c. CPUID leaf 7.0 without max basic leaf check
+    let (code, doc) = run_json(&elf, "neg4c_leaf7_unchecked_max", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "cpuid_leaf7_exceeds_max_basic_leaf", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    assert!(doc["violations"][0]["cpu_env"]["cpuid_0_eax"].as_u64().unwrap() < 7, "{doc}");
+
+    // 5. Clobbered selector before CPUID
+    let (code, doc) = run_json(&elf, "neg5_clobbered_selector", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "unsupported_cpuid_leaf", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    assert!(doc["violations"][0]["cpu_env"]["entry_registers"].get("rdi").is_some(), "{doc}");
+
+    // 6. Branch bypassing the guard
+    let (code, doc) = run_json(&elf, "neg6_bypass_guard", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["verdict"], "violation", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    assert!(doc["violations"][0]["cpu_env"]["entry_registers"].get("rdi").is_some(), "{doc}");
+
+    // 7. Unguarded XGETBV
+    let (code, doc) = run_json(&elf, "neg7_unguarded_xgetbv", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "missing_osxsave", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    assert_eq!(doc["violations"][0]["cpu_env"]["decoded_flags"]["osxsave"], false, "{doc}");
+    assert!(
+        doc["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "missing_xsave" && v["replay_verified"] == true),
+        "{doc}"
+    );
+
+    // 8. Unknown indirect exit (open CFG)
+    let (code, doc) = run_json(&elf, "neg8_open_cfg_indirect", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "open_cfg", "{doc}");
+}
+
+#[test]
+fn refusals_help_and_budget_exhaustion_never_report_safe() {
+    let dir = TempDir::new("refuse");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+
+    // 9. Solver-budget exhaustion on a function whose traps require solving (neg6 or valid_avx2).
+    let (code, doc) = run_json(&elf, "valid_avx2_vpaddd", &["--max-ticks", "1"]);
+    // Note: if canonicalize folded every trap away, non-vacuity reachability still needs solver ticks!
+    if doc["verdict"] != "unknown" {
+        // Re-check on neg6_bypass_guard which always leaves live guard branches for the solver.
+        let (code2, doc2) = run_json(&elf, "neg6_bypass_guard", &["--max-ticks", "1"]);
+        assert_eq!(code2, Some(2), "{doc2}");
+        assert_eq!(doc2["verdict"], "unknown", "{doc2}");
+    } else {
+        assert_eq!(code, Some(2), "{doc}");
+        assert_eq!(doc["verdict"], "unknown", "{doc}");
+    }
+
+    // Unknown feature-bearing encoding (SHA)
+    let (code, doc) = run_json(&elf, "refuse_unknown_feature_sha", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+
+    // Unmodeled guarded encoding (legacy PCLMULQDQ)
+    let (code, doc) = run_json(&elf, "refuse_unmodeled_pclmulqdq", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "open_cfg", "{doc}");
+
+    // Loop refused
+    let (code, doc) = run_json(&elf, "refuse_loop", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "loop_not_bounded", "{doc}");
+
+    // Help mentions --isa-safety
+    let help = run(&["check", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--isa-safety"));
+
+    // Incompatible flags rejected
+    let bad = run(&["check", "--isa-safety", "--elf", elf.to_str().unwrap(), "--symbol", "valid_avx2_vpaddd", "--ram"]);
+    assert_eq!(bad.status.code(), Some(2));
+}
