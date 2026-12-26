@@ -13,6 +13,7 @@ use std::{
 type Edit = (u64, u64, bool);
 type Scope = (Pc, u64, u64);
 type Hits<'a> = BTreeMap<Pc, BTreeSet<Witness<'a>>>;
+type DispatchLoads = BTreeMap<u64, BTreeSet<(Pc, Option<Pc>)>>;
 const STRIDED_WORK: usize = 1 << 20;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -76,7 +77,7 @@ pub struct PatchImpact<'a> {
     conservative_widening: Vec<Widening<'a>>,
     unaffected_components: Vec<Vec<Function<'a>>>,
     completeness: &'static str,
-    recommended_commands: Vec<&'static str>,
+    recommended_commands: Vec<String>,
 }
 
 #[derive(Default)]
@@ -103,13 +104,16 @@ impl<'a> Seeds<'a> {
         let machine = row.machine();
         let effects = &machine.effects;
         let joined = row.joined();
-        let opaque_read = joined.transitive_globals.reads.last() == Some(&GlobalSpan::UnknownGlobal)
+        // Export truncation need not set a machine effect or have a local site.
+        let unknown_read = effects.unknown_read || !local.unknown_causes.read.is_empty()
+            || !local.unknown_sites.read.is_empty() || local.unknown_sites.read_truncated
+            || joined.transitive_globals.reads.last() == Some(&GlobalSpan::UnknownGlobal)
             || joined.direct_globals.reads.last() == Some(&GlobalSpan::UnknownGlobal);
         let cell = local.accesses.iter().any(|a| a.cell) || local.delegated_accesses.iter().any(|d| d.access.cell);
         let open = joined.indirect_sites.iter().flatten().any(|site| site.completeness != Completeness::Exhaustive);
         for (blocked, reason) in [
             (row.globals_opaque(), "globals_opaque"),
-            (effects.unknown_read || opaque_read || !local.unknown_sites.read.is_empty() || local.unknown_sites.read_truncated, "unknown_read"),
+            (unknown_read, "unknown_read"),
             (cell, "access.cell"),
             (local.data_refs_truncated, "data_refs_truncated"),
             (local.call_args_truncated, "call_args_truncated"),
@@ -164,6 +168,20 @@ impl<'a> Seeds<'a> {
 
     fn data(&mut self, index: &'a Index, edits: &[Edit], work: &mut usize) {
         let join = index.join_references(true);
+        // Located transfers can be published without a retained method slot.
+        // Include unsourced sites, but not object-relative writer offsets.
+        let mut loads = DispatchLoads::new();
+        for row in &index.functions {
+            for edge in &row.joined().calls {
+                if let Some(loc) = edge.location { loads.entry(loc).or_default().insert((row.entry, Some(edge.source))); }
+            }
+            for site in row.joined().indirect_sites.iter().flatten() {
+                let writers = site.evidence.writers.iter().filter(|_| !site.writer_uses_shape_offset()).map(|w| w.base);
+                for loc in site.location.into_iter().chain(writers) {
+                    loads.entry(loc).or_default().insert((row.entry, site.evidence.load_source.or(site.source)));
+                }
+            }
+        }
         let mut incomplete = false;
         // Code is also addressable as data. Never make these two joins
         // mutually exclusive, including on an initial-only mapping.
@@ -186,19 +204,44 @@ impl<'a> Seeds<'a> {
                 for point in join.material_overlaps(object.base, object.end()) {
                     self.reference(addr, point, Some(object), None);
                 }
+                for (&loc, readers) in loads.range(object.base..).take_while(|&(&at, _)| u128::from(at) < object.end()) {
+                    self.dispatch_readers(addr, loc, Some(object), readers);
+                }
             }
         }
-        self.table_words(index, &join, edits);
+        self.table_words(index, &join, &loads, edits);
     }
 
-    fn table_words(&mut self, index: &'a Index, join: &LiteralJoinIndex, edits: &[Edit]) {
+    fn dispatch_readers(&mut self, addr: u64, loc: u64, object: Option<&'a ObjectName>, readers: &BTreeSet<(Pc, Option<Pc>)>) {
+        self.unbounded("patched_dispatch_word", addr);
+        for &(pc, source_pc) in readers {
+            self.readers.entry(pc).or_default().insert(Witness {
+                edit_addr: addr, ref_kind: "dispatch_load", address: loc, source_pc, object,
+            });
+        }
+    }
+
+    fn table_words(&mut self, index: &'a Index, join: &LiteralJoinIndex, loads: &DispatchLoads, edits: &[Edit]) {
         let Some(step) = Index::slot_word_bytes(&index.header) else { return };
         let mut touched = BTreeMap::new();
         for &(addr, end, _) in edits {
-            for (&word, slots) in join.table_words.range(addr.saturating_sub(step - 1)..end) {
+            let words = addr.saturating_sub(step - 1)..end;
+            for (&loc, readers) in loads.range(words.clone()) {
+                self.dispatch_readers(addr, loc, None, readers);
+            }
+            for (&word, slots) in join.table_words.range(words) {
+                // Even a one-byte edit can retarget a transfer or break a
+                // receiver prefix. The base inventory certifies neither the
+                // replacement word nor the post-edit set of consumers.
+                self.unbounded("patched_dispatch_word", addr);
                 for &(base, slot, target) in slots {
                     let witness = Witness { edit_addr: addr, ref_kind: "table_word", address: word, source_pc: None, object: None };
                     touched.entry((base, slot)).or_insert_with(Vec::new).push(witness);
+                    for loc in [base, word] {
+                        for &(pc, source_pc) in loads.get(&loc).into_iter().flatten() {
+                            self.readers.entry(pc).or_default().insert(Witness { source_pc, ..witness });
+                        }
+                    }
                     // The target's slot membership is evidence, not proof
                     // that the target itself ever read the dispatch table.
                     if join.function_entries.contains(&target) { self.tables.entry(target).or_default().insert(witness); }
@@ -209,29 +252,9 @@ impl<'a> Seeds<'a> {
             }
         }
         if touched.is_empty() { return; }
-        let mut by_location = BTreeMap::<u64, Vec<Witness<'a>>>::new();
-        for (&(base, _), witnesses) in &touched {
-            for &w in witnesses {
-                by_location.entry(base).or_default().push(w);
-                if w.address != base { by_location.entry(w.address).or_default().push(w); }
-            }
-        }
         for row in &index.functions {
             for (base, slot, _) in row.slot_claims(&index.header) {
                 if let Some(hits) = touched.get(&(base, slot)) { self.tables.entry(row.entry).or_default().extend(hits); }
-            }
-            let mut reader = |loc: u64, source_pc: Option<Pc>| {
-                if let Some(hits) = by_location.get(&loc) {
-                    self.readers.entry(row.entry).or_default().extend(hits.iter().map(|&w| Witness { source_pc, ..w }));
-                }
-            };
-            for edge in &row.joined().calls {
-                if let Some(loc) = edge.location { reader(loc, Some(edge.source)); }
-            }
-            for site in row.joined().indirect_sites.iter().flatten() {
-                for loc in site.location.into_iter().chain(site.evidence.writers.iter().map(|w| w.base)) {
-                    reader(loc, site.evidence.load_source.or(site.source));
-                }
             }
         }
     }
@@ -317,22 +340,6 @@ impl Index {
             targets.dedup();
             for &j in targets.iter() { reverse[j].push(i); }
         }
-        // A replay record is indivisible, even when some of its machine
-        // edges were not published. A ring preserves that constraint while
-        // allowing new edges to merge old SCCs. Without records this is the
-        // same iterative SCC computation used by whole::worklist::Graph.
-        let mut table = self.reuse.as_ref();
-        while let Some(reuse) = table {
-            for record in &reuse.components {
-                let mut members = record.entries().filter_map(|pc| rows.get(&pc).copied());
-                if let Some(first) = members.next() {
-                    let mut prev = first;
-                    for next in members { edges[prev].push(next); prev = next; }
-                    if prev != first { edges[prev].push(first); }
-                }
-            }
-            table = reuse.leaf.as_deref();
-        }
         let mut affected = vec![false; n];
         for pc in seeds.direct.keys().chain(seeds.readers.keys()).chain(seeds.tables.keys()) {
             affected[rows[pc]] = true;
@@ -354,18 +361,39 @@ impl Index {
                 }
             }
         }
-        // Keep the observed witness paths above separate from uncertainty.
-        // A caller of an opaque row needs reanalysis but is not necessarily
-        // a caller of the changed code or of an observed data reader.
+        // Only now add the replay constraints. An archived SCC can contain
+        // unpublished machine edges, not caller witnesses. Seed each ring
+        // where it crosses the witnessed frontier; the same worklist then
+        // closes over sibling callers, proof users and local uncertainty.
+        // Newly probed calls already participate in both real directions.
+        let mut parents = reverse;
+        let mut link = |i: usize, j: usize| {
+            edges[i].push(j);
+            parents[j].push(i);
+            if affected[j] && !affected[i] { affected[i] = true; pending.push(i); }
+        };
+        let mut table = self.reuse.as_ref();
+        while let Some(reuse) = table {
+            for record in &reuse.components {
+                let mut members = record.entries().filter_map(|pc| rows.get(&pc).copied());
+                if let Some(first) = members.next() {
+                    let mut prev = first;
+                    for next in members { link(prev, next); prev = next; }
+                    if prev != first { link(prev, first); }
+                }
+            }
+            table = reuse.leaf.as_deref();
+        }
         if seeds.widening.values().any(|w| w.all_components) {
             affected.fill(true);
+            pending.clear();
         } else {
             for f in seeds.widening.values().flat_map(|w| &w.functions) {
                 let i = rows[&f.entry];
                 if !affected[i] { affected[i] = true; pending.push(i); }
             }
             while let Some(i) = pending.pop() {
-                for &j in reverse[i].iter().chain(&evidence[i]) {
+                for &j in parents[i].iter().chain(&evidence[i]) {
                     if !affected[j] { affected[j] = true; pending.push(j); }
                 }
             }
@@ -390,13 +418,20 @@ impl Index {
         unaffected_components.sort_unstable();
         let function = |pc: Pc| identity(&self.functions[rows[&pc]]);
         let mut recommended_commands = Vec::new();
-        if !edits.is_empty() {
-            recommended_commands.push("custom-ir compare --base-vs-patch --patch FILE IMAGE --entry ADDR");
-            recommended_commands.push(if self.reuse.is_some() {
-                "custom-ir inspect PATCHED_IMAGE --index-all --reuse-index BASE_INDEX --index-out NEW_INDEX"
-            } else {
-                "custom-ir inspect PATCHED_IMAGE --index-all --index-reusable --index-out NEW_INDEX"
-            });
+        let contract = &self.header.semantic_contract;
+        if !edits.is_empty() && let Some(target) = arch_common::MachineTarget::from_identity(&contract.isa, &contract.abi) {
+            use arch_common::AbiId;
+            let (flag, compare) = match target.abi_id() {
+                AbiId::SysV => ("--elf", Some("--elf IMAGE")),
+                AbiId::Win64 => ("--pe", Some("--pe IMAGE")),
+                AbiId::Aapcs => ("--rom", Some("--gba-elf SYMBOLS --gba-rom IMAGE")),
+                AbiId::O32 => ("--n64", None),
+            };
+            if let Some(image) = compare {
+                recommended_commands.push(format!("custom-ir compare --base-vs-patch --patch FILE {image} --entry ADDR"));
+            }
+            let reuse = if self.reuse.is_some() { "--reuse-index BASE_INDEX" } else { "--index-reusable" };
+            recommended_commands.push(format!("custom-ir inspect {flag} PATCHED_IMAGE --index-all {reuse} --index-out NEW_INDEX"));
         }
         Ok(PatchImpact {
             scope: if observed { "base_index_plus_patched_calls" } else { "base_index" },
@@ -538,6 +573,34 @@ mod tests {
         let w = hit.witnesses.first().expect("dispatch word witness");
         assert_eq!((w.ref_kind, w.address, w.source_pc), ("table_word", 1016, Some(Pc(0,12))));
         assert_eq!(report.evidence_dependents[0].function.entry, Pc(0,20));
+        assert_eq!(report.conservative_widening[0].reason, "patched_dispatch_word");
+        assert_eq!(report.conservative_widening[0].edit_addrs, BTreeSet::from([1023]));
+        assert!(report.unaffected_components.is_empty());
+        assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn located_dispatch_without_a_retained_slot_still_invalidates_the_old_target_set() -> Result<(), String> {
+        let mut reader = row(10);
+        reader.edit_joined().indirect_sites = Some(vec![IndirectRecord {
+            kind: SiteKind::ComputedCall, origin: SiteOrigin::Table, block: Some(0), source: None, location: Some(1000),
+            completeness: Completeness::Exhaustive, reason: None, targets: vec![Pc(0,20)], evidence: Default::default(),
+        }]);
+        let mut index = Index { functions: vec![reader, row(20), row(30)], ..Default::default() };
+        let (isa, abi) = arch_common::MachineTarget::X86_SYSV.identity();
+        index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
+        let check = |index: &Index, addr| -> Result<(), String> {
+            let report = index.patch_impact(&[(addr, addr + 1, false)], &[])?;
+            assert_eq!(report.conservative_widening[0].reason, "patched_dispatch_word");
+            assert!(report.unaffected_components.is_empty());
+            assert_eq!(report.data_reader_functions[0].function.entry, Pc(0, 10));
+            Ok(())
+        };
+        check(&index, 1007)?;
+        assert!(index.patch_impact(&[(1008, 1009, false)], &[])?.reuse_cone_sccs.is_empty());
+        index.objects.push(ObjectName { base: 1000, size: 24, ..Default::default() });
+        check(&index, 1017)?;
         assert!(index.patch_impact(&[(1024, 1025, false)], &[])?.reuse_cone_sccs.is_empty());
         Ok(())
     }

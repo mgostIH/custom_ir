@@ -273,7 +273,7 @@ fn patched_calls(
         |root, at| {
             if root != entry { return Ok(None); }
             if *budget == 0 {
-                blocker = Some("patched_decode_budget_hit");
+                blocker.get_or_insert("patched_decode_budget_hit");
                 return Ok(None);
             }
             *budget -= 1;
@@ -286,11 +286,11 @@ fn patched_calls(
                 if unit.len as u64 > limit - at.address().pc { return Ok(None); }
                 if unit.function.blocks.iter().any(|b| matches!(b.term, Term::TrapExit(TrapReason::Unimplemented))
                     || b.insts.iter().any(|i| matches!(i.op, Op::Trap(TrapReason::Unimplemented)))) {
-                    blocker = Some("patched_unmodeled");
+                    blocker.get_or_insert("patched_unmodeled");
                 }
                 if matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_))
                     || unit.function.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }) && destination(&b.term).is_none()) {
-                    blocker = Some("patched_unresolved_indirect");
+                    blocker.get_or_insert("patched_unresolved_indirect");
                 }
             }
             Ok(unit)

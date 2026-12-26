@@ -131,13 +131,15 @@ fn hex(bytes: &[u8]) -> String {
 impl Fixture {
     fn new(reusable: bool) -> Self { Self::build(reusable, false) }
 
-    fn build(reusable: bool, stack: bool) -> Self {
+    fn build(reusable: bool, stack: bool) -> Self { Self::assemble(reusable, stack, "") }
+
+    fn assemble(reusable: bool, stack: bool, extra: &str) -> Self {
         let dir = TempDir::new();
         let asm = dir.join("impact.s");
         let image = dir.join("base.elf");
         let index = dir.join("base.idx");
         let patch = dir.join("patch.json");
-        fs::write(&asm, format!(".set STACK, {}{ELF}", u8::from(stack))).expect("write assembly");
+        fs::write(&asm, format!(".set STACK, {}{ELF}{extra}", u8::from(stack))).expect("write assembly");
         let build = Command::new("cc").args(["-nostdlib", "-no-pie", "-Wl,-e,_start", "-o"]).arg(&image).arg(asm).output().expect("cc");
         assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
         let bytes = fs::read(&image).expect("read ELF");
@@ -227,12 +229,73 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
         let text = cli_output(&f.args());
         assert!(text.contains("in table (") && text.contains("compare --base-vs-patch") && text.contains("unaffected_components"), "{text}");
         assert_eq!(text.contains("--reuse-index"), reusable);
+        assert!(text.contains("custom-ir inspect --elf PATCHED_IMAGE --index-all"), "{text}");
+        assert!(text.contains("compare --base-vs-patch --patch FILE --elf IMAGE --entry ADDR"), "{text}");
         let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--cache", path_text(&cache)]);
         let revision = mcp.tool_json("patch_apply_inline", json!({"edits": [edit]}));
         let result = mcp.tool("patch_impact", json!({"revision_id": revision["revision_id"]}), false);
         assert_tool_bytes(&result, &json);
         mcp.finish();
     }
+}
+
+#[test]
+fn one_interior_byte_retargets_an_immutable_dispatch_word_and_invalidates_the_old_cone() {
+    let f = Fixture::assemble(true, false, r#"
+.text
+begin install
+    lea dispatch(%rip),%rax
+    mov %rax,(%rdi)
+    finish
+end install
+begin load_method
+    mov dispatch+8(%rip),%rax
+    finish
+end load_method
+.p2align 8
+begin old_method
+    mov $1,%eax
+    finish
+end old_method
+.p2align 8
+begin new_method
+    mov $2,%eax
+    finish
+end new_method
+.section .rodata
+.balign 8
+.type dispatch,@object
+dispatch:
+    .quad leaf,old_method
+.size dispatch,.-dispatch
+"#);
+    let table = f.addrs["dispatch"];
+    let owns_slot = |index: &Index, name: &str| index.functions.iter().find(|r| r.name == name)
+        .expect("method").joined().method_slots.contains(&(table, 1));
+    let base = Index::read(&*fs::read(&f.index).expect("base index")).expect("decode index");
+    assert!(owns_slot(&base, "old_method") && !owns_slot(&base, "new_method"));
+    let addr = table + 8 + 1;
+    let mut word = f.addrs["old_method"].to_le_bytes();
+    let replacement = f.addrs["new_method"].to_le_bytes()[1];
+    let edit = f.change(addr, &[word[1]], &[replacement]);
+    word[1] = replacement;
+    assert_eq!(u64::from_le_bytes(word), f.addrs["new_method"]);
+    let report = f.impact();
+    assert_wide(&report, "patched_dispatch_word");
+    let gap = report["conservative_widening"].as_array().expect("gaps").iter()
+        .find(|g| g["reason"] == "patched_dispatch_word").expect("dispatch gap");
+    assert_eq!(gap["edit_addrs"], json!([addr]));
+    assert_eq!(gap["all_components"], true);
+    assert!(names(&report["data_reader_functions"]).contains("load_method"));
+    assert!(names(&report["evidence_dependents"]).contains("old_method"));
+    assert!(components(&report["reuse_cone_sccs"]).contains("new_method"));
+    assert_eq!(report["unaffected_components"], json!([]));
+    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
+    let revision = mcp.tool_json("patch_apply_inline", json!({"edits": [edit]}));
+    assert_tool_bytes(&mcp.tool("patch_impact", json!({"revision_id": revision["revision_id"]}), false), &f.json(None));
+    mcp.finish();
+    let cold = f.reanalyze();
+    assert!(!owns_slot(&cold, "old_method") && owns_slot(&cold, "new_method"));
 }
 
 #[test]
@@ -320,6 +383,16 @@ fn new_unbounded_transfers_unsupported_windows_unindexed_and_writable_edits_wide
         assert_eq!(report["unaffected_components"], json!([]), "{report}");
         if reason == "non_immutable_edit" { assert!(names(&report["data_reader_functions"]).contains("mutable_reader")); }
     }
+}
+
+#[test]
+fn first_patched_blocker_survives_a_later_unmodeled_instruction() {
+    let f = Fixture::build(false, true);
+    // call *%rax; sha1msg1 %xmm0,%xmm0
+    f.change(f.addrs["replacement_site"], &[0xb9, 27, 0, 0, 0, 0xc3], &[0xff, 0xd0, 0x0f, 0x38, 0xc9, 0xc0]);
+    let report = f.impact();
+    assert_wide(&report, "patched_unresolved_indirect");
+    assert!(!report["conservative_widening"].as_array().expect("gaps").iter().any(|g| g["reason"] == "patched_unmodeled"));
 }
 
 #[test]
