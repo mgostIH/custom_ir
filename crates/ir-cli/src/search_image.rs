@@ -66,6 +66,8 @@ pub(crate) fn with_image_word_probe<R>(
     ir_sdk::inspect::with_image_word_probe(image, f)
 }
 
+/// Append a clearly separated `image_pointer_matches` lane to a single `--xrefs` result
+/// when a matching image is bound. Rendered-JSON reparsing stays in `ir-cli`, not `ir-sdk`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_xref_pointers(
     image: &Image,
@@ -75,10 +77,58 @@ pub(crate) fn append_xref_pointers(
     raw_output: Vec<u8>,
     json: bool,
     limit: usize,
-    out: &mut (impl Write + ?Sized),
+    mut out: &mut (impl Write + ?Sized),
 ) -> Result<(), String> {
-    ir_sdk::inspect::append_xref_pointers(image, join, target_addr, target_pc, raw_output, json, limit, out)
-        .map_err(|e| e.to_string())
+    let (matches, omitted, scan_capped, scope) =
+        ir_sdk::inspect::pointer_matches_for_xref(image, join, target_addr, target_pc, limit);
+    if json {
+        let mut doc: serde_json::Value = serde_json::from_slice(&raw_output)
+            .map_err(|e| format!("failed to parse xrefs JSON for pointer enrichment: {e}"))?;
+        if !matches.is_empty() || omitted != 0 || scan_capped {
+            doc["image_pointer_scope"] = serde_json::json!(scope);
+            doc["image_pointer_matches"] = serde_json::to_value(&matches).map_err(|e| e.to_string())?;
+            if omitted != 0 {
+                doc["omitted_image_pointer_matches"] = serde_json::json!(omitted);
+            }
+            if scan_capped {
+                doc["image_pointer_scan_capped"] = serde_json::json!(true);
+            }
+        }
+        ir_index::display::write_address_json(&mut out, &doc).map_err(|e| e.to_string())?;
+        return writeln!(out).map_err(|e| e.to_string());
+    }
+    out.write_all(&raw_output).map_err(|e| e.to_string())?;
+    if !matches.is_empty() || omitted != 0 || scan_capped {
+        writeln!(out, "Raw image pointer candidates (scope={scope}; NOT added to call graph; not proof of dispatch):")
+            .map_err(|e| e.to_string())?;
+        for p in &matches {
+            write!(out, "  {:#x} (word={:#x}, {}b {}, section={:?}, class={}",
+                p.address, p.encoded_word, p.word_bits,
+                if p.big_endian { "be" } else { "le" }, p.section, p.classification)
+                .map_err(|e| e.to_string())?;
+            if p.initial_only { write!(out, ", initial-only").map_err(|e| e.to_string())?; }
+            if let Some(ctx) = p.candidate_context { write!(out, ", ctx={ctx}").map_err(|e| e.to_string())?; }
+            if let Some(tbl) = p.table_base {
+                write!(out, ", table={tbl:#x}").map_err(|e| e.to_string())?;
+                if let Some(idx) = p.slot_index { write!(out, " slot[{idx}]").map_err(|e| e.to_string())?; }
+            }
+            writeln!(out, ")").map_err(|e| e.to_string())?;
+        }
+        if omitted != 0 || scan_capped {
+            if scan_capped {
+                writeln!(
+                    out,
+                    "  ... plus at least {omitted} raw image pointer candidate(s) (scan capped at {}; use `search-image --pointer {target_addr:#x}`)",
+                    ir_sdk::inspect::MAX_SCAN_MATCHES
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                writeln!(out, "  ... plus {omitted} raw image pointer candidate(s) (use `search-image --pointer {target_addr:#x}`)")
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn search_bound(

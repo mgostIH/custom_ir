@@ -151,7 +151,7 @@ fn patch_impact_rejects_mismatched_effective_image_and_foreign_index() {
     let err = analyze_patch_impact_images(program.image(), unrelated.image(), &patches, &index)
         .err()
         .expect("unrelated effective image");
-    assert!(err.to_string().contains("target or placement"), "{err}");
+    assert!(err.to_string().contains("target, placement, matched-symbol"), "{err}");
 
     // Passing a foreign index (ELF index with PE Revision) must fail.
     let elf_index = build_index(&unrelated, &IndexBuildOptions::default()).expect("elf index");
@@ -197,4 +197,103 @@ fn n64_fr1_is_explicitly_rejected_in_lift_and_index() {
     )
     .expect_err("FR1 index must be rejected explicitly");
     assert!(idx_err.to_string().contains("FR1"), "{idx_err}");
+}
+
+#[test]
+fn build_index_includes_elf_entry_and_leaves_n64_code_ranges_empty() {
+    let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let elf_index = build_index(&elf, &IndexBuildOptions::default()).expect("elf index");
+    let elf_entry = match elf.image().bytes() {
+        ir_image::ImageBytes::Elf(e) => ir_analysis::Pc::from(e.entry),
+        ir_image::ImageBytes::Pe(_)
+        | ir_image::ImageBytes::N64(_)
+        | ir_image::ImageBytes::Gba { .. } => panic!("expected elf"),
+    };
+    assert!(
+        elf_index.functions.iter().any(|r| r.entry == elf_entry),
+        "default ELF roots must include e_entry even when function symbols exist"
+    );
+
+    let n64 = Program::<N64>::from_n64_bytes(ex07::synthesize_z64()).expect("admit n64");
+    let n64_index = build_index(&n64, &IndexBuildOptions::default()).expect("n64 index");
+    assert!(
+        n64_index.header.semantic_contract.code_ranges.is_empty(),
+        "N64 build_index must not mark the whole boot payload as code_ranges"
+    );
+}
+
+#[test]
+fn verify_boot_ranges_enforces_full_boot_memory_policy() {
+    let n64 = Program::<N64>::from_n64_bytes(ex07::synthesize_z64()).expect("admit n64");
+    let info = ir_sdk::index::n64_boot_info(&n64);
+    let ro_start = info.kernel_start + 16;
+    let ro_end = ro_start + 4;
+    let index = build_index(
+        &n64,
+        &IndexBuildOptions {
+            n64_immutable_rodata: vec![(ro_start, ro_end)],
+            ..IndexBuildOptions::default()
+        },
+    )
+    .expect("n64 rodata index");
+
+    // Partial boot_rodata cannot satisfy ImmutablePayload.
+    let mut partial_payload = index.header.clone();
+    partial_payload.semantic_contract.placement = ir_index::ImagePlacement::MappedBoot {
+        entry: info.effective_entry.pc,
+        memory: ir_index::BootMemory::ImmutablePayload,
+    };
+    assert!(ir_sdk::index::verify_boot_ranges(&n64, &partial_payload).is_err());
+
+    // Unsorted / overlapping boot_rodata is rejected.
+    let mut unsorted = index.header.clone();
+    unsorted.semantic_contract.boot_rodata = vec![(ro_start + 2, ro_end + 2), (ro_start, ro_end)];
+    assert!(ir_sdk::index::verify_boot_ranges(&n64, &unsorted).is_err());
+
+    // Empty boot_rodata cannot satisfy ImmutableRanges.
+    let mut empty_ranges = index.header.clone();
+    empty_ranges.semantic_contract.boot_rodata.clear();
+    assert!(ir_sdk::index::verify_boot_ranges(&n64, &empty_ranges).is_err());
+}
+
+#[test]
+fn search_image_report_rejects_mismatched_workspace_session() {
+    let dir = temp_dir("search-mismatch");
+    let idx_path = dir.join("host.index");
+    let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let elf_index = build_index(&elf, &IndexBuildOptions::default()).expect("elf index");
+    let mut bytes = Vec::new();
+    elf_index.write(&mut bytes).expect("serialize elf index");
+    std::fs::write(&idx_path, bytes).expect("write index");
+
+    let pe = Program::<Pe64>::from_pe_bytes(ex02::build_synthetic_pe_dll()).expect("admit pe");
+    let mut session = ir_sdk::index::open_index(&idx_path).expect("open elf index");
+    let err = ir_sdk::inspect::search_image_report(
+        pe.image(),
+        Some(&mut session),
+        SearchRequest {
+            mode: SearchMode::Bytes {
+                hex: "b801".to_owned(),
+            },
+            scope: ScopeChoice::Readonly,
+            referenced_only: false,
+            limit: None,
+            result_offset: 0,
+        },
+        false,
+    )
+    .expect_err("mismatched WorkspaceSession must be rejected");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(err.to_string().contains("Index identity mismatch"), "{err}");
+}
+
+#[test]
+fn lifted_function_exposes_readonly_getters() {
+    let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let func = elf.function_by_name("host_fill").expect("host_fill");
+    let lifted = lift_function(func, LiftDiscipline::Numeric, Limits::default()).expect("lift");
+    assert_eq!(lifted.discipline(), LiftDiscipline::Numeric);
+    assert_eq!(lifted.name(), "host_fill");
+    assert_eq!(lifted.entry(), func.address());
+    assert_eq!(lifted.digest(), elf.digest());
 }

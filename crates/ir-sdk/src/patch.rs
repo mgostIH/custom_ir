@@ -177,7 +177,7 @@ pub enum PatchImpact<'i> {
 
 impl<'i> PatchImpact<'i> {
     /// Wrap an [`ir_index::PatchImpact`] honestly according to its recorded widenings.
-    pub fn from_index(report: ir_index::PatchImpact<'i>) -> Self {
+    pub(crate) fn from_index(report: ir_index::PatchImpact<'i>) -> Self {
         let exact = report.is_exact_under_index();
         let reasons: Vec<OwnedImpactWidening> = report
             .widening()
@@ -318,9 +318,12 @@ pub fn analyze_patch_impact_images<'i>(
         .map_err(SdkError::analysis)?;
     if effective.target() != base.target()
         || effective.mapping().placement() != base.mapping().placement()
+        || effective.identity().matched_symbols() != base.identity().matched_symbols()
+        || effective.executable().ranges() != base.executable().ranges()
+        || effective.executable().scopes() != base.executable().scopes()
     {
         return Err(SdkError::invalid_argument(
-            "effective image target or placement does not match base image",
+            "effective image target, placement, matched-symbol status, or executable extents do not match base image",
         ));
     }
     if patches.is_empty() {

@@ -196,10 +196,32 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
         ImageBytes::Elf(elf) => {
             if opts.roots.is_empty() {
                 for (&at, (name, _)) in image.symbols().functions() {
-                    roots.insert(at, name.clone());
+                    if elf.code_end(at.pc).is_some() {
+                        roots.insert(at, name.clone());
+                    }
                 }
-                if roots.is_empty() && elf.code_end(elf.entry.pc).is_some() {
-                    roots.insert(elf.entry, "_start".to_owned());
+                if elf.code_end(elf.entry.pc).is_some() {
+                    roots
+                        .entry(elf.entry)
+                        .or_insert_with(|| format!("{:#x}", elf.entry.pc));
+                }
+                for &pc in elf.exports.values().flatten() {
+                    let at = Address {
+                        context: arch_common::registers::x86::LONG,
+                        pc,
+                    };
+                    if elf.code_end(at.pc).is_some() {
+                        roots.entry(at).or_insert_with(|| format!("{:#x}", at.pc));
+                    }
+                }
+                for &pc in elf.constructors.iter().chain(elf.unwind.keys()) {
+                    let at = Address {
+                        context: arch_common::registers::x86::LONG,
+                        pc,
+                    };
+                    if elf.code_end(at.pc).is_some() {
+                        roots.entry(at).or_insert_with(|| format!("{:#x}", at.pc));
+                    }
                 }
                 unrestricted_catalog = true;
             } else {
@@ -225,10 +247,13 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 for (&at, (name, _)) in image.symbols().functions() {
                     roots.insert(at, name.clone());
                 }
-                if roots.is_empty() && !pe.roots.is_empty() {
-                    for &at in &pe.roots {
-                        roots.insert(at, format!("sub_{:#x}", at.pc));
-                    }
+                if let Some(entry) = pe.entry {
+                    roots
+                        .entry(entry)
+                        .or_insert_with(|| format!("{:#x}", entry.pc));
+                }
+                for &at in &pe.roots {
+                    roots.entry(at).or_insert_with(|| format!("{:#x}", at.pc));
                 }
                 unrestricted_catalog = true;
             } else {
@@ -242,6 +267,7 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 }
                 unrestricted_catalog = false;
             }
+            // PE TLS and exception callbacks are not an exhaustive entry inventory.
             all_image_roots = Some(false);
             data_ranges = pe.data_ranges();
             memory_regions = data_ranges
@@ -376,15 +402,22 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
         ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
     };
 
-    let mut code_ranges: Vec<(u64, u64)> = code.ranges().iter().map(|r| (r.start, r.end)).collect();
-    code_ranges.sort_unstable();
-    code_ranges.dedup_by(|next, prior| {
-        if next.0 > prior.1 {
-            return false;
-        }
-        prior.1 = prior.1.max(next.1);
-        true
-    });
+    // Absent authenticated code partitions, leave N64 `code_ranges` empty so
+    // mutable boot payload data is never marked non-writable.
+    let code_ranges: Vec<(u64, u64)> = if matches!(image.bytes(), ImageBytes::N64(_)) {
+        Vec::new()
+    } else {
+        let mut ranges: Vec<(u64, u64)> = code.ranges().iter().map(|r| (r.start, r.end)).collect();
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, prior| {
+            if next.0 > prior.1 {
+                return false;
+            }
+            prior.1 = prior.1.max(next.1);
+            true
+        });
+        ranges
+    };
 
     let mut semantic = SemanticContract::new(image.digest(), isa, abi_name, placement);
     semantic.admission = admission;
@@ -488,6 +521,7 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 discover::Tails {
                     starts: &starts,
                     contract: opts.frame,
+                    numeric_readonly: numeric_ro,
                     ..discover::Tails::REFUSED
                 },
             )
@@ -708,18 +742,51 @@ impl<'i> VerifiedBootRanges<'i> {
 
 /// Verify N64 boot ranges declared in `header` against the admitted ROM payload
 /// via [`ir_workbench::claim::audit_boot_ranges`], after verifying image binding
-/// and `BootMemory::ImmutableRanges` geometry digest consistency.
+/// and the full `BootMemory` policy invariants.
 pub fn verify_boot_ranges<'i>(
     program: &'i Program<N64>,
     header: &Header,
 ) -> Result<VerifiedBootRanges<'i>> {
     check_index_binding(program.image(), header)?;
     let contract = &header.semantic_contract;
+    if contract
+        .boot_rodata
+        .iter()
+        .any(|&(start, end)| start >= end)
+        || contract
+            .boot_rodata
+            .windows(2)
+            .any(|pair| pair[0].1 > pair[1].0)
+    {
+        return Err(SdkError::analysis(
+            "invalid, unsorted, or overlapping boot_rodata ranges in index header",
+        ));
+    }
     match contract.placement {
         ImagePlacement::MappedBoot {
+            entry,
             memory: BootMemory::ImmutableRanges { ranges_sha1 },
-            ..
         } => {
+            if contract.boot_rodata.is_empty() {
+                return Err(SdkError::analysis(
+                    "ImmutableRanges boot memory contract requires non-empty boot_rodata",
+                ));
+            }
+            let [payload] = contract.memory_regions.as_slice() else {
+                return Err(SdkError::analysis(
+                    "missing unique mapped boot payload in index header",
+                ));
+            };
+            if payload.start != entry
+                || contract
+                    .boot_rodata
+                    .iter()
+                    .any(|&(start, end)| start < payload.start || end > payload.end)
+            {
+                return Err(SdkError::analysis(
+                    "boot ranges disagree with mapped memory contract",
+                ));
+            }
             let geometry: Vec<u8> = contract
                 .boot_rodata
                 .iter()
@@ -727,7 +794,7 @@ pub fn verify_boot_ranges<'i>(
                     start
                         .to_le_bytes()
                         .into_iter()
-                        .chain(end.saturating_sub(start).to_le_bytes())
+                        .chain((end - start).to_le_bytes())
                 })
                 .collect();
             if ranges_sha1 != arch_common::image_sha1(&geometry) {
@@ -747,9 +814,20 @@ pub fn verify_boot_ranges<'i>(
             }
         }
         ImagePlacement::MappedBoot {
+            entry,
             memory: BootMemory::ImmutablePayload,
-            ..
-        } => {}
+        } => {
+            let [payload] = contract.memory_regions.as_slice() else {
+                return Err(SdkError::analysis(
+                    "missing unique mapped boot payload in index header",
+                ));
+            };
+            if payload.start != entry || contract.boot_rodata != [(entry, payload.end)] {
+                return Err(SdkError::analysis(
+                    "invalid immutable boot payload coverage in index header",
+                ));
+            }
+        }
         ImagePlacement::Unmapped
         | ImagePlacement::Elf64 { .. }
         | ImagePlacement::Pe32Plus { .. }

@@ -2321,91 +2321,10 @@ pub fn pointer_matches_for_xref(
     (matches, omitted, scan_capped, scope_label)
 }
 
-/// Append a separated `image_pointer_matches` lane to a single `--xrefs` result.
-#[allow(clippy::too_many_arguments)]
-pub fn append_xref_pointers(
-    image: &AdmittedImage,
-    join: Option<&LiteralJoinIndex>,
-    target_addr: u64,
-    target_pc: Option<Pc>,
-    raw_output: Vec<u8>,
-    json: bool,
-    limit: usize,
-    mut out: &mut (impl Write + ?Sized),
-) -> Result<()> {
-    let (matches, omitted, scan_capped, scope) =
-        pointer_matches_for_xref(image, join, target_addr, target_pc, limit);
-    if json {
-        let mut doc: serde_json::Value = serde_json::from_slice(&raw_output)
-            .map_err(|e| SdkError::analysis(format!("failed to parse xrefs JSON for pointer enrichment: {e}")))?;
-        if !matches.is_empty() || omitted != 0 || scan_capped {
-            doc["image_pointer_scope"] = serde_json::json!(scope);
-            doc["image_pointer_matches"] =
-                serde_json::to_value(&matches).map_err(|e| SdkError::analysis(e.to_string()))?;
-            if omitted != 0 {
-                doc["omitted_image_pointer_matches"] = serde_json::json!(omitted);
-            }
-            if scan_capped {
-                doc["image_pointer_scan_capped"] = serde_json::json!(true);
-            }
-        }
-        write_address_json(&mut out, &doc).map_err(|e| SdkError::analysis(e.to_string()))?;
-        return writeln!(out).map_err(|e| SdkError::analysis(e.to_string()));
-    }
-    out.write_all(&raw_output)
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
-    if !matches.is_empty() || omitted != 0 || scan_capped {
-        writeln!(
-            out,
-            "Raw image pointer candidates (scope={scope}; NOT added to call graph; not proof of dispatch):"
-        )
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
-        for p in &matches {
-            write!(
-                out,
-                "  {:#x} (word={:#x}, {}b {}, section={:?}, class={}",
-                p.address,
-                p.encoded_word,
-                p.word_bits,
-                if p.big_endian { "be" } else { "le" },
-                p.section,
-                p.classification
-            )
-            .map_err(|e| SdkError::analysis(e.to_string()))?;
-            if p.initial_only {
-                write!(out, ", initial-only").map_err(|e| SdkError::analysis(e.to_string()))?;
-            }
-            if let Some(ctx) = p.candidate_context {
-                write!(out, ", ctx={ctx}").map_err(|e| SdkError::analysis(e.to_string()))?;
-            }
-            if let Some(tbl) = p.table_base {
-                write!(out, ", table={tbl:#x}").map_err(|e| SdkError::analysis(e.to_string()))?;
-                if let Some(idx) = p.slot_index {
-                    write!(out, " slot[{idx}]").map_err(|e| SdkError::analysis(e.to_string()))?;
-                }
-            }
-            writeln!(out, ")").map_err(|e| SdkError::analysis(e.to_string()))?;
-        }
-        if omitted != 0 || scan_capped {
-            if scan_capped {
-                writeln!(
-                    out,
-                    "  ... plus at least {omitted} raw image pointer candidate(s) (scan capped at {MAX_SCAN_MATCHES}; use `search-image --pointer {target_addr:#x}`)"
-                )
-                .map_err(|e| SdkError::analysis(e.to_string()))?;
-            } else {
-                writeln!(
-                    out,
-                    "  ... plus {omitted} raw image pointer candidate(s) (use `search-image --pointer {target_addr:#x}`)"
-                )
-                .map_err(|e| SdkError::analysis(e.to_string()))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Run a structured image search with an optional bound index session.
+///
+/// When `index` is supplied, validates image identity and placement against the
+/// index semantic contract before joining references or slot candidates.
 pub fn search_image_report(
     image: &AdmittedImage,
     mut index: Option<&mut WorkspaceSession>,
@@ -2421,6 +2340,11 @@ pub fn search_image_report(
         return Err(SdkError::invalid_argument(
             "--referenced requires a matching index; supply --index FILE or omit --referenced to show all hits",
         ));
+    }
+    if let Some(session) = index.as_deref() {
+        ir_workbench::workspace::Identity::image(image)
+            .check_index(&session.header().semantic_contract)
+            .map_err(SdkError::analysis)?;
     }
     let spans = image.mapped_spans(req.scope.span_scope());
     let join = match index.as_mut() {
@@ -2869,25 +2793,19 @@ pub fn search_text<T: Target, K: CodeState>(
 // ---------------------------------------------------------------------------
 
 /// Discovered single-function snapshot retaining its exact [`LiftDiscipline`].
+///
+/// All fields are private so callers cannot relabel a [`LiftDiscipline::StaticDispatch`]
+/// or [`LiftDiscipline::MatchedCartridge`] lift as [`LiftDiscipline::Numeric`].
 pub struct LiftedFunction {
-    /// Entry address (including architectural context).
-    pub entry: Address,
-    /// Display name for the lifted function.
-    pub name: String,
-    /// Lifting discipline enforced during discovery.
-    pub discipline: LiftDiscipline,
-    /// Underlying discovery result containing the lifted function and provenance.
-    pub discovery: Discovery,
-    /// Read-only spans used during lifting (copied for self-contained rendering).
+    entry: Address,
+    name: String,
+    discipline: LiftDiscipline,
+    discovery: Discovery,
     readonly: Vec<(u64, Vec<u8>)>,
-    /// Target ISA and ABI identity tuple.
-    pub target: (&'static str, &'static str),
-    /// Machine target descriptor for register naming and formatting.
-    pub machine: arch_common::MachineTarget,
-    /// Read-only contract label matching `discipline`.
-    pub readonly_contract: ReadonlyContract,
-    /// Image digest string.
-    pub digest: String,
+    target: (&'static str, &'static str),
+    machine: arch_common::MachineTarget,
+    readonly_contract: ReadonlyContract,
+    digest: String,
 }
 
 /// Owned textual and structural IR listing for a lifted function.
@@ -3165,6 +3083,46 @@ pub fn lift_function<T: Target, K: CodeState>(
 }
 
 impl LiftedFunction {
+    /// Entry address (including architectural context).
+    pub fn entry(&self) -> Address {
+        self.entry
+    }
+
+    /// Display name for the lifted function.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Lifting discipline enforced during discovery.
+    pub fn discipline(&self) -> LiftDiscipline {
+        self.discipline
+    }
+
+    /// Borrow the underlying discovery result.
+    pub fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+
+    /// Target ISA and ABI identity tuple.
+    pub fn target(&self) -> (&'static str, &'static str) {
+        self.target
+    }
+
+    /// Machine target descriptor for register naming and formatting.
+    pub fn machine(&self) -> arch_common::MachineTarget {
+        self.machine
+    }
+
+    /// Read-only contract recorded during lifting.
+    pub fn readonly_contract(&self) -> ReadonlyContract {
+        self.readonly_contract
+    }
+
+    /// Digest of the source image.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     /// Borrow the discovered L1 [`Function`].
     pub fn function(&self) -> Result<&Function> {
         self.discovery
