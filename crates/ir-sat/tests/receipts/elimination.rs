@@ -1206,6 +1206,28 @@ fn comparison_falls_back_when_admitted_spec_has_unlowerable_wide_adc() -> Result
                   ret 1:bv8
             }",
         ),
+        (
+            "bv65535_udiv",
+            "fn @wide_udiv() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %x:bv65535 = udiv 1:bv65535, 1:bv65535
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+        ),
+        (
+            "bv65535_lanemap_udiv",
+            "fn @wide_lm() -> bv8 {
+                entry: br_if 0:bv1, dead, live
+                dead:
+                  %x:bv65535 = lane_map[bv65535, udiv] 1:bv65535, 1:bv65535
+                  ret 0:bv8
+                live:
+                  ret 1:bv8
+            }",
+        ),
     ] {
         let req = child(leaf_src, wide_spec, scalar())?;
         let pkg = Package::new(std::slice::from_ref(&req));

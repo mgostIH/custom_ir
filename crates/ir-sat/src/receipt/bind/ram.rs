@@ -1375,39 +1375,98 @@ mod tests {
             Some("conditional_register")
         );
 
-        // 14. Unlowerable/oversized pure specs (`bv65535` `adc` and `bv65535` `clz`
-        // behind constant-false branches) refuse before liveness or term allocation.
+        // 14. Unlowerable/oversized pure specs (`bv65535` `adc`, `clz`, `udiv`,
+        // `lane_map` `udiv`, and `zext` fanout from a 16-leaf `bv8` `ite`) behind
+        // constant-false branches refuse before liveness or term allocation.
         let wide_leaf = supplied_prog(
             4,
             "fn @one_leaf() -> () { entry: write_reg[0, bv8] 1:bv8\n ret }",
         )
         .map_err(|e| e.to_string())?;
-        for wide_spec in [
-            "fn @wide_adc() -> bv8 {
-                entry: br_if 0:bv1, dead, live
-                dead:
-                  %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
-                  ret 0:bv8
-                live:
-                  ret 1:bv8
-            }",
-            "fn @wide_clz() -> bv8 {
-                entry: br_if 0:bv1, dead, live
-                dead:
-                  %x:bv65535 = clz 0:bv65535
-                  ret 0:bv8
-                live:
-                  ret 1:bv8
-            }",
+        let mut ite16_body = String::from(
+            "fn @ite16_zext(%x:bv8) -> bv8 {\nentry:\n  br_if 0:bv1, dead, live\ndead:\n",
+        );
+        // Build a 16-leaf binary tree of `select` over `bv8` inputs using unique numeric names.
+        for i in 0..8usize {
+            let a = i * 2;
+            let b = a + 1;
+            ite16_body.push_str(&format!("  %p{i}:bv1 = eq %x, {i}:bv8\n"));
+            ite16_body.push_str(&format!("  %l{i}:bv8 = select %p{i}, {a}:bv8, {b}:bv8\n"));
+        }
+        for i in 0..4usize {
+            let a = i * 2;
+            let b = a + 1;
+            ite16_body.push_str(&format!("  %q{i}:bv1 = eq %x, {}:bv8\n", i + 8));
+            ite16_body.push_str(&format!("  %m{i}:bv8 = select %q{i}, %l{a}, %l{b}\n"));
+        }
+        for i in 0..2usize {
+            let a = i * 2;
+            let b = a + 1;
+            ite16_body.push_str(&format!("  %s{i}:bv1 = eq %x, {}:bv8\n", i + 12));
+            ite16_body.push_str(&format!("  %n{i}:bv8 = select %s{i}, %m{a}, %m{b}\n"));
+        }
+        ite16_body.push_str("  %t:bv1 = eq %x, 14:bv8\n  %tree:bv8 = select %t, %n0, %n1\n");
+        let mut ite16_wide = ite16_body.clone();
+        ite16_wide.push_str("  %w:bv1024 = zext[bv1024] %tree\n  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
+        let mut ite16_fanout = ite16_body;
+        // Every individual op is <= 512 bits (8 limbs), but 140 zext[bv512] over a 16-leaf
+        // select tree exceeds MAX_SPEC_LOWERING_LIMBS (140 * 8 * 16 = 17,920 > 16,384).
+        for i in 0..140usize {
+            ite16_fanout.push_str(&format!("  %z{i}:bv512 = zext[bv512] %tree\n"));
+        }
+        ite16_fanout.push_str("  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
+        let mut udiv_chain = String::from("fn @wide_udiv() -> bv8 {\nentry:\n  br_if 0:bv1, dead, live\ndead:\n");
+        for i in 0..1_000usize {
+            udiv_chain.push_str(&format!("  %u{i}:bv65535 = udiv 1:bv65535, 1:bv65535\n"));
+        }
+        udiv_chain.push_str("  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
+        for (wide_spec, needs_arg) in [
+            (
+                "fn @wide_adc() -> bv8 {
+                    entry: br_if 0:bv1, dead, live
+                    dead:
+                      %r:bv65535, %c:bv1, %o:bv1 = adc 0:bv65535, 0:bv65535, 0:bv1
+                      ret 0:bv8
+                    live:
+                      ret 1:bv8
+                }".to_owned(),
+                false,
+            ),
+            (
+                "fn @wide_clz() -> bv8 {
+                    entry: br_if 0:bv1, dead, live
+                    dead:
+                      %x:bv65535 = clz 0:bv65535
+                      ret 0:bv8
+                    live:
+                      ret 1:bv8
+                }".to_owned(),
+                false,
+            ),
+            (udiv_chain, false),
+            (
+                "fn @wide_lanemap() -> bv8 {
+                    entry: br_if 0:bv1, dead, live
+                    dead:
+                      %x:bv65535 = lane_map[bv65535, udiv] 1:bv65535, 1:bv65535
+                      ret 0:bv8
+                    live:
+                      ret 1:bv8
+                }".to_owned(),
+                false,
+            ),
+            (ite16_wide, true),
+            (ite16_fanout, true),
         ] {
             let wide_c = crate::spec::Contract {
                 registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+                spec_args: if needs_arg { vec![Source::Register(RegId(0))] } else { vec![] },
                 outputs: vec![(Output::Register(RegId(0)), Output::Return(0))],
                 ..Default::default()
             };
             let wide_req = Request::verification(
                 wide_leaf.clone(),
-                ir_core::text::parse(wide_spec)?,
+                ir_core::text::parse(&wide_spec)?,
                 wide_c,
                 ExactMethod::ExactSmtUnsat,
             )

@@ -624,15 +624,16 @@ impl Demand {
     }
 }
 
+const MAX_SPEC_WIDTH: u32 = 512;
 const MAX_WIDTH_LINEAR_OP: u32 = 256;
-const MAX_SPEC_LOWERING_COST: usize = 16_384;
-const MAX_SPEC_LOWERING_LIMBS: usize = 16_384;
+const MAX_SPEC_LOWERING_COST: u64 = 16_384;
+const MAX_SPEC_LOWERING_LIMBS: u64 = 16_384;
 
-fn bv_limbs(width: u32) -> usize {
-    width.div_ceil(64) as usize
+fn bv_limbs(width: u32) -> u64 {
+    u64::from(width.div_ceil(64))
 }
 
-fn charge_spec(total_cost: &mut usize, total_limbs: &mut usize, cost: usize, limbs: usize) -> bool {
+fn charge_spec(total_cost: &mut u64, total_limbs: &mut u64, cost: u64, limbs: u64) -> bool {
     let Some(next_cost) = total_cost.checked_add(cost) else { return false };
     let Some(next_limbs) = total_limbs.checked_add(limbs) else { return false };
     if next_cost > MAX_SPEC_LOWERING_COST || next_limbs > MAX_SPEC_LOWERING_LIMBS {
@@ -643,31 +644,143 @@ fn charge_spec(total_cost: &mut usize, total_limbs: &mut usize, cost: usize, lim
     true
 }
 
-/// Preflight pure-spec lowering against `word.rs` limits and width-linear
-/// expansions (`Popcnt`, `Clz`, `Ctz`, `LaneMap`, `ByteSelect`, `Adc`, `Sbb`,
-/// and wide constant limb buffers) before allocating any `sat-smt` terms.
+fn binary_lowering_cost(op: ir_core::ast::Binary, limbs: u64) -> u64 {
+    match op {
+        ir_core::ast::Binary::Mul
+        | ir_core::ast::Binary::UDiv
+        | ir_core::ast::Binary::SDiv
+        | ir_core::ast::Binary::URem
+        | ir_core::ast::Binary::SRem
+        | ir_core::ast::Binary::Rol
+        | ir_core::ast::Binary::Ror => limbs.saturating_mul(limbs).max(2),
+        ir_core::ast::Binary::Add
+        | ir_core::ast::Binary::Sub
+        | ir_core::ast::Binary::And
+        | ir_core::ast::Binary::Or
+        | ir_core::ast::Binary::Xor
+        | ir_core::ast::Binary::Shl
+        | ir_core::ast::Binary::LShr
+        | ir_core::ast::Binary::AShr
+        | ir_core::ast::Binary::Eq
+        | ir_core::ast::Binary::Ne
+        | ir_core::ast::Binary::ULt
+        | ir_core::ast::Binary::ULe
+        | ir_core::ast::Binary::SLt
+        | ir_core::ast::Binary::SLe => limbs.max(2),
+    }
+}
+
+/// Preflight pure-spec lowering before allocating any `sat-smt` terms:
+/// - enforces a single scalar width cap (`MAX_SPEC_WIDTH = 512`, <= 8 limbs) on
+///   every param, return, block param, result, operand/constant, and `spec_args`
+///   constant (which also excludes `Adc`/`Sbb` >= `sat_smt::MAX_WIDTH`);
+/// - bounds width-linear ops (`Popcnt`, `Clz`, `Ctz`, `LaneMap`, `ByteSelect`),
+///   quadratic-limb ops (`Mul`/`Div`/`Rem`/`Rol`/`Ror`, including inside
+///   `LaneMap`), and `Select`/`ZExt`/`SExt`/`Concat` leaf fanout across RPO.
 fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bool {
-    let mut total_cost = 0usize;
-    let mut total_limbs = 0usize;
-    let charge_operand = |cost: &mut usize, limbs: &mut usize, op: &ir_core::ast::Operand| -> bool {
+    let mut total_cost = 0u64;
+    let mut total_limbs = 0u64;
+    let check_width = |w: Width| -> bool { u32::from(w.bits()) <= MAX_SPEC_WIDTH };
+    let charge_operand = |cost: &mut u64, limbs: &mut u64, op: &ir_core::ast::Operand| -> bool {
         match op {
             ir_core::ast::Operand::Imm(bits) => {
-                charge_spec(cost, limbs, 1, bv_limbs(u32::from(bits.width().bits())))
+                let w = u32::from(bits.width().bits());
+                w <= MAX_SPEC_WIDTH && charge_spec(cost, limbs, 1, bv_limbs(w))
             }
             ir_core::ast::Operand::Value(_) => charge_spec(cost, limbs, 1, 0),
         }
     };
+    for &w in spec_fn.params.iter().map(|p| &p.width).chain(&spec_fn.returns) {
+        if !check_width(w) || !charge_spec(&mut total_cost, &mut total_limbs, 1, bv_limbs(u32::from(w.bits()))) {
+            return false;
+        }
+    }
     for src in spec_args {
         if let spec::Source::Constant(bits) = src {
-            let limbs = bv_limbs(u32::from(bits.width().bits()));
-            if !charge_spec(&mut total_cost, &mut total_limbs, 1, limbs) {
+            let w = u32::from(bits.width().bits());
+            if w > MAX_SPEC_WIDTH || !charge_spec(&mut total_cost, &mut total_limbs, 1, bv_limbs(w)) {
                 return false;
             }
         }
     }
+    // Verify widths on every block, even unreachable ones.
     for block in &spec_fn.blocks {
+        if block.params.iter().any(|p| !check_width(p.width)) {
+            return false;
+        }
+        for inst in &block.insts {
+            if inst.results.iter().any(|r| !check_width(r.width)) {
+                return false;
+            }
+            match &inst.op {
+                Op::Const(bits) if !check_width(bits.width()) => return false,
+                Op::Extract { width, .. } | Op::ZExt(width) | Op::SExt(width) | Op::Trunc(width)
+                    if !check_width(*width) =>
+                {
+                    return false;
+                }
+                Op::LaneMap { lane, .. } if !check_width(*lane) => return false,
+                Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::Adc
+                | Op::Sbb
+                | Op::Select
+                | Op::Extract { .. }
+                | Op::Concat
+                | Op::ZExt(_)
+                | Op::SExt(_)
+                | Op::Trunc(_)
+                | Op::LaneMap { .. }
+                | Op::ByteSelect => (),
+                Op::Fp(_)
+                | Op::ReadReg(..)
+                | Op::WriteReg(..)
+                | Op::ReadMem(_)
+                | Op::WriteMem(_)
+                | Op::ReadInput(..)
+                | Op::DeviceRead(..)
+                | Op::DeviceWrite(..)
+                | Op::Barrier(_)
+                | Op::Observe(_)
+                | Op::Havoc(_)
+                | Op::Trap(_) => return false,
+            }
+        }
+    }
+    let rank = crate::frontier::rpo_ranks(spec_fn);
+    let mut order: Vec<usize> = (0..spec_fn.blocks.len())
+        .filter(|&b| rank[b] < spec_fn.blocks.len())
+        .collect();
+    order.sort_by_key(|&b| rank[b]);
+    let mut leaves: BTreeMap<ir_core::ast::ValueId, u64> = spec_fn
+        .params
+        .iter()
+        .map(|p| (p.id, 1))
+        .collect();
+    let mut incoming: Vec<Vec<Vec<u64>>> = vec![Vec::new(); spec_fn.blocks.len()];
+    let leaf_of = |leaves: &BTreeMap<ir_core::ast::ValueId, u64>, op: &ir_core::ast::Operand| -> u64 {
+        match op {
+            ir_core::ast::Operand::Imm(_) => 1,
+            ir_core::ast::Operand::Value(id) => leaves.get(id).copied().unwrap_or(1),
+        }
+    };
+    for block_index in order {
+        let block = &spec_fn.blocks[block_index];
         if !charge_spec(&mut total_cost, &mut total_limbs, 1, 0) {
             return false;
+        }
+        let arrivals = std::mem::take(&mut incoming[block_index]);
+        for (pi, param) in block.params.iter().enumerate() {
+            let p_limbs = bv_limbs(u32::from(param.width.bits()));
+            let merged = arrivals
+                .iter()
+                .fold(0u64, |acc, args| acc.saturating_add(args.get(pi).copied().unwrap_or(1)))
+                .max(1);
+            if !charge_spec(&mut total_cost, &mut total_limbs, merged, p_limbs.saturating_mul(merged)) {
+                return false;
+            }
+            leaves.insert(param.id, merged);
         }
         for inst in &block.insts {
             for arg in &inst.args {
@@ -675,54 +788,68 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
                     return false;
                 }
             }
-            let Some(res_w) = inst.results.first().map(|r| u32::from(r.width.bits())) else {
+            let Some(res) = inst.results.first() else {
                 return false;
             };
+            let res_w = u32::from(res.width.bits());
+            let res_limbs = bv_limbs(res_w);
+            let mut out_leaves = 1u64;
             let (op_cost, op_limbs) = match &inst.op {
-                Op::Const(bits) => {
-                    let limbs = bv_limbs(u32::from(bits.width().bits()));
-                    (1, limbs)
-                }
-                Op::Unary(ir_core::ast::Unary::Not | ir_core::ast::Unary::Neg) => (1, 0),
+                Op::Const(bits) => (1, bv_limbs(u32::from(bits.width().bits()))),
+                Op::Unary(ir_core::ast::Unary::Not | ir_core::ast::Unary::Neg) => (1, res_limbs),
                 Op::Unary(ir_core::ast::Unary::Popcnt) => {
                     if res_w > MAX_WIDTH_LINEAR_OP {
                         return false;
                     }
-                    (res_w as usize * 4, 0)
+                    (u64::from(res_w) * 4, u64::from(res_w).saturating_mul(res_limbs))
                 }
                 Op::Unary(ir_core::ast::Unary::Clz | ir_core::ast::Unary::Ctz) => {
                     if res_w > MAX_WIDTH_LINEAR_OP {
                         return false;
                     }
-                    let limbs = bv_limbs(res_w);
-                    (res_w as usize * 4, res_w as usize * limbs)
+                    (u64::from(res_w) * 4, u64::from(res_w).saturating_mul(res_limbs))
                 }
-                Op::Binary(_) => (2, 0),
+                Op::Binary(b) => (binary_lowering_cost(*b, res_limbs), res_limbs),
                 Op::Adc | Op::Sbb => {
                     if res_w >= sat_smt::MAX_WIDTH {
                         return false;
                     }
-                    (10, bv_limbs(res_w))
+                    (10, res_limbs.saturating_mul(2))
                 }
-                Op::Select => (2, 0),
-                Op::Extract { .. } | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
-                    (1, 0)
+                Op::Select => {
+                    let lt = inst.args.get(1).map_or(1, |a| leaf_of(&leaves, a));
+                    let lf = inst.args.get(2).map_or(1, |a| leaf_of(&leaves, a));
+                    out_leaves = lt.saturating_add(lf);
+                    (out_leaves.max(2), res_limbs.saturating_mul(out_leaves))
                 }
-                Op::LaneMap { lane, op: _ } => {
+                Op::Extract { .. } | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
+                    out_leaves = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
+                    (out_leaves.max(1), res_limbs.saturating_mul(out_leaves))
+                }
+                Op::Concat => {
+                    let la = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
+                    let lb = inst.args.get(1).map_or(1, |a| leaf_of(&leaves, a));
+                    out_leaves = la.saturating_add(lb);
+                    (out_leaves.max(1), res_limbs.saturating_mul(out_leaves))
+                }
+                Op::LaneMap { lane, op } => {
                     let lane_w = u32::from(lane.bits());
                     if lane_w == 0 || res_w / lane_w > MAX_WIDTH_LINEAR_OP {
                         return false;
                     }
-                    let lanes = (res_w / lane_w) as usize;
-                    (lanes * 4, 0)
+                    let lanes = u64::from(res_w / lane_w);
+                    let lane_limbs = bv_limbs(lane_w);
+                    (
+                        lanes.saturating_mul(binary_lowering_cost(*op, lane_limbs).saturating_add(3)),
+                        lanes.saturating_mul(lane_limbs),
+                    )
                 }
                 Op::ByteSelect => {
-                    let count = res_w / 8;
-                    if count > MAX_WIDTH_LINEAR_OP {
+                    let count = u64::from(res_w / 8);
+                    if count > u64::from(MAX_WIDTH_LINEAR_OP) {
                         return false;
                     }
-                    // `word::byte_select` clamps source width to at most 2048 bits (32 limbs).
-                    (count as usize * 6 + 4, 32)
+                    (count.saturating_mul(6).saturating_add(4), bv_limbs(MAX_SPEC_WIDTH).saturating_add(count))
                 }
                 Op::Fp(_)
                 | Op::ReadReg(..)
@@ -740,23 +867,35 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
             if !charge_spec(&mut total_cost, &mut total_limbs, op_cost, op_limbs) {
                 return false;
             }
-        }
-        match &block.term {
-            ir_core::ast::Term::Jump(edge) => {
-                for arg in &edge.args {
-                    if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
-                        return false;
-                    }
-                }
+            for r in &inst.results {
+                leaves.insert(r.id, out_leaves);
             }
-            ir_core::ast::Term::BranchIf { cond, yes, no } => {
-                if !charge_operand(&mut total_cost, &mut total_limbs, cond) {
+        }
+        if let ir_core::ast::Term::BranchIf { cond, .. } = &block.term
+            && !charge_operand(&mut total_cost, &mut total_limbs, cond)
+        {
+            return false;
+        }
+        let mut push_edge = |edge: &ir_core::ast::Edge| -> bool {
+            let mut edge_leaves = Vec::with_capacity(edge.args.len());
+            for arg in &edge.args {
+                if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
                     return false;
                 }
-                for arg in yes.args.iter().chain(&no.args) {
-                    if !charge_operand(&mut total_cost, &mut total_limbs, arg) {
-                        return false;
-                    }
+                edge_leaves.push(leaf_of(&leaves, arg));
+            }
+            incoming[edge.block.0 as usize].push(edge_leaves);
+            true
+        };
+        match &block.term {
+            ir_core::ast::Term::Jump(edge) => {
+                if !push_edge(edge) {
+                    return false;
+                }
+            }
+            ir_core::ast::Term::BranchIf { yes, no, .. } => {
+                if !push_edge(yes) || !push_edge(no) {
+                    return false;
                 }
             }
             ir_core::ast::Term::Return(vals) => {
