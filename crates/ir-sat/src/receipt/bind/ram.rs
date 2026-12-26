@@ -355,7 +355,7 @@ impl RamPlan {
     ) -> Option<eliminate::Demand> {
         use eliminate::Demand;
         let obs_regs: BTreeSet<RegId> = self.bodies.observation.registers.iter().copied().collect();
-        let mut cache: BTreeMap<Address, CalleeLiveSummary> = BTreeMap::new();
+        let mut cache: BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>> = BTreeMap::new();
         let mut after = Demand::Set(self.root_live_exit());
         let mut expected_owner = self.root();
         for &(owner, block) in callers {
@@ -378,7 +378,7 @@ impl RamPlan {
             let mut visiting = BTreeSet::from([owner]);
             let (live_in, _, _) =
                 self.analyze_live(owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
-            after = live_in.get(continuation.block.0 as usize)?.clone();
+            after = live_in.into_iter().nth(continuation.block.0 as usize)?;
             expected_owner = site.decision.target;
         }
         if call_owner != expected_owner || !self.sites.contains_key(&(call_owner, call_block)) {
@@ -396,38 +396,39 @@ impl RamPlan {
         let mut visiting = BTreeSet::from([call_owner]);
         let (live_in, _, _) =
             self.analyze_live(call_owner, Some(&after), &obs_regs, &mut visiting, &mut cache, budget)?;
-        live_in.get(continuation.block.0 as usize).cloned()
+        live_in.into_iter().nth(continuation.block.0 as usize)
     }
     fn summarize_live_callee(
         &self,
         at: Address,
         obs_regs: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
-        cache: &mut BTreeMap<Address, CalleeLiveSummary>,
+        cache: &mut BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>>,
         budget: &mut usize,
-    ) -> Option<(CalleeLiveSummary, bool)> {
+    ) -> Option<(std::rc::Rc<CalleeLiveSummary>, bool)> {
         use eliminate::Demand;
+        use std::rc::Rc;
         spend_liveness(budget, 1)?;
         if let Some(cached) = cache.get(&at) {
-            return Some((cached.clone(), false));
+            return Some((Rc::clone(cached), false));
         }
         if !self.bodies.programs.contains_key(&at) || !visiting.insert(at) {
             return Some((
-                CalleeLiveSummary {
+                Rc::new(CalleeLiveSummary {
                     reads: Demand::all(),
                     exit_pass: Demand::all(),
-                },
+                }),
                 true,
             ));
         }
         let (gen_in, ep_in, hit_cycle) = self.analyze_live(at, None, obs_regs, visiting, cache, budget)?;
         visiting.remove(&at);
-        let summary = CalleeLiveSummary {
+        let summary = Rc::new(CalleeLiveSummary {
             reads: gen_in.into_iter().next().unwrap_or_else(Demand::empty),
             exit_pass: ep_in.into_iter().next().unwrap_or_else(Demand::empty),
-        };
+        });
         if !hit_cycle {
-            cache.insert(at, summary.clone());
+            cache.insert(at, Rc::clone(&summary));
         }
         Some((summary, hit_cycle))
     }
@@ -437,10 +438,11 @@ impl RamPlan {
         exit_live: Option<&eliminate::Demand>,
         obs_regs: &BTreeSet<RegId>,
         visiting: &mut BTreeSet<Address>,
-        cache: &mut BTreeMap<Address, CalleeLiveSummary>,
+        cache: &mut BTreeMap<Address, std::rc::Rc<CalleeLiveSummary>>,
         budget: &mut usize,
     ) -> Option<(Vec<eliminate::Demand>, Vec<eliminate::Demand>, bool)> {
         use eliminate::Demand;
+        use std::rc::Rc;
         let program = &self.bodies.programs[&at];
         let f = program.original().function();
         let widths = program.machine_body().map(|m| &m.registers);
@@ -451,8 +453,9 @@ impl RamPlan {
         let mut ep_reads = vec![Demand::empty(); n];
         let mut kills = vec![BTreeSet::new(); n];
         let mut call_cont = vec![None; n];
-        let mut call_info: Vec<Option<(BTreeSet<RegId>, CalleeLiveSummary)>> = vec![None; n];
+        let mut call_info: Vec<Option<(BTreeSet<RegId>, Rc<CalleeLiveSummary>)>> = vec![None; n];
         let mut hit_cycle = false;
+        spend_liveness(budget, exit_live.map_or(0, Demand::cost))?;
         let mut return_regs = exit_live.cloned().unwrap_or_else(Demand::empty);
         if let Some(m) = program.machine_body() {
             return_regs.insert(m.sp);
@@ -554,10 +557,10 @@ impl RamPlan {
                 } else {
                     call_info[idx] = Some((
                         BTreeSet::new(),
-                        CalleeLiveSummary {
+                        Rc::new(CalleeLiveSummary {
                             reads: Demand::all(),
                             exit_pass: Demand::all(),
-                        },
+                        }),
                     ));
                 }
             }
@@ -571,6 +574,7 @@ impl RamPlan {
             queued[i] = false;
             let (gen_out, ep_out) = if let Some(cont) = call_cont[i] {
                 let (site_guard, summary) = call_info[i].as_ref().expect("precomputed call info");
+                spend_liveness(budget, site_guard.len())?;
                 let mut g = Demand::Set(site_guard.clone());
                 let mut spend = |c| spend_liveness(budget, c);
                 g.union_with(&summary.reads, &mut spend)?;
@@ -591,9 +595,11 @@ impl RamPlan {
             };
             let mut spend = |c| spend_liveness(budget, c);
             let gen_after_kill = gen_out.without(&kills[i], &mut spend)?;
+            spend(gen_reads[i].cost())?;
             let mut next_gen = gen_reads[i].clone();
             next_gen.union_with(&gen_after_kill, &mut spend)?;
             let ep_after_kill = ep_out.without(&kills[i], &mut spend)?;
+            spend(ep_reads[i].cost())?;
             let mut next_ep = ep_reads[i].clone();
             next_ep.union_with(&ep_after_kill, &mut spend)?;
             let changed_gen = gen_in[i].union_with(&next_gen, &mut spend)?;
@@ -1539,6 +1545,48 @@ mod tests {
             .expect("loop demand converges");
         assert!(!loop_demand.contains(RegId(3)));
         assert!(loop_demand.contains(RegId(4)));
+        // Repeated calls to a multi-register callee share one Rc summary without deep cloning.
+        let mut wide_callee = String::from("fn @wide() -> () {\nentry:\n");
+        for r in 0..50u16 {
+            wide_callee.push_str(&format!("  %v{r}:bv8 = read_reg[{r}, bv8]\n"));
+        }
+        wide_callee.push_str("  ret\n}");
+        let wide_prog = supplied_prog(4, &wide_callee).map_err(|e| e.to_string())?;
+        let mut multi_caller = String::from("fn @mc() -> () {\nentry:\n");
+        for i in 0..20usize {
+            let next = if i + 1 < 20 { format!("c{}", i + 1) } else { "done".into() };
+            if i > 0 {
+                multi_caller.push_str(&format!("c{i}:\n"));
+            }
+            multi_caller.push_str(&format!("  call 0:bv32, 4:bv64, {next}\n"));
+        }
+        multi_caller.push_str("done:\n  ret\n}");
+        let mc_prog = supplied_prog(0, &multi_caller).map_err(|e| e.to_string())?;
+        let mc_rp = RamPlan::originals(mc_prog, [wide_prog]).map_err(|e| e.to_string())?;
+        let mut cache = BTreeMap::new();
+        let mut visiting = BTreeSet::new();
+        let obs = BTreeSet::new();
+        let mut rc_budget = LIVENESS_WORK_BUDGET;
+        let target = Address { context: ir_core::ast::ContextId(0), pc: 4 };
+        let (s1, cyc1) = mc_rp
+            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut rc_budget)
+            .expect("first summary");
+        let (s2, cyc2) = mc_rp
+            .summarize_live_callee(target, &obs, &mut visiting, &mut cache, &mut rc_budget)
+            .expect("cached summary");
+        assert!(!cyc1 && !cyc2);
+        assert!(std::rc::Rc::ptr_eq(&s1, &s2), "cached callee summaries must share one Rc");
+        let mut mc_budget = LIVENESS_WORK_BUDGET;
+        let mc_demand = mc_rp
+            .live_after_call(mc_rp.root(), BlockId(0), &[], &mut mc_budget)
+            .expect("20 calls to 50-reg callee fit within budget");
+        assert!(mc_demand.contains(RegId(0)) && mc_demand.contains(RegId(49)));
+        assert!(!mc_demand.contains(RegId(50)));
+        let mut too_tight = 400usize;
+        assert!(
+            mc_rp.live_after_call(mc_rp.root(), BlockId(0), &[], &mut too_tight).is_none(),
+            "metered union over cached summary must fail closed when budget is exhausted"
+        );
         Ok(())
     }
 }
