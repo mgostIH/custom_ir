@@ -762,18 +762,16 @@ end replacement_target
     }
 }
 
-#[test]
-fn changing_one_range_request_respecializes_an_unmodified_sibling() {
-    for reusable in [false, true] {
-        let f = Fixture::assemble(reusable, false, r#"
-.text
-.irp mask,1,3,7,15,31
+const MASK_SIBLINGS: &str = r#"
+.irp mask,3,7,15,31
 begin mask_\mask
     and $\mask,%edi
-after_mask_\mask:
     jmp gate
 end mask_\mask
 .endr
+"#;
+
+const MASK_GATE: &str = r#"
 begin gate
     test $32,%edi
     jnz .Lslow
@@ -782,14 +780,29 @@ begin gate
     mfence
     jmp .
 end gate
-"#);
-        let effects = |index: &Index| {
-            let e = &row(index, "mask_31").machine().effects;
-            (e.range_specialized, e.barrier)
-        };
+"#;
+
+fn mask_31_effects(index: &Index) -> (bool, bool) {
+    let e = &row(index, "mask_31").machine().effects;
+    (e.range_specialized, e.barrier)
+}
+
+#[test]
+fn changing_one_range_request_respecializes_an_unmodified_sibling() {
+    for reusable in [false, true] {
+        let f = Fixture::assemble(reusable, false, &format!(r#"
+.text
+begin mask_1
+    and $1,%edi
+after_mask_1:
+    jmp gate
+end mask_1
+{MASK_SIBLINGS}
+{MASK_GATE}
+"#));
         // Five distinct ranges compete for four slots. Coalescing 0..1
         // with 0..3 frees the last slot for 0..31, excluding the fence.
-        assert_eq!(effects(&f.base()), (false, true));
+        assert_eq!(mask_31_effects(&f.base()), (false, true));
         f.change(f.addrs["after_mask_1"] - 1, &[1], &[3]);
         let report = f.impact();
         assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["mask_1"]));
@@ -800,8 +813,61 @@ end gate
         assert_eq!(components(&report["reuse_cone_sccs"]), BTreeSet::from(["gate", "mask_1", "mask_3", "mask_7", "mask_15", "mask_31"]));
         let outside = components(&report["unaffected_components"]);
         assert!(!outside.contains("mask_31") && outside.contains("independent") && outside.contains("mutable_reader"));
-        if reusable { assert_eq!(effects(&f.reanalyze()), (true, false)); }
+        if reusable { assert_eq!(mask_31_effects(&f.reanalyze()), (true, false)); }
     }
+}
+
+#[test]
+fn pruning_a_stack_adjustment_promotes_a_nested_tail_and_displaces_a_sibling_range() {
+    let f = Fixture::assemble(true, false, &format!(r#"
+.text
+begin mask_1
+    movzbl selector(%rip),%eax
+    test %eax,%eax
+    jz 1f
+    sub $8,%rsp
+1:  and $1,%edi
+    jmp gate
+{MASK_GATE}
+end mask_1
+{MASK_SIBLINGS}
+.section .rodata
+selector:
+    .byte 1
+"#));
+    let calls_gate = |index: &Index| row(index, "mask_1").call_facts().direct.iter()
+        .any(|&(_, target, _)| target.1 == f.addrs["gate"]);
+    let base = f.base();
+    assert!(!calls_gate(&base));
+    assert_eq!(mask_31_effects(&base), (true, false));
+
+    f.change(f.addrs["selector"], &[1], &[0]);
+    let report = f.impact();
+    assert_eq!(report["directly_patched_functions"], json!([]));
+    assert_eq!(names(&report["data_reader_functions"]), BTreeSet::from(["mask_1"]));
+    assert_global(&report, "locally_admitted_root");
+    assert!(components(&report["reuse_cone_sccs"]).contains("mask_31"));
+    let cold = f.reanalyze();
+    assert!(calls_gate(&cold));
+    assert_eq!(mask_31_effects(&cold), (false, true));
+}
+
+#[test]
+fn a_direct_call_can_index_a_local_window_without_a_function_symbol() {
+    let f = Fixture::assemble(false, false, r#"
+.text
+begin direct_caller
+    call return_site
+    finish
+end direct_caller
+"#);
+    assert!(f.base().functions.iter().any(|r| r.entry.1 == f.addrs["return_site"]));
+    f.change(f.addrs["replacement_site"] + 1, &[27], &[28]);
+    let report = f.impact();
+    assert_global(&report, "locally_admitted_root");
+    let gap = report["conservative_widening"].as_array().expect("gaps").iter()
+        .find(|w| w["reason"] == "locally_admitted_root").expect("root admission");
+    assert!(names(&gap["functions"]).contains("reader"), "{report}");
 }
 
 #[test]
