@@ -1408,13 +1408,26 @@ mod tests {
         ite16_body.push_str("  %t:bv1 = eq %x, 14:bv8\n  %tree:bv8 = select %t, %n0, %n1\n");
         let mut ite16_wide = ite16_body.clone();
         ite16_wide.push_str("  %w:bv1024 = zext[bv1024] %tree\n  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
-        let mut ite16_fanout = ite16_body;
+        let mut ite16_fanout = ite16_body.clone();
         // Every individual op is <= 512 bits (8 limbs), but 140 zext[bv512] over a 16-leaf
         // select tree exceeds MAX_SPEC_LOWERING_LIMBS (140 * 8 * 16 = 17,920 > 16,384).
         for i in 0..140usize {
             ite16_fanout.push_str(&format!("  %z{i}:bv512 = zext[bv512] %tree\n"));
         }
         ite16_fanout.push_str("  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
+        let mut ite16_not_fanout = ite16_body.clone();
+        ite16_not_fanout.push_str("  %inv:bv8 = not %tree\n");
+        for i in 0..140usize {
+            ite16_not_fanout.push_str(&format!("  %z{i}:bv512 = zext[bv512] %inv\n"));
+        }
+        ite16_not_fanout.push_str("  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
+        let mut ite16_concat_fanout = ite16_body;
+        // Cartesian product of two 16-leaf trees -> 256 leaves; 100 concat[bv16] exceeds limb cap.
+        ite16_concat_fanout.push_str("  %inv:bv8 = not %tree\n  %pair:bv16 = concat %tree, %inv\n");
+        for i in 0..70usize {
+            ite16_concat_fanout.push_str(&format!("  %c{i}:bv16 = add %pair, {i}:bv16\n"));
+        }
+        ite16_concat_fanout.push_str("  ret 0:bv8\nlive:\n  ret 1:bv8\n}");
         let mut udiv_chain = String::from("fn @wide_udiv() -> bv8 {\nentry:\n  br_if 0:bv1, dead, live\ndead:\n");
         for i in 0..1_000usize {
             udiv_chain.push_str(&format!("  %u{i}:bv65535 = udiv 1:bv65535, 1:bv65535\n"));
@@ -1457,6 +1470,8 @@ mod tests {
             ),
             (ite16_wide, true),
             (ite16_fanout, true),
+            (ite16_not_fanout, true),
+            (ite16_concat_fanout, true),
         ] {
             let wide_c = crate::spec::Contract {
                 registers: [(RegId(0), WordInit::Full(Width::B8))].into(),

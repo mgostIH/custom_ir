@@ -796,30 +796,55 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
             let mut out_leaves = 1u64;
             let (op_cost, op_limbs) = match &inst.op {
                 Op::Const(bits) => (1, bv_limbs(u32::from(bits.width().bits()))),
-                Op::Unary(ir_core::ast::Unary::Not | ir_core::ast::Unary::Neg) => (1, res_limbs),
+                Op::Unary(ir_core::ast::Unary::Not | ir_core::ast::Unary::Neg) => {
+                    out_leaves = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
+                    (out_leaves.max(1), res_limbs.saturating_mul(out_leaves))
+                }
                 Op::Unary(ir_core::ast::Unary::Popcnt) => {
                     if res_w > MAX_WIDTH_LINEAR_OP {
                         return false;
                     }
-                    (u64::from(res_w) * 4, u64::from(res_w).saturating_mul(res_limbs))
+                    out_leaves = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
+                    (
+                        u64::from(res_w).saturating_mul(4).saturating_mul(out_leaves),
+                        u64::from(res_w).saturating_mul(res_limbs).saturating_mul(out_leaves),
+                    )
                 }
                 Op::Unary(ir_core::ast::Unary::Clz | ir_core::ast::Unary::Ctz) => {
                     if res_w > MAX_WIDTH_LINEAR_OP {
                         return false;
                     }
-                    (u64::from(res_w) * 4, u64::from(res_w).saturating_mul(res_limbs))
+                    out_leaves = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
+                    (
+                        u64::from(res_w).saturating_mul(4).saturating_mul(out_leaves),
+                        u64::from(res_w).saturating_mul(res_limbs).saturating_mul(out_leaves),
+                    )
                 }
-                Op::Binary(b) => (binary_lowering_cost(*b, res_limbs), res_limbs),
+                Op::Binary(b) => {
+                    out_leaves = inst
+                        .args
+                        .iter()
+                        .fold(1u64, |acc, a| acc.saturating_mul(leaf_of(&leaves, a)));
+                    (
+                        binary_lowering_cost(*b, res_limbs).saturating_mul(out_leaves),
+                        res_limbs.saturating_mul(out_leaves),
+                    )
+                }
                 Op::Adc | Op::Sbb => {
                     if res_w >= sat_smt::MAX_WIDTH {
                         return false;
                     }
-                    (10, res_limbs.saturating_mul(2))
+                    out_leaves = inst
+                        .args
+                        .iter()
+                        .fold(1u64, |acc, a| acc.saturating_mul(leaf_of(&leaves, a)));
+                    (10u64.saturating_mul(out_leaves), res_limbs.saturating_mul(2).saturating_mul(out_leaves))
                 }
                 Op::Select => {
+                    let lc = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
                     let lt = inst.args.get(1).map_or(1, |a| leaf_of(&leaves, a));
                     let lf = inst.args.get(2).map_or(1, |a| leaf_of(&leaves, a));
-                    out_leaves = lt.saturating_add(lf);
+                    out_leaves = lc.saturating_mul(lt.saturating_add(lf));
                     (out_leaves.max(2), res_limbs.saturating_mul(out_leaves))
                 }
                 Op::Extract { .. } | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) => {
@@ -829,7 +854,7 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
                 Op::Concat => {
                     let la = inst.args.first().map_or(1, |a| leaf_of(&leaves, a));
                     let lb = inst.args.get(1).map_or(1, |a| leaf_of(&leaves, a));
-                    out_leaves = la.saturating_add(lb);
+                    out_leaves = la.saturating_mul(lb);
                     (out_leaves.max(1), res_limbs.saturating_mul(out_leaves))
                 }
                 Op::LaneMap { lane, op } => {
@@ -839,9 +864,15 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
                     }
                     let lanes = u64::from(res_w / lane_w);
                     let lane_limbs = bv_limbs(lane_w);
+                    out_leaves = inst
+                        .args
+                        .iter()
+                        .fold(1u64, |acc, a| acc.saturating_mul(leaf_of(&leaves, a)));
                     (
-                        lanes.saturating_mul(binary_lowering_cost(*op, lane_limbs).saturating_add(3)),
-                        lanes.saturating_mul(lane_limbs),
+                        lanes
+                            .saturating_mul(binary_lowering_cost(*op, lane_limbs).saturating_add(3))
+                            .saturating_mul(out_leaves),
+                        lanes.saturating_mul(lane_limbs).saturating_mul(out_leaves),
                     )
                 }
                 Op::ByteSelect => {
@@ -849,7 +880,14 @@ fn spec_lowering_supported(spec_fn: &Function, spec_args: &[spec::Source]) -> bo
                     if count > u64::from(MAX_WIDTH_LINEAR_OP) {
                         return false;
                     }
-                    (count.saturating_mul(6).saturating_add(4), bv_limbs(MAX_SPEC_WIDTH).saturating_add(count))
+                    out_leaves = inst
+                        .args
+                        .iter()
+                        .fold(1u64, |acc, a| acc.saturating_mul(leaf_of(&leaves, a)));
+                    (
+                        count.saturating_mul(6).saturating_add(4).saturating_mul(out_leaves),
+                        bv_limbs(MAX_SPEC_WIDTH).saturating_add(count).saturating_mul(out_leaves),
+                    )
                 }
                 Op::Fp(_)
                 | Op::ReadReg(..)
