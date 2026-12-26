@@ -671,14 +671,53 @@ fn comparison_scalar_projection_beats_budget_and_matches_original() -> Result<()
     let tight = RamLimits { max_blocks: 8, ..Default::default() };
     let v_proj_tight = compare(projected.original(), &inline, &CmpContract { calls: [Some(&projected), None], ..Default::default() }, tight);
     assert!(matches!(v_proj_tight, CmpVerdict::Equivalent(Proof::Complete)), "{v_proj_tight:?}");
-    let v_orig_tight = compare(original.original(), &inline, &CmpContract { calls: [Some(&original), None], ..Default::default() }, tight);
+    let (v_orig_tight, stats) = ir_sat::compare::compare_with_stats(original.original(), &inline,
+        &CmpContract { calls: [Some(&original), None], ..Default::default() }, tight);
     assert!(matches!(v_orig_tight, CmpVerdict::Unknown { kind: "budget", .. }), "{v_orig_tight:?}");
+    let failed = stats.projection_telemetry.totals();
+    assert_eq!((failed.attempted, failed.failed_attempts()), (1, 1));
+    assert_eq!((failed.projected_activations, failed.original_activations), (0, 0));
 
     let wide = RamLimits { max_blocks: 64, ..Default::default() };
     let v_proj_wide = compare(projected.original(), &inline, &CmpContract { calls: [Some(&projected), None], ..Default::default() }, wide);
     let v_orig_wide = compare(original.original(), &inline, &CmpContract { calls: [Some(&original), None], ..Default::default() }, wide);
     assert!(matches!(v_proj_wide, CmpVerdict::Equivalent(Proof::Complete)), "{v_proj_wide:?}");
     assert!(matches!(v_orig_wide, CmpVerdict::Equivalent(Proof::Complete)), "{v_orig_wide:?}");
+    Ok(())
+}
+
+#[test]
+fn comparison_preserves_partial_and_nested_originals() -> Result<(), Refusal> {
+    use ir_sat::compare::{Contract as Cmp, Verdict as ResultKind, compare_with_stats};
+    let mut loop_request = induction();
+    loop_request.loops[0].variant = None;
+    let partial = Request::verification(loop_request.program, parse(RET)?, Contract {
+        registers: [(RegId(0), WordInit::Full(Width::B8))].into(),
+        preserved: vec![RegId(0)], loops: loop_request.loops, ..Default::default()
+    }, ExactInductive)?;
+    let caller = program(0, "fn @enter() -> () { entry: call 0:bv32,24:bv64,done\n done: ret }");
+    let plan = checked(&[partial])?;
+    let c = Cmp::default();
+    let calls = plan.ram_calls(&caller, RamHost::Comparison(&c, &c.sides[0]))?;
+    let nop = parse("fn @nop() -> () { entry: ret }")?;
+    let (v, stats) = compare_with_stats(calls.original(), &nop, &Cmp { calls: [Some(&calls), None], ..c }, Default::default());
+    assert!(matches!(v, ResultKind::Equivalent(_)), "{v:?}");
+    let partial = stats.projection_telemetry.totals();
+    assert_eq!(partial.refusals.get("not_closed_total"), Some(&1), "{partial:?}");
+
+    let inner = Request::verification(program(8, "fn @leaf() -> () { entry: write_reg[0,bv8] 1:bv8\n ret }"),
+        parse(ONE)?, scalar(), ExactSmtUnsat)?;
+    let outer = child("fn @mid() -> () { entry: call 0:bv32,8:bv64,done\n done: ret }", ONE, scalar())?;
+    let plan = checked(&[inner, outer])?;
+    let c = Cmp { registers: [RegId(0)].into(), ..Default::default() };
+    let calls = plan.ram_calls(&program(0, ROOT), RamHost::Comparison(&c, &c.sides[0]))?;
+    let zero = parse("fn @zero() -> () { entry: write_reg[0,bv8] 0:bv8\n ret }")?;
+    let (v, stats) = compare_with_stats(calls.original(), &zero, &Cmp { calls: [Some(&calls), None], ..c }, Default::default());
+    let ResultKind::Divergent(d) = v else { panic!("lost nested original: {v:?}") };
+    assert_eq!(d.replay.left.registers[&RegId(0)].low_u64(), 1);
+    let counts = stats.projection_telemetry.totals();
+    assert_eq!(counts.refusals.get("nested_call"), Some(&1), "{counts:?}");
+    assert_eq!((counts.original_activations, counts.projected_activations), (1, 1));
     Ok(())
 }
 

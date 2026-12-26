@@ -31,7 +31,7 @@ use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, is_set};
-use crate::compare::{Fault, RomPool, SegmentWork, Side};
+use crate::compare::{Fault, Projection, ProjectionHost, ProjectionTelemetry, RomPool, SegmentWork, Side};
 
 pub(crate) mod relational;
 
@@ -609,6 +609,8 @@ struct Engine<'a> {
     sp_reg: Option<RegId>,
     external: Option<&'a ExternalTransition>,
     run_id: usize,
+    force_original: bool,
+    projections: ProjectionTelemetry,
 }
 
 impl<'a> Engine<'a> {
@@ -662,6 +664,7 @@ impl<'a> Engine<'a> {
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: stack.map(|stack| stack.sp),
             external: None, run_id: 0,
+            force_original: false, projections: ProjectionTelemetry::default(),
         })
     }
 
@@ -904,15 +907,7 @@ impl<'a> Engine<'a> {
                         let raw = state.operand(s, &inst.args[0]);
                         let address = low(s, raw, 64);
                         let mut fault = self.access(state.path, address, raw, state.sp_branched, *access)?;
-                        // The comparison domain excludes immutable bytes throughout
-                        // [entry SP - frame, entry SP + 8). Only skip image lookup
-                        // when the entire access has a proved constant displacement.
-                        let overlay = comparison.filter(|_| !self.window.is_some_and(|(lo, size, _)| {
-                            let offset = self.s.bvsub(address, lo);
-                            self.s.bv_value(offset).is_some_and(|v| {
-                                u128::from(v.low_u64()) + u128::from(access.width.bits() / 8) <= u128::from(size) + 8
-                            })
-                        }));
+                        let overlay = comparison.filter(|_| !in_stack_window(&mut self.s, self.window, address, *access));
                         let write = matches!(inst.op, Op::WriteMem(_));
                         let count = usize::from(access.width.bits() / 8);
                         if write && let Some(side) = overlay {
@@ -1172,13 +1167,28 @@ impl<'a> Engine<'a> {
                     if let Some(plan) = plan {
                         let owner = state.frame.as_ref().map_or(plan.root(),|f|f.call.target);
                         if let Some(call) = plan.enter(owner,BlockId(block as u32),&state.registers,state.memory) {
-                            let valid = call.entry_condition(plan,s,self.canonical_48);
+                            let key = (call.owner, call.block, call.target);
+                            if comparison.is_some() {
+                                let totals = self.projections.sides[self.run_id].entry(key).or_default();
+                                totals.attempted = totals.attempted.saturating_add(1);
+                            }
+                            // The host, not the receipt, owns effective entry
+                            // memory (including overlay precedence and work).
+                            let valid = call.entry_condition(plan, s, self.canonical_48, |s, address, ram, access| {
+                                let overlay = comparison.filter(|_| !in_stack_window(s, self.window, address, access));
+                                if comparison.is_some() {
+                                    work.charge(usize::from(access.width.bits() / 8) + overlay.map_or(0, Side::span_count))?;
+                                }
+                                work.read(s, address, ram, access, overlay, &mut self.roms)
+                            })?;
                             let invalid = s.not(valid);
                             let bad = s.and2(state.path,invalid);
                             if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
                             let s = &mut self.s;
                             let projected = if let Some(side) = comparison {
-                                if plan.has_producer(&call) {
+                                let decision = if self.force_original {
+                                    Projection::Original("forced_original")
+                                } else {
                                     let mut callers = Vec::new();
                                     let mut cur = state.frame.as_deref();
                                     while let Some(frame) = cur {
@@ -1186,20 +1196,14 @@ impl<'a> Engine<'a> {
                                         cur = frame.parent.as_deref();
                                     }
                                     callers.reverse();
-                                    plan.project_comparison(
-                                        &call,
-                                        &callers,
-                                        side,
-                                        self.canonical_48,
-                                        self.window.is_some(),
-                                        s,
-                                        state.path,
-                                        &mut state.registers,
-                                        state.memory,
-                                    )?
-                                } else {
-                                    false
-                                }
+                                    let host = ProjectionHost {
+                                        domain: self.domain, path: state.path, canonical_48: self.canonical_48,
+                                        window: self.window, has_overlay: side.span_count() != 0,
+                                    };
+                                    plan.project_comparison(&call, &callers, host, s, &mut state.registers)?
+                                };
+                                self.projections.sides[self.run_id].get_mut(&key).expect("attempt").finish(decision);
+                                decision == Projection::Applied
                             } else {
                                 self.window.is_none()
                                     && !self.canonical_48
@@ -1310,6 +1314,18 @@ impl<'a> Engine<'a> {
         let (left, right) = (outcome(l, le), outcome(r, re));
         Ok((RamCounterexample { inputs, registers, memory, default_byte, host_reads, host_registers, left, right, exit_sites }, faults))
     }
+}
+
+/// The comparison domain excludes immutable bytes throughout
+/// [entry SP - frame, entry SP + 8). Only skip image lookup when
+/// the entire access has a proved constant displacement.
+fn in_stack_window(s: &mut Terms, window: Option<(Term, u64, Term)>, address: Term, access: Access) -> bool {
+    window.is_some_and(|(lo, size, _)| {
+        let offset = s.bvsub(address, lo);
+        s.bv_value(offset).is_some_and(|v| {
+            u128::from(v.low_u64()) + u128::from(access.width.bits() / 8) <= u128::from(size) + 8
+        })
+    })
 }
 
 // For a non-wrapping interval the endpoints must lie in the same canonical half.

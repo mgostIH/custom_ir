@@ -4,7 +4,7 @@
 //! not silently equate different addresses, ignore a fault, or assume termination.
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
-use ir_core::ast::{Access, Endian, Function, RegId, Width};
+use ir_core::{ast::{Access, BlockId, Endian, Function, RegId, Width}, provenance::Address};
 use ir_passes::ReadOnlyImage;
 use sat_smt::{Kind, RomId, RomTable, Solver, Term, Terms};
 
@@ -162,10 +162,101 @@ impl Side<'_> {
     }
 }
 
+/// A symbolic activation, not a binding decision or a concrete execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Projection {
+    Applied,
+    Original(&'static str),
+}
+
+/// Attempted includes discarded engines and failures before a decision.
+/// Only decisions in a conclusive execution count as activations.
+#[derive(Debug, Default)]
+pub struct ProjectionCounts {
+    pub attempted: u64,
+    pub projected_activations: u64,
+    pub original_activations: u64,
+    pub refusals: BTreeMap<&'static str, u64>,
+}
+
+impl ProjectionCounts {
+    pub fn failed_attempts(&self) -> u64 {
+        self.attempted.saturating_sub(self.projected_activations).saturating_sub(self.original_activations)
+    }
+
+    pub(crate) fn finish(&mut self, decision: Projection) {
+        let n = match decision {
+            Projection::Applied => &mut self.projected_activations,
+            Projection::Original(reason) => {
+                let hits = self.refusals.entry(reason).or_default();
+                *hits = hits.saturating_add(1);
+                &mut self.original_activations
+            }
+        };
+        *n = n.saturating_add(1);
+    }
+
+    fn merge(&mut self, other: &Self, committed: bool) {
+        self.attempted = self.attempted.saturating_add(other.attempted);
+        if committed {
+            self.projected_activations = self.projected_activations.saturating_add(other.projected_activations);
+            self.original_activations = self.original_activations.saturating_add(other.original_activations);
+            for (&reason, &count) in &other.refusals {
+                let hits = self.refusals.entry(reason).or_default();
+                *hits = hits.saturating_add(count);
+            }
+        }
+    }
+}
+
+/// Keyed by caller, original CALL block, and linked target within each side.
+/// Diagnostics only: never part of a statement, domain, or proof.
+#[derive(Debug, Default)]
+pub struct ProjectionTelemetry {
+    pub sides: [BTreeMap<(Address, BlockId, Address), ProjectionCounts>; 2],
+}
+
+impl ProjectionTelemetry {
+    pub fn totals(&self) -> ProjectionCounts {
+        let mut totals = ProjectionCounts::default();
+        for counts in self.sides.iter().flat_map(BTreeMap::values) {
+            totals.merge(counts, true);
+        }
+        totals
+    }
+
+    pub(crate) fn merge(&mut self, engine: &Self, committed: bool) {
+        for (dst, src) in self.sides.iter_mut().zip(&engine.sides) {
+            for (&key, counts) in src {
+                dst.entry(key).or_default().merge(counts, committed);
+            }
+        }
+    }
+}
+
+/// Frozen comparison context for one post-CALL state. No callee premise
+/// can be inserted into the host domain.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionHost {
+    pub domain: Term,
+    pub path: Term,
+    pub canonical_48: bool,
+    pub window: Option<(Term, u64, Term)>,
+    pub has_overlay: bool,
+}
+
+impl ProjectionHost {
+    pub(crate) fn discharges(self, s: &mut Solver, guard: Term) -> Result<bool, String> {
+        let invalid = s.not(guard);
+        Ok(relational::solve(s, &[self.domain, self.path, invalid])?.is_none())
+    }
+}
+
 /// Counts across all engines used by one comparison, including failed
 /// schedules and replays. Affine rewrites are a subset of whole reads.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct CompareStats {
+    pub projection_telemetry: ProjectionTelemetry,
     pub whole_reads: u64,
     pub affine_checks: u64,
     pub affine_reads: u64,
@@ -510,6 +601,8 @@ pub struct Contract<'a> {
     pub sides: [Side<'a>; 2],
     /// Ordered independently bound originals, never a shared address index.
     pub calls: [Option<&'a crate::receipt::RamPlan>; 2],
+    /// Execution strategy only. Does not change the observation or the input domain.
+    pub force_original: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

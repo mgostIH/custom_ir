@@ -93,10 +93,10 @@ impl<'a> EnginePlan<'a> {
 
     /// Only term declarations precede accounting. Private-stack admission
     /// already runs a SAT query and can exhaust a retry before `run` starts.
-    fn with_engine<T, E: From<String>>(
+    fn with_engine<E: From<String>>(
         &mut self, remaining: &mut RamLimits, tick_cap: Option<u64>,
-        run: impl FnOnce(&mut Engine<'a>, RamLimits) -> Result<T, E>,
-    ) -> Result<T, E> {
+        run: impl FnOnce(&mut Engine<'a>, RamLimits) -> Result<Verdict, E>,
+    ) -> Result<Verdict, E> {
         let c = self.contract;
         let mut limits = *remaining;
         if let Some(cap) = tick_cap { limits.max_ticks = limits.max_ticks.min(cap); }
@@ -107,6 +107,8 @@ impl<'a> EnginePlan<'a> {
         let result = admit_domain(&mut e, c).map_err(E::from).and_then(|()| run(&mut e, limits));
         let gates = debit_solver(remaining, &e.s);
         self.stats.record(&e.roms, gates);
+        let committed = matches!(result, Ok(Verdict::Equivalent(_) | Verdict::Divergent(_)));
+        self.stats.projection_telemetry.merge(&e.projections, committed);
         result
     }
 }
@@ -115,6 +117,7 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), String> {
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
     e.canonical_48 = c.canonical_48;
+    e.force_original = c.force_original;
     for (&id, &bits) in &c.zero_extend {
         let Some(&word) = e.initial.get(&id) else { return Err(format!("contract: unknown reg{}", id.0)); };
         let width = e.s.width(word);
@@ -157,7 +160,7 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), String> {
     Ok(())
 }
 
-fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> {
+pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> {
     if s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
     match s.check_sat_assuming(assumptions) {
         SolveResult::Unsat(_) => Ok(None),
@@ -176,6 +179,7 @@ impl<'a> Engine<'a> {
         start: Option<State>,
         side_index: usize,
     ) -> Result<Summary, String> {
+        self.run_id = side_index;
         let segment = self.segment(f, limits, cut, start, Some(&c.sides[side_index]), c.calls[side_index]);
         // A path may fail before the executor's next work check. Never
         // propagate that as a state-local failure with a full term store.
@@ -339,15 +343,18 @@ fn debit_solver(remaining: &mut RamLimits, s: &Solver) -> u64 {
 /// from entry (zero, one or two scalar iterations) before the full fallback.
 fn short_replay(
     plan: &mut EnginePlan<'_>, remaining: &mut RamLimits, cuts: [(usize, usize); 2],
-) -> Result<Option<Verdict>, String> {
+) -> Result<Verdict, String> {
     let (fs, c) = (plan.fs, plan.contract);
     plan.with_engine(remaining, Some(20_000_000), |e, limits| {
         generalize_reads(e, fs, c);
         let [l, r] = e.pair(fs, c, limits, Some(cuts), [None, None])?;
-        if solve(&mut e.s, &[e.domain, l.covered, r.covered])?.is_none() { return Ok(None); }
+        if solve(&mut e.s, &[e.domain, l.covered, r.covered])?.is_none() {
+            return Err("no completed short execution".into());
+        }
         let diff = engine_difference(&mut e.s, &l, &r, e.window, unequal);
-        let Some(model) = solve(&mut e.s, &[e.domain, l.covered, r.covered, diff])? else { return Ok(None) };
-        replay(e, &model, fs, c, limits).map(Some)
+        let model = solve(&mut e.s, &[e.domain, l.covered, r.covered, diff])?
+            .ok_or("no short counterexample")?;
+        replay(e, &model, fs, c, limits)
     })
 }
 
@@ -557,7 +564,12 @@ fn induct_aligned<'a>(
     let hide = e.window.filter(|&(_, size, _)| size <= 256 && size != 0
         && fs.into_iter().chain(c.calls.into_iter().flatten().flat_map(RamPlan::functions))
             .any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::WriteMem(_)))));
-    let coupled = if a.memory == b.memory {
+    // An arbitrary shared array would forget the root's original return
+    // token. Use the existing stronger per-side preservation obligation
+    // for stack-return machines, including any preheader CALL stores.
+    let coupled = if c.calls.iter().flatten().any(|plan| plan.root_stack().is_some()) {
+        false
+    } else if a.memory == b.memory {
         true
     } else if hide.is_some() || strides != [1, 1] {
         let diff = visible_difference(&mut e.s, a.memory, b.memory, hide, "entry_ram");
@@ -805,7 +817,7 @@ fn try_schedule(
         && budget.max_ticks > 0 && budget.max_gates > 0
     {
         let cuts = std::array::from_fn(|i| (headers[i], strides[i] + 1));
-        if let Ok(Some(v @ Verdict::Divergent(_))) = short_replay(plan, &mut budget, cuts) {
+        if let Ok(v @ Verdict::Divergent(_)) = short_replay(plan, &mut budget, cuts) {
             result = Ok(v);
         }
     }
@@ -874,6 +886,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projection_guards_use_both_host_assumptions_and_pay_even_on_error() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+        let c = Contract::default();
+        for (implied, cap) in [(true, 20_000), (false, 20_000), (true, 16)] {
+            let mut stats = CompareStats::default();
+            let mut plan = EnginePlan::new([&f; 2], &c, &mut stats)?;
+            plan.config.prop_steps = 0;
+            plan.config.exhaustive_limit = 0;
+            let mut remaining = RamLimits { max_gates: cap, ..Default::default() };
+            let initial_ticks = remaining.max_ticks;
+            let result: Result<_, String> = plan.with_engine(&mut remaining, None, |e, _| {
+                let s = &mut e.s;
+                let x = s.declare_bv("x", 64);
+                let y = s.declare_bv("y", 64);
+                let z = s.declare_bv("z", 64);
+                let guard = s.bvult(x, z);
+                let host = ProjectionHost {
+                    domain: s.bvult(x, y), path: if implied { s.bvult(y, z) } else { s.tt() },
+                    canonical_48: true, window: None, has_overlay: false,
+                };
+                assert_eq!(host.discharges(s, guard)?, implied);
+                // In particular a refusal must leave the complement feasible.
+                let invalid = s.not(guard);
+                assert_eq!(solve(s, &[host.domain, host.path, invalid])?.is_none(), implied);
+                Ok(Verdict::Equivalent(Proof::Complete))
+            });
+            if cap == 16 {
+                assert!(result.is_err_and(|e| e.contains("gate limit")));
+                assert_eq!(remaining.max_gates, 0);
+            } else {
+                result?;
+            }
+            assert!(stats.gates > 0);
+            assert_eq!(remaining.max_gates, cap.saturating_sub(stats.gates));
+            assert!(remaining.max_ticks < initial_ticks);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn solver_exhaustion_does_not_start_a_short_replay() -> Result<(), String> {
         // The first complete pair already disagrees. A later backedge
         // consumes terms and then gates, neither of which are state caps.
@@ -913,7 +965,7 @@ mod tests {
             let mut limits = RamLimits { max_blocks: 8, max_gates: gates, ..RamLimits::default() };
             // A replay would succeed on this input even under the same cap.
             let mut probe = RamLimits { max_gates: gates / 2, ..limits };
-            assert!(matches!(short_replay(&mut plan, &mut probe, [(1, 3), (1, 2)])?, Some(Verdict::Divergent(_))));
+            assert!(matches!(short_replay(&mut plan, &mut probe, [(1, 3), (1, 2)])?, Verdict::Divergent(_)));
             let err = try_schedule(&mut plan, headers, pointers.schedule(), Some(pointers), &mut limits)
                 .err().ok_or("exhausted solver must not start a fresh replay")?;
             assert!(err.reason.contains(expected), "expected {expected}: {}", err.reason);

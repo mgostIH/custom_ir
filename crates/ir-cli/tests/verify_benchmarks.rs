@@ -97,6 +97,303 @@ fn callback_notes(row: &PublishedSummary) -> Vec<&str> {
         .collect()
 }
 
+/// Local, source-controlled ELF: both the receipts and the comparison
+/// subjects are freshly lifted from the very same executable mapping.
+#[test]
+fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::error::Error>> {
+    use ir_core::ast::{Bits, RegId, Width};
+    use ir_sat::{
+        receipt::{ExactMethod, Moment, Precondition, Predicate, Request, Requirement, ValueSource, publish},
+        spec::{Contract, Output, Source, WordInit},
+    };
+    let tmp = TempDirGuard::new("machine_leaf");
+    let asm = tmp.path().join("calls.s");
+    let path = tmp.path().join("calls.elf");
+    let dir = tmp.path().join("proofs");
+    fs::create_dir(&dir)?;
+    fs::write(&asm, r#"
+        .text
+        .macro fn name
+        .globl \name
+        .type \name,@function
+    \name:
+        .endm
+        .macro end name
+        .size \name,.-\name
+        .endm
+        .macro invoke callee
+        lea -8(%rsp),%rsp
+        call \callee
+        lea 8(%rsp),%rsp
+        .endm
+
+        fn inc1
+        mov $7,%edx
+        lea 1(%rax),%rax
+        ret
+        end inc1
+        fn inc2
+        mov $7,%edx
+        lea 2(%rax),%rax
+        ret
+        end inc2
+        fn guarded
+        lea 1(%rax),%rax
+        ret
+        end guarded
+        fn guarded_pred
+        lea 1(%rax),%rax
+        ret
+        end guarded_pred
+        fn reads
+        mov (%rsp),%rdx
+        lea 1(%rax),%rax
+        ret
+        end reads
+        fn trapping
+        cmp $0,%rax
+        jne 1f
+        lea 1(%rax),%rax
+        ret
+    1:  hlt
+        end trapping
+
+        fn root
+        invoke inc1
+        invoke inc2
+        ret
+        end root
+        fn mutant
+        invoke inc1
+        invoke inc1
+        ret
+        end mutant
+        fn live
+        invoke inc1
+        lea (%rax,%rdx),%rax
+        invoke inc2
+        lea (%rax,%rdx),%rax
+        ret
+        end live
+        fn short_stack
+        call inc1
+        ret
+        end short_stack
+        fn corrupt
+        invoke inc1
+        movq $0,(%rsp)
+        ret
+        end corrupt
+        fn rom_stack
+        lea marker+8(%rip),%rsp
+        call inc1
+        ret
+        end rom_stack
+        fn constrained
+        invoke guarded
+        ret
+        end constrained
+        fn constrained_ok
+        mov $0,%eax
+        invoke guarded
+        ret
+        end constrained_ok
+        fn on_path
+        cmp $0,%rax
+        jne 7f
+        invoke guarded_pred
+    7:  ret
+        end on_path
+        fn plus_if_zero
+        cmp $0,%rax
+        jne 8f
+        mov $1,%eax
+    8:  ret
+        end plus_if_zero
+        fn mem
+        invoke reads
+        ret
+        end mem
+        fn with_trap
+        invoke trapping
+        ret
+        end with_trap
+
+        fn add3
+        lea 3(%rax),%rax
+        ret
+        end add3
+        fn add17
+        lea 17(%rax),%rax
+        ret
+        end add17
+        fn add1
+        lea 1(%rax),%rax
+        ret
+        end add1
+        fn constant
+        mov $1,%eax
+        ret
+        end constant
+
+        fn scalar
+        invoke inc1
+    2:  cmp $0,%rdi
+        je 3f
+        lea 3(%rax),%rax
+        lea -1(%rdi),%rdi
+        jmp 2b
+    3:  ret
+        end scalar
+        .macro unrolled name, helper, tail
+        fn \name
+        invoke \helper
+    4:  cmp $2,%rdi
+        jb 5f
+        lea 6(%rax),%rax
+        lea -2(%rdi),%rdi
+        jmp 4b
+    5:  cmp $0,%rdi
+        je 6f
+        lea \tail(%rax),%rax
+    6:  ret
+        end \name
+        .endm
+        unrolled paired,inc1,3
+        unrolled bad_tail,inc1,4
+        unrolled bad_helper,inc2,3
+        .section .rodata
+        .balign 16
+        .quad 0
+    marker:
+        .quad 0
+    "#)?;
+    let out = Command::new("cc")
+        .args(["-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none,-e,root", "-o"])
+        .arg(&path).arg(&asm).output()?;
+    assert!(out.status.success(), "{out:?}");
+    let raw = fs::read(&path)?;
+    let img = ir_image::elf::Executable::load(&raw, None)?;
+    let rax = RegId(0);
+    let mut requests = Vec::new();
+    for (name, increment, narrow) in [
+        ("inc1", 1, false), ("inc2", 2, false), ("guarded", 1, true),
+        ("reads", 1, false), ("trapping", 1, true), ("guarded_pred", 1, true),
+    ] {
+        let (&entry, _) = img.functions.iter().find(|(_, (n, _))| n == name).ok_or("missing ELF symbol")?;
+        let program = ir_workbench::claim::receipts::x86_program(&img, &raw, entry, false, 4096)?;
+        let mut init = WordInit::Full(Width::B64);
+        let mut requires = None;
+        if name == "guarded_pred" {
+            let body = ir_core::text::parse("fn @zero(%x:bv64) -> bv1 { entry: %ok:bv1 = eq %x,0:bv64\n ret %ok }")?;
+            let pred = Predicate::check(
+                std::sync::Arc::new(ir_core::verified::OwnedVerifiedFunction::verify(body)?),
+                Box::new([ValueSource::Register { when: Moment::Entry, reg: rax }]),
+                Moment::Entry, &[(rax, Width::B64)].into(), &[],
+            )?;
+            requires = Some(Precondition { conjuncts: Box::new([Requirement::Predicate(pred)]) });
+        } else if narrow {
+            init = WordInit::Fixed(Bits::from_u64(Width::B64, 0));
+        }
+        let c = Contract {
+            registers: [(rax, init)].into(), requires,
+            outputs: vec![(Output::Register(rax), Output::Return(0))],
+            spec_args: vec![Source::Register(rax)],
+            ..Default::default()
+        };
+        let spec = if narrow {
+            "fn @one(%x:bv64) -> bv64 { entry: ret 1:bv64 }".to_string()
+        } else {
+            format!("fn @inc(%x:bv64) -> bv64 {{ entry: %y:bv64 = add %x, {increment}:bv64\n ret %y }}")
+        };
+        requests.push(Request::verification(program, ir_core::text::parse(&spec)?, c, ExactMethod::ExactSmtUnsat)?);
+    }
+    publish(&dir, &requests)?;
+    let elf = path.to_str().expect("ELF path");
+    let package = dir.to_str().expect("receipt path");
+    let table = format!("{:#x}:1", elf_sym_addr(&raw, "marker"));
+    let compare = |lhs: &str, rhs: &str, extra: &[&str], expected: &str| {
+        let mut args = vec![
+            "compare", "--left-elf", elf, "--left-symbol", lhs, "--left-receipts", package,
+            "--right-elf", elf, "--right-symbol", rhs, "--format", "json",
+            "--private-stack", "rsp:64:16:8", "--left-table", &table, "--max-blocks", "32",
+        ];
+        args.extend_from_slice(extra);
+        let (rc, doc, stderr, ms) = run_json(&args);
+        let t = &doc["projection_telemetry"];
+        eprintln!("machine {lhs}/{rhs} {:?}: {} {} projected={} original={} attempted={} failed={} refusals={} ({ms}ms)",
+            extra.first(), doc["verdict"], doc["proof"]["method"], t["projected_activations"],
+            t["original_activations"], t["attempted"], t["failed_attempts"], t["refusals"]);
+        assert_eq!(doc["verdict"], expected, "{lhs}/{rhs}: {stderr} {doc}");
+        if expected == "Divergent" {
+            assert_eq!(rc, Some(1));
+            assert_eq!(doc["counterexample_kind"], "ReplayedCounterexample", "{doc}");
+            assert_eq!(doc["witness_provenance"], "original_body_replay");
+            for side in ["left", "right"] { assert_eq!(doc[side]["replayed_by"], "ir-eval"); }
+        }
+        doc
+    };
+    let canonical = ["--canonical-inputs"];
+    let success = compare("root", "add3", &canonical, "Equivalent");
+    let t = &success["projection_telemetry"];
+    assert_eq!(t["attempted"], 2, "{success}");
+    assert_eq!(t["projected_activations"], 2, "{success}");
+    assert_eq!(t["original_activations"], 0);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["refusals"], serde_json::json!({}));
+    let sites = t["sites"].as_array().expect("site counts");
+    assert_eq!(sites.len(), 2);
+    assert_ne!(sites[0]["entry"], sites[1]["entry"]);
+    assert!(sites.iter().all(|s| s["side"] == "left" && s["projected_activations"] == 1));
+    let forced = compare("root", "add3", &["--force-original", "--canonical-inputs"], "Equivalent");
+    assert_eq!(forced["subjects"][0]["applications"], success["subjects"][0]["applications"]);
+    assert_eq!(forced["projection_telemetry"]["refusals"]["forced_original"], 2);
+    let mutant = compare("mutant", "add3", &canonical, "Divergent");
+    assert_eq!(mutant["projection_telemetry"]["projected_activations"], 2);
+
+    for (lhs, rhs, verdict, reason, n) in [
+        ("live", "add17", "Equivalent", "live_clobber", 2),
+        ("constrained", "constant", "Divergent", "entry_guard", 1),
+        ("mem", "add1", "Equivalent", "memory_effect", 1),
+        ("with_trap", "add1", "Divergent", "trap_op", 1),
+        ("root", "add3", "Equivalent", "address_mismatch", 2),
+    ] {
+        let flags: &[&str] = if reason == "address_mismatch" { &[] } else { &canonical };
+        let doc = compare(lhs, rhs, flags, verdict);
+        let t = &doc["projection_telemetry"];
+        assert_eq!(t["projected_activations"], 0, "{doc}");
+        assert_eq!(t["original_activations"], n, "{doc}");
+        assert_eq!(t["refusals"][reason], n, "{doc}");
+    }
+    for (lhs, rhs) in [("constrained_ok", "constant"), ("on_path", "plus_if_zero")] {
+        let covered = compare(lhs, rhs, &canonical, "Equivalent");
+        assert_eq!(covered["projection_telemetry"]["projected_activations"], 1, "{covered}");
+    }
+    for name in ["short_stack", "corrupt"] {
+        let doc = compare(name, "add1", &canonical, "Unknown");
+        assert_eq!(doc["blocker"]["kind"], "open_cfg", "{doc}");
+        let t = &doc["projection_telemetry"];
+        assert_eq!(t["failed_attempts"], 1, "{doc}");
+        assert_eq!(t["projected_activations"], 0);
+        assert_eq!(t["original_activations"], 0);
+    }
+    let fault = compare("rom_stack", "add1", &canonical, "Divergent");
+    assert_eq!(fault["left"]["exit"]["kind"], "fault", "{fault}");
+    assert_eq!(fault["projection_telemetry"]["attempted"], 0);
+
+    // One projected helper per side, then an arbitrary number of full
+    // iterations and (for odd n) one scalar tail. Replay both mutations.
+    let paired = ["--canonical-inputs", "--right-receipts", package];
+    let proof = compare("scalar", "paired", &paired, "Equivalent");
+    assert_eq!(proof["proof"]["method"], "phased_lockstep_induction", "{proof}");
+    assert_eq!(proof["projection_telemetry"]["projected_activations"], 2, "{proof}");
+    for bad in ["bad_tail", "bad_helper"] {
+        let replay = compare("scalar", bad, &paired, "Divergent");
+        assert_eq!(replay["projection_telemetry"]["projected_activations"], 2, "{replay}");
+    }
+    Ok(())
+}
+
 #[test]
 fn verify_medium_isa_safety_dispatchers() {
     let Some(root) = benchmarks_dir() else {

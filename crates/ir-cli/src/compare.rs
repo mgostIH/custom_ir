@@ -33,6 +33,7 @@ Inputs:
   --base-vs-patch     Compare one target before and after applying --patch in memory.
   --SIDE-patch FILE.json   Patch only that image. No receipts on a patched side.
   --SIDE-receipts DIR      Recheck a v5 package against that image, including paired GBA.
+  --force-original         Execute bound receipt callees without projecting their effects.
 
 Behavior (default):
   --observe return|events|ram
@@ -46,8 +47,8 @@ Behavior (default):
       Up to 64 selections in this mode.
   --check-callee-saved   With --base-vs-patch, compare callee-saved GPRs across
       versions plus the first result and any explicit registers. Not a preservation test.
-  --canonical-inputs  Assume 48-bit canonical x86-64 accesses and near targets
-      instead of retaining address exceptions. Not with receipts.
+  --canonical-inputs  Assume 48-bit canonical x86-64 accesses and near targets.
+      SysV ELF receipts retain every exception encoded in the checked bodies.
   --assume-default-mxcsr  Assume masked SSE exceptions, DAZ/FTZ off and reserved
       bits clear on x86-64, including receipt dependencies. Rounding and flags can vary.
   --zero-extend REG:BITS   Assume all bits above the low BITS are zero on entry.
@@ -102,6 +103,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: 
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Options {
     canonical_inputs: bool,
+    #[serde(skip)]
+    force_original: bool,
     assume_default_mxcsr: bool,
     #[serde(deserialize_with = "present")]
     observe: Option<String>,
@@ -219,6 +222,7 @@ impl BoundOptionsRequest {
     fn into_options(self) -> Options {
         Options {
             canonical_inputs: self.canonical_inputs,
+            force_original: false,
             assume_default_mxcsr: self.assume_default_mxcsr,
             observe: self.observe,
             registers: self.registers,
@@ -557,7 +561,7 @@ impl<'b, 'e> Source<'b, 'e> {
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
                 let image = bound(&img);
-                let settings = BoundOptions { mxcsr, include_exceptions: !contract.canonical_48, ..settings() };
+                let settings = BoundOptions { mxcsr, include_exceptions: package.is_some() || !contract.canonical_48, ..settings() };
                 image.with_subject(target.root(&img)?, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
@@ -615,7 +619,7 @@ impl<'b, 'e> Source<'b, 'e> {
                 };
                 let is_x86 = matches!(bound.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
                 let settings = if is_x86 {
-                    BoundOptions { mxcsr, include_exceptions: !contract.canonical_48, ..settings() }
+                    BoundOptions { mxcsr, include_exceptions: bound.receipts.is_some() || !contract.canonical_48, ..settings() }
                 } else {
                     settings()
                 };
@@ -783,6 +787,7 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
     while let Some(flag) = args.next() {
         if !matches!(flag.as_str(), "--register" | "--zero-extend" | "--ram" | "--init-reg") && !seen.insert(flag.clone()) { return Err(format!("repeated {flag}")); }
         if flag == "--canonical-inputs" { o.canonical_inputs = true; continue; }
+        if flag == "--force-original" { o.force_original = true; continue; }
         if flag == "--assume-default-mxcsr" { o.assume_default_mxcsr = true; continue; }
         if flag == "--base-vs-patch" { base_vs_patch = true; continue; }
         if flag == "--check-callee-saved" { o.check_callee_saved = true; continue; }
@@ -952,12 +957,22 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms (and --canonical-inputs is not supported with --ram/--init-reg)".into());
     }
-    if o.canonical_inputs && sources.iter().any(|s| match s {
-        Source::Machine(_, _, Some(_), _) => true,
+    let has_receipts = sources.iter().any(|s| match s {
+        Source::Machine(_, _, receipts, _) | Source::Gba(_, _, _, receipts) => receipts.is_some(),
         Source::Bound(b, ..) => b.receipts.is_some(),
-        Source::Ir(_) | Source::Machine(_, _, None, _) | Source::Gba(..) => false,
+        Source::Ir(_) => false,
+    });
+    if has_receipts && o.canonical_inputs && !sources.iter().all(|s| match s {
+        Source::Machine(image, ..) => matches!(image.bytes(), ImageBytes::Elf(_)) && bound(image).abi().name == "sysv",
+        Source::Bound(b, ..) => matches!(b.image.bytes(), ImageBytes::Elf(_)) && b.abi().name == "sysv",
+        Source::Ir(_) | Source::Gba(..) => false,
     }) {
-        return Err("receipt packages require exception-inclusive comparison; remove --canonical-inputs".into());
+        return Err("only SysV ELF receipt packages support --canonical-inputs".into());
+    }
+    if o.force_original && (!has_receipts || property.is_some() || left_ax.is_some() || right_ax.is_some()
+        || !o.ram.is_empty() || !o.init_reg.is_empty())
+    {
+        return Err("--force-original requires a behavioral comparison with receipts".into());
     }
     if o.check_callee_saved && (left_ax.is_some() || right_ax.is_some() || !o.ram.is_empty() || !o.init_reg.is_empty()) {
         return Err("--check-callee-saved is not supported with --axioms/--ram/--init-reg".into());
@@ -1505,10 +1520,33 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Compar
     let limits = RamLimits { max_blocks, ..RamLimits::default() };
     let [left, right] = sources;
     let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend,
-        canonical_48: o.canonical_inputs, canonical_stack: abi.is_some_and(|a| a.name != "aapcs"), ..Contract::default() };
+        canonical_48: o.canonical_inputs, canonical_stack: abi.is_some_and(|a| a.name != "aapcs"),
+        force_original: o.force_original, ..Contract::default() };
     left.with_prepared("left",o.left_table.as_deref(),o.assume_default_mxcsr,c, |l,c| right.with_prepared("right",o.right_table.as_deref(),o.assume_default_mxcsr,c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
+}
+
+fn projection_telemetry(t: &compare::ProjectionTelemetry) -> Value {
+    let counts = |c: &compare::ProjectionCounts| json!({
+        "attempted": c.attempted, "failed_attempts": c.failed_attempts(),
+        "projected_activations": c.projected_activations, "original_activations": c.original_activations,
+        "refusals": c.refusals,
+    });
+    let mut report = counts(&t.totals());
+    let mut sites = Vec::new();
+    for (side, entries) in ["left", "right"].into_iter().zip(&t.sides) {
+        for (&(caller, block, target), c) in entries {
+            let mut row = counts(c);
+            row["side"] = side.into();
+            row["caller"] = json!(ir_analysis::Pc::from(caller));
+            row["call_block"] = block.0.into();
+            row["entry"] = json!(ir_analysis::Pc::from(target));
+            sites.push(row);
+        }
+    }
+    report["sites"] = sites.into();
+    report
 }
 
 fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<'a>, abi: Option<&str>, mode: &str, limits: RamLimits) -> Result<claim::Comparison, String> {
@@ -1518,7 +1556,8 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
         "immutable_overlay":s.side.table.as_ref().map(|t| json!({"base":format!("{:#x}",t.base),"bytes":t.bytes}))});
     let subjects = [describe(&l),describe(&r)];
     c.sides = [l.side, r.side];
-    let (verdict, mut report) = match claim::compare(l.body,r.body,&mut c,limits)? {
+    let (outcome, stats) = l.body.compare_with_stats(r.body, &mut c, limits)?;
+    let (verdict, mut report) = match outcome {
             Verdict::Equivalent(proof) => {
                 fn describe(proof: Proof) -> Value {
                     match proof {
@@ -1559,6 +1598,7 @@ fn compare_subjects<'a>(l: Subject<'a, '_>, r: Subject<'a, '_>, mut c: Contract<
             }
     };
     report["subjects"] = subjects.into();
+    report["projection_telemetry"] = projection_telemetry(&stats.projection_telemetry);
     report["contract"] = json!({
         "scope":match abi {
             Some("aapcs") => "GBA paired ELF/ROM L1 (flat-RAM replay, not cartridge bus alignment rounding); loader immutable bytes override mutable RAM",
