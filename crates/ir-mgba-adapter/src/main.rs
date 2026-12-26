@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ir_mgba_adapter::{MgbaConfig, MgbaMachine, parse_key_schedule};
+use ir_mgba_adapter::{MgbaConfig, MgbaMachine, parse_key_schedule, parse_key_schedule_file};
 use ir_protocol::CheckpointBudget;
 use ir_protocol::transport::{CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, ServerLimits, serve_with_limits};
 
@@ -27,6 +27,10 @@ Example via the client: custom-ir runtime probe --rom game.gba --probe exec:0x08
                              overlapping masks combine. A bare mask applies to all frames.
                              Use None, 0x0..0x3ff or join A, B, Start, Select, Up, Down,
                              Left, Right, L and R with +. Default: no schedule.
+  --keys-file FILE           Read a key schedule from a regular UTF-8 file (up to 4 MiB,
+                             no symlinks). Supports # comments, blank lines, and comma- or
+                             newline-separated FRAME[-END]:MASK entries. Cannot be combined
+                             with --keys.
   --max-checkpoints N        Limit stored checkpoints (default 32).
   --max-checkpoint-bytes N   Limit total checkpoint storage in bytes (default 67108864).
   --max-steps N              Limit steps per run, excluding boot frames (default 2000000).
@@ -46,7 +50,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
     let mut state_path: Option<PathBuf> = None;
     let mut skip_bios = true;
     let mut boot_frames = 0u32;
-    let mut key_schedule = Vec::new();
+    let mut keys_spec: Option<String> = None;
+    let mut keys_file: Option<PathBuf> = None;
     let mut max_checkpoints = DEFAULT_MAX_CHECKPOINTS;
     let mut max_checkpoint_bytes = DEFAULT_MAX_CHECKPOINT_BYTES;
     let mut max_steps = 2_000_000u64;
@@ -72,8 +77,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
                 boot_frames = val.parse::<u32>().map_err(|_| format!("invalid --boot-frames `{val}`"))?;
             }
             Some("--keys") => {
+                if keys_spec.is_some() {
+                    return Err("repeated --keys".into());
+                }
                 let val = arg_utf8(iter.next().ok_or("missing spec for --keys")?, "--keys")?;
-                key_schedule = parse_key_schedule(&val).map_err(|e| format!("invalid --keys schedule: {e}; use a mask or FRAME[-END]:MASK entries separated by commas"))?;
+                keys_spec = Some(val);
+            }
+            Some("--keys-file") => {
+                if keys_file.is_some() {
+                    return Err("repeated --keys-file".into());
+                }
+                let val = iter.next().ok_or("missing path for --keys-file")?;
+                keys_file = Some(PathBuf::from(val));
             }
             Some("--max-checkpoints") => {
                 let val = arg_utf8(iter.next().ok_or("missing count for --max-checkpoints")?, "--max-checkpoints")?;
@@ -94,6 +109,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<MgbaConfig, St
         }
     }
 
+    let key_schedule = match (keys_spec.as_deref(), keys_file.as_deref()) {
+        (Some(_), Some(_)) => return Err("pass either --keys or --keys-file, not both".into()),
+        (Some(val), None) => parse_key_schedule(val).map_err(|e| {
+            format!("invalid --keys schedule: {e}; use a mask or FRAME[-END]:MASK entries separated by commas")
+        })?,
+        (None, Some(path)) => parse_key_schedule_file(path)
+            .map_err(|e| format!("invalid --keys-file: {e}"))?,
+        (None, None) => Vec::new(),
+    };
     let rom_path = rom_path.ok_or("missing required --rom FILE")?;
     let mut cfg = MgbaConfig::new(rom_path);
     cfg.save_path = save_path;

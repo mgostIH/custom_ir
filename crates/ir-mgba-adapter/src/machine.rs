@@ -116,6 +116,31 @@ pub fn parse_key_schedule(spec: &str) -> Result<Vec<KeyEvent>, String> {
     Ok(events)
 }
 
+pub const MAX_KEY_SCHEDULE_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Parse a frame key schedule from a bounded regular UTF-8 file (rejecting symlinks).
+///
+/// Supports `#` comments (full-line and inline), blank lines, and comma- or
+/// newline-separated `FRAME[-END]:MASK` entries via [`parse_key_schedule`].
+pub fn parse_key_schedule_file(path: &Path) -> Result<Vec<KeyEvent>, String> {
+    let bytes = read_bounded_regular_file_opts(path, MAX_KEY_SCHEDULE_FILE_BYTES, "key schedule", true)
+        .map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("{}: key schedule file must be valid UTF-8: {e}", path.display()))?;
+    let mut events = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let body = line.split('#').next().unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
+        }
+        let line_no = idx + 1;
+        let parsed = parse_key_schedule(body)
+            .map_err(|e| format!("{}: line {line_no}: {e}", path.display()))?;
+        events.extend(parsed);
+    }
+    Ok(events)
+}
+
 pub fn keys_at_frame(schedule: &[KeyEvent], frame: u32) -> u32 {
     let mut mask = 0u32;
     for ev in schedule {
@@ -297,15 +322,50 @@ const MAX_GBA_ROM_BYTES: usize = 0x0200_0000;
 const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
 
 fn read_bounded_regular_file(path: &std::path::Path, limit: usize, label: &str) -> Result<Vec<u8>, RuntimeError> {
+    read_bounded_regular_file_opts(path, limit, label, false)
+}
+
+fn read_bounded_regular_file_opts(
+    path: &std::path::Path,
+    limit: usize,
+    label: &str,
+    reject_symlinks: bool,
+) -> Result<Vec<u8>, RuntimeError> {
     use std::io::Read as _;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if reject_symlinks && fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(RuntimeError::Trace(format!(
+            "{}: refusing symlink for {label}",
+            path.display()
+        )));
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o4000 | 0o2000000); // O_NONBLOCK | O_CLOEXEC
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        const LINUX_O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(target_arch = "aarch64")]
+        const LINUX_O_NOFOLLOW: i32 = 0o100000;
+        let mut flags = 0o4000 | 0o2000000; // O_NONBLOCK | O_CLOEXEC
+        if reject_symlinks {
+            flags |= LINUX_O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
     }
-    let mut file = opts.open(path)?;
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            if reject_symlinks && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(RuntimeError::Trace(format!(
+                    "{}: refusing symlink for {label}",
+                    path.display()
+                )));
+            }
+            return Err(e.into());
+        }
+    };
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(RuntimeError::Trace(format!("{}: expected a regular file", path.display())));
