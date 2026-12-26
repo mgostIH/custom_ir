@@ -299,6 +299,12 @@ mod rtc {
         finish(machine)
     }
 
+    fn narrow_time_t() -> bool {
+        #[cfg(target_pointer_width = "64")]
+        assert!(supports_pinned_rtc(), "64-bit mGBA must support --rtc-epoch");
+        cfg!(target_pointer_width = "32") && !supports_pinned_rtc()
+    }
+
     fn shadow_utc(dir: &Path) {
         // TZif v1: no transitions, one UTC-04:00 type, four abbreviation bytes.
         let mut tz = [0; 54];
@@ -317,7 +323,7 @@ mod rtc {
             let mut cfg = MgbaConfig::new(path.into());
             cfg.rtc_epoch = Some(EPOCH);
             let err = MgbaMachine::open(&cfg).err().expect("unsafe timezone must be refused");
-            assert!(err.to_string().contains("TZ=UTC0 and TZDIR unset"), "{err}");
+            assert!(err.to_string().contains("TZ=UTC0 and TZDIR=/dev/null"), "{err}");
             return;
         }
         let path = write_custom_rom("rtc_env", &cartridge());
@@ -328,7 +334,8 @@ mod rtc {
         cmd.args(["--exact", "rtc::in_process_refuses_shadowable_or_non_utf8_timezone"]).env(ROM, &path);
         for out in [
             cmd.env("TZ", "UTC0").env("TZDIR", dir).output().unwrap(),
-            cmd.env("TZ", OsStr::from_bytes(b"UTC0\xff")).env_remove("TZDIR").output().unwrap(),
+            cmd.env("TZ", "UTC0").env_remove("TZDIR").output().unwrap(),
+            cmd.env("TZ", OsStr::from_bytes(b"UTC0\xff")).env("TZDIR", "/dev/null").output().unwrap(),
         ] {
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
@@ -346,7 +353,7 @@ mod rtc {
         let path = write_custom_rom("rtc_cli", &rom);
         let dir = path.parent().unwrap();
         let _guard = TempDirGuard(dir.to_path_buf());
-        if !supports_pinned_rtc() {
+        if narrow_time_t() {
             let out = Command::new(env!("CARGO_BIN_EXE_ir-mgba-adapter"))
                 .arg("--rom").arg(&path).args(["--rtc-epoch", &EPOCH.to_string()]).output().unwrap();
             assert_eq!(out.status.code(), Some(1));
@@ -383,9 +390,13 @@ mod rtc {
             time
         };
         shadow_utc(dir);
-        assert_eq!(read_env(OsStr::new("UTC0"), Some(dir), EPOCH, 60), AFTER);
-        assert_eq!(read_env(OsStr::from_bytes(b"UTC0\xff"), None, EPOCH, 60), AFTER);
-        let read = |zone: &str, epoch, frames| read_env(OsStr::new(zone), None, epoch, frames);
+        // Both a forged zone and an inherited system default must trigger re-exec.
+        for tzdir in [Some(dir), None] {
+            assert_eq!(read_env(OsStr::new("UTC0"), tzdir, EPOCH, 60), AFTER, "{tzdir:?}");
+        }
+        let pinned = Some(Path::new("/dev/null"));
+        assert_eq!(read_env(OsStr::from_bytes(b"UTC0\xff"), pinned, EPOCH, 60), AFTER);
+        let read = |zone: &str, epoch, frames| read_env(OsStr::new(zone), pinned, epoch, frames);
         assert_eq!(read("America/New_York", 946_684_800, 0), Y2K);
         assert_eq!(read("Europe/Berlin", 4_030_862_011, 0), [0x97, 9, 0x24, 2, 0x11, 0x53, 0x31]);
         for zone in ["America/New_York", "Europe/Berlin", "UTC0"] {
@@ -407,7 +418,7 @@ mod rtc {
         if !MgbaConfig::has_pinned_rtc_env() {
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "rtc::pinned_checkpoint_rewinds_frame_and_preserves_partial_gpio_read"])
-                .env("TZ", "UTC0").env_remove("TZDIR").output().unwrap();
+                .env("TZ", "UTC0").env("TZDIR", "/dev/null").output().unwrap();
             let stdout = String::from_utf8_lossy(&child.stdout);
             assert!(child.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&child.stderr));
             return;
@@ -426,7 +437,7 @@ mod rtc {
         cfg.save_path = Some(save);
         cfg.rtc_epoch = Some(EPOCH);
         cfg.boot_frames = 59;
-        if !supports_pinned_rtc() {
+        if narrow_time_t() {
             let err = MgbaMachine::open(&cfg).err().expect("narrow time_t must refuse pinning");
             assert_eq!(err.to_string(), NARROW_TIME);
             return;

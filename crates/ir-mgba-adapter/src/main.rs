@@ -160,7 +160,7 @@ fn run() -> Result<(), (u8, String)> {
         let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
             .env("TZ", "UTC0")
-            .env_remove("TZDIR")
+            .env("TZDIR", "/dev/null")
             .exec();
         return Err((1, format!("cannot restart adapter in UTC: {err}")));
     }

@@ -255,7 +255,7 @@ pub struct MgbaConfig {
     pub skip_bios: bool,
     pub boot_frames: u32,
     /// UTC Unix seconds at frame zero. The cartridge sees `epoch + frame_counter / 60`.
-    /// In-process callers must start with `TZ=UTC0` and `TZDIR` unset: mGBA uses localtime_r.
+    /// Start with `TZ=UTC0` and, on Unix, `TZDIR=/dev/null`: mGBA uses localtime_r.
     /// This is session configuration; supply it again when reopening a named state.
     pub rtc_epoch: Option<i64>,
     pub key_schedule: Vec<KeyEvent>,
@@ -268,10 +268,12 @@ impl MgbaConfig {
     pub const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
         946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
 
-    /// A named zone file takes precedence over the POSIX `UTC0` rule.
+    /// For unprivileged processes, `/dev/null/UTC0` fails with ENOTDIR so
+    /// glibc parses the POSIX rule instead of loading a zone file from its
+    /// configured datadir. Secure execution (`__libc_enable_secure`) ignores TZDIR.
     pub fn has_pinned_rtc_env() -> bool {
         std::env::var_os("TZ").as_deref() == Some(std::ffi::OsStr::new("UTC0"))
-            && std::env::var_os("TZDIR").is_none()
+            && std::env::var_os("TZDIR").as_deref() == cfg!(unix).then_some(std::ffi::OsStr::new("/dev/null"))
     }
 
     pub fn new(rom_path: PathBuf) -> Self {
@@ -513,13 +515,8 @@ impl MgbaMachine {
                 return Err(RuntimeError::Trace(format!("--rtc-epoch must be in {:?}", MgbaConfig::RTC_EPOCH_RANGE)));
             }
             if !MgbaConfig::has_pinned_rtc_env() {
-                return Err(RuntimeError::Trace("pinned in-process RTC requires TZ=UTC0 and TZDIR unset at startup".into()));
-            }
-            // Even with TZDIR unset, glibc tries this name before parsing the
-            // POSIX rule. Restarting cannot fix a system-wide shadow.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            if !matches!(Path::new("/usr/share/zoneinfo/UTC0").try_exists(), Ok(false)) {
-                return Err(RuntimeError::Trace("cannot pin RTC: /usr/share/zoneinfo/UTC0 may shadow TZ=UTC0".into()));
+                let dir = if cfg!(unix) { "TZDIR=/dev/null" } else { "TZDIR unset" };
+                return Err(RuntimeError::Trace(format!("pinned in-process RTC requires TZ=UTC0 and {dir} at startup")));
             }
         }
         let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
