@@ -48,7 +48,7 @@ Behavior (default):
   --check-callee-saved   With --base-vs-patch, compare callee-saved GPRs across
       versions plus the first result and any explicit registers. Not a preservation test.
   --canonical-inputs  Assume 48-bit canonical x86-64 accesses and near targets.
-      SysV ELF receipts retain every exception encoded in the checked bodies.
+      SysV ELF receipts on either side retain encoded exceptions on both sides.
   --assume-default-mxcsr  Assume masked SSE exceptions, DAZ/FTZ off and reserved
       bits clear on x86-64, including receipt dependencies. Rounding and flags can vary.
   --zero-extend REG:BITS   Assume all bits above the low BITS are zero on entry.
@@ -550,7 +550,7 @@ impl<'b, 'e> Source<'b, 'e> {
         Ok(QuerySide::Checked { report: serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, summary })
     }
 
-    fn with_prepared(self, which: &str, table: Option<&str>, mxcsr: bool, contract: Contract<'static>,
+    fn with_prepared(self, which: &str, table: Option<&str>, x86: BoundOptions, contract: Contract<'static>,
         f: impl FnOnce(Subject<'_, '_>, Contract<'static>) -> Result<claim::Comparison, String>) -> Result<claim::Comparison, String> {
         match self {
             Self::Ir((function, _)) => {
@@ -561,13 +561,12 @@ impl<'b, 'e> Source<'b, 'e> {
             Self::Machine(img, target, receipts, raw) => {
                 let package = receipts.zip(raw);
                 let image = bound(&img);
-                let settings = BoundOptions { mxcsr, include_exceptions: package.is_some() || !contract.canonical_48, ..settings() };
-                image.with_subject(target.root(&img)?, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
+                image.with_subject(target.root(&img)?, x86, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((image.abi(), readonly)))?, image: readonly.into() };
                     if let Some((dir,raw)) = package {
                         let entry = subject.entry.ok_or("missing machine entry")?;
-                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None,mxcsr)
+                        let (calls,applications) = match check::Session::load(Path::new(&dir),&img,Some(&raw),None,x86.mxcsr)
                             .and_then(|session| session.ram(&img,entry,ir_sat::receipt::RamHost::Comparison(&contract,&side))) {
                             Ok(value) => value,
                             Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
@@ -618,11 +617,7 @@ impl<'b, 'e> Source<'b, 'e> {
                     None => target.root(bound.image)?,
                 };
                 let is_x86 = matches!(bound.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
-                let settings = if is_x86 {
-                    BoundOptions { mxcsr, include_exceptions: bound.receipts.is_some() || !contract.canonical_48, ..settings() }
-                } else {
-                    settings()
-                };
+                let settings = if is_x86 { x86 } else { settings() };
                 bound.with_subject(root, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
                     let readonly = subject.prepared.readonly();
                     let side = Side { table: overlay(table, Some((bound.abi(), readonly)))?, image: readonly.into() };
@@ -986,7 +981,14 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     } else if has_axioms || has_pinned_ram {
         compare_with_axioms_cli(sources, &o, left_ax, right_ax)?
     } else {
-        behavioral(sources, &o)?
+        // Both sides constrain one domain. Specializing just the unbound
+        // peer could exclude an encoded trap in the checked body.
+        let x86 = BoundOptions {
+            mxcsr: o.assume_default_mxcsr,
+            include_exceptions: has_receipts || !o.canonical_inputs,
+            ..settings()
+        };
+        behavioral(sources, &o, x86)?
     };
     let stage = if property.is_some() { "property" } else { "behavior" };
     let verdict = comparison.verdict;
@@ -1478,7 +1480,7 @@ fn compare_with_axioms_cli(
     }
 }
 
-fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Comparison, String> {
+fn behavioral(sources: [Source<'_, '_>; 2], o: &Options, x86: BoundOptions) -> Result<claim::Comparison, String> {
     if !o.ram.is_empty() || !o.init_reg.is_empty() {
         return Err("--ram and --init-reg require a fixed-input comparison of two unpatched x86-64 ELF64 files".into());
     }
@@ -1522,12 +1524,13 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options) -> Result<claim::Compar
     let c = Contract { registers, observe, private_stack, entry_stack_residue, entry_widths, zero_extend,
         canonical_48: o.canonical_inputs, canonical_stack: abi.is_some_and(|a| a.name != "aapcs"),
         force_original: o.force_original, ..Contract::default() };
-    left.with_prepared("left",o.left_table.as_deref(),o.assume_default_mxcsr,c, |l,c| right.with_prepared("right",o.right_table.as_deref(),o.assume_default_mxcsr,c, |r,c| {
+    left.with_prepared("left",o.left_table.as_deref(),x86,c, |l,c| right.with_prepared("right",o.right_table.as_deref(),x86,c, |r,c| {
         compare_subjects(l, r, c, abi.map(|a| a.name), mode, limits)
     }))
 }
 
 fn projection_telemetry(t: &compare::ProjectionTelemetry) -> Value {
+    let address = |a: ir_core::provenance::Address| json!({"context": a.context.0, "pc": format!("{:#x}", a.pc)});
     let counts = |c: &compare::ProjectionCounts| json!({
         "attempted": c.attempted, "failed_attempts": c.failed_attempts(),
         "projected_activations": c.projected_activations, "original_activations": c.original_activations,
@@ -1539,9 +1542,9 @@ fn projection_telemetry(t: &compare::ProjectionTelemetry) -> Value {
         for (&(caller, block, target), c) in entries {
             let mut row = counts(c);
             row["side"] = side.into();
-            row["caller"] = json!(ir_analysis::Pc::from(caller));
+            row["caller"] = address(caller);
             row["call_block"] = block.0.into();
-            row["entry"] = json!(ir_analysis::Pc::from(target));
+            row["entry"] = address(target);
             sites.push(row);
         }
     }
@@ -1707,6 +1710,18 @@ fn divergence(d: &Divergence, arch: Option<&dyn arch_common::Lifter>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_sites_preserve_adjacent_high_half_pcs_and_contexts() {
+        use ir_core::{ast::{BlockId, ContextId}, provenance::Address};
+        let caller = Address { context: ContextId(3), pc: 0xffff_ffff_8000_1000 };
+        let target = Address { context: ContextId(7), pc: caller.pc + 1 };
+        let mut t = compare::ProjectionTelemetry::default();
+        t.sides[1].entry((caller, BlockId(9), target)).or_default().attempted = 1;
+        let row = &projection_telemetry(&t)["sites"][0];
+        assert_eq!(row["caller"], json!({"context": 3, "pc": "0xffffffff80001000"}));
+        assert_eq!(row["entry"], json!({"context": 7, "pc": "0xffffffff80001001"}));
+    }
 
     #[test]
     fn callee_saved_gprs_match_abi_and_reject_unsupported() {

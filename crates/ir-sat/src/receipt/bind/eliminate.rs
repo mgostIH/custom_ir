@@ -475,7 +475,7 @@ impl Producer {
                 // LOSSLESS x86 RET raises #GP (2) or #SS (3) on bad addresses.
                 // Only those authenticated guards, not arbitrary Arch traps,
                 // are covered by the canonical slot and token obligation.
-                Exit::TrapExit(TrapReason::Arch(2 | 3)) if ret => (),
+                Exit::TrapExit(TrapReason::Arch(2 | 3)) if ret && block.insts.len() == 1 => (),
                 Exit::TrapExit(_) => forbidden_trap = true,
                 Exit::Call { .. } => return Err("nested_call"),
                 Exit::Return(_) | Exit::IndirectJump { .. } => return Err("non_abi_return"),

@@ -169,8 +169,8 @@ pub(crate) enum Projection {
     Original(&'static str),
 }
 
-/// Attempted includes discarded engines and failures before a decision.
-/// Only decisions in a conclusive execution count as activations.
+/// Attempted includes discarded engines, alignments, step rebuilds and
+/// failures before a decision. Only the selected execution owns activations.
 #[derive(Debug, Default)]
 pub struct ProjectionCounts {
     pub attempted: u64,
@@ -196,9 +196,11 @@ impl ProjectionCounts {
         *n = n.saturating_add(1);
     }
 
-    fn merge(&mut self, other: &Self, committed: bool) {
-        self.attempted = self.attempted.saturating_add(other.attempted);
-        if committed {
+    fn merge(&mut self, other: &Self, part: ProjectionPart) {
+        if part != ProjectionPart::Decisions {
+            self.attempted = self.attempted.saturating_add(other.attempted);
+        }
+        if part != ProjectionPart::Attempts {
             self.projected_activations = self.projected_activations.saturating_add(other.projected_activations);
             self.original_activations = self.original_activations.saturating_add(other.original_activations);
             for (&reason, &count) in &other.refusals {
@@ -207,6 +209,15 @@ impl ProjectionCounts {
             }
         }
     }
+}
+
+/// Speculation records attempts immediately; only the winner contributes
+/// decisions. A conclusive engine transfers both parts together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionPart {
+    Attempts,
+    Decisions,
+    All,
 }
 
 /// Keyed by caller, original CALL block, and linked target within each side.
@@ -220,15 +231,15 @@ impl ProjectionTelemetry {
     pub fn totals(&self) -> ProjectionCounts {
         let mut totals = ProjectionCounts::default();
         for counts in self.sides.iter().flat_map(BTreeMap::values) {
-            totals.merge(counts, true);
+            totals.merge(counts, ProjectionPart::All);
         }
         totals
     }
 
-    pub(crate) fn merge(&mut self, engine: &Self, committed: bool) {
-        for (dst, src) in self.sides.iter_mut().zip(&engine.sides) {
+    pub(crate) fn merge(&mut self, other: &Self, part: ProjectionPart) {
+        for (dst, src) in self.sides.iter_mut().zip(&other.sides) {
             for (&key, counts) in src {
-                dst.entry(key).or_default().merge(counts, committed);
+                dst.entry(key).or_default().merge(counts, part);
             }
         }
     }

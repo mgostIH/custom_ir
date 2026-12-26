@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::compare::{CompareStats, Contract, Divergence, Observe, Proof, SEGMENT_WORK, Verdict, first_difference};
+use crate::compare::{CompareStats, Contract, Divergence, Observe, ProjectionPart, Proof, SEGMENT_WORK, Verdict, first_difference};
 
 mod align;
 mod predicates;
 mod strides;
 
-use align::{ScheduleCtx, align_entries};
+use align::{Alignment, ScheduleCtx, align_entries};
 use predicates::{Pred, apply_subst, candidates, find_root, union_cut};
 use strides::{Distance, Pair};
 
@@ -107,8 +107,12 @@ impl<'a> EnginePlan<'a> {
         let result = admit_domain(&mut e, c).map_err(E::from).and_then(|()| run(&mut e, limits));
         let gates = debit_solver(remaining, &e.s);
         self.stats.record(&e.roms, gates);
-        let committed = matches!(result, Ok(Verdict::Equivalent(_) | Verdict::Divergent(_)));
-        self.stats.projection_telemetry.merge(&e.projections, committed);
+        let part = if matches!(result, Ok(Verdict::Equivalent(_) | Verdict::Divergent(_))) {
+            ProjectionPart::All
+        } else {
+            ProjectionPart::Attempts
+        };
+        self.stats.projection_telemetry.merge(&e.projections, part);
         result
     }
 }
@@ -170,6 +174,16 @@ pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model
 }
 
 impl<'a> Engine<'a> {
+    /// Count work even on an early error. The caller keeps decisions with
+    /// the candidate that produced them, not with the shared solver.
+    fn stage_projections<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> (T, ProjectionTelemetry) {
+        let parent = std::mem::take(&mut self.projections);
+        let result = run(self);
+        let staged = std::mem::replace(&mut self.projections, parent);
+        self.projections.merge(&staged, ProjectionPart::Attempts);
+        (result, staged)
+    }
+
     fn run_one(
         &mut self,
         f: &Function,
@@ -398,6 +412,7 @@ fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
 }
 
 struct StepCache {
+    projections: ProjectionTelemetry,
     domain: Term,
     bad: Term,
     again: Term,
@@ -492,16 +507,19 @@ fn induct_schedule<'a>(e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>) -> Result<Verd
             }
             return Err("entry segments did not align".into());
         }
-        vec![(e.domain, entry)]
+        vec![Alignment::direct(e.domain, entry)]
     } else {
         align_entries(e, ctx, entry)?
     };
     let mut last_err = None;
-    for (base_domain, aligned) in alignments {
-        e.domain = base_domain;
+    for Alignment { domain, entry, projections } in alignments {
+        e.domain = domain;
         e.responses.reset_cut();
-        match induct_aligned(e, ctx, base_domain, aligned) {
-            Ok(proof) => return Ok(Verdict::Equivalent(proof)),
+        match induct_aligned(e, ctx, domain, entry) {
+            Ok(proof) => {
+                e.projections.merge(&projections, ProjectionPart::Decisions);
+                return Ok(Verdict::Equivalent(proof));
+            }
             Err(err) => {
                 // Other alignments share this solver and retained ROM.
                 if err.scope != FailureScope::State { return Err(err); }
@@ -533,13 +551,60 @@ fn refine(s: &Terms, facts: &mut Vec<Pred>, failures: Vec<Term>, model: &Model) 
     facts.len() < before
 }
 
+/// Build both strides and any scalar tail as one speculative execution.
+fn step_segments<'a>(
+    e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>, paths: [Term; 2], pre: &[State; 2], retry: Retry,
+) -> Result<[Summary; 2], AlignFailure> {
+    let ScheduleCtx { fs, headers, strides, contract, limits, pointers, .. } = *ctx;
+    let cuts = [(headers[0], strides[0]), (headers[1], strides[1])];
+    let mut step = e.pair(fs, contract, limits, Some(cuts), pre.clone().map(Some))
+        .map_err(|why| AlignFailure::step(why, retry))?;
+    if strides == [1, 1] { return Ok(step); }
+    let two = if strides[0] == 2 { 0 } else { 1 };
+    let one = 1 - two;
+    if let Some(base_cut) = step[two].cut.clone()
+        && !is_false(&e.s, step[one].covered)
+    {
+        let adv_path = e.s.and2(base_cut.path, step[one].covered);
+        if !is_false(&e.s, adv_path)
+            && (pointers.is_some() || solve(&mut e.s, &[e.domain, paths[0], paths[1], adv_path])?.is_some())
+        {
+            // Finish the scalar tail on the same step response tape.
+            let not_exit = e.s.not(step[one].covered);
+            let stay_path = e.s.and2(base_cut.path, not_exit);
+            step[two].cut = (!is_false(&e.s, stay_path)).then(|| {
+                let mut stay = base_cut.clone();
+                stay.path = stay_path;
+                stay
+            });
+            let mut adv = base_cut;
+            adv.path = adv_path;
+            // Substitute the peer endpoint only after proving equality on
+            // this entire path, independently of residual facts.
+            if let Some(pair) = pointers
+                && let Some(cur) = adv.values.get_mut(&pair.scalar.cur)
+                && let Some(&end) = pre[one].values.get(&pair.unrolled.end)
+                && e.s.width(*cur) == e.s.width(end)
+            {
+                let different = unequal(&mut e.s, *cur, end);
+                if solve(&mut e.s, &[e.domain, paths[0], paths[1], adv_path, different])?.is_none() {
+                    *cur = end;
+                }
+            }
+            ctx.finish_tail(e, &mut step[two], adv, two)
+                .map_err(|why| AlignFailure::step(why, retry))?;
+        }
+    }
+    Ok(step)
+}
+
 fn induct_aligned<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
     base_domain: Term,
     aligned: [Summary; 2],
 ) -> Result<Proof, AlignFailure> {
-    let ScheduleCtx { fs, headers, strides, contract: c, limits, pointers, .. } = *ctx;
+    let ScheduleCtx { fs, headers, strides, contract: c, pointers, .. } = *ctx;
     let sample = match aligned.each_ref().map(|x| x.cut.as_ref()) {
         [Some(a), Some(b)] => {
             let cut_both = e.s.and2(a.path, b.path);
@@ -619,7 +684,6 @@ fn induct_aligned<'a>(
         cut_terms.extend(state.registers.values().copied());
         cut_terms.extend(state.values.values().copied());
     }
-    let step_cuts = [(headers[0], strides[0]), (headers[1], strides[1])];
     let weak_cut = if can_sample { Retry::Sampled } else { Retry::None };
     let mut prev_subst: Option<Vec<(Term, Term)>> = None;
     let mut pair_runs = 0usize;
@@ -684,47 +748,8 @@ fn induct_aligned<'a>(
             e.outside_image = entry_outside;
             e.responses.reset_cut();
             let retry = if uncoupled { Retry::Phased } else { weak_cut };
-            let mut step = e.pair(fs, c, limits, Some(step_cuts), pre_coupled.clone().map(Some))
-                .map_err(|why| AlignFailure::step(why, retry))?;
-            if strides != [1, 1] {
-                let two = if strides[0] == 2 { 0 } else { 1 };
-                let one = 1 - two;
-                if let Some(base_cut) = step[two].cut.clone()
-                    && !is_false(&e.s, step[one].covered)
-                {
-                    let adv_path = e.s.and2(base_cut.path, step[one].covered);
-                    if !is_false(&e.s, adv_path)
-                        && (pointers.is_some() || solve(&mut e.s, &[e.domain, a.path, b.path, adv_path])?.is_some())
-                    {
-                        // Finish the scalar tail on the same step response tape.
-                        let not_exit = e.s.not(step[one].covered);
-                        let stay_path = e.s.and2(base_cut.path, not_exit);
-                        step[two].cut = (!is_false(&e.s, stay_path)).then(|| {
-                            let mut stay = base_cut.clone();
-                            stay.path = stay_path;
-                            stay
-                        });
-                        let mut adv = base_cut;
-                        adv.path = adv_path;
-                        // The last scalar byte can be addressed via the peer's
-                        // endpoint. Only substitute after proving equality on
-                        // this entire path, independently of residual facts.
-                        if let Some(pair) = pointers
-                            && let Some(cur) = adv.values.get_mut(&pair.scalar.cur)
-                            && let Some(&end) = pre_coupled[one].values.get(&pair.unrolled.end)
-                            && e.s.width(*cur) == e.s.width(end)
-                        {
-                            let different = unequal(&mut e.s, *cur, end);
-                            if solve(&mut e.s, &[e.domain, a.path, b.path, adv_path, different])?.is_none()
-                            {
-                                *cur = end;
-                            }
-                        }
-                        ctx.finish_tail(e, &mut step[two], adv, two)
-                            .map_err(|why| AlignFailure::step(why, retry))?;
-                    }
-                }
-            }
+            let (step, projections) = e.stage_projections(|e| step_segments(e, ctx, [a.path, b.path], &pre_coupled, retry));
+            let step = step?;
             let step_domain = e.s.and2(e.domain, a.path);
             let step_domain = e.s.and2(step_domain, b.path);
             let mut bad = e.violation(&step, c, if pointers.is_some() { selected_difference } else { unequal });
@@ -745,9 +770,9 @@ fn induct_aligned<'a>(
                 None
             };
             prev_subst = Some(subst);
-            cached = Some(StepCache { domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts });
+            cached = Some(StepCache { projections, domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts });
         }
-        let StepCache { domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts } =
+        let StepCache { projections, domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts } =
             cached.as_ref().expect("step built");
         let before = facts.len();
         let fail_terms = post_cuts.as_ref().map_or_else(Vec::new, |post| failure_terms(&mut e.s, &mut facts, post));
@@ -774,6 +799,7 @@ fn induct_aligned<'a>(
                 } else {
                     Proof::PhasedLockstep { headers, strides, equalities: facts.len() }
                 };
+                e.projections.merge(projections, ProjectionPart::Decisions);
                 return Ok(proof);
             }
             return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut));

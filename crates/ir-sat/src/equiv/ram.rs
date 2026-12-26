@@ -765,6 +765,7 @@ impl<'a> Engine<'a> {
     /// (a path condition need not fold to false where none does: merged states, or arms
     /// excluded only by the contract's domain); otherwise reports `what`.
     fn unreachable_or(&mut self, path: Term, what: &str) -> Result<(), String> {
+        if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
         match self.s.check_sat_assuming(&[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
             SolveResult::Sat(_) => Err(what.into()),
@@ -1601,6 +1602,17 @@ impl MachineEnv for Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_term_store_cannot_discharge_an_unreachable_path() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
+        let config = Config { term_limit: 64, ..Config::default() };
+        let mut engine = Engine::new(Solver::with_config(config), &f, &BTreeMap::new(), None)?;
+        let path = engine.s.ff();
+        for _ in 0..65 { engine.s.declare_bool("padding"); }
+        assert_eq!(engine.unreachable_or(path, "invalid control"), Err(SOLVER_TERM_BUDGET.into()));
+        Ok(())
+    }
 
     #[test]
     fn byte_store_budget_is_checked_before_lowering_bytes() -> Result<(), String> {

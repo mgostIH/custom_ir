@@ -5,7 +5,7 @@ use super::*;
 use crate::{compare::{Contract, Observe, Projection, ProjectionHost, Side}, equiv::PrivateStack};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
-use arch_common::call::{ReturnStorage, TokenRule};
+use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
 use ir_core::ast::{Operand, Term as Exit, TrapReason};
 use sat_smt::Terms;
 
@@ -831,6 +831,22 @@ impl RamActivation {
             .site()
             .resume
     }
+    fn entry_token_matches(
+        &self, s: &mut sat_smt::Solver, boundary: ReturnBoundary, resume: Address,
+        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, String>,
+    ) -> Result<Term, String> {
+        let raw = match boundary.storage() {
+            ReturnStorage::Stack { sp, width, endian, .. } => {
+                if !matches!(boundary.rule(), TokenRule::Exact { .. }) { return Ok(s.ff()); }
+                let sp = low(s, self.saved[&sp], 64);
+                read_entry(s, sp, self.ram, ir_core::ast::Access { width, endian, align: 1 })?
+            }
+            ReturnStorage::Link { reg } => self.saved[&reg],
+        };
+        // One width, context and PC check for both storage conventions.
+        Ok(boundary::token_matches(s, boundary, raw, resume))
+    }
+
     /// Check the state *after* CALL setup and before any callee instruction,
     /// even if that instruction faults or never returns.
     pub fn entry_condition(
@@ -846,17 +862,15 @@ impl RamActivation {
         let resume = self.resume(plan);
         let boundary = plan.sites[&(self.owner, self.block)].invocation.boundary();
         let Some(boundary) = boundary.return_boundary else { return Ok(s.ff()) };
-        let valid = match boundary.storage() {
-            ReturnStorage::Stack { adjust, width, endian, .. } => {
+        let token = self.entry_token_matches(s, boundary, resume, read_entry)?;
+        let room = match boundary.storage() {
+            ReturnStorage::Stack { adjust, .. } => {
                 let size = u64::from(adjust) + u64::from(m.home.max(1));
-                let room = if canonical { stack_range_valid(s, sp, u32::from(m.home)) } else { fits(s, sp, size) };
-                let raw = read_entry(s, sp, self.ram, ir_core::ast::Access { width, endian, align: 1 })?;
-                let token = eq64(s, raw, resume.pc);
-                s.and2(room, token)
+                if canonical { stack_range_valid(s, sp, u32::from(m.home)) } else { fits(s, sp, size) }
             }
-            ReturnStorage::Link { reg } => boundary::token_matches(s, boundary, self.saved[&reg], resume),
+            ReturnStorage::Link { .. } => s.tt(),
         };
-        Ok(s.and2(aligned, valid))
+        Ok(s.and(&[aligned, room, token]))
     }
     pub fn condition(
         &self,
@@ -887,6 +901,41 @@ impl RamActivation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_entry_token_uses_effective_bytes_and_exact_context() -> Result<(), String> {
+        use crate::compare::{RomPool, SegmentWork, Table};
+        use ir_core::ast::ContextId;
+        let target = arch_common::MachineTarget::X86_SYSV;
+        let pc = target.pc(ContextId(0), 0x401005).map_err(|e| e.to_string())?;
+        let resume = pc.address();
+        let boundary = target.return_boundary(pc).map_err(|e| e.to_string())?;
+        let slot = 0x700008;
+        let mut s = sat_smt::Solver::with_config(Default::default());
+        let mut ram = s.declare_array("ram", 64, 8);
+        for (i, byte) in resume.pc.to_le_bytes().into_iter().enumerate() {
+            let at = s.bv_u64(slot + i as u64, 64);
+            let value = s.bv_u64(byte.into(), 8);
+            ram = s.store(ram, at, value);
+        }
+        let activation = RamActivation {
+            owner: resume, block: BlockId(0), target: resume,
+            saved: [(arch_common::registers::x86::RSP, s.bv_u64(slot, 64))].into(), ram,
+        };
+        // Raw RAM holds the correct return PC. A one-byte overlay changes
+        // just its high byte, before any callee instruction has executed.
+        let overlay = Side { table: Some(Table { base: slot + 7, bytes: vec![1] }), ..Default::default() };
+        for (at, side, expected) in [
+            (resume, None, true), (resume, Some(&overlay), false),
+            (Address { context: ContextId(1), ..resume }, None, false),
+        ] {
+            let valid = activation.entry_token_matches(&mut s, boundary, at, |s, address, ram, access| {
+                SegmentWork::default().read(s, address, ram, access, side, &mut RomPool::default())
+            })?;
+            assert_eq!(s.bool_value(valid), Some(expected), "{at:?} {side:?}");
+        }
+        Ok(())
+    }
 
     fn thumb_program(halfwords: &[u16]) -> Result<Program, Refusal> {
         let bytes: Vec<u8> = halfwords.iter().flat_map(|h| h.to_le_bytes()).collect();

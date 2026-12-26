@@ -885,6 +885,38 @@ fn comparison_scalar_projection_composes_with_phased_lockstep() -> Result<(), Re
     let req_clean = child(&leaf_clean, &add_spec(3), scalar_arg_contract())?;
     let pkg_clean = Package::new(std::slice::from_ref(&req_clean));
     let plan_clean = admit(&pkg_clean.0, &[req_clean])?;
+
+    // Both rem and r0 initially equal their entry terms. The first step
+    // breaks these equalities; the rebuilt step keeps cross-side equality.
+    // Only the latter owns an activation, including when forced original.
+    let c = CmpContract::default();
+    let calls = plan_clean.ram_calls(&program(0, call_1x), RamHost::Comparison(&c, &c.sides[0]))?;
+    let other = parse(inline_1x)?;
+    for force_original in [false, true] {
+        let c = CmpContract { calls: [Some(&calls), None], force_original, ..Default::default() };
+        let (v, stats) = ir_sat::compare::compare_with_stats(calls.original(), &other, &c, RamLimits::default());
+        assert!(matches!(v, CmpVerdict::Equivalent(Proof::Lockstep { .. })), "{v:?}");
+        let t = stats.projection_telemetry.totals();
+        assert_eq!((t.attempted, t.failed_attempts()), (2, 1), "{t:?}");
+        assert_eq!(t.projected_activations, u64::from(!force_original));
+        assert_eq!(t.original_activations, u64::from(force_original));
+        assert_eq!(t.refusals.get("forced_original"), force_original.then_some(&1));
+    }
+
+    // An always-odd auxiliary slot suggests peeling the scalar for even n.
+    // At n=0 it exits before the peer reaches its cut, so that peel loses.
+    let peel = parse(&inline_2x.replace("entry: jump", "entry: %odd_slot:bv32 = or %n, 1:bv32\n jump"))?;
+    let c = CmpContract { calls: [Some(&calls), None], ..Default::default() };
+    let phased = |peer| {
+        let (v, stats) = ir_sat::compare::compare_with_stats(calls.original(), peer, &c, tight);
+        assert!(matches!(v, CmpVerdict::Equivalent(Proof::PhasedLockstep { strides: [2, 1], .. })), "{v:?}");
+        let t = stats.projection_telemetry.totals();
+        assert_eq!((t.projected_activations, t.original_activations), (2, 0), "{t:?}");
+        assert!(t.refusals.is_empty(), "{t:?}");
+        t.failed_attempts()
+    };
+    assert_eq!(phased(&peel), phased(&parse(inline_2x)?) + 1);
+
     let proj_ev_clean = plan_clean.ram_calls(&ev_root, RamHost::Comparison(&cmp_ev, &cmp_ev.sides[0]))?;
     let v_ev_clean = compare(proj_ev_clean.original(), &ev_other, &CmpContract { observe: Observe::Events, calls: [Some(&proj_ev_clean), None], ..Default::default() }, tight);
     assert!(

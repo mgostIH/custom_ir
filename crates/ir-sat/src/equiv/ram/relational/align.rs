@@ -132,18 +132,32 @@ pub(super) fn advance_entry<'a>(
     Ok(())
 }
 
+/// The common entry was executed once. Only a speculative peel adds
+/// decisions that must wait for this particular alignment to win.
+pub(super) struct Alignment {
+    pub(super) domain: Term,
+    pub(super) entry: [Summary; 2],
+    pub(super) projections: ProjectionTelemetry,
+}
+
+impl Alignment {
+    pub(super) fn direct(domain: Term, entry: [Summary; 2]) -> Self {
+        Self { domain, entry, projections: ProjectionTelemetry::default() }
+    }
+}
+
 pub(super) fn align_entries<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
     entry: [Summary; 2],
-) -> Result<Vec<(Term, [Summary; 2])>, String> {
+) -> Result<Vec<Alignment>, String> {
     // `induct_aligned` checks non-vacuity on the selected alignment.
     let pre_align_domain = e.domain;
     let bad = e.violation(&entry, ctx.contract, unequal);
     let direct_ok = solve(&mut e.s, &[pre_align_domain, bad])?.is_none();
     if ctx.strides == [1, 1] {
         return if direct_ok {
-            Ok(vec![(pre_align_domain, entry)])
+            Ok(vec![Alignment::direct(pre_align_domain, entry)])
         } else {
             Err("entry segments did not align".into())
         };
@@ -156,12 +170,13 @@ pub(super) fn align_entries<'a>(
     let mut attempt = |e: &mut Engine<'a>, guard| -> Result<(), String> {
         e.domain = pre_align_domain;
         let mut aligned = entry.clone();
-        let checked = advance_entry(e, ctx, &mut aligned, two, has_one_exit, guard).and_then(|()| {
+        let (advanced, projections) = e.stage_projections(|e| advance_entry(e, ctx, &mut aligned, two, has_one_exit, guard));
+        let checked = advanced.and_then(|()| {
             let bad = e.violation(&aligned, ctx.contract, unequal);
             solve(&mut e.s, &[e.domain, bad])
         });
         match checked {
-            Ok(None) => out.push((e.domain, aligned)),
+            Ok(None) => out.push(Alignment { domain: e.domain, entry: aligned, projections }),
             Ok(Some(_)) => {}
             // A speculative peel can exceed its own segment or snapshot
             // budget without invalidating the direct alignment.
@@ -181,7 +196,7 @@ pub(super) fn align_entries<'a>(
     if direct_ok {
         // Prefer any parity-peeled alignment first so prologue-peeled loops
         // do not waste step budget on the unaligned direct cut.
-        out.push((pre_align_domain, entry));
+        out.push(Alignment::direct(pre_align_domain, entry));
     }
     if out.is_empty() {
         return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));

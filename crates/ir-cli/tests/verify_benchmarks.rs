@@ -137,6 +137,9 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         lea 2(%rax),%rax
         ret
         end inc2
+        fn identity
+        ret
+        end identity
         fn guarded
         lea 1(%rax),%rax
         ret
@@ -175,6 +178,22 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         lea (%rax,%rdx),%rax
         ret
         end live
+        fn gp_left
+        mov $1,%eax
+        movzbl (%rdi),%eax
+        invoke identity
+        ret
+        end gp_left
+        fn gp_right
+        movzbl (%rdi),%eax
+        ret
+        end gp_right
+        fn outside
+        lea 24(%rsp),%rsp
+        call inc1
+        lea -24(%rsp),%rsp
+        ret
+        end outside
         fn short_stack
         call inc1
         ret
@@ -277,7 +296,7 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
     let rax = RegId(0);
     let mut requests = Vec::new();
     for (name, increment, narrow) in [
-        ("inc1", 1, false), ("inc2", 2, false), ("guarded", 1, true),
+        ("inc1", 1, false), ("inc2", 2, false), ("identity", 0, false), ("guarded", 1, true),
         ("reads", 1, false), ("trapping", 1, true), ("guarded_pred", 1, true),
     ] {
         let (&entry, _) = img.functions.iter().find(|(_, (n, _))| n == name).ok_or("missing ELF symbol")?;
@@ -347,7 +366,12 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
     assert!(sites.iter().all(|s| s["side"] == "left" && s["projected_activations"] == 1));
     let forced = compare("root", "add3", &["--force-original", "--canonical-inputs"], "Equivalent");
     assert_eq!(forced["subjects"][0]["applications"], success["subjects"][0]["applications"]);
-    assert_eq!(forced["projection_telemetry"]["refusals"]["forced_original"], 2);
+    let t = &forced["projection_telemetry"];
+    assert_eq!(t["attempted"], 2);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["projected_activations"], 0);
+    assert_eq!(t["original_activations"], 2);
+    assert_eq!(t["refusals"], serde_json::json!({"forced_original": 2}));
     let mutant = compare("mutant", "add3", &canonical, "Divergent");
     assert_eq!(mutant["projection_telemetry"]["projected_activations"], 2);
 
@@ -369,6 +393,28 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         let covered = compare(lhs, rhs, &canonical, "Equivalent");
         assert_eq!(covered["projection_telemetry"]["projected_activations"], 1, "{covered}");
     }
+    // Both bodies must take #GP for a noncanonical RDI. Specializing only
+    // the unreceipted peer used to exclude that input from the joint query.
+    let gp = compare("gp_left", "gp_right", &["--canonical-inputs", "--zero-extend", "rax:1"], "Divergent");
+    assert_eq!(gp["first_difference"], "exit.reg0", "{gp}");
+    for side in ["left", "right"] {
+        assert_eq!(gp[side]["exit"], serde_json::json!({"kind":"trap","reason":"Arch(2)"}));
+    }
+    let word = |n| Bits::from_u64(Width::B64, n).to_string();
+    assert_eq!(gp["input"]["registers"]["reg0"]["value"], word(0));
+    assert_eq!(gp["left"]["registers"]["reg0"]["value"], word(1));
+    assert_eq!(gp["right"]["registers"]["reg0"]["value"], word(0));
+
+    // The slot at entry RSP+16 is aligned and clear of this ELF but is not
+    // in the [RSP-64, RSP) window that the projection is allowed to use.
+    let outside = compare("outside", "add1", &["--canonical-inputs", "--zero-extend", "rsp:16"], "Equivalent");
+    let t = &outside["projection_telemetry"];
+    assert_eq!(t["attempted"], 1);
+    assert_eq!(t["failed_attempts"], 0);
+    assert_eq!(t["projected_activations"], 0);
+    assert_eq!(t["original_activations"], 1);
+    assert_eq!(t["refusals"], serde_json::json!({"slot_outside_private_stack": 1}));
+
     for name in ["short_stack", "corrupt"] {
         let doc = compare(name, "add1", &canonical, "Unknown");
         assert_eq!(doc["blocker"]["kind"], "open_cfg", "{doc}");
@@ -386,7 +432,12 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
     let paired = ["--canonical-inputs", "--right-receipts", package];
     let proof = compare("scalar", "paired", &paired, "Equivalent");
     assert_eq!(proof["proof"]["method"], "phased_lockstep_induction", "{proof}");
-    assert_eq!(proof["projection_telemetry"]["projected_activations"], 2, "{proof}");
+    let t = &proof["projection_telemetry"];
+    assert_eq!(t["attempted"], 4, "{proof}");
+    assert_eq!(t["failed_attempts"], 2);
+    assert_eq!(t["projected_activations"], 2);
+    assert_eq!(t["original_activations"], 0);
+    assert_eq!(t["refusals"], serde_json::json!({}));
     for bad in ["bad_tail", "bad_helper"] {
         let replay = compare("scalar", bad, &paired, "Divergent");
         assert_eq!(replay["projection_telemetry"]["projected_activations"], 2, "{replay}");
