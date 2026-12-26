@@ -884,8 +884,8 @@ fn build_pe_dispatch(dir: &Path) -> (PathBuf, u64, u64) {
         Export { name: Some("bypass_avx2_vpaddd"), ordinal: 2, target: ExportTarget::Code(bypass_rva) },
     ];
     pe.runtime_functions = vec![
-        RuntimeFunction { code: valid_rva..valid_end, unwind: Unwind::Info(&[1, 0, 0, 0]) },
-        RuntimeFunction { code: bypass_rva..bypass_end, unwind: Unwind::Info(&[1, 0, 0, 0]) },
+        RuntimeFunction { code: valid_rva..valid_end, unwind: Unwind::Info(&[1, 1, 1, 0, 1, 0x30, 0, 0]) },
+        RuntimeFunction { code: bypass_rva..bypass_end, unwind: Unwind::Info(&[1, 1, 1, 0, 1, 0x30, 0, 0]) },
     ];
     pe.section(".text", valid_rva, 0x1000, CODE, text);
 
@@ -926,6 +926,7 @@ fn pe_dispatch_entry_and_emit_ir_smoke() {
     assert_eq!(code, Some(1), "{doc}");
     assert_eq!(doc["verdict"], "violation", "{doc}");
     let v = &doc["violations"][0];
+    assert_eq!(v["pc"], "0x1400010a5", "{doc}");
     assert_eq!(v["kind"], "missing_osxsave", "{doc}");
     assert_eq!(v["replay_verified"], true, "{doc}");
     assert!(v["cpu_env"]["entry_registers"].get("rcx").is_some(), "{doc}");
@@ -942,7 +943,7 @@ fn pe_dispatch_entry_and_emit_ir_smoke() {
         ir.contains("bb0")
             && ir.contains("trap[4104]")
             && ir.contains("trap[4105]")
-            && ir.contains("lane_map[bv32, add]"),
+            && ir.contains(": bv256 = lane_map[bv32, add]"),
         "expected feature-guarded AVX2 IR: {ir}"
     );
 
@@ -951,12 +952,12 @@ fn pe_dispatch_entry_and_emit_ir_smoke() {
     let txt_out = run(&["check", "--isa-safety", "--pe", pe_str, "--entry", &bypass_entry, "--emit-ir"]);
     assert_eq!(txt_out.status.code(), Some(1));
     let txt = String::from_utf8_lossy(&txt_out.stdout);
-    assert!(txt.contains("VIOLATION"), "{txt}");
+    assert!(txt.contains("VIOLATION") && txt.contains("0x1400010a5"), "{txt}");
     assert!(
         txt.contains("bb0")
             && txt.contains("trap[4104]")
             && txt.contains("trap[4105]")
-            && txt.contains("lane_map[bv32, add]"),
+            && txt.contains(": bv256 = lane_map[bv32, add]"),
         "{txt}"
     );
 }

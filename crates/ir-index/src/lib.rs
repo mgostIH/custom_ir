@@ -2566,32 +2566,25 @@ mod evidence_dependencies_tests {
             access: Access::default(),
             block: 0,
             callee: Pc(0, 0x60),
-            leaf: Pc(0, 0x61),
+            leaf: Pc(0, 0x62),
             leaf_site: (0, 0),
             leaf_source: None,
             leaf_field: None,
-            tail: vec![(Pc(0, 0x61), 0, None)],
+            tail: vec![(Pc(0, 0x61), 0, None), (Pc(0, 0x62), 1, None)],
         });
         row.edit_call_facts().direct.push((0, Pc(0, 0x70), None));
 
         let collect = |r: &PublishedSummary| {
-            let mut deps = BTreeSet::new();
-            r.evidence_dependencies(|pc| {
-                deps.insert(pc);
-            });
+            let mut deps = Vec::new();
+            r.evidence_dependencies(|pc| deps.push(pc));
             deps
         };
-        let deps = collect(&row);
-        for expected in [0x20, 0x40, 0x42, 0x45, 0x52, 0x53, 0x60, 0x61, 0x70] {
-            assert!(deps.contains(&Pc(0, expected)), "missing {expected:#x} in {deps:?}");
-        }
+        let expected = [0x52, 0x53, 0x20, 0x40, 0x42, 0x45, 0x60, 0x61, 0x62, 0x70].map(|pc| Pc(0, pc));
+        assert_eq!(collect(&row), expected);
 
         row.edit_joined().transitive_globals.reads.push(GlobalSpan::UnknownGlobal);
         row.edit_joined().transitive_globals.writes.push(GlobalSpan::UnknownGlobal);
-        let opaque_deps = collect(&row);
-        assert!(!opaque_deps.contains(&Pc(0, 0x70)), "opaque globals must skip global_callees: {opaque_deps:?}");
-        for expected in [0x20, 0x40, 0x42, 0x45, 0x52, 0x53, 0x60, 0x61] {
-            assert!(opaque_deps.contains(&Pc(0, expected)), "missing {expected:#x} in {opaque_deps:?}");
-        }
+        let expected_opaque = [0x52, 0x53, 0x20, 0x40, 0x42, 0x45, 0x60, 0x61, 0x62].map(|pc| Pc(0, pc));
+        assert_eq!(collect(&row), expected_opaque);
     }
 }

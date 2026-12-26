@@ -407,8 +407,10 @@ where
         // joins surviving rows alongside dropped rows. Rebuilding with dropped
         // entries removed ensures no surviving row retains cross-row effects,
         // registry catalogs, writer accounting, or global-closure state derived
-        // from an excluded row. The bounded retry loop exits only when a build
-        // finishes with zero exclusions, and fails closed on non-convergence.
+        // from an excluded row. The bounded retry loop publishes rows only from
+        // an exclusion-free build; it also terminates cleanly when exclusions
+        // empty `entries`, and fails closed with `rows.clear()` on
+        // `authority-rebuild-limit`.
         let mut entries = entries;
         let mut excluded_all: BTreeMap<Pc, &'static str> = BTreeMap::new();
         let mut rows: Vec<PublishedSummary> = Vec::new();
