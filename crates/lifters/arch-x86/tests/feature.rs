@@ -172,6 +172,23 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
     assert!(matches!(classify(&vpclmul), InstructionClass::UnsupportedFeature { .. }));
     assert!(vpclmul.cpuid_features().contains(&CpuidFeature::VPCLMULQDQ)
         || vpclmul.cpuid_features().contains(&CpuidFeature::PCLMULQDQ));
+
+    // 5. LAHF/SAHF (require CPUID.80000001H:ECX[0] in 64-bit mode) and privileged/trapping
+    //    legacy encodings (HLT, UD2, INT3, CLI, STI) MUST fail closed instead of BaselineSafe.
+    for bytes in [
+        &[0x9f][..],       // lahf
+        &[0x9e][..],       // sahf
+        &[0xf4][..],       // hlt
+        &[0x0f, 0x0b][..], // ud2
+        &[0xcc][..],       // int3
+        &[0xfa][..],       // cli
+        &[0xfb][..],       // sti
+    ] {
+        assert!(
+            matches!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }),
+            "must fail closed: {bytes:02x?}"
+        );
+    }
 }
 
 #[test]
@@ -256,6 +273,12 @@ fn cpuid_and_xgetbv_enforce_clobbers_zero_ext_flags_and_guards() {
     let mut regs = base_env();
     regs.insert(ENV_CPUID_1_ECX, Bits::from_u64(Width::B32, 1 << 27));
     assert_eq!(eval_lifted(&xgetbv_ir, regs).0, Err(TRAP_MISSING_XSAVE));
+
+    // Intel SDM fault precedence: OSXSAVE/XSAVE (#UD) precede ECX != 0 (#GP(0)).
+    let mut regs = base_env();
+    regs.insert(ENV_CPUID_1_ECX, Bits::from_u64(Width::B32, 0));
+    regs.insert(RegId(1), Bits::from_u64(Width::B64, 1));
+    assert_eq!(eval_lifted(&xgetbv_ir, regs).0, Err(TRAP_MISSING_OSXSAVE));
 
     // Guarded vpaddd ymm traps when AVX2 bit is clear, and executes cleanly when all prereqs hold.
     let vpaddd_ir = lifter.lift(Window { address: addr, bytes: &[0xc5, 0xf5, 0xfe, 0xc2] }).unwrap();

@@ -104,6 +104,15 @@ pub struct UnsupportedSite {
     pub cpuid_features: Vec<String>,
 }
 
+/// Recorded `ReadInput` reply needed to reproduce a replayed witness.
+#[derive(Clone, Debug, Serialize)]
+pub struct WitnessInputReply {
+    pub block: u32,
+    pub inst: usize,
+    pub source: u32,
+    pub value: String,
+}
+
 /// Concrete assignment to the modeled CPU environment and architectural entry state.
 /// Fields absent from a witness were unconstrained on that path (`None`).
 #[derive(Clone, Debug, Default, Serialize)]
@@ -136,6 +145,10 @@ pub struct CpuEnvAssignment {
     pub xcr0: Option<u64>,
     pub decoded_flags: BTreeMap<&'static str, bool>,
     pub entry_registers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<WitnessInputReply>,
 }
 
 /// Replay-verified violation evidence under the declared CPU feature model.
@@ -539,6 +552,7 @@ pub fn check_isa_safety(
 
     let mut violations = Vec::new();
     let mut first_unknown = None::<String>;
+    let mut unknown_count = 0usize;
     for (pc, kind, block_id) in trap_sites {
         let report = check::reach_site_with_options(
             &scope,
@@ -559,6 +573,7 @@ pub fn check_isa_safety(
             }
             Verdict::Proved => {}
             Verdict::Unknown(why) => {
+                unknown_count += 1;
                 if first_unknown.is_none() {
                     first_unknown = Some(format!("{} at {} (bb{}): {why}", kind.id(), format_pc(pc), block_id.0));
                 }
@@ -569,12 +584,16 @@ pub fn check_isa_safety(
     if !violations.is_empty() {
         let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
         out.verdict = IsaVerdict::Violation;
-        out.detail = Some(format!(
+        let mut detail = format!(
             "{} replay-verified ISA-safety violation(s) under declared feature model (first: {} at {})",
             violations.len(),
             violations[0].kind,
             violations[0].pc
-        ));
+        );
+        if unknown_count > 0 {
+            detail.push_str(&format!("; {unknown_count} additional trap site(s) inconclusive"));
+        }
+        out.detail = Some(detail);
         out.violations = violations;
         return Ok(out);
     }
@@ -630,19 +649,26 @@ pub fn check_isa_safety(
     }
 
     let mut out = base_report(label, entry.pc, block_count, covered_sites, unsupported_sites, &budget, lifted_ir);
-    out.verdict = IsaVerdict::Safe;
     out.reachable_guarded_sites = reachable_guarded_sites;
     out.vacuous_guarded_sites = vacuous_guarded_sites;
+    if out.guarded_sites > 0 && reachable_guarded_sites == 0 {
+        let detail = format!(
+            "refused: vacuous dispatch (0/{} guarded site(s) reachable under declared CPU feature model)",
+            out.guarded_sites
+        );
+        return Ok(refuse(out, "vacuous_dispatch", detail, None));
+    }
+    out.verdict = IsaVerdict::Safe;
     out.detail = Some(if out.guarded_sites == 0 {
         "safe under declared CPU feature model (0 guarded feature sites)".into()
-    } else if reachable_guarded_sites > 0 {
+    } else if vacuous_guarded_sites == 0 {
         format!(
             "safe under declared CPU feature model ({reachable_guarded_sites}/{} guarded site(s) confirmed reachable)",
             out.guarded_sites
         )
     } else {
         format!(
-            "safe under declared CPU feature model (VACUOUS: 0/{} guarded site(s) reachable)",
+            "safe under declared CPU feature model ({reachable_guarded_sites}/{} guarded site(s) confirmed reachable, {vacuous_guarded_sites} vacuous)",
             out.guarded_sites
         )
     });
@@ -789,6 +815,24 @@ fn bit_set(word: u32, bit: u16) -> bool {
     (word >> bit) & 1 != 0
 }
 
+fn format_bits_hex(bits: &ir_core::ast::Bits) -> String {
+    use std::fmt::Write;
+    if bits.width().bits() <= 64 {
+        return format!("{:#x}", bits.low_u64());
+    }
+    let bytes = bits.to_le_bytes();
+    let mut digits = String::with_capacity(bytes.len() * 2);
+    for &b in bytes.iter().rev() {
+        let _ = write!(digits, "{b:02x}");
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0x0".to_owned()
+    } else {
+        format!("0x{trimmed}")
+    }
+}
+
 fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
     let get32 = |reg: RegId| witness.registers.get(&reg).map(|b| b.low_u64() as u32);
     let get64 = |reg: RegId| witness.registers.get(&reg).map(|b| b.low_u64());
@@ -808,6 +852,21 @@ fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
         xcr0: get64(ENV_XCR0),
         decoded_flags: BTreeMap::new(),
         entry_registers: BTreeMap::new(),
+        memory: witness
+            .memory
+            .iter()
+            .map(|(&addr, &byte)| (format!("{addr:#x}"), format!("{byte:#04x}")))
+            .collect(),
+        inputs: witness
+            .inputs
+            .iter()
+            .map(|reply| WitnessInputReply {
+                block: reply.site.0.0,
+                inst: reply.site.1,
+                source: reply.source,
+                value: format_bits_hex(&reply.value),
+            })
+            .collect(),
     };
     if let Some(c1) = env.cpuid_1_ecx {
         env.decoded_flags.insert("pclmulqdq", bit_set(c1, CPUID_1_ECX_PCLMULQDQ_BIT));
@@ -831,7 +890,7 @@ fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
         let name = arch_common::registers::x86::BANK
             .name(reg)
             .map_or_else(|| format!("reg{}", reg.0), str::to_owned);
-        env.entry_registers.insert(name, format!("{:#x}", val.low_u64()));
+        env.entry_registers.insert(name, format_bits_hex(val));
     }
     env
 }
@@ -839,4 +898,38 @@ fn extract_cpu_env(witness: &Witness) -> CpuEnvAssignment {
 /// Convenience helper for callers that already resolved a `FeatureReq`.
 pub fn feature_req_id(req: FeatureReq) -> &'static str {
     req.id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::ast::{Bits, Width};
+    use ir_sat::check::InputReply;
+
+    #[test]
+    fn extract_cpu_env_preserves_wide_regs_memory_and_inputs() {
+        let wide_w = Width::new(128).expect("128-bit width");
+        let mut bytes = [0u8; 16];
+        bytes[0] = 0xef;
+        bytes[15] = 0x12;
+        let mut witness = Witness::default();
+        witness.registers.insert(RegId(32), Bits::from_le_bytes(wide_w, &bytes));
+        witness.registers.insert(ENV_CPUID_0_EAX, Bits::from_u64(Width::B32, 7));
+        witness.memory.insert(0x2000, 0xab);
+        witness.inputs.push(InputReply {
+            invocation: ir_sat::receipt::InvocationPath(Box::new([])),
+            site: (BlockId(1), 2),
+            source: 0,
+            value: Bits::from_u64(Width::B16, 0x202),
+        });
+        let env = extract_cpu_env(&witness);
+        assert_eq!(env.cpuid_0_eax, Some(7));
+        assert_eq!(
+            env.entry_registers.get("xmm0").map(String::as_str),
+            Some("0x120000000000000000000000000000ef")
+        );
+        assert_eq!(env.memory.get("0x2000").map(String::as_str), Some("0xab"));
+        assert_eq!(env.inputs.len(), 1);
+        assert_eq!(env.inputs[0].value, "0x202");
+    }
 }

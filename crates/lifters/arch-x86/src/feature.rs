@@ -329,6 +329,13 @@ pub fn classify(inst: &Instruction) -> InstructionClass {
         }
         return class;
     }
+    if is_denied_baseline_code(code) {
+        return InstructionClass::UnsupportedFeature {
+            code: format!("{code:?}"),
+            encoding: format!("{:?}", inst.encoding()),
+            features: features.iter().map(|f| format!("{f:?}")).collect(),
+        };
+    }
     if inst.encoding() == EncodingKind::Legacy
         && !features.is_empty()
         && features.iter().copied().all(is_baseline_feature)
@@ -340,6 +347,80 @@ pub fn classify(inst: &Instruction) -> InstructionClass {
         encoding: format!("{:?}", inst.encoding()),
         features: features.iter().map(|f| format!("{f:?}")).collect(),
     }
+}
+
+/// Legacy encodings tagged with baseline `CpuidFeature` values by `iced_x86` that
+/// are nevertheless unsafe or feature-gated in 64-bit user mode (e.g., `LAHF`/`SAHF`
+/// require `CPUID.80000001H:ECX[0]`; `HLT`/I/O/system ops are privileged; `UD*`/`INT*`
+/// trap unconditionally).
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "exact iced_x86::Code deny list for non-baseline/privileged/trapping legacy codes"
+)]
+fn is_denied_baseline_code(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Lahf
+            | Code::Sahf
+            | Code::Hlt
+            | Code::Ud0
+            | Code::Ud0_r16_rm16
+            | Code::Ud0_r32_rm32
+            | Code::Ud0_r64_rm64
+            | Code::Ud1_r16_rm16
+            | Code::Ud1_r32_rm32
+            | Code::Ud1_r64_rm64
+            | Code::Ud2
+            | Code::Int1
+            | Code::Int3
+            | Code::Int_imm8
+            | Code::Cli
+            | Code::Sti
+            | Code::Clts
+            | Code::In_AL_imm8
+            | Code::In_AX_imm8
+            | Code::In_EAX_imm8
+            | Code::In_AL_DX
+            | Code::In_AX_DX
+            | Code::In_EAX_DX
+            | Code::Out_imm8_AL
+            | Code::Out_imm8_AX
+            | Code::Out_imm8_EAX
+            | Code::Out_DX_AL
+            | Code::Out_DX_AX
+            | Code::Out_DX_EAX
+            | Code::Insb_m8_DX
+            | Code::Insw_m16_DX
+            | Code::Insd_m32_DX
+            | Code::Outsb_DX_m8
+            | Code::Outsw_DX_m16
+            | Code::Outsd_DX_m32
+            | Code::Iretw
+            | Code::Iretd
+            | Code::Iretq
+            | Code::Wrmsr
+            | Code::Rdmsr
+            | Code::Swapgs
+            | Code::Syscall
+            | Code::Sysretd
+            | Code::Sysretq
+            | Code::Sysenter
+            | Code::Sysexitd
+            | Code::Sysexitq
+            | Code::Invlpg_m
+            | Code::Lgdt_m1632_16
+            | Code::Lgdt_m1632
+            | Code::Lgdt_m1664
+            | Code::Lidt_m1632_16
+            | Code::Lidt_m1632
+            | Code::Lidt_m1664
+            | Code::Lldt_rm16
+            | Code::Lldt_r32m16
+            | Code::Lldt_r64m16
+            | Code::Ltr_rm16
+            | Code::Ltr_r32m16
+            | Code::Ltr_r64m16
+    )
 }
 
 /// Decode one x86-64 instruction at `pc` and classify it without modifying any lifter state.
@@ -644,12 +725,13 @@ fn build_cpuid(next_ip: u64) -> (Vec<Block>, Option<BlockId>) {
 
 fn build_xgetbv(next_ip: u64) -> (Vec<Block>, Option<BlockId>) {
     let mut e = Emit::new();
+    // Fault precedence (Intel SDM): check OSXSAVE/XSAVE (#UD) before ECX == 0 (#GP(0)).
+    e.emit_bit_guard(ENV_CPUID_1_ECX, CPUID_1_ECX_OSXSAVE_BIT, ViolationKind::MissingOsxsave);
+    e.emit_bit_guard(ENV_CPUID_1_ECX, CPUID_1_ECX_XSAVE_BIT, ViolationKind::MissingXsave);
     let rcx_in = e.read_reg(RegId(Register::RCX.number() as u16), Width::B64);
     let idx = e.extract(rcx_in, 0, Width::B32);
     let idx_ok = e.eq(idx, Operand::Imm(Bits::from_u64(Width::B32, 0)));
     e.require(idx_ok, ViolationKind::UnsupportedXgetbvIndex);
-    e.emit_bit_guard(ENV_CPUID_1_ECX, CPUID_1_ECX_OSXSAVE_BIT, ViolationKind::MissingOsxsave);
-    e.emit_bit_guard(ENV_CPUID_1_ECX, CPUID_1_ECX_XSAVE_BIT, ViolationKind::MissingXsave);
 
     let xcr0 = e.read_reg(ENV_XCR0, Width::B64);
     let lo = e.extract(xcr0.clone(), 0, Width::B32);

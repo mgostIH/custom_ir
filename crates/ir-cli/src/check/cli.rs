@@ -139,7 +139,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         writeln!(out, "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(Outcome::Holds);
     }
-    if args.iter().any(|arg| arg.as_ref() == "--isa-safety") {
+    if has_isa_safety_flag(args) {
         return isa::run_to(args, out);
     }
     let mut cli = match parse(args) {
@@ -447,4 +447,47 @@ pub(super) fn size(text: &str, flag: &str) -> Result<usize, String> {
 
 pub(super) fn host_size(value: u64, flag: &str) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("{flag} does not fit the host size"))
+}
+
+fn has_isa_safety_flag<T: AsRef<str>>(args: &[T]) -> bool {
+    let mut iter = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = iter.next() {
+        if arg == "--isa-safety" {
+            return true;
+        }
+        if matches!(
+            arg,
+            "--ir"
+                | "--index"
+                | "--n64"
+                | "--elf"
+                | "--pe"
+                | "--base"
+                | "--patch"
+                | "--entry"
+                | "--symbol"
+                | "--project"
+                | "--checkout"
+                | "--callee-summary"
+                | "--format"
+                | "--inline-depth"
+                | "--emit-seed"
+                | "--tactic-telemetry"
+                | "--reach"
+                | "--bounds"
+                | "--assert"
+                | "--sink"
+                | "--depends-on"
+                | "--max-steps"
+                | "--max-blocks"
+                | "--max-ops"
+                | "--max-gates"
+                | "--max-calls"
+                | "--max-ticks"
+                | "--max-table-bytes"
+        ) {
+            let _ = iter.next();
+        }
+    }
+    false
 }

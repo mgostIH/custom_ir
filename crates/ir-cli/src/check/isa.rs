@@ -65,7 +65,11 @@ fn parse_args<T: AsRef<str>>(args: &[T]) -> Result<IsaArgs<'_>, String> {
             "--entry" => set_once(&mut parsed.entry, value()?, flag)?,
             "--base" => {
                 let raw = value()?;
-                let addr = u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)
+                let digits = raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .unwrap_or(raw);
+                let addr = u64::from_str_radix(digits, 16)
                     .map_err(|_| format!("--base expects a hexadecimal load address, got {raw:?}"))?;
                 set_once(&mut parsed.base, addr, flag)?;
             }
@@ -213,10 +217,27 @@ fn write_text(out: &mut impl Write, r: &IsaSafetyReport) -> std::io::Result<()> 
 
 fn write_cpu_env(out: &mut impl Write, env: &CpuEnvAssignment) -> std::io::Result<()> {
     let mut parts = Vec::new();
-    if let Some(v) = env.cpuid_0_eax { parts.push(format!("cpuid_0_eax={v:#x}")); }
-    if let Some(v) = env.cpuid_1_ecx { parts.push(format!("cpuid_1_ecx={v:#x}")); }
-    if let Some(v) = env.cpuid_7_0_ebx { parts.push(format!("cpuid_7_0_ebx={v:#x}")); }
-    if let Some(v) = env.xcr0 { parts.push(format!("xcr0={v:#x}")); }
+    for (name, val) in [
+        ("cpuid_0_eax", env.cpuid_0_eax),
+        ("cpuid_0_ebx", env.cpuid_0_ebx),
+        ("cpuid_0_ecx", env.cpuid_0_ecx),
+        ("cpuid_0_edx", env.cpuid_0_edx),
+        ("cpuid_1_eax", env.cpuid_1_eax),
+        ("cpuid_1_ebx", env.cpuid_1_ebx),
+        ("cpuid_1_ecx", env.cpuid_1_ecx),
+        ("cpuid_1_edx", env.cpuid_1_edx),
+        ("cpuid_7_0_eax", env.cpuid_7_0_eax),
+        ("cpuid_7_0_ebx", env.cpuid_7_0_ebx),
+        ("cpuid_7_0_ecx", env.cpuid_7_0_ecx),
+        ("cpuid_7_0_edx", env.cpuid_7_0_edx),
+    ] {
+        if let Some(v) = val {
+            parts.push(format!("{name}={v:#x}"));
+        }
+    }
+    if let Some(v) = env.xcr0 {
+        parts.push(format!("xcr0={v:#x}"));
+    }
     if !env.decoded_flags.is_empty() {
         let flags: Vec<_> = env.decoded_flags.iter().map(|(k, v)| format!("{k}={}", u8::from(*v))).collect();
         parts.push(format!("flags={{{}}}", flags.join(",")));
@@ -225,8 +246,20 @@ fn write_cpu_env(out: &mut impl Write, env: &CpuEnvAssignment) -> std::io::Resul
         let regs: Vec<_> = env.entry_registers.iter().map(|(k, v)| format!("{k}={v}")).collect();
         parts.push(format!("entry_regs={{{}}}", regs.join(",")));
     }
+    if !env.memory.is_empty() {
+        let mem: Vec<_> = env.memory.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        parts.push(format!("memory={{{}}}", mem.join(",")));
+    }
+    if !env.inputs.is_empty() {
+        let inputs: Vec<_> = env
+            .inputs
+            .iter()
+            .map(|r| format!("bb{}:{}[src{}]={}", r.block, r.inst, r.source, r.value))
+            .collect();
+        parts.push(format!("inputs={{{}}}", inputs.join(",")));
+    }
     if parts.is_empty() {
-        write!(out, "(no unconstrained env fields needed; path triggers violation unconditionally)")
+        write!(out, "(no constrained env fields needed; path triggers violation unconditionally)")
     } else {
         write!(out, "{}", parts.join(" "))
     }

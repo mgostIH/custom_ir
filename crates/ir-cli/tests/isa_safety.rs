@@ -389,6 +389,108 @@ refuse_loop:
     jmp .Lloop_hd
 .Lloop_done:
     ret
+
+# Refusal: LAHF requires CPUID.80000001H:ECX[0] in 64-bit mode.
+.globl refuse_lahf
+.type refuse_lahf, @function
+refuse_lahf:
+    lahf
+    ret
+
+# Refusal: privileged HLT must not pass as BaselineSafe.
+.globl refuse_hlt
+.type refuse_hlt, @function
+refuse_hlt:
+    hlt
+    ret
+
+# Extra negative control: missing XSAVE check (checks OSXSAVE + AVX only).
+.globl neg_missing_xsave
+.type neg_missing_xsave, @function
+neg_missing_xsave:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Lnxs_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x18000000
+    cmp ecx, 0x18000000
+    jne .Lnxs_fb
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .Lnxs_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lnxs_fb
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Lnxs_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Extra negative control: non-equality XCR0 check (tests != 0 instead of == 6).
+.globl neg_xcr0_nonzero_only
+.type neg_xcr0_nonzero_only, @function
+neg_xcr0_nonzero_only:
+    push rbx
+    xor eax, eax
+    xor ecx, ecx
+    cpuid
+    cmp eax, 7
+    jb .Lnxn_fb
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    and ecx, 0x1c000000
+    cmp ecx, 0x1c000000
+    jne .Lnxn_fb
+    xor ecx, ecx
+    xgetbv
+    test eax, 6
+    jz .Lnxn_fb
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .Lnxn_fb
+    vpaddd ymm0, ymm0, ymm1
+    pop rbx
+    ret
+.Lnxn_fb:
+    paddd xmm0, xmm1
+    pop rbx
+    ret
+
+# Extra negative control: unguarded memory-operand CRC32 traps pre-effect before ReadMem/#GP.
+.globl neg_mem_crc32_unguarded
+.type neg_mem_crc32_unguarded, @function
+neg_mem_crc32_unguarded:
+    xor eax, eax
+    crc32 eax, dword ptr [rdi]
+    ret
+
+# Extra refusal: vacuous guarded dispatch (guarded vpaddd is unreachable).
+.globl refuse_vacuous_dispatch
+.type refuse_vacuous_dispatch, @function
+refuse_vacuous_dispatch:
+    xor eax, eax
+    test eax, eax
+    jnz .Lvac_dead
+    paddd xmm0, xmm1
+    ret
+.Lvac_dead:
+    vpaddd ymm0, ymm0, ymm1
+    ret
 "#;
 
 #[test]
@@ -503,12 +605,47 @@ fn all_nine_negative_controls_fail_closed_with_replayed_evidence() {
     assert_eq!(doc["violations"][0]["replay_verified"], true);
     assert!(doc["violations"][0]["cpu_env"]["entry_registers"].get("rdi").is_some(), "{doc}");
 
-    // 6. Branch bypassing the guard
+    // 6. Branch bypassing the guard (must blame the vpaddd site specifically, not cpuid/xgetbv).
     let (code, doc) = run_json(&elf, "neg6_bypass_guard", &[]);
     assert_eq!(code, Some(1), "{doc}");
     assert_eq!(doc["verdict"], "violation", "{doc}");
+    let vpaddd_pc = doc["covered_sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "feature")
+        .expect("vpaddd site")["pc"]
+        .as_str()
+        .unwrap();
+    let v = &doc["violations"][0];
+    assert_eq!(v["pc"].as_str(), Some(vpaddd_pc), "must report vpaddd site: {doc}");
+    assert_eq!(v["kind"], "missing_osxsave", "{doc}");
+    assert_eq!(v["replay_verified"], true);
+    assert!(v["cpu_env"]["entry_registers"].get("rdi").is_some(), "{doc}");
+
+    // Extra: missing XSAVE check (OSXSAVE + AVX checked)
+    let (code, doc) = run_json(&elf, "neg_missing_xsave", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "missing_xsave", "{doc}");
     assert_eq!(doc["violations"][0]["replay_verified"], true);
-    assert!(doc["violations"][0]["cpu_env"]["entry_registers"].get("rdi").is_some(), "{doc}");
+    assert_eq!(doc["violations"][0]["cpu_env"]["decoded_flags"]["osxsave"], true, "{doc}");
+    assert_eq!(doc["violations"][0]["cpu_env"]["decoded_flags"]["xsave"], false, "{doc}");
+
+    // Extra: non-equality XCR0 check (xcr0 & 6 != 0 instead of == 6)
+    let (code, doc) = run_json(&elf, "neg_xcr0_nonzero_only", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "missing_xcr0_avx_state", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    let xcr0 = doc["violations"][0]["cpu_env"]["xcr0"].as_u64().expect("xcr0 in witness");
+    assert_ne!((xcr0 >> 1) & 0b11, 0, "witness should take the nonzero-but-incomplete branch: {doc}");
+    assert_ne!((xcr0 >> 1) & 0b11, 0b11, "{doc}");
+
+    // Extra: memory-operand guarded instruction traps pre-effect before ReadMem/#GP
+    let (code, doc) = run_json(&elf, "neg_mem_crc32_unguarded", &[]);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["violations"][0]["kind"], "missing_sse4_2", "{doc}");
+    assert_eq!(doc["violations"][0]["replay_verified"], true);
+    assert_eq!(doc["violations"][0]["cpu_env"]["decoded_flags"]["sse4_2"], false, "{doc}");
 
     // 7. Unguarded XGETBV
     let (code, doc) = run_json(&elf, "neg7_unguarded_xgetbv", &[]);
@@ -537,24 +674,45 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
     let dir = TempDir::new("refuse");
     let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
 
-    // 9. Solver-budget exhaustion on a function whose traps require solving (neg6 or valid_avx2).
-    let (code, doc) = run_json(&elf, "valid_avx2_vpaddd", &["--max-ticks", "1"]);
-    // Note: if canonicalize folded every trap away, non-vacuity reachability still needs solver ticks!
-    if doc["verdict"] != "unknown" {
-        // Re-check on neg6_bypass_guard which always leaves live guard branches for the solver.
-        let (code2, doc2) = run_json(&elf, "neg6_bypass_guard", &["--max-ticks", "1"]);
-        assert_eq!(code2, Some(2), "{doc2}");
-        assert_eq!(doc2["verdict"], "unknown", "{doc2}");
-    } else {
-        assert_eq!(code, Some(2), "{doc}");
-        assert_eq!(doc["verdict"], "unknown", "{doc}");
-    }
+    // 9. Solver-budget exhaustion on a function whose traps require solving.
+    let (code, doc) = run_json(&elf, "neg6_bypass_guard", &["--max-ticks", "1"]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "solver_unknown", "{doc}");
+    let detail = doc["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("tick") || detail.contains("budget"), "expected budget-exhaustion detail: {doc}");
 
     // Unknown feature-bearing encoding (SHA)
     let (code, doc) = run_json(&elf, "refuse_unknown_feature_sha", &[]);
     assert_eq!(code, Some(2), "{doc}");
     assert_eq!(doc["verdict"], "unknown", "{doc}");
     assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+
+    // LAHF (64-bit feature-gated) and HLT (privileged) must be refused, never BaselineSafe.
+    let (code, doc) = run_json(&elf, "refuse_lahf", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+
+    let (code, doc) = run_json(&elf, "refuse_hlt", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+
+    // Vacuous guarded dispatch (0/1 reachable) must refuse as unknown/vacuous_dispatch, never safe.
+    let (code, doc) = run_json(&elf, "refuse_vacuous_dispatch", &[]);
+    assert_eq!(code, Some(2), "{doc}");
+    assert_eq!(doc["verdict"], "unknown", "{doc}");
+    assert_eq!(doc["refusal_reason"], "vacuous_dispatch", "{doc}");
+    assert_eq!(doc["guarded_sites"], 1, "{doc}");
+    assert_eq!(doc["reachable_guarded_sites"], 0, "{doc}");
+    assert_eq!(doc["vacuous_guarded_sites"], 1, "{doc}");
+
+    // Flag-position check: `--elf --isa-safety` must NOT enter --isa-safety mode.
+    let non_isa = run(&["check", "--elf", "--isa-safety"]);
+    let non_isa_err = String::from_utf8_lossy(&non_isa.stderr);
+    assert!(!non_isa_err.contains("cannot be used with --isa-safety"), "{non_isa_err}");
+    assert_eq!(non_isa.status.code(), Some(2));
 
     // Unmodeled guarded encoding (legacy PCLMULQDQ)
     let (code, doc) = run_json(&elf, "refuse_unmodeled_pclmulqdq", &[]);
