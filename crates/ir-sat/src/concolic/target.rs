@@ -1,12 +1,12 @@
 //! Reverse-CFG BFS target distances for target-directed concolic steering.
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use ir_core::ast::{BlockId, ContextId, Function, Op, Operand, Term};
+use ir_core::ast::{BlockId, ContextId, Function, Op, Operand, Term, TrapReason};
 use ir_core::provenance::{Address, Site};
 
 use super::{Candidate, Goal, block_of};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TargetGoal {
     /// Reach the specified block in the root function (`None`) or a mapped callee.
     Block {
@@ -18,22 +18,57 @@ pub enum TargetGoal {
         function: Option<Address>,
         site: Site,
     },
-    /// Trigger any trap (`Op::Trap`, `Term::TrapExit`, or pure trap). Requires `record_traps`.
+    /// Match any of the supplied sub-goals (e.g. a guest PC lifted into multiple scopes).
+    Any(Vec<TargetGoal>),
+    /// Trigger any guest trap (`Op::Trap`, `Term::TrapExit`, or pure trap) other than
+    /// `TrapReason::Unimplemented`. Requires `record_traps`.
     Trap,
 }
 
 impl TargetGoal {
-    pub(crate) fn matches_site(self, function: Option<Address>, site: Site) -> bool {
+    pub(crate) fn matches_site(&self, function: Option<Address>, site: Site) -> bool {
         match self {
             Self::Block {
                 function: goal_fn,
                 block,
-            } => goal_fn == function && block_of(site) == block,
+            } => *goal_fn == function && block_of(site) == *block,
             Self::Site {
                 function: goal_fn,
                 site: goal_site,
-            } => goal_fn == function && site == goal_site,
+            } => *goal_fn == function && site == *goal_site,
+            Self::Any(goals) => goals.iter().any(|goal| goal.matches_site(function, site)),
             Self::Trap => false,
+        }
+    }
+
+    pub(crate) fn matches_trap(&self) -> bool {
+        match self {
+            Self::Trap => true,
+            Self::Any(goals) => goals.iter().any(Self::matches_trap),
+            Self::Block { .. } | Self::Site { .. } => false,
+        }
+    }
+
+    fn matches_block_seed(&self, scope: Option<Address>, bid: BlockId, block: &ir_core::ast::Block) -> bool {
+        match self {
+            Self::Block {
+                function: goal_fn,
+                block: goal_block,
+            } => *goal_fn == scope && *goal_block == bid,
+            Self::Site {
+                function: goal_fn,
+                site: goal_site,
+            } => *goal_fn == scope && block_of(*goal_site) == bid,
+            Self::Any(goals) => goals
+                .iter()
+                .any(|goal| goal.matches_block_seed(scope, bid, block)),
+            Self::Trap => {
+                matches!(block.term, Term::TrapExit(r) if r != TrapReason::Unimplemented)
+                    || block
+                        .insts
+                        .iter()
+                        .any(|inst| matches!(inst.op, Op::Trap(r) if r != TrapReason::Unimplemented))
+            }
         }
     }
 }
@@ -55,14 +90,15 @@ pub(crate) fn compute_distances(
     root: &Function,
     callees: Option<&BTreeMap<Address, Function>>,
     call_returns: &BTreeMap<(Option<Address>, Site), Address>,
-    goal: TargetGoal,
+    goal: &TargetGoal,
 ) -> DistanceMap {
     let mut rev: HashMap<ScopedBlock, Vec<ScopedBlock>> = HashMap::new();
     let mut seeds = VecDeque::new();
     let mut distances = DistanceMap::new();
 
-    let mut enqueue_seed = |key: (Option<Address>, BlockId)| {
-        if distances.insert(key, 0).is_none() {
+    let mut enqueue_seed = |key: ScopedBlock| {
+        if let std::collections::hash_map::Entry::Vacant(entry) = distances.entry(key) {
+            entry.insert(0);
             seeds.push_back(key);
         }
     };
@@ -71,22 +107,8 @@ pub(crate) fn compute_distances(
         for (idx, block) in function.blocks.iter().enumerate() {
             let bid = BlockId(idx as u32);
             let node = (scope, bid);
-            match goal {
-                TargetGoal::Block {
-                    function: goal_fn,
-                    block: goal_block,
-                } if goal_fn == scope && goal_block == bid => enqueue_seed(node),
-                TargetGoal::Site {
-                    function: goal_fn,
-                    site: goal_site,
-                } if goal_fn == scope && block_of(goal_site) == bid => enqueue_seed(node),
-                TargetGoal::Trap
-                    if matches!(block.term, Term::TrapExit(_))
-                        || block.insts.iter().any(|inst| matches!(inst.op, Op::Trap(_))) =>
-                {
-                    enqueue_seed(node);
-                }
-                TargetGoal::Block { .. } | TargetGoal::Site { .. } | TargetGoal::Trap => {}
+            if goal.matches_block_seed(scope, bid, block) {
+                enqueue_seed(node);
             }
             match &block.term {
                 Term::Jump(edge) => {

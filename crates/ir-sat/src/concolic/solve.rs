@@ -241,6 +241,8 @@ fn run_query(
     stats.queries += 1;
     solver.set_tick_limit(Some(remaining));
     let before = solver_work(solver);
+    // Note: `sat-smt`'s exhaustive small-domain backend completes a full domain
+    // pass before returning, so we enforce `spent > remaining` post-query here.
     let res = solver.check_sat_assuming(assumptions);
     let spent = solver_work(solver).saturating_sub(before);
     if spent > remaining {
@@ -310,9 +312,15 @@ pub(super) fn alternatives(
                 taken: !branch.taken,
                 ..branch
             };
-            if covered.contains_scoped(flip.function, Goal::Branch(opposite))
-                || found.contains(&(flip.function, opposite))
-            {
+            if covered.contains_scoped(flip.function, Goal::Branch(opposite)) {
+                if !found.contains(&(flip.function, opposite)) {
+                    // Track flips skipped due to global coverage so reachability queries
+                    // never mistake coverage pruning for an exhaustive path proof.
+                    result.coverage_pruned = result.coverage_pruned.saturating_add(1);
+                }
+                continue;
+            }
+            if found.contains(&(flip.function, opposite)) {
                 continue;
             }
             assumptions.clear();
@@ -405,6 +413,9 @@ pub(super) fn alternatives(
         }
     }
 
+    if stats.clipped_queries > 0 {
+        result.indirect_complete = false;
+    }
     let end_stats = solver.stats();
     stats.ticks = solver_work(&solver).saturating_sub(start_work);
     stats.gates = end_stats.gates.saturating_sub(start_stats.gates);
@@ -412,6 +423,24 @@ pub(super) fn alternatives(
     stats.decisions = end_stats.decisions.saturating_sub(start_stats.decisions);
     result.solver_stats = stats;
     Ok(())
+}
+
+pub(super) fn has_pending_flips(
+    execution: &Execution,
+    analysis: &Analysis,
+    covered: &Coverage,
+) -> bool {
+    if analysis.dispatch.is_some() && execution.indirect.is_some() {
+        return true;
+    }
+    analysis.flips.iter().any(|flip| {
+        let branch = execution.branches()[flip.index];
+        let opposite = Branch {
+            taken: !branch.taken,
+            ..branch
+        };
+        !covered.contains_scoped(flip.function, Goal::Branch(opposite))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

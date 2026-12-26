@@ -461,6 +461,7 @@ pub(super) fn concolic_explore(name: &str) -> Value {
         }),
         &[]);
     def["inputSchema"]["oneOf"] = json!([{"required": ["ir"]}, {"required": ["entry"]}, {"required": ["target"]}]);
+    def["inputSchema"]["allOf"] = json!([{"not": {"required": ["reach", "sink"]}}]);
     def
 }
 

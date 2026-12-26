@@ -11,11 +11,11 @@
 //! only for the exact requests and exit of a previously recorded execution.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use ir_core::ast::{Access, Bits, BlockId, Function, RegId, Term, TrapReason, Width};
+use ir_core::ast::{Access, Bits, BlockId, Function, Op, RegId, Term, TrapReason, Width};
 use ir_core::provenance::{Address, Site};
 use ir_eval::trace::{Record, Recorder, Replay};
 use ir_eval::{Executable, Exit, MachineEnv, Step};
@@ -48,6 +48,8 @@ pub struct Config {
     pub read_inputs: BTreeSet<u32>,
     /// Ordinary byte-addressed RAM ranges, inclusive. All other memory is opaque.
     pub ram: Vec<RangeInclusive<u64>>,
+    /// Sign-extend 32-bit addresses to 64 bits (for MIPS/N64 guests), matching the host.
+    pub sign_extend_addresses: bool,
     /// Record traps (`Op::Trap`, `Term::TrapExit`, pure traps) as completed `Exit::Trap`
     /// executions instead of returning an error.
     pub record_traps: bool,
@@ -184,6 +186,7 @@ impl Coverage {
         if let Some(trap) = execution.trap {
             self.traps.insert(trap);
         }
+        self.traps.extend(execution.trap_events.iter().copied());
     }
 
     pub fn total_branches(&self) -> usize {
@@ -240,6 +243,8 @@ pub struct Execution {
     pub indirect: Option<Indirect>,
     pub indirect_function: Option<Address>,
     pub trap: Option<TrapHit>,
+    /// Explicit `Op::Trap` instructions encountered during execution (even when followed by `ret`).
+    pub trap_events: Vec<TrapHit>,
     pub target_reached: bool,
     branches: Arc<Vec<Branch>>,
     branch_scopes: Arc<Vec<Option<Address>>>,
@@ -300,8 +305,10 @@ pub struct Alternatives {
     pub branches: Vec<Candidate>,
     pub indirect: Vec<Candidate>,
     /// Whether all uncovered targets satisfying this run's full prefix and concretizations
-    /// were enumerated. False if `indirect_limit` was reached or the solver hit a budget limit.
+    /// were enumerated. False if `indirect_limit` was reached or any solver query was clipped.
     pub indirect_complete: bool,
+    /// Branch flips skipped solely because global branch coverage already saw the outcome.
+    pub coverage_pruned: u64,
     /// Solver work and clipping summary for this `alternatives()` invocation.
     pub solver_stats: SolverStats,
 }
@@ -311,6 +318,8 @@ pub struct Run {
     analysis: Option<Analysis>,
     concretizations: u64,
     fp_non_trapping_pins: u64,
+    rom_table_restricted: u64,
+    unimplemented_traps: u64,
 }
 
 impl Run {
@@ -334,6 +343,7 @@ impl Run {
             branches: Vec::new(),
             indirect: Vec::new(),
             indirect_complete: true,
+            coverage_pruned: 0,
             solver_stats: SolverStats::default(),
         };
         let Some(analysis) = self.analysis.as_ref() else {
@@ -341,6 +351,12 @@ impl Run {
         };
         solve::alternatives(&self.execution, analysis, covered, indirect_limit, &mut result)?;
         Ok(result)
+    }
+
+    fn has_pending_flips(&self, covered: &Coverage) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(|analysis| solve::has_pending_flips(&self.execution, analysis, covered))
     }
 }
 
@@ -377,6 +393,12 @@ pub struct Exploration {
     pub concretizations: u64,
     /// Count of non-trapping FP guard pins (`!rounding_trap`, `!subnormal_trap`) across successful runs.
     pub fp_non_trapping_pins: u64,
+    /// Branch flips/candidates skipped because global coverage already observed the outcome.
+    pub coverage_pruned: u64,
+    /// Symbolic ROM reads restricted to the seed table when table count exceeded the union cap.
+    pub rom_table_restricted: u64,
+    /// Executions hitting `TrapReason::Unimplemented` (analysis gap, never a guest trap hit).
+    pub unimplemented_traps: u64,
     /// Aggregate solver statistics across all analyzed runs.
     pub solver_stats: SolverStats,
 }
@@ -453,7 +475,7 @@ impl<'a> Concolic<'a> {
         mut self,
         regions: Vec<(u64, Arc<[u8]>)>,
     ) -> Result<Self, String> {
-        let mut tables = Vec::with_capacity(regions.len());
+        let mut tables: Vec<sat_smt::RomTable> = Vec::with_capacity(regions.len());
         for (base, bytes) in regions {
             if bytes.is_empty() {
                 continue;
@@ -464,6 +486,17 @@ impl<'a> Concolic<'a> {
                 .ok_or("ROM region overflows address space")?;
             if self.config.ram.iter().any(|r| *r.start() <= end && *r.end() >= base) {
                 return Err(format!("ROM region {base:#x}..={end:#x} overlaps declared RAM"));
+            }
+            for other in &tables {
+                let other_end = other
+                    .base
+                    .saturating_add((other.len() as u64).saturating_sub(1));
+                if other.base <= end && other_end >= base {
+                    return Err(format!(
+                        "ROM regions {base:#x}..={end:#x} and {:#x}..={other_end:#x} overlap",
+                        other.base
+                    ));
+                }
             }
             for &(addr, access) in self.ordered_read_masks.keys() {
                 let ord_end = last_byte(addr, access.width)?;
@@ -598,7 +631,7 @@ impl<'a> Concolic<'a> {
             &self.rom_regions,
             self.function,
             inputs,
-            self.target,
+            self.target.as_ref(),
         )?;
         for _ in 0..fuel {
             let (site, scope, cur_fn) = {
@@ -620,6 +653,7 @@ impl<'a> Concolic<'a> {
             match site {
                 Site::Inst(block, index) => {
                     let inst = &cur_fn.blocks[block.0 as usize].insts[index];
+                    let is_trap_inst = matches!(inst.op, Op::Trap(_));
                     match step {
                         Step::Advanced(_) => {}
                         Step::Exit(Exit::Trap(reason)) if self.config.record_traps => {
@@ -638,15 +672,23 @@ impl<'a> Concolic<'a> {
                     shadow
                         .inst(&top.machine, inst, scope, site)
                         .map_err(|error| format!("{site:?}: {error}"))?;
+                    if !is_trap_inst {
+                        shadow.clear_pending_trap_inst();
+                    }
                 }
                 Site::Term(block) => match &cur_fn.blocks[block.0 as usize].term {
-                    Term::Jump(edge) => shadow.enter(cur_fn, edge),
+                    Term::Jump(edge) => {
+                        shadow.clear_pending_trap_inst();
+                        shadow.enter(cur_fn, edge);
+                    }
                     Term::BranchIf { cond, yes, no } => {
+                        shadow.clear_pending_trap_inst();
                         let taken = taken.ok_or("missing concrete branch decision")?;
                         shadow.branch(scope, Branch { site, taken }, cond)?;
                         shadow.enter(cur_fn, if taken { yes } else { no });
                     }
                     Term::Return(operands) => {
+                        shadow.clear_pending_trap_inst();
                         if frames.len() > 1 {
                             if !operands.is_empty() {
                                 return Err(format!(
@@ -660,6 +702,7 @@ impl<'a> Concolic<'a> {
                         }
                     }
                     Term::IndirectJump { context, target } => {
+                        shadow.clear_pending_trap_inst();
                         let Step::Exit(Exit::IndirectJump(address)) = step else {
                             return Err("concolic indirect jump did not exit".into());
                         };
@@ -678,6 +721,7 @@ impl<'a> Concolic<'a> {
                         target,
                         continuation,
                     } => {
+                        shadow.clear_pending_trap_inst();
                         let Step::Exit(Exit::Call(callee_addr)) = step else {
                             return Err("concolic call did not return Exit::Call".into());
                         };
@@ -790,9 +834,12 @@ impl<'a> Concolic<'a> {
             winning_run: None,
             concretizations: 0,
             fp_non_trapping_pins: 0,
+            coverage_pruned: 0,
+            rom_table_restricted: 0,
+            unimplemented_traps: 0,
             solver_stats: SolverStats::default(),
         };
-        let distances = self.target.map(|goal| {
+        let distances = self.target.as_ref().map(|goal| {
             let callees = if self.max_call_depth > 0 {
                 self.callees
             } else {
@@ -800,24 +847,32 @@ impl<'a> Concolic<'a> {
             };
             target::compute_distances(self.function, callees, &self.call_returns, goal)
         });
-        let mut queue = Worklist::new(distances.is_some());
+        let queue_cap = limits.runs.saturating_mul(4).clamp(64, 1024);
+        let mut queue = Worklist::new(distances.is_some(), queue_cap);
         let mut seq = 0usize;
+        let mut queue_dropped = false;
+        let mut pending_at_limit = false;
         let initial = self.run(&seed, &mut host(&seed)?, limits.fuel)?;
         let mut attempted = HashSet::from([Arc::new(seed), Arc::clone(&initial.execution.inputs)]);
         result.add(
             initial,
             &mut queue,
+            limits.runs,
             limits.indirect_targets,
             self.function,
             self.callees,
             distances.as_ref(),
             &mut seq,
+            &mut queue_dropped,
+            &mut pending_at_limit,
         )?;
         while !result.target_reached && result.runs.len() + result.failures.len() < limits.runs {
             let Some(next) = queue.pop() else { break };
-            if result.coverage.contains_scoped(next.goal_function, next.goal)
-                || !attempted.insert(Arc::clone(&next.inputs))
-            {
+            if result.coverage.contains_scoped(next.goal_function, next.goal) {
+                result.coverage_pruned = result.coverage_pruned.saturating_add(1);
+                continue;
+            }
+            if !attempted.insert(Arc::clone(&next.inputs)) {
                 continue;
             }
             let run = host(&next.inputs)
@@ -828,11 +883,14 @@ impl<'a> Concolic<'a> {
                     result.add(
                         run,
                         &mut queue,
+                        limits.runs,
                         limits.indirect_targets,
                         self.function,
                         self.callees,
                         distances.as_ref(),
                         &mut seq,
+                        &mut queue_dropped,
+                        &mut pending_at_limit,
                     )?;
                 }
                 Ok(_) => result.failures.push(Failure {
@@ -846,7 +904,9 @@ impl<'a> Concolic<'a> {
             }
         }
         result.run_limit_reached = !result.target_reached
-            && queue.any_unexplored(&result.coverage, &attempted);
+            && (queue_dropped
+                || pending_at_limit
+                || queue.any_unexplored(&result.coverage, &attempted));
         Ok(result)
     }
 }
@@ -867,8 +927,7 @@ impl PartialEq for Prioritized {
 
 impl Ord for Prioritized {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse order so `BinaryHeap` acts as a min-heap by (distance, seq).
-        (other.distance, other.seq).cmp(&(self.distance, self.seq))
+        (self.distance, self.seq).cmp(&(other.distance, other.seq))
     }
 }
 
@@ -879,38 +938,67 @@ impl PartialOrd for Prioritized {
 }
 
 enum Worklist {
-    Fifo(VecDeque<Candidate>),
-    Guided(BinaryHeap<Prioritized>),
+    Fifo {
+        queue: VecDeque<Candidate>,
+        cap: usize,
+    },
+    Guided {
+        set: BTreeSet<Prioritized>,
+        cap: usize,
+    },
 }
 
 impl Worklist {
-    fn new(guided: bool) -> Self {
+    fn new(guided: bool, cap: usize) -> Self {
         if guided {
-            Self::Guided(BinaryHeap::new())
+            Self::Guided {
+                set: BTreeSet::new(),
+                cap,
+            }
         } else {
-            Self::Fifo(VecDeque::new())
+            Self::Fifo {
+                queue: VecDeque::new(),
+                cap,
+            }
         }
     }
 
-    fn push(&mut self, candidate: Candidate, distance: usize, seq: &mut usize) {
+    fn push(&mut self, candidate: Candidate, distance: usize, seq: &mut usize) -> bool {
         match self {
-            Self::Fifo(queue) => queue.push_back(candidate),
-            Self::Guided(heap) => {
+            Self::Fifo { queue, cap } => {
+                if queue.len() >= *cap {
+                    return false;
+                }
+                queue.push_back(candidate);
+                true
+            }
+            Self::Guided { set, cap } => {
                 let id = *seq;
                 *seq += 1;
-                heap.push(Prioritized {
+                let entry = Prioritized {
                     distance,
                     seq: id,
                     candidate,
-                });
+                };
+                if set.len() < *cap {
+                    set.insert(entry);
+                    return true;
+                }
+                if let Some(worst) = set.last()
+                    && entry.distance < worst.distance
+                {
+                    set.pop_last();
+                    set.insert(entry);
+                }
+                false
             }
         }
     }
 
     fn pop(&mut self) -> Option<Candidate> {
         match self {
-            Self::Fifo(queue) => queue.pop_front(),
-            Self::Guided(heap) => heap.pop().map(|entry| entry.candidate),
+            Self::Fifo { queue, .. } => queue.pop_front(),
+            Self::Guided { set, .. } => set.pop_first().map(|entry| entry.candidate),
         }
     }
 
@@ -920,8 +1008,8 @@ impl Worklist {
                 && !attempted.contains(&next.inputs)
         };
         match self {
-            Self::Fifo(queue) => queue.iter().any(pending),
-            Self::Guided(heap) => heap.iter().any(|entry| pending(&entry.candidate)),
+            Self::Fifo { queue, .. } => queue.iter().any(pending),
+            Self::Guided { set, .. } => set.iter().any(|entry| pending(&entry.candidate)),
         }
     }
 }
@@ -932,32 +1020,62 @@ impl Exploration {
         &mut self,
         run: Run,
         queue: &mut Worklist,
+        run_limit: usize,
         indirect_limit: usize,
         root: &Function,
         callees: Option<&BTreeMap<Address, Function>>,
         distances: Option<&DistanceMap>,
         seq: &mut usize,
+        queue_dropped: &mut bool,
+        pending_at_limit: &mut bool,
     ) -> Result<(), String> {
         self.coverage.record(run.execution());
         self.concretizations = self.concretizations.saturating_add(run.concretizations);
         self.fp_non_trapping_pins = self
             .fp_non_trapping_pins
             .saturating_add(run.fp_non_trapping_pins);
+        self.rom_table_restricted = self
+            .rom_table_restricted
+            .saturating_add(run.rom_table_restricted);
+        self.unimplemented_traps = self
+            .unimplemented_traps
+            .saturating_add(run.unimplemented_traps);
         if run.execution().target_reached && !self.target_reached {
             self.target_reached = true;
             self.winning_run = Some(self.runs.len());
             self.runs.push(run.execution);
             return Ok(());
         }
+        // Avoid solving and cloning candidate input maps once the run budget is full.
+        if self.runs.len() + self.failures.len() + 1 >= run_limit {
+            if run.has_pending_flips(&self.coverage) {
+                *pending_at_limit = true;
+            }
+            self.runs.push(run.execution);
+            return Ok(());
+        }
         let alternatives = run.alternatives(&self.coverage, indirect_limit)?;
         self.solver_stats.merge(alternatives.solver_stats);
         self.indirect_complete &= alternatives.indirect_complete;
+        self.coverage_pruned = self
+            .coverage_pruned
+            .saturating_add(alternatives.coverage_pruned);
         for cand in alternatives.branches.into_iter().chain(alternatives.indirect) {
             let dist = distances.map_or(0, |map| target::candidate_distance(root, callees, map, &cand));
-            queue.push(cand, dist, seq);
+            if !queue.push(cand, dist, seq) {
+                *queue_dropped = true;
+            }
         }
         self.runs.push(run.execution);
         Ok(())
+    }
+}
+
+pub(crate) fn normalize_addr(sign_extend: bool, bits: &Bits) -> u64 {
+    if sign_extend {
+        bits.low_u64() as i32 as i64 as u64
+    } else {
+        bits.low_u64()
     }
 }
 

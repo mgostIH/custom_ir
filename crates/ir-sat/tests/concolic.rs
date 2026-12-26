@@ -1048,3 +1048,424 @@ fn rom_regions_and_ordered_reads_reject_overlap_in_either_order() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn coverage_pruning_is_counted_when_shared_join_hides_trap() -> Result<(), String> {
+    use ir_sat::concolic::TargetGoal;
+    // Branch A enters join and covers join->trap (or join->safe); branch B also reaches join,
+    // so global coverage prunes flipping join under B even though a different target could sit
+    // behind a second path. Either way, `coverage_pruned` must be nonzero whenever global branch
+    // coverage skips a flip not seen on the current run.
+    let f = parse(
+        "fn @join_prune(%a: bv1, %b: bv1) -> bv8 {
+        entry:
+            br_if %a, left, right
+        left:
+            jump join
+        right:
+            jump join
+        join:
+            br_if %b, hit, miss
+        hit:
+            ret 1:bv8
+        miss:
+            ret 0:bv8
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0, 1]),
+            ..Config::default()
+        },
+    )?
+    .with_target(TargetGoal::Block {
+        function: None,
+        block: ir_core::ast::BlockId(99),
+    });
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B1, 0), Bits::from_u64(Width::B1, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 8,
+            indirect_targets: 0,
+        },
+        ram,
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(!explored.target_reached);
+    assert!(explored.coverage_pruned > 0, "expected coverage_pruned > 0");
+    Ok(())
+}
+
+#[test]
+fn target_goal_any_matches_second_copy_in_callee() -> Result<(), String> {
+    use ir_core::ast::{BlockId, ContextId};
+    use ir_sat::concolic::TargetGoal;
+    let callee_addr = Address {
+        context: ContextId(0),
+        pc: 0x3000,
+    };
+    let caller = parse(
+        "fn @caller(%go: bv1) -> () {
+        entry:
+            br_if %go, call_it, skip
+        call_it:
+            call 0:bv32, 0x3000:bv64, done
+        skip:
+            ret
+        done:
+            ret
+    }",
+    )?;
+    let callee = parse(
+        "fn @callee() -> () {
+        entry:
+            ret
+    }",
+    )?;
+    let callees = BTreeMap::from([(callee_addr, callee)]);
+    let engine = Concolic::new(
+        &caller,
+        Config {
+            parameters: BTreeSet::from([0]),
+            ..Config::default()
+        },
+    )?
+    .with_callees(&callees, 1)?
+    .with_target(TargetGoal::Any(vec![
+        TargetGoal::Block {
+            function: None,
+            block: BlockId(99),
+        },
+        TargetGoal::Block {
+            function: Some(callee_addr),
+            block: BlockId(0),
+        },
+    ]));
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B1, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 4,
+            indirect_targets: 0,
+        },
+        |inputs| Ok(RegHost::from_inputs(inputs)),
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(explored.target_reached);
+    assert_eq!(explored.winning_run, Some(1));
+    Ok(())
+}
+
+#[test]
+fn sign_extend_addresses_normalizes_ram_and_rom_consistently() -> Result<(), String> {
+    struct SignExtHost {
+        ram: BTreeMap<u64, u8>,
+        rom: (u64, Vec<u8>),
+    }
+    impl MachineEnv for SignExtHost {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            match event {
+                Event::ReadMem(addr, access) => {
+                    let norm = addr as i32 as i64 as u64;
+                    let size = usize::from(access.width.bits() / 8);
+                    if norm >= self.rom.0 && norm + size as u64 <= self.rom.0 + self.rom.1.len() as u64 {
+                        let off = (norm - self.rom.0) as usize;
+                        return Ok(Some(Bits::from_le_bytes(
+                            access.width,
+                            &self.rom.1[off..off + size],
+                        )));
+                    }
+                    let mut bytes = Vec::with_capacity(size);
+                    for i in 0..size {
+                        bytes.push(*self.ram.get(&(norm + i as u64)).unwrap_or(&0));
+                    }
+                    Ok(Some(Bits::from_le_bytes(access.width, &bytes)))
+                }
+                Event::WriteMem(..)
+                | Event::ReadReg(..)
+                | Event::WriteReg(..)
+                | Event::ReadInput(..)
+                | Event::DeviceRead(..)
+                | Event::DeviceWrite(..)
+                | Event::Trap(_)
+                | Event::Barrier(_) => Err(format!("unexpected event {event:?}")),
+            }
+        }
+    }
+    let f = parse(
+        "fn @n64_read(%idx: bv32) -> bv8 {
+        entry:
+            %ptr: bv32 = add 0x80001000:bv32, %idx
+            %b: bv8 = read_mem[bv8, le, align=1] %ptr
+            %hit: bv1 = eq %b, 0x5a:bv8
+            br_if %hit, ok, no
+        ok:
+            ret 1:bv8
+        no:
+            ret 0:bv8
+    }",
+    )?;
+    let base = 0xffff_ffff_8000_1000u64;
+    let rom_bytes = vec![0x11u8, 0x22, 0x5a, 0x44];
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            sign_extend_addresses: true,
+            ..Config::default()
+        },
+    )?
+    .with_rom_regions(vec![(base, std::sync::Arc::from(rom_bytes.as_slice()))])?;
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B32, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 4,
+            indirect_targets: 0,
+        },
+        |_| {
+            Ok(SignExtHost {
+                ram: BTreeMap::new(),
+                rom: (base, rom_bytes.clone()),
+            })
+        },
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(
+        explored.runs.iter().any(|r| r.exit == Exit::Return(vec![u8_bits(1)])),
+        "expected sign-extended ROM read to discover index 2"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_rom_union_discovers_target_in_second_disjoint_table() -> Result<(), String> {
+    struct MultiRomHost {
+        tables: Vec<(u64, Vec<u8>)>,
+    }
+    impl MachineEnv for MultiRomHost {
+        fn event(&mut self, event: Event<'_>) -> Result<Option<Bits>, String> {
+            match event {
+                Event::ReadMem(addr, access) => {
+                    let size = usize::from(access.width.bits() / 8);
+                    for (base, bytes) in &self.tables {
+                        if addr >= *base && addr + size as u64 <= *base + bytes.len() as u64 {
+                            let off = (addr - *base) as usize;
+                            return Ok(Some(Bits::from_le_bytes(
+                                access.width,
+                                &bytes[off..off + size],
+                            )));
+                        }
+                    }
+                    Err(format!("unmapped read {addr:#x}"))
+                }
+                Event::WriteMem(..)
+                | Event::ReadReg(..)
+                | Event::WriteReg(..)
+                | Event::ReadInput(..)
+                | Event::DeviceRead(..)
+                | Event::DeviceWrite(..)
+                | Event::Trap(_)
+                | Event::Barrier(_) => Err(format!("unexpected event {event:?}")),
+            }
+        }
+    }
+    let f = parse(
+        "fn @two_tables(%sel: bv1) -> bv8 {
+        entry:
+            %addr: bv64 = select %sel, 0x2000:bv64, 0x1000:bv64
+            %v: bv8 = read_mem[bv8, le, align=1] %addr
+            %ok: bv1 = eq %v, 0xab:bv8
+            br_if %ok, hit, miss
+        hit:
+            ret 1:bv8
+        miss:
+            ret 0:bv8
+    }",
+    )?;
+    let t0 = vec![0x10u8];
+    let t1 = vec![0xabu8];
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            ..Config::default()
+        },
+    )?
+    .with_rom_regions(vec![
+        (0x1000, std::sync::Arc::from(t0.as_slice())),
+        (0x2000, std::sync::Arc::from(t1.as_slice())),
+    ])?;
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B1, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 4,
+            indirect_targets: 0,
+        },
+        |_| {
+            Ok(MultiRomHost {
+                tables: vec![(0x1000, t0.clone()), (0x2000, t1.clone())],
+            })
+        },
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert_eq!(explored.rom_table_restricted, 0);
+    assert!(
+        explored.runs.iter().any(|r| r.exit == Exit::Return(vec![u8_bits(1)])),
+        "expected union over two ROM tables to discover table 1"
+    );
+    Ok(())
+}
+
+#[test]
+fn unimplemented_trap_is_excluded_from_trap_target_and_recorded() -> Result<(), String> {
+    use ir_core::ast::TrapReason;
+    use ir_sat::concolic::TargetGoal;
+    let f = parse(
+        "fn @unimpl(%x: bv1) -> bv8 {
+        entry:
+            br_if %x, bad, ok
+        bad:
+            trap[unimplemented]
+            trap_exit[unimplemented]
+        ok:
+            ret 0:bv8
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0]),
+            record_traps: true,
+            ..Config::default()
+        },
+    )?
+    .with_target(TargetGoal::Trap);
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B1, 0)],
+        ..Inputs::default()
+    };
+    let explored = engine.explore(
+        seed,
+        Limits {
+            fuel: 16,
+            runs: 4,
+            indirect_targets: 0,
+        },
+        |inputs| Ok(RegHost::from_inputs(inputs)),
+    )?;
+    assert!(explored.failures.is_empty(), "{:?}", explored.failures);
+    assert!(!explored.target_reached, "Unimplemented must not satisfy TargetGoal::Trap");
+    assert_eq!(explored.unimplemented_traps, 1);
+    assert!(
+        explored
+            .runs
+            .iter()
+            .any(|r| r.exit == Exit::Trap(TrapReason::Unimplemented))
+    );
+    Ok(())
+}
+
+#[test]
+fn op_trap_followed_by_ret_records_event_and_unrelated_trap_exit_does_not_reuse_site()
+-> Result<(), String> {
+    use ir_core::ast::{BlockId, TrapReason};
+    use ir_core::provenance::Site;
+    // Case 1: Op::Trap followed by `ret`.
+    let trap_ret = parse(
+        "fn @trap_then_ret() -> bv8 {
+        entry:
+            trap[5]
+            ret 1:bv8
+    }",
+    )?;
+    let engine = Concolic::new(
+        &trap_ret,
+        Config {
+            record_traps: true,
+            ..Config::default()
+        },
+    )?;
+    let run = engine.run(&Inputs::default(), &mut RegHost::from_inputs(&Inputs::default()), 16)?;
+    assert_eq!(run.execution().exit, Exit::Return(vec![u8_bits(1)]));
+    assert_eq!(run.execution().trap_events.len(), 1);
+    assert_eq!(run.execution().trap_events[0].site, Site::Inst(BlockId(0), 0));
+    assert_eq!(run.execution().trap_events[0].reason, TrapReason::Arch(5));
+
+    // Case 2: Op::Trap(5) in bb0, then unrelated Term::TrapExit(9) in bb1.
+    let mismatch = parse(
+        "fn @mismatch() -> () {
+        entry:
+            trap[5]
+            jump finish
+        finish:
+            trap_exit[9]
+    }",
+    )?;
+    let engine = Concolic::new(
+        &mismatch,
+        Config {
+            record_traps: true,
+            ..Config::default()
+        },
+    )?;
+    let run = engine.run(&Inputs::default(), &mut RegHost::from_inputs(&Inputs::default()), 16)?;
+    assert_eq!(run.execution().trap_events.len(), 1);
+    assert_eq!(run.execution().trap_events[0].site, Site::Inst(BlockId(0), 0));
+    let trap = run.execution().trap.ok_or("missing terminal trap")?;
+    assert_eq!(trap.site, Site::Term(BlockId(1)));
+    assert_eq!(trap.reason, TrapReason::Arch(9));
+    Ok(())
+}
+
+#[test]
+fn branch_clipping_sets_indirect_complete_false() -> Result<(), String> {
+    let f = parse(
+        "fn @clip_flag(%x: bv32, %y: bv32) -> bv32 {
+        entry:
+            %p: bv32 = mul %x, %y
+            %ok: bv1 = eq %p, 0x17f1a123:bv32
+            br_if %ok, hit, miss
+        hit:
+            ret 1:bv32
+        miss:
+            ret 0:bv32
+    }",
+    )?;
+    let engine = Concolic::new(
+        &f,
+        Config {
+            parameters: BTreeSet::from([0, 1]),
+            ..Config::default()
+        },
+    )?
+    .with_solver_limits(2, 16);
+    let seed = Inputs {
+        params: vec![Bits::from_u64(Width::B32, 3), Bits::from_u64(Width::B32, 5)],
+        ..Inputs::default()
+    };
+    let run = engine.run(&seed, &mut Ram::default(), 16)?;
+    let alts = run.alternatives(&Coverage::default(), 0)?;
+    assert!(alts.solver_stats.clipped_queries > 0);
+    assert!(!alts.indirect_complete);
+    Ok(())
+}

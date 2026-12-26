@@ -3,7 +3,8 @@ use std::collections::{HashMap, btree_map::Entry};
 use std::sync::Arc;
 
 use ir_core::ast::{
-    Access, Binding, Bits, Edge, Endian, Function, Inst, Op, Operand, RegId, ValueId, Width,
+    Access, Binding, Bits, Edge, Endian, Function, Inst, Op, Operand, RegId, TrapReason, ValueId,
+    Width,
 };
 use ir_core::provenance::{Address, Site};
 use ir_eval::{Exit, Machine, Step};
@@ -13,7 +14,7 @@ use super::solve::{Analysis, Dispatch, Flip, Source};
 use super::target::TargetGoal;
 use super::{
     Branch, Config, Execution, Indirect, InputRead, Inputs, OrderedRead, Run, SolverLimits,
-    TrapHit, last_byte, ram_access,
+    TrapHit, block_of, last_byte, normalize_addr, ram_access,
 };
 use crate::word;
 
@@ -40,11 +41,14 @@ pub(super) struct Shadow<'a> {
     branches: Vec<Branch>,
     branch_scopes: Vec<Option<Address>>,
     edge_args: Vec<Option<SmtTerm>>,
-    target: Option<TargetGoal>,
+    target: Option<&'a TargetGoal>,
     target_reached: bool,
-    last_trap_site: Option<(Option<Address>, Site)>,
+    pending_trap_inst: Option<TrapHit>,
+    trap_events: Vec<TrapHit>,
     concretizations: u64,
     fp_non_trapping_pins: u64,
+    rom_table_restricted: u64,
+    unimplemented_traps: u64,
 }
 
 impl<'a> Shadow<'a> {
@@ -56,7 +60,7 @@ impl<'a> Shadow<'a> {
         rom_regions: &'a [sat_smt::RomTable],
         function: &Function,
         inputs: &Inputs,
-        target: Option<TargetGoal>,
+        target: Option<&'a TargetGoal>,
     ) -> Result<Self, String> {
         let mut expected = HashMap::with_capacity(inputs.memory.len());
         for (&address, &byte) in &inputs.memory {
@@ -110,9 +114,12 @@ impl<'a> Shadow<'a> {
             edge_args: Vec::new(),
             target,
             target_reached: false,
-            last_trap_site: None,
+            pending_trap_inst: None,
+            trap_events: Vec::new(),
             concretizations: 0,
             fp_non_trapping_pins: 0,
+            rom_table_restricted: 0,
+            unimplemented_traps: 0,
         };
         for &index in &config.parameters {
             let term = shadow.fresh(Source::Param(index), &inputs.params[index], None)?;
@@ -151,6 +158,10 @@ impl<'a> Shadow<'a> {
         {
             self.target_reached = true;
         }
+    }
+
+    pub(super) fn clear_pending_trap_inst(&mut self) {
+        self.pending_trap_inst = None;
     }
 
     fn ensure_analysis(&mut self) -> &mut Analysis {
@@ -290,9 +301,8 @@ impl<'a> Shadow<'a> {
             Op::ReadMem(access) => {
                 let binding = inst.results[0];
                 if let Some(addr_term) = symbol(self.current_values(), &inst.args[0]) {
-                    // Uses raw `low_u64()` matching `Shadow::address`; sign-extended
-                    // MIPS/N64 guests do not configure ROM regions today.
-                    let concrete_addr = concrete(machine, &inst.args[0])?.low_u64();
+                    let concrete_addr =
+                        normalize_addr(self.config.sign_extend_addresses, concrete(machine, &inst.args[0])?);
                     if self.try_rom_read(machine, *access, binding, addr_term, concrete_addr)? {
                         return Ok(());
                     }
@@ -349,7 +359,18 @@ impl<'a> Shadow<'a> {
             Op::Barrier(_) => {}
             Op::Trap(reason) => {
                 if self.config.record_traps {
-                    self.last_trap_site = Some((scope, site));
+                    let hit = TrapHit {
+                        function: scope,
+                        site,
+                        reason: *reason,
+                    };
+                    self.trap_events.push(hit);
+                    self.pending_trap_inst = Some(hit);
+                    if *reason == TrapReason::Unimplemented {
+                        self.unimplemented_traps = 1;
+                    } else if self.target.is_some_and(TargetGoal::matches_trap) {
+                        self.target_reached = true;
+                    }
                 } else {
                     return Err(format!("concolic trap: {reason}"));
                 }
@@ -467,6 +488,7 @@ impl<'a> Shadow<'a> {
         addr_term: SmtTerm,
         concrete_addr: u64,
     ) -> Result<bool, String> {
+        const MAX_ROM_UNION: usize = 16;
         if self.rom_regions.is_empty() {
             return Ok(false);
         }
@@ -474,7 +496,7 @@ impl<'a> Shadow<'a> {
         if !(1..=8).contains(&size) {
             return Ok(false);
         }
-        let Some((idx, table)) = self
+        let Some((seed_idx, seed_table)) = self
             .rom_regions
             .iter()
             .enumerate()
@@ -486,19 +508,67 @@ impl<'a> Shadow<'a> {
             Endian::Little => sat_smt::Endian::Little,
             Endian::Big => sat_smt::Endian::Big,
         };
+        let admissible: Vec<(usize, &sat_smt::RomTable)> = self
+            .rom_regions
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.len() as u64 >= u64::from(size))
+            .collect();
+        let use_union = admissible.len() <= MAX_ROM_UNION;
+        let selected: Vec<(usize, &sat_smt::RomTable)> = if use_union {
+            admissible
+        } else {
+            self.rom_table_restricted = self.rom_table_restricted.saturating_add(1);
+            vec![(seed_idx, seed_table)]
+        };
         let analysis = self.analysis.as_mut().ok_or("missing symbolic graph")?;
-        let rom_id = analysis.intern_rom(idx, table);
+        let mut rom_ids = Vec::with_capacity(selected.len());
+        for (idx, table) in selected {
+            rom_ids.push(analysis.intern_rom(idx, table));
+        }
+        let sign_extend = self.config.sign_extend_addresses;
         let (in_bounds, aligned, value) = analysis
             .with_terms_mut(|t| {
                 let aw = t.width(addr_term);
                 if aw > 64 {
                     return None;
                 }
-                let in_bounds = t.rom_in_bounds(rom_id, addr_term, size);
+                let addr_term = if sign_extend {
+                    if aw < 32 {
+                        t.zext(addr_term, 64 - aw)
+                    } else {
+                        let low = if aw > 32 {
+                            t.extract(addr_term, 31, 0)
+                        } else {
+                            addr_term
+                        };
+                        t.sext(low, 32)
+                    }
+                } else {
+                    addr_term
+                };
                 let aligned =
                     (access.align > 1).then(|| t.aligned(addr_term, u64::from(access.align)));
-                let value = t.rom_read(rom_id, addr_term, size, endian);
-                Some((in_bounds, aligned, value))
+                if rom_ids.len() == 1 {
+                    let rom_id = rom_ids[0];
+                    let in_bounds = t.rom_in_bounds(rom_id, addr_term, size);
+                    let value = t.rom_read(rom_id, addr_term, size, endian);
+                    return Some((in_bounds, aligned, value));
+                }
+                // Build an exact disjunction across all disjoint admissible ROM regions.
+                let mut bounds_terms = Vec::with_capacity(rom_ids.len());
+                let mut value_opt = None;
+                for &rom_id in rom_ids.iter().rev() {
+                    let ok = t.rom_in_bounds(rom_id, addr_term, size);
+                    let read = t.rom_read(rom_id, addr_term, size, endian);
+                    value_opt = Some(match value_opt {
+                        None => read,
+                        Some(else_val) => t.ite(ok, read, else_val),
+                    });
+                    bounds_terms.push(ok);
+                }
+                let any_in_bounds = t.or(&bounds_terms);
+                Some((any_in_bounds, aligned, value_opt.expect("nonempty rom_ids")))
             })
             .ok_or("ROM read address width exceeds 64 bits")?;
         analysis.push_path(in_bounds);
@@ -525,7 +595,10 @@ impl<'a> Shadow<'a> {
 
     fn address(&mut self, machine: &Machine<'_>, operand: &Operand) -> Result<u64, String> {
         self.concretize(machine, operand)?;
-        Ok(concrete(machine, operand)?.low_u64())
+        Ok(normalize_addr(
+            self.config.sign_extend_addresses,
+            concrete(machine, operand)?,
+        ))
     }
 
     fn concretize(&mut self, machine: &Machine<'_>, operand: &Operand) -> Result<(), String> {
@@ -768,24 +841,31 @@ impl<'a> Shadow<'a> {
     }
 
     pub(super) fn finish_trap(mut self, trap: TrapHit) -> Result<Run, String> {
-        let trap = if let Some((fn_scope, inst_site)) = self.last_trap_site {
-            if fn_scope == trap.function && matches!(trap.site, Site::Term(_)) {
-                TrapHit {
-                    site: inst_site,
-                    ..trap
-                }
-            } else {
-                trap
+        // Only attribute a `Term::TrapExit` to an `Op::Trap` that immediately preceded it
+        // in the exact same block, scope, and with the same reason.
+        let trap = if let Some(prev) = self.pending_trap_inst.take()
+            && prev.function == trap.function
+            && matches!(trap.site, Site::Term(_))
+            && block_of(prev.site) == block_of(trap.site)
+            && prev.reason == trap.reason
+        {
+            TrapHit {
+                site: prev.site,
+                ..trap
             }
         } else {
             trap
         };
-        if matches!(self.target, Some(TargetGoal::Trap)) {
+        if trap.reason == TrapReason::Unimplemented {
+            self.unimplemented_traps = 1;
+        } else if self.target.is_some_and(TargetGoal::matches_trap) {
             self.target_reached = true;
         }
         self.verify_consistency(None, &[])?;
         let concretizations = self.concretizations;
         let fp_non_trapping_pins = self.fp_non_trapping_pins;
+        let rom_table_restricted = self.rom_table_restricted;
+        let unimplemented_traps = self.unimplemented_traps;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -793,6 +873,7 @@ impl<'a> Shadow<'a> {
                 indirect: None,
                 indirect_function: None,
                 trap: Some(trap),
+                trap_events: self.trap_events,
                 target_reached: self.target_reached,
                 branches: Arc::new(self.branches),
                 branch_scopes: Arc::new(self.branch_scopes),
@@ -800,6 +881,8 @@ impl<'a> Shadow<'a> {
             analysis: self.analysis,
             concretizations,
             fp_non_trapping_pins,
+            rom_table_restricted,
+            unimplemented_traps,
         })
     }
 
@@ -825,6 +908,8 @@ impl<'a> Shadow<'a> {
         self.verify_consistency(indirect.map(|i| i.address), &returns_of(&exit, returns))?;
         let concretizations = self.concretizations;
         let fp_non_trapping_pins = self.fp_non_trapping_pins;
+        let rom_table_restricted = self.rom_table_restricted;
+        let unimplemented_traps = self.unimplemented_traps;
         Ok(Run {
             execution: Execution {
                 inputs: Arc::new(self.inputs),
@@ -832,6 +917,7 @@ impl<'a> Shadow<'a> {
                 indirect,
                 indirect_function: indirect.and(Some(scope)).flatten(),
                 trap: None,
+                trap_events: self.trap_events,
                 target_reached: self.target_reached,
                 branches: Arc::new(self.branches),
                 branch_scopes: Arc::new(self.branch_scopes),
@@ -839,6 +925,8 @@ impl<'a> Shadow<'a> {
             analysis: self.analysis,
             concretizations,
             fp_non_trapping_pins,
+            rom_table_restricted,
+            unimplemented_traps,
         })
     }
 

@@ -192,15 +192,38 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         .iter()
         .map(|p| Bits::from_u64(p.width, 0))
         .collect();
+    let mut reg_widths: BTreeMap<RegId, Width> = BTreeMap::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let ir_core::ast::Op::ReadReg(id, width) | ir_core::ast::Op::WriteReg(id, width) =
+                inst.op
+            {
+                if let Some(&prev) = reg_widths.get(&id)
+                    && prev != width
+                {
+                    return Err(format!(
+                        "standalone IR register r{} has conflicting widths {prev} and {width}",
+                        id.0
+                    ));
+                }
+                reg_widths.insert(id, width);
+            }
+        }
+    }
     let mut registers = BTreeSet::new();
     for name in &req.sym_regs {
         registers.insert(parse_ir_reg_id(name)?);
     }
-    let mut seed_regs = BTreeMap::new();
+    let mut initial_regs: BTreeMap<RegId, Bits> = BTreeMap::new();
+    let mut seed_regs: BTreeMap<RegId, Bits> = BTreeMap::new();
     for (name, lit) in &req.regs {
         if let Some(raw_idx) = name.strip_prefix('p')
-            && let Ok(idx) = raw_idx.parse::<usize>()
+            && !raw_idx.is_empty()
+            && raw_idx.bytes().all(|b| b.is_ascii_digit())
         {
+            let idx: usize = raw_idx
+                .parse()
+                .map_err(|_| format!("invalid parameter seed {name:?}"))?;
             if idx >= seed_params.len() {
                 return Err(format!("parameter seed {name} out of range (0..{})", seed_params.len()));
             }
@@ -209,14 +232,29 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
             continue;
         }
         let id = parse_ir_reg_id(name)?;
+        let width = reg_widths.get(&id).copied().unwrap_or(Width::B64);
+        let bits = parse_literal_bits(width, lit)?;
+        initial_regs.insert(id, bits.clone());
         if registers.contains(&id) {
-            seed_regs.insert(id, parse_literal_bits(Width::B64, lit)?);
+            seed_regs.insert(id, bits);
         }
+    }
+    for &id in &registers {
+        seed_regs.entry(id).or_insert_with(|| {
+            let width = reg_widths.get(&id).copied().unwrap_or(Width::B64);
+            let zero = Bits::from_u64(width, 0);
+            initial_regs.entry(id).or_insert_with(|| zero.clone());
+            zero
+        });
     }
     let sym_ram = parse_sym_ram(&req.sym_ram)?;
     let mem_regions = parse_mem_regions(&req.mem)?;
+    // Only `--sym-ram` goes into `Config.ram`. Fixed `--mem` bytes stay concrete in `StandaloneHost`
+    // unless contained within a `--sym-ram` range (acting as initializers, matching guest mode);
+    // partial overlaps are rejected.
     let mut ram_ranges = Vec::new();
     let mut memory = BTreeMap::new();
+    let mut fixed_mem = Vec::new();
     for spec in &sym_ram {
         let end = spec
             .start
@@ -227,19 +265,38 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
             memory.insert(spec.start + i as u64, 0u8);
         }
     }
-    for (start, bytes) in &mem_regions {
+    let mut all_ranges = ram_ranges.clone();
+    for (start, bytes) in mem_regions {
         if bytes.is_empty() {
             continue;
         }
         let end = start
             .checked_add((bytes.len() - 1) as u64)
             .ok_or("--mem range overflows address space")?;
-        ram_ranges.push(*start..=end);
-        for (i, &b) in bytes.iter().enumerate() {
-            memory.insert(start + i as u64, b);
+        let mut inside_sym = false;
+        for range in &ram_ranges {
+            let overlaps = start <= *range.end() && end >= *range.start();
+            if overlaps {
+                if *range.start() <= start && end <= *range.end() {
+                    for (i, &b) in bytes.iter().enumerate() {
+                        memory.insert(start + i as u64, b);
+                    }
+                    inside_sym = true;
+                    break;
+                }
+                return Err(format!(
+                    "--mem {start:#x}..={end:#x} partially overlaps --sym-ram {:#x}..={:#x}",
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+        if !inside_sym {
+            all_ranges.push(start..=end);
+            fixed_mem.push((start, bytes));
         }
     }
-    let standalone_ram_len = ram_ranges
+    let standalone_ram_len = all_ranges
         .iter()
         .try_fold(0u64, |acc, r| r.end().checked_add(1).map(|end| acc.max(end)))
         .ok_or("standalone RAM range overflows address space")?;
@@ -290,18 +347,32 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
         indirect_targets: req.indirect_targets,
     };
     let start = Instant::now();
-    struct StandaloneHost(Ram);
+    struct StandaloneHost {
+        ram: Ram,
+        regs: BTreeMap<RegId, Bits>,
+    }
     impl ir_eval::MachineEnv for StandaloneHost {
         fn event(&mut self, event: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
             match event {
+                ir_eval::Event::ReadReg(id, width) => match self.regs.get(&id) {
+                    Some(val) if val.width() == width => Ok(Some(val.clone())),
+                    Some(val) => Err(format!(
+                        "register r{} width mismatch: expected {width}, got {}",
+                        id.0,
+                        val.width()
+                    )),
+                    None => Err(format!("uninitialized register r{} ({width})", id.0)),
+                },
+                ir_eval::Event::WriteReg(id, val) => {
+                    self.regs.insert(id, val.clone());
+                    Ok(None)
+                }
                 ir_eval::Event::Trap(_) | ir_eval::Event::Barrier(_) => Ok(None),
-                other @ (ir_eval::Event::ReadReg(..)
-                | ir_eval::Event::WriteReg(..)
-                | ir_eval::Event::ReadMem(..)
+                other @ (ir_eval::Event::ReadMem(..)
                 | ir_eval::Event::WriteMem(..)
                 | ir_eval::Event::ReadInput(..)
                 | ir_eval::Event::DeviceRead(..)
-                | ir_eval::Event::DeviceWrite(..)) => self.0.event(other),
+                | ir_eval::Event::DeviceWrite(..)) => self.ram.event(other),
             }
         }
     }
@@ -310,12 +381,24 @@ pub(crate) fn explore_ir(source: &str, req: &Request) -> Result<Value, String> {
             bytes: vec![0; standalone_ram_len],
             ..Ram::default()
         };
+        for (start, bytes) in &fixed_mem {
+            let idx = usize::try_from(*start).map_err(|_| "memory address overflow")?;
+            let end = idx
+                .checked_add(bytes.len())
+                .filter(|&end| end <= ram.bytes.len())
+                .ok_or("standalone fixed --mem exceeds 64 KiB")?;
+            ram.bytes[idx..end].copy_from_slice(bytes);
+        }
         for (&addr, &b) in &inputs.memory {
             let idx = usize::try_from(addr).map_err(|_| "memory address overflow")?;
             let cell = ram.bytes.get_mut(idx).ok_or("standalone RAM exceeds 64 KiB")?;
             *cell = b;
         }
-        Ok(StandaloneHost(ram))
+        let mut regs = initial_regs.clone();
+        for (&id, val) in &inputs.registers {
+            regs.insert(id, val.clone());
+        }
+        Ok(StandaloneHost { ram, regs })
     })?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let branch_outcomes = function
@@ -380,6 +463,7 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
     let config = Config {
         registers: layout.sym_regs.clone(),
         ram: layout.ram_ranges.clone(),
+        sign_extend_addresses: layout.sign_extended_pointers,
         record_traps: true,
         ..Config::default()
     };
@@ -561,11 +645,20 @@ fn render_json(
     if !exploration.failures.is_empty() {
         incomplete_reasons.push("run_failures");
     }
+    if exploration.coverage_pruned > 0 {
+        incomplete_reasons.push("coverage_pruned");
+    }
     if exploration.concretizations > 0 {
         incomplete_reasons.push("address_or_payload_concretized");
     }
     if exploration.fp_non_trapping_pins > 0 {
         incomplete_reasons.push("fp_non_trapping_assumed");
+    }
+    if exploration.rom_table_restricted > 0 {
+        incomplete_reasons.push("rom_table_restricted");
+    }
+    if exploration.unimplemented_traps > 0 {
+        incomplete_reasons.push("unimplemented_instruction_hit");
     }
     if undefined_flags_reads > 0 {
         incomplete_reasons.push("x86_undefined_flags_fixed_zero");
@@ -593,6 +686,9 @@ fn render_json(
         "run_limit_reached": exploration.run_limit_reached,
         "indirect_complete": exploration.indirect_complete,
         "incomplete_reasons": incomplete_reasons,
+        "coverage_pruned": exploration.coverage_pruned,
+        "rom_table_restricted": exploration.rom_table_restricted,
+        "unimplemented_traps": exploration.unimplemented_traps,
         "undefined_flags_reads": undefined_flags_reads,
         "concretizations": exploration.concretizations,
         "branches_covered": exploration.coverage.branches.len(),
@@ -864,4 +960,33 @@ fn parse_args(args: Vec<String>) -> Result<(ImageOptions, Option<String>, Reques
         }
     }
     Ok((image, ir_path, req))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mem_regions_enforces_byte_region_and_address_caps() {
+        let chunk_hex = "aa".repeat(32 * 1024);
+        let huge: Vec<String> = (0..33u64)
+            .map(|i| format!("{:#x}={chunk_hex}", 0x10_0000 + i * 32 * 1024))
+            .collect();
+        let err = parse_mem_regions(&huge).expect_err("expected >1 MiB rejection");
+        assert!(err.contains("1 MiB"), "unexpected error: {err}");
+
+        let many: Vec<String> = (0..257u64)
+            .map(|i| format!("{:#x}=aa", 0x1000 + i))
+            .collect();
+        let err = parse_mem_regions(&many).expect_err("expected >256 regions rejection");
+        assert!(err.contains("256"), "unexpected error: {err}");
+
+        let err = parse_mem_regions(&["0xffffffffffffffff=aabb".to_owned()])
+            .expect_err("expected address overflow rejection");
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+
+        let err = parse_mem_regions(&["0x1000=".to_owned()])
+            .expect_err("expected empty hex rejection");
+        assert!(err.contains("hex"), "unexpected error: {err}");
+    }
 }

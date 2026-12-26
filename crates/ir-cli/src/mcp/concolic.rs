@@ -11,12 +11,20 @@ use crate::format::TextFormat;
 
 use super::{ToolContext, ToolResult, invalid, parse, present_string};
 
+fn present_literal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Literal>, D::Error> {
+    Literal::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ConcolicArgs {
     #[serde(default, deserialize_with = "present_string")]
     ir: Option<String>,
+    #[serde(default, deserialize_with = "present_literal")]
     entry: Option<Literal>,
+    #[serde(default, deserialize_with = "present_literal")]
     target: Option<Literal>,
     sym_regs: Vec<String>,
     sym_ram: Vec<String>,
@@ -65,6 +73,9 @@ impl Default for ConcolicArgs {
 
 pub(super) fn concolic_explore(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let args: ConcolicArgs = parse(arguments)?;
+    if args.regs.len() > crate::eval::MAX_REGS {
+        return Err(invalid(format!("at most {} registers are allowed", crate::eval::MAX_REGS)));
+    }
     if args.ir.is_some() && (args.entry.is_some() || args.target.is_some()) {
         return Err(invalid("inline ir cannot be combined with entry or target"));
     }

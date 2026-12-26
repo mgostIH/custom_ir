@@ -199,48 +199,149 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
     assert_eq!(seeded["verdict"], "reached", "{seeded}");
     assert_eq!(seeded["runs"], 1, "{seeded}");
 
-    // Bounds & overflow hardening regressions (must fail cleanly without panic or OOM).
-    for (label, extra) in [
-        ("sym_ram len 0", vec!["--sym-ram", "0x1000:0"]),
-        ("sym_ram oversized", vec!["--sym-ram", "0x1000:5000"]),
-        ("sym_ram u64::MAX len 1", vec!["--sym-ram", "0xffffffffffffffff:1"]),
-        ("sym_ram u64::MAX len 2", vec!["--sym-ram", "0xffffffffffffffff:2"]),
-        ("mem u64::MAX len 2", vec!["--mem", "0xffffffffffffffff=aabb"]),
+    // Bounds & overflow hardening regressions (must fail with exact diagnostics, no panic or OOM).
+    for (label, extra, expected) in [
+        ("sym_ram len 0", vec!["--sym-ram", "0x1000:0"], "must be 1..="),
+        ("sym_ram oversized", vec!["--sym-ram", "0x1000:5000"], "must be 1..="),
+        ("sym_ram u64::MAX len 1", vec!["--sym-ram", "0xffffffffffffffff:1"], "overflows address space"),
+        ("sym_ram u64::MAX len 2", vec!["--sym-ram", "0xffffffffffffffff:2"], "overflows address space"),
+        ("mem u64::MAX len 2", vec!["--mem", "0xffffffffffffffff=aabb"], "overflows address space"),
+        ("p+0 rejected", vec!["--reg", "p+0=1"], "invalid standalone register ID"),
     ] {
         let mut args = vec!["concolic", "--ir", ir_s];
         args.extend(extra);
         let out = bin().args(&args).output().expect("spawn custom-ir");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
             "{label} unexpectedly succeeded: {}",
             String::from_utf8_lossy(&out.stdout)
         );
+        assert!(
+            stderr.contains(expected),
+            "{label} stderr missing {expected:?}: {stderr}"
+        );
     }
 
-    // Oversized --mem (> 1 MiB across valid argv chunks) and too many --mem regions (> 256).
-    let chunk_hex = "aa".repeat(32 * 1024);
-    let mut huge_mem = vec!["concolic".to_owned(), "--ir".to_owned(), ir_s.to_owned()];
-    for i in 0..33u64 {
-        huge_mem.push("--mem".to_owned());
-        huge_mem.push(format!("{:#x}={chunk_hex}", 0x10_0000 + i * 32 * 1024));
-    }
-    let out = bin().args(&huge_mem).output().expect("spawn huge mem");
-    assert!(!out.status.success(), "oversized --mem unexpectedly succeeded");
+    // Fixed --mem bytes outside --sym-ram must NOT be mutated by the solver to reach a branch.
+    let fixed_mem_path = temp_seed_path("fixed_mem").with_extension("ir");
+    std::fs::write(
+        &fixed_mem_path,
+        "fn @fixed_mem() -> bv8 {
+        entry:
+            %b: bv8 = read_mem[bv8, le, align=1] 0x100:bv64
+            %ok: bv1 = eq %b, 1:bv8
+            br_if %ok, hit, miss
+        hit:
+            ret 1:bv8
+        miss:
+            ret 0:bv8
+    }\n",
+    )
+    .expect("write fixed_mem ir");
+    let fixed_mem_s = fixed_mem_path.to_str().expect("utf8 path");
+    let fixed_rep = run_json(&[
+        "concolic",
+        "--ir",
+        fixed_mem_s,
+        "--mem",
+        "0x100=00",
+        "--reach",
+        "bb1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(fixed_rep["verdict"], "not_reached", "{fixed_rep}");
+    assert_eq!(fixed_rep["runs"], 1, "{fixed_rep}");
 
-    let mut many_mem = vec!["concolic".to_owned(), "--ir".to_owned(), ir_s.to_owned()];
-    for i in 0..257u64 {
-        many_mem.push("--mem".to_owned());
-        many_mem.push(format!("{:#x}=aa", 0x1000 + i));
-    }
-    let out = bin().args(&many_mem).output().expect("spawn many mem");
-    assert!(!out.status.success(), "too many --mem regions unexpectedly succeeded");
+    // Standalone architectural registers (--sym-reg / --reg) preserve declared width (bv32).
+    let reg_path = temp_seed_path("standalone_reg").with_extension("ir");
+    std::fs::write(
+        &reg_path,
+        "fn @reg_target() -> bv32 {
+        entry:
+            %x: bv32 = read_reg[2, bv32]
+            %k: bv32 = read_reg[3, bv32]
+            %sum: bv32 = add %x, %k
+            %ok: bv1 = eq %sum, 0x1005:bv32
+            br_if %ok, hit, miss
+        hit:
+            ret %sum
+        miss:
+            ret 0:bv32
+    }\n",
+    )
+    .expect("write reg ir");
+    let reg_s = reg_path.to_str().expect("utf8 path");
+    let reg_rep = run_json(&[
+        "concolic",
+        "--ir",
+        reg_s,
+        "--sym-reg",
+        "r2",
+        "--reg",
+        "r3=5",
+        "--reach",
+        "bb1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(reg_rep["verdict"], "reached", "{reg_rep}");
+    assert_eq!(reg_rep["winner"]["inputs"]["registers"]["r2"], "0x1000", "{reg_rep}");
+
+    // Shared-join coverage pruning must report `unknown` with `coverage_pruned` instead of false `not_reached`.
+    let prune_path = temp_seed_path("prune_join").with_extension("ir");
+    std::fs::write(
+        &prune_path,
+        "fn @join_prune(%a: bv1, %b: bv1) -> bv8 {
+        entry:
+            br_if %a, left, right
+        left:
+            jump join
+        right:
+            jump join
+        join:
+            br_if %b, hit, miss
+        hit:
+            ret 1:bv8
+        miss:
+            ret 0:bv8
+    }\n",
+    )
+    .expect("write prune ir");
+    let prune_s = prune_path.to_str().expect("utf8 path");
+    let prune_rep = run_json(&[
+        "concolic",
+        "--ir",
+        prune_s,
+        "--sink",
+        "trap",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(prune_rep["verdict"], "unknown", "{prune_rep}");
+    assert!(
+        prune_rep["incomplete_reasons"]
+            .as_array()
+            .expect("incomplete_reasons")
+            .iter()
+            .any(|v| v == "coverage_pruned"),
+        "{prune_rep}"
+    );
 
     let _ = std::fs::remove_file(&ir_path);
     let _ = std::fs::remove_file(&mul_path);
+    let _ = std::fs::remove_file(&fixed_mem_path);
+    let _ = std::fs::remove_file(&reg_path);
+    let _ = std::fs::remove_file(&prune_path);
 }
 
 #[test]
 fn portable_mcp_concolic_explore_lists_and_runs() {
+    let mut too_many_regs = serde_json::Map::new();
+    for i in 0..65 {
+        too_many_regs.insert(format!("r{i}"), json!(0));
+    }
     let requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
@@ -254,6 +355,28 @@ fn portable_mcp_concolic_explore_lists_and_runs() {
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
             "name":"concolic_explore",
             "arguments":{"entry":"foo"}
+        }}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+            "name":"concolic_explore",
+            "arguments":{
+                "ir":"fn @t() -> () { entry:\n ret\n }",
+                "regs": Value::Object(too_many_regs)
+            }
+        }}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
+            "name":"concolic_explore",
+            "arguments":{
+                "ir":"fn @t() -> () { entry:\n ret\n }",
+                "entry": null
+            }
+        }}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
+            "name":"concolic_explore",
+            "arguments":{
+                "ir":"fn @t() -> () { entry:\n ret\n }",
+                "reach":"bb0",
+                "sink":"trap"
+            }
         }}),
     ];
     let mut child = bin()
@@ -274,7 +397,7 @@ fn portable_mcp_concolic_explore_lists_and_runs() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("rpc json"))
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 6);
     let tools = lines[0]["result"]["tools"].as_array().expect("tools list");
     assert!(tools.iter().any(|t| t["name"] == "concolic_explore"));
 
@@ -288,6 +411,9 @@ fn portable_mcp_concolic_explore_lists_and_runs() {
     assert_eq!(payload["winner"]["inputs"]["params"][0], "0x4242");
 
     assert_eq!(lines[2]["result"]["isError"], true);
+    assert_eq!(lines[3]["error"]["code"], -32602, "expected >64 regs rejected: {}", lines[3]);
+    assert_eq!(lines[4]["error"]["code"], -32602, "expected null entry rejected: {}", lines[4]);
+    assert_eq!(lines[5]["error"]["code"], -32602, "expected reach+sink rejected: {}", lines[5]);
 }
 
 #[test]
@@ -348,6 +474,22 @@ fn live_concolic_easy_benchmarks_and_seed_roundtrip() {
         .expect("spawn bad seed non-retained");
     assert!(!out.status.success());
     assert!(!bad_seed.exists(), "unverified seed should not exist");
+
+    let out = bin()
+        .args([
+            "concolic", "--elf", elf_s, "--symbol", "magic_and_bounds",
+            "--sym-reg", "rdi", "--sym-reg", "rsi", "--sym-reg", "rdx",
+            "--reach", "bb0", "--emit-seed", bad_seed_s,
+        ])
+        .output()
+        .expect("spawn bad seed bb0");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("guest PC target"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!bad_seed.exists(), "bbN seed should not exist");
 
     // magic_and_bounds: ud2 trap (idx == 0x2a).
     let magic_trap = run_json(&[

@@ -14,6 +14,8 @@ use crate::image_bytes::Image;
 
 use super::host::{GuestLayout, isa_name};
 
+const MAX_SEED_BYTES: usize = 16 << 20;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_verify_seed(
     image: &Image,
@@ -29,6 +31,11 @@ pub(super) fn build_and_verify_seed(
 ) -> Result<Value, String> {
     if include_initial_data {
         return Err("seed v1 does not carry --include-initial-data".into());
+    }
+    if target_label.starts_with("bb") {
+        return Err(
+            "--emit-seed requires a guest PC target (0xPC), not raw block index bbN".into(),
+        );
     }
     if inline_depth > MAX_INLINE_DEPTH {
         return Err(format!(
@@ -98,11 +105,11 @@ pub(super) fn build_and_verify_seed(
     })
     .map_err(|error| format!("cannot emit unverified seed for target {target_label}: {error}"))?;
 
-    Ok(json!({
+    let payload = json!({
         "seed_version": 1,
         "provenance": SEED_PROVENANCE,
         "replayed": true,
-        "entry": root,
+        "entry": format!("{pc:#x}"),
         "image_sha1": image.digest(),
         "image_base": format!("{image_base:#x}"),
         "isa": isa,
@@ -116,7 +123,17 @@ pub(super) fn build_and_verify_seed(
         "aligned": aligned,
         "mxcsr": layout.assume_default_mxcsr,
         "inline_depth": inline_depth,
-    }))
+    });
+    let encoded_len = serde_json::to_vec(&payload)
+        .map_err(|e| e.to_string())?
+        .len()
+        .saturating_add(1);
+    if encoded_len > MAX_SEED_BYTES {
+        return Err(format!(
+            "seed payload ({encoded_len} bytes) exceeds the {MAX_SEED_BYTES}-byte eval --seed limit"
+        ));
+    }
+    Ok(payload)
 }
 
 pub(super) fn write_seed(path: &Path, payload: &Value) -> Result<(), String> {
