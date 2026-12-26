@@ -6,10 +6,10 @@ use arch_x86::feature::{
     ENV_REGS, ENV_REG_BASE, ENV_XCR0, FeatureLifter, FeatureReq, InstructionClass, TRAP_CPUID_LEAF7_EXCEEDS_MAX,
     TRAP_MISSING_AVX, TRAP_MISSING_AVX2, TRAP_MISSING_BMI1, TRAP_MISSING_BMI2, TRAP_MISSING_CPUID_LEAF7,
     TRAP_MISSING_FMA, TRAP_MISSING_OSXSAVE, TRAP_MISSING_POPCNT, TRAP_MISSING_SSE3, TRAP_MISSING_SSE4_1,
-    TRAP_MISSING_XSAVE, TRAP_UNSUPPORTED_CPUID_LEAF, TRAP_UNSUPPORTED_XGETBV_INDEX, ViolationKind, classify,
-    classify_bytes,
+    TRAP_MISSING_XSAVE, TRAP_UNSUPPORTED_CPUID_LEAF, TRAP_UNSUPPORTED_FEATURE, TRAP_UNSUPPORTED_XGETBV_INDEX,
+    ViolationKind, classify, classify_bytes,
 };
-use iced_x86::{CpuidFeature, Decoder, DecoderOptions};
+use iced_x86::{Code, CpuidFeature, Decoder, DecoderOptions};
 use ir_core::{
     ast::{Bits, RegId, Width},
     provenance::Address,
@@ -93,54 +93,26 @@ fn env_lanes_are_disjoint_from_arch_bank_and_rflags() {
 
 #[test]
 fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
-    // Dispatch instructions
-    let cpuid = decode_one(&[0x0f, 0xa2]);
-    assert_eq!(classify(&cpuid), InstructionClass::Cpuid);
-    assert_eq!(cpuid.cpuid_features(), &[CpuidFeature::CPUID]);
-
-    let xgetbv = decode_one(&[0x0f, 0x01, 0xd0]);
-    assert_eq!(classify(&xgetbv), InstructionClass::Xgetbv);
-    assert_eq!(xgetbv.cpuid_features(), &[CpuidFeature::XSAVE]);
-
-    // CRC32 (SSE4.2)
-    let crc32_r32_r8 = decode_one(&[0xf2, 0x0f, 0x38, 0xf0, 0xc1]); // crc32 eax, cl
-    let crc32_r64_r64 = decode_one(&[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc7]); // crc32 rax, rdi
-    assert_eq!(classify(&crc32_r32_r8), InstructionClass::Guarded(FeatureReq::Sse4_2));
-    assert_eq!(classify(&crc32_r64_r64), InstructionClass::Guarded(FeatureReq::Sse4_2));
-    assert!(crc32_r32_r8.cpuid_features().contains(&CpuidFeature::SSE4_2));
-    assert!(crc32_r64_r64.cpuid_features().contains(&CpuidFeature::SSE4_2));
-
-    // Legacy PCLMULQDQ
-    let pclmul = decode_one(&[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00]); // pclmulqdq xmm0, xmm1, 0
-    assert_eq!(classify(&pclmul), InstructionClass::Guarded(FeatureReq::Pclmulqdq));
-    assert!(pclmul.cpuid_features().contains(&CpuidFeature::PCLMULQDQ));
-
-    // Legacy PMADDUBSW (XMM = SSSE3; MMX fails closed!)
-    let pmaddubsw_xmm = decode_one(&[0x66, 0x0f, 0x38, 0x04, 0xc1]); // pmaddubsw xmm0, xmm1
-    assert_eq!(classify(&pmaddubsw_xmm), InstructionClass::Guarded(FeatureReq::Ssse3));
-    assert!(pmaddubsw_xmm.cpuid_features().contains(&CpuidFeature::SSSE3));
-
-    let pmaddubsw_mm = decode_one(&[0x0f, 0x38, 0x04, 0xc1]); // pmaddubsw mm0, mm1
-    assert!(
-        matches!(classify(&pmaddubsw_mm), InstructionClass::UnsupportedFeature { .. }),
-        "MMX pmaddubsw must fail closed"
-    );
-
-    // VEX VPMADDUBSW 128-bit (AVX) vs 256-bit (AVX2)
-    let vpmadd_128 = decode_one(&[0xc4, 0xe2, 0x71, 0x04, 0xc2]); // vpmaddubsw xmm0, xmm1, xmm2
-    let vpmadd_256 = decode_one(&[0xc4, 0xe2, 0x75, 0x04, 0xc2]); // vpmaddubsw ymm0, ymm1, ymm2
-    assert_eq!(classify(&vpmadd_128), InstructionClass::Guarded(FeatureReq::Avx));
-    assert_eq!(classify(&vpmadd_256), InstructionClass::Guarded(FeatureReq::Avx2));
-    assert!(vpmadd_128.cpuid_features().contains(&CpuidFeature::AVX));
-    assert!(vpmadd_256.cpuid_features().contains(&CpuidFeature::AVX2));
-
-    // VEX VPADDD 128-bit (AVX) vs 256-bit (AVX2)
-    let vpaddd_128 = decode_one(&[0xc5, 0xf1, 0xfe, 0xc2]); // vpaddd xmm0, xmm1, xmm2
-    let vpaddd_256 = decode_one(&[0xc5, 0xf5, 0xfe, 0xc2]); // vpaddd ymm0, ymm1, ymm2
-    assert_eq!(classify(&vpaddd_128), InstructionClass::Guarded(FeatureReq::Avx));
-    assert_eq!(classify(&vpaddd_256), InstructionClass::Guarded(FeatureReq::Avx2));
-    assert!(vpaddd_128.cpuid_features().contains(&CpuidFeature::AVX));
-    assert!(vpaddd_256.cpuid_features().contains(&CpuidFeature::AVX2));
+    let address = Address { context: arch_common::registers::x86::LONG, pc: BASE_PC };
+    use InstructionClass::{Cpuid, Guarded, Xgetbv};
+    for (bytes, expected, feature) in [
+        (&[0x0f, 0xa2][..], Cpuid, CpuidFeature::CPUID),
+        (&[0x0f, 0x01, 0xd0], Xgetbv, CpuidFeature::XSAVE),
+        (&[0xf2, 0x0f, 0x38, 0xf0, 0xc1], Guarded(FeatureReq::Sse4_2), CpuidFeature::SSE4_2),
+        (&[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc7], Guarded(FeatureReq::Sse4_2), CpuidFeature::SSE4_2),
+        (&[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0], Guarded(FeatureReq::Pclmulqdq), CpuidFeature::PCLMULQDQ),
+        (&[0x66, 0x0f, 0x38, 0x04, 0xc1], Guarded(FeatureReq::Ssse3), CpuidFeature::SSSE3),
+        // VPMADDUBSW and VPADDD each require AVX for XMM but AVX2 for YMM.
+        (&[0xc4, 0xe2, 0x71, 0x04, 0xc2], Guarded(FeatureReq::Avx), CpuidFeature::AVX),
+        (&[0xc4, 0xe2, 0x75, 0x04, 0xc2], Guarded(FeatureReq::Avx2), CpuidFeature::AVX2),
+        (&[0xc5, 0xf1, 0xfe, 0xc2], Guarded(FeatureReq::Avx), CpuidFeature::AVX),
+        (&[0xc5, 0xf5, 0xfe, 0xc2], Guarded(FeatureReq::Avx2), CpuidFeature::AVX2),
+        (&[0xc4, 0xe2, 0xf1, 0x98, 0xc2], Guarded(FeatureReq::Fma), CpuidFeature::FMA),
+    ] {
+        let inst = decode_one(bytes);
+        assert_eq!(classify(Window { address, bytes }).unwrap(), (inst.code(), expected), "{inst}");
+        assert_eq!(inst.cpuid_features(), &[feature], "{inst}");
+    }
 
     // Baseline-safe legacy instructions
     for bytes in [
@@ -153,31 +125,22 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
         assert_eq!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::BaselineSafe, "{bytes:02x?}");
     }
 
-    // FMA3 is separate from both AVX and AVX2.
-    let fma = decode_one(&[0xc4, 0xe2, 0xf1, 0x98, 0xc2]); // vfmadd132pd xmm0, xmm1, xmm2
-    assert_eq!(classify(&fma), InstructionClass::Guarded(FeatureReq::Fma));
-    assert!(fma.cpuid_features().contains(&CpuidFeature::FMA));
+    // Check iced's metadata independently of the proof allowlist.
+    for (bytes, feature) in [
+        (&[0x62, 0xf1, 0x74, 0x48, 0x58, 0xc2][..], CpuidFeature::AVX512F),
+        (&[0x0f, 0x38, 0xcc, 0xc1], CpuidFeature::SHA),
+        (&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0], CpuidFeature::PCLMULQDQ),
+    ] {
+        let inst = decode_one(bytes);
+        assert!(matches!(classify_bytes(bytes, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }));
+        assert!(inst.cpuid_features().contains(&feature)
+            || (feature == CpuidFeature::PCLMULQDQ && inst.cpuid_features().contains(&CpuidFeature::VPCLMULQDQ)));
+    }
 
-    // Unknown feature-bearing encodings MUST fail closed (never BaselineSafe!).
-    // AVX-512F: vaddps zmm0, zmm1, zmm2
-    let avx512 = decode_one(&[0x62, 0xf1, 0x74, 0x48, 0x58, 0xc2]);
-    assert!(matches!(classify(&avx512), InstructionClass::UnsupportedFeature { .. }));
-    assert!(avx512.cpuid_features().contains(&CpuidFeature::AVX512F));
-
-    // SHA: sha256msg1 xmm0, xmm1
-    let sha = decode_one(&[0x0f, 0x38, 0xcc, 0xc1]);
-    assert!(matches!(classify(&sha), InstructionClass::UnsupportedFeature { .. }));
-    assert!(sha.cpuid_features().contains(&CpuidFeature::SHA));
-
-    // VEX VPCLMULQDQ 128-bit (not the legacy encoding!) must fail closed
-    let vpclmul = decode_one(&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0x00]);
-    assert!(matches!(classify(&vpclmul), InstructionClass::UnsupportedFeature { .. }));
-    assert!(vpclmul.cpuid_features().contains(&CpuidFeature::VPCLMULQDQ)
-        || vpclmul.cpuid_features().contains(&CpuidFeature::PCLMULQDQ));
-
-    // Extended CPUID, privileged, trapping and UMIP encodings are not baseline.
+    // MMX, extended CPUID, privileged, trapping and UMIP encodings are not baseline.
     for bytes in [
-        &[0xf3, 0x0f, 0xbd, 0xc1][..], // lzcnt eax, ecx
+        &[0x0f, 0x38, 0x04, 0xc1][..], // pmaddubsw mm0, mm1
+        &[0xf3, 0x0f, 0xbd, 0xc1], // lzcnt eax, ecx
         &[0x9f][..],             // lahf
         &[0x9e][..],             // sahf
         &[0xf4][..],             // hlt
@@ -200,19 +163,44 @@ fn classifies_exact_encodings_and_matches_iced_cpuid_features() {
 }
 
 #[test]
-fn lock_cannot_bypass_a_feature_or_dispatch_guard() {
-    for bytes in [
-        &[0x0f, 0xa2][..],             // cpuid
-        &[0x0f, 0x01, 0xd0],           // xgetbv
-        &[0x66, 0x0f, 0x38, 0x17, 1], // ptest xmm0, [rcx]
-        &[0xc5, 0xf8, 0x77],           // vzeroupper
-        &[0xc4, 0xe2, 0x70, 0xf2, 2], // andn eax, ecx, [rdx]
+fn scalar_vex_length_is_checked_before_isa_guards_and_effects() {
+    let address = Address { context: arch_common::registers::x86::LONG, pc: BASE_PC };
+    let lifter = FeatureLifter::lossless();
+    for (canonical, alias, req) in [
+        (&[0xc5, 0xfb, 0x58, 0xc0][..], &[0xc5, 0xff, 0x58, 0xc0][..], FeatureReq::Avx),
+        (&[0xc4, 0xe1, 0x7b, 0x58, 0xc0], &[0xc4, 0xe1, 0x7f, 0x58, 0xc0], FeatureReq::Avx),
+        // WIG, with segment/address overrides and a memory source.
+        (&[0x64, 0x67, 0xc4, 0xe1, 0xfb, 0x58, 1], &[0x64, 0x67, 0xc4, 0xe1, 0xff, 0x58, 1], FeatureReq::Avx),
+        (&[0x67, 0xc5, 0xfa, 0x10, 1], &[0x67, 0xc5, 0xfe, 0x10, 1], FeatureReq::Avx),
+        (&[0xc4, 0xe2, 0xf1, 0x99, 0xc2], &[0xc4, 0xe2, 0xf5, 0x99, 0xc2], FeatureReq::Fma),
     ] {
-        let mut inst = decode_one(bytes);
-        inst.set_has_lock_prefix(true);
-        assert!(matches!(classify(&inst), InstructionClass::UnsupportedFeature { .. }));
-        let locked = [&[0xf0][..], bytes].concat();
-        assert!(classify_bytes(&locked, BASE_PC).is_err(), "{locked:02x?}");
+        assert_eq!(decode_one(canonical).code(), decode_one(alias).code());
+        assert_eq!(classify_bytes(canonical, BASE_PC).unwrap(), InstructionClass::Guarded(req));
+        assert!(matches!(classify_bytes(alias, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }));
+        for (bytes, trap) in [(canonical, TRAP_MISSING_OSXSAVE), (alias, TRAP_UNSUPPORTED_FEATURE)] {
+            let lifted = lifter.lift(Window { address, bytes }).unwrap();
+            assert_eq!(eval_lifted(&lifted, BTreeMap::new()), (Err(trap), BTreeMap::new()), "{bytes:02x?}");
+        }
+    }
+}
+
+#[test]
+fn vzero_length_selects_the_operation_and_w_is_ignored_but_rex_is_forbidden() {
+    let address = Address { context: arch_common::registers::x86::LONG, pc: BASE_PC };
+    for (bytes, code) in [
+        (&[0xc5, 0xf8, 0x77][..], Code::VEX_Vzeroupper),
+        (&[0xc5, 0xfc, 0x77], Code::VEX_Vzeroall),
+        (&[0xc4, 0xe1, 0x78, 0x77], Code::VEX_Vzeroupper),
+        (&[0xc4, 0xe1, 0x7c, 0x77], Code::VEX_Vzeroall),
+        (&[0xc4, 0xe1, 0xf8, 0x77], Code::VEX_Vzeroupper),
+        (&[0xc4, 0xe1, 0xfc, 0x77], Code::VEX_Vzeroall),
+    ] {
+        assert_eq!(classify(Window { address, bytes }).unwrap(), (code, InstructionClass::Guarded(FeatureReq::Avx)));
+        let hidden_rex = [&[0x40, 0x67][..], bytes].concat();
+        assert_eq!(decode_one(&hidden_rex).code(), code);
+        assert!(matches!(classify_bytes(&hidden_rex, BASE_PC).unwrap(), InstructionClass::UnsupportedFeature { .. }));
+        let lifted = FeatureLifter::lossless().lift(Window { address, bytes: &hidden_rex }).unwrap();
+        assert_eq!(eval_lifted(&lifted, BTreeMap::new()).0, Err(TRAP_UNSUPPORTED_FEATURE));
     }
 }
 

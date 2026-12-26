@@ -3,13 +3,42 @@
 //! state requirement by itself. Keep this independent of the instruction emitters:
 //! the test below checks both directions against real decoded instructions.
 use crate::feature::FeatureReq;
-use iced_x86::Code;
+use iced_x86::{Code, EncodingKind};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Length {
+    ByCode,
+    ScalarVex,
+}
+
+/// iced discards VEX.L on LIG forms. Intel warns that L=1 can be
+/// unpredictable even for instructions listed as LIG (e.g. VADDSD).
+/// Only prove canonical scalar forms. WIG really is ignored; the decoder
+/// distinguishes W0/W1 and the two lengths of opcode 77 (VZEROUPPER/ALL).
+pub(super) fn requirement(code: Code, mut bytes: &[u8]) -> Option<FeatureReq> {
+    let (feature, length) = capability(code)?;
+    if code.encoding() == EncodingKind::VEX {
+        // Only segment and address-size overrides may precede VEX. In
+        // particular a later override can hide a preceding REX from iced.
+        while let [0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67, rest @ ..] = bytes {
+            bytes = rest;
+        }
+        let ([0xc5, flags, ..] | [0xc4, _, flags, ..]) = bytes else {
+            return None;
+        };
+        if length == Length::ScalarVex && flags & 4 != 0 {
+            return None;
+        }
+    }
+    Some(feature)
+}
 
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "only these exact iced_x86::Code values have modeled feature guards"
 )]
-pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
+const fn capability(code: Code) -> Option<(FeatureReq, Length)> {
+    use Length::{ByCode, ScalarVex};
     Some(match code {
         Code::Haddpd_xmm_xmmm128
         | Code::Haddps_xmm_xmmm128
@@ -18,9 +47,9 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::Lddqu_xmm_m128
         | Code::Movddup_xmm_xmmm64
         | Code::Movshdup_xmm_xmmm128
-        | Code::Movsldup_xmm_xmmm128 => FeatureReq::Sse3,
+        | Code::Movsldup_xmm_xmmm128 => (FeatureReq::Sse3, ByCode),
 
-        Code::Pclmulqdq_xmm_xmmm128_imm8 => FeatureReq::Pclmulqdq,
+        Code::Pclmulqdq_xmm_xmmm128_imm8 => (FeatureReq::Pclmulqdq, ByCode),
 
         Code::Pabsb_xmm_xmmm128
         | Code::Pabsd_xmm_xmmm128
@@ -35,7 +64,7 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::Pshufb_xmm_xmmm128
         | Code::Psignb_xmm_xmmm128
         | Code::Psignd_xmm_xmmm128
-        | Code::Psignw_xmm_xmmm128 => FeatureReq::Ssse3,
+        | Code::Psignw_xmm_xmmm128 => (FeatureReq::Ssse3, ByCode),
 
         Code::Blendpd_xmm_xmmm128_imm8
         | Code::Blendps_xmm_xmmm128_imm8
@@ -81,18 +110,18 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::Roundpd_xmm_xmmm128_imm8
         | Code::Roundps_xmm_xmmm128_imm8
         | Code::Roundsd_xmm_xmmm64_imm8
-        | Code::Roundss_xmm_xmmm32_imm8 => FeatureReq::Sse4_1,
+        | Code::Roundss_xmm_xmmm32_imm8 => (FeatureReq::Sse4_1, ByCode),
 
         Code::Crc32_r32_rm16
         | Code::Crc32_r32_rm32
         | Code::Crc32_r32_rm8
         | Code::Crc32_r64_rm64
         | Code::Crc32_r64_rm8
-        | Code::Pcmpgtq_xmm_xmmm128 => FeatureReq::Sse4_2,
+        | Code::Pcmpgtq_xmm_xmmm128 => (FeatureReq::Sse4_2, ByCode),
 
         Code::Popcnt_r16_rm16
         | Code::Popcnt_r32_rm32
-        | Code::Popcnt_r64_rm64 => FeatureReq::Popcnt,
+        | Code::Popcnt_r64_rm64 => (FeatureReq::Popcnt, ByCode),
 
         Code::Tzcnt_r16_rm16
         | Code::Tzcnt_r32_rm32
@@ -106,7 +135,7 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Blsmsk_r32_rm32
         | Code::VEX_Blsmsk_r64_rm64
         | Code::VEX_Blsr_r32_rm32
-        | Code::VEX_Blsr_r64_rm64 => FeatureReq::Bmi1,
+        | Code::VEX_Blsr_r64_rm64 => (FeatureReq::Bmi1, ByCode),
 
         Code::VEX_Bzhi_r32_rm32_r32
         | Code::VEX_Bzhi_r64_rm64_r64
@@ -123,14 +152,57 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Shlx_r32_rm32_r32
         | Code::VEX_Shlx_r64_rm64_r64
         | Code::VEX_Shrx_r32_rm32_r32
-        | Code::VEX_Shrx_r64_rm64_r64 => FeatureReq::Bmi2,
+        | Code::VEX_Shrx_r64_rm64_r64 => (FeatureReq::Bmi2, ByCode),
+
+        Code::VEX_Vaddsd_xmm_xmm_xmmm64
+        | Code::VEX_Vaddss_xmm_xmm_xmmm32
+        | Code::VEX_Vcmpsd_xmm_xmm_xmmm64_imm8
+        | Code::VEX_Vcmpss_xmm_xmm_xmmm32_imm8
+        | Code::VEX_Vcomisd_xmm_xmmm64
+        | Code::VEX_Vcomiss_xmm_xmmm32
+        | Code::VEX_Vcvtsd2si_r32_xmmm64
+        | Code::VEX_Vcvtsd2si_r64_xmmm64
+        | Code::VEX_Vcvtsd2ss_xmm_xmm_xmmm64
+        | Code::VEX_Vcvtsi2sd_xmm_xmm_rm32
+        | Code::VEX_Vcvtsi2sd_xmm_xmm_rm64
+        | Code::VEX_Vcvtsi2ss_xmm_xmm_rm32
+        | Code::VEX_Vcvtsi2ss_xmm_xmm_rm64
+        | Code::VEX_Vcvtss2sd_xmm_xmm_xmmm32
+        | Code::VEX_Vcvtss2si_r32_xmmm32
+        | Code::VEX_Vcvtss2si_r64_xmmm32
+        | Code::VEX_Vcvttsd2si_r32_xmmm64
+        | Code::VEX_Vcvttsd2si_r64_xmmm64
+        | Code::VEX_Vcvttss2si_r32_xmmm32
+        | Code::VEX_Vcvttss2si_r64_xmmm32
+        | Code::VEX_Vdivsd_xmm_xmm_xmmm64
+        | Code::VEX_Vdivss_xmm_xmm_xmmm32
+        | Code::VEX_Vmaxsd_xmm_xmm_xmmm64
+        | Code::VEX_Vmaxss_xmm_xmm_xmmm32
+        | Code::VEX_Vminsd_xmm_xmm_xmmm64
+        | Code::VEX_Vminss_xmm_xmm_xmmm32
+        | Code::VEX_Vmovsd_m64_xmm
+        | Code::VEX_Vmovsd_xmm_m64
+        | Code::VEX_Vmovsd_xmm_xmm_xmm
+        | Code::VEX_Vmovsd_xmm_xmm_xmm_0F11
+        | Code::VEX_Vmovss_m32_xmm
+        | Code::VEX_Vmovss_xmm_m32
+        | Code::VEX_Vmovss_xmm_xmm_xmm
+        | Code::VEX_Vmovss_xmm_xmm_xmm_0F11
+        | Code::VEX_Vmulsd_xmm_xmm_xmmm64
+        | Code::VEX_Vmulss_xmm_xmm_xmmm32
+        | Code::VEX_Vroundsd_xmm_xmm_xmmm64_imm8
+        | Code::VEX_Vroundss_xmm_xmm_xmmm32_imm8
+        | Code::VEX_Vsqrtsd_xmm_xmm_xmmm64
+        | Code::VEX_Vsqrtss_xmm_xmm_xmmm32
+        | Code::VEX_Vsubsd_xmm_xmm_xmmm64
+        | Code::VEX_Vsubss_xmm_xmm_xmmm32
+        | Code::VEX_Vucomisd_xmm_xmmm64
+        | Code::VEX_Vucomiss_xmm_xmmm32 => (FeatureReq::Avx, ScalarVex),
 
         Code::VEX_Vaddpd_xmm_xmm_xmmm128
         | Code::VEX_Vaddpd_ymm_ymm_ymmm256
         | Code::VEX_Vaddps_xmm_xmm_xmmm128
         | Code::VEX_Vaddps_ymm_ymm_ymmm256
-        | Code::VEX_Vaddsd_xmm_xmm_xmmm64
-        | Code::VEX_Vaddss_xmm_xmm_xmmm32
         | Code::VEX_Vandnpd_xmm_xmm_xmmm128
         | Code::VEX_Vandnpd_ymm_ymm_ymmm256
         | Code::VEX_Vandnps_xmm_xmm_xmmm128
@@ -155,10 +227,6 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vcmppd_ymm_ymm_ymmm256_imm8
         | Code::VEX_Vcmpps_xmm_xmm_xmmm128_imm8
         | Code::VEX_Vcmpps_ymm_ymm_ymmm256_imm8
-        | Code::VEX_Vcmpsd_xmm_xmm_xmmm64_imm8
-        | Code::VEX_Vcmpss_xmm_xmm_xmmm32_imm8
-        | Code::VEX_Vcomisd_xmm_xmmm64
-        | Code::VEX_Vcomiss_xmm_xmmm32
         | Code::VEX_Vcvtdq2pd_xmm_xmmm64
         | Code::VEX_Vcvtdq2pd_ymm_xmmm128
         | Code::VEX_Vcvtdq2ps_xmm_xmmm128
@@ -171,30 +239,14 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vcvtps2dq_ymm_ymmm256
         | Code::VEX_Vcvtps2pd_xmm_xmmm64
         | Code::VEX_Vcvtps2pd_ymm_xmmm128
-        | Code::VEX_Vcvtsd2si_r32_xmmm64
-        | Code::VEX_Vcvtsd2si_r64_xmmm64
-        | Code::VEX_Vcvtsd2ss_xmm_xmm_xmmm64
-        | Code::VEX_Vcvtsi2sd_xmm_xmm_rm32
-        | Code::VEX_Vcvtsi2sd_xmm_xmm_rm64
-        | Code::VEX_Vcvtsi2ss_xmm_xmm_rm32
-        | Code::VEX_Vcvtsi2ss_xmm_xmm_rm64
-        | Code::VEX_Vcvtss2sd_xmm_xmm_xmmm32
-        | Code::VEX_Vcvtss2si_r32_xmmm32
-        | Code::VEX_Vcvtss2si_r64_xmmm32
         | Code::VEX_Vcvttpd2dq_xmm_xmmm128
         | Code::VEX_Vcvttpd2dq_xmm_ymmm256
         | Code::VEX_Vcvttps2dq_xmm_xmmm128
         | Code::VEX_Vcvttps2dq_ymm_ymmm256
-        | Code::VEX_Vcvttsd2si_r32_xmmm64
-        | Code::VEX_Vcvttsd2si_r64_xmmm64
-        | Code::VEX_Vcvttss2si_r32_xmmm32
-        | Code::VEX_Vcvttss2si_r64_xmmm32
         | Code::VEX_Vdivpd_xmm_xmm_xmmm128
         | Code::VEX_Vdivpd_ymm_ymm_ymmm256
         | Code::VEX_Vdivps_xmm_xmm_xmmm128
         | Code::VEX_Vdivps_ymm_ymm_ymmm256
-        | Code::VEX_Vdivsd_xmm_xmm_xmmm64
-        | Code::VEX_Vdivss_xmm_xmm_xmmm32
         | Code::VEX_Vextractf128_xmmm128_ymm_imm8
         | Code::VEX_Vhaddpd_xmm_xmm_xmmm128
         | Code::VEX_Vhaddpd_ymm_ymm_ymmm256
@@ -211,14 +263,10 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vmaxpd_ymm_ymm_ymmm256
         | Code::VEX_Vmaxps_xmm_xmm_xmmm128
         | Code::VEX_Vmaxps_ymm_ymm_ymmm256
-        | Code::VEX_Vmaxsd_xmm_xmm_xmmm64
-        | Code::VEX_Vmaxss_xmm_xmm_xmmm32
         | Code::VEX_Vminpd_xmm_xmm_xmmm128
         | Code::VEX_Vminpd_ymm_ymm_ymmm256
         | Code::VEX_Vminps_xmm_xmm_xmmm128
         | Code::VEX_Vminps_ymm_ymm_ymmm256
-        | Code::VEX_Vminsd_xmm_xmm_xmmm64
-        | Code::VEX_Vminss_xmm_xmm_xmmm32
         | Code::VEX_Vmovapd_xmm_xmmm128
         | Code::VEX_Vmovapd_xmmm128_xmm
         | Code::VEX_Vmovapd_ymm_ymmm256
@@ -268,18 +316,10 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vmovq_xmm_rm64
         | Code::VEX_Vmovq_xmm_xmmm64
         | Code::VEX_Vmovq_xmmm64_xmm
-        | Code::VEX_Vmovsd_m64_xmm
-        | Code::VEX_Vmovsd_xmm_m64
-        | Code::VEX_Vmovsd_xmm_xmm_xmm
-        | Code::VEX_Vmovsd_xmm_xmm_xmm_0F11
         | Code::VEX_Vmovshdup_xmm_xmmm128
         | Code::VEX_Vmovshdup_ymm_ymmm256
         | Code::VEX_Vmovsldup_xmm_xmmm128
         | Code::VEX_Vmovsldup_ymm_ymmm256
-        | Code::VEX_Vmovss_m32_xmm
-        | Code::VEX_Vmovss_xmm_m32
-        | Code::VEX_Vmovss_xmm_xmm_xmm
-        | Code::VEX_Vmovss_xmm_xmm_xmm_0F11
         | Code::VEX_Vmovupd_xmm_xmmm128
         | Code::VEX_Vmovupd_xmmm128_xmm
         | Code::VEX_Vmovupd_ymm_ymmm256
@@ -292,8 +332,6 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vmulpd_ymm_ymm_ymmm256
         | Code::VEX_Vmulps_xmm_xmm_xmmm128
         | Code::VEX_Vmulps_ymm_ymm_ymmm256
-        | Code::VEX_Vmulsd_xmm_xmm_xmmm64
-        | Code::VEX_Vmulss_xmm_xmm_xmmm32
         | Code::VEX_Vorpd_xmm_xmm_xmmm128
         | Code::VEX_Vorpd_ymm_ymm_ymmm256
         | Code::VEX_Vorps_xmm_xmm_xmmm128
@@ -440,8 +478,6 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vroundpd_ymm_ymmm256_imm8
         | Code::VEX_Vroundps_xmm_xmmm128_imm8
         | Code::VEX_Vroundps_ymm_ymmm256_imm8
-        | Code::VEX_Vroundsd_xmm_xmm_xmmm64_imm8
-        | Code::VEX_Vroundss_xmm_xmm_xmmm32_imm8
         | Code::VEX_Vshufpd_xmm_xmm_xmmm128_imm8
         | Code::VEX_Vshufpd_ymm_ymm_ymmm256_imm8
         | Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8
@@ -450,20 +486,14 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vsqrtpd_ymm_ymmm256
         | Code::VEX_Vsqrtps_xmm_xmmm128
         | Code::VEX_Vsqrtps_ymm_ymmm256
-        | Code::VEX_Vsqrtsd_xmm_xmm_xmmm64
-        | Code::VEX_Vsqrtss_xmm_xmm_xmmm32
         | Code::VEX_Vsubpd_xmm_xmm_xmmm128
         | Code::VEX_Vsubpd_ymm_ymm_ymmm256
         | Code::VEX_Vsubps_xmm_xmm_xmmm128
         | Code::VEX_Vsubps_ymm_ymm_ymmm256
-        | Code::VEX_Vsubsd_xmm_xmm_xmmm64
-        | Code::VEX_Vsubss_xmm_xmm_xmmm32
         | Code::VEX_Vtestpd_xmm_xmmm128
         | Code::VEX_Vtestpd_ymm_ymmm256
         | Code::VEX_Vtestps_xmm_xmmm128
         | Code::VEX_Vtestps_ymm_ymmm256
-        | Code::VEX_Vucomisd_xmm_xmmm64
-        | Code::VEX_Vucomiss_xmm_xmmm32
         | Code::VEX_Vunpckhpd_xmm_xmm_xmmm128
         | Code::VEX_Vunpckhpd_ymm_ymm_ymmm256
         | Code::VEX_Vunpckhps_xmm_xmm_xmmm128
@@ -477,26 +507,45 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vxorps_xmm_xmm_xmmm128
         | Code::VEX_Vxorps_ymm_ymm_ymmm256
         | Code::VEX_Vzeroall
-        | Code::VEX_Vzeroupper => FeatureReq::Avx,
+        | Code::VEX_Vzeroupper => (FeatureReq::Avx, ByCode),
+
+        Code::VEX_Vfmadd132sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmadd132ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfmadd213sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmadd213ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfmadd231sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmadd231ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfmsub132sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmsub132ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfmsub213sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmsub213ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfmsub231sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfmsub231ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmadd132sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmadd132ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmadd213sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmadd213ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmadd231sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmadd231ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmsub132sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmsub132ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmsub213sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmsub213ss_xmm_xmm_xmmm32
+        | Code::VEX_Vfnmsub231sd_xmm_xmm_xmmm64
+        | Code::VEX_Vfnmsub231ss_xmm_xmm_xmmm32 => (FeatureReq::Fma, ScalarVex),
 
         Code::VEX_Vfmadd132pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmadd132ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd132ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmadd132sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmadd132ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmadd213pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd213pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmadd213ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd213ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmadd213sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmadd213ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmadd231pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd231pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmadd231ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmadd231sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmadd231ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmaddsub132pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmaddsub132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmaddsub132ps_xmm_xmm_xmmm128
@@ -513,20 +562,14 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vfmsub132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmsub132ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmsub132ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmsub132sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmsub132ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmsub213pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmsub213pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmsub213ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmsub213ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmsub213sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmsub213ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmsub231pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmsub231pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmsub231ps_xmm_xmm_xmmm128
         | Code::VEX_Vfmsub231ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfmsub231sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfmsub231ss_xmm_xmm_xmmm32
         | Code::VEX_Vfmsubadd132pd_xmm_xmm_xmmm128
         | Code::VEX_Vfmsubadd132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfmsubadd132ps_xmm_xmm_xmmm128
@@ -543,38 +586,26 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vfnmadd132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmadd132ps_xmm_xmm_xmmm128
         | Code::VEX_Vfnmadd132ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmadd132sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmadd132ss_xmm_xmm_xmmm32
         | Code::VEX_Vfnmadd213pd_xmm_xmm_xmmm128
         | Code::VEX_Vfnmadd213pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmadd213ps_xmm_xmm_xmmm128
         | Code::VEX_Vfnmadd213ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmadd213sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmadd213ss_xmm_xmm_xmmm32
         | Code::VEX_Vfnmadd231pd_xmm_xmm_xmmm128
         | Code::VEX_Vfnmadd231pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmadd231ps_xmm_xmm_xmmm128
         | Code::VEX_Vfnmadd231ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmadd231sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmadd231ss_xmm_xmm_xmmm32
         | Code::VEX_Vfnmsub132pd_xmm_xmm_xmmm128
         | Code::VEX_Vfnmsub132pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmsub132ps_xmm_xmm_xmmm128
         | Code::VEX_Vfnmsub132ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmsub132sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmsub132ss_xmm_xmm_xmmm32
         | Code::VEX_Vfnmsub213pd_xmm_xmm_xmmm128
         | Code::VEX_Vfnmsub213pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmsub213ps_xmm_xmm_xmmm128
         | Code::VEX_Vfnmsub213ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmsub213sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmsub213ss_xmm_xmm_xmmm32
         | Code::VEX_Vfnmsub231pd_xmm_xmm_xmmm128
         | Code::VEX_Vfnmsub231pd_ymm_ymm_ymmm256
         | Code::VEX_Vfnmsub231ps_xmm_xmm_xmmm128
-        | Code::VEX_Vfnmsub231ps_ymm_ymm_ymmm256
-        | Code::VEX_Vfnmsub231sd_xmm_xmm_xmmm64
-        | Code::VEX_Vfnmsub231ss_xmm_xmm_xmmm32 => FeatureReq::Fma,
+        | Code::VEX_Vfnmsub231ps_ymm_ymm_ymmm256 => (FeatureReq::Fma, ByCode),
 
         Code::VEX_Vbroadcasti128_ymm_m128
         | Code::VEX_Vbroadcastsd_ymm_xmm
@@ -720,7 +751,7 @@ pub(super) const fn requirement(code: Code) -> Option<FeatureReq> {
         | Code::VEX_Vpunpckldq_ymm_ymm_ymmm256
         | Code::VEX_Vpunpcklqdq_ymm_ymm_ymmm256
         | Code::VEX_Vpunpcklwd_ymm_ymm_ymmm256
-        | Code::VEX_Vpxor_ymm_ymm_ymmm256 => FeatureReq::Avx2,
+        | Code::VEX_Vpxor_ymm_ymm_ymmm256 => (FeatureReq::Avx2, ByCode),
         _ => return None,
     })
 }
@@ -730,7 +761,7 @@ mod tests {
     use super::*;
     use crate::{
         AnalysisView, LONG,
-        feature::{FeatureLifter, InstructionClass, classify},
+        feature::{FeatureLifter, InstructionClass, TRAP_UNSUPPORTED_FEATURE, classify_bytes},
     };
     use arch_common::{Lifter, Window};
     use iced_x86::{CpuidFeature, Decoder, DecoderOptions, OpKind};
@@ -740,7 +771,7 @@ mod tests {
     // No encoder dependency: enumerate 0F, 0F38 and 0F3A maps, including W, L,
     // mandatory prefixes and /digit groups. Try both [rcx] and register operands;
     // a trailing zero supplies imm8. VEX.vvvv=1111 also accepts two-operand forms.
-    fn instruction_samples(mut visit: impl FnMut(&[u8])) {
+    fn instruction_samples(mut visit: impl FnMut(&[u8; 15])) {
         let mut sweep = |prefix: &[u8]| {
             let mut bytes = [0; 15];
             let n = prefix.len();
@@ -767,6 +798,9 @@ mod tests {
                 }
             }
         }
+        for l_pp in 0..8 {
+            sweep(&[0xc5, 0xf8 | l_pp]);
+        }
     }
 
     #[test]
@@ -777,7 +811,14 @@ mod tests {
         instruction_samples(|bytes| {
             let inst = Decoder::with_ip(64, bytes, address.pc, DecoderOptions::NONE).decode();
             let code = inst.code();
-            if inst.is_invalid() || !seen.insert((code, inst.op_kinds().any(|k| k == OpKind::Memory))) {
+            // Never deduplicate C4/C5 or W/L variants just because iced
+            // normalized them to the same Code.
+            let vex = match bytes[0] {
+                0xc4 => Some((2, bytes[2] & 0x84)),
+                0xc5 => Some((1, bytes[1] & 4)),
+                _ => None,
+            };
+            if inst.is_invalid() || !seen.insert((code, inst.op_kinds().any(|k| k == OpKind::Memory), vex)) {
                 return;
             }
             let expected = match inst.cpuid_features() {
@@ -793,7 +834,7 @@ mod tests {
                 [CpuidFeature::FMA] => FeatureReq::Fma,
                 [CpuidFeature::AVX2] => FeatureReq::Avx2,
                 other => {
-                    assert_eq!(requirement(code), None, "{code:?} needs {other:?}");
+                    assert!(capability(code).is_none(), "{code:?} needs {other:?}");
                     return;
                 }
             };
@@ -802,17 +843,29 @@ mod tests {
             let modeled = !ordinary.function.blocks.iter().any(|b| {
                 b.term == Term::TrapExit(TrapReason::Unimplemented)
             });
-            assert_eq!(requirement(code), modeled.then_some(expected), "{code:?} {inst}");
-            if modeled {
-                assert_eq!(classify(&inst), InstructionClass::Guarded(expected), "{code:?}");
-                let guarded = FeatureLifter::lossless().lift(window).expect("feature lift");
-                verify(&guarded.function).unwrap_or_else(|e| panic!("{code:?}: {e:?}"));
-                checked.insert(code);
-            } else {
-                assert!(matches!(classify(&inst), InstructionClass::UnsupportedFeature { .. }), "{code:?}");
+            assert_eq!(capability(code).map(|c| c.0), modeled.then_some(expected), "{code:?} {inst}");
+            let class = classify_bytes(window.bytes, address.pc).expect("valid instruction");
+            if !modeled {
+                assert!(matches!(class, InstructionClass::UnsupportedFeature { .. }), "{code:?}");
+                return;
             }
+            let guarded = FeatureLifter::lossless().lift(window).expect("feature lift");
+            verify(&guarded.function).unwrap_or_else(|e| panic!("{code:?}: {e:?}"));
+            if let Some((pos, flags)) = vex && flags & 4 != 0 {
+                let mut short = *bytes;
+                short[pos] &= !4;
+                // Independent byte-level oracle: L=1 is admissible only when
+                // it selects a distinct code (or the only legal length).
+                if Decoder::new(64, &short, DecoderOptions::NONE).decode().code() == code {
+                    assert!(matches!(class, InstructionClass::UnsupportedFeature { .. }), "{code:?}");
+                    assert_eq!(guarded.function.blocks[0].term, Term::TrapExit(TRAP_UNSUPPORTED_FEATURE), "{code:?}");
+                    return;
+                }
+            }
+            assert_eq!(class, InstructionClass::Guarded(expected), "{code:?} {:02x?}", window.bytes);
+            checked.insert(code);
         });
-        for code in Code::values().filter(|&code| requirement(code).is_some()) {
+        for code in Code::values().filter(|&code| capability(code).is_some()) {
             assert!(checked.contains(&code), "no modeled long-mode sample for {code:?}");
         }
     }

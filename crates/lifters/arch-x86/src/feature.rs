@@ -276,9 +276,16 @@ fn is_baseline_feature(feature: CpuidFeature) -> bool {
     )
 }
 
-/// Only the exact capability inventory can admit a guarded encoding. CPUID
-/// metadata is sufficient only for an ordinary, user-mode legacy baseline.
-pub fn classify(inst: &Instruction) -> InstructionClass {
+/// Decode and classify the same instruction bytes. A detached iced instruction
+/// cannot identify every encoding: in particular, it loses scalar VEX.L.
+pub fn classify(w: Window<'_>) -> Result<(Code, InstructionClass), String> {
+    let inst = decode_instruction(w)?;
+    Ok((inst.code(), classify_decoded(&inst, w.bytes)))
+}
+
+// Only the exact capability inventory can admit a guarded encoding. CPUID
+// metadata is sufficient only for an ordinary, user-mode legacy baseline.
+fn classify_decoded(inst: &Instruction, bytes: &[u8]) -> InstructionClass {
     let code = inst.code();
     let features = inst.cpuid_features();
     let exact = if code == Code::Cpuid {
@@ -286,7 +293,7 @@ pub fn classify(inst: &Instruction) -> InstructionClass {
     } else if code == Code::Xgetbv {
         Some(InstructionClass::Xgetbv)
     } else {
-        caps::requirement(code).map(InstructionClass::Guarded)
+        caps::requirement(code, &bytes[..inst.len()]).map(InstructionClass::Guarded)
     };
     if let Some(class) = exact {
         if !inst.has_lock_prefix() {
@@ -412,8 +419,7 @@ fn is_denied_baseline_code(code: Code) -> bool {
 
 /// Decode one x86-64 instruction at `pc` and classify it without modifying any lifter state.
 pub fn classify_bytes(bytes: &[u8], pc: u64) -> Result<InstructionClass, String> {
-    let inst = decode_instruction(Window { address: Address { context: LONG, pc }, bytes })?;
-    Ok(classify(&inst))
+    Ok(classify(Window { address: Address { context: LONG, pc }, bytes })?.1)
 }
 
 /// Opt-in proof-only x86-64 lifter enforcing CPUID/XGETBV/ISA feature guards.
@@ -456,7 +462,7 @@ impl Lifter for FeatureLifter {
 
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
         self.inner.lift_with(w, |b, inst| {
-            match classify(inst) {
+            match classify_decoded(inst, w.bytes) {
                 InstructionClass::BaselineSafe => return emit_instruction(b, inst),
                 InstructionClass::Cpuid => build_cpuid(b)?,
                 InstructionClass::Xgetbv => build_xgetbv(b)?,
@@ -567,4 +573,27 @@ fn build_xgetbv(b: &mut Builder) -> Result<(), String> {
     let hi = b.extract(xcr0, 32, Width::B32);
     b.store_register(Register::EAX, lo)?;
     b.store_register(Register::EDX, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_cannot_bypass_a_feature_or_dispatch_guard() {
+        let address = Address { context: LONG, pc: 0x1000 };
+        for bytes in [
+            &[0x0f, 0xa2][..],             // cpuid
+            &[0x0f, 0x01, 0xd0],           // xgetbv
+            &[0x66, 0x0f, 0x38, 0x17, 1], // ptest xmm0, [rcx]
+            &[0xc5, 0xf8, 0x77],           // vzeroupper
+            &[0xc4, 0xe2, 0x70, 0xf2, 2], // andn eax, ecx, [rdx]
+        ] {
+            let mut inst = decode_instruction(Window { address, bytes }).expect("valid unlocked code");
+            inst.set_has_lock_prefix(true);
+            assert!(matches!(classify_decoded(&inst, bytes), InstructionClass::UnsupportedFeature { .. }));
+            let locked = [&[0xf0][..], bytes].concat();
+            assert!(classify_bytes(&locked, address.pc).is_err(), "{locked:02x?}");
+        }
+    }
 }

@@ -10,6 +10,7 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use pe_fixture::{CODE, Export, ExportTarget, PeBuilder, RuntimeFunction, Unwind};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -135,6 +136,7 @@ main_entry:
     test ebx, 0x20
     jz 9f
 8:
+\name\().vpaddd:
     vpaddd ymm0, ymm0, ymm1
     pop rbx
     ret
@@ -152,6 +154,23 @@ begin safe_avx
     vxorps ymm0, ymm0, ymm2
     vzeroupper
     finish safe_avx
+
+# Same VADDSD Code and complete AVX guard, but only L=0 is portable.
+begin safe_scalar_avx
+    avx
+    .byte 0xc5, 0xfb, 0x58, 0xc0
+    .byte 0xc4, 0xe1, 0x7b, 0x58, 0xc0
+    finish safe_scalar_avx
+
+begin refuse_scalar_c5
+    avx
+    .byte 0xc5, 0xff, 0x58, 0xc0
+    finish refuse_scalar_c5
+
+begin refuse_scalar_c4
+    avx
+    .byte 0xc4, 0xe1, 0x7f, 0x58, 0xc0
+    finish refuse_scalar_c4
 
 begin safe_avx2
     leaf7 0x20
@@ -884,13 +903,14 @@ fn refusals_help_and_budget_exhaustion_never_report_safe() {
 
 // Copy the same relocation-free instruction streams into both formats rather
 // than maintaining a second hand-encoded set of opcodes and branch offsets.
-fn build_pe_dispatch(dir: &Path, elf: &Path, names: &[&str]) -> PathBuf {
+fn build_pe_dispatch(dir: &Path, elf: &Path, names: &[&str]) -> (PathBuf, BTreeMap<String, u64>) {
     let bytes = fs::read(elf).unwrap();
     let image = object::File::parse(&*bytes).unwrap();
     let section = image.section_by_name(".text").unwrap();
     let mut pe = PeBuilder::new(false);
     pe.entry = pe_fixture::ENTRY_RVA;
     let mut text = Vec::new();
+    let mut addresses = BTreeMap::new();
     for (index, &name) in names.iter().enumerate() {
         let symbol = image.symbol_by_name(name).unwrap();
         let body = section.data_range(symbol.address(), symbol.size()).unwrap().unwrap();
@@ -898,6 +918,14 @@ fn build_pe_dispatch(dir: &Path, elf: &Path, names: &[&str]) -> PathBuf {
         text.resize(text.len().next_multiple_of(32), 0xcc);
         let start = pe.entry + text.len() as u32;
         text.extend_from_slice(body);
+        // Rebase the export and its assembly labels with the same placement.
+        let va = pe_fixture::IMAGE_BASE + u64::from(start);
+        let range = symbol.address()..symbol.address() + symbol.size();
+        for sym in image.symbols() {
+            if sym.section_index() == Some(section.index()) && range.contains(&sym.address()) {
+                addresses.insert(sym.name().unwrap().to_owned(), va + (sym.address() - range.start));
+            }
+        }
         pe.exports.push(Export {
             name: Some(name),
             ordinal: index as u32 + 1,
@@ -911,7 +939,7 @@ fn build_pe_dispatch(dir: &Path, elf: &Path, names: &[&str]) -> PathBuf {
     pe.section(".text", pe.entry, 0x1000, CODE, text);
     let path = dir.join("isa_dispatch.exe");
     fs::write(&path, pe.build()).expect("write PE fixture");
-    path
+    (path, addresses)
 }
 
 fn run_json_args(args: &[&str]) -> (Option<i32>, Value) {
@@ -931,6 +959,7 @@ fn run_json_args(args: &[&str]) -> (Option<i32>, Value) {
 fn compiler_dispatches_are_safe_and_reachable_on_elf_and_pe() {
     let cases = [
         ("safe_avx", &[("vmovdqu", "avx"), ("vxorps", "avx"), ("vzeroupper", "avx")][..]),
+        ("safe_scalar_avx", &[("vaddsd", "avx"), ("vaddsd", "avx")]),
         ("safe_avx2", &[("vmovdqu", "avx"), ("vpaddd", "avx2"), ("vpblendd", "avx2"), ("vzeroupper", "avx")]),
         ("safe_fma", &[("vfmadd132ss", "fma"), ("vzeroupper", "avx")]),
         ("safe_bmi", &[("andn", "bmi1"), ("shrx", "bmi2"), ("tzcnt", "bmi1")]),
@@ -940,7 +969,7 @@ fn compiler_dispatches_are_safe_and_reachable_on_elf_and_pe() {
     let dir = TempDir::new("dispatch");
     let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
     let names: Vec<_> = cases.iter().map(|c| c.0).collect();
-    let pe = build_pe_dispatch(dir.path(), &elf, &names);
+    let (pe, _) = build_pe_dispatch(dir.path(), &elf, &names);
     for (kind, path) in [("--elf", &elf), ("--pe", &pe)] {
         for (name, expected) in cases {
             let (rc, doc) = run_json_args(&[
@@ -951,7 +980,7 @@ fn compiler_dispatches_are_safe_and_reachable_on_elf_and_pe() {
             assert_eq!(doc["guarded_sites"], expected.len(), "{doc}");
             assert_eq!(doc["reachable_guarded_sites"], expected.len(), "{doc}");
             assert_eq!(doc["vacuous_guarded_sites"], 0, "{doc}");
-            let fp = name == "safe_fma";
+            let fp = matches!(name, "safe_fma" | "safe_scalar_avx");
             assert_eq!(doc["model_scope"].as_str().unwrap().contains("MXCSR"), fp, "{doc}");
             assert_eq!(
                 doc["declared_premises"].as_array().unwrap().iter()
@@ -980,6 +1009,26 @@ fn compiler_dispatches_are_safe_and_reachable_on_elf_and_pe() {
 }
 
 #[test]
+fn guarded_scalar_vex_l1_is_unsupported_on_elf_and_pe() {
+    let dir = TempDir::new("vex-length");
+    let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
+    let names = ["refuse_scalar_c4", "refuse_scalar_c5"];
+    let (pe, _) = build_pe_dispatch(dir.path(), &elf, &names);
+    for (kind, path) in [("--elf", &elf), ("--pe", &pe)] {
+        for name in names {
+            let (rc, doc) = run_json_args(&[
+                "check", "--isa-safety", kind, path.to_str().unwrap(), "--symbol", name, "--format", "json",
+            ]);
+            assert_eq!(rc, Some(2), "{kind} {name}: {doc}");
+            assert_eq!(doc["verdict"], "unknown", "{doc}");
+            assert_eq!(doc["refusal_reason"], "unsupported_feature_encoding", "{doc}");
+            assert_eq!(doc["unsupported_sites"][0]["code"], "VEX_Vaddsd_xmm_xmm_xmmm64", "{doc}");
+            assert_eq!(doc["guarded_sites"], 0, "{doc}");
+        }
+    }
+}
+
+#[test]
 fn missing_prerequisites_replay_at_the_exact_elf_and_pe_instruction() {
     let cases = [
         ("missing_avx", "vzeroupper", "missing_avx", "avx"),
@@ -993,7 +1042,7 @@ fn missing_prerequisites_replay_at_the_exact_elf_and_pe_instruction() {
     let dir = TempDir::new("replay");
     let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
     let names: Vec<_> = cases.iter().map(|c| c.0).collect();
-    let pe = build_pe_dispatch(dir.path(), &elf, &names);
+    let (pe, _) = build_pe_dispatch(dir.path(), &elf, &names);
     for (kind, path) in [("--elf", &elf), ("--pe", &pe)] {
         for (name, mnemonic, missing, flag) in cases {
             let (rc, doc) = run_json_args(&[
@@ -1030,9 +1079,10 @@ fn missing_prerequisites_replay_at_the_exact_elf_and_pe_instruction() {
 fn pe_dispatch_entry_and_emit_ir_smoke() {
     let dir = TempDir::new("pe");
     let elf = compile_elf(dir.path(), "isa_suite", SUITE_ASM);
-    let pe = build_pe_dispatch(dir.path(), &elf, &["valid_avx2_vpaddd", "bypass_avx2_vpaddd"]);
-    let valid_va = pe_fixture::IMAGE_BASE + 0x1000;
-    let bypass_va = pe_fixture::IMAGE_BASE + 0x1060;
+    let (pe, addresses) = build_pe_dispatch(dir.path(), &elf, &["valid_avx2_vpaddd", "bypass_avx2_vpaddd"]);
+    let valid_va = addresses["valid_avx2_vpaddd"];
+    let bypass_va = addresses["bypass_avx2_vpaddd"];
+    let vpaddd_pc = format!("{:#x}", addresses["bypass_avx2_vpaddd.vpaddd"]);
     let pe_str = pe.to_str().unwrap();
 
     // Valid PE32+ AVX2 dispatch via --symbol.
@@ -1048,7 +1098,7 @@ fn pe_dispatch_entry_and_emit_ir_smoke() {
     assert_eq!(code, Some(1), "{doc}");
     assert_eq!(doc["verdict"], "violation", "{doc}");
     let v = &doc["violations"][0];
-    assert_eq!(v["pc"], "0x1400010a5", "{doc}");
+    assert_eq!(v["pc"], vpaddd_pc, "{doc}");
     assert_eq!(v["kind"], "missing_osxsave", "{doc}");
     assert_eq!(v["replay_verified"], true, "{doc}");
     assert!(v["cpu_env"]["entry_registers"].get("rcx").is_some(), "{doc}");
@@ -1074,7 +1124,7 @@ fn pe_dispatch_entry_and_emit_ir_smoke() {
     let txt_out = run(&["check", "--isa-safety", "--pe", pe_str, "--entry", &bypass_entry, "--emit-ir"]);
     assert_eq!(txt_out.status.code(), Some(1));
     let txt = String::from_utf8_lossy(&txt_out.stdout);
-    assert!(txt.contains("VIOLATION") && txt.contains("0x1400010a5"), "{txt}");
+    assert!(txt.contains("VIOLATION") && txt.contains(&vpaddd_pc), "{txt}");
     assert!(
         txt.contains("bb0")
             && txt.contains("trap[4104]")

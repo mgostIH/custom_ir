@@ -122,7 +122,7 @@ pub const UNDEFINED_FLAGS: u32 = 0;
 pub const UNDEFINED_RESULT: u32 = 1;
 
 /// Decode one instruction under the same long-mode fetch checks as the lifter.
-pub fn decode_instruction(w: Window<'_>) -> Result<Instruction, String> {
+fn decode_instruction(w: Window<'_>) -> Result<Instruction, String> {
     if w.address.context != LONG || !canonical(w.address.pc) {
         return Err("invalid long-mode instruction address".into());
     }

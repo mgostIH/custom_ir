@@ -210,7 +210,7 @@ fn declared_premises(default_mxcsr: bool) -> Vec<&'static str> {
         "AVX usability requires OSXSAVE, XSAVE, XCR0[2:1]==0b11 and AVX; FMA and AVX2 each additionally require their own CPUID bit",
         "CPUID.7.0:EBX bits BMI1 [3], AVX2 [5], BMI2 [8] each require CPUID.0:EAX >= 7; BMI1/BMI2 do not require AVX or XCR0",
         "CPUID.0:EAX, CPUID feature bits and XCR0 vary independently",
-        "unknown feature-bearing encodings and non-legacy encodings outside the exact iced_x86::Code allowlist fail closed",
+        "unknown feature-bearing encodings and non-legacy encodings outside the exact allowlist fail closed; scalar VEX.LIG forms require L=0",
     ];
     if default_mxcsr {
         premises.push("FP instructions require default MXCSR controls (MXCSR & !0x603f == 0x1f80); rounding mode and sticky flags are free; enforced in solver and replay");
@@ -313,9 +313,8 @@ pub fn check_isa_safety(
                 && let Some(bundle) = lifted.provenance.get(&Site::Term(BlockId(0)))
                 && let Some(src) = bundle.first()
             {
-                match arch_x86::decode_instruction(Window { address: src.address, bytes: &src.bytes }) {
-                    Ok(inst) => {
-                        let class = classify(&inst);
+                match classify(Window { address: src.address, bytes: &src.bytes }) {
+                    Ok((code, class)) => {
                         let env_read_allowed = matches!(
                             class,
                             InstructionClass::Cpuid | InstructionClass::Xgetbv | InstructionClass::Guarded(_)
@@ -342,7 +341,7 @@ pub fn check_isa_safety(
                             }
                         }
                         if class != InstructionClass::BaselineSafe {
-                            classified.insert(src.address.pc, (inst.code(), class));
+                            classified.insert(src.address.pc, (code, class));
                         }
                     }
                     Err(err) => {
