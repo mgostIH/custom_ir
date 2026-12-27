@@ -1667,21 +1667,30 @@ mod tests {
         assert!(verify_ram_equivalence(&left, &right, &contract, limits)?.is_none());
 
         // Route DepthLimit fallback directly through `visible_difference` (129 linear
-        // stores exceed `ForwardConfig::default().max_chain_depth == 128`).
+        // stores alternating between `p` and `p + 128` exceed `max_chain_depth == 128`
+        // while keeping row-lemma equalities shared) under both a private-only window
+        // (size 129 -> Unsat) and a window exposing byte 128 (size 128 -> Sat).
         let mut s = Solver::new();
         let base = s.declare_array("m", 64, 8);
         let p = s.declare_bv("p", 64);
+        let off128 = s.bv_u64(128, 64);
+        let p128 = s.bvadd(p, off128);
+        let v1 = s.bv_u64(0x11, 8);
+        let v2 = s.bv_u64(0x22, 8);
         let mut chain = base;
         for i in 0..129u64 {
-            let off = s.bv_u64(i, 64);
-            let addr = s.bvadd(p, off);
-            let val = s.bv_u64(i & 0xff, 8);
+            let (addr, val) = if i % 2 == 0 { (p, v1) } else { (p128, v2) };
             chain = s.store(chain, addr, val);
         }
-        let fallback = visible_difference(&mut s, chain, base, None, "fb_k");
+        let fb_priv = visible_difference(&mut s, chain, base, Some((p, 129, p)), "fb_priv");
         assert_eq!(s.last_ram_diff_stats().fallback_count, 1);
         assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::DepthLimit));
-        assert!(matches!(s.check_sat_assuming(&[fallback]), SolveResult::Sat(_)));
+        assert!(matches!(s.check_sat_assuming(&[fb_priv]), SolveResult::Unsat(_)));
+
+        let fb_pub = visible_difference(&mut s, chain, base, Some((p, 128, p)), "fb_pub");
+        assert_eq!(s.last_ram_diff_stats().fallback_count, 1);
+        assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::DepthLimit));
+        assert!(matches!(s.check_sat_assuming(&[fb_pub]), SolveResult::Sat(_)));
         Ok(())
     }
 
