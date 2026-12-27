@@ -209,7 +209,12 @@ impl PlacementBinding {
             .map_err(|e| SnapshotError::InvalidPlacement(e.to_string()))?;
         let last = extent.last_inclusive();
         let last_ok = match profile.isa() {
-            Isa::X86_64 => arch_common::registers::x86::canonical(last),
+            // Both endpoints must be canonical and lie in the same canonical half
+            // so a span can never cross the non-canonical hole between
+            // 0x0000_7fff_ffff_ffff and 0xffff_8000_0000_0000.
+            Isa::X86_64 => {
+                arch_common::registers::x86::canonical(last) && ((base ^ last) >> 63) == 0
+            }
             Isa::Gba => u32::try_from(last).is_ok(),
             // Match `SandboxConfig::contains_address_range` sign-extended 32-bit domain
             // so spans never cross the non-canonical gap between 0x7fff_ffff and 0xffff_ffff_8000_0000.
@@ -1018,6 +1023,13 @@ mod tests {
             discover_snapshot(&s, p.start_address(), Limits::default(), &arch_x86::X86)?;
         assert_eq!(discovered.entry().pc, u64::MAX);
         Ok(())
+    }
+
+    #[test]
+    fn x86_placement_rejects_span_crossing_noncanonical_hole() {
+        // Both 0 and u64::MAX are individually canonical, yet [0, u64::MAX] spans
+        // the non-canonical hole between 0x0000_7fff_ffff_ffff and 0xffff_8000_0000_0000.
+        assert!(PlacementBinding::new(0, usize::MAX, ContextId(0), MachineTarget::X86_SYSV).is_err());
     }
 
     #[test]

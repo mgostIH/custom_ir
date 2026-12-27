@@ -330,6 +330,14 @@ pub struct FrozenSubjectOptions {
     pub default_mxcsr: bool,
 }
 
+fn static_lifter_for(target: MachineTarget) -> &'static dyn Lifter {
+    match target.profile().isa() {
+        Isa::X86_64 => &arch_x86::X86,
+        Isa::Gba => &arch_gba::Gba,
+        Isa::MipsO32 => &arch_mips::Vr4300,
+    }
+}
+
 fn trusted_lifter_for(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
     let policy = snapshot.policy();
     match snapshot.placement().target().profile().isa() {
@@ -966,6 +974,8 @@ pub fn check_snapshot(
         aligned: subject.options.aligned_loads,
         default_mxcsr: subject.options.default_mxcsr,
         address_guard_policy: subject.address_guard_policy,
+        abi: Some(abi),
+        arch: Some(static_lifter_for(subject.target())),
         body: SubjectData {
             label: format!(
                 "frozen snapshot {} @ {:#x}/ctx{}",
@@ -1181,12 +1191,20 @@ pub fn check_snapshot(
     if let Some(why) = reachability.reason() {
         row["reachability_reason"] = why.into();
     }
+    let steps = if limits.synthesize {
+        let steps = super::tactic_steps(&trace, decision.issue().is_some());
+        line += &super::explain_steps(&steps);
+        row["tactics"] = json!(steps);
+        steps
+    } else {
+        vec![]
+    };
     row["verdict"] = verdict.into();
     row["evidence_kind"] = method.into();
     row["detail"] = json!(line);
     let after = budget.work();
     let telemetry = QueryTelemetry {
-        steps: Vec::new(),
+        steps,
         work: (after.0 - before.0, after.1 - before.1),
     };
     Ok(FrozenCheckResult {
@@ -1263,6 +1281,8 @@ pub struct FrozenConditionalEquivalence {
     right_premise: Option<AssumesFrozenFetchWindow>,
     left_origin: SnapshotOrigin,
     right_origin: Option<SnapshotOrigin>,
+    left_entry: Address,
+    right_entry: Option<Address>,
     left_address_guard_policy: AddressGuardPolicy,
     right_address_guard_policy: AddressGuardPolicy,
     inner_contract: ComparisonContract,
@@ -1285,6 +1305,14 @@ impl FrozenConditionalEquivalence {
 
     pub const fn right_origin(&self) -> Option<&SnapshotOrigin> {
         self.right_origin.as_ref()
+    }
+
+    pub const fn left_entry(&self) -> Address {
+        self.left_entry
+    }
+
+    pub const fn right_entry(&self) -> Option<Address> {
+        self.right_entry
     }
 
     pub const fn left_address_guard_policy(&self) -> AddressGuardPolicy {
@@ -1507,6 +1535,8 @@ pub fn compare_snapshot(
                 right_premise,
                 left_origin: left.origin().clone(),
                 right_origin,
+                left_entry,
+                right_entry,
                 left_address_guard_policy,
                 right_address_guard_policy,
                 inner_contract: closed.contract().clone(),
@@ -1520,6 +1550,8 @@ pub fn compare_snapshot(
                 right_premise,
                 left_origin: left.origin().clone(),
                 right_origin,
+                left_entry,
+                right_entry,
                 left_address_guard_policy,
                 right_address_guard_policy,
                 inner_contract: cond.contract().clone(),

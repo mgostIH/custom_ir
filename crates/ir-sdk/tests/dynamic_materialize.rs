@@ -1281,5 +1281,106 @@ fn check_snapshot_records_distinct_entries_and_consistent_domain() -> Result<()>
             .any(|p| p["kind"] == "default_mxcsr"),
         "JSON record must retain default_mxcsr premise on Unknown: {u_rec}"
     );
+
+    // M3: FrozenConditionalEquivalence preserves left_entry and right_entry
+    // for non-base function entries inside a multi-function snapshot.
+    let cmp_b = frozen
+        .function_at(pc_b)?
+        .compare(frozen.function_at(pc_b)?)
+        .register(X86Reg::RAX)
+        .run()?;
+    match cmp_b {
+        FrozenCompareVerdict::Conditional(eq) => {
+            assert_eq!(eq.left_entry().pc, OUT_BASE_A + 4);
+            assert_eq!(eq.right_entry().expect("right entry").pc, OUT_BASE_A + 4);
+        }
+        other @ (FrozenCompareVerdict::Divergent(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("expected Conditional equivalence for fn_b, got {other:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn n64_check_snapshot_sign_extends_mem_dep_and_validates_reg_ids() -> Result<()> {
+    let base = 0xffff_ffff_8010_0000u64;
+    // lui $t0, 0x8000; lbu $v0, 0($t0); jr $ra; nop
+    let code: Vec<u8> = [0x3c08_8000u32, 0x9102_0000, 0x03e0_0008, 0x0000_0000]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let frozen = FrozenCode::<N64>::from_fr0_bytes(base, code)?;
+    let f = frozen.fr0_function(base)?;
+
+    // O32 sign-extends mem:0x80000000:1 to 0xffff_ffff_8000_0000.
+    let dep = f
+        .check()
+        .ordinary_ram()
+        .depends_on_reg("return", MipsReg::V0, "mem:0x80000000:1")
+        .run_one()?;
+    assert!(
+        matches!(dep.decision(), FrozenDecision::Witnessed(_)),
+        "expected value dependence on sign-extended 0xffffffff80000000, got {} ({})",
+        dep.decision().status(),
+        dep.detail()
+    );
+    assert_eq!(dep.outcome(), Outcome::Refuted);
+
+    // Numeric register validation is active against the frozen target's bank.
+    let bad_reg = f
+        .check()
+        .ordinary_ram()
+        .depends_on("return", "reg2", "reg999")
+        .run_one()
+        .err()
+        .expect("unknown numeric register must be rejected");
+    assert!(
+        bad_reg.to_string().contains("unknown register"),
+        "{bad_reg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn x86_fixed_output_at_u64_max_preflights_without_overflow() -> Result<()> {
+    // mov byte ptr [rdi], 0xcc; ret
+    let writer: &[u8] = &[0xc6, 0x07, 0xcc, 0xc3];
+    let elf = build_elf(&[(TEXT_BASE, "write_top", writer)]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf)?;
+    let f = prog.function_by_name("write_top")?;
+    let frozen = materialize(&prog, f)?
+        .output_span(GuestSpan::new(u64::MAX, ByteLen::new(1)))
+        .reg_u64(X86Reg::RDI, u64::MAX)?
+        .run()?;
+    assert_eq!(frozen.placement().base(), u64::MAX);
+    assert_eq!(frozen.bytes(), &[0xcc]);
+    assert!(frozen.origin().is_sandbox_evaluated());
+    Ok(())
+}
+
+#[test]
+fn frozen_check_synthesize_records_tactic_telemetry() -> Result<()> {
+    // xor eax, eax; loop: cmp eax, 1000; jae done; inc eax; jmp loop; done: ret
+    let counted_loop: &[u8] = &[
+        0x31, 0xc0, 0x3d, 0xe8, 0x03, 0x00, 0x00, 0x73, 0x04, 0xff, 0xc0, 0xeb, 0xf5, 0xc3,
+    ];
+    let frozen = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, counted_loop)?;
+    let res = frozen
+        .entry_function()?
+        .check()
+        .ordinary_ram()
+        .synthesize()
+        .assert("return", "reg0 <= 1000")
+        .run_one()?;
+    assert!(
+        !res.telemetry().steps().is_empty(),
+        "expected non-empty synthesis telemetry on counted loop ({})",
+        res.detail()
+    );
+    let rec = res.into_record();
+    assert!(
+        rec["tactics"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected non-empty tactics JSON field: {rec}"
+    );
     Ok(())
 }

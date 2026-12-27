@@ -102,6 +102,87 @@ struct MipsSnapshotLifter {
     aligned_loads: bool,
 }
 
+fn check_fixed_output_overlap(
+    image: &ir_image::AdmittedImage,
+    entry: Address,
+    start: u64,
+    len: usize,
+) -> std::result::Result<(), String> {
+    if len == 0 {
+        return Err("output_span must not be empty".into());
+    }
+    let out_last = start
+        .checked_add((len - 1) as u64)
+        .ok_or("output_span overflows address space")?;
+    let overlap_at = |r_start: u64, r_len: u64| -> Option<u64> {
+        if r_len == 0 {
+            return None;
+        }
+        let r_last = r_start.checked_add(r_len - 1)?;
+        (start <= r_last && out_last >= r_start).then_some(start.max(r_start))
+    };
+    match image.bytes() {
+        ir_image::ImageBytes::Elf(elf) => {
+            for (pc, bytes) in elf.executable_bytes() {
+                if let Some(at) = overlap_at(pc, bytes.len() as u64) {
+                    return Err(format!("output_span overlaps executable code at {at:#x}"));
+                }
+            }
+        }
+        ir_image::ImageBytes::Pe(pe) => {
+            for (pc, bytes) in pe.executable_bytes() {
+                if let Some(at) = overlap_at(pc, bytes.len() as u64) {
+                    return Err(format!("output_span overlaps executable code at {at:#x}"));
+                }
+            }
+        }
+        ir_image::ImageBytes::Gba { rom, .. } => {
+            if let Some(at) = overlap_at(gba_image::ROM, rom.len() as u64) {
+                return Err(format!("output_span overlaps executable code at {at:#x}"));
+            }
+        }
+        ir_image::ImageBytes::N64(n64) => {
+            let payload = n64.kernel_range();
+            let payload_len = payload.end.saturating_sub(payload.start);
+            if overlap_at(payload.start, payload_len).is_none() {
+                return Ok(());
+            }
+            let mut pending = vec![n64.entry, entry];
+            let mut visited = vec![false; (payload_len as usize).div_ceil(4)];
+            while let Some(at) = pending.pop() {
+                if at.context != n64.entry.context
+                    || !payload.contains(&at.pc)
+                    || !at.pc.is_multiple_of(4)
+                {
+                    continue;
+                }
+                if std::mem::replace(&mut visited[((at.pc - payload.start) / 4) as usize], true) {
+                    continue;
+                }
+                let unit = n64.decode(at, None).ok().flatten();
+                let inst_len = unit.as_ref().map_or(4, |u| u.len as u64);
+                if let Some(pc) = overlap_at(at.pc, inst_len) {
+                    return Err(format!(
+                        "output_span overlaps N64 executable code at {pc:#x}"
+                    ));
+                }
+                let Some(unit) = unit else {
+                    continue;
+                };
+                if let Some(call) = unit.exits.direct_call() {
+                    pending.push(call.target);
+                }
+                if let Some((_, resume)) = unit.exits.call_site() {
+                    pending.push(resume);
+                }
+                let (_, exits) = ir_passes::cfg::window_exits(at, &unit)?;
+                pending.extend(exits.into_iter().map(|(_, target)| target));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Lifter for MipsSnapshotLifter {
     fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
         arch_mips::Vr4300.register(id)
@@ -440,26 +521,16 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                     )));
                 }
                 // Pre-validate concrete placement (alignment, context, canonicality)
-                // and code-overlap before running the producer.
+                // and code-overlap using inclusive-end arithmetic without allocating.
                 PlacementBinding::new(span.start, span.len.get(), self.output_context, T::MACHINE)
                     .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
-                let check_probe = MemoryRegion {
-                    start: span.start,
-                    bytes: vec![0; span.len.get()],
-                    writable: true,
-                    name: "uninitialized-output".into(),
-                };
-                crate::eval::check_image_code(guest.image, std::slice::from_ref(&check_probe))
-                    .map_err(SdkError::invalid_argument)?;
-                if let ir_image::ImageBytes::N64(n64) = guest.image.bytes() {
-                    crate::eval::check_boot_code(
-                        n64,
-                        self.producer.address(),
-                        None,
-                        std::slice::from_ref(&check_probe),
-                    )
-                    .map_err(SdkError::invalid_argument)?;
-                }
+                check_fixed_output_overlap(
+                    guest.image,
+                    self.producer.address(),
+                    span.start,
+                    span.len.get(),
+                )
+                .map_err(SdkError::invalid_argument)?;
                 (
                     None,
                     vec![(span.start, span.len.get())],

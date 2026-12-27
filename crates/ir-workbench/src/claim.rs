@@ -285,6 +285,9 @@ pub struct IrSubject<'i> {
     aligned: bool,
     default_mxcsr: bool,
     address_guard_policy: AddressGuardPolicy,
+    /// Optional target ABI/register metadata (never grants `MachineSubject` proof authority).
+    abi: Option<&'static arch_common::Abi<'static>>,
+    arch: Option<&'static dyn Lifter>,
 }
 
 impl<'i> IrSubject<'i> {
@@ -302,6 +305,8 @@ impl<'i> IrSubject<'i> {
             aligned: false,
             default_mxcsr: false,
             address_guard_policy: AddressGuardPolicy::NotApplicable,
+            abi: None,
+            arch: None,
             body: SubjectData {
                 label,
                 prepared,
@@ -356,10 +361,16 @@ impl<'a, 'i> Subject<'a, 'i> {
         }
     }
     fn abi(self) -> Option<&'static arch_common::Abi<'static>> {
-        self.machine().map(|s| s.image.abi())
+        match self {
+            Self::Machine(s) => Some(s.image.abi()),
+            Self::Ir(s) => s.abi,
+        }
     }
     fn arch(self) -> Option<&'static dyn Lifter> {
-        self.machine().map(MachineSubject::arch)
+        match self {
+            Self::Machine(s) => Some(s.arch()),
+            Self::Ir(s) => s.arch,
+        }
     }
     fn aligned(self) -> bool {
         match self {
