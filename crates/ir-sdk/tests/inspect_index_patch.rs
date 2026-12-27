@@ -6,13 +6,13 @@
 
 use std::path::PathBuf;
 
-use ir_analysis::discover::Limits;
 use ir_image::{AdmissionPolicy, PatchEdit, PatchSet, n64::ByteOrder};
 use ir_sdk::{
-    index::{build_index, IndexBuildOptions},
-    inspect::lift_function,
+    ByteLen, CaseSensitivity, PseudoStyle, ReportFormat,
+    index::{IndexBuildOptions, build_index},
     patch::{analyze_patch_impact, analyze_patch_impact_images},
     prelude::*,
+    workspace::{ConflictPolicy, EditOp, OverlayProvenance},
 };
 
 const HOST_ELF: &[u8] = include_bytes!("../../ir-cli/tests/fixtures/link/host.elf");
@@ -101,9 +101,8 @@ fn example_07_n64_normalization_and_boot_ranges() {
 fn proof_lossless_retains_canonicality_guards_dropped_by_numeric() {
     let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
     let func = program.function_by_name("host_peek").expect("host_peek");
-    let numeric = lift_function(func, LiftDiscipline::Numeric, Limits::default()).expect("numeric");
-    let lossless =
-        lift_function(func, LiftDiscipline::ProofLossless, Limits::default()).expect("lossless");
+    let numeric = func.lift(LiftDiscipline::Numeric).expect("numeric");
+    let lossless = func.lift(LiftDiscipline::ProofLossless).expect("lossless");
     let count_traps = |lifted: &LiftedFunction| {
         lifted
             .function()
@@ -133,8 +132,7 @@ fn proof_lossless_retains_canonicality_guards_dropped_by_numeric() {
 fn specialize_rejects_static_dispatch_discipline() {
     let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
     let func = program.function_by_name("host_fill").expect("host_fill");
-    let lifted =
-        lift_function(func, LiftDiscipline::StaticDispatch, Limits::default()).expect("static lift");
+    let lifted = func.lift(LiftDiscipline::StaticDispatch).expect("static lift");
     let err = lifted
         .specialize(&[])
         .expect_err("StaticDispatch bytes must never be fed into specialize");
@@ -199,7 +197,8 @@ fn gba_build_index_rejects_unimplemented_aligned_loads_flag() {
 fn n64_fr1_is_explicitly_rejected_in_lift_and_index() {
     let n64 = Program::<N64>::from_n64_bytes(ex07::synthesize_z64()).expect("admit n64");
     let fr1 = n64.fr1_function(0xffff_ffff_8000_1000).expect("fr1 func handle");
-    let lift_err = lift_function(fr1, LiftDiscipline::Numeric, Limits::default())
+    let lift_err = fr1
+        .lift(LiftDiscipline::Numeric)
         .err()
         .expect("FR1 lift must be rejected explicitly");
     assert!(lift_err.to_string().contains("FR1"), "{lift_err}");
@@ -296,7 +295,7 @@ fn search_image_report_rejects_mismatched_workspace_session() {
             limit: None,
             result_offset: 0,
         },
-        false,
+        ReportFormat::Text,
     )
     .expect_err("mismatched WorkspaceSession must be rejected");
     let _ = std::fs::remove_dir_all(&dir);
@@ -307,11 +306,143 @@ fn search_image_report_rejects_mismatched_workspace_session() {
 fn lifted_function_exposes_readonly_getters() {
     let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
     let func = elf.function_by_name("host_fill").expect("host_fill");
-    let lifted = lift_function(func, LiftDiscipline::Numeric, Limits::default()).expect("lift");
+    let lifted = func.lift(LiftDiscipline::Numeric).expect("lift");
     assert_eq!(lifted.discipline(), LiftDiscipline::Numeric);
     assert_eq!(lifted.name(), "host_fill");
     assert_eq!(lifted.entry(), func.address());
     assert_eq!(lifted.digest(), elf.digest());
+}
+
+#[test]
+fn fluent_inspect_builders_preserve_units_and_thumb_context() {
+    let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let func = elf.function_by_name("host_fill").expect("host_fill");
+    let slice = elf.read_bytes_at(func.pc(), ByteLen::new(8)).expect("read 8 bytes");
+    assert_eq!(slice.length, 8);
+    let words = elf
+        .read_words_at(func.pc(), ByteLen::new(8), WordFormat::U32)
+        .expect("read u32 words");
+    assert_eq!(words.words.len(), 2);
+    assert!(
+        elf.read_bytes_at(func.pc(), ByteLen::new(4096)).is_err(),
+        "section-crossing read must fail"
+    );
+
+    let sensitive = elf
+        .search_text("LIBFILL.SO")
+        .encoding(EncodingChoice::Utf8)
+        .case(CaseSensitivity::Sensitive)
+        .scope(ScopeChoice::Readonly)
+        .run()
+        .expect("sensitive search");
+    assert_eq!(sensitive.total_matches, 0);
+    let insensitive = elf
+        .search_text("LIBFILL.SO")
+        .encoding(EncodingChoice::Utf8)
+        .case(CaseSensitivity::AsciiInsensitive)
+        .scope(ScopeChoice::Readonly)
+        .limit(1)
+        .run()
+        .expect("insensitive search");
+    assert_eq!(insensitive.literals.len(), 1);
+    assert!(insensitive.total_matches >= 1);
+
+    let lifted = func.lift(LiftDiscipline::Numeric).expect("lift");
+    let best_effort = lifted
+        .pseudo_listing(PseudoStyle::BestEffort)
+        .expect("best effort pseudo");
+    let strict = lifted
+        .pseudo_listing(PseudoStyle::Strict)
+        .expect("strict pseudo");
+    assert!(!best_effort.strict);
+    assert!(strict.strict);
+
+    // Thumb context preservation on disasm() and workspace function_annotation().
+    let mut rom = vec![0_u8; 0x120];
+    rom[0x100..0x104].copy_from_slice(&[0x01, 0x30, 0x70, 0x47]); // adds r0, #1; bx lr
+    let gba = Program::<Gba>::from_gba_bytes(rom, None, AdmissionPolicy::AllowRawCartridge)
+        .expect("admit gba");
+    let other_gba = Program::<Gba>::from_gba_bytes(vec![0_u8; 0x120], None, AdmissionPolicy::AllowRawCartridge)
+        .expect("admit other gba");
+    let thumb = gba.thumb_function(0x0800_0100).expect("thumb func");
+    let other_thumb = other_gba.thumb_function(0x0800_0100).expect("other thumb func");
+    let dis = thumb.disasm().before(0).after(1).max_bytes(16).run().expect("thumb disasm");
+    assert_eq!(dis.context, 1);
+    assert!(!dis.instructions.is_empty());
+
+    let dir = temp_dir("ws-thumb-ann");
+    let ov_path = dir.join("overlay.json");
+    let opts = WorkspaceOptions::writable_overlay(&ov_path);
+    gba.with_workspace(opts, |ws| {
+        let rev0 = ws.annotation_revision()?;
+        assert_eq!(rev0.get(), 0);
+        // Wrong program instance rejected.
+        let wrong = ws.function_annotation(other_thumb, "wrong", None, OverlayProvenance::Analyst);
+        assert!(wrong.is_err(), "foreign Program handle must be rejected");
+        let op = ws.function_annotation(
+            thumb,
+            "thumb_inc",
+            Some("adds 1".to_owned()),
+            OverlayProvenance::Analyst,
+        )?;
+        let EditOp::SetFunction { key, .. } = &op else {
+            panic!("expected SetFunction, got {op:?}");
+        };
+        assert_eq!(key, "0x8000100/ctx1");
+        let ops = [op];
+        let preview = ws.preview_annotations(Some(rev0), ConflictPolicy::Fail, &ops)?;
+        assert!(preview.any_change());
+        let committed = ws.annotate(Some(rev0), ConflictPolicy::Fail, &ops)?;
+        assert_eq!(committed.revision.get(), 1);
+        assert_eq!(ws.annotation_revision()?.get(), 1);
+        // Stale preview & commit both rejected.
+        assert!(ws.preview_annotations(Some(rev0), ConflictPolicy::Fail, &ops).is_err());
+        assert!(ws.annotate(Some(rev0), ConflictPolicy::Fail, &ops).is_err());
+        // No-op commit leaves revision unchanged.
+        let noop = ws.annotate(Some(committed.revision), ConflictPolicy::Replace, &ops)?;
+        assert!(!noop.changed);
+        assert_eq!(noop.revision, committed.revision);
+        Ok(())
+    })
+    .expect("thumb workspace annotation");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "lean")]
+#[test]
+fn lean_assemble_module_uses_typed_format_and_origin() {
+    use ir_sdk::options::{LeanModuleFormat, LeanModuleOrigin, MxcsrPolicy};
+
+    let opts = LeanExportOptions {
+        view: LeanView::Clean,
+        mem2reg: true,
+        mxcsr: MxcsrPolicy::DefaultControlsAtOpSites,
+        format: LeanModuleFormat::DefinitionsOnly,
+        ..LeanExportOptions::default()
+    };
+    let (defs_only, premises) = ir_sdk::lean::assemble_module(
+        "def demoFn : Function := {}",
+        None,
+        &opts,
+        LeanModuleOrigin::Patched,
+    );
+    assert!(defs_only.contains("patched=true"));
+    assert!(defs_only.contains("assume_default_mxcsr=true"));
+    assert!(!defs_only.contains("def runFunction"));
+    assert!(premises.iter().any(|p| p == "patched=true"));
+
+    let with_sem = LeanExportOptions {
+        format: LeanModuleFormat::WithSemantics,
+        ..opts
+    };
+    let (full, _) = ir_sdk::lean::assemble_module(
+        "def demoFn : Function := {}",
+        None,
+        &with_sem,
+        LeanModuleOrigin::Base,
+    );
+    assert!(!full.contains("patched=true"));
+    assert!(full.contains("def runFunction"));
 }
 
 #[test]

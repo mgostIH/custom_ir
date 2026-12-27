@@ -267,17 +267,17 @@ impl Image {
     }
 
     pub(crate) fn read(&self, address: GuestDataAddr, length: usize) -> Result<ImagePreview, String> {
-        ir_sdk::inspect::read_bytes(&self.admitted, address, length).map_err(|e| e.to_string())
+        ir_sdk::inspect::read_bytes(&self.admitted, address, ir_sdk::ByteLen::new(length)).map_err(|e| e.to_string())
     }
 
     pub(crate) fn read_words(&self, address: GuestDataAddr, length: usize, format: WordFormat) -> Result<WordsPreview, String> {
-        ir_sdk::inspect::read_words(&self.admitted, address, length, format).map_err(|e| e.to_string())
+        ir_sdk::inspect::read_words(&self.admitted, address, ir_sdk::ByteLen::new(length), format).map_err(|e| e.to_string())
     }
 
     /// Exact-address preview for archive queries: never re-resolves a raw
     /// coordinate to a different guest address.
     pub(crate) fn exact_preview(&self, at: u64, length: usize) -> Option<ImagePreview> {
-        ir_sdk::inspect::exact_preview(&self.admitted, at, length)
+        ir_sdk::inspect::exact_preview(&self.admitted, at, ir_sdk::ByteLen::new(length))
     }
 }
 
@@ -286,7 +286,7 @@ pub(crate) fn validate_selector(target: &str) -> Result<(), String> {
 }
 
 pub(crate) fn check_length(length: usize) -> Result<(), String> {
-    ir_sdk::inspect::check_byte_length(length).map_err(|e| e.to_string())
+    ir_sdk::inspect::check_byte_length(ir_sdk::ByteLen::new(length)).map_err(|e| e.to_string())
 }
 
 pub(crate) fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
@@ -324,11 +324,12 @@ pub(crate) fn run(args: impl IntoIterator<Item = String>, out: &mut impl Write) 
     };
     let addr = image.data_address(address)?;
     let as_json = json.unwrap_or(false);
+    let report_format = if as_json { ir_sdk::ReportFormat::Json } else { ir_sdk::ReportFormat::Text };
     let mut buf = Vec::new();
     if let Some(format) = words {
-        write_words_preview(&mut buf, &image.read_words(addr, length, format)?, as_json).map_err(|e| e.to_string())?;
+        write_words_preview(&mut buf, &image.read_words(addr, length, format)?, report_format).map_err(|e| e.to_string())?;
     } else {
-        write_preview(&mut buf, &image.read(addr, length)?, as_json).map_err(|e| e.to_string())?;
+        write_preview(&mut buf, &image.read(addr, length)?, report_format).map_err(|e| e.to_string())?;
     }
     if let Some(meta) = patch_meta.as_ref().filter(|m| m.is_patched()) {
         if as_json {
@@ -366,7 +367,7 @@ mod words_tests {
         assert_eq!(w32.trailing_hex, "aabbcc");
 
         let mut text = Vec::new();
-        write_words_preview(&mut text, &w32, false).expect("text");
+        write_words_preview(&mut text, &w32, ir_sdk::ReportFormat::Text).expect("text");
         let text = String::from_utf8(text).expect("utf8");
         assert!(text.contains("0x8000010  u32.le  0x12345678"), "{text}");
         assert!(text.contains("trailing partial word: 3 byte(s) [raw: aabbcc]"), "{text}");
@@ -374,7 +375,7 @@ mod words_tests {
         // Existing no-option JSON stays exact ImagePreview keys only.
         let raw = gba.read(addr, 8).expect("raw read");
         let mut raw_json = Vec::new();
-        write_preview(&mut raw_json, &raw, true).expect("raw json");
+        write_preview(&mut raw_json, &raw, ir_sdk::ReportFormat::Json).expect("raw json");
         let val: serde_json::Value = serde_json::from_slice(&raw_json).expect("parse");
         assert!(val.get("words").is_none() && val.get("word_format").is_none());
 
@@ -390,7 +391,7 @@ mod words_tests {
         assert_eq!(w64.words[0].hex, "0x0123456789abcdef");
         assert_eq!(w64.trailing_bytes, 0);
         let mut wjson = Vec::new();
-        write_words_preview(&mut wjson, &w64, true).expect("wjson");
+        write_words_preview(&mut wjson, &w64, ir_sdk::ReportFormat::Json).expect("wjson");
         let wval: serde_json::Value = serde_json::from_slice(&wjson).expect("parse wjson");
         assert_eq!(wval["word_format"], "u64.be");
         assert_eq!(wval["qualification"], "numeric values decoded in target endianness; not proved pointers");

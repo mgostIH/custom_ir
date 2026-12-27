@@ -22,6 +22,7 @@ use serde::Deserialize;
 
 use crate::{
     error::{Result, SdkError},
+    options::{LeanModuleFormat, LeanModuleOrigin, MxcsrPolicy},
     program::CodeState,
     target::Target,
     view::{FuncRef, LiftDiscipline},
@@ -47,10 +48,10 @@ pub struct LeanExportOptions {
     pub view: LeanView,
     /// Promote eligible stack locals under `AbiPrivateLocals` (forces [`LeanView::Clean`]).
     pub mem2reg: bool,
-    /// Assume default MXCSR controls (`MXCSR & !0x603f == 0x1f80`) on x86-64 targets.
-    pub assume_default_mxcsr: bool,
-    /// Append `ir_lean::SEMANTICS` (`CustomIR.runFunction` and `runSegment`).
-    pub with_semantics: bool,
+    /// MXCSR control policy on x86-64 targets (`Checked` by default).
+    pub mxcsr: MxcsrPolicy,
+    /// Whether to append `ir_lean::SEMANTICS` (`CustomIR.runFunction` and `runSegment`).
+    pub format: LeanModuleFormat,
     /// Explicit lifting discipline (must be [`LiftDiscipline::LeanCanonical`]).
     pub discipline: LiftDiscipline,
 }
@@ -61,8 +62,8 @@ impl Default for LeanExportOptions {
             name: "exportedFunction".to_owned(),
             view: LeanView::Canonical,
             mem2reg: false,
-            assume_default_mxcsr: false,
-            with_semantics: false,
+            mxcsr: MxcsrPolicy::Checked,
+            format: LeanModuleFormat::DefinitionsOnly,
             discipline: LiftDiscipline::LeanCanonical,
         }
     }
@@ -73,7 +74,7 @@ impl Default for LeanExportOptions {
 pub struct LeanExport {
     source: String,
     names: Vec<String>,
-    with_semantics: bool,
+    format: LeanModuleFormat,
     premises: Vec<String>,
 }
 
@@ -87,8 +88,11 @@ impl LeanExport {
     /// Exported Lean definition names inside `namespace CustomIR`.
     pub fn names(&self) -> &[String] { &self.names }
 
+    /// Whether `ir_lean::SEMANTICS` was appended.
+    pub fn format(&self) -> LeanModuleFormat { self.format }
+
     /// Whether `CustomIR.runFunction` and `CustomIR.runSegment` were appended.
-    pub fn with_semantics(&self) -> bool { self.with_semantics }
+    pub fn with_semantics(&self) -> bool { self.format == LeanModuleFormat::WithSemantics }
 
     /// Human-readable premise tags recorded in the module header comment.
     pub fn premises(&self) -> &[String] { &self.premises }
@@ -159,7 +163,7 @@ fn validate_opts<T: Target>(opts: &LeanExportOptions) -> Result<()> {
             "export_lean requires LiftDiscipline::LeanCanonical",
         ));
     }
-    if opts.assume_default_mxcsr
+    if opts.mxcsr == MxcsrPolicy::DefaultControlsAtOpSites
         && !matches!(T::MACHINE, MachineTarget::X86_SYSV | MachineTarget::X86_WIN64)
     {
         return Err(SdkError::invalid_argument(
@@ -178,18 +182,17 @@ pub fn format_prepared_definition(
     abi: &Abi<'_>,
     target: MachineTarget,
     ident: &str,
-    view: LeanView,
-    mem2reg: bool,
+    opts: &LeanExportOptions,
 ) -> Result<String> {
-    let effective_view = if mem2reg { LeanView::Clean } else { view };
+    let effective_view = if opts.mem2reg { LeanView::Clean } else { opts.view };
     let ir_view = match effective_view {
         LeanView::Canonical => IrView::Canonical,
         LeanView::Clean => IrView::Clean {
             packs: rule_packs(target),
-            private_stack: mem2reg,
+            private_stack: opts.mem2reg,
         },
     };
-    let frame = if mem2reg {
+    let frame = if opts.mem2reg {
         FrameContract::AbiPrivateLocals
     } else {
         FrameContract::StrictFlatMemory
@@ -210,24 +213,21 @@ pub fn format_prepared_definition(
 pub fn assemble_module(
     left_def: &str,
     right_def: Option<&str>,
-    view: LeanView,
-    mem2reg: bool,
-    assume_default_mxcsr: bool,
-    patched: bool,
-    with_semantics: bool,
+    opts: &LeanExportOptions,
+    origin: LeanModuleOrigin,
 ) -> (String, Vec<String>) {
-    let effective_view = if mem2reg { LeanView::Clean } else { view };
+    let effective_view = if opts.mem2reg { LeanView::Clean } else { opts.view };
     let mut notes = Vec::new();
     if effective_view == LeanView::Clean {
         notes.push("view=clean".to_owned());
     }
-    if mem2reg {
+    if opts.mem2reg {
         notes.push("mem2reg=true (AbiPrivateLocals)".to_owned());
     }
-    if assume_default_mxcsr {
+    if opts.mxcsr == MxcsrPolicy::DefaultControlsAtOpSites {
         notes.push("assume_default_mxcsr=true".to_owned());
     }
-    if patched {
+    if origin == LeanModuleOrigin::Patched {
         notes.push("patched=true".to_owned());
     }
     let extra = right_def.map_or(0, |d| d.len() + 1);
@@ -244,7 +244,7 @@ pub fn assemble_module(
         source.push_str(def);
     }
     source.push_str("\nend CustomIR\n");
-    if with_semantics {
+    if opts.format == LeanModuleFormat::WithSemantics {
         source.push('\n');
         source.push_str(SEMANTICS);
     }
@@ -259,7 +259,7 @@ fn lift_func_def<T: Target, K: CodeState>(
     let image = func.code().image();
     let memory = MachineMemory::new(image, None).map_err(SdkError::workspace)?;
     let mut req = MachinePreparation::new(&memory, func.address());
-    req.mxcsr = opts.assume_default_mxcsr;
+    req.mxcsr = opts.mxcsr == MxcsrPolicy::DefaultControlsAtOpSites;
     req.include_exceptions = true;
     req.observe = CommitPoint::Exit;
     let subject = prepare_machine(image, req)?;
@@ -268,8 +268,7 @@ fn lift_func_def<T: Target, K: CodeState>(
         image.abi(),
         T::MACHINE,
         ident,
-        opts.view,
-        opts.mem2reg,
+        opts,
     )
 }
 
@@ -283,20 +282,16 @@ pub fn export_lean<T: Target, K: CodeState>(
 ) -> Result<LeanExport> {
     validate_opts::<T>(&opts)?;
     let left_def = lift_func_def(func, &opts.name, &opts)?;
-    let patched = func.code().image().is_patched();
-    let (source, premises) = assemble_module(
-        &left_def,
-        None,
-        opts.view,
-        opts.mem2reg,
-        opts.assume_default_mxcsr,
-        patched,
-        opts.with_semantics,
-    );
+    let origin = if func.code().image().is_patched() {
+        LeanModuleOrigin::Patched
+    } else {
+        LeanModuleOrigin::Base
+    };
+    let (source, premises) = assemble_module(&left_def, None, &opts, origin);
     Ok(LeanExport {
         source,
         names: vec![opts.name],
-        with_semantics: opts.with_semantics,
+        format: opts.format,
         premises,
     })
 }
@@ -310,7 +305,7 @@ pub fn export_lean_pair<T: Target, K: CodeState, U: Target, R: CodeState>(
     opts: LeanExportOptions,
 ) -> Result<LeanExport> {
     validate_opts::<T>(&opts)?;
-    if opts.assume_default_mxcsr
+    if opts.mxcsr == MxcsrPolicy::DefaultControlsAtOpSites
         && !matches!(U::MACHINE, MachineTarget::X86_SYSV | MachineTarget::X86_WIN64)
     {
         return Err(SdkError::invalid_argument(
@@ -324,20 +319,16 @@ pub fn export_lean_pair<T: Target, K: CodeState, U: Target, R: CodeState>(
     }
     let left_def = lift_func_def(left, left_name, &opts)?;
     let right_def = lift_func_def(right, right_name, &opts)?;
-    let patched = left.code().image().is_patched() || right.code().image().is_patched();
-    let (source, premises) = assemble_module(
-        &left_def,
-        Some(&right_def),
-        opts.view,
-        opts.mem2reg,
-        opts.assume_default_mxcsr,
-        patched,
-        opts.with_semantics,
-    );
+    let origin = if left.code().image().is_patched() || right.code().image().is_patched() {
+        LeanModuleOrigin::Patched
+    } else {
+        LeanModuleOrigin::Base
+    };
+    let (source, premises) = assemble_module(&left_def, Some(&right_def), &opts, origin);
     Ok(LeanExport {
         source,
         names: vec![left_name.to_owned(), right_name.to_owned()],
-        with_semantics: opts.with_semantics,
+        format: opts.format,
         premises,
     })
 }

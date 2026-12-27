@@ -306,6 +306,11 @@ fn startup_image_is_bound_and_read_image_unifies_bytes_and_search() {
     assert_eq!(response["immutable"], true);
     let searched: Value = serde_json::from_str(output(&client.tool("read_image", json!({"text": "Bound", "format": "json"}), false))).expect("search JSON");
     assert_eq!(searched["literals"][0]["match_address"], 0x0800_0100, "{searched}");
+    // Explicit ignore_case: false is accepted on bytes and pointer searches; only true is rejected.
+    let bytes_false: Value = serde_json::from_str(output(&client.tool("read_image", json!({"mode": "search", "bytes": "426f", "ignore_case": false, "format": "json"}), false))).expect("bytes search JSON");
+    assert_eq!(bytes_false["total_matches"], 1, "{bytes_false}");
+    let ptr_false: Value = serde_json::from_str(output(&client.tool("read_image", json!({"mode": "search", "pointer": "0x08000100", "ignore_case": false, "format": "json"}), false))).expect("pointer search JSON");
+    assert_eq!(ptr_false["total_matches"], 0, "{ptr_false}");
     for bad in [
         json!({"address":0x0800_0100, "length":6, "text":"Bound"}),
         json!({"mode":"bytes", "text":"Bound"}),

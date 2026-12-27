@@ -4,7 +4,7 @@
 //!
 //! Raw image reads, literal hits, and pointer candidates are presentation and
 //! discovery aids only; they never promote unproved dispatch edges or alter
-//! proof authority. Lifting helpers explicitly preserve [`LiftDiscipline`].
+//! proof authority. Lifting helpers explicitly preserve [`crate::view::LiftDiscipline`].
 
 mod bytes;
 mod disasm;
@@ -15,13 +15,13 @@ pub use bytes::{
     ByteSlice, DEFAULT_BYTE_LENGTH, DecodedWord, MAX_BYTE_LENGTH, SELECTOR_BYTES, WordFormat,
     WordsPreview, admitted_decode, admitted_elf_decode, check_byte_length, elf_start, elf_symbol,
     elf_symbols, exact_preview, parse_address, pe_symbol, pe_symbols, preview_at, printable,
-    read_bytes, read_bytes_at, read_words, read_words_at, report_mappings, symbol_matches,
-    validate_selector, write_preview, write_words_preview,
+    read_bytes, read_words, report_mappings, symbol_matches, validate_selector, write_preview,
+    write_words_preview,
 };
 pub(crate) use bytes::pe_entry;
 pub use disasm::{
-    DEFAULT_AFTER, DEFAULT_BEFORE, DEFAULT_MAX_BYTES, DisasmInst, DisasmListing, DisasmRequest,
-    MAX_AFTER, MAX_BEFORE, MAX_BYTES_CAP, disassemble, disassemble_func, resolve_disasm_symbol,
+    DEFAULT_AFTER, DEFAULT_BEFORE, DEFAULT_MAX_BYTES, DisasmBuilder, DisasmInst, DisasmListing,
+    DisasmRequest, MAX_AFTER, MAX_BEFORE, MAX_BYTES_CAP, disassemble, resolve_disasm_symbol,
     write_disasm_report,
 };
 pub use lift::{
@@ -31,6 +31,6 @@ pub use lift::{
 pub use search::{
     DEFAULT_SEARCH_LIMIT, EncodingChoice, LiteralHit, MAX_LITERAL_BYTES, MAX_SCAN_MATCHES,
     MAX_STRIDED_POINT_CHECKS, MAX_WITNESSES_PER_HIT, PointerMatch, ScopeChoice, SearchMode,
-    SearchReport, SearchRequest, pointer_matches_for_xref, search_bound, search_bytes,
-    search_image_report, search_text, with_image_word_probe, write_search_report,
+    SearchReport, SearchRequest, TextSearch, pointer_matches_for_xref, search_bound, search_bytes,
+    search_image_report, with_image_word_probe, write_search_report,
 };

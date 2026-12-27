@@ -133,8 +133,13 @@ pub(crate) fn rebind_overlay(
     patch_meta: &PatchMeta,
     func_bounds: Option<(u64, u64)>,
 ) -> Result<ReboundOverlay, String> {
-    ir_sdk::patch::rebind_overlay(overlay, base, &patch_meta.patches, func_bounds)
-        .map_err(|e| e.to_string())
+    ir_sdk::patch::rebind_overlay(
+        overlay,
+        base,
+        &patch_meta.patches,
+        func_bounds.map(|(start, end)| start..end),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Admit an image together with its raw backing bytes (and optional source file path for export safety).

@@ -11,9 +11,9 @@
 use ir_core::ast::ContextId;
 use ir_image::n64::ByteOrder;
 use ir_sdk::{
-    index::{build_index, n64_boot_info, verify_boot_ranges, IndexBuildOptions},
-    inspect::disassemble_func,
+    index::{IndexBuildOptions, build_index, n64_boot_info, verify_boot_ranges},
     prelude::*,
+    workspace::{EditOp, OverlayProvenance},
 };
 
 const BOOT_START: usize = ir_image::n64::BOOT_START;
@@ -87,7 +87,7 @@ pub fn run_scenario() -> Result<N64Summary> {
     }
 
     // Disassemble boot entry and verify delay slot tagging.
-    let listing = disassemble_func(fr0, 0, 4, 64, false)?;
+    let listing = fr0.disasm().before(0).after(4).max_bytes(64).run()?;
     let delay_slot_marked = listing.instructions.iter().any(|i| i.delay_slot);
 
     // Build an index with one explicit immutable boot subrange.
@@ -101,9 +101,14 @@ pub fn run_scenario() -> Result<N64Summary> {
     let verified = verify_boot_ranges(&z64, &index.header)?;
     let verified_spans = verified.len();
 
-    // Workspace opened on the `.v64` program still sees the normalized `.z64` SHA-1.
-    let workspace_digest_match = v64.with_workspace(WorkspaceOptions::default(), |_ws| {
-        Ok(v64.digest() == index.header.semantic_contract.sha1)
+    // Workspace opened on the `.v64` program still sees the normalized `.z64` SHA-1
+    // and binds function annotations to the owning normalized image.
+    let workspace_digest_match = v64.with_workspace(WorkspaceOptions::default(), |ws| {
+        let v_entry = v64.fr0_function(v_info.effective_entry.pc)?;
+        let op = ws.function_annotation(v_entry, "boot_entry", None, OverlayProvenance::Analyst)?;
+        let keyed_ok = matches!(op, EditOp::SetFunction { .. });
+        let gen_ok = ws.id().get() > 0 && ws.project().is_none();
+        Ok(keyed_ok && gen_ok && v64.digest() == index.header.semantic_contract.sha1)
     })?;
 
     // Negative control 1: unmapped boot range outside payload.
@@ -162,6 +167,24 @@ pub fn run_scenario() -> Result<N64Summary> {
 
 fn main() -> Result<()> {
     let summary = run_scenario()?;
+    if summary.z64_order != ByteOrder::Z64
+        || summary.v64_order != ByteOrder::V64
+        || !summary.normalized_sha1_match
+        || summary.fr0_context != 0
+        || summary.fr1_context != 1
+        || !summary.delay_slot_marked
+        || summary.verified_spans != 1
+        || !summary.workspace_digest_match
+        || !summary.unmapped_range_rejected
+        || !summary.tampered_digest_rejected
+        || !summary.different_rom_rejected
+        || !summary.mismatched_ranges_sha1_rejected
+        || !summary.mutable_with_rodata_rejected
+    {
+        return Err(SdkError::analysis(format!(
+            "07_n64_boot_ranges predicate failed: {summary:?}"
+        )));
+    }
     println!("07_n64_boot_ranges OK: {summary:?}");
     Ok(())
 }

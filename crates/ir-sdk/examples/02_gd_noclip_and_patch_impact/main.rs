@@ -568,6 +568,19 @@ fn opt_in_real_gd() -> Result<()> {
 
 fn main() -> Result<()> {
     let summary = run_synthetic_scenario()?;
+    if !summary.empty_rejected
+        || summary.ret_patch_widened_reason != "unknown_read"
+        || summary.tail_jump_added_calls < 1
+        || summary.root_cross_widened_reason != "locally_admitted_root"
+        || summary.linked_export_name != "fixture.dll"
+        || !summary.linked_export_sha1_matches_dll
+        || summary.linked_export_bound_imports != 1
+        || summary.linked_export_widened_reason != "unbounded_discovery_projection"
+    {
+        return Err(SdkError::analysis(format!(
+            "02_gd_noclip_and_patch_impact predicate failed: {summary:?}"
+        )));
+    }
     println!("02_gd_noclip_and_patch_impact OK: {summary:?}");
     opt_in_real_gd()
 }

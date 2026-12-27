@@ -138,7 +138,12 @@ pub(crate) fn search_bound(
     json: bool,
     out: &mut (impl Write + ?Sized),
 ) -> Result<(), String> {
-    ir_sdk::inspect::search_bound(image, index, req, json, out).map_err(|e| e.to_string())
+    let format = if json {
+        ir_sdk::ReportFormat::Json
+    } else {
+        ir_sdk::ReportFormat::Text
+    };
+    ir_sdk::inspect::search_bound(image, index, req, format, out).map_err(|e| e.to_string())
 }
 
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {

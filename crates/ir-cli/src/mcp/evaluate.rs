@@ -136,10 +136,10 @@ pub(super) fn read_image(mut arguments: Value, context: &mut ToolContext<'_, '_,
             let address = image.data_address(address).map_err(invalid)?;
             if let Some(format) = r.words {
                 let preview = image.read_words(address, length, format).map_err(invalid)?;
-                Ok(image_bytes::write_words_preview(out, &preview, true).map_err(|error| error.to_string()))
+                Ok(image_bytes::write_words_preview(out, &preview, ir_sdk::ReportFormat::Json).map_err(|error| error.to_string()))
             } else {
                 let preview = image.read(address, length).map_err(invalid)?;
-                Ok(image_bytes::write_preview(out, &preview, true).map_err(|error| error.to_string()))
+                Ok(image_bytes::write_preview(out, &preview, ir_sdk::ReportFormat::Json).map_err(|error| error.to_string()))
             }
         }
         ReadMode::Search => {
@@ -152,13 +152,13 @@ pub(super) fn read_image(mut arguments: Value, context: &mut ToolContext<'_, '_,
                     ignore_case,
                 },
                 (None, Some(hex), None) => {
-                    if r.encoding.is_some() || r.ignore_case.is_some() {
+                    if r.encoding.is_some() || ignore_case {
                         return Err(invalid("encoding and ignore_case require text"));
                     }
                     crate::search_image::SearchMode::Bytes { hex }
                 }
                 (None, None, Some(addr)) => {
-                    if r.encoding.is_some() || r.ignore_case.is_some() {
+                    if r.encoding.is_some() || ignore_case {
                         return Err(invalid("encoding and ignore_case require text"));
                     }
                     if referenced {
@@ -339,9 +339,17 @@ pub(super) fn eval_function(mut arguments: Value, context: &mut ToolContext<'_, 
                 *patch_meta = Some(stored.meta.json(note.as_deref()));
                 return request.evaluate(&stored.image, None);
             }
-            match active.as_mut() {
-                Some(active) => active.with_bound_session(|session| request.evaluate(image, Some(session)))?,
-                None => request.evaluate(image, None),
+            let is_bound = active.as_ref().is_some_and(super::Active::is_bound);
+            if is_bound {
+                active
+                    .as_mut()
+                    .expect("bound active index")
+                    .with_bound_session(|session| request.evaluate(image, Some(session)))?
+            } else {
+                if active.is_some() {
+                    *index_metadata = false;
+                }
+                request.evaluate(image, None)
             }
         })
         .and_then(|result| eval::write_json(out, &result)))

@@ -1,30 +1,33 @@
 //! Scoped workspace openings for mutable caches, receipt sessions, and atomic
 //! overlay annotation transactions.
 //!
-//! Ordinary image-only operations work directly on [`Program<T>`] or
-//! [`Revision<T>`]. Base-only receipt and annotation sessions require
-//! [`Program::with_workspace`], which borrows [`BaseData`] without copying the
+//! Ordinary image-only operations work directly on [`Program`](crate::program::Program) or
+//! [`Revision`](crate::program::Revision). Base-only receipt and annotation sessions require
+//! [`Code::with_workspace`], which borrows `BaseData` without copying the
 //! source bytes and prevents sessions from escaping the opening closure.
 
 use std::{marker::PhantomData, path::PathBuf, sync::Arc};
 
-use ir_image::{AdmittedImage, ImageBytes, Placement};
+use ir_image::AdmittedImage;
 use ir_index::{
     WorkspaceSession,
-    overlay::Overlay,
+    overlay::{Overlay, Stamped, pc_key},
 };
+pub use ir_index::overlay::OverlayProvenance;
 use ir_workbench::workspace::{
     Capabilities, Capability, GenerationId, Identity, OpenOptions, Package, PinnedIndex, Sessions,
     WorkspaceGeneration, tx,
 };
+pub use ir_workbench::workspace::tx::{ConflictPolicy, EditOp, Revision as OverlayRevision};
 
 use crate::{
     error::{Result, SdkError},
     program::{Base, Code},
     target::Target,
+    view::FuncRef,
 };
 
-/// Options passed to [`Program::with_workspace`].
+/// Options passed to [`Code::with_workspace`].
 #[derive(Default)]
 pub struct WorkspaceOptions {
     pub capabilities: Capabilities,
@@ -35,7 +38,18 @@ pub struct WorkspaceOptions {
     pub mxcsr: bool,
 }
 
-/// Active generation-scoped workspace borrowed inside [`Program::with_workspace`].
+impl WorkspaceOptions {
+    /// Configure a writable presentation overlay at `path`.
+    pub fn writable_overlay(path: impl Into<PathBuf>) -> Self {
+        Self {
+            capabilities: Capabilities::default().with(Capability::WritableOverlay),
+            overlay: Some(path.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Active generation-scoped workspace borrowed inside [`Code::with_workspace`].
 ///
 /// Overlay edits committed through [`Self::annotate`] are presentation metadata
 /// only and never become accepted semantic premises.
@@ -79,6 +93,62 @@ impl<'a, T: Target> Workspace<'a, T> {
     /// Borrow the currently loaded presentation overlay, if any.
     pub fn overlay(&self) -> Option<&Overlay> {
         self.sessions.overlay.as_ref()
+    }
+
+    /// Read the current durable overlay revision consistently under the shared store lock.
+    ///
+    /// Returns [`OverlayRevision`]`(0)` when no overlay file exists yet, and refuses
+    /// pending/torn commits or identity/placement mismatches.
+    pub fn annotation_revision(&self) -> Result<OverlayRevision> {
+        let (path, expected_sha1, expected_base) = self.writable_overlay_target()?;
+        let (ov, _) = tx::read_consistent_shared(path, Some(expected_sha1), expected_base)
+            .map_err(SdkError::workspace)?;
+        if expected_base.is_none()
+            && ov.as_ref().is_some_and(|o| o.image_base.is_some())
+        {
+            return Err(SdkError::workspace(
+                "overlay image_base is set for an unmapped placement",
+            ));
+        }
+        Ok(ov.map_or(tx::Revision(0), |o| tx::Revision(o.revision)))
+    }
+
+    /// Build a presentation-only [`EditOp::SetFunction`] targeting `func` in this workspace's image.
+    ///
+    /// Verifies that `func` belongs to the exact base image bound to this workspace
+    /// and keys the edit with canonical `pc_key(func.address().into())` so ARM/Thumb
+    /// and MIPS FR0/FR1 contexts stay distinct.
+    pub fn function_annotation(
+        &self,
+        func: FuncRef<'_, T, Base>,
+        name: impl Into<String>,
+        comment: Option<String>,
+        provenance: OverlayProvenance,
+    ) -> Result<EditOp> {
+        let image = self
+            .generation
+            .image()
+            .ok_or_else(|| SdkError::workspace("function annotation requires an admitted image"))?;
+        if !std::ptr::eq(func.code().image(), *image) {
+            return Err(SdkError::invalid_argument(
+                "function handle belongs to a different Program instance than this workspace",
+            ));
+        }
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(SdkError::invalid_argument(
+                "function annotation name must be nonempty",
+            ));
+        }
+        Ok(EditOp::SetFunction {
+            key: pc_key(func.address().into()).to_string(),
+            name: Some(Stamped::new(name, provenance)),
+            comment: comment.map(|c| Stamped::new(c, provenance)),
+            return_hint: None,
+            param_names: Default::default(),
+            param_types: Default::default(),
+            locals: Vec::new(),
+        })
     }
 
     /// Preview typed presentation edits atomically without modifying disk state.
@@ -136,29 +206,14 @@ impl<'a, T: Target> Workspace<'a, T> {
             .generation
             .image()
             .ok_or_else(|| SdkError::workspace("writable overlay requires an admitted image"))?;
-        let expected_base = match image.bytes() {
-            ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
-                Identity::image(image).overlay_base()
-            }
-            ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
-                debug_assert_eq!(
-                    Identity::image(image).overlay_base(),
-                    match image.mapping().placement() {
-                        Placement::Elf { load_base, .. } | Placement::Pe { load_base, .. } => Some(load_base),
-                        Placement::Cartridge { .. } | Placement::MappedBoot { .. } => Some(0),
-                    }
-                );
-                Identity::image(image).overlay_base()
-            }
-        };
-        Ok((path, image.digest(), expected_base))
+        Ok((path, image.digest(), Identity::image(image).overlay_base()))
     }
 }
 
 impl<T: Target> Code<T, Base> {
     /// Open a generation-scoped workspace bound to this base program.
     ///
-    /// Only unmodified [`Program<T>`] (`Base`) values may open receipt-capable
+    /// Only unmodified [`Program`](crate::program::Program) (`Base`) values may open receipt-capable
     /// workspaces; patched [`Revision<T>`](crate::program::Revision) values are
     /// excluded at compile time so base receipts can never bind to patched code.
     pub fn with_workspace<R>(

@@ -210,3 +210,206 @@ fn bound_object_queries_resolve_project_aliases_like_cli() {
     }
     client.finish();
 }
+
+#[test]
+fn query_index_field_deps_matches_cli_on_archive_and_qidx() {
+    use ir_index::{Access, CallArgValue, CallEdge, CallSiteArg, EdgeKind, FieldGuard, FieldType, ParamField};
+
+    let dir = TempDir::new();
+    let (source, cache, trace) = (dir.join("deps.index"), dir.join("deps.qidx"), dir.join("trace.json"));
+    let (path, qidx, capture) = (path_text(&source), path_text(&cache), path_text(&trace));
+    let pc = |at| Pc(0, at);
+    let edge = |source, target, args| CallEdge {
+        source: pc(source),
+        target: pc(target),
+        kind: EdgeKind::Direct,
+        location: None,
+        reads: None,
+        args,
+    };
+    let global = |base| Access { base, width: 16, address_bits: 32, ..Default::default() };
+    let ptr_ty = || ir_index::PortType { scalar: ir_index::PortScalar::Pointer, ..Default::default() };
+    let port = || ir_index::PortType {
+        scalar: ir_index::PortScalar::Pointer,
+        shape: Some(ir_index::ShapeRef(0)),
+        ..Default::default()
+    };
+    let param = |write| ParamField {
+        site: (1, u32::from(write)),
+        register: 0,
+        offset: 4,
+        width: 32,
+        write,
+        arithmetic: Default::default(),
+        source: Some(pc(if write { 0x2014 } else { 0x2010 })),
+        type_hint: Some(FieldType::Ptr),
+        guarded: false,
+        guards: vec![FieldGuard { block: 0, register: 1, equal: true, width: 8, value: 7 }],
+    };
+    let digest = "a".repeat(40);
+    let index = Index {
+        header: Header {
+            semantic_contract: ir_index::SemanticContract::new(
+                &digest,
+                "gba",
+                arch_common::abi::AAPCS.name,
+                ir_index::ImagePlacement::Cartridge { load_base: 0 },
+            ),
+            ..Default::default()
+        },
+        functions: vec![
+            {
+                let mut f = PublishedSummary::fixture();
+                f.edit_identity().entry = pc(0x2000);
+                f.edit_identity().name = "SetField".into();
+                f.edit_identity().blocks = 2;
+                f.edit_identity().ops = 4;
+                f.edit_local().inputs = vec![0, 1];
+                f.edit_joined().method_slots = vec![(0x7000, 1)];
+                f.edit_local().param_fields = vec![param(false), param(true)];
+                f.edit_local().field_deps = vec![ir_index::FieldDep {
+                    read: None,
+                    write: ir_index::FieldRef::Parameter(1),
+                    effect: ir_index::Mutation::ConstWrite,
+                    amount: 7,
+                }];
+                f.edit_local().input_types = [(0, port())].into();
+                f.edit_local().shapes = vec![ir_index::Shape {
+                    fields: vec![ir_index::ShapeFieldGroup::Field(ir_index::ShapeField {
+                        offset: 4,
+                        width: 32,
+                        reads: vec![ptr_ty()],
+                        writes: vec![ptr_ty()],
+                    })],
+                    ..Default::default()
+                }];
+                f
+            },
+            {
+                let mut f = PublishedSummary::fixture();
+                f.edit_identity().entry = pc(0x3000);
+                f.edit_identity().name = "Handler".into();
+                f.edit_identity().blocks = 2;
+                f.edit_identity().ops = 2;
+                f.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                f.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                f.edit_joined().calls = vec![edge(
+                    0x3010,
+                    0x2000,
+                    vec![
+                        CallSiteArg { register: 0, value: CallArgValue::Const { v: 0xa000 } },
+                        CallSiteArg { register: 1, value: CallArgValue::Const { v: 0x107 } },
+                    ],
+                )];
+                f
+            },
+            {
+                let mut f = PublishedSummary::fixture();
+                f.edit_identity().entry = pc(0x6000);
+                f.edit_identity().name = "Array".into();
+                f.edit_identity().blocks = 1;
+                f.edit_identity().ops = 4;
+                f.edit_joined().direct_globals = ir_index::GlobalFootprint::unknown();
+                f.edit_joined().transitive_globals = ir_index::GlobalFootprint::unknown();
+                f.edit_local().accesses = [(0, None), (40, None), (8, Some((1, 4))), (128, None)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (offset, bounds))| Access {
+                        offset,
+                        stride: if i == 2 { 8 } else { 88 },
+                        bounds,
+                        write: true,
+                        field_offset: (i == 3).then_some(40),
+                        site: Some((0, i as u32)),
+                        ..global(0xb000)
+                    })
+                    .collect();
+                f.edit_local().field_deps = (0..4)
+                    .map(|i| ir_index::FieldDep {
+                        read: None,
+                        write: ir_index::FieldRef::Global(i),
+                        effect: ir_index::Mutation::Zero,
+                        amount: 0,
+                    })
+                    .collect();
+                f
+            },
+        ],
+        ..Default::default()
+    };
+    index.write(File::create(&source).expect("archive")).expect("write fixture");
+    cli_output(&["query", path, "--write-query-cache", qidx]);
+    fs::write(
+        &trace,
+        json!({
+            "trace_version": 2,
+            "image_sha1": digest,
+            "module_base": 4096,
+            "records": [{
+                "kind": "vptr_sample",
+                "site_rva": "0x3010",
+                "receiver_addr": "0x3000",
+                "vptr_rva": "0x3000",
+            }],
+        })
+        .to_string(),
+    )
+    .expect("trace");
+
+    for cached in [false, true] {
+        let mut args = vec!["--index", path, "--trace", capture];
+        if cached {
+            args.extend(["--cache", qidx]);
+        }
+        let mut client = Client::start(&args);
+        for format in ["json", "text"] {
+            let compare = |client: &mut Client, mut req: Value, flags: &[&str]| {
+                req["option"] = json!("field_deps");
+                req["format"] = json!(format);
+                let cli = cli_output(&[&["query", path, "--trace", capture, "--format", format][..], flags].concat());
+                assert_tool_bytes(&client.tool("query_index", req, false), &cli);
+                if format == "json" {
+                    serde_json::from_str::<Value>(&cli).expect("field_deps JSON")
+                } else {
+                    Value::Null
+                }
+            };
+            let deps = compare(
+                &mut client,
+                json!({"selector": "0x7000", "offset": "+0x4", "hops": 2, "direction": "backward", "effect": "any"}),
+                &["--field-deps", "0x7000", "--offset", "+0x4", "--hops", "2", "--direction", "backward", "--effect", "any"],
+            );
+            let bound = compare(
+                &mut client,
+                json!({"selector": "0xa000", "offset": "+0x4"}),
+                &["--field-deps", "0xa000", "--offset", "+0x4"],
+            );
+            let array = compare(
+                &mut client,
+                json!({"selector": "0xb000", "offset": "+0x28"}),
+                &["--field-deps", "0xb000", "--offset", "+0x28"],
+            );
+            let zero = compare(
+                &mut client,
+                json!({"selector": "0xb000", "offset": "+0x28", "hops": 0}),
+                &["--field-deps", "0xb000", "--offset", "+0x28", "--hops", "0"],
+            );
+            if format == "json" {
+                assert_eq!(deps["hops"][0]["effect"], "ConstWrite");
+                assert_eq!(bound["hops"][0]["provenance"], "via-dispatcher");
+                assert_eq!(bound["hops"][0]["call"], json!([pc(0x3000), pc(0x3010)]));
+                assert_eq!(array["hops"][0]["match_kind"], "bounded_start");
+                assert_eq!(array["hops"][1]["match_kind"], "structural");
+                assert_eq!(array["hops"][2]["match_kind"], "structural");
+                assert_eq!(array["hops"][2]["write"]["offset"], 128);
+                assert_eq!(array["hops"].as_array().expect("starts").len(), 3);
+                assert_eq!(array["possible_unbounded"][0]["match_kind"], "possible_unbounded");
+                assert_eq!(array["possible_unbounded"][0]["write"]["offset"], 0);
+                assert_eq!(zero["hops"], json!([]));
+                assert_eq!(zero["possible_unbounded"], json!([]));
+                assert_eq!(zero["depth_truncated"], true);
+            }
+        }
+        client.finish();
+    }
+}

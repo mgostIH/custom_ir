@@ -166,7 +166,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let overlay_source = sessions.overlay_output.clone()
             .or_else(|| overlay_path.as_deref().map(std::path::PathBuf::from))
             .or_else(|| project_overlay_path.clone());
-        let (overlay_val, hypotheses, startup_sha1, startup_base) = match overlay_source.as_deref() {
+        let (overlay_val, startup_sha1, startup_base) = match overlay_source.as_deref() {
             Some(path) if writable_overlay => {
                 let idx_hdr = active.as_ref().map(Active::header);
                 let want_sha1 = image
@@ -175,22 +175,20 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 let want_base = image
                     .map(|i| i.load_base())
                     .or_else(|| idx_hdr.and_then(|h| Identity::index(h).overlay_base()));
-                let (ov, hyps) = ir_workbench::workspace::tx::read_consistent(path, want_sha1, want_base)?;
+                let (ov, _hyps) = ir_workbench::workspace::tx::read_consistent(path, want_sha1, want_base)?;
                 if image.is_none() && want_base.is_none() && ov.as_ref().is_some_and(|o| o.image_base.is_some()) {
                     return Err("overlay image_base is set for an unmapped index placement".into());
                 }
-                (ov.or(sessions.overlay), hyps, want_sha1.map(str::to_owned), want_base)
+                (ov.or(sessions.overlay), want_sha1.map(str::to_owned), want_base)
             }
             Some(_) | None => (
                 sessions.overlay,
-                Vec::new(),
                 image.map(|i| i.digest().to_owned()),
                 image.map(|i| i.load_base()),
             ),
         };
         let mut overlay = overlay::State {
             value: overlay_val,
-            hypotheses,
             output: sessions.overlay_output,
             startup_sha1,
             startup_base,

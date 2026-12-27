@@ -95,6 +95,16 @@ fn inspect_views_windowing_and_slice_match_cli_bytes() {
     ] {
         assert_eq!(mcp.request("tools/call", json!({"name":"slice","arguments":bad}))["error"]["code"], -32602, "{bad}");
     }
+    // `slice.target` UTF-8 byte boundary: 1024 bytes passes selector validation; 1025 fails with -32602.
+    let ok_1024 = "é".repeat(512);
+    assert_eq!(ok_1024.len(), 1024);
+    let ok_reply = mcp.tool("slice", json!({"target": ok_1024, "direction": "backward", "seed": "return"}), true);
+    assert!(!output(&ok_reply).contains("up to 1024 bytes"), "{ok_reply}");
+    let too_long_1025 = format!("{ok_1024}a");
+    assert_eq!(too_long_1025.len(), 1025);
+    let bad_1025 = mcp.request("tools/call", json!({"name": "slice", "arguments": {"target": too_long_1025, "direction": "backward", "seed": "return"}}));
+    assert_eq!(bad_1025["error"]["code"], -32602, "{bad_1025}");
+    assert!(bad_1025["error"]["message"].as_str().is_some_and(|s| s.contains("1024 bytes")), "{bad_1025}");
     mcp.finish();
 
     let mut capped = Client::start(&["--elf", image, "--max-output-bytes", "32"]);

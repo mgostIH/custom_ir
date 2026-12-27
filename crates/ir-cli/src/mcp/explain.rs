@@ -32,7 +32,7 @@ struct Why {
 }
 
 pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { active, bound, trace, out, .. } = context;
+    let ToolContext { active, bound, trace, out, index_metadata, .. } = context;
     let Why { target, kind, site, value, format, ram, private_stack, synthesize, verify,
         assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr } = parse(arguments)?;
     if let Some(target) = &target {
@@ -59,14 +59,20 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
                 why::write(out, report, format, Some(session))
             })?)
     } else {
+        let index_dependent = matches!(request.kind, why::Kind::IndirectSite);
         bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
-            .and_then(|bound| match active.as_mut() {
-                Some(active) => active.with_bound_session(|session| {
-                    let report = why::bound(bound, Some(session), target.as_deref().map(Into::into), request, settings,
-                        trace.map(|t| t.trace))?;
-                    why::write(out, report, format, Some(session))
-                })?,
-                None => {
+            .and_then(|bound| {
+                let is_bound = active.as_ref().is_some_and(super::Active::is_bound);
+                if is_bound || (index_dependent && active.is_some()) {
+                    active.as_mut().expect("active index").with_bound_session(|session| {
+                        let report = why::bound(bound, Some(session), target.as_deref().map(Into::into), request, settings,
+                            trace.map(|t| t.trace))?;
+                        why::write(out, report, format, Some(session))
+                    })?
+                } else {
+                    if active.is_some() {
+                        *index_metadata = false;
+                    }
                     let report = why::bound(bound, None, target.as_deref().map(Into::into), request, settings,
                         trace.map(|t| t.trace))?;
                     why::write(out, report, format, None)

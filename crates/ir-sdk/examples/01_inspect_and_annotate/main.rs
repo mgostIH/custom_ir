@@ -10,16 +10,12 @@
 
 use std::path::Path;
 
-use ir_analysis::discover::Limits;
-use ir_index::overlay::{OverlayProvenance, Stamped};
 use ir_sdk::{
-    index::{build_index, callees_of, find_symbols, list_functions, IndexBuildOptions},
-    inspect::{
-        disassemble_func, lift_function, read_bytes_at, search_text, EncodingChoice, ScopeChoice,
-    },
+    ByteLen, CaseSensitivity, PseudoStyle,
+    index::{IndexBuildOptions, build_index, callees_of, find_symbols, list_functions},
     prelude::*,
+    workspace::{ConflictPolicy, OverlayProvenance},
 };
-use ir_workbench::workspace::{Capabilities, Capability, tx};
 
 /// Synthetic x86-64 SysV ELF64 fixture committed inside the repository.
 const HOST_ELF: &[u8] = include_bytes!("../../../ir-cli/tests/fixtures/link/host.elf");
@@ -46,21 +42,26 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
     let host_fill = program.function_by_name("host_fill")?;
 
     // 1. Read bytes, search a string literal, and disassemble around `host_fill`.
-    let bytes = read_bytes_at(&program, host_fill.pc(), 16)?;
-    let search = search_text(
-        &program,
-        "libfill.so",
-        EncodingChoice::Utf8,
-        false,
-        ScopeChoice::Readonly,
-    )?;
-    let disasm = disassemble_func(host_fill, 0, 8, 256, true)?;
+    let bytes = program.read_bytes_at(host_fill.pc(), ByteLen::new(16))?;
+    let search = program
+        .search_text("libfill.so")
+        .encoding(EncodingChoice::Utf8)
+        .case(CaseSensitivity::Sensitive)
+        .scope(ScopeChoice::Readonly)
+        .run()?;
+    let disasm = host_fill
+        .disasm()
+        .before(0)
+        .after(8)
+        .max_bytes(256)
+        .include_l0()
+        .run()?;
 
     // 2. Lift under an explicit discipline and inspect IR, CFG, and pseudo-C.
-    let lifted = lift_function(host_fill, LiftDiscipline::Numeric, Limits::default())?;
+    let lifted = host_fill.lift(LiftDiscipline::Numeric)?;
     let ir = lifted.ir_listing()?;
     let cfg = lifted.cfg_summary()?;
-    let pseudo = lifted.pseudo_listing(false)?;
+    let pseudo = lifted.pseudo_listing(PseudoStyle::BestEffort)?;
 
     // 3. Build an ordinary whole-program index and run typed lookups.
     let index = build_index(&program, &IndexBuildOptions::default())?;
@@ -74,38 +75,27 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
 
     // 4. Open a writable-overlay workspace and run preview + atomic commit.
     let overlay_path = work_dir.join("overlay.json");
-    let opts = WorkspaceOptions {
-        capabilities: Capabilities::default().with(Capability::WritableOverlay),
-        overlay: Some(overlay_path),
-        ..WorkspaceOptions::default()
-    };
-    let ops = [tx::EditOp::SetFunction {
-        key: format!("{:#x}", host_fill.pc()),
-        name: Some(Stamped::new(
-            "annotated_host_fill".to_owned(),
-            OverlayProvenance::Analyst,
-        )),
-        comment: Some(Stamped::new(
-            "presentation note only".to_owned(),
-            OverlayProvenance::Analyst,
-        )),
-        return_hint: None,
-        param_names: Default::default(),
-        param_types: Default::default(),
-        locals: Vec::new(),
-    }];
+    let opts = WorkspaceOptions::writable_overlay(overlay_path);
 
     let (overlay_revision, stale_rejected) = program.with_workspace(opts, |ws| {
-        let preview = ws.preview_annotations(Some(tx::Revision(0)), tx::ConflictPolicy::Fail, &ops)?;
+        let rev = ws.annotation_revision()?;
+        let op = ws.function_annotation(
+            host_fill,
+            "annotated_host_fill",
+            Some("presentation note only".to_owned()),
+            OverlayProvenance::Analyst,
+        )?;
+        let ops = [op];
+        let preview = ws.preview_annotations(Some(rev), ConflictPolicy::Fail, &ops)?;
         if !preview.any_change() {
             return Err(SdkError::workspace("expected preview to report overlay change"));
         }
-        let committed = ws.annotate(Some(tx::Revision(0)), tx::ConflictPolicy::Fail, &ops)?;
+        let committed = ws.annotate(Some(rev), ConflictPolicy::Fail, &ops)?;
         if committed.revision.get() != 1 {
             return Err(SdkError::workspace("expected overlay revision 1 after commit"));
         }
         let stale = ws
-            .annotate(Some(tx::Revision(0)), tx::ConflictPolicy::Fail, &ops)
+            .annotate(Some(rev), ConflictPolicy::Fail, &ops)
             .is_err();
         let has_annotation = ws
             .overlay()
@@ -144,6 +134,20 @@ fn main() -> Result<()> {
     let res = run_scenario(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     let summary = res?;
+    if summary.bytes_len != 16
+        || summary.text_hits < 1
+        || summary.disasm_insts < 1
+        || summary.ir_blocks < 1
+        || !summary.pseudo_nonempty
+        || summary.index_functions < 1
+        || summary.host_fill_callees < 1
+        || summary.overlay_revision != 1
+        || !summary.stale_rejected
+    {
+        return Err(SdkError::analysis(format!(
+            "01_inspect_and_annotate predicate failed: {summary:?}"
+        )));
+    }
     println!("01_inspect_and_annotate OK: {summary:?}");
     Ok(())
 }

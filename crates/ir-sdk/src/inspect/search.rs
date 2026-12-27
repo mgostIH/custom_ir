@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::bytes::printable;
 use crate::{
     error::{Result, SdkError},
+    options::{CaseSensitivity, ReportFormat},
     program::{Code, CodeState},
     target::Target,
 };
@@ -116,7 +117,7 @@ impl ScopeChoice {
     }
 }
 
-/// Query mode for [`search_image`].
+/// Query mode for [`search_image_report`].
 #[derive(Clone, Debug)]
 pub enum SearchMode {
     /// Substring text search expanded toward NUL or span boundaries.
@@ -140,7 +141,7 @@ pub enum SearchMode {
     },
 }
 
-/// Request parameters for [`search_image`] and [`search_bound`].
+/// Request parameters for [`search_image_report`] and [`search_bound`].
 #[derive(Clone, Debug)]
 pub struct SearchRequest {
     /// Pattern mode (text, raw bytes, or pointer word).
@@ -214,7 +215,7 @@ pub struct PointerMatch {
     pub slot_candidates: Vec<ir_index::SlotCandidate>,
 }
 
-/// Complete owned search report returned by [`search_image`].
+/// Complete owned search report returned by [`search_image_report`].
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchReport {
     pub query: &'static str,
@@ -949,7 +950,7 @@ pub fn search_image_report(
     image: &AdmittedImage,
     mut index: Option<&mut WorkspaceSession>,
     req: SearchRequest,
-    json_default_limit: bool,
+    format: ReportFormat,
 ) -> Result<SearchReport> {
     if req.referenced_only && matches!(req.mode, SearchMode::Pointer { .. }) {
         return Err(SdkError::invalid_argument(
@@ -971,10 +972,9 @@ pub fn search_image_report(
         Some(session) => Some(session.literal_join_index().map_err(SdkError::analysis)?),
         None => None,
     };
-    let limit = if json_default_limit {
-        Some(req.limit.unwrap_or(DEFAULT_SEARCH_LIMIT))
-    } else {
-        req.limit
+    let limit = match format {
+        ReportFormat::Json => Some(req.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
+        ReportFormat::Text => req.limit,
     };
     let mut strided_budget = MAX_STRIDED_POINT_CHECKS;
     let (
@@ -1156,10 +1156,10 @@ pub fn search_image_report(
 /// Write a [`SearchReport`] as text or single-line JSON matching CLI formatting.
 pub fn write_search_report(
     report: &SearchReport,
-    json: bool,
+    format: ReportFormat,
     mut out: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    if json {
+    if format == ReportFormat::Json {
         write_address_json(&mut out, report).map_err(|e| SdkError::analysis(e.to_string()))?;
         return writeln!(out).map_err(|e| SdkError::analysis(e.to_string()));
     }
@@ -1353,11 +1353,71 @@ pub fn search_bound(
     image: &AdmittedImage,
     index: Option<&mut WorkspaceSession>,
     req: SearchRequest,
-    json: bool,
+    format: ReportFormat,
     out: &mut (impl Write + ?Sized),
 ) -> Result<()> {
-    let report = search_image_report(image, index, req, json)?;
-    write_search_report(&report, json, out)
+    let report = search_image_report(image, index, req, format)?;
+    write_search_report(&report, format, out)
+}
+
+/// Fluent text search builder returned by [`Code::search_text`].
+///
+/// Wraps [`SearchRequest`] without duplicating configuration fields.
+pub struct TextSearch<'a, T: Target, K: CodeState> {
+    code: &'a Code<T, K>,
+    req: SearchRequest,
+}
+
+impl<'a, T: Target, K: CodeState> TextSearch<'a, T, K> {
+    pub(crate) fn new(code: &'a Code<T, K>, pattern: impl Into<String>) -> Self {
+        Self {
+            code,
+            req: SearchRequest {
+                mode: SearchMode::Text {
+                    pattern: pattern.into(),
+                    encoding: EncodingChoice::default(),
+                    ignore_case: false,
+                },
+                scope: ScopeChoice::default(),
+                referenced_only: false,
+                limit: None,
+                result_offset: 0,
+            },
+        }
+    }
+
+    /// Select the text encoding(s) to scan.
+    pub fn encoding(mut self, encoding: EncodingChoice) -> Self {
+        if let SearchMode::Text { encoding: slot, .. } = &mut self.req.mode {
+            *slot = encoding;
+        }
+        self
+    }
+
+    /// Select exact or ASCII case-insensitive matching.
+    pub fn case(mut self, sensitivity: CaseSensitivity) -> Self {
+        if let SearchMode::Text { ignore_case, .. } = &mut self.req.mode {
+            *ignore_case = sensitivity == CaseSensitivity::AsciiInsensitive;
+        }
+        self
+    }
+
+    /// Select whether to scan readonly spans or all initial mapped bytes.
+    pub fn scope(mut self, scope: ScopeChoice) -> Self {
+        self.req.scope = scope;
+        self
+    }
+
+    /// Cap the number of returned literal hits.
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.req.limit = Some(limit);
+        self
+    }
+
+    /// Execute the text search against the owning image without an index.
+    pub fn run(self) -> Result<SearchReport> {
+        search_image_report(self.code.image(), None, self.req, ReportFormat::Text)
+    }
 }
 
 /// Search raw byte sequences inside a [`Code<T, K>`] without an index.
@@ -1378,32 +1438,6 @@ pub fn search_bytes<T: Target, K: CodeState>(
             limit: None,
             result_offset: 0,
         },
-        false,
-    )
-}
-
-/// Search text literals inside a [`Code<T, K>`] without an index.
-pub fn search_text<T: Target, K: CodeState>(
-    code: &Code<T, K>,
-    pattern: &str,
-    encoding: EncodingChoice,
-    ignore_case: bool,
-    scope: ScopeChoice,
-) -> Result<SearchReport> {
-    search_image_report(
-        code.image(),
-        None,
-        SearchRequest {
-            mode: SearchMode::Text {
-                pattern: pattern.to_owned(),
-                encoding,
-                ignore_case,
-            },
-            scope,
-            referenced_only: false,
-            limit: None,
-            result_offset: 0,
-        },
-        false,
+        ReportFormat::Text,
     )
 }

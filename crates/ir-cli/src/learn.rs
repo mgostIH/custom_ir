@@ -451,7 +451,6 @@ struct Setup {
     protected_code: Vec<(u64, usize)>,
     registers: BTreeMap<RegId, u64>,
     lifted: bool,
-    max_tick_calls: Option<usize>,
 }
 
 fn overlaps_span(cell: Cell, end: u64, base: u64, data: &[u8]) -> bool {
@@ -1059,9 +1058,6 @@ impl<'a> Machine<'a> {
                     } else {
                         None
                     };
-                    if self.setup.max_tick_calls.is_some_and(|max| events.len() >= max) {
-                        return Err("inline contract tick call budget exceeded".into());
-                    }
                     events.push(format!("call {dest:#x}"));
                     match self.mode.get(&dest).ok_or("unclassified helper")? {
                         Helper::Execute => {

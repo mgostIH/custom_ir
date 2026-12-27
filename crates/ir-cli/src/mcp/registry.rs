@@ -32,7 +32,7 @@ impl StartupCapabilities {
 pub(super) enum Options { Flat, Grouped, Comparison }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Metadata { None, Compact, Full }
+pub(super) enum Metadata { None, Compact }
 
 type ToolHandler = fn(Value, &mut ToolContext<'_, '_, '_>) -> ToolResult;
 
