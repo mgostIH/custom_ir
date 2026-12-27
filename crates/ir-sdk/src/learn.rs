@@ -1055,12 +1055,14 @@ pub fn from_image(
             .table
             .as_ref()
             .ok_or("an N64 project requires a table address and count")?;
-        let p = ir_workbench::evidence::learn::from_project(
+        let project = ir_workbench::evidence::learn::from_project(
             image,
             dir,
             table,
             &contract.assume_disjoint,
         )?;
+        image::protect_boot_code(&mut setup, project.decoded);
+        let p = project.program;
         setup.targets.extend(p.bodies.keys().map(|&pc| {
             (
                 Address {

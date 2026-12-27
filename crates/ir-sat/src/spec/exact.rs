@@ -58,6 +58,7 @@ const DRAT_ROM_LIMIT: u64 = 1 << 16;
 type Registers = BTreeMap<RegId, Term>;
 type Memory = Term;
 mod eliminate;
+pub mod emitter;
 mod live;
 mod physical;
 mod producer;

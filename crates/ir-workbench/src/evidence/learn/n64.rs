@@ -9,7 +9,10 @@ use ir_core::{
     provenance::Address,
 };
 use ir_passes::ReadOnlyImage;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
@@ -21,12 +24,20 @@ fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     let range = code.get(end.checked_sub(1)?)?;
     (range.context == addr.context.0 && word_end <= range.end).then_some(range.end)
 }
+
+/// Handler and helper fetch windows are write-protected during replay, not
+/// immutable data grants. Each entry maps an instruction start to its length.
+pub struct ProjectProgram {
+    pub program: Program,
+    pub decoded: BTreeMap<u64, usize>,
+}
+
 pub fn from_project(
     image: &ir_image::AdmittedImage,
     dir: &Path,
     table: &Table,
     assumed: &BTreeSet<u64>,
-) -> Result<Program, String> {
+) -> Result<ProjectProgram, String> {
     let ir_image::ImageBytes::N64(rom) = image.bytes() else {
         return Err("a project handler table requires admitted N64 boot code".into());
     };
@@ -52,6 +63,7 @@ pub fn from_project(
         end: span.end,
     }]);
     let mut p = Program::default();
+    let mut decoded = BTreeMap::<u64, usize>::new();
     if !(1..=64).contains(&table.count) {
         return Err(format!(
             "N64 action table count {} is outside 1..=64 entries",
@@ -118,11 +130,7 @@ pub fn from_project(
             decode,
             None,
         )?;
-        let Some(f) = d
-            .bodies
-            .remove(&root)
-            .map(|body| ir_analysis::CanonicalBody::unwrap_parts(body).0)
-        else {
+        let Some(body) = d.bodies.remove(&root) else {
             if p.handlers.contains(&pc) {
                 return Err(format!(
                     "could not lift N64 action handler {pc:#x}; check the table entry and mapped code"
@@ -131,6 +139,12 @@ pub fn from_project(
             // Let machine classification report this open helper with its peers.
             continue;
         };
+        for &(at, last) in body.admitted_windows() {
+            let len = (last - at.pc + 1) as usize;
+            let size = decoded.entry(at.pc).or_default();
+            *size = (*size).max(len);
+        }
+        let f = ir_analysis::CanonicalBody::unwrap_parts(body).0;
         for b in &f.blocks {
             if let Term::Call {
                 context: Operand::Imm(c),
@@ -157,5 +171,8 @@ pub fn from_project(
         .into_iter()
         .map(|(base, data)| (base, data.to_vec()))
         .collect();
-    Ok(p)
+    Ok(ProjectProgram {
+        program: p,
+        decoded,
+    })
 }

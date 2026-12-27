@@ -188,6 +188,64 @@ fn learning_rejects_resets_and_finite_or_symbolic_stores_into_cached_boot_code()
     }
 }
 #[test]
+fn project_table_protects_handler_and_delay_slot_but_not_adjacent_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = Temp::new();
+    let base = 0xffff_ffff_8000_4200u64;
+    // sw a1, 0(a0); jr ra; nop; handler pointer; mutable data.
+    let bytes = boot_payload(&[0xac85_0000, 0x03e0_0008, 0, 0x8000_4200, 0]);
+    let sha: String = arch_common::image_sha1(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        dir.0.join("manifest.json"),
+        json!({"version":1,"sha1":sha,"isa":"mips","abi":"o32",
+            "code":[{"context":0,"start":base,"end":base+12}],
+            "contracts":["immutable-boot-ranges"],
+            "memory":[{"start":base+12,"end":base+16,"kind":"immutable"}]})
+        .to_string(),
+    )?;
+    let program = Program::<N64>::from_n64_bytes(bytes)?;
+    let run = |value| {
+        let input = serde_json::from_value(value).expect("reset contract");
+        learn::from_image(
+            program.image(),
+            input,
+            ImageOptions {
+                project: Some(&dir.0),
+                ..Default::default()
+            },
+        )
+        .map(|r| r.report())
+    };
+    let mut contract = json!({"big_endian":true,"table":{"address":"0x8000420c","count":1},
+        "initial":0,"state":{"register":"v0","width":8},
+        "registers":{"a0":base+16},"memory":[{"address":base+16,"width":32,"value":0}]});
+    assert_eq!(run(contract.clone())?["machine"]["states"], json!([0]));
+    let mut reset = contract.clone();
+    reset["memory"][0]["address"] = json!("0x8000420b");
+    reset["memory"][0]["width"] = json!(8);
+    assert!(
+        run(reset)
+            .expect_err("reset into delay slot")
+            .contains("overlaps decoded boot code")
+    );
+    for at in [base, base + 8, 0x8000_4208] {
+        contract["registers"]["a0"] = json!(at);
+        let reason = run(contract.clone()).expect_err("finite write into cached code");
+        assert!(reason.contains("write to decoded boot code"), "{reason}");
+    }
+    contract["inputs"] = json!([{"name":"byte","register":"a1","width":8,"domain":"full"}]);
+    let reason = run(contract).expect_err("symbolic write into cached code");
+    assert!(
+        reason.contains("write to immutable bytes or decoded boot code"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+#[test]
 fn learning_binds_assumed_helpers_before_following_boot_calls()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = Temp::new();

@@ -8,6 +8,7 @@ use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::A
 pub mod axioms;
 pub use axioms::{SiteAxiom, SiteAxiomPlan, validate_site_axiom_plan, validate_site_axiom_plans};
 mod exact;
+pub use exact::emitter;
 mod native;
 pub mod parametric;
 mod scope;

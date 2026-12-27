@@ -333,6 +333,9 @@ impl ExprSpec {
             Self::Const { value, width } => {
                 let w = parse_width(*width)?;
                 let v = value.get("const.value")?;
+                if w.bits() < 64 && v >= 1u64 << w.bits() {
+                    return Err(format!("const.value {v:#x} exceeds {} bits", w.bits()));
+                }
                 TheoremExpr::Const(Bits::from_u64(w, v))
             }
             Self::ApplyPure { domain, id, args } => TheoremExpr::ApplyPure {
@@ -1088,6 +1091,32 @@ pub fn load_site_axioms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constants_must_fit_the_declared_width_before_proving_an_equation() -> Result<(), String> {
+        use NumberOrHex::{Num, Text};
+        for (width, value) in [(1, Num(2)), (8, Text("0x100".into())), (32, Num(1 << 32))] {
+            let error = ExprSpec::Const { value, width }
+                .build()
+                .err()
+                .ok_or("truncated constant")?;
+            assert!(
+                error.contains("const.value") && error.contains("exceeds"),
+                "{error}"
+            );
+        }
+        for (width, max) in [(1, 1), (8, 255), (64, u64::MAX), (128, u64::MAX)] {
+            let expr = ExprSpec::Const {
+                value: Num(max),
+                width,
+            }
+            .build()?;
+            assert!(
+                matches!(expr, TheoremExpr::Const(bits) if bits.low_u64() == max && bits.width().bits() == width)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn lemma_closed_conditional_and_abstract_countermodel() -> Result<(), String> {

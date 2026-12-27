@@ -1,4 +1,10 @@
-//! IR-only output consumes the selected view, not whole-module type inference.
+//! IR exports and bounded checks of dynamically emitted machine code.
+mod emitter;
+pub use emitter::{
+    AssumesFrozenFetchWindow, EmittedLeaf, EmitterCheck, EmitterEvidence, EmitterOutcome,
+    MAX_EMITTED_BYTES, MAX_EMITTER_CASES, MachineTarget,
+};
+
 use ir_analysis::view::PreparedModule;
 use ir_core::{
     ast::{BlockId, Function, Term},
