@@ -3,7 +3,7 @@
 //! All machine code fixtures are constructed from auditable inline byte arrays
 //! (no host compiler dependency).
 
-use ir_core::ast::Op;
+use ir_core::ast::{Op, Operand, RegId, Width};
 use ir_sdk::{
     Program,
     error::Result,
@@ -12,10 +12,10 @@ use ir_sdk::{
         materialize,
     },
     options::{ByteLen, GuestSpan, PseudoStyle, StackLayout},
-    target::{Elf64, Gba, MipsReg, N64, Target, X86Reg},
+    target::{Elf64, Gba, MipsReg, N64, Register, Target, X86Reg},
 };
 use ir_workbench::claim::{
-    AddressGuardPolicy, ComparisonPremise, Outcome, QueryLimits,
+    AddressGuardPolicy, CompareBlocker, ComparisonPremise, Outcome, QueryLimits,
     snapshot::{
         FrozenSubject, FrozenSubjectOptions, SnapshotCompareOptions, SnapshotCompareTarget,
         check_snapshot, compare_snapshot,
@@ -370,10 +370,27 @@ fn two_base_emitter_preserves_concrete_va_and_keys() -> Result<()> {
     );
 
     let cmp = fa.compare(fb).register(X86Reg::RAX).run()?;
-    assert!(
-        matches!(cmp, FrozenCompareVerdict::Divergent(_)),
-        "identical RIP-relative bytes at distinct VAs must diverge: {cmp:?}"
-    );
+    match cmp {
+        FrozenCompareVerdict::Divergent(div) => {
+            assert_eq!(div.left_premise().digest(), snap_a.key());
+            assert_eq!(
+                div.right_premise().expect("right premise").digest(),
+                snap_b.key()
+            );
+            assert!(div.left_origin().is_sandbox_evaluated());
+            assert!(
+                div.right_origin()
+                    .expect("right origin")
+                    .is_sandbox_evaluated()
+            );
+            assert_eq!(div.left_entry().pc, OUT_BASE_A);
+            assert_eq!(div.right_entry().expect("right entry").pc, OUT_BASE_B);
+            assert!(!div.difference().first().is_empty());
+        }
+        other @ (FrozenCompareVerdict::Conditional(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("identical RIP-relative bytes at distinct VAs must diverge: {other:?}")
+        }
+    }
     let chk_a = fa
         .check()
         .ordinary_ram()
@@ -421,13 +438,22 @@ fn same_va_overlay_swap_a_b_a_shares_content_key_without_session_epoch() -> Resu
 
     assert_eq!(a1.key(), a2.key());
     assert_ne!(a1.key(), b.key());
-    assert!(matches!(
-        a1.entry_function()?
-            .compare(b.entry_function()?)
-            .register(X86Reg::RAX)
-            .run()?,
-        FrozenCompareVerdict::Divergent(_)
-    ));
+    let cmp_ab = a1
+        .entry_function()?
+        .compare(b.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()?;
+    match cmp_ab {
+        FrozenCompareVerdict::Divergent(div) => {
+            assert_eq!(div.left_premise().digest(), a1.key());
+            assert_eq!(div.right_premise().expect("right premise").digest(), b.key());
+            assert_eq!(div.left_entry().pc, OUT_BASE_A);
+            assert_eq!(div.right_entry().expect("right entry").pc, OUT_BASE_A);
+        }
+        other @ (FrozenCompareVerdict::Conditional(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("A vs B must diverge: {other:?}")
+        }
+    }
     assert!(matches!(
         a1.entry_function()?
             .compare(a2.entry_function()?)
@@ -519,6 +545,68 @@ fn mips_rdram_preserves_fr_mode_and_delay_slots() -> Result<()> {
     let truncated = FrozenCode::<N64>::from_fr0_bytes(base, 0x03e0_0008u32.to_be_bytes())?;
     assert!(truncated.fr0_function(base)?.lift().is_err());
     assert!(truncated.fr0_function(base)?.disasm().is_err());
+
+    // Discriminating FR0 vs FR1 test: `mfc1 $v0, $f1; jr $ra; nop`.
+    // FR0 reads the high word (extract lo=32) of cell $f0 (RegId 35);
+    // FR1 reads the low word (extract lo=0) of cell $f1 (RegId 36).
+    let mfc1_f1: Vec<u8> = [0x4402_0800u32, 0x03e0_0008, 0x0000_0000]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let f1_fr0 = FrozenCode::<N64>::from_fr0_bytes(base, mfc1_f1.clone())?;
+    let f1_fr1 = FrozenCode::<N64>::from_fr1_bytes(base, mfc1_f1)?;
+    let ir_fr0 = f1_fr0.fr0_function(base)?.lift()?;
+    let ir_fr1 = f1_fr1.fr1_function(base)?.lift()?;
+    let insts_fr0: Vec<_> = ir_fr0
+        .function()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .collect();
+    let insts_fr1: Vec<_> = ir_fr1
+        .function()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .collect();
+    let reads_cell_with_extract = |insts: &[&ir_core::ast::Inst], cell: RegId, lo: u16| {
+        let Some(read_id) = insts.iter().find_map(|inst| {
+            matches!(inst.op, Op::ReadReg(reg, Width::B64) if reg == cell)
+                .then(|| inst.results.first().map(|r| r.id))
+                .flatten()
+        }) else {
+            return false;
+        };
+        insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::Extract {
+                    lo: ext_lo,
+                    width: Width::B32
+                } if ext_lo == lo
+            ) && inst.args.contains(&Operand::Value(read_id))
+        })
+    };
+    assert!(
+        reads_cell_with_extract(&insts_fr0, RegId(35), 32),
+        "FR0 mfc1 $v0, $f1 must read cell 35 upper word: {}",
+        ir_fr0.function()
+    );
+    assert!(
+        !reads_cell_with_extract(&insts_fr0, RegId(36), 0),
+        "FR0 mfc1 $v0, $f1 must not read cell 36 lower word: {}",
+        ir_fr0.function()
+    );
+    assert!(
+        reads_cell_with_extract(&insts_fr1, RegId(36), 0),
+        "FR1 mfc1 $v0, $f1 must read cell 36 lower word: {}",
+        ir_fr1.function()
+    );
+    assert!(
+        !reads_cell_with_extract(&insts_fr1, RegId(35), 32),
+        "FR1 mfc1 $v0, $f1 must not read cell 35 upper word: {}",
+        ir_fr1.function()
+    );
     Ok(())
 }
 
@@ -586,15 +674,38 @@ fn negative_controls_reject_incomplete_nonreturning_oob_and_code_folding() -> Re
     let self_load = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, self_load_bytes)?;
     let self_load_fn = self_load.entry_function()?;
     let lifted = self_load_fn.lift()?;
-    let has_read_mem = lifted
+    let self_insts: Vec<_> = lifted
         .function()
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|inst| matches!(inst.op, Op::ReadMem(_)));
+        .collect();
+    let target_addr = OUT_BASE_A + 7;
+    let has_dword_self_load = self_insts.iter().any(|inst| {
+        matches!(
+            inst.op,
+            Op::ReadMem(access) if access.width == Width::B32
+        ) && inst.args.iter().any(|arg| match arg {
+            Operand::Imm(bits) => bits.low_u64() == target_addr,
+            Operand::Value(id) => self_insts.iter().any(|def| {
+                matches!(&def.op, Op::Const(bits) if bits.low_u64() == target_addr)
+                    && def.results.iter().any(|r| r.id == *id)
+            }),
+        })
+    });
     assert!(
-        has_read_mem,
-        "data load targeting frozen code was folded away"
+        has_dword_self_load,
+        "dword load targeting {target_addr:#x} was folded away: {}",
+        lifted.function()
+    );
+    assert!(
+        !self_insts.iter().any(|inst| {
+            matches!(&inst.op, Op::Const(bits) if bits.low_u64() == 0x1122_3344)
+                || inst.args.iter().any(|arg| {
+                    matches!(arg, Operand::Imm(bits) if bits.low_u64() == 0x1122_3344)
+                })
+        }),
+        "frozen code bytes 0x11223344 were folded as a constant"
     );
 
     // Check must NOT prove rax == 0x11223344 (should witness a counterexample instead).
@@ -721,11 +832,10 @@ fn sandbox_origin_cannot_be_cloned_across_snapshots() -> Result<()> {
 
     let other_bytes = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, fn_b)?;
     let other_va = FrozenCode::<Elf64>::from_bytes(OUT_BASE_B, fn_a)?;
-    let lifted_bytes = other_bytes.entry_function()?.lift()?;
-    let lifted_va = other_va.entry_function()?.lift()?;
 
-    let err_bytes = FrozenSubject::new(
-        lifted_bytes.discovery_result(),
+    let err_bytes = FrozenSubject::from_snapshot(
+        other_bytes.snapshot(),
+        other_bytes.entry_function()?.address(),
         stolen_origin.clone(),
         FrozenSubjectOptions::default(),
     )
@@ -733,8 +843,9 @@ fn sandbox_origin_cannot_be_cloned_across_snapshots() -> Result<()> {
     .expect("cloned SandboxEvaluated origin with different bytes must fail");
     assert!(err_bytes.contains("output key mismatch"), "{err_bytes}");
 
-    let err_va = FrozenSubject::new(
-        lifted_va.discovery_result(),
+    let err_va = FrozenSubject::from_snapshot(
+        other_va.snapshot(),
+        other_va.entry_function()?.address(),
         stolen_origin,
         FrozenSubjectOptions::default(),
     )
@@ -756,9 +867,9 @@ fn n64_aligned_loads_is_enforced_in_check_snapshot() -> Result<()> {
         .with_aligned_loads(true)
         .with_commits(ir_core::observation::CommitPoint::Terminator);
     let frozen = FrozenCode::<N64>::from_fr0_bytes_with_policy(base, lw_bytes, policy)?;
-    let lifted = frozen.fr0_function(base)?.lift()?;
-    let subj = FrozenSubject::new(
-        lifted.discovery_result(),
+    let subj = FrozenSubject::from_snapshot(
+        frozen.snapshot(),
+        frozen.fr0_function(base)?.address(),
         frozen.origin().clone(),
         FrozenSubjectOptions {
             ordinary_ram: true,
@@ -814,9 +925,9 @@ fn compare_snapshot_rejects_policy_mismatch_and_records_matched_policies() -> Re
     assert!(err_exc.to_string().contains("include_exceptions"), "{err_exc}");
 
     // Mismatched policy (Frozen vs Machine) must fail in direct compare_snapshot.
-    let l_lift = s_base.entry_function()?.lift()?;
-    let l_subj = FrozenSubject::new(
-        l_lift.discovery_result(),
+    let l_subj = FrozenSubject::from_snapshot(
+        s_base.snapshot(),
+        s_base.entry_function()?.address(),
         s_base.origin().clone(),
         FrozenSubjectOptions::default(),
     )
@@ -913,5 +1024,210 @@ fn compare_snapshot_rejects_policy_mismatch_and_records_matched_policies() -> Re
             panic!("expected Conditional with AlignedLoads, got {other:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn compare_snapshot_refuses_open_control_on_either_operand() -> Result<()> {
+    // Both snapshots start with `jmp rdi` (unresolved indirect jump) followed by
+    // differing unreachable code bytes; comparator must never certify equivalence.
+    let open_a = [0xffu8, 0xe7, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    let open_b = [0xffu8, 0xe7, 0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3];
+    let closed = [0x31u8, 0xc0, 0xc3]; // xor eax, eax; ret
+
+    let snap_a = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, open_a)?;
+    let snap_b = FrozenCode::<Elf64>::from_bytes(OUT_BASE_B, open_b)?;
+    let snap_closed = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A + 0x100, closed)?;
+
+    let both_open = snap_a
+        .entry_function()?
+        .compare(snap_b.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()?;
+    assert!(
+        matches!(
+            both_open,
+            FrozenCompareVerdict::Inconclusive(CompareBlocker::OpenControl(_))
+        ),
+        "open control on both frozen operands must be inconclusive: {both_open:?}"
+    );
+
+    let right_open = snap_closed
+        .entry_function()?
+        .compare(snap_b.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()?;
+    assert!(
+        matches!(
+            right_open,
+            FrozenCompareVerdict::Inconclusive(CompareBlocker::OpenControl(_))
+        ),
+        "open control on right frozen operand must be inconclusive: {right_open:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_snapshot_rejects_caller_ranges() -> Result<()> {
+    let frozen = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, [0x89u8, 0xf8, 0xc3])?;
+    let subj = FrozenSubject::from_snapshot(
+        frozen.snapshot(),
+        frozen.entry_function()?.address(),
+        frozen.origin().clone(),
+        FrozenSubjectOptions::default(),
+    )
+    .expect("valid subject");
+    let query = ir_workbench::claim::CheckKind::Reach.parse(None, "bb0").expect("query");
+    let range = ir_analysis::value::AbsVal::top(Width::B64);
+    let ranges = [(X86Reg::RDI.id(), range)];
+    let limits = QueryLimits {
+        ranges: &ranges,
+        ..QueryLimits::default()
+    };
+    let err = check_snapshot(&subj, &query, limits)
+        .err()
+        .expect("nonempty caller ranges must be rejected");
+    assert!(err.contains("caller ranges"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn n64_dynamic_callee_overlapping_output_span_fails_closed() -> Result<()> {
+    // Minimal N64 ROM:
+    //   0x80000400 (file 0x1000): jalr $t0; nop; jr $ra; nop
+    //   0x80000420 (file 0x1020): jr $ra; nop
+    let mut rom = vec![0u8; 0x2000];
+    rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    let producer: [u32; 4] = [0x0100_f809, 0x0000_0000, 0x03e0_0008, 0x0000_0000];
+    for (i, w) in producer.iter().enumerate() {
+        let off = 0x1000 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let callee: [u32; 2] = [0x03e0_0008, 0x0000_0000];
+    for (i, w) in callee.iter().enumerate() {
+        let off = 0x1020 + i * 4;
+        rom[off..off + 4].copy_from_slice(&w.to_be_bytes());
+    }
+
+    let prog = Program::<N64>::from_n64_bytes(rom)?;
+    let entry_pc = N64::MACHINE
+        .pc(arch_common::registers::mips::MIPS, 0xffff_ffff_8000_0400)
+        .expect("n64 entry pc");
+    let entry_fn = prog.function_at(entry_pc)?;
+    let err = materialize(&prog, entry_fn)?
+        .output_span(GuestSpan::new(0xffff_ffff_8000_0420, ByteLen::new(8)))
+        .reg_u64(MipsReg::T0, 0xffff_ffff_8000_0420)?
+        .run()
+        .expect_err("computed N64 callee overlapping output_span must fail closed");
+    assert!(
+        err.to_string().contains("overlaps N64 executable code"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn check_snapshot_records_distinct_entries_and_consistent_domain() -> Result<()> {
+    // Two distinct functions inside one CodeSnapshot:
+    //   OUT_BASE_A + 0: lea eax, [rdi + 1]; ret   (4 bytes)
+    //   OUT_BASE_A + 4: lea eax, [rdi + 2]; ret   (4 bytes)
+    let bytes = [0x8du8, 0x47, 0x01, 0xc3, 0x8d, 0x47, 0x02, 0xc3];
+    let policy = SnapshotLiftPolicy::default_for(Elf64::MACHINE).with_default_mxcsr(true);
+    let frozen = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, bytes, policy)?;
+
+    let pc_a = Elf64::MACHINE
+        .pc(arch_common::registers::x86::LONG, OUT_BASE_A)
+        .expect("pc_a");
+    let pc_b = Elf64::MACHINE
+        .pc(arch_common::registers::x86::LONG, OUT_BASE_A + 4)
+        .expect("pc_b");
+    let res_a = frozen
+        .function_at(pc_a)?
+        .check()
+        .ordinary_ram()
+        .private_stack()
+        .assert("return", "reg0 < 0x100000000")
+        .run_one()?;
+    let res_b = frozen
+        .function_at(pc_b)?
+        .check()
+        .ordinary_ram()
+        .private_stack()
+        .assert("return", "reg0 < 0x100000000")
+        .run_one()?;
+
+    assert_eq!(res_a.entry().pc, OUT_BASE_A);
+    assert_eq!(res_b.entry().pc, OUT_BASE_A + 4);
+    assert_ne!(res_a.entry(), res_b.entry());
+    match (res_a.decision(), res_b.decision()) {
+        (FrozenDecision::Conditional(ca), FrozenDecision::Conditional(cb)) => {
+            assert_eq!(ca.local().statement().entry().pc, OUT_BASE_A);
+            assert_eq!(cb.local().statement().entry().pc, OUT_BASE_A + 4);
+        }
+        (da, db) => panic!("expected Conditional proofs, got {} and {}", da.status(), db.status()),
+    }
+    let concl_a = res_a.conclusion();
+    let rec_a = res_a.into_record();
+    let rec_b = res_b.into_record();
+    assert_eq!(rec_a["entry"][1], OUT_BASE_A);
+    assert_eq!(rec_b["entry"][1], OUT_BASE_A + 4);
+    assert_eq!(rec_a["domain"]["ordinary_ram"], true);
+    assert_eq!(rec_a["domain"]["private_stack"], true);
+    assert_eq!(rec_a["domain"]["default_mxcsr"], true);
+    assert_eq!(
+        concl_a.domain.expect("bound domain"),
+        ir_workbench::claim::DomainSummary {
+            ordinary_ram: true,
+            private_stack: true,
+            aligned_loads: false,
+            default_mxcsr: true,
+            address_guard_policy: AddressGuardPolicy::Retained,
+        }
+    );
+
+    // Force Unknown without local_proof (max_calls = 0) and confirm typed conclusion
+    // and JSON record agree on domain and premises (retaining default_mxcsr).
+    let unknown_res = frozen
+        .function_at(pc_a)?
+        .check()
+        .ordinary_ram()
+        .private_stack()
+        .limits(ir_sat::path::Limits {
+            max_calls: 0,
+            ..ir_sat::path::Limits::default()
+        })
+        .assert("return", "reg0 < 0x100000000")
+        .run_one()?;
+    match unknown_res.decision() {
+        FrozenDecision::Unknown(u) => {
+            assert!(u.local().is_none(), "expected Unknown without local_proof");
+        }
+        other @ (FrozenDecision::Conditional(_) | FrozenDecision::Witnessed(_)) => {
+            panic!("expected Unknown with max_calls=0, got {}", other.status())
+        }
+    }
+    let u_concl = unknown_res.conclusion();
+    let u_rec = unknown_res.into_record();
+    let u_domain = u_concl.domain.expect("Unknown must retain bound domain");
+    assert!(u_domain.ordinary_ram);
+    assert!(u_domain.private_stack);
+    assert!(u_domain.default_mxcsr);
+    assert!(
+        u_concl.premises.iter().any(|p| p.kind == "default_mxcsr"),
+        "typed conclusion must retain default_mxcsr premise on Unknown: {:?}",
+        u_concl.premises
+    );
+    assert_eq!(u_rec["domain"]["ordinary_ram"], true);
+    assert_eq!(u_rec["domain"]["private_stack"], true);
+    assert_eq!(u_rec["domain"]["default_mxcsr"], true);
+    assert!(
+        u_rec["premises"]
+            .as_array()
+            .expect("premises array")
+            .iter()
+            .any(|p| p["kind"] == "default_mxcsr"),
+        "JSON record must retain default_mxcsr premise on Unknown: {u_rec}"
+    );
     Ok(())
 }

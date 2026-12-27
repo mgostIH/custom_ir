@@ -27,11 +27,18 @@
 //! use ir_workbench::claim::snapshot::FrozenConditionalEquivalence;
 //! let _: FrozenConditionalEquivalence = serde_json::from_str("{}").unwrap();
 //! ```
+//! ```compile_fail,E0599
+//! use ir_workbench::claim::snapshot::{FrozenSubject, FrozenSubjectOptions, SnapshotOrigin};
+//! # fn forge(d: ir_analysis::snapshot::SnapshotDiscovery, o: SnapshotOrigin) {
+//! let _ = FrozenSubject::new(d, o, FrozenSubjectOptions::default());
+//! # }
+//! ```
 
-use arch_common::{Isa, MachineTarget, sha256::Sha256};
+use arch_common::{Isa, Lifter, MachineTarget, sha256::Sha256};
 use ir_analysis::{
     Pc,
-    snapshot::{CodeSnapshot, SnapshotDiscovery, SnapshotKey},
+    discover::Limits as DiscoveryLimits,
+    snapshot::{CodeSnapshot, SnapshotDiscovery, SnapshotKey, discover_snapshot},
 };
 use ir_sat::compare::{self, Contract as CompareContract, Observe, Side};
 
@@ -158,7 +165,7 @@ enum SnapshotOriginKind {
 /// Provenance record for a frozen code snapshot.
 ///
 /// The inner representation is private and does not implement `Deserialize`,
-/// preventing JSON or struct-literal forgery, and [`FrozenSubject::new`] checks
+/// preventing JSON or struct-literal forgery, and [`FrozenSubject::from_snapshot`] checks
 /// that `SandboxEvaluated::output_key` matches the exact [`SnapshotKey`] (bytes,
 /// placement, target, context, and policy) so an origin cannot be cloned onto
 /// another snapshot. Because `ir-workbench` does not depend on `ir-eval` outside
@@ -323,31 +330,70 @@ pub struct FrozenSubjectOptions {
     pub default_mxcsr: bool,
 }
 
-/// Sealed proof subject binding a [`SnapshotDiscovery`], its [`SnapshotOrigin`],
-/// and its explicit [`AssumesFrozenFetchWindow`] premise.
-pub struct FrozenSubject<'a> {
-    discovery: &'a SnapshotDiscovery,
+fn trusted_lifter_for(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
+    let policy = snapshot.policy();
+    match snapshot.placement().target().profile().isa() {
+        Isa::X86_64 => {
+            let mut view = if policy.include_exceptions {
+                arch_x86::AnalysisView::LOSSLESS
+            } else {
+                arch_x86::assume_canonical_memory_and_control_targets()
+            };
+            if policy.default_mxcsr {
+                view = view.and_default_mxcsr();
+            }
+            Box::new(view)
+        }
+        Isa::Gba => Box::new(arch_gba::Gba),
+        Isa::MipsO32 => Box::new(MipsSnapshotLifter {
+            aligned_loads: policy.aligned_loads,
+        }),
+    }
+}
+
+struct MipsSnapshotLifter {
+    aligned_loads: bool,
+}
+
+impl Lifter for MipsSnapshotLifter {
+    fn register(&self, id: ir_core::ast::RegId) -> Option<arch_common::RegDesc> {
+        arch_mips::Vr4300.register(id)
+    }
+
+    fn format_instruction(&self, w: arch_common::Window<'_>) -> Option<(usize, String)> {
+        arch_mips::Vr4300.format_instruction(w)
+    }
+
+    fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
+        arch_mips::Vr4300.lift_with_load_contract(w, self.aligned_loads)
+    }
+}
+
+/// Sealed proof subject binding a trusted workbench-discovered snapshot, its
+/// [`SnapshotOrigin`], and its explicit [`AssumesFrozenFetchWindow`] premise.
+///
+/// Discovery is always performed internally with the target- and policy-selected
+/// lifter so callers cannot substitute a dishonest or guard-stripping lifter.
+pub struct FrozenSubject {
+    discovery: SnapshotDiscovery,
     origin: SnapshotOrigin,
     premise: AssumesFrozenFetchWindow,
     options: FrozenSubjectOptions,
     address_guard_policy: AddressGuardPolicy,
 }
 
-impl<'a> FrozenSubject<'a> {
-    /// Validate and bind a discovered snapshot together with its origin and premise.
-    pub fn new(
-        discovery: &'a SnapshotDiscovery,
+impl FrozenSubject {
+    /// Discover `entry` inside `snapshot` using the workbench-selected lifter
+    /// for `snapshot.policy()`, then validate and bind its origin and premise.
+    pub fn from_snapshot(
+        snapshot: &CodeSnapshot,
+        entry: Address,
         origin: SnapshotOrigin,
         options: FrozenSubjectOptions,
     ) -> Result<Self, String> {
-        let snapshot = discovery.snapshot();
         let placement = snapshot.placement();
         let policy = snapshot.policy();
         origin.verify_against(snapshot)?;
-        if !discovery.readonly().is_empty() {
-            return Err("frozen snapshot subject requires an empty immutable-data view".into());
-        }
-        let entry = discovery.entry();
         if entry.context != placement.arch_context()
             || !placement.extent().contains_range(entry.pc, 1)
         {
@@ -370,6 +416,12 @@ impl<'a> FrozenSubject<'a> {
                 "frozen subject aligned_loads option disagrees with snapshot lift policy".into(),
             );
         }
+        let lifter = trusted_lifter_for(snapshot);
+        let discovery = discover_snapshot(snapshot, entry, DiscoveryLimits::default(), lifter.as_ref())
+            .map_err(|e| e.to_string())?;
+        if !discovery.readonly().is_empty() {
+            return Err("frozen snapshot subject requires an empty immutable-data view".into());
+        }
         let address_guard_policy = match isa {
             Isa::X86_64 if policy.include_exceptions => AddressGuardPolicy::Retained,
             Isa::X86_64 => AddressGuardPolicy::AssumeCanonicalMemoryAndControlTargets,
@@ -384,11 +436,11 @@ impl<'a> FrozenSubject<'a> {
         })
     }
 
-    pub const fn discovery(&self) -> &'a SnapshotDiscovery {
-        self.discovery
+    pub const fn discovery(&self) -> &SnapshotDiscovery {
+        &self.discovery
     }
 
-    pub const fn snapshot(&self) -> &'a CodeSnapshot {
+    pub const fn snapshot(&self) -> &CodeSnapshot {
         self.discovery.snapshot()
     }
 
@@ -400,7 +452,7 @@ impl<'a> FrozenSubject<'a> {
         &self.premise
     }
 
-    pub const fn target(&self) -> MachineTarget {
+    pub fn target(&self) -> MachineTarget {
         self.discovery.snapshot().placement().target()
     }
 
@@ -416,6 +468,7 @@ impl<'a> FrozenSubject<'a> {
 /// Property statement bound to a frozen snapshot proof or witness.
 #[derive(Clone, Debug)]
 pub struct FrozenStatement {
+    entry: Address,
     query: String,
     sites: Vec<Site>,
     observation: Property,
@@ -423,6 +476,10 @@ pub struct FrozenStatement {
 }
 
 impl FrozenStatement {
+    pub const fn entry(&self) -> Address {
+        self.entry
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
@@ -513,6 +570,7 @@ impl FrozenWitnessClaim {
 pub struct FrozenInconclusive {
     premise: AssumesFrozenFetchWindow,
     origin: SnapshotOrigin,
+    domain: DomainSummary,
     reason: Failure,
     local: Option<FrozenLocalProof>,
 }
@@ -526,6 +584,10 @@ impl FrozenInconclusive {
         &self.origin
     }
 
+    pub const fn domain(&self) -> &DomainSummary {
+        &self.domain
+    }
+
     pub const fn reason(&self) -> &Failure {
         &self.reason
     }
@@ -533,6 +595,45 @@ impl FrozenInconclusive {
     pub const fn local(&self) -> Option<&FrozenLocalProof> {
         self.local.as_ref()
     }
+}
+
+fn bound_premises(premise: &AssumesFrozenFetchWindow, domain: &DomainSummary) -> Vec<PremiseSummary> {
+    let mut out = vec![premise.to_premise_summary()];
+    if domain.default_mxcsr {
+        out.push(PremiseSummary {
+            kind: "default_mxcsr",
+            id: Some(super::format::digest_hex(
+                ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
+            )),
+            detail: None,
+        });
+    }
+    if domain.aligned_loads {
+        out.push(PremiseSummary {
+            kind: "aligned_loads",
+            id: None,
+            detail: None,
+        });
+    }
+    out
+}
+
+fn bound_premises_json(premise: &AssumesFrozenFetchWindow, domain: &DomainSummary) -> Vec<Value> {
+    let mut out = vec![premise.to_json()];
+    if domain.default_mxcsr {
+        out.push(json!({
+            "kind": "default_mxcsr",
+            "id": super::format::digest_hex(
+                ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
+            ),
+        }));
+    }
+    if domain.aligned_loads {
+        out.push(json!({
+            "kind": "aligned_loads",
+        }));
+    }
+    out
 }
 
 /// Sealed verdict returned by [`check_snapshot`].
@@ -570,6 +671,14 @@ impl FrozenDecision {
         }
     }
 
+    pub const fn domain(&self) -> &DomainSummary {
+        match self {
+            Self::Conditional(c) => c.local().statement().domain(),
+            Self::Witnessed(w) => w.statement().domain(),
+            Self::Unknown(u) => u.domain(),
+        }
+    }
+
     pub const fn issue(&self) -> Option<ControlIssue> {
         if let Self::Unknown(u) = self
             && let Failure::Control(issue) = u.reason()
@@ -600,29 +709,8 @@ impl FrozenDecision {
             Self::Unknown(u) if matches!(u.reason(), Failure::Control(_)) => "open",
             Self::Unknown(_) => "undetermined",
         };
-        let premise_summary = self.premise().to_premise_summary();
-        let build_premises = |domain: Option<&DomainSummary>| {
-            let mut out = vec![premise_summary.clone()];
-            if let Some(d) = domain {
-                if d.default_mxcsr {
-                    out.push(PremiseSummary {
-                        kind: "default_mxcsr",
-                        id: Some(super::format::digest_hex(
-                            ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
-                        )),
-                        detail: None,
-                    });
-                }
-                if d.aligned_loads {
-                    out.push(PremiseSummary {
-                        kind: "aligned_loads",
-                        id: None,
-                        detail: None,
-                    });
-                }
-            }
-            out
-        };
+        let domain = self.domain().clone();
+        let premises = bound_premises(self.premise(), &domain);
         let local_proof = match self {
             Self::Unknown(u) => u.local().map(|l| LocalProofSummary {
                 scope: ConclusionScope::FrozenSnapshot,
@@ -631,7 +719,7 @@ impl FrozenDecision {
                 query: l.statement().query().to_owned(),
                 sites: l.statement().sites().to_vec(),
                 domain: l.statement().domain().clone(),
-                premises: build_premises(Some(l.statement().domain())),
+                premises: bound_premises(u.premise(), l.statement().domain()),
             }),
             Self::Conditional(_) | Self::Witnessed(_) => None,
         };
@@ -640,21 +728,15 @@ impl FrozenDecision {
             Self::Witnessed(w) => Some(w.statement()),
             Self::Unknown(_) => None,
         };
-        let (proposition, query, sites, domain) = if let Some(stmt) = statement {
+        let (proposition, query, sites) = if let Some(stmt) = statement {
             (
                 Some(stmt.observation()),
                 stmt.query().to_owned(),
                 stmt.sites().to_vec(),
-                Some(stmt.domain().clone()),
             )
         } else {
-            (None, String::new(), Vec::new(), None)
+            (None, String::new(), Vec::new())
         };
-        let premises = build_premises(
-            domain
-                .as_ref()
-                .or_else(|| local_proof.as_ref().map(|l| &l.domain)),
-        );
         let proof_method = match self {
             Self::Conditional(c) => Some(c.local().method()),
             Self::Witnessed(_) | Self::Unknown(_) => None,
@@ -677,7 +759,7 @@ impl FrozenDecision {
             proposition,
             query,
             sites,
-            domain,
+            domain: Some(domain),
             premises,
             observation_policy: "frozen_snapshot",
             control_coverage,
@@ -695,6 +777,7 @@ impl FrozenDecision {
 
 /// Complete sealed result of running one query via [`check_snapshot`].
 pub struct FrozenCheckResult {
+    entry: Address,
     decision: FrozenDecision,
     reachability: ReachabilityResult,
     telemetry: QueryTelemetry,
@@ -704,6 +787,10 @@ pub struct FrozenCheckResult {
 }
 
 impl FrozenCheckResult {
+    pub const fn entry(&self) -> Address {
+        self.entry
+    }
+
     pub const fn decision(&self) -> &FrozenDecision {
         &self.decision
     }
@@ -739,7 +826,7 @@ impl Serialize for FrozenCheckResult {
     }
 }
 
-fn assess_snapshot_control(subject: &FrozenSubject<'_>) -> Option<ControlIssue> {
+fn assess_snapshot_control(subject: &FrozenSubject) -> Option<ControlIssue> {
     use OpenControlReason::{
         DirectReentry, FrameRecoveryFailed, IndirectCall, MissingMachineProvenance, OpaqueCall,
         SyntheticExit, UnresolvedJump,
@@ -841,10 +928,13 @@ fn needs_returns(query: &CheckQuery<'_>) -> bool {
 /// [`FrozenCheckResult`] whose verdict is always conditional, witnessed, or
 /// unknown.
 pub fn check_snapshot(
-    subject: &FrozenSubject<'_>,
+    subject: &FrozenSubject,
     query: &CheckQuery<'_>,
     limits: QueryLimits<'_>,
 ) -> Result<FrozenCheckResult, CheckError> {
+    if !limits.ranges.is_empty() {
+        return Err("frozen snapshot checks do not support caller ranges".into());
+    }
     if query.observes_registers()
         && subject.snapshot().policy().commits == ir_core::observation::CommitPoint::Exit
     {
@@ -957,6 +1047,7 @@ pub fn check_snapshot(
         super::Evidence::Universal(p) | super::Evidence::Replayed(p, _) => *p,
         super::Evidence::Incomplete(_) => Property::Assertion,
     };
+    let entry = discovery.entry();
     let domain = DomainSummary {
         ordinary_ram: subject.options.ordinary_ram,
         private_stack: subject.options.private_stack,
@@ -965,10 +1056,11 @@ pub fn check_snapshot(
         address_guard_policy: subject.address_guard_policy,
     };
     let statement = FrozenStatement {
+        entry,
         query: format!("{query:?}"),
         sites: obs.sites,
         observation: property,
-        domain,
+        domain: domain.clone(),
     };
     let premise = subject.premise.clone();
     let origin = subject.origin.clone();
@@ -976,6 +1068,7 @@ pub fn check_snapshot(
         super::Evidence::Incomplete(reason) => FrozenDecision::Unknown(FrozenInconclusive {
             premise,
             origin,
+            domain: domain.clone(),
             reason,
             local: None,
         }),
@@ -1000,6 +1093,7 @@ pub fn check_snapshot(
                 FrozenDecision::Unknown(FrozenInconclusive {
                     premise,
                     origin,
+                    domain: domain.clone(),
                     reason: Failure::Control(issue),
                     local: Some(local),
                 })
@@ -1022,21 +1116,12 @@ pub fn check_snapshot(
         obs.reachability_unknown.map(|e| e.to_string()),
         &control_assessment,
     );
-    let mut premises = vec![decision.premise().to_json()];
-    if subject.options.default_mxcsr {
-        premises.push(json!({
-            "kind": "default_mxcsr",
-            "id": super::format::digest_hex(ir_sat::receipt::PremiseId::default_mxcsr().key().bytes()),
-        }));
-    }
-    if subject.options.aligned_loads {
-        premises.push(json!({
-            "kind": "aligned_loads",
-        }));
-    }
+    let premises = bound_premises_json(decision.premise(), &domain);
     let mut row = json!({
         "status": decision.status(),
         "scope": "frozen_snapshot",
+        "entry": Pc::from(entry),
+        "domain": &domain,
         "origin": decision.origin(),
         "premises": premises,
         "reasons": [],
@@ -1105,6 +1190,7 @@ pub fn check_snapshot(
         work: (after.0 - before.0, after.1 - before.1),
     };
     Ok(FrozenCheckResult {
+        entry,
         decision,
         reachability,
         telemetry,
@@ -1115,13 +1201,56 @@ pub fn check_snapshot(
 }
 
 /// Reference side supplied to [`compare_snapshot`].
-pub enum SnapshotCompareTarget<'a, 'b, 'i> {
+pub enum SnapshotCompareTarget<'a, 'i> {
     /// Another frozen code snapshot (both sides use empty immutable-data views).
-    Snapshot(&'a FrozenSubject<'b>),
+    Snapshot(&'a FrozenSubject),
     /// A static admitted machine subject (keeps its validated readonly image).
     Machine(&'a MachineSubject<'i>),
     /// Standalone verified IR paired with an explicit immutable-data view.
     Ir(&'a ir_core::ast::Function, &'a ReadOnlyImage<'i>),
+}
+
+/// Sealed divergence record retaining snapshot fetch-window premises, origins,
+/// and entries alongside the concretely replayed difference.
+#[derive(Debug)]
+pub struct FrozenDivergence {
+    left_premise: AssumesFrozenFetchWindow,
+    right_premise: Option<AssumesFrozenFetchWindow>,
+    left_origin: SnapshotOrigin,
+    right_origin: Option<SnapshotOrigin>,
+    left_entry: Address,
+    right_entry: Option<Address>,
+    difference: ReplayedDifference,
+}
+
+impl FrozenDivergence {
+    pub const fn left_premise(&self) -> &AssumesFrozenFetchWindow {
+        &self.left_premise
+    }
+
+    pub const fn right_premise(&self) -> Option<&AssumesFrozenFetchWindow> {
+        self.right_premise.as_ref()
+    }
+
+    pub const fn left_origin(&self) -> &SnapshotOrigin {
+        &self.left_origin
+    }
+
+    pub const fn right_origin(&self) -> Option<&SnapshotOrigin> {
+        self.right_origin.as_ref()
+    }
+
+    pub const fn left_entry(&self) -> Address {
+        self.left_entry
+    }
+
+    pub const fn right_entry(&self) -> Option<Address> {
+        self.right_entry
+    }
+
+    pub const fn difference(&self) -> &ReplayedDifference {
+        &self.difference
+    }
 }
 
 /// Sealed equivalence token conditioned on at least one frozen fetch window.
@@ -1188,7 +1317,7 @@ impl FrozenConditionalEquivalence {
 #[derive(Debug)]
 pub enum FrozenCompareVerdict {
     Conditional(Box<FrozenConditionalEquivalence>),
-    Divergent(ReplayedDifference),
+    Divergent(Box<FrozenDivergence>),
     Inconclusive(CompareBlocker),
 }
 
@@ -1223,8 +1352,8 @@ impl Default for SnapshotCompareOptions {
 /// `compare_sealed` so data loads targeting the frozen code buffer remain
 /// dynamic rather than folding to frozen bytes.
 pub fn compare_snapshot(
-    left: &FrozenSubject<'_>,
-    right: SnapshotCompareTarget<'_, '_, '_>,
+    left: &FrozenSubject,
+    right: SnapshotCompareTarget<'_, '_>,
     options: SnapshotCompareOptions,
 ) -> Result<(FrozenCompareVerdict, compare::CompareStats), String> {
     let SnapshotCompareOptions {
@@ -1277,6 +1406,20 @@ pub fn compare_snapshot(
         }
         SnapshotCompareTarget::Ir(..) => AddressGuardPolicy::NotApplicable,
     };
+    if let Some(issue) = assess_snapshot_control(left) {
+        return Ok((
+            FrozenCompareVerdict::Inconclusive(CompareBlocker::OpenControl(issue.to_string())),
+            compare::CompareStats::default(),
+        ));
+    }
+    if let SnapshotCompareTarget::Snapshot(r) = right
+        && let Some(issue) = assess_snapshot_control(r)
+    {
+        return Ok((
+            FrozenCompareVerdict::Inconclusive(CompareBlocker::OpenControl(issue.to_string())),
+            compare::CompareStats::default(),
+        ));
+    }
     if registers.is_empty() {
         registers.extend(abi.results.first().copied());
     }
@@ -1288,12 +1431,14 @@ pub fn compare_snapshot(
         .chain(private_stack.map(|ps| ps.sp))
         .filter_map(|id| bank.width(id).map(|w| (id, w)))
         .collect();
-    let (right_body, right_side, right_premise, right_origin) = match right {
+    let left_entry = left.discovery().entry();
+    let (right_body, right_side, right_premise, right_origin, right_entry) = match right {
         SnapshotCompareTarget::Snapshot(r) => (
             ComparisonBody::Ir(r.discovery().body().function()),
             Side::default(),
             Some(r.premise().clone()),
             Some(r.origin().clone()),
+            Some(r.discovery().entry()),
         ),
         SnapshotCompareTarget::Machine(m) => (
             ComparisonBody::Machine(m),
@@ -1303,6 +1448,7 @@ pub fn compare_snapshot(
             },
             None,
             None,
+            m.entry,
         ),
         SnapshotCompareTarget::Ir(func, ro) => (
             ComparisonBody::Ir(func),
@@ -1310,6 +1456,7 @@ pub fn compare_snapshot(
                 table: None,
                 image: ro.into(),
             },
+            None,
             None,
             None,
         ),
@@ -1362,8 +1509,58 @@ pub fn compare_snapshot(
                 proof: cond.proof().clone(),
             }))
         }
-        RelationalVerdict::Divergent(diff) => FrozenCompareVerdict::Divergent(diff),
+        RelationalVerdict::Divergent(difference) => {
+            FrozenCompareVerdict::Divergent(Box::new(FrozenDivergence {
+                left_premise: left.premise().clone(),
+                right_premise,
+                left_origin: left.origin().clone(),
+                right_origin,
+                left_entry,
+                right_entry,
+                difference,
+            }))
+        }
         RelationalVerdict::Inconclusive(blocker) => FrozenCompareVerdict::Inconclusive(blocker),
     };
     Ok((frozen_verdict, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_analysis::snapshot::{PlacementBinding, SnapshotLiftPolicy};
+    use ir_core::ast::{ContextId, Op};
+
+    #[test]
+    fn from_snapshot_uses_trusted_policy_selected_lifter_with_x86_guards() {
+        // mov eax, dword ptr [rdi]; ret
+        let bytes = [0x8bu8, 0x07, 0xc3];
+        let placement =
+            PlacementBinding::new(0x50_0000, bytes.len(), ContextId(0), MachineTarget::X86_SYSV)
+                .expect("placement");
+        let policy = SnapshotLiftPolicy::default_for(MachineTarget::X86_SYSV);
+        let snap = CodeSnapshot::new(placement, bytes.as_slice(), policy).expect("snapshot");
+        let origin = SnapshotOrigin::detached_bytes(&snap);
+        let subj = FrozenSubject::from_snapshot(
+            &snap,
+            placement.start_address(),
+            origin,
+            FrozenSubjectOptions::default(),
+        )
+        .expect("subject");
+        assert_eq!(subj.address_guard_policy(), AddressGuardPolicy::Retained);
+        let has_trap = subj
+            .discovery()
+            .body()
+            .function()
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| matches!(inst.op, Op::Trap(_)));
+        assert!(
+            has_trap,
+            "trusted lossless x86 lifter must retain canonical-address guards: {}",
+            subj.discovery().body().function()
+        );
+    }
 }

@@ -64,9 +64,9 @@ pub use ir_analysis::snapshot::{
 pub use ir_eval::sandbox::IncompleteInitialization;
 pub use ir_workbench::claim::snapshot::{
     AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
-    FrozenConditionalEquivalence, FrozenDecision, FrozenInconclusive, FrozenLocalProof,
-    FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim, SnapshotOrigin,
-    SnapshotOriginView,
+    FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence, FrozenInconclusive,
+    FrozenLocalProof, FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
+    SnapshotOrigin, SnapshotOriginView,
 };
 
 fn lifter_for(target: MachineTarget) -> &'static dyn Lifter {
@@ -427,7 +427,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             ));
         }
 
-        let (out_name, uninit_spans, expected_len) = match output {
+        let (out_name, uninit_spans, expected_len, fixed_output_probe) = match output {
             OutputTarget::FixedSpan(span) => {
                 if span.len.is_empty() {
                     return Err(SdkError::invalid_argument("output_span must not be empty"));
@@ -460,7 +460,12 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                     )
                     .map_err(SdkError::invalid_argument)?;
                 }
-                (None, vec![(span.start, span.len.get())], span.len.get())
+                (
+                    None,
+                    vec![(span.start, span.len.get())],
+                    span.len.get(),
+                    Some(check_probe),
+                )
             }
             OutputTarget::ScratchBuffer { reg: reg_id, size } => {
                 let reg = guest
@@ -482,14 +487,30 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                         uninitialized: true,
                     },
                 ));
-                (Some("__materialize_output"), Vec::new(), size.get())
+                (Some("__materialize_output"), Vec::new(), size.get(), None)
             }
         };
         cfg.buffers.sort_unstable_by_key(|(reg, _)| *reg);
 
         let entry = self.producer.address();
         let supplied_memory = &cfg.regions[supplied_start..];
-        let mut resolver = Resolver::new(&guest, supplied_memory);
+        let mut checked_regions = supplied_memory.to_vec();
+        if let Some(probe) = fixed_output_probe {
+            checked_regions.push(probe);
+            checked_regions.sort_unstable_by_key(|r| r.start);
+            if checked_regions.windows(2).any(|w| {
+                w[0].bytes
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|last| w[0].start.checked_add(last as u64))
+                    .is_some_and(|last| last >= w[1].start)
+            }) {
+                return Err(SdkError::invalid_argument(
+                    "output_span overlaps input memory region",
+                ));
+            }
+        }
+        let mut resolver = Resolver::new(&guest, &checked_regions);
         let body = resolver
             .resolve(entry)
             .map_err(SdkError::analysis)?
@@ -1360,7 +1381,13 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
             .map_err(SdkError::invalid_argument)?;
 
         let base_snap = self.func.code().snapshot();
-        let lifted = if parsed.iter().any(claim::CheckQuery::observes_registers)
+        let opts = FrozenSubjectOptions {
+            ordinary_ram: self.ordinary_ram,
+            private_stack: self.private_stack,
+            aligned_loads: self.aligned_loads,
+            default_mxcsr: self.default_mxcsr,
+        };
+        let subject = if parsed.iter().any(claim::CheckQuery::observes_registers)
             && base_snap.policy().commits == ir_core::observation::CommitPoint::Exit
         {
             let term_policy = base_snap
@@ -1369,35 +1396,23 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
             let term_snap =
                 CodeSnapshot::new(base_snap.placement(), base_snap.shared_bytes(), term_policy)
                     .map_err(|e| SdkError::analysis(e.to_string()))?;
-            let lifter = snapshot_lifter(&term_snap);
-            let discovered = ir_analysis::snapshot::discover_snapshot(
-                &term_snap,
-                self.func.address(),
-                Limits::default(),
-                lifter.as_ref(),
-            )
-            .map_err(|e| SdkError::analysis(e.to_string()))?;
             let origin = self
                 .func
                 .code()
                 .origin()
                 .for_policy_re_lift(base_snap, &term_snap)
                 .map_err(SdkError::analysis)?;
-            FrozenLift { discovered, origin }
+            FrozenSubject::from_snapshot(&term_snap, self.func.address(), origin, opts)
+                .map_err(SdkError::analysis)?
         } else {
-            self.func.lift()?
+            FrozenSubject::from_snapshot(
+                base_snap,
+                self.func.address(),
+                self.func.code().origin().clone(),
+                opts,
+            )
+            .map_err(SdkError::analysis)?
         };
-        let subject = FrozenSubject::new(
-            lifted.discovery_result(),
-            lifted.origin().clone(),
-            FrozenSubjectOptions {
-                ordinary_ram: self.ordinary_ram,
-                private_stack: self.private_stack,
-                aligned_loads: self.aligned_loads,
-                default_mxcsr: self.default_mxcsr,
-            },
-        )
-        .map_err(SdkError::analysis)?;
         let budget = SolverBudget::new(self.limits.max_calls, self.limits.max_ticks);
         let qlimits = claim::QueryLimits {
             limits: self.limits,
@@ -1507,8 +1522,6 @@ impl<'a, 'b, T: Target> FrozenCompareBuilder<'a, 'b, T> {
             max_blocks,
             ..self.limits
         };
-        let left_lift = self.left.lift()?;
-        let right_lift = self.right.lift()?;
         let left_opts = FrozenSubjectOptions {
             ordinary_ram: true,
             private_stack: self.private_stack.is_some(),
@@ -1521,15 +1534,17 @@ impl<'a, 'b, T: Target> FrozenCompareBuilder<'a, 'b, T> {
             aligned_loads: self.right.code().snapshot().policy().aligned_loads,
             default_mxcsr: self.right.code().snapshot().policy().default_mxcsr,
         };
-        let left_subj = FrozenSubject::new(
-            left_lift.discovery_result(),
-            left_lift.origin().clone(),
+        let left_subj = FrozenSubject::from_snapshot(
+            self.left.code().snapshot(),
+            self.left.address(),
+            self.left.code().origin().clone(),
             left_opts,
         )
         .map_err(SdkError::analysis)?;
-        let right_subj = FrozenSubject::new(
-            right_lift.discovery_result(),
-            right_lift.origin().clone(),
+        let right_subj = FrozenSubject::from_snapshot(
+            self.right.code().snapshot(),
+            self.right.address(),
+            self.right.code().origin().clone(),
             right_opts,
         )
         .map_err(SdkError::analysis)?;
@@ -1618,11 +1633,11 @@ impl<'a, 'b, T: Target, K: CodeState> FrozenProgramCompareBuilder<'a, 'b, T, K> 
             max_blocks,
             ..self.limits
         };
-        let left_lift = self.left.lift()?;
         let left_policy = self.left.code().snapshot().policy();
-        let left_subj = FrozenSubject::new(
-            left_lift.discovery_result(),
-            left_lift.origin().clone(),
+        let left_subj = FrozenSubject::from_snapshot(
+            self.left.code().snapshot(),
+            self.left.address(),
+            self.left.code().origin().clone(),
             FrozenSubjectOptions {
                 ordinary_ram: true,
                 private_stack: self.private_stack.is_some(),

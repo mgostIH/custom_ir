@@ -235,14 +235,31 @@ fn main() -> Result<()> {
         ],
     )?;
     let self_lift = self_load.entry_function()?.lift()?;
-    assert!(
-        self_lift
-            .function()
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| matches!(i.op, Op::ReadMem(_)))
-    );
+    let self_insts: Vec<_> = self_lift
+        .function()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .collect();
+    let target_addr = OUT_BASE + 7;
+    assert!(self_insts.iter().any(|inst| {
+        matches!(
+            inst.op,
+            Op::ReadMem(access) if access.width == ir_core::ast::Width::B32
+        ) && inst.args.iter().any(|arg| match arg {
+            ir_core::ast::Operand::Imm(bits) => bits.low_u64() == target_addr,
+            ir_core::ast::Operand::Value(id) => self_insts.iter().any(|def| {
+                matches!(&def.op, Op::Const(bits) if bits.low_u64() == target_addr)
+                    && def.results.iter().any(|r| r.id == *id)
+            }),
+        })
+    }));
+    assert!(!self_insts.iter().any(|inst| {
+        matches!(&inst.op, Op::Const(bits) if bits.low_u64() == 0x1122_3344)
+            || inst.args.iter().any(|arg| {
+                matches!(arg, ir_core::ast::Operand::Imm(bits) if bits.low_u64() == 0x1122_3344)
+            })
+    }));
 
     println!(
         "10_dynamic_materialize OK: key={} insts={} pseudo_len={} premise_base={:#x}",

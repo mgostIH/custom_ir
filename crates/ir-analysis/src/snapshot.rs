@@ -580,6 +580,19 @@ impl CodeSnapshot {
 }
 
 fn classify_decode_error(address: Address, available: usize, detail: String) -> SnapshotError {
+    // `arch-x86` formats both `NoMoreBytes` and `InvalidInstruction` with
+    // `"invalid or truncated x86 instruction at ...: {:?}", decoder.last_error()`.
+    // Check the structured iced-x86 error variant name before generic substrings.
+    if detail.contains("NoMoreBytes") {
+        return SnapshotError::TruncatedInstruction {
+            address,
+            available,
+            detail,
+        };
+    }
+    if detail.contains("InvalidInstruction") {
+        return SnapshotError::DecodeFailed { address, detail };
+    }
     let lower = detail.to_ascii_lowercase();
     if lower.contains("truncat")
         || lower.contains("unexpected end")
@@ -837,16 +850,39 @@ mod tests {
             &arch_x86::X86,
         )?;
         assert!(discovered.readonly().is_empty());
-        let has_read_mem = discovered
+        let insts: Vec<_> = discovered
             .body()
             .function()
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|inst| matches!(inst.op, Op::ReadMem(_)));
+            .collect();
+        let has_dword_self_load = insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::ReadMem(access) if access.width == ir_core::ast::Width::B32
+            ) && inst.args.iter().any(|arg| match arg {
+                ir_core::ast::Operand::Imm(bits) => bits.low_u64() == 0x50_0007,
+                ir_core::ast::Operand::Value(id) => insts.iter().any(|def| {
+                    matches!(&def.op, Op::Const(bits) if bits.low_u64() == 0x50_0007)
+                        && def.results.iter().any(|r| r.id == *id)
+                }),
+            })
+        });
         assert!(
-            has_read_mem,
-            "load targeting frozen code bytes was unexpectedly folded"
+            has_dword_self_load,
+            "dword load targeting 0x500007 was unexpectedly folded: {}",
+            discovered.body().function()
+        );
+        let folded_const = insts.iter().any(|inst| {
+            matches!(&inst.op, Op::Const(bits) if bits.low_u64() == 0x1122_3344)
+                || inst.args.iter().any(|arg| {
+                    matches!(arg, ir_core::ast::Operand::Imm(bits) if bits.low_u64() == 0x1122_3344)
+                })
+        });
+        assert!(
+            !folded_const,
+            "frozen code bytes 0x11223344 were folded as a constant"
         );
         Ok(())
     }
@@ -966,6 +1002,66 @@ mod tests {
             discover_snapshot(&s, p.start_address(), Limits::default(), &arch_x86::X86),
             Err(SnapshotError::OutOfExtent { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn u64_max_single_byte_snapshot_lifts_without_overflow() -> Result<(), SnapshotError> {
+        // 1-byte INT3 at u64::MAX is a valid canonical x86-64 extent ending at the top of memory.
+        let p = PlacementBinding::new(u64::MAX, 1, ContextId(0), MachineTarget::X86_SYSV)?;
+        let s = CodeSnapshot::new(
+            p,
+            [0xccu8].as_slice(),
+            SnapshotLiftPolicy::default_for(MachineTarget::X86_SYSV),
+        )?;
+        let discovered =
+            discover_snapshot(&s, p.start_address(), Limits::default(), &arch_x86::X86)?;
+        assert_eq!(discovered.entry().pc, u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn x86_invalid_opcode_is_distinct_from_truncated_input() -> Result<(), SnapshotError> {
+        // `lock nop` (0xf0 0x90) is a complete invalid x86-64 encoding (`InvalidInstruction`),
+        // even with trailing bytes available in the window.
+        let inv_p = PlacementBinding::new(0x50_0000, 4, ContextId(0), MachineTarget::X86_SYSV)?;
+        let inv_s = CodeSnapshot::new(
+            inv_p,
+            [0xf0u8, 0x90, 0xc3, 0xc3].as_slice(),
+            SnapshotLiftPolicy::default_for(MachineTarget::X86_SYSV),
+        )?;
+        let inv_err = discover_snapshot(
+            &inv_s,
+            inv_p.start_address(),
+            Limits::default(),
+            &arch_x86::X86,
+        )
+        .err()
+        .expect("lock nop must fail in 64-bit mode");
+        assert!(
+            matches!(inv_err, SnapshotError::DecodeFailed { .. }),
+            "expected DecodeFailed for lock nop, got {inv_err:?}"
+        );
+
+        // 0xb8 0x01 0x02 is a truncated `mov eax, imm32` (`NoMoreBytes`).
+        let trunc_p = PlacementBinding::new(0x50_0000, 3, ContextId(0), MachineTarget::X86_SYSV)?;
+        let trunc_s = CodeSnapshot::new(
+            trunc_p,
+            [0xb8u8, 0x01, 0x02].as_slice(),
+            SnapshotLiftPolicy::default_for(MachineTarget::X86_SYSV),
+        )?;
+        let trunc_err = discover_snapshot(
+            &trunc_s,
+            trunc_p.start_address(),
+            Limits::default(),
+            &arch_x86::X86,
+        )
+        .err()
+        .expect("truncated mov must fail");
+        assert!(
+            matches!(trunc_err, SnapshotError::TruncatedInstruction { .. }),
+            "expected TruncatedInstruction for truncated mov, got {trunc_err:?}"
+        );
         Ok(())
     }
 }

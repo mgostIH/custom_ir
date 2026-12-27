@@ -146,8 +146,8 @@ pub use prepare::{
 pub use projection::{ApplicationStage, CheckedApplicationProjection, EliminatedSiteNote};
 pub use snapshot::{
     AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
-    FrozenConditionalEquivalence, FrozenDecision, FrozenInconclusive, FrozenLocalProof,
-    FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
+    FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence, FrozenInconclusive,
+    FrozenLocalProof, FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
     SnapshotCompareOptions, SnapshotCompareTarget, SnapshotOrigin, SnapshotOriginView,
     check_snapshot, compare_snapshot,
 };
