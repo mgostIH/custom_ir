@@ -716,6 +716,29 @@ impl Trace {
         check_digest(&self.image_sha1, expected).map_err(|error| error.to_string())
     }
 
+    /// Validate that this trace matches the given image digest, ISA, and static base.
+    pub fn check_static_image(
+        &self,
+        expected_sha1: &str,
+        isa: &str,
+        expected_base: Option<u64>,
+    ) -> Result<(), String> {
+        if self.rvas {
+            return Err("trace uses unnormalized RVAs; bind it to the image base before inspection".into());
+        }
+        check_digest(&self.image_sha1, expected_sha1).map_err(|error| error.to_string())?;
+        if self.architecture() != Some(isa) {
+            return Err(format!(
+                "trace architecture {} does not match image ISA {isa}",
+                self.isa
+            ));
+        }
+        if let Some(base) = expected_base {
+            self.check_base(base).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn check_static_identity(&self, header: &crate::Header) -> Result<(), TraceBindError> {
         if self.rvas { return Err(TraceBindError::RvaMode); }
         let contract = &header.semantic_contract;

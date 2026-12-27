@@ -200,6 +200,10 @@ impl<'a> Identity<'a> {
         overlay.check_base(self.overlay_base())
     }
 
+    pub fn check_trace(self, trace: &Trace) -> Result<(), String> {
+        trace.check_static_image(self.sha1, self.isa, self.trace_base())
+    }
+
     pub(super) fn new_overlay(self) -> Result<Overlay, String> {
         let mut overlay = Overlay::new(self.sha1)?;
         overlay.image_base = self.overlay_base();

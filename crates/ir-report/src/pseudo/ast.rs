@@ -326,11 +326,29 @@ pub struct OmittedRegion<'a> {
 /// A read-only projection, not a new function with discarded effects.
 #[derive(Debug)]
 pub struct Zoom<'a> {
-    pub function: &'a DecompFunc,
-    pub blocks: Vec<NodeId>,
-    pub entry_omitted: bool,
+    pub(super) function: &'a DecompFunc,
+    pub(super) blocks: Vec<NodeId>,
+    pub(super) entry_omitted: bool,
     /// Values needed by visible instructions or cut-edge parallel assignments
     /// whose defining statement/parameter is outside the selection.
-    pub external_defs: Vec<ExprId>,
-    pub omitted: Option<OmittedRegion<'a>>,
+    pub(super) external_defs: Vec<ExprId>,
+    pub(super) omitted: Option<OmittedRegion<'a>>,
+}
+
+impl<'a> Zoom<'a> {
+    pub fn function(&self) -> &'a DecompFunc {
+        self.function
+    }
+    pub fn blocks(&self) -> &[NodeId] {
+        &self.blocks
+    }
+    pub fn entry_omitted(&self) -> bool {
+        self.entry_omitted
+    }
+    pub fn external_defs(&self) -> &[ExprId] {
+        &self.external_defs
+    }
+    pub fn omitted(&self) -> Option<&OmittedRegion<'a>> {
+        self.omitted.as_ref()
+    }
 }

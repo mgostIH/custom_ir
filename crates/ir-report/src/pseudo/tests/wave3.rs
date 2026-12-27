@@ -59,7 +59,8 @@ fn four_latches_keep_five_distinct_backedges_and_their_effects() -> Test {
             Some(PlanDisposition::Printed)
         );
     }
-    let cut = f.zoom([*header])?.omitted.ok_or("missing cuts")?;
+    let header_zoom = f.zoom([*header])?;
+    let cut = header_zoom.omitted().ok_or("missing cuts")?;
     let params = &f.body().function().blocks[1].params;
     let backs: Vec<_> = cut
         .boundary
@@ -139,9 +140,9 @@ fn assert_scc_cut(prefix: &str, suffix: &str, left: u32) -> Test {
     assert!(f.nodes().iter().any(
         |node| matches!(&node.kind, NodeKind::Labels {entries: blocks} if *blocks == entries)
     ));
-    let cut = f
-        .zoom(entries)?
-        .omitted
+    let entries_zoom = f.zoom(entries)?;
+    let cut = entries_zoom
+        .omitted()
         .ok_or("missing entry and exit cuts")?;
     for entry in entries {
         assert_eq!(
@@ -247,10 +248,10 @@ fn sparse_and_disconnected_zooms_keep_duplicate_edge_ordinals_after_one_analysis
     };
     let selected = [BlockId(0), BlockId(200), BlockId(400), BlockId(401)];
     let sparse = f.zoom(selected)?;
-    let summary = sparse.omitted.as_ref().ok_or("missing sparse boundary")?;
+    let summary = sparse.omitted().ok_or("missing sparse boundary")?;
     assert_eq!((summary.blocks, summary.sites), (398, 398));
-    assert!(!sparse.entry_omitted);
-    assert_eq!(sparse.external_defs.len(), 4);
+    assert!(!sparse.entry_omitted());
+    assert_eq!(sparse.external_defs().len(), 4);
     let cuts: Vec<_> = summary
         .boundary
         .iter()
@@ -270,8 +271,8 @@ fn sparse_and_disconnected_zooms_keep_duplicate_edge_ordinals_after_one_analysis
     let doc = sparse.to_json()?;
     for _ in 0..3 {
         let join = f.zoom_at(at(201), 0)?;
-        assert_eq!(join.external_defs.len(), 2);
-        let cuts = join.omitted.ok_or("missing parallel edges")?.boundary;
+        assert_eq!(join.external_defs().len(), 2);
+        let cuts = &join.omitted().ok_or("missing parallel edges")?.boundary;
         assert_eq!(cuts.len(), 3);
         assert_eq!((cuts[0].from, cuts[0].ordinal), (BlockId(200), 0));
         assert_eq!((cuts[1].from, cuts[1].ordinal), (BlockId(200), 1));
@@ -284,13 +285,13 @@ fn sparse_and_disconnected_zooms_keep_duplicate_edge_ordinals_after_one_analysis
             cuts[1].edge.bindings[0].argument
         );
         let exit = f.zoom_at(at(400), 1)?;
-        assert!(exit.entry_omitted);
-        assert_eq!(exit.blocks, [f.blocks[399], f.blocks[400]]);
-        assert_eq!(exit.external_defs.len(), 2);
+        assert!(exit.entry_omitted());
+        assert_eq!(exit.blocks(), [f.blocks[399], f.blocks[400]]);
+        assert_eq!(exit.external_defs().len(), 2);
         let island = f.zoom_at(at(401), 0)?;
-        assert_eq!(island.blocks, [f.blocks[401]]);
-        assert!(island.entry_omitted && island.external_defs.is_empty());
-        let incoming = island.omitted.ok_or("missing mainland")?.boundary;
+        assert_eq!(island.blocks(), [f.blocks[401]]);
+        assert!(island.entry_omitted() && island.external_defs().is_empty());
+        let incoming = &island.omitted().ok_or("missing mainland")?.boundary;
         let [cut] = incoming.as_slice() else {
             panic!("expected exactly one cut")
         };
@@ -299,7 +300,7 @@ fn sparse_and_disconnected_zooms_keep_duplicate_edge_ordinals_after_one_analysis
             (BlockId(250), 1, BlockId(401))
         );
         let mainland = f.zoom((0..401).map(BlockId))?;
-        let rest = mainland.omitted.ok_or("missing disconnected block")?;
+        let rest = mainland.omitted().ok_or("missing disconnected block")?;
         assert_eq!((rest.blocks, rest.sites), (1, 2));
         assert_eq!(rest.boundary.len(), 1);
         assert!(std::ptr::eq(rest.boundary[0].edge, cut.edge));
@@ -310,7 +311,7 @@ fn sparse_and_disconnected_zooms_keep_duplicate_edge_ordinals_after_one_analysis
         );
         assert!(std::ptr::eq(owner, f.body()));
     }
-    assert!(f.zoom_at(ENTRY, usize::MAX)?.omitted.is_none());
+    assert!(f.zoom_at(ENTRY, usize::MAX)?.omitted().is_none());
     assert_eq!(ANALYSIS_RUNS.with(|counter| counter.get()), 1);
     Ok(())
 }

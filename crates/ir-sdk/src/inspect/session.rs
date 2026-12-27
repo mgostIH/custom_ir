@@ -157,12 +157,44 @@ impl Options<'_> {
         if self.slice_only && (self.slices.is_empty() || self.format != Format::Brief) {
             return Err("slice-only requires a focus and brief output".into());
         }
+        let has_window = self.around_pc.is_some()
+            || self.window_blocks.is_some()
+            || self.window_limit.is_some();
+        if self.around_pc.is_some() && self.window_blocks.is_some() {
+            return Err("--around-pc and --blocks are mutually exclusive".into());
+        }
+        if (has_window || self.window_radius.is_some()) && self.format != Format::Pseudo {
+            return Err(
+                "--around-pc, --blocks, --radius-blocks, and --limit-blocks require --format pseudo"
+                    .into(),
+            );
+        }
+        if has_window && self.specialize.is_some() {
+            return Err(
+                "--around-pc, --blocks, and --limit-blocks cannot be combined with --specialize"
+                    .into(),
+            );
+        }
+        if (self.around_pc.is_some() || self.window_blocks.is_some())
+            && self.direction_slice.is_some()
+        {
+            return Err(
+                "--around-pc and --blocks cannot be combined with directional slicing".into(),
+            );
+        }
+        if self.window_radius.is_some()
+            && self.around_pc.is_none()
+            && self.direction_slice.is_none()
+        {
+            return Err("--radius-blocks requires --around-pc or directional slicing".into());
+        }
         if self.resources.index.is_some()
             && self.format != Format::Brief
+            && self.format != Format::IrJson
             && !self.format.is_pseudo_family()
             && !self.directional_or_specialized()
         {
-            return Err("indexed inspection requires brief or pseudo output".into());
+            return Err("indexed inspection requires brief, ir-json, or pseudo output".into());
         }
         Ok(())
     }
@@ -328,9 +360,7 @@ pub fn inspect_fixture(
         EmbeddedFixture::Arm => "fixture arm",
         EmbeddedFixture::Thumb => "fixture thumb",
         EmbeddedFixture::X86 => "fixture x86",
-        EmbeddedFixture::N64 => {
-            return Err("EmbeddedFixture::N64 requires N64 inspection".into());
-        }
+        EmbeddedFixture::N64 => "fixture n64",
     };
     fixture.visit(|fixture| {
         let roots = entry
@@ -349,22 +379,40 @@ pub fn inspect_fixture(
         let aligned = arch_gba::assume_aligned_loads();
         // The fixture uses a raw target profile, not the cartridge profile.
         let use_aligned = options.assume_aligned_loads;
-        let lifter = if use_aligned {
+        let lifter = if use_aligned && fixture.target != MachineTarget::MIPS_O32 {
             &aligned as &dyn arch_common::Lifter
         } else {
             fixture.lifter
+        };
+        let placement = if fixture.target == MachineTarget::MIPS_O32 {
+            ir_workbench::index_build::BootView::linked_fixture(
+                fixture.readonly[0].1,
+                options.resources.project,
+                &ir_workbench::index_build::IndexBuildOptions::default(),
+            )?
+            .placement
+        } else {
+            ir_index::ImagePlacement::Unmapped
         };
         let image = Image {
             origin: fixture.origin(),
             digest: Some(&fixture.digest),
             mappings: &mappings,
             readonly: &fixture.readonly,
-            placement: ir_index::ImagePlacement::Unmapped,
+            placement,
             readonly_contract: Default::default(),
         };
         if let Some(idx) = options.resources.index {
             Identity::target(&fixture.digest, fixture.target, image.placement)
                 .check_index(idx.contract())?;
+        }
+        if let Some(overlay) = options.resources.overlay {
+            Identity::target(&fixture.digest, fixture.target, image.placement)
+                .check_overlay(overlay)?;
+        }
+        if let Some(trace) = options.resources.trace {
+            Identity::target(&fixture.digest, fixture.target, image.placement)
+                .check_trace(trace.trace)?;
         }
         inspect_static(
             &mut text,
@@ -385,7 +433,18 @@ pub fn inspect_fixture(
                 same_function: None,
                 ast: None,
             },
-            |_, at| fixture.decode(at, lifter),
+            |_, at| {
+                if fixture.target == MachineTarget::MIPS_O32 {
+                    ir_image::fixture::n64::decode_with_contract(
+                        fixture.readonly[0].1,
+                        at,
+                        None,
+                        ir_image::fixture::n64::Loads::from(use_aligned),
+                    )
+                } else {
+                    fixture.decode(at, lifter)
+                }
+            },
             true,
             use_aligned,
         )
@@ -573,6 +632,15 @@ fn run(
     if let Some(receipts) = resources.receipts {
         check_receipts(image, receipts, options)?;
     }
+    if let Some(overlay) = resources.overlay {
+        Identity::image(image).check_overlay(overlay)?;
+    }
+    if let Some(trace) = resources.trace {
+        if image.is_patched() {
+            return Err("base-image trace cannot be attached to a patched revision".into());
+        }
+        Identity::image(image).check_trace(trace.trace)?;
+    }
     let placement = ir_workbench::claim::index_placement(image.mapping().placement());
     let mxcsr = options.assume_default_mxcsr;
     let aligned = options.assume_aligned_loads;
@@ -637,7 +705,14 @@ fn run(
             };
             let origin = origin.as_deref().expect("ELF origin");
             let names = executable::names(&image.functions, &image.imports);
-            let lifter = ir_image::elf::analysis_lifter(mxcsr);
+            let lifter = if options.format.is_pseudo_family()
+                && !options.pseudo_strict
+                && resources.receipts.is_some()
+            {
+                ir_image::elf::proof_lifter(mxcsr)
+            } else {
+                ir_image::elf::analysis_lifter(mxcsr)
+            };
             let initial_data = if options
                 .specialize
                 .as_ref()
@@ -1300,7 +1375,11 @@ fn report_discovery(
         mxcsr,
         assume_aligned_loads: aligned,
         n64_immutable_payload: options.n64_immutable_payload,
-        assume_canonical_addresses: matches!(target.profile().isa(), arch_common::Isa::X86_64),
+        assume_canonical_addresses: matches!(target.profile().isa(), arch_common::Isa::X86_64)
+            && !(target == MachineTarget::X86_SYSV
+                && options.format.is_pseudo_family()
+                && !options.pseudo_strict
+                && options.resources.receipts.is_some()),
     });
     let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
     let mut slice_memory: Option<MemoryContract> = None;
@@ -1544,7 +1623,19 @@ fn report_discovery(
             .map_err(|e| e.to_string())?;
         return functions(out, &prepared, discovered, &supplements);
     }
-    let (analysis, types) = prepared.analyze_for_report(abi, 100_000, frame, image.readonly)?;
+    let (analysis, types) = match prepared.analyze_for_report(abi, 100_000, frame, image.readonly) {
+        Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => {
+            return without_analysis(
+                out,
+                &prepared,
+                discovered,
+                &supplements,
+                options.format,
+                &reason,
+            );
+        }
+        result => result?,
+    };
     let type_notice = (!types.partial_regions.is_empty() || !types.widened_regions.is_empty()
         || !types.reduced_summaries.is_empty() || !types.withheld_summaries.is_empty()).then(|| format!(
         "type-analysis budget: partial types ({} functions in partial regions, {} widened; {} callee summaries reduced, {} withheld). Lifted IR and effects are retained.",
@@ -1911,6 +2002,39 @@ fn write_overlay_notes(
 }
 
 use ir_analysis::view::PreparedModule;
+fn without_analysis(
+    out: &mut impl Write,
+    prepared: &PreparedModule<'_>,
+    discovery: &ir_analysis::discover::Discovery,
+    supplements: &Supplements<'_>,
+    format: Format,
+    reason: &str,
+) -> Result<(), String> {
+    if format == Format::Dossier {
+        let mut row = |v| ir_report::dossier::write_row(out, &v).map_err(|e| e.to_string());
+        row(serde_json::json!({
+            "kind": "analysis_unavailable",
+            "reason": reason,
+            "declared_callee_bodies": supplements.declared_contracts,
+            "proved_receipt_bodies": [],
+        }))?;
+        for (at, f) in prepared.bodies.iter().map(|(a, body)| (a, body.function())) {
+            row(serde_json::json!({
+                "kind": "raw_ir",
+                "entry": format!("{:#x}", at.pc),
+                "context": at.context.0,
+                "ir": f.to_string(),
+                "declared_contract_evidence": supplements.declared_evidence(discovery, *at),
+                "proved_receipt_sha1": null,
+            }))?;
+        }
+        Ok(())
+    } else {
+        writeln!(out, "// analysis unavailable: {reason}").map_err(|e| e.to_string())?;
+        functions(out, prepared, discovery, supplements)
+    }
+}
+
 fn functions(
     out: &mut impl Write,
     prepared: &PreparedModule<'_>,

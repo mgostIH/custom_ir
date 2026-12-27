@@ -470,6 +470,23 @@ impl Zoom<'_> {
             ") {{ // explicit projection; proof={}",
             f.status.label()
         )?;
+        if let Some(facts) = f.facts.as_deref() {
+            if let Some(scope) = &facts.authority.scope {
+                writeln!(out, "  // proof scope: {}", note_text(scope))?;
+            }
+            if !facts.authority.premises.is_empty() {
+                writeln!(
+                    out,
+                    "  // proof premises: {}",
+                    note_text(&facts.authority.premises.join(", "))
+                )?;
+            }
+            for branch in &facts.branches {
+                writeln!(out, "  // {}", note_text(branch))?;
+            }
+        } else if let super::ProofStatus::Incomplete { reason } = f.proof_status() {
+            writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
+        }
         for (&id, comment) in &f.presentation.comments {
             if let NodeKind::Loop { header, .. } = f.nodes[id.0].kind {
                 writeln!(out, "  // loop bb{}: {}", header.0, note_text(comment))?;

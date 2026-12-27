@@ -102,7 +102,7 @@ fn static_entry_preserves_owner_context_and_unelided_strict_bytes() -> TestResul
     let f = lifted.decompile(PseudoStyle::Strict)?;
     assert_ownership(&f, &lifted.discovery().bodies[&lifted.entry()])?;
     assert_eq!(f.subject().target, lifted.machine());
-    assert!(!f.zoom_at(f.subject().entry, 0)?.entry_omitted);
+    assert!(!f.zoom_at(f.subject().entry, 0)?.entry_omitted());
     assert_eq!(f.diagnostics(), lifted.discovery().graph.diagnostics);
     assert!(
         matches!(&f.subject().source, DecompSource::Image { digest, placement, discipline: LiftDiscipline::Numeric }
@@ -208,7 +208,7 @@ fn live_edits_and_zoom_need_only_the_ast_and_leave_semantics_intact() -> TestRes
     f.set_comment(None);
     assert!(!f.render().contains("review"));
     let zoom = f.zoom([BlockId(0)])?;
-    let omitted = zoom.omitted.ok_or("missing boundary marker")?;
+    let omitted = zoom.omitted().ok_or("missing boundary marker")?;
     assert_eq!(omitted.blocks + 1, f.body().function().blocks.len());
     assert!(omitted.boundary.iter().any(|e| e.from == BlockId(0)));
     assert_eq!(&subject, f.subject());

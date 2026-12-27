@@ -57,12 +57,12 @@ fn one_analysis_four_hundred_blocks_many_zooms_and_replay() -> Test {
     );
     for n in [405, 401, 404, 403, 402, 0] {
         let z = f.zoom_at(addr(n), 0)?;
-        let summary = z.omitted.as_ref().ok_or("cut")?;
+        let summary = z.omitted().ok_or("cut")?;
         assert_eq!(summary.blocks, 405);
         assert!(!summary.boundary.is_empty());
-        assert_eq!(z.entry_omitted, n != 0);
+        assert_eq!(z.entry_omitted(), n != 0);
         if matches!(n, 402..=405) {
-            assert!(!z.external_defs.is_empty());
+            assert!(!z.external_defs().is_empty());
         }
         if n == 404 {
             assert!(summary.boundary.iter().any(|e| e.from == BlockId(404)
