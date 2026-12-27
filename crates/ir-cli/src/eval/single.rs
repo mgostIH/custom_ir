@@ -83,8 +83,13 @@ pub(super) fn single_run(
         let regions: Vec<MemoryRegion> = memory
             .iter()
             .map(|r| {
+                let len = r.bytes.len() as u64;
+                let start = ir_index::GuestDataAddr::span(guest.abi, r.start, len)?.get();
+                start
+                    .checked_add(len)
+                    .ok_or("memory region address overflows")?;
                 Ok(MemoryRegion {
-                    start: ir_index::GuestDataAddr::span(guest.abi, r.start, r.bytes.len() as u64)?.get(),
+                    start,
                     bytes: r.bytes.clone(),
                     writable: true,
                     name: ANALYST_MEM.into(),
@@ -93,6 +98,12 @@ pub(super) fn single_run(
             .collect::<Result<Vec<_>, String>>()?;
         let mut sorted = regions;
         sorted.sort_unstable_by_key(|r| r.start);
+        if sorted
+            .windows(2)
+            .any(|w| w[0].start.saturating_add(w[0].bytes.len() as u64) > w[1].start)
+        {
+            return Err("overlapping --mem regions".into());
+        }
         check_boot_code(n64, entry, index.as_deref_mut(), &sorted)?;
     }
 

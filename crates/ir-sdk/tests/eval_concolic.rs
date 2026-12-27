@@ -26,11 +26,15 @@ use ir_sdk::{
         execute_concolic_with_seed_validator, replay_seed_on_code, validate_memory_inputs,
         verify_seed_binding,
     },
-    eval::{EvalStop, MAX_REGS, eval_ir},
+    eval::{
+        BatchOptions, EvalStop, GuestEvalSpec, MAX_PREVIEW_BYTES, MAX_REGS,
+        StandaloneIrEvalRequest, eval_ir, eval_ir_with_options, evaluate_snapshot, execute_eval,
+    },
     prelude::*,
+    target::GbaReg,
 };
 #[cfg(feature = "cranelift")]
-use ir_sdk::eval::{EvalBufferSpec, GuestEvalSpec};
+use ir_sdk::eval::EvalBufferSpec;
 
 #[test]
 fn concolic_trap_and_patch_example_scenario() {
@@ -162,14 +166,28 @@ struct TestTempDir(PathBuf);
 impl TestTempDir {
     fn new(tag: &str) -> Self {
         let base = std::env::temp_dir();
-        let id = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!(
-            "custom_ir_eval_concolic_test_{tag}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create test temp dir");
-        Self(path)
+        for _ in 0..64 {
+            let id = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = base.join(format!(
+                "custom_ir_eval_concolic_test_{tag}_{}_{id}_{nanos:x}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create exclusive test temp dir: {err}"),
+            }
+        }
+        panic!("failed to allocate unique private test temp dir");
     }
 }
 
@@ -443,6 +461,174 @@ fn seed_binding_tracks_base_digest_and_rejects_unvalidated_or_mutated_seeds() {
     bad_base.binding.kind = SeedBindingKind::Base;
     bad_base.binding.base_digest = Some("deadbeef".to_owned());
     assert!(verify_seed_binding(base.image(), &bad_base).is_err());
+
+    let mut bad_image_base = rev_seed.clone();
+    bad_image_base.binding.image_base = 0x1000;
+    assert!(verify_seed_binding(rev.image(), &bad_image_base).is_err());
+    assert!(replay_seed_on_code(&rev, &bad_image_base, 10_000).is_err());
+
+    let oversized_tmp = tmp.0.join("oversized.seed.json");
+    let huge = serde_json::json!({ "pad": "a".repeat((16 << 20) + 1) });
+    assert!(
+        ir_sdk::concolic::publish_seed(&oversized_tmp, &huge).is_err(),
+        "SDK publish_seed must reject >16 MiB payloads"
+    );
+    assert!(!oversized_tmp.exists());
+}
+
+#[test]
+fn snapshot_validation_entry_binding_bank_scoping_and_preview_caps() {
+    let f_code: &[u8] = &[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
+    let g_code: &[u8] = &[0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 7; ret
+    let elf = build_test_elf(&[(TEST_TEXT_BASE, "f", f_code), (TEST_TEXT_BASE + 0x10, "g", g_code)]);
+    let base = Program::<Elf64>::from_elf_bytes(elf).expect("load elf");
+
+    // Batch defaults must not retain full guest memory snapshots per site.
+    assert!(!BatchOptions::default().include_memory_snapshot);
+
+    // Typed register lookup must reject foreign register banks (GbaReg on Elf64).
+    let eval_f = base
+        .function(TEST_TEXT_BASE)
+        .expect("f")
+        .eval()
+        .run()
+        .expect("eval f");
+    let x86_rax = X86Reg::from_id(RegId(0)).expect("x86 rax");
+    let gba_r0 = GbaReg::from_id(RegId(0)).expect("gba r0");
+    assert_eq!(eval_f.register(x86_rax).map(Bits::low_u64), Some(42));
+    assert_eq!(eval_f.register(gba_r0), None, "foreign GbaReg must not alias x86 rax");
+    assert_eq!(eval_f.raw_register(RegId(0)).map(Bits::low_u64), Some(42));
+
+    // Unsorted higher-address-first snapshot hiding code overlap must fail closed.
+    let unsorted_snap = ir_index::trace::Snapshot {
+        entry: TEST_TEXT_BASE,
+        regs: BTreeMap::from([("rsp".to_owned(), "0x7fff00000ff8".to_owned())]),
+        memory: vec![
+            ir_index::trace::Memory {
+                addr: 0x7fff_0000_0ff8,
+                bytes: 0x7ffe_0000_0000u64.to_le_bytes().to_vec(),
+                writable: true,
+            },
+            ir_index::trace::Memory {
+                addr: TEST_TEXT_BASE,
+                bytes: vec![0x90],
+                writable: true,
+            },
+        ],
+        note: None,
+    };
+    assert!(
+        evaluate_snapshot(base.image(), &unsorted_snap, GuestEvalSpec::default()).is_err(),
+        "unsorted snapshot spans must be rejected before W^X checks"
+    );
+
+    // 1-byte snapshot span at u64::MAX must fail cleanly without overflow/panic.
+    let overflow_snap = ir_index::trace::Snapshot {
+        entry: TEST_TEXT_BASE,
+        regs: BTreeMap::from([("rsp".to_owned(), "0x7fff00000ff8".to_owned())]),
+        memory: vec![
+            ir_index::trace::Memory {
+                addr: 0x7fff_0000_0ff8,
+                bytes: 0x7ffe_0000_0000u64.to_le_bytes().to_vec(),
+                writable: true,
+            },
+            ir_index::trace::Memory {
+                addr: u64::MAX,
+                bytes: vec![0xaa],
+                writable: true,
+            },
+        ],
+        note: None,
+    };
+    assert!(
+        evaluate_snapshot(base.image(), &overflow_snap, GuestEvalSpec::default()).is_err(),
+        "u64::MAX snapshot span must fail checked exclusive-end validation"
+    );
+
+    // Snapshot for `f` attached to `g` must be rejected.
+    let f_snap = ir_index::trace::Snapshot {
+        entry: TEST_TEXT_BASE,
+        regs: BTreeMap::from([("rsp".to_owned(), "0x7fff00000ff8".to_owned())]),
+        memory: vec![ir_index::trace::Memory {
+            addr: 0x7fff_0000_0ff8,
+            bytes: 0x7ffe_0000_0000u64.to_le_bytes().to_vec(),
+            writable: true,
+        }],
+        note: None,
+    };
+    let mismatch_err = base
+        .function(TEST_TEXT_BASE + 0x10)
+        .expect("g")
+        .eval()
+        .snapshot(f_snap)
+        .run()
+        .expect_err("snapshot of f must be rejected when attached to g");
+    assert!(
+        mismatch_err.to_string().contains("does not match requested entry"),
+        "{mismatch_err}"
+    );
+
+    // Non-generic evaluators must enforce inspect_mem preview bounds.
+    let bad_guest_preview = execute_eval(
+        base.image(),
+        GuestEvalSpec {
+            entry: Address {
+                context: ir_core::ast::ContextId(0),
+                pc: TEST_TEXT_BASE,
+            },
+            inspect_mem: vec![(RegId(0), MAX_PREVIEW_BYTES + 1)],
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(bad_guest_preview.is_err());
+
+    let ir_fn = ir_core::text::parse("fn @id() -> bv32 { entry: ret 0:bv32 }").expect("parse");
+    let bad_ir_preview = eval_ir_with_options(
+        &ir_fn,
+        StandaloneIrEvalRequest {
+            inspect_mem: vec![(RegId(0), "r0".to_owned(), MAX_PREVIEW_BYTES + 1)],
+            ..Default::default()
+        },
+    );
+    assert!(bad_ir_preview.is_err());
+}
+
+#[test]
+fn non_terminating_trap_event_is_retained_and_verified_past_earlier_unimplemented() {
+    let f = ir_core::text::parse(
+        "fn @two_traps(%x: bv32) -> bv32 {
+           entry:
+             trap[unimplemented]
+             %c: bv1 = eq %x, 9:bv32
+             br_if %c, real_trap, done
+           real_trap:
+             trap[7]
+             ret 1:bv32
+           done:
+             ret 0:bv32
+         }",
+    )
+    .expect("parse IR");
+
+    let report = execute_concolic_ir(
+        &f,
+        StandaloneConcolicSpec {
+            target: Some(ConcolicTarget::Trap),
+            limits: ConcolicLimits::default(),
+            verify_winner: true,
+            ..Default::default()
+        },
+    )
+    .expect("concolic two_traps");
+    assert_eq!(report.outcome, ConcolicOutcome::Reached);
+    let winner = report.winner().expect("winner");
+    assert!(
+        winner.replay_verified,
+        "winning non-terminating trap[7] must pass replay verification past earlier unimplemented trap"
+    );
+    let trap = winner.trap.as_ref().expect("retained non-terminating trap");
+    assert_eq!(trap.reason, ir_core::ast::TrapReason::Arch(7));
 }
 
 #[test]
@@ -582,5 +768,49 @@ fn cranelift_parity_nested_call_depth_limit_and_uninit_scratch_buffer() {
         ),
         "step-vs-block budget exhaustion must report Unsupported, got {:?}",
         budget_mismatch.status
+    );
+
+    // Self-cycle and two-function indirect tail-jump cycles must terminate with
+    // Unsupported without overflowing the stack.
+    let self_tail: &[u8] = &[
+        0x48, 0xb8, 0x40, 0x10, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe0,
+    ];
+    let tail_a: &[u8] = &[
+        0x48, 0xb8, 0x60, 0x10, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe0,
+    ];
+    let tail_b: &[u8] = &[
+        0x48, 0xb8, 0x50, 0x10, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe0,
+    ];
+    let cycle_elf = build_test_elf(&[
+        (TEST_TEXT_BASE + 0x40, "self_tail", self_tail),
+        (TEST_TEXT_BASE + 0x50, "tail_a", tail_a),
+        (TEST_TEXT_BASE + 0x60, "tail_b", tail_b),
+    ]);
+    let cycle_prog = Program::<Elf64>::from_elf_bytes(cycle_elf).expect("load cycle elf");
+    let self_cycle = cycle_prog
+        .function(TEST_TEXT_BASE + 0x40)
+        .expect("self_tail")
+        .eval()
+        .max_steps(2000)
+        .expect("max_steps")
+        .run_with_cranelift_parity()
+        .expect("self_cycle parity");
+    assert!(
+        matches!(self_cycle.status, CraneliftParityStatus::Unsupported { .. }),
+        "self tail cycle must report Unsupported, got {:?}",
+        self_cycle.status
+    );
+    let pair_cycle = cycle_prog
+        .function(TEST_TEXT_BASE + 0x50)
+        .expect("tail_a")
+        .eval()
+        .max_steps(2000)
+        .expect("max_steps")
+        .run_with_cranelift_parity()
+        .expect("pair_cycle parity");
+    assert!(
+        matches!(pair_cycle.status, CraneliftParityStatus::Unsupported { .. }),
+        "two-function tail cycle must report Unsupported, got {:?}",
+        pair_cycle.status
     );
 }

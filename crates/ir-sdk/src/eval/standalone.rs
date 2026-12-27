@@ -179,6 +179,16 @@ pub fn eval_ir_with_options(
             "standalone eval exceeds register/buffer/inspection limits ({MAX_REGS}/{MAX_BUFFERS}/{MAX_INSPECTIONS})"
         )));
     }
+    if req
+        .inspect_mem
+        .iter()
+        .any(|(_, _, len)| !(1..=super::MAX_PREVIEW_BYTES).contains(len))
+    {
+        return Err(SdkError::invalid_argument(format!(
+            "inspect_mem length must be in 1..={}",
+            super::MAX_PREVIEW_BYTES
+        )));
+    }
     if function.returns.len() > MAX_RETURNS
         || function
             .returns
@@ -229,6 +239,7 @@ pub fn eval_ir_with_options(
             entry: None,
             inspections: &req.inspect_mem,
             include_initial_data: false,
+            include_memory: true,
             captured: false,
             inline_ir: false,
             smt_concretization: None,

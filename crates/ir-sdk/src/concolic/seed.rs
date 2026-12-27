@@ -36,6 +36,8 @@ use super::host::{GuestLayout, isa_name};
 pub const SEED_PROVENANCE: &str = "smt-replayed-witness";
 /// Maximum inline call depth admitted by seed schema v1.
 pub const MAX_INLINE_DEPTH: usize = 4;
+/// Maximum serialized byte size of a schema v1 seed JSON file (16 MiB).
+pub const MAX_SEED_JSON_BYTES: usize = 16 << 20;
 const MAX_SEED_REGS: usize = 64;
 const MAX_SEED_MEMORY: usize = 1 << 20;
 const MAX_SEED_STEPS: usize = 1_000_000;
@@ -370,6 +372,12 @@ pub fn verify_seed_binding(image: &AdmittedImage, seed: &VerifiedSeed) -> Result
     };
     let seed_base = crate::inspect::parse_address(&seed.image_base)
         .ok_or_else(|| SdkError::invalid_argument(format!("invalid seed image_base {:?}", seed.image_base)))?;
+    if seed.binding.image_base != seed_base {
+        return Err(SdkError::invalid_argument(format!(
+            "seed binding image_base ({:#x}) does not match seed image_base ({seed_base:#x})",
+            seed.binding.image_base
+        )));
+    }
     if active_base != seed_base {
         return Err(SdkError::invalid_argument(format!(
             "seed image_base mismatch: seed expects {seed_base:#x}, active image base is {active_base:#x}"
@@ -454,10 +462,14 @@ pub fn replay_seed_on_code<T: Target, K: CodeState>(
 
 /// Validate a typed [`VerifiedSeed`] against schema v1 bounds without JSON scraping.
 pub fn validate_seed(seed: &VerifiedSeed) -> std::result::Result<(), String> {
+    let Some(seed_base) = crate::inspect::parse_address(&seed.image_base) else {
+        return Err(format!("invalid seed image_base {:?}", seed.image_base));
+    };
     if seed.seed_version != 1
         || seed.provenance != SEED_PROVENANCE
         || !seed.replayed
         || seed.binding.active_digest != seed.image_sha1
+        || seed.binding.image_base != seed_base
         || (seed.binding.kind == SeedBindingKind::Base && seed.binding.base_digest.is_some())
         || (seed.binding.kind == SeedBindingKind::Revision
             && seed.binding.base_digest.as_deref() == Some(seed.image_sha1.as_str()))
@@ -479,6 +491,13 @@ pub fn validate_seed(seed: &VerifiedSeed) -> std::result::Result<(), String> {
 /// Never replaces an existing destination file.
 pub fn publish_seed(path: &Path, payload: &Value) -> std::result::Result<(), String> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut encoded = serde_json::to_vec(payload).map_err(|e| format!("{}: {e}", path.display()))?;
+    encoded.push(b'\n');
+    if encoded.len() > MAX_SEED_JSON_BYTES {
+        return Err(format!(
+            "oversized reach seed; exceeds {MAX_SEED_JSON_BYTES} byte limit"
+        ));
+    }
     let mut name = path
         .file_name()
         .ok_or("seed output needs a filename")?
@@ -489,10 +508,7 @@ pub fn publish_seed(path: &Path, payload: &Value) -> std::result::Result<(), Str
     let mut file =
         std::fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = (|| -> std::io::Result<()> {
-        let mut writer = std::io::BufWriter::new(&mut file);
-        writeln!(writer, "{payload}")?;
-        writer.flush()?;
-        drop(writer);
+        file.write_all(&encoded)?;
         file.sync_all()?;
         drop(file);
         std::fs::hard_link(&tmp, path)

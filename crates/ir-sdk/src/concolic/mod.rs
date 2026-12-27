@@ -941,11 +941,13 @@ fn execute_concolic_inner(
         && let Some(idx) = exploration.winning_run
         && let Some(ref goal) = goal
     {
+        let win = &exploration.runs[idx];
         replay_verify_guest(
             &program,
             &layout,
-            &exploration.runs[idx].inputs,
+            &win.inputs,
             goal,
+            winning_trap(win),
             spec.limits.max_steps,
         )
     } else {
@@ -960,8 +962,7 @@ fn execute_concolic_inner(
             .ok_or_else(|| SdkError::analysis("emit_seed requires a reached target witness"))?;
         let win = &exploration.runs[win_idx];
         let seed_target = if matches!(spec.target, Some(ConcolicTarget::Trap)) {
-            let trap = win
-                .trap
+            let trap = winning_trap(win)
                 .ok_or_else(|| SdkError::analysis("winning trap run missing trap site"))?;
             let pc = program
                 .pc_of_site(trap.function, trap.site)
@@ -1264,10 +1265,12 @@ pub fn execute_concolic_ir(
         && let Some(idx) = exploration.winning_run
         && let Some(ref goal) = goal
     {
+        let win = &exploration.runs[idx];
         replay_verify_standalone(
             function,
-            &exploration.runs[idx].inputs,
+            &win.inputs,
             goal,
+            winning_trap(win),
             spec.limits.max_steps,
             make_host,
         )
@@ -1395,11 +1398,22 @@ fn validate_mem_caps(mem: &[(u64, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+fn winning_trap(run: &ir_sat::concolic::Execution) -> Option<ir_sat::concolic::TrapHit> {
+    run.trap.or_else(|| {
+        run.trap_events
+            .iter()
+            .copied()
+            .find(|t| t.reason != ir_core::ast::TrapReason::Unimplemented)
+            .or_else(|| run.trap_events.first().copied())
+    })
+}
+
 fn replay_verify_guest(
     program: &LiftedProgram,
     layout: &GuestLayout,
     inputs: &Inputs,
     goal: &TargetGoal,
+    expected_trap: Option<ir_sat::concolic::TrapHit>,
     max_steps: usize,
 ) -> bool {
     let Ok(mut host) = layout.spawn(inputs) else {
@@ -1457,6 +1471,9 @@ fn replay_verify_guest(
                     break;
                 }
                 if matches!(goal, TargetGoal::Trap) {
+                    let Some(expected) = expected_trap else {
+                        return false;
+                    };
                     let func = match frame.scope {
                         None => program.root.function.as_ref(),
                         Some(addr) => match program.callees.get(&addr) {
@@ -1466,7 +1483,10 @@ fn replay_verify_guest(
                     };
                     if let Site::Inst(b, idx) = site
                         && let Some(inst) = func.blocks.get(b.0 as usize).and_then(|blk| blk.insts.get(idx))
-                        && matches!(inst.op, ir_core::ast::Op::Trap(_))
+                        && let ir_core::ast::Op::Trap(reason) = inst.op
+                        && frame.scope == expected.function
+                        && site == expected.site
+                        && reason == expected.reason
                     {
                         reached = true;
                         break;
@@ -1475,9 +1495,13 @@ fn replay_verify_guest(
             }
             match frame.machine.step(&mut host) {
                 Ok(ir_eval::Step::Advanced(_)) => {}
-                Ok(ir_eval::Step::Exit(Exit::Trap(_))) => {
+                Ok(ir_eval::Step::Exit(Exit::Trap(reason))) => {
                     if matches!(goal, TargetGoal::Trap) {
-                        reached = true;
+                        reached = expected_trap.is_some_and(|expected| {
+                            frame.scope == expected.function
+                                && site_now == Some(expected.site)
+                                && reason == expected.reason
+                        });
                     }
                     break;
                 }
@@ -1530,6 +1554,7 @@ fn replay_verify_standalone(
     function: &Function,
     inputs: &Inputs,
     goal: &TargetGoal,
+    expected_trap: Option<ir_sat::concolic::TrapHit>,
     max_steps: usize,
     make_host: impl Fn(&Inputs) -> std::result::Result<StandaloneHost, String>,
 ) -> bool {
@@ -1545,7 +1570,8 @@ fn replay_verify_standalone(
     let mut remaining = max_steps;
     while remaining > 0 {
         remaining -= 1;
-        if let Some(site) = machine.site() {
+        let site_now = machine.site();
+        if let Some(site) = site_now {
             match goal {
                 TargetGoal::Block { function: None, block }
                     if matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block) =>
@@ -1553,9 +1579,15 @@ fn replay_verify_standalone(
                     return true;
                 }
                 TargetGoal::Trap => {
+                    let Some(expected) = expected_trap else {
+                        return false;
+                    };
                     if let Site::Inst(b, idx) = site
                         && let Some(inst) = function.blocks.get(b.0 as usize).and_then(|blk| blk.insts.get(idx))
-                        && matches!(inst.op, ir_core::ast::Op::Trap(_))
+                        && let ir_core::ast::Op::Trap(reason) = inst.op
+                        && expected.function.is_none()
+                        && site == expected.site
+                        && reason == expected.reason
                     {
                         return true;
                     }
@@ -1565,7 +1597,14 @@ fn replay_verify_standalone(
         }
         match machine.step(&mut host) {
             Ok(ir_eval::Step::Advanced(_)) => {}
-            Ok(ir_eval::Step::Exit(Exit::Trap(_))) => return matches!(goal, TargetGoal::Trap),
+            Ok(ir_eval::Step::Exit(Exit::Trap(reason))) => {
+                return matches!(goal, TargetGoal::Trap)
+                    && expected_trap.is_some_and(|expected| {
+                        expected.function.is_none()
+                            && site_now == Some(expected.site)
+                            && reason == expected.reason
+                    });
+            }
             Ok(ir_eval::Step::Exit(Exit::Return(_)) | ir_eval::Step::Exit(Exit::IndirectJump(_)) | ir_eval::Step::Exit(Exit::Call(_))) => {
                 return false;
             }
@@ -1617,7 +1656,7 @@ fn build_report(
             run_index: idx,
             inputs: ConcolicInputs::from(run.inputs.as_ref()),
             exit: run.exit.clone(),
-            trap: run.trap.map(map_trap),
+            trap: winning_trap(run).map(map_trap),
             target_reached: run.target_reached,
             replay_verified: exploration.winning_run == Some(idx) && winner_verified,
         })

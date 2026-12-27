@@ -80,6 +80,9 @@ pub struct BatchOptions {
     pub assume_default_mxcsr: bool,
     /// Map initial writable ELF/PE data or read-only N64 boot payload.
     pub include_initial_data: bool,
+    /// Retain full initialized memory snapshots on every row (defaults to `false`
+    /// to avoid copying megabytes of guest memory per call site).
+    pub include_memory_snapshot: bool,
 }
 
 impl Default for BatchOptions {
@@ -90,6 +93,7 @@ impl Default for BatchOptions {
             max_sites: MAX_SITES,
             assume_default_mxcsr: false,
             include_initial_data: false,
+            include_memory_snapshot: false,
         }
     }
 }
@@ -421,6 +425,7 @@ pub fn evaluate_call_sites(
                     entry: Some(target_entry),
                     inspections: &[],
                     include_initial_data: opts.include_initial_data,
+                    include_memory: opts.include_memory_snapshot,
                     captured: false,
                     inline_ir: false,
                     smt_concretization: None,

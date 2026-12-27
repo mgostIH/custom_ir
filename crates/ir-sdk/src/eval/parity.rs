@@ -3,11 +3,21 @@
 //! Compiles the exact same lifted (or standalone) verified IR function with
 //! `ir-cranelift` and executes it from identical initial registers, memory,
 //! and observation state. Features outside the parity host's model (such as
-//! `stop_at`, bump allocators, or opaque callee-saved register reads) are
-//! reported explicitly as [`CraneliftParityStatus::Unsupported`] rather than
-//! claimed as matched.
+//! `stop_at`, bump allocators, opaque callee-saved register reads, or
+//! `Op::Observe` replay observers) are reported explicitly as
+//! [`CraneliftParityStatus::Unsupported`] rather than claimed as matched.
+//!
+//! `ir-cranelift::Machine::run` does not expose guest instruction provenance
+//! (`pc: None`) or `Term::Call` continuation metadata, so [`CraneliftParityStatus::Matched`]
+//! establishes agreement on projected stop/trap kinds, reasons, fault
+//! addresses/sizes, return values, defined registers, observations, and
+//! initialized memory bytes. When both sides supply a guest PC, PCs are also
+//! compared.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use ir_core::{
     ast::{Access, BarrierReason, Bits, Function, RegId},
@@ -32,8 +42,11 @@ use super::{
 /// Outcome of comparing the `ir-eval` interpreter against `ir-cranelift`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CraneliftParityStatus {
-    /// Termination status, return values, defined registers, observations, and
-    /// initialized memory bytes matched identically.
+    /// Projected termination status, return values, defined registers,
+    /// observations, and initialized memory bytes matched identically.
+    ///
+    /// Guest PCs are compared wherever both backends report them; native exits
+    /// omit instruction provenance (`pc: None`).
     Matched,
     /// Both backends finished but diverged on at least one observable value.
     Mismatch {
@@ -69,6 +82,15 @@ pub fn eval_with_cranelift_parity(
     spec: GuestEvalSpec,
 ) -> Result<CraneliftParityReport> {
     let interpreted = super::guest::execute_guest_eval(image, spec.clone(), None, None)?;
+    if matches!(interpreted.stop, EvalStop::StepLimit { .. }) {
+        return Ok(CraneliftParityReport {
+            interpreted,
+            status: CraneliftParityStatus::Unsupported {
+                reason: "interpreter hit IR step limit while Cranelift counts entered IR blocks"
+                    .to_owned(),
+            },
+        });
+    }
     if spec.stop_at.is_some() {
         return Ok(CraneliftParityReport {
             interpreted,
@@ -174,6 +196,21 @@ pub fn eval_with_cranelift_parity(
             });
         }
     };
+    // Mirror `ir-eval/src/sandbox.rs:844-847`: probe the return sentinel before
+    // running so resolver lift-cache accounting matches the interpreter exactly.
+    if let Some(boundary) = state.return_to
+        && cfg.captured_return.is_none()
+        && ir_eval::sandbox::CalleeResolver::resolve(&mut resolver, boundary)
+            .map_err(SdkError::analysis)?
+            .is_some()
+    {
+        return Ok(CraneliftParityReport {
+            interpreted,
+            status: CraneliftParityStatus::Unsupported {
+                reason: "sandbox return sentinel collides with resolvable code".to_owned(),
+            },
+        });
+    }
     let mut host = ParityHost::from_sandbox_state(
         &cfg,
         &state,
@@ -181,6 +218,7 @@ pub fn eval_with_cranelift_parity(
         true,
     );
     let jit_run = run_jit_guest(
+        entry,
         &root_body,
         &guest,
         &cfg,
@@ -207,6 +245,15 @@ pub fn eval_ir_with_cranelift_parity(
     let args = req.arguments.clone();
     let max_steps = req.max_steps;
     let interpreted = eval_ir_with_options(function, req.clone())?;
+    if matches!(interpreted.stop, EvalStop::StepLimit { .. }) {
+        return Ok(CraneliftParityReport {
+            interpreted,
+            status: CraneliftParityStatus::Unsupported {
+                reason: "interpreter hit IR step limit while Cranelift counts entered IR blocks"
+                    .to_owned(),
+            },
+        });
+    }
     let mut buffers = Vec::with_capacity(req.buffers.len());
     for buf in req.buffers {
         buffers.push((
@@ -331,10 +378,7 @@ pub fn eval_ir_with_cranelift_parity(
         }
         Ok(Exit::IndirectJump(target)) => {
             let outcome = JitOutcome {
-                stop: EvalStop::UnmodeledEvent {
-                    detail: format!("unexpected standalone indirect jump to {:#x}", target.pc),
-                    pc: None,
-                },
+                stop: EvalStop::UnmodeledCall { target, pc: None },
                 return_values: Vec::new(),
             };
             compare_guest_outcomes(&interpreted, &outcome, &host)
@@ -539,28 +583,45 @@ impl ParityHost {
             });
             return Err("parity memory fault".into());
         }
-        for region in &self.regions {
-            if let Some(off) = region.contains(addr, size) {
-                if region.initialized_prefix(off, size) != size {
-                    self.fault = Some(EvalStop::UnmodeledEvent {
-                        detail: "read of uninitialized caller-frame buffer".to_owned(),
-                        pc: None,
-                    });
-                    return Err("parity memory fault".into());
-                }
-                let slice = &region.bytes[off..off + size];
-                return Ok(match access.endian {
-                    ir_core::ast::Endian::Little => Bits::from_le_bytes(access.width, slice),
-                    ir_core::ast::Endian::Big => Bits::from_be_bytes(access.width, slice),
+        let mut buf = [0u8; 32];
+        let mut scratch = Vec::new();
+        let out: &mut [u8] = if size <= buf.len() {
+            &mut buf[..size]
+        } else {
+            scratch.resize(size, 0);
+            &mut scratch
+        };
+        for (i, slot) in out.iter_mut().enumerate() {
+            let Some(cur) = addr.checked_add(i as u64) else {
+                self.fault = Some(EvalStop::UnmappedRead {
+                    addr,
+                    size,
+                    pc: None,
                 });
+                return Err("parity memory fault".into());
+            };
+            let Some(region) = self.regions.iter().find(|r| r.contains(cur, 1).is_some()) else {
+                self.fault = Some(EvalStop::UnmappedRead {
+                    addr,
+                    size,
+                    pc: None,
+                });
+                return Err("parity memory fault".into());
+            };
+            let off = (cur - region.start) as usize;
+            if !region.is_initialized(off) {
+                self.fault = Some(EvalStop::UnmodeledEvent {
+                    detail: "read of uninitialized caller-frame buffer".to_owned(),
+                    pc: None,
+                });
+                return Err("parity memory fault".into());
             }
+            *slot = region.bytes[off];
         }
-        self.fault = Some(EvalStop::UnmappedRead {
-            addr,
-            size,
-            pc: None,
-        });
-        Err("parity memory fault".into())
+        Ok(match access.endian {
+            ir_core::ast::Endian::Little => Bits::from_le_bytes(access.width, out),
+            ir_core::ast::Endian::Big => Bits::from_be_bytes(access.width, out),
+        })
     }
 
     fn write_mem(
@@ -577,36 +638,47 @@ impl ParityHost {
             });
             return Err("parity memory fault".into());
         }
-        for region in &mut self.regions {
-            if let Some(off) = region.contains(addr, size) {
-                if !region.writable {
-                    self.fault = Some(EvalStop::ReadOnlyWrite {
-                        addr,
-                        size,
-                        pc: None,
-                    });
-                    return Err("parity memory fault".into());
-                }
-                let raw = value.to_le_bytes();
-                let dst = &mut region.bytes[off..off + size];
-                match access.endian {
-                    ir_core::ast::Endian::Little => dst.copy_from_slice(&raw[..size]),
-                    ir_core::ast::Endian::Big => {
-                        for (i, slot) in dst.iter_mut().enumerate() {
-                            *slot = raw[size - 1 - i];
-                        }
-                    }
-                }
-                region.mark_initialized(off, size);
-                return Ok(());
+        // Validate every byte's mapping and writability before mutating any byte.
+        for i in 0..size {
+            let Some(cur) = addr.checked_add(i as u64) else {
+                self.fault = Some(EvalStop::UnmappedWrite {
+                    addr,
+                    size,
+                    pc: None,
+                });
+                return Err("parity memory fault".into());
+            };
+            let Some(region) = self.regions.iter().find(|r| r.contains(cur, 1).is_some()) else {
+                self.fault = Some(EvalStop::UnmappedWrite {
+                    addr,
+                    size,
+                    pc: None,
+                });
+                return Err("parity memory fault".into());
+            };
+            if !region.writable {
+                self.fault = Some(EvalStop::ReadOnlyWrite {
+                    addr,
+                    size,
+                    pc: None,
+                });
+                return Err("parity memory fault".into());
             }
         }
-        self.fault = Some(EvalStop::UnmappedWrite {
-            addr,
-            size,
-            pc: None,
-        });
-        Err("parity memory fault".into())
+        let raw = value.to_le_bytes();
+        for i in 0..size {
+            let cur = addr + i as u64;
+            let byte = match access.endian {
+                ir_core::ast::Endian::Little => raw[i],
+                ir_core::ast::Endian::Big => raw[size - 1 - i],
+            };
+            if let Some(region) = self.regions.iter_mut().find(|r| r.contains(cur, 1).is_some()) {
+                let off = (cur - region.start) as usize;
+                region.bytes[off] = byte;
+                region.mark_initialized(off, 1);
+            }
+        }
+        Ok(())
     }
 
     fn read_byte(&self, addr: u64) -> Option<u8> {
@@ -650,27 +722,27 @@ impl ParityHost {
             .map(Bits::low_u64)
             .ok_or_else(|| "missing stack pointer for nested call".to_owned())?;
         let size = usize::from(cfg.addr_bits / 8);
-        for region in &self.regions {
-            if let Some(off) = region.contains(sp, size) {
-                if region.initialized_prefix(off, size) != size {
-                    return Err("uninitialized return slot for nested call".to_owned());
-                }
-                let slice = &region.bytes[off..off + size];
-                return Ok(match cfg.endian {
-                    ir_core::ast::Endian::Little => {
-                        let mut buf = [0u8; 8];
-                        buf[..size].copy_from_slice(slice);
-                        u64::from_le_bytes(buf)
-                    }
-                    ir_core::ast::Endian::Big => {
-                        let mut buf = [0u8; 8];
-                        buf[8 - size..].copy_from_slice(slice);
-                        u64::from_be_bytes(buf)
-                    }
-                });
-            }
+        if !sp.is_multiple_of(size as u64) {
+            return Err(format!("misaligned return slot at {sp:#x} for nested call"));
         }
-        Err(format!("unmapped return slot at {sp:#x} for nested call"))
+        let mut buf = [0u8; 8];
+        for (i, slot) in buf[..size].iter_mut().enumerate() {
+            let cur = sp
+                .checked_add(i as u64)
+                .ok_or_else(|| format!("return slot overflow at {sp:#x}"))?;
+            let Some(region) = self.regions.iter().find(|r| r.contains(cur, 1).is_some()) else {
+                return Err(format!("unmapped return slot at {sp:#x} for nested call"));
+            };
+            let off = (cur - region.start) as usize;
+            if !region.is_initialized(off) {
+                return Err("uninitialized return slot for nested call".to_owned());
+            }
+            *slot = region.bytes[off];
+        }
+        Ok(match cfg.endian {
+            ir_core::ast::Endian::Little => u64::from_le_bytes(buf),
+            ir_core::ast::Endian::Big => u64::from_be_bytes(buf) >> (64 - cfg.addr_bits),
+        })
     }
 }
 
@@ -762,7 +834,10 @@ impl MachineEnv for ParityHost {
     }
 }
 
+const MAX_JIT_COMPILES: usize = 256;
+
 fn run_jit_guest(
+    entry: Address,
     root: &ResolvedFunction,
     guest: &Guest<'_, '_>,
     cfg: &SandboxConfig,
@@ -770,14 +845,16 @@ fn run_jit_guest(
     host: &mut ParityHost,
     resolver: &mut Resolver<'_, '_, '_>,
 ) -> std::result::Result<JitOutcome, JitAbort> {
-    let root_native = Native::compile(&root.function).map_err(JitAbort::Compile)?;
     let mut budget = cfg.max_steps as u64;
+    let mut compiles = 0usize;
 
-    // Recursive execution bounded by `cfg.max_call_depth` keeps each `Native`
-    // lifetime scoped cleanly without unsafe code.
+    // Indirect tail jumps run iteratively inside `'tail` (with zero recursion
+    // and bounded compilation count); nested `Exit::Call` frames remain bounded
+    // by `cfg.max_call_depth`.
     #[allow(clippy::too_many_arguments)]
     fn step_frame(
-        native: &Native<'_>,
+        entry: Address,
+        function: Arc<Function>,
         guest: &Guest<'_, '_>,
         cfg: &SandboxConfig,
         return_to: Option<Address>,
@@ -786,168 +863,175 @@ fn run_jit_guest(
         host: &mut ParityHost,
         resolver: &mut Resolver<'_, '_, '_>,
         budget: &mut u64,
+        compiles: &mut usize,
         depth: usize,
         max_depth: usize,
     ) -> std::result::Result<JitOutcome, JitAbort> {
-        let mut machine = native.start(&[]).map_err(JitAbort::Compile)?;
-        loop {
-            if *budget == 0 {
-                return Err(JitAbort::Unsupported(
-                    "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
-                        .to_owned(),
-                ));
+        let mut cur_entry = entry;
+        let mut cur_fn = function;
+        'tail: loop {
+            *compiles += 1;
+            if *compiles > MAX_JIT_COMPILES {
+                return Err(JitAbort::Unsupported(format!(
+                    "Cranelift parity exceeded {MAX_JIT_COMPILES} compiled frames/tail transitions"
+                )));
             }
-            let exit = machine.run(host, *budget);
-            *budget = machine.remaining_fuel();
-            match exit {
-                Ok(Exit::Return(values)) => {
-                    return Ok(JitOutcome {
-                        stop: EvalStop::Returned,
-                        return_values: values,
-                    });
+            let native = Native::compile(&cur_fn).map_err(JitAbort::Compile)?;
+            let mut machine = native.start(&[]).map_err(JitAbort::Compile)?;
+            loop {
+                if *budget == 0 {
+                    return Err(JitAbort::Unsupported(
+                        "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
+                            .to_owned(),
+                    ));
                 }
-                Ok(Exit::IndirectJump(target)) => {
-                    if return_to == Some(target) {
+                let exit = machine.run(host, *budget);
+                *budget = machine.remaining_fuel();
+                match exit {
+                    Ok(Exit::Return(values)) => {
                         return Ok(JitOutcome {
                             stop: EvalStop::Returned,
-                            return_values: Vec::new(),
+                            return_values: values,
                         });
                     }
-                    if !cfg.contains_address_range(target.pc, target.pc) {
+                    Ok(Exit::IndirectJump(target)) => {
+                        if return_to == Some(target) {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::Returned,
+                                return_values: Vec::new(),
+                            });
+                        }
+                        if target == cur_entry {
+                            machine = native.start(&[]).map_err(JitAbort::Compile)?;
+                            continue;
+                        }
+                        if !cfg.contains_address_range(target.pc, target.pc) {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::UnmodeledCall { target, pc: None },
+                                return_values: Vec::new(),
+                            });
+                        }
+                        let Some(next) =
+                            ir_eval::sandbox::CalleeResolver::resolve(resolver, target)
+                                .map_err(JitAbort::Unsupported)?
+                        else {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::UnmodeledCall { target, pc: None },
+                                return_values: Vec::new(),
+                            });
+                        };
+                        cur_entry = target;
+                        cur_fn = next.function;
+                        continue 'tail;
+                    }
+                    Ok(Exit::Call(target)) => {
+                        if return_to.is_none() {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::UnmodeledCall { target, pc: None },
+                                return_values: Vec::new(),
+                            });
+                        }
+                        if cfg.implicit_call_setup {
+                            return Err(JitAbort::Unsupported(
+                                "nested call continuation PC is not exposed by ir-cranelift for implicit call setup"
+                                    .to_owned(),
+                            ));
+                        }
+                        let raw_ret = host.read_return_pointer(cfg).map_err(JitAbort::Unsupported)?;
+                        let callee_return_to = guest.captured_pc(raw_ret).map_err(|e| {
+                            JitAbort::Unsupported(format!(
+                                "nested call return pointer {raw_ret:#x} cannot be decoded: {e}"
+                            ))
+                        })?;
+                        let cur_sp = cfg
+                            .link_reg
+                            .is_none()
+                            .then(|| host.regs.get(&cfg.sp_reg).map(Bits::low_u64))
+                            .flatten();
+                        if Some(callee_return_to) == root_sentinel {
+                            return Err(JitAbort::Unsupported(
+                                "nested call return pointer collides with sandbox return sentinel"
+                                    .to_owned(),
+                            ));
+                        }
+                        let same_frame_return = Some(callee_return_to) == return_to
+                            && (cfg.link_reg.is_some() || return_sp == cur_sp);
+                        if same_frame_return {
+                            return Err(JitAbort::Unsupported(
+                                "nested call return pointer matches caller return boundary; linked tail call cannot be distinguished without ir-cranelift call-site metadata"
+                                    .to_owned(),
+                            ));
+                        }
+                        let next_depth = depth + 1;
+                        if next_depth > max_depth {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::CallDepthLimit {
+                                    depth: next_depth,
+                                    pc: None,
+                                },
+                                return_values: Vec::new(),
+                            });
+                        }
+                        if !cfg.contains_address_range(target.pc, target.pc)
+                            || Some(target) == root_sentinel
+                        {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::UnmodeledCall { target, pc: None },
+                                return_values: Vec::new(),
+                            });
+                        }
+                        let Some(callee) =
+                            ir_eval::sandbox::CalleeResolver::resolve(resolver, target)
+                                .map_err(JitAbort::Unsupported)?
+                        else {
+                            return Ok(JitOutcome {
+                                stop: EvalStop::UnmodeledCall { target, pc: None },
+                                return_values: Vec::new(),
+                            });
+                        };
+                        let sub = step_frame(
+                            target,
+                            callee.function,
+                            guest,
+                            cfg,
+                            Some(callee_return_to),
+                            cur_sp,
+                            root_sentinel,
+                            host,
+                            resolver,
+                            budget,
+                            compiles,
+                            next_depth,
+                            max_depth,
+                        )?;
+                        if sub.stop != EvalStop::Returned {
+                            return Ok(sub);
+                        }
+                    }
+                    Ok(Exit::Trap(reason)) => {
                         return Ok(JitOutcome {
-                            stop: EvalStop::UnmodeledCall { target, pc: None },
+                            stop: EvalStop::Trapped { reason, pc: None },
                             return_values: Vec::new(),
                         });
                     }
-                    let Some(next) = ir_eval::sandbox::CalleeResolver::resolve(resolver, target)
-                        .map_err(JitAbort::Unsupported)?
-                    else {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::UnmodeledCall { target, pc: None },
-                            return_values: Vec::new(),
-                        });
-                    };
-                    let next_native = Native::compile(&next.function).map_err(JitAbort::Compile)?;
-                    return step_frame(
-                        &next_native,
-                        guest,
-                        cfg,
-                        return_to,
-                        return_sp,
-                        root_sentinel,
-                        host,
-                        resolver,
-                        budget,
-                        depth,
-                        max_depth,
-                    );
-                }
-                Ok(Exit::Call(target)) => {
-                    if return_to.is_none() {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::UnmodeledCall { target, pc: None },
-                            return_values: Vec::new(),
-                        });
+                    Err(reason) => {
+                        if let Some(abort) = host.abort_reason.take() {
+                            return Err(abort);
+                        }
+                        if let Some(stop) = host.fault.take() {
+                            return Ok(JitOutcome {
+                                stop,
+                                return_values: Vec::new(),
+                            });
+                        }
+                        if reason.contains("budget exhausted") {
+                            return Err(JitAbort::Unsupported(
+                                "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
+                                    .to_owned(),
+                            ));
+                        }
+                        return Err(JitAbort::Unsupported(reason));
                     }
-                    if cfg.implicit_call_setup {
-                        return Err(JitAbort::Unsupported(
-                            "nested call continuation PC is not exposed by ir-cranelift for implicit call setup"
-                                .to_owned(),
-                        ));
-                    }
-                    let raw_ret = host.read_return_pointer(cfg).map_err(JitAbort::Unsupported)?;
-                    let callee_return_to = guest.captured_pc(raw_ret).map_err(|e| {
-                        JitAbort::Unsupported(format!(
-                            "nested call return pointer {raw_ret:#x} cannot be decoded: {e}"
-                        ))
-                    })?;
-                    let cur_sp = cfg
-                        .link_reg
-                        .is_none()
-                        .then(|| host.regs.get(&cfg.sp_reg).map(Bits::low_u64))
-                        .flatten();
-                    if Some(callee_return_to) == root_sentinel {
-                        return Err(JitAbort::Unsupported(
-                            "nested call return pointer collides with sandbox return sentinel"
-                                .to_owned(),
-                        ));
-                    }
-                    let same_frame_return = Some(callee_return_to) == return_to
-                        && (cfg.link_reg.is_some() || return_sp == cur_sp);
-                    if same_frame_return {
-                        return Err(JitAbort::Unsupported(
-                            "nested call return pointer matches caller return boundary; linked tail call cannot be distinguished without ir-cranelift call-site metadata"
-                                .to_owned(),
-                        ));
-                    }
-                    let next_depth = depth + 1;
-                    if next_depth > max_depth {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::CallDepthLimit {
-                                depth: next_depth,
-                                pc: None,
-                            },
-                            return_values: Vec::new(),
-                        });
-                    }
-                    if !cfg.contains_address_range(target.pc, target.pc)
-                        || Some(target) == root_sentinel
-                    {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::UnmodeledCall { target, pc: None },
-                            return_values: Vec::new(),
-                        });
-                    }
-                    let Some(callee) = ir_eval::sandbox::CalleeResolver::resolve(resolver, target)
-                        .map_err(JitAbort::Unsupported)?
-                    else {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::UnmodeledCall { target, pc: None },
-                            return_values: Vec::new(),
-                        });
-                    };
-                    let callee_native =
-                        Native::compile(&callee.function).map_err(JitAbort::Compile)?;
-                    let sub = step_frame(
-                        &callee_native,
-                        guest,
-                        cfg,
-                        Some(callee_return_to),
-                        cur_sp,
-                        root_sentinel,
-                        host,
-                        resolver,
-                        budget,
-                        next_depth,
-                        max_depth,
-                    )?;
-                    if sub.stop != EvalStop::Returned {
-                        return Ok(sub);
-                    }
-                }
-                Ok(Exit::Trap(reason)) => {
-                    return Ok(JitOutcome {
-                        stop: EvalStop::Trapped { reason, pc: None },
-                        return_values: Vec::new(),
-                    });
-                }
-                Err(reason) => {
-                    if let Some(abort) = host.abort_reason.take() {
-                        return Err(abort);
-                    }
-                    if let Some(stop) = host.fault.take() {
-                        return Ok(JitOutcome {
-                            stop,
-                            return_values: Vec::new(),
-                        });
-                    }
-                    if reason.contains("budget exhausted") {
-                        return Err(JitAbort::Unsupported(
-                            "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
-                                .to_owned(),
-                        ));
-                    }
-                    return Err(JitAbort::Unsupported(reason));
                 }
             }
         }
@@ -959,7 +1043,8 @@ fn run_jit_guest(
         .then(|| host.regs.get(&cfg.sp_reg).map(Bits::low_u64))
         .flatten();
     step_frame(
-        &root_native,
+        entry,
+        Arc::clone(&root.function),
         guest,
         cfg,
         return_to,
@@ -968,6 +1053,7 @@ fn run_jit_guest(
         host,
         resolver,
         &mut budget,
+        &mut compiles,
         0,
         cfg.max_call_depth,
     )
@@ -985,33 +1071,42 @@ fn compare_guest_outcomes(
         };
     }
     let mut differences = Vec::new();
+    let pc_matches = |a: &Option<Address>, b: &Option<Address>| match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    };
     let stop_matches = match (&interpreted.stop, &jit.stop) {
         (EvalStop::Returned, EvalStop::Returned)
         | (EvalStop::StoppedAtPc, EvalStop::StoppedAtPc) => true,
-        (EvalStop::Trapped { reason: a, .. }, EvalStop::Trapped { reason: b, .. }) => a == b,
-        (EvalStop::StepLimit { .. }, EvalStop::StepLimit { .. }) => true,
-        (EvalStop::UnmodeledCall { target: a, .. }, EvalStop::UnmodeledCall { target: b, .. }) => {
-            a == b
-        }
         (
-            EvalStop::UnmappedRead { addr: a1, size: s1, .. },
-            EvalStop::UnmappedRead { addr: a2, size: s2, .. },
+            EvalStop::Trapped { reason: a, pc: pa },
+            EvalStop::Trapped { reason: b, pc: pb },
+        ) => a == b && pc_matches(pa, pb),
+        (EvalStop::StepLimit { pc: pa }, EvalStop::StepLimit { pc: pb }) => pc_matches(pa, pb),
+        (
+            EvalStop::UnmodeledCall { target: a, pc: pa },
+            EvalStop::UnmodeledCall { target: b, pc: pb },
+        ) => a == b && pc_matches(pa, pb),
+        (
+            EvalStop::UnmappedRead { addr: a1, size: s1, pc: pa },
+            EvalStop::UnmappedRead { addr: a2, size: s2, pc: pb },
         )
         | (
-            EvalStop::UnmappedWrite { addr: a1, size: s1, .. },
-            EvalStop::UnmappedWrite { addr: a2, size: s2, .. },
+            EvalStop::UnmappedWrite { addr: a1, size: s1, pc: pa },
+            EvalStop::UnmappedWrite { addr: a2, size: s2, pc: pb },
         )
         | (
-            EvalStop::ReadOnlyWrite { addr: a1, size: s1, .. },
-            EvalStop::ReadOnlyWrite { addr: a2, size: s2, .. },
-        ) => a1 == a2 && s1 == s2,
-        (EvalStop::CallDepthLimit { depth: a, .. }, EvalStop::CallDepthLimit { depth: b, .. }) => {
-            a == b
-        }
+            EvalStop::ReadOnlyWrite { addr: a1, size: s1, pc: pa },
+            EvalStop::ReadOnlyWrite { addr: a2, size: s2, pc: pb },
+        ) => a1 == a2 && s1 == s2 && pc_matches(pa, pb),
         (
-            EvalStop::UnmodeledEvent { detail: a, .. },
-            EvalStop::UnmodeledEvent { detail: b, .. },
-        ) => a == b,
+            EvalStop::CallDepthLimit { depth: a, pc: pa },
+            EvalStop::CallDepthLimit { depth: b, pc: pb },
+        ) => a == b && pc_matches(pa, pb),
+        (
+            EvalStop::UnmodeledEvent { detail: a, pc: pa },
+            EvalStop::UnmodeledEvent { detail: b, pc: pb },
+        ) => a == b && pc_matches(pa, pb),
         _ => false,
     };
     if !stop_matches {

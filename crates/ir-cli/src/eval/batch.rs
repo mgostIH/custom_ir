@@ -158,6 +158,7 @@ fn batch(
             max_sites: opts.max_sites,
             assume_default_mxcsr: opts.assume_default_mxcsr,
             include_initial_data: opts.include_initial_data,
+            include_memory_snapshot: false,
         },
     )
     .map_err(|e| e.to_string())?;

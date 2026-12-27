@@ -434,6 +434,8 @@ pub struct EvalResult {
     pub stop_pc: Option<Address>,
     /// Active image digest (base SHA-1 or revision effective SHA-1) for guest runs.
     pub image_sha1: Option<String>,
+    /// Target architecture owning [`Self::registers`] (`None` for standalone IR).
+    pub machine_target: Option<MachineTarget>,
     /// Optional SMT output concretization report.
     pub smt_concretization: Option<SmtConcretizeReport>,
     /// Effective initial register values supplied to the sandbox.
@@ -447,11 +449,29 @@ pub struct EvalResult {
 }
 
 impl EvalResult {
-    /// Return the final value of architectural register `reg` when defined.
+    /// Return the final value of architectural register `reg` when defined and
+    /// belonging to this result's target register bank.
+    ///
+    /// Foreign register types (for example querying [`crate::target::GbaReg`]
+    /// on an x86-64 result) and standalone IR results always return `None`;
+    /// use [`Self::raw_register`] for untyped access.
     ///
     /// On x86-64, status flags marked invalid in [`Self::observations`] are
     /// omitted so undefined architectural flags are never reported as concrete.
-    pub fn register<R: Register>(&self, reg: R) -> Option<&Bits> {
+    pub fn register<R: Register + 'static>(&self, reg: R) -> Option<&Bits> {
+        let target = self.machine_target?;
+        let type_id = std::any::TypeId::of::<R>();
+        let bank_ok = match target {
+            MachineTarget::X86_SYSV | MachineTarget::X86_WIN64 => {
+                type_id == std::any::TypeId::of::<crate::target::X86Reg>()
+            }
+            MachineTarget::GBA => type_id == std::any::TypeId::of::<crate::target::GbaReg>(),
+            MachineTarget::MIPS_O32 => type_id == std::any::TypeId::of::<crate::target::MipsReg>(),
+            _ => false,
+        };
+        if !bank_ok {
+            return None;
+        }
         let id = reg.id();
         if self.contract.undefined_status_is_not_observed
             && let Some(slot) = ir_workbench::eval_status::X86_LAYOUT.slot(id)
@@ -835,6 +855,7 @@ pub(crate) struct ProjectContext<'a> {
     pub entry: Option<Address>,
     pub inspections: &'a [(RegId, String, usize)],
     pub include_initial_data: bool,
+    pub include_memory: bool,
     pub captured: bool,
     pub inline_ir: bool,
     pub smt_concretization: Option<SmtConcretizeReport>,
@@ -852,6 +873,7 @@ pub(crate) fn project_sandbox_result(
         entry,
         inspections,
         include_initial_data,
+        include_memory,
         captured,
         inline_ir,
         smt_concretization,
@@ -889,12 +911,15 @@ pub(crate) fn project_sandbox_result(
         .map(|(reg, name, len)| inspect_memory_snapshot(run, *reg, name, *len, config.addr_bits))
         .collect();
 
-    let memory_spans: Vec<(u64, Vec<u8>)> = run
-        .state
-        .memory
-        .regions()
-        .map(|(start, bytes)| (start, bytes.to_vec()))
-        .collect();
+    let memory_spans: Vec<(u64, Vec<u8>)> = if include_memory {
+        run.state
+            .memory
+            .regions()
+            .map(|(start, bytes)| (start, bytes.to_vec()))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let stop = EvalStop::from(&run.verdict);
     let stop_pc = if stop == EvalStop::StoppedAtPc {
@@ -916,6 +941,7 @@ pub(crate) fn project_sandbox_result(
         entry,
         stop_pc,
         image_sha1: image.map(|img| img.digest().to_owned()),
+        machine_target: image.map(AdmittedImage::target),
         smt_concretization,
         initial_regs: config.initial_regs.clone(),
         initial_buffers: build_buffer_specs(config),
@@ -976,7 +1002,6 @@ fn inspect_memory_snapshot(
             break;
         }
         if additional.is_empty() {
-            additional = Vec::with_capacity(len);
             additional.extend_from_slice(first);
         }
         additional.extend_from_slice(next);

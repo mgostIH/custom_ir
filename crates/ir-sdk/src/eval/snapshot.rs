@@ -1,9 +1,9 @@
 //! Runtime snapshot capture admission, W^X code checks, and replay execution.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ir_core::{
-    ast::{Bits, Endian},
+    ast::{Bits, Endian, RegId},
     provenance::Address,
 };
 use ir_eval::sandbox::{MemoryRegion, SandboxConfig};
@@ -27,10 +27,14 @@ pub fn check_captured_code(
     let end = pc
         .checked_add(code.len() as u64)
         .ok_or("executable code range overflows")?;
-    let first = regions.partition_point(|r| r.start + r.bytes.len() as u64 <= pc);
+    let first = regions.partition_point(|r| r.start.saturating_add(r.bytes.len() as u64) <= pc);
     for region in regions[first..].iter().take_while(|r| r.start < end) {
+        let region_end = region
+            .start
+            .checked_add(region.bytes.len() as u64)
+            .ok_or("memory region range overflows address space")?;
         let start = region.start.max(pc);
-        let stop = (region.start + region.bytes.len() as u64).min(end);
+        let stop = region_end.min(end);
         let offset = (start - region.start) as usize;
         let code_offset = (start - pc) as usize;
         let len = (stop - start) as usize;
@@ -81,8 +85,14 @@ pub fn check_boot_code(
     regions: &[MemoryRegion],
 ) -> std::result::Result<(), String> {
     let payload = image.kernel_range();
+    for region in regions {
+        region
+            .start
+            .checked_add(region.bytes.len() as u64)
+            .ok_or("memory region range overflows address space")?;
+    }
     let overlap = |start, end| {
-        let first = regions.partition_point(|r| r.start + r.bytes.len() as u64 <= start);
+        let first = regions.partition_point(|r| r.start.saturating_add(r.bytes.len() as u64) <= start);
         regions
             .get(first)
             .filter(|r| r.start < end)
@@ -145,12 +155,61 @@ pub fn check_boot_code(
     Ok(())
 }
 
+/// Validate snapshot memory spans for non-empty ranges, checked exclusive ends,
+/// sorted order, and non-overlap before any lookup or W^X check.
+pub(crate) fn validate_capture_memory(capture: &Snapshot) -> std::result::Result<(), String> {
+    let mut prev_end: Option<u64> = None;
+    for region in &capture.memory {
+        if region.bytes.is_empty() {
+            return Err("snapshot memory region bytes cannot be empty".into());
+        }
+        let end = region
+            .addr
+            .checked_add(region.bytes.len() as u64)
+            .ok_or("snapshot memory range overflows address space")?;
+        if let Some(prev) = prev_end
+            && region.addr < prev
+        {
+            return Err("snapshot memory regions must be sorted and non-overlapping".into());
+        }
+        prev_end = Some(end);
+    }
+    Ok(())
+}
+
+/// Resolve the captured entry PC, honoring GBA `T`-bit overrides.
+pub(crate) fn resolve_captured_entry(
+    guest: &Guest<'_, '_>,
+    capture: &Snapshot,
+    registers: &BTreeMap<RegId, Bits>,
+) -> std::result::Result<Address, String> {
+    let raw = if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) {
+        let t_reg = arch_common::registers::gba::T;
+        let t_bit = registers
+            .get(&t_reg)
+            .map(Bits::low_u64)
+            .or_else(|| {
+                capture
+                    .regs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("t"))
+                    .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
+                    .map(|b| b.low_u64())
+            });
+        t_bit.map_or(capture.entry, |t| (capture.entry & !1) | t)
+    } else {
+        capture.entry
+    };
+    guest.captured_pc(raw)
+}
+
 /// Populate `cfg` with captured registers, return boundary, and memory spans.
 pub fn prepare_capture(
     guest: &Guest<'_, '_>,
     cfg: &mut SandboxConfig,
     capture: &Snapshot,
 ) -> std::result::Result<usize, String> {
+    validate_capture_memory(capture)?;
     let mut regs = BTreeSet::new();
     for (name, value) in &capture.regs {
         let reg = guest.register(name)?;
@@ -174,25 +233,8 @@ pub fn evaluate_snapshot(
 ) -> Result<EvalResult> {
     let elf = super::guest::cartridge_elf(image).map_err(SdkError::analysis)?;
     let guest = Guest::new(image, elf.as_ref()).map_err(SdkError::analysis)?;
-    let raw = if matches!(image.bytes(), ImageBytes::Gba { .. }) {
-        let t_reg = arch_common::registers::gba::T;
-        let t_bit = spec
-            .registers
-            .get(&t_reg)
-            .map(Bits::low_u64)
-            .or_else(|| {
-                capture
-                    .regs
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("t"))
-                    .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
-                    .map(|b| b.low_u64())
-            });
-        t_bit.map_or(capture.entry, |t| (capture.entry & !1) | t)
-    } else {
-        capture.entry
-    };
-    spec.entry = guest.captured_pc(raw).map_err(SdkError::target)?;
+    spec.entry =
+        resolve_captured_entry(&guest, capture, &spec.registers).map_err(SdkError::target)?;
     execute_guest_eval(image, spec, Some(capture), None)
 }
 
@@ -237,14 +279,20 @@ fn install_capture(
     let mut image_only = Vec::new();
     for mut image in std::mem::take(&mut cfg.regions) {
         let base = image.start;
-        let end = base + image.bytes.len() as u64;
+        let end = base
+            .checked_add(image.bytes.len() as u64)
+            .ok_or("image region range overflows address space")?;
         let first = capture
             .memory
-            .partition_point(|r| r.addr + r.bytes.len() as u64 <= base);
+            .partition_point(|r| r.addr.saturating_add(r.bytes.len() as u64) <= base);
         let mut cursor = base;
         for region in capture.memory[first..].iter().take_while(|r| r.addr < end) {
+            let region_end = region
+                .addr
+                .checked_add(region.bytes.len() as u64)
+                .ok_or("snapshot memory range overflows address space")?;
             let start = region.addr.max(base);
-            let past = end.min(region.addr + region.bytes.len() as u64);
+            let past = end.min(region_end);
             if region.writable
                 || region.bytes[(start - region.addr) as usize..(past - region.addr) as usize]
                     != image.bytes[(start - base) as usize..(past - base) as usize]

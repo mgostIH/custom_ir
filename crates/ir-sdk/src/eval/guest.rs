@@ -777,6 +777,19 @@ pub(crate) fn execute_guest_eval(
         .map_err(SdkError::invalid_argument)?;
 
     let supplied_start = if let Some(capture) = captured {
+        if !spec.memory.is_empty() {
+            return Err(SdkError::invalid_argument(
+                "captured snapshot replay does not accept explicit memory regions",
+            ));
+        }
+        let captured_entry = snapshot::resolve_captured_entry(&guest, capture, &spec.registers)
+            .map_err(SdkError::target)?;
+        if spec.entry != captured_entry {
+            return Err(SdkError::invalid_argument(format!(
+                "snapshot entry {:#x}/ctx{} does not match requested entry {:#x}/ctx{}",
+                captured_entry.pc, captured_entry.context.0, spec.entry.pc, spec.entry.context.0
+            )));
+        }
         snapshot::prepare_capture(&guest, &mut cfg, capture).map_err(SdkError::invalid_argument)?
     } else {
         let first = cfg.regions.len();
@@ -917,6 +930,12 @@ pub(crate) fn execute_guest_eval(
 
     let mut inspections = Vec::with_capacity(spec.inspect_mem.len());
     for (reg_id, len) in spec.inspect_mem {
+        if !(1..=super::MAX_PREVIEW_BYTES).contains(&len) {
+            return Err(SdkError::invalid_argument(format!(
+                "inspect_mem length must be in 1..={}",
+                super::MAX_PREVIEW_BYTES
+            )));
+        }
         let reg = guest
             .lifter
             .register(reg_id)
@@ -977,6 +996,7 @@ pub(crate) fn execute_guest_eval(
             entry: Some(entry),
             inspections: &inspections,
             include_initial_data: spec.include_initial_data,
+            include_memory: true,
             captured: captured.is_some(),
             inline_ir: supplied_inline,
             smt_concretization,

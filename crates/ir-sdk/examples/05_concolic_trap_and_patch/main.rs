@@ -29,7 +29,6 @@ const TRAP_PC: u64 = CHECK_INPUT_PC + 8;
 const RET_PC: u64 = CHECK_INPUT_PC + 15;
 const DEREF_TRAP_PC: u64 = TEXT_BASE + 0x40;
 const SCRATCH_DATA_ADDR: u64 = 0x500000;
-const MAGIC_INPUT: u64 = 0x1337;
 const F32_14: u64 = 0x4160_0000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -351,14 +350,15 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         && base_seed.verify_on(&program, 1000).is_ok()
         && base_seed.verify_on(&revision, 1000).is_err();
 
-    // Build a Revision-bound seed reaching RET_PC (always retained after
-    // patching `ud2` to `nop; nop`) and confirm it is accepted on Revision
-    // and rejected on Base.
+    // Build a Revision-bound seed seeded from the actual discovered winning input
+    // reaching RET_PC (retained after patching `ud2` to `nop; nop`) and confirm
+    // it is accepted on Revision and rejected on Base.
     let rev_seed_path = tmp.0.join("rev_nop.seed.json");
     let rev_reach = revision
         .function(CHECK_INPUT_PC)?
         .concolic()
         .sym_reg(rdi)?
+        .reg_u64(rdi, discovered_rdi)?
         .reach_pc(Address {
             context: arch_common::registers::x86::LONG,
             pc: RET_PC,
@@ -373,11 +373,12 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         && rev_seed.verify_on(&revision, 1000).is_ok()
         && rev_seed.verify_on(&program, 1000).is_err();
 
-    // Independent concrete replay confirms the trap is gone on Revision.
+    // Independent concrete replay confirms the trap is gone for the actual
+    // discovered winning input on Revision.
     let patched_replay = revision
         .function(CHECK_INPUT_PC)?
         .eval()
-        .reg_u64(rdi, MAGIC_INPUT)?
+        .reg_u64(rdi, discovered_rdi)?
         .run()?;
     let patched_replay_clean = patched_replay.stop.is_returned()
         && patched_replay.register(rax).map(Bits::low_u64) == Some(0);
@@ -403,16 +404,78 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
             .iter()
             .all(|&lim| lim == SearchLimitation::CoveragePruned);
 
-    // Step 5: Optional external benchmark directory check (never fails if unset).
+    // Step 5: Optional external benchmark execution (never fails if unset).
+    // Executes `concolic_easy.elf::magic_and_bounds` reach + eval replay +
+    // seed round-trip when `CUSTOM_IR_BENCHMARKS_DIR` points to the benchmark repo.
     let optional_benchmark_count = match std::env::var("CUSTOM_IR_BENCHMARKS_DIR") {
         Ok(dir) if !dir.is_empty() => {
-            let path = PathBuf::from(dir);
-            if path.is_dir() {
-                let count = fs::read_dir(&path)
-                    .map_err(|e| SdkError::io(path.display().to_string(), e))?
-                    .filter_map(std::result::Result::ok)
-                    .count();
-                Some(count)
+            let bench_elf = PathBuf::from(dir).join("concolic/bin/concolic_easy.elf");
+            if bench_elf.is_file() {
+                let bench_prog = Program::<Elf64>::open_elf(&bench_elf)?;
+                let sym = ir_sdk::inspect::elf_symbol(
+                    match bench_prog.image().bytes() {
+                        ir_image::ImageBytes::Elf(e) => e,
+                        ir_image::ImageBytes::Pe(_)
+                        | ir_image::ImageBytes::N64(_)
+                        | ir_image::ImageBytes::Gba { .. } => {
+                            return Err(SdkError::analysis("expected ELF benchmark"));
+                        }
+                    },
+                    "magic_and_bounds",
+                )?;
+                let rdx = X86Reg::from_id(RegId(2)).ok_or_else(|| SdkError::target("missing rdx"))?;
+                let reach = bench_prog
+                    .function(sym.pc)?
+                    .concolic()
+                    .sym_reg(rdi)?
+                    .sym_reg(rsi)?
+                    .sym_reg(rdx)?
+                    .reach_pc(Address {
+                        context: arch_common::registers::x86::LONG,
+                        pc: 0x4011ec,
+                    })?
+                    .run()?;
+                if reach.outcome != ConcolicOutcome::Reached {
+                    return Err(SdkError::analysis(format!(
+                        "magic_and_bounds reach returned {:?}",
+                        reach.outcome
+                    )));
+                }
+                let win = reach
+                    .winner()
+                    .ok_or_else(|| SdkError::analysis("magic_and_bounds missing winner"))?;
+                let mut eval_req = bench_prog.function(sym.pc)?.eval();
+                for (&id, bits) in &win.inputs.registers {
+                    if let Some(reg) = X86Reg::from_id(id) {
+                        eval_req = eval_req.reg(reg, bits.clone())?;
+                    }
+                }
+                let replayed = eval_req.run()?;
+                if replayed.register(rax).map(Bits::low_u64) != Some(0x100) {
+                    return Err(SdkError::analysis(format!(
+                        "magic_and_bounds replay rax={:?}, expected 0x100",
+                        replayed.register(rax).map(Bits::low_u64)
+                    )));
+                }
+                let seed_out = tmp.0.join("easy_magic.seed.json");
+                let seed_rep = bench_prog
+                    .function(sym.pc)?
+                    .concolic()
+                    .sym_reg(rdi)?
+                    .sym_reg(rsi)?
+                    .sym_reg(rdx)?
+                    .reach_pc(Address {
+                        context: arch_common::registers::x86::LONG,
+                        pc: 0x4011e3,
+                    })?
+                    .emit_seed(&seed_out)
+                    .run()?;
+                let seed = seed_rep
+                    .verified_seed
+                    .as_ref()
+                    .ok_or_else(|| SdkError::analysis("magic_and_bounds missing verified seed"))?;
+                seed.verify_on(&bench_prog, 10_000)?;
+                Some(1)
             } else {
                 None
             }
@@ -467,6 +530,9 @@ fn main() -> Result<()> {
         summary.patched_concolic_branches.0,
         summary.patched_concolic_branches.1
     );
+    if let Some(executed) = summary.optional_benchmark_count {
+        println!("optional_benchmarks_executed={executed}");
+    }
     if summary.fma_rax != F32_14 || !summary.patched_replay_clean || !summary.patched_concolic_no_trap_found {
         return Err(SdkError::analysis("example 05 scenario assertions failed"));
     }
