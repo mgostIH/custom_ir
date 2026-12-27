@@ -484,7 +484,8 @@ impl Zoom<'_> {
             for branch in &facts.branches {
                 writeln!(out, "  // {}", note_text(branch))?;
             }
-        } else if let super::ProofStatus::Incomplete { reason } = f.proof_status() {
+        }
+        if let super::ProofStatus::Incomplete { reason } = f.proof_status() {
             writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
         }
         for (&id, comment) in &f.presentation.comments {

@@ -405,6 +405,10 @@ pub fn inspect_fixture(
         if let Some(idx) = options.resources.index {
             Identity::target(&fixture.digest, fixture.target, image.placement)
                 .check_index(idx.contract())?;
+            if fixture.target == MachineTarget::MIPS_O32 {
+                crate::index::check_n64_index_contracts(idx.contract().placement, image.placement)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if let Some(overlay) = options.resources.overlay {
             Identity::target(&fixture.digest, fixture.target, image.placement)
@@ -1624,7 +1628,12 @@ fn report_discovery(
         return functions(out, &prepared, discovered, &supplements);
     }
     let (analysis, types) = match prepared.analyze_for_report(abi, 100_000, frame, image.readonly) {
-        Err(reason) if options.emit_ir && !options.summary_only && options.slices.is_empty() => {
+        Err(reason)
+            if options.emit_ir
+                && matches!(options.format, Format::Text | Format::Dossier)
+                && !options.summary_only
+                && options.slices.is_empty() =>
+        {
             return without_analysis(
                 out,
                 &prepared,

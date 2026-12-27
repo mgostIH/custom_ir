@@ -736,6 +736,7 @@ impl Trace {
         if let Some(base) = expected_base {
             self.check_base(base).map_err(|error| error.to_string())?;
         }
+        self.check_normalized().map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -1211,5 +1212,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn check_static_image_rejects_mutated_zero_count_trace() {
+        let header = format!(r#"{{"trace_version":1,"image_sha1":"{SHA}","module_base":0}}"#);
+        let row = r#"{"kind":"hit","rva":4,"count":3}"#;
+        let mut trace = Trace::parse(&format!("{header}\n{row}\n"), SHA, 0x1000)
+            .expect("valid trace")
+            .bind_isa("x86")
+            .expect("bind isa");
+        assert!(trace.check_static_image(SHA, "x86", Some(0x1000)).is_ok());
+        trace.hits.insert(0x1004, 0);
+        let err = trace
+            .check_static_image(SHA, "x86", Some(0x1000))
+            .expect_err("zero-count hit must be rejected");
+        assert!(err.contains("invalid trace"), "{err}");
     }
 }
