@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ir_core::ast::{ContextId, RegId};
 use ir_core::provenance::Address;
-use sat_smt::{BvVal, Config as SmtConfig, Model, Reason, SolveResult, Solver, Term, Terms};
+use sat_smt::{BvVal, Config as SmtConfig, ModelEvaluator, Reason, SolveResult, Solver, Term, Terms};
 
 use super::{
     Alternatives, Branch, Candidate, Coverage, Execution, Goal, Indirect, InputRead, OrderedRead,
@@ -68,17 +68,15 @@ pub(super) struct Dispatch {
 }
 
 impl Dispatch {
-    fn decode(self, terms: &Terms, model: &Model, concrete: Address) -> Address {
+    fn decode(self, eval: &mut ModelEvaluator<'_>, concrete: Address) -> Address {
         let context = self.context.map_or(concrete.context, |term| {
             ContextId(
-                model
-                    .eval_bv(terms, term)
+                eval.eval_bv(term)
                     .map_or(u64::from(concrete.context.0), |v| v.low_u64()) as u32,
             )
         });
         let pc = self.target.map_or(concrete.pc, |term| {
-            model
-                .eval_bv(terms, term)
+            eval.eval_bv(term)
                 .map_or(concrete.pc, |v| v.low_u64())
         });
         Address { context, pc }
@@ -220,7 +218,7 @@ fn solver_work(solver: &Solver) -> u64 {
 }
 
 enum QueryOutcome {
-    Sat(Model),
+    Sat(sat_smt::Model),
     Unsat,
     Clipped { stop_family: bool },
 }
@@ -347,11 +345,12 @@ pub(super) fn alternatives(
             match run_query(scope.solver, &assumptions, max_ticks, start_work, &mut stats)? {
                 QueryOutcome::Sat(model) => {
                     found.insert((flip.function, opposite));
+                    let mut eval = model.evaluator(scope.solver.terms());
                     let cand = build_candidate(
                         execution,
                         analysis,
                         scope.solver.terms(),
-                        &model,
+                        &mut eval,
                         goal,
                         flip.function,
                         flip.index,
@@ -410,8 +409,8 @@ pub(super) fn alternatives(
                             result.indirect_complete = false;
                             break;
                         }
-                        let address =
-                            dispatch.decode(scope.solver.terms(), &model, indirect.address);
+                        let mut eval = model.evaluator(scope.solver.terms());
+                        let address = dispatch.decode(&mut eval, indirect.address);
                         let goal = Goal::Indirect(Indirect {
                             address,
                             ..indirect
@@ -429,7 +428,7 @@ pub(super) fn alternatives(
                             execution,
                             analysis,
                             scope.solver.terms(),
-                            &model,
+                            &mut eval,
                             goal,
                             execution.indirect_function,
                             execution.branches().len(),
@@ -511,7 +510,7 @@ fn build_candidate(
     execution: &Execution,
     analysis: &Analysis,
     terms: &Terms,
-    model: &Model,
+    eval: &mut ModelEvaluator<'_>,
     goal: Goal,
     goal_function: Option<Address>,
     prefix_len: usize,
@@ -519,8 +518,8 @@ fn build_candidate(
 ) -> Result<Candidate, String> {
     let mut inputs = execution.inputs.as_ref().clone();
     for &(source, term) in &analysis.sources[..source_len] {
-        let bv = model
-            .eval_bv(terms, term)
+        let bv = eval
+            .eval_bv(term)
             .unwrap_or_else(|| BvVal::zero(terms.width(term)));
         let bits = word::bits_of(&bv)?;
         match source {

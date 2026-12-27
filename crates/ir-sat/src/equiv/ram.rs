@@ -26,7 +26,7 @@ use ir_core::{
 };
 use ir_eval::{Event, Exit, MachineEnv};
 use crate::receipt::{self, AbstractCountermodel, AbstractReason, Answer, BoundaryHost, CallOccurrence, ExternalTransition, EquationProof, RamActivation, RamPlan, Refusal, environment::Responses};
-use sat_smt::{Config, Model, SolveResult, Solver, Term, Terms};
+use sat_smt::{Config, ForwardConfig, Model, SolveResult, Solver, Term, Terms, VisibleDiffFormula};
 
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -1381,26 +1381,27 @@ fn finish(s: &mut Terms, summary: &mut Summary, state: State, kind: u64, returns
 }
 
 /// Some byte outside the private frame differs between RAMs `a` and `b`.
-fn visible_difference(s: &mut Terms, a: Term, b: Term, window: Option<(Term, u64, Term)>, name: &str) -> Term {
-    if a == b {
-        return s.ff();
-    }
-    let k = s.declare_bv(name, 64);
-    let (x, y) = (s.select(a, k), s.select(b, k));
-    let byte = unequal(s, x, y);
-    let visible = match window {
-        None => s.tt(),
+///
+/// Positive-polarity only: when finite-support differencing declines, the
+/// fallback emits [`VisibleDiffFormula::PositiveWitness`], which must not be
+/// negated. The visibility predicate depends only on the index value.
+fn visible_difference(s: &mut Solver, a: Term, b: Term, window: Option<(Term, u64, Term)>, name: &str) -> Term {
+    let config = ForwardConfig::default();
+    let formula = s.visible_ram_diff_or_witness(a, b, name, &config, |terms, k| match window {
+        None => terms.tt(),
         Some((lo, size, _)) => {
-            let into = s.bvsub(k, lo);
-            let size = s.bv_u64(size, 64);
-            s.bvuge(into, size)
+            let into = terms.bvsub(k, lo);
+            let size = terms.bv_u64(size, 64);
+            terms.bvuge(into, size)
         }
-    };
-    s.and2(visible, byte)
+    });
+    match formula {
+        VisibleDiffFormula::Exact { term, .. } | VisibleDiffFormula::PositiveWitness { term, .. } => term,
+    }
 }
 
 fn engine_difference(
-    s: &mut Terms, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>,
+    s: &mut Solver, l: &Summary, r: &Summary, window: Option<(Term, u64, Term)>,
     value_difference: fn(&mut Terms, Term, Term) -> Term,
 ) -> Term {
     let kind = unequal(s, l.kind, r.kind);
@@ -1629,6 +1630,92 @@ mod tests {
         let error = engine.segment(&store, RamLimits::default(),None,None,None,None).err().ok_or("expected a byte-store budget error")?;
         assert_eq!(error, BYTE_STORE_BUDGET);
         assert!(!engine.s.over_limit(), "the oversized store must not consume the term budget");
+        Ok(())
+    }
+
+    #[test]
+    fn visible_ram_diff_fires_on_shared_store_chains_and_falls_back_on_limit() -> Result<(), String> {
+        let left = ir_core::text::parse("fn @l(%p: bv64, %a: bv8, %b: bv8) -> () {
+            entry:
+                write_mem[bv8, le, align=1] %p, %a
+                %q: bv64 = add %p, 1:bv64
+                write_mem[bv8, le, align=1] %q, %b
+                ret
+        }")?;
+        let right = ir_core::text::parse("fn @r(%p: bv64, %a: bv8, %b: bv8) -> () {
+            entry:
+                %q: bv64 = add %p, 1:bv64
+                write_mem[bv8, le, align=1] %q, %b
+                write_mem[bv8, le, align=1] %p, %a
+                ret
+        }")?;
+        let contract = RamContract::default();
+        let limits = RamLimits::default();
+        let mut bank = relational::register_widths([&left, &right])?;
+        plan_registers([&left, &right], contract.calls, [receipt::RamHost::Direct(None); 2], &mut bank)?;
+        let config = Config { tick_limit: Some(limits.max_ticks), gate_limit: limits.max_gates, ..Config::default() };
+        let mut engine = Engine::new(Solver::with_config(config), &left, &bank, None)?;
+        let l = engine.segment(&left, limits, None, None, None, None)?;
+        engine.run_id = 1;
+        let r = engine.segment(&right, limits, None, None, None, None)?;
+        let diff = visible_difference(&mut engine.s, l.memory, r.memory, None, "swap_ram");
+        let stats = engine.s.ram_diff_stats().clone();
+        assert!(stats.finite_diff_fired >= 1, "expected finite RAM diff to fire: {stats:?}");
+        assert_eq!(stats.fallback_count, 0, "unexpected fallback: {stats:?}");
+        assert_eq!(stats.support_size, 2, "expected two written byte indices: {stats:?}");
+        assert_eq!(engine.s.bool_value(diff), Some(false), "swapped disjoint writes must simplify to false");
+        assert!(verify_ram_equivalence(&left, &right, &contract, limits)?.is_none());
+
+        // Route DepthLimit fallback directly through `visible_difference` (129 linear
+        // stores alternating between `p` and `p + 128` exceed `max_chain_depth == 128`
+        // while keeping row-lemma equalities shared) under both a private-only window
+        // (size 129 -> Unsat) and a window exposing byte 128 (size 128 -> Sat).
+        let mut s = Solver::new();
+        let base = s.declare_array("m", 64, 8);
+        let p = s.declare_bv("p", 64);
+        let off128 = s.bv_u64(128, 64);
+        let p128 = s.bvadd(p, off128);
+        let v1 = s.bv_u64(0x11, 8);
+        let v2 = s.bv_u64(0x22, 8);
+        let mut chain = base;
+        for i in 0..129u64 {
+            let (addr, val) = if i % 2 == 0 { (p, v1) } else { (p128, v2) };
+            chain = s.store(chain, addr, val);
+        }
+        let fb_priv = visible_difference(&mut s, chain, base, Some((p, 129, p)), "fb_priv");
+        assert_eq!(s.last_ram_diff_stats().fallback_count, 1);
+        assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::DepthLimit));
+        assert!(matches!(s.check_sat_assuming(&[fb_priv]), SolveResult::Unsat(_)));
+
+        let fb_pub = visible_difference(&mut s, chain, base, Some((p, 128, p)), "fb_pub");
+        assert_eq!(s.last_ram_diff_stats().fallback_count, 1);
+        assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::DepthLimit));
+        assert!(matches!(s.check_sat_assuming(&[fb_pub]), SolveResult::Sat(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn visible_ram_diff_respects_extensional_private_frame_window() -> Result<(), String> {
+        let mut s = Solver::new();
+        let base = s.declare_array("m", 64, 8);
+        let lo = s.declare_bv("lo", 64);
+        let size = 16u64;
+        let private_off = s.bv_u64(4, 64);
+        let private_addr = s.bvadd(lo, private_off);
+        let public_off = s.bv_u64(size, 64);
+        let public_addr = s.bvadd(lo, public_off);
+        let v1 = s.bv_u64(0xaa, 8);
+        let v2 = s.bv_u64(0x55, 8);
+        let only_private = s.store(base, private_addr, v1);
+        let d_priv = visible_difference(&mut s, only_private, base, Some((lo, size, lo)), "priv");
+        assert_eq!(s.last_ram_diff_stats().finite_diff_fired, 1);
+        assert_eq!(s.bool_value(d_priv), Some(false), "private frame write must be invisible");
+        assert!(matches!(s.check_sat_assuming(&[d_priv]), SolveResult::Unsat(_)));
+
+        let with_public = s.store(only_private, public_addr, v2);
+        let d_pub = visible_difference(&mut s, with_public, base, Some((lo, size, lo)), "pub");
+        assert_eq!(s.last_ram_diff_stats().finite_diff_fired, 1);
+        assert!(matches!(s.check_sat_assuming(&[d_pub]), SolveResult::Sat(_)));
         Ok(())
     }
 }

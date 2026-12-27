@@ -784,9 +784,10 @@ fn build<'a>(
                 Answer::Unsat => {}
                 Answer::Unknown(why) => return Ok(Err((why, q.calls()))),
                 Answer::Sat(m) => {
+                    let mut eval = m.evaluator(q.terms());
                     let mut changed = false;
                     for (keep, &test) in enabled.iter_mut().zip(&seg.post) {
-                        if *keep && !q.holds(&m, test) {
+                        if *keep && !eval.eval_bool(test).unwrap_or(false) {
                             *keep = false;
                             changed = true;
                         }

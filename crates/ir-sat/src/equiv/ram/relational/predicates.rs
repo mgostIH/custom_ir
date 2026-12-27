@@ -305,11 +305,12 @@ pub(super) fn candidates(
     // Concrete entry-sample pruning only drops obviously false candidates;
     // base-case Houdini still proves every retained predicate on all inputs.
     let mut scalar = [Vec::new(), Vec::new()];
+    let mut eval = sample.evaluator(s);
     for &(slot, term) in &slots {
         if !s.sort(term).is_bv() { continue; }
         let width = s.width(term);
         if width == 0 || width > 64 || scalar[slot.side()].len() >= 24 { continue; }
-        let Some(val) = sample.eval_bv(s, term) else { continue; };
+        let Some(val) = eval.eval_bv(term) else { continue; };
         let v = val.low_u64();
         if pointers.is_none() {
             if width >= 2 {
