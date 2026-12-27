@@ -17,15 +17,17 @@
 //!   verification, and sealed patch-impact reporting.
 //! - [`check`], [`compare`], [`verify`], [`lean`]: property/ISA checks, sealed
 //!   relational comparisons, receipt verification, and feature-gated Lean export.
-//!
-//! Execution (`eval`, `concolic`) and live runtime sessions (`live`) land next
-//! in Wave 2.
+//! - [`eval`], [`concolic`]: concrete sandbox evaluation (with optional
+//!   `cranelift` JIT parity) and concolic path/trap exploration with
+//!   replay-verified concrete witnesses and explicit search limitations.
 
 #![forbid(unsafe_code)]
 
 pub mod check;
 pub mod compare;
+pub mod concolic;
 pub mod error;
+pub mod eval;
 pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]
@@ -47,7 +49,25 @@ pub use compare::{
     CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs, compare_ir,
     expected_pinned_contract,
 };
+pub use concolic::{
+    ConcolicCase, ConcolicFailure, ConcolicIndirectTarget, ConcolicInputs, ConcolicLimits,
+    ConcolicOutcome, ConcolicReport, ConcolicRequest, ConcolicSolverStats, ConcolicTarget,
+    ConcolicTrap, GuestConcolicSpec, SearchLimitation, SeedBinding, SeedBindingKind,
+    StandaloneConcolicSpec, VerifiedSeed, collect_limitations, execute_concolic,
+    execute_concolic_ir, replay_seed_on_code, verify_seed_binding,
+};
 pub use error::{Result, SdkError};
+#[cfg(feature = "cranelift")]
+pub use eval::{
+    CraneliftParityReport, CraneliftParityStatus, eval_ir_with_cranelift_parity,
+    eval_with_cranelift_parity,
+};
+pub use eval::{
+    EvalAllocatorSummary, EvalBufferSpec, EvalContract, EvalRequest, EvalResult, EvalStop,
+    GuestEvalSpec, InspectedMemory, OwnedMemorySnapshot, OwnedScratchBuffer,
+    SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest, eval_ir,
+    eval_ir_with_options, execute_eval,
+};
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
     VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,

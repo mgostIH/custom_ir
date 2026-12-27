@@ -1,3 +1,6 @@
+use ir_eval::sandbox::CalleeResolver;
+use ir_index::CallArgValue;
+use ir_sdk::eval::{BatchCallSite, EvidenceProvenance, site_inputs};
 use super::render::preview;
 use super::*;
 
@@ -97,7 +100,7 @@ fn evaluated_utf16_does_not_relabel_analyst_comments() {
 fn runtime_and_caller_analysis_share_the_lift_cap() -> Result<(), String> {
     let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &[0], symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
-    let mut resolver = Resolver::new(&guest, &[]);
+    let mut resolver = Resolver::new(guest.inner(), &[]);
     let at = |i| Address { context: arch_common::registers::gba::ARM, pc: gba_image::ROM + 4 * i };
     for i in 0..(MAX_FUNCTIONS / 2) as u64 {
         resolver.resolve(at(i))?;
@@ -119,7 +122,7 @@ fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
     );
     let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
-    let mut resolver = Resolver::new(&guest, &[]);
+    let mut resolver = Resolver::new(guest.inner(), &[]);
     let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::HEADER_END };
     let caller = CallerFacts::new(&mut resolver, entry)?;
     let second_halfword = Pc::from(Address { pc: entry.pc + 6, ..entry });
@@ -137,18 +140,29 @@ fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
     bytes.extend(0x1234_5678u32.to_le_bytes());
     let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
-    let mut resolver = Resolver::new(&guest, &[]);
+    let mut resolver = Resolver::new(guest.inner(), &[]);
     let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START };
     let caller = CallerFacts::new(&mut resolver, entry)?;
-    let site = Site {
+    let site = BatchCallSite {
         caller: entry.into(),
         caller_name: String::new(),
         call_pc: Address { pc: entry.pc + 6, ..entry }.into(),
         args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 0x1234_5678 } }],
         call_args_truncated: false,
+        caller_provenance: EvidenceProvenance {
+            declared: false,
+            proved_receipt: false,
+            linked_library: false,
+        },
     };
     let mut cfg = guest.config(128, false, false)?;
-    site_inputs(&guest, &mut cfg, &[0], &site, Some((&caller, caller.sites[&site.call_pc].expect("one native BL"))))?;
+    site_inputs(
+        guest.inner(),
+        &mut cfg,
+        &[0],
+        &site,
+        Some((&caller, caller.sites[&site.call_pc].expect("one native BL"))),
+    )?;
     assert_eq!(cfg.initial_regs[&RegId(0)].low_u64(), 0x1234_5678);
     Ok(())
 }
@@ -174,15 +188,20 @@ fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> R
     bytes.extend(code.into_iter().flat_map(u16::to_le_bytes));
     let image = Image::admit(std::path::Path::new("rom"), ir_image::ImageSource::Gba { rom: &bytes, symbols: None }, None)?;
     let guest = Guest::new(&image, None)?;
-    let mut resolver = Resolver::new(&guest, &[]);
+    let mut resolver = Resolver::new(guest.inner(), &[]);
     let at = |offset| Address { context: arch_common::registers::gba::THUMB, pc: gba_image::FOLDABLE_START + offset };
     let mut caller = CallerFacts::new(&mut resolver, at(0))?;
-    let site = Site {
+    let site = BatchCallSite {
         caller: at(0).into(),
         caller_name: String::new(),
         call_pc: at(call_offset).into(),
         args: vec![CallSiteArg { register: 0, value: CallArgValue::Const { v: 42 } }],
         call_args_truncated: false,
+        caller_provenance: EvidenceProvenance {
+            declared: false,
+            proved_receipt: false,
+            linked_library: false,
+        },
     };
     let mut budget = 8;
     let (facts, block) = caller.prove(&mut resolver, at(0x74), &site, &mut budget).expect("native call");
