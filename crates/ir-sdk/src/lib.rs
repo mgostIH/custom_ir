@@ -50,7 +50,7 @@ pub use compare::{
 pub use error::{Result, SdkError};
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
-    VerifiedBootRanges, XrefKind, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
+    VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
 };
 pub use inspect::{
     ByteSlice, CfgBlockSummary, CfgSummary, DecodedWord, DisasmInst, DisasmListing,

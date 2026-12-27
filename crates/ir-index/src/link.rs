@@ -196,6 +196,7 @@ pub fn link_indexes(
     for (name, label, index) in inputs {
         let header = &index.header.semantic_contract;
         let what = format!("linked library {name}={label}");
+        header.validate(&index.objects).map_err(|e| format!("{what}: invalid semantic contract: {e}"))?;
         let table = index.exports.as_ref().expect("preflighted export table");
         if (header.isa.as_str(), header.abi.as_str()) != (isa, abi) {
             return Err(format!(
@@ -238,7 +239,7 @@ pub fn link_indexes(
         }
         let (start, end) = table.image;
         let window = WINDOWS + libraries.len() as u64 * WINDOW;
-        if end > WINDOWS || end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
+        if start > end || end > WINDOWS || end - start > WINDOW || libraries.len() as u64 >= MAX_WINDOWS {
             return Err(format!(
                 "{what}: no address window fits the library; each of {MAX_WINDOWS} slots holds up to 64 GiB and the original image must end at or below {WINDOWS:#x}"
             ));
@@ -261,6 +262,9 @@ pub fn link_indexes(
         let name = &library.name;
         let mut ranges = vec![library.placement];
         for nested in &index.header.semantic_contract.linked_exports {
+            if nested.placement.start > nested.placement.end {
+                return Err(format!("{name}: nested library {} has inverted placement bounds", nested.name));
+            }
             let size = nested.placement.end - nested.placement.start;
             // Windows this tool assigns: one per library, each its own slot.
             let slot = nested

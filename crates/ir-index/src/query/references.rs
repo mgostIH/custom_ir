@@ -41,6 +41,18 @@ pub enum XrefStrideGeometry {
 
 use XrefStrideGeometry as StrideGeometry;
 
+/// Structured cross-reference report preserving witness-cap and truncation counters
+/// alongside ranked [`XrefRow`] entries.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct XrefReport {
+    pub address: u64,
+    pub rows: Vec<XrefRow>,
+    pub omitted_possible_strided: usize,
+    pub omitted_non_exact: usize,
+    pub truncated_functions: usize,
+    pub call_args_truncated_functions: usize,
+}
+
 /// Typed cross-reference entry returned by [`Index::xref_rows`] and
 /// [`WorkspaceSession::xref_rows`](crate::WorkspaceSession::xref_rows).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -648,6 +660,31 @@ impl Index {
         self.resolve_xref_target(value, overlay, project, hardware).map(|(addr, _)| addr)
     }
 
+    /// Collect structured cross-reference rows plus omission and truncation
+    /// counters using the same filtering, witness caps, and ranking as [`Self::xrefs`].
+    pub fn xref_report(
+        &self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&ir_analysis::project::Project>,
+        hardware: Option<super::HardwareNames<'_>>,
+        witnesses: super::WitnessOptions,
+    ) -> Result<XrefReport, String> {
+        let mut names = self.query_names(project, hardware);
+        names.sidecar = overlay;
+        let collected = self.collect_xref_rows(&names, value, witnesses)?;
+        let mut rows = collected.rows;
+        rows.sort_unstable_by_key(|(f, reference)| (reference.rank(), f.entry, *reference));
+        Ok(XrefReport {
+            address: collected.addr,
+            rows: rows.into_iter().map(|(f, reference)| XrefRow::from_pair(f, reference)).collect(),
+            omitted_possible_strided: collected.omitted,
+            omitted_non_exact: collected.omitted_non_exact,
+            truncated_functions: collected.truncated_functions,
+            call_args_truncated_functions: collected.call_args_truncated_functions,
+        })
+    }
+
     /// Collect structured cross-reference rows for `value` using the same
     /// filtering, witness caps, and ranking as [`Self::xrefs`].
     pub fn xref_rows(
@@ -658,12 +695,7 @@ impl Index {
         hardware: Option<super::HardwareNames<'_>>,
         witnesses: super::WitnessOptions,
     ) -> Result<Vec<XrefRow>, String> {
-        let mut names = self.query_names(project, hardware);
-        names.sidecar = overlay;
-        let collected = self.collect_xref_rows(&names, value, witnesses)?;
-        let mut rows = collected.rows;
-        rows.sort_unstable_by_key(|(f, reference)| (reference.rank(), f.entry, *reference));
-        Ok(rows.into_iter().map(|(f, reference)| XrefRow::from_pair(f, reference)).collect())
+        self.xref_report(value, overlay, project, hardware, witnesses).map(|r| r.rows)
     }
 
     fn collect_xref_rows<'n>(

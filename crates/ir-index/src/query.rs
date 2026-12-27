@@ -11,7 +11,7 @@ mod callee_view;
 pub use callee_view::CalleeView;
 pub(crate) mod service;
 pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
-pub use references::{LiteralJoinIndex, ReferencePoint, XrefKind, XrefRow, XrefStrideGeometry};
+pub use references::{LiteralJoinIndex, ReferencePoint, XrefKind, XrefReport, XrefRow, XrefStrideGeometry};
 mod fields;
 pub use fields::FieldEvidence;
 mod impact;

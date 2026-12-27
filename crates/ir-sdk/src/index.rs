@@ -29,7 +29,7 @@ use ir_index::{
     scorecard::Scorecard,
     whole::{self, BuildOptions},
 };
-pub use ir_index::{XrefKind, XrefRow, XrefStrideGeometry};
+pub use ir_index::{XrefKind, XrefReport, XrefRow, XrefStrideGeometry};
 use ir_workbench::{
     claim::{audit_boot_ranges, index_placement},
     workspace::{Identity, presentation_overlay},
@@ -576,6 +576,11 @@ pub fn build_linked_index<T: Target>(
         link::link(links, &semantic, extent, &import_refs, opts.jobs.max(1)).map_err(SdkError::analysis)?;
     if !linking.libraries.is_empty() {
         contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
+        if linking.libraries.iter().any(|library| library.declared)
+            && !contracts.iter().any(|c| c == whole::DECLARED_BODY_CONTRACT)
+        {
+            contracts.push(whole::DECLARED_BODY_CONTRACT.into());
+        }
         contracts.extend(
             linking
                 .libraries
@@ -936,7 +941,8 @@ pub fn resolve_entry_with_overlay(
         .map_err(SdkError::analysis)
 }
 
-/// Execute an index xref query (`--xrefs`) against an opened session and return typed [`XrefRow`] entries.
+/// Execute an index xref query (`--xrefs`) against an opened session and return a typed [`XrefReport`]
+/// (including omission and truncation counters).
 ///
 /// Formatted single-line output remains available via [`XrefRow::display_line`]
 /// or through `WorkspaceSession::query_with_overlay`.
@@ -944,9 +950,9 @@ pub fn query_xrefs(
     session: &mut WorkspaceSession,
     target: &str,
     overlay: Option<&Overlay>,
-) -> Result<Vec<XrefRow>> {
+) -> Result<XrefReport> {
     session
-        .xref_rows(target, overlay, None, None, Default::default())
+        .xref_report(target, overlay, None, None, Default::default())
         .map_err(SdkError::analysis)
 }
 

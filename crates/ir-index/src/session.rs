@@ -161,6 +161,18 @@ impl WorkspaceSession {
         self.full_index()?.resolve_xref_address(value, overlay, project, hardware)
     }
 
+    /// Collect typed cross-reference rows plus omission and truncation counters.
+    pub fn xref_report(
+        &mut self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&Project>,
+        hardware: Option<HardwareNames<'_>>,
+        witnesses: WitnessOptions,
+    ) -> Result<crate::XrefReport, String> {
+        self.full_index()?.xref_report(value, overlay, project, hardware, witnesses)
+    }
+
     /// Collect typed cross-reference rows for `value` without rendering formatted text or JSON.
     pub fn xref_rows(
         &mut self,

@@ -13,7 +13,7 @@ pub use crate::{
     error::{Result, SdkError},
     index::{
         CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
-        VerifiedBootRanges, XrefKind, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
+        VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
     },
     inspect::{
         ByteSlice, CfgSummary, DisasmListing, DisasmRequest, EncodingChoice, IrListing,

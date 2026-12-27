@@ -518,10 +518,16 @@ fn execute_behavioral(p: BehavioralParams<'_, '_, '_>) -> Result<CompareOutcome>
     }
     let limits = RamLimits { max_blocks, ..p.limits };
     let include_exceptions = p.has_receipts || !p.canonical_inputs;
-    let left_mem = ir_workbench::claim::MachineMemory::new(p.left_img, None)
-        .map_err(SdkError::workspace)?;
-    let right_mem = ir_workbench::claim::MachineMemory::new(p.right_img, None)
-        .map_err(SdkError::workspace)?;
+    let left_mem = ir_workbench::claim::MachineMemory::new(
+        p.left_img,
+        p.left_receipts.and_then(ir_workbench::claim::receipts::Session::project),
+    )
+    .map_err(SdkError::workspace)?;
+    let right_mem = ir_workbench::claim::MachineMemory::new(
+        p.right_img,
+        p.right_receipts.and_then(ir_workbench::claim::receipts::Session::project),
+    )
+    .map_err(SdkError::workspace)?;
     let mut left_req = ir_workbench::claim::MachinePreparation::new(&left_mem, p.left_addr);
     left_req.ordinary_ram = true;
     left_req.mxcsr = p.assume_default_mxcsr;

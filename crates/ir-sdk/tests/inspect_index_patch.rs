@@ -347,10 +347,13 @@ fn query_xrefs_returns_typed_rows_and_max_functions_caps_index() {
     std::fs::write(&idx_path, bytes).expect("write index");
 
     let mut session = ir_sdk::index::open_index(&idx_path).expect("open index");
-    let rows = ir_sdk::index::query_xrefs(&mut session, "host_fill", None).expect("typed xrefs");
+    let report = ir_sdk::index::query_xrefs(&mut session, "host_fill", None).expect("typed xrefs");
     let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(report.omitted_possible_strided, 0);
+    assert_eq!(report.omitted_non_exact, 0);
+    assert_eq!(report.truncated_functions, 0);
     assert!(
-        rows.iter().any(|r| r.exact && r.display_line().contains(&r.function_name)),
-        "expected typed exact xref row with display_line() for host_fill, got {rows:?}"
+        report.rows.iter().any(|r| r.exact && r.display_line().contains(&r.function_name)),
+        "expected typed exact xref row with display_line() for host_fill, got {report:?}"
     );
 }
