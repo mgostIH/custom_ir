@@ -4,7 +4,10 @@
 #![cfg(feature = "live")]
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
 use std::fs;
 
 use ir_image::{AdmissionPolicy, PatchEdit, PatchSet};
@@ -40,7 +43,10 @@ fn portable_example_09_rtc_keys_and_gpio_checks() {
     let min = RtcEpoch::new(RTC_EPOCH_MIN).expect("min");
     let max = RtcEpoch::new(RTC_EPOCH_MAX).expect("max");
     assert!(min.get() < max.get());
-    #[cfg(unix)]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
     {
         let keys_path = dir.path().join("sample.keys");
         fs::write(&keys_path, "10:Start\n").expect("write keys");
@@ -126,7 +132,10 @@ fn rtc_epoch_and_keys_source_validation() {
     assert!(KeysSource::Inline("A\0B".to_owned()).validate().is_err());
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
 #[test]
 fn keys_file_rejects_symlinks() {
     let dir = ex09::PrivateTempDir::new("sym").expect("private temp dir");
