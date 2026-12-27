@@ -53,6 +53,15 @@ pub use crate::eval::{
     CraneliftParityReport, CraneliftParityStatus, eval_ir_with_cranelift_parity,
     eval_with_cranelift_parity,
 };
+#[cfg(feature = "live")]
+pub use crate::live::{
+    CloseOutcome, EvidenceError, GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig,
+    GdbClosePolicy, GdbTargetSpec, KeysSource, Linux, LinuxDiffConfig, LinuxDiffOutcome,
+    LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport, Mgba,
+    MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
+    SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
+    WriteMemoryOutcome, WriteRegsOutcome,
+};
 pub use ir_workbench::claim::{
     ClosedEquivalence, CompareBlocker, CompareExpectationError, ComparisonContract,
     ComparisonPremise, ConditionalEquivalence, EquivalenceRef, RelationalProofKind,

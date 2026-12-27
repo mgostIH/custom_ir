@@ -42,7 +42,6 @@ pub(crate) fn pe_symbol(image: &pe::Executable, wanted: &str) -> Result<Address,
 }
 
 pub(crate) use ir_sdk::inspect::{elf_start, elf_symbols, pe_symbols, symbol_matches};
-pub(crate) use ir_workbench::claim::receipts::elf_decode;
 
 fn pe_entry(image: &pe::Executable, export: &pe::Export) -> Option<Address> {
     let pe::ExportTarget::Address(pc) = export.target else { return None };

@@ -3,8 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
 
 use arch_common::{Lifted, Lifter, Transfer, Window, image_sha1};
 use ir_core::ast::{Bits, ContextId, Operand, RegId, Term, Width};
@@ -29,21 +27,19 @@ use serde_json::{Value, json};
 
 use crate::format::Format;
 
-use super::process::{AdapterProcess, locate_named};
+use super::process::AdapterProcess;
 use super::{MAX_PROBES, ObserveArgs, bounded};
+use ir_sdk::live::mgba::{
+    DEFAULT_GBA_STEPS, DEFAULT_GBA_TIMEOUT_MS, GbaSaveRamInput, GbaStateInput, KeysSource,
+    MAX_GBA_TIMEOUT_MS, MgbaLaunchConfig, RtcEpoch, open_mgba_process, parse_gba_key_mask,
+};
 
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_MAX_ROM_BYTES: u64 = 0x0200_0000;
-pub(super) const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
-pub(super) const MAX_GBA_STATE_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_GBA_KEYS_FILE_BYTES: usize = 4 * 1024 * 1024;
 const GBA_REG_IME: u64 = 0x0400_0208;
 // Unused aligned address completely outside the 32 MiB Game Pak window and
 // all GBA mirrors so synthetic `--force-entry` calls never collide with code.
 const GBA_FORCE_ENTRY_SENTINEL_LR: u64 = 0x1000_0000;
-const DEFAULT_GBA_STEPS: u64 = 200_000;
-const DEFAULT_GBA_TIMEOUT_MS: u64 = 15_000;
-const MAX_GBA_TIMEOUT_MS: u64 = 60_000;
 const MAX_GBA_LIFT_UNITS: usize = 512;
 
 pub(super) struct GbaTarget {
@@ -301,60 +297,6 @@ fn infer_sym_mode(elf: &gba_image::Elf<'_>, addr: u64) -> ContextId {
     best_mode
 }
 
-pub(super) fn validate_no_symlink_regular_file(path: &Path, limit: usize, flag: &str) -> Result<(), String> {
-    use std::io::Read as _;
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
-    {
-        let _ = (limit,);
-        return Err(format!(
-            "{flag} {}: unsupported platform for race-free no-symlink/non-blocking open",
-            path.display()
-        ));
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        const LINUX_O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(target_arch = "aarch64")]
-        const LINUX_O_NOFOLLOW: i32 = 0o100000;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000); // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-        let mut file = match opts.open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(format!("{flag} {}: refusing symlink", path.display()));
-                }
-                return Err(format!("{flag} {}: {e}", path.display()));
-            }
-        };
-        let meta = file.metadata().map_err(|e| format!("{flag} {}: {e}", path.display()))?;
-        if !meta.file_type().is_file() {
-            return Err(format!("{flag} {}: expected a regular file", path.display()));
-        }
-        if meta.len() > limit as u64 {
-            return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
-        }
-        // Stream into a fixed stack buffer to enforce the byte cap without allocating up to 16 MiB.
-        let mut scratch = [0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = file
-                .read(&mut scratch)
-                .map_err(|e| format!("{flag} {}: {e}", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > limit as u64 {
-                return Err(format!("{flag} {}: file exceeds {limit}-byte limit", path.display()));
-            }
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct GbaSessionArgs {
     pub save: Option<PathBuf>,
     pub state: Option<PathBuf>,
@@ -367,90 +309,48 @@ pub(super) struct GbaSessionArgs {
     pub adapter: Option<PathBuf>,
 }
 
-pub(super) fn adapter_command(adapter: &Path, rom: &Path, rtc_epoch: Option<i64>) -> Command {
-    let mut cmd = Command::new(adapter);
-    cmd.arg("--rom").arg(rom);
-    if let Some(epoch) = rtc_epoch {
-        // mGBA's GPIO RTC converts Unix seconds using localtime_r.
-        cmd.env("TZ", "UTC0").arg("--rtc-epoch").arg(epoch.to_string());
-        #[cfg(unix)]
-        cmd.env("TZDIR", "/dev/null");
-        #[cfg(not(unix))]
-        cmd.env_remove("TZDIR");
-    }
-    cmd
-}
-
 fn open_adapter(target: &GbaTarget, args: &GbaSessionArgs) -> Result<(AdapterProcess, u64), String> {
-    if args.keys.is_some() && args.keys_file.is_some() {
-        return Err("pass either --keys or --keys-file, not both".into());
-    }
-    let adapter_path = locate_named("ir-mgba-adapter", "CUSTOM_IR_MGBA_ADAPTER", args.adapter.as_deref())?;
-    let max_steps = args.max_steps.unwrap_or(DEFAULT_GBA_STEPS);
-    if max_steps == 0 {
-        return Err("--max-steps must be positive".into());
-    }
-    let timeout_ms = bounded(args.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-
-    let mut cmd = adapter_command(&adapter_path, &target.rom_path, args.rtc_epoch);
-    // Strictly enforce race-free no-symlink/non-blocking regular-file admission on
-    // save, state, and keys-file inputs (matching `ir-mgba-adapter` for CLI/MCP safety).
-    if let Some(save) = &args.save {
-        validate_no_symlink_regular_file(save, MAX_GBA_SAVE_BYTES, "--save")?;
-        cmd.arg("--save").arg(save);
-    }
-    if let Some(state) = &args.state {
-        validate_no_symlink_regular_file(state, MAX_GBA_STATE_BYTES, "--state")?;
-        cmd.arg("--state").arg(state);
-    }
-    if args.boot_frames > 0 {
-        cmd.arg("--boot-frames").arg(args.boot_frames.to_string());
-    }
-    if let Some(keys) = &args.keys {
-        cmd.arg("--keys").arg(keys);
-    }
-    if let Some(keys_file) = &args.keys_file {
-        validate_no_symlink_regular_file(keys_file, MAX_GBA_KEYS_FILE_BYTES, "--keys-file")?;
-        cmd.arg("--keys-file").arg(keys_file);
-    }
-    cmd.arg("--max-steps").arg(max_steps.to_string());
-    let proc = AdapterProcess::start_command(cmd, deadline, &target.contract)
+    let keys = match (args.keys.as_ref(), args.keys_file.as_ref()) {
+        (Some(_), Some(_)) => return Err("pass either --keys or --keys-file, not both".into()),
+        (Some(spec), None) => Some(KeysSource::Inline(spec.clone())),
+        (None, Some(path)) => Some(KeysSource::File(path.clone())),
+        (None, None) => None,
+    };
+    let rtc_epoch = args
+        .rtc_epoch
+        .map(RtcEpoch::new)
+        .transpose()
         .map_err(|e| e.to_string())?;
-    Ok((proc, max_steps))
+    let save_ram = args
+        .save
+        .clone()
+        .map(GbaSaveRamInput::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let initial_state = args
+        .state
+        .clone()
+        .map(GbaStateInput::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let max_steps = args.max_steps.unwrap_or(DEFAULT_GBA_STEPS);
+    let timeout_ms = bounded(args.timeout_ms, DEFAULT_GBA_TIMEOUT_MS, MAX_GBA_TIMEOUT_MS, "timeout_ms")?;
+    let cfg = MgbaLaunchConfig {
+        boot_frames: args.boot_frames,
+        rtc_epoch,
+        save_ram,
+        initial_state,
+        keys,
+        max_steps,
+        timeout_ms,
+        adapter: args.adapter.clone(),
+        forward_stderr: true,
+    };
+    open_mgba_process(&target.rom_path, &target.contract, &cfg).map_err(|e| e.to_string())
 }
 
-fn parse_gba_key_mask(text: &str) -> Result<u64, String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
-        return Ok(0);
-    }
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        let val = u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex key mask `{trimmed}`"))?;
-        if val & !0x3ff != 0 {
-            return Err(format!("GBA key mask out of range (max 0x3ff): `{trimmed}`"));
-        }
-        return Ok(val);
-    }
-    let mut mask = 0u64;
-    for part in trimmed.split(['+', '|']) {
-        let bit = match part.trim().to_ascii_lowercase().as_str() {
-            "" | "none" => 0,
-            "a" => 1 << 0,
-            "b" => 1 << 1,
-            "select" | "sel" => 1 << 2,
-            "start" => 1 << 3,
-            "right" => 1 << 4,
-            "left" => 1 << 5,
-            "up" => 1 << 6,
-            "down" => 1 << 7,
-            "r" => 1 << 8,
-            "l" => 1 << 9,
-            other => return Err(format!("unknown GBA key `{other}`; use None, a 0x mask up to 0x3ff, or join A, B, Start, Select, Up, Down, Left, Right, L and R with +")),
-        };
-        mask |= bit;
-    }
-    Ok(mask)
+fn parse_key_mask(text: &str) -> Result<u64, String> {
+    parse_gba_key_mask(text).map_err(|e| e.to_string())
 }
 
 fn parse_gba_reg(name: &str) -> Result<RegId, String> {
@@ -898,8 +798,8 @@ pub(super) fn run_diverge(
     format: Format,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let mask_a = parse_gba_key_mask(keys_a)?;
-    let mask_b = parse_gba_key_mask(keys_b)?;
+    let mask_a = parse_key_mask(keys_a)?;
+    let mask_b = parse_key_mask(keys_b)?;
     let specs = build_gba_specs(target, index, &observe)?;
 
     // Single in-process mGBA session + Checkpoint rewind (zero process respawn).
@@ -1172,8 +1072,10 @@ pub(super) fn run_diff(
 #[test]
 fn adapter_command_isolates_only_pinned_rtc_sessions() {
     use std::ffi::OsStr;
-    let command = |epoch| adapter_command(Path::new("ir-mgba-adapter"), Path::new("cart.gba"), epoch);
-    let pinned = command(Some(1_710_053_999));
+    let command = |epoch| {
+        ir_sdk::live::mgba::adapter_command(Path::new("ir-mgba-adapter"), Path::new("cart.gba"), epoch)
+    };
+    let pinned = command(Some(RtcEpoch::new(1_710_053_999).expect("valid epoch")));
     assert!(pinned.get_envs().any(|(k, v)| k == "TZ" && v == Some(OsStr::new("UTC0"))));
     let tzdir = cfg!(unix).then_some(OsStr::new("/dev/null"));
     assert!(pinned.get_envs().any(|(k, v)| k == "TZDIR" && v == tzdir));

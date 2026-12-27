@@ -131,18 +131,16 @@ pub(crate) const MAX_PROBES: usize = 256;
 pub(crate) const MAX_STACK_BYTES: u32 = 65_536;
 pub(crate) const MAX_CHASE_DEPTH: usize = 32;
 pub(crate) const MAX_ARGUMENTS: usize = 64;
-pub(crate) const MAX_ARGUMENT_BYTES: usize = 4096;
 pub(crate) const MAX_SPANS: usize = 64;
 
-// Match MgbaConfig: reserve enough of 2000..=2099 for every u32 frame.
+// Match MgbaConfig / `ir_sdk::live::mgba`: reserve enough of 2000..=2099 for every u32 frame.
 pub(crate) const RTC_EPOCH_RANGE: std::ops::RangeInclusive<i64> =
-    946_684_800..=4_102_444_799 - u32::MAX as i64 / 60;
+    ir_sdk::live::mgba::RTC_EPOCH_RANGE;
 
 fn validate_rtc_epoch(epoch: i64, name: &str) -> Result<i64, String> {
-    if !RTC_EPOCH_RANGE.contains(&epoch) {
-        return Err(format!("{name} must be in {RTC_EPOCH_RANGE:?}"));
-    }
-    Ok(epoch)
+    ir_sdk::live::mgba::RtcEpoch::new(epoch)
+        .map(ir_sdk::live::mgba::RtcEpoch::get)
+        .map_err(|_| format!("{name} must be in {RTC_EPOCH_RANGE:?}"))
 }
 
 pub(super) const USAGE: &str = "\

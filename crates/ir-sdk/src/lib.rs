@@ -20,6 +20,8 @@
 //! - [`eval`], [`concolic`]: concrete sandbox evaluation (with optional
 //!   `cranelift` JIT parity) and concolic path/trap exploration with
 //!   replay-verified concrete witnesses and explicit search limitations.
+//! - [`live`]: feature-gated interactive runtime sessions over Linux `ptrace`,
+//!   GDB RSP, and headless mGBA with compile-time backend and mutation safety.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +34,8 @@ pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]
 pub mod lean;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod patch;
 pub mod prelude;
 pub mod program;
@@ -82,6 +86,15 @@ pub use inspect::{
 pub use lean::{
     LeanExport, LeanExportOptions, LeanKernelStatus, LeanView, check_lean_source_with_kernel,
     check_with_lean_kernel, export_lean, export_lean_pair,
+};
+#[cfg(feature = "live")]
+pub use live::{
+    CloseOutcome, EvidenceError, GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig,
+    GdbClosePolicy, GdbTargetSpec, KeysSource, Linux, LinuxDiffConfig, LinuxDiffOutcome,
+    LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport, Mgba,
+    MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
+    SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
+    WriteMemoryOutcome, WriteRegsOutcome,
 };
 pub use patch::{
     AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
