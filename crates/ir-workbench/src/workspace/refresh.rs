@@ -23,6 +23,9 @@ pub const BUILD_PROVENANCE_FILE: &str = "workspace.build.json";
 pub const ACCEPTED_PREMISES_FILE: &str = "accepted_premises.json";
 pub const BUILD_LOCK_FILE: &str = ".workspace.build.lock";
 pub const BUILD_COMMIT_FILE: &str = ".workspace.build.commit.json";
+pub(crate) const BUILD_METADATA_FILES: [&str; 4] = [
+    BUILD_PROVENANCE_FILE, ACCEPTED_PREMISES_FILE, BUILD_LOCK_FILE, BUILD_COMMIT_FILE,
+];
 pub const RESERVED_FILES: &[&str] = &[
     BUILD_PROVENANCE_FILE,
     ACCEPTED_PREMISES_FILE,
@@ -1066,6 +1069,40 @@ pub fn preview_publish_archive(
     })
 }
 
+/// Check the pinned workspace, not the user-facing archive path. Unlike
+/// explicit outputs, inputs named like metadata in *other* directories are
+/// fine. An existing alias can also be a symlink or a hard link.
+pub(crate) fn check_build_inputs(dir: &Path, inputs: &[(&str, &Path)]) -> Result<(), String> {
+    if !inputs.is_empty() {
+        let targets = BUILD_METADATA_FILES.map(|name| dir.join(name));
+        let (parent, _) = target_key(&targets[0])?;
+        for &(role, input) in inputs {
+            let (input_parent, leaf) = target_key(input)?;
+            let same_dir = input_parent == parent || ir_core::io::paths_alias(&input_parent, &parent);
+            if same_dir && !leaf.as_encoded_bytes().is_ascii()
+                && dir_is_casefold(dir, Some(std::ffi::OsStr::new(BUILD_PROVENANCE_FILE))) != Some(false)
+            {
+                return Err(format!("{role} {} may alias workspace metadata in a casefold directory", input.display()));
+            }
+            for (name, target) in BUILD_METADATA_FILES.iter().zip(&targets) {
+                if (same_dir && leaf.as_encoded_bytes().eq_ignore_ascii_case(name.as_bytes()))
+                    || ir_core::io::paths_alias(input, target)
+                {
+                    return Err(format!("{role} {} cannot alias workspace metadata {name}", input.display()));
+                }
+            }
+        }
+    }
+    // Never infer permission to replace arbitrary contents from the filename.
+    read_build_provenance(dir).map(|_| ())
+}
+
+pub(crate) struct PublishOptions<'a> {
+    pub presentation_revision: u64,
+    pub protected_inputs: &'a [(&'a str, &'a Path)],
+    pub fail_before_publish: bool,
+}
+
 pub fn stage_and_publish_archive(
     dir: &Path,
     archive_path: &Path,
@@ -1075,7 +1112,23 @@ pub fn stage_and_publish_archive(
     presentation_revision: u64,
     fail_before_publish: bool,
 ) -> Result<BuildProvenance, String> {
+    publish_archive(dir, archive_path, new_archive_bytes, qidx_target, inputs, PublishOptions {
+        presentation_revision, protected_inputs: &[], fail_before_publish,
+    })
+}
+
+pub(crate) fn publish_archive(
+    dir: &Path,
+    archive_path: &Path,
+    new_archive_bytes: &[u8],
+    qidx_target: Option<(&Path, &[u8])>,
+    inputs: &SemanticInputs,
+    options: PublishOptions<'_>,
+) -> Result<BuildProvenance, String> {
+    let PublishOptions { presentation_revision, protected_inputs, fail_before_publish } = options;
     let _lock = lock_build_exclusive(dir)?;
+    // The preflight snapshot can change during discovery or lock acquisition.
+    check_build_inputs(dir, protected_inputs)?;
     let current_premises = read_accepted_premises(dir)?;
     if inputs.accepted_premises != current_premises {
         return Err("accepted premises changed during build; refusing to publish stale generation".into());
@@ -1306,6 +1359,38 @@ mod tests {
             schema_version: 32,
             qidx_version: 15,
         }
+    }
+
+    #[test]
+    fn index_build_revalidates_inputs_and_provenance_under_publish_lock() -> Result<(), String> {
+        let dir = temp_dir("publish-recheck");
+        let archive = dir.join("image.index");
+        let source = dir.join("source");
+        let metadata = dir.join(BUILD_PROVENANCE_FILE);
+        let inputs = base_inputs();
+        let mut current = stage_and_publish_archive(&dir, &archive, b"prior", None, &inputs, 1, false)?;
+        let paths = [("source", source.as_path())];
+        check_build_inputs(&dir, &paths)?;
+        // A new hard link between preflight and publication must be caught
+        // even though the provenance still parses and validates.
+        fs::hard_link(&metadata, &source).map_err(|e| e.to_string())?;
+        let err = publish_archive(&dir, &archive, b"new", None, &inputs, PublishOptions {
+            presentation_revision: 2, protected_inputs: &paths, fail_before_publish: false,
+        }).expect_err("late input alias");
+        assert!(err.contains("cannot alias workspace metadata"), "{err}");
+        assert_eq!(read_build_provenance(&dir)?, Some(current.clone()));
+        fs::remove_file(source).map_err(|e| e.to_string())?;
+        current.semantic_digest = "0".repeat(64);
+        let invalid = serde_json::to_vec(&current).map_err(|e| e.to_string())?;
+        fs::write(&metadata, &invalid).map_err(|e| e.to_string())?;
+        let err = stage_and_publish_archive(&dir, &archive, b"new", None, &inputs, 2, false)
+            .expect_err("late provenance corruption");
+        assert!(err.contains("semantic_digest"), "{err}");
+        assert_eq!(fs::read(metadata).map_err(|e| e.to_string())?, invalid);
+        assert_eq!(fs::read(archive).map_err(|e| e.to_string())?, b"prior");
+        assert!(!dir.join(BUILD_COMMIT_FILE).exists());
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[test]

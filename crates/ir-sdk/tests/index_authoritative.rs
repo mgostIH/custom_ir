@@ -8,6 +8,7 @@ use ir_sdk::{
     },
     prelude::{Elf64, Pe64, Program, Target},
 };
+use ir_workbench::workspace::refresh;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -69,6 +70,164 @@ fn fixture(name: &str) -> PathBuf {
         .join("../../tests/fixtures/link")
         .join(name)
 }
+
+fn expect_refusal(request: &IndexBuildRequest<'_>, reason: &str) {
+    let error = request.build().err().expect("publication must be refused");
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[test]
+fn archive_and_profile_protect_origins_and_additional_sources_together() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let origin = scratch.path("original.elf");
+    let additional = scratch.path("symbols.elf");
+    let bytes = fs::read(fixture("host.elf"))?;
+    fs::write(&origin, &bytes)?;
+    fs::write(&additional, b"preserve symbols")?;
+    let program = Program::<Elf64>::open_elf(&origin)?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.origin_sources = std::slice::from_ref(&origin);
+    let archive = scratch.path("fresh.index");
+    for path in [&origin, &additional] {
+        for (destination, profile) in [(path, None), (&archive, Some(path.clone()))] {
+            let mut output = IndexOutput::new(destination);
+            output.sources.push(additional.clone());
+            output.profile = profile;
+            request.output = Some(output);
+            expect_refusal(&request, "refusing to overwrite source");
+            assert_eq!(fs::read(&origin)?, bytes);
+            assert_eq!(fs::read(&additional)?, b"preserve symbols");
+            assert!(!archive.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn image_named_like_provenance_is_not_permission_to_replace_it() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let source = scratch.path(refresh::BUILD_PROVENANCE_FILE);
+    let archive = scratch.path("analysis.index");
+    let bytes = fs::read(fixture("host.elf"))?;
+    fs::write(&source, &bytes)?;
+    let program = Program::<Elf64>::open_elf(&source)?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.origin_sources = std::slice::from_ref(&source);
+    request.output = Some(IndexOutput::new(&archive));
+    expect_refusal(&request, "source");
+    assert_eq!(fs::read(&source)?, bytes);
+    assert!(!archive.exists());
+
+    // A replacement of the backing path after admission must not bypass
+    // alias protection even if the new contents are valid build metadata.
+    let other = Scratch::new()?;
+    fs::write(
+        other.path(refresh::ACCEPTED_PREMISES_FILE),
+        r#"{"format_version":1,"premises":[]}"#,
+    )?;
+    request.output = Some(IndexOutput::new(other.path("valid.index")));
+    assert!(request.build()?.publication.expect("published").managed);
+    let valid = fs::read(other.path(refresh::BUILD_PROVENANCE_FILE))?;
+    fs::write(&source, &valid)?;
+    assert!(refresh::read_build_provenance(&scratch.0)?.is_some());
+    request.output = Some(IndexOutput::new(&archive));
+    expect_refusal(
+        &request,
+        "cannot alias workspace metadata workspace.build.json",
+    );
+    assert_eq!(fs::read(&source)?, valid);
+    assert!(!archive.exists());
+    Ok(())
+}
+
+#[test]
+fn unlisted_invalid_provenance_is_rejected_without_replacing_either_file() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let metadata = scratch.path(refresh::BUILD_PROVENANCE_FILE);
+    let archive = scratch.path("analysis.index");
+    fs::write(&archive, b"previous generation")?;
+    let bytes = fs::read(fixture("host.elf"))?;
+    let program = Program::<Elf64>::from_elf_bytes(bytes.clone())?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.output = Some(IndexOutput::new(&archive));
+    for contents in [
+        bytes.as_slice(),
+        br#"{"format_version":1,"image_sha1":"not provenance"}"#,
+    ] {
+        fs::write(&metadata, contents)?;
+        expect_refusal(&request, refresh::BUILD_PROVENANCE_FILE);
+        assert_eq!(fs::read(&metadata)?, contents);
+        assert_eq!(fs::read(&archive)?, b"previous generation");
+        assert!(!scratch.path(refresh::BUILD_LOCK_FILE).exists());
+        assert!(!scratch.path(refresh::BUILD_COMMIT_FILE).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_metadata_cannot_alias_sources_overlays_or_linked_libraries() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let archive = scratch.path("analysis.index");
+    let metadata = scratch.path(refresh::BUILD_PROVENANCE_FILE);
+    fs::write(
+        scratch.path(refresh::ACCEPTED_PREMISES_FILE),
+        r#"{"format_version":1,"premises":[]}"#,
+    )?;
+    let program = Program::<Elf64>::open_elf(fixture("host.elf"))?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.output = Some(IndexOutput::new(&archive));
+    request.build()?;
+    // A validated generation is replaceable in the absence of aliases.
+    assert!(request.build()?.publication.expect("published").managed);
+    let valid = fs::read(&metadata)?;
+    let prior = fs::read(&archive)?;
+    let marker = scratch.path(refresh::BUILD_COMMIT_FILE);
+    fs::write(&marker, b"keep marker")?;
+    let index_alias = scratch.path("library.index");
+    fs::hard_link(&metadata, &index_alias)?;
+    let mut aliases = vec![
+        metadata.clone(),
+        scratch.path(refresh::ACCEPTED_PREMISES_FILE),
+        scratch.path(refresh::BUILD_LOCK_FILE),
+        marker.clone(),
+        scratch.path("WORKSPACE.BUILD.JSON"),
+        index_alias.clone(),
+    ];
+    #[cfg(unix)]
+    {
+        let symlink = scratch.path("image-link");
+        std::os::unix::fs::symlink(&metadata, &symlink)?;
+        aliases.push(symlink);
+    }
+    for path in aliases {
+        let mut output = IndexOutput::new(&archive);
+        output.sources.push(path);
+        request.output = Some(output);
+        expect_refusal(&request, "cannot alias workspace metadata");
+    }
+    let mut output = IndexOutput::new(&archive);
+    output.overlay = Some(index_alias.clone());
+    request.output = Some(output);
+    expect_refusal(&request, "cannot alias workspace metadata");
+    request.output = Some(IndexOutput::new(&archive));
+    request.links.push(("libfill.so".into(), index_alias));
+    expect_refusal(&request, "cannot alias workspace metadata");
+    request.links.clear();
+    fs::write(
+        scratch.path("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version":1,"sha1":program.digest(),"isa":"x86","abi":"sysv",
+            "linked_libraries":[{"name":"libfill.so","index":"library.index"}]
+        }))?,
+    )?;
+    request.project = Some(scratch.0.clone());
+    expect_refusal(&request, "cannot alias workspace metadata");
+    assert_eq!(fs::read(metadata)?, valid);
+    assert_eq!(fs::read(archive)?, prior);
+    assert_eq!(fs::read(marker)?, b"keep marker");
+    Ok(())
+}
+
 fn library(image: &Program<Elf64>, out: &Path) -> Result<Index> {
     let mut request = IndexBuildRequest::new(image);
     request.options.index_exports = true;
