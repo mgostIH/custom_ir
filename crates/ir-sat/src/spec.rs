@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ir_core::{ast::{Access, Bits, Endian, Function, RegId, Width}, provenance::Address};
 
 pub mod axioms;
-pub use axioms::{SiteAxiom, SiteAxiomPlan};
+pub use axioms::{SiteAxiom, SiteAxiomPlan, validate_site_axiom_plan};
 mod exact;
 mod native;
 mod proof;

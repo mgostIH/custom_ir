@@ -11,7 +11,7 @@ use ir_core::provenance::{Address, Site};
 use sat_smt::{BvVal, Config, Model, Reason, RomTable, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use crate::receipt::{
-    AbstractReason, Axiom, Coupling, EntropyStatus, PremiseId, environment::Stream,
+    AbstractReason, Axiom, PremiseId, environment::Stream,
 };
 use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
@@ -337,67 +337,12 @@ pub(super) fn miter_with_axioms(
         .into_iter()
         .flatten()
     {
-        for (&id, ax) in &plan.premises {
-            if id != crate::receipt::PremiseId::declaration(ax) {
-                return Err("axiom plan premise ID does not match its declaration".into());
-            }
-            if let Some(prev) = declarations.insert(id, ax.clone())
-                && crate::receipt::PremiseId::declaration(&prev) != crate::receipt::PremiseId::declaration(ax)
-            {
-                return Err("conflicting axiom declaration across sides".into());
-            }
-            if let Axiom::Entropy(e) = ax {
-                if e.status != EntropyStatus::AlwaysValue {
-                    return Err("status-bearing entropy axiom is not supported on binary call sites".into());
-                }
-                if let Coupling::SharedChannel(ch) = e.coupling
-                    && let Some(prev_w) = channel_widths.insert(ch.0, e.width)
-                    && prev_w != e.width
-                {
-                    return Err("shared entropy channel mixes incompatible draw widths".into());
-                }
-            }
-            if let Axiom::ConditionalDispatch(d) = ax
-                && (d.targets.is_empty() || !d.targets.windows(2).all(|w| w[0] < w[1]))
-            {
-                return Err("conditional dispatch axiom targets must be non-empty, sorted, and unique".into());
-            }
-            premises.insert(id);
-        }
-        // Validate every site binding points to a declared premise of matching kind.
-        for site in plan.sites.values() {
-            let Some(ax) = plan.premises.get(&site.premise()) else {
-                return Err("site axiom binding references undeclared premise".into());
-            };
-            let ok = match (site, ax) {
-                (SiteAxiom::Pure { arg_regs, result_regs, .. }, Axiom::Pure(p)) =>
-                    arg_regs.len() == p.arguments.len() && result_regs.len() == p.results.len(),
-                (SiteAxiom::Entropy { .. }, Axiom::Entropy(_)) => true,
-                (
-                    SiteAxiom::ConditionalDispatch { site, targets, .. },
-                    Axiom::ConditionalDispatch(decl),
-                ) => {
-                    if *site != decl.site {
-                        return Err("conditional dispatch binding site does not match its declaration".into());
-                    }
-                    let mut bound: Vec<Address> = targets.iter().map(|(a, _)| *a).collect();
-                    let raw_len = bound.len();
-                    bound.sort_unstable();
-                    bound.dedup();
-                    if bound.len() != raw_len {
-                        return Err("conditional dispatch binding contains duplicate target addresses".into());
-                    }
-                    if bound.as_slice() != &*decl.targets {
-                        return Err("conditional dispatch binding target set does not match its declaration".into());
-                    }
-                    true
-                }
-                _ => false,
-            };
-            if !ok {
-                return Err("site axiom binding kind does not match its declaration".into());
-            }
-        }
+        super::axioms::validate_site_axiom_plan_into(
+            plan,
+            &mut declarations,
+            &mut channel_widths,
+            &mut premises,
+        )?;
     }
     let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
     if declarations.values().any(|a| matches!(a, Axiom::External(_))) {

@@ -1454,6 +1454,8 @@ fn build_pinned_comparison_inner(
     }
     for (side, subject, plan) in [("left", left, l_plan.as_deref()), ("right", right, r_plan)] {
         let Some(plan) = plan else { continue };
+        ir_sat::spec::validate_site_axiom_plan(plan)
+            .map_err(|err| format!("{side} SiteAxiomPlan invalid: {err}"))?;
         authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))
             .map_err(|err| format!("{side} SiteAxiomPlan failed authentication: {err}"))?;
     }

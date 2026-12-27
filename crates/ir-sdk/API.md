@@ -48,15 +48,17 @@ Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
 | `FuncRef<'a, X86, K>` | `isa_safety(IsaCheckOptions)` | Sealed [`IsaSafetyVerdict`] (`NonVacuousDispatch` vs `NoGuardedSites`). |
 | [`FuncRef<'a, T, K>`] | `compare(other)` -> `.observe_ram()`, `.private_stack(sp, StackLayout)`, `.run()` | Ordinary [`CompareOutcome`] with sealed [`CompareVerdict`]. |
 | `FuncRef<'a, Elf64, Base>` | `compare_pinned(right)` -> `.init_reg(...)`, `.ram(GuestSpan)`, `.prepare()` -> `.run()` | [`PreparedPinned`] (pre-solve [`ComparisonContract`]) -> [`CompareOutcome`]. |
-| [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)`, `open_index(path)` | Whole-program index (`find_symbols`, `list_functions`, `callees_of`, `callers_of`, `query_xrefs`). |
+| [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program `Index` (`find_symbols`, `list_functions`, `callees_of`, `callers_of`). |
+| Archive path | `open_index(path)`, `open_index_with_cache(src, cache)` | `WorkspaceSession` (for `query_xrefs(&mut session, target, overlay)` and `session.report_snapshot()`). |
 | [`Revision<T>`] | `analyze_patch_impact(&index, &revision)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
 | `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
 
-Receipts are base-only: [`ReceiptSession::load_program`] and
-[`CheckBuilder::with_receipts`] accept only [`Program<T>`] / [`Base`] handles
-and take [`MxcsrPolicy`] rather than raw booleans. On ordinary
-[`CompareRequest`], `.with_left_receipts` / `.with_right_receipts` /
-`.with_receipts` are likewise restricted to [`Base`] sides.
+Receipts are base-only: [`ReceiptSession::load_program`] takes
+`(dir, &prog, MxcsrPolicy::...)` (accepting only [`Program<T>`] / [`Base`],
+never raw booleans). [`CheckBuilder::with_receipts`] and ordinary
+[`CompareRequest`]'s `.with_left_receipts` / `.with_right_receipts` /
+`.with_receipts` take borrowed receipt sessions (`&ReceiptSession<'_>` or
+`&ir_workbench::claim::receipts::Session<'_>`) and restrict to [`Base`] handles.
 
 ## 3. Compiled Recipes (`ir_sdk::prelude::*` + `std` Only)
 
@@ -147,7 +149,8 @@ fn run_checks(elf: &Path, rom: &Path) -> Result<()> {
 
     // `assume_aligned_loads()` is type-gated to N64 targets only.
     let n64 = Program::<N64>::open_n64(rom)?;
-    let n64_res = n64.fr0_function(0x8000_1000)?.check().assume_aligned_loads().sink("trap").run_one()?;
+    let boot = n64_boot_info(&n64);
+    let n64_res = n64.fr0_function(boot.effective_entry.pc)?.check().assume_aligned_loads().sink("trap").run_one()?;
     println!("n64={:?}", n64_res.outcome());
     Ok(())
 }

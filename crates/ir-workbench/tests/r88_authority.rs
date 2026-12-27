@@ -19,7 +19,7 @@ use ir_image::{AdmissionPolicy, AdmittedImage, ImageSource, PatchEdit, PatchSet,
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     receipt::{
-        self, Axiom, ExactMethod, PureSymbol, Request, SymbolId,
+        self, Axiom, DispatchRestriction, ExactMethod, PureSymbol, Request, SymbolId,
     },
     spec::{
         BinaryExit, Bus, Contract as SpecContract, ExactLimits, Output, SiteAxiom, SiteAxiomPlan,
@@ -608,6 +608,78 @@ fn empty_site_axiom_plans_and_bad_ram_spans_are_rejected_before_selection() {
     assert!(
         build_pinned_comparison(&left, &right, None, None, &ro_shadow_opts).is_err(),
         "immutable .rodata shadowing RAM span must be rejected"
+    );
+}
+
+#[test]
+fn conditional_dispatch_target_mismatch_is_rejected_during_prepare() {
+    // 0x401000 caller: call rdi; ret
+    let caller: &[u8] = &[0xff, 0xd7, 0xc3];
+    // 0x401010 callee: mov eax, 1; ret
+    let callee: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    let elf = build_elf(&[
+        (TEXT_BASE, "caller", caller),
+        (TEXT_BASE + 0x10, "callee", callee),
+    ]);
+    let left = AxiomSubject::elf(admit_elf(&elf), elf.clone(), Address { context: LONG, pc: TEXT_BASE })
+        .expect("left");
+    let right = AxiomSubject::elf(admit_elf(&elf), elf.clone(), Address { context: LONG, pc: TEXT_BASE })
+        .expect("right");
+    let (&block, call) = left
+        .program()
+        .machine_body()
+        .expect("machine")
+        .calls
+        .first_key_value()
+        .expect("indirect call");
+    let abi = &arch_common::abi::SYSV;
+    let target_addr = Address {
+        context: LONG,
+        pc: TEXT_BASE + 0x10,
+    };
+    let ax = Axiom::ConditionalDispatch(DispatchRestriction {
+        id: SymbolId::new(2, 1),
+        site: call.source(),
+        targets: Box::new([target_addr]),
+    });
+    let premise = ir_sat::receipt::PremiseId::declaration(&ax);
+    let mut bad_plan = SiteAxiomPlan::default();
+    bad_plan.premises.insert(premise, ax);
+    bad_plan
+        .call_resumes
+        .insert((None, block), (call.resume(), left.program().boundary().expect("boundary")));
+    bad_plan.sites.insert(
+        (None, block),
+        SiteAxiom::ConditionalDispatch {
+            premise,
+            site: call.source(),
+            resume: call.resume(),
+            targets: Box::new([]), // empty bound set disagrees with declaration
+            stack_pointer: Some(abi.stack_pointer),
+            stack_adjust: i64::from(abi.call_return_stack_adjust),
+        },
+    );
+    let opts = PinnedComparisonOptions {
+        observe_ram: false,
+        observed_registers: [RAX].into_iter().collect(),
+        init_regs: Vec::new(),
+        ram_spans: vec![(0x500000, 8)],
+        private_stack: Some(PinnedStackSpec {
+            frame_bytes: 64,
+            alignment: 16,
+            residue: 8,
+        }),
+        assume_default_mxcsr: false,
+        max_blocks: Some(16),
+        max_bytes: None,
+    };
+    let err = match build_pinned_comparison(&left, &right, Some(Arc::new(bad_plan)), None, &opts) {
+        Ok(_) => panic!("mismatched ConditionalDispatch target set must fail in build_pinned_comparison"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("conditional dispatch binding target set does not match"),
+        "{err}"
     );
 }
 
