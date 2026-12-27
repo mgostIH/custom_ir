@@ -1265,6 +1265,17 @@ fn report_discovery(
                 .unwrap_or_else(|| target::rule_packs(target)),
         },
     };
+    let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
+    let prune_policy = options.smt_prune.then(|| prune::Policy {
+        declared: !declared.contracts.is_empty()
+            || discovered
+                .bodies
+                .keys()
+                .any(|&entry| discovered.is_declared(entry)),
+        mxcsr,
+        assume_aligned_loads: aligned,
+        n64_immutable_payload: options.n64_immutable_payload,
+    });
     let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
     let mut slice_memory: Option<MemoryContract> = None;
     if options.directional_or_specialized() {
@@ -1411,9 +1422,9 @@ fn report_discovery(
                     limits: options.limits,
                     aligned_loads: aligned,
                     verbose: options.verbose,
-                    assume_default_mxcsr: executable::mxcsr(options.assume_default_mxcsr),
+                    assume_default_mxcsr: mxcsr,
                     strict: options.pseudo_strict,
-                    smt_prune: options.smt_prune,
+                    prune_policy,
                 },
                 &mut resolve,
             );
@@ -1452,10 +1463,8 @@ fn report_discovery(
         None
     };
     let mut prepared = prepare_module(discovered, abi, frame, view)?;
-    let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
-    let mut proofs = options
-        .smt_prune
-        .then(|| {
+    let mut proofs = prune_policy
+        .map(|policy| {
             prune::prepare(
                 &mut prepared,
                 abi,
@@ -1463,12 +1472,7 @@ fn report_discovery(
                 frame,
                 image.readonly,
                 options.root_only.then_some(roots),
-                !declared.contracts.is_empty()
-                    || discovered
-                        .bodies
-                        .keys()
-                        .any(|&entry| discovered.is_declared(entry)),
-                mxcsr,
+                policy,
             )
         })
         .transpose()?;

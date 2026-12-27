@@ -96,7 +96,7 @@ pub(crate) struct Context<'a> {
     pub(crate) assume_default_mxcsr: ir_index::MxcsrAssumption,
     pub(crate) verbose: bool,
     pub(crate) strict: bool,
-    pub(crate) smt_prune: bool,
+    pub(super) prune_policy: Option<super::prune::Policy>,
 }
 
 pub(crate) fn write(
@@ -124,7 +124,7 @@ pub(crate) fn write(
         assume_default_mxcsr,
         verbose,
         strict,
-        smt_prune,
+        prune_policy,
     } = context;
     if discovery.is_declared(entry) {
         return Err("--specialize requires a lifted L1 body, not a declared replacement".into());
@@ -400,8 +400,8 @@ pub(crate) fn write(
     let mut module_view = PreparedModule {
         bodies: Cow::Owned(bodies),
     };
-    let proofs = smt_prune
-        .then(|| {
+    let proofs = prune_policy
+        .map(|policy| {
             super::prune::prepare(
                 &mut module_view,
                 abi,
@@ -409,8 +409,7 @@ pub(crate) fn write(
                 FrameContract::StrictFlatMemory,
                 &[],
                 Some(&report_roots),
-                false,
-                assume_default_mxcsr,
+                policy,
             )
         })
         .transpose()?;

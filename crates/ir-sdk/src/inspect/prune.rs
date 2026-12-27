@@ -121,27 +121,51 @@ pub(crate) fn attach_receipt_annotations(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "view contract and MXCSR premise for presentation pruning"
-)]
-pub(crate) fn prepare(
+/// Assumptions of the actual lift, including those already baked into a
+/// specialized residual before the bounded solver sees it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Policy {
+    pub declared: bool,
+    pub mxcsr: ir_index::MxcsrAssumption,
+    pub assume_aligned_loads: bool,
+    pub n64_immutable_payload: bool,
+}
+
+pub(super) fn prepare(
     module: &mut PreparedModule<'_>,
     abi: &arch_common::Abi<'_>,
     view: IrView,
     frame: FrameContract,
     readonly: &[(u64, &[u8])],
     roots: Option<&[Address]>,
-    declared: bool,
-    mxcsr: ir_index::MxcsrAssumption,
+    policy: Policy,
 ) -> Result<BTreeMap<Address, FunctionProofs>, String> {
     let mut notes = BTreeMap::new();
-    let premises: Vec<String> = match mxcsr {
-        ir_index::MxcsrAssumption::DefaultControlsAtOpSites => vec!["assume-default-mxcsr".into()],
-        ir_index::MxcsrAssumption::Checked => Vec::new(),
-    };
+    let mut premises = Vec::new();
+    if policy.mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites {
+        premises.push("assume-default-mxcsr".into());
+    }
+    if policy.assume_aligned_loads {
+        premises.push("assume-aligned-loads".into());
+    }
+    if policy.n64_immutable_payload {
+        premises.push("n64-immutable-payload".into());
+    }
     let readonly = ReadOnlyImage::new(readonly)?;
     let budget = Budget::default();
+    // plan() returns successful facts only. It does not certify coverage of
+    // unvisited sites or distinguish an interrupted search from no proof.
+    let scope = format!(
+        "{view:?}, {frame:?}, admitted immutable image ranges; bounded SMT: sites={}, per_site={:?}",
+        budget.sites, budget.per_site
+    );
+    let bounded = || {
+        ProofAuthority::sat_smt(
+            Some(scope.clone()),
+            ProofCompleteness::Partial,
+            premises.clone(),
+        )
+    };
     let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
     let proof_contract = |context| prune::Contract {
         readonly: &readonly,
@@ -158,7 +182,7 @@ pub(crate) fn prepare(
         if roots.is_some_and(|roots| !roots.contains(&entry)) {
             continue;
         }
-        let reason = if declared {
+        let reason = if policy.declared {
             Some("declared callee contracts preclude machine proof")
         } else if f.blocks.len() > 256 {
             Some("SMT budget: more than 256 blocks")
@@ -182,11 +206,11 @@ pub(crate) fn prepare(
             continue;
         }
         let prepared = PreparedFunction::from_body(body.clone(), &readonly, private, false)?;
-        let scope = Scope::new(&prepared, budget.per_site);
+        let solver = Scope::new(&prepared, budget.per_site);
         let provenance = body.provenance();
         let contract = proof_contract(entry.context);
         let proof = prune::plan(
-            &scope,
+            &solver,
             provenance,
             contract.abi,
             budget.sites,
@@ -196,17 +220,12 @@ pub(crate) fn prepare(
             patches.push((entry, proof));
         } else if proof.has_constants() {
             let constants = proof.into_constants(f, provenance, contract)?;
-            let scope = format!("{view:?}, {frame:?}, admitted immutable image ranges");
             notes.insert(
                 entry,
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body.id()),
-                    authority: ProofAuthority::sat_smt(
-                        Some(scope),
-                        ProofCompleteness::Complete,
-                        premises.clone(),
-                    ),
+                    authority: bounded(),
                     constants,
                     branches: Vec::new(),
                     site_receipts: Vec::new(),
@@ -215,13 +234,12 @@ pub(crate) fn prepare(
         } else {
             notes.insert(
                 entry,
-                incomplete("no verified branch or constant within the solver budget"),
+                incomplete(&format!("no verified branch or constant; {scope}")),
             );
         }
     }
     if !patches.is_empty() {
         let bodies = module.bodies.to_mut();
-        let contract = format!("{view:?}, {frame:?}, admitted immutable image ranges");
         for (entry, proof) in patches {
             let body = bodies
                 .get_mut(&entry)
@@ -233,7 +251,7 @@ pub(crate) fn prepare(
                 let from = branch.source.map_or_else(|| format!("pre-prune bb{}", branch.original_block.0), |at| format!("@{:#x}", at.pc));
                 let mut target = format!("pre-prune bb{}", branch.original_dead_target.0);
                 if let Some(at) = branch.dead_target_source { target.push_str(&format!(" @{:#x}", at.pc)); }
-                format!("sat-smt pruned: branch {from} -> {target} unreachable (UNSAT under {contract})")
+                format!("sat-smt pruned: branch {from} -> {target} unreachable (UNSAT under {scope})")
             }).collect();
             let product = ir_passes::VerifiedBody::new(f, src, body.observation())?;
             let new_body =
@@ -245,11 +263,7 @@ pub(crate) fn prepare(
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body_id),
-                    authority: ProofAuthority::sat_smt(
-                        Some(contract.clone()),
-                        ProofCompleteness::Complete,
-                        premises.clone(),
-                    ),
+                    authority: bounded(),
                     branches,
                     constants: applied.constants,
                     site_receipts: Vec::new(),
@@ -271,7 +285,7 @@ mod tests {
     };
     use ir_report::{
         dossier::{Image, Input, Supplements},
-        pseudo::{PseudoOptions, render_pseudo_to_string},
+        pseudo::PseudoOptions,
     };
     use std::borrow::Cow;
 
@@ -309,10 +323,10 @@ mod tests {
         PreparedModule::single(ENTRY, f, p)
     }
 
-    fn render(
+    fn decompile(
         module: &PreparedModule<'_>,
         proofs: Option<&BTreeMap<Address, FunctionProofs>>,
-    ) -> Result<String, String> {
+    ) -> Result<ir_report::pseudo::DecompFunc, String> {
         let analysis = module.analyze(ABI, 1000, FRAME, &[])?;
         let names = BTreeMap::from([(
             Address {
@@ -347,8 +361,9 @@ mod tests {
                 ..Default::default()
             },
         };
-        render_pseudo_to_string(
+        ir_report::pseudo::decompile_report(
             &input,
+            ENTRY,
             &PseudoOptions {
                 proofs,
                 ..Default::default()
@@ -356,6 +371,86 @@ mod tests {
             None,
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn render(
+        module: &PreparedModule<'_>,
+        proofs: Option<&BTreeMap<Address, FunctionProofs>>,
+    ) -> Result<String, String> {
+        Ok(decompile(module, proofs)?.render())
+    }
+
+    #[test]
+    fn successful_bounded_prune_is_partial_even_with_a_proved_branch() -> Result<(), String> {
+        let mut module = fixture(OPAQUE)?;
+        let proofs = prepare(
+            &mut module,
+            ABI,
+            IrView::Canonical,
+            FRAME,
+            &[],
+            None,
+            Policy::default(),
+        )?;
+        let facts = &proofs[&ENTRY];
+        assert!(!facts.branches.is_empty());
+        assert_eq!(facts.authority.completeness, ProofCompleteness::Partial);
+        let ast = decompile(&module, Some(&proofs))?;
+        let ir_report::pseudo::ProofStatus::Incomplete { reason } = ast.proof_status() else {
+            panic!("a successful site is not a whole-body proof");
+        };
+        let budget = Budget::default();
+        for field in [
+            format!("sites={}", budget.sites),
+            format!("max_blocks: {}", budget.per_site.max_blocks),
+            format!("max_ops: {}", budget.per_site.max_ops),
+            format!("max_ticks: {}", budget.per_site.max_ticks),
+        ] {
+            assert!(reason.contains(&field), "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lift_assumptions_survive_conditional_pruning() -> Result<(), String> {
+        let mut module = fixture(OPAQUE)?;
+        let policy = Policy {
+            assume_aligned_loads: true,
+            n64_immutable_payload: true,
+            ..Default::default()
+        };
+        let proofs = prepare(
+            &mut module,
+            ABI,
+            IrView::Canonical,
+            FRAME,
+            &[],
+            None,
+            policy,
+        )?;
+        let facts = &proofs[&ENTRY];
+        assert!(!facts.branches.is_empty());
+        assert_eq!(facts.authority.validity, ProofValidity::Conditional);
+        assert_eq!(
+            facts.authority.premises,
+            ["assume-aligned-loads", "n64-immutable-payload"]
+        );
+        let ast = decompile(&module, Some(&proofs))?;
+        assert!(
+            ast.render()
+                .contains("partial; conditional: assume-aligned-loads, n64-immutable-payload")
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&ast.to_json().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let proof = &doc["functions"][0]["proof"];
+        assert_eq!(proof["status"], "Incomplete");
+        assert_eq!(proof["validity"], "Conditional");
+        assert_eq!(
+            proof["premises"],
+            serde_json::json!(facts.authority.premises)
+        );
+        Ok(())
     }
 
     #[test]
@@ -375,8 +470,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         let facts = &proofs[&ENTRY];
         assert_eq!(module.bodies[&ENTRY].id(), original);
@@ -405,8 +499,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         let output = render(&module, Some(&proofs))?;
         assert!(
@@ -446,8 +539,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         let f = module.bodies[&ENTRY].function();
         assert_eq!(f.blocks.len(), 3);
@@ -485,12 +577,17 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
-        let output = render(&module, Some(&proofs))?;
+        let ast = decompile(&module, Some(&proofs))?;
+        assert!(!proofs[&ENTRY].constants.is_empty());
+        assert!(matches!(
+            ast.proof_status(),
+            ir_report::pseudo::ProofStatus::Incomplete { .. }
+        ));
+        let output = ast.render();
         assert!(
-            output.contains("return (0x2a:bv32 /* proved by sat-smt */)"),
+            output.contains("return (0x2a:bv32 /* proved by sat-smt (partial) */)"),
             "{output}"
         );
         Ok(())
@@ -574,8 +671,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         assert!(proofs[&ENTRY].authority.completeness == ProofCompleteness::Partial);
         assert_eq!(open.bodies[&ENTRY].function(), &before);
@@ -587,8 +683,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         Ok(())
@@ -629,8 +724,7 @@ mod tests {
                     FRAME,
                     &[],
                     None,
-                    false,
-                    ir_index::MxcsrAssumption::Checked,
+                    Policy::default(),
                 )?;
                 assert!(
                     proofs[&ENTRY].authority.completeness == ProofCompleteness::Partial
@@ -647,8 +741,7 @@ mod tests {
             FRAME,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         Ok(())
@@ -680,8 +773,7 @@ mod tests {
             FrameContract::StrictFlatMemory,
             &[],
             None,
-            false,
-            ir_index::MxcsrAssumption::Checked,
+            Policy::default(),
         )?;
         assert_eq!(proofs[&ENTRY].branches.len(), 1);
         assert!(matches!(
@@ -702,8 +794,10 @@ mod tests {
             FRAME,
             &[],
             None,
-            true,
-            ir_index::MxcsrAssumption::Checked,
+            Policy {
+                declared: true,
+                ..Default::default()
+            },
         )?;
         assert!(proofs[&ENTRY].authority.completeness == ProofCompleteness::Partial);
         assert_eq!(declared.bodies[&ENTRY].function(), &before);

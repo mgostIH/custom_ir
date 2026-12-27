@@ -134,6 +134,11 @@ impl DecompFunc {
                 }
             }
             nodes.insert(next.root);
+            // A replayed counterexample belongs to this semantic subject, not
+            // to the current proof search or to a presentation revision.
+            if matches!(self.status, super::ProofStatus::Disproven(_)) {
+                next.status = std::mem::take(&mut self.status);
+            }
             if self.revision != 0 {
                 let NodeKind::Function { name, comment, .. } = &mut self.nodes[self.root.0].kind
                 else {

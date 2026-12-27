@@ -64,6 +64,36 @@ fn inspect_n64_backward_return_includes_delay_slot_result_write() -> Test {
 }
 
 #[test]
+fn n64_bounded_pruning_discloses_each_active_machine_assumption() -> Test {
+    let p = program(&[0x03e0_0008, 0x2402_1234])?;
+    let entry = p.fr0_function(ENTRY)?.address();
+    for (aligned, immutable, expected) in [
+        (true, false, vec!["assume-aligned-loads"]),
+        (false, true, vec!["n64-immutable-payload"]),
+        (
+            true,
+            true,
+            vec!["assume-aligned-loads", "n64-immutable-payload"],
+        ),
+    ] {
+        let options = InspectionOptions {
+            format: InspectionFormat::PseudoJson,
+            smt_prune: true,
+            assume_aligned_loads: aligned,
+            n64_immutable_payload: immutable,
+            ..Default::default()
+        };
+        let doc: Value = serde_json::from_str(&inspect_image(p.image(), entry, &options)?)?;
+        let proof = &doc["functions"][0]["proof"];
+        assert_eq!(proof["status"], "Incomplete");
+        assert_eq!(proof["completeness"], "Partial");
+        assert_eq!(proof["validity"], "Conditional");
+        assert_eq!(proof["premises"], serde_json::json!(expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn closed_boot_payload_specializes_big_endian_load_and_replays() -> Test {
     // Save ra in t0. Load the word in the call delay slot, resume at jr t0.
     let p = program(&[

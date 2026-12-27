@@ -652,7 +652,8 @@ last:
     .pc(term(6), 0x1040);
     let text = fixture.show(false);
     for fragment in [
-        "proved: 16B stack alignment under win64 frame",
+        "snapshot: { cf = 0x1;",
+        "trap[2]();",
         "@0x1010 @0x1011",
         "require_aligned(%0, 16)",
         "trap[2] (resumes)",
@@ -663,7 +664,7 @@ last:
     ] {
         assert!(text.contains(fragment), "missing {fragment}: {text}");
     }
-    for fragment in ["bb1:", "bb3:", "bb5:", "trap_exit[2]"] {
+    for fragment in ["bb1:", "bb3:", "bb5:", "proved: 16B"] {
         assert!(!text.contains(fragment), "{text}");
     }
     let flat = fixture.render_frame(

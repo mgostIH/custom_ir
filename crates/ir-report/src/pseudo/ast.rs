@@ -203,6 +203,7 @@ pub struct DecompFunc {
     pub(super) provenance: ProvenanceMap,
     pub(super) witnesses: PlanWitnesses,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) type_notice: Option<Box<str>>,
     pub(super) strict: bool,
     pub(super) proof: Option<ProofAnnotation>,
     pub(super) revision: u64,

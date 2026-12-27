@@ -43,7 +43,8 @@ pub fn decompile(
         .get(&entry)
         .ok_or_else(|| io::Error::other("missing canonical entry"))?;
     if input.view != IrView::Canonical
-        || (input.isa, input.abi_name) != request.target().identity()
+        || (input.isa, input.abi.name) != request.target().identity()
+        || input.abi_name != input.abi.name
         || owner.address() != entry
         || owner.origin() != BodyOrigin::Decoded
         || input.memory != owner.observation().memory()
@@ -316,8 +317,10 @@ pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: Option<String>) -> io::Res
         Target::MIPS_O32,
     ]
     .into_iter()
-    .find(|machine| machine.abi().name == input.abi.name)
-    .ok_or_else(|| io::Error::other("unknown report ABI"))?;
+    .find(|machine| {
+        machine.identity() == (input.isa, input.abi.name) && input.abi_name == input.abi.name
+    })
+    .ok_or_else(|| io::Error::other("unknown or mismatched report ISA/ABI"))?;
     let source = DecompSource::Report {
         digest: input.image.digest.map(str::to_owned),
         placement: input.image.placement,
@@ -501,6 +504,11 @@ fn freeze(
     if preamble.is_some() {
         render::function_after_name(&mut tail, plan)?;
     }
+    let facts = if plan.opts.strict {
+        None
+    } else {
+        plan.sat_proofs()
+    };
     let function = DecompFunc {
         owner: Arc::clone(owner),
         subject,
@@ -508,14 +516,15 @@ fn freeze(
         expressions: expressions.arena,
         root,
         provenance,
-        witnesses: PlanWitnesses::capture(plan),
+        witnesses: PlanWitnesses::capture(plan, context, target),
         diagnostics,
+        type_notice: input.supplements.type_notice.map(Into::into),
         strict: plan.opts.strict,
         proof: None,
         revision: 0,
         presentation: Default::default(),
-        status: super::ProofStatus::from_plan(plan),
-        facts: plan.sat_proofs().map(|facts| Box::new(facts.clone())),
+        status: super::ProofStatus::from_facts(facts),
+        facts: facts.map(|facts| Box::new(facts.clone())),
         blocks,
         predecessors: plan
             .cfg

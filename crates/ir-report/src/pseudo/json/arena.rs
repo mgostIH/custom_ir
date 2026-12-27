@@ -110,15 +110,24 @@ fn operation(op: &Op) -> Value {
         Op::Observe(op) => json!({"kind":"observe", "operator":format!("{op:?}")}),
     }
 }
-fn proof(status: &ProofStatus) -> Value {
+fn proof(function: &DecompFunc) -> Value {
+    let status = function.proof_status();
     let mut row = json!({"status":status.label()});
+    // Coverage and validity are independent: bounded pruning is incomplete
+    // even when a particular fact was verified under explicit premises.
+    if let Some(facts) = function.facts.as_deref() {
+        let authority = facts.effective_authority();
+        row["validity"] = json!(format!("{:?}", authority.validity));
+        row["completeness"] = json!(format!("{:?}", authority.completeness));
+        row["premises"] = json!(authority.premises);
+        row["scope"] = json!(authority.scope);
+    }
     match status {
         ProofStatus::Incomplete { reason } => row["reason"] = json!(reason),
-        ProofStatus::Conditional { premises } => row["premises"] = json!(premises),
         ProofStatus::Disproven(w) => {
             row["witness"] = json!({"entry_arm":format!("{:?}",w.arm()),"arguments":w.arguments().iter().map(bits).collect::<Vec<_>>()})
         }
-        ProofStatus::Unattempted | ProofStatus::Proved => {}
+        ProofStatus::Unattempted | ProofStatus::Proved | ProofStatus::Conditional { .. } => {}
     }
     row
 }
@@ -274,11 +283,18 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
     let annotation = f.proof_annotation().map(|a| json!({"note":a.note,"source":format!("{:?}",a.authority.source),"scope":a.authority.scope,"validity":format!("{:?}",a.authority.validity),"completeness":format!("{:?}",a.authority.completeness),"premises":a.authority.premises,"descriptive_only":true}));
     json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":format!("{:?}",subject.readonly_contract),"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":format!("{:?}",subject.mxcsr),"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
         "strict":f.strict(),"presentation_revision":f.presentation_revision(),"root":f.root.0,"nodes":nodes,"expressions":expressions,"zoom":projection,"boundary_edges":boundary,
-        "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f.proof_status()),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true})
+        "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true})
 }
 fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
-    let (isa, abi) = f.subject().target.identity();
-    let doc = json!({"format":"custom-ir-pseudo-json", "format_version":super::PSEUDO_JSON_VERSION,"isa":isa,"abi":abi,"functions":[function(f,zoom)]});
+    let doc = super::Envelope {
+        target: f.subject().target.identity(),
+        view: f.witnesses.view,
+        frame: f.witnesses.frame,
+        memory: f.body().observation().memory(),
+        strict: f.strict(),
+        type_notice: f.type_notice.as_deref(),
+    }
+    .document(vec![function(f, zoom)]);
     serde_json::to_string_pretty(&doc).map_err(io::Error::other)
 }
 impl DecompFunc {

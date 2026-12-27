@@ -216,6 +216,111 @@ fn live_edit_is_layout_or_local_recovery_not_a_second_lift() -> Test {
 }
 
 #[test]
+fn replayed_disproof_survives_layout_and_proof_accounting_refresh() -> Test {
+    let mut f = fixture(SELECT, PseudoOptions::default())?;
+    f.disprove_entry_exclusion(
+        BranchArm::Then,
+        vec![Bits::from_u64(Width::B32, 7), Bits::from_u64(Width::B1, 1)],
+    )?;
+    let witness = f.proof_status().clone();
+    assert_eq!(
+        f.refresh(fixture(SELECT, PseudoOptions::default())?)
+            .invalidate,
+        Invalidation::Layout
+    );
+    assert_eq!(f.proof_status(), &witness);
+    f.rename("still_disproven")?;
+    let proofs = std::collections::BTreeMap::from([(
+        ENTRY,
+        FunctionProofs {
+            subject_entry: Some(ENTRY),
+            body_id: Some(f.subject.body_id),
+            authority: ProofAuthority::sat_smt(
+                Some("bounded search".into()),
+                ProofCompleteness::Partial,
+                vec![],
+            ),
+            ..Default::default()
+        },
+    )]);
+    let next = fixture(
+        SELECT,
+        PseudoOptions {
+            proofs: Some(&proofs),
+            ..Default::default()
+        },
+    )?;
+    assert!(matches!(
+        next.proof_status(),
+        ProofStatus::Incomplete { .. }
+    ));
+    assert_eq!(f.refresh(next).invalidate, Invalidation::Accounting);
+    assert_eq!(f.name(), "still_disproven");
+    assert_eq!(f.proof_status(), &witness);
+    DecompVerifier::verify(&f)?;
+    assert_eq!(
+        f.refresh(fixture(LOOP, PseudoOptions::default())?)
+            .invalidate,
+        Invalidation::PreparedBody
+    );
+    assert_eq!(f.proof_status(), &ProofStatus::Unattempted);
+    Ok(())
+}
+
+#[test]
+fn whole_body_status_cannot_outrank_site_receipts() -> Test {
+    let mut facts = FunctionProofs {
+        subject_entry: Some(ENTRY),
+        authority: ProofAuthority::sat_smt(None, ProofCompleteness::Complete, vec![]),
+        site_receipts: vec![SiteReceiptAnnotation {
+            call_block: BlockId(0),
+            invocation: ENTRY,
+            source: ProofSource::SatSmt,
+            scope: None,
+            observer: "state".into(),
+            premises: vec!["aligned".into()],
+            completeness: ProofCompleteness::Complete,
+            validity: ProofValidity::Conditional,
+            guard_status: "guarded".into(),
+            termination: "returns".into(),
+            reads: "none".into(),
+            writes: "none".into(),
+            original_used: false,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        ProofStatus::from_facts(Some(&facts)),
+        ProofStatus::Conditional {
+            premises: vec!["aligned".into()]
+        }
+    );
+    facts.site_receipts[0].premises.clear();
+    facts.site_receipts[0].validity = ProofValidity::Valid;
+    assert_eq!(ProofStatus::from_facts(Some(&facts)), ProofStatus::Proved);
+    for completeness in [ProofCompleteness::Partial, ProofCompleteness::Unknown] {
+        facts.site_receipts[0].completeness = completeness;
+        assert!(matches!(
+            ProofStatus::from_facts(Some(&facts)),
+            ProofStatus::Incomplete { .. }
+        ));
+    }
+    facts.site_receipts[0].completeness = ProofCompleteness::Complete;
+    facts.site_receipts[0].validity = ProofValidity::Unverified;
+    assert!(matches!(
+        ProofStatus::from_facts(Some(&facts)),
+        ProofStatus::Incomplete { .. }
+    ));
+    facts.site_receipts[0].validity = ProofValidity::Valid;
+    facts.site_receipts[0].source = ProofSource::External;
+    assert!(matches!(
+        ProofStatus::from_facts(Some(&facts)),
+        ProofStatus::Incomplete { .. }
+    ));
+    Ok(())
+}
+
+#[test]
 fn refresh_separates_verified_accounting_cfg_and_image_replacement() -> Test {
     let mut f = fixture(SELECT, PseudoOptions::default())?;
     let value = f.body().function().blocks[0].insts[0].results[0].id;
@@ -352,6 +457,16 @@ fn verifier_rejects_proof_relabels_and_invented_status() -> Test {
         rejected(&f, "proof subject");
         f.proof = None;
     }
+    let original = f.subject.clone();
+    f.subject.assume_aligned_loads = true;
+    rejected(&f, "policy mismatch");
+    f.subject = original.clone();
+    f.subject.mxcsr = ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+    rejected(&f, "policy mismatch");
+    f.subject = original.clone();
+    f.subject.readonly_contract = ReadonlyContract::LoadBound;
+    rejected(&f, "policy mismatch");
+    f.subject = original;
     f.status = ProofStatus::Proved;
     rejected(&f, "unwitnessed proof");
     Ok(())

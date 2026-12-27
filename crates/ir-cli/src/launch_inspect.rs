@@ -21,6 +21,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) fn help_pseudo() -> &'static str {
     "Usage: custom-ir pseudo IMAGE SELECTOR [--format text|json] [--strict] [--zoom SPEC]\n\
      SELECTOR: symbol name or hex PC[/ctxN]; alternatively --entry PC or --symbol NAME.\n\
+     Even PCs use the default context (ARM on GBA, FR0 on N64); use /ctxN to override.\n\
      SPEC: bbN[,bbM...] or pc:HEX[/ctxN][:RADIUS]. Zoom retains boundary bindings.\n\
      Image: --elf | --pe | --gba [--symbols ELF] | --n64 (auto-detect by default).\n\
      Analysis: --max-functions N --index FILE --assume-default-mxcsr --assume-aligned-loads\n\

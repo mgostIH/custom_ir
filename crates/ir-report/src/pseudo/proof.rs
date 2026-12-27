@@ -6,7 +6,8 @@ use ir_core::{
 };
 
 use super::{
-    DecompFunc, DecompSubject, EditError, ProofCompleteness, ProofValidity, plan::PseudoPlan,
+    DecompFunc, DecompSubject, EditError, FunctionProofs, ProofAuthority, ProofCompleteness,
+    ProofSource, ProofValidity,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +46,9 @@ impl BranchWitness {
         {
             return false;
         }
-        let entry = &body.blocks[0];
+        let Some(entry) = body.blocks.first() else {
+            return false;
+        };
         let Term::BranchIf { cond, .. } = &entry.term else {
             return false;
         };
@@ -84,6 +87,48 @@ pub enum ProofStatus {
     Disproven(Box<BranchWitness>),
 }
 
+impl FunctionProofs {
+    /// A receipt can weaken its enclosing evidence, never strengthen it.
+    /// Keep completeness independent of assumptions: a successful bounded
+    /// search may be both partial and conditional.
+    pub(super) fn effective_authority(&self) -> std::borrow::Cow<'_, ProofAuthority> {
+        use std::borrow::Cow;
+        let mut result = Cow::Borrowed(&self.authority);
+        for receipt in &self.site_receipts {
+            match receipt.completeness {
+                ProofCompleteness::Unknown => {
+                    result.to_mut().completeness = ProofCompleteness::Unknown
+                }
+                ProofCompleteness::Partial
+                    if result.completeness == ProofCompleteness::Complete =>
+                {
+                    result.to_mut().completeness = ProofCompleteness::Partial;
+                }
+                ProofCompleteness::Complete | ProofCompleteness::Partial => {}
+            }
+            if receipt.source != ProofSource::SatSmt
+                || receipt.validity == ProofValidity::Unverified
+                || receipt.original_used
+            {
+                result.to_mut().validity = ProofValidity::Unverified;
+            } else if receipt.validity == ProofValidity::Conditional
+                && result.validity == ProofValidity::Valid
+            {
+                result.to_mut().validity = ProofValidity::Conditional;
+            }
+            for premise in &receipt.premises {
+                if !result.premises.contains(premise) {
+                    result.to_mut().premises.push(premise.clone());
+                }
+            }
+        }
+        if !result.premises.is_empty() && result.validity == ProofValidity::Valid {
+            result.to_mut().validity = ProofValidity::Conditional;
+        }
+        result
+    }
+}
+
 impl ProofStatus {
     pub fn label(&self) -> &'static str {
         match self {
@@ -95,15 +140,16 @@ impl ProofStatus {
         }
     }
 
-    pub(super) fn from_plan(plan: &PseudoPlan<'_>) -> Self {
-        Self::from_facts(plan.sat_proofs())
-    }
-
-    pub(super) fn from_facts(facts: Option<&super::FunctionProofs>) -> Self {
+    pub(super) fn from_facts(facts: Option<&FunctionProofs>) -> Self {
         let Some(facts) = facts else {
             return Self::Unattempted;
         };
-        let authority = &facts.authority;
+        let authority = facts.effective_authority();
+        if !authority.is_verified_sat() {
+            return Self::Incomplete {
+                reason: "unverified proof or site receipt".into(),
+            };
+        }
         if authority.completeness != ProofCompleteness::Complete
             || (facts.branches.is_empty()
                 && facts.constants.is_empty()
@@ -116,7 +162,7 @@ impl ProofStatus {
                     .unwrap_or_else(|| "no complete certificate".into()),
             };
         }
-        if authority.validity == ProofValidity::Conditional || !authority.premises.is_empty() {
+        if authority.validity == ProofValidity::Conditional {
             Self::Conditional {
                 premises: authority.premises.clone(),
             }

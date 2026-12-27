@@ -209,16 +209,13 @@ fn plan_to_json(
         term["dispatch"] = json!(dispatch);
         term["fp_predicate"] = json!(fp_predicate);
     }
-    let proof_branches: Vec<String> = plan
-        .sat_proofs()
-        .map(|p| p.branches.iter().map(|s| note_text(s).into_owned()).collect())
-        .unwrap_or_default();
-    let all_receipts: Vec<Value> = if strict {
-        Vec::new()
+    let (proof_branches, all_receipts): (Vec<String>, Vec<Value>) = if let Some(facts) = function.facts.as_deref() {
+        (
+            facts.branches.iter().map(|s| note_text(s).into_owned()).collect(),
+            facts.site_receipts.iter().map(receipt_annotation_json).collect(),
+        )
     } else {
-        plan.sat_proofs()
-            .map(|p| p.site_receipts.iter().map(receipt_annotation_json).collect())
-            .unwrap_or_default()
+        (Vec::new(), Vec::new())
     };
     doc["overlay"] = json!(overlay_fn);
     doc["params"] = Value::Array(params);
@@ -226,6 +223,35 @@ fn plan_to_json(
     doc["proof_branches"] = json!(proof_branches);
     doc["site_receipt_annotations"] = Value::Array(all_receipts);
     Ok(doc)
+}
+
+/// Common document metadata for a report, a retained AST, or a zoom.
+/// A null type_analysis_notice means no analysis warning was issued.
+struct Envelope<'a> {
+    target: (&'a str, &'a str),
+    view: ir_analysis::view::IrView,
+    frame: ir_analysis::frame::FrameContract,
+    memory: ir_core::MemoryContract,
+    strict: bool,
+    type_notice: Option<&'a str>,
+}
+
+impl Envelope<'_> {
+    fn document(self, functions: Vec<Value>) -> Value {
+        let mut doc = json!({
+            "format": "custom-ir-pseudo-json",
+            "format_version": PSEUDO_JSON_VERSION,
+            "isa": self.target.0,
+            "abi": self.target.1,
+            "view": format!("{:?}", self.view),
+            "frame": format!("{:?}", self.frame),
+            "memory": format!("{:?}", self.memory),
+            "strict": self.strict,
+            "type_analysis_notice": self.type_notice,
+        });
+        doc["functions"] = Value::Array(functions);
+        doc
+    }
 }
 
 /// Render selected functions as a single versioned JSON document derived
@@ -244,20 +270,15 @@ pub fn render_pseudo_json(
         functions.push(plan_to_json(plan, overlay, plan.opts.strict)?);
         Ok(())
     })?;
-    let mut doc = serde_json::Map::new();
-    doc.insert("format".into(), json!("custom-ir-pseudo-json"));
-    doc.insert("format_version".into(), json!(PSEUDO_JSON_VERSION));
-    doc.insert("isa".into(), json!(input.isa));
-    doc.insert("abi".into(), json!(input.abi_name));
-    doc.insert("view".into(), json!(format!("{:?}", input.view)));
-    doc.insert("frame".into(), json!(format!("{:?}", input.frame)));
-    doc.insert("memory".into(), json!(format!("{:?}", input.memory)));
-    doc.insert("strict".into(), json!(opts.strict));
-    if let Some(notice) = input.supplements.type_notice {
-        doc.insert("type_analysis_notice".into(), json!(notice));
-    }
-    doc.insert("functions".into(), json!(functions));
-    serde_json::to_writer_pretty(&mut *out, &Value::Object(doc)).map_err(io::Error::other)?;
+    let doc = Envelope {
+        target: (input.isa, input.abi_name),
+        view: input.view,
+        frame: input.frame,
+        memory: input.memory,
+        strict: opts.strict || !functions.is_empty() && functions.iter().all(|f| f["strict"] == true),
+        type_notice: input.supplements.type_notice,
+    }.document(functions);
+    serde_json::to_writer_pretty(&mut *out, &doc).map_err(io::Error::other)?;
     writeln!(out)
 }
 
@@ -278,6 +299,65 @@ mod tests {
     use ir_core::{ast::ContextId, provenance::Provenance, text::parse};
     use ir_passes::MemoryContract;
     use crate::dossier::{Image, Supplements};
+
+    #[test]
+    fn retained_zoom_and_report_share_the_envelope_and_strict_proof_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::pseudo::{FunctionProofs, ProofAuthority, decompile_report};
+        use ir_core::ast::BlockId;
+        let entry = Address { context: ContextId(0), pc: 0x1000 };
+        let single = ir_analysis::view::PreparedModule::single(
+            entry, parse("fn @branch(%c: bv1) -> () { entry: br_if %c, left, right\nleft: ret\nright: ret }")?,
+            Provenance::new(),
+        )?;
+        let frame = ir_analysis::frame::FrameContract::StrictFlatMemory;
+        let abi = &arch_common::abi::SYSV;
+        let mut input = Input {
+            module: "test", isa: "x86", abi_name: abi.name, abi,
+            image: Image {
+                origin: "test", digest: None, mappings: &[], readonly: &[],
+                placement: ir_index::ImagePlacement::Unmapped, readonly_contract: Default::default(),
+            },
+            discovery: &Discovery::default(),
+            view: ir_analysis::view::IrView::Canonical,
+            functions: &single, provenance: &single,
+            analysis: &single.analyze(abi, 1000, frame, &[])?,
+            frame, memory: MemoryContract::Normal, limits: Limits::default(),
+            supplements: Supplements { type_notice: Some("partial types"), ..Default::default() },
+        };
+        let proofs = std::collections::BTreeMap::from([(entry, FunctionProofs {
+            subject_entry: Some(entry),
+            body_id: Some(single.bodies[&entry].id()),
+            authority: ProofAuthority::sat_smt(None, ProofCompleteness::Partial, vec![]),
+            branches: vec!["bounded result".into()],
+            ..Default::default()
+        })]);
+        for strict in [false, true] {
+            let opts = PseudoOptions { strict, proofs: Some(&proofs), ..Default::default() };
+            let mut report: Value = serde_json::from_str(&render_pseudo_json_to_string(&input, &opts, None)?)?;
+            let ast = decompile_report(&input, entry, &opts, None)?;
+            let report_body = report["functions"].take();
+            assert_eq!(report_body[0]["proof_branches"].as_array().ok_or("branches")?.is_empty(), strict);
+            assert_eq!(report["strict"], strict);
+            assert_eq!(report["type_analysis_notice"], "partial types");
+            for projection in [ast.to_json()?, ast.zoom([BlockId(0)])?.to_json()?] {
+                let mut doc: Value = serde_json::from_str(&projection)?;
+                let body = doc["functions"].take();
+                assert_eq!(doc, report);
+                assert_eq!(doc["format_version"], PSEUDO_JSON_VERSION);
+                assert_eq!(body[0]["proof"], report_body[0]["proof"]);
+                assert_eq!(body[0]["proof"]["status"], if strict { "Unattempted" } else { "Incomplete" });
+            }
+        }
+        input.isa = "mips";
+        assert!(decompile_report(&input, entry, &PseudoOptions::default(), None)
+            .expect_err("wrong ISA").to_string().contains("ISA/ABI"));
+        input.isa = "x86";
+        input.memory = MemoryContract::PreciseFaults;
+        assert!(decompile_report(&input, entry, &PseudoOptions::default(), None)
+            .expect_err("wrong observation").to_string().contains("policy mismatch"));
+        Ok(())
+    }
 
     #[test]
     fn pseudo_json_emits_versioned_plan_and_preserves_strict_semantics() -> Result<(), String> {
@@ -325,6 +405,7 @@ mod tests {
         let doc: Value = serde_json::from_str(&rendered).map_err(|e| e.to_string())?;
         assert_eq!(doc["format"], "custom-ir-pseudo-json");
         assert_eq!(doc["format_version"], PSEUDO_JSON_VERSION);
+        assert_eq!(doc.get("type_analysis_notice"), Some(&Value::Null));
         assert_eq!(doc["functions"][0]["accounting_verified"], true);
         let function = &doc["functions"][0];
         let transfer = |f: &Value| f["nodes"].as_array().expect("arena").iter()
