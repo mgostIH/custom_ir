@@ -166,6 +166,20 @@ impl<'i> ExecutableMap<'i> {
         Ok(Self { image, spans, scopes: Vec::new() })
     }
 
+    /// Construct an executable map over one contiguous backing slice.
+    pub fn from_contiguous(
+        address: Address,
+        bytes: &'i [u8],
+        alignment: u8,
+    ) -> Result<Self, String> {
+        Self::new(bytes, [(Window { address, bytes }, alignment)])
+    }
+
+    /// Return whether `address` falls on an aligned start inside a mapped span.
+    pub fn contains_address(&self, address: Address) -> bool {
+        self.window(address).is_some()
+    }
+
     /// Per-root extents constrain discovery without changing the underlying executable map.
     pub fn with_scopes(mut self, scopes: Vec<(crate::Pc,u64,u64)>) -> Self {
         self.scopes = scopes;

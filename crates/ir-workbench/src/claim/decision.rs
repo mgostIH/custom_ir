@@ -152,7 +152,7 @@ pub enum Failure {
     Unsupported(String),
 }
 impl Failure {
-    fn record(&self) -> Value {
+    pub(super) fn record(&self) -> Value {
         let kind = match self {
             Self::Control(issue) => return issue.record(),
             Self::Solver(check::Unknown::Budget(_)) => "budget",
@@ -498,6 +498,7 @@ pub enum ConclusionScope {
     Machine,
     LiftedCfg,
     OriginalBodyReplay,
+    FrozenSnapshot,
 }
 
 impl ConclusionScope {
@@ -506,6 +507,7 @@ impl ConclusionScope {
             Self::Machine => "machine",
             Self::LiftedCfg => "lifted_cfg",
             Self::OriginalBodyReplay => "original_body_replay",
+            Self::FrozenSnapshot => "frozen_snapshot",
         }
     }
 }
@@ -595,6 +597,7 @@ impl Decision {
             ConclusionScope::Machine => "machine",
             ConclusionScope::LiftedCfg => "lifted_cfg",
             ConclusionScope::OriginalBodyReplay => "original_body_replay",
+            ConclusionScope::FrozenSnapshot => "frozen_snapshot",
         };
         let control_coverage = match self {
             Self::Machine(_) => "closed",

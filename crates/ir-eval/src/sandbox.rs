@@ -244,6 +244,60 @@ enum ReadFault {
     Uninitialized,
 }
 
+/// Error returned when a requested span cannot be extracted as one completely
+/// mapped and fully initialized contiguous byte slice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IncompleteInitialization {
+    /// `addr + len` overflows the 64-bit address space.
+    AddressOverflow { addr: u64, len: usize },
+    /// The requested span is empty (`len == 0`).
+    EmptySpan { addr: u64 },
+    /// Some or all of `[addr, addr + len)` is not mapped.
+    Unmapped {
+        addr: u64,
+        len: usize,
+        missing_at: u64,
+    },
+    /// Every byte is mapped, but at least one byte (including interior gaps) is
+    /// still uninitialized.
+    UninitializedByte {
+        addr: u64,
+        len: usize,
+        first_uninitialized: u64,
+    },
+}
+
+impl std::fmt::Display for IncompleteInitialization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AddressOverflow { addr, len } => {
+                write!(
+                    f,
+                    "span at {addr:#x} with length {len} overflows address space"
+                )
+            }
+            Self::EmptySpan { addr } => {
+                write!(f, "span at {addr:#x} must not be empty")
+            }
+            Self::Unmapped {
+                addr,
+                len,
+                missing_at,
+            } => write!(f, "span [{addr:#x}, +{len}) is unmapped at {missing_at:#x}"),
+            Self::UninitializedByte {
+                addr,
+                len,
+                first_uninitialized,
+            } => write!(
+                f,
+                "span [{addr:#x}, +{len}) has uninitialized byte at {first_uninitialized:#x}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IncompleteInitialization {}
+
 #[derive(Clone, Debug, Default)]
 pub struct MemorySnapshot<'a> {
     mappings: BTreeMap<u64, Mapping<'a>>,
@@ -320,6 +374,67 @@ impl<'a> MemorySnapshot<'a> {
         Some(&mapping.bytes[off..off + len])
     }
 
+    /// Extract the exact byte range `[addr, addr + len)` only when every single
+    /// byte is mapped and initialized. Fails closed on empty, overflowing,
+    /// unmapped, short, or partially uninitialized spans (including interior
+    /// gaps). Never zero-pads or silently truncates.
+    pub fn read_fully_initialized_span(
+        &self,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, IncompleteInitialization> {
+        if len == 0 {
+            return Err(IncompleteInitialization::EmptySpan { addr });
+        }
+        let last_off = u64::try_from(len - 1)
+            .map_err(|_| IncompleteInitialization::AddressOverflow { addr, len })?;
+        addr.checked_add(last_off)
+            .ok_or(IncompleteInitialization::AddressOverflow { addr, len })?;
+        // Validate every byte before allocating so oversized unmapped requests
+        // never trigger large allocations.
+        let mut cursor = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let Some((base, off, count)) = self.segment(cursor, remaining) else {
+                return Err(IncompleteInitialization::Unmapped {
+                    addr,
+                    len,
+                    missing_at: cursor,
+                });
+            };
+            let mapping = &self.mappings[&base];
+            let prefix = mapping.initialized_prefix(off, count);
+            if prefix != count {
+                return Err(IncompleteInitialization::UninitializedByte {
+                    addr,
+                    len,
+                    first_uninitialized: cursor + prefix as u64,
+                });
+            }
+            remaining -= count;
+            if remaining > 0 {
+                cursor = cursor
+                    .checked_add(count as u64)
+                    .ok_or(IncompleteInitialization::AddressOverflow { addr, len })?;
+            }
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut cursor = addr;
+        let mut remaining = len;
+        while remaining > 0 {
+            let (base, off, count) = self
+                .segment(cursor, remaining)
+                .expect("validated mapped segment");
+            let mapping = &self.mappings[&base];
+            out.extend_from_slice(&mapping.bytes[off..off + count]);
+            remaining -= count;
+            if remaining > 0 {
+                cursor += count as u64;
+            }
+        }
+        Ok(out)
+    }
+
     /// Bytes preceding a NUL in the same region and within `max_len`, or `None`.
     pub fn read_c_string(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
         let bytes = self.read_memory(addr, max_len)?;
@@ -369,6 +484,15 @@ impl SandboxState<'_> {
     pub fn buffer(&self, name: &str) -> Option<&[u8]> {
         let buffer = self.buffers.get(name)?;
         self.memory.exact(buffer.addr, buffer.size).ok().flatten()
+    }
+
+    /// Extract `[addr, addr + len)` only if every byte is mapped and initialized.
+    pub fn read_fully_initialized_span(
+        &self,
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, IncompleteInitialization> {
+        self.memory.read_fully_initialized_span(addr, len)
     }
 }
 
@@ -831,6 +955,48 @@ pub fn evaluate_with_registers<'a>(
             ));
         }
         state.registers.entry(reg).or_insert_with(|| bits.clone());
+    }
+    run_prepared(machine, provenance, config, abi, state, resolver, false)
+}
+
+/// Evaluate `function` with additional writable output spans mapped at explicit
+/// guest addresses whose bytes all start uninitialized. Only guest stores flip
+/// initialized bits, so [`MemorySnapshot::read_fully_initialized_span`] can
+/// prove complete byte coverage across every output byte.
+pub fn evaluate_with_uninitialized_spans<'a>(
+    function: &Function,
+    provenance: &Provenance,
+    entry: Address,
+    config: &'a SandboxConfig,
+    resolver: &mut impl CalleeResolver,
+    uninitialized_spans: &[(u64, usize)],
+) -> Result<SandboxResult<'a>, String> {
+    let executable = Executable::bind(function, config.replay.as_ref())?;
+    let machine = executable.start(&config.arguments)?;
+    let abi = Abi::new(config)?;
+    let mut state = prepare_state(config, Some(entry), abi)?;
+    for &(start, len) in uninitialized_spans {
+        if len == 0 || len > MAX_PRIVATE {
+            return Err(format!(
+                "uninitialized output span length {len} must be in 1..={MAX_PRIVATE}"
+            ));
+        }
+        check_mapping_domain(config, start, len)?;
+        if config.captured_return.is_none()
+            && let Some(ret) = state.return_to
+        {
+            let end = start + (len - 1) as u64;
+            if (start..=end).contains(&ret.pc) {
+                return Err("uninitialized output span overlaps the return sentinel".into());
+            }
+        }
+        let mapping = Mapping {
+            bytes: Cow::Owned(vec![0; len]),
+            writable: true,
+            name: "uninitialized-output",
+            initialized: Some(vec![0; len.div_ceil(64)]),
+        };
+        state.memory.insert(start, mapping, abi.limit)?;
     }
     run_prepared(machine, provenance, config, abi, state, resolver, false)
 }
@@ -1740,5 +1906,153 @@ impl BytePreview {
             })
             .flatten();
         Self { hex, utf8, utf16le }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_mapping(bytes: Vec<u8>, init_mask: Option<&[bool]>) -> Mapping<'static> {
+        let mut initialized = None;
+        if let Some(mask) = init_mask {
+            assert_eq!(bytes.len(), mask.len());
+            let mut bits = vec![0u64; bytes.len().div_ceil(64)];
+            for (i, &is_init) in mask.iter().enumerate() {
+                if is_init {
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+            }
+            initialized = Some(bits);
+        }
+        Mapping {
+            bytes: Cow::Owned(bytes),
+            writable: true,
+            name: "test",
+            initialized,
+        }
+    }
+
+    #[test]
+    fn fully_initialized_span_accepts_complete_and_contiguous_mappings() -> Result<(), String> {
+        let mut mem = MemorySnapshot::default();
+        mem.insert(
+            0x1000,
+            test_mapping(vec![1, 2, 3, 4], Some(&[true; 4])),
+            u64::MAX,
+        )?;
+        mem.insert(0x1004, test_mapping(vec![5, 6, 7, 8], None), u64::MAX)?;
+        assert_eq!(
+            mem.read_fully_initialized_span(0x1000, 4),
+            Ok(vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(0x1000, 8),
+            Ok(vec![1, 2, 3, 4, 5, 6, 7, 8])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fully_initialized_span_rejects_empty_overflow_unmapped_and_gaps() -> Result<(), String> {
+        let mut mem = MemorySnapshot::default();
+        mem.insert(
+            0x2000,
+            test_mapping(
+                vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+                Some(&[true, true, true, false, true, true]),
+            ),
+            u64::MAX,
+        )?;
+        assert_eq!(
+            mem.read_fully_initialized_span(0x2000, 0),
+            Err(IncompleteInitialization::EmptySpan { addr: 0x2000 })
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(u64::MAX - 2, 4),
+            Err(IncompleteInitialization::AddressOverflow {
+                addr: u64::MAX - 2,
+                len: 4,
+            })
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(0x3000, 4),
+            Err(IncompleteInitialization::Unmapped {
+                addr: 0x3000,
+                len: 4,
+                missing_at: 0x3000,
+            })
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(0x2000, 8),
+            Err(IncompleteInitialization::UninitializedByte {
+                addr: 0x2000,
+                len: 8,
+                first_uninitialized: 0x2003,
+            })
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(0x2000, 6),
+            Err(IncompleteInitialization::UninitializedByte {
+                addr: 0x2000,
+                len: 6,
+                first_uninitialized: 0x2003,
+            })
+        );
+        assert_eq!(
+            mem.read_fully_initialized_span(0x2004, 4),
+            Err(IncompleteInitialization::Unmapped {
+                addr: 0x2004,
+                len: 4,
+                missing_at: 0x2006,
+            })
+        );
+        // Prefix-only `read_memory` still returns 3 bytes, confirming divergence.
+        assert_eq!(mem.read_memory(0x2000, 6), Some(&[0xaa, 0xbb, 0xcc][..]));
+        // High-end valid span ending at u64::MAX succeeds without false overflow.
+        mem.insert(u64::MAX - 1, test_mapping(vec![0x11, 0x22], None), u64::MAX)?;
+        assert_eq!(
+            mem.read_fully_initialized_span(u64::MAX - 1, 2),
+            Ok(vec![0x11, 0x22])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_with_uninitialized_spans_tracks_interior_holes() -> Result<(), String> {
+        let f = ir_core::text::parse(
+            "fn @gap() -> () {
+              entry:
+                write_mem[bv8, le, align=1] 0x500000:bv64, 0x90:bv8
+                write_mem[bv8, le, align=1] 0x500002:bv64, 0xc3:bv8
+                ret
+            }",
+        )?;
+        let cfg = SandboxConfig {
+            sp_reg: RegId(4),
+            ..Default::default()
+        };
+        let entry = Address {
+            context: ContextId(0),
+            pc: 0x400000,
+        };
+        let res = evaluate_with_uninitialized_spans(
+            &f,
+            &Provenance::new(),
+            entry,
+            &cfg,
+            &mut NoCallees,
+            &[(0x50_0000, 3)],
+        )?;
+        assert_eq!(res.verdict, Verdict::Returned);
+        assert_eq!(
+            res.state.read_fully_initialized_span(0x50_0000, 3),
+            Err(IncompleteInitialization::UninitializedByte {
+                addr: 0x50_0000,
+                len: 3,
+                first_uninitialized: 0x50_0001,
+            })
+        );
+        Ok(())
     }
 }

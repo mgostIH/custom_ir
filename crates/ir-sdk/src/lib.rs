@@ -219,6 +219,7 @@ pub mod compare;
 pub mod concolic;
 pub mod error;
 pub mod eval;
+pub mod frozen;
 pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]

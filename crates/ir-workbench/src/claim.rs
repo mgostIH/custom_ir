@@ -111,6 +111,7 @@ pub mod projection;
 mod reach;
 pub mod receipts;
 mod sinks;
+pub mod snapshot;
 mod solve;
 #[cfg(test)]
 mod tests;
@@ -143,6 +144,13 @@ pub use prepare::{
     AuditMemory, MachineMemory, MachinePreparation, PreparationError, audit_boot_ranges, index_placement, prepare_machine,
 };
 pub use projection::{ApplicationStage, CheckedApplicationProjection, EliminatedSiteNote};
+pub use snapshot::{
+    AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
+    FrozenConditionalEquivalence, FrozenDecision, FrozenInconclusive, FrozenLocalProof,
+    FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
+    SnapshotCompareOptions, SnapshotCompareTarget, SnapshotOrigin, SnapshotOriginView,
+    check_snapshot, compare_snapshot,
+};
 use solve::complete_reachability;
 pub use solve::{CheckError, QueryBatch, QueryLimits, check_ir, check_machine, check_registers, entry_domains};
 
