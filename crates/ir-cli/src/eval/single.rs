@@ -78,6 +78,7 @@ pub(super) fn single_run(
     if captured.is_none()
         && !memory.is_empty()
         && let ImageBytes::N64(n64) = image.bytes()
+        && index.is_some()
     {
         let regions: Vec<MemoryRegion> = memory
             .iter()

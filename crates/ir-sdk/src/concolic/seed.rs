@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use ir_core::{
@@ -210,6 +211,7 @@ pub fn build_and_verify_seed(
     aligned: bool,
     include_initial_data: bool,
     max_steps: usize,
+    base_digest: Option<&str>,
 ) -> std::result::Result<VerifiedSeed, String> {
     if include_initial_data {
         return Err("seed v1 does not carry --include-initial-data".into());
@@ -307,7 +309,10 @@ pub fn build_and_verify_seed(
         binding: SeedBinding {
             kind: binding_kind,
             active_digest: image.digest().to_owned(),
-            base_digest: None,
+            base_digest: match binding_kind {
+                SeedBindingKind::Base => None,
+                SeedBindingKind::Revision => base_digest.map(str::to_owned),
+            },
             image_base,
         },
     };
@@ -332,6 +337,24 @@ pub fn verify_seed_binding(image: &AdmittedImage, seed: &VerifiedSeed) -> Result
             expected_kind,
             image.digest()
         )));
+    }
+    if seed.binding.active_digest != seed.image_sha1 {
+        return Err(SdkError::invalid_argument(format!(
+            "seed binding active_digest ({}) does not match image_sha1 ({})",
+            seed.binding.active_digest, seed.image_sha1
+        )));
+    }
+    if seed.binding.kind == SeedBindingKind::Base && seed.binding.base_digest.is_some() {
+        return Err(SdkError::invalid_argument(
+            "base seed binding must not carry a separate base_digest",
+        ));
+    }
+    if seed.binding.kind == SeedBindingKind::Revision
+        && seed.binding.base_digest.as_deref() == Some(seed.image_sha1.as_str())
+    {
+        return Err(SdkError::invalid_argument(
+            "revision seed base_digest must differ from active effective digest",
+        ));
     }
     if seed.image_sha1 != image.digest() {
         return Err(SdkError::invalid_argument(format!(
@@ -375,8 +398,18 @@ pub fn replay_seed_on_code<T: Target, K: CodeState>(
     seed: &VerifiedSeed,
     max_steps: usize,
 ) -> Result<()> {
+    validate_seed(seed).map_err(SdkError::invalid_argument)?;
     let image = code.image();
     verify_seed_binding(image, seed)?;
+    if image.is_patched()
+        && let Some(ref recorded_base) = seed.binding.base_digest
+        && recorded_base != code.base.admitted().digest()
+    {
+        return Err(SdkError::invalid_argument(format!(
+            "seed base_digest mismatch: seed expects {recorded_base}, base image is {}",
+            code.base.admitted().digest()
+        )));
+    }
     let entry_pc = crate::inspect::parse_address(&seed.entry)
         .ok_or_else(|| SdkError::invalid_argument(format!("invalid seed entry {:?}", seed.entry)))?;
     let elf = crate::eval::cartridge_elf(image).map_err(SdkError::analysis)?;
@@ -424,6 +457,10 @@ pub fn validate_seed(seed: &VerifiedSeed) -> std::result::Result<(), String> {
     if seed.seed_version != 1
         || seed.provenance != SEED_PROVENANCE
         || !seed.replayed
+        || seed.binding.active_digest != seed.image_sha1
+        || (seed.binding.kind == SeedBindingKind::Base && seed.binding.base_digest.is_some())
+        || (seed.binding.kind == SeedBindingKind::Revision
+            && seed.binding.base_digest.as_deref() == Some(seed.image_sha1.as_str()))
         || seed.inline_depth > MAX_INLINE_DEPTH
         || seed.registers.len() > MAX_SEED_REGS
         || seed.memory.len() > MAX_SEED_MEMORY
@@ -441,11 +478,13 @@ pub fn validate_seed(seed: &VerifiedSeed) -> std::result::Result<(), String> {
 ///
 /// Never replaces an existing destination file.
 pub fn publish_seed(path: &Path, payload: &Value) -> std::result::Result<(), String> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut name = path
         .file_name()
         .ok_or("seed output needs a filename")?
         .to_owned();
-    name.push(format!(".{}.tmp", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let mut file =
         std::fs::File::create_new(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;

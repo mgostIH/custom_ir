@@ -109,6 +109,11 @@ pub fn validate_memory_inputs(
 ) -> std::result::Result<(), String> {
     let mut sym_spans = Vec::with_capacity(sym_ram.len());
     for spec in sym_ram {
+        if spec.len == 0 || spec.len > MAX_SYM_RAM_REGION {
+            return Err(format!(
+                "symbolic RAM length must be 1..={MAX_SYM_RAM_REGION}"
+            ));
+        }
         let end = spec
             .start
             .checked_add((spec.len - 1) as u64)

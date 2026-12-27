@@ -101,14 +101,20 @@ pub fn eval_with_cranelift_parity(
     let first = cfg.regions.len();
     for (addr, bytes) in spec.memory {
         if bytes.is_empty() {
-            continue;
+            return Err(SdkError::invalid_argument(
+                "memory region bytes cannot be empty",
+            ));
         }
         remaining = remaining
             .checked_sub(bytes.len())
             .ok_or_else(|| SdkError::invalid_argument("memory regions exceed the 1 MiB cap"))?;
-        let start = ir_index::GuestDataAddr::span(guest.abi, addr, bytes.len() as u64)
+        let len = bytes.len() as u64;
+        let start = ir_index::GuestDataAddr::span(guest.abi, addr, len)
             .map_err(SdkError::invalid_argument)?
             .get();
+        start
+            .checked_add(len)
+            .ok_or_else(|| SdkError::invalid_argument("memory region address overflows"))?;
         cfg.regions.push(MemoryRegion {
             start,
             bytes,
@@ -116,9 +122,21 @@ pub fn eval_with_cranelift_parity(
             name: ANALYST_MEM.into(),
         });
     }
+    let supplied = &mut cfg.regions[first..];
+    supplied.sort_unstable_by_key(|r| r.start);
+    if supplied
+        .windows(2)
+        .any(|w| w[0].start + w[0].bytes.len() as u64 > w[1].start)
+    {
+        return Err(SdkError::invalid_argument("overlapping --mem regions"));
+    }
     if first < cfg.regions.len() {
         snapshot::check_image_code(guest.image, &cfg.regions[first..])
             .map_err(SdkError::invalid_argument)?;
+        if let ir_image::ImageBytes::N64(n64) = guest.image.bytes() {
+            snapshot::check_boot_code(n64, spec.entry, None, &cfg.regions[first..])
+                .map_err(SdkError::invalid_argument)?;
+        }
     }
     if cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>() > MAX_MAPPED_BYTES {
         return Err(SdkError::invalid_argument("memory regions exceed the 128 MiB cap"));
@@ -164,6 +182,7 @@ pub fn eval_with_cranelift_parity(
     );
     let jit_run = run_jit_guest(
         &root_body,
+        &guest,
         &cfg,
         state.return_to,
         &mut host,
@@ -201,24 +220,75 @@ pub fn eval_ir_with_cranelift_parity(
         ));
     }
     buffers.sort_unstable_by_key(|(reg, _)| *reg);
-    let cfg = SandboxConfig {
-        addr_bits: req.addr_bits,
-        arguments: args.clone(),
-        initial_regs: req.registers,
-        buffers,
-        max_steps,
-        ..SandboxConfig::default()
-    };
-    let state = match sandbox::initial_state(&cfg, super::standalone::STANDALONE_ENTRY) {
-        Ok(state) => state,
-        Err(reason) => {
+    let mut regs = req.registers;
+    let mut next = match req.addr_bits {
+        32 => 0x7000_0000u64,
+        64 => 0x7000_0000_0000u64,
+        other => {
             return Ok(CraneliftParityReport {
                 interpreted,
-                status: CraneliftParityStatus::Unsupported { reason },
+                status: CraneliftParityStatus::Unsupported {
+                    reason: format!("unsupported standalone address width {other}"),
+                },
             });
         }
     };
-    let mut host = ParityHost::from_sandbox_state(&cfg, &state, BTreeSet::new(), false);
+    let addr_width = match ir_core::ast::Width::new(req.addr_bits) {
+        Some(width) => width,
+        None => {
+            return Ok(CraneliftParityReport {
+                interpreted,
+                status: CraneliftParityStatus::Unsupported {
+                    reason: format!("invalid standalone address width {}", req.addr_bits),
+                },
+            });
+        }
+    };
+    // Match `sandbox::evaluate_standalone` (which calls `prepare_state(config, None, abi)`):
+    // map only declared scratch buffers and initial registers, with no guest stack or `sp`.
+    let mut regions = Vec::with_capacity(buffers.len());
+    for (reg, spec) in buffers {
+        let addr = next;
+        next = match next
+            .checked_add(spec.size as u64)
+            .and_then(|n| n.checked_add(15))
+            .map(|n| n & !15)
+        {
+            Some(v) => v,
+            None => {
+                return Ok(CraneliftParityReport {
+                    interpreted,
+                    status: CraneliftParityStatus::Unsupported {
+                        reason: "standalone scratch buffer address overflow".to_owned(),
+                    },
+                });
+            }
+        };
+        let mut bytes = vec![0u8; spec.size];
+        bytes[..spec.initial_bytes.len()].copy_from_slice(&spec.initial_bytes);
+        let mut region = HostRegion {
+            start: addr,
+            bytes,
+            writable: true,
+            initialized: spec.uninitialized.then(|| vec![0u64; spec.size.div_ceil(64)]),
+        };
+        if spec.uninitialized {
+            region.mark_initialized(0, spec.initial_bytes.len());
+        }
+        regions.push(region);
+        regs.insert(reg, Bits::from_u64(addr_width, addr));
+    }
+    let mut host = ParityHost {
+        regs,
+        regions,
+        observations: ObservationState::default(),
+        inputs: BTreeMap::new(),
+        callee_saved: BTreeSet::new(),
+        sign_extended_pointers: false,
+        allow_guest_faults: false,
+        fault: None,
+        abort_reason: None,
+    };
     let native = match Native::compile(function) {
         Ok(native) => native,
         Err(reason) => {
@@ -306,6 +376,8 @@ struct HostRegion {
     start: u64,
     bytes: Vec<u8>,
     writable: bool,
+    /// Per-byte initialization bitmap for scratch buffers declared `uninitialized: true`.
+    initialized: Option<Vec<u64>>,
 }
 
 impl HostRegion {
@@ -313,6 +385,27 @@ impl HostRegion {
         let off = usize::try_from(addr.checked_sub(self.start)?).ok()?;
         let end = off.checked_add(len)?;
         (end <= self.bytes.len()).then_some(off)
+    }
+
+    fn is_initialized(&self, off: usize) -> bool {
+        self.initialized
+            .as_ref()
+            .is_none_or(|bits| bits[off / 64] & (1 << (off % 64)) != 0)
+    }
+
+    fn initialized_prefix(&self, off: usize, len: usize) -> usize {
+        if self.initialized.is_none() {
+            return len;
+        }
+        (0..len).position(|i| !self.is_initialized(off + i)).unwrap_or(len)
+    }
+
+    fn mark_initialized(&mut self, off: usize, len: usize) {
+        if let Some(bits) = &mut self.initialized {
+            for byte in off..off + len {
+                bits[byte / 64] |= 1 << (byte % 64);
+            }
+        }
     }
 }
 
@@ -335,29 +428,17 @@ impl ParityHost {
         callee_saved: BTreeSet<RegId>,
         allow_guest_faults: bool,
     ) -> Self {
-        let mut regions = Vec::new();
-        for &(start, bytes) in &cfg.regions.iter().map(|r| (r.start, r.bytes.as_slice())).collect::<Vec<_>>() {
-            regions.push(HostRegion {
-                start,
-                bytes: bytes.to_vec(),
-                writable: cfg.regions.iter().any(|r| r.start == start && r.writable),
-            });
-        }
-        // Overlay initialized stack/buffer spans synthesized by `initial_state` that
-        // are not already present in `cfg.regions` (stack, return slot, scratch buffers).
-        for (start, bytes) in state.memory.regions() {
-            let overlaps = regions
-                .iter()
-                .any(|r| start < r.start + r.bytes.len() as u64 && r.start < start + bytes.len() as u64);
-            if !overlaps {
-                regions.push(HostRegion {
-                    start,
-                    bytes: bytes.to_vec(),
-                    writable: true,
-                });
-            }
-        }
-        // Ensure zeroed stack bytes and uninitialized scratch regions exist identically.
+        let mut regions: Vec<HostRegion> = cfg
+            .regions
+            .iter()
+            .map(|r| HostRegion {
+                start: r.start,
+                bytes: r.bytes.clone(),
+                writable: r.writable,
+                initialized: None,
+            })
+            .collect();
+        // Ensure zeroed stack bytes and ABI home area match `sandbox::initial_state`.
         if cfg.captured_return.is_none() && allow_guest_faults {
             let (stack_base, stack_top) = match (cfg.addr_bits, cfg.sign_extended_pointers) {
                 (32, false) | (64, true) => (0x7f00_0000u64, 0x7f00_0000u64 + (cfg.stack_size as u64 & !15)),
@@ -379,12 +460,59 @@ impl ParityHost {
                 start: stack_base,
                 bytes: stack,
                 writable: true,
+                initialized: None,
             });
-            if cfg.stack_home_size != 0 {
+            if cfg.stack_home_size != 0 && cfg.stack_buffer.is_none() {
                 regions.push(HostRegion {
                     start: stack_top,
                     bytes: vec![0u8; usize::from(cfg.stack_home_size)],
                     writable: true,
+                    initialized: None,
+                });
+            }
+        }
+        // Map every scratch buffer span (including `uninitialized: true` buffers,
+        // which `state.memory.regions()` omits until written).
+        for (name, buf) in &state.buffers {
+            let end = buf.addr.saturating_add(buf.size as u64);
+            let overlaps = regions
+                .iter()
+                .any(|r| buf.addr < r.start.saturating_add(r.bytes.len() as u64) && r.start < end);
+            if overlaps {
+                continue;
+            }
+            let uninit = cfg
+                .buffers
+                .iter()
+                .find(|(_, spec)| spec.name.as_str() == *name)
+                .is_some_and(|(_, spec)| spec.uninitialized);
+            let mut region = HostRegion {
+                start: buf.addr,
+                bytes: vec![0u8; buf.size],
+                writable: true,
+                initialized: uninit.then(|| vec![0u64; buf.size.div_ceil(64)]),
+            };
+            for (s, b) in state.memory.regions() {
+                if s >= buf.addr && s.saturating_add(b.len() as u64) <= end {
+                    let off = (s - buf.addr) as usize;
+                    region.bytes[off..off + b.len()].copy_from_slice(b);
+                    region.mark_initialized(off, b.len());
+                }
+            }
+            regions.push(region);
+        }
+        // Overlay any remaining initialized spans synthesized by `initial_state`
+        // (such as standalone stack/return slots or allocator heaps).
+        for (start, bytes) in state.memory.regions() {
+            let overlaps = regions
+                .iter()
+                .any(|r| start < r.start + r.bytes.len() as u64 && r.start < start + bytes.len() as u64);
+            if !overlaps {
+                regions.push(HostRegion {
+                    start,
+                    bytes: bytes.to_vec(),
+                    writable: true,
+                    initialized: None,
                 });
             }
         }
@@ -413,6 +541,13 @@ impl ParityHost {
         }
         for region in &self.regions {
             if let Some(off) = region.contains(addr, size) {
+                if region.initialized_prefix(off, size) != size {
+                    self.fault = Some(EvalStop::UnmodeledEvent {
+                        detail: "read of uninitialized caller-frame buffer".to_owned(),
+                        pc: None,
+                    });
+                    return Err("parity memory fault".into());
+                }
                 let slice = &region.bytes[off..off + size];
                 return Ok(match access.endian {
                     ir_core::ast::Endian::Little => Bits::from_le_bytes(access.width, slice),
@@ -462,6 +597,7 @@ impl ParityHost {
                         }
                     }
                 }
+                region.mark_initialized(off, size);
                 return Ok(());
             }
         }
@@ -476,10 +612,65 @@ impl ParityHost {
     fn read_byte(&self, addr: u64) -> Option<u8> {
         for region in &self.regions {
             if let Some(off) = region.contains(addr, 1) {
-                return Some(region.bytes[off]);
+                return region.is_initialized(off).then(|| region.bytes[off]);
             }
         }
         None
+    }
+
+    fn initialized_spans(&self) -> Vec<(u64, &[u8])> {
+        let mut out = Vec::new();
+        for region in &self.regions {
+            let mut off = 0usize;
+            while off < region.bytes.len() {
+                while off < region.bytes.len() && !region.is_initialized(off) {
+                    off += 1;
+                }
+                let start = off;
+                off += region.initialized_prefix(off, region.bytes.len() - off);
+                if start < off {
+                    out.push((region.start + start as u64, &region.bytes[start..off]));
+                }
+            }
+        }
+        out
+    }
+
+    fn read_return_pointer(&self, cfg: &SandboxConfig) -> std::result::Result<u64, String> {
+        if let Some(link) = cfg.link_reg {
+            return self
+                .regs
+                .get(&link)
+                .map(Bits::low_u64)
+                .ok_or_else(|| "missing link register for nested call".to_owned());
+        }
+        let sp = self
+            .regs
+            .get(&cfg.sp_reg)
+            .map(Bits::low_u64)
+            .ok_or_else(|| "missing stack pointer for nested call".to_owned())?;
+        let size = usize::from(cfg.addr_bits / 8);
+        for region in &self.regions {
+            if let Some(off) = region.contains(sp, size) {
+                if region.initialized_prefix(off, size) != size {
+                    return Err("uninitialized return slot for nested call".to_owned());
+                }
+                let slice = &region.bytes[off..off + size];
+                return Ok(match cfg.endian {
+                    ir_core::ast::Endian::Little => {
+                        let mut buf = [0u8; 8];
+                        buf[..size].copy_from_slice(slice);
+                        u64::from_le_bytes(buf)
+                    }
+                    ir_core::ast::Endian::Big => {
+                        let mut buf = [0u8; 8];
+                        buf[8 - size..].copy_from_slice(slice);
+                        u64::from_be_bytes(buf)
+                    }
+                });
+            }
+        }
+        Err(format!("unmapped return slot at {sp:#x} for nested call"))
     }
 }
 
@@ -573,6 +764,7 @@ impl MachineEnv for ParityHost {
 
 fn run_jit_guest(
     root: &ResolvedFunction,
+    guest: &Guest<'_, '_>,
     cfg: &SandboxConfig,
     return_to: Option<Address>,
     host: &mut ParityHost,
@@ -583,9 +775,14 @@ fn run_jit_guest(
 
     // Recursive execution bounded by `cfg.max_call_depth` keeps each `Native`
     // lifetime scoped cleanly without unsafe code.
+    #[allow(clippy::too_many_arguments)]
     fn step_frame(
         native: &Native<'_>,
+        guest: &Guest<'_, '_>,
+        cfg: &SandboxConfig,
         return_to: Option<Address>,
+        return_sp: Option<u64>,
+        root_sentinel: Option<Address>,
         host: &mut ParityHost,
         resolver: &mut Resolver<'_, '_, '_>,
         budget: &mut u64,
@@ -595,10 +792,10 @@ fn run_jit_guest(
         let mut machine = native.start(&[]).map_err(JitAbort::Compile)?;
         loop {
             if *budget == 0 {
-                return Ok(JitOutcome {
-                    stop: EvalStop::StepLimit { pc: None },
-                    return_values: Vec::new(),
-                });
+                return Err(JitAbort::Unsupported(
+                    "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
+                        .to_owned(),
+                ));
             }
             let exit = machine.run(host, *budget);
             *budget = machine.remaining_fuel();
@@ -616,6 +813,12 @@ fn run_jit_guest(
                             return_values: Vec::new(),
                         });
                     }
+                    if !cfg.contains_address_range(target.pc, target.pc) {
+                        return Ok(JitOutcome {
+                            stop: EvalStop::UnmodeledCall { target, pc: None },
+                            return_values: Vec::new(),
+                        });
+                    }
                     let Some(next) = ir_eval::sandbox::CalleeResolver::resolve(resolver, target)
                         .map_err(JitAbort::Unsupported)?
                     else {
@@ -627,7 +830,11 @@ fn run_jit_guest(
                     let next_native = Native::compile(&next.function).map_err(JitAbort::Compile)?;
                     return step_frame(
                         &next_native,
+                        guest,
+                        cfg,
                         return_to,
+                        return_sp,
+                        root_sentinel,
                         host,
                         resolver,
                         budget,
@@ -636,9 +843,58 @@ fn run_jit_guest(
                     );
                 }
                 Ok(Exit::Call(target)) => {
-                    if depth >= max_depth {
+                    if return_to.is_none() {
                         return Ok(JitOutcome {
-                            stop: EvalStop::CallDepthLimit { depth, pc: None },
+                            stop: EvalStop::UnmodeledCall { target, pc: None },
+                            return_values: Vec::new(),
+                        });
+                    }
+                    if cfg.implicit_call_setup {
+                        return Err(JitAbort::Unsupported(
+                            "nested call continuation PC is not exposed by ir-cranelift for implicit call setup"
+                                .to_owned(),
+                        ));
+                    }
+                    let raw_ret = host.read_return_pointer(cfg).map_err(JitAbort::Unsupported)?;
+                    let callee_return_to = guest.captured_pc(raw_ret).map_err(|e| {
+                        JitAbort::Unsupported(format!(
+                            "nested call return pointer {raw_ret:#x} cannot be decoded: {e}"
+                        ))
+                    })?;
+                    let cur_sp = cfg
+                        .link_reg
+                        .is_none()
+                        .then(|| host.regs.get(&cfg.sp_reg).map(Bits::low_u64))
+                        .flatten();
+                    if Some(callee_return_to) == root_sentinel {
+                        return Err(JitAbort::Unsupported(
+                            "nested call return pointer collides with sandbox return sentinel"
+                                .to_owned(),
+                        ));
+                    }
+                    let same_frame_return = Some(callee_return_to) == return_to
+                        && (cfg.link_reg.is_some() || return_sp == cur_sp);
+                    if same_frame_return {
+                        return Err(JitAbort::Unsupported(
+                            "nested call return pointer matches caller return boundary; linked tail call cannot be distinguished without ir-cranelift call-site metadata"
+                                .to_owned(),
+                        ));
+                    }
+                    let next_depth = depth + 1;
+                    if next_depth > max_depth {
+                        return Ok(JitOutcome {
+                            stop: EvalStop::CallDepthLimit {
+                                depth: next_depth,
+                                pc: None,
+                            },
+                            return_values: Vec::new(),
+                        });
+                    }
+                    if !cfg.contains_address_range(target.pc, target.pc)
+                        || Some(target) == root_sentinel
+                    {
+                        return Ok(JitOutcome {
+                            stop: EvalStop::UnmodeledCall { target, pc: None },
                             return_values: Vec::new(),
                         });
                     }
@@ -654,11 +910,15 @@ fn run_jit_guest(
                         Native::compile(&callee.function).map_err(JitAbort::Compile)?;
                     let sub = step_frame(
                         &callee_native,
-                        return_to,
+                        guest,
+                        cfg,
+                        Some(callee_return_to),
+                        cur_sp,
+                        root_sentinel,
                         host,
                         resolver,
                         budget,
-                        depth + 1,
+                        next_depth,
                         max_depth,
                     )?;
                     if sub.stop != EvalStop::Returned {
@@ -682,10 +942,10 @@ fn run_jit_guest(
                         });
                     }
                     if reason.contains("budget exhausted") {
-                        return Ok(JitOutcome {
-                            stop: EvalStop::StepLimit { pc: None },
-                            return_values: Vec::new(),
-                        });
+                        return Err(JitAbort::Unsupported(
+                            "Cranelift counts entered IR blocks rather than interpreter steps; budget exhaustion is not comparable"
+                                .to_owned(),
+                        ));
                     }
                     return Err(JitAbort::Unsupported(reason));
                 }
@@ -693,8 +953,17 @@ fn run_jit_guest(
         }
     }
 
+    let initial_sp = cfg
+        .link_reg
+        .is_none()
+        .then(|| host.regs.get(&cfg.sp_reg).map(Bits::low_u64))
+        .flatten();
     step_frame(
         &root_native,
+        guest,
+        cfg,
+        return_to,
+        initial_sp,
         return_to,
         host,
         resolver,
@@ -709,6 +978,12 @@ fn compare_guest_outcomes(
     jit: &JitOutcome,
     host: &ParityHost,
 ) -> CraneliftParityStatus {
+    if matches!(interpreted.stop, EvalStop::StepLimit { .. }) {
+        return CraneliftParityStatus::Unsupported {
+            reason: "interpreter hit IR step limit while Cranelift counts entered IR blocks"
+                .to_owned(),
+        };
+    }
     let mut differences = Vec::new();
     let stop_matches = match (&interpreted.stop, &jit.stop) {
         (EvalStop::Returned, EvalStop::Returned)
@@ -764,6 +1039,14 @@ fn compare_guest_outcomes(
             )),
         }
     }
+    for (id, actual) in &host.regs {
+        if !interpreted.registers.contains_key(id) {
+            differences.push(format!(
+                "register r{} present in Cranelift final state ({actual:?}) but absent from interpreter",
+                id.0
+            ));
+        }
+    }
     for (start, bytes) in interpreted.memory.spans() {
         for (off, &expected) in bytes.iter().enumerate() {
             let addr = start + off as u64;
@@ -778,6 +1061,26 @@ fn compare_guest_outcomes(
                 None => {
                     differences.push(format!(
                         "memory byte {addr:#x} missing from Cranelift state (interpreter={expected:#04x})"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    for (start, bytes) in host.initialized_spans() {
+        for (off, &actual) in bytes.iter().enumerate() {
+            let addr = start + off as u64;
+            match interpreted.memory.read_bytes(addr, 1) {
+                Some([expected]) if *expected == actual => {}
+                Some([expected]) => {
+                    differences.push(format!(
+                        "memory byte {addr:#x} mismatch: cranelift={actual:#04x}, interpreter={expected:#04x}"
+                    ));
+                    break;
+                }
+                _ => {
+                    differences.push(format!(
+                        "memory byte {addr:#x} initialized in Cranelift ({actual:#04x}) but absent from interpreter"
                     ));
                     break;
                 }

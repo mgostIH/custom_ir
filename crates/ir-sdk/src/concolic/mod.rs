@@ -530,6 +530,9 @@ pub struct GuestConcolicSpec {
     pub include_initial_data: bool,
     /// Optional path to atomically emit a replay-verified seed v1 JSON file.
     pub emit_seed: Option<PathBuf>,
+    /// Original unpatched base SHA-1 recorded in [`SeedBinding::base_digest`]
+    /// when emitting a seed on a patched `Revision`.
+    pub base_digest: Option<String>,
     /// Independently replay the winning run on a fresh concrete host.
     pub verify_winner: bool,
 }
@@ -551,6 +554,7 @@ impl Default for GuestConcolicSpec {
             assume_default_mxcsr: false,
             include_initial_data: false,
             emit_seed: None,
+            base_digest: None,
             verify_winner: true,
         }
     }
@@ -739,8 +743,12 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
     }
 
     /// Run concolic exploration via the non-generic [`execute_concolic`] helper.
-    pub fn run(self) -> Result<ConcolicReport> {
-        let image = self.func.code().image();
+    pub fn run(mut self) -> Result<ConcolicReport> {
+        let code = self.func.code();
+        let image = code.image();
+        if image.is_patched() && self.spec.base_digest.is_none() {
+            self.spec.base_digest = Some(code.base.admitted().digest().to_owned());
+        }
         execute_concolic(image, self.spec)
     }
 }
@@ -774,10 +782,32 @@ pub struct StandaloneConcolicSpec {
     pub verify_winner: bool,
 }
 
+/// Type-erased pre-publish seed validation hook accepted by
+/// [`execute_concolic_with_seed_validator`].
+pub type SeedValidator<'a> = dyn Fn(&serde_json::Value) -> std::result::Result<(), String> + 'a;
+
 /// Non-generic entry point for guest concolic exploration over an [`AdmittedImage`].
 pub fn execute_concolic(
     image: &AdmittedImage,
     spec: GuestConcolicSpec,
+) -> Result<ConcolicReport> {
+    execute_concolic_inner(image, spec, None)
+}
+
+/// Non-generic guest concolic exploration that invokes `validator` on the
+/// serialized seed v1 payload **before** publishing it to `spec.emit_seed`.
+pub fn execute_concolic_with_seed_validator(
+    image: &AdmittedImage,
+    spec: GuestConcolicSpec,
+    validator: &SeedValidator<'_>,
+) -> Result<ConcolicReport> {
+    execute_concolic_inner(image, spec, Some(validator))
+}
+
+fn execute_concolic_inner(
+    image: &AdmittedImage,
+    spec: GuestConcolicSpec,
+    seed_validator: Option<&SeedValidator<'_>>,
 ) -> Result<ConcolicReport> {
     validate_guest_spec(&spec)?;
     let elf = cartridge_elf(image).map_err(SdkError::analysis)?;
@@ -957,8 +987,12 @@ pub fn execute_concolic(
             false,
             spec.include_initial_data,
             spec.limits.max_steps,
+            spec.base_digest.as_deref(),
         )
         .map_err(SdkError::analysis)?;
+        if let Some(validator) = seed_validator {
+            validator(&built.to_json_value()).map_err(SdkError::analysis)?;
+        }
         publish_seed(path, &built.to_json_value()).map_err(|e| SdkError::io(path.display().to_string(), std::io::Error::other(e)))?;
         seed_file = Some(path.display().to_string());
         verified_seed = Some(built);
@@ -999,11 +1033,17 @@ pub fn execute_concolic_ir(
             "at most {MAX_SYM_REGS} symbolic registers are allowed"
         )));
     }
+    if spec.regs.len() > MAX_REGS {
+        return Err(SdkError::invalid_argument(format!(
+            "at most {MAX_REGS} register bindings are allowed"
+        )));
+    }
     if spec.sym_ram.len() > MAX_SYM_RAM_REGIONS {
         return Err(SdkError::invalid_argument(format!(
             "at most {MAX_SYM_RAM_REGIONS} symbolic RAM regions are allowed"
         )));
     }
+    validate_sym_ram(&spec.sym_ram)?;
     validate_memory_inputs(&spec.sym_ram, &spec.mem).map_err(SdkError::invalid_argument)?;
     validate_mem_caps(&spec.mem)?;
 
@@ -1024,6 +1064,16 @@ pub fn execute_concolic_ir(
             function.params.len(),
             seed_params.len()
         )));
+    } else {
+        for (i, (val, param)) in seed_params.iter().zip(&function.params).enumerate() {
+            if val.width() != param.width {
+                return Err(SdkError::invalid_argument(format!(
+                    "parameter seed {i} expects width {}, got {}",
+                    param.width,
+                    val.width()
+                )));
+            }
+        }
     }
 
     let mut reg_widths: BTreeMap<RegId, Width> = BTreeMap::new();
@@ -1046,6 +1096,17 @@ pub fn execute_concolic_ir(
     }
 
     let mut initial_regs = spec.regs;
+    for (&id, val) in &initial_regs {
+        if let Some(&expected) = reg_widths.get(&id)
+            && val.width() != expected
+        {
+            return Err(SdkError::invalid_argument(format!(
+                "standalone IR register r{} expects width {expected}, got {}",
+                id.0,
+                val.width()
+            )));
+        }
+    }
     let mut seed_regs = BTreeMap::new();
     for (&id, val) in &initial_regs {
         if spec.sym_regs.contains(&id) {
@@ -1290,8 +1351,12 @@ fn validate_guest_spec(spec: &GuestConcolicSpec) -> Result<()> {
         )));
     }
     validate_mem_caps(&spec.mem)?;
+    validate_sym_ram(&spec.sym_ram)
+}
+
+fn validate_sym_ram(sym_ram: &[SymRamSpec]) -> Result<()> {
     let mut total_sym = 0usize;
-    for s in &spec.sym_ram {
+    for s in sym_ram {
         if s.len == 0 || s.len > MAX_SYM_RAM_REGION {
             return Err(SdkError::invalid_argument(format!(
                 "symbolic RAM length must be 1..={MAX_SYM_RAM_REGION}"
@@ -1353,7 +1418,17 @@ fn replay_verify_guest(
     let Ok(root_machine) = root_exec.start(&inputs.params) else {
         return false;
     };
-    let mut stack: Vec<(Option<Address>, ir_eval::Machine<'_>)> = vec![(None, root_machine)];
+    struct ReplayFrame<'f> {
+        scope: Option<Address>,
+        return_to: Option<Address>,
+        machine: ir_eval::Machine<'f>,
+    }
+
+    let mut stack: Vec<ReplayFrame<'_>> = vec![ReplayFrame {
+        scope: None,
+        return_to: None,
+        machine: root_machine,
+    }];
     let mut remaining = max_steps;
     let mut reached = false;
     let hit_site = |scope: Option<Address>, site: Site| match goal {
@@ -1372,17 +1447,17 @@ fn replay_verify_guest(
             TargetGoal::Trap | TargetGoal::Any(_) => false,
         }),
     };
-    while let Some((scope, mut machine)) = stack.pop() {
+    while let Some(mut frame) = stack.pop() {
         while remaining > 0 {
             remaining -= 1;
-            let site_now = machine.site();
+            let site_now = frame.machine.site();
             if let Some(site) = site_now {
-                if hit_site(scope, site) {
+                if hit_site(frame.scope, site) {
                     reached = true;
                     break;
                 }
                 if matches!(goal, TargetGoal::Trap) {
-                    let func = match scope {
+                    let func = match frame.scope {
                         None => program.root.function.as_ref(),
                         Some(addr) => match program.callees.get(&addr) {
                             Some(f) => f,
@@ -1398,7 +1473,7 @@ fn replay_verify_guest(
                     }
                 }
             }
-            match machine.step(&mut host) {
+            match frame.machine.step(&mut host) {
                 Ok(ir_eval::Step::Advanced(_)) => {}
                 Ok(ir_eval::Step::Exit(Exit::Trap(_))) => {
                     if matches!(goal, TargetGoal::Trap) {
@@ -1411,10 +1486,17 @@ fn replay_verify_guest(
                     if target.pc == RETURN_SENTINEL {
                         break;
                     }
+                    if !stack.is_empty() && frame.return_to == Some(target) {
+                        break;
+                    }
                     if let Some(exec) = execs.get(&target)
                         && let Ok(next) = exec.start(&[])
                     {
-                        stack.push((Some(target), next));
+                        stack.push(ReplayFrame {
+                            scope: Some(target),
+                            return_to: frame.return_to,
+                            machine: next,
+                        });
                     }
                     break;
                 }
@@ -1422,8 +1504,14 @@ fn replay_verify_guest(
                     if let Some(exec) = execs.get(&target)
                         && let Ok(next) = exec.start(&[])
                     {
-                        stack.push((scope, machine));
-                        stack.push((Some(target), next));
+                        let return_to = site_now
+                            .and_then(|site| program.call_returns.get(&(frame.scope, site)).copied());
+                        stack.push(frame);
+                        stack.push(ReplayFrame {
+                            scope: Some(target),
+                            return_to,
+                            machine: next,
+                        });
                         break;
                     }
                     break;

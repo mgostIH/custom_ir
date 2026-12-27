@@ -529,6 +529,7 @@ impl<'a, 'e> Guest<'a, 'e> {
         });
         let widths = token_widths(self.abi, self.lifter);
         config.replay = Some(status::layout(self.x86(), &widths));
+        let mut remaining = MAX_MAPPED_BYTES;
         let (immutable, initial) = match self.image.bytes() {
             ImageBytes::Pe(image) => (
                 concrete_readonly(self.image),
@@ -551,6 +552,9 @@ impl<'a, 'e> Guest<'a, 'e> {
                 if initial_data {
                     let range = image.kernel_range();
                     let bytes = image.payload();
+                    remaining = remaining
+                        .checked_sub(bytes.len())
+                        .ok_or("guest image mappings exceed the 128 MiB eval cap")?;
                     config.regions.push(MemoryRegion {
                         start: range.start,
                         bytes: bytes.to_vec(),
@@ -561,7 +565,6 @@ impl<'a, 'e> Guest<'a, 'e> {
                 (Vec::new(), Vec::new())
             }
         };
-        let mut remaining = MAX_MAPPED_BYTES;
         for (spans, writable, label) in [(immutable, false, IMMUTABLE), (initial, true, INITIAL)] {
             for (start, bytes) in spans {
                 remaining = remaining
@@ -820,6 +823,12 @@ pub(crate) fn execute_guest_eval(
     if supplied_start < cfg.regions.len() {
         snapshot::check_image_code(guest.image, &cfg.regions[supplied_start..])
             .map_err(SdkError::invalid_argument)?;
+        if captured.is_none()
+            && let ImageBytes::N64(n64) = guest.image.bytes()
+        {
+            snapshot::check_boot_code(n64, spec.entry, None, &cfg.regions[supplied_start..])
+                .map_err(SdkError::invalid_argument)?;
+        }
     }
 
     let mut used = BTreeSet::new();

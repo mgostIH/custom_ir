@@ -5,8 +5,8 @@ use std::io::Write;
 
 use ir_core::ast::{Bits, BlockId, RegId, Width};
 use ir_sdk::concolic::{
-    ConcolicLimits, ConcolicTarget, GuestConcolicSpec, StandaloneConcolicSpec, execute_concolic,
-    execute_concolic_ir,
+    ConcolicLimits, ConcolicTarget, GuestConcolicSpec, StandaloneConcolicSpec,
+    execute_concolic_ir, execute_concolic_with_seed_validator,
 };
 use serde_json::Value;
 
@@ -202,8 +202,8 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
         None
     };
 
-    // Pass `emit_seed` to the SDK so it builds and replay-verifies the seed before
-    // publishing; validate against the CLI's strict `eval --seed` JSON schema if written.
+    // Pass `emit_seed` and the CLI's strict `eval --seed` schema v1 validator so
+    // an invalid payload is rejected before anything is published to disk.
     let spec = GuestConcolicSpec {
         entry,
         sym_regs,
@@ -222,12 +222,11 @@ pub(crate) fn explore_image(image: &Image, req: &Request) -> Result<Value, Strin
         assume_default_mxcsr: req.assume_default_mxcsr,
         include_initial_data: req.include_initial_data,
         emit_seed: req.emit_seed.clone(),
+        base_digest: None,
         verify_winner: true,
     };
-    let report = execute_concolic(image, spec).map_err(|e| e.to_string())?;
-    if let Some(verified_seed) = &report.verified_seed {
-        seed::validate_emitted_seed(&verified_seed.to_json_value())?;
-    }
+    let report = execute_concolic_with_seed_validator(image, spec, &seed::validate_emitted_seed)
+        .map_err(|e| e.to_string())?;
     // Preserve explicit `/ctxN` label formatting when CLI callers passed a context suffix.
     let mut rendered = render_json(&report);
     if let Some(spec_str) = &req.reach

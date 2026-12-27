@@ -273,8 +273,14 @@ fn install_capture(
     }
     cfg.regions = image_only;
     let first = cfg.regions.len();
-    let mut remaining =
-        MAX_MAPPED_BYTES - cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>();
+    let used = cfg
+        .regions
+        .iter()
+        .try_fold(0usize, |acc, r| acc.checked_add(r.bytes.len()))
+        .ok_or("snapshot and image exceed the 128 MiB eval cap")?;
+    let mut remaining = MAX_MAPPED_BYTES
+        .checked_sub(used)
+        .ok_or("snapshot and image exceed the 128 MiB eval cap")?;
     for region in &capture.memory {
         remaining = remaining
             .checked_sub(region.bytes.len())
