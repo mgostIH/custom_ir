@@ -1012,3 +1012,87 @@ fn pe_gdb_revision_attach_and_apply_revision() {
     let _ = handle.join();
     assert_eq!(sha1_hex(&fs::read(&pe_p).expect("pe")), orig_sha1);
 }
+
+#[test]
+fn live_gdb_admission_rejects_mismatch_and_blocks_unverified_extraction() {
+    use ir_protocol::{CodeGeneration, EvidenceLevel};
+    use ir_sdk::{
+        live::{EvidenceError, Gdb, GdbAttachConfig, GdbTargetSpec, SelectionRequest, Session},
+        prelude::{Gba, Program},
+    };
+
+    let adapter = ensure_gdb_adapter();
+    let dir = TempDir::new("gdb-admission");
+    let rom_p = dir.join("game.gba");
+    let mut rom = vec![0u8; 0x200];
+    rom[0x0..0x4].copy_from_slice(&0xea00_002eu32.to_le_bytes());
+    rom[0xb2] = 0x96;
+    rom[0xc0..0xc4].copy_from_slice(&0xeaff_fffeu32.to_le_bytes());
+    rom[0x100..0x104].copy_from_slice(&[0x01, 0x20, 0x70, 0x47]);
+    let sum = rom[0xa0..0xbd].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rom[0xbd] = 0u8.wrapping_sub(sum.wrapping_add(0x19));
+    fs::write(&rom_p, &rom).expect("write rom");
+
+    let program = Program::<Gba>::from_gba_bytes(rom.clone(), None, AdmissionPolicy::AllowRawCartridge)
+        .expect("gba program");
+    let spec = GdbTargetSpec::from_gba(&program, rom_p).expect("gba spec");
+    let mut mem = BTreeMap::new();
+    for (i, &b) in rom.iter().enumerate() {
+        mem.insert(0x0800_0000 + i as u64, b);
+    }
+    let stub = Arc::new(Mutex::new(StubState {
+        mem,
+        regs: vec![0u8; 168],
+        ..Default::default()
+    }));
+    let cfg = |endpoint: String, allow_unverified: bool| {
+        let mut c = GdbAttachConfig::new(endpoint);
+        c.adapter = Some(adapter.clone());
+        c.allow_unverified = allow_unverified;
+        c.loopback_only = true;
+        c
+    };
+
+    let (ok_addr, ok_h) = spawn_rsp_stub(Arc::clone(&stub));
+    let ok_session = Session::<Gba, Gdb>::attach_gdb(&program, &spec, &cfg(ok_addr, false))
+        .expect("matching gba attach");
+    assert_eq!(ok_session.evidence_level(), EvidenceLevel::VerifiedAtStop);
+    let ok_closed = ok_session.close();
+    assert!(ok_closed.reaped && ok_closed.detach_ok, "{ok_closed:?}");
+    let _ = ok_h.join();
+
+    // Flip byte at 0x08000104: normal attach fails, allow_unverified attaches Unverified
+    // and rejects observation extraction before any mutation.
+    {
+        let mut st = stub.lock().expect("lock");
+        st.mem.insert(0x0800_0104, 0xfe);
+        st.no_ack = false;
+        st.events.clear();
+    }
+    let (fail_addr, fail_h) = spawn_rsp_stub(Arc::clone(&stub));
+    let Err(fail_err) = Session::<Gba, Gdb>::attach_gdb(&program, &spec, &cfg(fail_addr, false)) else {
+        panic!("mismatched gdb attach must fail");
+    };
+    assert!(fail_err.to_string().contains("do not match"), "{fail_err}");
+    let _ = fail_h.join();
+
+    {
+        let mut st = stub.lock().expect("lock");
+        st.no_ack = false;
+        st.events.clear();
+    }
+    let (unv_addr, unv_h) = spawn_rsp_stub(Arc::clone(&stub));
+    let mut unv_session = Session::<Gba, Gdb>::attach_gdb(&program, &spec, &cfg(unv_addr, true))
+        .expect("unverified gba attach");
+    assert_eq!(unv_session.evidence_level(), EvidenceLevel::Unverified);
+    assert_eq!(unv_session.code_generation(), CodeGeneration::INITIAL);
+    let refused = unv_session.observations(SelectionRequest::default()).err();
+    assert_eq!(refused, Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Unverified)), "{refused:?}");
+    assert!(
+        stub.lock().expect("lock").events.iter().all(|e| !e.starts_with("M:")),
+        "must reject unverified observation extraction without mutating remote memory"
+    );
+    let unv_closed = unv_session.close();
+    assert!(unv_closed.reaped && unv_closed.detach_ok, "{unv_closed:?}");
+    let _ = unv_h.join();
+}

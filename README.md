@@ -153,8 +153,8 @@ the slim 12-tool contract).
 `examples/run_all.sh` runs the nine showcase demos (Demo 06 on the slim 12-tool
 MCP contract, Demo 07 via CLI patch/compare plus live `ir-sdk` attestation) and
 all nine `crates/ir-sdk` examples (`01`..`09`). For all demos use Linux x86-64,
-Bash, `cc` with GNU-compatible binutils, Python 3, permission to trace a child,
-`qemu-x86_64` (user mode), and Lean 4 on `PATH`. The script starts local
+Bash, `/usr/bin/cc` with GNU-compatible binutils, Python 3, permission to trace a child,
+`/usr/bin/qemu-x86_64` (user mode), and Lean 4 on `PATH`. The script starts local
 processes and QEMU GDB stubs. Run it on a trusted host. It removes its temporary
 files on exit.
 

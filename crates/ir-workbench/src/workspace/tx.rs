@@ -130,6 +130,54 @@ pub struct CommitResult {
     pub preview: PreviewReport,
 }
 
+/// Expected `overlay.json` base-address placement checked under the store lock.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlacementExpectation {
+    /// Do not constrain `overlay.json`'s `image_base`.
+    #[default]
+    Any,
+    /// Require `overlay.json` to remain unmapped (`image_base == None`).
+    Unmapped,
+    /// Require `overlay.json` to carry `image_base == Some(base)`.
+    Base(u64),
+}
+
+impl PlacementExpectation {
+    pub fn from_optional_base(base: Option<u64>) -> Self {
+        match base {
+            Some(b) => Self::Base(b),
+            None => Self::Any,
+        }
+    }
+
+    pub fn from_bound_base(base: Option<u64>) -> Self {
+        match base {
+            Some(b) => Self::Base(b),
+            None => Self::Unmapped,
+        }
+    }
+
+    fn expected_base(self) -> Option<u64> {
+        match self {
+            Self::Any | Self::Unmapped => None,
+            Self::Base(b) => Some(b),
+        }
+    }
+
+    fn check_overlay(self, overlay: &Overlay) -> Result<(), String> {
+        match self {
+            Self::Any => Ok(()),
+            Self::Unmapped => {
+                if overlay.image_base.is_some() {
+                    return Err("overlay image_base is set for an unmapped index placement".into());
+                }
+                Ok(())
+            }
+            Self::Base(base) => overlay.check_base(Some(base)),
+        }
+    }
+}
+
 /// Fault injection point for crash-recovery testing (never set by normal callers).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitFault {
@@ -493,18 +541,16 @@ impl StoreState {
         Ok(true)
     }
 
-    fn load_live(&self, expected_sha1: &str, expected_base: Option<u64>) -> Result<(Overlay, Vec<HypothesisRecord>, Vec<AssumptionProposal>, bool), String> {
+    fn load_live(&self, expected_sha1: &str, placement: PlacementExpectation) -> Result<(Overlay, Vec<HypothesisRecord>, Vec<AssumptionProposal>, bool), String> {
         let (overlay, existed) = match Overlay::read_optional(&self.overlay_path)? {
             Some(ov) => {
                 ov.check_image(expected_sha1, false)?;
-                if let Some(base) = expected_base {
-                    ov.check_base(Some(base))?;
-                }
+                placement.check_overlay(&ov)?;
                 (ov, true)
             }
             None => {
                 let mut ov = Overlay::new(expected_sha1)?;
-                ov.image_base = expected_base;
+                ov.image_base = placement.expected_base();
                 (ov, false)
             }
         };
@@ -730,10 +776,30 @@ pub fn commit_returning_state(
     policy: ConflictPolicy,
     ops: &[EditOp],
 ) -> Result<(CommitResult, Option<Overlay>, Vec<HypothesisRecord>), String> {
+    commit_returning_state_with_placement(
+        overlay_path,
+        expected_sha1,
+        PlacementExpectation::from_optional_base(expected_base),
+        expected_revision,
+        policy,
+        ops,
+    )
+}
+
+/// Like [`commit_returning_state`], enforcing an explicit [`PlacementExpectation`]
+/// (including [`PlacementExpectation::Unmapped`]) under the exclusive lock before publication.
+pub fn commit_returning_state_with_placement(
+    overlay_path: &Path,
+    expected_sha1: &str,
+    placement: PlacementExpectation,
+    expected_revision: Option<Revision>,
+    policy: ConflictPolicy,
+    ops: &[EditOp],
+) -> Result<(CommitResult, Option<Overlay>, Vec<HypothesisRecord>), String> {
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
-    let (res, ov, hyps) = commit_locked(&store, expected_sha1, expected_base, expected_revision, policy, ops, None)?;
+    let (res, ov, hyps) = commit_locked(&store, expected_sha1, placement, expected_revision, policy, ops, None)?;
     Ok((res, ov, hyps))
 }
 
@@ -745,13 +811,29 @@ pub fn undo_returning_state(
     expected_sha1: Option<&str>,
     expected_base: Option<u64>,
 ) -> Result<(Revision, Option<Overlay>, Vec<HypothesisRecord>), String> {
+    undo_returning_state_with_placement(
+        overlay_path,
+        expected_revision,
+        expected_sha1,
+        PlacementExpectation::from_optional_base(expected_base),
+    )
+}
+
+/// Like [`undo_returning_state`], enforcing an explicit [`PlacementExpectation`]
+/// (including [`PlacementExpectation::Unmapped`]) under the exclusive lock before publication.
+pub fn undo_returning_state_with_placement(
+    overlay_path: &Path,
+    expected_revision: Option<Revision>,
+    expected_sha1: Option<&str>,
+    placement: PlacementExpectation,
+) -> Result<(Revision, Option<Overlay>, Vec<HypothesisRecord>), String> {
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
     // Preflight-validate hypotheses before publishing undo so a malformed
     // untouched sidecar never causes undo to commit and then return Err.
     let _ = read_hypotheses_optional(&store.hyp_path)?;
-    let next = undo_locked(&store, expected_revision, expected_sha1, expected_base)?;
+    let next = undo_locked(&store, expected_revision, expected_sha1, placement)?;
     let ov = Overlay::read_optional(&store.overlay_path)?;
     let hyps = read_hypotheses_optional(&store.hyp_path)?;
     Ok((next, ov, hyps))
@@ -800,11 +882,31 @@ pub fn preview(
     policy: ConflictPolicy,
     ops: &[EditOp],
 ) -> Result<PreviewReport, String> {
+    preview_with_placement(
+        overlay_path,
+        expected_sha1,
+        PlacementExpectation::from_optional_base(expected_base),
+        expected_revision,
+        policy,
+        ops,
+    )
+}
+
+/// Like [`preview`], enforcing an explicit [`PlacementExpectation`]
+/// (including [`PlacementExpectation::Unmapped`]) under the read lock.
+pub fn preview_with_placement(
+    overlay_path: &Path,
+    expected_sha1: &str,
+    placement: PlacementExpectation,
+    expected_revision: Option<Revision>,
+    policy: ConflictPolicy,
+    ops: &[EditOp],
+) -> Result<PreviewReport, String> {
     let store = StoreState::new(overlay_path)?;
     let _ = store.overlay_name()?;
     if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
         let mut overlay = Overlay::new(expected_sha1)?;
-        overlay.image_base = expected_base;
+        overlay.image_base = placement.expected_base();
         let mut hyps = Vec::new();
         let mut asms = Vec::new();
         if let Some(want) = expected_revision
@@ -816,6 +918,9 @@ pub fn preview(
             ));
         }
         let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, false, policy, ops)?;
+        if placement == PlacementExpectation::Unmapped {
+            placement.check_overlay(&overlay)?;
+        }
         overlay.canonicalize()?;
         return Ok(report);
     }
@@ -824,7 +929,7 @@ pub fn preview(
         store.ensure_no_pending_commit()?;
         let journal = store.read_journal()?;
         store.check_journal_owner(&journal)?;
-        let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, expected_base)?;
+        let (mut overlay, mut hyps, mut asms, existed) = store.load_live(expected_sha1, placement)?;
         if let Some(want) = expected_revision
             && Revision(overlay.revision) != want
         {
@@ -835,6 +940,9 @@ pub fn preview(
             ));
         }
         let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, existed, policy, ops)?;
+        if placement == PlacementExpectation::Unmapped {
+            placement.check_overlay(&overlay)?;
+        }
         overlay.canonicalize()?;
         Ok(report)
     })
@@ -866,7 +974,8 @@ pub fn commit_with_fault(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
-    let (res, _, _) = commit_locked(&store, expected_sha1, expected_base, expected_revision, policy, ops, fault)?;
+    let placement = PlacementExpectation::from_optional_base(expected_base);
+    let (res, _, _) = commit_locked(&store, expected_sha1, placement, expected_revision, policy, ops, fault)?;
     Ok(res)
 }
 
@@ -874,7 +983,7 @@ pub fn commit_with_fault(
 fn commit_locked(
     store: &StoreState,
     expected_sha1: &str,
-    expected_base: Option<u64>,
+    placement: PlacementExpectation,
     expected_revision: Option<Revision>,
     policy: ConflictPolicy,
     ops: &[EditOp],
@@ -884,7 +993,7 @@ fn commit_locked(
     let hyp_name = "hypotheses.jsonl".to_owned();
     let asm_name = "assumptions.jsonl".to_owned();
 
-    let (mut overlay, mut hyps, mut asms, overlay_existed) = store.load_live(expected_sha1, expected_base)?;
+    let (mut overlay, mut hyps, mut asms, overlay_existed) = store.load_live(expected_sha1, placement)?;
     let mut journal = store.read_journal()?;
     store.check_journal_owner(&journal)?;
     let before_rev = Revision(overlay.revision);
@@ -908,6 +1017,9 @@ fn commit_locked(
 
     let (ov_changed, hyp_changed, asm_changed, mut report) =
         apply_ops(&mut overlay, &mut hyps, &mut asms, overlay_existed, policy, ops)?;
+    if placement == PlacementExpectation::Unmapped {
+        placement.check_overlay(&overlay)?;
+    }
     if !ov_changed && !hyp_changed && !asm_changed {
         let ov_out = if overlay_existed { Some(overlay) } else { None };
         return Ok((
@@ -999,14 +1111,19 @@ pub fn undo_checked(
     let store = StoreState::new(overlay_path)?;
     let _lock = store.lock()?;
     store.recover_locked()?;
-    undo_locked(&store, expected_revision, expected_sha1, expected_base)
+    undo_locked(
+        &store,
+        expected_revision,
+        expected_sha1,
+        PlacementExpectation::from_optional_base(expected_base),
+    )
 }
 
 fn undo_locked(
     store: &StoreState,
     expected_revision: Option<Revision>,
     expected_sha1: Option<&str>,
-    expected_base: Option<u64>,
+    placement: PlacementExpectation,
 ) -> Result<Revision, String> {
     let overlay_name = store.overlay_name()?;
     let mut journal = store.read_journal()?;
@@ -1024,8 +1141,11 @@ fn undo_locked(
     if let (Some(ov), Some(sha1)) = (&live_overlay, expected_sha1) {
         ov.check_image(sha1, false)?;
     }
-    if let (Some(ov), Some(base)) = (&live_overlay, expected_base) {
-        ov.check_base(Some(base))?;
+    if let Some(ov) = &live_overlay {
+        placement.check_overlay(ov)?;
+    }
+    if placement == PlacementExpectation::Unmapped && entry.image_base.is_some() {
+        return Err("overlay image_base is set for an unmapped index placement".into());
     }
     if let Some(sha1) = expected_sha1
         && !entry.image_sha1.eq_ignore_ascii_case(sha1)
@@ -1091,9 +1211,7 @@ fn undo_locked(
             if let Some(sha1) = expected_sha1 {
                 restored.check_image(sha1, false)?;
             }
-            if let Some(base) = expected_base {
-                restored.check_base(Some(base))?;
-            }
+            placement.check_overlay(&restored)?;
             restored.revision = next_rev.get();
             restored.canonicalize()?;
             bytes = encode_overlay(&restored)?;
@@ -2079,6 +2197,84 @@ mod tests {
         drop(ro_guard);
         writer_file.try_lock().map_err(|e| format!("writer lock after release: {e}"))?;
         let _ = fs::remove_dir_all(&fresh);
+        Ok(())
+    }
+
+    #[test]
+    fn unmapped_placement_rejects_mapped_overlay_on_preview_commit_and_undo() -> Result<(), String> {
+        let dir = temp_dir("unmapped_placement");
+        let ov_path = dir.join("overlay.json");
+        let sha = "1".repeat(40);
+        let op1 = EditOp::SetGlobal {
+            key: "0x10".into(),
+            name: Some(Stamped::new("g1".into(), OverlayProvenance::Analyst)),
+            type_hint: None,
+            comment: None,
+        };
+        let (r1, ov1, _) = commit_returning_state_with_placement(
+            &ov_path,
+            &sha,
+            PlacementExpectation::Unmapped,
+            Some(Revision(0)),
+            ConflictPolicy::Fail,
+            std::slice::from_ref(&op1),
+        )?;
+        assert_eq!(r1.revision, Revision(1));
+        assert_eq!(ov1.expect("overlay").image_base, None);
+
+        // SetImageBase must be refused under Unmapped on both preview and commit.
+        let set_base = [EditOp::SetImageBase { base: 0x1000 }];
+        assert!(
+            preview_with_placement(&ov_path, &sha, PlacementExpectation::Unmapped, Some(Revision(1)), ConflictPolicy::Replace, &set_base)
+                .is_err_and(|e| e.contains("unmapped"))
+        );
+        assert!(
+            commit_returning_state_with_placement(&ov_path, &sha, PlacementExpectation::Unmapped, Some(Revision(1)), ConflictPolicy::Replace, &set_base)
+                .is_err_and(|e| e.contains("unmapped"))
+        );
+
+        // Externally replace overlay.json with image_base: Some(0x1000), same SHA-1 and revision.
+        let clean_bytes = fs::read(&ov_path).map_err(|e| e.to_string())?;
+        let mut mapped = Overlay::read(&ov_path)?;
+        mapped.image_base = Some(0x1000);
+        mapped.write_replace_atomic(&ov_path)?;
+        let mapped_bytes = fs::read(&ov_path).map_err(|e| e.to_string())?;
+
+        let op2 = EditOp::SetGlobal {
+            key: "0x20".into(),
+            name: Some(Stamped::new("g2".into(), OverlayProvenance::Analyst)),
+            type_hint: None,
+            comment: None,
+        };
+        assert!(
+            preview_with_placement(&ov_path, &sha, PlacementExpectation::Unmapped, Some(Revision(1)), ConflictPolicy::Replace, std::slice::from_ref(&op2))
+                .is_err_and(|e| e.contains("unmapped"))
+        );
+        assert!(
+            commit_returning_state_with_placement(&ov_path, &sha, PlacementExpectation::Unmapped, Some(Revision(1)), ConflictPolicy::Replace, std::slice::from_ref(&op2))
+                .is_err_and(|e| e.contains("unmapped"))
+        );
+        assert!(
+            undo_returning_state_with_placement(&ov_path, Some(Revision(1)), Some(&sha), PlacementExpectation::Unmapped)
+                .is_err_and(|e| e.contains("unmapped"))
+        );
+        assert_eq!(fs::read(&ov_path).map_err(|e| e.to_string())?, mapped_bytes);
+
+        // Legacy None (PlacementExpectation::Any) still permits the mapped overlay.
+        assert!(preview(&ov_path, &sha, None, Some(Revision(1)), ConflictPolicy::Replace, &[op2]).is_ok());
+
+        // Restore unmapped rev 1 bytes and verify undo succeeds cleanly.
+        fs::write(&ov_path, &clean_bytes).map_err(|e| e.to_string())?;
+        let (rev2, ov2, _) = undo_returning_state_with_placement(
+            &ov_path,
+            Some(Revision(1)),
+            Some(&sha),
+            PlacementExpectation::Unmapped,
+        )?;
+        assert_eq!(rev2, Revision(2));
+        assert_eq!(ov2.expect("overlay").image_base, None);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

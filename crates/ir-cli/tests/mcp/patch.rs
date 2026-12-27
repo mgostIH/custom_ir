@@ -82,6 +82,16 @@ fn patch_lifecycle_impact_and_revision_id_across_slim_tools() {
     }), true);
     assert!(output(&overlap).to_ascii_lowercase().contains("overlap"), "{overlap}");
 
+    let mismatch = mcp.tool("patch", json!({
+        "action": "create",
+        "edits": [{"addr": format!("{patch_va:#x}"), "original_hex": "b8ff000000", "replacement_hex": "b82b000000"}]
+    }), true);
+    assert!(
+        output(&mismatch).to_ascii_lowercase().contains("mismatch")
+            || output(&mismatch).to_ascii_lowercase().contains("original"),
+        "{mismatch}"
+    );
+
     // Compose disjoint edit onto r1 via base_revision_id.
     let answer_tail_va = patch_va + 5;
     let exe = ir_image::elf::Executable::load(&elf_bytes, None).expect("load elf");

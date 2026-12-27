@@ -162,10 +162,30 @@ fn eval_accepts_bounded_inline_memory_hex_and_uses_startup_image_and_index() {
     for (regions, reason) in [
         (json!(["08000100=aa"]), "executable code"),
         (json!(["1000=aa", "1000=aa"]), "overlapping"),
+        (json!(["1000=aabb", "0x1001=ff"]), "overlapping"),
     ] {
         let failure = client.tool("eval", req(regions), true);
         assert!(output(&failure).contains(reason), "{failure}");
     }
+    let invalid_memory = |client: &mut Client, regions: Value, reason: &str| {
+        let response = client.request("tools/call", json!({"name": "eval", "arguments": req(regions)}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(response["error"]["message"].as_str().is_some_and(|m| m.contains(reason)), "{response}");
+    };
+    for (regions, reason) in [
+        (json!(["file.bin"]), "ADDR=HEX"),
+        (json!(["1000="]), "nonempty"),
+        (json!(["0x+10=ff"]), "hexadecimal guest address"),
+        (json!(["1000=aa1"]), "byte pairs"),
+        (json!(["1000=zz"]), "byte pairs"),
+    ] {
+        invalid_memory(&mut client, regions, reason);
+    }
+    for regions in [json!(null), json!({"path": rom_s}), json!([{"path": rom_s}]), json!(vec!["1000=aa"; 257])] {
+        let response = client.request("tools/call", json!({"name": "eval", "arguments": req(regions)}));
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    invalid_memory(&mut client, json!([full, "03000000=00"]), "1 MiB");
     client.finish();
 
     // Bound image + index metadata + byte cap truncation.

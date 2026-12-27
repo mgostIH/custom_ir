@@ -261,3 +261,193 @@ fn replayed_reach_seeds_bind_the_image_and_recheck_the_concrete_prefix() {
     }
     mcp.finish();
 }
+
+#[test]
+fn bound_reports_reject_mismatched_mxcsr_and_n64_immutability_contracts() {
+    let dir = TempDir::new();
+    let elf = dir.join("image.elf");
+    let elf_idx = dir.join("image.index");
+    let assumed_idx = dir.join("assumed.index");
+    let (elf, elf_idx, assumed_idx) = (path_text(&elf), path_text(&elf_idx), path_text(&assumed_idx));
+    fs::write(elf, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(elf, elf_idx);
+    cli_output(&["inspect", "--elf", elf, "--assume-default-mxcsr", "--index-all", "--index-out", assumed_idx]);
+    for (index, request_mxcsr) in [(elf_idx, true), (assumed_idx, false)] {
+        let mut mcp = Client::start(&["--elf", elf, "--index", index]);
+        for args in [
+            json!({"target": "masked_result", "assume_default_mxcsr": request_mxcsr}),
+            json!({"target": "masked_result", "format": "ir", "assume_default_mxcsr": request_mxcsr}),
+        ] {
+            let body = mcp.tool("inspect", args, true);
+            let text = output(&body);
+            assert!(text.contains("Index contract mismatch:") && text.contains("assume_default_mxcsr"), "{body}");
+        }
+        mcp.finish();
+    }
+    let rom = dir.join("boot.z64");
+    let index = dir.join("immutable.index");
+    let (rom, index) = (path_text(&rom), path_text(&index));
+    fs::write(rom, boot_payload(&[0x03e0_0008, 0])).expect("N64 fixture");
+    cli_output(&["n64", "--n64", rom, "--immutable-boot-payload", "--index-all", "--index-out", index]);
+    let mut mcp = Client::start(&["--n64", rom, "--index", index]);
+    for (tool, args) in [
+        ("inspect", json!({"target": "0x80004200"})),
+        ("inspect", json!({"target": "0x80004200", "format": "ir"})),
+        ("slice", json!({"target": "0x80004200", "direction": "backward", "seed": "return"})),
+    ] {
+        let body = mcp.tool(tool, args, true);
+        assert!(output(&body).contains("snapshot immutable boot payload contract differs from the live view"), "{body}");
+    }
+    mcp.finish();
+}
+
+#[test]
+fn bound_n64_checks_preserve_unaligned_hex_project_names_and_reject_wrong_seed_entry() {
+    let dir = TempDir::new();
+    let rom = dir.join("named.z64");
+    let project = dir.join("project");
+    let bytes = boot_payload(&[0x03e0_0008, 0x2402_0007, 0x03e0_0008, 0x2402_0009]);
+    let sha: String = arch_common::image_sha1(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(&rom, bytes).expect("boot ROM");
+    fs::create_dir_all(project.join("facts")).expect("project");
+    fs::write(project.join("manifest.json"), json!({"version": 1, "sha1": sha, "isa": "mips", "abi": "o32"}).to_string()).expect("manifest");
+    let entries = [("0x0001", 0xffff_ffff_8000_4200u64, 7), ("0x1", 0xffff_ffff_8000_4208, 9)];
+    let facts = entries.map(|(name, pc, _)| json!({"address": [0, pc], "name": name}).to_string());
+    fs::write(project.join("facts/entries.jsonl"), facts.join("\n")).expect("entries");
+    let mut client = Client::start(&["--n64", path_text(&rom), "--project", path_text(&project)]);
+    for (name, pc, value) in entries {
+        let body = client.tool("check", json!({
+            "kind": "assert", "target": name, "query": format!("return:reg2=={value}"), "format": "json"
+        }), false);
+        let report: Value = serde_json::from_str(output(&body)).expect("check report");
+        assert_eq!(report["subject"]["entry"], name, "{report}");
+        assert_eq!(report["subject"]["entry_address"], json!([0, pc]), "{report}");
+        assert_eq!(report["verdict"], "holds", "{report}");
+    }
+    for target in ["missing@0x80004200", "0x1@0x80004200"] {
+        let reject = client.tool("check", json!({"kind": "assert", "target": target, "query": "return:reg2==7"}), true);
+        assert!(output(&reject).contains("no matching project entry"), "{reject}");
+    }
+    let qualified = client.tool("check", json!({
+        "kind": "assert", "target": "0x0001@0x80004200/ctx0", "query": "return:reg2==7", "format": "json"
+    }), false);
+    let qualified: Value = serde_json::from_str(output(&qualified)).expect("check report");
+    assert_eq!(qualified["verdict"], "holds", "{qualified}");
+    let invalid = client.request("tools/call", json!({
+        "name": "check", "arguments": {"kind": "reach", "target": "0x0001", "query": "bb0", "emit_seed": true}
+    }));
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let seed = dir.join("mips.seed");
+    let (rom, seed) = (path_text(&rom), path_text(&seed));
+    let failure = eval_elf::invoke(&["check", "--n64", rom, "--entry", "0x80004200", "--project", path_text(&project), "--reach", "bb0", "--emit-seed", seed]);
+    assert!(!failure.status.success() && !Path::new(seed).exists());
+    cli_output(&["check", "--n64", rom, "--entry", "0x80004200", "--reach", "bb0", "--emit-seed", seed]);
+    for entry in ["0x80004200", "0xffffffff80004200"] {
+        let out = cli_output(&["eval", "--n64", rom, "--entry", entry, "--seed", seed, "--format", "json"]);
+        assert_eq!(serde_json::from_str::<Value>(&out).expect("replayed")["verdict"], "reached");
+    }
+    assert!(!eval_elf::invoke(&["eval", "--n64", rom, "--entry", "0x80004208", "--seed", seed]).status.success());
+    client.finish();
+}
+
+#[test]
+fn ordinary_machine_queries_scope_proofs_but_keep_counterexamples() {
+    let dir = TempDir::new();
+    let path = dir.join("jump.elf");
+    let mut image = eval_elf::image();
+    let code = [0xb8, 7, 0, 0, 0, 0xff, 0xe7]; // mov eax,7; jmp rdi
+    image[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(&path, image).expect("ELF fixture");
+    let elf = path_text(&path);
+    let mut mcp = Client::start(&["--elf", elf]);
+    for (kind, flag, query, expected) in [
+        ("bounds", "--bounds", "bb0:rax", 2),
+        ("assert", "--assert", "bb0:rax == 7", 2),
+        ("assert", "--assert", "bb0:rax != 7", 1),
+    ] {
+        let cli = eval_elf::invoke(&["check", "--elf", elf, "--symbol", "opaque", flag, query, "--format", "json"]);
+        let text = String::from_utf8(cli.stdout).expect("check report");
+        assert_eq!(cli.status.code(), Some(expected), "{text}");
+        let body = mcp.tool("check", json!({"kind": kind, "target": "opaque", "query": query, "format": "json"}), false);
+        assert_tool_bytes(&body, &text);
+        let report: Value = serde_json::from_str(&text).expect("JSON");
+        let row = &report["observations"][0];
+        if expected == 2 {
+            assert_eq!(row["verdict"], "unknown", "{report}");
+            assert_eq!(row["evidence_kind"], "inconclusive_open_cfg");
+            if flag == "--bounds" {
+                assert!(row["outer"].is_null());
+                assert_eq!(row["lifted_cfg"]["property"]["outer"]["unsigned"], json!([7, 7]));
+            }
+        } else {
+            assert_eq!(row["replayed"], true);
+            assert_eq!(row["witness"]["values"], json!(["0x7"]));
+        }
+    }
+    mcp.finish();
+}
+
+#[test]
+fn open_loop_retains_instruction_replay_but_scopes_universal_results() {
+    let dir = TempDir::new();
+    let path = dir.join("open.elf");
+    let elf = path_text(&path);
+    let mut image = eval_elf::image();
+    let code = [
+        0xb8, 0, 0, 0, 0,             // mov eax,0
+        0x88, 0x06,                   // loop: mov [rsi],al (retained pre-effect PC)
+        0x83, 0xc0, 1, 0x83, 0xf8, 3, // add eax,1; cmp eax,3
+        0x72, 0xf6,                   // jb loop
+        0x85, 0xff, 0x75, 0x01,       // test edi,edi; jne open
+        0xc3,                         // ret
+        0xff, 0xe7,                   // open: jmp rdi
+    ];
+    image[0x1150..0x1150 + code.len()].copy_from_slice(&code);
+    fs::write(&path, image).expect("ELF fixture");
+    let mut mcp = Client::start(&["--elf", elf]);
+    let base = ["check", "--elf", elf, "--symbol", "opaque", "--ram", "--format", "json", "--synthesize"];
+    let listing = cli_output(&[&base[..], &["--emit-ir"]].concat());
+    let listing: Value = serde_json::from_str(&listing).expect("IR report");
+    let text = listing["report"].as_str().expect("emitted IR");
+    let start = text.find("\nfn ").expect("function") + 1;
+    let end = start + text[start..].find("\n}").expect("function end") + 2;
+    let f = ir_core::text::parse(&text[start..end]).expect("lifted function");
+    let (n, header) = f.blocks.iter().enumerate().find(|(_, b)| !b.params.is_empty())
+        .unwrap_or_else(|| panic!("missing loop parameter: {text}"));
+    let v = header.params[0].id.0;
+    for (kind, flag, query, code) in [
+        ("assert", "--assert", format!("bb{n}:%{v} == %{v}"), 2),
+        ("bounds", "--bounds", format!("bb{n}:%{v}"), 2),
+        ("assert", "--assert", format!("bb{n}:%{v} != %{v}"), 1),
+        ("reach", "--reach", "0x401155".to_owned(), 0),
+    ] {
+        let cli = eval_elf::invoke(&[&base[..], &[flag, &query, "--require-reachable"]].concat());
+        let text = String::from_utf8(cli.stdout).expect("CLI UTF-8");
+        assert_eq!(cli.status.code(), Some(code), "{text} {}", String::from_utf8_lossy(&cli.stderr));
+        let body = mcp.tool("check", json!({
+            "kind": kind, "target": "opaque", "query": query, "synthesize": true, "ram": true,
+            "require_reachable": true, "format": "json"
+        }), false);
+        assert_tool_bytes(&body, &text);
+        let report: Value = serde_json::from_str(&text).expect("check report");
+        let row = &report["observations"][0];
+        assert_eq!(row["site_reachability"], "witnessed", "{row} {listing}");
+        let steps = row["tactics"].as_array().expect("tactics");
+        if code == 2 {
+            assert_eq!(row["verdict"], "unknown", "{row}");
+            assert_eq!(row["scope"], "machine");
+            assert_eq!(row["status"], "unknown");
+            assert_eq!(row["lifted_cfg"]["status"], "proved");
+            assert!(row["reason"].as_str().expect("reason").contains("unresolved indirect jump"));
+            assert!(steps.iter().any(|s| s["tactic"] != "entry_replay" && s["contributed"] == false), "{row}");
+            if flag == "--bounds" {
+                assert!(row["outer"].is_null() && row["lifted_cfg"]["property"]["outer"].is_object());
+                assert!(row["projection_exact"].is_null());
+            }
+        } else {
+            assert_eq!(row["verdict"], if code == 1 { "refuted" } else { "reachable" });
+            assert!(steps.iter().any(|s| s["tactic"] == "entry_replay" && s["contributed"] == true), "{row}");
+        }
+    }
+    mcp.finish();
+}

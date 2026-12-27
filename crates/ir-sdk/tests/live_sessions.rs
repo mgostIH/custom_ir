@@ -215,6 +215,55 @@ fn attach_gdb_rejects_mismatched_or_patched_spec_before_spawn() {
     assert!(err_exec.to_string().contains("exec_spans"), "{err_exec}");
 }
 
+#[cfg(unix)]
+#[test]
+fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
+    let dir = ex08::PrivateTempDir::new("collect_spec").expect("temp dir");
+    let elf_path = dir.path().join("tiny.elf");
+    let elf_bytes = ex08::build_tiny_elf();
+    std::fs::write(&elf_path, &elf_bytes).expect("write elf");
+    let program = Program::<Elf64>::from_elf_bytes(elf_bytes.clone()).expect("admit elf");
+    let adapter = std::path::Path::new("/nonexistent/ir-gdb-adapter");
+
+    let mut shortened_exec = GdbTargetSpec::from_elf(&program, elf_path.clone()).expect("elf spec");
+    shortened_exec.exec_spans[0].len -= 1;
+    let err_exec = ir_sdk::live::gdb::collect_gdb_recording(
+        &shortened_exec,
+        adapter,
+        "127.0.0.1:1",
+        None,
+        1000,
+        64,
+        ir_sdk::live::GdbClosePolicy::Detach,
+        false,
+        &[],
+    )
+    .expect_err("shortened exec_spans must fail before spawn");
+    assert!(err_exec.to_string().contains("exec_spans"), "{err_exec}");
+    assert!(!err_exec.to_string().contains("nonexistent"), "{err_exec}");
+
+    // Mutate raw_bytes AND sha1 consistently: disk re-read must still reject before spawn.
+    let mut tampered_bytes = elf_bytes;
+    let last = tampered_bytes.len() - 1;
+    tampered_bytes[last] ^= 0xff;
+    let tampered_prog = Program::<Elf64>::from_elf_bytes(tampered_bytes).expect("admit tampered");
+    let tampered_spec = GdbTargetSpec::from_elf(&tampered_prog, elf_path).expect("tampered spec");
+    let err_disk = ir_sdk::live::gdb::collect_gdb_recording(
+        &tampered_spec,
+        adapter,
+        "127.0.0.1:1",
+        None,
+        1000,
+        64,
+        ir_sdk::live::GdbClosePolicy::Detach,
+        false,
+        &[],
+    )
+    .expect_err("caller-mutated raw_bytes must fail against disk image before spawn");
+    assert!(err_disk.to_string().contains("SHA-1"), "{err_disk}");
+    assert!(!err_disk.to_string().contains("nonexistent"), "{err_disk}");
+}
+
 #[test]
 fn session_method_signatures_bind_targets_and_backends() {
     // Compile-time check that key backend/target-scoped constructors and methods exist.
@@ -333,11 +382,11 @@ fn cross_arm_seed_binding_tracks_apply_revert_and_restore() {
     verify_seed_binding(session.effective_image(), &base_seed).expect("base seed valid after revert");
     assert!(verify_seed_binding(session.effective_image(), &rev_seed).is_err());
 
-    // Restore revision: revision seed matches again, base seed rejected.
-    let restored = session.apply_revision(&rev).expect("re-apply revision");
-    assert!(matches!(restored, ir_sdk::live::MutationOutcome::Applied { .. }));
+    // Reapply revision: revision seed matches again, base seed rejected.
+    let reapplied = session.apply_revision(&rev).expect("reapply revision");
+    assert!(matches!(reapplied, ir_sdk::live::MutationOutcome::Applied { .. }));
     assert!(verify_seed_binding(session.effective_image(), &base_seed).is_err());
-    verify_seed_binding(session.effective_image(), &rev_seed).expect("rev seed valid after restore");
+    verify_seed_binding(session.effective_image(), &rev_seed).expect("rev seed valid after reapply");
 
     let closed = session.close();
     server.stop();

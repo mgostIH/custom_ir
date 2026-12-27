@@ -16,7 +16,7 @@ use std::{
 };
 
 use arch_common::{Isa, MachineTarget, StaticVa};
-use ir_image::{ImageBytes, ImageRevision, PatchSet, RevisionId, elf, n64, pe};
+use ir_image::{AdmissionPolicy, ImageBytes, ImageRevision, ImageSource, PatchEdit, PatchSet, PlacementRequest, RevisionId, admit, elf, n64, pe};
 use ir_protocol::{
     AddrSpan, Coord, ImageContract, ImageDigest, ObservableMachine, Placement, ProbeMode,
     ProbeSpec, Recording, ReturnGoal, RunUntil, StopReason, StopReport, Trigger, TruncationReason,
@@ -50,6 +50,7 @@ pub const MAX_GDB_TIMEOUT_MS: u64 = 60_000;
 pub const GDB_INTERRUPT_CUSHION_MS: u64 = 3_000;
 /// Maximum single patch edit length forwarded via `ir-gdb-adapter` argv overlays.
 pub const MAX_ARGV_PATCH_BYTES: usize = 16 * 1024;
+const MAX_GDB_IMAGE_BYTES: usize = 512 << 20;
 
 /// Behavior requested of `ir-gdb-adapter` when closing a GDB RSP connection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -818,57 +819,7 @@ impl GdbAttachConfig {
     }
 }
 
-/// Validate that `spec` is an unmodified base descriptor derived from
-/// `program` (matching target, format flags, SHA-1, transport `static_base`,
-/// executable/mapping/file/probe spans, PE relocation descriptors, ELF PIE
-/// metadata, and backing bytes).
-///
-/// For PE images, `spec.static_base` must stay at the preferred file base
-/// because `ir-gdb-adapter` derives relocation slides against raw file bytes;
-/// any rebased analysis load base lives solely on `program.image().load_base()`.
-pub(crate) fn validate_gdb_spec_for_program<T: Target>(
-    program: &Program<T>,
-    spec: &GdbTargetSpec,
-) -> Result<()> {
-    if !spec.revision_id.is_base()
-        || !spec.patch_overlays.is_empty()
-        || spec.effective_sha1 != spec.sha1
-        || spec.patch_static_base.is_some()
-    {
-        return Err(SdkError::invalid_argument(format!(
-            "expected an unmodified base GdbTargetSpec (got revision {})",
-            spec.revision_id.short()
-        )));
-    }
-    if spec.target != T::MACHINE {
-        return Err(SdkError::target(format!(
-            "GdbTargetSpec target {:?} does not match program target {:?}",
-            spec.target,
-            T::MACHINE
-        )));
-    }
-    let expected = match program.image().bytes() {
-        ImageBytes::Elf(_) => {
-            let base = Program::<Elf64>::from_elf_bytes(program.source_bytes().to_vec())?;
-            GdbTargetSpec::from_elf(&base, spec.image_path.clone())?
-        }
-        ImageBytes::Pe(_) => {
-            let base = Program::<Pe64>::from_pe_bytes(program.source_bytes().to_vec())?;
-            GdbTargetSpec::from_pe(&base, spec.image_path.clone())?
-        }
-        ImageBytes::Gba { .. } => {
-            let base = Program::<Gba>::from_gba_bytes(
-                program.source_bytes().to_vec(),
-                None,
-                ir_image::AdmissionPolicy::AllowRawCartridge,
-            )?;
-            GdbTargetSpec::from_gba(&base, spec.image_path.clone())?
-        }
-        ImageBytes::N64(_) => {
-            let base = Program::<N64>::from_n64_bytes(program.source_bytes().to_vec())?;
-            GdbTargetSpec::from_n64(&base, spec.image_path.clone())?
-        }
-    };
+fn compare_gdb_base_fields(spec: &GdbTargetSpec, expected: &GdbTargetSpec) -> Result<()> {
     if spec.target != expected.target
         || spec.isa_flag != expected.isa_flag
         || spec.abi_flag != expected.abi_flag
@@ -914,6 +865,360 @@ pub(crate) fn validate_gdb_spec_for_program<T: Target>(
         ));
     }
     Ok(())
+}
+
+fn derive_raw_elf32_spec(image_path: PathBuf, bytes: &[u8]) -> Result<GdbTargetSpec> {
+    if bytes.len() < 52 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 {
+        return Err(SdkError::invalid_argument(
+            "raw GDB descriptor requires a valid 32-bit ELF image",
+        ));
+    }
+    let big_endian = match bytes[5] {
+        2 => true,
+        1 => false,
+        other => {
+            return Err(SdkError::invalid_argument(format!(
+                "raw GDB ELF has invalid endianness encoding {other}"
+            )));
+        }
+    };
+    let read_u16 = |off: usize| -> Result<u16> {
+        let slice = bytes
+            .get(off..off + 2)
+            .ok_or_else(|| SdkError::invalid_argument("truncated raw ELF header"))?;
+        let arr = [slice[0], slice[1]];
+        Ok(if big_endian {
+            u16::from_be_bytes(arr)
+        } else {
+            u16::from_le_bytes(arr)
+        })
+    };
+    let read_u32 = |off: usize| -> Result<u32> {
+        let slice = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| SdkError::invalid_argument("truncated raw ELF header"))?;
+        let arr = [slice[0], slice[1], slice[2], slice[3]];
+        Ok(if big_endian {
+            u32::from_be_bytes(arr)
+        } else {
+            u32::from_le_bytes(arr)
+        })
+    };
+    let machine = read_u16(18)?;
+    let (target, isa_flag, abi_flag, is_mips) = match (machine, big_endian) {
+        (8, true) => (MachineTarget::MIPS_O32, "mips", "o32", true),
+        (40, false) => (MachineTarget::GBA, "gba", "aapcs", false),
+        _ => {
+            return Err(SdkError::invalid_argument(format!(
+                "unsupported raw GDB ELF machine={machine} big_endian={big_endian}"
+            )));
+        }
+    };
+    let phoff = usize::try_from(read_u32(28)?).map_err(|_| SdkError::invalid_argument("ELF e_phoff overflow"))?;
+    let phentsize = usize::from(read_u16(42)?);
+    let phnum = usize::from(read_u16(44)?);
+    if phnum > 0 && phentsize < 32 {
+        return Err(SdkError::invalid_argument("raw ELF e_phentsize smaller than Elf32_Phdr"));
+    }
+    let mut exec_spans = Vec::new();
+    let mut load_file_spans = Vec::new();
+    let mut map_spans = Vec::new();
+    for idx in 0..phnum {
+        let off = phoff
+            .checked_add(idx.checked_mul(phentsize).ok_or_else(|| SdkError::invalid_argument("ELF phdr offset overflow"))?)
+            .ok_or_else(|| SdkError::invalid_argument("ELF phdr offset overflow"))?;
+        if off.checked_add(32).is_none_or(|end| end > bytes.len()) {
+            return Err(SdkError::invalid_argument("truncated raw ELF program header table"));
+        }
+        let p_type = read_u32(off)?;
+        if p_type != 1 {
+            continue;
+        }
+        let file_off = u64::from(read_u32(off + 4)?);
+        let raw_va = read_u32(off + 8)?;
+        let file_sz = u64::from(read_u32(off + 16)?);
+        let seg_size = u64::from(read_u32(off + 20)?);
+        let p_flags = read_u32(off + 24)?;
+        let seg_va = if is_mips {
+            i64::from(raw_va as i32) as u64
+        } else {
+            u64::from(raw_va)
+        };
+        if seg_size > 0 {
+            map_spans.push(AddrSpan::new(seg_va, seg_size).map_err(|e| SdkError::invalid_argument(e.to_string()))?);
+        }
+        if file_sz > 0 {
+            let span = GdbExecSpan {
+                file_offset: file_off,
+                static_va: seg_va,
+                len: file_sz,
+            };
+            load_file_spans.push(span.clone());
+            if (p_flags & 1) != 0 {
+                exec_spans.push(span);
+            }
+        }
+    }
+    if exec_spans.is_empty() {
+        return Err(SdkError::invalid_argument(
+            "raw ELF has no executable file-backed segments for attestation",
+        ));
+    }
+    let static_base = map_spans
+        .iter()
+        .map(|s| s.start)
+        .min()
+        .unwrap_or(exec_spans[0].static_va);
+    let sha1 = ImageDigest(arch_common::image_sha1(bytes));
+    Ok(GdbTargetSpec {
+        image_path,
+        target,
+        isa_flag,
+        abi_flag,
+        format_flag: "raw",
+        static_base,
+        sha1,
+        effective_sha1: sha1,
+        revision_id: RevisionId::BASE,
+        patch_static_base: None,
+        patch_overlays: Vec::new(),
+        exec_spans,
+        load_file_spans,
+        map_spans,
+        probe_spans: Vec::new(),
+        reloc_dir64_specs: Vec::new(),
+        elf: None,
+        pe_exports: BTreeMap::new(),
+        symbol_names: Vec::new(),
+        raw_bytes: bytes.to_vec(),
+    })
+}
+
+fn validate_gdb_spec_bytes(
+    spec: &GdbTargetSpec,
+    bytes: &[u8],
+    allow_patched: bool,
+) -> Result<()> {
+    let is_patched = !spec.revision_id.is_base()
+        || !spec.patch_overlays.is_empty()
+        || spec.effective_sha1 != spec.sha1
+        || spec.patch_static_base.is_some();
+    if is_patched && !allow_patched {
+        return Err(SdkError::invalid_argument(format!(
+            "expected an unmodified base GdbTargetSpec (got revision {})",
+            spec.revision_id.short()
+        )));
+    }
+    let mut expected = match spec.format_flag {
+        "elf" => {
+            let base = Program::<Elf64>::from_elf_bytes(bytes.to_vec())?;
+            GdbTargetSpec::from_elf(&base, spec.image_path.clone())?
+        }
+        "pe" => {
+            let base = Program::<Pe64>::from_pe_bytes(bytes.to_vec())?;
+            GdbTargetSpec::from_pe(&base, spec.image_path.clone())?
+        }
+        "gba" => {
+            let base = Program::<Gba>::from_gba_bytes(
+                bytes.to_vec(),
+                None,
+                AdmissionPolicy::AllowRawCartridge,
+            )?;
+            GdbTargetSpec::from_gba(&base, spec.image_path.clone())?
+        }
+        "n64" => {
+            let base = Program::<N64>::from_n64_bytes(bytes.to_vec())?;
+            GdbTargetSpec::from_n64(&base, spec.image_path.clone())?
+        }
+        "raw" => derive_raw_elf32_spec(spec.image_path.clone(), bytes)?,
+        other => {
+            return Err(SdkError::invalid_argument(format!(
+                "unsupported GdbTargetSpec format_flag {other:?}"
+            )));
+        }
+    };
+    compare_gdb_base_fields(spec, &expected)?;
+    if is_patched {
+        let placement = match spec.format_flag {
+            "elf" | "pe" => PlacementRequest::at(spec.patch_static_base.unwrap_or(expected.static_base)),
+            "gba" | "n64" => PlacementRequest::default(),
+            _ => {
+                return Err(SdkError::invalid_argument(
+                    "patched raw ELF GdbTargetSpec is not supported",
+                ));
+            }
+        };
+        let source = match spec.format_flag {
+            "elf" => ImageSource::Elf(bytes),
+            "pe" => ImageSource::Pe(bytes),
+            "gba" => ImageSource::Gba { rom: bytes, symbols: None },
+            "n64" => ImageSource::N64(bytes.to_vec()),
+            _ => unreachable!("checked above"),
+        };
+        let admitted = admit(source, placement, AdmissionPolicy::AllowRawCartridge)
+            .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+        let edits = spec
+            .patch_overlays
+            .iter()
+            .map(|ov| {
+                PatchEdit::new(ov.static_va, ov.original.clone(), ov.replacement.clone(), None)
+                    .map_err(|e| SdkError::invalid_argument(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ps = PatchSet::from_edits(edits).map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+        let rev = admitted
+            .with_patch_set(ps)
+            .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+        expected.apply_revision(&rev)?;
+        if spec.effective_sha1 != expected.effective_sha1
+            || spec.revision_id != expected.revision_id
+            || spec.patch_static_base != expected.patch_static_base
+            || spec.patch_overlays != expected.patch_overlays
+        {
+            return Err(SdkError::invalid_argument(
+                "GdbTargetSpec patch overlays or effective digest do not match authoritative image",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_no_symlink_regular_file(path: &Path, limit: usize, flag: &str) -> Result<Vec<u8>> {
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )))]
+    {
+        let _ = limit;
+        Err(SdkError::analysis(format!(
+            "{flag} {}: unsupported platform for race-free no-symlink/non-blocking open",
+            path.display()
+        )))
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        const LINUX_O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(target_arch = "aarch64")]
+        const LINUX_O_NOFOLLOW: i32 = 0o100000;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000);
+        let mut file = match opts.open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(SdkError::invalid_argument(format!(
+                        "{flag} {}: refusing symlink",
+                        path.display()
+                    )));
+                }
+                return Err(SdkError::invalid_argument(format!(
+                    "{flag} {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| SdkError::invalid_argument(format!("{flag} {}: {e}", path.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(SdkError::invalid_argument(format!(
+                "{flag} {}: expected a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > limit as u64 {
+            return Err(SdkError::invalid_argument(format!(
+                "{flag} {}: file exceeds {limit}-byte limit",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        (&mut file).take(limit as u64).read_to_end(&mut bytes).map_err(|e| {
+            SdkError::invalid_argument(format!("{flag} {}: {e}", path.display()))
+        })?;
+        if bytes.len() == limit {
+            let mut extra = [0u8; 1];
+            match file.read(&mut extra) {
+                Ok(0) => {}
+                Ok(_) => {
+                    return Err(SdkError::invalid_argument(format!(
+                        "{flag} {}: file exceeds {limit}-byte limit",
+                        path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(SdkError::invalid_argument(format!(
+                        "{flag} {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+/// Validate that `spec` is an unmodified base descriptor derived from
+/// `program` (matching target, format flags, SHA-1, transport `static_base`,
+/// executable/mapping/file/probe spans, PE relocation descriptors, ELF PIE
+/// metadata, and backing bytes).
+///
+/// For PE images, `spec.static_base` must stay at the preferred file base
+/// because `ir-gdb-adapter` derives relocation slides against raw file bytes;
+/// any rebased analysis load base lives solely on `program.image().load_base()`.
+pub(crate) fn validate_gdb_spec_for_program<T: Target>(
+    program: &Program<T>,
+    spec: &GdbTargetSpec,
+) -> Result<()> {
+    if !spec.revision_id.is_base()
+        || !spec.patch_overlays.is_empty()
+        || spec.effective_sha1 != spec.sha1
+        || spec.patch_static_base.is_some()
+    {
+        return Err(SdkError::invalid_argument(format!(
+            "expected an unmodified base GdbTargetSpec (got revision {})",
+            spec.revision_id.short()
+        )));
+    }
+    if spec.target != T::MACHINE {
+        return Err(SdkError::target(format!(
+            "GdbTargetSpec target {:?} does not match program target {:?}",
+            spec.target,
+            T::MACHINE
+        )));
+    }
+    let expected = match program.image().bytes() {
+        ImageBytes::Elf(_) => {
+            let base = Program::<Elf64>::from_elf_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_elf(&base, spec.image_path.clone())?
+        }
+        ImageBytes::Pe(_) => {
+            let base = Program::<Pe64>::from_pe_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_pe(&base, spec.image_path.clone())?
+        }
+        ImageBytes::Gba { .. } => {
+            let base = Program::<Gba>::from_gba_bytes(
+                program.source_bytes().to_vec(),
+                None,
+                AdmissionPolicy::AllowRawCartridge,
+            )?;
+            GdbTargetSpec::from_gba(&base, spec.image_path.clone())?
+        }
+        ImageBytes::N64(_) => {
+            let base = Program::<N64>::from_n64_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_n64(&base, spec.image_path.clone())?
+        }
+    };
+    compare_gdb_base_fields(spec, &expected)
 }
 
 impl<T: Target> Session<T, Gdb> {
@@ -1165,6 +1470,9 @@ pub fn collect_gdb_recording(
     }
     #[cfg(unix)]
     {
+        validate_gdb_spec_bytes(spec, &spec.raw_bytes, true)?;
+        let disk_bytes = read_no_symlink_regular_file(&spec.image_path, MAX_GDB_IMAGE_BYTES, "GDB image")?;
+        validate_gdb_spec_bytes(spec, &disk_bytes, true)?;
         let expected = spec.expected_contract()?;
         let cmd = spec.command(
             adapter,
@@ -1245,6 +1553,9 @@ pub fn gdb_return_check(
     }
     #[cfg(unix)]
     {
+        validate_gdb_spec_bytes(spec, &spec.raw_bytes, true)?;
+        let disk_bytes = read_no_symlink_regular_file(&spec.image_path, MAX_GDB_IMAGE_BYTES, "GDB image")?;
+        validate_gdb_spec_bytes(spec, &disk_bytes, true)?;
         let expected = spec.expected_contract()?;
         let cmd = spec.command(
             adapter,

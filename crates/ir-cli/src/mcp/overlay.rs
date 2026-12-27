@@ -6,7 +6,7 @@ use ir_index::{WorkspaceSession, overlay::{
     AnchoredLocal, LocalAnchor, Overlay, OverlayProvenance, ReturnLaneHint, SiteNote, Stamped, StructDef, StructField,
     anchors::stamp_opt, parse_address, parse_pc, pc_key, site_key,
 }};
-use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, Revision};
+use ir_workbench::workspace::tx::{self, ConflictPolicy, EditOp, PlacementExpectation, Revision};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -68,6 +68,7 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
         let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
         let expected_base = context.overlay.startup_base;
+        let placement = PlacementExpectation::from_bound_base(expected_base);
         if expected_base.is_none() && current.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -80,12 +81,12 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
             Some(other) => return Err(invalid(format!("invalid policy {other:?}; expected fail, skip, merge, or replace"))),
         };
         if dry_run.unwrap_or(false) {
-            let preview = tx::preview(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
+            let preview = tx::preview_with_placement(&path, &expected_sha1, placement, Some(rev), policy, &ops)
                 .map_err(invalid)?;
             let text = serde_json::to_string_pretty(&preview).map_err(|e| invalid(e.to_string()))?;
             return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
         }
-        let (res, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
+        let (res, ov, hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(rev), policy, &ops)
             .map_err(invalid)?;
         let next_ov = ov.ok_or_else(|| invalid("batch committed but no overlay returned; check status before retrying"))?;
         context.overlay.value = Some(next_ov);
@@ -107,6 +108,7 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
         let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
         let expected_base = context.overlay.startup_base;
+        let placement = PlacementExpectation::from_bound_base(expected_base);
         if expected_base.is_none() && current.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -120,10 +122,10 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         };
         proposal.validate().map_err(invalid)?;
         let op = EditOp::UpsertAssumption { proposal };
-        let (res, ov, hyps) = tx::commit_returning_state(
+        let (res, ov, hyps) = tx::commit_returning_state_with_placement(
             &path,
             &expected_sha1,
-            expected_base,
+            placement,
             Some(Revision(current.revision)),
             ConflictPolicy::Replace,
             &[op],
@@ -162,12 +164,14 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         }
         let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
         let expected_base = context.overlay.startup_base;
+        let placement = PlacementExpectation::from_bound_base(expected_base);
         if expected_base.is_none() && current.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
-        let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
+        let (next, ov, hyps) = tx::undo_returning_state_with_placement(&path, Some(retained_rev), Some(&expected_sha1), placement)
             .map_err(invalid)?;
         let next_ov = ov.ok_or_else(|| invalid("undo completed but no overlay returned; check status before retrying"))?;
+        // Defense-in-depth; undo_returning_state_with_placement already enforced this before publication under lock.
         if expected_base.is_none() && next_ov.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -198,6 +202,7 @@ impl State {
         let overlay = self.value.as_ref().expect("writable overlay loaded at startup");
         let expected_sha1 = self.startup_sha1.clone().unwrap_or_else(|| overlay.image_sha1.clone());
         let expected_base = self.startup_base;
+        let placement = PlacementExpectation::from_bound_base(expected_base);
         if expected_base.is_none() && overlay.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -278,7 +283,7 @@ impl State {
             }
             Edit::Batch | Edit::Status | Edit::Undo | Edit::AssumptionAdd | Edit::AssumptionList => unreachable!("handled in write()"),
         };
-        let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
+        let (_, ov, hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
         self.value = Some(ov.ok_or_else(|| invalid("edit committed but no overlay returned; check status before retrying"))?);
         self.hypotheses = hyps;

@@ -246,3 +246,32 @@ fn annotate_updates_original_digest_spelling_and_refuses_ambiguous_keys() {
     assert_eq!(fs::read(&path).expect("rejected overlay"), saved);
     client.finish();
 }
+
+#[test]
+fn annotate_escapes_terminal_controls_comment_terminators_and_injected_names() {
+    let dir = TempDir::new();
+    let elf = dir.join("escape.elf");
+    let archive = dir.join("escape.index");
+    let sidecar = dir.join("overlay.json");
+    let (elf, archive, sidecar) = (path_text(&elf), path_text(&archive), path_text(&sidecar));
+    fs::write(elf, eval_elf::image()).expect("write fixture");
+    eval_elf::build_index(elf, archive);
+    let mut client = Client::start(&["--elf", elf, "--index", archive, "--overlay", sidecar, "--writable-overlay"]);
+    client.tool("annotate", json!({
+        "action": "rename", "kind": "function", "target": "decrypt", "name": "decoded_name"
+    }), false);
+    client.tool("annotate", json!({
+        "action": "note", "function": "decoded_name", "pc": "0x4010c0",
+        "decoded_string": "café\u{1b}[2J\u{7}\u{85}*/"
+    }), false);
+    let safe = client.tool("inspect", json!({"target": "decoded_name"}), false);
+    assert!(!output(&safe).contains(['\u{1b}', '\u{7}', '\u{85}']), "{safe}");
+    assert!(output(&safe).contains(r"café\u{1b}[2J\u{7}\u{85}* /"), "{safe}");
+    client.tool("annotate", json!({
+        "action": "rename", "kind": "function", "target": "read_frame",
+        "name": "f() { injected(); } */"
+    }), false);
+    let quoted = client.tool("inspect", json!({"target": "read_frame"}), false);
+    assert!(output(&quoted).contains("fn \"f() { injected(); } * /\"("), "{quoted}");
+    client.finish();
+}

@@ -71,7 +71,8 @@ Writes are off by default; live runtime execution is not served over MCP.
                      overlay.json. Requires an image or index.
   --writable-overlay Enable annotate (atomic overlay edits and assumptions).
   --writable-patches Enable named patch files under patches/ in --project DIR
-                     or beside --overlay FILE. The image is not edited.
+                     or beside --overlay FILE. Also enabled by --project with
+                     --writable-overlay. The image is not edited.
 
 Requests: send one JSON-RPC object per line (no Content-Length frames).
 Limit: 1 MiB per line, plus up to 2 MiB of hex digits for eval.memory.
