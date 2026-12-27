@@ -35,6 +35,39 @@ use std::{
 
 pub(super) type GuardEdges<'a> = (Guard<'a>, &'a Edge, &'a Edge, Option<usize>);
 
+/// A pending SCC label is occupied for region matching but still lies in
+/// the output stream. Reserving it must never make two other blocks adjacent.
+struct Placement {
+    occupied: Vec<bool>,
+    pending: Vec<bool>,
+    fallthrough: Option<usize>,
+}
+
+impl Placement {
+    fn new(mut occupied: Vec<bool>, regions: Option<&ir_analysis::region::RegionTree>) -> Self {
+        let mut pending = vec![false; occupied.len()];
+        if let Some(tree) = regions {
+            for scc in tree.loops.values().filter(|scc| scc.irreducible) {
+                for &block in &scc.body {
+                    let i = index(block);
+                    if !occupied[i] {
+                        pending[i] = true;
+                        occupied[i] = true;
+                    }
+                }
+            }
+        }
+        Self { occupied, pending, fallthrough: None }
+    }
+
+    /// The range ends at the prospective successor. A speculative branch
+    /// can claim intervening blocks, but not a reserved label.
+    fn can_follow(&self, mut before: std::ops::Range<usize>, planned: impl Fn(usize) -> bool) -> bool {
+        before.start <= before.end && !self.occupied[before.end]
+            && before.all(|i| !self.pending[i] && (self.occupied[i] || planned(i)))
+    }
+}
+
 pub(super) struct FieldLabel<'a> {
     pub(super) name: Cow<'a, str>,
     pub(super) ty: Option<&'a str>,
@@ -574,44 +607,31 @@ impl<'a> PseudoPlan<'a> {
         Ok(listing)
     }
 
-    fn structure(&self, structure: &Cfg, mut emitted: Vec<bool>) -> Layout<'a> {
+    fn structure(&self, structure: &Cfg, hidden: Vec<bool>) -> Layout<'a> {
         let body = self.body;
         let opts = self.opts;
         let cfg = &self.cfg;
         let mut steps = Vec::with_capacity(body.blocks.len() * 2);
         let out = &mut steps;
-        let mut fallthrough = None;
-        // Reserve every multi-entry SCC before trying to consume diamonds,
-        // chains or switches. External transfers must keep their actual
-        // destination labels; no entry may acquire a second copy of an effect.
-        let mut labels = vec![false; body.blocks.len()];
-        if let Some(tree) = &self.regions {
-            for scc in tree.loops.values().filter(|scc| scc.irreducible) {
-                for &block in &scc.body {
-                    let i = index(block);
-                    if !emitted[i] { labels[i] = true; emitted[i] = true; }
-                }
-            }
-        }
+        let mut placement = Placement::new(hidden, self.regions.as_ref());
         for n in 0..body.blocks.len() {
-            if labels[n] {
-                labels[n] = false;
+            if std::mem::take(&mut placement.pending[n]) {
                 out.push(Step::Block(n, 1));
                 out.push(Step::Term(n, 2));
                 continue;
             }
-            if emitted[n] {
+            if placement.occupied[n] {
                 continue;
             }
-            if !opts.strict && self.loop_at(out, structure, n, None, &mut emitted, &labels, &mut fallthrough) {
+            if !opts.strict && self.loop_at(out, structure, n, None, &mut placement) {
                 continue;
             }
-            if fallthrough == Some(n) {
+            if placement.fallthrough.take() == Some(n) {
                 out.push(Step::Instructions(n, 2));
-                fallthrough = None;
             } else {
                 out.push(Step::Block(n, 1));
             }
+            let emitted = &mut placement.occupied;
             emitted[n] = true;
             let mut n = n;
             if !opts.verbose {
@@ -641,14 +661,14 @@ impl<'a> PseudoPlan<'a> {
             // directly, without a jump to the next printed label.
             if !opts.strict && !opts.verbose && let Term::Jump(edge) = &body.blocks[n].term {
                 let header = index(edge.block);
-                if header > n && emitted[..header].iter().enumerate().all(|(p, &done)| done && !labels[p])
+                if header > n && placement.can_follow(0..header, |_| false)
                     && let Some(lp) = &structure.loops[header]
                     && structure.pred[header].iter().filter(|p| lp.latches.binary_search(p).is_err()).copied().eq([n])
-                    && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &labels, &mut fallthrough)
+                    && self.loop_at(out, structure, header, Some((n, edge)), &mut placement)
                 { continue; }
             }
             if !opts.strict
-                && (self.switch(out, n, &mut emitted) || self.if_at(out, n, &mut emitted, &labels, &mut fallthrough))
+                && (self.switch(out, n, &mut placement.occupied) || self.if_at(out, n, &mut placement))
             {
                 continue;
             }

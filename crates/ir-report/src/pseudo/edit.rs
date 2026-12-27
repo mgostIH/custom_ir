@@ -73,6 +73,7 @@ impl DecompFunc {
         };
         if *name != new_name {
             *name = new_name;
+            self.presentation.name_edited = true;
             self.revision += 1;
         }
         Ok(())
@@ -85,6 +86,7 @@ impl DecompFunc {
         };
         if *comment != text {
             *comment = text;
+            self.presentation.comment_edited = true;
             self.revision += 1;
         }
     }
@@ -137,7 +139,7 @@ impl DecompFunc {
         }
         text.push_str("fn ");
         text.push_str(self.name());
-        if self.presentation.is_empty() {
+        if self.presentation.body_is_empty() {
             text.push_str(&self.after_name);
         } else {
             let blocks = self.visible_blocks();

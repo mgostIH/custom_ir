@@ -56,6 +56,10 @@ pub struct Refresh {
 
 #[derive(Debug, Default)]
 pub(super) struct Presentation {
+    // Root edits live on the function node. Track their ownership separately:
+    // an unrelated live edit must not pin a stale header over a fresh overlay.
+    pub name_edited: bool,
+    pub comment_edited: bool,
     pub names: BTreeMap<ExprId, String>,
     pub hints: BTreeMap<ExprId, DisplayHint>,
     pub comments: BTreeMap<NodeId, String>,
@@ -64,7 +68,7 @@ pub(super) struct Presentation {
     pub inverted: BTreeSet<NodeId>,
 }
 impl Presentation {
-    pub fn is_empty(&self) -> bool {
+    pub fn body_is_empty(&self) -> bool {
         self.names.is_empty()
             && self.hints.is_empty()
             && self.comments.is_empty()
@@ -152,8 +156,12 @@ impl DecompFunc {
                 else {
                     unreachable!()
                 };
-                *new_name = std::mem::take(name);
-                *new_comment = comment.take();
+                if self.presentation.name_edited {
+                    *new_name = std::mem::take(name);
+                }
+                if self.presentation.comment_edited {
+                    *new_comment = comment.take();
+                }
                 next.presentation = std::mem::take(&mut self.presentation);
                 next.proof = self.proof.take();
                 next.revision = self.revision + 1;

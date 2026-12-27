@@ -16,6 +16,7 @@ use super::*;
 use crate::dossier::{Image, Supplements};
 
 mod wave2;
+mod wave3;
 thread_local! {
     static ANALYSIS_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -48,6 +49,15 @@ pub(super) fn fixture_in_frame(
     text: &str,
     opts: PseudoOptions<'_>,
     frame: FrameContract,
+) -> Result<DecompFunc, Box<dyn std::error::Error>> {
+    fixture_with_overlay(text, opts, frame, None)
+}
+
+fn fixture_with_overlay(
+    text: &str,
+    opts: PseudoOptions<'_>,
+    frame: FrameContract,
+    overlay: Option<&dyn PresentationOverlay>,
 ) -> Result<DecompFunc, Box<dyn std::error::Error>> {
     let body = parse(text)?;
     let mut source = Provenance::new();
@@ -99,7 +109,7 @@ pub(super) fn fixture_in_frame(
         &mut Vec::new(),
         &input,
         &opts,
-        None,
+        overlay,
         Some(ENTRY),
         |out, plan| {
             let preamble = String::from_utf8(std::mem::take(out)).map_err(io::Error::other)?;
@@ -118,7 +128,7 @@ pub(super) fn fixture_in_frame(
         },
     )?;
     let function = result.ok_or("unselected test fixture")?;
-    let legacy = render_pseudo_to_string(&input, &opts, None)?;
+    let legacy = render_pseudo_to_string(&input, &opts, overlay)?;
     assert_eq!(function.render().as_bytes(), legacy.as_bytes());
     Ok(function)
 }
