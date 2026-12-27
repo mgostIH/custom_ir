@@ -79,6 +79,11 @@ impl<'a> ReceiptSession<'a> {
     }
 
     /// Borrow the underlying `ir_workbench::claim::receipts::Session`.
+    pub fn as_session(&self) -> &claim::receipts::Session<'a> {
+        &self.inner
+    }
+
+    /// Borrow the underlying `ir_workbench::claim::receipts::Session`.
     pub fn inner(&self) -> &claim::receipts::Session<'a> {
         &self.inner
     }
@@ -96,6 +101,14 @@ impl<'a> ReceiptSession<'a> {
         host: RamHost<'_>,
     ) -> std::result::Result<Originals, Refusal> {
         self.inner.ram(image, entry, host)
+    }
+}
+
+impl<'a> std::ops::Deref for ReceiptSession<'a> {
+    type Target = claim::receipts::Session<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
     }
 }
 

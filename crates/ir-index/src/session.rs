@@ -161,6 +161,18 @@ impl WorkspaceSession {
         self.full_index()?.resolve_xref_address(value, overlay, project, hardware)
     }
 
+    /// Collect typed cross-reference rows for `value` without rendering formatted text or JSON.
+    pub fn xref_rows(
+        &mut self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&Project>,
+        hardware: Option<HardwareNames<'_>>,
+        witnesses: WitnessOptions,
+    ) -> Result<Vec<crate::XrefRow>, String> {
+        self.full_index()?.xref_rows(value, overlay, project, hardware, witnesses)
+    }
+
     /// Run one query with the same arguments and text output as [`Index::query`].
     pub fn query(&mut self, option: &str, arg: Option<&str>, out: impl Write) -> Result<(), String> {
         self.query_with_options(option, arg, out, None, None, QueryOptions::default())

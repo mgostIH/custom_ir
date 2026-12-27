@@ -217,31 +217,29 @@ pub enum PatchImpact<'i> {
 
 impl<'i> PatchImpact<'i> {
     /// Wrap an [`ir_index::PatchImpact`] honestly according to its recorded widenings.
-    pub(crate) fn from_index(report: ir_index::PatchImpact<'i>) -> Self {
+    ///
+    /// Returns an error instead of manufacturing a fallback reason if the
+    /// underlying report violates `is_exact_under_index() == widening().is_empty()`.
+    pub(crate) fn from_index(report: ir_index::PatchImpact<'i>) -> Result<Self> {
         let exact = report.is_exact_under_index();
         let reasons: Vec<OwnedImpactWidening> = report
             .widening()
             .into_iter()
             .map(OwnedImpactWidening::from)
             .collect();
-        debug_assert_eq!(reasons.is_empty(), exact);
-        if exact && reasons.is_empty() {
-            Self::ExactUnderIndex(ExactPatchImpact(report))
+        if exact != reasons.is_empty() {
+            return Err(SdkError::analysis(format!(
+                "patch impact invariant violation: is_exact_under_index={exact} with {} widening reason(s)",
+                reasons.len()
+            )));
+        }
+        if exact {
+            Ok(Self::ExactUnderIndex(ExactPatchImpact(report)))
         } else {
-            let guaranteed = if reasons.is_empty() {
-                vec![OwnedImpactWidening {
-                    reason: "conservative_widening_reported",
-                    all_components: true,
-                    functions: Vec::new(),
-                    edit_addrs: Vec::new(),
-                }]
-            } else {
-                reasons
-            };
-            Self::Widened(WidenedPatchImpact {
+            Ok(Self::Widened(WidenedPatchImpact {
                 report,
-                reasons: WideningReasons(guaranteed),
-            })
+                reasons: WideningReasons(reasons),
+            }))
         }
     }
 
@@ -468,7 +466,7 @@ pub fn analyze_patch_impact_images<'i>(
     let raw = index
         .patch_impact_with_probe(&edits, base.executable().scopes(), &initial_only, probe)
         .map_err(SdkError::analysis)?;
-    Ok(PatchImpact::from_index(raw))
+    PatchImpact::from_index(raw)
 }
 
 fn probe_start(image: &AdmittedImage, at: Address) -> bool {

@@ -125,6 +125,7 @@ pub use comparison::{
     RelationalProofKind, RelationalVerdict, ReplayedDifference, SubjectScope,
     build_pinned_comparison, callee_saved_gprs, compare, compare_axioms, compare_pinned_sealed,
     compare_properties, compare_sealed, compare_spec_sealed, compare_spec_sealed_with_diagnostics,
+    expected_pinned_contract,
 };
 pub use isa::{
     IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,

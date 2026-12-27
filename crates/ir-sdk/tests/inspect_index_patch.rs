@@ -58,8 +58,24 @@ fn example_01_inspect_index_and_annotate() {
 fn example_02_pe_noclip_patch_impact_honesty() {
     let summary = ex02::run_synthetic_scenario().expect("example 02 scenario");
     assert!(summary.empty_rejected, "empty patch set must be rejected");
-    assert!(summary.exact_is_exact, "isolated edit should be ExactUnderIndex");
+    assert_eq!(
+        summary.ret_patch_widened_reason, "unknown_read",
+        "ret-bearing noclip patch must widen honestly via unknown_read"
+    );
+    assert!(
+        summary.tail_jump_added_calls >= 1,
+        "tail-jump to sibling_helper must record added call"
+    );
     assert_eq!(summary.root_cross_widened_reason, "locally_admitted_root");
+    assert_eq!(summary.linked_export_name, "fixture.dll");
+    assert!(
+        summary.linked_export_sha1_matches_dll,
+        "linked library SHA-1 must match real fixture.dll digest"
+    );
+    assert_eq!(
+        summary.linked_export_bound_imports, 1,
+        "host.exe must bind its imported noclip_check symbol"
+    );
     assert_eq!(summary.linked_export_widened_reason, "unbounded_discovery_projection");
 }
 
@@ -133,8 +149,8 @@ fn patch_impact_rejects_mismatched_effective_image_and_foreign_index() {
     let addr = 0x1_8000_1000_u64;
     let edit = PatchEdit::new(
         addr,
-        vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xeb, 0xfe],
-        vec![0x31, 0xc0, 0x90, 0x90, 0x90, 0xeb, 0xfe],
+        ex02::NOCLIP_ORIG.to_vec(),
+        ex02::NOCLIP_PATCH_RET0.to_vec(),
         Some("noclip".to_owned()),
     )
     .expect("edit");
@@ -296,4 +312,45 @@ fn lifted_function_exposes_readonly_getters() {
     assert_eq!(lifted.name(), "host_fill");
     assert_eq!(lifted.entry(), func.address());
     assert_eq!(lifted.digest(), elf.digest());
+}
+
+#[test]
+fn query_xrefs_returns_typed_rows_and_max_functions_caps_index() {
+    let dir = temp_dir("xref-and-cap");
+    let idx_path = dir.join("host.index");
+    let elf = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+    let capped = build_index(
+        &elf,
+        &IndexBuildOptions {
+            max_functions: Some(1),
+            ..IndexBuildOptions::default()
+        },
+    )
+    .expect("capped index");
+    let admitted_ok = capped.functions.iter().filter(|r| r.failure().is_none()).count();
+    let limit_failed = capped
+        .functions
+        .iter()
+        .filter(|r| r.failure() == Some("whole-image function limit"))
+        .count();
+    assert_eq!(admitted_ok, 1, "max_functions=1 must admit exactly 1 function");
+    assert_eq!(
+        limit_failed,
+        capped.functions.len() - 1,
+        "remaining entries must record whole-image function limit failure"
+    );
+
+    let full = build_index(&elf, &IndexBuildOptions::default()).expect("full index");
+    assert!(full.functions.len() >= 2, "expected multiple functions in host.elf");
+    let mut bytes = Vec::new();
+    full.write(&mut bytes).expect("serialize full index");
+    std::fs::write(&idx_path, bytes).expect("write index");
+
+    let mut session = ir_sdk::index::open_index(&idx_path).expect("open index");
+    let rows = ir_sdk::index::query_xrefs(&mut session, "host_fill", None).expect("typed xrefs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        rows.iter().any(|r| r.exact && r.display_line().contains(&r.function_name)),
+        "expected typed exact xref row with display_line() for host_fill, got {rows:?}"
+    );
 }

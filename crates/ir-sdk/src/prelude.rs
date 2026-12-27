@@ -6,11 +6,14 @@ pub use crate::{
         IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
         NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits, WitnessClaim,
     },
-    compare::{CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs},
+    compare::{
+        CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs, compare_ir,
+        expected_pinned_contract,
+    },
     error::{Result, SdkError},
     index::{
         CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
-        VerifiedBootRanges,
+        VerifiedBootRanges, XrefKind, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
     },
     inspect::{
         ByteSlice, CfgSummary, DisasmListing, DisasmRequest, EncodingChoice, IrListing,

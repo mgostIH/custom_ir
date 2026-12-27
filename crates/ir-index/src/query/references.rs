@@ -7,12 +7,15 @@ use super::{FnName, Index, Names, NameTier, hex_address};
 use crate::{CallArgValue, CallSiteArg, DataRef, EdgeKind, PublishedSummary};
 use crate::display::Offset;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind { Read, Write, Operand, CallArgument, CallArgumentValue, ImportTarget, CallTarget, StaticCallCandidate, HumanCallHint, ObservedCall, IndirectCallTarget }
+pub enum XrefKind { Read, Write, Operand, CallArgument, CallArgumentValue, ImportTarget, CallTarget, StaticCallCandidate, HumanCallHint, ObservedCall, IndirectCallTarget }
 
-impl Kind {
-    fn text(self) -> &'static str {
+use XrefKind as Kind;
+
+impl XrefKind {
+    /// Human-readable label for this cross-reference category.
+    pub fn text(self) -> &'static str {
         match self {
             Self::Read => "read", Self::Write => "write", Self::Operand => "address operand",
             Self::CallArgument => "call argument (address evidence)",
@@ -27,13 +30,91 @@ impl Kind {
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum StrideGeometry {
+pub enum XrefStrideGeometry {
     #[default]
     None,
     Singleton,
     Bounded,
     BoundedWrapping,
     Unbounded,
+}
+
+use XrefStrideGeometry as StrideGeometry;
+
+/// Typed cross-reference entry returned by [`Index::xref_rows`] and
+/// [`WorkspaceSession::xref_rows`](crate::WorkspaceSession::xref_rows).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct XrefRow {
+    pub function: Pc,
+    pub function_name: String,
+    pub addr: u64,
+    pub source: Option<Pc>,
+    pub kind: XrefKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stride: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "is_no_stride")]
+    pub geometry: XrefStrideGeometry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_kind: Option<EdgeKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<crate::CodePtrConditions>,
+    #[serde(skip_serializing_if = "crate::is_zero")]
+    pub places: u8,
+    #[serde(skip_serializing_if = "crate::is_false")]
+    pub guarded: bool,
+    pub exact: bool,
+    pub possible_strided: bool,
+}
+
+impl XrefRow {
+    fn from_pair(function: &PublishedSummary, reference: Reference) -> Self {
+        Self {
+            function: function.entry,
+            function_name: function.name.clone(),
+            addr: reference.addr,
+            source: reference.source,
+            kind: reference.kind,
+            stride: reference.stride,
+            bounds: reference.bounds,
+            geometry: reference.geometry,
+            block: reference.block,
+            confidence: reference.confidence,
+            edge_kind: reference.edge_kind,
+            conditions: reference.conditions,
+            places: reference.places,
+            guarded: reference.guarded,
+            exact: reference.exact(),
+            possible_strided: reference.possible_strided(),
+        }
+    }
+
+    fn as_reference(&self) -> Reference {
+        Reference {
+            addr: self.addr,
+            source: self.source,
+            kind: self.kind,
+            stride: self.stride,
+            bounds: self.bounds,
+            geometry: self.geometry,
+            block: self.block,
+            confidence: self.confidence,
+            edge_kind: self.edge_kind,
+            conditions: self.conditions,
+            places: self.places,
+            guarded: self.guarded,
+        }
+    }
+
+    /// Format this cross-reference row as a single human-readable line.
+    pub fn display_line(&self) -> String {
+        format!("{} {} {}", self.function_name, self.function, self.as_reference())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -356,6 +437,16 @@ fn material_width(point: &ReferencePoint) -> u64 {
     u64::from(point.width.unwrap_or(8)).div_ceil(8).max(1)
 }
 
+struct CollectedXrefs<'a> {
+    addr: u64,
+    target: Option<Pc>,
+    rows: Vec<(&'a PublishedSummary, Reference)>,
+    omitted: usize,
+    omitted_non_exact: usize,
+    truncated_functions: usize,
+    call_args_truncated_functions: usize,
+}
+
 impl Index {
     pub fn literal_join_index(&self) -> LiteralJoinIndex {
         self.join_references(false, |_, _, _| "read")
@@ -557,16 +648,42 @@ impl Index {
         self.resolve_xref_target(value, overlay, project, hardware).map(|(addr, _)| addr)
     }
 
-    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions,
-        image: Option<&crate::display::ImageReader<'_>>, out: &mut impl Write) -> io::Result<()> {
+    /// Collect structured cross-reference rows for `value` using the same
+    /// filtering, witness caps, and ranking as [`Self::xrefs`].
+    pub fn xref_rows(
+        &self,
+        value: &str,
+        overlay: Option<&crate::overlay::Overlay>,
+        project: Option<&ir_analysis::project::Project>,
+        hardware: Option<super::HardwareNames<'_>>,
+        witnesses: super::WitnessOptions,
+    ) -> Result<Vec<XrefRow>, String> {
+        let mut names = self.query_names(project, hardware);
+        names.sidecar = overlay;
+        let collected = self.collect_xref_rows(&names, value, witnesses)?;
+        let mut rows = collected.rows;
+        rows.sort_unstable_by_key(|(f, reference)| (reference.rank(), f.entry, *reference));
+        Ok(rows.into_iter().map(|(f, reference)| XrefRow::from_pair(f, reference)).collect())
+    }
+
+    fn collect_xref_rows<'n>(
+        &self,
+        names: &'n Names<'_>,
+        value: &str,
+        witnesses: super::WitnessOptions,
+    ) -> Result<CollectedXrefs<'n>, String> {
         let functions = names.callee_view();
-        let (addr, target, is_named_or_target) = self.resolve_xref_address_with_names(names, value).map_err(io::Error::other)?;
+        let (addr, target, is_named_or_target) = self.resolve_xref_address_with_names(names, value)?;
         let point = u128::from(addr);
         let imports = self.import_addresses(&(point..point + 1));
         let known_address = is_named_or_target || self.known_reference_address(names, addr);
         let truncated_functions = functions.values().filter(|f| f.local().data_refs_truncated).count();
         let call_args_truncated_functions = functions.values().filter(|f| f.local().call_args_truncated).count();
-        let rows = functions.values().flat_map(|f| {
+        let mut remaining = witnesses.cap(5);
+        let mut omitted = 0usize;
+        let mut omitted_non_exact = 0usize;
+        let mut rows = Vec::new();
+        for f in functions.values() {
             let arguments = known_address.then(|| arguments(f, addr)).into_iter().flatten();
             let targets = f.joined().calls.iter().filter_map(|edge| {
                 if edge.target.1 != addr || target.is_some_and(|pc| pc != edge.target) { return None; }
@@ -577,23 +694,44 @@ impl Index {
             }).map(|site| Reference::unsourced_call(site, addr));
             let exact = operands(f).filter(|r| r.addr == addr).chain(arguments).chain(targets).chain(unsourced);
             let refs: BTreeSet<_> = accesses(f, Some(addr)).chain(exact).collect();
-            refs.into_iter().map(move |reference| (f, reference))
-        });
-        // Both renderers enumerate functions by PC and references by key.
-        // Limit before attaching presentation metadata or sorting by rank.
-        let mut remaining = witnesses.cap(5);
-        let mut omitted = 0usize;
-        let mut omitted_non_exact = 0usize;
-        let rows = rows.filter(|(_, reference)| {
-            if witnesses.exact_only && !reference.exact() {
-                omitted_non_exact += 1;
-                return false;
+            for reference in refs {
+                if witnesses.exact_only && !reference.exact() {
+                    omitted_non_exact += 1;
+                    continue;
+                }
+                if reference.possible_strided() {
+                    if remaining == 0 {
+                        omitted += 1;
+                        continue;
+                    }
+                    remaining -= 1;
+                }
+                rows.push((f, reference));
             }
-            if !reference.possible_strided() { return true; }
-            if remaining == 0 { omitted += 1; return false; }
-            remaining -= 1;
-            true
-        });
+        }
+        Ok(CollectedXrefs {
+            addr,
+            target,
+            rows,
+            omitted,
+            omitted_non_exact,
+            truncated_functions,
+            call_args_truncated_functions,
+        })
+    }
+
+    pub(super) fn xrefs(&self, names: &Names<'_>, value: &str, json: bool, witnesses: super::WitnessOptions,
+        image: Option<&crate::display::ImageReader<'_>>, out: &mut impl Write) -> io::Result<()> {
+        let functions = names.callee_view();
+        let CollectedXrefs {
+            addr,
+            target,
+            rows,
+            omitted,
+            omitted_non_exact,
+            truncated_functions,
+            call_args_truncated_functions,
+        } = self.collect_xref_rows(names, value, witnesses).map_err(io::Error::other)?;
         let target_preview = image.and_then(|img| img(addr, 64));
         let slot_nav = super::tables::function_slot_nav(self, names, target, addr, witnesses.cap(5), !witnesses.exact_only);
         #[derive(Serialize)]
@@ -606,7 +744,7 @@ impl Index {
             #[serde(skip_serializing_if = "Option::is_none")] overlay_site: Option<&'a crate::overlay::SiteNote>,
         }
         if json {
-            let mut references: Vec<_> = rows.map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference,
+            let mut references: Vec<_> = rows.into_iter().map(|(f, reference)| Row { function: f.entry, function_name: &f.name, reference,
                 exact: reference.exact(), possible_strided: reference.possible_strided(),
                 overlay_function: names.sidecar.and_then(|o| o.function(f.entry)), overlay_site: names.site_note(f.entry, reference.source),
             }).collect();

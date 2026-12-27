@@ -7,10 +7,11 @@
 //! overlays loaded through this module remain display-only metadata.
 
 use std::{
-    collections::BTreeMap,
-    path::Path,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
 };
 
+use arch_common::registers::x86::LONG;
 use ir_analysis::{
     Pc,
     discover::{self, Limits},
@@ -18,14 +19,17 @@ use ir_analysis::{
     project::{MemoryKind, Project},
 };
 use ir_core::provenance::Address;
-use ir_image::{AdmittedImage, ImageBytes, LoadedExecutable};
+use ir_image::{AdmittedImage, ImageBytes, LoadedExecutable, pe};
 use ir_index::{
-    AnalysisAssumptions, BootMemory, GlobalRegion, Header, ImageAdmission, ImagePlacement, Index,
-    MxcsrAssumption, SemanticContract, WorkspaceSession,
+    AnalysisAssumptions, BootMemory, Export, ExportTable, GlobalRegion, Header, ImageAdmission,
+    ImagePlacement, Index, MxcsrAssumption, ObjectName, ObjectProvenance, SemanticContract,
+    WorkspaceSession,
+    link::{self, ImportRef},
     overlay::Overlay,
     scorecard::Scorecard,
     whole::{self, BuildOptions},
 };
+pub use ir_index::{XrefKind, XrefRow, XrefStrideGeometry};
 use ir_workbench::{
     claim::{audit_boot_ranges, index_placement},
     workspace::{Identity, presentation_overlay},
@@ -52,6 +56,8 @@ pub struct IndexBuildOptions {
     pub roots: Vec<Address>,
     /// Optional worker thread count (`0` or `1` runs deterministically on one thread).
     pub jobs: usize,
+    /// Compute and attach export summaries for linking downstream consumers via [`build_linked_index`].
+    pub index_exports: bool,
     /// Optional opt-in immutable boot ranges for N64 ROMs (empty leaves boot RAM mutable).
     pub n64_immutable_rodata: Vec<(u64, u64)>,
 }
@@ -65,6 +71,7 @@ impl Default for IndexBuildOptions {
             max_functions: None,
             roots: Vec::new(),
             jobs: 1,
+            index_exports: false,
             n64_immutable_rodata: Vec::new(),
         }
     }
@@ -167,15 +174,52 @@ pub fn load_presentation_overlay(
     presentation_overlay(identity, explicit, project, allow_sha1_mismatch).map_err(SdkError::workspace)
 }
 
+/// Compute `(unrestricted_catalog, all_image_roots)` matching
+/// `ir-cli`'s `all_image_roots_allowed`: an explicit root list or `max_functions`
+/// cap prevents certifying exhaustive image-root coverage.
+pub(crate) fn root_coverage(
+    isa: arch_common::Isa,
+    entry_coverage: bool,
+    has_explicit_roots: bool,
+    max_functions: Option<usize>,
+) -> (bool, Option<bool>) {
+    match isa {
+        arch_common::Isa::Gba => (false, None),
+        arch_common::Isa::MipsO32 => (false, Some(false)),
+        arch_common::Isa::X86_64 => {
+            let unrestricted = !has_explicit_roots && max_functions.is_none();
+            (unrestricted, Some(entry_coverage && unrestricted))
+        }
+    }
+}
+
 /// Build an ordinary whole-program [`Index`] directly from a [`Program<T>`].
 ///
 /// Uses the image's own loader metadata, scoped decoders, and read-only views
 /// without invoking the CLI. On N64 images, boot RAM remains mutable unless
 /// `opts.n64_immutable_rodata` explicitly opts in disjoint payload subranges.
 pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) -> Result<Index> {
+    build_linked_index(program, &[], opts)
+}
+
+/// Build an ordinary whole-program [`Index`] from a [`Program<T>`], optionally
+/// binding imports to linked library `.index` archives via [`ir_index::link::link`].
+///
+/// Each entry in `links` is `(library_name, index_archive_path)`. Library
+/// archives must have been built with export summaries (`index_exports: true`).
+pub fn build_linked_index<T: Target>(
+    program: &Program<T>,
+    links: &[(String, PathBuf)],
+    opts: &IndexBuildOptions,
+) -> Result<Index> {
     let image = program.image();
     let abi = image.abi();
     let (isa, abi_name) = image.target().identity();
+    if !links.is_empty() && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
+        return Err(SdkError::invalid_argument(
+            "build_linked_index requires an ELF64 or PE32+ image when linking libraries",
+        ));
+    }
     let mxcsr = if opts.assume_default_mxcsr {
         MxcsrAssumption::DefaultControlsAtOpSites
     } else {
@@ -183,14 +227,18 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
     };
 
     let mut roots = BTreeMap::<Address, String>::new();
-    let unrestricted_catalog;
-    let all_image_roots;
+    let has_explicit_roots = !opts.roots.is_empty();
+    let (unrestricted_catalog, all_image_roots);
     let data_ranges: Vec<(u64, u64)>;
     let memory_regions: Vec<GlobalRegion>;
     let mut boot_rodata = Vec::new();
     let mut boot_spans: Vec<(u64, &[u8])> = Vec::new();
     let mut placement = index_placement(image.mapping().placement());
     let mut boot_memory = None;
+    let mut objects = Vec::new();
+    let mut exports = Vec::new();
+    let mut import_refs = Vec::new();
+    let mut extent = (0_u64, 0_u64);
 
     match image.bytes() {
         ImageBytes::Elf(elf) => {
@@ -207,7 +255,7 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 }
                 for &pc in elf.exports.values().flatten() {
                     let at = Address {
-                        context: arch_common::registers::x86::LONG,
+                        context: LONG,
                         pc,
                     };
                     if elf.code_end(at.pc).is_some() {
@@ -216,14 +264,13 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 }
                 for &pc in elf.constructors.iter().chain(elf.unwind.keys()) {
                     let at = Address {
-                        context: arch_common::registers::x86::LONG,
+                        context: LONG,
                         pc,
                     };
                     if elf.code_end(at.pc).is_some() {
                         roots.entry(at).or_insert_with(|| format!("{:#x}", at.pc));
                     }
                 }
-                unrestricted_catalog = true;
             } else {
                 for &at in &opts.roots {
                     let name = image
@@ -233,13 +280,41 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                         .map_or_else(|| format!("sub_{:#x}", at.pc), |(n, _)| n.clone());
                     roots.insert(at, name);
                 }
-                unrestricted_catalog = false;
             }
-            all_image_roots = Some(elf.entry_coverage && unrestricted_catalog);
+            (unrestricted_catalog, all_image_roots) = root_coverage(
+                arch_common::Isa::X86_64,
+                elf.entry_coverage,
+                has_explicit_roots,
+                opts.max_functions,
+            );
             data_ranges = elf.data_ranges().to_vec();
             memory_regions = data_ranges
                 .iter()
                 .map(|&(start, end)| GlobalRegion { start, end })
+                .collect();
+            extent = elf.image();
+            if opts.index_exports {
+                exports = elf
+                    .exports
+                    .iter()
+                    .map(|(name, &pc)| Export {
+                        name: Some(name.clone()),
+                        ordinal: None,
+                        entry: pc.map(|pc| Address { context: LONG, pc }.into()),
+                        forward: None,
+                        summary: None,
+                    })
+                    .collect();
+            }
+            import_refs = elf
+                .imports
+                .iter()
+                .map(|(&pc, name)| ImportRef {
+                    at: Address { context: LONG, pc },
+                    library: None,
+                    name: Some(name.clone()),
+                    ordinal: None,
+                })
                 .collect();
         }
         ImageBytes::Pe(pe) => {
@@ -255,7 +330,6 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 for &at in &pe.roots {
                     roots.entry(at).or_insert_with(|| format!("{:#x}", at.pc));
                 }
-                unrestricted_catalog = true;
             } else {
                 for &at in &opts.roots {
                     let name = image
@@ -265,14 +339,54 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                         .map_or_else(|| format!("sub_{:#x}", at.pc), |(n, _)| n.clone());
                     roots.insert(at, name);
                 }
-                unrestricted_catalog = false;
             }
             // PE TLS and exception callbacks are not an exhaustive entry inventory.
-            all_image_roots = Some(false);
+            (unrestricted_catalog, all_image_roots) = root_coverage(
+                arch_common::Isa::X86_64,
+                false,
+                has_explicit_roots,
+                opts.max_functions,
+            );
             data_ranges = pe.data_ranges();
             memory_regions = data_ranges
                 .iter()
                 .map(|&(start, end)| GlobalRegion { start, end })
+                .collect();
+            extent = pe.image();
+            if opts.index_exports {
+                exports = pe
+                    .exports
+                    .iter()
+                    .map(|export| Export {
+                        name: export.name.clone(),
+                        ordinal: Some(export.ordinal),
+                        entry: crate::inspect::pe_entry(pe, export).map(Into::into),
+                        forward: match &export.target {
+                            pe::ExportTarget::Forwarder(to) => Some(to.clone()),
+                            pe::ExportTarget::Address(_) => None,
+                        },
+                        summary: None,
+                    })
+                    .collect();
+            }
+            import_refs = pe
+                .import_table()
+                .iter()
+                .map(|import| ImportRef {
+                    at: Address {
+                        context: LONG,
+                        pc: import.address,
+                    },
+                    library: Some(import.dll.clone()),
+                    name: match &import.name {
+                        pe::ImportName::Name(name) => Some(name.clone()),
+                        pe::ImportName::Ordinal(_) => None,
+                    },
+                    ordinal: match import.name {
+                        pe::ImportName::Ordinal(n) => Some(u32::from(n)),
+                        pe::ImportName::Name(_) => None,
+                    },
+                })
                 .collect();
         }
         ImageBytes::Gba { .. } => {
@@ -285,7 +399,6 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                 for (&at, (name, _)) in image.symbols().functions() {
                     roots.insert(at, name.clone());
                 }
-                unrestricted_catalog = false;
             } else {
                 for &at in &opts.roots {
                     let name = image
@@ -295,9 +408,13 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                         .map_or_else(|| format!("sub_{:#x}", at.pc), |(n, _)| n.clone());
                     roots.insert(at, name);
                 }
-                unrestricted_catalog = false;
             }
-            all_image_roots = None;
+            (unrestricted_catalog, all_image_roots) = root_coverage(
+                arch_common::Isa::Gba,
+                false,
+                has_explicit_roots,
+                opts.max_functions,
+            );
             data_ranges = Vec::new();
             memory_regions = GlobalRegion::gba().to_vec();
         }
@@ -305,7 +422,6 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
             let payload = n64.kernel_range();
             if opts.roots.is_empty() {
                 roots.insert(n64.entry, "boot_entry".to_owned());
-                unrestricted_catalog = false;
             } else {
                 for &at in &opts.roots {
                     if at.context == arch_common::registers::mips::MIPS_FR1 {
@@ -315,7 +431,6 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                     }
                     roots.insert(at, format!("sub_{:#x}", at.pc));
                 }
-                unrestricted_catalog = false;
             }
             if !opts.n64_immutable_rodata.is_empty() {
                 let mut sorted = opts.n64_immutable_rodata.clone();
@@ -363,7 +478,12 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                     memory: BootMemory::Mutable,
                 };
             }
-            all_image_roots = Some(false);
+            (unrestricted_catalog, all_image_roots) = root_coverage(
+                arch_common::Isa::MipsO32,
+                false,
+                has_explicit_roots,
+                opts.max_functions,
+            );
             data_ranges = vec![(payload.start, payload.end)];
             memory_regions = vec![GlobalRegion {
                 start: payload.start,
@@ -440,11 +560,51 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
         max_functions: 1,
         ..limits
     };
-    let contracts = vec![
+    let mut contracts = vec![
         "ir-sdk index build".to_owned(),
         format!("frame={:?}; memory=Normal", opts.frame),
         ir_index::CALL_FACT_SCOPE.to_owned(),
     ];
+    let low = import_refs.iter().map(|i| i.at.pc).min().unwrap_or(u64::MAX);
+    let high = import_refs
+        .iter()
+        .map(|i| i.at.pc.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let extent = (extent.0.min(low), extent.1.max(high));
+    let mut linking =
+        link::link(links, &semantic, extent, &import_refs, opts.jobs.max(1)).map_err(SdkError::analysis)?;
+    if !linking.libraries.is_empty() {
+        contracts.push(whole::LINKED_LIBRARY_CONTRACT.into());
+        contracts.extend(
+            linking
+                .libraries
+                .iter()
+                .map(|library| format!("{}{}", whole::LINKED_LIBRARY_PREFIX, library.line())),
+        );
+        objects.extend(linking.libraries.iter().map(|library| ObjectName {
+            base: library.placement.window,
+            size: library.placement.end - library.placement.start,
+            name: library.name.clone(),
+            provenance: Some(ObjectProvenance::Export),
+        }));
+    }
+    linking.admit_factories(&mut semantic, abi);
+    semantic.linked_exports = linking.libraries;
+    let exported_entries: Option<BTreeSet<Address>> = opts
+        .index_exports
+        .then(|| exports.iter().filter_map(|e| e.entry.map(Address::from)).collect());
+    let elf_imports = match image.bytes() {
+        ImageBytes::Elf(elf) => Some(&elf.import_words),
+        ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
+    };
+    let pe_dispatch = match image.bytes() {
+        ImageBytes::Pe(pe) if !pe.import_table().is_empty() => {
+            let ro = ir_passes::ReadOnlyImage::new(active_ro).map_err(SdkError::analysis)?;
+            Some((pe, ro))
+        }
+        ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
+    };
     let pe_loader = match placement {
         ImagePlacement::Pe32Plus { loader, .. } => Some(loader),
         ImagePlacement::Unmapped
@@ -462,12 +622,19 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
         memory_regions: &semantic.memory_regions,
         boot_memory,
         jobs: opts.jobs,
+        elf_imports,
+        linked: (!linking.imports.is_empty()).then_some(&linking.imports),
+        linked_sources: Some(&linking.sources),
+        linked_entries: Some(&linking.entries),
+        linked_methods: &linking.methods,
+        linked_tables: Some(&linking.tables),
+        exports: exported_entries.as_ref(),
         ..BuildOptions::default()
     };
 
     let use_mxcsr = opts.assume_default_mxcsr;
     let use_aligned = opts.assume_aligned_loads;
-    let (functions, _profile) = whole::build_with_options(
+    let (mut functions, _profile, products) = whole::build_exporting(
         &roots,
         abi,
         active_ro,
@@ -481,41 +648,56 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                     image.symbols().functions().contains_key(&at)
                 }
             };
-            discover::discover_scoped(
+            let mut d = discover::discover_scoped(
                 &[root],
                 abi,
                 active_ro,
                 one,
-                |r, at| match image.bytes() {
-                    ImageBytes::Elf(elf) => crate::inspect::admitted_elf_decode(
-                        elf,
-                        r,
-                        at,
-                        &ir_image::elf::analysis_lifter(use_mxcsr),
-                    ),
-                    ImageBytes::Pe(pe) => {
-                        pe.decode_admitted(r, at, &ir_image::pe::analysis_lifter(use_mxcsr))
-                    }
-                    ImageBytes::Gba { .. } => {
-                        let pc = image
-                            .target()
-                            .pc(at.context, at.pc)
-                            .map_err(|e| e.to_string())?;
-                        image.decode(pc).map_err(|e| e.to_string())
-                    }
-                    ImageBytes::N64(n64) => {
-                        if at.context == arch_common::registers::mips::MIPS_FR1 {
-                            return Err("N64 FR1 (context 1) lifting/indexing is not yet supported".into());
+                |r, at| {
+                    let mut unit = match image.bytes() {
+                        ImageBytes::Elf(elf) => crate::inspect::admitted_elf_decode(
+                            elf,
+                            r,
+                            at,
+                            &ir_image::elf::analysis_lifter(use_mxcsr),
+                        ),
+                        ImageBytes::Pe(pe) => {
+                            pe.decode_admitted(r, at, &ir_image::pe::analysis_lifter(use_mxcsr))
                         }
-                        let span = n64.kernel_range();
-                        if at.context != arch_common::registers::mips::MIPS
-                            || !at.pc.is_multiple_of(4)
-                            || !span.contains(&at.pc)
-                        {
-                            return Ok(None);
+                        ImageBytes::Gba { .. } => {
+                            let pc = image
+                                .target()
+                                .pc(at.context, at.pc)
+                                .map_err(|e| e.to_string())?;
+                            image.decode(pc).map_err(|e| e.to_string())
                         }
-                        n64.decode_with_contract(at, Some(span.end), use_aligned)
+                        ImageBytes::N64(n64) => {
+                            if at.context == arch_common::registers::mips::MIPS_FR1 {
+                                return Err(
+                                    "N64 FR1 (context 1) lifting/indexing is not yet supported"
+                                        .into(),
+                                );
+                            }
+                            let span = n64.kernel_range();
+                            if at.context != arch_common::registers::mips::MIPS
+                                || !at.pc.is_multiple_of(4)
+                                || !span.contains(&at.pc)
+                            {
+                                return Ok(None);
+                            }
+                            n64.decode_with_contract(at, Some(span.end), use_aligned)
+                        }
+                    };
+                    if let Some((pe, dispatch)) = &pe_dispatch
+                        && let Ok(Some(unit)) = &mut unit
+                        && matches!(unit.exits.transfer, arch_common::Transfer::ComputedCall(_))
+                    {
+                        ir_analysis::discover::bind_external_call(unit, abi, dispatch, |slot, pc| {
+                            pe.eager_binding(slot) == Some(pc)
+                                && !linking.imports.contains_key(&Address { context: LONG, pc })
+                        });
                     }
+                    unit
                 },
                 None,
                 discover::Tails {
@@ -525,10 +707,99 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
                     ..discover::Tails::REFUSED
                 },
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            if !d.graph.static_only_reads
+                && let Some((pe, _)) = &pe_dispatch
+                && let Some(body) = d.function(&root)
+            {
+                d.graph.static_only_reads = body
+                    .blocks
+                    .iter()
+                    .filter_map(|b| ir_analysis::extract::destination(&b.term))
+                    .any(|target| {
+                        pe.synthetic_import(target.pc) && linking.imports.contains_key(&target)
+                    });
+            }
+            Ok(d)
         },
     )
     .map_err(SdkError::analysis)?;
+
+    for f in &mut functions {
+        if let Some(ImageBytes::Elf(elf)) = Some(image.bytes()) {
+            f.set_linkage_stub(elf.linkage_stub(f.entry.1));
+        }
+        if let Some(name) = roots
+            .get(&f.entry.into())
+            .or_else(|| image.symbols().functions().get(&f.entry.into()).map(|(n, _)| n))
+        {
+            f.set_name(name);
+        }
+    }
+    for row in &mut functions {
+        if let Some(flow) = products
+            .exports
+            .get(&Address::from(row.entry))
+            .and_then(|s| s.flow.as_deref())
+            && flow.installed.is_some()
+        {
+            row.bind_installed_prefix(flow, &products.dispatch_tables);
+        }
+    }
+    let exports_table = (opts.index_exports || !exports.is_empty()).then(|| {
+        let mut symbols = exports;
+        if opts.index_exports {
+            for symbol in &mut symbols {
+                symbol.summary = symbol
+                    .entry
+                    .and_then(|entry| products.exports.get(&Address::from(entry)).cloned());
+            }
+        }
+        symbols.sort_unstable_by(|a, b| (&a.name, a.ordinal).cmp(&(&b.name, b.ordinal)));
+        symbols.dedup_by(|a, b| (&a.name, a.ordinal) == (&b.name, b.ordinal));
+        ExportTable {
+            image: extent,
+            summaries_included: opts.index_exports,
+            symbols,
+            tables: products.dispatch_tables,
+        }
+    });
+    let linked_bases: BTreeSet<_> = functions
+        .iter()
+        .flat_map(|row| row.joined().indirect_sites.iter().flatten())
+        .flat_map(|site| {
+            site.evidence
+                .linked_table
+                .into_iter()
+                .chain(site.evidence.linked_exports.iter().map(|e| e.stamp.table))
+        })
+        .chain(
+            exports_table
+                .iter()
+                .flat_map(|table| table.tables.iter())
+                .map(|table| table.base),
+        )
+        .chain(
+            semantic
+                .linked_installations
+                .iter()
+                .flat_map(|(_, p)| p.stamps.iter().map(|s| s.table)),
+        )
+        .collect();
+    let linked_dispatch: Vec<_> = linking
+        .tables
+        .into_values()
+        .filter(|table| linked_bases.contains(&table.base))
+        .collect();
+    let needed: BTreeSet<_> = linked_dispatch
+        .iter()
+        .flat_map(|table| table.targets.iter().copied())
+        .collect();
+    let linked_dispatch_entries = linking
+        .code_entries
+        .into_iter()
+        .filter(|entry| needed.contains(entry))
+        .collect();
 
     Ok(Index {
         header: Header {
@@ -536,6 +807,10 @@ pub fn build_index<T: Target>(program: &Program<T>, opts: &IndexBuildOptions) ->
             contracts,
         },
         functions,
+        objects,
+        exports: exports_table,
+        linked_dispatch,
+        linked_dispatch_entries,
         ..Index::default()
     })
 }
@@ -661,18 +936,18 @@ pub fn resolve_entry_with_overlay(
         .map_err(SdkError::analysis)
 }
 
-/// Execute an index xref query (`--xrefs`) against an opened session and return text or JSON.
+/// Execute an index xref query (`--xrefs`) against an opened session and return typed [`XrefRow`] entries.
+///
+/// Formatted single-line output remains available via [`XrefRow::display_line`]
+/// or through `WorkspaceSession::query_with_overlay`.
 pub fn query_xrefs(
     session: &mut WorkspaceSession,
     target: &str,
     overlay: Option<&Overlay>,
-    json: bool,
-) -> Result<String> {
-    let mut buf = Vec::new();
+) -> Result<Vec<XrefRow>> {
     session
-        .query_with_overlay("--xrefs", Some(target), &mut buf, json, overlay)
-        .map_err(SdkError::analysis)?;
-    String::from_utf8(buf).map_err(|e| SdkError::analysis(e.to_string()))
+        .xref_rows(target, overlay, None, None, Default::default())
+        .map_err(SdkError::analysis)
 }
 
 /// Metadata extracted from a normalized N64 ROM header and CIC check.
@@ -908,4 +1183,22 @@ pub fn n64_boot_subranges<'a>(
         ));
     }
     Ok(Some(admitted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_coverage;
+    use arch_common::Isa;
+
+    #[test]
+    fn root_coverage_refuses_all_image_roots_when_capped() {
+        assert_eq!(root_coverage(Isa::X86_64, true, false, None), (true, Some(true)));
+        assert_eq!(root_coverage(Isa::X86_64, true, false, Some(1)), (false, Some(false)));
+        assert_eq!(root_coverage(Isa::X86_64, true, false, Some(10_000)), (false, Some(false)));
+        assert_eq!(root_coverage(Isa::X86_64, true, true, None), (false, Some(false)));
+        assert_eq!(root_coverage(Isa::X86_64, false, false, None), (true, Some(false)));
+        assert_eq!(root_coverage(Isa::X86_64, false, false, Some(5)), (false, Some(false)));
+        assert_eq!(root_coverage(Isa::Gba, true, false, None), (false, None));
+        assert_eq!(root_coverage(Isa::MipsO32, true, false, None), (false, Some(false)));
+    }
 }

@@ -11,7 +11,7 @@ mod callee_view;
 pub use callee_view::CalleeView;
 pub(crate) mod service;
 pub use service::{FILTERED_QUERY_OPTIONS, MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest, ValidatedQuery};
-pub use references::{LiteralJoinIndex, ReferencePoint};
+pub use references::{LiteralJoinIndex, ReferencePoint, XrefKind, XrefRow, XrefStrideGeometry};
 mod fields;
 pub use fields::FieldEvidence;
 mod impact;
@@ -56,7 +56,7 @@ impl Direction {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct WitnessOptions {
+pub struct WitnessOptions {
     pub(super) all: bool,
     pub(super) include_possible: bool,
     pub(super) limit: Option<usize>,

@@ -53,8 +53,16 @@ fn simd_and_crc32c_equivalence_example_scenario() {
     assert_eq!(s.crc32c_affine_reads, 1, "CRC32C table check must use affine read: {s:?}");
     assert!(s.crc32c_bad_diverged, "mutated CRC32C table must diverge: {s:?}");
     assert!(
-        matches!(s.phased_strides, [1, 2] | [2, 1]),
-        "sum_bytes should prove phased lockstep [1,2]/[2,1]: {s:?}"
+        s.pclmul_both_orders_zero_gate,
+        "PCLMULQDQ must prove zero-gate equivalence in both operand orders: {s:?}"
+    );
+    assert_eq!(
+        s.phased_strides, [2, 1],
+        "sum_bytes 1x vs 2x should prove phased lockstep [2, 1] (2 iterations of 1x per 1 of 2x): {s:?}"
+    );
+    assert_eq!(
+        s.phased_strides_rev, [1, 2],
+        "sum_bytes 2x vs 1x should prove phased lockstep [1, 2] (1 iteration of 2x per 2 of 1x): {s:?}"
     );
     assert!(s.leaf_attempted >= 1, "SysV leaf projection must attempt projection: {s:?}");
     assert!(
@@ -78,6 +86,12 @@ fn simd_and_crc32c_equivalence_example_scenario() {
 #[test]
 fn receipt_mxcsr_policy_mismatch_is_rejected() {
     ex04::check_receipt_mxcsr_mismatch().expect("mismatched receipt MXCSR policies must be rejected");
+}
+
+#[test]
+fn workspace_receipts_flow_directly_into_check_and_compare() {
+    ex04::check_workspace_receipts_flow()
+        .expect("project-backed ws.receipts() must flow directly into check and compare");
 }
 
 #[cfg(feature = "lean")]

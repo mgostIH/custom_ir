@@ -61,7 +61,17 @@ impl<'a, T: Target> Workspace<'a, T> {
         self.sessions.index.as_mut()
     }
 
+    /// Borrow the loaded project manifest bound to this workspace, if any.
+    pub fn project(&self) -> Option<&ir_analysis::project::Project> {
+        self.generation.project()
+    }
+
     /// Borrow the loaded v5 receipt session when `Capability::Proof` was granted.
+    ///
+    /// Pass directly into [`CheckBuilder::with_receipts`](crate::check::CheckBuilder::with_receipts)
+    /// or [`CompareRequest::with_left_receipts`](crate::compare::CompareRequest::with_left_receipts)
+    /// / [`with_right_receipts`](crate::compare::CompareRequest::with_right_receipts) /
+    /// [`with_receipts`](crate::compare::CompareRequest::with_receipts).
     pub fn receipts(&self) -> Option<&ir_workbench::claim::receipts::Session<'a>> {
         self.sessions.receipts.as_ref()
     }

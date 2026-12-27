@@ -30,7 +30,6 @@ use crate::{
     error::{Result, SdkError},
     program::{Base, CodeState},
     target::{Register, Target, X86Target},
-    verify::ReceiptSession,
     view::FuncRef,
 };
 
@@ -42,7 +41,7 @@ pub use ir_workbench::claim::{
     PreparedPinnedComparison, RelationalProofKind, RelationalVerdict as CompareVerdict,
     ReplayedDifference, SubjectScope, build_pinned_comparison, callee_saved_gprs,
     compare_pinned_sealed, compare_sealed, compare_spec_sealed,
-    compare_spec_sealed_with_diagnostics,
+    compare_spec_sealed_with_diagnostics, expected_pinned_contract,
 };
 
 /// Which side of a comparison an option targets.
@@ -117,8 +116,8 @@ pub struct CompareRequest<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> {
     ram_spans: Vec<(u64, usize)>,
     left_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
     right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
-    left_receipts: Option<&'w ReceiptSession<'a>>,
-    right_receipts: Option<&'w ReceiptSession<'b>>,
+    left_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
+    right_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
     _state: PhantomData<&'w ()>,
 }
 
@@ -266,260 +265,387 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
             ));
         }
         if is_pinned {
-            return self.run_pinned(has_receipts);
+            return execute_pinned(PinnedParams {
+                machine: T::MACHINE,
+                has_receipts,
+                left_img: self.left.code().image(),
+                left_raw: self.left.code().base.source().map(|s| s.to_vec()),
+                left_addr: self.left.address(),
+                right_img: self.right.code().image(),
+                right_raw: self.right.code().base.source().map(|s| s.to_vec()),
+                right_addr: self.right.address(),
+                observe: self.observe,
+                registers: self.registers,
+                observe_callee_saved_gprs: self.observe_callee_saved_gprs,
+                zero_extend_empty: self.zero_extend.is_empty(),
+                private_stack: self.private_stack,
+                left_table_set: self.left_table.is_some(),
+                right_table_set: self.right_table.is_some(),
+                canonical_inputs: self.canonical_inputs,
+                assume_default_mxcsr: self.assume_default_mxcsr,
+                limits_override: self.limits_override,
+                max_blocks_override: self.max_blocks_override,
+                init_regs: self.init_regs,
+                ram_spans: self.ram_spans,
+                left_axioms: self.left_axioms,
+                right_axioms: self.right_axioms,
+            });
         }
-        self.run_behavioral(has_receipts)
-    }
-
-    fn run_pinned(self, has_receipts: bool) -> Result<CompareOutcome> {
-        if T::MACHINE != MachineTarget::X86_SYSV {
-            return Err(SdkError::invalid_argument(
-                "pinned RAM, init_reg, and call-site axioms require two unpatched x86-64 SysV ELF64 programs",
-            ));
-        }
-        if has_receipts {
-            return Err(SdkError::invalid_argument(
-                "pinned RAM/init_reg/axioms cannot be combined with receipt sessions",
-            ));
-        }
-        if self.canonical_inputs {
-            return Err(SdkError::invalid_argument(
-                "canonical_inputs is not supported with pinned RAM or init_reg",
-            ));
-        }
-        if self.observe_callee_saved_gprs {
-            return Err(SdkError::invalid_argument(
-                "observe_callee_saved_gprs is not supported with pinned RAM, init_reg, or axioms",
-            ));
-        }
-        if self.observe == CompareObserve::Events {
-            return Err(SdkError::invalid_argument(
-                "observe_events is not supported with pinned RAM, init_reg, or axioms",
-            ));
-        }
-        if !self.zero_extend.is_empty() || self.left_table.is_some() || self.right_table.is_some() {
-            return Err(SdkError::invalid_argument(
-                "pinned RAM, init_reg, and axioms cannot be combined with zero_extend or table overlays",
-            ));
-        }
-        if self.limits_override {
-            return Err(SdkError::invalid_argument(
-                "custom RamLimits are not supported in pinned-RAM or call-site-axiom mode; use max_blocks instead",
-            ));
-        }
-        let left_img = self.left.code().image();
-        let right_img = self.right.code().image();
-        if left_img.is_patched() || right_img.is_patched() {
-            return Err(SdkError::invalid_argument(
-                "pinned RAM, init_reg, and axioms require two unpatched ELF64 images",
-            ));
-        }
-        let left_raw = self
-            .left
-            .code()
-            .base
-            .source()
-            .map(|s| s.to_vec())
-            .ok_or_else(|| SdkError::invalid_argument("left ELF64 source bytes unavailable"))?;
-        let right_raw = self
-            .right
-            .code()
-            .base
-            .source()
-            .map(|s| s.to_vec())
-            .ok_or_else(|| SdkError::invalid_argument("right ELF64 source bytes unavailable"))?;
-        let left_admitted = admit_elf_for_axiom(left_img, &left_raw)?;
-        let right_admitted = admit_elf_for_axiom(right_img, &right_raw)?;
-        let left_subj = AxiomSubject::elf_with_mxcsr(
-            left_admitted,
-            left_raw,
-            self.left.address(),
-            self.assume_default_mxcsr,
-        )
-        .map_err(SdkError::analysis)?;
-        let right_subj = AxiomSubject::elf_with_mxcsr(
-            right_admitted,
-            right_raw,
-            self.right.address(),
-            self.assume_default_mxcsr,
-        )
-        .map_err(SdkError::analysis)?;
-        let private_stack = match self.private_stack {
-            Some((sp, frame_bytes, alignment, residue)) => {
-                if sp != arch_common::registers::x86::RSP {
-                    return Err(SdkError::invalid_argument(
-                        "pinned RAM/axioms require rsp for private_stack",
-                    ));
-                }
-                let frame_bytes = usize::try_from(frame_bytes)
-                    .map_err(|_| SdkError::invalid_argument("private_stack frame_bytes overflows usize"))?;
-                Some(PinnedStackSpec { frame_bytes, alignment, residue })
-            }
-            None => None,
-        };
-        let opts = PinnedComparisonOptions {
-            observe_ram: self.observe == CompareObserve::Ram,
-            observed_registers: self.registers,
-            init_regs: self.init_regs,
-            ram_spans: self.ram_spans,
-            private_stack,
-            assume_default_mxcsr: self.assume_default_mxcsr,
-            max_blocks: self.max_blocks_override,
-            max_bytes: None,
-        };
-        let result = compare_pinned_sealed(
-            &left_subj,
-            &right_subj,
-            self.left_axioms,
-            self.right_axioms,
-            &opts,
-        )
-        .map_err(SdkError::analysis)?;
-        Ok(CompareOutcome {
-            verdict: result.verdict,
-            stats: CompareStats::default(),
-            axiom_descriptions: result.axiom_descriptions,
-            pinned_metadata: Some(result.metadata),
-        })
-    }
-
-    fn run_behavioral(self, has_receipts: bool) -> Result<CompareOutcome> {
-        let left_img = self.left.code().image();
-        let right_img = self.right.code().image();
-        let abi = left_img.abi();
-        if abi.name != right_img.abi().name {
-            return Err(SdkError::invalid_argument("compared functions must share the same ABI"));
-        }
-        let arch: &dyn arch_common::Lifter = match T::MACHINE.profile().isa() {
-            arch_common::Isa::Gba => &arch_gba::Gba,
-            arch_common::Isa::X86_64 => &arch_x86::X86,
-            arch_common::Isa::MipsO32 => &arch_mips::Vr4300,
-        };
-        if self.registers.len() > 64 {
-            return Err(SdkError::invalid_argument("at most 64 observed registers"));
-        }
-        let mut registers = self.registers;
-        if registers.is_empty() || self.observe_callee_saved_gprs {
-            registers.extend(abi.results.first().copied());
-        }
-        if self.observe_callee_saved_gprs {
-            registers.extend(callee_saved_gprs(abi).map_err(SdkError::invalid_argument)?);
-        }
-        if self.zero_extend.len() > 64 {
-            return Err(SdkError::invalid_argument("at most 64 zero-extension premises"));
-        }
-        let private_stack = self.private_stack.map(|(sp, frame, alignment, _)| PrivateStack {
-            sp,
-            frame,
-            alignment,
-        });
-        let entry_stack_residue = self.private_stack.map_or(0, |(_, _, _, residue)| residue);
-        let entry_widths: BTreeMap<RegId, ir_core::ast::Width> = registers
-            .iter()
-            .chain(self.zero_extend.keys())
-            .copied()
-            .chain(private_stack.map(|p| p.sp))
-            .filter_map(|id| arch.register(id).map(|desc| (id, desc.width)))
-            .collect();
-        let observe = match self.observe {
-            CompareObserve::Return => Observe::Return,
-            CompareObserve::Events => Observe::Events,
-            CompareObserve::Ram => Observe::Ram,
-        };
-        let max_blocks = self.max_blocks_override.unwrap_or(self.limits.max_blocks);
-        if !(1..=256).contains(&max_blocks) {
-            return Err(SdkError::invalid_argument(
-                "max_blocks must be in 1..=256 for a relational comparison",
-            ));
-        }
-        let limits = RamLimits { max_blocks, ..self.limits };
-        let include_exceptions = has_receipts || !self.canonical_inputs;
-        let left_mem = ir_workbench::claim::MachineMemory::new(left_img, None)
-            .map_err(SdkError::workspace)?;
-        let right_mem = ir_workbench::claim::MachineMemory::new(right_img, None)
-            .map_err(SdkError::workspace)?;
-        let mut left_req = ir_workbench::claim::MachinePreparation::new(&left_mem, self.left.address());
-        left_req.ordinary_ram = true;
-        left_req.mxcsr = self.assume_default_mxcsr;
-        left_req.include_exceptions = include_exceptions;
-        left_req.observe = CommitPoint::Exit;
-        let mut right_req = ir_workbench::claim::MachinePreparation::new(&right_mem, self.right.address());
-        right_req.ordinary_ram = true;
-        right_req.mxcsr = self.assume_default_mxcsr;
-        right_req.include_exceptions = include_exceptions;
-        right_req.observe = CommitPoint::Exit;
-        let left_subj = ir_workbench::claim::prepare_machine(left_img, left_req)?;
-        let right_subj = ir_workbench::claim::prepare_machine(right_img, right_req)?;
-        let left_ro = left_subj.prepared.readonly();
-        let right_ro = right_subj.prepared.readonly();
-        let left_side = Side {
-            table: build_table(self.left_table, abi, left_ro)?,
-            image: left_ro.into(),
-        };
-        let right_side = Side {
-            table: build_table(self.right_table, abi, right_ro)?,
-            image: right_ro.into(),
-        };
-        let mut contract = Contract {
-            registers,
-            observe,
-            private_stack,
-            entry_stack_residue,
-            entry_widths,
+        execute_behavioral(BehavioralParams {
+            machine: T::MACHINE,
+            has_receipts,
+            left_img: self.left.code().image(),
+            left_addr: self.left.address(),
+            right_img: self.right.code().image(),
+            right_addr: self.right.address(),
+            observe: self.observe,
+            registers: self.registers,
+            observe_callee_saved_gprs: self.observe_callee_saved_gprs,
             zero_extend: self.zero_extend,
-            canonical_48: self.canonical_inputs,
-            canonical_stack: T::MACHINE != MachineTarget::GBA,
+            private_stack: self.private_stack,
+            left_table: self.left_table,
+            right_table: self.right_table,
+            canonical_inputs: self.canonical_inputs,
+            assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
-            ..Contract::default()
-        };
-        let left_calls = match self.left_receipts {
-            Some(session) => {
-                if session.assumes_default_mxcsr() != self.assume_default_mxcsr {
-                    return Err(SdkError::invalid_argument(
-                        "left receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
-                    ));
-                }
-                Some(
-                    session
-                        .ram(left_img, self.left.address(), RamHost::Comparison(&contract, &left_side))
-                        .map_err(|e| SdkError::analysis(e.to_string()))?,
-                )
-            }
-            None => None,
-        };
-        let right_calls = match self.right_receipts {
-            Some(session) => {
-                if session.assumes_default_mxcsr() != self.assume_default_mxcsr {
-                    return Err(SdkError::invalid_argument(
-                        "right receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
-                    ));
-                }
-                Some(
-                    session
-                        .ram(right_img, self.right.address(), RamHost::Comparison(&contract, &right_side))
-                        .map_err(|e| SdkError::analysis(e.to_string()))?,
-                )
-            }
-            None => None,
-        };
-        let left_body = match left_calls.as_ref() {
-            Some(calls) => ir_workbench::claim::ComparisonBody::Originals(calls),
-            None => ir_workbench::claim::ComparisonBody::Machine(&left_subj),
-        };
-        let right_body = match right_calls.as_ref() {
-            Some(calls) => ir_workbench::claim::ComparisonBody::Originals(calls),
-            None => ir_workbench::claim::ComparisonBody::Machine(&right_subj),
-        };
-        contract.sides = [left_side, right_side];
-        let (verdict, stats) = compare_sealed(left_body, right_body, &mut contract, limits)
-            .map_err(SdkError::analysis)?;
-        Ok(CompareOutcome {
-            verdict,
-            stats,
-            axiom_descriptions: Vec::new(),
-            pinned_metadata: None,
+            limits: self.limits,
+            max_blocks_override: self.max_blocks_override,
+            left_receipts: self.left_receipts,
+            right_receipts: self.right_receipts,
         })
     }
+}
+
+/// Type-erased inputs for pinned-RAM and call-site-axiom comparisons.
+struct PinnedParams<'a, 'b> {
+    machine: MachineTarget,
+    has_receipts: bool,
+    left_img: &'a ir_image::AdmittedImage,
+    left_raw: Option<Vec<u8>>,
+    left_addr: ir_core::provenance::Address,
+    right_img: &'b ir_image::AdmittedImage,
+    right_raw: Option<Vec<u8>>,
+    right_addr: ir_core::provenance::Address,
+    observe: CompareObserve,
+    registers: BTreeSet<RegId>,
+    observe_callee_saved_gprs: bool,
+    zero_extend_empty: bool,
+    private_stack: Option<(RegId, u64, u64, u64)>,
+    left_table_set: bool,
+    right_table_set: bool,
+    canonical_inputs: bool,
+    assume_default_mxcsr: bool,
+    limits_override: bool,
+    max_blocks_override: Option<usize>,
+    init_regs: Vec<(RegId, u64)>,
+    ram_spans: Vec<(u64, usize)>,
+    left_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+    right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+}
+
+/// Type-erased inputs for ordinary behavioral and receipt-projected comparisons.
+struct BehavioralParams<'a, 'b, 'w> {
+    machine: MachineTarget,
+    has_receipts: bool,
+    left_img: &'a ir_image::AdmittedImage,
+    left_addr: ir_core::provenance::Address,
+    right_img: &'b ir_image::AdmittedImage,
+    right_addr: ir_core::provenance::Address,
+    observe: CompareObserve,
+    registers: BTreeSet<RegId>,
+    observe_callee_saved_gprs: bool,
+    zero_extend: BTreeMap<RegId, u16>,
+    private_stack: Option<(RegId, u64, u64, u64)>,
+    left_table: Option<(u64, usize)>,
+    right_table: Option<(u64, usize)>,
+    canonical_inputs: bool,
+    assume_default_mxcsr: bool,
+    force_original: bool,
+    limits: RamLimits,
+    max_blocks_override: Option<usize>,
+    left_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
+    right_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
+}
+
+fn execute_pinned(p: PinnedParams<'_, '_>) -> Result<CompareOutcome> {
+    if p.machine != MachineTarget::X86_SYSV {
+        return Err(SdkError::invalid_argument(
+            "pinned RAM, init_reg, and call-site axioms require two unpatched x86-64 SysV ELF64 programs",
+        ));
+    }
+    if p.has_receipts {
+        return Err(SdkError::invalid_argument(
+            "pinned RAM/init_reg/axioms cannot be combined with receipt sessions",
+        ));
+    }
+    if p.canonical_inputs {
+        return Err(SdkError::invalid_argument(
+            "canonical_inputs is not supported with pinned RAM or init_reg",
+        ));
+    }
+    if p.observe_callee_saved_gprs {
+        return Err(SdkError::invalid_argument(
+            "observe_callee_saved_gprs is not supported with pinned RAM, init_reg, or axioms",
+        ));
+    }
+    if p.observe == CompareObserve::Events {
+        return Err(SdkError::invalid_argument(
+            "observe_events is not supported with pinned RAM, init_reg, or axioms",
+        ));
+    }
+    if !p.zero_extend_empty || p.left_table_set || p.right_table_set {
+        return Err(SdkError::invalid_argument(
+            "pinned RAM, init_reg, and axioms cannot be combined with zero_extend or table overlays",
+        ));
+    }
+    if p.limits_override {
+        return Err(SdkError::invalid_argument(
+            "custom RamLimits are not supported in pinned-RAM or call-site-axiom mode; use max_blocks instead",
+        ));
+    }
+    if p.left_img.is_patched() || p.right_img.is_patched() {
+        return Err(SdkError::invalid_argument(
+            "pinned RAM, init_reg, and axioms require two unpatched ELF64 images",
+        ));
+    }
+    let left_raw = p
+        .left_raw
+        .ok_or_else(|| SdkError::invalid_argument("left ELF64 source bytes unavailable"))?;
+    let right_raw = p
+        .right_raw
+        .ok_or_else(|| SdkError::invalid_argument("right ELF64 source bytes unavailable"))?;
+    let left_admitted = admit_elf_for_axiom(p.left_img, &left_raw)?;
+    let right_admitted = admit_elf_for_axiom(p.right_img, &right_raw)?;
+    let left_subj = AxiomSubject::elf_with_mxcsr(
+        left_admitted,
+        left_raw,
+        p.left_addr,
+        p.assume_default_mxcsr,
+    )
+    .map_err(SdkError::analysis)?;
+    let right_subj = AxiomSubject::elf_with_mxcsr(
+        right_admitted,
+        right_raw,
+        p.right_addr,
+        p.assume_default_mxcsr,
+    )
+    .map_err(SdkError::analysis)?;
+    let private_stack = match p.private_stack {
+        Some((sp, frame_bytes, alignment, residue)) => {
+            if sp != arch_common::registers::x86::RSP {
+                return Err(SdkError::invalid_argument(
+                    "pinned RAM/axioms require rsp for private_stack",
+                ));
+            }
+            let frame_bytes = usize::try_from(frame_bytes)
+                .map_err(|_| SdkError::invalid_argument("private_stack frame_bytes overflows usize"))?;
+            Some(PinnedStackSpec { frame_bytes, alignment, residue })
+        }
+        None => None,
+    };
+    let opts = PinnedComparisonOptions {
+        observe_ram: p.observe == CompareObserve::Ram,
+        observed_registers: p.registers,
+        init_regs: p.init_regs,
+        ram_spans: p.ram_spans,
+        private_stack,
+        assume_default_mxcsr: p.assume_default_mxcsr,
+        max_blocks: p.max_blocks_override,
+        max_bytes: None,
+    };
+    let result = compare_pinned_sealed(
+        &left_subj,
+        &right_subj,
+        p.left_axioms,
+        p.right_axioms,
+        &opts,
+    )
+    .map_err(SdkError::analysis)?;
+    Ok(CompareOutcome {
+        verdict: result.verdict,
+        stats: CompareStats::default(),
+        axiom_descriptions: result.axiom_descriptions,
+        pinned_metadata: Some(result.metadata),
+    })
+}
+
+fn execute_behavioral(p: BehavioralParams<'_, '_, '_>) -> Result<CompareOutcome> {
+    let abi = p.left_img.abi();
+    if abi.name != p.right_img.abi().name {
+        return Err(SdkError::invalid_argument("compared functions must share the same ABI"));
+    }
+    let arch: &dyn arch_common::Lifter = match p.machine.profile().isa() {
+        arch_common::Isa::Gba => &arch_gba::Gba,
+        arch_common::Isa::X86_64 => &arch_x86::X86,
+        arch_common::Isa::MipsO32 => &arch_mips::Vr4300,
+    };
+    if p.registers.len() > 64 {
+        return Err(SdkError::invalid_argument("at most 64 observed registers"));
+    }
+    let mut registers = p.registers;
+    if registers.is_empty() || p.observe_callee_saved_gprs {
+        registers.extend(abi.results.first().copied());
+    }
+    if p.observe_callee_saved_gprs {
+        registers.extend(callee_saved_gprs(abi).map_err(SdkError::invalid_argument)?);
+    }
+    if p.zero_extend.len() > 64 {
+        return Err(SdkError::invalid_argument("at most 64 zero-extension premises"));
+    }
+    let private_stack = p.private_stack.map(|(sp, frame, alignment, _)| PrivateStack {
+        sp,
+        frame,
+        alignment,
+    });
+    let entry_stack_residue = p.private_stack.map_or(0, |(_, _, _, residue)| residue);
+    let entry_widths: BTreeMap<RegId, ir_core::ast::Width> = registers
+        .iter()
+        .chain(p.zero_extend.keys())
+        .copied()
+        .chain(private_stack.map(|ps| ps.sp))
+        .filter_map(|id| arch.register(id).map(|desc| (id, desc.width)))
+        .collect();
+    let observe = match p.observe {
+        CompareObserve::Return => Observe::Return,
+        CompareObserve::Events => Observe::Events,
+        CompareObserve::Ram => Observe::Ram,
+    };
+    let max_blocks = p.max_blocks_override.unwrap_or(p.limits.max_blocks);
+    if !(1..=256).contains(&max_blocks) {
+        return Err(SdkError::invalid_argument(
+            "max_blocks must be in 1..=256 for a relational comparison",
+        ));
+    }
+    let limits = RamLimits { max_blocks, ..p.limits };
+    let include_exceptions = p.has_receipts || !p.canonical_inputs;
+    let left_mem = ir_workbench::claim::MachineMemory::new(p.left_img, None)
+        .map_err(SdkError::workspace)?;
+    let right_mem = ir_workbench::claim::MachineMemory::new(p.right_img, None)
+        .map_err(SdkError::workspace)?;
+    let mut left_req = ir_workbench::claim::MachinePreparation::new(&left_mem, p.left_addr);
+    left_req.ordinary_ram = true;
+    left_req.mxcsr = p.assume_default_mxcsr;
+    left_req.include_exceptions = include_exceptions;
+    left_req.observe = CommitPoint::Exit;
+    let mut right_req = ir_workbench::claim::MachinePreparation::new(&right_mem, p.right_addr);
+    right_req.ordinary_ram = true;
+    right_req.mxcsr = p.assume_default_mxcsr;
+    right_req.include_exceptions = include_exceptions;
+    right_req.observe = CommitPoint::Exit;
+    let left_subj = ir_workbench::claim::prepare_machine(p.left_img, left_req)?;
+    let right_subj = ir_workbench::claim::prepare_machine(p.right_img, right_req)?;
+    let left_ro = left_subj.prepared.readonly();
+    let right_ro = right_subj.prepared.readonly();
+    let left_side = Side {
+        table: build_table(p.left_table, abi, left_ro)?,
+        image: left_ro.into(),
+    };
+    let right_side = Side {
+        table: build_table(p.right_table, abi, right_ro)?,
+        image: right_ro.into(),
+    };
+    let mut contract = Contract {
+        registers,
+        observe,
+        private_stack,
+        entry_stack_residue,
+        entry_widths,
+        zero_extend: p.zero_extend,
+        canonical_48: p.canonical_inputs,
+        canonical_stack: p.machine != MachineTarget::GBA,
+        force_original: p.force_original,
+        ..Contract::default()
+    };
+    let left_calls = match p.left_receipts {
+        Some(session) => {
+            if session.assumes_default_mxcsr() != p.assume_default_mxcsr {
+                return Err(SdkError::invalid_argument(
+                    "left receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
+                ));
+            }
+            Some(
+                session
+                    .ram(p.left_img, p.left_addr, RamHost::Comparison(&contract, &left_side))
+                    .map_err(|e| SdkError::analysis(e.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    let right_calls = match p.right_receipts {
+        Some(session) => {
+            if session.assumes_default_mxcsr() != p.assume_default_mxcsr {
+                return Err(SdkError::invalid_argument(
+                    "right receipt session MXCSR policy does not match compare assume_default_mxcsr setting",
+                ));
+            }
+            Some(
+                session
+                    .ram(p.right_img, p.right_addr, RamHost::Comparison(&contract, &right_side))
+                    .map_err(|e| SdkError::analysis(e.to_string()))?,
+            )
+        }
+        None => None,
+    };
+    let left_body = match left_calls.as_ref() {
+        Some(calls) => ir_workbench::claim::ComparisonBody::Originals(calls),
+        None => ir_workbench::claim::ComparisonBody::Machine(&left_subj),
+    };
+    let right_body = match right_calls.as_ref() {
+        Some(calls) => ir_workbench::claim::ComparisonBody::Originals(calls),
+        None => ir_workbench::claim::ComparisonBody::Machine(&right_subj),
+    };
+    contract.sides = [left_side, right_side];
+    let (verdict, stats) = compare_sealed(left_body, right_body, &mut contract, limits)
+        .map_err(SdkError::analysis)?;
+    Ok(CompareOutcome {
+        verdict,
+        stats,
+        axiom_descriptions: Vec::new(),
+        pinned_metadata: None,
+    })
+}
+
+/// Compare two verified `ir_core` functions through the sealed relational engine.
+///
+/// Optional read-only memory spans are bound per side via `ReadOnlyImage`, so
+/// lookup-table affine proofs and negative controls run with full contract sealing.
+pub fn compare_ir(
+    left: &ir_core::ast::Function,
+    right: &ir_core::ast::Function,
+    registers: BTreeSet<RegId>,
+    left_ro: &[(u64, &[u8])],
+    right_ro: &[(u64, &[u8])],
+    limits: RamLimits,
+) -> Result<CompareOutcome> {
+    let left_img = ir_passes::ReadOnlyImage::new(left_ro).map_err(SdkError::analysis)?;
+    let right_img = ir_passes::ReadOnlyImage::new(right_ro).map_err(SdkError::analysis)?;
+    let mut contract = Contract {
+        registers,
+        sides: [
+            Side {
+                image: (&left_img).into(),
+                table: None,
+            },
+            Side {
+                image: (&right_img).into(),
+                table: None,
+            },
+        ],
+        ..Contract::default()
+    };
+    let (verdict, stats) = compare_sealed(
+        ir_workbench::claim::ComparisonBody::Ir(left),
+        ir_workbench::claim::ComparisonBody::Ir(right),
+        &mut contract,
+        limits,
+    )
+    .map_err(SdkError::analysis)?;
+    Ok(CompareOutcome {
+        verdict,
+        stats,
+        axiom_descriptions: Vec::new(),
+        pinned_metadata: None,
+    })
 }
 
 impl<'a, 'b, 'w, T: X86Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, 'w, T, K, R> {
@@ -542,10 +668,13 @@ impl<'a, 'b, 'w, T: X86Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b
 impl<'a, 'b, 'w, T: Target, R: CodeState> CompareRequest<'a, 'b, 'w, T, Base, R> {
     /// Attach a re-verified v5 receipt session to the unmodified left [`Base`] program.
     ///
-    /// Excluded at compile time for patched [`Revision`](crate::program::Revision) handles.
+    /// Accepts `&ir_workbench::claim::receipts::Session<'_>` directly (such as
+    /// [`Workspace::receipts`](crate::workspace::Workspace::receipts)) as well as
+    /// `&ReceiptSession<'_>` via `Deref`. Excluded at compile time for patched
+    /// [`Revision`](crate::program::Revision) handles.
     pub fn with_left_receipts<'nw>(
         self,
-        receipts: &'nw ReceiptSession<'a>,
+        receipts: &'nw ir_workbench::claim::receipts::Session<'_>,
     ) -> CompareRequest<'a, 'b, 'nw, T, Base, R>
     where
         'w: 'nw,
@@ -580,10 +709,13 @@ impl<'a, 'b, 'w, T: Target, R: CodeState> CompareRequest<'a, 'b, 'w, T, Base, R>
 impl<'a, 'b, 'w, T: Target, K: CodeState> CompareRequest<'a, 'b, 'w, T, K, Base> {
     /// Attach a re-verified v5 receipt session to the unmodified right [`Base`] program.
     ///
-    /// Excluded at compile time for patched [`Revision`](crate::program::Revision) handles.
+    /// Accepts `&ir_workbench::claim::receipts::Session<'_>` directly (such as
+    /// [`Workspace::receipts`](crate::workspace::Workspace::receipts)) as well as
+    /// `&ReceiptSession<'_>` via `Deref`. Excluded at compile time for patched
+    /// [`Revision`](crate::program::Revision) handles.
     pub fn with_right_receipts<'nw>(
         self,
-        receipts: &'nw ReceiptSession<'b>,
+        receipts: &'nw ir_workbench::claim::receipts::Session<'_>,
     ) -> CompareRequest<'a, 'b, 'nw, T, K, Base>
     where
         'w: 'nw,
@@ -618,12 +750,14 @@ impl<'a, 'b, 'w, T: Target, K: CodeState> CompareRequest<'a, 'b, 'w, T, K, Base>
 impl<'a, 'b, 'w, T: Target> CompareRequest<'a, 'b, 'w, T, Base, Base> {
     /// Attach optional re-verified v5 receipt sessions to both unmodified [`Base`] programs.
     ///
+    /// Accepts `Option<&ir_workbench::claim::receipts::Session<'_>>` directly
+    /// (such as [`Workspace::receipts`](crate::workspace::Workspace::receipts)).
     /// Excluded at compile time whenever either side is a patched
     /// [`Revision`](crate::program::Revision).
     pub fn with_receipts<'nw>(
         self,
-        left: Option<&'nw ReceiptSession<'a>>,
-        right: Option<&'nw ReceiptSession<'b>>,
+        left: Option<&'nw ir_workbench::claim::receipts::Session<'_>>,
+        right: Option<&'nw ir_workbench::claim::receipts::Session<'_>>,
     ) -> CompareRequest<'a, 'b, 'nw, T, Base, Base> {
         CompareRequest {
             left: self.left,

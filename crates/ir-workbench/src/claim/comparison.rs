@@ -850,6 +850,8 @@ pub struct ReplayedDifference {
     scope: &'static str,
     binary_outputs: Option<String>,
     spec_outputs: Option<String>,
+    binary_output_values: Option<Vec<ir_core::ast::Bits>>,
+    spec_output_values: Option<Vec<ir_core::ast::Bits>>,
     replay: Option<Box<ir_sat::equiv::RamCounterexample>>,
 }
 
@@ -859,6 +861,14 @@ impl ReplayedDifference {
     pub fn scope(&self) -> &'static str { self.scope }
     pub fn binary_outputs(&self) -> Option<&str> { self.binary_outputs.as_deref() }
     pub fn spec_outputs(&self) -> Option<&str> { self.spec_outputs.as_deref() }
+    /// Structured concrete outputs observed on the binary/left side when available.
+    pub fn binary_output_values(&self) -> Option<&[ir_core::ast::Bits]> {
+        self.binary_output_values.as_deref()
+    }
+    /// Structured concrete outputs observed on the spec/right side when available.
+    pub fn spec_output_values(&self) -> Option<&[ir_core::ast::Bits]> {
+        self.spec_output_values.as_deref()
+    }
     pub fn replay(&self) -> Option<&ir_sat::equiv::RamCounterexample> { self.replay.as_deref() }
 }
 
@@ -1014,6 +1024,8 @@ pub fn compare_sealed<'a>(
                 scope: "relational_replay",
                 binary_outputs: None,
                 spec_outputs: None,
+                binary_output_values: None,
+                spec_output_values: None,
                 replay: Some(Box::new(replay)),
             })
         }
@@ -1180,6 +1192,8 @@ pub fn compare_spec_sealed_with_diagnostics(
                 scope: "original_body_replay",
                 binary_outputs: Some(format!("{:?}", cex.binary_outputs)),
                 spec_outputs: Some(format!("{:?}", cex.spec_outputs)),
+                binary_output_values: Some(cex.binary_outputs.outputs),
+                spec_output_values: Some(cex.spec_outputs.outputs),
                 replay: None,
             }),
             all_descs,
@@ -1651,6 +1665,31 @@ pub fn build_pinned_comparison(
         limits,
     };
     Ok(PreparedPinnedComparison { contract, limits, metadata })
+}
+
+/// Compute the exact [`ComparisonContract`] expected for a pinned-RAM or
+/// axiom-backed comparison purely from its inputs (independent of any verdict).
+pub fn expected_pinned_contract(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    l_plan: Option<Arc<SiteAxiomPlan>>,
+    r_plan: Option<&SiteAxiomPlan>,
+    opts: &PinnedComparisonOptions,
+) -> Result<ComparisonContract, String> {
+    let prepared = build_pinned_comparison(left, right, l_plan, r_plan, opts)?;
+    let mut site_axioms = BTreeSet::new();
+    for plan in [prepared.contract.site_axioms.as_deref(), r_plan].into_iter().flatten() {
+        site_axioms.extend(plan.sites.values().map(|site| site.premise()));
+    }
+    let receipt_premises = prepared.contract.proof_premises();
+    Ok(derive_spec_contract(
+        left,
+        right,
+        &prepared.contract,
+        r_plan,
+        receipt_premises,
+        site_axioms,
+    ))
 }
 
 /// Build and execute a sealed pinned-RAM or axiom-backed comparison between two

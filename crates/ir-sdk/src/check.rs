@@ -21,7 +21,6 @@ use crate::{
     error::{Result, SdkError},
     program::{Base, CodeState},
     target::{Target, X86Target},
-    verify::ReceiptSession,
     view::FuncRef,
 };
 
@@ -86,7 +85,7 @@ pub struct CheckBuilder<'a, 'w, T: Target, K: CodeState> {
     limits: Limits,
     replay_steps: Option<usize>,
     project: Option<&'w Project>,
-    receipts: Option<&'w ReceiptSession<'a>>,
+    receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
     _state: PhantomData<&'w ()>,
 }
 
@@ -298,7 +297,10 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
             })
             .collect::<std::result::Result<Vec<_>, String>>()
             .map_err(SdkError::invalid_argument)?;
-        let memory = ir_workbench::claim::MachineMemory::new(image, self.project)
+        let project = self
+            .project
+            .or_else(|| self.receipts.and_then(ir_workbench::claim::receipts::Session::project));
+        let memory = ir_workbench::claim::MachineMemory::new(image, project)
             .map_err(SdkError::workspace)?;
         let budget = SolverBudget::new(self.limits.max_calls, self.limits.max_ticks);
         let observe = if parsed.iter().any(CheckQuery::observes_registers) {
@@ -319,7 +321,7 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
             .iter()
             .any(|q| matches!(q, CheckQuery::Sink { selector: "indirect" }));
         req.solver = Some((self.limits, &budget));
-        req.receipts = self.receipts.map(ReceiptSession::inner);
+        req.receipts = self.receipts;
         let subject = ir_workbench::claim::prepare_machine(image, req)?;
         let query_limits = QueryLimits {
             limits: self.limits,
@@ -375,9 +377,15 @@ impl<'a, 'w, T: X86Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
 impl<'a, 'w, T: Target> CheckBuilder<'a, 'w, T, Base> {
     /// Bind a re-verified v5 receipt session onto this unmodified base program.
     ///
-    /// Excluded at compile time for patched [`Revision<T>`](crate::program::Revision)
-    /// handles so base receipts can never bind to modified code.
-    pub fn with_receipts<'nw>(self, receipts: &'nw ReceiptSession<'a>) -> CheckBuilder<'a, 'nw, T, Base>
+    /// Accepts `&ir_workbench::claim::receipts::Session<'_>` directly (such as
+    /// [`Workspace::receipts`](crate::workspace::Workspace::receipts)) as well as
+    /// `&ReceiptSession<'_>` via `Deref`. Excluded at compile time for patched
+    /// [`Revision<T>`](crate::program::Revision) handles so base receipts can
+    /// never bind to modified code.
+    pub fn with_receipts<'nw>(
+        self,
+        receipts: &'nw ir_workbench::claim::receipts::Session<'_>,
+    ) -> CheckBuilder<'a, 'nw, T, Base>
     where
         'w: 'nw,
     {

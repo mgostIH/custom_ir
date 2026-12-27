@@ -43,11 +43,14 @@ pub use check::{
     IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
     NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits, WitnessClaim,
 };
-pub use compare::{CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs};
+pub use compare::{
+    CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs, compare_ir,
+    expected_pinned_contract,
+};
 pub use error::{Result, SdkError};
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
-    VerifiedBootRanges,
+    VerifiedBootRanges, XrefKind, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
 };
 pub use inspect::{
     ByteSlice, CfgBlockSummary, CfgSummary, DecodedWord, DisasmInst, DisasmListing,

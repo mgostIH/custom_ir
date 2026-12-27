@@ -500,6 +500,8 @@ impl<'a> Session<'a> {
         &self.plan
     }
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
+    /// Borrow the project manifest that admitted this receipt session, if any.
+    pub fn project(&self) -> Option<&'a Project> { self.project }
 
     /// Project verified, site-keyed elimination notes for `entry` from this
     /// session's re-checked receipt proof run. Returns empty if `entry` has no
