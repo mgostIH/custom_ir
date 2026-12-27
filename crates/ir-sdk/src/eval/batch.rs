@@ -30,7 +30,7 @@ use super::{
 };
 
 /// Provenance flags copied from an indexed function summary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct EvidenceProvenance {
     /// True if the function summary comes from a declared signature.
     pub declared: bool,

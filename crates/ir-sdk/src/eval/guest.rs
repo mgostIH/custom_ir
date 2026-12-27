@@ -7,7 +7,10 @@ use std::{
 
 use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress};
 use ir_core::{
-    ast::{Bits, Block, BlockId, Endian, Function, Inst, ObservationOp, Op, Operand, RegId, Term, TrapReason, Width},
+    ast::{
+        Bits, Block, BlockId, Endian, Function, Inst, ObservationOp, Op, Operand, RegId, Term,
+        TrapReason, Width,
+    },
     provenance::{Address, Bundle, Provenance, Site as IrSite, SourceInst},
 };
 use ir_eval::sandbox::{
@@ -72,12 +75,17 @@ pub const INITIAL_CODE: &str = "initial-code-bytes";
 const MAX_BLOCKS: usize = 4096;
 
 /// Parse an embedded matched-cartridge ELF symbol file when present.
-pub fn cartridge_elf(image: &AdmittedImage) -> std::result::Result<Option<gba_image::Elf<'_>>, String> {
+pub fn cartridge_elf(
+    image: &AdmittedImage,
+) -> std::result::Result<Option<gba_image::Elf<'_>>, String> {
     match image.bytes() {
-        ImageBytes::Gba { symbols: Some(elf), .. } => gba_image::parse_elf(elf).map(Some),
-        ImageBytes::Pe(_) | ImageBytes::Elf(_) | ImageBytes::Gba { symbols: None, .. } | ImageBytes::N64(_) => {
-            Ok(None)
-        }
+        ImageBytes::Gba {
+            symbols: Some(elf), ..
+        } => gba_image::parse_elf(elf).map(Some),
+        ImageBytes::Pe(_)
+        | ImageBytes::Elf(_)
+        | ImageBytes::Gba { symbols: None, .. }
+        | ImageBytes::N64(_) => Ok(None),
     }
 }
 
@@ -323,7 +331,9 @@ fn x86_subregister_hint(name: &str) -> Option<String> {
         "r15d" | "r15w" | "r15b" => "r15",
         _ => return None,
     };
-    Some(format!("subregister alias; use full architectural register {parent}"))
+    Some(format!(
+        "subregister alias; use full architectural register {parent}"
+    ))
 }
 
 /// Non-generic target adapter binding an [`AdmittedImage`] to its lifter and ABI.
@@ -399,7 +409,9 @@ impl<'a, 'e> Guest<'a, 'e> {
     pub fn captured_pc(&self, raw: u64) -> std::result::Result<Address, String> {
         let at = self.code_pc(raw, None)?;
         if !matches!(self.image.bytes(), ImageBytes::Gba { .. }) && at.pc != raw {
-            return Err(format!("non-canonical captured instruction address {raw:#x}"));
+            return Err(format!(
+                "non-canonical captured instruction address {raw:#x}"
+            ));
         }
         Ok(at)
     }
@@ -407,8 +419,12 @@ impl<'a, 'e> Guest<'a, 'e> {
     /// Resolve a symbol directly from the admitted image (or matched cartridge ELF).
     pub fn symbol(&self, text: &str) -> std::result::Result<Address, String> {
         match self.image.bytes() {
-            ImageBytes::Elf(image) => crate::inspect::elf_symbol(image, text).map_err(|e| e.to_string()),
-            ImageBytes::Pe(image) => crate::inspect::pe_symbol(image, text).map_err(|e| e.to_string()),
+            ImageBytes::Elf(image) => {
+                crate::inspect::elf_symbol(image, text).map_err(|e| e.to_string())
+            }
+            ImageBytes::Pe(image) => {
+                crate::inspect::pe_symbol(image, text).map_err(|e| e.to_string())
+            }
             ImageBytes::Gba { .. } => {
                 if let Some(rom) = &self.cartridge {
                     let selected = rom.select(&[text.to_owned()], &[], None)?;
@@ -444,7 +460,11 @@ impl<'a, 'e> Guest<'a, 'e> {
     }
 
     /// Decode one machine window with x86 status guards installed for replay.
-    pub fn decode(&self, root: Address, at: Address) -> std::result::Result<Option<Lifted>, String> {
+    pub fn decode(
+        &self,
+        root: Address,
+        at: Address,
+    ) -> std::result::Result<Option<Lifted>, String> {
         let mut unit = self.decode_machine(root, at)?;
         if self.x86()
             && let Some(unit) = &mut unit
@@ -785,6 +805,7 @@ pub(crate) fn execute_guest_eval(
     spec: GuestEvalSpec,
     captured: Option<&ir_index::trace::Snapshot>,
     inline_body: Option<(ResolvedFunction, BTreeMap<u32, Bits>)>,
+    index: Option<&mut ir_index::WorkspaceSession>,
 ) -> Result<EvalResult> {
     if !(1..=MAX_STEPS).contains(&spec.max_steps) {
         return Err(SdkError::invalid_argument(format!(
@@ -836,11 +857,13 @@ pub(crate) fn execute_guest_eval(
             cfg.regions.reserve(spec.memory.len());
             for (addr, bytes) in spec.memory {
                 if bytes.is_empty() {
-                    return Err(SdkError::invalid_argument("memory region bytes cannot be empty"));
+                    return Err(SdkError::invalid_argument(
+                        "memory region bytes cannot be empty",
+                    ));
                 }
-                remaining = remaining
-                    .checked_sub(bytes.len())
-                    .ok_or_else(|| SdkError::invalid_argument("memory regions exceed the 1 MiB cap"))?;
+                remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                    SdkError::invalid_argument("memory regions exceed the 1 MiB cap")
+                })?;
                 let len = bytes.len() as u64;
                 let start = ir_index::GuestDataAddr::span(guest.abi, addr, len)
                     .map_err(SdkError::invalid_argument)?
@@ -877,17 +900,16 @@ pub(crate) fn execute_guest_eval(
         if captured.is_none()
             && let ImageBytes::N64(n64) = guest.image.bytes()
         {
-            snapshot::check_boot_code(n64, spec.entry, None, &cfg.regions[supplied_start..])
+            snapshot::check_boot_code(n64, spec.entry, index, &cfg.regions[supplied_start..])
                 .map_err(SdkError::invalid_argument)?;
         }
     }
 
     let mut used = BTreeSet::new();
     for (reg_id, value) in spec.registers {
-        let reg = guest
-            .lifter
-            .register(reg_id)
-            .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", reg_id.0)))?;
+        let reg = guest.lifter.register(reg_id).ok_or_else(|| {
+            SdkError::target(format!("unknown architectural register {}", reg_id.0))
+        })?;
         if reg.id == cfg.sp_reg
             || Some(reg.id) == cfg.link_reg
             || Some(reg.id) == cfg.pc_reg
@@ -928,10 +950,9 @@ pub(crate) fn execute_guest_eval(
     }
 
     for buf in spec.buffers {
-        let reg = guest
-            .lifter
-            .register(buf.reg)
-            .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", buf.reg.0)))?;
+        let reg = guest.lifter.register(buf.reg).ok_or_else(|| {
+            SdkError::target(format!("unknown architectural register {}", buf.reg.0))
+        })?;
         if reg.id == cfg.sp_reg
             || Some(reg.id) == cfg.link_reg
             || Some(reg.id) == cfg.pc_reg
@@ -979,22 +1000,20 @@ pub(crate) fn execute_guest_eval(
                 super::MAX_PREVIEW_BYTES
             )));
         }
-        let reg = guest
-            .lifter
-            .register(reg_id)
-            .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", reg_id.0)))?;
+        let reg = guest.lifter.register(reg_id).ok_or_else(|| {
+            SdkError::target(format!("unknown architectural register {}", reg_id.0))
+        })?;
         cfg.observed_regs.push(reg.id);
         inspections.push((reg.id, reg.name.to_owned(), len));
     }
-    let concretize_reg = spec
-        .smt_concretize
-        .map(|id| {
-            guest
-                .lifter
-                .register(id)
-                .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", id.0)))
-        })
-        .transpose()?;
+    let concretize_reg =
+        spec.smt_concretize
+            .map(|id| {
+                guest.lifter.register(id).ok_or_else(|| {
+                    SdkError::target(format!("unknown architectural register {}", id.0))
+                })
+            })
+            .transpose()?;
     if let Some(reg) = concretize_reg {
         cfg.observed_regs.push(reg.id);
     }
@@ -1024,8 +1043,17 @@ pub(crate) fn execute_guest_eval(
     if let Some(error) = resolver.mapping_error.take() {
         return Err(SdkError::invalid_argument(error));
     }
-    let smt_concretization = concretize_reg
-        .map(|reg| smt_concretize(&guest, &body, entry, &cfg, reg, &mut resolver, supplied_inline));
+    let smt_concretization = concretize_reg.map(|reg| {
+        smt_concretize(
+            &guest,
+            &body,
+            entry,
+            &cfg,
+            reg,
+            &mut resolver,
+            supplied_inline,
+        )
+    });
     if let Some(error) = resolver.mapping_error {
         return Err(SdkError::invalid_argument(error));
     }
@@ -1117,7 +1145,8 @@ fn smt_concretize(
         None
     };
     let solver_body = symbolic.as_ref().unwrap_or(body);
-    let result = deobf::concretize_output(&solver_body.function, &solver_body.provenance, &observation);
+    let result =
+        deobf::concretize_output(&solver_body.function, &solver_body.provenance, &observation);
     let mut replay = |inputs: &deobf::WitnessInputs, value: &Bits| {
         deobf::verify_witness(
             &body.function,

@@ -1,5 +1,6 @@
 //! Exact, bounded one-tick projection for reset machines. Every feasible path must
 //! return; unsupported effects, exhausted fuel and solver limits are not equivalence.
+pub mod learning;
 use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
 use crate::{
     path::{

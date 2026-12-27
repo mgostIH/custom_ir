@@ -31,9 +31,11 @@ use crate::{
 };
 
 mod batch;
+mod evidence;
 mod guest;
 #[cfg(feature = "cranelift")]
 mod parity;
+mod selector;
 mod snapshot;
 mod standalone;
 
@@ -41,6 +43,7 @@ pub use batch::{
     BatchCallSite, BatchOptions, BatchReport, BatchSiteOutcome, BatchSiteResult, CallerFacts,
     EvidenceProvenance, evaluate_call_sites, lifted_input_registers, site_inputs,
 };
+pub use evidence::{Eligibility, EvaluationRecord, IndexedEvaluation, evaluate_indexed};
 pub use guest::{
     ANALYST_MEM, FRAME_BACKING, FRAME_BACKING_NAME, FRAME_BUFFER, Guest, IMMUTABLE, INITIAL,
     INITIAL_CODE, MAX_BUFFER, MAX_BUFFERS, MAX_FUNCTIONS, MAX_INSPECTIONS, MAX_MAPPED_BYTES,
@@ -54,9 +57,10 @@ pub use parity::{
     CraneliftParityReport, CraneliftParityStatus, eval_ir_with_cranelift_parity,
     eval_with_cranelift_parity,
 };
+pub use selector::Selector;
 pub use snapshot::{
-    check_boot_code, check_captured_code, check_image_code, evaluate_snapshot, prepare_capture,
-    resolve_captured_entry,
+    check_boot_code, check_captured_code, check_image_code, evaluate_snapshot, evaluate_trace,
+    prepare_capture, resolve_captured_entry,
 };
 pub use standalone::{
     IMAGE_IR_SOURCE, MAX_INLINE_IR_BYTES, MAX_INLINE_LANES, MAX_INLINE_WIDTH, STANDALONE_ABI,
@@ -155,24 +159,38 @@ impl EvalStop {
         match self {
             Self::Returned => Verdict::Returned,
             Self::StoppedAtPc => Verdict::StoppedAtPc,
-            Self::Trapped { reason, pc } => Verdict::Trapped { reason: *reason, pc: *pc },
+            Self::Trapped { reason, pc } => Verdict::Trapped {
+                reason: *reason,
+                pc: *pc,
+            },
             Self::StepLimit { pc } => Verdict::StepLimit { pc: *pc },
-            Self::UnmodeledCall { target, pc } => Verdict::UnmodeledCall { target: *target, pc: *pc },
-            Self::UnmappedRead { addr, size, pc } => {
-                Verdict::UnmappedRead { addr: *addr, size: *size, pc: *pc }
-            }
-            Self::UnmappedWrite { addr, size, pc } => {
-                Verdict::UnmappedWrite { addr: *addr, size: *size, pc: *pc }
-            }
-            Self::ReadOnlyWrite { addr, size, pc } => {
-                Verdict::ReadOnlyWrite { addr: *addr, size: *size, pc: *pc }
-            }
-            Self::UnmodeledEvent { detail, pc } => {
-                Verdict::UnmodeledEvent { detail: detail.clone(), pc: *pc }
-            }
-            Self::CallDepthLimit { depth, pc } => {
-                Verdict::CallDepthLimit { depth: *depth, pc: *pc }
-            }
+            Self::UnmodeledCall { target, pc } => Verdict::UnmodeledCall {
+                target: *target,
+                pc: *pc,
+            },
+            Self::UnmappedRead { addr, size, pc } => Verdict::UnmappedRead {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Self::UnmappedWrite { addr, size, pc } => Verdict::UnmappedWrite {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Self::ReadOnlyWrite { addr, size, pc } => Verdict::ReadOnlyWrite {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Self::UnmodeledEvent { detail, pc } => Verdict::UnmodeledEvent {
+                detail: detail.clone(),
+                pc: *pc,
+            },
+            Self::CallDepthLimit { depth, pc } => Verdict::CallDepthLimit {
+                depth: *depth,
+                pc: *pc,
+            },
         }
     }
 }
@@ -182,24 +200,38 @@ impl From<&Verdict> for EvalStop {
         match verdict {
             Verdict::Returned => Self::Returned,
             Verdict::StoppedAtPc => Self::StoppedAtPc,
-            Verdict::Trapped { reason, pc } => Self::Trapped { reason: *reason, pc: *pc },
+            Verdict::Trapped { reason, pc } => Self::Trapped {
+                reason: *reason,
+                pc: *pc,
+            },
             Verdict::StepLimit { pc } => Self::StepLimit { pc: *pc },
-            Verdict::UnmodeledCall { target, pc } => Self::UnmodeledCall { target: *target, pc: *pc },
-            Verdict::UnmappedRead { addr, size, pc } => {
-                Self::UnmappedRead { addr: *addr, size: *size, pc: *pc }
-            }
-            Verdict::UnmappedWrite { addr, size, pc } => {
-                Self::UnmappedWrite { addr: *addr, size: *size, pc: *pc }
-            }
-            Verdict::ReadOnlyWrite { addr, size, pc } => {
-                Self::ReadOnlyWrite { addr: *addr, size: *size, pc: *pc }
-            }
-            Verdict::UnmodeledEvent { detail, pc } => {
-                Self::UnmodeledEvent { detail: detail.clone(), pc: *pc }
-            }
-            Verdict::CallDepthLimit { depth, pc } => {
-                Self::CallDepthLimit { depth: *depth, pc: *pc }
-            }
+            Verdict::UnmodeledCall { target, pc } => Self::UnmodeledCall {
+                target: *target,
+                pc: *pc,
+            },
+            Verdict::UnmappedRead { addr, size, pc } => Self::UnmappedRead {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Verdict::UnmappedWrite { addr, size, pc } => Self::UnmappedWrite {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Verdict::ReadOnlyWrite { addr, size, pc } => Self::ReadOnlyWrite {
+                addr: *addr,
+                size: *size,
+                pc: *pc,
+            },
+            Verdict::UnmodeledEvent { detail, pc } => Self::UnmodeledEvent {
+                detail: detail.clone(),
+                pc: *pc,
+            },
+            Verdict::CallDepthLimit { depth, pc } => Self::CallDepthLimit {
+                depth: *depth,
+                pc: *pc,
+            },
         }
     }
 }
@@ -228,7 +260,10 @@ impl OwnedMemorySnapshot {
 
     /// Return up to `max_len` contiguous initialized bytes starting at `addr`.
     pub fn read_bytes(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
-        let idx = self.spans.partition_point(|(start, _)| *start <= addr).checked_sub(1)?;
+        let idx = self
+            .spans
+            .partition_point(|(start, _)| *start <= addr)
+            .checked_sub(1)?;
         let (start, bytes) = &self.spans[idx];
         let off = usize::try_from(addr.checked_sub(*start)?).ok()?;
         if off >= bytes.len() {
@@ -728,6 +763,32 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
 }
 
 impl<'a, T: X86Target, K: CodeState> EvalRequest<'a, T, K> {
+    /// Set all modeled x86 status flags. Reserved bits and IF must match
+    /// long-mode entry state. Per-flag overrides conflict in either order.
+    pub fn rflags(mut self, flags: u64) -> Result<Self> {
+        if flags & !0x0cd5 != 0x0202 {
+            return Err(SdkError::invalid_argument(format!(
+                "unsupported RFLAGS value {flags:#x}: only CF/PF/AF/ZF/SF/DF/OF may vary; reserved bit 1 and IF must be set"
+            )));
+        }
+        for (reg, bit) in arch_common::registers::x86::FLAGS {
+            if self
+                .spec
+                .registers
+                .insert(
+                    reg,
+                    Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1),
+                )
+                .is_some()
+            {
+                return Err(SdkError::invalid_argument(format!(
+                    "duplicate initial value for flag {reg:?}"
+                )));
+            }
+        }
+        Ok(self)
+    }
+
     /// Supply default x86 MXCSR controls (`0x1f80`) unless explicitly set.
     pub fn assume_default_mxcsr(mut self) -> Self {
         self.spec.assume_default_mxcsr = true;
@@ -772,7 +833,18 @@ pub fn execute_eval(
     spec: GuestEvalSpec,
     captured: Option<&ir_index::trace::Snapshot>,
 ) -> Result<EvalResult> {
-    guest::execute_guest_eval(image, spec, captured, None)
+    guest::execute_guest_eval(image, spec, captured, None, None)
+}
+
+/// Evaluate one indexed entry. An index can further restrict analyst writes
+/// (including N64 boot code and immutable data), never authorize a new mapping.
+pub fn evaluate_indexed_entry(
+    image: &ir_image::AdmittedImage,
+    index: &mut ir_index::WorkspaceSession,
+    spec: GuestEvalSpec,
+) -> Result<EvalResult> {
+    crate::index::check_index_binding(image, index.header())?;
+    guest::execute_guest_eval(image, spec, None, None, Some(index))
 }
 
 /// Internal helper building an [`EvalContract`] from a configured sandbox run.
@@ -784,9 +856,10 @@ pub(crate) fn build_contract(
     captured: bool,
     inline_ir: bool,
 ) -> EvalContract {
-    let is_x86 = image.is_some_and(|img| matches!(img.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)));
-    let relro_assumed =
-        image.is_some_and(|img| matches!(img.bytes(), ImageBytes::Elf(e) if e.eval_relro.is_some()));
+    let is_x86 =
+        image.is_some_and(|img| matches!(img.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)));
+    let relro_assumed = image
+        .is_some_and(|img| matches!(img.bytes(), ImageBytes::Elf(e) if e.eval_relro.is_some()));
     let allocator = config.allocator.as_ref().map(|a| EvalAllocatorSummary {
         heap_base: a.heap_base,
         heap_size: a.heap_size,
@@ -802,11 +875,7 @@ pub(crate) fn build_contract(
         relro_assumed,
         assume_default_mxcsr: config.assume_default_mxcsr,
         initial_code_mapped: include_initial_data && config.has_delay_slots,
-        stack_bytes: if no_guest_stack {
-            0
-        } else {
-            config.stack_size
-        },
+        stack_bytes: if no_guest_stack { 0 } else { config.stack_size },
         register_home_bytes: if no_guest_stack {
             0
         } else {
@@ -921,7 +990,14 @@ pub(crate) fn project_sandbox_result(
         stop,
         registers: run.state.registers.clone(),
         memory: OwnedMemorySnapshot::from_spans(memory_spans),
-        contract: build_contract(abi, config, image, include_initial_data, captured, inline_ir),
+        contract: build_contract(
+            abi,
+            config,
+            image,
+            include_initial_data,
+            captured,
+            inline_ir,
+        ),
         steps: run.steps,
         return_values: run.return_values.clone(),
         buffers,

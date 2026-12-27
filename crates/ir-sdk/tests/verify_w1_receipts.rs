@@ -3,6 +3,8 @@
 mod cartridge;
 #[path = "verify_support/leaf.rs"]
 mod leaf;
+#[path = "receipt_support/stack.rs"]
+mod stack;
 use ir_core::{
     ast::{Bits, RegId, Width},
     provenance::Address,
@@ -75,6 +77,120 @@ fn matching_live_subject_readmits_but_mutation_policy_and_domain_changes_do_not(
             .admit(dir.path())
             .is_err()
     );
+}
+
+#[test]
+fn matching_code_is_insufficient_without_placement_entry_spec_method_and_intact_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = PrivateTempDir::new("identity");
+    let leaf = [0x8d, 0x47, 7, 0xc3];
+    let mut image = build_elf(&[
+        (TEXT_BASE, "first", &leaf),
+        (TEXT_BASE + 16, "second", &leaf),
+    ]);
+    image[16] = 3; // ET_DYN: same bytes at two valid placements.
+    let load = |base| {
+        Program::<Elf64>::from_elf_bytes_at(image.clone(), ir_image::PlacementRequest::at(base))
+    };
+    let program = load(0)?;
+    let first = program.function_by_name("first")?;
+    let (spec, contract) = leaf_interface();
+    let verify = || first.verification(spec.clone(), contract.clone());
+    let published = verify().publish(dir.path())?;
+    assert_eq!(
+        verify().admit(dir.path())?.admission().root(),
+        published.admission().root()
+    );
+    assert!(
+        program
+            .function_by_name("second")?
+            .verification(spec.clone(), contract.clone())
+            .admit(dir.path())
+            .is_err()
+    );
+    let shifted = load(0x100000)?;
+    assert_ne!(first.pc(), shifted.function_by_name("first")?.pc());
+    assert!(
+        shifted
+            .function_by_name("first")?
+            .verification(spec, contract.clone())
+            .admit(dir.path())
+            .is_err()
+    );
+    let other = parse("fn @other(%x: bv64) -> bv64 {entry: ret 7:bv64}")?;
+    assert!(
+        first
+            .verification(other, contract)
+            .admit(dir.path())
+            .is_err()
+    );
+    let alternate = if published.scope().method == ExactMethod::ExactSatDrat {
+        ExactMethod::ExactSmtUnsat
+    } else {
+        ExactMethod::ExactSatDrat
+    };
+    let (spec, contract) = leaf_interface();
+    assert!(
+        first
+            .verification(spec.clone(), contract.clone())
+            .method(alternate)
+            .admit(dir.path())
+            .is_err()
+    );
+    let manifest = dir.path().join("manifest.json");
+    let mut bytes = std::fs::read(&manifest)?;
+    bytes[0] ^= 1;
+    std::fs::write(&manifest, bytes)?;
+    assert!(
+        first
+            .verification(spec, contract)
+            .admit(dir.path())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_dependencies_bind_only_the_expected_child_package()
+-> Result<(), Box<dyn std::error::Error>> {
+    let leaf_dir = PrivateTempDir::new("dep");
+    let parent_dir = PrivateTempDir::new("caller");
+    // Reserve 8 bytes, call the second function, restore RSP without touching flags.
+    let wrapper = [
+        0x48, 0x8d, 0x64, 0x24, 0xf8, 0xe8, 0x16, 0, 0, 0, 0x48, 0x8d, 0x64, 0x24, 8, 0xc3,
+    ];
+    let p = Program::<Elf64>::from_elf_bytes(build_elf(&[
+        (TEXT_BASE, "wrapper", &wrapper),
+        (TEXT_BASE + 32, "leaf", &[0x8d, 0x47, 7, 0xc3]),
+    ]))?;
+    let (spec, contract) = leaf_interface();
+    p.function_by_name("leaf")?
+        .verification(spec.clone(), contract.clone())
+        .publish(leaf_dir.path())?;
+    let f = p.function_by_name("wrapper")?;
+    let contract = stack::caller(contract);
+    let check = || {
+        f.verification(spec.clone(), contract.clone())
+            .dependencies(leaf_dir.path())
+    };
+    let published = check().publish(parent_dir.path())?;
+    assert_eq!(published.plan().receipts().count(), 2);
+    let admitted = check().admit(parent_dir.path())?;
+    assert_eq!(admitted.admission().root(), published.admission().root());
+    assert!(
+        f.verification(spec, contract)
+            .admit(parent_dir.path())
+            .is_err()
+    );
+    std::fs::write(leaf_dir.path().join("manifest.json"), b"{")?;
+    let (spec, contract) = leaf_interface();
+    assert!(
+        f.verification(spec, stack::caller(contract))
+            .dependencies(leaf_dir.path())
+            .admit(parent_dir.path())
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]
@@ -166,6 +282,35 @@ fn inductive_receipt_without_measure_does_not_prove_termination() {
             .expect("verify w1 receipts fixture");
         assert_eq!(checked.scope().termination, Termination::Partial);
         assert!(!checked.scope().is_closed_total());
+
+        // A straight-line caller inherits termination even though it has no loop of its own.
+        let caller = ir_sat::receipt::Program::supplied(
+            Address { pc: 8, ..entry },
+            MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            parse(&format!(
+                "fn @caller() -> () {{entry: call {}:bv32, 24:bv64, done\n done: ret }}",
+                entry.context.0
+            ))
+            .expect("caller"),
+        )
+        .expect("supplied caller");
+        let mut caller_domain = contract.clone();
+        caller_domain.loops.clear();
+        let calls = checked
+            .plan()
+            .calls(&caller, &caller_domain)
+            .expect("bind partial callee");
+        assert_eq!(calls.decisions().count(), 1);
+        caller_domain.calls = Some(std::sync::Arc::new(calls));
+        let scope = ProofScope::proved(
+            &caller_domain,
+            &spec::Certificate::SmtUnsat,
+            Termination::Total,
+        );
+        assert_eq!(scope.method, ExactMethod::ExactSmtUnsat);
+        assert_eq!(scope.termination, Termination::Partial);
+        assert!(!scope.is_closed_total());
     }
 }
 

@@ -338,7 +338,8 @@ fn static_lifter_for(target: MachineTarget) -> &'static dyn Lifter {
     }
 }
 
-fn trusted_lifter_for(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
+/// Reconstruct the architecture and lift policy committed to by this snapshot.
+pub fn trusted_lifter_for(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
     let policy = snapshot.policy();
     match snapshot.placement().target().profile().isa() {
         Isa::X86_64 => {

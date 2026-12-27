@@ -105,7 +105,8 @@ pub fn check_boot_code(
     let payload = image.kernel_range();
     validate_regions(regions)?;
     let overlap = |start, end| {
-        let first = regions.partition_point(|r| r.start.saturating_add(r.bytes.len() as u64) <= start);
+        let first =
+            regions.partition_point(|r| r.start.saturating_add(r.bytes.len() as u64) <= start);
         regions
             .get(first)
             .filter(|r| r.start < end)
@@ -129,7 +130,12 @@ pub fn check_boot_code(
         }
         for row in &index.report_snapshot()?.functions {
             pending.push(row.entry.into());
-            pending.extend(row.joined().calls.iter().map(|edge| Address::from(edge.target)));
+            pending.extend(
+                row.joined()
+                    .calls
+                    .iter()
+                    .map(|edge| Address::from(edge.target)),
+            );
             pending.extend(
                 row.joined()
                     .indirect_sites
@@ -141,7 +147,9 @@ pub fn check_boot_code(
     }
     let mut visited = vec![false; ((payload.end - payload.start) as usize).div_ceil(4)];
     while let Some(at) = pending.pop() {
-        if at.context != image.entry.context || !payload.contains(&at.pc) || !at.pc.is_multiple_of(4)
+        if at.context != image.entry.context
+            || !payload.contains(&at.pc)
+            || !at.pc.is_multiple_of(4)
         {
             continue;
         }
@@ -198,17 +206,14 @@ pub fn resolve_captured_entry(
 ) -> std::result::Result<Address, String> {
     let raw = if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) {
         let t_reg = arch_common::registers::gba::T;
-        let t_bit = registers
-            .get(&t_reg)
-            .map(Bits::low_u64)
-            .or_else(|| {
-                capture
-                    .regs
-                    .iter()
-                    .find(|(k, _)| guest.register(k).is_ok_and(|reg| reg.id == t_reg))
-                    .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
-                    .map(|b| b.low_u64())
-            });
+        let t_bit = registers.get(&t_reg).map(Bits::low_u64).or_else(|| {
+            capture
+                .regs
+                .iter()
+                .find(|(k, _)| guest.register(k).is_ok_and(|reg| reg.id == t_reg))
+                .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
+                .map(|b| b.low_u64())
+        });
         t_bit.map_or(capture.entry, |t| (capture.entry & !1) | t)
     } else {
         capture.entry
@@ -227,7 +232,10 @@ pub fn prepare_capture(
     for (name, value) in &capture.regs {
         let reg = guest.register(name)?;
         if !regs.insert(reg.id) {
-            return Err(format!("duplicate architectural capture register {}", reg.name));
+            return Err(format!(
+                "duplicate architectural capture register {}",
+                reg.name
+            ));
         }
         if Some(reg.id) != cfg.pc_reg {
             cfg.initial_regs
@@ -236,6 +244,35 @@ pub fn prepare_capture(
     }
     cfg.captured_return = Some(guest.captured_pc(captured_return(cfg, capture)?)?);
     install_capture(cfg, capture)
+}
+
+/// Verify the source image and its placement before selecting a single snapshot.
+/// Trace records are observations, not authority to replace loader-owned code.
+pub fn evaluate_trace(
+    image: &AdmittedImage,
+    trace: &ir_index::trace::Trace,
+    id: &str,
+    spec: GuestEvalSpec,
+) -> Result<EvalResult> {
+    trace
+        .check_image(image.digest())
+        .map_err(SdkError::invalid_argument)?;
+    let base = if matches!(image.bytes(), ImageBytes::Gba { .. }) {
+        gba_image::ROM
+    } else {
+        image.load_base()
+    };
+    if trace.image_base != base || trace.module_base != trace.image_base {
+        return Err(SdkError::invalid_argument(format!(
+            "snapshot runtime base {:#x} does not match guest image base {base:#x}",
+            trace.module_base
+        )));
+    }
+    let capture = trace
+        .snapshots
+        .get(id)
+        .ok_or_else(|| SdkError::invalid_argument(format!("unknown trace snapshot id {id:?}")))?;
+    evaluate_snapshot(image, capture, spec)
 }
 
 /// Replay a captured runtime snapshot against `image` with optional register overrides.
@@ -248,7 +285,7 @@ pub fn evaluate_snapshot(
     let guest = Guest::new(image, elf.as_ref()).map_err(SdkError::analysis)?;
     spec.entry =
         resolve_captured_entry(&guest, capture, &spec.registers).map_err(SdkError::target)?;
-    execute_guest_eval(image, spec, Some(capture), None)
+    execute_guest_eval(image, spec, Some(capture), None, None)
 }
 
 fn captured_return(
@@ -277,7 +314,9 @@ fn captured_return(
             })
             .copied()
             .ok_or("captured return slot is unmapped")?;
-        addr = addr.checked_add(1).ok_or("captured return slot overflows")?;
+        addr = addr
+            .checked_add(1)
+            .ok_or("captured return slot overflows")?;
     }
     Ok(match cfg.endian {
         Endian::Little => u64::from_le_bytes(bytes),

@@ -35,6 +35,8 @@ use crate::{
 };
 
 pub use ir_sat::compare::{CompareStats, Observe, ProjectionCounts, ProjectionTelemetry};
+/// Agreement on independently checked properties is not relational equivalence.
+pub use ir_workbench::claim::{Comparison, PropertySummary, compare_properties};
 pub use ir_workbench::claim::{
     AxiomSubject, ClosedEquivalence, CompareBlocker, CompareExpectationError,
     ComparisonContract, ComparisonPremise, ConditionalEquivalence, EquivalenceRef,

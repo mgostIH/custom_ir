@@ -94,6 +94,7 @@ use std::{
 };
 
 pub mod arithmetic;
+pub mod caller;
 pub mod isa;
 mod assertion;
 mod bounds;

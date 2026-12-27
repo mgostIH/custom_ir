@@ -20,8 +20,12 @@
 pub mod gdb;
 pub mod linux;
 pub mod mgba;
+pub mod observe;
 pub mod process;
 pub mod session;
+
+pub use ir_protocol::{Coord, StopReason};
+pub use ir_runtime::engines::DifferentialReport;
 
 pub use gdb::{
     DEFAULT_GDB_TIMEOUT_MS, GDB_INTERRUPT_CUSHION_MS, GdbAttachConfig, GdbClosePolicy,
