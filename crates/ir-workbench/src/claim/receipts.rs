@@ -544,10 +544,44 @@ impl<'a> Session<'a> {
         &self.plan
     }
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
-    /// Borrow the admitted image against which this receipt session was re-lifted.
-    pub fn image(&self) -> &'a AdmittedImage { self.image }
     /// Borrow the project manifest that admitted this receipt session, if any.
     pub fn project(&self) -> Option<&'a Project> { self.project }
+
+    /// Verify that `image`, `project`, `mxcsr`, and `frame` match the exact
+    /// admitted subject and policy that loaded this receipt session.
+    pub fn check_binding(
+        &self,
+        image: &AdmittedImage,
+        project: Option<&Project>,
+        mxcsr: bool,
+        frame: FrameContract,
+    ) -> Result<(), Refusal> {
+        if image.is_patched() {
+            return Err(Refusal::Invalid(
+                "receipt sessions require an unmodified base image (patched revision rejected)"
+                    .into(),
+            ));
+        }
+        if !std::ptr::eq(image, self.image) {
+            return Err(Refusal::ImageMismatch);
+        }
+        if frame != FrameContract::AbiPrivateLocals
+            || project.is_some_and(|p| {
+                p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)
+            })
+        {
+            return Err(Refusal::Invalid(
+                "checked guest applications require the ABI-private frame contract".into(),
+            ));
+        }
+        if self.project.map(std::ptr::from_ref) != project.map(std::ptr::from_ref) {
+            return Err(Refusal::MappingMismatch);
+        }
+        if mxcsr != self.mxcsr {
+            return Err(Refusal::Invalid("receipt MXCSR policy mismatch".into()));
+        }
+        Ok(())
+    }
 
     /// Project verified, site-keyed elimination notes for `entry` from this
     /// session's re-checked receipt proof run. Returns empty if `entry` has no
@@ -778,13 +812,8 @@ impl<'a> Session<'a> {
     ) -> Result<(), Refusal> {
         // Every nested body was admitted at session load. A different project
         // could widen its code permissions even when the root bytes match.
-        if self.project.map(std::ptr::from_ref) != project.map(std::ptr::from_ref) {
-            return Err(Refusal::MappingMismatch);
-        }
+        self.check_binding(image, project, mxcsr, FrameContract::AbiPrivateLocals)?;
         let entry = subject.entry.ok_or(Refusal::BodyMismatch)?;
-        if mxcsr != self.mxcsr {
-            return Err(Refusal::Invalid("receipt MXCSR policy mismatch".into()));
-        }
         let root = self.root(image, entry)?;
         let body = root.machine_body().ok_or(Refusal::BodyMismatch)?;
         let abi = match root.machine() {

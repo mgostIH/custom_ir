@@ -186,27 +186,14 @@ fn check_receipts(
     receipts: &ir_workbench::claim::receipts::Session<'_>,
     options: &Options<'_>,
 ) -> Result<(), String> {
-    if image.is_patched() {
-        return Err(
-            "receipt sessions require an unmodified base image (patched revision rejected)".into(),
-        );
-    }
-    let expected = ir_workbench::claim::index_placement(receipts.image().mapping().placement());
-    let actual = ir_workbench::claim::index_placement(image.mapping().placement());
-    if receipts.image().digest() != image.digest()
-        || receipts.image().target() != image.target()
-        || expected != actual
-    {
-        return Err(
-            "receipt session image, target or placement does not match the inspected image".into(),
-        );
-    }
-    if receipts.assumes_default_mxcsr() != options.assume_default_mxcsr {
-        return Err(
-            "receipt session MXCSR assumption does not match inspection options".into(),
-        );
-    }
-    Ok(())
+    receipts
+        .check_binding(
+            image,
+            options.resources.project,
+            options.assume_default_mxcsr,
+            FrameContract::AbiPrivateLocals,
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn check_index(
@@ -1089,6 +1076,9 @@ fn inspect_static(
             query.memory(),
         )
         .is_none();
+    }
+    if options.resources.receipts.is_some() && frame != FrameContract::AbiPrivateLocals {
+        return Err("checked guest applications require the ABI-private frame contract".into());
     }
     let declared = &Declarations::new(project, abi, target)?;
     let indexed_roots =

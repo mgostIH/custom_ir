@@ -741,6 +741,45 @@ fn inspect_rejects_mismatched_receipt_image_and_mxcsr() -> Result<()> {
         wrong_image.contains("does not match"),
         "unexpected error: {wrong_image}"
     );
+    let prog_a2 = Image::<Elf64>::open_elf(&a.path)?;
+    let wrong_instance = inspect_image(prog_a2.image(), entry_a, &options(false))
+        .expect_err("distinct AdmittedImage instance must be rejected");
+    assert!(
+        wrong_instance.contains("does not match"),
+        "unexpected error: {wrong_instance}"
+    );
+    let project_dir = dir.0.join("strict_flat");
+    fs::create_dir(&project_dir)?;
+    fs::write(
+        project_dir.join("manifest.json"),
+        serde_json::json!({
+            "version": 1,
+            "isa": "x86",
+            "abi": "sysv",
+            "sha1": prog_a.image().digest(),
+            "contracts": ["strict-flat-memory"]
+        })
+        .to_string(),
+    )?;
+    let strict_project = ir_analysis::project::Project::load(&project_dir)?;
+    let strict_err = inspect_image(
+        prog_a.image(),
+        entry_a,
+        &InspectionOptions {
+            format: InspectionFormat::Pseudo,
+            resources: InspectionResources {
+                project: Some(&strict_project),
+                receipts: Some(receipts_a.as_session()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect_err("StrictFlatMemory project must be rejected with receipts");
+    assert!(
+        strict_err.contains("ABI-private frame contract"),
+        "unexpected error: {strict_err}"
+    );
     let wrong_mxcsr = inspect_image(prog_a.image(), entry_a, &options(true))
         .expect_err("checked receipts must be rejected under assume_default_mxcsr");
     assert!(
