@@ -113,6 +113,18 @@ fn require_live() -> bool {
     std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+#[test]
+fn rom_path_digest_rejects_symlinks_even_without_live_mgba() {
+    let (path, bytes) = write_temp_rom("digest");
+    let link = path.with_file_name("link.gba");
+    std::os::unix::fs::symlink(&path, &link).expect("link ROM");
+    assert_eq!(MgbaMachine::rom_path_digest(&path).expect("regular ROM"), ImageDigest(ir_protocol::image_sha1(&bytes)));
+    let error = MgbaMachine::rom_path_digest(&link).expect_err("digest must not follow symlinks");
+    assert!(error.to_string().contains("symlink"), "{error}");
+    fs::remove_dir_all(path.parent().expect("ROM directory")).expect("remove fixture");
+}
+
 #[test]
 fn mgba_machine_satisfies_reversible_conformance() {
     if !is_available() {

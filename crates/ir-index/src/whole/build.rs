@@ -15,7 +15,7 @@ pub(super) fn build_once(
     mut products: Option<&mut Products>,
     overlay: Option<&mut codeptr::flow::preservation::Pass<'_>>,
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
-) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
+) -> Result<BuildAttempt, String> {
     let BuildOptions { frame_contract, private_stack_values, sample_memory, declared, declared_allocators,
         linked, linked_sources, linked_tables, numeric_readonly, pe_loader, initial_data, guard_dispatch, all_image_roots,
         unrestricted_catalog, data_ranges, object_bases, exports, reusable, reuse, replay_input, jobs, discover, .. } = options;
@@ -257,11 +257,11 @@ pub(super) fn build_once(
     (joined.profile.evaluations, joined.profile.evaluations_refused) = evaluations.counts();
     let refused = joined.profile.evaluations_refused > 0;
     if replaying && (refused || !same_build && evaluations.spent().saturating_add(replayed_lookups) > codeptr::MAX_TRAMPOLINE_EVALUATIONS) {
-        return Err(REUSE_FALLBACK.into());
+        return Ok(Err(Retry::WithoutReplay));
     }
     // Which lookups a parallel build refused depends on its schedule.
     if jobs > 1 && refused {
-        return Err(SERIAL_RERUN.into());
+        return Ok(Err(Retry::Serial));
     }
     // Only the build whose rows these are shows its effect summaries.
     if let Some(audit) = audit {
@@ -295,5 +295,5 @@ pub(super) fn build_once(
     }
     let (mut rows, profile) = publication::publish(catalog, indices, &caller_use, &caller_arguments, &shared, profile)?;
     crate::numeric::join(&mut rows, abi, entries, exports, complete, (numeric_image.unwrap_or(&immutable), initial_data), exposed);
-    Ok((rows, profile))
+    Ok(Ok((rows, profile)))
 }

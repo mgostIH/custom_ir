@@ -3,6 +3,7 @@ use super::{Index, WorkspaceSession, query::{Direction, QueryOptions, WitnessOpt
 use crate::query::{MAX_QUERY_HOPS, MAX_TOUCH_LANDMARKS, QueryRequest};
 use crate::HardwareLookup;
 use ir_analysis::project::{Annotations, FunctionAnnotation, Project};
+use ir_core::io::{PinnedOutput, WritePolicy};
 use crate::whole::RunProfile;
 
 /// Read-only hook invoked per `--xrefs` query inside [`IndexOptions::run_bound_query_with_xrefs`].
@@ -16,9 +17,9 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs::{self, File},
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
     time::Instant,
 };
 
@@ -306,13 +307,34 @@ pub struct HardwareNames<'a> {
     pub resolve_register: &'a dyn Fn(&str) -> Option<(u64, u64)>,
 }
 
+/// An unconfigured destination may be resolved at publication. Once configured,
+/// the pin is single-use across all clones, even when its write fails.
+#[derive(Clone, Debug, Default)]
+pub struct OutputPin(Option<Arc<Mutex<Option<PinnedOutput>>>>);
+
+impl From<PinnedOutput> for OutputPin {
+    fn from(pin: PinnedOutput) -> Self {
+        Self(Some(Arc::new(Mutex::new(Some(pin)))))
+    }
+}
+
+impl OutputPin {
+    fn acquire(&self, path: &Path) -> Result<PinnedOutput, String> {
+        match &self.0 {
+            None => PinnedOutput::prepare(path, WritePolicy::Replace),
+            Some(slot) => slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+                .ok_or_else(|| format!("{}: pinned output already consumed", path.display())),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IndexOptions {
     pub project: Option<PathBuf>,
     pub index_out: Option<PathBuf>,
     pub profile_out: Option<PathBuf>,
-    pub pinned_index_out: std::sync::Arc<Mutex<Option<ir_core::io::PinnedOutput>>>,
-    pub pinned_profile_out: std::sync::Arc<Mutex<Option<ir_core::io::PinnedOutput>>>,
+    pub pinned_index_out: OutputPin,
+    pub pinned_profile_out: OutputPin,
     pub query_index: Option<PathBuf>,
     pub max_functions_explicit: bool,
     private_stack_values: bool,
@@ -1381,33 +1403,21 @@ impl IndexOptions {
         // potentially huge field memberships in both layouts and functions.
         // The census counts the rows as published, after record fitting.
         let jobs = self.jobs();
-        let census = self.profile_out.as_ref().map(|_| ProfileCensus::measure(index, jobs)).transpose()?;
-        let start = Instant::now();
-        let pinned_index = self
-            .pinned_index_out
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let pin = match pinned_index {
-            Some(pin) => pin,
-            None => ir_core::io::PinnedOutput::prepare(path, ir_core::io::WritePolicy::Replace)?,
+        // Claim both destinations before publishing either: a consumed profile
+        // pin must not let a second attempt replace the index first.
+        let pin = self.pinned_index_out.acquire(path)?;
+        let profile_output = if let Some(file) = &self.profile_out {
+            Some((self.pinned_profile_out.acquire(file)?, ProfileCensus::measure(index, jobs)?))
+        } else {
+            None
         };
+        let start = Instant::now();
         let written_bytes = pin.write_atomic_with_len(|out| ArchiveFormat::for_path(path).write(index, out, jobs))?;
         *wrote_index = true;
         let serialization = start.elapsed();
         let serialization_us = serialization.as_micros();
-        if let Some(file) = &self.profile_out {
-            let census = census.expect("requested census");
-            let pinned_profile = self
-                .pinned_profile_out
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let write_profile = |out: &mut BufWriter<File>| census.write(out, profile, timing, serialization);
-            match pinned_profile {
-                Some(pinned) => pinned.write_atomic_with(write_profile)?,
-                None => atomic_write(file, write_profile)?,
-            }
+        if let Some((pin, census)) = profile_output {
+            pin.write_atomic_with(|out| census.write(out, profile, timing, serialization))?;
             *wrote_profile = true;
         }
         writeln!(
@@ -1435,17 +1445,59 @@ pub(crate) fn parse_offset(text: &str) -> Option<i128> {
     Some(sign * i128::from(u64::from_str_radix(digits, 16).ok()?))
 }
 
-// A failed serialization must leave an existing, usable snapshot untouched.
-fn atomic_write(
-    path: &Path,
-    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), String>,
-) -> Result<(), String> {
-    ir_core::io::write_atomic_with(path, ir_core::io::WritePolicy::Replace, write)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+
+    #[test]
+    fn cloned_output_pins_never_fall_back_to_replace() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{DriverTiming, Index, IndexOptions, PinnedOutput, RunProfile, WritePolicy, fs};
+        let mut index = Index::default();
+        index.header.semantic_contract = crate::SemanticContract::new(&"0".repeat(40), "gba", "aapcs",
+            crate::ImagePlacement::Cartridge { load_base: 0 });
+        let run = RunProfile::default();
+        for pin_profile in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("archive");
+            let profile = dir.path().join("profile");
+            let mut options = IndexOptions { index_out: Some(path.clone()), profile_out: Some(profile.clone()), ..Default::default() };
+            if pin_profile {
+                options.pinned_profile_out = PinnedOutput::prepare(&profile, WritePolicy::CreateNew)?.into();
+            } else {
+                options.pinned_index_out = PinnedOutput::prepare(&path, WritePolicy::CreateNew)?.into();
+            }
+            let other = options.clone();
+            options.publish(&index, &run, DriverTiming::default(), &mut std::io::sink())?;
+            fs::write(&path, b"preserve index")?;
+            fs::write(&profile, b"preserve profile")?;
+            let (mut wrote_index, mut wrote_profile) = (false, false);
+            let err = other.publish_tracking(&index, &run, DriverTiming::default(), &mut std::io::sink(),
+                &mut wrote_index, &mut wrote_profile).expect_err("pin consumed");
+            assert!(err.contains("already consumed"), "{err}");
+            assert!(!wrote_index && !wrote_profile);
+            assert_eq!(fs::read(path)?, b"preserve index");
+            assert_eq!(fs::read(profile)?, b"preserve profile");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_create_new_does_not_authorize_a_second_write() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{Index, IndexOptions, PinnedOutput, WritePolicy, fs};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive");
+        let options = IndexOptions {
+            pinned_index_out: PinnedOutput::prepare(&path, WritePolicy::CreateNew)?.into(),
+            index_out: Some(path.clone()),
+            ..Default::default()
+        };
+        fs::write(&path, b"collision")?;
+        let publish = || options.publish(&Index::default(), &Default::default(), Default::default(), &mut std::io::sink());
+        assert!(publish().is_err());
+        assert!(publish().is_err_and(|e| e.contains("already consumed")));
+        assert_eq!(fs::read(path)?, b"collision");
+        Ok(())
+    }
 
     #[test]
     fn symbol_alias_keeps_query_order_without_consuming_the_lifting_selector() -> Result<(), String> {

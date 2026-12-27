@@ -50,6 +50,24 @@ fn exact_header_and_x86_register_order() {
 }
 
 #[test]
+fn x86_extended_register_tag_cannot_alias_a_native_id() {
+    for arch in [ARCH, MachineTarget::X86_WIN64] {
+        assert_eq!(protocol::wire_register(arch, RFLAGS), Ok(17));
+        assert_eq!(protocol::native_register(arch, 17), Ok(RFLAGS));
+        for (reg, _) in arch.bank().physical() {
+            let id = protocol::wire_register(arch, reg).expect("encodable register");
+            assert_eq!(protocol::native_register(arch, id), Ok(reg));
+            if reg.0 >= 17 {
+                assert_eq!(id, 0x8000 | reg.0);
+                assert_eq!(protocol::wire_register(arch, RegId(id)), Err(ProtocolError::InvalidValue));
+            } else {
+                assert_eq!(protocol::native_register(arch, 0x8000 | reg.0), Err(ProtocolError::InvalidValue));
+            }
+        }
+    }
+}
+
+#[test]
 fn version_five_is_rejected_without_consuming_the_body() {
     let mut bytes = frame(0x01, &[0xff; 29]);
     bytes[4] = 5;

@@ -246,7 +246,7 @@ impl AdmittedImage {
                             bytes: &rom[..header_end],
                             immutable: false,
                             initial_only: true,
-                            executable: true,
+                            executable: false,
                             excluded_note: None,
                         });
                     }

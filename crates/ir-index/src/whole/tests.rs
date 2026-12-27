@@ -191,6 +191,30 @@ fn only_machine_borrowers_supply_link_returns_before_interface_extraction() -> R
 }
 
 #[test]
+fn only_typed_budget_decisions_retry_a_build() -> Result<(), String> {
+    for diagnostic in ["reuse: a build without the records might exhaust the trampoline evaluation budget",
+        "parallel build exhausted the trampoline evaluation budget"] {
+        let mut attempts = 0;
+        let result = with_budget_retries(2, |_, _| {
+            attempts += 1;
+            Err(diagnostic.into())
+        });
+        assert!(result.is_err_and(|e| e == diagnostic));
+        assert_eq!(attempts, 1);
+    }
+    let mut attempts = Vec::new();
+    let (_, profile) = with_budget_retries(2, |jobs, replay| {
+        attempts.push((jobs, replay));
+        Ok(if replay { Err(Retry::WithoutReplay) }
+            else if jobs > 1 { Err(Retry::Serial) }
+            else { Ok((Vec::new(), RunProfile::default())) })
+    })?;
+    assert_eq!(attempts, [(2, true), (2, false), (1, false)]);
+    assert!(profile.reuse_fallback && profile.parallel_fallback);
+    Ok(())
+}
+
+#[test]
 fn certified_lookups_still_enforce_the_combined_replay_budget() -> Result<(), String> {
     let entries = BTreeMap::from([(CALLER,"caller".into()),(BIG,"other".into())]);
     let build = |value,reuse| build_exporting(&entries,&AAPCS,&[],Limits::default(),
@@ -1102,7 +1126,7 @@ fn writable_only_image_recovers_a_singleton_copy() -> Result<(), String> {
             let mut found = Discovery::default();
             found.insert_standalone(entry, f, source)?;
             Ok(found)
-        })?;
+        })??;
     let site = &rows[0].joined().indirect_sites.as_ref().expect("indirect inventory")[0];
     assert_eq!(site.completeness, crate::Completeness::Corroborated);
     assert_eq!(site.targets, [crate::Pc(0, 0x200)]);

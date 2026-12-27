@@ -179,7 +179,7 @@ pub(super) fn annotate(lookup: &Lookup<'_, '_>, view: &View, t: &Trace,
         let Some((entry, regs)) = t.exact(t.snapshot_pc(s)).and_then(|p| inputs.get_key_value(&p)) else { continue };
         charge(&mut left, regs.len())?;
         for (reg, name) in regs {
-            if let Some(raw) = s.regs.get(name) && let Ok(v) = u64::from_str_radix(&raw[2..], 16) && v != 0 {
+            if let Some(v) = s.register_word(name) && v != 0 {
                 bases.entry((*entry,*reg)).or_default().insert((v, None));
             }
         }

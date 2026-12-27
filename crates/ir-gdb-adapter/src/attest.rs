@@ -211,6 +211,23 @@ pub struct RelocSpec {
     pub orig_word: Option<(u64, u8)>,
 }
 
+impl RelocSpec {
+    fn checked_end(&self, image_len: usize) -> Result<u64, String> {
+        let off = self.file_offset;
+        let backed = match self.orig_word {
+            Some((_, n @ 1..=8)) => u64::from(n),
+            Some((_, n)) => return Err(format!("DIR64 relocation backed_len {n} out of range 1..=8 at {off:#x}")),
+            None => 8,
+        };
+        let end = off.checked_add(backed)
+            .ok_or_else(|| format!("DIR64 relocation offset {off:#x} overflows"))?;
+        if end > image_len as u64 {
+            return Err(format!("DIR64 relocation offset {off:#x} past end of image"));
+        }
+        Ok(end)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemotePlacement {
     pub placement: Placement,
@@ -242,17 +259,7 @@ fn validate_reloc_specs(image_len: usize, relocs: &[RelocSpec]) -> Result<(), St
     let mut prev_end = 0u64;
     for (i, spec) in relocs.iter().enumerate() {
         let off = spec.file_offset;
-        let backed = match spec.orig_word {
-            Some((_, n)) if (1..=8).contains(&n) => u64::from(n),
-            Some((_, n)) => return Err(format!("DIR64 relocation backed_len {n} out of range 1..=8 at {off:#x}")),
-            None => 8,
-        };
-        let end = off
-            .checked_add(backed)
-            .ok_or_else(|| format!("DIR64 relocation offset {off:#x} overflows"))?;
-        if end > image_len as u64 {
-            return Err(format!("DIR64 relocation offset {off:#x} past end of image"));
-        }
+        let end = spec.checked_end(image_len)?;
         if i > 0 && off < prev_end {
             return Err(format!("DIR64 relocation offsets unsorted or overlapping at {off:#x}"));
         }
@@ -823,6 +830,43 @@ pub fn attest_remote_bytes_with_overlays(
     })
 }
 
+fn expected_sample(
+    image_bytes: &[u8],
+    file_offset: u64,
+    len: usize,
+    reloc_specs: &[RelocSpec],
+    slide: u64,
+) -> Result<Vec<u8>, String> {
+    let win_end = file_offset.checked_add(len as u64)
+        .ok_or_else(|| format!("bound image offset {file_offset:#x} ({len}B) overflows"))?;
+    if win_end > image_bytes.len() as u64 {
+        return Err(format!("bound image offset {file_offset:#x} ({len}B) past end of image"));
+    }
+    let mut expected = image_bytes[file_offset as usize..win_end as usize].to_vec();
+    if slide != 0 {
+        for spec in reloc_specs {
+            let reloc_off = spec.file_offset;
+            let reloc_end = spec.checked_end(image_bytes.len())?;
+            if reloc_off >= win_end || reloc_end <= file_offset {
+                continue;
+            }
+            let word = match spec.orig_word {
+                Some((word, _)) => word,
+                None => {
+                    let raw = &image_bytes[reloc_off as usize..reloc_end as usize];
+                    u64::from_le_bytes(raw.try_into().expect("checked DIR64 word"))
+                }
+            };
+            let patched = word.wrapping_add(slide).to_le_bytes();
+            let lo = reloc_off.max(file_offset);
+            let hi = reloc_end.min(win_end);
+            expected[(lo - file_offset) as usize..(hi - file_offset) as usize]
+                .copy_from_slice(&patched[(lo - reloc_off) as usize..(hi - reloc_off) as usize]);
+        }
+    }
+    Ok(expected)
+}
+
 fn verify_sample(
     client: &mut RspClient,
     image_bytes: &[u8],
@@ -832,39 +876,8 @@ fn verify_sample(
     reloc_specs: &[RelocSpec],
     slide: u64,
 ) -> Result<Vec<u8>, SampleError> {
-    let start = usize::try_from(file_offset)
-        .map_err(|_| SampleError::Fatal(format!("bound image offset {file_offset:#x} out of range")))?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| SampleError::Fatal(format!("bound image offset {file_offset:#x} ({len}B) overflows")))?;
-    let expected_slice = image_bytes
-        .get(start..end)
-        .ok_or_else(|| SampleError::Fatal(format!("bound image offset {file_offset:#x} ({len}B) past end of image")))?;
-    let mut expected = expected_slice.to_vec();
-    if slide != 0 && !reloc_specs.is_empty() {
-        let win_end = file_offset + len as u64;
-        for spec in reloc_specs {
-            let reloc_off = spec.file_offset;
-            let (word, backed_len) = match spec.orig_word {
-                Some((w, n)) => (w, u64::from(n)),
-                None => {
-                    let raw = image_bytes
-                        .get(reloc_off as usize..(reloc_off + 8) as usize)
-                        .ok_or_else(|| SampleError::Fatal(format!("DIR64 relocation offset {reloc_off:#x} past end of image")))?;
-                    (u64::from_le_bytes(raw.try_into().expect("8 bytes")), 8)
-                }
-            };
-            let reloc_end = reloc_off + backed_len;
-            if reloc_off >= win_end || reloc_end <= file_offset {
-                continue;
-            }
-            let patched = word.wrapping_add(slide).to_le_bytes();
-            let lo = reloc_off.max(file_offset);
-            let hi = reloc_end.min(win_end);
-            expected[(lo - file_offset) as usize..(hi - file_offset) as usize]
-                .copy_from_slice(&patched[(lo - reloc_off) as usize..(hi - reloc_off) as usize]);
-        }
-    }
+    let expected = expected_sample(image_bytes, file_offset, len, reloc_specs, slide)
+        .map_err(SampleError::Fatal)?;
     let actual = match client.read_memory_classified(runtime_va, len) {
         Ok(bytes) => bytes,
         Err(ReadMemError::StubError(e)) => {
@@ -878,16 +891,58 @@ fn verify_sample(
             )));
         }
     };
-    if actual != expected {
-        let first_diff = actual
-            .iter()
-            .zip(&expected)
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
+    compare_sample(runtime_va, &actual, &expected)?;
+    Ok(expected)
+}
+
+fn compare_sample(runtime_va: u64, actual: &[u8], expected: &[u8]) -> Result<(), SampleError> {
+    // A malformed read, unlike a synchronized byte mismatch, cannot be waived.
+    if actual.len() != expected.len() {
+        return Err(SampleError::Fatal(format!(
+            "remote attestation read length mismatch at {runtime_va:#x}: expected {} bytes, got {}",
+            expected.len(), actual.len()
+        )));
+    }
+    if let Some(first_diff) = actual.iter().zip(expected).position(|(a, b)| a != b) {
         return Err(SampleError::Mismatch(format!(
             "remote executable bytes do not match bound image at {runtime_va:#x} (first mismatch at +{first_diff:#x}: remote={:#04x}, local={:#04x})",
             actual[first_diff], expected[first_diff]
         )));
     }
-    Ok(expected)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_checks_window_and_full_and_partial_dir64_extents() {
+        let image = [0; 8];
+        assert!(expected_sample(&image, u64::MAX, 1, &[], 0).is_err_and(|e| e.contains("overflows")));
+        for spec in [
+            RelocSpec { file_offset: u64::MAX - 7, orig_word: None },
+            RelocSpec { file_offset: u64::MAX - 2, orig_word: Some((0, 3)) },
+        ] {
+            assert!(expected_sample(&image, 0, 4, &[spec], 1)
+                .is_err_and(|e| e.contains("DIR64") && e.contains("overflows")));
+        }
+        let partial = RelocSpec { file_offset: 5, orig_word: Some((0xffff, 3)) };
+        assert_eq!(expected_sample(&image, 6, 2, &[partial], 1).expect("carry across sample boundary"), [0, 1]);
+    }
+
+    #[test]
+    fn sample_distinguishes_wrong_read_length_from_a_byte_mismatch() {
+        let expected = [0x11, 0x22];
+        for actual in [&[][..], &[0x11], &[0x11, 0x22, 0x33]] {
+            let Err(SampleError::Fatal(detail)) = compare_sample(0x4000, actual, &expected) else {
+                panic!("malformed read must not be waivable");
+            };
+            assert!(detail.contains(&format!("0x4000: expected 2 bytes, got {}", actual.len())), "{detail}");
+        }
+        let Err(SampleError::Mismatch(detail)) = compare_sample(0x4000, &[0x11, 0x33], &expected) else {
+            panic!("expected a byte mismatch");
+        };
+        assert!(detail.contains("+0x1: remote=0x33, local=0x22"), "{detail}");
+    }
 }

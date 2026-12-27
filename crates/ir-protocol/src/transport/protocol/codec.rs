@@ -271,16 +271,23 @@ impl Wire for BTreeMap<u32, u64> {
 
 const X86: [RegId; 18] = [RegId(0), RegId(3), RegId(1), RegId(2), RegId(6), RegId(7), RegId(5), RegId(4), RegId(8), RegId(9), RegId(10), RegId(11), RegId(12), RegId(13), RegId(14), RegId(15), arch_common::registers::x86::RIP, RFLAGS];
 
+const X86_EXTENDED: u16 = 0x8000;
+
 pub fn wire_register(arch: MachineTarget, reg: RegId) -> Result<u16> {
-    if arch.profile().isa() == arch_common::Isa::X86_64 && let Some(index) = X86.iter().position(|&id| id == reg) { return Ok(index as u16); }
-    arch.bank().register(reg).map(|_| if arch.profile().isa() == arch_common::Isa::X86_64 { 0x8000 | reg.0 } else { reg.0 }).ok_or(ProtocolError::InvalidValue)
+    let id = if arch.profile().isa() == arch_common::Isa::X86_64 {
+        // RFLAGS is a dedicated wire index despite its native ID of 0xffff.
+        if let Some(index) = X86.iter().position(|&id| id == reg) { return Ok(index as u16); }
+        if reg.0 & X86_EXTENDED != 0 { return Err(ProtocolError::InvalidValue); }
+        X86_EXTENDED | reg.0
+    } else { reg.0 };
+    arch.bank().register(reg).map(|_| id).ok_or(ProtocolError::InvalidValue)
 }
 
 pub fn native_register(arch: MachineTarget, id: u16) -> Result<RegId> {
     let reg = if arch.profile().isa() == arch_common::Isa::X86_64 {
         if let Some(&reg) = X86.get(usize::from(id)) { return Ok(reg); }
-        let reg = RegId(id & 0x7fff);
-        if id & 0x8000 == 0 || X86.contains(&reg) { return Err(ProtocolError::InvalidValue); }
+        let reg = RegId(id & !X86_EXTENDED);
+        if id & X86_EXTENDED == 0 || X86.contains(&reg) { return Err(ProtocolError::InvalidValue); }
         reg
     } else { RegId(id) };
     arch.bank().register(reg).map(|_| reg).ok_or(ProtocolError::InvalidValue)
