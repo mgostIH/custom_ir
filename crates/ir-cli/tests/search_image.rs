@@ -624,11 +624,14 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     assert!(why_env["metadata"].is_null(), "independent archive metadata must not leak into explain_why: {why_env}");
     let why_ind = mcp.tool_text("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"}), true);
     assert!(why_ind.contains("independent query-only archive"), "{why_ind}");
-    // INDEPENDENT_REJECT envelopes on explain_why, inspect, and check must never leak foreign archive metadata.
+    // INDEPENDENT_REJECT and early-error envelopes on explain_why, inspect, check, and eval must never leak foreign archive metadata.
     for (tool_name, args) in [
         ("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"})),
         ("inspect", json!({"target": "0x401000"})),
+        ("inspect", json!({"target": "0x401000", "revision_id": "deadbeef"})),
+        ("eval", json!({"entry": "0x401000", "revision_id": "deadbeef"})),
         ("check", json!({"kind": "reach", "target": "0x401000", "query": "return", "use_caller_ranges": true})),
+        ("check", json!({"kind": "reach", "target": "0x401000", "query": "not-a-valid-block::"})),
     ] {
         let resp = mcp.request("tools/call", json!({"name": tool_name, "arguments": args}));
         assert_eq!(resp["result"]["isError"], true, "{tool_name}: {resp}");

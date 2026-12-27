@@ -1072,8 +1072,8 @@ fn compare_spec_sealed_inner(
     contract: &SpecContract,
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
-    auth_left: Option<&Arc<SiteAxiomPlan>>,
-    auth_right: Option<&Arc<SiteAxiomPlan>>,
+    auth_left: Option<&AuthenticatedPlan>,
+    auth_right: Option<&AuthenticatedPlan>,
 ) -> Result<SpecSealedOutcome, String> {
     if left.mxcsr != right.mxcsr {
         return Err("left and right AxiomSubject MXCSR policies must match".into());
@@ -1160,9 +1160,13 @@ fn compare_spec_sealed_inner(
         if plan.sites.is_empty() {
             return Err(format!("{side} SiteAxiomPlan must bind at least one call site"));
         }
-        // Skip re-authentication only when the exact `Arc<SiteAxiomPlan>` pointer
-        // matches what `prepare_pinned_comparison` already authenticated.
-        if !cached.is_some_and(|c| Arc::ptr_eq(c, plan)) {
+        // Skip re-authentication only when both the exact `Arc<SiteAxiomPlan>` pointer
+        // and the full authenticated `AxiomSubject` identity match what
+        // `prepare_pinned_comparison` already authenticated.
+        let is_cached = cached.is_some_and(|c| {
+            Arc::ptr_eq(&c.plan, plan) && c.subject == SubjectAuthKey::of(subject)
+        });
+        if !is_cached {
             authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))?;
         }
         describe_plan(plan, side, &mut all_descs)?;
@@ -1319,13 +1323,41 @@ impl PinnedComparisonMetadata {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct SubjectAuthKey {
+    sha1: String,
+    placement: ir_image::Placement,
+    entry: Address,
+    machine: ir_analysis::receipt::subject::MachineKind,
+    boundary: Option<arch_common::call::ReturnBoundary>,
+    mxcsr: bool,
+}
+
+impl SubjectAuthKey {
+    fn of(subject: &AxiomSubject) -> Self {
+        Self {
+            sha1: subject.image.digest().to_owned(),
+            placement: subject.image.mapping().placement(),
+            entry: subject.program.entry(),
+            machine: subject.program.machine(),
+            boundary: subject.program.boundary(),
+            mxcsr: subject.mxcsr,
+        }
+    }
+}
+
+struct AuthenticatedPlan {
+    plan: Arc<SiteAxiomPlan>,
+    subject: SubjectAuthKey,
+}
+
 /// Validated `SpecContract`, limits, and display metadata produced by [`build_pinned_comparison`].
 pub struct PreparedPinnedComparison {
     pub contract: SpecContract,
     pub limits: ExactLimits,
     pub metadata: PinnedComparisonMetadata,
-    auth_left: Option<Arc<SiteAxiomPlan>>,
-    auth_right: Option<Arc<SiteAxiomPlan>>,
+    auth_left: Option<AuthenticatedPlan>,
+    auth_right: Option<AuthenticatedPlan>,
 }
 
 /// Sealed outcome and non-authoritative diagnostics returned by [`compare_pinned_sealed`].
@@ -1694,7 +1726,14 @@ fn build_pinned_comparison_inner(
         premises.push(format!("ram: {base:#x}:{len}"));
     }
 
-    let auth_left = l_plan.clone();
+    let auth_left = l_plan.clone().map(|plan| AuthenticatedPlan {
+        plan,
+        subject: SubjectAuthKey::of(left),
+    });
+    let auth_right = auth_right.map(|plan| AuthenticatedPlan {
+        plan,
+        subject: SubjectAuthKey::of(right),
+    });
     let contract = SpecContract {
         registers,
         regions,
@@ -1764,8 +1803,9 @@ pub fn expected_pinned_contract(
 }
 
 /// Execute an already prepared pinned comparison, skipping duplicate plan
-/// authentication for plans whose `Arc` matches what [`prepare_pinned_comparison`]
-/// already authenticated.
+/// authentication only when both the `Arc<SiteAxiomPlan>` pointer and the
+/// `AxiomSubject` identity match what [`prepare_pinned_comparison`] already
+/// authenticated.
 pub fn compare_prepared_pinned(
     left: &AxiomSubject,
     right: &AxiomSubject,

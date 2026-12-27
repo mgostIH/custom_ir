@@ -23,8 +23,8 @@ pub use crate::{
     eval::{
         EvalAllocatorSummary, EvalBufferSpec, EvalContract, EvalRequest, EvalResult, EvalStop,
         GuestEvalSpec, InspectedMemory, OwnedMemorySnapshot, OwnedScratchBuffer,
-        SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest, eval_ir,
-        eval_ir_with_options, execute_eval,
+        SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest,
+        eval_image_ir, eval_ir, eval_ir_with_options, execute_eval,
     },
     index::{
         CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,

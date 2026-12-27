@@ -30,8 +30,8 @@ use ir_workbench::{
     claim::{
         self, AddressGuardPolicy, AxiomSubject, CheckQuery, Decision, IrSubject, MachineMemory,
         MachinePreparation, PinnedComparisonOptions, PinnedStackSpec, QueryLimits,
-        build_pinned_comparison, check_ir, check_machine, compare_axioms,
-        compare_spec_sealed_with_diagnostics, prepare_machine, receipts,
+        build_pinned_comparison, check_ir, check_machine, compare_axioms, compare_prepared_pinned,
+        compare_spec_sealed_with_diagnostics, prepare_machine, prepare_pinned_comparison, receipts,
     },
     workspace::{Capabilities, Capability, OpenOptions, WorkspaceGeneration},
 };
@@ -522,8 +522,40 @@ fn empty_site_axiom_plans_and_bad_ram_spans_are_rejected_before_selection() {
     );
 
     // Legitimate one-sided nonempty plan works in build_pinned_comparison.
-    build_pinned_comparison(&left, &right, Some(nonempty_plan), None, &opts)
+    build_pinned_comparison(&left, &right, Some(nonempty_plan.clone()), None, &opts)
         .expect("one-sided nonempty SiteAxiomPlan must succeed");
+
+    // Reusing `PreparedPinnedComparison` with swapped `AxiomSubject`s on either
+    // side must NOT skip `authenticate_plan`.
+    let prepared_both = prepare_pinned_comparison(
+        &left,
+        &right,
+        Some(nonempty_plan.clone()),
+        Some(nonempty_plan.clone()),
+        &opts,
+    )
+    .expect("prepare with authenticated plans on both sides");
+    let other_caller: &[u8] = &[0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret (no matching call site)
+    let other_elf = build_elf(&[
+        (TEXT_BASE, "caller", other_caller),
+        (TEXT_BASE + 0x10, "callee", callee),
+    ]);
+    let other_subj = AxiomSubject::elf(
+        admit_elf(&other_elf),
+        other_elf,
+        Address { context: LONG, pc: TEXT_BASE },
+    )
+    .expect("other subject");
+    assert!(
+        compare_prepared_pinned(&other_subj, &right, &prepared_both, Some(nonempty_plan.clone()))
+            .is_err(),
+        "swapping left AxiomSubject must re-run authenticate_plan and fail"
+    );
+    assert!(
+        compare_prepared_pinned(&left, &other_subj, &prepared_both, Some(nonempty_plan.clone()))
+            .is_err(),
+        "swapping right AxiomSubject must re-run authenticate_plan and fail"
+    );
 
     // Empty plans rejected in compare_spec_sealed_with_diagnostics and compare_axioms.
     let spec_empty = SpecContract {

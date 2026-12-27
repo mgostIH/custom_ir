@@ -310,7 +310,7 @@ pub mod lean;
 /// ```compile_fail,E0451
 /// use ir_sdk::prelude::*;
 /// fn bad(id: ir_protocol::CheckpointId) -> Checkpoint {
-///     Checkpoint { owner: 1, id }
+///     Checkpoint { owner: 1, id, token: 1 }
 /// }
 /// ```
 #[cfg(feature = "live")]
@@ -350,8 +350,8 @@ pub use eval::{
 pub use eval::{
     EvalAllocatorSummary, EvalBufferSpec, EvalContract, EvalRequest, EvalResult, EvalStop,
     GuestEvalSpec, InspectedMemory, OwnedMemorySnapshot, OwnedScratchBuffer,
-    SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest, eval_ir,
-    eval_ir_with_options, execute_eval,
+    SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest, eval_image_ir,
+    eval_ir, eval_ir_with_options, execute_eval,
 };
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,

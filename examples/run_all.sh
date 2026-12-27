@@ -214,23 +214,63 @@ else
 fi
 
 echo "=== Demo 05: Universal GDB Remote Loop (qemu-x86_64 -g -> ir-gdb-adapter) ==="
+wait_for_listen_port() {
+    local port="$1"
+    local qemu_pid="$2"
+    python3 -c '
+import os, sys, time
+port = int(sys.argv[1])
+qemu_pid = int(sys.argv[2])
+target_suffix = f":{port:04X}"
+allowed_v4 = {"0100007F", "00000000"}
+allowed_v6 = {
+    "00000000000000000000000001000000",
+    "0000000000000000FFFF00000100007F",
+    "00000000000000000000000000000000",
+}
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        stat = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read()
+        rp = stat.rfind(")")
+        if rp != -1 and stat[rp + 2:rp + 3] == "Z":
+            return False
+    except OSError:
+        pass
+    return True
+def listening():
+    for path, allowed in (("/proc/net/tcp", allowed_v4), ("/proc/net/tcp6", allowed_v6)):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] == "0A" and parts[1].upper().endswith(target_suffix):
+                        ip = parts[1].split(":", 1)[0].upper()
+                        if ip in allowed:
+                            return True
+        except FileNotFoundError:
+            continue
+    return False
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if listening():
+        sys.exit(0)
+    if not alive(qemu_pid):
+        sys.exit(f"qemu-x86_64 pid {qemu_pid} exited before listening on 127.0.0.1:{port}")
+    time.sleep(0.02)
+sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
+' "$port" "$qemu_pid"
+}
 if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
     qemu-x86_64 -g "$PORT" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
     QEMU_PID=$!
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-    python3 -c '
-import socket, sys, time
-port = int(sys.argv[1])
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.02)
-sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
-' "$PORT"
+    wait_for_listen_port "$PORT" "$QEMU_PID"
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT" --elf "$TMP/demo04.elf" \
         --probe exec:dispatch \
         --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.probe.json"
@@ -240,18 +280,7 @@ sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
     qemu-x86_64 -g "$PORT2" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
     QEMU_PID=$!
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-    python3 -c '
-import socket, sys, time
-port = int(sys.argv[1])
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            sys.exit(0)
-    except OSError:
-        time.sleep(0.02)
-sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
-' "$PORT2"
+    wait_for_listen_port "$PORT2" "$QEMU_PID"
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT2" --elf "$TMP/demo04.elf" \
         --probe exec:dispatch --probe exec:handler_mul --max-events 1 --trace-out "$TMP/demo05.trace.json" \
         --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.stop.json"

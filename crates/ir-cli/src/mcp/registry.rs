@@ -88,6 +88,10 @@ impl ToolSpec {
         value
     }
 
+    pub fn requires_index(&self) -> bool {
+        self.capabilities.contains(&RequiresIndex)
+    }
+
     pub fn index<'a, 'i>(&self, active: &'a mut Option<Active<'i>>) -> Result<&'a mut Active<'i>, &'static str> {
         self.require(RequiresIndex, active.as_mut()).ok_or("no active index; use --index at startup")
     }
