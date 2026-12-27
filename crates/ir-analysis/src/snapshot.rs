@@ -211,7 +211,9 @@ impl PlacementBinding {
         let last_ok = match profile.isa() {
             Isa::X86_64 => arch_common::registers::x86::canonical(last),
             Isa::Gba => u32::try_from(last).is_ok(),
-            Isa::MipsO32 => true,
+            // Match `SandboxConfig::contains_address_range` sign-extended 32-bit domain
+            // so spans never cross the non-canonical gap between 0x7fff_ffff and 0xffff_ffff_8000_0000.
+            Isa::MipsO32 => last <= i32::MAX as u64 || base >= (i32::MIN as i64 as u64),
         };
         if !last_ok {
             return Err(SnapshotError::InvalidPlacement(format!(
@@ -540,15 +542,16 @@ impl CodeSnapshot {
         };
         let window_bytes = &self.bytes[offset..];
         let isa = self.placement.target.profile().isa();
-        // `arch-gba` treats a lone Thumb BL prefix halfword (0xf000..=0xf7ff) at
-        // the end of a slice as a 2-byte prefix instruction rather than failing.
-        // Reject it explicitly so snapshot fetch never truncates a 4-byte pair.
-        if isa == Isa::Gba && address.context.0 == 1 && window_bytes.len() == 2 {
+        // `arch-gba` treats a lone Thumb BL prefix halfword (0xf000..=0xf7ff)
+        // without a complete 4-byte pair (2- or 3-byte trailing slice) as a
+        // 2-byte prefix instruction rather than failing. Reject it explicitly
+        // so snapshot fetch never truncates a 4-byte pair.
+        if isa == Isa::Gba && address.context.0 == 1 && window_bytes.len() < 4 {
             let first = u16::from_le_bytes([window_bytes[0], window_bytes[1]]);
             if first & 0xf800 == 0xf000 {
                 return Err(SnapshotError::TruncatedInstruction {
                     address,
-                    available: 2,
+                    available: window_bytes.len(),
                     detail: "Thumb BL prefix crosses outside frozen snapshot extent".into(),
                 });
             }
@@ -635,6 +638,9 @@ impl SnapshotDiscovery {
 /// targeting frozen code bytes are never folded as constants.
 ///
 /// Fails closed if decoding fails, truncates, or leaves the snapshot extent.
+/// Unresolved indirect transfers (`DiagnosticKind::ResidualIndirect`) are
+/// permitted in the returned [`SnapshotDiscovery`] until `check_snapshot`
+/// evaluates control closure.
 pub fn discover_snapshot(
     snapshot: &CodeSnapshot,
     entry: Address,
@@ -878,8 +884,33 @@ mod tests {
                 Limits::default(),
                 &arch_gba::Gba
             ),
-            Err(SnapshotError::TruncatedInstruction { .. })
+            Err(SnapshotError::TruncatedInstruction { available: 2, .. })
         ));
+
+        // Dangling 3-byte Thumb BL prefix window (still missing the final byte of the pair).
+        let thumb3_p = PlacementBinding::new(0x0300_0000, 3, ContextId(1), MachineTarget::GBA)?;
+        let thumb3_s = CodeSnapshot::new(
+            thumb3_p,
+            [0x00u8, 0xf0, 0xaa].as_slice(),
+            SnapshotLiftPolicy::default_for(MachineTarget::GBA),
+        )?;
+        assert!(matches!(
+            discover_snapshot(
+                &thumb3_s,
+                thumb3_p.start_address(),
+                Limits::default(),
+                &arch_gba::Gba
+            ),
+            Err(SnapshotError::TruncatedInstruction { available: 3, .. })
+        ));
+
+        // MIPS O32 placement rejects un-sign-extended addresses and gap-crossing spans.
+        assert!(
+            PlacementBinding::new(0x8000_0000, 4, ContextId(0), MachineTarget::MIPS_O32).is_err()
+        );
+        assert!(
+            PlacementBinding::new(0x7fff_fffc, 8, ContextId(0), MachineTarget::MIPS_O32).is_err()
+        );
 
         // MIPS jr $ra missing its delay slot.
         let mips_p = PlacementBinding::new(

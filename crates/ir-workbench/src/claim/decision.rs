@@ -75,7 +75,7 @@ impl BoundStatement {
             ordinary_ram: subject.prepared.ordinary_ram(),
             private_stack: subject.prepared.frame().is_some(),
             aligned_loads: subject.aligned(),
-            default_mxcsr: subject.machine().is_some_and(|s| s.mxcsr),
+            default_mxcsr: subject.default_mxcsr(),
             address_guard_policy: subject.address_guard_policy(),
             premises,
         };

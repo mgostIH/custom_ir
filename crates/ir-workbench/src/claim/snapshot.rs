@@ -41,7 +41,8 @@ use super::{
     DomainSummary, Failure, IrSubject, LocalProofSummary, MachineSubject, OpenControlReason,
     Outcome, PremiseSummary, Property, QueryLimits, QueryTelemetry, ReachabilityResult,
     ReachabilitySummary, RelationalProofKind, RelationalVerdict, ReplayedDifference, Subject,
-    SubjectData, Witness, assertion, bounds, compare_sealed,
+    SubjectData, Witness, assertion, bounds,
+    comparison::{SnapshotSidePolicy, compare_frozen_sealed},
     control::machine_return,
     dependency, reach, sinks,
     solve::{Observation, QueryContext, reach_text},
@@ -130,6 +131,7 @@ impl AssumesFrozenFetchWindow {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotOriginView<'a> {
     SandboxEvaluated {
+        output_key: SnapshotKey,
         producer_digest: &'a str,
         producer_entry: Pc,
         stop_reason: &'a str,
@@ -143,6 +145,7 @@ pub enum SnapshotOriginView<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SnapshotOriginKind {
     SandboxEvaluated {
+        output_key: SnapshotKey,
         producer_digest: String,
         producer_entry: Pc,
         stop_reason: String,
@@ -152,14 +155,27 @@ enum SnapshotOriginKind {
     },
 }
 
-/// Sealed provenance record for a frozen code snapshot.
+/// Provenance record for a frozen code snapshot.
 ///
 /// The inner representation is private and does not implement `Deserialize`,
-/// preventing callers from forging `SandboxEvaluated` origins from JSON or
-/// struct literals.
+/// preventing JSON or struct-literal forgery, and [`FrozenSubject::new`] checks
+/// that `SandboxEvaluated::output_key` matches the exact [`SnapshotKey`] (bytes,
+/// placement, target, context, and policy) so an origin cannot be cloned onto
+/// another snapshot. Because `ir-workbench` does not depend on `ir-eval` outside
+/// `[dev-dependencies]`, [`Self::from_trusted_sandbox_evaluation`] is a
+/// trusted-materializer boundary constructor rather than a cross-crate
+/// unforgeable capability; callers outside verified materializers must use
+/// [`Self::detached_bytes`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct SnapshotOrigin(SnapshotOriginKind);
+
+fn is_lowercase_hex_digest(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 impl SnapshotOrigin {
     /// Mint a [`SnapshotOriginView::DetachedBytes`] origin bound to the exact
@@ -170,39 +186,93 @@ impl SnapshotOrigin {
         })
     }
 
-    /// Mint a [`SnapshotOriginView::SandboxEvaluated`] origin after a sandbox
-    /// evaluation extracted a completely initialized output buffer.
+    /// Trusted-materializer boundary constructor recording a
+    /// [`SnapshotOriginView::SandboxEvaluated`] origin bound to `snapshot.key()`.
     ///
-    /// Intended strictly for verified sandbox materializers (such as
-    /// `ir_sdk::frozen::materialize`). Fails if `producer_digest` or
-    /// `stop_reason` is empty.
-    pub fn from_sandbox_evaluation(
+    /// Intended solely for verified sandbox materializers (such as
+    /// `ir_sdk::frozen::materialize`). Validates that `producer_digest` is a
+    /// lowercase hex SHA-1 (40 chars) or SHA-256 (64 chars) digest and
+    /// `stop_reason` is non-empty, and binds `output_key` to `snapshot.key()`
+    /// so this origin cannot be transplanted onto different bytes, VAs,
+    /// contexts, or policies.
+    pub fn from_trusted_sandbox_evaluation(
+        snapshot: &CodeSnapshot,
         producer_digest: impl Into<String>,
         producer_entry: Address,
         stop_reason: impl Into<String>,
     ) -> Result<Self, String> {
         let producer_digest = producer_digest.into();
         let stop_reason = stop_reason.into();
-        if producer_digest.is_empty() {
-            return Err("sandbox origin requires a non-empty producer digest".into());
+        if !is_lowercase_hex_digest(&producer_digest) {
+            return Err(
+                "sandbox origin requires a lowercase hex SHA-1 (40) or SHA-256 (64) producer digest"
+                    .into(),
+            );
         }
         if stop_reason.is_empty() {
             return Err("sandbox origin requires a non-empty stop reason".into());
         }
         Ok(Self(SnapshotOriginKind::SandboxEvaluated {
+            output_key: snapshot.key(),
             producer_digest,
             producer_entry: Pc::from(producer_entry),
             stop_reason,
         }))
     }
 
+    /// Rebind a verified origin solely for a `CommitPoint::Exit -> Terminator`
+    /// observation upgrade over identical bytes, placement, target, context,
+    /// and lifting flags.
+    pub fn for_policy_re_lift(
+        &self,
+        original: &CodeSnapshot,
+        relifted: &CodeSnapshot,
+    ) -> Result<Self, String> {
+        self.verify_against(original)?;
+        if original.placement() != relifted.placement() || original.bytes() != relifted.bytes() {
+            return Err("policy re-lift cannot change snapshot placement or bytes".into());
+        }
+        let op = original.policy();
+        let rp = relifted.policy();
+        if op.policy_version != rp.policy_version
+            || op.include_exceptions != rp.include_exceptions
+            || op.default_mxcsr != rp.default_mxcsr
+            || op.aligned_loads != rp.aligned_loads
+            || op.commits != ir_core::observation::CommitPoint::Exit
+            || rp.commits != ir_core::observation::CommitPoint::Terminator
+        {
+            return Err(
+                "policy re-lift permits only CommitPoint::Exit -> Terminator with identical lift flags"
+                    .into(),
+            );
+        }
+        Ok(match &self.0 {
+            SnapshotOriginKind::SandboxEvaluated {
+                output_key: _,
+                producer_digest,
+                producer_entry,
+                stop_reason,
+            } => Self(SnapshotOriginKind::SandboxEvaluated {
+                output_key: relifted.key(),
+                producer_digest: producer_digest.clone(),
+                producer_entry: *producer_entry,
+                stop_reason: stop_reason.clone(),
+            }),
+            SnapshotOriginKind::DetachedBytes { digest } => Self(SnapshotOriginKind::DetachedBytes {
+                digest: digest.clone(),
+            }),
+        })
+    }
+
     pub fn view(&self) -> SnapshotOriginView<'_> {
         match &self.0 {
             SnapshotOriginKind::SandboxEvaluated {
+                output_key,
                 producer_digest,
                 producer_entry,
                 stop_reason,
             } => SnapshotOriginView::SandboxEvaluated {
+                output_key: *output_key,
                 producer_digest,
                 producer_entry: *producer_entry,
                 stop_reason,
@@ -222,12 +292,22 @@ impl SnapshotOrigin {
     }
 
     fn verify_against(&self, snapshot: &CodeSnapshot) -> Result<(), String> {
-        if let SnapshotOriginKind::DetachedBytes { digest } = &self.0 {
-            let actual = sha256_hex(snapshot.bytes());
-            if *digest != actual {
-                return Err(format!(
-                    "detached snapshot origin digest mismatch: expected {actual}, got {digest}"
-                ));
+        match &self.0 {
+            SnapshotOriginKind::DetachedBytes { digest } => {
+                let actual = sha256_hex(snapshot.bytes());
+                if *digest != actual {
+                    return Err(format!(
+                        "detached snapshot origin digest mismatch: expected {actual}, got {digest}"
+                    ));
+                }
+            }
+            SnapshotOriginKind::SandboxEvaluated { output_key, .. } => {
+                let actual = snapshot.key();
+                if *output_key != actual {
+                    return Err(format!(
+                        "sandbox snapshot origin output key mismatch: expected {actual}, got {output_key}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -766,6 +846,9 @@ pub fn check_snapshot(
     let owner = super::SubjectOwner::new(&prepared);
     let ir_subject = IrSubject {
         owner,
+        aligned: subject.options.aligned_loads,
+        default_mxcsr: subject.options.default_mxcsr,
+        address_guard_policy: subject.address_guard_policy,
         body: SubjectData {
             label: format!(
                 "frozen snapshot {} @ {:#x}/ctx{}",
@@ -912,11 +995,23 @@ pub fn check_snapshot(
         obs.reachability_unknown.map(|e| e.to_string()),
         &control_assessment,
     );
+    let mut premises = vec![decision.premise().to_json()];
+    if subject.options.default_mxcsr {
+        premises.push(json!({
+            "kind": "default_mxcsr",
+            "id": super::format::digest_hex(ir_sat::receipt::PremiseId::default_mxcsr().key().bytes()),
+        }));
+    }
+    if subject.options.aligned_loads {
+        premises.push(json!({
+            "kind": "aligned_loads",
+        }));
+    }
     let mut row = json!({
         "status": decision.status(),
         "scope": "frozen_snapshot",
         "origin": decision.origin(),
-        "premises": [decision.premise().to_json()],
+        "premises": premises,
         "reasons": [],
         "lifted_cfg": null,
         "reachability": {
@@ -1012,6 +1107,8 @@ pub struct FrozenConditionalEquivalence {
     right_premise: Option<AssumesFrozenFetchWindow>,
     left_origin: SnapshotOrigin,
     right_origin: Option<SnapshotOrigin>,
+    left_address_guard_policy: AddressGuardPolicy,
+    right_address_guard_policy: AddressGuardPolicy,
     inner_contract: ComparisonContract,
     inner_premises: Vec<ComparisonPremise>,
     proof: RelationalProofKind,
@@ -1032,6 +1129,14 @@ impl FrozenConditionalEquivalence {
 
     pub const fn right_origin(&self) -> Option<&SnapshotOrigin> {
         self.right_origin.as_ref()
+    }
+
+    pub const fn left_address_guard_policy(&self) -> AddressGuardPolicy {
+        self.left_address_guard_policy
+    }
+
+    pub const fn right_address_guard_policy(&self) -> AddressGuardPolicy {
+        self.right_address_guard_policy
     }
 
     pub const fn contract(&self) -> &ComparisonContract {
@@ -1104,17 +1209,47 @@ pub fn compare_snapshot(
         limits,
     } = options;
     let target = left.target();
+    let isa = target.profile().isa();
     let abi = target.abi();
-    if let SnapshotCompareTarget::Machine(m) = right
-        && abi.name != m.image().abi().name
-    {
-        return Err("compared snapshot and machine subject must share the same ABI".into());
-    }
-    if let SnapshotCompareTarget::Snapshot(r) = right
-        && abi.name != r.target().abi().name
-    {
-        return Err("compared frozen snapshots must share the same ABI".into());
-    }
+    let side_policy = SnapshotSidePolicy {
+        default_mxcsr: left.options().default_mxcsr,
+        aligned_loads: left.options().aligned_loads,
+        include_exceptions: left.snapshot().policy().include_exceptions,
+        is_x86: isa == Isa::X86_64,
+    };
+    let right_address_guard_policy = match right {
+        SnapshotCompareTarget::Snapshot(r) => {
+            if abi.name != r.target().abi().name {
+                return Err("compared frozen snapshots must share the same ABI".into());
+            }
+            if side_policy.default_mxcsr != r.options().default_mxcsr {
+                return Err(
+                    "left and right frozen snapshots have mismatched default_mxcsr policies".into(),
+                );
+            }
+            if side_policy.aligned_loads != r.options().aligned_loads {
+                return Err(
+                    "left and right frozen snapshots have mismatched aligned_loads policies".into(),
+                );
+            }
+            if side_policy.is_x86
+                && side_policy.include_exceptions != r.snapshot().policy().include_exceptions
+            {
+                return Err(
+                    "left and right frozen snapshots have mismatched include_exceptions policies"
+                        .into(),
+                );
+            }
+            r.address_guard_policy()
+        }
+        SnapshotCompareTarget::Machine(m) => {
+            if abi.name != m.image().abi().name {
+                return Err("compared snapshot and machine subject must share the same ABI".into());
+            }
+            m.address_guard_policy
+        }
+        SnapshotCompareTarget::Ir(..) => AddressGuardPolicy::NotApplicable,
+    };
     if registers.is_empty() {
         registers.extend(abi.results.first().copied());
     }
@@ -1159,17 +1294,20 @@ pub fn compare_snapshot(
         entry_stack_residue,
         entry_widths,
         zero_extend,
-        canonical_48: false,
+        canonical_48: side_policy.is_x86 && !side_policy.include_exceptions,
         canonical_stack: target != MachineTarget::GBA,
+        assume_default_mxcsr: side_policy.default_mxcsr,
         sides: [Side::default(), right_side],
         ..CompareContract::default()
     };
-    let (verdict, stats) = compare_sealed(
+    let (verdict, stats) = compare_frozen_sealed(
         ComparisonBody::Ir(left.discovery().body().function()),
         right_body,
         &mut contract,
         limits,
+        side_policy,
     )?;
+    let left_address_guard_policy = left.address_guard_policy();
     let frozen_verdict = match verdict {
         RelationalVerdict::Equivalent(closed) => {
             FrozenCompareVerdict::Conditional(Box::new(FrozenConditionalEquivalence {
@@ -1177,6 +1315,8 @@ pub fn compare_snapshot(
                 right_premise,
                 left_origin: left.origin().clone(),
                 right_origin,
+                left_address_guard_policy,
+                right_address_guard_policy,
                 inner_contract: closed.contract().clone(),
                 inner_premises: Vec::new(),
                 proof: closed.proof().clone(),
@@ -1188,6 +1328,8 @@ pub fn compare_snapshot(
                 right_premise,
                 left_origin: left.origin().clone(),
                 right_origin,
+                left_address_guard_policy,
+                right_address_guard_policy,
                 inner_contract: cond.contract().clone(),
                 inner_premises: cond.premises().to_vec(),
                 proof: cond.proof().clone(),

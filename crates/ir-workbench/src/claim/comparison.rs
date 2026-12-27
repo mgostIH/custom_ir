@@ -989,6 +989,87 @@ fn classify_blocker(kind: &'static str, reason: String) -> CompareBlocker {
     }
 }
 
+/// Explicit lift policy forwarded by [`super::snapshot::compare_snapshot`] so
+/// frozen snapshot comparisons enforce parity and preserve every assumption in
+/// the sealed [`ComparisonContract`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SnapshotSidePolicy {
+    pub default_mxcsr: bool,
+    pub aligned_loads: bool,
+    pub include_exceptions: bool,
+    pub is_x86: bool,
+}
+
+/// Execute a relational comparison for a frozen snapshot subject while keeping
+/// [`compare_sealed`] and static comparison semantics completely unchanged.
+pub(super) fn compare_frozen_sealed<'a>(
+    left: ComparisonBody<'a, '_>,
+    right: ComparisonBody<'a, '_>,
+    c: &mut Contract<'a>,
+    limits: RamLimits,
+    policy: SnapshotSidePolicy,
+) -> Result<(RelationalVerdict, compare::CompareStats), String> {
+    if let ComparisonBody::Machine(m) = right {
+        if policy.default_mxcsr != m.mxcsr {
+            return Err(
+                "frozen snapshot and machine subject have mismatched default_mxcsr policies".into(),
+            );
+        }
+        if policy.aligned_loads != m.aligned {
+            return Err(
+                "frozen snapshot and machine subject have mismatched aligned_loads policies".into(),
+            );
+        }
+        if policy.is_x86 && policy.include_exceptions != !m.canonical_inputs {
+            return Err(
+                "frozen snapshot and machine subject have mismatched include_exceptions policies"
+                    .into(),
+            );
+        }
+    }
+    c.canonical_48 = policy.is_x86 && !policy.include_exceptions;
+    c.assume_default_mxcsr = policy.default_mxcsr;
+    let (verdict, stats) =
+        compare_measured_with_policy(left, right, c, limits, Some(policy))?;
+    let sealed = match verdict {
+        Verdict::Equivalent(proof) => {
+            let mut receipt_premises = BTreeSet::new();
+            let kind = unwrap_sat_proof(proof, &mut receipt_premises);
+            let mut contract = ComparisonContract::from_sat_contract(
+                left,
+                right,
+                c,
+                policy.aligned_loads,
+                receipt_premises,
+            );
+            contract.assume_default_mxcsr = policy.default_mxcsr;
+            contract.aligned_loads = policy.aligned_loads;
+            contract.canonical_48 = policy.is_x86 && !policy.include_exceptions;
+            let premises = contract.premises();
+            if premises.is_empty() {
+                RelationalVerdict::Equivalent(ClosedEquivalence::mint(contract, kind))
+            } else {
+                RelationalVerdict::Conditional(ConditionalEquivalence::mint(contract, premises, kind))
+            }
+        }
+        Verdict::Divergent(div) => {
+            let compare::Divergence { first, faults, replay } = *div;
+            RelationalVerdict::Divergent(ReplayedDifference {
+                first,
+                faults: faults.map(|f| f.map(|fault| format!("{fault:?}"))),
+                scope: "relational_replay",
+                binary_outputs: None,
+                spec_outputs: None,
+                binary_output_values: None,
+                spec_output_values: None,
+                replay: Some(Box::new(replay)),
+            })
+        }
+        Verdict::Unknown { kind, reason } => RelationalVerdict::Inconclusive(classify_blocker(kind, reason)),
+    };
+    Ok((sealed, stats))
+}
+
 /// Execute a relational comparison and return a sealed [`RelationalVerdict`].
 pub fn compare_sealed<'a>(
     left: ComparisonBody<'a, '_>,
@@ -2024,6 +2105,16 @@ pub fn compare<'a>(
 fn compare_measured<'a>(
     left: ComparisonBody<'a, '_>, right: ComparisonBody<'a, '_>, c: &mut Contract<'a>, limits: RamLimits,
 ) -> Result<(Verdict, compare::CompareStats), String> {
+    compare_measured_with_policy(left, right, c, limits, None)
+}
+
+fn compare_measured_with_policy<'a>(
+    left: ComparisonBody<'a, '_>,
+    right: ComparisonBody<'a, '_>,
+    c: &mut Contract<'a>,
+    limits: RamLimits,
+    snapshot_policy: Option<SnapshotSidePolicy>,
+) -> Result<(Verdict, compare::CompareStats), String> {
     let calls = [left.calls(), right.calls()];
     let specialized = |body: ComparisonBody<'_, '_>| matches!(body, ComparisonBody::Machine(s) if s.canonical_inputs);
     // Both sides constrain one domain. A specialized peer could exclude
@@ -2042,8 +2133,10 @@ fn compare_measured<'a>(
         return Err("left and right comparison subjects have mismatched default-MXCSR policies".into());
     }
     c.calls = calls;
-    c.assume_default_mxcsr = left.assumes_default_mxcsr().unwrap_or(false)
-        || right.assumes_default_mxcsr().unwrap_or(false);
+    c.assume_default_mxcsr = snapshot_policy.map_or_else(
+        || left.assumes_default_mxcsr().unwrap_or(false) || right.assumes_default_mxcsr().unwrap_or(false),
+        |policy| policy.default_mxcsr,
+    );
     let (verdict, mut stats) = compare::compare_with_stats(left.function(), right.function(), c, limits);
     let blocker = |index: usize, side: ComparisonBody<'_, '_>| -> Result<Option<String>, String> {
         let reason = match side {

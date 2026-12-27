@@ -3,18 +3,23 @@
 //! All machine code fixtures are constructed from auditable inline byte arrays
 //! (no host compiler dependency).
 
-use std::collections::BTreeSet;
-
-use ir_core::ast::{ContextId, Op, RegId};
+use ir_core::ast::Op;
 use ir_sdk::{
     Program,
     error::Result,
     frozen::{
-        FrozenCode, FrozenCompareVerdict, FrozenDecision, IncompleteInitialization,
-        SnapshotLiftPolicy, SnapshotOriginView, materialize,
+        FrozenCode, FrozenCompareVerdict, FrozenDecision, SnapshotLiftPolicy, SnapshotOriginView,
+        materialize,
     },
     options::{ByteLen, GuestSpan, PseudoStyle, StackLayout},
     target::{Elf64, Gba, MipsReg, N64, Target, X86Reg},
+};
+use ir_workbench::claim::{
+    AddressGuardPolicy, ComparisonPremise, Outcome, QueryLimits,
+    snapshot::{
+        FrozenSubject, FrozenSubjectOptions, SnapshotCompareOptions, SnapshotCompareTarget,
+        check_snapshot, compare_snapshot,
+    },
 };
 
 const TEXT_BASE: u64 = 0x401000;
@@ -224,13 +229,15 @@ fn stream_cipher_unpacker_materializes_lifts_checks_and_compares() -> Result<()>
         .max_steps(10_000)?
         .run()?;
 
-    // Verify sealed SandboxEvaluated origin matches producer image digest and entry.
+    // Verify SandboxEvaluated origin binds exact output_key, producer digest, and entry.
     match frozen.origin().view() {
         SnapshotOriginView::SandboxEvaluated {
+            output_key,
             producer_digest,
             producer_entry,
             stop_reason,
         } => {
+            assert_eq!(output_key, frozen.key());
             assert_eq!(producer_digest, prog.digest());
             assert_eq!(producer_entry.1, TEXT_BASE);
             assert_eq!(stop_reason, "returned");
@@ -461,10 +468,13 @@ fn gba_thumb_and_arm_ram_contexts_are_preserved() -> Result<()> {
     assert!(arm_lift.ir_listing().inst_count > 0);
     assert_eq!(arm.arm_function(gba_base)?.disasm()?.instructions.len(), 2);
 
-    // Dangling Thumb BL prefix at end of frozen span must fail closed.
+    // Dangling Thumb BL prefix at end of frozen span (2-byte and 3-byte) must fail closed.
     let bad_bl = FrozenCode::<Gba>::from_thumb_bytes(gba_base, [0x00u8, 0xf0])?;
     assert!(bad_bl.thumb_function(gba_base)?.lift().is_err());
     assert!(bad_bl.thumb_function(gba_base)?.disasm().is_err());
+    let bad_bl3 = FrozenCode::<Gba>::from_thumb_bytes(gba_base, [0x00u8, 0xf0, 0xaa])?;
+    assert!(bad_bl3.thumb_function(gba_base)?.lift().is_err());
+    assert!(bad_bl3.thumb_function(gba_base)?.disasm().is_err());
     Ok(())
 }
 
@@ -502,9 +512,10 @@ fn mips_rdram_preserves_fr_mode_and_delay_slots() -> Result<()> {
         "MIPS delay-slot function should match equivalent nop-slot form: {cmp:?}"
     );
 
-    // Truncated MIPS jr $ra missing delay slot must fail closed.
+    // Truncated MIPS jr $ra missing delay slot must fail closed on both lift and disasm.
     let truncated = FrozenCode::<N64>::from_fr0_bytes(base, 0x03e0_0008u32.to_be_bytes())?;
     assert!(truncated.fr0_function(base)?.lift().is_err());
+    assert!(truncated.fr0_function(base)?.disasm().is_err());
     Ok(())
 }
 
@@ -594,6 +605,7 @@ fn negative_controls_reject_incomplete_nonreturning_oob_and_code_folding() -> Re
         "frozen code bytes must not be assumed constant for data reads, got {}",
         chk.decision().status()
     );
+    assert_eq!(chk.outcome(), Outcome::Refuted);
 
     // Compare against `mov eax, 0x11223344; ret` must diverge!
     let const_fn =
@@ -623,10 +635,273 @@ fn negative_controls_reject_incomplete_nonreturning_oob_and_code_folding() -> Re
     let a = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, [0xc3], policy_lossless)?;
     let b = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, [0xc3], policy_mxcsr)?;
     assert_ne!(a.key(), b.key());
+    Ok(())
+}
 
-    // Confirm `IncompleteInitialization` is exported through `ir_sdk::frozen`.
-    let _ = std::mem::size_of::<IncompleteInitialization>();
-    let _ = BTreeSet::<RegId>::new();
-    let _ = ContextId(0);
+#[test]
+fn output_buffer_and_prevalidation_guards_work() -> Result<()> {
+    let elf = build_elf(&[(TEXT_BASE, "emit_copy", EMIT_COPY)]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf)?;
+    let emitter = prog.function_by_name("emit_copy")?;
+    let fn_a: &[u8] = &[0x8d, 0x47, 0x01, 0xc3]; // lea eax, [rdi + 1]; ret
+
+    // Sandbox-managed uninitialized scratch buffer materialization.
+    let frozen = materialize(&prog, emitter)?
+        .output_buffer(X86Reg::RDI, ByteLen::new(fn_a.len()))?
+        .memory(CIPHER_BASE, fn_a)
+        .reg_u64(X86Reg::RSI, CIPHER_BASE)?
+        .reg_u64(X86Reg::RDX, fn_a.len() as u64)?
+        .run()?;
+    assert!(frozen.origin().is_sandbox_evaluated());
+    assert_eq!(frozen.bytes(), fn_a);
+    assert_eq!(frozen.placement().base(), frozen.entry_function()?.pc());
+
+    // Pre-validation rejects non-canonical x86 output_span before running producer.
+    let bad_va = materialize(&prog, emitter)?
+        .output_span(GuestSpan::new(0x0001_0000_0000_0000, ByteLen::new(4)))
+        .run();
+    assert!(bad_va.is_err(), "non-canonical output_span must be rejected");
+
+    // Pre-validation rejects output_span overlapping executable ELF .text.
+    let overlap = materialize(&prog, emitter)?
+        .output_span(GuestSpan::new(TEXT_BASE, ByteLen::new(4)))
+        .run();
+    assert!(overlap.is_err(), "code-overlapping output_span must be rejected");
+
+    // Enforces MAX_BUFFERS (8) across input_buffers + output_buffer.
+    let mut builder = materialize(&prog, emitter)?;
+    for reg in [
+        X86Reg::RSI,
+        X86Reg::RDX,
+        X86Reg::RCX,
+        X86Reg::R8,
+        X86Reg::R9,
+        X86Reg::RDI,
+        X86Reg::RSI,
+        X86Reg::RDX,
+    ] {
+        builder = builder.buffer_bytes(reg, [0u8; 4])?;
+    }
+    let too_many = builder
+        .output_buffer(X86Reg::RCX, ByteLen::new(4))?
+        .run();
+    assert!(
+        too_many.is_err(),
+        "exceeding MAX_BUFFERS across input + output buffers must fail"
+    );
+    Ok(())
+}
+
+#[test]
+fn sandbox_origin_cannot_be_cloned_across_snapshots() -> Result<()> {
+    let elf = build_elf(&[(TEXT_BASE, "emit_copy", EMIT_COPY)]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf)?;
+    let emitter = prog.function_by_name("emit_copy")?;
+    let fn_a: &[u8] = &[0x8d, 0x47, 0x01, 0xc3];
+    let fn_b: &[u8] = &[0x8d, 0x47, 0x02, 0xc3];
+
+    let legit = materialize(&prog, emitter)?
+        .output_span(GuestSpan::new(OUT_BASE_A, ByteLen::new(fn_a.len())))
+        .memory(CIPHER_BASE, fn_a)
+        .reg_u64(X86Reg::RDI, OUT_BASE_A)?
+        .reg_u64(X86Reg::RSI, CIPHER_BASE)?
+        .reg_u64(X86Reg::RDX, fn_a.len() as u64)?
+        .run()?;
+    let stolen_origin = legit.origin().clone();
+
+    let other_bytes = FrozenCode::<Elf64>::from_bytes(OUT_BASE_A, fn_b)?;
+    let other_va = FrozenCode::<Elf64>::from_bytes(OUT_BASE_B, fn_a)?;
+    let lifted_bytes = other_bytes.entry_function()?.lift()?;
+    let lifted_va = other_va.entry_function()?.lift()?;
+
+    let err_bytes = FrozenSubject::new(
+        lifted_bytes.discovery_result(),
+        stolen_origin.clone(),
+        FrozenSubjectOptions::default(),
+    )
+    .err()
+    .expect("cloned SandboxEvaluated origin with different bytes must fail");
+    assert!(err_bytes.contains("output key mismatch"), "{err_bytes}");
+
+    let err_va = FrozenSubject::new(
+        lifted_va.discovery_result(),
+        stolen_origin,
+        FrozenSubjectOptions::default(),
+    )
+    .err()
+    .expect("cloned SandboxEvaluated origin with different VA must fail");
+    assert!(err_va.contains("output key mismatch"), "{err_va}");
+    Ok(())
+}
+
+#[test]
+fn n64_aligned_loads_is_enforced_in_check_snapshot() -> Result<()> {
+    let base = 0xffff_ffff_8010_0000u64;
+    // lw $v0, 0($a0); jr $ra; nop  (dynamic load alignment is unknown)
+    let lw_bytes: Vec<u8> = [0x8c82_0000u32, 0x03e0_0008, 0x0000_0000]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let policy = SnapshotLiftPolicy::default_for(N64::MACHINE)
+        .with_aligned_loads(true)
+        .with_commits(ir_core::observation::CommitPoint::Terminator);
+    let frozen = FrozenCode::<N64>::from_fr0_bytes_with_policy(base, lw_bytes, policy)?;
+    let lifted = frozen.fr0_function(base)?.lift()?;
+    let subj = FrozenSubject::new(
+        lifted.discovery_result(),
+        frozen.origin().clone(),
+        FrozenSubjectOptions {
+            ordinary_ram: true,
+            private_stack: false,
+            aligned_loads: true,
+            default_mxcsr: false,
+        },
+    )
+    .expect("valid N64 aligned_loads subject");
+    let query = ir_workbench::claim::CheckKind::Bounds
+        .parse(Some("return"), "reg2")
+        .expect("valid bounds query");
+    let err = check_snapshot(&subj, &query, QueryLimits::default())
+        .err()
+        .expect("unproved word load alignment must fail closed");
+    assert!(err.contains("load alignment"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn compare_snapshot_rejects_policy_mismatch_and_records_matched_policies() -> Result<()> {
+    let fn_x86: &[u8] = &[0x8d, 0x47, 0x01, 0xc3]; // lea eax, [rdi + 1]; ret
+    let elf = build_elf(&[(TEXT_BASE, "ref_a", fn_x86)]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf)?;
+    let ref_fn = prog.function_by_name("ref_a")?;
+
+    let base_policy = SnapshotLiftPolicy::default_for(Elf64::MACHINE);
+    let mxcsr_policy = base_policy.with_default_mxcsr(true);
+    let canon_policy = base_policy.with_exceptions(false);
+
+    let s_base = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, fn_x86, base_policy)?;
+    let s_mxcsr = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_B, fn_x86, mxcsr_policy)?;
+    let s_mxcsr2 = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, fn_x86, mxcsr_policy)?;
+    let s_canon = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_B, fn_x86, canon_policy)?;
+    let s_canon2 = FrozenCode::<Elf64>::from_bytes_with_policy(OUT_BASE_A, fn_x86, canon_policy)?;
+
+    // Mismatched default_mxcsr (Frozen vs Frozen) must fail.
+    let err_mxcsr = s_base
+        .entry_function()?
+        .compare(s_mxcsr.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()
+        .expect_err("mismatched default_mxcsr must fail");
+    assert!(err_mxcsr.to_string().contains("default_mxcsr"), "{err_mxcsr}");
+
+    // Mismatched include_exceptions (Frozen vs Frozen) must fail.
+    let err_exc = s_base
+        .entry_function()?
+        .compare(s_canon.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()
+        .expect_err("mismatched include_exceptions must fail");
+    assert!(err_exc.to_string().contains("include_exceptions"), "{err_exc}");
+
+    // Mismatched policy (Frozen vs Machine) must fail in direct compare_snapshot.
+    let l_lift = s_base.entry_function()?.lift()?;
+    let l_subj = FrozenSubject::new(
+        l_lift.discovery_result(),
+        s_base.origin().clone(),
+        FrozenSubjectOptions::default(),
+    )
+    .expect("valid subject");
+    let mem = ir_workbench::claim::MachineMemory::new(prog.image(), None).expect("mem");
+    let mut req = ir_workbench::claim::MachinePreparation::new(&mem, ref_fn.address());
+    req.mxcsr = true;
+    req.include_exceptions = true;
+    let m_subj = ir_workbench::claim::prepare_machine(prog.image(), req).expect("machine");
+    let err_mach = compare_snapshot(
+        &l_subj,
+        SnapshotCompareTarget::Machine(&m_subj),
+        SnapshotCompareOptions::default(),
+    )
+    .expect_err("mismatched default_mxcsr against MachineSubject must fail");
+    assert!(err_mach.contains("default_mxcsr"), "{err_mach}");
+
+    // Matched default_mxcsr = true recorded accurately in FrozenConditionalEquivalence.
+    let cmp_mx = s_mxcsr
+        .entry_function()?
+        .compare(s_mxcsr2.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()?;
+    match cmp_mx {
+        FrozenCompareVerdict::Conditional(eq) => {
+            assert!(eq.contract().assume_default_mxcsr);
+            assert!(eq.premises().contains(&ComparisonPremise::DefaultMxcsr));
+            assert_eq!(eq.left_address_guard_policy(), AddressGuardPolicy::Retained);
+            assert_eq!(eq.right_address_guard_policy(), AddressGuardPolicy::Retained);
+        }
+        other @ (FrozenCompareVerdict::Divergent(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("expected Conditional with DefaultMxcsr, got {other:?}");
+        }
+    }
+
+    // Matched include_exceptions = false recorded accurately in FrozenConditionalEquivalence.
+    let cmp_canon = s_canon
+        .entry_function()?
+        .compare(s_canon2.entry_function()?)
+        .register(X86Reg::RAX)
+        .run()?;
+    match cmp_canon {
+        FrozenCompareVerdict::Conditional(eq) => {
+            assert!(eq.contract().canonical_48);
+            assert!(eq.premises().contains(&ComparisonPremise::Canonical48));
+            assert_eq!(
+                eq.left_address_guard_policy(),
+                AddressGuardPolicy::AssumeCanonicalMemoryAndControlTargets
+            );
+            assert_eq!(
+                eq.right_address_guard_policy(),
+                AddressGuardPolicy::AssumeCanonicalMemoryAndControlTargets
+            );
+        }
+        other @ (FrozenCompareVerdict::Divergent(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("expected Conditional with Canonical48, got {other:?}");
+        }
+    }
+
+    // Mismatched aligned_loads on N64 must fail; matched aligned_loads = true must be recorded.
+    let n64_base = 0xffff_ffff_8010_0000u64;
+    let mips_fn: Vec<u8> = [0x2482_0001u32, 0x03e0_0008, 0x0000_0000]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+    let mips_unaligned = SnapshotLiftPolicy::default_for(N64::MACHINE);
+    let mips_aligned = mips_unaligned.with_aligned_loads(true);
+    let m_u = FrozenCode::<N64>::from_fr0_bytes_with_policy(n64_base, mips_fn.clone(), mips_unaligned)?;
+    let m_a1 = FrozenCode::<N64>::from_fr0_bytes_with_policy(n64_base, mips_fn.clone(), mips_aligned)?;
+    let m_a2 = FrozenCode::<N64>::from_fr0_bytes_with_policy(n64_base + 0x100, mips_fn, mips_aligned)?;
+    let err_align = m_u
+        .fr0_function(n64_base)?
+        .compare(m_a1.fr0_function(n64_base)?)
+        .register(MipsReg::V0)
+        .run()
+        .expect_err("mismatched aligned_loads must fail");
+    assert!(err_align.to_string().contains("aligned_loads"), "{err_align}");
+
+    let cmp_align = m_a1
+        .fr0_function(n64_base)?
+        .compare(m_a2.fr0_function(n64_base + 0x100)?)
+        .register(MipsReg::V0)
+        .run()?;
+    match cmp_align {
+        FrozenCompareVerdict::Conditional(eq) => {
+            assert!(eq.contract().aligned_loads);
+            assert!(eq.premises().contains(&ComparisonPremise::AlignedLoads));
+            assert_eq!(
+                eq.left_address_guard_policy(),
+                AddressGuardPolicy::NotApplicable
+            );
+        }
+        other @ (FrozenCompareVerdict::Divergent(_) | FrozenCompareVerdict::Inconclusive(_)) => {
+            panic!("expected Conditional with AlignedLoads, got {other:?}");
+        }
+    }
     Ok(())
 }

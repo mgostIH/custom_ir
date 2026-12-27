@@ -975,12 +975,19 @@ pub fn evaluate_with_uninitialized_spans<'a>(
     let machine = executable.start(&config.arguments)?;
     let abi = Abi::new(config)?;
     let mut state = prepare_state(config, Some(entry), abi)?;
+    let mut total_bytes = 0usize;
     for &(start, len) in uninitialized_spans {
         if len == 0 || len > MAX_PRIVATE {
             return Err(format!(
                 "uninitialized output span length {len} must be in 1..={MAX_PRIVATE}"
             ));
         }
+        total_bytes = total_bytes
+            .checked_add(len)
+            .filter(|&n| n <= MAX_PRIVATE)
+            .ok_or_else(|| {
+                format!("uninitialized output spans exceed aggregate {MAX_PRIVATE}-byte cap")
+            })?;
         check_mapping_domain(config, start, len)?;
         if config.captured_return.is_none()
             && let Some(ret) = state.return_to
@@ -2015,6 +2022,58 @@ mod tests {
             mem.read_fully_initialized_span(u64::MAX - 1, 2),
             Ok(vec![0x11, 0x22])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fully_initialized_span_handles_bitmap_word_boundaries() -> Result<(), String> {
+        // 136 bytes spans 3 bitmap u64 words (0..64, 64..128, 128..136).
+        let bytes: Vec<u8> = (0..136u8).collect();
+        let mut full = MemorySnapshot::default();
+        full.insert(
+            0x4000,
+            test_mapping(bytes.clone(), Some(&[true; 136])),
+            u64::MAX,
+        )?;
+        assert_eq!(full.read_fully_initialized_span(0x4000, 136), Ok(bytes.clone()));
+        for hole in [63usize, 64, 65, 127, 128, 129] {
+            let mut mask = vec![true; 136];
+            mask[hole] = false;
+            let mut mem = MemorySnapshot::default();
+            mem.insert(0x4000, test_mapping(bytes.clone(), Some(&mask)), u64::MAX)?;
+            assert_eq!(
+                mem.read_fully_initialized_span(0x4000, 136),
+                Err(IncompleteInitialization::UninitializedByte {
+                    addr: 0x4000,
+                    len: 136,
+                    first_uninitialized: 0x4000 + hole as u64,
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_with_uninitialized_spans_rejects_aggregate_over_max_private() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @noop() -> () { entry: ret }")?;
+        let cfg = SandboxConfig {
+            sp_reg: RegId(4),
+            ..Default::default()
+        };
+        let entry = Address {
+            context: ContextId(0),
+            pc: 0x400000,
+        };
+        let err = evaluate_with_uninitialized_spans(
+            &f,
+            &Provenance::new(),
+            entry,
+            &cfg,
+            &mut NoCallees,
+            &[(0x50_0000, MAX_PRIVATE), (0x0200_0000, 1)],
+        )
+        .expect_err("aggregate uninitialized spans above MAX_PRIVATE must fail");
+        assert!(err.contains("aggregate"), "{err}");
         Ok(())
     }
 

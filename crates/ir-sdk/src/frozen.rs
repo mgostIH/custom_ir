@@ -5,7 +5,9 @@
 //! authority firewall against static image and proof APIs:
 //! - Zero `.image()` / `.as_admitted_image()` / `Into<Program<T>>`
 //! - Zero `Into<ProvedOnMachine>` / `Into<ClosedEquivalence>`
-//! - Zero `Deserialize` on sealed origin, premise, decision, or equivalence tokens
+//! - Zero `Deserialize` on origin, premise, decision, or equivalence tokens
+//!   (`SnapshotOrigin::from_trusted_sandbox_evaluation` is a trusted-materializer
+//!   boundary constructor bound to `output_key` — never re-exported here)
 //! - Target-scoped registers (`T::Reg`) enforced on builders and comparisons
 //!
 //! Every [`FrozenCode<T>`] binds an explicitly empty immutable-data view so
@@ -44,8 +46,8 @@ use crate::{
     compare::CompareObserve,
     error::{Result, SdkError},
     eval::{
-        ANALYST_MEM, Guest, MAX_BUFFER, MAX_MAPPED_BYTES, MAX_MEMORY_BYTES, MAX_MEMORY_REGIONS,
-        MAX_REGS, MAX_STEPS, Resolver, cartridge_elf,
+        ANALYST_MEM, Guest, MAX_BUFFER, MAX_BUFFERS, MAX_MAPPED_BYTES, MAX_MEMORY_BYTES,
+        MAX_MEMORY_REGIONS, MAX_REGS, MAX_STEPS, Resolver, cartridge_elf,
     },
     inspect::{CfgBlockSummary, CfgSummary, DisasmInst, DisasmListing, IrListing, PseudoListing},
     options::{ByteLen, GuestSpan, PseudoStyle, StackLayout},
@@ -302,6 +304,13 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                 "at most {MAX_MEMORY_REGIONS} memory regions are allowed"
             )));
         }
+        let buffer_count =
+            self.input_buffers.len() + usize::from(matches!(output, OutputTarget::ScratchBuffer { .. }));
+        if buffer_count > MAX_BUFFERS {
+            return Err(SdkError::invalid_argument(format!(
+                "at most {MAX_BUFFERS} scratch buffers (inputs + output_buffer) are allowed"
+            )));
+        }
         let image = self.code.image();
         let elf = cartridge_elf(image).map_err(SdkError::analysis)?;
         let guest = Guest::new(image, elf.as_ref()).map_err(SdkError::analysis)?;
@@ -422,15 +431,26 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                 if span.len.is_empty() {
                     return Err(SdkError::invalid_argument("output_span must not be empty"));
                 }
-                if span.end().is_none()
-                    && span
-                        .start
-                        .checked_add((span.len.get() - 1) as u64)
-                        .is_none()
-                {
-                    return Err(SdkError::invalid_argument(
-                        "output_span overflows address space",
-                    ));
+                // Pre-validate concrete placement (alignment, context, canonicality)
+                // and code-overlap before running the producer.
+                PlacementBinding::new(span.start, span.len.get(), self.output_context, T::MACHINE)
+                    .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+                let check_probe = MemoryRegion {
+                    start: span.start,
+                    bytes: vec![0; span.len.get()],
+                    writable: true,
+                    name: "uninitialized-output".into(),
+                };
+                crate::eval::check_image_code(guest.image, std::slice::from_ref(&check_probe))
+                    .map_err(SdkError::invalid_argument)?;
+                if let ir_image::ImageBytes::N64(n64) = guest.image.bytes() {
+                    crate::eval::check_boot_code(
+                        n64,
+                        self.producer.address(),
+                        None,
+                        std::slice::from_ref(&check_probe),
+                    )
+                    .map_err(SdkError::invalid_argument)?;
                 }
                 (None, vec![(span.start, span.len.get())], span.len.get())
             }
@@ -503,9 +523,13 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
         let snapshot = CodeSnapshot::new(placement, bytes, self.policy)
             .map_err(|e| SdkError::analysis(e.to_string()))?;
-        let origin =
-            SnapshotOrigin::from_sandbox_evaluation(image.digest().to_owned(), entry, "returned")
-                .map_err(SdkError::analysis)?;
+        let origin = SnapshotOrigin::from_trusted_sandbox_evaluation(
+            &snapshot,
+            image.digest().to_owned(),
+            entry,
+            "returned",
+        )
+        .map_err(SdkError::analysis)?;
         Ok(FrozenCode {
             snapshot,
             origin,
@@ -680,22 +704,38 @@ impl<T: X86Target> FrozenCode<T> {
 impl FrozenCode<Gba> {
     /// Construct a detached ARM (context 0) GBA RAM snapshot.
     pub fn from_arm_bytes(base: u64, bytes: impl Into<Vec<u8>>) -> Result<Self> {
-        Self::from_bytes_in_context(
+        Self::from_arm_bytes_with_policy(
             base,
-            arch_common::registers::gba::ARM,
             bytes,
             SnapshotLiftPolicy::default_for(Gba::MACHINE),
         )
     }
 
+    /// Construct a detached ARM (context 0) GBA RAM snapshot with an explicit policy.
+    pub fn from_arm_bytes_with_policy(
+        base: u64,
+        bytes: impl Into<Vec<u8>>,
+        policy: SnapshotLiftPolicy,
+    ) -> Result<Self> {
+        Self::from_bytes_in_context(base, arch_common::registers::gba::ARM, bytes, policy)
+    }
+
     /// Construct a detached Thumb (context 1) GBA RAM snapshot.
     pub fn from_thumb_bytes(base: u64, bytes: impl Into<Vec<u8>>) -> Result<Self> {
-        Self::from_bytes_in_context(
+        Self::from_thumb_bytes_with_policy(
             base,
-            arch_common::registers::gba::THUMB,
             bytes,
             SnapshotLiftPolicy::default_for(Gba::MACHINE),
         )
+    }
+
+    /// Construct a detached Thumb (context 1) GBA RAM snapshot with an explicit policy.
+    pub fn from_thumb_bytes_with_policy(
+        base: u64,
+        bytes: impl Into<Vec<u8>>,
+        policy: SnapshotLiftPolicy,
+    ) -> Result<Self> {
+        Self::from_bytes_in_context(base, arch_common::registers::gba::THUMB, bytes, policy)
     }
 
     /// Bind an ARM (context 0) entry inside this snapshot.
@@ -718,21 +758,42 @@ impl FrozenCode<Gba> {
 impl FrozenCode<N64> {
     /// Construct a detached FR0 (context 0) N64 RDRAM snapshot.
     pub fn from_fr0_bytes(base: u64, bytes: impl Into<Vec<u8>>) -> Result<Self> {
-        Self::from_bytes_in_context(
+        Self::from_fr0_bytes_with_policy(
             base,
-            arch_common::registers::mips::MIPS,
             bytes,
             SnapshotLiftPolicy::default_for(N64::MACHINE),
         )
     }
 
+    /// Construct a detached FR0 (context 0) N64 RDRAM snapshot with an explicit policy.
+    pub fn from_fr0_bytes_with_policy(
+        base: u64,
+        bytes: impl Into<Vec<u8>>,
+        policy: SnapshotLiftPolicy,
+    ) -> Result<Self> {
+        Self::from_bytes_in_context(base, arch_common::registers::mips::MIPS, bytes, policy)
+    }
+
     /// Construct a detached FR1 (context 1) N64 RDRAM snapshot.
     pub fn from_fr1_bytes(base: u64, bytes: impl Into<Vec<u8>>) -> Result<Self> {
+        Self::from_fr1_bytes_with_policy(
+            base,
+            bytes,
+            SnapshotLiftPolicy::default_for(N64::MACHINE),
+        )
+    }
+
+    /// Construct a detached FR1 (context 1) N64 RDRAM snapshot with an explicit policy.
+    pub fn from_fr1_bytes_with_policy(
+        base: u64,
+        bytes: impl Into<Vec<u8>>,
+        policy: SnapshotLiftPolicy,
+    ) -> Result<Self> {
         Self::from_bytes_in_context(
             base,
             arch_common::registers::mips::MIPS_FR1,
             bytes,
-            SnapshotLiftPolicy::default_for(N64::MACHINE),
+            policy,
         )
     }
 
@@ -927,6 +988,10 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
 }
 
 /// Lifted representation of a function inside a frozen code snapshot.
+///
+/// Unresolved indirect transfers (`DiagnosticKind::ResidualIndirect`) may still
+/// be present in the discovery graph until [`FrozenFuncRef::check`] evaluates
+/// control closure.
 pub struct FrozenLift {
     discovered: SnapshotDiscovery,
     origin: SnapshotOrigin,
@@ -1304,10 +1369,13 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
                 lifter.as_ref(),
             )
             .map_err(|e| SdkError::analysis(e.to_string()))?;
-            FrozenLift {
-                discovered,
-                origin: self.func.code().origin().clone(),
-            }
+            let origin = self
+                .func
+                .code()
+                .origin()
+                .for_policy_re_lift(base_snap, &term_snap)
+                .map_err(SdkError::analysis)?;
+            FrozenLift { discovered, origin }
         } else {
             self.func.lift()?
         };

@@ -282,6 +282,9 @@ pub struct MachineSubject<'i> {
 pub struct IrSubject<'i> {
     body: SubjectData<'i>,
     owner: SubjectOwner,
+    aligned: bool,
+    default_mxcsr: bool,
+    address_guard_policy: AddressGuardPolicy,
 }
 
 impl<'i> IrSubject<'i> {
@@ -296,6 +299,9 @@ impl<'i> IrSubject<'i> {
         let owner = SubjectOwner::new(&prepared);
         Ok(Self {
             owner,
+            aligned: false,
+            default_mxcsr: false,
+            address_guard_policy: AddressGuardPolicy::NotApplicable,
             body: SubjectData {
                 label,
                 prepared,
@@ -356,11 +362,22 @@ impl<'a, 'i> Subject<'a, 'i> {
         self.machine().map(MachineSubject::arch)
     }
     fn aligned(self) -> bool {
-        self.machine().is_some_and(|s| s.aligned)
+        match self {
+            Self::Machine(s) => s.aligned,
+            Self::Ir(s) => s.aligned,
+        }
+    }
+    fn default_mxcsr(self) -> bool {
+        match self {
+            Self::Machine(s) => s.mxcsr,
+            Self::Ir(s) => s.default_mxcsr,
+        }
     }
     fn address_guard_policy(self) -> AddressGuardPolicy {
-        self.machine()
-            .map_or(AddressGuardPolicy::NotApplicable, |s| s.address_guard_policy)
+        match self {
+            Self::Machine(s) => s.address_guard_policy,
+            Self::Ir(s) => s.address_guard_policy,
+        }
     }
 }
 impl SubjectData<'_> {
