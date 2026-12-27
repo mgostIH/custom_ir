@@ -39,7 +39,7 @@ version = 1
 version = 1
 
 [pseudo_json]
-version = 1
+version = 2
 
 [patch_set]
 version = 1

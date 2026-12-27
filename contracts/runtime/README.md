@@ -13,7 +13,7 @@ custom-ir index elf image.elf --project image.project --index-out image.runtime.
 ```
 
 For PE, use `custom-ir index pe` and `win64.jsonl`. Keep the same loader
-`--base` (and analysis flags) on both runs: the indexer checks the image
+analysis flags on both runs: the indexer checks the image
 SHA-1 and loader base before applying generated declarations. The generator needs
 Python 3 only, creates a new project directory, and reports the number of
 matched bindings. By default it does not declare local symbols, unbound

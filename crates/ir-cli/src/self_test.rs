@@ -23,7 +23,7 @@ pub(crate) const HELP:&str="Usage: custom-ir self-test SCENARIO
   export-lean [--out FILE] [--check]   Export semantics; optionally run lean from PATH
   linux-adapter ELF            Run smoke_fn under Linux and compare against the IR
   gdb-adapter ELF IP:PORT      Loopback-only smoke_fn return check; detaches, allows unverified target
-  mgba-adapter-stub           Require the installed no-libmgba diagnostic
+  mgba-adapter-stub            Require the installed no-libmgba diagnostic
   all [ELF [IP:PORT]]          Check proofs, optional Lean, and selected adapters
 Exit 0: expected result; 1: replayed difference; 2: usage or operational failure.";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

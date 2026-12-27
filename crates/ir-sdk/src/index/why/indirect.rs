@@ -83,7 +83,14 @@ pub(crate) fn report(
         None => loss.map(|l| {
             let base = premise(l.blocker);
             let is_n64 = snapshot.header.semantic_contract.isa == "mips"
-                && snapshot.header.semantic_contract.placement == ir_index::ImagePlacement::Unmapped;
+                && matches!(
+                    snapshot.header.semantic_contract.placement,
+                    ir_index::ImagePlacement::Unmapped
+                        | ir_index::ImagePlacement::MappedBoot {
+                            memory: ir_index::BootMemory::Mutable,
+                            ..
+                        }
+                );
             if is_n64 && l.blocker == Blocker::UnvalidatedTablePrefix {
                 format!(
                     "{base} N64 boot RDRAM is mutable by default; if this jump table resides in immutable rodata, re-index with --n64-immutable-rodata START..END or manifest.json \"immutable-boot-ranges\"."

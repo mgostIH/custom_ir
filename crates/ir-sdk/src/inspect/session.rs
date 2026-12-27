@@ -312,6 +312,9 @@ pub fn inspect_fixture(
         EmbeddedFixture::Arm => "fixture arm",
         EmbeddedFixture::Thumb => "fixture thumb",
         EmbeddedFixture::X86 => "fixture x86",
+        EmbeddedFixture::N64 => {
+            return Err("EmbeddedFixture::N64 requires N64 inspection".into());
+        }
     };
     fixture.visit(|fixture| {
         let roots = entry

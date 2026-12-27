@@ -5,9 +5,8 @@ lifting, property checking, relational equivalence, concolic exploration,
 patching, Lean 4 export, and live runtime sessions behind `#![forbid(unsafe_code)]`.
 
 For the complete compiler-checked API reference and runnable recipes using only
-`ir_sdk::prelude::*` + `std`, see [`API.md`](API.md). For the command-line
-interface and slim 12-tool MCP server, see the
-[repository README](../../README.md).
+`ir_sdk::prelude::*` + `std`, see [`API.md`](API.md). For the thin `custom-ir`
+launcher, see the [repository README](../../README.md).
 
 ## Prerequisites and features
 

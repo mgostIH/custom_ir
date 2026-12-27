@@ -17,7 +17,7 @@ use super::{
 };
 use crate::dossier::Input;
 
-pub const PSEUDO_JSON_VERSION: u32 = 1;
+pub const PSEUDO_JSON_VERSION: u32 = 2;
 
 fn fmt_addr(addr: Address) -> String {
     format!("{:#x}/ctx{}", addr.pc, addr.context.0)

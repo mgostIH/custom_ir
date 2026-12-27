@@ -1010,31 +1010,7 @@ dependencies = [
 name = "ir-cli"
 version = "0.1.0"
 dependencies = [
- "arch-common",
- "arch-gba",
- "arch-mips",
- "arch-x86",
- "gba-image",
- "gba-replay",
- "ir-analysis",
- "ir-core",
- "ir-cranelift",
- "ir-eval",
- "ir-image",
- "ir-index",
- "ir-lean",
- "ir-passes",
- "ir-protocol",
- "ir-report",
- "ir-runtime",
- "ir-sat",
  "ir-sdk",
- "ir-workbench",
- "object 0.41.0",
- "sat-testkit",
- "sat-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -10,13 +10,12 @@ use ir_core::{
 };
 use ir_index::{GuestSite, WorkspaceSession, overlay::PcSelector};
 use ir_sat::prune;
-use ir_workbench::claim;
+use ir_workbench::claim::{self, receipts as bindings};
 use serde_json::{Value, json};
 
 use crate::{options::ReportFormat as TextFormat, program::Base, target::Target, view::FuncRef};
 use ir_core::provenance::Address;
 use ir_image::AdmittedImage;
-mod bindings;
 mod indirect;
 mod l3;
 mod text;

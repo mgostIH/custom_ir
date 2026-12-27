@@ -20,7 +20,7 @@ use std::{
     marker::PhantomData,
 };
 
-use arch_common::{Isa, Lifter, MachineTarget, target::ExecutionPc};
+use arch_common::{Isa, MachineTarget, target::ExecutionPc};
 use ir_analysis::discover::{Discovery, Limits};
 use ir_core::{
     ast::{Bits, ContextId, Function, RegId},
@@ -61,33 +61,8 @@ pub use ir_workbench::claim::snapshot::{
     AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
     FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence, FrozenInconclusive,
     FrozenLocalProof, FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
-    SnapshotOrigin, SnapshotOriginView,
+    SnapshotOrigin, SnapshotOriginView, trusted_lifter_for,
 };
-
-fn snapshot_lifter(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
-    let policy = snapshot.policy();
-    match snapshot.placement().target().profile().isa() {
-        Isa::X86_64 => {
-            let mut view = if policy.include_exceptions {
-                arch_x86::AnalysisView::LOSSLESS
-            } else {
-                arch_x86::assume_canonical_memory_and_control_targets()
-            };
-            if policy.default_mxcsr {
-                view = view.and_default_mxcsr();
-            }
-            Box::new(view)
-        }
-        Isa::Gba => Box::new(arch_gba::Gba),
-        Isa::MipsO32 => Box::new(MipsSnapshotLifter {
-            aligned_loads: policy.aligned_loads,
-        }),
-    }
-}
-
-struct MipsSnapshotLifter {
-    aligned_loads: bool,
-}
 
 fn check_fixed_output_overlap(
     image: &ir_image::AdmittedImage,
@@ -168,20 +143,6 @@ fn check_fixed_output_overlap(
         }
     }
     Ok(())
-}
-
-impl Lifter for MipsSnapshotLifter {
-    fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
-        arch_mips::Vr4300.register(id)
-    }
-
-    fn format_instruction(&self, w: arch_common::Window<'_>) -> Option<(usize, String)> {
-        arch_mips::Vr4300.format_instruction(w)
-    }
-
-    fn lift(&self, w: arch_common::Window<'_>) -> std::result::Result<arch_common::Lifted, String> {
-        arch_mips::Vr4300.lift_with_load_contract(w, self.aligned_loads)
-    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -952,7 +913,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
         let snap = self.code.snapshot();
         let placement = snap.placement();
         let extent = placement.extent();
-        let lifter = snapshot_lifter(snap);
+        let lifter = trusted_lifter_for(snap);
         let isa = T::MACHINE.profile().isa();
         let mut cursor = self.address();
         let mut instructions = Vec::new();
@@ -1011,7 +972,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
     /// Lift this frozen function with explicit discovery limits.
     pub fn lift_with_limits(&self, limits: Limits) -> Result<FrozenLift> {
         let snap = self.code.snapshot();
-        let lifter = snapshot_lifter(snap);
+        let lifter = trusted_lifter_for(snap);
         let discovered =
             ir_analysis::snapshot::discover_snapshot(snap, self.address(), limits, lifter.as_ref())
                 .map_err(|e| SdkError::analysis(e.to_string()))?;

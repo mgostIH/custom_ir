@@ -10,34 +10,7 @@ name = "custom-ir"
 path = "src/main.rs"
 
 [dependencies]
-arch-common = { path = "../lifters/arch-common" }
-arch-gba = { path = "../lifters/arch-gba" }
-arch-mips = { path = "../lifters/arch-mips" }
-arch-x86 = { path = "../lifters/arch-x86" }
-gba-image = { path = "../gba-image" }
-gba-replay = { path = "../gba-replay" }
-ir-analysis = { path = "../ir-analysis" }
-ir-core = { path = "../ir-core" }
-ir-eval = { path = "../ir-eval" }
-ir-image = { path = "../ir-image" }
-ir-index = { path = "../ir-index" }
-ir-lean = { path = "../ir-lean" }
-ir-passes = { path = "../ir-passes" }
-ir-protocol = { path = "../ir-protocol" }
-ir-report = { path = "../ir-report" }
-ir-runtime = { path = "../ir-runtime" }
-ir-sat = { path = "../ir-sat" }
 ir-sdk = { path = "../ir-sdk" }
-ir-workbench = { path = "../ir-workbench" }
-sat-testkit = { path = "../../../sat_solver/crates/sat-testkit" }
-sat-types = { path = "../../../sat_solver/crates/sat-types" }
-object = { version = "0.41", default-features = false, features = ["elf", "read_core", "std"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-[dev-dependencies]
-ir-index = { path = "../ir-index", features = ["test-fixtures"] }
-ir-cranelift = { path = "../ir-cranelift" }
 
 [lints]
 workspace = true

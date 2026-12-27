@@ -37,17 +37,14 @@ wait "$analysis" || status=$?
 analysis=
 trap - INT TERM EXIT
 [ "$status" = 0 ] || exit "$status"
-cargo test --locked -p ir-cli --lib -- query_pc_selectors_round_trip immutable_boot_table_is_conditional
-cargo test --locked -p ir-cli --test audit --test challenge --test inspect -- \
-    blast_sites_respect_context flat_memory_return_hint inspection_and_boot_reject_repeated \
-    option_diagnostics_are_specific cartridge_command_selectors
-cargo test --locked -p ir-cli -p ir-sat --test eval --test link --test compare
-cargo test --locked -p ir-cli --test contracts
+cargo test --locked -p ir-sdk --lib
+cargo test --locked -p ir-sdk --test index_authoritative --test index_trace --test inspect_round90 --test pseudo_v2_w1 --test verify_w1_receipts --test learn_images --test challenge_phase --test opt_pipeline
+cargo test --locked -p ir-sat --test eval --test link --test compare
 cargo test --locked -p ir-runtime
 if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
     cargo build --locked -p ir-linux-adapter
     cargo test --locked -p ir-linux-adapter
-    cargo test --locked -p ir-cli --test runtime
+    cargo test --locked -p ir-sdk --test runtime_linux
     cargo build --locked --release -p ir-linux-adapter
 fi
 python3 -B -m unittest discover -s contracts/runtime

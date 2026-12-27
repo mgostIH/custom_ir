@@ -159,18 +159,17 @@ def check_cli_and_fixtures(cli: Path, cwd: Path, env: dict[str, str], manifest: 
         if tok not in ver_line:
             raise ValueError(f'--version missing {tok!r}: {ver_line!r}')
 
-    for argv in ([str(cli), '--help'], [str(cli), 'inspect', '--help']):
+    for argv in (
+        [str(cli), '--help'],
+        [str(cli), 'index', '--help'],
+        [str(cli), 'trace-audit', '--help'],
+        [str(cli), 'pseudo', '--help'],
+        [str(cli), 'inspect', '--help'],
+        [str(cli), 'self-test', '--help'],
+    ):
         proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not proc.stdout.strip():
             raise ValueError(f'{argv} failed ({proc.returncode}): {proc.stderr}')
-
-    for arch in ('x86', 'arm'):
-        proc = subprocess.run(
-            [str(cli), 'inspect', '--fixture', arch, '--format', 'pseudo'],
-            cwd=cwd, env=env, capture_output=True, text=True, check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            raise ValueError(f'inspect --fixture {arch} failed ({proc.returncode}): {proc.stderr}')
 
     return ver_line
 
@@ -252,70 +251,42 @@ def build_proof_smoke_elf(work_dir: Path, env: dict[str, str]) -> Path:
 
 def check_proof_workflows(
     cli: Path,
-    elf: Path,
-    cwd: Path,
     work_dir: Path,
+    cwd: Path,
     env: dict[str, str],
     *,
     lean_bin: str | None = None,
 ) -> dict:
-    ram_args = [
-        '--ram', '0x100000:32', '--ram', '0x200000:32', '--ram', '0x300000:32',
-        '--init-reg', 'rdi:0x100000', '--init-reg', 'rsi:0x200000', '--init-reg', 'rdx:0x300000',
-        '--init-reg', 'mxcsr:0x1f80', '--assume-default-mxcsr', '--observe', 'ram',
-        '--format', 'json',
-    ]
     pos = subprocess.run(
-        [str(cli), 'compare', '--left-elf', str(elf), '--left-symbol', 'scalar_add8',
-         '--right-elf', str(elf), '--right-symbol', 'avx2_add8', *ram_args],
+        [str(cli), 'self-test', 'compare-ram'],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
-    if pos.returncode != 0:
-        raise ValueError(f'compare --ram positive failed ({pos.returncode}): {pos.stderr or pos.stdout}')
-    pos_doc = json.loads(pos.stdout)
-    if pos_doc.get('verdict') != 'Equivalent' or not pos_doc.get('contract', {}).get('premises'):
-        raise ValueError(f'unexpected compare --ram positive output: {pos_doc}')
+    if pos.returncode != 0 or 'compare-ram Equivalent Conditional' not in pos.stdout:
+        raise ValueError(f'self-test compare-ram failed ({pos.returncode}): {pos.stderr or pos.stdout}')
 
     neg = subprocess.run(
-        [str(cli), 'compare', '--left-elf', str(elf), '--left-symbol', 'scalar_add8',
-         '--right-elf', str(elf), '--right-symbol', 'avx2_add8_buggy', *ram_args],
+        [str(cli), 'self-test', 'compare-ram', '--mutate'],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
-    if neg.returncode != 1:
-        raise ValueError(f'compare --ram negative expected exit 1, got {neg.returncode}: {neg.stderr or neg.stdout}')
-    neg_doc = json.loads(neg.stdout)
-    if neg_doc.get('verdict') != 'Divergent' or neg_doc.get('failure_kind') != 'ReplayedCounterexample':
-        raise ValueError(f'unexpected compare --ram negative output: {neg_doc}')
+    if neg.returncode != 1 or 'compare-ram Divergent ReplayedCounterexample' not in neg.stdout:
+        raise ValueError(
+            f'self-test compare-ram --mutate expected exit 1, got {neg.returncode}: {neg.stderr or neg.stdout}'
+        )
 
-    lean_out = work_dir / 'int_mix.lean'
+    lean_out = work_dir / 'add_and_mask.lean'
     exp = subprocess.run(
-        [str(cli), 'export-lean', '--elf', str(elf), '--symbol', 'int_mix',
-         '--name', 'intMix', '--with-semantics', '--out', str(lean_out)],
+        [str(cli), 'self-test', 'export-lean', '--out', str(lean_out)],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
-    if exp.returncode != 0 or not lean_out.is_file():
-        raise ValueError(f'export-lean failed ({exp.returncode}): {exp.stderr or exp.stdout}')
+    if exp.returncode != 0 or not lean_out.is_file() or 'export-lean export_only' not in exp.stdout:
+        raise ValueError(f'self-test export-lean failed ({exp.returncode}): {exp.stderr or exp.stdout}')
     cli_lean = lean_out.read_text(encoding='utf-8')
-    if 'def intMix : Function' not in cli_lean or 'def runFunction' not in cli_lean:
-        raise ValueError('export-lean --with-semantics output missing intMix or runFunction')
+    if 'def addAndMask : Function' not in cli_lean or 'def runFunction' not in cli_lean:
+        raise ValueError('self-test export-lean output missing addAndMask or runFunction')
 
     lean_status = 'export_only'
     if lean_bin:
-        theorem = (
-            '\nopen CustomIR in\n'
-            'theorem intMix_exec_some :\n'
-            '    ((runFunction intMix\n'
-            '      (fun _ _ w => Word.ofNat w 0)\n'
-            '      8 []\n'
-            '      [(0, Word.ofNat 64 0), (4, Word.ofNat 64 0x70000008),\n'
-            '       (6, Word.ofNat 64 3), (7, Word.ofNat 64 10), (16, Word.ofNat 64 0)]\n'
-            '      [(0x70000008, [0x00, 0x90, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00])]).map\n'
-            '      (fun f => (f.exit, f.regs.lookup 0, f.regs.lookup 4, f.traps)))\n'
-            '    = some (.indirectJump 0 0x409000, some (Word.ofNat 64 63), some (Word.ofNat 64 0x70000010), []) := by\n'
-            '  decide\n'
-        )
-        ok_path = work_dir / 'int_mix_ok.lean'
-        bad_path = work_dir / 'int_mix_bad.lean'
+        bad_path = work_dir / 'add_and_mask_bad.lean'
         # Keep `custom-ir` under the scrubbed env; pass ELAN_HOME only to optional Lean kernel verification.
         lean_env = dict(env)
         elan_home = os.environ.get('ELAN_HOME')
@@ -325,11 +296,13 @@ def check_proof_workflows(
                 elan_home = str(default_elan)
         if elan_home:
             lean_env['ELAN_HOME'] = elan_home
-        ok_path.write_text(cli_lean + theorem, encoding='utf-8')
-        ok_res = subprocess.run([lean_bin, str(ok_path)], cwd=cwd, env=lean_env, capture_output=True, text=True, timeout=120, check=False)
+        ok_res = subprocess.run([lean_bin, str(lean_out)], cwd=cwd, env=lean_env, capture_output=True, text=True, timeout=120, check=False)
         if ok_res.returncode != 0:
             raise ValueError(f'Lean kernel check failed ({ok_res.returncode}): {ok_res.stdout or ok_res.stderr}')
-        bad_path.write_text(cli_lean + theorem.replace('Word.ofNat 64 63', 'Word.ofNat 64 64'), encoding='utf-8')
+        bad_src = cli_lean.replace('example : runRax = some 0x0d := by decide', 'example : runRax = some 0x0e := by decide')
+        if bad_src == cli_lean:
+            raise ValueError('self-test export-lean output missing positive theorem anchor')
+        bad_path.write_text(bad_src, encoding='utf-8')
         bad_res = subprocess.run([lean_bin, str(bad_path)], cwd=cwd, env=lean_env, capture_output=True, text=True, timeout=120, check=False)
         if bad_res.returncode == 0:
             raise ValueError('Lean negative-control theorem unexpectedly type-checked')
@@ -342,18 +315,36 @@ def check_proof_workflows(
     }
 
 
-def check_linux_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> dict:
+def check_pseudo_json_v2(cli: Path, elf: Path, cwd: Path, env: dict[str, str], manifest: dict) -> dict:
     proc = subprocess.run(
-        [str(cli), 'runtime', 'diff-exec', '--elf', str(elf), '--symbol', 'smoke_fn', '--format', 'json'],
+        [str(cli), 'pseudo', str(elf), 'smoke_fn', '--format', 'json'],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     if proc.returncode != 0:
-        raise ValueError(f'ir-linux-adapter diff-exec failed ({proc.returncode}): {proc.stderr or proc.stdout}')
-    report = json.loads(proc.stdout)
-    status = report.get('status')
-    if status != 'ExactMatch':
-        raise ValueError(f'unexpected linux diff-exec report: {json.dumps(report)[:400]}')
-    return {'status': status, 'ir_steps': report.get('ir_steps'), 'mem_bytes_checked': report.get('mem_bytes_checked')}
+        raise ValueError(f'pseudo --format json failed ({proc.returncode}): {proc.stderr or proc.stdout}')
+    doc = json.loads(proc.stdout)
+    expected_ver = manifest.get('format_versions', {}).get('pseudo_json', {}).get('version', 2)
+    if doc.get('format') != 'custom-ir-pseudo-json' or doc.get('format_version') != expected_ver:
+        raise ValueError(f'unexpected pseudo JSON header: {doc.get("format")!r} v{doc.get("format_version")!r}')
+    if not doc.get('functions'):
+        raise ValueError('pseudo --format json returned no functions')
+    return {'format_version': doc['format_version'], 'functions': len(doc['functions'])}
+
+
+def check_linux_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> dict:
+    proc = subprocess.run(
+        [str(cli), 'self-test', 'linux-adapter', str(elf)],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    if proc.returncode != 0 or 'linux-adapter ExactMatch' not in proc.stdout:
+        raise ValueError(f'ir-linux-adapter self-test failed ({proc.returncode}): {proc.stderr or proc.stdout}')
+    line = proc.stdout.strip().splitlines()[-1]
+    fields = dict(tok.split('=', 1) for tok in line.split() if '=' in tok)
+    return {
+        'status': 'ExactMatch',
+        'ir_steps': int(fields['ir_steps']) if fields.get('ir_steps', '').isdigit() else None,
+        'checked_regs': int(fields['checked_regs']) if fields.get('checked_regs', '').isdigit() else None,
+    }
 
 
 def _rsp_packet(payload: bytes) -> bytes:
@@ -519,29 +510,17 @@ def check_gdb_adapter(cli: Path, elf: Path, cwd: Path, env: dict[str, str]) -> d
     t.start()
     try:
         proc = subprocess.run(
-            [
-                str(cli), 'runtime', 'diff-exec',
-                '--gdb', f'127.0.0.1:{port}',
-                '--elf', str(elf),
-                '--entry', f'{entry_va:#x}',
-                '--timeout-ms', '5000',
-                '--on-close', 'detach',
-                '--allow-unverified',
-                '--format', 'json',
-            ],
+            [str(cli), 'self-test', 'gdb-adapter', str(elf), f'127.0.0.1:{port}'],
             cwd=cwd, env=env, capture_output=True, text=True, timeout=15, check=False,
         )
     finally:
         t.join(timeout=5.0)
-    if proc.returncode != 0 or errors or not detached:
+    if proc.returncode != 0 or errors or not detached or 'gdb-adapter Returned return_boundary_only' not in proc.stdout:
         raise ValueError(
-            f'ir-gdb-adapter mock RSP smoke failed (rc={proc.returncode}, detached={detached}, srv={errors}): '
+            f'ir-gdb-adapter mock RSP self-test failed (rc={proc.returncode}, detached={detached}, srv={errors}): '
             f'{proc.stderr or proc.stdout}'
         )
-    report = json.loads(proc.stdout)
-    if report.get('mode') != 'return_boundary_only' or report.get('status') != 'Returned':
-        raise ValueError(f'unexpected gdb diff-exec report: {json.dumps(report)[:400]}')
-    return {'status': report['status'], 'mode': report['mode'], 'entry': hex(entry_va)}
+    return {'status': 'Returned', 'mode': 'return_boundary_only', 'entry': hex(entry_va)}
 
 
 def check_mgba_adapter(
@@ -565,17 +544,14 @@ def check_mgba_adapter(
     if not has_bin:
         raise ValueError(f'manifest reports ir-mgba-adapter={status!r}, but binary is missing')
     if status == 'stub':
-        with tempfile.TemporaryDirectory(prefix='mgba-stub-rom-') as td:
-            fake_rom = Path(td) / 'stub.gba'
-            fake_rom.write_bytes(b'\x00' * 192)
-            proc = subprocess.run(
-                [str(binary), '--rom', str(fake_rom)],
-                stdin=subprocess.DEVNULL, cwd=cwd, env=env, capture_output=True, text=True, timeout=10, check=False,
-            )
+        proc = subprocess.run(
+            [str(root / 'bin' / 'custom-ir'), 'self-test', 'mgba-adapter-stub'],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=10, check=False,
+        )
         combined = proc.stderr + proc.stdout
-        if proc.returncode == 0 or 'ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)' not in combined:
+        if proc.returncode != 0 or 'mgba-adapter-stub ir-mgba-adapter was built without libmgba (set MGBA_BUILD_DIR)' not in combined:
             raise ValueError(
-                f'stub ir-mgba-adapter did not emit expected unavailable diagnostic (rc={proc.returncode}): {combined!r}'
+                f'stub ir-mgba-adapter self-test did not emit expected unavailable diagnostic (rc={proc.returncode}): {combined!r}'
             )
         rd = subprocess.run(['readelf', '-d', str(binary)], cwd=cwd, env=env, capture_output=True, text=True, check=True)
         if 'libmgba' in rd.stdout:
@@ -649,8 +625,8 @@ def smoke(
         cli = root / 'bin' / 'custom-ir'
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)
         elf = build_smoke_elf(build_dir, env)
-        proof_elf = build_proof_smoke_elf(build_dir, env)
-        proof_res = check_proof_workflows(cli, proof_elf, empty_cwd, build_dir, env, lean_bin=lean_bin)
+        pseudo_res = check_pseudo_json_v2(cli, elf, empty_cwd, env, manifest)
+        proof_res = check_proof_workflows(cli, build_dir, empty_cwd, env, lean_bin=lean_bin)
         linux_res = check_linux_adapter(cli, elf, empty_cwd, env)
         gdb_res = check_gdb_adapter(cli, elf, empty_cwd, env)
         mgba_res = check_mgba_adapter(
@@ -662,6 +638,7 @@ def smoke(
             'status': 'passed',
             'archive': str(archive),
             'version': ver_line,
+            'pseudo_json': pseudo_res,
             'proof_workflows': proof_res,
             'ir-linux-adapter': linux_res,
             'ir-gdb-adapter': gdb_res,

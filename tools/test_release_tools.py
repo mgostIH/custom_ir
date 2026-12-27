@@ -180,19 +180,25 @@ class ReleasePackageTests(unittest.TestCase):
             fake_cli = root / 'fake-cli'
             fake_cli.write_text(
                 '#!/usr/bin/env python3\n'
-                'import json, sys\n'
+                'import sys\n'
                 'from pathlib import Path\n'
                 'args = sys.argv[1:]\n'
-                'lean_src = "def intMix : Function := {}\\ndef runFunction := ()\\n"\n'
-                'if args[0] == "compare":\n'
-                '    if "avx2_add8_buggy" in args:\n'
-                '        print(json.dumps({"verdict": "Divergent", "failure_kind": "ReplayedCounterexample"}))\n'
+                'lean_src = (\n'
+                '    "def addAndMask : Function := {}\\n"\n'
+                '    "def runFunction := ()\\n"\n'
+                '    "example : runRax = some 0x0d := by decide\\n"\n'
+                ')\n'
+                'if args[:2] == ["self-test", "compare-ram"]:\n'
+                '    if "--mutate" in args:\n'
+                '        print("compare-ram Divergent ReplayedCounterexample address=0x50001f left=0 right=1")\n'
                 '        sys.exit(1)\n'
-                '    print(json.dumps({"verdict": "Equivalent", "contract": {"premises": ["ram:0x100000:32"]}}))\n'
+                '    print("compare-ram Equivalent Conditional premises=1 mapped_bytes=32")\n'
                 '    sys.exit(0)\n'
-                'if args[0] == "export-lean":\n'
+                'if args[:2] == ["self-test", "export-lean"]:\n'
                 '    Path(args[args.index("--out") + 1]).write_text(lean_src, encoding="utf-8")\n'
-                '    sys.exit(0)\n',
+                '    print("export-lean export_only bytes=1 definition=addAndMask with_semantics=true")\n'
+                '    sys.exit(0)\n'
+                'sys.exit(2)\n',
                 encoding='utf-8',
             )
             fake_cli.chmod(0o755)
@@ -202,18 +208,16 @@ class ReleasePackageTests(unittest.TestCase):
                 'import sys\n'
                 'from pathlib import Path\n'
                 'txt = Path(sys.argv[1]).read_text(encoding="utf-8")\n'
-                'sys.exit(0 if "Word.ofNat 64 63" in txt else 1)\n',
+                'sys.exit(0 if "some 0x0d" in txt else 1)\n',
                 encoding='utf-8',
             )
             fake_lean.chmod(0o755)
-            dummy_elf = root / 'dummy.elf'
-            dummy_elf.write_bytes(b'')
             env = {'PATH': '/usr/bin:/bin'}
 
-            export_only = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=None)
+            export_only = check_proof_workflows(fake_cli, root, root, env, lean_bin=None)
             self.assertEqual(export_only['export_lean'], 'export_only')
             self.assertNotIn('mcp_export_lean_parity', export_only)
 
-            verified = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=str(fake_lean))
+            verified = check_proof_workflows(fake_cli, root, root, env, lean_bin=str(fake_lean))
             self.assertEqual(verified['export_lean'], 'kernel_verified')
             self.assertEqual(verified['compare_ram_negative'], 'Divergent_exit_1_replayed')

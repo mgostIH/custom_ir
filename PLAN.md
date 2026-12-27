@@ -3,8 +3,8 @@
 ## Status & Architecture Map
 
 The plan below is the original brief, kept as written. This table reconciles
-its phase gates with what shipped; [`REPORT.md`](REPORT.md) has the current
-verification results and [`docs/HISTORY.md`](docs/HISTORY.md) the per-milestone record.
+its phase gates with what shipped; [`docs/archive/REPORT.md`](docs/archive/REPORT.md) has the archived
+verification results and [`docs/archive/HISTORY.md`](docs/archive/HISTORY.md) the per-milestone record.
 
 | Phase / gate | Status | Where it lives | Deviation from the plan |
 |---|---|---|---|
