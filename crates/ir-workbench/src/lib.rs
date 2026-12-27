@@ -8,7 +8,9 @@ pub mod claim;
 pub mod eval_status;
 pub mod evidence;
 pub mod frames;
+pub mod index_build;
 pub mod plan;
+pub mod trace;
 pub mod trace_export;
 pub mod workspace;
 
