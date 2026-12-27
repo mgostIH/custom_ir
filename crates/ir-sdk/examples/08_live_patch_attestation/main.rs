@@ -270,24 +270,51 @@ struct MockStubState {
     no_ack: bool,
 }
 
-fn read_rsp_packet(stream: &mut TcpStream, state: &Arc<Mutex<MockStubState>>) -> Option<Vec<u8>> {
+fn read_byte_interruptible(
+    stream: &mut TcpStream,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<u8> {
     let mut b = [0u8; 1];
     loop {
-        stream.read_exact(&mut b).ok()?;
-        if b[0] == b'$' {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match stream.read(&mut b) {
+            Ok(0) => return None,
+            Ok(_) => return Some(b[0]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn read_rsp_packet(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<MockStubState>>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<u8>> {
+    loop {
+        if read_byte_interruptible(stream, stop)? == b'$' {
             break;
         }
     }
     let mut payload = Vec::new();
     loop {
-        stream.read_exact(&mut b).ok()?;
-        if b[0] == b'#' {
+        let ch = read_byte_interruptible(stream, stop)?;
+        if ch == b'#' {
             break;
         }
-        payload.push(b[0]);
+        payload.push(ch);
     }
-    let mut csum = [0u8; 2];
-    stream.read_exact(&mut csum).ok()?;
+    let c0 = read_byte_interruptible(stream, stop)?;
+    let c1 = read_byte_interruptible(stream, stop)?;
+    let csum = [c0, c1];
     let no_ack = state.lock().ok()?.no_ack;
     if !no_ack {
         let got = u8::from_str_radix(std::str::from_utf8(&csum).ok()?, 16).ok()?;
@@ -448,10 +475,10 @@ fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<MockGdbServer> {
             }
         };
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         while !stop_worker.load(Ordering::Acquire)
-            && let Some(pkt) = read_rsp_packet(&mut stream, &state)
+            && let Some(pkt) = read_rsp_packet(&mut stream, &state, &stop_worker)
         {
             let cmd = String::from_utf8_lossy(&pkt).into_owned();
             if cmd == "D" || cmd == "k" {

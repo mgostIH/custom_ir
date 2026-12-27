@@ -351,6 +351,36 @@ pub fn verify_runtime_mappings(
     Ok(())
 }
 
+/// Return the static admission base used by Linux launches (`Some(0)` for PIE
+/// ELFs matching `build_elf_contract`, `None` for fixed-base `ET_EXEC` ELFs).
+pub(crate) fn linux_admit_placement(program: &Program<Elf64>) -> Option<u64> {
+    matches!(program.image().bytes(), ImageBytes::Elf(e) if e.pie).then_some(0)
+}
+
+/// Validate `diff-exec` entry/final memory span limits.
+///
+/// Permits up to [`MAX_DIFF_SPANS`] total entry queries (including multiple
+/// `PointerChase` queries from SDK callers), or up to [`MAX_DIFF_SPANS`]
+/// explicit non-chase spans plus one optional CLI `--chase-depth` query.
+pub(crate) fn validate_diff_span_counts(
+    entry_mem_spans: &[MemSpanQuery],
+    final_mem_spans: &[(u64, u64, bool)],
+) -> Result<()> {
+    let explicit_entry_spans = entry_mem_spans
+        .iter()
+        .filter(|span| !matches!(span, MemSpanQuery::PointerChase { .. }))
+        .count();
+    let chase_spans = entry_mem_spans.len() - explicit_entry_spans;
+    let entry_ok = entry_mem_spans.len() <= MAX_DIFF_SPANS
+        || (explicit_entry_spans <= MAX_DIFF_SPANS && chase_spans <= 1);
+    if !entry_ok || final_mem_spans.len() > MAX_DIFF_SPANS {
+        return Err(SdkError::invalid_argument(format!(
+            "at most {MAX_DIFF_SPANS} explicit memory spans (plus one optional pointer chase)"
+        )));
+    }
+    Ok(())
+}
+
 impl Session<Elf64, Linux> {
     /// Launch a local x86-64 Linux ELF under `ptrace` (`ir-linux-adapter`).
     ///
@@ -395,8 +425,8 @@ impl Session<Elf64, Linux> {
             let op_timeout = Duration::from_millis(config.timeout_ms);
             let deadline = Instant::now() + op_timeout;
             let adapter = locate_linux_adapter(config.adapter.as_deref())?;
-            let is_pie = matches!(program.image().bytes(), ImageBytes::Elf(e) if e.pie);
-            let placement = is_pie.then_some(0);
+            let placement = linux_admit_placement(program);
+            let is_pie = placement.is_some();
             let admitted = admit_program_copy(program, placement)?;
             let base_copy = admit_program_copy(program, placement)?;
             let mut proc = AdapterProcess::start(
@@ -610,20 +640,7 @@ pub fn linux_diff_exec(
                 "stack_bytes must be in 1..={MAX_STACK_BYTES}"
             )));
         }
-        let explicit_entry_spans = config
-            .entry_mem_spans
-            .iter()
-            .filter(|span| !matches!(span, MemSpanQuery::PointerChase { .. }))
-            .count();
-        let chase_spans = config.entry_mem_spans.len() - explicit_entry_spans;
-        if explicit_entry_spans > MAX_DIFF_SPANS
-            || chase_spans > 1
-            || config.final_mem_spans.len() > MAX_DIFF_SPANS
-        {
-            return Err(SdkError::invalid_argument(format!(
-                "at most {MAX_DIFF_SPANS} explicit memory spans (plus optional pointer chase)"
-            )));
-        }
+        validate_diff_span_counts(&config.entry_mem_spans, &config.final_mem_spans)?;
         let elf_img = match program.image().bytes() {
             ImageBytes::Elf(e) => e.as_ref(),
             ImageBytes::Pe(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
@@ -793,7 +810,48 @@ pub fn linux_diff_exec(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_elf64_load_spans;
+    use super::{MAX_DIFF_SPANS, parse_elf64_load_spans, validate_diff_span_counts};
+    use ir_core::ast::{Endian, RegId, Width};
+    use ir_protocol::{ChaseMode, MemSpanQuery};
+
+    fn chase_query() -> MemSpanQuery {
+        MemSpanQuery::PointerChase {
+            reg: RegId(7),
+            offsets: vec![0],
+            mode: ChaseMode::ReadablePrefix,
+            node_len: 16,
+            width: Width::B64,
+            endian: Endian::Little,
+            offset: 0,
+            len: 16,
+        }
+    }
+
+    #[test]
+    fn validate_diff_span_counts_allows_multi_chase_and_cli_extra_chase() {
+        let reg_span = MemSpanQuery::RegRelative {
+            reg: RegId(7),
+            offset: 0,
+            len: 8,
+        };
+        // Multiple PointerChase queries within total budget remain allowed for SDK callers.
+        assert!(validate_diff_span_counts(&[chase_query(), chase_query()], &[]).is_ok());
+
+        // 64 explicit spans plus 1 CLI pointer chase remain allowed.
+        let mut cli_max = vec![reg_span.clone(); MAX_DIFF_SPANS];
+        cli_max.push(chase_query());
+        assert!(validate_diff_span_counts(&cli_max, &[]).is_ok());
+
+        // 65 explicit spans fail.
+        let too_many_explicit = vec![reg_span.clone(); MAX_DIFF_SPANS + 1];
+        assert!(validate_diff_span_counts(&too_many_explicit, &[]).is_err());
+
+        // 64 explicit spans plus 2 pointer chases fail.
+        let mut too_many_total = vec![reg_span; MAX_DIFF_SPANS];
+        too_many_total.push(chase_query());
+        too_many_total.push(chase_query());
+        assert!(validate_diff_span_counts(&too_many_total, &[]).is_err());
+    }
 
     fn header_with_ph(e_phoff: u64, e_phentsize: u16, e_phnum: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 64];

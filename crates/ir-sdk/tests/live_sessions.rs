@@ -23,10 +23,6 @@ mod ex08;
 #[path = "../examples/09_emerald_rtc_gameplay/main.rs"]
 mod ex09;
 
-fn require_live() -> bool {
-    std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
-}
-
 #[test]
 fn portable_example_08_elf_and_patch_validation() {
     let elf_bytes = ex08::build_tiny_elf();
@@ -38,42 +34,53 @@ fn portable_example_08_elf_and_patch_validation() {
 }
 
 #[test]
-fn live_example_08_patch_attestation() {
-    let dir = ex08::PrivateTempDir::new("test").expect("private temp dir");
-    let summary = ex08::run_scenario(dir.path()).expect("example 08 scenario");
-    if require_live() {
-        assert!(summary.linux_diff_ran, "CUSTOM_IR_REQUIRE_LIVE=1 requires Linux diff-exec");
-        assert!(summary.gdb_session_ran, "CUSTOM_IR_REQUIRE_LIVE=1 requires GDB session");
-    }
-    if !summary.linux_diff_ran && !summary.gdb_session_ran {
-        eprintln!(
-            "SKIPPED live assertions for example 08: adapters not present (set CUSTOM_IR_REQUIRE_LIVE=1 to require)"
-        );
-        return;
-    }
-    if summary.linux_diff_ran {
-        assert!(summary.linux_diff_exact_match);
-    } else {
-        eprintln!("SKIPPED Linux diff-exec assertion for example 08: ir-linux-adapter not present");
-    }
-    if summary.gdb_session_ran {
-        assert!(summary.patched_readback_ok, "patched bytes must read back");
-        assert!(summary.reverted_readback_ok, "reverted bytes must read back");
-        assert!(
-            summary.mutated_after_revert_rejected,
-            "observations must remain permanently rejected with CodeGenerationMutated"
-        );
-        assert!(
-            summary.root_branch_also_rejected,
-            "pre-mutation root branch must also remain rejected after code generation mutated"
-        );
-        assert!(summary.final_code_generation >= 2);
-    } else {
-        eprintln!("SKIPPED GDB session assertions for example 08: ir-gdb-adapter not present");
-    }
+fn portable_example_09_rtc_keys_and_gpio_checks() {
+    let dir = ex09::PrivateTempDir::new("port09").expect("private temp dir");
+    let min = RtcEpoch::new(RTC_EPOCH_MIN).expect("min");
+    let max = RtcEpoch::new(RTC_EPOCH_MAX).expect("max");
+    assert!(min.get() < max.get());
+    let keys_path = dir.path().join("sample.keys");
+    fs::write(&keys_path, "10:Start\n").expect("write keys");
+    KeysSource::File(keys_path).validate().expect("valid keys file");
+    let synth_rom = vec![0u8; 0x200];
+    let synth_prog = Program::<Gba>::from_gba_bytes(synth_rom, None, AdmissionPolicy::AllowRawCartridge)
+        .expect("admit synth gba");
+    let spec = GdbTargetSpec::from_gba(&synth_prog, dir.path().join("synth.gba")).expect("spec");
+    assert!(spec.exec_spans.iter().all(|s| {
+        let end = s.static_va.saturating_add(s.len);
+        end <= gba_image::HEADER_END || s.static_va >= gba_image::FOLDABLE_START
+    }));
 }
 
 #[test]
+#[ignore = "requires live ir-linux-adapter and ir-gdb-adapter (run with -- --ignored)"]
+fn live_example_08_patch_attestation() {
+    let dir = ex08::PrivateTempDir::new("test").expect("private temp dir");
+    let summary = ex08::run_scenario(dir.path()).expect("example 08 scenario");
+    assert!(
+        summary.linux_diff_ran,
+        "live_example_08 requires ir-linux-adapter"
+    );
+    assert!(summary.linux_diff_exact_match);
+    assert!(
+        summary.gdb_session_ran,
+        "live_example_08 requires ir-gdb-adapter"
+    );
+    assert!(summary.patched_readback_ok, "patched bytes must read back");
+    assert!(summary.reverted_readback_ok, "reverted bytes must read back");
+    assert!(
+        summary.mutated_after_revert_rejected,
+        "observations must remain permanently rejected with CodeGenerationMutated"
+    );
+    assert!(
+        summary.root_branch_also_rejected,
+        "pre-mutation root branch must also remain rejected after code generation mutated"
+    );
+    assert!(summary.final_code_generation >= 2);
+}
+
+#[test]
+#[ignore = "requires POKEEMERALD_DIR and MGBA_BUILD_DIR (run with -- --ignored)"]
 fn live_example_09_emerald_rtc_gameplay() {
     let dir = ex09::PrivateTempDir::new("test").expect("private temp dir");
     let summary = ex09::run_scenario(dir.path()).expect("example 09 scenario");
@@ -83,30 +90,22 @@ fn live_example_09_emerald_rtc_gameplay() {
     assert!(summary.keys_source_ok);
     assert!(summary.state_inputs_ok);
     assert!(summary.gpio_window_excluded);
-    if require_live() {
-        assert!(
-            summary.live_emerald_ran,
-            "CUSTOM_IR_REQUIRE_LIVE=1 requires POKEEMERALD_DIR and MGBA_BUILD_DIR"
-        );
-    }
-    if summary.live_emerald_ran {
-        assert!(
-            summary.live_deterministic,
-            "repeated Emerald replay must match across 32 KiB IWRAM + 16 KiB EWRAM + 21 regs"
-        );
-        assert!(
-            summary.live_idle_diverged,
-            "scripted gameplay keys must diverge from idle boot"
-        );
-        assert!(
-            summary.live_epoch_diverged,
-            "changing only RtcEpoch must diverge Emerald state"
-        );
-    } else {
-        eprintln!(
-            "SKIPPED live Emerald replay assertions for example 09: POKEEMERALD_DIR/MGBA_BUILD_DIR not set (set CUSTOM_IR_REQUIRE_LIVE=1 to require)"
-        );
-    }
+    assert!(
+        summary.live_emerald_ran,
+        "live_example_09 requires POKEEMERALD_DIR and MGBA_BUILD_DIR"
+    );
+    assert!(
+        summary.live_deterministic,
+        "repeated Emerald replay must match across 32 KiB IWRAM + 16 KiB EWRAM + 21 regs"
+    );
+    assert!(
+        summary.live_idle_diverged,
+        "scripted gameplay keys must diverge from idle boot"
+    );
+    assert!(
+        summary.live_epoch_diverged,
+        "changing only RtcEpoch must diverge Emerald state"
+    );
 }
 
 #[test]
@@ -192,6 +191,13 @@ fn attach_gdb_rejects_mismatched_or_patched_spec_before_spawn() {
         .err()
         .expect("patched spec must fail base attach before spawn");
     assert!(err_patched.to_string().contains("unmodified base"), "{err_patched}");
+
+    let mut shortened_exec = GdbTargetSpec::from_elf(&program, "tiny.elf".into()).expect("elf spec");
+    shortened_exec.exec_spans[0].len -= 1;
+    let err_exec = Session::<Elf64, Gdb>::attach_gdb(&program, &shortened_exec, &cfg)
+        .err()
+        .expect("shortened exec_spans must fail before spawn");
+    assert!(err_exec.to_string().contains("exec_spans"), "{err_exec}");
 }
 
 #[test]

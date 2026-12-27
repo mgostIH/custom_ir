@@ -816,8 +816,14 @@ impl GdbAttachConfig {
     }
 }
 
-/// Validate that `spec` is an unmodified base descriptor bound to `program`
-/// (matching target machine, base SHA-1 digest, and base load address).
+/// Validate that `spec` is an unmodified base descriptor derived from
+/// `program` (matching target, format flags, SHA-1, transport `static_base`,
+/// executable/mapping/file/probe spans, PE relocation descriptors, ELF PIE
+/// metadata, and backing bytes).
+///
+/// For PE images, `spec.static_base` must stay at the preferred file base
+/// because `ir-gdb-adapter` derives relocation slides against raw file bytes;
+/// any rebased analysis load base lives solely on `program.image().load_base()`.
 fn validate_gdb_spec_for_program<T: Target>(
     program: &Program<T>,
     spec: &GdbTargetSpec,
@@ -839,33 +845,71 @@ fn validate_gdb_spec_for_program<T: Target>(
             T::MACHINE
         )));
     }
-    let spec_sha1 = spec.sha1.to_string();
-    if spec_sha1 != program.digest() {
-        return Err(SdkError::invalid_argument(format!(
-            "GdbTargetSpec SHA-1 {spec_sha1} does not match program digest {}",
-            program.digest()
+    let expected = match program.image().bytes() {
+        ImageBytes::Elf(_) => {
+            let base = Program::<Elf64>::from_elf_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_elf(&base, spec.image_path.clone())?
+        }
+        ImageBytes::Pe(_) => {
+            let base = Program::<Pe64>::from_pe_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_pe(&base, spec.image_path.clone())?
+        }
+        ImageBytes::Gba { .. } => {
+            let base = Program::<Gba>::from_gba_bytes(
+                program.source_bytes().to_vec(),
+                None,
+                ir_image::AdmissionPolicy::AllowRawCartridge,
+            )?;
+            GdbTargetSpec::from_gba(&base, spec.image_path.clone())?
+        }
+        ImageBytes::N64(_) => {
+            let base = Program::<N64>::from_n64_bytes(program.source_bytes().to_vec())?;
+            GdbTargetSpec::from_n64(&base, spec.image_path.clone())?
+        }
+    };
+    if spec.target != expected.target
+        || spec.isa_flag != expected.isa_flag
+        || spec.abi_flag != expected.abi_flag
+        || spec.format_flag != expected.format_flag
+    {
+        return Err(SdkError::target(format!(
+            "GdbTargetSpec transport target ({}/{}/{}) does not match program ({}/{}/{})",
+            spec.isa_flag,
+            spec.abi_flag,
+            spec.format_flag,
+            expected.isa_flag,
+            expected.abi_flag,
+            expected.format_flag
         )));
     }
-    let prog_base = program.image().load_base();
-    let base_ok = match program.image().bytes() {
-        ImageBytes::Elf(e) if e.pie => spec.static_base == 0 || spec.static_base == prog_base,
-        ImageBytes::Pe(_) => {
-            if spec.static_base == prog_base {
-                true
-            } else {
-                pe::Executable::load(program.source_bytes(), None)
-                    .is_ok_and(|pref| spec.static_base == pref.base())
-            }
-        }
-        ImageBytes::Elf(_) => spec.static_base == prog_base,
-        ImageBytes::Gba { .. } => spec.static_base == gba_image::ROM,
-        ImageBytes::N64(n) => spec.static_base == n.entry.pc,
-    };
-    if !base_ok {
+    if spec.sha1 != expected.sha1 {
         return Err(SdkError::invalid_argument(format!(
-            "GdbTargetSpec static_base {:#x} does not match program load base {prog_base:#x}",
-            spec.static_base
+            "GdbTargetSpec SHA-1 {} does not match program digest {}",
+            spec.sha1, expected.sha1
         )));
+    }
+    if spec.static_base != expected.static_base {
+        return Err(SdkError::invalid_argument(format!(
+            "GdbTargetSpec static_base {:#x} does not match authoritative transport base {:#x}",
+            spec.static_base, expected.static_base
+        )));
+    }
+    if spec.exec_spans != expected.exec_spans {
+        return Err(SdkError::invalid_argument(
+            "GdbTargetSpec exec_spans do not match program executable segments",
+        ));
+    }
+    if spec.load_file_spans != expected.load_file_spans
+        || spec.map_spans != expected.map_spans
+        || spec.probe_spans != expected.probe_spans
+        || spec.reloc_dir64_specs != expected.reloc_dir64_specs
+        || spec.elf.as_ref().map(|e| (e.pie, e.base))
+            != expected.elf.as_ref().map(|e| (e.pie, e.base))
+        || spec.raw_bytes != expected.raw_bytes
+    {
+        return Err(SdkError::invalid_argument(
+            "GdbTargetSpec mapping/file/relocation metadata does not match program",
+        ));
     }
     Ok(())
 }

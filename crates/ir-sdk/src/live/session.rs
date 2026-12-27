@@ -3222,12 +3222,30 @@ mod tests {
     fn write_regs_rejects_non_register_fields() {
         let mut session = synthetic_session();
         let mut mem_delta = StateDelta::default();
+        mem_delta
+            .regs
+            .insert(RegId(0), Bits::from_u64(ir_core::ast::Width::B64, 0x42));
         mem_delta.mem.push((0x401000, vec![0x90]));
-        assert!(session.write_regs(mem_delta).is_err());
+        let mem_err = session
+            .write_regs(mem_delta)
+            .expect_err("mixed reg+mem write_regs must fail");
+        assert!(
+            mem_err.to_string().contains("register edits only"),
+            "{mem_err}"
+        );
 
         let mut input_delta = StateDelta::default();
+        input_delta
+            .regs
+            .insert(RegId(0), Bits::from_u64(ir_core::ast::Width::B64, 0x42));
         input_delta.inputs.insert(0, 1);
-        assert!(session.write_regs(input_delta).is_err());
+        let input_err = session
+            .write_regs(input_delta)
+            .expect_err("mixed reg+inputs write_regs must fail");
+        assert!(
+            input_err.to_string().contains("register edits only"),
+            "{input_err}"
+        );
     }
 
     #[test]
@@ -3242,8 +3260,10 @@ mod tests {
         assert_eq!(contract.placement.static_base, 0);
 
         let wrong_base_copy = admit_program_copy(&program, None).expect("default copy");
-        let zero_base_copy = admit_program_copy(&program, Some(0)).expect("static_base=0 copy");
-        assert_eq!(zero_base_copy.load_base(), 0);
+        let placement = crate::live::linux::linux_admit_placement(&program);
+        assert_eq!(placement, Some(0));
+        let launcher_copy = admit_program_copy(&program, placement).expect("launcher copy");
+        assert_eq!(launcher_copy.load_base(), 0);
 
         let mut session = synthetic_session();
         session.journal = EventJournal::new_with_attestation(
@@ -3264,7 +3284,7 @@ mod tests {
             Some(EvidenceError::ImageMismatch)
         );
 
-        session.image = zero_base_copy;
+        session.image = launcher_copy;
         assert!(session.observations(SelectionRequest::default()).is_ok());
     }
 
