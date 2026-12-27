@@ -1,12 +1,174 @@
-//! Check requests and their proof budgets.
+//! Unified `check` tool: property checks and x86-64 CPUID/XGETBV `isa_safety`.
+use std::io::Write;
+
+use ir_image::ImageBytes;
+use ir_sdk::check::{IsaCheckOptions, check_isa_safety_image};
+use serde::Deserialize;
+use serde_json::Value;
+
 use super::{InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_string, selector};
 use crate::check::{
     self, BoundImage, BoundOptions, CallerSource, CheckConfig, CheckKind, CheckMode, CheckRequest,
-    DEFAULT_REPLAY_STEPS, ProofPolicy, ReportStatus, SeedOutput,
+    DEFAULT_REPLAY_STEPS, ProofPolicy, ReportStatus, SeedOutput, validate_limits,
 };
-use crate::{format::TextFormat as Format, standalone};
-use serde::Deserialize;
-use serde_json::Value;
+use crate::{format::TextFormat as Format, inspect::executable, standalone};
+
+pub(super) fn check(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let Some(obj) = arguments.as_object_mut() else {
+        return Err(invalid("expected an object"));
+    };
+    let kind = obj.remove("kind")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid("check requires a string kind"))?;
+    match kind.as_str() {
+        "isa_safety" => run_isa_safety(arguments, context),
+        "reach" => { reject_emit_ir(obj)?; run(CheckKind::Reach, arguments, context) }
+        "bounds" => { reject_emit_ir(obj)?; run(CheckKind::Bounds, arguments, context) }
+        "assert" => { reject_emit_ir(obj)?; run(CheckKind::Assert, arguments, context) }
+        "depends_on" => { reject_emit_ir(obj)?; run(CheckKind::DependsOn, arguments, context) }
+        "sink" => { reject_emit_ir(obj)?; run(CheckKind::Sink, arguments, context) }
+        other => Err(invalid(format!(
+            "unknown check kind {other:?}; expected reach, bounds, assert, depends_on, sink, or isa_safety"
+        ))),
+    }
+}
+
+fn reject_emit_ir(obj: &serde_json::Map<String, Value>) -> Result<(), InvalidParams> {
+    if obj.contains_key("emit_ir") {
+        return Err(invalid("emit_ir is only supported with kind='isa_safety'"));
+    }
+    Ok(())
+}
+
+fn run_isa_safety(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    #[derive(Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct IsaArgs {
+        #[serde(default, alias = "selector", deserialize_with = "present_string")]
+        target: Option<String>,
+        #[serde(default, deserialize_with = "present_string")]
+        ir: Option<String>,
+        format: Format,
+        emit_ir: bool,
+        max_steps: usize,
+        max_blocks: usize,
+        max_ops: usize,
+        max_gates: usize,
+        max_calls: usize,
+        max_ticks: u64,
+        max_table_bytes: usize,
+    }
+    impl Default for IsaArgs {
+        fn default() -> Self {
+            let d = IsaCheckOptions::default();
+            Self {
+                target: None,
+                ir: None,
+                format: Format::Json,
+                emit_ir: false,
+                max_steps: d.replay_steps,
+                max_blocks: d.limits.max_blocks,
+                max_ops: d.limits.max_ops,
+                max_gates: d.limits.max_gates,
+                max_calls: d.limits.max_calls,
+                max_ticks: d.limits.max_ticks,
+                max_table_bytes: d.limits.max_table_cells,
+            }
+        }
+    }
+    let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let args: IsaArgs = parse(arguments)?;
+    if args.ir.is_some() {
+        return Err(invalid("isa_safety does not accept inline ir; supply target or selector against an x86-64 image"));
+    }
+    let target = function_target(args.target)?;
+    let opts = IsaCheckOptions {
+        limits: ir_sat::path::Limits {
+            max_blocks: args.max_blocks,
+            max_ops: args.max_ops,
+            max_gates: args.max_gates,
+            max_calls: args.max_calls,
+            max_ticks: args.max_ticks,
+            max_table_cells: args.max_table_bytes,
+        },
+        replay_steps: args.max_steps,
+    };
+    validate_limits(opts.limits, ProofPolicy::Bounded).map_err(invalid)?;
+    let Some(bound) = context.bound else {
+        return Ok(Err("no guest image was bound at MCP startup".into()));
+    };
+    let image = if let Some(raw_rev) = rev_id.as_deref()
+        && let Some(stored) = match context.revisions.resolve(raw_rev) {
+            Ok(s) => s,
+            Err(msg) => return Ok(Err(msg)),
+        }
+    {
+        context.index_metadata = false;
+        let note = super::patch::index_unavailable_note(context.active.as_ref(), &stored.meta);
+        context.patch_meta = Some(stored.meta.json(note.as_deref()));
+        &stored.image
+    } else {
+        bound.image
+    };
+    let entry_res = (|| -> Result<ir_core::provenance::Address, String> {
+        let is_hex = target.starts_with("0x") || target.starts_with("0X");
+        match image.bytes() {
+            ImageBytes::Elf(elf) => {
+                if is_hex {
+                    let sel = ir_index::overlay::PcSelector::parse(&target)
+                        .ok_or_else(|| format!("invalid PC {target:?}"))?;
+                    let site = ir_index::GuestSite::resolve(image.abi(), sel)?;
+                    executable::code_entry(site.code(), |pc| elf.code_end(pc))
+                } else {
+                    ir_sdk::inspect::elf_symbol(elf, &target).map_err(|e| e.to_string())
+                }
+            }
+            ImageBytes::Pe(pe) => {
+                if is_hex {
+                    let sel = ir_index::overlay::PcSelector::parse(&target)
+                        .ok_or_else(|| format!("invalid PC {target:?}"))?;
+                    let site = ir_index::GuestSite::resolve(image.abi(), sel)?;
+                    executable::code_entry(site.code(), |pc| pe.code_end(pc))
+                } else {
+                    ir_sdk::inspect::pe_symbol(pe, &target).map_err(|e| e.to_string())
+                }
+            }
+            ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
+                Err("isa_safety requires an x86-64 ELF or PE image".into())
+            }
+        }
+    })();
+    let entry = match entry_res {
+        Ok(addr) => addr,
+        Err(msg) => return Ok(Err(msg)),
+    };
+    let verdict = match check_isa_safety_image(image, entry, opts, args.emit_ir) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    let r = verdict.report();
+    let write_res = match args.format {
+        Format::Json => serde_json::to_writer(&mut context.out, r)
+            .and_then(|()| context.out.write_all(b"\n").map_err(serde_json::Error::io))
+            .map_err(|e| e.to_string()),
+        Format::Text => writeln!(
+            context.out,
+            "ISA-feature dispatch safety: {} ({})\nEntry: {} ({} blocks)\nSites: {} covered, {} guarded, {} reachable guarded, {} vacuous guarded\nViolations: {}\nSolver work: {} call(s), {} tick(s)",
+            r.verdict.as_str().to_uppercase(),
+            r.label,
+            r.entry_pc,
+            r.blocks,
+            r.covered_sites.len(),
+            r.guarded_sites,
+            r.reachable_guarded_sites,
+            r.vacuous_guarded_sites,
+            r.violations.len(),
+            r.solver_calls,
+            r.solver_ticks,
+        ).map_err(|e| e.to_string()),
+    };
+    Ok(write_res)
+}
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -98,13 +260,13 @@ fn wire_fields(kind: CheckKind, arguments: &Value) -> Result<(), InvalidParams> 
         ("use_caller_ranges", matches!(kind, CheckKind::Reach | CheckKind::Bounds)),
     ] {
         if !supported && arguments.get(field).is_some() {
-            return Err(invalid(format!("{field} is not a field of this check tool")));
+            return Err(invalid(format!("{field} is not a field of this check kind")));
         }
     }
     Ok(())
 }
 
-pub(super) fn run(kind: CheckKind, mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn run(kind: CheckKind, mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let rev_id = super::patch::peel_revision_id(&mut arguments)?;
     wire_fields(kind, &arguments)?;
     let mut wire: Check = parse(arguments)?;
@@ -192,8 +354,6 @@ fn check_image(
         return BoundImage::check(&mut context.out, target.into(), request, None);
     }
     let bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
-    // The request shape was admitted above. Compatibility with the loaded image
-    // is an analysis error, as are missing startup resources.
     let request = request.validate_image(bound, ProofPolicy::Bounded)?;
     let callers = if use_caller_ranges {
         let active = context.active.as_mut().ok_or("no active index; use --index at startup")?;

@@ -1,10 +1,20 @@
-//! Image-backed rendering and function inspection tools.
-use std::collections::BTreeMap;
+//! Image-backed rendering and function inspection tools (`inspect` and `slice`).
+use std::io::Write;
+
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
-use crate::{eval, format::{Format as InspectFormat, IrFormat}};
+use serde_json::{Value, json};
+use crate::format::Format as InspectFormat;
 use crate::inspect::{bound as inspection, options::{Options as InspectOptions, View}, slice_view};
 use super::{InvalidParams, ToolContext, ToolResult, function_target, invalid, parse, present_number, present_string, selector};
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum InspectOutputFormat {
+    #[default]
+    Pseudo,
+    Ir,
+    Cfg,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -68,38 +78,25 @@ struct Slice {
     revision_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Specialize {
-    #[serde(default, alias = "selector", deserialize_with = "present_string")]
-    target: Option<String>,
-    #[serde(default)]
-    regs: BTreeMap<String, eval::Literal>,
-    #[serde(default)]
-    format: IrFormat,
-    #[serde(default)]
-    include_initial_data: bool,
-    #[serde(default)]
-    closed_image: bool,
-    #[serde(default)]
-    inline_leaves: bool,
-    #[serde(default)]
-    probe: bool,
-    #[serde(default)]
-    saturate: bool,
-    #[serde(default)]
-    smt_prune: bool,
-    #[serde(default)]
-    strict: bool,
-    #[serde(default)]
-    verbose: bool,
-    #[serde(default, deserialize_with = "present_string")]
-    revision_id: Option<String>,
-}
-
-
 #[derive(Clone, Copy)]
-pub(super) enum Kind { Decompile, Export, Slice, Specialize }
+pub(super) enum Kind { Decompile, Export, Cfg, Slice }
+
+pub(super) fn inspect_target(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let format = if let Some(args) = arguments.as_object_mut() {
+        match args.remove("format") {
+            None => InspectOutputFormat::Pseudo,
+            Some(v) => serde_json::from_value(v).map_err(|e| invalid(format!("format: {e}")))?,
+        }
+    } else {
+        return Err(invalid("expected an object"));
+    };
+    let kind = match format {
+        InspectOutputFormat::Pseudo => Kind::Decompile,
+        InspectOutputFormat::Ir => Kind::Export,
+        InspectOutputFormat::Cfg => Kind::Cfg,
+    };
+    run(kind, arguments, context)
+}
 
 fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectOptions, Option<String>), InvalidParams> {
     fn take<T: DeserializeOwned>(args: &mut serde_json::Map<String, Value>, key: &str) -> Result<Option<T>, InvalidParams> {
@@ -118,10 +115,9 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     let root_only = take::<bool>(args, "root_only")?;
     let assume_default_mxcsr = take(args, "assume_default_mxcsr")?.unwrap_or(false);
     let assume_aligned_loads = take(args, "assume_aligned_loads")?.unwrap_or(false);
-    let (view, mem2reg) = if matches!(kind, Kind::Specialize) { (None, false) } else {
-        let view = take::<String>(args, "view")?;
-        (view.as_deref().map(View::parse).transpose().map_err(invalid)?, take(args, "mem2reg")?.unwrap_or(false))
-    };
+    let view = take::<String>(args, "view")?;
+    let view = view.as_deref().map(View::parse).transpose().map_err(invalid)?;
+    let mem2reg = take(args, "mem2reg")?.unwrap_or(false);
     let (target, mut options, rev_id) = match kind {
         Kind::Decompile => {
             let Decompile { target, strict, verbose, smt_prune, around_pc, blocks, radius_blocks, limit_blocks, revision_id } = parse(arguments)?;
@@ -161,7 +157,7 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             options.window_limit = limit_blocks;
             (target, options, revision_id)
         }
-        Kind::Export => {
+        Kind::Export | Kind::Cfg => {
             let Export { target, revision_id } = parse(arguments)?;
             (target, InspectOptions::bound(InspectFormat::IrJson, assume_default_mxcsr, assume_aligned_loads), revision_id)
         }
@@ -191,34 +187,6 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
             options.window_limit = limit_blocks;
             (target, options, revision_id)
         }
-        Kind::Specialize => {
-            let Specialize { target, regs, format, include_initial_data, verbose, strict, closed_image,
-                inline_leaves, saturate, probe, smt_prune, revision_id } = parse(arguments)?;
-            if strict && (!matches!(format, IrFormat::Pseudo) || smt_prune) {
-                return Err(invalid("strict requires pseudo format without smt_prune"));
-            }
-            if verbose && !matches!(format, IrFormat::Pseudo) { return Err(invalid("verbose requires pseudo format")); }
-            if smt_prune && !matches!(format, IrFormat::Pseudo) { return Err(invalid("smt_prune requires pseudo format")); }
-            if regs.len() > eval::MAX_REGS { return Err(invalid(format!("at most {} bindings", eval::MAX_REGS))); }
-            if inline_leaves && !closed_image { return Err(invalid("inline_leaves requires closed_image")); }
-            let mut options = InspectOptions::bound(format.into(), assume_default_mxcsr, assume_aligned_loads);
-            options.verbose = verbose;
-            options.pseudo_strict = strict;
-            options.specialize.requested = true;
-            options.specialize.inline_leaves = inline_leaves;
-            options.specialize.probe = probe;
-            options.specialize.include_initial_data = include_initial_data;
-            options.specialize.closed_image = closed_image;
-            options.specialize.saturate = saturate;
-            options.smt_prune = smt_prune;
-            for (reg, literal) in regs {
-                let literal = literal.into_spelling();
-                selector(&reg)?;
-                selector(&literal)?;
-                options.specialize.add_owned(reg, literal).map_err(invalid)?;
-            }
-            (target, options, revision_id)
-        }
     };
     if rev_id.as_deref() == Some("") {
         return Err(invalid("revision_id must be a nonempty string: 'base', a full ID or a unique prefix of at least 8 hex digits"));
@@ -235,10 +203,73 @@ fn inspect_options(kind: Kind, mut arguments: Value) -> Result<(String, InspectO
     Ok((function_target(target)?, options, rev_id))
 }
 
+fn summarize_cfg(ir_json_bytes: &[u8]) -> Result<Value, String> {
+    let doc: Value = serde_json::from_slice(ir_json_bytes)
+        .map_err(|e| format!("failed to parse lifted IR JSON for cfg summary: {e}"))?;
+    let functions = doc["functions"].as_array()
+        .ok_or_else(|| "lifted IR JSON missing functions array".to_owned())?;
+    let mut summaries = Vec::with_capacity(functions.len());
+    for f in functions {
+        let empty = Vec::new();
+        let blocks_raw = f["blocks"].as_array().unwrap_or(&empty);
+        let mut edge_count = 0usize;
+        let mut blocks = Vec::with_capacity(blocks_raw.len());
+        for bb in blocks_raw {
+            let term = &bb["terminator"];
+            let op = term["op"].as_str().unwrap_or("unknown");
+            let mut successors = Vec::new();
+            let mut push_edge = |key: &str| {
+                if let Some(id) = term[key]["block"].as_u64() {
+                    successors.push(id as u32);
+                }
+            };
+            match op {
+                "jump" => push_edge("edge"),
+                "branch_if" => {
+                    push_edge("yes");
+                    push_edge("no");
+                }
+                "call" => push_edge("continuation"),
+                _ => {}
+            }
+            edge_count += successors.len();
+            blocks.push(json!({
+                "id": bb["id"],
+                "inst_count": bb["instructions"].as_array().map_or(0, Vec::len),
+                "terminator": op,
+                "successors": successors,
+            }));
+        }
+        summaries.push(json!({
+            "name": f["name"],
+            "entry": f["entry"],
+            "entry_block": f["entry_block"],
+            "block_count": blocks.len(),
+            "edge_count": edge_count,
+            "blocks": blocks,
+        }));
+    }
+    if summaries.len() == 1 {
+        Ok(summaries.pop().expect("single summary"))
+    } else {
+        Ok(json!({ "functions": summaries }))
+    }
+}
+
 pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let ToolContext { active, bound, project, overlay, trace, out, spec, revisions, index_metadata, patch_meta, .. } = context;
     let (target, options, rev_id) = inspect_options(kind, arguments)?;
-    Ok(spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
+    let cfg_mode = matches!(kind, Kind::Cfg);
+    let mut cfg_buf = Vec::new();
+    let res = spec.target(bound.map(|bound| bound.image)).map_err(str::to_owned).and_then(|image| {
+        enum Out<'a> { Bounded(&'a mut super::Bounded), Buf(&'a mut Vec<u8>) }
+        impl Write for Out<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                match self { Self::Bounded(b) => b.write(bytes), Self::Buf(v) => v.write(bytes) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut sink = if cfg_mode { Out::Buf(&mut cfg_buf) } else { Out::Bounded(out) };
         if let Some(raw_rev) = rev_id.as_deref()
             && let Some(stored) = revisions.resolve(raw_rev)?
         {
@@ -282,7 +313,7 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
                 trace: None,
                 receipts: None,
             };
-            return inspection::render(out, &stored.image, None, &target, options, resources);
+            return inspection::render(&mut sink, &stored.image, None, &target, options, resources);
         }
         let mut resources = inspection::Resources {
             index: None, project: *project,
@@ -302,13 +333,19 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
             }
             return match &mut active.archive {
                 super::Archive::Bound(pinned) => pinned.with_session(|session| {
-                    inspection::render(out, image, Some(session), &target, options, resources)
+                    inspection::render(&mut sink, image, Some(session), &target, options, resources)
                 }),
-                super::Archive::Independent(_) | super::Archive::PieRuntime(_) => {
-                    Err(super::INDEPENDENT_REJECT.into())
-                }
+                super::Archive::Independent(_) => Err(super::INDEPENDENT_REJECT.into()),
             };
         }
-        inspection::render(out, image, None, &target, options, resources)
+        inspection::render(&mut sink, image, None, &target, options, resources)
+    });
+    if !cfg_mode {
+        return Ok(res);
+    }
+    Ok(res.and_then(|()| {
+        let summary = summarize_cfg(&cfg_buf)?;
+        serde_json::to_writer(&mut *out, &summary).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())
     }))
 }

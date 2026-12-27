@@ -31,14 +31,6 @@ impl Query {
         Ok(())
     }
 
-    pub(crate) fn add_owned(&mut self, reg: String, value: String) -> Result<(), String> {
-        if !Self::valid_binding(&reg, &value) {
-            return Err(format!("invalid --specialize binding {reg}={value}; expected REG=DECIMAL or REG=0xHEX"));
-        }
-        self.values.push((reg, value));
-        Ok(())
-    }
-
     fn valid_binding(reg: &str, value: &str) -> bool {
         let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
         super::slice_view::register_token(reg) && hex.map_or_else(

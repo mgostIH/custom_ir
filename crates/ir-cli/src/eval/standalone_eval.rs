@@ -4,7 +4,7 @@ use super::*;
 use ir_core::{ast::{Function, Op, Width}, provenance::{Bundle, Provenance, SourceInst}, text::Names};
 use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 
-use crate::{format::TextFormat, learn::wire::Abi as GuestAbi, standalone};
+use crate::{learn::wire::Abi as GuestAbi, standalone};
 
 fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
     if let Some(reg) = abi.and_then(|abi| crate::find_lifter_register(abi.lifter(), name, true)) {
@@ -14,55 +14,6 @@ fn register(name: &str, abi: Option<GuestAbi>) -> Result<RegId, String> {
         if abi.is_some() { format!("unknown register {name:?}") }
         else { format!("register {name:?} needs a numeric ID or --abi") }
     })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct IrRequest {
-    ir: String,
-    #[serde(default, deserialize_with = "present")]
-    entry: Option<Literal>,
-    #[serde(default)]
-    inputs: BTreeMap<u32, Literal>,
-    #[serde(default)]
-    include_initial_data: bool,
-    #[serde(default)]
-    assume_default_mxcsr: bool,
-    #[serde(default, deserialize_with = "present")]
-    abi: Option<GuestAbi>,
-    #[serde(default)]
-    args: BTreeMap<String, Literal>,
-    #[serde(default)]
-    regs: BTreeMap<String, Literal>,
-    #[serde(default)]
-    buffers: BTreeMap<String, Buffer>,
-    #[serde(default)]
-    inspect_mem: Vec<String>,
-    #[serde(default = "default_steps")]
-    max_steps: usize,
-    #[serde(default)]
-    format: TextFormat,
-}
-
-impl IrRequest {
-    pub(crate) fn run(self, image: Option<&Image>) -> Result<(Value, TextFormat), String> {
-        let Self { ir, entry, inputs, include_initial_data, assume_default_mxcsr, abi, args, regs, buffers, inspect_mem, max_steps, format } = self;
-        if let Some(entry) = entry {
-            if abi.is_some() || !args.is_empty() { return Err("image-backed IR takes architectural inputs only".into()); }
-            let image = image.ok_or("no guest image was bound at MCP startup")?;
-            return image_eval(image, &ir, inputs, SingleOptions { entry, regs, buffers, inspect_mem, max_steps,
-                memory: Vec::new(), alloc: None, free: None,
-                assume_default_mxcsr, stop_at: None, smt_concretize: None, include_initial_data }).map(|v| (v, format));
-        }
-        if !inputs.is_empty() || include_initial_data || assume_default_mxcsr {
-            return Err("inputs, include_initial_data and assume_default_mxcsr require entry".into());
-        }
-        let input = standalone::inline(&ir)?;
-        evaluate(&input, abi, &args, SingleOptions { entry: Literal::Number(0), regs, buffers, inspect_mem,
-            memory: Vec::new(), alloc: None, free: None,
-            max_steps, assume_default_mxcsr: false, stop_at: None, smt_concretize: None, include_initial_data: false })
-            .map(|report| (report, format))
-    }
 }
 
 pub(super) struct ImageIr<'a> {

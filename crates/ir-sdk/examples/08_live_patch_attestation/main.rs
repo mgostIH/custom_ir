@@ -46,10 +46,10 @@ use ir_sdk::{
 
 const CODE_VA: u64 = 0x401000;
 const HELPER_VA: u64 = 0x401020;
-const PATCH_VA: u64 = 0x401022;
+pub const PATCH_VA: u64 = 0x401022;
 const DATA_VA: u64 = 0x402000;
-const ORIG_PATCH_BYTES: [u8; 3] = [0x83, 0xc0, 0x29]; // add eax, 41
-const NEW_PATCH_BYTES: [u8; 3] = [0x83, 0xc0, 0x06]; // add eax, 6
+pub const ORIG_PATCH_BYTES: [u8; 3] = [0x83, 0xc0, 0x29]; // add eax, 41
+pub const NEW_PATCH_BYTES: [u8; 3] = [0x83, 0xc0, 0x06]; // add eax, 6
 const X86_CANONICAL_REG_BYTES: usize = 17 * 8 + 7 * 4;
 
 static DIR_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -407,18 +407,18 @@ fn handle_rsp_cmd(cmd: &str, state: &Arc<Mutex<MockStubState>>) -> String {
     String::new()
 }
 
-struct MockGdbServer {
+pub struct MockGdbServer {
     endpoint: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MockGdbServer {
-    fn endpoint(&self) -> &str {
+    pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    fn stop(mut self) {
+    pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -435,7 +435,7 @@ impl Drop for MockGdbServer {
     }
 }
 
-fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<MockGdbServer> {
+pub fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<MockGdbServer> {
     let mut mem = BTreeMap::new();
     for (off, &b) in elf_bytes[0x0..0x2000].iter().enumerate() {
         mem.insert(0x400000 + off as u64, b);
@@ -701,7 +701,10 @@ pub fn main() -> Result<()> {
 
 #[cfg(feature = "live")]
 #[allow(unused_imports)]
-pub use app::{PrivateTempDir, ScenarioSummary, build_tiny_elf, run_scenario};
+pub use app::{
+    MockGdbServer, NEW_PATCH_BYTES, ORIG_PATCH_BYTES, PATCH_VA, PrivateTempDir, ScenarioSummary,
+    build_tiny_elf, run_scenario, spawn_mock_gdb_server,
+};
 
 #[cfg(feature = "live")]
 fn main() -> ir_sdk::Result<()> {

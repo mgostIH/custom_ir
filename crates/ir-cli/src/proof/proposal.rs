@@ -1,12 +1,19 @@
 //! Strict v2 wire boundary. Deserializing or checking these records never
 //! constructs an authenticated observation or a verified claim.
-use super::{Address, AxiomFile, AxiomSpec, SiteBindingSpec, hex};
+use super::{Address, AxiomFile, AxiomSpec, SiteBindingSpec};
+#[cfg(test)]
+use super::hex;
 use ir_protocol::{
-    AddrSpan, ChaseEnd, ChaseMode, Completeness, ContextId, Coord, Endian, ImageContract,
-    MachineTarget, MemSpanQuery, Placement, RegId, StateQuery, TargetAddr, TransferKind, TruncationReason,
+    AddrSpan, ChaseEnd, ChaseMode, ContextId, Coord, Endian, ImageContract, MachineTarget,
+    MemSpanQuery, Placement, RegId, StateQuery,
 };
+#[cfg(test)]
+use ir_protocol::{Completeness, TargetAddr, TransferKind, TruncationReason};
+#[cfg(test)]
 use ir_runtime::journal::{BranchCause, Gap};
-use ir_workbench::evidence::{Exclusion, UntrustedProposal};
+use ir_workbench::evidence::Exclusion;
+#[cfg(test)]
+use ir_workbench::evidence::UntrustedProposal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64};
@@ -156,6 +163,7 @@ impl Seed {
     }
 }
 
+#[cfg(test)]
 fn registers(regs: &BTreeMap<ir_protocol::RegId, ir_protocol::Bits>) -> Vec<Register> {
     regs.iter().map(|(r, v)| Register { id: r.0, width: v.width().bits(), little_endian_hex: hex(&v.to_le_bytes()) }).collect()
 }
@@ -199,21 +207,6 @@ enum Format { #[serde(rename = "custom-ir-proof-propose-v2")] V2 }
 #[serde(rename_all = "snake_case")]
 enum Status { #[default] UntrustedProposal }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GbaScope {
-    pub boot_frames: u32,
-    /// Pinned UTC time, if requested: `rtc_epoch + frame_counter / 60`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rtc_epoch: Option<i64>,
-    pub max_steps: u64,
-    pub skip_bios: bool,
-    pub interrupts_suppressed: bool,
-    pub swi_suppressed_on_return: bool,
-    pub savestate_bound: bool,
-    pub rom_sha1: String,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProposeRequest {
@@ -228,7 +221,8 @@ pub(crate) struct ProposeRequest {
     completeness: Option<Coverage>, seed: Option<Seed>,
 }
 
-pub(crate) fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) -> Result<Value, String> {
+#[cfg(test)]
+fn render_proposal(p: &UntrustedProposal<'_>, label: Option<String>) -> Result<Value, String> {
     let c = p.image();
     let (isa, abi) = c.target.identity();
     let image = Image { isa: isa.into(), abi: abi.into(), sha1: c.sha1.to_string(), static_base: c.placement.static_base,

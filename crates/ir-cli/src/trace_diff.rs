@@ -3,7 +3,7 @@ use std::{collections::{BTreeMap, BTreeSet}, io::{self, Write}, path::Path};
 
 use ir_analysis::Pc;
 use ir_index::{PublishedSummary, Index, WorkspaceSession, trace::{EdgeKind, Trace, Vptr}};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{format::TextFormat, overlay::argument};
@@ -38,41 +38,6 @@ const MAX_OUTPUT: usize = 4 << 20;
 fn charge(left: &mut usize, work: usize, what: &str) -> Result<(), String> {
     *left = left.checked_sub(work).ok_or_else(|| format!("trace-diff aggregate {what} budget exceeded; use fewer observations or omit the index if static details are not needed"))?;
     Ok(())
-}
-
-pub(super) fn schema(format: &Value) -> Value {
-    let payload = json!({"oneOf":[{"type":"object","required":["trace_version","image_sha1","module_base","records"]},
-        {"type":"string","pattern":r"^\s*\{"}]});
-    json!({"include":{"type":"array","minItems":1,"maxItems":MAX_TRACES,"items":payload},
-        "exclude":{"type":"array","maxItems":MAX_TRACES,"items":payload},
-        "min_hits":{"type":"integer","minimum":1},"format":format})
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Inline {
-    include: Vec<Value>,
-    #[serde(default)] exclude: Vec<Value>,
-    #[serde(default = "one")] min_hits: u64,
-    #[serde(default)] format: TextFormat,
-}
-
-fn one() -> u64 { 1 }
-
-impl Inline {
-    pub(super) fn validate(&self) -> Result<(), String> {
-        validate(self.include.len(), self.exclude.len(), self.min_hits)?;
-        if self.include.iter().chain(&self.exclude).any(|p| {
-            !p.as_str().is_some_and(|s| s.trim_start().starts_with('{')) && !p.get("records").is_some_and(Value::is_array)
-        }) { return Err("expected inline trace JSON or NDJSON; paths are forbidden".into()); }
-        Ok(())
-    }
-
-    pub(super) fn write(self, session: Option<&mut WorkspaceSession>, cap: usize, out: &mut impl Write) -> Result<(), String> {
-        let payload = |v| Ok(if let Value::String(text) = v { text } else { v.to_string() });
-        diff(self.include.into_iter().map(payload), self.exclude.into_iter().map(payload),
-            session, self.min_hits, self.format, cap.min(MAX_OUTPUT), out)
-    }
 }
 
 fn validate(include: usize, exclude: usize, min_hits: u64) -> Result<(), String> {

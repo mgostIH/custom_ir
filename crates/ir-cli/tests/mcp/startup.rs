@@ -1,11 +1,129 @@
 use std::fs::{self, File};
 
 use ir_analysis::Pc;
-use ir_index::{PublishedSummary, Header, Index};
+use ir_index::{Header, Index, PublishedSummary};
 use serde_json::{Value, json};
 
 use super::eval_elf;
-use super::helpers::{Client, TempDir, binary, boot_payload, cli_output, output, path_text, symbol_index};
+use super::helpers::{Client, TempDir, boot_payload, cli_output, output, path_text, symbol_index};
+
+const EXACT_12: [&str; 12] = [
+    "find_symbols", "query_index", "disasm", "read_image", "inspect", "explain_why",
+    "slice", "annotate", "eval", "compare", "check", "patch",
+];
+
+#[test]
+fn slim_12_tool_surface_permissions_and_byte_budget() {
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let index = dir.join("fixture.index");
+    let ov = dir.join("overlay.json");
+    let (elf_s, idx_s, ov_s) = (path_text(&elf), path_text(&index), path_text(&ov));
+    fs::write(elf_s, eval_elf::image()).expect("ELF fixture");
+    eval_elf::build_index(elf_s, idx_s);
+
+    // Removed live runtime flags must be rejected cleanly.
+    for (bad, needle) in [
+        (&["mcp", "--allow-live-runtime"][..], "unknown option"),
+        (&["mcp", "--rom", elf_s][..], "use --n64 PATH"),
+    ] {
+        let res = eval_elf::invoke(bad);
+        assert!(!res.status.success(), "{bad:?} must be rejected");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains(needle), "{bad:?}: {stderr}");
+    }
+
+    // Bare: 10 tools (hides annotate and patch).
+    let mut bare = Client::start(&[]);
+    let bare_list = bare.request("tools/list", json!({}));
+    let bare_bytes = serde_json::to_vec(&bare_list["result"]).expect("bare encode").len();
+    assert!(bare_bytes <= 16_000, "bare tools/list exceeded 16000B: {bare_bytes}");
+    let bare_names: Vec<_> = bare_list["result"]["tools"].as_array().expect("bare tools")
+        .iter().map(|t| t["name"].as_str().expect("name")).collect();
+    assert_eq!(bare_names.len(), 10, "{bare_names:?}");
+    assert!(!bare_names.contains(&"annotate"));
+    assert!(!bare_names.contains(&"patch"));
+    bare.finish();
+
+    // Target only: 11 tools (shows patch, hides annotate).
+    let mut target_only = Client::start(&["--elf", elf_s]);
+    let t_names: Vec<_> = target_only.request("tools/list", json!({}))["result"]["tools"]
+        .as_array().expect("tools").iter().map(|t| t["name"].as_str().expect("name").to_owned()).collect();
+    assert_eq!(t_names.len(), 11, "{t_names:?}");
+    assert!(t_names.contains(&"patch".to_owned()));
+    assert!(!t_names.contains(&"annotate".to_owned()));
+    target_only.finish();
+
+    // Index + writable overlay (no target): 11 tools (shows annotate, hides patch).
+    let mut no_target = Client::start(&["--index", idx_s, "--overlay", ov_s, "--writable-overlay"]);
+    let nt_names: Vec<_> = no_target.request("tools/list", json!({}))["result"]["tools"]
+        .as_array().expect("tools").iter().map(|t| t["name"].as_str().expect("name").to_owned()).collect();
+    assert_eq!(nt_names.len(), 11, "{nt_names:?}");
+    assert!(nt_names.contains(&"annotate".to_owned()));
+    assert!(!nt_names.contains(&"patch".to_owned()));
+    no_target.finish();
+
+    // Full: all 12 tools in exact order, <= 16_000 B compact JSON.
+    let mut full = Client::start(&["--index", idx_s, "--elf", elf_s, "--overlay", ov_s, "--writable-overlay"]);
+    let full_list = full.request("tools/list", json!({}));
+    let full_bytes = serde_json::to_vec(&full_list["result"]).expect("full encode").len();
+    eprintln!("MCP tools/list compact bytes: bare={bare_bytes}, full={full_bytes}");
+    assert!(full_bytes <= 16_000, "full tools/list exceeded 16000B: {full_bytes}");
+    let tools = full_list["result"]["tools"].as_array().expect("tools");
+    let full_names: Vec<_> = tools.iter().map(|t| t["name"].as_str().expect("name")).collect();
+    assert_eq!(full_names, EXACT_12);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{}", tool["name"]);
+    }
+
+    // Retired tool names must all return -32602 "unknown tool".
+    for retired in [
+        "audit", "trace_audit", "trace_diff", "learn_machine", "scaffold_machine",
+        "runtime_probe", "runtime_plan_probes", "runtime_diff_exec", "runtime_diverge",
+        "runtime_session_start", "proof_lemma", "proof_propose", "proof_compare", "export_lean",
+        "read_image_bytes", "search_image", "disasm_around_pc", "eval_function", "eval_snapshot",
+        "eval_call_sites", "decompile_pseudo", "export_ir", "slice_function", "specialize_function",
+        "opt_ir", "eval_ir", "compare_functions", "challenge_observation", "concolic_explore",
+        "check_reach", "check_bounds", "check_assert", "check_depends_on", "check_sink",
+        "annotate_symbol", "define_struct", "add_site_note", "overlay_apply_batch",
+        "workspace_status", "workspace_undo", "workspace_reload", "workspace_refresh",
+        "workspace_premise_accept", "workspace_premise_revoke", "assumption_add", "assumption_list",
+        "patch_create", "patch_apply_inline", "patch_load", "patch_export", "patch_list",
+        "patch_inspect", "patch_impact", "patch_drop", "index_stats", "query_function",
+        "query_call_sites", "query_field_deps", "query_field_accesses", "query_layout",
+        "query_touches", "open_breakdown", "index_scorecard",
+    ] {
+        let reply = full.request("tools/call", json!({"name": retired, "arguments": {}}));
+        assert_eq!(reply["error"]["code"], -32602, "{retired}: {reply}");
+        assert_eq!(reply["error"]["message"], "unknown tool", "{retired}: {reply}");
+    }
+
+    // target/selector alias parity and strict validation.
+    for (name, primary, alias, function, extra) in [
+        ("inspect", "target", "selector", "masked_result", json!({})),
+        ("slice", "target", "selector", "masked_result", json!({"direction": "backward", "seed": "return"})),
+        ("explain_why", "target", "selector", "masked_result", json!({"kind": "smt_proof"})),
+        ("check", "target", "selector", "masked_result", json!({"kind": "reach", "query": "return", "private_stack": true})),
+        ("query_index", "selector", "target", "decrypt", json!({"option": "function", "format": "json"})),
+    ] {
+        let mut a = extra.clone();
+        a[primary] = json!(function);
+        let mut b = extra.clone();
+        b[alias] = json!(function);
+        assert_eq!(full.tool(name, a.clone(), false), full.tool(name, b, false), "{name}");
+        for (k, v) in [(alias, json!(function)), (alias, Value::Null), ("unknown", json!(1))] {
+            let mut bad = a.clone();
+            bad[k] = v;
+            assert_eq!(full.request("tools/call", json!({"name": name, "arguments": bad}))["error"]["code"], -32602, "{name}");
+        }
+        for empty in ["", "  ", "\u{0085}"] {
+            let mut bad = a.clone();
+            bad[primary] = json!(empty);
+            assert_eq!(full.request("tools/call", json!({"name": name, "arguments": bad}))["error"]["code"], -32602, "{name}");
+        }
+    }
+    full.finish();
+}
 
 #[test]
 fn elf_project_identity_precedes_every_address_fact_and_cannot_be_waived_by_an_overlay() {
@@ -29,20 +147,11 @@ fn elf_project_identity_precedes_every_address_fact_and_cannot_be_waived_by_an_o
     ] {
         fs::write(project.join("manifest.json"), json!({"version":1,"sha1":digest,"isa":isa,"abi":abi,"load_base":base})
             .to_string()).expect("manifest");
-        for (command, extra) in [
-            ("inspect", &["--symbol", "decrypt"][..]),
-            ("inspect", &presentation[..]),
-            ("inspect", &["--index-all", "--index-out", path_text(&archive)][..]),
-            ("check", &["--symbol", "decrypt", "--reach", "return"][..]),
-            ("why", &["--symbol", "decrypt", "--guarded-return"][..]),
-            ("mcp", &[][..]),
-        ] {
-            let args = [&[command][..], &common, extra].concat();
-            let result = eval_elf::invoke(&args);
-            let error = String::from_utf8_lossy(&result.stderr);
-            assert!(!result.status.success() && error.contains(expected), "{args:?}: {error}");
-            assert!(result.stdout.is_empty() && !archive.exists(), "{args:?}");
-        }
+        let args = [&["mcp"][..], &common].concat();
+        let result = eval_elf::invoke(&args);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && error.contains(expected), "{args:?}: {error}");
+        assert!(result.stdout.is_empty() && !archive.exists(), "{args:?}");
     }
     let display = eval_elf::invoke(&[&["inspect", "--elf", elf, "--symbol", "decrypt"][..], &presentation].concat());
     assert!(display.status.success(), "{display:?}");
@@ -63,141 +172,15 @@ fn query_only_startup_pins_one_generation_without_a_receipt_store() {
     fs::write(project.join("manifest.json"), json!({"version":1,"sha1":sha,"isa":"x86","abi":"sysv",
         "receipt_package":{"format":"custom-ir-receipts-v5","path":"absent"}}).to_string()).expect("manifest");
     let project = path_text(&project);
-    let query = cli_output(&["query",index,"--project",project,"--function","decrypt"]);
-    assert!(query.contains("Function decrypt"));
-    assert_eq!(cli_output(&["inspect","--query-index",index,"--project",project,"--function","decrypt"]), query);
-    let mut client = Client::start(&["--index",index,"--project",project]);
+    let query = cli_output(&["query", index, "--project", project, "--function", "decrypt"]);
+    let mut client = Client::start(&["--index", index, "--project", project]);
     let init = |client: &mut Client| client.request("initialize", json!({"protocolVersion":"2025-11-25"}));
     let first = init(&mut client);
     let id = &first["result"]["_meta"]["custom-ir/workspace"]["generation"];
     assert!(id.as_u64().is_some_and(|id| id > 0));
     fs::remove_dir_all(project).expect("unlink project");
     assert_eq!(init(&mut client)["result"]["_meta"]["custom-ir/workspace"]["generation"], *id);
-    assert_eq!(output(&client.tool("query_function", json!({"selector":"decrypt","format":"text"}), false)), query);
-    client.finish();
-}
-
-#[test]
-fn function_tools_accept_exactly_one_nonempty_selector_name() {
-    let dir = TempDir::new();
-    let elf = dir.join("fixture.elf");
-    let index = dir.join("fixture.index");
-    let (elf, index) = (path_text(&elf), path_text(&index));
-    fs::write(elf, eval_elf::image()).expect("ELF fixture");
-    eval_elf::build_index(elf, index);
-    let mut client = Client::start(&["--elf",elf,"--index",index]);
-    let listed = client.request("tools/list", json!({}));
-    let tools = listed["result"]["tools"].as_array().expect("tools");
-    for tool in tools {
-        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{}", tool["name"]);
-        let schema = &tool["inputSchema"];
-        if let Some(options) = schema["properties"]["options"]["properties"].as_object() {
-            for key in options.keys().filter(|k| schema["properties"].get(*k).is_some()) {
-                let duplicate = json!({"not":{"required":["options",key],"properties":{"options":{"required":[key]}}}});
-                assert!(schema["allOf"].as_array().is_some_and(|a| a.contains(&duplicate)), "{}: {key}", tool["name"]);
-            }
-        }
-    }
-    for (name, required) in [("opt_ir", "ir"), ("eval_ir", "ir"), ("learn_machine", "contract")] {
-        let schema = &tools.iter().find(|t| t["name"] == name).expect("advertised tool")["inputSchema"];
-        assert_eq!(schema["required"], json!([required]));
-        assert!(schema.get("oneOf").is_none());
-    }
-    let contract = &tools.iter().find(|t| t["name"] == "learn_machine").expect("learn tool")["inputSchema"]["properties"]["contract"];
-    assert_eq!(contract["additionalProperties"], false);
-    assert!(contract["properties"].get("bodies").is_none());
-    for field in ["state", "states", "observe", "inputs"] {
-        let schema = &contract["properties"][field];
-        let cell = if field == "state" { schema } else { &schema["items"] };
-        let choices = cell["oneOf"].as_array().expect("coordinate alternatives");
-        for (fields, valid) in [
-            (vec![], false), (vec!["offset"], false), (vec!["reg"], false),
-            (vec!["register","offset"], false), (vec!["address","reg","offset"], false),
-            (vec!["address"], true), (vec!["register"], true), (vec!["reg","offset"], true),
-        ] {
-            let accepted = choices.iter().filter(|choice| {
-                choice["required"].as_array().expect("required coordinates").iter()
-                    .all(|key| fields.contains(&key.as_str().expect("field name")))
-                    && fields.iter().all(|&key| choice["properties"][key] != false)
-            }).count() == 1;
-            assert_eq!(accepted, valid, "{field} {fields:?}");
-        }
-    }
-    let arities = contract["oneOf"][1]["oneOf"].as_array().expect("matching tuple lengths");
-    for states in 1..=4 {
-        for initial in 1..=4 {
-            let accepts = arities.iter().any(|a| [("states",states), ("initial",initial)].into_iter().all(|(field,n)| {
-                let bound = &a["properties"][field];
-                bound["minItems"].as_u64().expect("minimum arity") <= n && n <= bound["maxItems"].as_u64().expect("maximum arity")
-            }));
-            assert_eq!(accepts, states == initial);
-        }
-    }
-    let slice = &tools.iter().find(|t| t["name"] == "slice_function").expect("slice tool")["inputSchema"]["properties"];
-    for field in ["target", "selector", "seed"] {
-        assert_eq!(slice[field]["pattern"], slice["target"]["pattern"], "{field}");
-        assert!(slice[field]["pattern"].as_str().expect("nonblank pattern").contains(r"\u0085"));
-        assert!(slice[field].get("maxLength").is_none());
-        assert!(slice[field]["description"].as_str().expect("selector description").contains("1024 UTF-8 bytes"));
-    }
-    for (name, primary, alias, function, extra) in [
-        ("query_function", "selector", "target", "decrypt", json!({"format":"json"})),
-        ("query_call_sites", "target", "selector", "decrypt", json!({})),
-        ("eval_call_sites", "target", "selector", "decrypt", json!({"max_sites":2})),
-        ("decompile_pseudo", "target", "selector", "masked_result", json!({})),
-        ("export_ir", "target", "selector", "masked_result", json!({})),
-        ("slice_function", "target", "selector", "masked_result", json!({"direction":"backward","seed":"return"})),
-        ("specialize_function", "target", "selector", "masked_result", json!({"regs":{"rdi":"12"}})),
-        ("check_reach", "target", "selector", "masked_result", json!({"query":"return","private_stack":true})),
-        ("check_bounds", "target", "selector", "masked_result", json!({"query":"return:rax","private_stack":true})),
-        ("check_assert", "target", "selector", "masked_result", json!({"query":"return:rax<=31","private_stack":true})),
-        ("check_depends_on", "target", "selector", "masked_result", json!({"query":"return:rax:rcx","private_stack":true})),
-        ("challenge_observation", "target", "selector", "masked_result",
-            json!({"observation":{"kind":"inline","pc":"0x401355","claim":"rax <= 31"}})),
-        ("explain_why", "target", "selector", "masked_result", json!({"kind":"smt_proof"})),
-    ] {
-        let tool = tools.iter().find(|tool| tool["name"] == name).expect("advertised tool");
-        let schema = &tool["inputSchema"];
-        assert_eq!(schema["additionalProperties"], false);
-        let mut alternatives = vec![json!({"required":[primary]}), json!({"required":[alias]})];
-        if name.starts_with("check_") { alternatives.push(json!({"required":["ir"]})); }
-        if name == "explain_why" {
-            assert_eq!(schema["oneOf"][2]["properties"]["kind"]["enum"], json!(["indirect_site","indirect-site"]));
-            assert_eq!(schema["oneOf"][2]["required"], json!(["site"]));
-        } else { assert_eq!(schema["oneOf"], json!(alternatives)); }
-        assert_eq!(schema["required"], match name {
-            "slice_function" => json!(["direction", "seed"]),
-            "challenge_observation" => json!(["observation"]),
-            "explain_why" => json!(["kind"]),
-            _ if name.starts_with("check_") => json!(["query"]),
-            _ => json!([]),
-        });
-        for field in [primary, alias] {
-            assert_eq!(schema["properties"][field]["type"], "string");
-            assert!(schema["properties"][field]["pattern"].as_str().expect("nonblank pattern").contains(r"\u0085"));
-        }
-        assert!(tool["description"].as_str().expect("description").contains(&format!("either {primary} or {alias}")));
-
-        let mut preferred = extra.clone();
-        preferred[primary] = json!(function);
-        let mut alternate = extra.clone();
-        alternate[alias] = json!(function);
-        let expected = client.tool(name, preferred.clone(), false);
-        assert_eq!(client.tool(name, alternate, false), expected, "{name}");
-        for (field, value) in [(alias, json!(function)), (alias, Value::Null), ("unknown", json!(1))] {
-            let mut args = preferred.clone();
-            args[field] = value;
-            let response = client.request("tools/call", json!({"name":name,"arguments":args}));
-            assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
-        }
-        let response = client.request("tools/call", json!({"name":name,"arguments":extra}));
-        assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
-        for empty in ["", "  ", "\u{0085}"] {
-            preferred[primary] = json!(empty);
-            let response = client.request("tools/call", json!({"name":name,"arguments":preferred}));
-            assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
-        }
-    }
+    assert_eq!(output(&client.tool("query_index", json!({"option":"function","selector":"decrypt","format":"text"}), false)), query);
     client.finish();
 }
 
@@ -208,10 +191,10 @@ fn accepts_tool_request_metadata() {
     let header = symbol_index(&archive, 'a', &["original"]);
     let mut client = Client::start(&["--index", path_text(&archive)]);
     let response = client.request("tools/call", json!({
-        "name":"index_stats", "_meta":{"progressToken":"tok-1"}
+        "name":"query_index", "arguments":{"option":"stats"}, "_meta":{"progressToken":"tok-1"}
     }));
     assert_eq!(response["result"]["isError"], false, "{response}");
-    let stats = client.tool("index_stats", json!({}), false);
+    let stats = client.tool("query_index", json!({"option":"stats"}), false);
     assert_eq!(stats["metadata"]["sha1"], header.semantic_contract.sha1);
     client.finish();
 }
@@ -239,13 +222,16 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     assert_eq!(invalid["id"], Value::Null);
     assert_eq!(invalid["error"]["code"], -32600);
     assert_eq!(client.request("unknown", json!({}))["error"]["code"], -32601);
+    client.raw(br#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"find_symbols","arguments":{"pattern":"a","p\u0061ttern":"b"}}}"#);
+    let dup = client.receive();
+    assert_eq!(dup["id"], 77);
+    assert_eq!(dup["error"]["code"], -32602);
     for params in [
         json!({"name":"no_such_tool"}),
         json!({"name":"find_symbols", "arguments":{"pattern":false}}),
         json!({"name":"query_index", "arguments":{"option":"--write-query-cache", "arg":cache}}),
-        json!({"name":"open_index", "arguments":{"index_path":second, "cache_path":cache}}),
         json!({"name":"query_index", "arguments":{"option":"--indirect-sites", "arg":null}}),
-        json!({"name":"query_function", "arguments":{"selector":"missing", "format":null}}),
+        json!({"name":"query_index", "arguments":{"option":"function", "selector":"missing", "format":null}}),
         json!({"name":"find_symbols", "arguments":{"pattern":"missing", "json":null}}),
         json!({"name":"find_symbols", "arguments":{"pattern":"missing", "include_contracts":null}}),
     ] {
@@ -254,9 +240,12 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     let metadata = json!({"sha1":header.semantic_contract.sha1,"isa":"x86","abi":"sysv",
         "view":"canonical","observed_vptr_stability":false,
         "contracts_sha256":ir_index::display::contracts_sha256(&header).expect("contract digest"),"contracts_count":1});
-    assert_eq!(client.tool("index_stats", json!({}), false)["metadata"]["contracts"], json!(["test index contract"]));
+    assert_eq!(
+        client.tool("query_index", json!({"option":"stats","include_contracts":true}), false)["metadata"]["contracts"],
+        json!(["test index contract"])
+    );
     for (selector, message) in [("missing", "missing"), ("ambiguous", "ambiguous")] {
-        let failed = client.tool("query_function", json!({"selector":selector}), true);
+        let failed = client.tool("query_index", json!({"option":"function","selector":selector}), true);
         assert!(output(&failed).contains(message), "{failed}");
         assert_eq!(failed["metadata"], metadata);
     }
@@ -266,14 +255,14 @@ fn errors_do_not_discard_the_session_and_explicit_cache_never_falls_back() {
     assert_eq!(found["metadata"], metadata);
     client.finish();
 
-    let failed = binary().args(["mcp", "--index", path_text(&second), "--cache", path_text(&cache)])
+    let failed = super::helpers::binary().args(["mcp", "--index", path_text(&second), "--cache", path_text(&cache)])
         .output().expect("start with mismatched cache");
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
 }
 
 #[test]
-fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
+fn startup_image_is_bound_and_read_image_unifies_bytes_and_search() {
     let dir = TempDir::new();
     let path = dir.join("initial.gba");
     let mut bytes = vec![0; 0x200];
@@ -281,7 +270,7 @@ fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
     fs::write(&path, bytes).expect("guest image");
     let mut no_image = Client::start(&[]);
     let read = json!({"address": "0x08000100", "length": 6});
-    let absent = no_image.tool("read_image_bytes", read.clone(), true);
+    let absent = no_image.tool("read_image", read.clone(), true);
     assert!(output(&absent).contains("no guest image was bound at MCP startup"));
     no_image.finish();
     let archive = dir.join("calls.index");
@@ -292,18 +281,18 @@ fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
         header: Header { semantic_contract: ir_index::SemanticContract::new(&"a".repeat(40), "gba", "aapcs",
             ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }), contracts: vec![] },
         functions: vec![{
-            let mut fixture = PublishedSummary::fixture();
-            fixture.edit_identity().entry = caller;
-            fixture.edit_identity().name = "caller".into();
-            fixture.edit_joined().calls = vec![ir_index::CallEdge {
-            source: Pc(0, 0x1020), target: callee, kind: ir_index::EdgeKind::Direct, args, reads: None, location: None,
-        }];
-            fixture
+            let mut f = PublishedSummary::fixture();
+            f.edit_identity().entry = caller;
+            f.edit_identity().name = "caller".into();
+            f.edit_joined().calls = vec![ir_index::CallEdge {
+                source: Pc(0, 0x1020), target: callee, kind: ir_index::EdgeKind::Direct, args, reads: None, location: None,
+            }];
+            f
         }, {
-            let mut fixture = PublishedSummary::fixture();
-            fixture.edit_identity().entry = callee;
-            fixture.edit_identity().name = "callee".into();
-            fixture
+            let mut f = PublishedSummary::fixture();
+            f.edit_identity().entry = callee;
+            f.edit_identity().name = "callee".into();
+            f
         }],
         ..Default::default()
     };
@@ -311,18 +300,29 @@ fn startup_image_is_bound_and_call_site_query_is_allowlisted() {
     let mut client = Client::start(&["--real", path_text(&path), "--index", path_text(&archive)]);
     client.initialize("2025-11-25");
     fs::write(&path, vec![0x41; 0x200]).expect("replace backing file after image load");
-    let response: Value = serde_json::from_str(output(&client.tool("read_image_bytes", read, false))).expect("preview JSON");
+    let response: Value = serde_json::from_str(output(&client.tool("read_image", read, false))).expect("preview JSON");
     assert_eq!(response["utf8"], "Bound");
     assert_eq!(response["hex"], "426f756e6400");
     assert_eq!(response["immutable"], true);
-    for args in [
-        json!({"address":0x0800_0100, "length":6, "path":path}), json!({"address":0x0800_0100}),
-        json!({"address":0x0800_0100, "length":4097}), json!({"address":-1, "length":6}),
-        json!({"address":"not an address", "length":6}), json!({"address":0x0800_0200, "length":1}),
+    let searched: Value = serde_json::from_str(output(&client.tool("read_image", json!({"text": "Bound", "format": "json"}), false))).expect("search JSON");
+    assert_eq!(searched["literals"][0]["match_address"], 0x0800_0100, "{searched}");
+    for bad in [
+        json!({"address":0x0800_0100, "length":6, "text":"Bound"}),
+        json!({"mode":"bytes", "text":"Bound"}),
+        json!({"mode":"search", "address":0x0800_0100, "length":6}),
+        json!({"address":0x0800_0100, "length":6, "path":path}),
+        json!({"address":0x0800_0100}),
+        json!({"address":0x0800_0100, "length":4097}),
+        json!({"address":-1, "length":6}),
+        json!({"address":"not an address", "length":6}),
+        json!({"address":0x0800_0200, "length":1}),
+        json!({"mode":"bytes", "address":0x0800_0100, "length":4, "format":"text"}),
+        json!({"mode":"search", "bytes":"426f", "ignore_case":true}),
+        json!({"mode":"search", "pointer":"0x08000100", "referenced":true}),
     ] {
-        assert_eq!(client.request("tools/call", json!({"name":"read_image_bytes", "arguments":args}))["error"]["code"], -32602);
+        assert_eq!(client.request("tools/call", json!({"name":"read_image", "arguments":bad}))["error"]["code"], -32602, "{bad}");
     }
-    let call_sites = client.tool("query_call_sites", json!({"target":"callee"}), false);
+    let call_sites = client.tool("query_index", json!({"option":"call_sites", "selector":"callee"}), false);
     let rows: Value = serde_json::from_str(output(&call_sites)).expect("call sites JSON");
     assert_eq!(rows["call_sites"][0]["call_pc"], json!([0, 0x1020]));
     assert_eq!(rows["call_sites"][0]["args"], json!([{"register":1,"value":{"k":"const","v":17}}]));
@@ -344,8 +344,8 @@ fn mcp_rejects_an_immutable_n64_project_at_startup() {
         "memory":[{"start":0xffffffff80004200u64,"end":0xffffffff80004208u64,"kind":"immutable"}],
     }).to_string()).expect("immutable project");
     let (rom, project) = (path_text(&rom), path_text(&project));
-    cli_output(&["n64","--n64",rom,"--project",project,"--root-only","--format","brief"]);
-    let rejected = eval_elf::invoke(&["mcp","--n64",rom,"--project",project]);
+    cli_output(&["n64", "--n64", rom, "--project", project, "--root-only", "--format", "brief"]);
+    let rejected = eval_elf::invoke(&["mcp", "--n64", rom, "--project", project]);
     assert!(!rejected.status.success() && rejected.stdout.is_empty(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("MCP startup --project does not support the N64 immutable-boot-ranges contract"), "{rejected:?}");
 }

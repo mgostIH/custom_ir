@@ -8,7 +8,10 @@ from release_package import (
     classify_mgba_adapter, find_forbidden_paths, parse_dynamic_tags,
     validate_archive_name, verify_elf_x86_64, verify_source_layout, write_deterministic_tar_gz,
 )
-from release_smoke import check_proof_workflows, extract_archive, verify_checksums
+from release_smoke import (
+    BARE_MCP_TOOLS, FULL_MCP_TOOLS, MCP_TOOLS_LIST_MAX_BYTES,
+    check_mcp_stdio, check_proof_workflows, extract_archive, verify_checksums,
+)
 
 
 class ReleasePackageTests(unittest.TestCase):
@@ -192,15 +195,7 @@ class ReleasePackageTests(unittest.TestCase):
                 '    sys.exit(0)\n'
                 'if args[0] == "export-lean":\n'
                 '    Path(args[args.index("--out") + 1]).write_text(lean_src, encoding="utf-8")\n'
-                '    sys.exit(0)\n'
-                'if args[0] == "mcp":\n'
-                '    for line in sys.stdin:\n'
-                '        req = json.loads(line)\n'
-                '        if "id" not in req: continue\n'
-                '        if req["method"] == "initialize":\n'
-                '            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}))\n'
-                '        else:\n'
-                '            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"isError": False, "content": [{"text": json.dumps({"output": lean_src})}]}}))\n',
+                '    sys.exit(0)\n',
                 encoding='utf-8',
             )
             fake_cli.chmod(0o755)
@@ -220,8 +215,89 @@ class ReleasePackageTests(unittest.TestCase):
 
             export_only = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=None)
             self.assertEqual(export_only['export_lean'], 'export_only')
-            self.assertTrue(export_only['mcp_export_lean_parity'])
+            self.assertNotIn('mcp_export_lean_parity', export_only)
 
             verified = check_proof_workflows(fake_cli, dummy_elf, root, root, env, lean_bin=str(fake_lean))
             self.assertEqual(verified['export_lean'], 'kernel_verified')
             self.assertEqual(verified['compare_ram_negative'], 'Divergent_exit_1_replayed')
+
+    def test_check_mcp_stdio_slim_contract_and_rejects_live_flag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fake_cli = root / 'fake-cli'
+            bare_names = sorted(BARE_MCP_TOOLS)
+            full_names = sorted(FULL_MCP_TOOLS)
+            fake_cli.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, sys\n'
+                'from pathlib import Path\n'
+                'args = sys.argv[1:]\n'
+                'if args[0] == "elf":\n'
+                '    Path(args[args.index("--index-out") + 1]).write_bytes(b"idx")\n'
+                '    sys.exit(0)\n'
+                'if args[0] == "overlay":\n'
+                '    Path(args[args.index("--output") + 1]).write_text("{}", encoding="utf-8")\n'
+                '    sys.exit(0)\n'
+                'if args[0] == "mcp":\n'
+                '    if "--allow-live-runtime" in args:\n'
+                '        print("error: --allow-live-runtime removed", file=sys.stderr)\n'
+                '        sys.exit(2)\n'
+                f'    bare = {bare_names!r}\n'
+                f'    full = {full_names!r}\n'
+                '    names = full if "--writable-overlay" in args else bare\n'
+                '    for line in sys.stdin:\n'
+                '        req = json.loads(line)\n'
+                '        if "id" not in req:\n'
+                '            continue\n'
+                '        if req["method"] == "initialize":\n'
+                '            res = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},\n'
+                '                   "serverInfo": {"name": "fake", "version": "0.1"}}\n'
+                '        elif req["method"] == "tools/list":\n'
+                '            res = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in names]}\n'
+                '        elif req["method"] == "tools/call":\n'
+                '            assert req["params"]["name"] == "compare"\n'
+                '            a = req["params"]["arguments"]\n'
+                '            assert "left_ir" in a and "right_ir" in a and a["format"] == "json"\n'
+                '            inner = json.dumps({"verdict": "Equivalent"})\n'
+                '            res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
+                '        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))\n',
+                encoding='utf-8',
+            )
+            fake_cli.chmod(0o755)
+            dummy_elf = root / 'smoke.elf'
+            dummy_elf.write_bytes(b'')
+            env = {'PATH': '/usr/bin:/bin'}
+
+            summary = check_mcp_stdio(fake_cli, root, env, elf=dummy_elf, work_dir=root)
+            self.assertEqual(summary['bare_tools_count'], 10)
+            self.assertEqual(summary['full_tools_count'], 12)
+            self.assertLessEqual(summary['bare_tools_bytes'], MCP_TOOLS_LIST_MAX_BYTES)
+            self.assertLessEqual(summary['full_tools_bytes'], MCP_TOOLS_LIST_MAX_BYTES)
+            self.assertEqual(summary['compare_inline'], 'Equivalent')
+            self.assertTrue(summary['allow_live_runtime_rejected'])
+
+            # Bare MCP leaking `annotate` must fail.
+            leak_cli = root / 'leak-cli'
+            leak_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace(
+                    'names = full if "--writable-overlay" in args else bare',
+                    'names = full',
+                ),
+                encoding='utf-8',
+            )
+            leak_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'unexpected bare MCP tools/list'):
+                check_mcp_stdio(leak_cli, root, env)
+
+            # Oversized compact tools/list (> 16,000 B) must fail.
+            big_cli = root / 'big-cli'
+            big_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace(
+                    '"inputSchema": {"type": "object"}',
+                    '"description": "x" * 2000, "inputSchema": {"type": "object"}',
+                ),
+                encoding='utf-8',
+            )
+            big_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'compact JSON is'):
+                check_mcp_stdio(big_cli, root, env)

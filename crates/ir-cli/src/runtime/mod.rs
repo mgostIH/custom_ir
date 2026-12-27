@@ -19,109 +19,6 @@ mod live;
 #[cfg(unix)]
 mod process;
 mod render;
-#[cfg(unix)]
-pub(crate) mod session;
-#[cfg(not(unix))]
-pub(crate) mod session {
-    use serde_json::Value;
-    pub(crate) use super::{CloseRequest, ExtractRequest, InspectRequest, StartRequest};
-    #[derive(Default)]
-    pub(crate) struct SessionManager;
-    impl SessionManager {
-        pub(crate) fn new() -> Self { Self }
-        pub(crate) fn start(
-            &mut self,
-            _l: Option<crate::runtime::LiveImage<'_>>,
-            _g: Option<crate::runtime::GbaLiveImage<'_>>,
-            _e: Option<crate::runtime::GdbExtraImage<'_>>,
-            _r: StartRequest,
-            _p: Option<(ir_image::RevisionId, ir_image::PatchSet, String, u64)>,
-        ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn is_patched_or_diverged(&mut self, _id: u64) -> bool { false }
-        pub(crate) fn inspect(&mut self, _r: InspectRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn control_json(
-            &mut self,
-            _v: Value,
-            _lookup: &dyn Fn(&str) -> Result<(ir_image::RevisionId, ir_image::PatchSet, String, u64), String>,
-        ) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn close(&mut self, _id: u64) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-        pub(crate) fn extract_observations(&mut self, _req: ExtractRequest) -> Result<Value, String> { Err("persistent runtime sessions require Unix".into()) }
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct StartRequest {
-    #[serde(default)]
-    pub backend: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub max_events: Option<usize>,
-    #[serde(default)]
-    pub max_steps: Option<u64>,
-    #[serde(default)]
-    pub boot_frames: Option<u32>,
-    #[serde(default)]
-    pub rtc_epoch: Option<i64>,
-    #[serde(default)]
-    pub state_path: Option<String>,
-    #[serde(default)]
-    pub save_path: Option<String>,
-    #[serde(default)]
-    pub keys: Option<String>,
-    #[serde(default)]
-    pub keys_file: Option<String>,
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    #[serde(default)]
-    pub gdb_endpoint: Option<String>,
-    #[serde(default)]
-    pub runtime_base: Option<String>,
-    #[serde(default)]
-    pub allow_unverified: bool,
-    #[serde(default)]
-    pub revision_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(crate) enum MemorySpanArg {
-    Text(String),
-    Structured { addr: String, len: u32 },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct InspectRequest {
-    pub session_id: u64,
-    #[serde(default)]
-    pub registers: Vec<String>,
-    #[serde(default)]
-    pub memory: Vec<MemorySpanArg>,
-    #[serde(default)]
-    pub include_objects: bool,
-    #[serde(default)]
-    pub include_events: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CloseRequest {
-    pub session_id: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExtractRequest {
-    pub session_id: u64,
-    pub label: Option<String>,
-    pub branch: Option<u64>,
-    pub after: Option<u64>,
-    pub through: Option<u64>,
-    pub snapshot_id: Option<u64>,
-    pub entry: Option<crate::proof::Coordinate>,
-}
 
 pub(crate) const LIVE_SUPPORTED: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 pub(crate) const MAX_TIMEOUT_MS: u64 = 10_000;
@@ -130,7 +27,6 @@ pub(crate) const MAX_STEPS: u64 = 1_000_000;
 pub(crate) const MAX_PROBES: usize = 256;
 pub(crate) const MAX_STACK_BYTES: u32 = 65_536;
 pub(crate) const MAX_CHASE_DEPTH: usize = 32;
-pub(crate) const MAX_ARGUMENTS: usize = 64;
 pub(crate) const MAX_SPANS: usize = 64;
 
 // Match MgbaConfig / `ir_sdk::live::mgba`: reserve enough of 2000..=2099 for every u32 frame.
@@ -264,30 +160,6 @@ pub(crate) struct LiveImage<'a> {
     pub forward_stderr: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct GbaLiveImage<'a> {
-    pub path: &'a Path,
-    pub sha1: [u8; 20],
-    pub len: u64,
-    /// Optional paired ELF symbol image from `--real`, retaining checked GBA function extents.
-    pub symbols: Option<&'a [u8]>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum GdbExtraKind {
-    Pe,
-    N64,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct GdbExtraImage<'a> {
-    pub path: &'a Path,
-    pub kind: GdbExtraKind,
-    pub sha1: [u8; 20],
-    pub len: u64,
-    pub base: Option<u64>,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PlanArgs {
@@ -305,45 +177,6 @@ pub(crate) struct ObserveArgs {
     pub watches: Vec<String>,
     pub max_events: Option<usize>,
     pub timeout_ms: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DivergeArgs {
-    #[serde(default)] pub plan_open: bool,
-    #[serde(default)] pub plan_all: bool,
-    #[serde(default)] pub probes: Vec<String>,
-    #[serde(default)] pub watches: Vec<String>,
-    pub max_events: Option<usize>,
-    pub timeout_ms: Option<u64>,
-    pub run_a: Vec<String>,
-    pub run_b: Vec<String>,
-}
-
-impl DivergeArgs {
-    pub(crate) fn split(self) -> (ObserveArgs, Vec<String>, Vec<String>) {
-        let Self { plan_open, plan_all, probes, watches, max_events, timeout_ms, run_a, run_b } = self;
-        (ObserveArgs { plan_open, plan_all, probes, watches, max_events, timeout_ms }, run_a, run_b)
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct ProbeArgs {
-    pub plan_open: bool,
-    pub plan_all: bool,
-    pub probes: Vec<String>,
-    pub watches: Vec<String>,
-    pub max_events: Option<usize>,
-    pub timeout_ms: Option<u64>,
-    pub args: Vec<String>,
-}
-
-impl ProbeArgs {
-    pub(crate) fn split(self) -> (ObserveArgs, Vec<String>) {
-        let Self { plan_open, plan_all, probes, watches, max_events, timeout_ms, args } = self;
-        (ObserveArgs { plan_open, plan_all, probes, watches, max_events, timeout_ms }, args)
-    }
 }
 
 #[derive(Default, Deserialize)]

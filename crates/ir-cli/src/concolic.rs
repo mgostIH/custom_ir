@@ -21,10 +21,7 @@ mod lift;
 mod render;
 mod seed;
 
-pub(crate) use args::{
-    MAX_GATES, MAX_INDIRECT_TARGETS, MAX_INLINE_DEPTH, MAX_RUNS, MAX_STEPS, MAX_SYM_RAM_REGIONS,
-    MAX_SYM_REGS, MAX_TICKS, Request, Sink, USAGE, parse_mem_regions,
-};
+pub(crate) use args::{Request, Sink, USAGE, parse_mem_regions};
 use args::{parse_args, parse_ir_reg_id, parse_literal_bits, parse_sym_ram};
 use render::{render_json, write_text};
 

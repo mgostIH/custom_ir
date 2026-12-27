@@ -11,23 +11,6 @@ use serde_json::{Value, json};
 
 use super::eval_elf;
 
-pub(super) const MBA: &str = "fn @workbench(%a: bv32, %7: bv32) -> bv32 {
-entry:
-    %x: bv32 = xor %a, %7
-    %y: bv32 = and %a, %7
-    %twice: bv32 = mul 2:bv32, %y
-    %sum: bv32 = add %x, %twice
-    %succ: bv32 = add %a, 1:bv32
-    %product: bv32 = mul %a, %succ
-    %low: bv32 = and %product, 1:bv32
-    %odd: bv1 = ne %low, 0:bv32
-    br_if %odd, dead, good
-dead:
-    ret 99:bv32
-good:
-    ret %sum
-}";
-
 pub(super) fn binary() -> Command { Command::new(env!("CARGO_BIN_EXE_custom-ir")) }
 
 pub(super) struct TempDir(pub(super) PathBuf);

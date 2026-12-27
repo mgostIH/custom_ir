@@ -186,29 +186,22 @@ has_cpuid:
     let elf = compile_elf(dir.path(), "misc", src);
     let elf_s = elf.to_str().unwrap();
 
-    // D3: tools/list compact JSON <= 58 KB (55 KB pre-R85 + concolic_explore and 4 GBA session fields)
-    let mut mcp = McpClient::start(&["--elf", elf_s, "--allow-live-runtime"]);
+    // Slim 12-tool surface: tools/list compact JSON <= 16,000 B (11 tools without --index/--writable-overlay).
+    let mut mcp = McpClient::start(&["--elf", elf_s]);
     let list = mcp.request("tools/list", json!({}));
     let compact = serde_json::to_string(&list["result"]).unwrap();
     assert!(
-        compact.len() <= 58_000,
-        "MCP tools/list exceeded 58 KB budget: {} bytes",
+        compact.len() <= 16_000,
+        "MCP tools/list exceeded 16 KB budget: {} bytes",
         compact.len()
     );
     let tools = list["result"]["tools"].as_array().unwrap();
-    let ctrl = tools.iter().find(|t| t["name"] == "runtime_session_control").unwrap();
-    assert!(ctrl["inputSchema"]["allOf"].as_array().unwrap().iter().any(|r| {
-        r["if"]["properties"]["action"]["const"] == "install_watch"
-            && r["then"]["not"]["required"] == json!(["mode"])
-    }), "D5: install_watch must forbid mode in schema");
-    let patch_in = tools.iter().find(|t| t["name"] == "patch_apply_inline").unwrap();
-    assert!(patch_in["description"].as_str().unwrap().contains("disjoint"), "D6: {patch_in}");
-    let diff_exec = tools.iter().find(|t| t["name"] == "runtime_diff_exec").unwrap();
-    assert!(diff_exec["inputSchema"]["properties"]["mem_span"]["description"].is_string(), "D7");
-    assert!(diff_exec["inputSchema"]["properties"]["mem_abs"]["description"].is_string(), "D7");
+    assert_eq!(tools.len(), 11, "{tools:?}");
+    let patch_tool = tools.iter().find(|t| t["name"] == "patch").unwrap();
+    assert!(patch_tool["description"].as_str().unwrap().contains("disjoint"), "D6: {patch_tool}");
 
-    // disasm_around_pc via MCP --symbol + --include-l0 architectural reg names
-    let d_mcp = mcp.tool("disasm_around_pc", json!({"symbol": "add_ymm", "include_l0": true, "format": "json"}), false);
+    // disasm via MCP --symbol + --include-l0 architectural reg names
+    let d_mcp = mcp.tool("disasm", json!({"symbol": "add_ymm", "include_l0": true, "format": "json"}), false);
     let d_json: Value = serde_json::from_str(d_mcp["output"].as_str().unwrap()).unwrap();
     let l0_joined = d_json["instructions"][0]["l0_ops"].as_array().unwrap()
         .iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
@@ -359,19 +352,10 @@ xor_add_buggy:
     assert!(cli_lean.contains("def scalarFn : Function") && cli_lean.contains("def avx2Fn : Function"));
     assert!(cli_lean.contains("def runFunction"));
 
+    // export_lean was retired from the slim 12-tool MCP surface; confirm CLI stays intact.
     let mut mcp = McpClient::start(&["--elf", elf_s]);
-    let m_exp = mcp.tool(
-        "export_lean",
-        json!({
-            "symbol": "xor_add_scalar",
-            "name": "scalarFn",
-            "right_symbol": "xor_add_avx2",
-            "right_name": "avx2Fn",
-            "with_semantics": true
-        }),
-        false,
-    );
-    assert_eq!(m_exp["output"].as_str().unwrap(), cli_lean, "export-lean CLI vs MCP parity mismatch");
+    let retired = mcp.request("tools/call", json!({"name": "export_lean", "arguments": {"symbol": "xor_add_scalar"}}));
+    assert_eq!(retired["error"]["code"], -32602, "{retired}");
     mcp.finish();
 
     // Optional live Lean kernel check if `lean` is installed on PATH.

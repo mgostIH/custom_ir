@@ -350,12 +350,9 @@ pub(super) struct Contract {
 }
 
 pub(super) const MAX_INPUTS: usize = 8;
-pub(super) const MAX_VALUES: usize = 1024;
-pub(super) const MAX_RESETS: usize = 256;
 pub(super) const MAX_HANDLERS: usize = 64;
 pub(super) const MAX_HELPERS: usize = 128;
 pub(super) const MAX_INPUT_NAME_BYTES: usize = 128;
-const MAX_INLINE_TICK_CALLS: usize = 128;
 
 // Charge retained history and output before cloning words or expanding
 // decision trees. A state count alone does not bound the sum of word lengths.
@@ -426,44 +423,6 @@ impl Contract {
         self.observe.iter().flatten().map(|spec| spec.resolve(abi, regs).map_err(|e| format!("observe: {e}"))).collect()
     }
 
-    pub(super) fn inline(value: serde_json::Value, guest: Option<&crate::image_bytes::Image>) -> Result<Self, String> {
-        let fields = value.as_object().ok_or("contract must be an object")?;
-        if fields.contains_key("bodies") {
-            return Err("inline contracts do not accept bodies or filesystem paths".into());
-        }
-        for field in ["abi", "result_register", "link_register", "entry", "table"] {
-            if fields.get(field).is_some_and(serde_json::Value::is_null) {
-                return Err(format!("contract {field} must not be null"));
-            }
-        }
-        if fields.get("assume_disjoint").and_then(serde_json::Value::as_array).is_some_and(|items| items.len() > MAX_HELPERS) {
-            return Err(format!("assume_disjoint accepts at most {MAX_HELPERS} items"));
-        }
-        if fields.get("inputs").and_then(serde_json::Value::as_array)
-            .is_some_and(|inputs| inputs.iter().any(|i| i.get("domain").is_some_and(serde_json::Value::is_null)))
-        {
-            return Err("input domain must not be null".into());
-        }
-        let contract: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
-        if contract.inputs.len() > MAX_INPUTS || contract.inputs.iter().any(|i| {
-            i.values.as_ref().is_some_and(|v| v.len() > MAX_VALUES)
-                || i.range.as_ref().is_some_and(|v| v.len() > 2)
-        }) {
-            return Err(format!("contract accepts at most {MAX_INPUTS} inputs and {MAX_VALUES} values per input"));
-        }
-        if contract.inputs.iter().any(|i| i.name.len() > MAX_INPUT_NAME_BYTES) {
-            return Err(format!("input names must be at most {MAX_INPUT_NAME_BYTES} UTF-8 bytes"));
-        }
-        if contract.memory.len() > MAX_RESETS || contract.registers.len() > crate::eval::MAX_REGS
-            || contract.handlers.len() > MAX_HANDLERS
-            || contract.table.as_ref().is_some_and(|table| !(1..=MAX_HANDLERS).contains(&table.count))
-        {
-            return Err("contract exceeds reset, register, handler, table or helper bounds".into());
-        }
-        contract.validate_inline_cells(guest)?;
-        Ok(contract)
-    }
-
     fn reset_registers(&self, abi: Option<wire::Abi>) -> Result<BTreeMap<RegId, u64>, String> {
         let mut registers = BTreeMap::new();
         for (name, &value) in &self.registers {
@@ -472,45 +431,6 @@ impl Contract {
             }
         }
         Ok(registers)
-    }
-
-    fn validate_inline_cells(&self, guest: Option<&crate::image_bytes::Image>) -> Result<(), String> {
-        if self.table.is_some() && !self.handlers.is_empty() {
-            return Err("image contracts use either handlers or table, not both".into());
-        }
-        self.state_specs()?;
-        let mut names = BTreeSet::new();
-        for input in &self.inputs {
-            if input.name.is_empty() || input.name.starts_with("call_ret@") || !names.insert(&input.name) {
-                return Err("input names must be nonempty and unique; the call_ret@ prefix is reserved for helper results".into());
-            }
-            let width = Width::new(input.width).filter(|w| w.bits() <= 64).ok_or("input width must be in 1..=64")?;
-            if input.register.is_none() { Cell::last_byte_offset(input.width)?; }
-            input.domain(width)?;
-        }
-        for reset in &self.memory {
-            Cell { address: reset.address, width: reset.width }.end()?;
-            fits(reset.value, Width::new(reset.width).ok_or("invalid reset width")?)?;
-        }
-        let inferred = guest.map(image::abi);
-        if let (Some(declared), Some(inferred)) = (self.abi, inferred) && declared != inferred {
-            return Err(format!("image requires ABI {}", inferred.frame().name));
-        }
-        if let Some(abi) = inferred.or(self.abi) {
-            let regs = self.reset_registers(Some(abi))?;
-            self.resolve_states(Some(abi), &regs)?;
-            self.resolve_observe(Some(abi), &regs)?;
-            for input in &self.inputs { input.resolve(Some(abi), &regs)?; }
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_bound(mut self, out: &mut impl Write, image: &crate::image_bytes::Image,
-        assume_default_mxcsr: bool, include_initial_data: bool, format: crate::format::TextFormat,
-    ) -> Result<(), String> {
-        let (program, mut setup) = image::lift(image, &mut self, assume_default_mxcsr, include_initial_data)?;
-        setup.max_tick_calls = Some(MAX_INLINE_TICK_CALLS);
-        write(out, &self, &program, setup, format.name())
     }
 }
 #[derive(Default)]

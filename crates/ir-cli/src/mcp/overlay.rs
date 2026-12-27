@@ -1,4 +1,4 @@
-//! Overlay transactions can only publish to the path chosen at server startup.
+//! Unified `annotate` tool: overlay transactions can only publish to the startup path.
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
 
 use ir_analysis::Pc;
@@ -23,21 +23,46 @@ pub(super) struct State {
     pub(super) startup_base: Option<u64>,
 }
 
-pub(super) enum Edit { Annotate, Define, Note, Batch, Undo, Status, Reload, Refresh, PremiseAccept, PremiseRevoke, AssumptionAdd, AssumptionList }
+enum Edit { Annotate, Define, Note, Batch, Undo, Status, AssumptionAdd, AssumptionList }
 
-pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+pub(super) fn annotate(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    if contains_null(&arguments) {
+        return Err(invalid("overlay arguments do not accept null"));
+    }
+    let Some(obj) = arguments.as_object_mut() else {
+        return Err(invalid("expected an object"));
+    };
+    let action = obj.remove("action")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid("annotate requires a string action"))?;
+    let edit = match action.as_str() {
+        "rename" => Edit::Annotate,
+        "define_struct" => Edit::Define,
+        "note" => Edit::Note,
+        "batch" => Edit::Batch,
+        "assumption_add" => Edit::AssumptionAdd,
+        "assumption_list" => Edit::AssumptionList,
+        "status" => Edit::Status,
+        "undo" => Edit::Undo,
+        other => return Err(invalid(format!(
+            "unknown annotate action {other:?}; expected rename, define_struct, note, batch, assumption_add, assumption_list, status, or undo"
+        ))),
+    };
+    write(edit, arguments, context)
+}
+
+fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     if matches!(edit, Edit::Batch) {
         const MAX_BATCH_OPS: usize = 4096;
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let BatchArgs { ops, policy, expected_revision, dry_run } = parse(arguments)?;
         if ops.is_empty() {
-            return Err(invalid("overlay_apply_batch requires at least one op"));
+            return Err(invalid("annotate(batch) requires at least one op"));
         }
         if ops.len() > MAX_BATCH_OPS {
-            return Err(invalid(format!("overlay_apply_batch exceeds {MAX_BATCH_OPS} ops")));
+            return Err(invalid(format!("annotate(batch) exceeds {MAX_BATCH_OPS} ops")));
         }
         if ops.iter().any(|op| matches!(op, EditOp::SetImageBase { .. })) {
-            return Err(invalid("overlay_apply_batch cannot change image_base; it must remain bound to the startup image"));
+            return Err(invalid("annotate(batch) cannot change image_base; it must remain bound to the startup image"));
         }
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
@@ -62,14 +87,13 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let (res, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(rev), policy, &ops)
             .map_err(invalid)?;
-        let next_ov = ov.ok_or_else(|| invalid("batch committed but no overlay returned; check workspace_status before retrying"))?;
+        let next_ov = ov.ok_or_else(|| invalid("batch committed but no overlay returned; check status before retrying"))?;
         context.overlay.value = Some(next_ov);
         context.overlay.hypotheses = hyps;
         let text = serde_json::to_string_pretty(&res).map_err(|e| invalid(e.to_string()))?;
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
     }
     if matches!(edit, Edit::AssumptionList) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let EmptyArgs {} = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let records = tx::read_assumptions_consistent_shared(&path).map_err(invalid)?;
@@ -78,7 +102,6 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
     }
     if matches!(edit, Edit::AssumptionAdd) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let AssumptionAddArgs { id, statement, entry, rationale, provenance } = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
@@ -117,173 +140,14 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
     }
-    if matches!(edit, Edit::Refresh) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let EmptyArgs {} = parse(arguments)?;
-        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
-        let sha1 = context
-            .overlay
-            .startup_sha1
-            .clone()
-            .ok_or_else(|| invalid("workspace_refresh requires startup-bound image SHA-1"))?;
-        let accepted_premises = ir_workbench::workspace::refresh::read_accepted_premises(dir).map_err(invalid)?;
-        let disk_status = tx::status(&path).map_err(invalid)?;
-        let prov = ir_workbench::workspace::refresh::read_build_provenance(dir).map_err(invalid)?;
-        let mut reasons = Vec::new();
-        let mut presentation_changed = disk_status.revision.get() != current.revision;
-        let mut unverified_artifacts: Vec<&'static str> = Vec::new();
-        let action: &'static str = match prov {
-            None => {
-                reasons.push("missing workspace.build.json provenance".into());
-                if presentation_changed {
-                    reasons.push(format!(
-                        "presentation revision changed on disk since session load ({} -> {})",
-                        current.revision,
-                        disk_status.revision.get()
-                    ));
-                }
-                "semantic_rebuild"
-            }
-            Some(ref p) => {
-                if p.schema_version != ir_index::CURRENT_SCHEMA_VERSION {
-                    reasons.push(format!("schema version changed ({} -> {})", p.schema_version, ir_index::CURRENT_SCHEMA_VERSION));
-                }
-                if p.qidx_version != ir_index::QIDX_VERSION {
-                    reasons.push(format!("qidx version changed ({} -> {})", p.qidx_version, ir_index::QIDX_VERSION));
-                }
-                if p.image_sha1 != sha1 {
-                    reasons.push("image SHA-1 changed".into());
-                }
-                if p.accepted_premises != accepted_premises {
-                    reasons.push("accepted typed premises changed".into());
-                }
-                presentation_changed |= p.presentation_revision != disk_status.revision.get();
-                if !reasons.is_empty() {
-                    "semantic_rebuild"
-                } else {
-                    unverified_artifacts = vec![
-                        "archive_sha256",
-                        "qidx_sha256",
-                        "placement_digest",
-                        "project_semantic_sha256",
-                    ];
-                    if presentation_changed {
-                        reasons.push(format!(
-                            "presentation revision changed ({} -> {})",
-                            p.presentation_revision,
-                            disk_status.revision.get()
-                        ));
-                    }
-                    reasons.push(
-                        "MCP session does not bind archive/qidx/project/placement paths; run 'custom-ir workspace plan' for full verification".into(),
-                    );
-                    "unverified"
-                }
-            }
-        };
-        let report = serde_json::json!({
-            "action": action,
-            "reasons": reasons,
-            "unverified_artifacts": unverified_artifacts,
-            "presentation_changed": presentation_changed,
-            "accepted_premises": accepted_premises.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-            "presentation_revision": disk_status.revision.get(),
-            "retained_revision": current.revision,
-            "semantic_swapped": false,
-        });
-        let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
-        return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
-    }
-    if matches!(edit, Edit::PremiseAccept) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let PremiseAcceptArgs { proposal_id } = parse(arguments)?;
-        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let sha1 = context.overlay.startup_sha1.as_deref();
-        let base = context.overlay.startup_base;
-        let (changed, premise, file) =
-            ir_workbench::workspace::refresh::accept_premise_by_proposal_id_bound(&path, dir, &proposal_id, sha1, base)
-                .map_err(invalid)?;
-        let status = if changed { "semantic_rebuild required; the running index has not changed" } else { "unchanged; no new rebuild requested" };
-        return Ok(writeln!(
-            context.out,
-            "accepted typed premise {} ({} total; {status})",
-            premise.as_str(),
-            file.premises.len()
-        )
-        .map_err(|e| e.to_string()));
-    }
-    if matches!(edit, Edit::PremiseRevoke) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let PremiseRevokeArgs { premise } = parse(arguments)?;
-        let parsed = ir_workbench::workspace::refresh::AcceptedPremise::parse_supported(&premise).map_err(invalid)?;
-        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        let sha1 = context.overlay.startup_sha1.as_deref();
-        let base = context.overlay.startup_base;
-        let (changed, file) = ir_workbench::workspace::refresh::revoke_premise_bound(&path, dir, parsed, sha1, base)
-            .map_err(invalid)?;
-        let status = if changed { "semantic_rebuild required; the running index has not changed" } else { "unchanged; no new rebuild requested" };
-        return Ok(writeln!(
-            context.out,
-            "revoked typed premise {} ({} remaining; {status})",
-            parsed.as_str(),
-            file.premises.len()
-        )
-        .map_err(|e| e.to_string()));
-    }
     if matches!(edit, Edit::Status) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let EmptyArgs {} = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry");
         let report = tx::status(path).map_err(invalid)?;
         let text = serde_json::to_string_pretty(&report).map_err(|e| invalid(e.to_string()))?;
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
     }
-    if matches!(edit, Edit::Reload) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
-        let EmptyArgs {} = parse(arguments)?;
-        let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
-        let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
-        let expected_sha1 = context.overlay.startup_sha1.clone().unwrap_or_else(|| current.image_sha1.clone());
-        let expected_base = context.overlay.startup_base;
-        let (ov, hyps) = tx::read_consistent_shared(&path, Some(&expected_sha1), expected_base)
-            .map_err(invalid)?;
-        let next = match ov {
-            Some(ov) => {
-                if expected_base.is_none() && ov.image_base.is_some() {
-                    return Err(invalid("overlay image_base is set for an unmapped index placement"));
-                }
-                if ov.revision < current.revision {
-                    return Err(invalid(format!(
-                        "refusing presentation revision regression on reload: disk has {}, retained has {}",
-                        ov.revision, current.revision
-                    )));
-                }
-                ov
-            }
-            None => {
-                if current.revision > 0 {
-                    return Err(invalid(format!(
-                        "presentation overlay disappeared on reload (retained revision {})",
-                        current.revision
-                    )));
-                }
-                let mut empty = Overlay::new(&expected_sha1).map_err(invalid)?;
-                empty.image_base = expected_base;
-                empty
-            }
-        };
-        let rev = next.revision;
-        let hyp_count = hyps.len();
-        context.overlay.value = Some(next);
-        context.overlay.hypotheses = hyps;
-        return Ok(writeln!(context.out, "reloaded presentation revision {rev} ({hyp_count} hypotheses)").map_err(|e| e.to_string()));
-    }
     if matches!(edit, Edit::Undo) {
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let UndoArgs { expected_revision } = parse(arguments)?;
         let path = context.overlay.output.as_deref().expect("writable overlay required by registry").to_path_buf();
         let current = context.overlay.value.as_ref().expect("writable overlay loaded at startup");
@@ -292,7 +156,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
             && want != retained_rev.get()
         {
             return Err(invalid(format!(
-                "stale presentation revision: expected {want}, session has {}; check workspace_status and workspace_reload before undoing",
+                "stale presentation revision: expected {want}, session has {}; check status before undoing",
                 retained_rev.get()
             )));
         }
@@ -303,7 +167,7 @@ pub(super) fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, 
         }
         let (next, ov, hyps) = tx::undo_returning_state(&path, Some(retained_rev), Some(&expected_sha1), expected_base)
             .map_err(invalid)?;
-        let next_ov = ov.ok_or_else(|| invalid("undo completed but no overlay returned; check workspace_status before retrying"))?;
+        let next_ov = ov.ok_or_else(|| invalid("undo completed but no overlay returned; check status before retrying"))?;
         if expected_base.is_none() && next_ov.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
@@ -338,15 +202,12 @@ impl State {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
         let expected_rev = Revision(overlay.revision);
-        // Requests may omit optional fields, but null is never accepted,
-        // including inside field geometry and parameter-name maps.
-        if contains_null(&arguments) { return Err(invalid("overlay arguments do not accept null")); }
         let op = match edit {
             Edit::Annotate => {
                 let Annotate { kind, target, name, comment, param_names, param_types, locals, return_hint, type_hint, provenance } = parse(arguments)?;
                 let function_metadata = param_names.is_some() || param_types.is_some() || locals.is_some() || return_hint.is_some();
                 if name.is_none() && comment.is_none() && type_hint.is_none() && !function_metadata {
-                    return Err(invalid("annotate_symbol requires a name, comment, type or function metadata"));
+                    return Err(invalid("annotate(rename) requires a name, comment, type or function metadata"));
                 }
                 if locals.as_ref().is_some_and(Vec::is_empty) || param_names.as_ref().is_some_and(BTreeMap::is_empty)
                     || param_types.as_ref().is_some_and(BTreeMap::is_empty) {
@@ -394,13 +255,13 @@ impl State {
             Edit::Note => {
                 let Note { function: owner, pc, comment, decoded_string, evaluated_bytes_hex, provenance } = parse(arguments)?;
                 if comment.is_none() && decoded_string.is_none() && evaluated_bytes_hex.is_none() {
-                    return Err(invalid("add_site_note needs a comment, decoded string, or evaluated bytes"));
+                    return Err(invalid("annotate(note) needs a comment, decoded string, or evaluated bytes"));
                 }
                 let mut index = index;
                 let entry = function(overlay, index.as_deref_mut(), image, &owner)?;
                 let isa = index.map(|session| session.header().semantic_contract.isa.as_str());
                 let mut selector = ir_index::overlay::PcSelector::parse(&pc)
-                    .ok_or_else(|| invalid("add_site_note expects pc as 0xPC or 0xPC/ctxN"))?;
+                    .ok_or_else(|| invalid("annotate(note) expects pc as 0xPC or 0xPC/ctxN"))?;
                 if selector.context.is_none() && !(abi.is_some_and(|a| a.name == arch_common::abi::AAPCS.name) && selector.pc & 1 != 0) {
                     selector.context = Some(entry.0);
                 }
@@ -415,11 +276,11 @@ impl State {
                 };
                 EditOp::SetSiteNote { key: site_key(entry, source).to_string(), note }
             }
-            Edit::Batch | Edit::Status | Edit::Undo | Edit::Reload | Edit::Refresh | Edit::PremiseAccept | Edit::PremiseRevoke | Edit::AssumptionAdd | Edit::AssumptionList => unreachable!("handled in write()"),
+            Edit::Batch | Edit::Status | Edit::Undo | Edit::AssumptionAdd | Edit::AssumptionList => unreachable!("handled in write()"),
         };
         let (_, ov, hyps) = tx::commit_returning_state(&path, &expected_sha1, expected_base, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
-        self.value = Some(ov.ok_or_else(|| invalid("edit committed but no overlay returned; check workspace_status before retrying"))?);
+        self.value = Some(ov.ok_or_else(|| invalid("edit committed but no overlay returned; check status before retrying"))?);
         self.hypotheses = hyps;
         Ok(())
     }
@@ -442,7 +303,6 @@ fn function(overlay: &Overlay, index: Option<&mut WorkspaceSession>, image: Opti
     let mut isa = None;
     if let Some(index) = index {
         match index.select_entry(target, Some(overlay)) {
-            // Abstract contexts are valid only without a live image.
             Ok(entry) => return selected(entry),
             Err(error) if !error.starts_with("no indexed function or target matching") => return Err(invalid(error)),
             Err(_) => isa = Some(index.header().semantic_contract.isa.as_str()),
@@ -463,7 +323,6 @@ fn coordinate(image: Option<&Image>, isa: Option<&str>, selector: ir_index::over
     if let Some(image) = image {
         return ir_index::GuestCodePc::resolve(image.abi(), selector).map(|pc| pc.address().into()).map_err(invalid);
     }
-    // Normalize literal spellings, but retain the archive's abstract modes.
     let selector = if let Some(isa) = isa { selector.normalize(isa).map_err(invalid)? } else { selector };
     Ok(selector.resolve(0))
 }
@@ -502,8 +361,6 @@ struct LocalInput {
 fn stamp_locals(mut inputs: Vec<LocalInput>, existing: &[AnchoredLocal], prov: OverlayProvenance)
     -> Result<Vec<AnchoredLocal>, InvalidParams>
 {
-    // Reject duplicate coordinates before Replace can hide a malformed
-    // earlier edit. Match the spelling of an existing transaction key.
     let mut seen = std::collections::BTreeSet::new();
     for input in &mut inputs {
         if let Some(body) = &mut input.body_id { body.make_ascii_lowercase(); }
@@ -551,23 +408,11 @@ struct UndoArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PremiseAcceptArgs {
-    proposal_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BatchArgs {
     ops: Vec<EditOp>,
     policy: Option<String>,
     expected_revision: Option<u64>,
     dry_run: Option<bool>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PremiseRevokeArgs {
-    premise: String,
 }
 
 #[derive(Deserialize)]

@@ -2,7 +2,7 @@
 use ir_image::ImageBytes;
 use std::{io::{BufRead, Write}, path::Path};
 use ir_workbench::workspace::{Capabilities, Capability, Identity, IndependentIndex, OpenOptions, Package, WorkspaceGeneration};
-use crate::{guest, image_bytes::Options as ImageOptions, target::{BoundTarget, ExecutionPermission}};
+use crate::{guest, image_bytes::Options as ImageOptions};
 use super::{Active, Archive, BoundImage, USAGE, overlay, serve_requests};
 
 const MAX_OUTPUT: usize = 4 << 20;
@@ -17,27 +17,16 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     let mut trace_base = None;
     let mut writable_overlay = false;
     let mut writable_patches = false;
-    let mut allow_live_runtime = false;
     let mut assume_default_mxcsr = false;
-    let mut rom_path: Option<std::path::PathBuf> = None;
     let mut image = ImageOptions::default();
     let mut auto = false;
     let mut args = args.into_iter().peekable();
     while let Some(flag) = args.next() {
         if flag == "--base" && args.next_if(|s| s == "auto").is_some() {
-            if std::mem::replace(&mut auto,true) { return Err("repeated --base".into()); }
-            continue;
-        }
-        if flag == "--rom" {
-            if rom_path.is_some() { return Err("repeated --rom".into()); }
-            if image.is_set() { return Err("--rom cannot be combined with --pe, --elf, --n64, or --real".into()); }
-            let val = args.next().filter(|s| !s.is_empty() && !s.starts_with("--"))
-                .ok_or("--rom requires a GBA ROM file path")?;
-            rom_path = Some(std::path::PathBuf::from(val));
+            if std::mem::replace(&mut auto, true) { return Err("repeated --base".into()); }
             continue;
         }
         if image.take(&flag, &mut args)? {
-            if rom_path.is_some() { return Err("--rom cannot be combined with --pe, --elf, --n64, or --real".into()); }
             continue;
         }
         if flag == "--writable-overlay" {
@@ -46,10 +35,6 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         }
         if flag == "--writable-patches" {
             if std::mem::replace(&mut writable_patches, true) { return Err("repeated --writable-patches".into()); }
-            continue;
-        }
-        if flag == "--allow-live-runtime" {
-            if std::mem::replace(&mut allow_live_runtime, true) { return Err("repeated --allow-live-runtime".into()); }
             continue;
         }
         if flag == "--assume-default-mxcsr" {
@@ -88,23 +73,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     if auto && (!image.executable() || image.base().is_some() || trace_path.is_none()) {
         return Err("--base auto requires a relocatable image (--elf or --pe) and --trace, without another --base".into());
     }
-    if rom_path.is_some() && !allow_live_runtime {
-        return Err("--rom requires --allow-live-runtime (use --real PATH for static cartridge inspection)".into());
-    }
-    let live_path = if allow_live_runtime && rom_path.is_none() {
-        if let Some(path) = image.elf_path() {
-            if !crate::runtime::LIVE_SUPPORTED { return Err("--allow-live-runtime with --elf requires Linux x86-64".into()); }
-            Some(std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?)
-        } else {
-            None
-        }
-    } else { None };
     let mut index = index.as_deref().map(|path| Active::open(path, cache.as_deref())).transpose()?;
     let header = index.as_ref().map(ir_index::WorkspaceSession::header);
     let mut capture = None;
-    // As in eval --snapshot, place an unbased PIE before interpreting
-    // runtime register or memory words. Never reopen the trace per request.
-    let retain_image = project.is_some() || allow_live_runtime;
+    let retain_image = project.is_some();
     let (image, source) = if let Some(path) = trace_path.as_deref().filter(|_| image.executable() && image.base().is_none()) {
         image.load_with_data(auto, Some(&mut |digest| {
             let trace = match header.and_then(crate::trace_audit::index_base) {
@@ -151,79 +123,29 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
     };
     let mut revisions = super::patch::RevisionStore::new(workspace_patches_dir, persist_patches_dir);
     let project = project.as_deref().map(Path::new);
-    let (gba_rom, gdb_extra_kind) = if allow_live_runtime && live_path.is_none() {
-        if !cfg!(unix) {
-            return Err("--allow-live-runtime with --pe/--n64/--rom/--real requires a Unix host".into());
-        }
-        if let Some(rom) = rom_path.as_deref() {
-            let canon = std::fs::canonicalize(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
-            if !std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", canon.display()))?.is_file() {
-                return Err("--rom requires a regular file".into());
-            }
-            let bytes = ir_core::io::read_file(&canon, gba_image::MAX_ROM_BYTES)
-                .map_err(|e| format!("{}: {e}", canon.display()))?;
-            if bytes.is_empty() { return Err(format!("--rom: {} is empty; supply a GBA ROM", canon.display())); }
-            (Some((canon, arch_common::image_sha1(&bytes), bytes.len() as u64)), None)
-        } else if let Some(img) = image.as_ref() && let ImageBytes::Gba { rom, .. } = img.bytes() {
-            let candidate = if img.path.is_dir() { img.path.join("pokeemerald.gba") } else { img.path.clone() };
-            let canon = std::fs::canonicalize(&candidate).map_err(|e| format!("{}: {e}", candidate.display()))?;
-            if rom.is_empty() { return Err(format!("--real: {} is empty; supply a GBA ROM", canon.display())); }
-            (Some((canon, arch_common::image_sha1(rom), rom.len() as u64)), None)
-        } else if let Some(img) = image.as_ref() && matches!(img.bytes(), ImageBytes::Pe(_) | ImageBytes::N64(_)) {
-            let canon = std::fs::canonicalize(&img.path).map_err(|e| format!("{}: {e}", img.path.display()))?;
-            if !std::fs::metadata(&canon).map_err(|e| format!("{}: {e}", canon.display()))?.is_file() {
-                return Err("--pe/--n64 requires a regular file".into());
-            }
-            let kind = if matches!(img.bytes(), ImageBytes::Pe(_)) {
-                crate::runtime::GdbExtraKind::Pe
-            } else {
-                crate::runtime::GdbExtraKind::N64
-            };
-            (None, Some((canon, kind)))
-        } else {
-            return Err("--allow-live-runtime requires --elf, --pe, --n64, --rom, or --real at startup".into());
-        }
-    } else {
-        (None, None)
-    };
-    if let (Some((_, digest, _)), Some(header)) = (&gba_rom, header) {
-        Identity::target(&ir_image::hex_digest(*digest), arch_common::MachineTarget::GBA,
-            ir_index::ImagePlacement::Cartridge { load_base: gba_image::ROM }).check_index(&header.semantic_contract)?;
-    }
     // A standalone archive may still serve archive-only queries alongside a
-    // different guest. Never bind its coordinates to that guest. Mixed tools
-    // require a generation-pinned Bound archive; PIE runtime probes keep an
-    // explicit same-target session that independently normalizes RVAs.
+    // different guest. Never bind its coordinates to that guest.
     let mut independent = None;
-    let mut pie_runtime = None;
     if let (Some(image), Some(header)) = (&image, header) {
         let identity = Identity::image(image);
         let contract = &header.semantic_contract;
-        if live_path.is_some() && !identity.same_target(contract) {
-            return Err("runtime index does not match the ELF image or architecture; use a matching --index or omit it for live execution".into());
-        }
         let standalone = project.is_none() && overlay_path.is_none() && trace.is_none() && !writable_overlay;
         let unmapped_boot = matches!(image.bytes(), ImageBytes::N64(_))
             && contract.placement == ir_index::ImagePlacement::Unmapped && identity.same_target(contract);
-        if standalone && (unmapped_boot || (live_path.is_some() || !image.digest().eq_ignore_ascii_case(&contract.sha1))
+        if standalone && (unmapped_boot || !image.digest().eq_ignore_ascii_case(&contract.sha1)
             && identity.check_index(contract).is_err())
         {
-            if live_path.is_some() && identity.same_target(contract) {
-                pie_runtime = index.take();
-            } else {
-                independent = index.take().map(IndependentIndex::new);
-            }
+            independent = index.take().map(IndependentIndex::new);
         }
     }
     let mut capabilities = Capabilities::default().with(Capability::Presentation);
     if image.is_some() {
         capabilities = capabilities.with(Capability::ImageAnalysis);
         if project.is_some() { capabilities = capabilities.with(Capability::Proof); }
-    } else if !allow_live_runtime && !writable_overlay {
+    } else if !writable_overlay {
         capabilities = capabilities.with(Capability::QueryOnly);
     }
     if writable_overlay { capabilities = capabilities.with(Capability::WritableOverlay); }
-    if allow_live_runtime { capabilities = capabilities.with(Capability::LiveRuntime); }
     let project_overlay_path = project.map(|p| p.join("overlay.json"));
     let options = OpenOptions { capabilities, input: project.map(Package::Project), mxcsr: assume_default_mxcsr,
         index, overlay: overlay_path.as_deref().map(Path::new) };
@@ -235,11 +157,10 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             && project.manifest.contracts.iter().any(|c| c == "immutable-boot-ranges") {
             return Err("MCP startup --project does not support the N64 immutable-boot-ranges contract; use custom-ir n64 --n64 FILE --project DIR".into());
         }
-        let archive = match (sessions.index, independent, pie_runtime.as_mut()) {
-            (Some(pinned), _, _) => Some(Archive::Bound(pinned)),
-            (None, Some(indep), _) => Some(Archive::Independent(indep)),
-            (None, None, Some(pie)) => Some(Archive::PieRuntime(pie)),
-            (None, None, None) => None,
+        let archive = match (sessions.index, independent) {
+            (Some(pinned), _) => Some(Archive::Bound(pinned)),
+            (None, Some(indep)) => Some(Archive::Independent(indep)),
+            (None, None) => None,
         };
         let mut active = archive.map(Active::new).transpose()?;
         let overlay_source = sessions.overlay_output.clone()
@@ -247,11 +168,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
             .or_else(|| project_overlay_path.clone());
         let (overlay_val, hypotheses, startup_sha1, startup_base) = match overlay_source.as_deref() {
             Some(path) if writable_overlay => {
-                let idx_hdr = active.as_ref().map(|a| match &a.archive {
-                    Archive::Bound(p) => p.header(),
-                    Archive::Independent(i) => i.header(),
-                    Archive::PieRuntime(s) => s.header(),
-                });
+                let idx_hdr = active.as_ref().map(Active::header);
                 let want_sha1 = image
                     .map(|i| i.digest())
                     .or_else(|| idx_hdr.map(|h| h.semantic_contract.sha1.as_str()));
@@ -289,39 +206,11 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
         let classes = image.filter(|_| trace.is_some()).map(crate::inspect::executable::bound_trace_classes)
             .transpose()?.unwrap_or_default();
         let trace = trace.as_ref().map(|trace| ir_report::pseudo::TracePresentation { trace, classes: &classes });
-        let live_target;
-        let live = if let (Some(path), Some(ImageBytes::Elf(elf))) = (&live_path, image.map(|i| i.bytes())) {
-            let bytes = generation.source().expect("live ELF source");
-            live_target = BoundTarget::bind_precomputed(elf.profile(), elf.placement(), elf.digest.clone(), bytes, None)
-                .map_err(|e| e.to_string())?;
-            Some(crate::runtime::LiveImage { path, elf, target: live_target.for_execution(ExecutionPermission::opt_in()), forward_stderr: false })
-        } else { None };
-        let gba = gba_rom.as_ref().map(|(path, sha1, len)| {
-            let symbols = image.and_then(|img| match img.bytes() {
-                ImageBytes::Gba { symbols: Some(elf_bytes), .. } => Some(elf_bytes.as_slice()),
-                ImageBytes::Gba { symbols: None, .. } | ImageBytes::Elf(_) | ImageBytes::Pe(_) | ImageBytes::N64(_) => None,
-            });
-            crate::runtime::GbaLiveImage { path, sha1: *sha1, len: *len, symbols }
-        });
-        let extra = gdb_extra_kind.as_ref().and_then(|(path, kind)| {
-            let bytes = generation.source()?;
-            let base = image.and_then(|img| match img.bytes() {
-                ImageBytes::Pe(pe) => Some(pe.base()),
-                ImageBytes::Elf(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => None,
-            });
-            Some(crate::runtime::GdbExtraImage {
-                path,
-                kind: *kind,
-                sha1: arch_common::image_sha1(bytes),
-                len: bytes.len() as u64,
-                base,
-            })
-        });
         if let Some(img) = image {
             revisions.load_matching_workspace_patches(img);
         }
         let mut serve = |bound: Option<&BoundImage<'_, '_>>| serve_requests(&mut input, &mut out, generation.id(),
-            &mut active, bound, project, &mut overlay, trace, live, gba, extra, &mut revisions, cap);
+            &mut active, bound, project, &mut overlay, trace, &mut revisions, cap);
         match image {
             Some(image) => guest::with_bound(image, project, sessions.receipts, |bound| serve(Some(bound))),
             None => serve(None),

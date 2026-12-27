@@ -22,6 +22,140 @@
 //!   replay-verified concrete witnesses and explicit search limitations.
 //! - [`live`]: feature-gated interactive runtime sessions over Linux `ptrace`,
 //!   GDB RSP, and headless mGBA with compile-time backend and mutation safety.
+//!
+//! # Compile-Time Soundness Guarantees
+//!
+//! Positive control (must compile cleanly):
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use ir_image::PatchSet;
+//! use ir_sdk::prelude::*;
+//! use ir_sdk::live::{Gdb, GdbAttachConfig, GdbTargetSpec, Linux, LinuxLaunchConfig, Mgba, MgbaLaunchConfig, SelectionRequest, Session};
+//!
+//! fn check_positive(
+//!     elf: &Path,
+//!     rom: &Path,
+//!     receipts: &Path,
+//!     patch: PatchSet,
+//!     gba_entry: arch_common::target::ExecutionPc,
+//!     gba_r0: GbaReg,
+//!     closed: ClosedEquivalence,
+//!     linux_cfg: &LinuxLaunchConfig,
+//!     mgba_cfg: &MgbaLaunchConfig,
+//!     gdb_spec: &GdbTargetSpec,
+//!     gdb_cfg: &GdbAttachConfig,
+//! ) -> Result<()> {
+//!     let prog = Program::<Elf64>::open_elf(elf)?;
+//!     let _rev = prog.apply_patch(patch)?;
+//!     let _rcpt = ReceiptSession::load_program(receipts, &prog, false);
+//!     let _x86_ok = prog.function_by_name("f")?.eval().reg_u64(X86Reg::from_id(ir_core::ast::RegId(0)).unwrap(), 1)?;
+//!     let _gba = Program::<Gba>::open_gba(rom, None)?;
+//!     let _gba_ok = _gba.function_at(gba_entry)?.eval().reg_u64(gba_r0, 1)?;
+//!     let _need_closed = |_: ClosedEquivalence| {};
+//!     _need_closed(closed);
+//!     let mut linux = Session::<Elf64, Linux>::launch_linux(&prog, elf, linux_cfg)?;
+//!     let proposal = linux.observations(SelectionRequest::default());
+//!     let _ = proposal;
+//!     let _ = linux.step()?;
+//!     let _mgba = Session::<Gba, Mgba>::launch_mgba(&_gba, rom, mgba_cfg)?;
+//!     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, gdb_spec, gdb_cfg)?;
+//!     let _ = gdb.apply_revision(&_rev)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 1. Passing `GbaReg` to an `Elf64` function fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn bad(prog: &Program<Elf64>, r0: GbaReg) -> Result<()> {
+//!     let _ = prog.function_by_name("f")?.eval().reg_u64(r0, 1)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 2. Launching mGBA (`RtcEpoch` / `KeysSource`) on `Elf64` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! use ir_sdk::live::{Mgba, MgbaLaunchConfig, Session};
+//! fn bad(prog: &Program<Elf64>, p: &Path, cfg: &MgbaLaunchConfig) -> Result<()> {
+//!     let _ = Session::<Elf64, Mgba>::launch_mgba(prog, p, cfg)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 3. Calling Linux `ptrace` launch on `Pe64` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! use ir_sdk::live::{Linux, LinuxLaunchConfig, Session};
+//! fn bad(prog: &Program<Pe64>, p: &Path, cfg: &LinuxLaunchConfig) -> Result<()> {
+//!     let _ = Session::<Pe64, Linux>::launch_linux(prog, p, cfg)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 4. Calling `apply_revision` on a non-GDB `Session<Elf64, Linux>` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! use ir_sdk::live::{Linux, Session};
+//! fn bad(session: &mut Session<Elf64, Linux>, rev: &Revision<Elf64>) -> Result<()> {
+//!     let _ = session.apply_revision(rev)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 5. Loading a base-only receipt session against a patched `Revision<Elf64>` fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! fn bad<'a>(dir: &Path, rev: &'a Revision<Elf64>) {
+//!     let _ = ReceiptSession::load_program(dir, rev, false);
+//! }
+//! ```
+//!
+//! 6. Passing `ConditionalEquivalence` where `ClosedEquivalence` is required fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn need_closed(_: ClosedEquivalence) {}
+//! fn bad(cond: ConditionalEquivalence) {
+//!     need_closed(cond);
+//! }
+//! ```
+//!
+//! 7. Deserializing sealed `ClosedEquivalence` via `serde_json::from_str` fails to compile:
+//!
+//! ```compile_fail,E0277
+//! use ir_sdk::ClosedEquivalence;
+//! let _: ClosedEquivalence = serde_json::from_str("{}").unwrap();
+//! ```
+//!
+//! 8. Deserializing sealed `NonVacuousDispatch` via `serde_json::from_str` fails to compile:
+//!
+//! ```compile_fail,E0277
+//! use ir_sdk::NonVacuousDispatch;
+//! let _: NonVacuousDispatch = serde_json::from_str("{}").unwrap();
+//! ```
+//!
+//! 9. Stepping a live `Session` while holding a live `UntrustedProposal<'_>` fails to compile:
+//!
+//! ```compile_fail,E0499
+//! use ir_sdk::prelude::*;
+//! use ir_sdk::live::{Linux, SelectionRequest, Session};
+//! fn bad(session: &mut Session<Elf64, Linux>) -> Result<()> {
+//!     let proposal = session.observations(SelectionRequest::default()).unwrap();
+//!     let _ = session.step()?;
+//!     let _keep_alive = proposal;
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 

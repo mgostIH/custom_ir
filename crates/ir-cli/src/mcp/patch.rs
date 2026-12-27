@@ -1,9 +1,9 @@
-//! Bounded, startup-capability-gated in-memory `ImageRevision` store for MCP.
+//! Unified `patch` tool: bounded in-memory `ImageRevision` store for MCP.
 //!
 //! Zero request-supplied filesystem paths are accepted. Revisions live in memory
 //! (max 16 revisions, max 64 KiB total patch bytes each) and persist to
-//! `<workspace>/patches/<name>.json` ONLY when `--writable-patches` (or
-//! `--project` + `--writable-overlay`) was explicitly enabled at startup.
+//! `<workspace>/patches/<name>.json` only when `--writable-patches` (or
+//! `--project` + `--writable-overlay`) was enabled at startup.
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -13,7 +13,7 @@ use std::{
 use ir_image::{ImageRevision, PatchEdit, PatchSet, RevisionId};
 use ir_workbench::workspace::patches::{
     PATCH_SET_VERSION, PatchEditFile, PatchSetFile, decode_hex_bytes, diff_patch_sets,
-    list_workspace_patches_tolerant, load_workspace_patch, parse_hex_u64, save_workspace_patch_mode,
+    list_workspace_patches_tolerant, parse_hex_u64, save_workspace_patch_mode,
     validate_patch_name,
 };
 use serde::Deserialize;
@@ -95,7 +95,7 @@ impl RevisionStore {
         let key = id.to_id_string();
         if !self.revisions.contains_key(&key) && self.revisions.len() >= MAX_REVISIONS {
             return Err(format!(
-                "in-memory revision limit reached ({MAX_REVISIONS}); call patch_drop first"
+                "in-memory revision limit reached ({MAX_REVISIONS}); call patch(drop) first"
             ));
         }
         Ok(())
@@ -114,9 +114,8 @@ impl RevisionStore {
                 .revisions
                 .get(&key)
                 .map(Some)
-                .ok_or_else(|| format!("unknown in-memory revision_id {key}; use patch_list to find loaded revisions"));
+                .ok_or_else(|| format!("unknown in-memory revision_id {key}; use patch(list) to find loaded revisions"));
         }
-        // Also accept an unambiguous hex short_id prefix (at least 8 hex chars).
         let lowered = raw_id.to_ascii_lowercase();
         if lowered.len() >= 8 && lowered.len() < 64 && lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
             let matches: Vec<&StoredRevision> = self
@@ -127,8 +126,8 @@ impl RevisionStore {
                 .collect();
             return match matches.as_slice() {
                 [only] => Ok(Some(*only)),
-                [] => Err(format!("unknown in-memory revision_id {raw_id}; use patch_list to find loaded revisions")),
-                _ => Err(format!("ambiguous short revision_id {raw_id} ({} matches); use a full ID from patch_list", matches.len())),
+                [] => Err(format!("unknown in-memory revision_id {raw_id}; use patch(list) to find loaded revisions")),
+                _ => Err(format!("ambiguous short revision_id {raw_id} ({} matches); use a full ID from patch(list)", matches.len())),
             };
         }
         Err(format!("invalid revision_id {raw_id:?}: expected 'base', 64 hex chars, or an unambiguous 8+ hex char short_id"))
@@ -158,7 +157,7 @@ impl RevisionStore {
         if !self.revisions.contains_key(&key) {
             if self.revisions.len() >= MAX_REVISIONS {
                 return Err(format!(
-                    "in-memory revision limit reached ({MAX_REVISIONS}); call patch_drop first"
+                    "in-memory revision limit reached ({MAX_REVISIONS}); call patch(drop) first"
                 ));
             }
             let meta = PatchMeta::from_revision(&rev);
@@ -177,6 +176,31 @@ impl RevisionStore {
             return Err("cannot drop base revision".into());
         }
         Ok(self.revisions.remove(&id.to_id_string()).is_some())
+    }
+}
+
+pub(super) fn patch(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+    let Some(obj) = arguments.as_object_mut() else {
+        return Err(invalid("expected an object"));
+    };
+    let action = obj.remove("action")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid("patch requires a string action"))?;
+    match action.as_str() {
+        "create" => {
+            if obj.contains_key("base_revision_id") {
+                patch_apply_inline(arguments, context)
+            } else {
+                patch_create(arguments, context)
+            }
+        }
+        "list" => patch_list(arguments, context),
+        "inspect" => patch_inspect(arguments, context),
+        "impact" => patch_impact(arguments, context),
+        "drop" => patch_drop(arguments, context),
+        other => Err(invalid(format!(
+            "unknown patch action {other:?}; expected create, list, inspect, impact, or drop"
+        ))),
     }
 }
 
@@ -241,21 +265,6 @@ struct ApplyArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LoadArgs {
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExportArgs {
-    revision_id: String,
-    name: String,
-    #[serde(default)]
-    overwrite: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InspectArgs {
     revision_id: String,
     #[serde(default)]
@@ -295,7 +304,7 @@ fn validate_persist_target(
     };
     validate_patch_name(name)?;
     let Some(ws) = store.persist_workspace.as_deref() else {
-        return Err("named patch persistence disabled; start MCP with --writable-patches and either --project DIR or --overlay FILE. For patch_create or patch_apply_inline, omit name to keep the revision in memory".into());
+        return Err("named patch persistence disabled; start MCP with --writable-patches and either --project DIR or --overlay FILE. Omit name to keep the revision in memory".into());
     };
     Ok(Some((ws.to_path_buf(), name.to_string())))
 }
@@ -353,9 +362,7 @@ fn gdb_eligibility(base: &Image, patches: &PatchSet) -> (bool, String) {
         if !in_code {
             return (
                 false,
-                format!(
-                    "edit at {addr:#x} ({len}B) touches non-executable/data span (apply via apply_revision on a live session instead of GDB re-attach overlay)"
-                ),
+                format!("edit at {addr:#x} ({len}B) touches non-executable/data span"),
             );
         }
         let file_backed = match base.bytes() {
@@ -385,9 +392,7 @@ fn gdb_eligibility(base: &Image, patches: &PatchSet) -> (bool, String) {
         if !file_backed {
             return (
                 false,
-                format!(
-                    "edit at {addr:#x} ({len}B) does not lie inside a single file-backed executable segment for GDB overlay"
-                ),
+                format!("edit at {addr:#x} ({len}B) does not lie inside a single file-backed executable segment"),
             );
         }
     }
@@ -399,7 +404,7 @@ fn emit(context: &mut ToolContext<'_, '_, '_>, value: Value) -> Result<(), Strin
     writeln!(context.out, "{text}").map_err(|e| e.to_string())
 }
 
-pub(super) fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
@@ -416,6 +421,7 @@ pub(super) fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '
         let stored = context.revisions.insert_named(base_path, rev, name.clone())?;
         let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
         obj["format_version"] = json!(PATCH_SET_VERSION);
+        obj["parent_revision_id"] = json!("base");
         obj["affected_symbols"] = json!(sym.shown);
         obj["affected_symbols_total"] = json!(sym.total);
         obj["affected_symbols_omitted"] = json!(sym.omitted);
@@ -425,7 +431,7 @@ pub(super) fn patch_create(arguments: Value, context: &mut ToolContext<'_, '_, '
     Ok(res)
 }
 
-pub(super) fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
@@ -462,61 +468,7 @@ pub(super) fn patch_apply_inline(arguments: Value, context: &mut ToolContext<'_,
     Ok(res)
 }
 
-pub(super) fn patch_load(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let bound = match context.spec.target(context.bound) {
-        Ok(b) => b,
-        Err(msg) => return Ok(Err(msg.into())),
-    };
-    let LoadArgs { name } = parse(arguments)?;
-    let res = (|| {
-        validate_patch_name(&name)?;
-        let Some(ws) = context.revisions.workspace_dir.clone() else {
-            return Err("patch_load requires --project DIR or --overlay PATH at MCP startup".into());
-        };
-        let file = load_workspace_patch(&ws, &name)?;
-        let rev = file.bind_and_apply(bound.image)?;
-        context.revisions.ensure_can_insert(&rev)?;
-        let sym = affected_symbols_summary(bound.image, rev.patches());
-        let base_path = bound.image.path.clone();
-        let stored = context.revisions.insert_named(base_path, rev, Some(name.clone()))?;
-        let mut obj = stored.meta.json(index_unavailable_note(context.active.as_ref(), &stored.meta).as_deref());
-        obj["format_version"] = json!(PATCH_SET_VERSION);
-        obj["name"] = json!(name);
-        obj["affected_symbols"] = json!(sym.shown);
-        obj["affected_symbols_total"] = json!(sym.total);
-        obj["affected_symbols_omitted"] = json!(sym.omitted);
-        obj["loaded"] = json!(true);
-        emit(context, obj)
-    })();
-    Ok(res)
-}
-
-pub(super) fn patch_export(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let bound = match context.spec.target(context.bound) {
-        Ok(b) => b,
-        Err(msg) => return Ok(Err(msg.into())),
-    };
-    let ExportArgs { revision_id, name, overwrite } = parse(arguments)?;
-    let res = (|| {
-        let persist_target = validate_persist_target(context.revisions, Some(&name))?;
-        let Some(stored) = context.revisions.resolve(&revision_id)? else {
-            return Err("cannot export base revision as a patch file".into());
-        };
-        let rev_key = stored.meta.revision_id.to_id_string();
-        let patches = stored.meta.patches.clone();
-        let persisted = persist_revision(persist_target, bound.image, &patches, overwrite)?;
-        context.revisions.assign_name(&rev_key, name.clone());
-        emit(context, json!({
-            "format_version": PATCH_SET_VERSION,
-            "revision_id": rev_key,
-            "name": name,
-            "persisted": persisted,
-        }))
-    })();
-    Ok(res)
-}
-
-pub(super) fn patch_list(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_list(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
@@ -549,7 +501,7 @@ pub(super) fn patch_list(arguments: Value, context: &mut ToolContext<'_, '_, '_>
     Ok(emit(context, payload))
 }
 
-pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),
@@ -609,8 +561,6 @@ pub(super) fn patch_inspect(arguments: Value, context: &mut ToolContext<'_, '_, 
 
 pub(super) const MAX_IMPACT_ROWS: usize = 4096;
 
-// Count the complete page even on resume. Page selection must not depend
-// on how much of its encoded prefix the client has already consumed.
 struct SkipBytes<'a> {
     offset: usize,
     out: &'a mut super::Bounded,
@@ -637,8 +587,6 @@ fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
     }
     let cap = out.cap;
     let page = std::mem::replace(out, super::Bounded::new(cap));
-    // Bounded::text removes a partial last scalar. An invalid first byte
-    // means the caller supplied a cursor inside a UTF-8 scalar.
     let mut chunk = page.text();
     if chunk.is_empty() { return Err("chunk_offset must be a UTF-8 boundary within the page".into()); }
     let total = page.original_bytes;
@@ -649,7 +597,6 @@ fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
         };
         serde_json::to_writer(&mut *out, &reply).map_err(|e| e.to_string())?;
         if out.original_bytes <= out.cap { return Ok(()); }
-        // Account for escaping the page JSON inside the chunk envelope.
         let end = chunk.ceil_char_boundary(chunk.len() / 2);
         if end == 0 || end == chunk.len() { return Err("--max-output-bytes too small for a patch impact chunk".into()); }
         chunk = &chunk[..end];
@@ -658,7 +605,7 @@ fn impact_chunk(out: &mut super::Bounded, offset: usize) -> Result<(), String> {
     }
 }
 
-pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Args {
@@ -683,12 +630,12 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
     let offset = offset.unwrap_or_default();
     for (name, value) in [("limit", limit), ("member_limit", member_limit)] {
         if value.is_some_and(|n| !(1..=MAX_IMPACT_ROWS).contains(&n)) {
-            return Err(invalid(format!("patch_impact {name} must be 1..={MAX_IMPACT_ROWS}")));
+            return Err(invalid(format!("patch(impact) {name} must be 1..={MAX_IMPACT_ROWS}")));
         }
     }
     Ok((|| {
         let base = context.spec.target(context.bound)?.image;
-        let active = context.spec.index(context.active)?;
+        let active = context.active.as_mut().ok_or("no active index; use --index at startup")?;
         let revision = context.revisions.resolve(&revision_id)?;
         let empty = PatchSet::empty();
         let (image, patches) = revision.map_or((base, &empty), |r| (&r.image, &r.meta.patches));
@@ -698,8 +645,6 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
                 report.write_json(&mut context.out)?;
                 if context.out.original_bytes <= context.cap { return Ok(()); }
             }
-            // Replay the same row -> member -> byte choice on every chunk,
-            // including empty sections and rows without nested lists.
             let at = chunk_offset.unwrap_or_default();
             let mut rows = limit.unwrap_or(128);
             loop {
@@ -723,7 +668,7 @@ pub(super) fn patch_impact(arguments: Value, context: &mut ToolContext<'_, '_, '
     })())
 }
 
-pub(super) fn patch_drop(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
+fn patch_drop(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
     let _bound = match context.spec.target(context.bound) {
         Ok(b) => b,
         Err(msg) => return Ok(Err(msg.into())),

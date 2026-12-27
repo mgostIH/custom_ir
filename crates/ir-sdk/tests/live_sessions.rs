@@ -248,3 +248,98 @@ fn gba_replay_feature_helpers_link_and_reject_empty_trace() {
     assert!(ir_sdk::live::verify_gba_trace(&trace).is_err());
     assert!(ir_sdk::live::solve_emerald_button_branch(&trace).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live ir-gdb-adapter (run with -- --ignored)"]
+fn cross_arm_seed_binding_tracks_apply_revert_and_restore() {
+    use ir_sdk::concolic::{SEED_PROVENANCE, SeedBinding, SeedBindingKind, VerifiedSeed, verify_seed_binding};
+    use ir_sdk::live::{GDB_ADAPTER, GDB_ADAPTER_ENV, GdbClosePolicy, locate_named};
+
+    let dir = ex08::PrivateTempDir::new("seedbind").expect("private temp dir");
+    let elf_bytes = ex08::build_tiny_elf();
+    let elf_path = dir.path().join("seed_bind.elf");
+    std::fs::write(&elf_path, &elf_bytes).expect("write elf");
+
+    let program = Program::<Elf64>::from_elf_bytes(elf_bytes.clone()).expect("admit elf");
+    let edit = PatchEdit::new(
+        ex08::PATCH_VA,
+        ex08::ORIG_PATCH_BYTES.to_vec(),
+        ex08::NEW_PATCH_BYTES.to_vec(),
+        Some("seed-bind-edit".to_owned()),
+    )
+    .expect("edit");
+    let rev = program
+        .apply_patch(PatchSet::from_edits(vec![edit]).expect("patch set"))
+        .expect("apply patch");
+
+    let make_seed = |kind: SeedBindingKind, active: &str, base_digest: Option<String>| VerifiedSeed {
+        seed_version: 1,
+        provenance: SEED_PROVENANCE.to_owned(),
+        replayed: true,
+        entry: "0x401020".to_owned(),
+        image_sha1: active.to_owned(),
+        image_base: format!("{:#x}", program.image().load_base()),
+        isa: "x86".to_owned(),
+        abi: "sysv".to_owned(),
+        target: "0x401020".to_owned(),
+        registers: std::collections::BTreeMap::new(),
+        memory: std::collections::BTreeMap::new(),
+        inputs: Vec::new(),
+        private_stack: false,
+        ram: false,
+        aligned: false,
+        mxcsr: false,
+        inline_depth: 0,
+        binding: SeedBinding {
+            kind,
+            active_digest: active.to_owned(),
+            base_digest,
+            image_base: program.image().load_base(),
+        },
+    };
+
+    let base_seed = make_seed(SeedBindingKind::Base, program.digest(), None);
+    let rev_seed = make_seed(
+        SeedBindingKind::Revision,
+        rev.effective_digest(),
+        Some(program.digest().to_owned()),
+    );
+
+    let adapter = locate_named(GDB_ADAPTER, GDB_ADAPTER_ENV, None)
+        .expect("cross_arm_seed_binding requires ir-gdb-adapter");
+    let server = ex08::spawn_mock_gdb_server(&elf_bytes).expect("mock gdb server");
+    let spec = GdbTargetSpec::from_elf(&program, elf_path).expect("gdb spec");
+    let mut cfg = GdbAttachConfig::new(server.endpoint().to_owned());
+    cfg.adapter = Some(adapter);
+    cfg.on_close = GdbClosePolicy::Detach;
+    cfg.loopback_only = true;
+
+    let mut session = Session::<Elf64, Gdb>::attach_gdb(&program, &spec, &cfg).expect("attach gdb");
+
+    // Base state: base seed matches, revision seed rejected.
+    verify_seed_binding(session.effective_image(), &base_seed).expect("base seed valid at base");
+    assert!(verify_seed_binding(session.effective_image(), &rev_seed).is_err());
+
+    // After apply_revision: revision seed matches, base seed rejected.
+    let applied = session.apply_revision(&rev).expect("apply revision");
+    assert!(matches!(applied, ir_sdk::live::MutationOutcome::Applied { .. }));
+    assert!(verify_seed_binding(session.effective_image(), &base_seed).is_err());
+    verify_seed_binding(session.effective_image(), &rev_seed).expect("rev seed valid after apply");
+
+    // After revert_to_base: base seed matches again, revision seed rejected.
+    let reverted = session.revert_to_base().expect("revert");
+    assert!(matches!(reverted, ir_sdk::live::MutationOutcome::Applied { .. }));
+    verify_seed_binding(session.effective_image(), &base_seed).expect("base seed valid after revert");
+    assert!(verify_seed_binding(session.effective_image(), &rev_seed).is_err());
+
+    // Restore revision: revision seed matches again, base seed rejected.
+    let restored = session.apply_revision(&rev).expect("re-apply revision");
+    assert!(matches!(restored, ir_sdk::live::MutationOutcome::Applied { .. }));
+    assert!(verify_seed_binding(session.effective_image(), &base_seed).is_err());
+    verify_seed_binding(session.effective_image(), &rev_seed).expect("rev seed valid after restore");
+
+    let closed = session.close();
+    server.stop();
+    assert!(closed.reaped && closed.detach_ok);
+}

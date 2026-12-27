@@ -16,19 +16,6 @@ fn name(arch: MachineTarget, reg: RegId) -> &'static str { arch.bank().name(reg)
 fn tag(kind: impl std::fmt::Debug) -> String { format!("{kind:?}") }
 fn coord(at: Coord) -> Value { json!({"context":at.context,"addr":at.addr}) }
 fn span(s: AddrSpan) -> Value { json!({"start":s.start,"start_hex":format!("{:#x}", s.start),"len":s.len}) }
-pub(super) fn arch_json(arch: MachineTarget) -> Value {
-    let profile = arch.profile();
-    json!({
-        "isa": profile.isa().as_str(),
-        "format": profile.format().as_str(),
-        "abi": arch.abi_id().as_str(),
-        "endian": match profile.endian() {
-            ir_core::ast::Endian::Little => "le",
-            ir_core::ast::Endian::Big => "be",
-        },
-        "pointer_width": profile.register_pointer_width().bits(),
-    })
-}
 pub(super) fn stop_reason_label(reason: StopReason) -> String {
     match reason {
         StopReason::Returned(_) => "returned".into(),

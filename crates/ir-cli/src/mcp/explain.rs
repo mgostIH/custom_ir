@@ -1,58 +1,9 @@
-//! Observation challenges and analysis explanations.
+//! Analysis explanation tool (`explain_why`).
 use serde::Deserialize;
 use serde_json::Value;
 use crate::format::TextFormat as Format;
-use crate::{challenge, check::BoundOptions, why};
-use crate::check::{ProofPolicy, validate_limits};
-use super::{InvalidParams, ToolContext, ToolResult, invalid, parse, present_number, present_string, selector};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Challenge {
-    #[serde(alias = "selector")]
-    target: String,
-    observation: challenge::Observation,
-    #[serde(default)]
-    require_reachable: bool,
-    #[serde(default)]
-    format: Format,
-    #[serde(default)]
-    ram: bool,
-    #[serde(default)]
-    private_stack: bool,
-    #[serde(default)]
-    assume_aligned_loads: bool,
-    #[serde(default)]
-    assume_default_mxcsr: bool,
-    #[serde(default, deserialize_with = "present_number")]
-    max_blocks: Option<usize>,
-    #[serde(default, deserialize_with = "present_number")]
-    max_ops: Option<usize>,
-    #[serde(default, deserialize_with = "present_number")]
-    max_gates: Option<usize>,
-    #[serde(default, deserialize_with = "present_number")]
-    max_calls: Option<usize>,
-    #[serde(default, deserialize_with = "present_number")]
-    max_ticks: Option<u64>,
-    #[serde(default, deserialize_with = "present_number")]
-    max_table_bytes: Option<usize>,
-}
-
-impl Challenge {
-    fn limits(&self) -> Result<ir_sat::path::Limits, InvalidParams> {
-        let defaults = ir_sat::path::Limits::default();
-        let limits = ir_sat::path::Limits {
-            max_blocks: self.max_blocks.unwrap_or(defaults.max_blocks),
-            max_ops: self.max_ops.unwrap_or(defaults.max_ops),
-            max_gates: self.max_gates.unwrap_or(defaults.max_gates),
-            max_calls: self.max_calls.unwrap_or(defaults.max_calls),
-            max_ticks: self.max_ticks.unwrap_or(defaults.max_ticks),
-            max_table_cells: self.max_table_bytes.unwrap_or(defaults.max_table_cells),
-        };
-        validate_limits(limits, ProofPolicy::Bounded).map_err(invalid)?;
-        Ok(limits)
-    }
-}
+use crate::{check::BoundOptions, why};
+use super::{ToolContext, ToolResult, invalid, parse, present_string, selector};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,26 +29,6 @@ struct Why {
     synthesize: bool,
     #[serde(default)]
     verify: bool,
-}
-
-pub(super) fn challenge_observation(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-    let ToolContext { bound, trace, overlay, out, spec, .. } = context;
-    let request: Challenge = parse(arguments)?;
-    let limits = request.limits()?;
-    let Challenge { target, observation, require_reachable, format, ram, private_stack,
-        assume_aligned_loads: aligned, assume_default_mxcsr: mxcsr, .. } = request;
-    selector(&target)?;
-    let request = challenge::Request { observation, require_reachable };
-    request.validate().map_err(invalid)?;
-    let settings = BoundOptions { limits, private_stack, ordinary_ram: ram, aligned, mxcsr, ..BoundOptions::default() };
-    let evidence = challenge::Evidence {
-        trace: trace.map(|t| t.trace),
-        overlay: overlay.value.as_ref(),
-        hypotheses: &overlay.hypotheses,
-    };
-    Ok(spec.target(*bound).map_err(str::to_owned)
-        .and_then(|bound| challenge::bound(bound, target.as_str().into(), request, evidence, settings))
-        .and_then(|report| report.write(out, format == Format::Json).map(|_| ())))
 }
 
 pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {

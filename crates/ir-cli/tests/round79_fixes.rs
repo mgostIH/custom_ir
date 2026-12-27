@@ -295,27 +295,24 @@ target_fn:
         serde_json::from_str(lines[1]).unwrap()
     };
 
-    // 55 KB pre-R85 + concolic_explore and 4 GBA session fields (56.8 KB actual).
-    let elf_live = list_tools(&["mcp", "--elf", elf.to_str().unwrap(), "--allow-live-runtime"]);
-    let result_bytes = serde_json::to_vec(&elf_live["result"]).unwrap().len();
-    assert!(result_bytes <= 58_000, "elf+live tools/list exceeded 58000B: {result_bytes}");
+    // Slim 12-tool surface: compact tools/list <= 16,000 B (no --allow-live-runtime).
+    let elf_only = list_tools(&["mcp", "--elf", elf.to_str().unwrap()]);
+    let result_bytes = serde_json::to_vec(&elf_only["result"]).unwrap().len();
+    assert!(result_bytes <= 16_000, "elf tools/list exceeded 16000B: {result_bytes}");
 
     let writable = list_tools(&[
         "mcp", "--elf", elf.to_str().unwrap(), "--overlay", ov.to_str().unwrap(),
-        "--writable-overlay", "--allow-live-runtime",
+        "--writable-overlay",
     ]);
     let tools = writable["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12, "expected 12 tools with --elf --overlay --writable-overlay");
     let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing tool {name}"));
 
-    let cmp_props = find("compare_functions")["inputSchema"]["properties"].as_object().unwrap();
-    for removed in ["axioms", "left_axioms", "right_axioms"] {
-        assert!(!cmp_props.contains_key(removed), "compare_functions still advertises {removed}");
+    let cmp_props = find("compare")["inputSchema"]["properties"].as_object().unwrap();
+    for removed in ["axioms", "left_axioms", "right_axioms", "ram", "init_reg"] {
+        assert!(!cmp_props.contains_key(removed), "compare still advertises {removed}");
     }
-    let proof_props = find("proof_compare")["inputSchema"]["properties"]["options"]["properties"].as_object().unwrap();
-    for removed in ["ram", "init_reg"] {
-        assert!(!proof_props.contains_key(removed), "proof_compare options still advertises {removed}");
-    }
-    let prov_enum = find("assumption_add")["inputSchema"]["properties"]["provenance"]["enum"].as_array().unwrap();
+    let prov_enum = find("annotate")["inputSchema"]["properties"]["provenance"]["enum"].as_array().unwrap();
     assert!(prov_enum.iter().any(|v| v == "observed-hypothesis"), "missing observed-hypothesis: {prov_enum:?}");
     assert!(!prov_enum.iter().any(|v| v == "observed_hypothesis"), "stale observed_hypothesis: {prov_enum:?}");
 
@@ -326,15 +323,15 @@ target_fn:
         }}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "compare_functions",
+            "name": "compare",
             "arguments": {"left_ir": "fn @a() -> () { entry: ret }", "right_ir": "fn @b() -> () { entry: ret }", "axioms": "x.json"}
         }}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": "proof_compare",
+            "name": "compare",
             "arguments": {"left": {"symbol": "target_fn"}, "right": {"symbol": "target_fn"}, "options": {"ram": ["0x100000:4"]}}
         }}),
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-            "name": "proof_compare",
+            "name": "compare",
             "arguments": {"left": {"symbol": "target_fn"}, "right": {"symbol": "target_fn"}, "options": {"init_reg": ["rdi:0x100000"]}}
         }}),
     ]
@@ -342,7 +339,7 @@ target_fn:
     .map(|v| format!("{v}\n"))
     .collect::<String>();
     let mut call_child = Command::new(CLI)
-        .args(["mcp", "--elf", elf.to_str().unwrap(), "--allow-live-runtime"])
+        .args(["mcp", "--elf", elf.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

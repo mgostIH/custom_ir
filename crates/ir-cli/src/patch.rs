@@ -68,7 +68,6 @@ Use a separate patch file, not a presentation overlay."#;
 pub(crate) struct PatchMeta {
     pub base_sha1: String,
     pub effective_sha1: String,
-    pub static_base: u64,
     pub revision_id: RevisionId,
     pub patches: PatchSet,
 }
@@ -78,7 +77,6 @@ impl PatchMeta {
         Self {
             base_sha1: rev.base_sha1().to_owned(),
             effective_sha1: rev.effective_sha1().to_owned(),
-            static_base: rev.admitted_image().load_base(),
             revision_id: rev.revision_id(),
             patches: rev.patches().clone(),
         }

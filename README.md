@@ -1,10 +1,12 @@
 # custom_ir
 
-`custom-ir` lifts machine code into an intermediate representation (IR). Use it to
-inspect a function, search a saved index, or check whether two functions produce
-the same result under a stated contract. For example, two routines can return
-zero while writing different bytes. [Demo 08](examples/08_simd_equivalence/)
-checks the output buffer and replays the difference.
+`custom-ir` lifts machine code into an intermediate representation (IR). The
+primary API and workflow is the safe Rust crate [`crates/ir-sdk`](crates/ir-sdk/README.md)
+(`#![forbid(unsafe_code)]`) together with its nine compiled Rust examples. A
+lean `custom-ir` CLI and a slim 12-tool MCP server sit beside it for scripting,
+queries, and agent loops. For example, two routines can return zero while
+writing different bytes. [Demo 08](examples/08_simd_equivalence/) checks the
+output buffer and replays the difference.
 
 **Alpha.** The supported targets are ARM7TDMI (GBA ARM and Thumb), big-endian
 VR4300 (N64, O32), and a user-mode x86-64 subset (ELF64 SysV and PE32+ Win64).
@@ -32,12 +34,19 @@ cache. No ROM, emulator, external solver or theorem prover is needed here.
 
 ```sh
 sh tools/check_solver_pin.sh
+cargo test --locked --offline -p ir-sdk
+cargo run --locked --offline -p ir-sdk --example 01_inspect_and_annotate
 cargo build --locked --release -p ir-cli --bin custom-ir
 ir=./target/release/custom-ir
 "$ir" --version
 "$ir" inspect --fixture thumb --format brief --summary-only
 "$ir" verify --demo GetCameraCoords --sat --require exact-total --format json
 ```
+
+See [`crates/ir-sdk/README.md`](crates/ir-sdk/README.md) for the SDK quickstart,
+feature flags, compile-time soundness guarantees, and all nine Rust examples
+(`01_inspect_and_annotate` through `09_emerald_rtc_gameplay`). Remove `--offline`
+on a first build without a populated Cargo cache.
 
 Look for `IRPB v8, schema V34, qidx v15` in the version line and `Discovery` in
 the brief. The last command checks a separate embedded Thumb function. Success
@@ -115,32 +124,50 @@ exits 2. See [comparison modes and Lean](docs/wiki/verification-smt.html).
 - Use `overlay` for names and notes. Use `patch init`, `add` and `verify` for
   fixed-length edits in a JSON patch file (`"format_version": 1`). `--patch`
   selects derived bytes; `patch export` writes a new binary. [Demo 07](examples/07_patch_revision_loop/)
-  compares the base and revision, then changes and restores a live QEMU target.
+  compares the base and revision via CLI; live QEMU/GDB `apply_revision` runs
+  through `ir-sdk`'s typed `Session<T, Gdb>` API (`08_live_patch_attestation`).
 
 ## Agents and live execution
 
-`"$ir" mcp --index "$work/thumb.index.gz"` serves newline-delimited JSON-RPC on
-stdin/stdout. Bind an image at startup for tools such as `decompile_pseudo` or
-`export_lean`. Listing a tool does not guarantee its inputs are bound. Check
-`isError`, then decode `content[0].text` as JSON and inspect `truncated` before
-parsing `output`. The default output limit is 64 KiB; `--max-output-bytes` caps
-it at 4 MiB. In-memory revisions do not write files. Enable persistent writes
-or live control only when needed. [MCP permissions and examples](docs/wiki/cli-mcp-examples.html).
+`"$ir" mcp` serves newline-delimited JSON-RPC on stdin/stdout with a slim
+12-tool surface whose compact `tools/list` payload stays at or below 16,000 B:
 
-For all nine demos use Linux x86-64, Bash, `cc` with GNU-compatible binutils,
-Python 3, permission to trace a child, `qemu-x86_64` (user mode), and Lean 4
-on `PATH`. The script starts local processes and QEMU GDB stubs. Run it on a
-trusted host. It removes its temporary files on exit.
+- Bare `"$ir" mcp` exposes **10** tools (`find_symbols`, `query_index`, `disasm`,
+  `read_image`, `inspect`, `explain_why`, `slice`, `eval`, `compare`, `check`),
+  hiding `annotate` and `patch`. Inline `compare` works with no bound image
+  (`left_ir`, `right_ir`, `format`).
+- Binding `--index`, `--elf`, `--overlay`, and `--writable-overlay` exposes all
+  **12** tools: `--writable-overlay` gates `annotate` (`assumption_add`,
+  `assumption_list`, `batch`), and a bound image gates `patch`.
+- Live runtime control is removed from MCP: `--allow-live-runtime` and `--rom`
+  are rejected by `custom-ir mcp`. Use `ir-sdk`'s `Session<T, Linux|Gdb|Mgba>`
+  API or `custom-ir runtime` for live execution.
+
+Check `isError`, then decode `content[0].text` as JSON and inspect `truncated`
+before parsing `output`. See [`crates/ir-sdk/README.md`](crates/ir-sdk/README.md)
+and the [MCP guide](docs/wiki/cli-mcp-examples.html) (some wiki pages may lag
+the slim 12-tool contract).
+
+`examples/run_all.sh` runs the nine showcase demos (Demo 06 on the slim 12-tool
+MCP contract, Demo 07 via CLI patch/compare plus live `ir-sdk` attestation) and
+all nine `crates/ir-sdk` examples (`01`..`09`). For all demos use Linux x86-64,
+Bash, `cc` with GNU-compatible binutils, Python 3, permission to trace a child,
+`qemu-x86_64` (user mode), and Lean 4 on `PATH`. The script starts local
+processes and QEMU GDB stubs. Run it on a trusted host. It removes its temporary
+files on exit.
 
 ```sh
 cargo build --locked --release -p ir-cli -p ir-linux-adapter -p ir-gdb-adapter
 REQUIRE_ALL=1 ./examples/run_all.sh
 ```
 
-Success ends with `All 9 showcase demos PASSED.` Without `REQUIRE_ALL=1`,
-missing adapters, QEMU or Lean can cause skips. [Demo 09](examples/09_lean_export/)
-checks a concrete Lean execution and rejects a wrong result. The crate pins
-[Lean 4.35.0](crates/ir-lean/lean-toolchain); the certified host used 4.37.1.
+Success ends with `All 9 showcase demos and 9 ir-sdk examples PASSED.` Without
+`REQUIRE_ALL=1`, missing adapters, QEMU or Lean can cause skips. Live Emerald
+replay in `09_emerald_rtc_gameplay` stays separate (set `POKEEMERALD_DIR`,
+`MGBA_BUILD_DIR`, and `CUSTOM_IR_REQUIRE_LIVE=1` to require it).
+[Demo 09](examples/09_lean_export/) checks a concrete Lean execution and rejects
+a wrong result. The crate pins [Lean 4.35.0](crates/ir-lean/lean-toolchain);
+the certified host used 4.37.1.
 
 Live GBA runs are separate. Set `MGBA_BUILD_DIR` to an mGBA CMake build with
 `libmgba.so` and Make or Ninja compile flags, then build `-p ir-mgba-adapter`
@@ -158,7 +185,8 @@ The portable alpha build uses that setting. [Runtime and evidence limits](docs/w
 | `ir-index`, `ir-report` | Store and query image summaries; render briefs, dossiers and pseudocode without a solver dependency. |
 | `ir-sat`, `ir-lean`, `ir-fuzz` | Check contracts and L3 summary applications, export proof material, and compare independent executions on generated IR. |
 | `ir-protocol`, `ir-runtime`, `ir-linux-adapter`, `ir-gdb-adapter`, `ir-mgba-adapter` | Exchange machine state and observations, drive targets, journal events and compare runs. |
-| `ir-workbench`, `ir-cli` | Bind images, indexes, proof claims and workspaces to CLI commands and MCP tools. |
+| `ir-sdk` | Primary typed Rust API (`#![forbid(unsafe_code)]`): target/revision markers, sealed proof tokens, scoped workspaces, concolic exploration, Lean export, and `Session<T, Linux\|Gdb\|Mgba>`. |
+| `ir-workbench`, `ir-cli` | Bind images, indexes, proof claims and workspaces to CLI commands and the slim 12-tool MCP server. |
 | `gba-replay`, `emerald-save` | Replay mGBA observations and exercise save-sector and input examples. |
 
 ## Checks and releases

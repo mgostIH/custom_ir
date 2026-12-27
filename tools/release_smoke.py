@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import struct
@@ -176,31 +175,25 @@ def check_cli_and_fixtures(cli: Path, cwd: Path, env: dict[str, str], manifest: 
     return ver_line
 
 
-def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
-    inline_ir = (
-        'fn @smoke_add(%a: bv64, %b: bv64) -> bv64 {\n'
-        'entry:\n'
-        '  %s: bv64 = add %a, %b\n'
-        '  %z: bv64 = add %s, 0:bv64\n'
-        '  ret %z\n'
-        '}\n'
-    )
-    requests = [
-        {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
-            'protocolVersion': '2025-11-25',
-            'capabilities': {},
-            'clientInfo': {'name': 'release-smoke', 'version': '0.1'},
-        }},
-        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
-        {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
-        {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
-            'name': 'opt_ir',
-            'arguments': {'ir': inline_ir, 'simplify': True, 'format': 'ir'},
-        }},
-    ]
+BARE_MCP_TOOLS = frozenset({
+    'find_symbols', 'query_index', 'disasm', 'read_image', 'inspect',
+    'explain_why', 'slice', 'eval', 'compare', 'check',
+})
+FULL_MCP_TOOLS = BARE_MCP_TOOLS | frozenset({'annotate', 'patch'})
+MCP_TOOLS_LIST_MAX_BYTES = 16_000
+
+
+def _mcp_exchange(
+    argv: list[str],
+    requests: list[dict],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    expect_ids: list[int],
+) -> list[dict]:
     payload = ''.join(json.dumps(r) + '\n' for r in requests)
     proc = subprocess.run(
-        [str(cli), 'mcp'],
+        argv,
         input=payload,
         cwd=cwd,
         env=env,
@@ -210,19 +203,25 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
         check=False,
     )
     if proc.returncode != 0:
-        raise ValueError(f'mcp exited {proc.returncode}: {proc.stderr}')
+        raise ValueError(f'{argv} exited {proc.returncode}: {proc.stderr}')
     lines = proc.stdout.splitlines()
-    if len(lines) != 3 or any(not line for line in lines):
-        raise ValueError(f'expected 3 non-empty JSON-RPC replies on stdout, got {len(lines)}: {proc.stdout!r}')
+    if len(lines) != len(expect_ids) or any(not line for line in lines):
+        raise ValueError(
+            f'expected {len(expect_ids)} non-empty JSON-RPC replies on stdout, got {len(lines)}: {proc.stdout!r}'
+        )
     replies = []
     for line in lines:
         obj = json.loads(line)
         if obj.get('jsonrpc') != '2.0' or 'error' in obj or 'result' not in obj:
             raise ValueError(f'invalid or error MCP response: {obj}')
         replies.append(obj)
-    if replies[0].get('id') != 1 or replies[1].get('id') != 2 or replies[2].get('id') != 3:
-        raise ValueError(f'unexpected MCP reply IDs: {[r.get("id") for r in replies]}')
-    init_res = replies[0]['result']
+    got_ids = [r.get('id') for r in replies]
+    if got_ids != expect_ids:
+        raise ValueError(f'unexpected MCP reply IDs: {got_ids} (expected {expect_ids})')
+    return replies
+
+
+def _validate_mcp_init(init_res: object) -> None:
     server_info = init_res.get('serverInfo') if isinstance(init_res, dict) else None
     capabilities = init_res.get('capabilities') if isinstance(init_res, dict) else None
     if (
@@ -237,28 +236,130 @@ def check_mcp_stdio(cli: Path, cwd: Path, env: dict[str, str]) -> dict:
         or not server_info['version'].strip()
     ):
         raise ValueError(f'invalid MCP initialize result: {init_res!r}')
-    tools = [t['name'] for t in replies[1]['result']['tools']]
-    if 'opt_ir' not in tools:
-        raise ValueError(f'opt_ir missing from MCP tools/list: {tools[:10]}')
-    content = replies[2]['result']['content'][0]['text']
-    parsed = json.loads(content)
-    out_ir = parsed.get('output', '')
-    exact_add = re.fullmatch(
-        r'(?://[^\n]*\n)*'
-        r'fn @smoke_add\(%(\w+): bv64, %(\w+): bv64\) -> bv64 \{\s*'
-        r'\w+:\s*'
-        r'%(\w+): bv64 = add (?:%\1, %\2|%\2, %\1)\s*'
-        r'ret %\3\s*'
-        r'\}\s*',
-        out_ir.strip(),
+
+
+def _check_tools_list(result: dict, expected: frozenset[str], label: str) -> int:
+    tools = [t['name'] for t in result['tools']]
+    if len(tools) != len(expected) or set(tools) != expected:
+        raise ValueError(
+            f'unexpected {label} MCP tools/list ({len(tools)}): {sorted(tools)} (expected {sorted(expected)})'
+        )
+    compact_bytes = len(json.dumps(result, separators=(',', ':')).encode('utf-8'))
+    if compact_bytes > MCP_TOOLS_LIST_MAX_BYTES:
+        raise ValueError(
+            f'{label} MCP tools/list compact JSON is {compact_bytes} B (> {MCP_TOOLS_LIST_MAX_BYTES} B limit)'
+        )
+    return compact_bytes
+
+
+def check_mcp_stdio(
+    cli: Path,
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    elf: Path | None = None,
+    work_dir: Path | None = None,
+) -> dict:
+    left_ir = (
+        'fn @smoke_add(%a: bv64, %b: bv64) -> bv64 {\n'
+        'entry:\n'
+        '  %s: bv64 = add %a, %b\n'
+        '  %z: bv64 = add %s, 0:bv64\n'
+        '  ret %z\n'
+        '}\n'
     )
-    if (
-        parsed.get('truncated')
-        or exact_add is None
-        or len({exact_add.group(1), exact_add.group(2), exact_add.group(3)}) != 3
-    ):
-        raise ValueError(f'unexpected opt_ir MCP output (expected exact simplified add of params): {parsed}')
-    return {'tools_count': len(tools), 'opt_ir_ok': True}
+    right_ir = (
+        'fn @smoke_add(%a: bv64, %b: bv64) -> bv64 {\n'
+        'entry:\n'
+        '  %s: bv64 = add %b, %a\n'
+        '  ret %s\n'
+        '}\n'
+    )
+    init_req = {
+        'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+        'params': {
+            'protocolVersion': '2025-11-25',
+            'capabilities': {},
+            'clientInfo': {'name': 'release-smoke', 'version': '0.1'},
+        },
+    }
+    bare_requests = [
+        init_req,
+        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+        {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
+        {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
+            'name': 'compare',
+            'arguments': {'left_ir': left_ir, 'right_ir': right_ir, 'format': 'json'},
+        }},
+    ]
+    replies = _mcp_exchange([str(cli), 'mcp'], bare_requests, cwd, env, expect_ids=[1, 2, 3])
+    _validate_mcp_init(replies[0]['result'])
+    bare_tools_bytes = _check_tools_list(replies[1]['result'], BARE_MCP_TOOLS, 'bare')
+    call_res = replies[2]['result']
+    if call_res.get('isError'):
+        raise ValueError(f'inline compare MCP call returned isError: {call_res}')
+    content = call_res['content'][0]['text']
+    parsed = json.loads(content)
+    if parsed.get('truncated'):
+        raise ValueError(f'inline compare MCP output unexpectedly truncated: {parsed}')
+    cmp_doc = json.loads(parsed.get('output', ''))
+    if cmp_doc.get('verdict') != 'Equivalent':
+        raise ValueError(f'unexpected inline compare MCP output: {cmp_doc}')
+
+    rej = subprocess.run(
+        [str(cli), 'mcp', '--allow-live-runtime'],
+        input='',
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if rej.returncode == 0:
+        raise ValueError('custom-ir mcp --allow-live-runtime unexpectedly exited 0')
+
+    summary: dict = {
+        'bare_tools_count': len(BARE_MCP_TOOLS),
+        'bare_tools_bytes': bare_tools_bytes,
+        'compare_inline': 'Equivalent',
+        'allow_live_runtime_rejected': True,
+    }
+    if elf is not None and work_dir is not None:
+        idx_path = work_dir / 'mcp_smoke.index.gz'
+        ov_path = work_dir / 'mcp_smoke.overlay.json'
+        idx_proc = subprocess.run(
+            [str(cli), 'elf', str(elf), '--index-all', '--index-out', str(idx_path)],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if idx_proc.returncode != 0:
+            raise ValueError(f'building smoke MCP index failed ({idx_proc.returncode}): {idx_proc.stderr or idx_proc.stdout}')
+        ov_proc = subprocess.run(
+            [str(cli), 'overlay', 'init', '--elf', str(elf), '--output', str(ov_path)],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if ov_proc.returncode != 0:
+            raise ValueError(f'initializing smoke MCP overlay failed ({ov_proc.returncode}): {ov_proc.stderr or ov_proc.stdout}')
+        full_requests = [
+            init_req,
+            {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
+        ]
+        full_replies = _mcp_exchange(
+            [
+                str(cli), 'mcp',
+                '--index', str(idx_path),
+                '--elf', str(elf),
+                '--overlay', str(ov_path),
+                '--writable-overlay',
+            ],
+            full_requests, cwd, env, expect_ids=[1, 2],
+        )
+        _validate_mcp_init(full_replies[0]['result'])
+        full_tools_bytes = _check_tools_list(full_replies[1]['result'], FULL_MCP_TOOLS, 'full')
+        summary['full_tools_count'] = len(FULL_MCP_TOOLS)
+        summary['full_tools_bytes'] = full_tools_bytes
+    return summary
 
 
 def build_smoke_elf(work_dir: Path, env: dict[str, str]) -> Path:
@@ -385,33 +486,6 @@ def check_proof_workflows(
     if 'def intMix : Function' not in cli_lean or 'def runFunction' not in cli_lean:
         raise ValueError('export-lean --with-semantics output missing intMix or runFunction')
 
-    # Verify MCP export_lean returns the exact same Lean text as the CLI.
-    requests = [
-        {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
-            'protocolVersion': '2025-11-25',
-            'capabilities': {},
-            'clientInfo': {'name': 'release-smoke-proof', 'version': '0.1'},
-        }},
-        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
-        {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
-            'name': 'export_lean',
-            'arguments': {'symbol': 'int_mix', 'name': 'intMix', 'with_semantics': True},
-        }},
-    ]
-    payload = ''.join(json.dumps(r) + '\n' for r in requests)
-    mcp = subprocess.run(
-        [str(cli), 'mcp', '--elf', str(elf)],
-        input=payload, cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
-    )
-    if mcp.returncode != 0:
-        raise ValueError(f'mcp export_lean exited {mcp.returncode}: {mcp.stderr}')
-    replies = [json.loads(line) for line in mcp.stdout.splitlines() if line.strip()]
-    if len(replies) != 2 or replies[1].get('id') != 2 or replies[1]['result'].get('isError'):
-        raise ValueError(f'unexpected mcp export_lean reply: {replies}')
-    mcp_payload = json.loads(replies[1]['result']['content'][0]['text'])
-    if mcp_payload.get('output') != cli_lean:
-        raise ValueError('MCP export_lean output differs from CLI export-lean --with-semantics')
-
     lean_status = 'export_only'
     if lean_bin:
         theorem = (
@@ -452,7 +526,6 @@ def check_proof_workflows(
         'compare_ram_positive': 'Equivalent',
         'compare_ram_negative': 'Divergent_exit_1_replayed',
         'export_lean': lean_status,
-        'mcp_export_lean_parity': True,
     }
 
 
@@ -762,8 +835,8 @@ def smoke(
 
         cli = root / 'bin' / 'custom-ir'
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)
-        mcp_res = check_mcp_stdio(cli, empty_cwd, env)
         elf = build_smoke_elf(build_dir, env)
+        mcp_res = check_mcp_stdio(cli, empty_cwd, env, elf=elf, work_dir=build_dir)
         proof_elf = build_proof_smoke_elf(build_dir, env)
         proof_res = check_proof_workflows(cli, proof_elf, empty_cwd, build_dir, env, lean_bin=lean_bin)
         linux_res = check_linux_adapter(cli, elf, empty_cwd, env)
