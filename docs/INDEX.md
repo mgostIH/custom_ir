@@ -1,0 +1,23 @@
+# Documentation Index
+
+## Active Docs
+
+- [`README.md`](../README.md) — project overview, quick start, and workspace layout.
+- [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R90-contracts.md`](rounds/R90-contracts.md) — frozen Round 90 shared contracts and arm ownership.
+- [`docs/rounds/R90-inventory.md`](rounds/R90-inventory.md) — exhaustive Round 90 `crates/ir-cli` module and test inventory.
+
+## Archived Historical Docs
+
+Moved verbatim (without rewriting internal relative links) into [`docs/archive/`](archive/):
+
+- [`REPORT.md`](archive/REPORT.md)
+- [`PROFILE.md`](archive/PROFILE.md)
+- [`HISTORY.md`](archive/HISTORY.md)
+- [`round78_project_state.md`](archive/round78_project_state.md)
+- [`r49_open_census.md`](archive/r49_open_census.md)
+- [`r63_v33_plan.md`](archive/r63_v33_plan.md)
+
+## Static Local Wiki
+
+- [`docs/wiki/`](wiki/) — local pre-Round-90 HTML wiki (not regenerated in Round 90 W1; links to archived docs and retired Demo 06 remain pending a later wiki pass).
