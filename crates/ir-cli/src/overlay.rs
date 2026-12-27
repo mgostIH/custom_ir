@@ -317,6 +317,27 @@ fn run_tx(
     Ok(Some(result))
 }
 
+// The transaction key includes the persisted BodyId spelling. Match digests
+// case-insensitively without creating a second key or choosing an ambiguous local.
+fn bind_local_keys(locals: &mut [AnchoredLocal], existing: &[AnchoredLocal]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for local in locals {
+        let key = local.body_id.as_deref().map(str::to_ascii_lowercase);
+        if !seen.insert((&local.anchor, key)) { return Err("duplicate local anchor and body_id".into()); }
+        let mut matching = existing.iter().filter(|old| old.anchor == local.anchor &&
+            match (old.body_id.as_deref(), local.body_id.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            });
+        if let Some(old) = matching.next() {
+            if matching.next().is_some() { return Err("ambiguous existing local anchor and body_id".into()); }
+            local.body_id.clone_from(&old.body_id);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {
     let mut args = args.into_iter().peekable();
     let Some(command) = args.next() else { return Err(USAGE.into()); };
@@ -489,6 +510,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                     comment: None,
                 });
             }
+            bind_local_keys(&mut locals, existing.function(pc).map_or(&[], |note| note.locals.as_slice()))?;
             let op = EditOp::SetFunction {
                 key: pc_key(pc).to_string(),
                 name: name_arg.map(|v| Stamped::new(v, OverlayProvenance::Analyst)),
@@ -762,7 +784,7 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
                 overlay.check_base(Some(image.load_base()))?;
             }
             let bytes = read_regular(&batch_file, MAX_BATCH_BYTES)?;
-            let batch: BatchFile = serde_json::from_slice(&bytes)
+            let mut batch: BatchFile = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{}: invalid batch JSON: {e}", batch_file.display()))?;
             if let Some(v) = batch.format_version && v != 1 {
                 return Err(format!("{}: unsupported batch format_version {v}; expected 1", batch_file.display()));
@@ -772,6 +794,11 @@ pub(super) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String>
             }
             if batch.ops.len() > MAX_BATCH_OPS {
                 return Err(format!("{}: batch exceeds {MAX_BATCH_OPS} ops", batch_file.display()));
+            }
+            for op in &mut batch.ops {
+                if let EditOp::SetFunction { key, locals, .. } = op {
+                    bind_local_keys(locals, overlay.functions.get(key).map_or(&[], |note| note.locals.as_slice()))?;
+                }
             }
             let policy = parse_policy(conflict.as_deref(), ConflictPolicy::Fail)?;
             let req = TxRequest { path: &path, sha1: &overlay.image_sha1, base, expected_rev, policy, dry_run };

@@ -1,4 +1,4 @@
-//! Read-only instruction-with-bytes disassembly (`custom-ir disasm` and MCP `disasm`).
+//! Read-only instruction-with-bytes disassembly (`custom-ir disasm`).
 //!
 //! Core disassembly orchestration lives in [`ir_sdk::inspect`].
 use std::io::Write;
@@ -10,7 +10,7 @@ use crate::{format::TextFormat, image_bytes::Options as ImageOptions};
 
 pub(crate) use ir_sdk::inspect::{
     DEFAULT_AFTER, DEFAULT_BEFORE, DEFAULT_MAX_BYTES, DisasmListing as DisasmReport,
-    DisasmRequest, MAX_AFTER, MAX_BEFORE, MAX_BYTES_CAP,
+    DisasmRequest,
 };
 
 pub(crate) fn resolve_disasm_symbol(image: &AdmittedImage, symbol: &str) -> Result<PcSelector, String> {

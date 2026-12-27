@@ -21,10 +21,6 @@ pub(super) fn inline_memory(pair: &str) -> Result<(u64, &str, usize), String> {
     Ok((start, hex, len))
 }
 
-pub(crate) fn inline_memory_size(pair: &str) -> Result<usize, String> {
-    inline_memory(pair).map(|(_, _, len)| len)
-}
-
 impl ValidatedSingle {
     pub(crate) fn evaluate(self, image: &Image, index: Option<&mut WorkspaceSession>) -> Result<Value, String> {
         single_run(image, index, self, RunOptions::default())

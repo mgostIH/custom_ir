@@ -48,11 +48,6 @@ impl Drop for ChildGuard {
     }
 }
 
-#[path = "mcp_client.rs"]
-mod mcp_client;
-#[allow(unused_imports, reason = "shared test helper re-exported for MCP-using integration tests")]
-pub use mcp_client::McpClient;
-
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("bind")

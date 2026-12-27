@@ -2,13 +2,12 @@
 
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 
@@ -250,112 +249,6 @@ target_fn:
     let idx = dir.path().join("bad.index.gz");
     let indexed = run(&["elf", bad_s, "--index-all", "--index-out", idx.to_str().unwrap()]);
     assert!(indexed.status.success(), "--index-all failed: {}", String::from_utf8_lossy(&indexed.stderr));
-}
-
-#[test]
-fn mcp_schema_matches_handlers_for_compare_proof_and_provenance() {
-    let dir = TempDir::new("mcp_schema");
-    let src = r#"
-.text
-.globl target_fn
-.type target_fn, @function
-target_fn:
-    ret
-.size target_fn, .-target_fn
-"#;
-    let elf = compile_elf(dir.path(), "tiny", src);
-    let ov = dir.path().join("ov.json");
-    let init = run(&["overlay", "init", "--elf", elf.to_str().unwrap(), "--output", ov.to_str().unwrap()]);
-    assert!(init.status.success(), "overlay init failed: {}", String::from_utf8_lossy(&init.stderr));
-    let payload = [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {"name": "r79", "version": "1"}
-        }}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>();
-
-    let list_tools = |args: &[&str]| -> Value {
-        let mut child = Command::new(CLI)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp");
-        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "mcp failed: {}", String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = std::str::from_utf8(&output.stdout).unwrap().lines().collect();
-        assert_eq!(lines.len(), 2);
-        serde_json::from_str(lines[1]).unwrap()
-    };
-
-    // Slim 12-tool surface: compact tools/list <= 16,000 B (no --allow-live-runtime).
-    let elf_only = list_tools(&["mcp", "--elf", elf.to_str().unwrap()]);
-    let result_bytes = serde_json::to_vec(&elf_only["result"]).unwrap().len();
-    assert!(result_bytes <= 16_000, "elf tools/list exceeded 16000B: {result_bytes}");
-
-    let writable = list_tools(&[
-        "mcp", "--elf", elf.to_str().unwrap(), "--overlay", ov.to_str().unwrap(),
-        "--writable-overlay",
-    ]);
-    let tools = writable["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12, "expected 12 tools with --elf --overlay --writable-overlay");
-    let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("missing tool {name}"));
-
-    let cmp_props = find("compare")["inputSchema"]["properties"].as_object().unwrap();
-    for removed in ["axioms", "left_axioms", "right_axioms", "ram", "init_reg"] {
-        assert!(!cmp_props.contains_key(removed), "compare still advertises {removed}");
-    }
-    let prov_enum = find("annotate")["inputSchema"]["properties"]["provenance"]["enum"].as_array().unwrap();
-    assert!(prov_enum.iter().any(|v| v == "observed-hypothesis"), "missing observed-hypothesis: {prov_enum:?}");
-    assert!(!prov_enum.iter().any(|v| v == "observed_hypothesis"), "stale observed_hypothesis: {prov_enum:?}");
-
-    // Handlers must also reject the removed CLI-only fields with -32602.
-    let call_reqs = [
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "r79", "version": "1"}
-        }}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "compare",
-            "arguments": {"left_ir": "fn @a() -> () { entry: ret }", "right_ir": "fn @b() -> () { entry: ret }", "axioms": "x.json"}
-        }}),
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": "compare",
-            "arguments": {"left": {"symbol": "target_fn"}, "right": {"symbol": "target_fn"}, "options": {"ram": ["0x100000:4"]}}
-        }}),
-        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-            "name": "compare",
-            "arguments": {"left": {"symbol": "target_fn"}, "right": {"symbol": "target_fn"}, "options": {"init_reg": ["rdi:0x100000"]}}
-        }}),
-    ]
-    .iter()
-    .map(|v| format!("{v}\n"))
-    .collect::<String>();
-    let mut call_child = Command::new(CLI)
-        .args(["mcp", "--elf", elf.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp calls");
-    call_child.stdin.take().unwrap().write_all(call_reqs.as_bytes()).unwrap();
-    let call_out = call_child.wait_with_output().unwrap();
-    assert!(call_out.status.success());
-    let call_lines: Vec<Value> = std::str::from_utf8(&call_out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(call_lines.len(), 4);
-    for resp in &call_lines[1..] {
-        assert_eq!(resp["error"]["code"], -32602, "expected -32602, got {resp}");
-    }
 }
 
 #[test]

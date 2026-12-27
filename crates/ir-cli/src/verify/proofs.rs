@@ -1,47 +1,11 @@
 //! The CLI has no proof checker or seal. Publish original requests, reopen
 //! through the common admission kernel, and render only its checked evidence.
-use super::{Result, evidence, export::Prepared};
-use ir_core::{ast::Function, provenance::Address};
-use ir_sat::{
-    receipt::{ExactMethod, MachineKind, Program, Request, wire},
-    spec::{Certificate, Contract},
-};
+use super::{Result, evidence};
+use ir_sat::{receipt::{Request, wire}, spec::Certificate};
 use std::{io::Write, path::Path};
 
 pub(super) fn describe(certificate: &Certificate) -> String {
     ir_sdk::verify::describe_certificate(certificate)
-}
-
-pub(super) fn package(
-    prepared: Option<Prepared>,
-    binary: &Function,
-    spec: &Function,
-    contract: &Contract,
-    certificate: &Certificate,
-) -> Result<Vec<Request>> {
-    let (program, mut requests) = match prepared {
-        Some(p) => (p.program, p.dependencies),
-        None => (
-            Program::supplied(
-                Address {
-                    context: arch_common::registers::gba::THUMB,
-                    pc: 0,
-                },
-                MachineKind::GbaAapcs,
-                &arch_common::abi::AAPCS,
-                binary.clone(),
-            )?,
-            vec![],
-        ),
-    };
-    let method = match certificate {
-        Certificate::Drat(_) => ExactMethod::ExactSatDrat,
-        Certificate::SmtUnsat => ExactMethod::ExactSmtUnsat,
-        Certificate::Exhaustive { .. } => ExactMethod::ExactExhaustive,
-        Certificate::Inductive(_) => ExactMethod::ExactInductive,
-    };
-    requests.push(Request::verification(program, spec.clone(), contract.clone(), method)?);
-    Ok(requests)
 }
 
 fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {
@@ -72,8 +36,7 @@ pub(super) fn publish(
             } else {
                 ir_sdk::CalleePolicy::ProjectVerified
             };
-            ir_sdk::verify::publish_package(dir, requests, policy)?;
-            let (plan, recheck_telemetry) = ir_sdk::verify::admit_package(dir, requests, policy)?;
+            let (plan, recheck_telemetry) = ir_sdk::verify::publish_checked(dir, requests, policy)?;
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
                 if let Some(record) = record {

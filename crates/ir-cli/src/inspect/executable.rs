@@ -203,15 +203,6 @@ fn trace_classes(objects: Vec<ObjectName>) -> BTreeMap<u64, String> {
         .map(|o| (o.base, o.name)).collect()
 }
 
-pub(crate) fn bound_trace_classes(image: &crate::image_bytes::Image) -> Result<BTreeMap<u64, String>, String> {
-    let objects = match image.bytes() {
-        ImageBytes::Elf(image) => elf_rtti(image, LoadedExecutable::Elf(image).static_dispatch().spans())?.objects,
-        ImageBytes::Pe(image) => pe_rtti(image, &ReadOnlyImage::new(LoadedExecutable::Pe(image).static_dispatch().spans())?, &image.data_ranges()).objects,
-        ImageBytes::Gba { .. } | ImageBytes::N64(_) => Vec::new(),
-    };
-    Ok(trace_classes(objects))
-}
-
 pub(super) fn compact_pseudo(options: &Options) -> bool {
     options.format.is_pseudo_family() && !options.pseudo_strict
 }

@@ -76,7 +76,7 @@ fn separate_block_preserves_operand_and_memory_input() -> Result<(), String> {
     let query = CheckQuery::Bounds { block: "done", operand: "%value" };
     let request =
         CheckRequest::new(std::slice::from_ref(&query), BoundOptions::default(), crate::format::TextFormat::Json)
-            .validate_inline(ProofPolicy::Bounded)?;
+            .validate_inline()?;
     let parsed = crate::standalone::inline(
         "fn @value() -> bv8 { entry:
         jump done
@@ -97,52 +97,41 @@ fn separate_block_preserves_operand_and_memory_input() -> Result<(), String> {
 
 #[test]
 fn request_validation_rejects_incompatible_modes() {
-    use crate::format::TextFormat::{Json, Text};
+    use crate::format::TextFormat::Json;
 
     let defaults = BoundOptions::default();
     let image = CheckMode::Image { modified: false };
     let config = CheckRequest::new(&[], BoundOptions { synthesize: true, ..defaults }, Json).config;
-    assert!(config.validate(image, ProofPolicy::Local, std::iter::once(CheckKind::DependsOn)).is_err());
+    assert!(config.validate(image, std::iter::once(CheckKind::DependsOn)).is_err());
 
     let mut config = CheckRequest::new(&[], defaults, Json).config;
     config.use_caller_ranges = true;
-    assert!(config.validate(CheckMode::Inline, ProofPolicy::Bounded, std::iter::once(CheckKind::Reach)).is_err());
+    assert!(config.validate(CheckMode::Inline, std::iter::once(CheckKind::Reach)).is_err());
 
     for (kind, format, mode) in [
-        (CheckKind::Reach, Text, image),
         (CheckKind::DependsOn, Json, image),
         (CheckKind::Reach, Json, CheckMode::Inline),
         (CheckKind::Reach, Json, CheckMode::Image { modified: true }),
     ] {
         let mut config = CheckRequest::new(&[], defaults, format).config;
-        config.seed = Some(SeedOutput::Inline);
-        assert!(config.validate(mode, ProofPolicy::Bounded, std::iter::once(kind)).is_err());
+        config.seed = Some(Path::new("reach.seed"));
+        assert!(config.validate(mode, std::iter::once(kind)).is_err());
     }
 }
 
 #[test]
-fn bounded_replay_and_inline_caps_are_independent() -> Result<(), String> {
+fn local_budgets_must_be_positive_but_can_exceed_defaults() -> Result<(), String> {
     use crate::format::TextFormat::Json;
 
     let defaults = BoundOptions::default();
     let mode = CheckMode::Image { modified: false };
-    let validate = |settings, policy| {
-        CheckRequest::new(&[], settings, Json).config.validate(mode, policy, std::iter::once(CheckKind::Reach))
+    let validate = |settings| {
+        CheckRequest::new(&[], settings, Json).config.validate(mode, std::iter::once(CheckKind::Reach))
     };
-    validate(
-        BoundOptions { replay_steps: DEFAULT_REPLAY_STEPS, inline_depth: MAX_INLINE_DEPTH, ..defaults },
-        ProofPolicy::Bounded,
-    )?;
-    for (settings, field) in [
-        (BoundOptions { replay_steps: DEFAULT_REPLAY_STEPS + 1, ..defaults }, "max_steps"),
-        (BoundOptions { inline_depth: MAX_INLINE_DEPTH + 1, ..defaults }, "inline_depth"),
-    ] {
-        let reason = validate(settings, ProofPolicy::Bounded).expect_err("bounded cap");
-        assert!(reason.contains(field), "{reason}");
-        validate(settings, ProofPolicy::Local)?;
-    }
+    validate(BoundOptions { replay_steps: defaults.replay_steps + 1, inline_depth: MAX_INLINE_DEPTH + 1, ..defaults })?;
+    assert!(validate(BoundOptions { replay_steps: 0, ..defaults }).is_err_and(|e| e.contains("max_steps")));
     let no_calls = BoundOptions { limits: Limits { max_calls: 0, ..defaults.limits }, ..defaults };
-    let reason = validate(no_calls, ProofPolicy::Local).expect_err("positive budget");
+    let reason = validate(no_calls).expect_err("positive budget");
     assert!(reason.contains("max_calls"), "{reason}");
     Ok(())
 }

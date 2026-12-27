@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 
 #[path = "support/live_gdb.rs"]
 mod live_gdb;
-use live_gdb::{ChildGuard, McpClient, TempDir, ensure_gdb_adapter, free_port, hex, wait_child_owns_port};
+use live_gdb::{ChildGuard, TempDir, ensure_gdb_adapter, free_port, wait_child_owns_port};
 
 fn gdb_adapter_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CUSTOM_IR_GDB_ADAPTER") {
@@ -596,7 +596,7 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
 }
 
 #[test]
-fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
+fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_step() {
     if !require_gdbserver() {
         return;
     }
@@ -621,54 +621,24 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
     }
 
     // 12. Raw code write_memory -> diff_live detects unknown mismatch -> apply_revision_transition(from_observed: true)
-    //     restores base; slim MCP `patch` persists <workspace>/patches/*.json and reloads it on restart.
+    //     restores base. Persist the named patch, then reopen it after closing the session.
     {
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).expect("mkdir ws");
-        let ov_path = ws.join("overlay.json");
         let bin = dir.join("prog");
         let (code, _bp_pc, _read_pc) = simple_store_and_exit_code();
         write_exec_elf(&bin, &code, &[0u8; 16]);
-        let bin_s = bin.to_str().expect("utf8");
-        let ov_s = ov_path.to_str().expect("utf8");
-        let sha1 = hex(&arch_common::image_sha1(&fs::read(&bin).expect("read bin")));
-        fs::write(&ov_path, serde_json::to_vec(&ir_index::overlay::Overlay::new(&sha1).expect("ov")).expect("json"))
-            .expect("write ov");
-
-        let mut mcp1 = McpClient::start(&[
-            "--elf", bin_s,
-            "--overlay", ov_s,
-            "--writable-patches",
-        ]);
-        let created = mcp1.tool_json(
-            "patch",
-            json!({
-                "action": "create",
-                "name": "nop_patch",
-                "edits": [{"addr": format!("{CODE_VA:#x}"), "original_hex": "90", "replacement_hex": "cc"}]
-            }),
-        );
-        let rev_id = created["revision_id"].as_str().expect("rev_id").to_owned();
-        assert_eq!(created["persisted"], true, "{created}");
-        // Exclusive default: second create with same name without overwrite=true fails!
-        mcp1.tool(
-            "patch",
-            json!({
-                "action": "create",
-                "name": "nop_patch",
-                "edits": [{"addr": format!("{CODE_VA:#x}"), "original_hex": "90", "replacement_hex": "cc"}]
-            }),
-            true,
-        );
-
         let (_gs, port) = spawn_gdbserver_launch(&bin);
         let (prog, mut session) = attach_elf(&bin, port, 1024);
         let patch_set = PatchSet::sorted(vec![
             PatchEdit::new(CODE_VA, vec![0x90], vec![0xcc], None).expect("patch edit"),
         ])
         .expect("patch set");
+        use ir_workbench::workspace::patches::{self, PatchSetFile};
+        let file = PatchSetFile::from_patch_set(Some("nop_patch".into()), prog.image(), &patch_set);
+        patches::save_workspace_patch_mode(&ws, "nop_patch", &file, false).expect("new patch");
+        assert!(patches::save_workspace_patch_mode(&ws, "nop_patch", &file, false).is_err());
         let rev = prog.apply_patch(patch_set).expect("apply_patch");
-        assert_eq!(rev.revision_id().to_id_string(), rev_id);
 
         // Raw code mutation at CODE_VA (0x90 -> 0xeb).
         session.write_memory(CODE_VA, vec![0xeb]).expect("raw code write");
@@ -684,7 +654,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
             .apply_revision_transition(
                 RevisionId::BASE,
                 &PatchSet::empty(),
-                &sha1,
+                prog.digest(),
                 prog.image().load_base(),
                 None,
                 ir_sdk::live::TransitionBaseline::TrackedState,
@@ -698,7 +668,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
             .apply_revision_transition(
                 RevisionId::BASE,
                 &PatchSet::empty(),
-                &sha1,
+                prog.digest(),
                 prog.image().load_base(),
                 None,
                 ir_sdk::live::TransitionBaseline::ObservedLive,
@@ -752,38 +722,21 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         );
         let close2 = session2.close();
         assert!(close2.reaped && close2.detach_ok, "{close2:?}");
-        mcp1.finish();
-
-        // Restart slim MCP and verify startup reload continuity via patch(action: "list")!
-        let mut mcp2 = McpClient::start(&["--elf", bin_s, "--overlay", ov_s]);
-        let list = mcp2.tool_json("patch", json!({"action": "list"}));
-        assert!(
-            list["revisions"]
-                .as_array()
-                .is_some_and(|r| r.iter().any(|x| x["revision_id"] == rev_id && x["name"] == "nop_patch")),
-            "expected startup-reloaded patch: {list}"
-        );
-        mcp2.finish();
+        let reopened = patches::load_workspace_patch(&ws, "nop_patch").expect("reopen");
+        assert_eq!(reopened.name.as_deref(), Some("nop_patch"));
+        assert_eq!(reopened.validate_and_decode().expect("decode").1, rev.revision_id());
     }
 
-    // 13. --max-output-bytes 256 on slim MCP `inspect` emits valid JSON envelope; SDK step works cleanly.
+    // 13. SDK single-step and close.
     {
         let bin = dir.join("prog_trunc");
         let (code, _, _) = simple_store_and_exit_code();
         write_exec_elf(&bin, &code, &[0u8; 16]);
-        let bin_s = bin.to_str().expect("utf8");
         let (_gs, port) = spawn_gdbserver_launch(&bin);
         let (_prog, mut session) = attach_elf(&bin, port, 1024);
         let st = session.step().expect("step 1");
         assert_eq!(st.steps, 1, "{st:?}");
         let close = session.close();
         assert!(close.reaped && close.detach_ok, "{close:?}");
-
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--max-output-bytes", "256"]);
-        let env = mcp.tool("inspect", json!({"target": format!("{CODE_VA:#x}")}), false);
-        assert!(env.is_object(), "{env}");
-        assert!(env["output"].is_string(), "{env}");
-        assert!(env["truncated"].is_boolean(), "{env}");
-        mcp.finish();
     }
 }

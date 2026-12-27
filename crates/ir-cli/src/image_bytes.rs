@@ -9,7 +9,6 @@ use ir_workbench::workspace::Identity;
 pub(crate) use ir_sdk::inspect::{
     DEFAULT_BYTE_LENGTH as DEFAULT_LENGTH,
     MAX_BYTE_LENGTH as MAX_LENGTH,
-    SELECTOR_BYTES,
     WordFormat,
     WordsPreview,
     parse_address,
@@ -159,7 +158,6 @@ impl Options {
         self.load_with_data(false, None, retain_file)
     }
 
-    pub(super) fn executable(&self) -> bool { matches!(self.image, Some((Kind::Elf | Kind::Pe, _))) }
 
     pub(super) fn load_with_data(self, auto: bool, bind: Option<SnapshotBinding<'_>>, retain_file: bool)
         -> Result<(Option<Image>, Option<Vec<u8>>), String> {

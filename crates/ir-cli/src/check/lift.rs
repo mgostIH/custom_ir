@@ -65,7 +65,7 @@ impl BoundImage<'_, '_> {
         out: &mut impl Write,
         root: BoundRoot<'_>,
         request: ValidatedImageCheck<'_, '_, '_, '_>,
-        caller_index: Option<CallerSource<'_>>,
+        caller_index: Option<&Path>,
     ) -> Result<ReportStatus, AnalysisError> {
         let (image, request) = request.into_parts();
         if request.config.use_caller_ranges != caller_index.is_some() {
@@ -118,7 +118,7 @@ impl BoundImage<'_, '_> {
 
     fn source<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions) -> Result<Source<'a>, String> {
         let root = match (self.image.bytes(), root) {
-            (ImageBytes::N64(_), BoundRoot::Auto(text)) => {
+            (ImageBytes::N64(_), BoundRoot::Auto(text) | BoundRoot::Explicit(ElfRoot::Symbol(text))) => {
                 BoundRoot::Explicit(crate::n64::automatic(text, self.project_data)?)
             }
             _ => root,

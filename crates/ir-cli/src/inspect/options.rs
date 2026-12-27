@@ -127,6 +127,8 @@ Slices
   --slice-to SPEC              What can affect this value or event? Trace backward.
   --slice-from SPEC            What can it affect? Trace forward. Choose one direction,
                                one static root and --format text, json or pseudo.
+  --strict-flat-memory         Slice without assuming ABI-private stack locals.
+  --full-memory                Include precise faults in the slice memory contract.
        SPEC: return | indirect[@0xPC] | store[@0xPC] | pc:0xPC | reg:NAME
              site:bbN:I | site:bbN:term | val:%N
        Use decimal IDs and zero-based instruction indices. PC selectors need 0x.
@@ -452,6 +454,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
     let mut unique = UniqueOptions::default();
     let mut view = None;
     let mut mem2reg = false;
+    let (mut strict_flat_memory, mut full_memory) = (false, false);
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
@@ -507,6 +510,8 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
             "--saturate" => options.specialize.saturate = true,
             "--view" => view = Some(View::parse(&value()?)?),
             "--mem2reg" => mem2reg = true,
+            "--strict-flat-memory" => strict_flat_memory = true,
+            "--full-memory" => full_memory = true,
             "--symbol" => options.symbols.push(value()?),
             "--entry" => {
                 let raw = value()?;
@@ -582,6 +587,15 @@ pub(super) fn parse(args: impl Iterator<Item = String>, mut options: Options) ->
         return Err("--summary-only requires --format brief".into());
     }
     let presentation = options.format == Format::Brief || options.format.is_pseudo_family();
+    if let Some(slice) = &mut options.direction_slice {
+        if mem2reg && (strict_flat_memory || full_memory) {
+            return Err("--mem2reg requires private stack locals and normal memory".into());
+        }
+        slice.strict_flat_memory = strict_flat_memory;
+        slice.full_memory = full_memory;
+    } else if strict_flat_memory || full_memory {
+        return Err("--strict-flat-memory and --full-memory require --slice-to or --slice-from".into());
+    }
     let directional = options.direction_slice.is_some();
     let special = options.specialize.enabled();
     validate_analysis_formats(options.format, directional, &options.specialize, options.index.index_out.is_some(), options.pseudo_strict)?;

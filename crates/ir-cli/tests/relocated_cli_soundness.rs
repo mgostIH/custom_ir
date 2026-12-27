@@ -1,5 +1,4 @@
-//! Pure-CLI soundness tests relocated from retired MCP test modules so they
-//! stay active without depending on removed MCP tool names.
+//! Cross-command soundness regressions.
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},

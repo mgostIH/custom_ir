@@ -343,14 +343,6 @@ fn x86_stack_return_receipt_proves_restored_caller_stack_and_rejects_bad_exits()
     assert_eq!(call["receipt"]["method"],"ExactSatDrat","{explanation}");
     assert!(call["control"].as_str().is_some_and(|s|s.starts_with("Closed(")),"{explanation}");
     assert_eq!(call["proof_scope"],"closed_cfg","{explanation}");
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp","--elf",elf_path,"--project",package]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
-    use std::io::Write;
-    writeln!(mcp.stdin.take().ok_or("MCP stdin")?,"{}",json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"explain_why","arguments":{"target":"receipt_caller","kind":"guarded-return","format":"json"}}}))?;
-    let response:Value = serde_json::from_slice(&mcp.wait_with_output()?.stdout)?;
-    let tool:Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("missing reply")?)?;
-    assert_eq!(serde_json::from_str::<Value>(tool["output"].as_str().ok_or("MCP output")?)?,explanation);
     let artifact = |ext:&str| -> Result<_,Box<dyn std::error::Error>> {
         fs::read_dir(receipts.join("artifacts"))?.filter_map(Result::ok).map(|e|e.path())
             .find(|p| p.extension().is_some_and(|s|s==ext)).ok_or_else(||"missing proof".into())
@@ -1246,24 +1238,6 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
     assert!(compact.contains("rest on the matched canonical snapshot"), "{compact}");
     assert!(!compact.contains("r1 = 0x9;") && !compact.contains("r1:bv32 = 0x9:bv32;"), "{compact}");
 
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp", "--real", dir.path(), "--index", index])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
-    {
-        use std::io::Write;
-        writeln!(mcp.stdin.take().ok_or("MCP stdin")?, "{}", json!({
-            "jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"inspect","arguments":{"target":"arbitrary_root"}}
-        }))?;
-    }
-    let reply = mcp.wait_with_output()?;
-    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
-    let replies = rows(&reply.stdout);
-    let result = &replies[0]["result"];
-    assert_eq!(result["isError"], false, "{replies:?}");
-    let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("MCP text")?)?;
-    assert_eq!(body["output"].as_str().ok_or("MCP output")?, compact);
-
     // A positive architectural observer must keep the pre-call write.
     let mut observing = snapshot.clone();
     let row = &mut observing.functions[callee];
@@ -1319,7 +1293,7 @@ fn check_project_preserves_non_abi_return_register_writes() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Real admission: the producer, guest consumer and MCP read the same package.
+/// Real admission: the producer and guest consumer read the same package.
 fn export_helper(dir: &TestDir, spec: &str, input: Option<u16>, guarded: bool) -> Result<String, Box<dyn std::error::Error>> {
     let elf = dir.0.join("pokeemerald.elf");
     let rom = dir.0.join("pokeemerald.gba");
@@ -1403,42 +1377,24 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["observations"][0]["verdict"], "proved", "{result}");
     }
-    let request = |kind, query| serde_json::json!({"jsonrpc":"2.0","id":kind,"method":"tools/call",
-        "params":{"name":"check","arguments":{"kind":kind,"target":"arbitrary_root","query":query}}});
-    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp","--real",dir.path(),"--project",&project])
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
-    use std::io::{BufRead, BufReader, Write};
-    let mut input = child.stdin.take().ok_or("MCP stdin")?;
-    let mut output = BufReader::new(child.stdout.take().ok_or("MCP stdout")?);
-    let read = |output: &mut BufReader<_>| -> Result<Value, Box<dyn std::error::Error>> {
-        let mut line = String::new();
-        output.read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
-    };
-    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":"ready","method":"ping"}))?;
-    assert_eq!(read(&mut output)?["id"], "ready");
-    // The active receipt is a startup capability, not a path re-opened on the first or later request.
+    // Deleting the package after admission must not change the live capability.
+    let program = ir_sdk::Program::<ir_sdk::Gba>::open_gba(
+        dir.0.join("pokeemerald.gba"), Some(&dir.0.join("pokeemerald.elf")))?;
+    let receipts = ir_sdk::verify::ReceiptSession::load_program(
+        project.as_ref(), &program, Default::default())?;
     fs::remove_dir_all(&project)?;
-    let mut checks: Vec<Value> = Vec::new();
-    for (name, query) in [
-        ("bounds", "return:r0"), ("assert", "return:r2 == 9"), ("depends_on", "return:r0:r3"),
-    ] {
-        writeln!(input, "{}", request(name, query))?;
-        let response = read(&mut output)?;
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        let tool: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
-        checks.push(serde_json::from_str(tool["output"].as_str().ok_or("tool output")?)?);
-    }
-    drop(input);
-    assert!(child.wait()?.success());
-    let [bounds, assertion, dependence] = checks.as_slice() else { return Err("expected three MCP check results".into()); };
-    assert_eq!(bounds["receipt_applications"][0]["entry"], serde_json::to_value(entry)?);
-    assert_eq!(bounds["observations"][0]["verdict"], "complete_bounds", "{bounds}");
-    assert_eq!(bounds["observations"][0]["outer"]["unsigned"], json!([9,9]));
-    assert_eq!(assertion["observations"][0]["replayed"], true, "{assertion}");
-    assert_eq!(assertion["observations"][0]["witness"]["values"], json!(["0x5"]));
-    assert_eq!(dependence["observations"][0]["verdict"], "independent", "{dependence}");
+    assert!(receipts.plan().receipt(entry.into()).is_some());
+    let report = program.function_by_name("arbitrary_root")?.check().with_receipts(&receipts)
+        .bounds("return", "r0").assert("return", "r2 == 9").depends_on("return", "r0", "r3").run()?;
+    let mut rows = report.into_results().into_iter().map(ir_workbench::claim::CheckResult::into_record);
+    let bounds = rows.next().ok_or("bounds")?;
+    assert_eq!(bounds["verdict"], "complete_bounds", "{bounds}");
+    assert_eq!(bounds["outer"]["unsigned"], json!([9,9]));
+    let assertion = rows.next().ok_or("assertion")?;
+    assert_eq!(assertion["replayed"], true, "{assertion}");
+    assert_eq!(assertion["witness"]["values"], json!(["0x5"]));
+    let dependence = rows.next().ok_or("dependence")?;
+    assert_eq!(dependence["verdict"], "independent", "{dependence}");
     Ok(())
 }
 
@@ -1463,9 +1419,6 @@ fn legacy_summaries_do_not_authorize_guest_checks_even_when_shadowed() -> Result
         "--project", dir.path(), "--reach", "bb0", "--format", "json"];
     let err = custom_ir(&check_args).expect_err("legacy check package");
     assert!(err.contains("legacy summary receipts"),"{err}");
-    let startup = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp","--real",dir.path(),"--project",dir.path()]).output()?;
-    assert!(!startup.status.success());
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("legacy summary receipts"));
     Ok(())
 }
 
@@ -2173,7 +2126,6 @@ fn check_reach_pc_keeps_caller_provenance_after_inlining() -> Result<(), Box<dyn
 
 #[test]
 fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write;
     let dir = TestDir::new();
     // movs r2,#5; bx r0: the computed exit needs discovery search, but the
     // verdict only needs to reach the original site's block terminator.
@@ -2186,34 +2138,17 @@ fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn
     let cli: Value = serde_json::from_slice(&cli.stdout)?;
     assert_eq!(cli["solver_work"]["calls"], 1, "{cli}");
     assert_eq!(cli["observations"][0]["verdict"], "unknown", "{cli}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp", "--real", dir.path()]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
-    {
-        let mut input = child.stdin.take().ok_or("MCP stdin")?;
-        for max_calls in [1, 128] {
-            writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":max_calls,"method":"tools/call",
-                "params":{"name":"check","arguments":{"kind":"reach","target":"arbitrary_root","query":"bb0","max_calls":max_calls}}}))?;
-        }
-    }
-    let run = child.wait_with_output()?;
-    assert!(run.status.success(), "{run:?}");
-    let records = rows(&run.stdout);
-    let check = |n: usize| -> Result<Value, Box<dyn std::error::Error>> {
-        let payload: Value = serde_json::from_str(records[n]["result"]["content"][0]["text"].as_str().ok_or("tool text")?)?;
-        Ok(serde_json::from_str(payload["output"].as_str().ok_or("tool output")?)?)
-    };
-    let limited = check(0)?;
-    assert_eq!(limited["solver_work"]["calls"], 1, "{limited}");
-    assert_eq!(limited["observations"][0]["verdict"], "unknown", "{limited}");
-    assert!(limited["observations"][0]["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{limited}");
-    let ample = check(1)?;
+    assert!(cli["observations"][0]["detail"].as_str().is_some_and(|s| s.contains("call limit")), "{cli}");
+    let ample: Value = serde_json::from_slice(&custom_ir(&[
+        "check", "--real", "--checkout", dir.path(), "--symbol", "arbitrary_root",
+        "--max-calls", "128", "--format", "json", "--reach", "bb0",
+    ])?)?;
     assert_eq!(ample["observations"][0]["verdict"], "reachable", "{ample}");
     Ok(())
 }
 
 #[test]
-fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{io::Write, process::Stdio};
+fn checked_cartridge_project_keeps_original_machine_views() -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::json;
 
     let dir = TestDir::new();
@@ -2229,32 +2164,12 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     let bound = report["observations"].as_array().expect("calls").iter().find(|r| r["projection"]=="abi_private" && !r["receipt"].is_null()).expect("private binding");
     assert_eq!(bound["receipt"]["trust"],"Closed","{report}");
     let base = ["--real", dir.path(), "--symbol", "odd_load", "--project", dir.path()];
-    let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["mcp","--real",dir.path(),"--project",dir.path()])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let tools = [
-        ("inspect", json!({"target":"odd_load","verbose":true})),
-        ("inspect", json!({"target":"odd_load","format":"ir"})),
-        ("slice", json!({"target":"odd_load","direction":"backward","seed":"return"})),
-    ];
-    {
-        let mut input = child.stdin.take().ok_or("MCP stdin")?;
-        for (i, (name, args)) in tools.iter().enumerate() {
-            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
-                "params":{"name":name,"arguments":args}}))?;
-        }
-    }
-    let result = child.wait_with_output()?;
-    assert!(result.status.success(), "{result:?}");
-    let records = rows(&result.stdout);
     for (i, flags) in [&["--root-only","--format","pseudo","--verbose"][..], &["--root-only","--format","ir-json"],
         &["--slice-to","return"]].into_iter().enumerate()
     {
-        let result = &records[i]["result"];
-        let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("tool text")?)?;
-        let output = payload["output"].as_str().ok_or("tool output")?;
-        assert_eq!(result["isError"], false, "{output}");
-        assert_eq!(output.as_bytes(), run(&[&base[..], flags].concat())?);
+        let bytes = run(&[&base[..], flags].concat())?;
+        let output = std::str::from_utf8(&bytes)?;
+        assert!(!output.is_empty(), "{flags:?}");
         if i == 1 {
             let report: Value = serde_json::from_str(output)?;
             assert_eq!(report["module"], "GBA cartridge ELF");

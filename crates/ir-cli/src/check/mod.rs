@@ -123,20 +123,15 @@ fn guest_site(abi: &arch_common::Abi<'_>, text: &str) -> Result<GuestSite, Strin
     )
 }
 
-pub(crate) enum CallerSource<'a> {
-    Archive(&'a Path),
-    Bound(&'a ir_index::Index),
-}
-
 struct Options<'a> {
-    caller_index: Option<CallerSource<'a>>,
+    caller_index: Option<&'a Path>,
     source: Source<'a>,
     queries: &'a [CheckQuery<'a>],
     limits: Limits,
     budget: Option<&'a SolverBudget>,
     replay_steps: Option<usize>,
     emit_ir: bool,
-    seed: Option<SeedOutput<'a>>,
+    seed: Option<&'a Path>,
     synthesize: bool,
     telemetry: Option<&'a Path>,
     require_reachable: bool,
@@ -146,7 +141,7 @@ struct Options<'a> {
     inline_depth: usize,
     summary_requested: bool,
 }
-/// Immutable resources already opened and validated by the CLI or MCP server.
+/// Immutable resources already opened and validated.
 pub(super) struct BoundImage<'a, 'elf> {
     pub image: &'a Image,
     pub cartridge: Option<&'a ExecutableRom<'elf, 'a>>,
@@ -167,7 +162,6 @@ mod solve;
 mod tests;
 
 pub use cli::{USAGE, run_to};
-pub(crate) use isa::write_text as write_isa_text;
 pub(crate) use lift::check_inline;
 pub(crate) use parse::{Operand2, assertion_atom, integer, register, register_name};
 use premise::caller_premise;
@@ -175,8 +169,7 @@ pub(crate) use receipts::{Session, binding_report, binding_rows};
 use render::write_subject;
 pub(crate) use render::{write_analysis_error, write_error, write_text_error};
 pub(crate) use request::{
-    BoundOptions, CheckConfig, CheckMode, CheckRequest, DEFAULT_REPLAY_STEPS, MAX_INLINE_DEPTH, ProofPolicy,
-    SeedOutput, ValidatedImageCheck, ValidatedInlineCheck, validate_limits,
+    BoundOptions, CheckConfig, CheckMode, CheckRequest, MAX_INLINE_DEPTH, ValidatedImageCheck, ValidatedInlineCheck,
 };
 pub(crate) use seed::{SEED_PROVENANCE, publish_seed, replay_seed};
 use seed::reach_seed;

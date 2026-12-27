@@ -162,7 +162,6 @@ fn caller_range_only_branch_cap_sets_conditional_truncated() {
     fs::remove_dir_all(dir).expect("remove workspace");
 }
 
-// --- Relocated unique non-MCP CLI/core assertions from retired tests/mcp/audit_learn.rs ---
 
 use std::fs::File;
 use ir_analysis::Pc;

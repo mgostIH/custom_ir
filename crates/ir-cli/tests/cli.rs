@@ -63,7 +63,7 @@ fn real_runs_without_a_checkout_name_the_flag_and_variable() {
 fn old_n64_rom_options_point_to_the_shared_image_flag() {
     for prefix in [
         &["inspect", "--n64"][..], &["eval", "--n64"], &["check", "--n64"], &["challenge", "--n64"],
-        &["why", "--n64"], &["n64"], &["mcp", "--n64"], &["overlay", "init", "--n64"],
+        &["why", "--n64"], &["n64"], &["overlay", "init", "--n64"],
         &["read-bytes", "--n64"], &["query", "unused.index", "--n64"],
     ] {
         let args = [prefix, &["--rom", "unused.z64"]].concat();
@@ -260,7 +260,7 @@ fn help_and_unknown_commands() {
     let body = text(&help.stdout);
     assert!(body.contains("matched cartridge ELF and ROM") && body.contains("--checkout DIR"), "{body}");
     assert!(!body.replace(gba_image::CHECKOUT_ENV, "").to_ascii_lowercase().contains("emerald"), "{body}");
-    for command in ["inspect", "check", "eval", "audit", "mcp", "learn", "read-bytes", "verify"] {
+    for command in ["inspect", "check", "eval", "audit", "learn", "read-bytes", "verify"] {
         let usage = custom_ir(&["help", command]);
         assert!(usage.status.success() && !text(&usage.stdout).contains(gba_image::CHECKOUT_ENV), "{command}");
     }
@@ -318,7 +318,7 @@ fn json_verdict_commands_envelope_non_utf8_arguments() {
 
 #[test]
 fn every_help_spelling_prints_the_same_command_specific_usage() {
-    let expected: [(&str, &[&str], &[&str]); 9] = [
+    let expected: [(&str, &[&str], &[&str]); 8] = [
         ("inspect", &["--fixture", "--index-all --index-out FILE", "--query-index FILE"], &[]),
         ("query", &["Usage: custom-ir query INDEX QUERY...", "--who-touches SELECTOR", "--callers TARGET",
             "--witness-limit N", "--find PATTERN", "--function TARGET", "--failures", "--indirect-tables [SELECTOR]",
@@ -332,7 +332,6 @@ fn every_help_spelling_prints_the_same_command_specific_usage() {
             "inspect callees for transitive effects"], &["--demo"]),
         ("n64", &["custom-ir n64", "--n64 PATH", "--project DIR", "custom-ir inspect --help"],
             &["--index-private-stack-values"]),
-        ("mcp", &["Usage: custom-ir mcp", "--writable-overlay"], &[]),
         ("overlay", &["Usage: custom-ir overlay init", "import-c", "import-dwarf"], &[]),
     ];
     for (command, wanted, unwanted) in expected {

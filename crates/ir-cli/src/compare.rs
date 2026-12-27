@@ -1,4 +1,4 @@
-//! The CLI owns paths. The MCP entry accepts only two bounded, verified IR texts.
+//! Compare two IR files or admitted machine functions on an explicit observation.
 use ir_image::ImageBytes;
 use ir_workbench::claim::{self,ComparisonBody};
 use std::{collections::{BTreeMap, BTreeSet}, io::Write, path::Path};
@@ -8,10 +8,9 @@ use ir_sat::{
     compare::{self, Contract, Divergence, Fault, Observe, Proof, Side, Table, Verdict},
     equiv::{PrivateStack, RamExit, RamLimits, RamOutcome},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{check::{self, BoundImage, BoundOptions, CheckKind, CheckQuery, CheckRequest, ElfRoot, ProofPolicy},
+use crate::{check::{self, BoundImage, BoundOptions, CheckKind, CheckQuery, CheckRequest, ElfRoot},
     format::TextFormat, image_bytes::{self, Image}, standalone};
 
 pub(super) const USAGE: &str = "\
@@ -92,77 +91,29 @@ Shared property (choose one instead of behavior options; see custom-ir help chec
       or failed check; 2: unknown or error. An abstract countermodel is not a replay.";
 
 const FORMAT: &str = "custom-ir-compare-v1";
-pub(super) const MAX_INLINE_BLOCKS: usize = 256;
-pub(super) const MAX_INLINE_INSTS: usize = 2048;
 
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct Options {
+#[derive(Default)]
+struct Options {
     canonical_inputs: bool,
-    #[serde(skip)]
     force_original: bool,
     assume_default_mxcsr: bool,
-    #[serde(deserialize_with = "present")]
     observe: Option<String>,
     registers: Vec<String>,
-    #[serde(skip)]
     check_callee_saved: bool,
     zero_extend: Vec<String>,
-    #[serde(deserialize_with = "present")]
     private_stack: Option<String>,
-    #[serde(deserialize_with = "present")]
     left_table: Option<String>,
-    #[serde(deserialize_with = "present")]
     right_table: Option<String>,
-    #[serde(deserialize_with = "present")]
     assert: Option<String>,
-    #[serde(deserialize_with = "present")]
     bounds: Option<String>,
-    #[serde(deserialize_with = "present")]
     reach: Option<String>,
-    #[serde(deserialize_with = "present")]
     max_blocks: Option<usize>,
-    #[serde(skip)]
     axioms: Option<String>,
-    #[serde(skip)]
     left_axioms: Option<String>,
-    #[serde(skip)]
     right_axioms: Option<String>,
-    #[serde(skip)]
     ram: Vec<String>,
-    #[serde(skip)]
     init_reg: Vec<String>,
-    pub(crate) format: TextFormat,
-}
-
-fn options_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Options, D::Error> {
-    let map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
-    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Inline {
-    left_ir: String,
-    right_ir: String,
-    #[serde(default, deserialize_with = "options_object")] options: Options,
-}
-
-impl Inline {
-    pub(super) fn write(self, out: &mut impl Write) -> Result<(), String> {
-        let parse = |field: &str, text: &str| {
-            let pair = standalone::inline(text).map_err(|e| format!("{field}: {e}"))?;
-            if pair.0.blocks.len() > MAX_INLINE_BLOCKS || pair.0.blocks.iter().map(|b| b.insts.len()).sum::<usize>() > MAX_INLINE_INSTS {
-                return Err(format!("{field}: inline comparison exceeds {MAX_INLINE_BLOCKS} blocks or {MAX_INLINE_INSTS} instructions"));
-            }
-            Ok(Source::Ir(pair))
-        };
-        run([parse("left_ir", &self.left_ir)?, parse("right_ir", &self.right_ir)?], self.options, out).map(|_| ())
-    }
+    format: TextFormat,
 }
 
 enum Target { Symbol(String), Entry(ir_index::overlay::PcSelector) }
@@ -174,196 +125,6 @@ impl Target {
             Self::Entry(pc) => ElfRoot::Entry(ir_index::GuestSite::resolve(image.abi(), *pc)?),
         }))
     }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BoundSideRequest {
-    #[serde(default)]
-    pub symbol: Option<String>,
-    #[serde(default)]
-    pub entry: Option<String>,
-    #[serde(default)]
-    pub mode: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct BoundOptionsRequest {
-    canonical_inputs: bool,
-    assume_default_mxcsr: bool,
-    #[serde(deserialize_with = "present")]
-    observe: Option<String>,
-    registers: Vec<String>,
-    check_callee_saved: bool,
-    zero_extend: Vec<String>,
-    #[serde(deserialize_with = "present")]
-    private_stack: Option<String>,
-    #[serde(deserialize_with = "present")]
-    left_table: Option<String>,
-    #[serde(deserialize_with = "present")]
-    right_table: Option<String>,
-    #[serde(deserialize_with = "present")]
-    assert: Option<String>,
-    #[serde(deserialize_with = "present")]
-    bounds: Option<String>,
-    #[serde(deserialize_with = "present")]
-    reach: Option<String>,
-    #[serde(deserialize_with = "present")]
-    max_blocks: Option<usize>,
-    #[serde(skip)]
-    ram: Vec<String>,
-    #[serde(skip)]
-    init_reg: Vec<String>,
-    pub(crate) format: TextFormat,
-}
-
-impl BoundOptionsRequest {
-    fn into_options(self) -> Options {
-        Options {
-            canonical_inputs: self.canonical_inputs,
-            force_original: false,
-            assume_default_mxcsr: self.assume_default_mxcsr,
-            observe: self.observe,
-            registers: self.registers,
-            check_callee_saved: self.check_callee_saved,
-            zero_extend: self.zero_extend,
-            private_stack: self.private_stack,
-            left_table: self.left_table,
-            right_table: self.right_table,
-            assert: self.assert,
-            bounds: self.bounds,
-            reach: self.reach,
-            max_blocks: self.max_blocks,
-            axioms: None,
-            left_axioms: None,
-            right_axioms: None,
-            ram: self.ram,
-            init_reg: self.init_reg,
-            format: self.format,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BoundCompareRequest {
-    pub left: BoundSideRequest,
-    pub right: BoundSideRequest,
-    #[serde(default, deserialize_with = "bound_options_object")]
-    pub options: BoundOptionsRequest,
-}
-
-fn bound_options_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BoundOptionsRequest, D::Error> {
-    let map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
-    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
-}
-
-impl BoundSideRequest {
-    fn into_source<'b, 'e>(self, bound: &'b BoundImage<'b, 'e>) -> Result<Source<'b, 'e>, String> {
-        let target = match (self.symbol, self.entry) {
-            (Some(s), None) => Target::Symbol(s),
-            (None, Some(e)) => Target::Entry(ir_index::overlay::PcSelector::parse(&e).ok_or("expected hexadecimal entry")?),
-            (None, None) => return Err("each side requires a symbol or entry".into()),
-            (Some(_), Some(_)) => return Err("choose symbol or entry, not both".into()),
-        };
-        let mode = self.mode.as_deref().map(|m| match m {
-            "arm" => Ok(arch_common::registers::gba::ARM),
-            "thumb" => Ok(arch_common::registers::gba::THUMB),
-            _ => Err(format!("expected arm or thumb, got {m:?}")),
-        }).transpose()?;
-        if mode.is_some() && bound.cartridge.is_none() {
-            return Err("mode applies only to paired GBA ELF/ROM images".into());
-        }
-        Ok(Source::Bound(bound, target, mode))
-    }
-}
-
-pub(crate) fn run_bound(bound: &BoundImage<'_, '_>, request: BoundCompareRequest, out: &mut impl Write) -> Result<u8, String> {
-    if request.options.check_callee_saved {
-        return Err("check_callee_saved requires revision_id (base-vs-patch comparison)".into());
-    }
-    let left = request.left.into_source(bound)?;
-    let right = request.right.into_source(bound)?;
-    let mut options = request.options.into_options();
-    options.format = TextFormat::Json;
-    run([left, right], options, out)
-}
-
-pub(crate) fn run_base_vs_patch(
-    base: &BoundImage<'_, '_>,
-    patched: &Image,
-    left_req: BoundSideRequest,
-    right_req: BoundSideRequest,
-    opts_req: BoundOptionsRequest,
-    out: &mut impl Write,
-) -> Result<u8, String> {
-    let patched_bound = BoundImage {
-        image: patched,
-        cartridge: None,
-        receipts: None,
-        project_data: None,
-    };
-    let left_target = match (left_req.symbol, left_req.entry) {
-        (Some(sym), None) => Target::Symbol(sym),
-        (None, Some(entry)) => {
-            Target::Entry(ir_index::overlay::PcSelector::parse(&entry).ok_or("invalid left entry")?)
-        }
-        _ => return Err("compare requires exactly one of symbol or entry on left".into()),
-    };
-    let right_target = match (right_req.symbol, right_req.entry) {
-        (Some(sym), None) => Target::Symbol(sym),
-        (None, Some(entry)) => {
-            Target::Entry(ir_index::overlay::PcSelector::parse(&entry).ok_or("invalid right entry")?)
-        }
-        _ => return Err("compare requires exactly one of symbol or entry on right".into()),
-    };
-    let parse_mode = |m: Option<String>| -> Result<Option<ir_core::ast::ContextId>, String> {
-        match m.as_deref() {
-            None => Ok(None),
-            Some("arm") => Ok(Some(arch_common::registers::gba::ARM)),
-            Some("thumb") => Ok(Some(arch_common::registers::gba::THUMB)),
-            Some(other) => Err(format!("expected arm or thumb, got {other:?}")),
-        }
-    };
-    let right_mode = parse_mode(right_req.mode)?;
-    let left_mode = parse_mode(left_req.mode)?;
-    let left_base_no_receipts = BoundImage {
-        image: base.image,
-        cartridge: base.cartridge,
-        receipts: None,
-        project_data: None,
-    };
-    let is_gba = matches!(base.image.bytes(), ImageBytes::Gba { .. })
-        || matches!(patched.bytes(), ImageBytes::Gba { .. });
-    if (left_mode.is_some() || right_mode.is_some()) && !is_gba {
-        return Err("mode applies only to paired GBA ELF/ROM images".into());
-    }
-    if base.image.target_identity() != patched.target_identity() {
-        let (p_isa, p_abi) = patched.target_identity();
-        let (b_isa, b_abi) = base.image.target_identity();
-        return Err(format!(
-            "patched image target ({p_isa}/{p_abi}) does not match base image ({b_isa}/{b_abi})"
-        ));
-    }
-    let mut options = opts_req.into_options();
-    options.format = TextFormat::Json;
-    if matches!(patched.bytes(), ImageBytes::Gba { .. }) {
-        let right_addr = match &right_target {
-            Target::Symbol(name) => resolve_patched_gba_symbol(patched, name, right_mode)?,
-            Target::Entry(pc) => resolve_patched_gba_entry(patched, *pc, right_mode)?,
-        };
-        let resolved_right = Target::Entry(ir_index::overlay::PcSelector {
-            pc: right_addr.pc,
-            context: Some(right_addr.context.0),
-        });
-        let left_src = Source::Bound(&left_base_no_receipts, left_target, left_mode);
-        let right_src = Source::Bound(&patched_bound, resolved_right, right_mode);
-        return run([left_src, right_src], options, out);
-    }
-    let left_src = Source::Bound(&left_base_no_receipts, left_target, left_mode);
-    let right_src = Source::Bound(&patched_bound, right_target, right_mode);
-    run([left_src, right_src], options, out)
 }
 
 #[derive(Default)]
@@ -391,7 +152,7 @@ impl Input {
             && self.patch_file.is_none()
     }
 
-    fn load(self) -> Result<Source<'static, 'static>, String> {
+    fn load(self) -> Result<Source, String> {
         match (self.ir, self.image.is_set(), self.gba_elf, self.gba_rom, self.target) {
             (Some(path), false, None, None, None) if self.receipts.is_none() && self.mode.is_none() => {
                 if self.patch_file.is_some() {
@@ -431,11 +192,10 @@ impl Input {
     }
 }
 
-enum Source<'b, 'e> {
+enum Source {
     Ir((Function, Names)),
     Machine(Box<Image>, Target, Option<String>, Option<Vec<u8>>),
     Gba(Box<Image>, Target, Option<ir_core::ast::ContextId>, Option<String>),
-    Bound(&'b BoundImage<'b, 'e>, Target, Option<ir_core::ast::ContextId>),
 }
 
 fn bound(image: &Image) -> BoundImage<'_, '_> {
@@ -474,14 +234,14 @@ impl QuerySide {
     }
 }
 
-impl<'b, 'e> Source<'b, 'e> {
+impl Source {
     fn query(self, which: &str, query: &CheckQuery<'_>) -> Result<QuerySide, String> {
         let mut bytes = Vec::new();
         let settings = BoundOptions { synthesize: true, require_reachable: true, ..settings() };
         let request = CheckRequest::new(std::slice::from_ref(query), settings, TextFormat::Json);
         let status = match self {
             Self::Ir(pair) => {
-                let request = request.validate_inline(ProofPolicy::Local)?;
+                let request = request.validate_inline()?;
                 check::check_inline(&mut bytes, pair, request)?
             }
             Self::Machine(img, target, receipts, raw) => {
@@ -492,7 +252,7 @@ impl<'b, 'e> Source<'b, 'e> {
                 };
                 let mut bound = bound(&img);
                 bound.receipts = session.as_ref();
-                let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                let request = request.validate_image(&bound)?;
                 match BoundImage::check(&mut bytes, target.root(&img)?, request, None) {
                     Ok(result) => result,
                     Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
@@ -506,7 +266,7 @@ impl<'b, 'e> Source<'b, 'e> {
                 if img.is_patched() {
                     let bound = bound(&img);
                     let root = resolve_patched_gba_root(&img, &target, mode)?;
-                    let request = request.validate_image(&bound, ProofPolicy::Local)?;
+                    let request = request.validate_image(&bound)?;
                     return match BoundImage::check(&mut bytes, root, request, None) {
                         Ok(status) => {
                             let summary = match status { check::ReportStatus::Verdict(_, s) => s, check::ReportStatus::QueryError(_) => None };
@@ -526,19 +286,7 @@ impl<'b, 'e> Source<'b, 'e> {
                 bound.cartridge = Some(&cart);
                 bound.receipts = session.as_ref();
                 let root = resolve_gba_root(&cart, &target, mode)?;
-                let request = request.validate_image(&bound, ProofPolicy::Local)?;
-                match BoundImage::check(&mut bytes, root, request, None) {
-                    Ok(result) => result,
-                    Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
-                    Err(check::AnalysisError::Message(reason)) => return Err(reason),
-                }
-            }
-            Self::Bound(bound, target, mode) => {
-                let root = match bound.cartridge {
-                    Some(cart) => resolve_gba_root(cart, &target, mode)?,
-                    None => target.root(bound.image)?,
-                };
-                let request = request.validate_image(bound, ProofPolicy::Local)?;
+                let request = request.validate_image(&bound)?;
                 match BoundImage::check(&mut bytes, root, request, None) {
                     Ok(result) => result,
                     Err(check::AnalysisError::Receipt(why)) => return Ok(QuerySide::ReceiptRefusal(receipt_refusal(which, &why))),
@@ -608,28 +356,6 @@ impl<'b, 'e> Source<'b, 'e> {
                         f(Subject { label: &subject.label, body:ComparisonBody::Originals(&calls),side, applications }, contract)
                     } else {
                         f(Subject { label: &subject.label, body:ComparisonBody::Machine(subject),side, applications: json!([]) }, contract)
-                    }
-                })
-            }
-            Self::Bound(bound, target, mode) => {
-                let root = match bound.cartridge {
-                    Some(cart) => resolve_gba_root(cart, &target, mode)?,
-                    None => target.root(bound.image)?,
-                };
-                let is_x86 = matches!(bound.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
-                let settings = if is_x86 { x86 } else { settings() };
-                bound.with_subject(root, settings, ir_core::observation::CommitPoint::Exit, |subject, _, _| {
-                    let readonly = subject.prepared.readonly();
-                    let side = Side { table: overlay(table, Some((bound.abi(), readonly)))?, image: readonly.into() };
-                    if let Some(session) = bound.receipts {
-                        let entry = subject.entry.ok_or("missing machine entry")?;
-                        let (calls, applications) = match session.ram(bound.image, entry, ir_sat::receipt::RamHost::Comparison(&contract, &side)) {
-                            Ok(value) => value,
-                            Err(reason) => return Ok(claim::Comparison::new(claim::CompareVerdict::Unknown, receipt_refusal(which, &reason))),
-                        };
-                        f(Subject { label: &subject.label, body: ComparisonBody::Originals(&calls), side, applications }, contract)
-                    } else {
-                        f(Subject { label: &subject.label, body: ComparisonBody::Machine(subject), side, applications: json!([]) }, contract)
                     }
                 })
             }
@@ -870,6 +596,9 @@ pub(super) fn cli(args: Vec<String>, out: &mut impl Write) -> Result<u8, String>
             }
             _ => return Err("--base-vs-patch requires --elf, --pe, or --gba-elf + --gba-rom".into()),
         };
+        if !is_gba && single_mode.is_some() {
+            return Err("mode applies only to paired GBA ELF/ROM images".into());
+        }
         let rev = crate::patch::load_and_bind(Path::new(&patch_path), &base_img)?;
         let patched_img = Image::from_admitted(base_img.path.clone(), rev.into_admitted());
         let left_t = match &target {
@@ -923,7 +652,7 @@ fn unknown(kind: &str, reason: &str) -> Value {
     json!({"verdict":"Unknown","blocker":{"kind":kind,"reason":reason}})
 }
 
-fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
+fn run(sources: [Source; 2], o: Options, out: &mut impl Write) -> Result<u8, String> {
     let mut queries = [(CheckKind::Assert, &o.assert), (CheckKind::Bounds, &o.bounds), (CheckKind::Reach, &o.reach)].into_iter()
         .filter_map(|(kind, query)| query.as_deref().map(|query| (kind, query)));
     let property = queries.next();
@@ -938,11 +667,10 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     let matched = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => a.params.iter().map(|p| p.width).eq(b.params.iter().map(|p| p.width)) && a.returns == b.returns,
         [Source::Machine(a, ..), Source::Machine(b, ..)] => bound(a).abi().name == bound(b).abi().name,
-        [Source::Gba(..), Source::Gba(..)] | [Source::Bound(..), Source::Bound(..)] => true,
+        [Source::Gba(..), Source::Gba(..)] => true,
         _ => false,
     };
-    let x86_machine = matches!(sources, [Source::Machine(..), Source::Machine(..)])
-        || sources.iter().all(|s| matches!(s, Source::Bound(b, ..) if matches!(b.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))));
+    let x86_machine = matches!(sources, [Source::Machine(..), Source::Machine(..)]);
     if (o.canonical_inputs || o.assume_default_mxcsr)
         && (property.is_some()
             || left_ax.is_some()
@@ -954,12 +682,10 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     }
     let has_receipts = sources.iter().any(|s| match s {
         Source::Machine(_, _, receipts, _) | Source::Gba(_, _, _, receipts) => receipts.is_some(),
-        Source::Bound(b, ..) => b.receipts.is_some(),
         Source::Ir(_) => false,
     });
     if has_receipts && o.canonical_inputs && !sources.iter().all(|s| match s {
         Source::Machine(image, ..) => matches!(image.bytes(), ImageBytes::Elf(_)) && bound(image).abi().name == "sysv",
-        Source::Bound(b, ..) => matches!(b.image.bytes(), ImageBytes::Elf(_)) && b.abi().name == "sysv",
         Source::Ir(_) | Source::Gba(..) => false,
     }) {
         return Err("only SysV ELF receipt packages support --canonical-inputs".into());
@@ -1016,7 +742,7 @@ fn run(sources: [Source<'_, '_>; 2], o: Options, out: &mut impl Write) -> Result
     Ok(code)
 }
 
-fn property_report(sources: [Source<'_, '_>; 2], kind: CheckKind, expression: &str) -> claim::Comparison {
+fn property_report(sources: [Source; 2], kind: CheckKind, expression: &str) -> claim::Comparison {
     let widths = match &sources {
         [Source::Ir((a, _)), Source::Ir((b, _))] => match compare::register_widths([a, b]) {
             Ok(bank) => Some(bank),
@@ -1058,7 +784,7 @@ fn property_report(sources: [Source<'_, '_>; 2], kind: CheckKind, expression: &s
 }
 
 fn compare_with_axioms_cli(
-    sources: [Source<'_, '_>; 2],
+    sources: [Source; 2],
     o: &Options,
     left_ax: Option<&str>,
     right_ax: Option<&str>,
@@ -1285,7 +1011,7 @@ fn compare_with_axioms_cli(
     }
 }
 
-fn behavioral(sources: [Source<'_, '_>; 2], o: &Options, x86: BoundOptions) -> Result<claim::Comparison, String> {
+fn behavioral(sources: [Source; 2], o: &Options, x86: BoundOptions) -> Result<claim::Comparison, String> {
     if !o.ram.is_empty() || !o.init_reg.is_empty() {
         return Err("--ram and --init-reg require a fixed-input comparison of two unpatched x86-64 ELF64 files".into());
     }
@@ -1293,7 +1019,6 @@ fn behavioral(sources: [Source<'_, '_>; 2], o: &Options, x86: BoundOptions) -> R
         Source::Ir(_) => None,
         Source::Machine(img, ..) => Some(bound(img).abi()),
         Source::Gba(..) => Some(&arch_common::abi::AAPCS),
-        Source::Bound(bound, ..) => Some(bound.abi()),
     };
     let arch = abi.map(|a| if a.name == "aapcs" { &arch_gba::Gba as &dyn arch_common::Lifter } else { &arch_x86::X86 as &dyn arch_common::Lifter });
     let reg = |name| check::register(name, arch);

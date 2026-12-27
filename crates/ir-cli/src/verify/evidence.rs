@@ -1,16 +1,15 @@
 //! Build the JSON verdict from the same decoded inputs and typed certificate as the text report.
 use super::cli::{Guest, Input, Options};
 use super::load::ElfEntry;
-use ir_sat::receipt::{Admission, CallPlan, Evidence, Plan, PremiseId, Refusal, wire};
+use ir_sat::receipt::{Admission, CallPlan, Evidence, ExactMethod, Plan, PremiseId, Refusal, wire};
 use ir_sat::spec::{
-    BinaryExit, Bus, Byte, Certificate, Contract, CutValue, MemoryWord, Output, Predicate, RegionKind, Source, WordInit,
+    BinaryExit, Bus, Byte, Contract, ProofScope, CutValue, MemoryWord, Output, Predicate, RegionKind, Source, WordInit,
 };
 use serde_json::{Value, json};
 
 #[derive(Default)]
 pub(super) enum VerificationResult {
-    Total(CertificateKind, Box<[PremiseId]>),
-    Partial(CertificateKind, Box<[PremiseId]>),
+    Exact(ProofScope),
     Differential,
     Replay,
     Counterexample,
@@ -18,33 +17,12 @@ pub(super) enum VerificationResult {
     Inconclusive,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum CertificateKind {
-    SmtUnsat,
-    Drat,
-    Exhaustive,
-    Inductive,
-}
-
-impl From<&Certificate> for CertificateKind {
-    fn from(cert: &Certificate) -> Self {
-        match cert {
-            Certificate::SmtUnsat => Self::SmtUnsat,
-            Certificate::Drat(_) => Self::Drat,
-            Certificate::Exhaustive { .. } => Self::Exhaustive,
-            Certificate::Inductive(_) => Self::Inductive,
-        }
-    }
-}
-
-impl CertificateKind {
-    fn key(self) -> &'static str {
-        match self {
-            Self::SmtUnsat => "exact_smt_unsat",
-            Self::Drat => "exact_drat",
-            Self::Exhaustive => "exact_exhaustive",
-            Self::Inductive => "exact_inductive",
-        }
+fn evidence_key(method: ExactMethod) -> &'static str {
+    match method {
+        ExactMethod::ExactSmtUnsat => "exact_smt_unsat",
+        ExactMethod::ExactSatDrat => "exact_drat",
+        ExactMethod::ExactExhaustive => "exact_exhaustive",
+        ExactMethod::ExactInductive => "exact_inductive",
     }
 }
 
@@ -55,8 +33,9 @@ fn conditional_total_and_partial_verdicts_identify_their_premises() {
     let id = PremiseId::declaration(&Axiom::Pure(PureSymbol {
         id: SymbolId::new(1,2), arguments: Box::new([Width::B8]), results: Box::new([Width::B1]),
     }));
-    for result in [VerificationResult::Total(CertificateKind::Drat, Box::new([id])),
-        VerificationResult::Partial(CertificateKind::SmtUnsat, Box::new([id]))] {
+    use ir_sat::receipt::Termination;
+    for (termination, method) in [(Termination::Total, ExactMethod::ExactSatDrat), (Termination::Partial, ExactMethod::ExactSmtUnsat)] {
+        let result = VerificationResult::Exact(ProofScope { method, termination, premises: [id].into(), entry: ir_sat::spec::EntryScope::Contract });
         let mut record = json!({});
         result.write_json(&mut record);
         assert_eq!(record["premises"], "Conditional");
@@ -75,17 +54,16 @@ struct Rendering {
 impl VerificationResult {
     fn rendering(&self) -> Rendering {
         match self {
-            Self::Total(k, premises) => Rendering {
-                heading: if premises.is_empty() { "PROVED EQUIVALENT" } else { "PROVED EQUIVALENT (Conditional)" },
-                verdict: "proved_equivalent",
-                termination: "proved",
-                evidence_kind: k.key(),
-            },
-            Self::Partial(k, premises) => Rendering {
-                heading: if premises.is_empty() { "PROVED PARTIAL" } else { "PROVED PARTIAL (Conditional)" },
-                verdict: "proved_partial",
-                termination: "not_proved",
-                evidence_kind: k.key(),
+            Self::Exact(scope) => Rendering {
+                heading: match (scope.is_total(), scope.is_conditional()) {
+                    (true, false) => "PROVED EQUIVALENT",
+                    (true, true) => "PROVED EQUIVALENT (Conditional)",
+                    (false, false) => "PROVED PARTIAL",
+                    (false, true) => "PROVED PARTIAL (Conditional)",
+                },
+                verdict: if scope.is_total() { "proved_equivalent" } else { "proved_partial" },
+                termination: if scope.is_total() { "Total" } else { "Partial" },
+                evidence_kind: evidence_key(scope.method),
             },
             Self::Differential => Rendering {
                 heading: "DIFFERENTIAL PASSED",
@@ -124,22 +102,13 @@ impl VerificationResult {
         record["termination"] = rendering.termination.into();
         record["evidence_kind"] = rendering.evidence_kind.into();
         match self {
-            Self::Total(k, premises) | Self::Partial(k, premises) => {
-                record["termination"] = if matches!(self, Self::Total(..)) {
-                    "Total"
-                } else {
-                    "Partial"
+            Self::Exact(scope) => {
+                record["exact_method"] = format!("{:?}", scope.method).into();
+                record["premises"] = if scope.is_conditional() { "Conditional" } else { "Closed" }.into();
+                record["premise_ids"] = scope.premises.iter().map(|p| Value::from(hex(p.key().bytes()))).collect();
+                if scope.entry == ir_sat::spec::EntryScope::FixedStackAndLink {
+                    record["entry_scope"] = "FixedStackAndLink".into();
                 }
-                .into();
-                record["exact_method"] = match k {
-                    CertificateKind::SmtUnsat => "ExactSmtUnsat",
-                    CertificateKind::Drat => "ExactSatDrat",
-                    CertificateKind::Exhaustive => "ExactExhaustive",
-                    CertificateKind::Inductive => "ExactInductive",
-                }
-                .into();
-                record["premises"] = if premises.is_empty() { "Closed" } else { "Conditional" }.into();
-                record["premise_ids"] = premises.iter().map(|p| Value::from(hex(p.key().bytes()))).collect();
             }
             Self::Counterexample | Self::Replay => record["witness_provenance"] = "ReplayedOriginalBodies".into(),
             Self::Differential => record["proof_kind"] = "EmpiricalSample".into(),

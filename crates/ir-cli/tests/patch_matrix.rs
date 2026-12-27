@@ -2,16 +2,15 @@
 //! GBA, N64 + env-gated real-binary checks for PE, matched Emerald, and SM64 N64).
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use arch_common::image_sha1;
 use ir_image::{AdmissionPolicy, ImageSource, PatchEdit, PatchSet, PlacementRequest, admit, hex_digest};
 use ir_workbench::workspace::patches::{PatchSetFile, write_patch_file};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[allow(dead_code)]
 #[path = "support/eval_elf.rs"]
@@ -225,60 +224,13 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
         n64_cmp_err.contains("unknown option --n64"),
         "expected exact CLI rejection for --n64, got: {n64_cmp_err:?}"
     );
-    // Test O32 check_callee_saved refusal directly via revisioned MCP compare.
-    {
-        struct KillOnDrop(std::process::Child);
-        impl Drop for KillOnDrop {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = KillOnDrop(
-            Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-                .args(["mcp", "--n64", pstr(&n64_p)])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn n64 mcp"),
-        );
-        let mut stdin = child.0.stdin.take().expect("stdin");
-        let mut stdout = BufReader::new(child.0.stdout.take().expect("stdout"));
-        let mut call = |id: u64, name: &str, args: Value, expect_err: bool| -> Value {
-            let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
-            writeln!(stdin, "{msg}").expect("write");
-            stdin.flush().expect("flush");
-            let mut line = String::new();
-            assert_ne!(stdout.read_line(&mut line).expect("read"), 0, "EOF from n64 mcp");
-            let resp: Value = serde_json::from_str(&line).expect("json-rpc");
-            assert_eq!(resp["result"]["isError"].as_bool(), Some(expect_err), "{name}: {resp}");
-            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("payload")
-        };
-        let created = call(1, "patch", json!({
-            "action": "create",
-            "edits": [{
-                "addr": "0xffffffff80000400",
-                "original_hex": "24020001",
-                "replacement_hex": "24020002"
-            }]
-        }), false);
-        let rev_id = serde_json::from_str::<Value>(created["output"].as_str().expect("out"))
-            .expect("rev json")["revision_id"].as_str().expect("rev id").to_owned();
-        let o32_err = call(2, "compare", json!({
-            "left": {"entry": "0xffffffff80000400"},
-            "right": {"entry": "0xffffffff80000400"},
-            "revision_id": rev_id,
-            "options": {"check_callee_saved": true}
-        }), true);
-        let o32_msg = o32_err["output"].as_str().expect("err text");
-        assert!(
-            o32_msg.contains("--check-callee-saved is not supported for ABI \"o32\""),
-            "expected exact O32 callee-saved refusal, got: {o32_err}"
-        );
-        drop(stdin);
-        let _ = child.0.wait();
-    }
+    // The typed comparison reaches the ABI gate even though the CLI has no N64 compare flag.
+    let base = ir_sdk::Program::<ir_sdk::N64>::from_n64_bytes(fs::read(&n64_p).expect("ROM")).expect("N64");
+    let patched = base.apply_patch(n64_ps).expect("N64 patch");
+    let entry = 0xffff_ffff_8000_0400;
+    let result = base.fr0_function(entry).expect("base").compare(patched.fr0_function(entry).expect("revision"))
+        .observe_callee_saved_gprs().run();
+    assert!(result.is_err_and(|e| e.to_string().contains("--check-callee-saved is not supported for ABI \"o32\"")));
     assert_eq!(file_sha1(&n64_p), n64_orig_sha);
 }
 

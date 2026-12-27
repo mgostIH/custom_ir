@@ -464,11 +464,6 @@ entry:
         let result = CliOutput::run_to_verdict(&mut bytes, |out| refute()?.write(out, Format::IrJson))?.into_result();
         assert!(result.expect_err("refutation must fail the command").contains("--cse: Refuted"));
         let payload: Value = serde_json::from_slice(&bytes).expect("refutation JSON");
-        let mut mcp = Vec::new();
-        let mut is_error = false;
-        crate::mcp::write_optimization(refute()?, &mut mcp, Format::IrJson, &mut is_error)?;
-        assert!(is_error);
-        assert_eq!(mcp, bytes);
         assert!(payload.get("functions").is_none(), "must not present the refuted body as optimized");
         let validation = &payload["opt_report"]["passes"][0]["validation"];
         assert_eq!(validation["status"], "Refuted");

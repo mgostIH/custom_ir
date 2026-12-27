@@ -16,7 +16,7 @@ Inputs (choose one):
   --elf FILE | --pe FILE          Linux x86-64 ELF64 or Windows PE32+ EXE/DLL.
   --real [DIR]                    Matched GBA cartridge ELF and ROM. Omit DIR for
                                   the configured checkout or use --real --checkout DIR.
-  --n64 PATH --entry 0xPC         N64 O32 ROM and boot code address.
+  --n64 PATH (--entry 0xPC | --symbol NAME)   N64 O32 ROM and boot code address or project name.
   For ELF, PE or GBA add --symbol NAME or --entry ADDR (decimal or 0xPC[/ctxN]).
   Use an absolute loaded address. GBA accepts a Thumb bit or ELF mapping.
   --base HEX                      Place a position-independent ELF or rebase a PE.
@@ -120,7 +120,7 @@ struct CliArgs<'a> {
     use_caller_ranges: bool,
     format: TextFormat,
     emit_ir: bool,
-    seed: Option<SeedOutput<'a>>,
+    seed: Option<&'a Path>,
     telemetry: Option<&'a Path>,
     settings: BoundOptions,
     queries: Vec<(CheckKind, &'a str)>,
@@ -129,7 +129,7 @@ struct CliArgs<'a> {
 enum Input<'a> {
     Ir(&'a Path),
     Cartridge { checkout: Option<PathBuf>, root: ElfRoot<'a>, project: Option<Package<'a>> },
-    N64 { path: &'a Path, entry: GuestSite, project: Option<Package<'a>> },
+    N64 { path: &'a Path, root: ElfRoot<'a>, project: Option<Package<'a>> },
     Executable { path: &'a Path, kind: Kind, root: ElfRoot<'a>, base: Option<u64>, project: Option<Package<'a>> },
 }
 
@@ -167,7 +167,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
         cli.queries.into_iter().map(|(kind, query)| kind.parse(None, query)).collect::<Result<Vec<_>, _>>().map_err(AnalysisError::from).and_then(
             |queries| {
                 let request = CheckRequest { queries: &queries, config };
-                input.check(out, request, cli.caller_index.map(CallerSource::Archive), cli.patch_file)
+                input.check(out, request, cli.caller_index, cli.patch_file)
             },
         );
     match status {
@@ -210,7 +210,7 @@ impl<'a> CliArgs<'a> {
         };
         let image = input.image_contract();
         let mode = image.map_or(CheckMode::Inline, |(_, modified)| CheckMode::Image { modified });
-        config.validate(mode, ProofPolicy::Local, self.queries.iter().map(|&(kind, _)| kind))?;
+        config.validate(mode, self.queries.iter().map(|&(kind, _)| kind))?;
         if let Some((kind, modified)) = image {
             kind.validate_contract(settings, modified)?;
         }
@@ -229,16 +229,20 @@ impl<'a> CliArgs<'a> {
         if let Some(path) = self.n64 {
             if self.ir.is_some()
                 || self.real
-                || self.symbol.is_some()
                 || checkout.is_some()
                 || self.executable.is_some()
             {
                 return Err("--n64 cannot combine GBA, ELF, PE or IR options".into());
             }
-            let code = crate::n64::address(self.entry.ok_or("--n64 needs --entry")?)?;
-            let at = code.address();
-            let entry = GuestSite::resolve(&O32, PcSelector { pc: at.pc, context: Some(at.context.0) })?;
-            return Ok(Input::N64 { path, entry, project });
+            let root = match (self.symbol, self.entry) {
+                (Some(name), None) if project.is_some() => ElfRoot::Symbol(name),
+                (None, Some(entry)) => {
+                    let at = crate::n64::address(entry)?.address();
+                    ElfRoot::Entry(GuestSite::resolve(&O32, PcSelector { pc: at.pc, context: Some(at.context.0) })?)
+                }
+                _ => return Err("--n64 needs --entry or --symbol with --project".into()),
+            };
+            return Ok(Input::N64 { path, root, project });
         }
         if let Some((kind, path)) = self.executable {
             if self.ir.is_some()
@@ -299,7 +303,7 @@ impl Input<'_> {
         self,
         out: &mut impl Write,
         request: CheckRequest<'_>,
-        index: Option<CallerSource<'_>>,
+        index: Option<&Path>,
         patch_file: Option<&Path>,
     ) -> Result<ReportStatus, AnalysisError> {
         let (image, root, project, source) = match self {
@@ -307,7 +311,7 @@ impl Input<'_> {
                 if patch_file.is_some() {
                     return Err("--patch does not apply to standalone --ir input".into());
                 }
-                let request = request.validate_inline(ProofPolicy::Local)?;
+                let request = request.validate_inline()?;
                 return check_inline(out, crate::standalone::load(path)?, request).map_err(Into::into);
             }
             Self::Cartridge { checkout: dir, root, project } => {
@@ -317,10 +321,10 @@ impl Input<'_> {
                 };
                 (Image::cartridge(path, rom, elf)?, root, project, None)
             }
-            Self::N64 { path, entry, project } => {
+            Self::N64 { path, root, project } => {
                 let rom = ir_core::io::read_file(path, ir_image::n64::MAX_ROM_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
                 let image = Image::admit(path, ir_image::ImageSource::N64(rom), None)?;
-                (image, ElfRoot::Entry(entry), project, None)
+                (image, root, project, None)
             }
             Self::Executable { path, kind, root, base, project } => {
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -334,16 +338,16 @@ impl Input<'_> {
         };
         if let Some(patch_path) = patch_file {
             let (patched, meta) = crate::patch::apply_to_image(image, patch_path)?;
-            if let Some(CallerSource::Archive(_)) = index {
+            if index.is_some() {
                 return Err(meta.unavailable_note("base").into());
             }
             return crate::guest::with_input(&patched, None, None, request.config.settings.mxcsr, |bound| {
-                let request = request.validate_image(bound, ProofPolicy::Local)?;
+                let request = request.validate_image(bound)?;
                 BoundImage::check(out, BoundRoot::Explicit(root), request, None)
             });
         }
         crate::guest::with_input(&image, source, project, request.config.settings.mxcsr, |bound| {
-            let request = request.validate_image(bound, ProofPolicy::Local)?;
+            let request = request.validate_image(bound)?;
             BoundImage::check(out, BoundRoot::Explicit(root), request, index)
         })
     }
@@ -404,7 +408,7 @@ fn parse<T: AsRef<str>>(args: &[T]) -> Result<CliArgs<'_>, String> {
             "--ram" => cli.settings.ordinary_ram = true,
             "--inline-depth" => cli.settings.inline_depth = host_size(number(value()?, flag)?, flag)?,
             "--emit-ir" => cli.emit_ir = true,
-            "--emit-seed" => set_once(&mut cli.seed, SeedOutput::File(Path::new(value()?)), flag)?,
+            "--emit-seed" => set_once(&mut cli.seed, Path::new(value()?), flag)?,
             "--require-reachable" => cli.settings.require_reachable = true,
             "--synthesize" => cli.settings.synthesize = true,
             "--tactic-telemetry" => set_once(&mut cli.telemetry, Path::new(value()?), flag)?,

@@ -125,7 +125,7 @@ fn elf_sym(elf_bytes: &[u8], name: &str) -> u64 {
 }
 
 #[test]
-fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
+fn emerald_headless_oracles_and_wram_mutation_isolation() {
     let Some((dir, rom, adapter)) = locate_emerald_and_adapter() else {
         return;
     };

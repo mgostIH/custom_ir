@@ -1,22 +1,21 @@
 //! `custom-ir verify`: prove or test an explicit interface between a lifted guest
 //! and a mnemonic IR specification.
 use ir_sat::{
-    receipt::{self, Refusal, wire},
+    receipt::{self, Refusal, Termination, wire},
     spec::{
-        Counterexample, HoudiniOptions, Obligation, ObligationTrace, Verdict, differential_with_register_cases,
+        Counterexample, HoudiniOptions, Obligation, ObligationTrace, ProofScope, Verdict, differential_with_register_cases,
         synthesize,
     },
 };
-use std::{error::Error, io::Write, path::Path, sync::Arc};
+use std::{error::Error, io::Write, path::Path};
 
 mod cli;
 mod contract;
 mod demo;
-mod export;
-pub use export::{gba_program, x86_program};
+use ir_workbench::claim::publication as export;
+pub use ir_workbench::claim::receipts::{gba_program, x86_program};
 pub(crate) mod evidence;
 mod load;
-mod parametric;
 mod proofs;
 mod scaffold;
 
@@ -74,7 +73,7 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
             record["error"] = serde_json::json!(error.to_string());
             record["refusal"] = evidence::refusal(error.downcast_ref::<Refusal>(), &error.to_string());
         }
-        if !matches!(&decision, evidence::VerificationResult::Total(..) | evidence::VerificationResult::Partial(..))
+        if !matches!(&decision, evidence::VerificationResult::Exact(_))
             && let Some(tel) = record.get_mut("telemetry").and_then(serde_json::Value::as_object_mut)
         {
             tel.insert("eliminated_sites".into(), serde_json::json!([]));
@@ -86,12 +85,8 @@ pub fn run_to<T: AsRef<str>>(args: &[T], out: &mut impl Write) -> Result<Outcome
     let status = result?;
     let satisfies = match required {
         None => true,
-        Some(cli::RequireTotal::Closed) => {
-            matches!(&decision, evidence::VerificationResult::Total(_, premises) if premises.is_empty())
-        }
-        Some(cli::RequireTotal::Conditional) => {
-            matches!(&decision, evidence::VerificationResult::Total(..))
-        }
+        Some(cli::RequireTotal::Closed) => matches!(&decision, evidence::VerificationResult::Exact(scope) if scope.is_closed_total()),
+        Some(cli::RequireTotal::Conditional) => matches!(&decision, evidence::VerificationResult::Exact(scope) if scope.is_total()),
     };
     Ok(if status == Outcome::Success && !satisfies {
         Outcome::NotProved
@@ -184,13 +179,13 @@ fn execute(
                     let at = load::elf_entry(&cartridge, entry, mode)?;
                     let machine = needs_live_gba(&contract);
                     let prepared = package.or_else(|| machine.then_some(None))
-                        .map(|dir| export::prepare(&cartridge, at, dir, options.lift_budget))
+                        .map(|dir| export::prepare(at, dir, |entry| gba_program(&cartridge, entry, options.lift_budget)))
                         .transpose()?;
                     if aligned && (machine || prepared.is_some()) {
                         return Err("machine returns and entry_sp require the lossless GBA lift; omit --assume-aligned-loads".into());
                     }
                     let binary = match &prepared {
-                        Some(p) => p.program.original().function().clone(),
+                        Some(p) => p.program().original().function().clone(),
                         None => load::elf_guest(&load::executable_map(&cartridge)?, at, aligned, options.lift_budget)?,
                     };
                     (contract, binary, prepared, None, false)
@@ -200,7 +195,7 @@ fn execute(
                     let program = load::raw_program(guest, options.lift_budget)?;
                     let binary = program.original().function().clone();
                     writeln!(out, "View: {layer}{view}")?;
-                    (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None, false)
+                    (contract, binary, Some(export::Prepared::original(program)), None, false)
                 }
                 Guest::StackElf { elf, entry } => {
                     let raw = load::read_elf(elf)?;
@@ -218,8 +213,8 @@ fn execute(
                         },
                     };
                     writeln!(out, "View: {layer}x86-64 SysV ELF64")?;
-                    let prepared = export::prepare_x86(&image, &raw, at, options.callee_summary, options.mxcsr, options.lift_budget)?;
-                    let binary = prepared.program.original().function().clone();
+                    let prepared = export::prepare(at, options.callee_summary, |entry| x86_program(&image, &raw, entry, options.mxcsr, options.lift_budget))?;
+                    let binary = prepared.program().original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
                     let ctx = options.axioms.map(|_| (raw, image));
@@ -238,8 +233,8 @@ fn execute(
                         },
                     };
                     writeln!(out, "View: {layer}Win64 PE32+")?;
-                    let prepared = export::prepare_pe(&image, &raw, at, options.callee_summary, options.mxcsr, options.lift_budget)?;
-                    let binary = prepared.program.original().function().clone();
+                    let prepared = export::prepare(at, options.callee_summary, |entry| ir_workbench::claim::receipts::pe_program(&image, &raw, entry, options.mxcsr, options.lift_budget))?;
+                    let binary = prepared.program().original().function().clone();
                     let mut contract = contract;
                     contract.symbolic_undefined_flags = true;
                     (contract, binary, Some(prepared), None, false)
@@ -254,8 +249,14 @@ fn execute(
                         pc: entry,
                     };
                     writeln!(out, "View: {layer}N64 O32")?;
-                    let prepared = export::prepare_n64(&image, at, options.callee_summary, options.lift_budget)?;
-                    let binary = prepared.program.original().function().clone();
+                    let range = image.kernel_range();
+                    let prepared = export::prepare(at, options.callee_summary, |entry| {
+                        ir_workbench::claim::receipts::n64_program(&image, entry, |site| {
+                            (site.context == arch_common::registers::mips::MIPS && site.pc.is_multiple_of(4)
+                                && range.contains(&site.pc)).then_some(range.end)
+                        }, options.lift_budget)
+                    })?;
+                    let binary = prepared.program().original().function().clone();
                     (contract, binary, Some(prepared), None, false)
                 }
                 guest @ (Guest::Ir(_) | Guest::Raw { .. } | Guest::Fixture) => {
@@ -272,7 +273,7 @@ fn execute(
                         if aligned { return Err("machine returns and entry_sp require the lossless GBA lift; omit --assume-aligned-loads".into()); }
                         let program = load::raw_program(guest, options.lift_budget)?;
                         let binary = program.original().function().clone();
-                        (contract, binary, Some(export::Prepared { program, dependencies: vec![], admitted: None }), None, false)
+                        (contract, binary, Some(export::Prepared::original(program)), None, false)
                     } else {
                         (contract, load::guest(guest, aligned, options.lift_budget)?, None, None, false)
                     }
@@ -388,48 +389,16 @@ fn execute(
         )?;
     }
     if let Some(prepared) = &summary {
-        receipt::bind_machine(&prepared.program, &mut contract, options.max_bytes)?;
-        contract.regions.sort_by_key(|r| r.span);
-        if let Some(plan) = &prepared.admitted {
-            let calls = plan.calls(&prepared.program, &contract)?;
-            if calls.decisions().next().is_none() {
-                return Err(Refusal::UnresolvedTarget.into());
-            }
-            evidence::applications(&calls, out, record)?;
+        prepared.bind(&mut contract, options.max_bytes)?;
+        if let (Some(plan), Some(calls)) = (prepared.dependencies(), &contract.calls) {
+            evidence::applications(calls, out, record)?;
             evidence::checked(plan, out, record)?;
-            contract.calls = Some(Arc::new(calls));
         }
         if options.export_summary.is_some()
             && contract.calls.is_none()
-            && prepared.program.machine() == receipt::MachineKind::GbaAapcs
+            && prepared.program().machine() == receipt::MachineKind::GbaAapcs
         {
-            let entry = prepared.program.entry();
-            let size = match prepared.program.origin() {
-                receipt::Origin::Machine(m) => m
-                    .extents
-                    .iter()
-                    .map(|e| e.start.pc + e.bytes.get())
-                    .max()
-                    .unwrap_or(entry.pc)
-                    .saturating_sub(entry.pc),
-                receipt::Origin::SuppliedIr { .. } => 0,
-            };
-            let sp = prepared
-                .program
-                .machine_body()
-                .map_or(arch_common::registers::gba::SP, |body| body.sp);
-            let below = contract
-                .registers
-                .get(&sp)
-                .and_then(|v| match v {
-                    ir_sat::spec::WordInit::Fixed(x) => contract
-                        .regions
-                        .iter()
-                        .find(|r| r.absolute_base().ok().and_then(|b| b.checked_add(r.bytes.len() as u64)) == Some(x.low_u64())),
-                    ir_sat::spec::WordInit::Full(_) | ir_sat::spec::WordInit::Range { .. } => None,
-                })
-                .map_or(0, |r| r.bytes.len() as u64);
-            let frame = parametric::check(&binary, &contract, entry, size, below, exact_limits);
+            let frame = ir_sat::spec::parametric::check_frame(prepared.program(), &contract, exact_limits);
             if let Some(record) = record {
                 record["frame_obligation"] = serde_json::json!(frame);
             }
@@ -451,8 +420,8 @@ fn execute(
         };
         let (plan, descriptors) = match &axiom_lift_ctx {
             Some((raw, image)) => {
-                let lift = |at| export::x86_program(image, raw, at, options.mxcsr, options.lift_budget);
-                crate::proof::load_site_axioms(axioms_path, &prepared.program, image, lift)?
+                let lift = |at| x86_program(image, raw, at, options.mxcsr, options.lift_budget);
+                crate::proof::load_site_axioms(axioms_path, prepared.program(), image, lift)?
             }
             None => {
                 return Err("--axioms requires an x86-64 ELF function; use --elf FILE with --symbol NAME or --entry ADDR".into());
@@ -467,15 +436,16 @@ fn execute(
             .map_err(|e| format!("INCONCLUSIVE: {e}"))?;
         match outcome {
             ir_sat::spec::axioms::AxiomVerdict::ProvedConditional { certificate, premises } => {
-                let premises: Box<[_]> = premises.into_iter().collect();
-                for id in &premises {
+                let mut scope = ProofScope::proved(&contract, &certificate, Termination::Total);
+                scope.premises.extend(premises);
+                for id in &scope.premises {
                     writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?;
                 }
                 if let Some(record) = record {
                     record["trust"] = "Conditional".into();
                     record["premises"] = "Conditional".into();
                 }
-                *decision = evidence::VerificationResult::Total((&certificate).into(), premises);
+                *decision = evidence::VerificationResult::Exact(scope);
                 writeln!(
                     out,
                     "PROVED (Conditional): the contract holds under the declared axioms\nCertificate: {}",
@@ -601,7 +571,7 @@ fn execute(
                 record["obligation_trace"] = serde_json::json!(trace.iter().map(|t| serde_json::json!({
                     "obligation":format!("{:?}",t.obligation),"from":t.from,"case":t.case,"outcome":t.outcome,"micros":t.micros,"counted":t.counted,
                     "ticks":t.ticks,"gates":t.gates,"div_refinements":t.div_refinements,"mul_refinements":t.mul_refinements})).collect::<Vec<_>>());
-                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program.entry()), Some(&binary), &result);
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program().entry()), Some(&binary), &result);
             }
             print_trace(&trace, out)?;
             print_telemetry("Verify", &telemetry, limits.force_original, out)?;
@@ -623,7 +593,7 @@ fn execute(
                     }
                 });
             if let Some(record) = record {
-                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program.entry()), Some(&binary), &result);
+                record["telemetry"] = telemetry_json(&telemetry, limits.force_original, summary.as_ref().map(|p| p.program().entry()), Some(&binary), &result);
             }
             print_telemetry("Verify", &telemetry, limits.force_original, out)?;
             (result, proof_dir, None)
@@ -692,16 +662,13 @@ fn execute(
             };
             if proof_dir.is_some() || options.export_summary.is_some() {
                 let force_original = exact_limits.force_original;
-                let requests = proofs::package(summary, &binary, &spec, &contract, &certificate)?;
+                let requests = export::package(summary, &binary, &spec, &contract, &certificate)?;
                 proofs::publish([options.export_summary, proof_dir], &requests, force_original, out, record)?;
             }
-            let premises: Box<[_]> = contract.proof_premises().into_iter().collect();
-            for id in &premises { writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?; }
-            *decision = if total {
-                evidence::VerificationResult::Total((&certificate).into(), premises)
-            } else {
-                evidence::VerificationResult::Partial((&certificate).into(), premises)
-            };
+            let termination = if total { Termination::Total } else { Termination::Partial };
+            let scope = ProofScope::proved(&contract, &certificate, termination);
+            for id in &scope.premises { writeln!(out, "Conditional premise: {}", evidence::hex(id.key().bytes()))?; }
+            *decision = evidence::VerificationResult::Exact(scope);
             let detail = if total {
                 "both sides complete and satisfy the declared observations in the selected view"
             } else {

@@ -286,20 +286,6 @@ impl ImpactReport<'_> {
         ir_index::display::write_address_json(out, self).map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())
     }
-
-    pub(crate) fn write_page(&self, section: Option<&str>, offset: usize, limit: usize,
-        members: Option<(usize, usize)>, out: &mut impl Write) -> Result<(usize, bool), String> {
-        #[derive(serde::Serialize)]
-        struct Page<'a, T> {
-            #[serde(flatten)]
-            revision: &'a Revision<'a>,
-            #[serde(flatten)]
-            page: T,
-        }
-        let (count, nestable, page) = self.impact.page(section, offset, limit, members)?;
-        ir_index::display::write_address_json(out, &Page { revision: &self.revision, page }).map_err(|e| e.to_string())?;
-        Ok((count, nestable))
-    }
 }
 
 pub(crate) fn impact<'a>(

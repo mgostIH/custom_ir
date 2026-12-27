@@ -14,13 +14,9 @@ mod eval_elf;
 #[allow(dead_code)]
 #[path = "../../ir-image/tests/support/pe_fixture.rs"]
 mod pe_fixture;
-#[allow(dead_code)]
-#[path = "mcp/helpers.rs"]
+#[path = "support/fixtures.rs"]
 mod helpers;
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use helpers::{TempDir, assert_tool_bytes, cli_output, path_text};
-use mcp_client::McpClient;
+use helpers::{TempDir, cli_output, path_text};
 
 // reader has only a reference to the base. actual_reader loads the edited
 // byte itself. shared is a caller of a sibling, NOT an ancestor of reader.
@@ -158,21 +154,20 @@ impl Fixture {
         Self { dir, image, index, patch, addrs }
     }
 
-    fn change(&self, addr: u64, old: &[u8], new: &[u8]) -> Value {
+    fn change(&self, addr: u64, old: &[u8], new: &[u8]) {
         let addr = format!("{addr:#x}");
         let (old, new) = (hex(old), hex(new));
         cli_output(&["patch", "add", "--file", path_text(&self.patch), "--elf", path_text(&self.image),
             "--addr", &addr, "--original", &old, "--replacement", &new]);
-        json!({"addr": addr, "original_hex": old, "replacement_hex": new})
     }
 
     fn base(&self) -> Index {
         Index::read(&*fs::read(&self.index).expect("base index")).expect("decode index")
     }
 
-    fn call(&self, to: &str) -> Value { self.call_at("replacement_site", to) }
+    fn call(&self, to: &str) { self.call_at("replacement_site", to) }
 
-    fn call_at(&self, label: &str, to: &str) -> Value {
+    fn call_at(&self, label: &str, to: &str) {
         let site = self.addrs[label];
         let disp = i32::try_from(self.addrs[to] as i64 - (site + 5) as i64).expect("rel32");
         let mut bytes = vec![0xe8];
@@ -326,17 +321,17 @@ fn patched_pdata_cannot_certify_instructions_past_the_exported_fragment() {
     let addr = format!("{:#x}", pe_fixture::IMAGE_BASE + u64::from(site));
     fs::write(&image, bytes).expect("PE");
     cli_output(&["inspect", "--pe", path_text(&image), "--index-all", "--index-out", path_text(&index)]);
-    let mut mcp = McpClient::start(&["--pe", path_text(&image), "--index", path_text(&index)]);
     // Branch into padding, cross the two-byte fragment with the first
     // instruction, or cross it after PUSH RAX already flagged a store.
     for replacement in ["eb0190ebfe", "e9fbffffff", "50eb00ebfe"] {
-        let rev = mcp.tool_json("patch", json!({"action":"create","edits":[{
-            "addr":addr, "original_hex":original, "replacement_hex":replacement
-        }]}));
-        let report = mcp.tool_json("patch", json!({"action":"impact","revision_id":rev["revision_id"]}));
+        let file = dir.join(replacement);
+        let patch = ["--pe", path_text(&image), "--file", path_text(&file)];
+        cli_output(&[&["patch", "init"][..], &patch].concat());
+        cli_output(&[&["patch", "add"][..], &patch, &["--addr", &addr, "--original", &original, "--replacement", replacement]].concat());
+        let text = cli_output(&[&["patch", "impact"][..], &patch, &["--index", path_text(&index), "--format", "json"]].concat());
+        let report: Value = serde_json::from_str(&text).expect("impact report");
         assert_global(&report, "patched_decode_scope_mismatch");
     }
-    mcp.finish();
 }
 
 const SELECTOR: &str = r#"
@@ -477,7 +472,7 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
     for reusable in [false, true] {
         let f = Fixture::new(reusable);
         let addr = f.addrs["table"] + 17;
-        let edit = f.change(addr, &[7], &[9]);
+        f.change(addr, &[7], &[9]);
         let cache = f.dir.join("query.cache");
         WorkspaceSession::write_query_cache(&f.index, &cache).expect("cache");
         let json = f.json(None);
@@ -498,19 +493,6 @@ fn interior_rodata_join_preserves_an_independent_component_with_and_without_reus
         assert_eq!(text.contains("--reuse-index"), reusable);
         assert!(text.contains("custom-ir inspect --elf PATCHED_IMAGE --index-all"), "{text}");
         assert!(text.contains("compare --base-vs-patch --patch FILE --elf IMAGE --entry ADDR"), "{text}");
-        let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--cache", path_text(&cache)]);
-        let revision = mcp.tool_json("patch", json!({"action":"create","edits": [edit]}));
-        let result = mcp.tool("patch", json!({"action":"impact","revision_id": revision["revision_id"]}), false);
-        assert_tool_bytes(&result, &json);
-        for section in ["data_reader_functions", "transitive_callers"] {
-            let page = mcp.tool_json("patch", json!({
-                "action":"impact","revision_id":revision["revision_id"],"section":section,"member_limit":4096
-            }));
-            assert_eq!(page["items"][0], report[section][0]);
-            assert_eq!(page["next_offset"], 1);
-            assert!(page["next_member_offset"].is_null());
-        }
-        mcp.finish();
     }
 }
 
@@ -615,7 +597,7 @@ fn unread_unaligned_word_opens_and_reseals_a_private_tail_callee() {
         assert_eq!(bytes[3..], [0; 5]);
         // Patch just three bytes, straddling a natural-word boundary.
         let (old, new) = if remove { (&bytes[..3], &[0; 3][..]) } else { (&[0; 3][..], &bytes[..3]) };
-        let edit = f.change(addr, old, new);
+        f.change(addr, old, new);
         let report = f.impact();
         assert_eq!(report["data_reader_functions"], json!([]));
         assert_eq!(report["directly_patched_functions"], json!([]));
@@ -625,10 +607,6 @@ fn unread_unaligned_word_opens_and_reseals_a_private_tail_callee() {
             .find(|g| g["reason"] == "patched_entry_pointer").expect("raw word");
         assert_eq!(hit["edit_addrs"], json!([addr]));
         assert_eq!(hit["functions"][0]["entry"], json!(helper));
-        let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
-        let rev = mcp.tool_json("patch", json!({"action":"create","edits":[edit]}));
-        assert_tool_bytes(&mcp.tool("patch", json!({"action":"impact","revision_id":rev["revision_id"]}), false), &f.json(None));
-        mcp.finish();
         coverage(&f.reanalyze(), !remove);
     }
 }
@@ -671,7 +649,7 @@ dispatch:
     let addr = table + 8 + 1;
     let mut word = f.addrs["old_method"].to_le_bytes();
     let replacement = f.addrs["new_method"].to_le_bytes()[1];
-    let edit = f.change(addr, &[word[1]], &[replacement]);
+    f.change(addr, &[word[1]], &[replacement]);
     word[1] = replacement;
     assert_eq!(u64::from_le_bytes(word), f.addrs["new_method"]);
     let report = f.impact();
@@ -684,10 +662,6 @@ dispatch:
     assert!(names(&report["evidence_dependents"]).contains("old_method"));
     assert!(components(&report["reuse_cone_sccs"]).contains("new_method"));
     assert_eq!(report["unaffected_components"], json!([]));
-    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
-    let revision = mcp.tool_json("patch", json!({"action":"create","edits": [edit]}));
-    assert_tool_bytes(&mcp.tool("patch", json!({"action":"impact","revision_id": revision["revision_id"]}), false), &f.json(None));
-    mcp.finish();
     let cold = f.reanalyze();
     assert!(!owns_slot(&cold, "old_method") && owns_slot(&cold, "new_method"));
 }
@@ -913,16 +887,12 @@ fn code_edit_reanalyzes_ancestors_and_widens_to_sibling_callers_only_in_the_cone
 fn added_direct_call_pulls_in_callee_schemes_and_merges_recursive_scc_like_cold_analysis() {
     for to in ["target", "middle", "leaf"] {
         let f = Fixture::new(true);
-        let edit = f.call(to);
+        f.call(to);
         let report = f.impact();
         assert_shared_demand(&report, if to == "leaf" { &["shared", "target"] } else { &["shared"] });
         assert_eq!(names(&report["transitive_callers"]), BTreeSet::from(["middle", "_start"]));
         assert_eq!(names(&report["directly_patched_functions"]), BTreeSet::from(["reader"]));
         assert_eq!(report["added_calls"][0]["target"][1], f.addrs[to], "{report}");
-        let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
-        let revision = mcp.tool_json("patch", json!({"action":"create","edits": [edit]}));
-        assert_tool_bytes(&mcp.tool("patch", json!({"action":"impact","revision_id": revision["revision_id"]}), false), &f.json(None));
-        mcp.finish();
         let cold = f.reanalyze();
         let reader = cold.functions.iter().find(|r| r.name == "reader").expect("patched reader");
         assert!(reader.joined().calls.iter().any(|e| e.target.1 == f.addrs[to]));
@@ -1061,7 +1031,7 @@ fn recommendations_keep_the_actual_pie_and_pe_load_bases() {
 }
 
 #[test]
-fn n64_addresses_round_trip_through_cli_mcp_and_section_pages() {
+fn n64_addresses_round_trip_through_cli_impact() {
     let dir = TempDir::new();
     let rom = dir.join("boot.z64");
     let index = dir.join("boot.idx");
@@ -1078,13 +1048,6 @@ fn n64_addresses_round_trip_through_cli_mcp_and_section_pages() {
     assert_eq!(report["reuse_cone_sccs"][0][0]["entry"][1], entry);
     assert!(report["conservative_widening"].as_array().expect("gaps").iter()
         .any(|w| w["reason"] == "non_immutable_edit" && w["edit_addrs"] == json!([addr])));
-    let mut mcp = McpClient::start(&["--n64", rom, "--index", index]);
-    let rev = mcp.tool_json("patch", json!({"action":"create","edits":[{"addr":addr, "original_hex":"02", "replacement_hex":"03"}]}));
-    let id = &rev["revision_id"];
-    assert_tool_bytes(&mcp.tool("patch", json!({"action":"impact","revision_id":id}), false), &cli);
-    let page = mcp.tool_json("patch", json!({"action":"impact","revision_id":id,"section":"conservative_widening"}));
-    assert_eq!(page["items"], report["conservative_widening"]);
-    mcp.finish();
 }
 
 // Long names exceed even the 4 MiB output ceiling without needing a
@@ -1114,167 +1077,32 @@ fn large_fixture(cycle: bool) -> Fixture {
 }
 
 #[test]
-fn oversized_impact_pages_reassemble_the_cli_without_truncated_success() {
+fn oversized_impact_report_preserves_all_components() {
     let f = large_fixture(false);
     let cli = f.json(None);
     assert!(cli.len() > 4 << 20);
     let full: Value = serde_json::from_str(&cli).expect("lossless CLI JSON");
     let expected = full["unaffected_components"].as_array().expect("components");
     assert_eq!(expected.len(), 2100);
-    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
-    let section = "unaffected_components";
-    let mut offset = 0;
-    loop {
-        let args = if offset == 0 { json!({"action":"impact","revision_id":"base"}) }
-            else { json!({"action":"impact","revision_id":"base", "section":section, "offset":offset, "limit":4096}) };
-        let envelope = mcp.tool("patch", args, false);
-        assert_eq!(envelope["truncated"], false);
-        let page: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete page JSON");
-        assert_eq!(page["section"], section);
-        assert_eq!(page["totals"][section], expected.len());
-        assert_eq!(page["total"], expected.len());
-        assert_eq!(page["offset"], offset);
-        let items = page["items"].as_array().expect("rows");
-        assert!(!items.is_empty());
-        assert_eq!(items, &expected[offset..offset + items.len()]);
-        offset += items.len();
-        if page["next_offset"].is_null() { break; }
-        assert_eq!(page["next_offset"], offset);
-    }
-    assert_eq!(offset, expected.len());
-    let last = mcp.tool_json("patch", json!({"action":"impact","revision_id":"base", "section":section, "offset":2099, "limit":1}));
-    assert_eq!(last["items"][0], expected[2099]);
-    assert!(last["next_offset"].is_null());
-    let empty = mcp.tool_json("patch", json!({"action":"impact","revision_id":"base","section":"added_calls"}));
-    assert_eq!(empty["items"], json!([]));
-    assert_eq!(empty["total"], 0);
-    mcp.finish();
-    let mut small = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "8192"]);
-    let page = small.tool_json("patch", json!({"action":"impact","revision_id":"base","section":section,"limit":1000}));
-    let count = page["items"].as_array().expect("rows").len();
-    assert!(count > 0 && count < 4);
-    assert_eq!(page["next_offset"], count);
-    small.finish();
 }
 
 #[test]
-fn nested_pages_reassemble_a_single_oversized_scc_and_widening_row() {
+fn oversized_scc_and_widening_rows_are_retained() {
     let f = large_fixture(true);
     let base = f.impact();
     let groups = base["unaffected_components"].as_array().expect("groups");
     assert_eq!(groups.len(), 1);
-    let edit = f.change(f.addrs["replacement_site"] + 1, &[27], &[28]);
+    f.change(f.addrs["replacement_site"] + 1, &[27], &[28]);
     let revised = f.impact();
     let gaps = revised["conservative_widening"].as_array().expect("widening");
     let gap = gaps.iter().position(|g| g["reason"] == "uncertified_code_owner").expect("unknown owners");
-    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
-    let rev = mcp.tool_json("patch", json!({"action":"create","edits":[edit]}));
-    for (revision, section, offset, expected) in [
-        ("base", "unaffected_components", 0, &groups[0]),
-        (rev["revision_id"].as_str().expect("revision"), "conservative_widening", gap, &gaps[gap]),
-    ] {
-        assert!(expected.to_string().len() > 4 << 20);
-        let mut at = 0;
-        let mut rebuilt = Value::Null;
-        let mut pages = 0;
-        loop {
-            let mut args = json!({"action":"impact","revision_id":revision,"section":section,"offset":offset,"limit":1});
-            if at > 0 {
-                args["member_offset"] = json!(at);
-                args["member_limit"] = json!(800);
-            } else if revision == "base" {
-                args = json!({"action":"impact","revision_id":"base"}); // automatic fallback even without an explicit request
-            }
-            let envelope = mcp.tool("patch", args, false);
-            assert_eq!(envelope["truncated"], false);
-            let mut page: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete member page");
-            assert_eq!(page["section"], section);
-            assert_eq!(page["offset"], offset);
-            assert_eq!(page["member_offset"], at);
-            assert_eq!(page["items"].as_array().expect("one row").len(), 1);
-            let mut part = page["items"][0].take();
-            let members = if part.is_array() { &part } else { &part["functions"] };
-            let count = members.as_array().expect("members").len();
-            assert!(count > 0 && (at == 0 || count <= 800));
-            if at == 0 {
-                rebuilt = part;
-            } else if rebuilt.is_array() {
-                rebuilt.as_array_mut().expect("SCC").append(part.as_array_mut().expect("SCC members"));
-            } else {
-                for key in ["functions", "edit_addrs"] {
-                    rebuilt[key].as_array_mut().expect("list").append(part[key].as_array_mut().expect("list members"));
-                }
-            }
-            pages += 1;
-            at += count;
-            if page["next_member_offset"].is_null() {
-                assert_eq!(page["member_total"], at);
-                break;
-            }
-            assert_eq!(page["next_member_offset"], at);
-        }
-        assert!(pages > 1);
-        assert!(&rebuilt == expected, "reconstructed {section} differs from CLI");
+    for row in [&groups[0], &gaps[gap]] {
+        assert!(row.to_string().len() > 4 << 20);
     }
-    mcp.finish();
-}
-
-fn chunked_page(mcp: &mut McpClient, mut args: Value, boundary: Option<char>) -> String {
-    let mut page = String::new();
-    loop {
-        let envelope = mcp.tool("patch", args.clone(), false);
-        assert_eq!(envelope["truncated"], false);
-        let chunk: Value = serde_json::from_str(helpers::output(&envelope)).expect("complete chunk JSON");
-        let part = chunk["chunk"].as_str().expect("chunk");
-        assert!(!part.is_empty());
-        assert_eq!(chunk["chunk_offset"], page.len());
-        page.push_str(part);
-        if chunk["next_chunk_offset"].is_null() {
-            assert_eq!(chunk["chunk_total"], page.len());
-            break;
-        }
-        assert_eq!(chunk["next_chunk_offset"], page.len());
-        if let Some(ch) = boundary { assert!(part.ends_with(ch), "cut must retain the complete UTF-8 scalar"); }
-        args["chunk_offset"] = json!(page.len());
-    }
-    assert!(args.get("chunk_offset").is_some());
-    page
 }
 
 #[test]
-fn byte_cursors_preserve_empty_row_and_member_pages_under_a_256_byte_cap() {
-    let f = Fixture::new(false);
-    let edit = f.call("middle");
-    let report = f.impact();
-    let id = &report["revision_id"];
-    let scc = report["reuse_cone_sccs"].as_array().expect("SCCs").iter()
-        .position(|group| group.as_array().expect("members").len() == 2).expect("recursive SCC");
-    let mut full = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
-    let mut small = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "256"]);
-    for client in [&mut full, &mut small] {
-        client.tool("patch", json!({"action":"create","edits":[edit]}), false);
-    }
-    let first = json!({"action":"impact","revision_id":id, "section":"reuse_cone_sccs", "offset":scc, "member_limit":1});
-    for args in [
-        json!({"action":"impact","revision_id":"base", "section":"added_calls"}),
-        json!({"action":"impact","revision_id":id, "section":"added_calls", "limit":1}),
-        first.clone(),
-        json!({"action":"impact","revision_id":id, "section":"reuse_cone_sccs", "offset":scc, "member_offset":1}),
-    ] {
-        let page = full.tool("patch", args.clone(), false);
-        assert_eq!(chunked_page(&mut small, args, None), helpers::output(&page));
-    }
-    // Without explicit member args, the row is too large and automatic
-    // nesting must make the same selection on every byte-cursor resume.
-    let page = full.tool("patch", first, false);
-    let args = json!({"action":"impact","revision_id":id, "section":"reuse_cone_sccs", "offset":scc});
-    assert_eq!(chunked_page(&mut small, args, None), helpers::output(&page));
-    small.finish();
-    full.finish();
-}
-
-#[test]
-fn a_five_mib_member_reassembles_from_utf8_safe_byte_cursors() {
+fn a_five_mib_member_preserves_utf8() {
     let f = Fixture::new(false);
     let mut index = f.base();
     let bytes = 5 << 20;
@@ -1286,24 +1114,11 @@ fn a_five_mib_member_reassembles_from_utf8_safe_byte_cursors() {
     let section = "unaffected_components";
     let expected = &full[section][0][0];
     assert_eq!(expected["name"].as_str().expect("name").len(), bytes);
-    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index), "--max-output-bytes", "4194304"]);
-    let mut args = json!({"action":"impact","revision_id":"base","section":section,"offset":0,"limit":1,"member_limit":1});
-    let page = chunked_page(&mut mcp, args.clone(), Some('界'));
-    for bad in [page.find('界').expect("multibyte name") + 1, page.len(), page.len() + 1] {
-        args["chunk_offset"] = json!(bad);
-        assert!(helpers::output(&mcp.tool("patch", args.clone(), true)).contains("chunk_offset"));
-    }
-    let rebuilt: Value = serde_json::from_str(&page).expect("reassembled member page");
-    assert_eq!(rebuilt["section"], section);
-    assert_eq!(rebuilt["next_offset"], 1);
-    assert_eq!(rebuilt["member_total"], 1);
-    assert!(rebuilt["next_member_offset"].is_null());
-    assert!(&rebuilt["items"][0][0] == expected, "member differs from CLI");
-    mcp.finish();
+    assert!(expected["name"].as_str().expect("name").ends_with("界é"));
 }
 
 #[test]
-fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
+fn patch_impact_empty_revision_and_rejections() {
     let f = Fixture::new(true);
     let mut args = f.args();
     args.truncate(args.len() - 2);
@@ -1330,65 +1145,5 @@ fn patch_impact_schema_capabilities_empty_revision_and_rejections() {
     let mut args = f.args();
     args.extend(["--cache", path_text(&bad_cache)]);
     reject(&args, "SHA-256");
-    let mut mcp = McpClient::start(&["--elf", path_text(&f.image), "--index", path_text(&f.index)]);
-    let result = mcp.request("tools/list", json!({}))["result"].take();
-    let tool = result["tools"].as_array().expect("tools").iter().find(|t| t["name"] == "patch").expect("patch");
-    assert_eq!(tool["inputSchema"], json!({"type":"object", "properties":{
-        "action":{"enum":["create","list","inspect","impact","drop"]},
-        "edits":{"type":"array","minItems":1,"maxItems":4096,"items":{
-            "type":"object","additionalProperties":false,
-            "required":["addr","original_hex","replacement_hex"],
-            "properties":{"addr":{"type":"string"},"original_hex":{"type":"string"},"replacement_hex":{"type":"string"},"label":{"type":"string"}}
-        }},
-        "base_revision_id":{"type":"string"}, "revision_id":{"type":"string"}, "compare_revision_id":{"type":"string"},
-        "name":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
-        "overwrite":{"type":"boolean"},
-        "section":{"type":"string"}, "offset":{"type":"integer","minimum":0},
-        "limit":{"type":"integer","minimum":1,"maximum":4096},
-        "member_offset":{"type":"integer","minimum":0},"member_limit":{"type":"integer","minimum":1,"maximum":4096},
-        "chunk_offset":{"type":"integer","minimum":0}
-    }, "required":["action"], "additionalProperties":false}));
-    eprintln!("tools/list ELF + index = {} B; patch = {} B", result.to_string().len(), tool.to_string().len() + 1);
-    assert_tool_bytes(&mcp.tool("patch", json!({"action":"impact","revision_id":"base"}), false), &f.json(None));
-    for invalid in [
-        json!({"action":"impact"}),
-        json!({"action":"impact","revision_id":5}),
-        json!({"action":"impact","revision_id":"base","index":"arbitrary"}),
-        json!({"action":"impact","revision_id":"base","limit":0}),
-        json!({"action":"impact","revision_id":"base","limit":4097}),
-        json!({"action":"impact","revision_id":"base","offset":-1}),
-        json!({"action":"impact","revision_id":"base","section":null}),
-        json!({"action":"impact","revision_id":"base","member_offset":-1}),
-        json!({"action":"impact","revision_id":"base","member_limit":0}),
-        json!({"action":"impact","revision_id":"base","member_offset":null}),
-        json!({"action":"impact","revision_id":"base","member_limit":4097}),
-        json!({"action":"impact","revision_id":"base","chunk_offset":null}),
-        json!({"action":"impact","revision_id":"base","chunk_offset":-1}),
-    ] {
-        assert_eq!(mcp.tool_raw("patch", invalid)["error"]["code"], -32602);
-    }
-    assert!(helpers::output(&mcp.tool("patch", json!({"action":"impact","revision_id":"aaaaaaaa"}), true)).contains("revision"));
-    assert!(helpers::output(&mcp.tool("patch", json!({"action":"impact","revision_id":"base","section":"missing"}), true)).contains("section"));
-    assert!(helpers::output(&mcp.tool("patch", json!({"action":"impact","revision_id":"base","section":"added_calls","offset":1}), true)).contains("range"));
-    assert!(helpers::output(&mcp.tool("patch", json!({
-        "action":"impact","revision_id":"base","section":"unaffected_components","member_offset":2
-    }), true)).contains("member range"));
-    mcp.finish();
-    {
-        let mut mcp = McpClient::start(&["--elf", path_text(&f.image)]);
-        let tools = mcp.request("tools/list", json!({}));
-        assert!(tools["result"]["tools"].as_array().expect("tools").iter().any(|t| t["name"] == "patch"));
-        let error = mcp.tool("patch", json!({"action":"impact","revision_id":"base"}), true);
-        assert!(helpers::output(&error).contains("no active index"), "{error}");
-        mcp.finish();
-    }
-    {
-        let mut mcp = McpClient::start(&["--index", path_text(&f.index)]);
-        let tools = mcp.request("tools/list", json!({}));
-        assert!(tools["result"]["tools"].as_array().expect("tools").iter().all(|t| t["name"] != "patch"));
-        let reply = mcp.tool_raw("patch", json!({"action":"impact","revision_id":"base"}));
-        assert_eq!(reply["error"]["code"], -32602, "{reply}");
-        assert_eq!(reply["error"]["message"], "unknown tool", "{reply}");
-        mcp.finish();
-    }
+    assert_eq!(f.impact()["added_calls"], json!([]));
 }

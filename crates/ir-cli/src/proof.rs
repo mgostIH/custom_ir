@@ -1,7 +1,5 @@
-//! Shared typed workbench core for `custom-ir proof` and MCP `proof_*` tools.
-//! Every CLI flag and MCP tool delegates here so both surfaces share one schema,
-//! one verifier, and identical epistemic boundaries (`Closed` vs `Conditional`
-//! vs `AbstractCountermodel` vs `UntrustedProposal`).
+//! `custom-ir proof` distinguishes checked closed and conditional evidence
+//! from abstract countermodels and untrusted proposals.
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
