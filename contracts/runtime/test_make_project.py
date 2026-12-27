@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -59,8 +60,9 @@ class LocalElfSymbols(unittest.TestCase):
 
     def test_current_writer_and_previous_schema(self):
         index, pack, elf, placed = self.fixture()
-        subprocess.run(["cargo", "run", "--locked", "--quiet", "-p", "ir-cli", "--bin", "custom-ir", "--",
-                        "inspect", "--elf", elf, "--index-all", "--index-out", index],
+        launcher = ([os.environ['CUSTOM_IR']] if 'CUSTOM_IR' in os.environ else
+                    ['cargo', 'run', '--locked', '--offline', '--quiet', '-p', 'ir-cli', '--bin', 'custom-ir', '--'])
+        subprocess.run([*launcher, 'index', 'elf', elf, '--index-out', index],
                        cwd=Path(__file__).resolve().parents[2], check=True)
         self.assertIn(placed, bind(index, pack, True, elf=elf)[1])
         for version in (INDEX_VERSION - 1, 1, INDEX_VERSION + 1):

@@ -18,7 +18,14 @@ use ir_workbench::workspace::{
     Capabilities, Capability, GenerationId, Identity, OpenOptions, Package, PinnedIndex, Sessions,
     WorkspaceGeneration, tx,
 };
-pub use ir_workbench::workspace::tx::{ConflictPolicy, EditOp, Revision as OverlayRevision};
+pub use ir_workbench::workspace::{
+    generation::{Refresh, Publication, Status, status},
+    project_semantic_digest,
+    refresh::{AcceptedPremise, AcceptedPremisesFile, BuildProvenance, RefreshAction, RefreshPlan,
+        accept_premise_by_proposal_id_bound, read_accepted_premises, read_build_provenance, revoke_premise_bound},
+    tx::{ConflictPolicy, EditOp, Revision as OverlayRevision, read_assumptions_consistent_shared,undo_checked,migrate_v1_to_v2},
+};
+pub use ir_index::overlay::{AssumptionProposal,HypothesisRecord};
 
 use crate::{
     error::{Result, SdkError},
@@ -161,7 +168,7 @@ impl<'a, T: Target> Workspace<'a, T> {
         ops: &[tx::EditOp],
     ) -> Result<tx::PreviewReport> {
         let (path, expected_sha1, expected_base) = self.writable_overlay_target()?;
-        tx::preview(path, expected_sha1, expected_base, expected_revision, policy, ops)
+        tx::preview_with_placement(path, expected_sha1, tx::PlacementExpectation::from_bound_base(expected_base), expected_revision, policy, ops)
             .map_err(SdkError::workspace)
     }
 
@@ -176,10 +183,10 @@ impl<'a, T: Target> Workspace<'a, T> {
         ops: &[tx::EditOp],
     ) -> Result<tx::CommitResult> {
         let (path, expected_sha1, expected_base) = self.writable_overlay_target()?;
-        let (committed, updated_overlay, _hyps) = tx::commit_returning_state(
+        let (committed, updated_overlay, _hyps) = tx::commit_returning_state_with_placement(
             path,
             expected_sha1,
-            expected_base,
+            tx::PlacementExpectation::from_bound_base(expected_base),
             expected_revision,
             policy,
             ops,

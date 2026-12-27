@@ -26,6 +26,25 @@ use object::{
     read::elf::{ElfFile64, FileHeader, ProgramHeader, SectionHeader},
 };
 
+/// A label in the ELF's static symbol table. Includes local and untyped labels;
+/// these are neither loader-verified functions nor decode permission.
+#[derive(Clone,Copy,Debug)]
+pub struct LinkSymbol<'a>{
+    pub name:&'a str,
+    pub address:u64,
+    pub size:u64,
+}
+
+/// Defined labels in file link coordinates, before any load bias or relocations.
+pub fn link_symbols(bytes:&[u8])->Result<Vec<LinkSymbol<'_>>,String>{
+    let file=object::File::parse(bytes).map_err(|e|e.to_string())?;
+    if file.format()!=object::BinaryFormat::Elf{return Err("expected ELF labels".into());}
+    Ok(file.symbols().filter(|s|!s.is_undefined()).filter_map(|s|{
+        let name=s.name().ok().filter(|s|!s.is_empty())?;
+        Some(LinkSymbol{name,address:s.address(),size:s.size()})
+    }).collect())
+}
+
 /// Where a Linux loader without address randomization places a
 /// position-independent executable.
 pub const DEFAULT_PIE_BASE: u64 = 0x5555_5555_4000;
@@ -150,6 +169,53 @@ struct DynamicSymbol {
     indirect: bool,
     value: u64,
     size: u64,
+}
+
+/// Expand DT_RELR exactly once per consumer: loader writes and raw callback
+/// certificates must agree on every bitmap position and overflow.
+pub(super) fn packed_slots(
+    base: u64,
+    entries: impl IntoIterator<Item = u64>,
+    mut visit: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut next = None;
+    for entry in entries {
+        if entry & 1 == 0 {
+            let slot = base.checked_add(entry).ok_or("packed relocation address overflows")?;
+            visit(slot)?;
+            next = slot.checked_add(8);
+        } else {
+            let start = next.ok_or("a packed relocation bitmap precedes its first address or overflows")?;
+            for bit in (1..64).filter(|bit| entry >> bit & 1 == 1) {
+                visit(start.checked_add((bit - 1) * 8).ok_or("packed relocation bitmap overflows")?)?;
+            }
+            next = start.checked_add(63 * 8);
+        }
+    }
+    Ok(())
+}
+
+/// The loader and raw symbol certificates use the same dynamic write widths.
+pub(super) fn relocation_extent(kind: elf::RelocationType, size: Option<u64>) -> u64 {
+    match kind {
+        elf::R_X86_64_NONE => 0,
+        elf::R_X86_64_COPY => size.unwrap_or(8).max(8),
+        elf::R_X86_64_TLSDESC => 16,
+        _ => 8,
+    }
+}
+
+/// Any second writer invalidates an import, even an equal or partial write.
+pub(super) fn remove_overlaps<T>(spans: &mut [(u64, u64)], slots: &mut BTreeMap<u64, T>) {
+    if slots.is_empty() { return; }
+    spans.sort_unstable();
+    let mut past = 0;
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        if start < past || spans.get(i + 1).is_some_and(|&(next, _)| next < end) {
+            slots.remove(&start);
+        }
+        past = past.max(end);
+    }
 }
 
 impl Executable {
@@ -742,7 +808,8 @@ impl Executable {
                 let (offset, info, addend) = entry;
                 max_sym_index = max_sym_index.max(info >> 32);
                 relocations.push(Relocation {
-                    slot: VAddr(base.wrapping_add(offset)), kind: elf::RelocationType(info as u32), symbol: symbol(info >> 32)?, addend: addend as i64,
+                    slot: VAddr(base.checked_add(offset).ok_or("dynamic relocation address overflows")?),
+                    kind: elf::RelocationType(info as u32), symbol: symbol(info >> 32)?, addend: addend as i64,
                 });
             }
         }
@@ -993,22 +1060,23 @@ impl Executable {
         }
         let mut slots = BTreeMap::new();
         for r in &relocations {
-            let (value, extent) = match r.kind {
+            let value = match r.kind {
                 elf::R_X86_64_NONE => continue,
-                elf::R_X86_64_RELATIVE => (Some(base.wrapping_add_signed(r.addend)), 8),
-                elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT => (r.symbol.as_ref().and_then(address), 8),
-                elf::R_X86_64_64 => (r.symbol.as_ref().and_then(address).map(|a| a.wrapping_add_signed(r.addend)), 8),
-                elf::R_X86_64_COPY => (None, r.symbol.as_ref().map_or(8, |s| s.size.max(8))),
-                elf::R_X86_64_TLSDESC => (None, 16),
-                elf::R_X86_64_IRELATIVE | elf::R_X86_64_DTPMOD64 | elf::R_X86_64_DTPOFF64 | elf::R_X86_64_TPOFF64 => (None, 8),
+                elf::R_X86_64_RELATIVE => Some(base.wrapping_add_signed(r.addend)),
+                elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT => r.symbol.as_ref().and_then(address),
+                elf::R_X86_64_64 => r.symbol.as_ref().and_then(address).map(|a| a.wrapping_add_signed(r.addend)),
+                elf::R_X86_64_COPY | elf::R_X86_64_TLSDESC | elf::R_X86_64_IRELATIVE
+                | elf::R_X86_64_DTPMOD64 | elf::R_X86_64_DTPOFF64 | elf::R_X86_64_TPOFF64 => None,
                 other => return Err(format!("dynamic relocation type {:#x} at {:#x} is not modeled", other.0, r.slot.0)),
             };
-            self.relocation_spans.push((r.slot.0, r.slot.0.saturating_add(extent)));
+            let extent = relocation_extent(r.kind, r.symbol.as_ref().map(|s| s.size));
+            let end = r.slot.0.checked_add(extent).ok_or("dynamic relocation extent overflows")?;
+            self.relocation_spans.push((r.slot.0, end));
             // A loader binding is not a verified integer, even if a local
             // definition let static dispatch resolve its address.
             if matches!(r.kind, elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_64)
                 || r.symbol.as_ref().is_some_and(|s| s.undefined) {
-                external.push((r.slot.0, r.slot.0.saturating_add(extent)));
+                external.push((r.slot.0, end));
             }
             if let (Some(pc), Some(symbol), elf::R_X86_64_GLOB_DAT | elf::R_X86_64_JUMP_SLOT) = (value, &r.symbol, r.kind) {
                 slots.insert(r.slot, (symbol.name.clone(), r.kind == elf::R_X86_64_JUMP_SLOT));
@@ -1028,7 +1096,7 @@ impl Executable {
                 Some(value) if self.write(r.slot, value) => self.relocated += 1,
                 Some(_) => return Err(format!("relocation slot {:#x} is outside the loaded image", r.slot.0)),
                 None => {
-                    holes.push((r.slot.0, r.slot.0.saturating_add(extent)));
+                    holes.push((r.slot.0, end));
                     self.unresolved += 1;
                 }
             }
@@ -1042,33 +1110,9 @@ impl Executable {
             let entries = (0..count).map(|n| self.word(at.wrapping_add(8 * n)))
                 .collect::<Option<Vec<_>>>().ok_or("a packed relocation table is outside the loaded image")?;
             let table = at..at.saturating_add(8 * count);
-            let mut next = None;
-            for entry in entries {
-                if entry & 1 == 0 {
-                    let slot = base.wrapping_add(entry);
-                    self.relative(VAddr(slot), &table)?;
-                    next = Some(slot.wrapping_add(8));
-                } else {
-                    let start = next.ok_or("a packed relocation bitmap precedes its first address")?;
-                    for bit in (1..64).filter(|bit| entry >> bit & 1 == 1) {
-                        self.relative(VAddr(start.wrapping_add((bit - 1) * 8)), &table)?;
-                    }
-                    next = Some(start.wrapping_add(63 * 8));
-                }
-            }
+            packed_slots(base, entries, |slot| self.relative(VAddr(slot), &table))?;
         }
-        // Do not attribute a word to a binding if another relocation
-        // (including RELR) touches any of its bytes, even with equal bits.
-        if !self.import_words.is_empty() {
-            self.relocation_spans.sort_unstable();
-            let mut past = 0;
-            for (i,&(start,end)) in self.relocation_spans.iter().enumerate() {
-                if start < past || self.relocation_spans.get(i+1).is_some_and(|&(next,_)| next < end) {
-                    self.import_words.remove(&start);
-                }
-                past = past.max(end);
-            }
-        }
+        remove_overlaps(&mut self.relocation_spans, &mut self.import_words);
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
         Ok((holes, slots, bind_now, external))
     }
@@ -1865,7 +1909,7 @@ impl Encoded<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const BASE: u64 = 0x1_0000;
@@ -1933,7 +1977,7 @@ mod tests {
         entries.iter().enumerate().flat_map(|(n, &(tag, value))| [(0x100 + 16 * n as u64, tag.0 as u64), (0x108 + 16 * n as u64, value)]).collect()
     }
 
-    fn relro_elf(interpreter: bool, words: &[(u64, u64)]) -> Vec<u8> {
+    pub(crate) fn relro_elf(interpreter: bool, words: &[(u64, u64)]) -> Vec<u8> {
         let mut bytes = vec![0; 0x1000];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         bytes[16..18].copy_from_slice(&elf::ET_DYN.0.to_le_bytes());

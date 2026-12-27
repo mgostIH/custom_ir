@@ -155,7 +155,7 @@ fn lock_build_exclusive(dir: &Path) -> Result<LockGuard, String> {
     }
 }
 
-fn with_build_read_lock<T>(dir: &Path, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+pub(super) fn with_build_read_lock<T>(dir: &Path, mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let lock_path = dir.join(BUILD_LOCK_FILE);
     for _ in 0..8 {
         let file = match ir_index::overlay::stores::open_regular_nofollow(&lock_path) {

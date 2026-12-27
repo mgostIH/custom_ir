@@ -1,0 +1,199 @@
+use ir_image::n64 as image;
+
+use arch_common::registers::mips::{MIPS, MIPS_FR1};
+use image::{ByteOrder, Image};
+use ir_core::provenance::Address;
+
+const HEADER_PC: u32 = 0x8000_4200;
+const ENTRY: u64 = 0xffff_ffff_8000_4200;
+const BOOT: usize = 0x1000;
+const BOOT_LIMIT: usize = 0x101000;
+const JAL: u32 = 0x0c00_1084; // jal 0x80004210
+const ADDIU: u32 = 0x2402_1234; // addiu $v0, $zero, 0x1234
+
+fn addr(pc: u64) -> Address {
+    Address { pc, context: MIPS }
+}
+
+fn word(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn rom(entry: u32, length: usize) -> Vec<u8> {
+    let mut bytes = vec![0; length];
+    word(&mut bytes, 0, 0x8037_1240);
+    word(&mut bytes, 8, entry);
+    word(&mut bytes, 0x10, 0x8765_abcd);
+    word(&mut bytes, 0x14, 0xfedc_1234);
+    bytes[0x20..0x34].copy_from_slice(b"SYNTHETIC ROM    \0 \0");
+    bytes[0x3b..0x3f].copy_from_slice(b"NXYP");
+    bytes
+}
+
+fn reorder(mut bytes: Vec<u8>, order: ByteOrder) -> Vec<u8> {
+    match order {
+        ByteOrder::Z64 => {}
+        ByteOrder::V64 => {
+            for [a, b, c, d] in bytes.as_chunks_mut::<4>().0 {
+                (*a, *b, *c, *d) = (*b, *a, *d, *c);
+            }
+        }
+        ByteOrder::N64 => {
+            for [a, b, c, d] in bytes.as_chunks_mut::<4>().0 {
+                (*a, *b, *c, *d) = (*d, *c, *b, *a);
+            }
+        }
+    }
+    bytes
+}
+
+#[test]
+fn all_orders_agree_on_hash_header_mapping_and_decode() -> Result<(), String> {
+    let mut bytes = rom(HEADER_PC, BOOT + 12);
+    word(&mut bytes, BOOT, JAL);
+    word(&mut bytes, BOOT + 4, ADDIU);
+    word(&mut bytes, BOOT + 8, ADDIU);
+    let orders = [
+        (ByteOrder::Z64, "z64"),
+        (ByteOrder::V64, "v64"),
+        (ByteOrder::N64, "n64"),
+    ];
+    let mut hashes = [[0; 20]; 3];
+    for ((order, label), hash) in orders.into_iter().zip(&mut hashes) {
+        let image = Image::parse(reorder(bytes.clone(), order))?;
+        assert_eq!(image.order, order);
+        assert_eq!(image.order.to_string(), label);
+        assert_eq!(image.title, "SYNTHETIC ROM");
+        assert_eq!(image.code, "XY");
+        assert_eq!(image.media, b'N');
+        assert_eq!(image.region, b'P');
+        assert_eq!(image.crc1, 0x8765_abcd);
+        assert_eq!(image.crc2, 0xfedc_1234);
+        assert_eq!(image.entry, addr(ENTRY));
+        assert_eq!(image.kernel_range(), ENTRY..ENTRY + 12);
+        *hash = image.sha1;
+
+        let bundle = image
+            .decode(image.entry, None)?
+            .ok_or("missing entry bundle")?;
+        assert_eq!(bundle.len, 8);
+        let call = bundle.exits.direct_call().ok_or("missing direct call")?;
+        assert_eq!(call.target, addr(ENTRY + 0x10));
+        assert_eq!(call.resume, addr(ENTRY + 8));
+        let clipped = image
+            .decode(image.entry, Some(ENTRY + 4))
+            .expect_err("project excludes delay slot");
+        assert!(clipped.contains("delay slot"), "{clipped}");
+        for (pc, raw) in [(ENTRY, JAL), (ENTRY + 4, ADDIU)] {
+            assert!(
+                bundle
+                    .provenance
+                    .values()
+                    .flat_map(|bundle| bundle.iter())
+                    .any(|source| source.address == addr(pc) && *source.bytes == raw.to_be_bytes())
+            );
+        }
+
+        // Selecting a different entry decodes at its existing address; the map stays put.
+        let selected = image
+            .decode(addr(ENTRY + 8), None)?
+            .ok_or("missing final word")?;
+        assert_eq!(selected.len, 4);
+        assert!(selected.exits.call_site().is_none());
+        assert_eq!(image.kernel_range(), ENTRY..ENTRY + 12);
+        for pc in [
+            ENTRY - 4,
+            ENTRY + 12,
+            u64::from(HEADER_PC),
+            ENTRY + 0x2000_0000,
+        ] {
+            assert!(
+                image.decode(addr(pc), None)?.is_none(),
+                "aliased or unmapped {pc:#x}"
+            );
+        }
+        assert!(
+            image
+                .decode(
+                    Address {
+                        pc: ENTRY,
+                        context: MIPS_FR1
+                    },
+                    None
+                )?
+                .is_none()
+        );
+        assert!(image.decode(addr(ENTRY + 1), None).is_err());
+    }
+    assert_eq!(hashes, [hashes[0]; 3]);
+    Ok(())
+}
+
+#[test]
+fn boot_limit_cannot_supply_a_delay_slot_from_the_unmapped_tail() -> Result<(), String> {
+    let mut bytes = rom(HEADER_PC, BOOT_LIMIT + 4);
+    word(&mut bytes, BOOT_LIMIT - 8, ADDIU);
+    word(&mut bytes, BOOT_LIMIT - 4, JAL);
+    word(&mut bytes, BOOT_LIMIT, ADDIU);
+    let prefix = Image::parse(bytes[..BOOT_LIMIT].to_vec())?;
+    let image = Image::parse(bytes)?;
+    let end = ENTRY + (BOOT_LIMIT - BOOT) as u64;
+    assert_eq!(image.kernel_range(), ENTRY..end);
+    assert_eq!(image.kernel_range(), prefix.kernel_range());
+    assert_ne!(image.sha1, prefix.sha1, "hash must cover the entire image");
+    assert!(image.decode(addr(end), None)?.is_none());
+    assert_eq!(
+        image
+            .decode(addr(end - 8), None)?
+            .ok_or("missing scalar")?
+            .len,
+        4
+    );
+    let error = image
+        .decode(addr(end - 4), None)
+        .expect_err("unmapped delay slot");
+    assert!(error.contains("delay slot"), "{error}");
+    Ok(())
+}
+
+fn rejects(bytes: Vec<u8>, message: &str) {
+    let error = Image::parse(bytes).err();
+    assert!(
+        error.as_deref().is_some_and(|e| e.contains(message)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn rejects_malformed_headers_lengths_and_entry_addresses() {
+    rejects(Vec::new(), "truncated");
+    rejects(rom(HEADER_PC, 0x3f), "truncated");
+    rejects(vec![0; BOOT + 4], "magic");
+    rejects(rom(HEADER_PC, BOOT), "no complete instruction");
+    for order in [ByteOrder::Z64, ByteOrder::V64, ByteOrder::N64] {
+        let bytes = reorder(rom(HEADER_PC, BOOT + 8), order);
+        for tail in 1..4 {
+            rejects(bytes[..bytes.len() - tail].to_vec(), "multiple of four");
+        }
+    }
+    rejects(rom(HEADER_PC + 2, BOOT + 4), "misaligned");
+    rejects(rom(0xffff_fffc, BOOT + 4), "overflows");
+    rejects(rom(0x7fff_fffc, BOOT + 8), "leaves sign-extended");
+}
+
+#[test]
+fn ranges_near_address_limits_stay_exact() -> Result<(), String> {
+    for (header, pc) in [(0x7fff_fffc, 0x7fff_fffc), (0xffff_fff8, u64::MAX - 7)] {
+        let image = Image::parse(rom(header, BOOT + 4))?;
+        assert_eq!(image.kernel_range(), pc..pc + 4);
+        assert_eq!(
+            image
+                .decode(addr(pc), None)?
+                .ok_or("missing final word")?
+                .len,
+            4
+        );
+        assert!(image.decode(addr(pc + 4), None)?.is_none());
+    }
+    Ok(())
+}

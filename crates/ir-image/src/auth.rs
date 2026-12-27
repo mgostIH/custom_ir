@@ -16,6 +16,9 @@ const DT_RELAENT: i64 = 9;
 const DT_SYMENT: i64 = 11;
 const DT_PLTREL: i64 = 20;
 const DT_JMPREL: i64 = 23;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
+const DT_RELRENT: i64 = 37;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const STB_GLOBAL: u8 = 1;
@@ -94,6 +97,9 @@ impl RawImageAuth {
                             | DT_JMPREL
                             | DT_PLTRELSZ
                             | DT_PLTREL
+                            | DT_RELR
+                            | DT_RELRSZ
+                            | DT_RELRENT
                     )
                 {
                     return Ok(Self::None);
@@ -117,50 +123,84 @@ impl RawImageAuth {
                 && pltrel_ok
                 && let Some(symtab) = symtab
             {
-                for (addr_tag, size_tag) in [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)] {
-                    let (Some(&raw_addr), Some(&size)) = (tags.get(&addr_tag), tags.get(&size_tag))
-                    else {
-                        continue;
-                    };
-                    let Some(table_addr) = load_base.checked_add(raw_addr) else {
-                        continue;
-                    };
-                    if !size.is_multiple_of(24) {
-                        continue;
+                let mut writes = Vec::new();
+                let table = |address, size, width| match (tags.get(&address), tags.get(&size)) {
+                    (None, None) => Some(&[][..]),
+                    (Some(&at), Some(&len)) if len.is_multiple_of(width) => {
+                        read_seg(load_base.checked_add(at)?, len)
                     }
-                    let Some(table_bytes) = read_seg(table_addr, size) else {
-                        continue;
+                    _ => None,
+                };
+                for (addr_tag, size_tag) in [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)] {
+                    let Some(entries) = table(addr_tag, size_tag, 24) else {
+                        return Ok(Self::None);
                     };
-                    for entry in table_bytes.as_chunks::<24>().0 {
+                    for entry in entries.as_chunks::<24>().0 {
                         let r_offset = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
                         let r_info = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
-                        let r_type = (r_info & 0xffff_ffff) as u32;
-                        if !matches!(r_type, R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT) {
+                        let kind = object::elf::RelocationType(r_info as u32);
+                        let sym_idx = r_info >> 32;
+                        let sym = sym_idx
+                            .checked_mul(24)
+                            .and_then(|off| symtab.checked_add(off))
+                            .and_then(|at| read_seg(at, 24));
+                        if kind == object::elf::R_X86_64_COPY && sym_idx != 0 && sym.is_none() {
+                            return Ok(Self::None);
+                        }
+                        let extent = crate::elf::relocation_extent(
+                            kind,
+                            sym.filter(|_| sym_idx != 0).map(|s| {
+                                u64::from_le_bytes(s[16..24].try_into().expect("8 bytes"))
+                            }),
+                        );
+                        if extent == 0 {
                             continue;
                         }
-                        let slot = load_base.wrapping_add(r_offset);
-                        let sym_idx = r_info >> 32;
+                        let Some(slot) = load_base.checked_add(r_offset) else {
+                            return Ok(Self::None);
+                        };
+                        let Some(end) = slot.checked_add(extent) else {
+                            return Ok(Self::None);
+                        };
+                        writes.push((slot, end));
+                        if !matches!(kind.0, R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT) {
+                            continue;
+                        }
                         let valid_sym = sym_idx != 0
-                            && sym_idx
-                                .checked_mul(24)
-                                .and_then(|off| symtab.checked_add(off))
-                                .and_then(|at| read_seg(at, 24))
-                                .is_some_and(|sym| {
-                                    let st_info = sym[4];
-                                    let st_bind = st_info >> 4;
-                                    let st_type = st_info & 0x0f;
-                                    let st_shndx =
-                                        u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
-                                    st_bind == STB_GLOBAL
-                                        && st_type == STT_FUNC
-                                        && st_shndx == SHN_UNDEF
-                                });
-                        reloc_syms
-                            .entry(slot)
-                            .and_modify(|prev| *prev = false)
-                            .or_insert(valid_sym);
+                            && sym.is_some_and(|sym| {
+                                let st_info = sym[4];
+                                let st_shndx =
+                                    u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
+                                st_info >> 4 == STB_GLOBAL
+                                    && st_info & 0x0f == STT_FUNC
+                                    && st_shndx == SHN_UNDEF
+                            });
+                        reloc_syms.insert(slot, valid_sym);
                     }
                 }
+                let Some(relr) = table(DT_RELR, DT_RELRSZ, 8) else {
+                    return Ok(Self::None);
+                };
+                let words = relr
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u64::from_le_bytes);
+                if tags.get(&DT_RELRENT).is_some_and(|&n| n != 8)
+                    || crate::elf::packed_slots(load_base, words, |slot| {
+                        writes.push((
+                            slot,
+                            slot.checked_add(8)
+                                .ok_or("packed relocation extent overflows")?,
+                        ));
+                        Ok(())
+                    })
+                    .is_err()
+                {
+                    return Ok(Self::None);
+                }
+                crate::elf::remove_overlaps(&mut writes, &mut reloc_syms);
             }
         }
         Ok(Self::Elf {
@@ -476,5 +516,69 @@ fn elf_span_unverified(executable: LoadedExecutable<'_>, addr: u64, len: u64) ->
             Err(_) => true,
         },
         LoadedExecutable::Pe(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_elf_certificates_require_an_exclusive_nonwrapping_write() -> Result<(), String> {
+        use object::elf;
+        let base = 0x400000;
+        // RELA GLOB_DAT and JMPREL JUMP_SLOT. A second write need not start
+        // at either slot to invalidate it, nor carry another imported symbol.
+        let check = |offset, kind: elf::RelocationType, packed| -> Result<(bool, bool), String> {
+            let tags = [
+                (DT_SYMTAB, 0x400),
+                (DT_RELA, 0x600),
+                (DT_RELASZ, 48),
+                (DT_JMPREL, 0x640),
+                (DT_PLTRELSZ, 24),
+                (DT_RELR, 0x200),
+                (DT_RELRSZ, 16),
+            ];
+            let mut words = vec![
+                (0x418, 0x12 << 32),
+                (0x428, 32),
+                (0x600, 0x320),
+                (0x608, (1 << 32) | u64::from(R_X86_64_GLOB_DAT)),
+                (0x618, offset),
+                (
+                    0x620,
+                    u64::from(kind.0)
+                        | if kind == elf::R_X86_64_COPY {
+                            1 << 32
+                        } else {
+                            0
+                        },
+                ),
+                (0x640, 0x340),
+                (0x648, (1 << 32) | u64::from(R_X86_64_JUMP_SLOT)),
+                (0x200, 0x300),
+                (0x208, packed),
+            ];
+            for (n, (tag, value)) in tags.into_iter().enumerate() {
+                let at = 0x100 + n as u64 * 16;
+                words.extend([(at, tag as u64), (at + 8, value)]);
+            }
+            let raw = crate::elf::tests::relro_elf(true, &words);
+            let auth = RawImageAuth::from_elf(&raw, base)?;
+            Ok((
+                auth.elf_slot_certified(base + 0x320),
+                auth.elf_slot_certified(base + 0x340),
+            ))
+        };
+        assert_eq!(check(0x328, elf::R_X86_64_RELATIVE, 1)?, (true, true));
+        assert_eq!(check(0x327, elf::R_X86_64_RELATIVE, 1)?, (false, true));
+        assert_eq!(check(0x334, elf::R_X86_64_TLSDESC, 1)?, (true, false));
+        assert_eq!(check(0x308, elf::R_X86_64_COPY, 1)?, (false, true));
+        assert_eq!(
+            check(0x328, elf::R_X86_64_RELATIVE, 1 | (1 << 8))?,
+            (true, false)
+        );
+        assert_eq!(check(u64::MAX, elf::R_X86_64_RELATIVE, 1)?, (false, false));
+        Ok(())
     }
 }

@@ -4,6 +4,7 @@ use arch_common::MachineTarget;
 use std::collections::BTreeMap;
 
 use crate::{ImageMapping, hex_digest};
+pub mod n64;
 use arch_common::registers::gba::{ARM, THUMB};
 use arch_common::registers::x86::LONG;
 use arch_common::{Lifted, Lifter, Window, image_sha1};
@@ -32,6 +33,7 @@ pub enum EmbeddedFixture {
     Arm,
     Thumb,
     X86,
+    N64,
 }
 
 impl EmbeddedFixture {
@@ -42,6 +44,16 @@ impl EmbeddedFixture {
         let x86 = assume_canonical_memory_and_control_targets();
         let (mode, context, target, lifter, (hex, manifest)): (_, _, _, &dyn Lifter, _) = match self
         {
+            Self::N64 => {
+                let bytes=n64::image();
+                let code=n64::TEXT.iter().map(|r|(r.start,&bytes[(r.start-n64::CODE)as usize..(r.end-n64::CODE)as usize])).collect();
+                return inspect(Fixture{target:MachineTarget::MIPS_O32,context:n64::ENTRY.context,lifter:&arch_mips::Vr4300,
+                    names:BTreeMap::from([(n64::ENTRY,"entry".into()),(n64::HELPER,"helper".into())]),
+                    roots:vec![n64::ENTRY,n64::HELPER],code,readonly:vec![(n64::CODE,&bytes)],
+                    mappings:vec![ImageMapping{guest:n64::ENTRY,file_offset:0,len:bytes.len() as u64}],
+                    digest:hex_digest(image_sha1(&bytes)),
+                });
+            }
             Self::Arm => ("arm", ARM, MachineTarget::GBA, &Gba, corpus!("arm")),
             Self::Thumb => ("thumb", THUMB, MachineTarget::GBA, &Gba, corpus!("thumb")),
             Self::X86 => ("x86", LONG, MachineTarget::X86_SYSV, &x86, corpus!("x86")),

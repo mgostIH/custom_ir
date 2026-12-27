@@ -39,6 +39,23 @@ pub fn trace_audit(request: TraceAuditRequest<'_>) -> Result<TraceAudit<'_>> {
     trace::trace_audit(request).map_err(SdkError::analysis)
 }
 
+/// Render the canonical v2 report; discrepancies are data, not parse errors.
+pub fn write_audit(
+    report: &TraceAudit<'_>,
+    format: crate::ReportFormat,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    match format {
+        crate::ReportFormat::Json => {
+            serde_json::to_writer(&mut *out, report)
+                .map_err(|e| SdkError::analysis(e.to_string()))?;
+            writeln!(out).map_err(|e| SdkError::io("trace audit", e))?;
+        }
+        crate::ReportFormat::Text => report.write_text(out)?,
+    }
+    Ok(())
+}
+
 pub fn explain<'a>(
     index: &'a Index,
     trace: &'a Trace,

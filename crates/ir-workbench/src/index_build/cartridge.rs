@@ -236,12 +236,39 @@ pub(super) fn fixture(
                 .unwrap_or_else(|| format!("{:#x}", at.pc)),
         );
     }
-    let mut data_ranges: Vec<_> = fixture
-        .readonly
-        .iter()
-        .map(|&(start, bytes)| (start, start + bytes.len() as u64))
-        .collect();
-    data_ranges.sort_unstable();
+    let boot = if fixture.target == arch_common::MachineTarget::MIPS_O32 {
+        Some(BootView::linked_fixture(
+            fixture.readonly[0].1,
+            ctx.project,
+            ctx.request.options,
+        )?)
+    } else {
+        None
+    };
+    let (extent, data_ranges) = if boot.is_some() {
+        let (start, bytes) = fixture.readonly[0];
+        let end = start + bytes.len() as u64;
+        let mut data = Vec::new();
+        let mut cursor = start;
+        for r in &ranges {
+            if cursor < r.start {
+                data.push((cursor, r.start));
+            }
+            cursor = r.end;
+        }
+        if cursor < end {
+            data.push((cursor, end));
+        }
+        ((start, end), data)
+    } else {
+        let mut ranges: Vec<_> = fixture
+            .readonly
+            .iter()
+            .map(|&(start, bytes)| (start, start + bytes.len() as u64))
+            .collect();
+        ranges.sort_unstable();
+        ((0, 0), ranges)
+    };
     let aligned = arch_gba::assume_aligned_loads();
     let lifter: &dyn Lifter = if ctx.request.options.gba_loads == GbaLoadPolicy::AssumeAligned {
         &aligned
@@ -253,10 +280,14 @@ pub(super) fn fixture(
         Input {
             target: fixture.target,
             image: Image {
-                origin: fixture.origin(),
+                origin: boot
+                    .as_ref()
+                    .map_or_else(|| fixture.origin(), |v| v.origin.as_ref()),
                 digest: &fixture.digest,
-                placement: ImagePlacement::Unmapped,
-                readonly: &fixture.readonly,
+                placement: boot
+                    .as_ref()
+                    .map_or(ImagePlacement::Unmapped, |v| v.placement),
+                readonly: boot.as_ref().map_or(&fixture.readonly, |v| &v.readonly),
             },
             roots,
             names: &fixture.names,
@@ -266,8 +297,8 @@ pub(super) fn fixture(
                 ..Default::default()
             },
             entry_coverage: false,
-            verified_entry: &|at| fixture.roots.contains(&at),
-            extent: (0, 0),
+            verified_entry: &|at| boot.is_none() && fixture.roots.contains(&at),
+            extent,
             exports: Vec::new(),
             imports: Vec::new(),
             dispatch_data: &[],
@@ -277,13 +308,24 @@ pub(super) fn fixture(
             rtti_truncated: false,
             local_tables: None,
         },
-        &|_, at| fixture.decode(at, lifter),
+        &|_, at| {
+            if boot.is_some() {
+                ir_image::fixture::n64::decode_with_contract(
+                    fixture.readonly[0].1,
+                    at,
+                    code_end(&ranges, at),
+                    ctx.request.options.assume_aligned_loads.into(),
+                )
+            } else {
+                fixture.decode(at, lifter)
+            }
+        },
     )
 }
 
 const BOOT_DECODE_ONLY: &str = "n64_rom_normalized_z64_boot_decode_only";
 
-pub(super) fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
+pub fn code_end(code: &[CodeRange], addr: Address) -> Option<u64> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
         return None;
     }
@@ -359,6 +401,160 @@ pub(super) fn restrict_project(
     }
 }
 
+/// One admitted boot view for inspection, dossier generation, and indexing.
+/// The mapping is not an immutable-data authority: only these spans are.
+pub struct BootView<'a> {
+    pub origin: std::borrow::Cow<'static, str>,
+    pub placement: ImagePlacement,
+    pub readonly: BootSpans<'a>,
+}
+
+impl<'a> BootView<'a> {
+    pub fn rom(
+        rom: &'a BootRom,
+        project: Option<&Project>,
+        opts: &super::IndexBuildOptions,
+    ) -> Result<Self, String> {
+        let payload = rom.kernel_range();
+        let mut subranges = n64_boot_subranges(project, Some(rom))?;
+        let immutable = opts.n64_immutable_payload;
+        if !opts.n64_immutable_rodata.is_empty() {
+            if immutable
+                || subranges.is_some()
+                || project.is_some_and(|p| !p.manifest.memory.is_empty())
+            {
+                return Err(
+                "n64_immutable_rodata conflicts with immutable payload or project memory ranges"
+                    .into(),
+            );
+            }
+            let mut spans = Vec::new();
+            let mut sorted = opts.n64_immutable_rodata.clone();
+            sorted.sort_unstable_by_key(|r| (r.start, r.end));
+            let mut last = payload.start;
+            for range in sorted {
+                if range.start < last || range.is_empty() {
+                    return Err("empty, inverted or overlapping N64 immutable boot ranges".into());
+                }
+                last = range.end;
+                let start = range.start;
+                let bytes = rom
+                    .payload_slice(range)
+                    .ok_or("N64 immutable boot range outside mapped payload")?;
+                spans.push((start, bytes));
+            }
+            subranges = Some(spans);
+        }
+        if immutable && subranges.is_some() {
+            return Err(
+            "immutable boot payload conflicts with the project's immutable-boot-ranges contract"
+                .into(),
+        );
+        }
+        if opts.n64_seed_parameter_tables
+            && (project.is_none_or(|p| p.manifest.code.is_empty()) || subranges.is_none())
+        {
+            return Err(
+            "n64_seed_parameter_tables requires explicit project code and immutable-boot-ranges"
+                .into(),
+        );
+        }
+
+        let readonly = if let Some(spans) = subranges {
+            spans
+        } else if immutable {
+            let full = [(payload.start, rom.payload())];
+            project
+                .filter(|p| !p.manifest.memory.is_empty())
+                .map_or_else(|| full.to_vec(), |p| p.readonly(&full))
+        } else {
+            Vec::new()
+        };
+        let full_payload = immutable && readonly.as_slice() == [(payload.start, rom.payload())];
+        Ok(Self::mapped(payload.start, readonly, full_payload, None))
+    }
+
+    pub fn linked_fixture(
+        bytes: &'a [u8],
+        project: Option<&Project>,
+        opts: &super::IndexBuildOptions,
+    ) -> Result<Self, String> {
+        if opts.n64_immutable_payload
+            || !opts.n64_immutable_rodata.is_empty()
+            || opts.n64_seed_parameter_tables
+            || n64_boot_subranges(project, None)?.is_some()
+        {
+            return Err(
+                "N64 boot memory switches require a ROM, not the immutable linked fixture".into(),
+            );
+        }
+        let start = ir_image::fixture::n64::CODE;
+        let ranges = [(start, bytes)];
+        let readonly = project
+            .filter(|p| !p.manifest.memory.is_empty())
+            .map_or_else(|| ranges.to_vec(), |p| p.readonly(&ranges));
+        Ok(Self::mapped(
+            start,
+            readonly,
+            false,
+            Some("n64_linked_fixture_image"),
+        ))
+    }
+
+    fn mapped(
+        entry: u64,
+        readonly: BootSpans<'a>,
+        full_payload: bool,
+        fixture: Option<&'static str>,
+    ) -> Self {
+        let effective_readonly = readonly.as_slice();
+        let restricted_boot = !effective_readonly.is_empty() && !full_payload;
+        let origin = if let Some(name) = fixture {
+            name.into()
+        } else if restricted_boot {
+            use std::fmt::Write as _;
+            let mut key = String::from("immutable_boot_ranges:");
+            for &(start, bytes) in effective_readonly {
+                write!(key, "[{start:#x},{:#x})", start + bytes.len() as u64)
+                    .expect("String write");
+            }
+
+            std::borrow::Cow::Owned(key)
+        } else if full_payload {
+            "immutable_boot_payload".into()
+        } else {
+            BOOT_DECODE_ONLY.into()
+        };
+        let boot_memory = if restricted_boot {
+            let geometry: Vec<_> = effective_readonly
+                .iter()
+                .flat_map(|&(start, bytes)| {
+                    start
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain((bytes.len() as u64).to_le_bytes())
+                })
+                .collect();
+            BootMemory::ImmutableRanges {
+                ranges_sha1: arch_common::image_sha1(&geometry),
+            }
+        } else if full_payload {
+            BootMemory::ImmutablePayload
+        } else {
+            BootMemory::Mutable
+        };
+
+        Self {
+            origin,
+            placement: ImagePlacement::MappedBoot {
+                entry,
+                memory: boot_memory,
+            },
+            readonly,
+        }
+    }
+}
+
 pub(super) fn n64(
     ctx: &Context<'_>,
     loaded: &AdmittedImage,
@@ -392,99 +588,7 @@ pub(super) fn n64(
                 .map_or_else(|| format!("{:#x}", at.pc), str::to_owned),
         );
     }
-    let mut subranges = n64_boot_subranges(project, Some(rom))?;
-    let immutable = opts.n64_immutable_payload;
-    if !opts.n64_immutable_rodata.is_empty() {
-        if immutable
-            || subranges.is_some()
-            || project.is_some_and(|p| !p.manifest.memory.is_empty())
-        {
-            return Err(
-                "n64_immutable_rodata conflicts with immutable payload or project memory ranges"
-                    .into(),
-            );
-        }
-        let mut spans = Vec::new();
-        let mut sorted = opts.n64_immutable_rodata.clone();
-        sorted.sort_unstable_by_key(|r| (r.start, r.end));
-        let mut last = payload.start;
-        for range in sorted {
-            if range.start < last || range.is_empty() {
-                return Err("empty, inverted or overlapping N64 immutable boot ranges".into());
-            }
-            last = range.end;
-            let start = range.start;
-            let bytes = rom
-                .payload_slice(range)
-                .ok_or("N64 immutable boot range outside mapped payload")?;
-            spans.push((start, bytes));
-        }
-        subranges = Some(spans);
-    }
-    if immutable && subranges.is_some() {
-        return Err(
-            "immutable boot payload conflicts with the project's immutable-boot-ranges contract"
-                .into(),
-        );
-    }
-    if opts.n64_seed_parameter_tables && (declared_code.is_none() || subranges.is_none()) {
-        return Err(
-            "n64_seed_parameter_tables requires explicit project code and immutable-boot-ranges"
-                .into(),
-        );
-    }
-    let full = [(payload.start, rom.payload())];
-    let base_readonly = if immutable { full.as_slice() } else { &[] };
-    let readonly = project
-        .filter(|p| immutable && !p.manifest.memory.is_empty())
-        .map(|p| p.readonly(base_readonly));
-    let origin = if immutable {
-        "immutable_boot_payload"
-    } else {
-        BOOT_DECODE_ONLY
-    };
-    let effective_readonly = subranges
-        .as_deref()
-        .or(readonly.as_deref())
-        .unwrap_or(base_readonly);
-    let full_payload = immutable && effective_readonly == base_readonly;
-    let restricted_boot = !effective_readonly.is_empty() && !full_payload;
-    let range_key = (restricted_boot).then(|| {
-        use std::fmt::Write as _;
-        let mut key = String::from("immutable_boot_ranges:");
-        for &(start, bytes) in effective_readonly {
-            write!(key, "[{start:#x},{:#x})", start + bytes.len() as u64).expect("String write");
-        }
-        key
-    });
-    let origin = range_key.as_deref().unwrap_or(origin);
-    let origin = if immutable && effective_readonly.is_empty() {
-        BOOT_DECODE_ONLY
-    } else {
-        origin
-    };
-    let boot_memory = if restricted_boot {
-        let geometry: Vec<_> = effective_readonly
-            .iter()
-            .flat_map(|&(start, bytes)| {
-                start
-                    .to_le_bytes()
-                    .into_iter()
-                    .chain((bytes.len() as u64).to_le_bytes())
-            })
-            .collect();
-        BootMemory::ImmutableRanges {
-            ranges_sha1: arch_common::image_sha1(&geometry),
-        }
-    } else if full_payload {
-        BootMemory::ImmutablePayload
-    } else {
-        BootMemory::Mutable
-    };
-    let placement = ImagePlacement::MappedBoot {
-        entry: payload.start,
-        memory: boot_memory,
-    };
+    let view = BootView::rom(rom, project, opts)?;
 
     let mut data_ranges = Vec::new();
     let mut start = payload.start;
@@ -502,10 +606,10 @@ pub(super) fn n64(
         Input {
             target: loaded.target(),
             image: Image {
-                origin,
+                origin: &view.origin,
                 digest: loaded.digest(),
-                placement,
-                readonly: effective_readonly,
+                placement: view.placement,
+                readonly: &view.readonly,
             },
             roots,
             names: &BTreeMap::new(),

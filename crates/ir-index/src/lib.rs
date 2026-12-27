@@ -3,6 +3,7 @@
 //! [`whole`] builds summaries one strongly connected region at a time; this
 //! module defines the gzipped NDJSON wire schema; [`driver`] is the CLI glue.
 pub mod audit;
+pub mod diff;
 mod compact;
 mod coordinates;
 pub use coordinates::{GuestCodePc, GuestDataAddr, GuestSite};
