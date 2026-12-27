@@ -247,7 +247,7 @@ fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
     let last = tampered_bytes.len() - 1;
     tampered_bytes[last] ^= 0xff;
     let tampered_prog = Program::<Elf64>::from_elf_bytes(tampered_bytes).expect("admit tampered");
-    let tampered_spec = GdbTargetSpec::from_elf(&tampered_prog, elf_path).expect("tampered spec");
+    let tampered_spec = GdbTargetSpec::from_elf(&tampered_prog, elf_path.clone()).expect("tampered spec");
     let err_disk = ir_sdk::live::gdb::collect_gdb_recording(
         &tampered_spec,
         adapter,
@@ -262,6 +262,38 @@ fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
     .expect_err("caller-mutated raw_bytes must fail against disk image before spawn");
     assert!(err_disk.to_string().contains("SHA-1"), "{err_disk}");
     assert!(!err_disk.to_string().contains("nonexistent"), "{err_disk}");
+
+    // Positive patched fixed-address ET_EXEC descriptor must pass validation and reach spawn.
+    let edit = PatchEdit::new(
+        ex08::PATCH_VA,
+        ex08::ORIG_PATCH_BYTES.to_vec(),
+        ex08::NEW_PATCH_BYTES.to_vec(),
+        Some("et-exec-patch".to_owned()),
+    )
+    .expect("edit");
+    let rev = program
+        .apply_patch(PatchSet::from_edits(vec![edit]).expect("patch set"))
+        .expect("apply patch");
+    let mut patched_spec = GdbTargetSpec::from_elf(&program, elf_path).expect("base spec");
+    patched_spec.apply_revision(rev.revision()).expect("apply revision to spec");
+    let err_spawn = ir_sdk::live::gdb::collect_gdb_recording(
+        &patched_spec,
+        adapter,
+        "127.0.0.1:1",
+        None,
+        1000,
+        64,
+        ir_sdk::live::GdbClosePolicy::Detach,
+        false,
+        &[],
+    )
+    .expect_err("missing adapter after validation passes");
+    assert!(
+        err_spawn.to_string().contains("nonexistent")
+            || err_spawn.to_string().contains("No such file")
+            || err_spawn.to_string().contains("ir-gdb-adapter"),
+        "expected valid patched ET_EXEC spec to pass validation and reach spawn, got: {err_spawn}"
+    );
 }
 
 #[test]
@@ -301,7 +333,7 @@ fn gba_replay_feature_helpers_link_and_reject_empty_trace() {
 #[cfg(unix)]
 #[test]
 #[ignore = "requires live ir-gdb-adapter (run with -- --ignored)"]
-fn cross_arm_seed_binding_tracks_apply_revert_and_restore() {
+fn cross_arm_seed_binding_tracks_apply_revert_and_reapply() {
     use ir_sdk::concolic::{SEED_PROVENANCE, SeedBinding, SeedBindingKind, VerifiedSeed, verify_seed_binding};
     use ir_sdk::live::{GDB_ADAPTER, GDB_ADAPTER_ENV, GdbClosePolicy, locate_named};
 

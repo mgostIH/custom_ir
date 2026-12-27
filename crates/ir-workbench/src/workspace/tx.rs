@@ -138,14 +138,16 @@ pub enum PlacementExpectation {
     Any,
     /// Require `overlay.json` to remain unmapped (`image_base == None`).
     Unmapped,
-    /// Require `overlay.json` to carry `image_base == Some(base)`.
+    /// Legacy optional-base check: allow absent `image_base` or `Some(base)`.
+    OptionalBase(u64),
+    /// Strictly require `overlay.json` to carry `image_base == Some(base)`.
     Base(u64),
 }
 
 impl PlacementExpectation {
     pub fn from_optional_base(base: Option<u64>) -> Self {
         match base {
-            Some(b) => Self::Base(b),
+            Some(b) => Self::OptionalBase(b),
             None => Self::Any,
         }
     }
@@ -160,7 +162,7 @@ impl PlacementExpectation {
     fn expected_base(self) -> Option<u64> {
         match self {
             Self::Any | Self::Unmapped => None,
-            Self::Base(b) => Some(b),
+            Self::OptionalBase(b) | Self::Base(b) => Some(b),
         }
     }
 
@@ -173,7 +175,16 @@ impl PlacementExpectation {
                 }
                 Ok(())
             }
-            Self::Base(base) => overlay.check_base(Some(base)),
+            Self::OptionalBase(base) => overlay.check_base(Some(base)),
+            Self::Base(base) => {
+                if overlay.image_base != Some(base) {
+                    return Err(format!(
+                        "overlay image_base {:?} does not match required base {base:#x}",
+                        overlay.image_base
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -918,9 +929,7 @@ pub fn preview_with_placement(
             ));
         }
         let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, false, policy, ops)?;
-        if placement == PlacementExpectation::Unmapped {
-            placement.check_overlay(&overlay)?;
-        }
+        placement.check_overlay(&overlay)?;
         overlay.canonicalize()?;
         return Ok(report);
     }
@@ -940,9 +949,7 @@ pub fn preview_with_placement(
             ));
         }
         let (_, _, _, report) = apply_ops(&mut overlay, &mut hyps, &mut asms, existed, policy, ops)?;
-        if placement == PlacementExpectation::Unmapped {
-            placement.check_overlay(&overlay)?;
-        }
+        placement.check_overlay(&overlay)?;
         overlay.canonicalize()?;
         Ok(report)
     })
@@ -1017,9 +1024,7 @@ fn commit_locked(
 
     let (ov_changed, hyp_changed, asm_changed, mut report) =
         apply_ops(&mut overlay, &mut hyps, &mut asms, overlay_existed, policy, ops)?;
-    if placement == PlacementExpectation::Unmapped {
-        placement.check_overlay(&overlay)?;
-    }
+    placement.check_overlay(&overlay)?;
     if !ov_changed && !hyp_changed && !asm_changed {
         let ov_out = if overlay_existed { Some(overlay) } else { None };
         return Ok((
@@ -2273,6 +2278,23 @@ mod tests {
         )?;
         assert_eq!(rev2, Revision(2));
         assert_eq!(ov2.expect("overlay").image_base, None);
+
+        // Strict PlacementExpectation::Base(0x1000) must reject absent image_base and SetImageBase Replace.
+        assert!(
+            preview_with_placement(&ov_path, &sha, PlacementExpectation::Base(0x1000), Some(Revision(2)), ConflictPolicy::Replace, &[])
+                .is_err_and(|e| e.contains("required base"))
+        );
+        fs::write(&ov_path, &mapped_bytes).map_err(|e| e.to_string())?;
+        let change_base = EditOp::SetImageBase { base: 0x2000 };
+        assert!(
+            preview_with_placement(&ov_path, &sha, PlacementExpectation::Base(0x1000), Some(Revision(1)), ConflictPolicy::Replace, std::slice::from_ref(&change_base))
+                .is_err_and(|e| e.contains("required base"))
+        );
+        assert!(
+            commit_returning_state_with_placement(&ov_path, &sha, PlacementExpectation::Base(0x1000), Some(Revision(1)), ConflictPolicy::Replace, &[change_base])
+                .is_err_and(|e| e.contains("required base"))
+        );
+        assert_eq!(fs::read(&ov_path).map_err(|e| e.to_string())?, mapped_bytes);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

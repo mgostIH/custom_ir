@@ -1040,7 +1040,14 @@ fn validate_gdb_spec_bytes(
     compare_gdb_base_fields(spec, &expected)?;
     if is_patched {
         let placement = match spec.format_flag {
-            "elf" | "pe" => PlacementRequest::at(spec.patch_static_base.unwrap_or(expected.static_base)),
+            "elf" => {
+                if expected.elf.as_ref().is_some_and(|e| e.pie) {
+                    PlacementRequest::at(spec.patch_static_base.unwrap_or(expected.static_base))
+                } else {
+                    PlacementRequest::default()
+                }
+            }
+            "pe" => PlacementRequest::at(spec.patch_static_base.unwrap_or(expected.static_base)),
             "gba" | "n64" => PlacementRequest::default(),
             _ => {
                 return Err(SdkError::invalid_argument(
