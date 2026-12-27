@@ -1,6 +1,36 @@
 use super::parse::resolve_block;
 use super::*;
 
+#[derive(Debug)]
+pub(super) enum ReturnSelectionError {
+    NoExplicitReturn,
+    IndirectExit,
+    Ambiguous(Vec<BlockId>),
+    Check(String),
+}
+
+impl std::fmt::Display for ReturnSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoExplicitReturn => f.write_str(
+                "no explicit or frame-proved machine return (a machine return may need --private-stack)",
+            ),
+            Self::IndirectExit => {
+                f.write_str("unclassified indirect exit; select an explicit bbN")
+            }
+            Self::Ambiguous(exits) => {
+                let list: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
+                write!(
+                    f,
+                    "ambiguous return target ({}); select the desired bbN",
+                    list.join(", ")
+                )
+            }
+            Self::Check(message) => f.write_str(message),
+        }
+    }
+}
+
 pub(super) fn query_block(
     scope: &Scope<'_, '_>,
     text: &str,
@@ -12,10 +42,9 @@ pub(super) fn query_block(
         return resolve_block(names, scope.function().blocks.len(), text);
     }
     let literal = names.and_then(|n| n.blocks.get("return")).copied();
-    let exits = return_blocks(scope, returns, inlined, literal)?;
+    let exits = return_blocks(scope, returns, inlined, literal).map_err(|e| e.to_string())?;
     if exits.len() != 1 {
-        let list: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
-        return Err(format!("ambiguous return target ({}); select the desired bbN", list.join(", ")));
+        return Err(ReturnSelectionError::Ambiguous(exits).to_string());
     }
     Ok(exits[0])
 }
@@ -27,7 +56,7 @@ pub(super) fn return_blocks(
     returns: Option<&Frame>,
     inlined: bool,
     literal: Option<BlockId>,
-) -> Result<Vec<BlockId>, String> {
+) -> Result<Vec<BlockId>, ReturnSelectionError> {
     let function = scope.function();
     let exits: Vec<_> = function
         .blocks
@@ -40,24 +69,25 @@ pub(super) fn return_blocks(
         })
         .collect();
     let Some(&at) = exits.first() else {
-        return literal.map(|b| vec![b]).ok_or_else(|| {
-            "no explicit or frame-proved machine return (a machine return may need --private-stack)".to_owned()
-        });
+        return literal
+            .map(|b| vec![b])
+            .ok_or(ReturnSelectionError::NoExplicitReturn);
     };
     if literal != Some(at) || exits.len() > 1 {
         for (n, b) in function.blocks.iter().enumerate() {
             let id = BlockId(n as u32);
             if matches!(b.term, Term::IndirectJump { .. })
                 && !returns.is_some_and(|fr| fr.machine_returns.contains_key(&id))
-                && (!inlined || check::reach(scope, id)? != Verdict::Proved)
+                && (!inlined
+                    || check::reach(scope, id).map_err(ReturnSelectionError::Check)?
+                        != Verdict::Proved)
             {
-                return Err("unclassified indirect exit; select an explicit bbN".to_owned());
+                return Err(ReturnSelectionError::IndirectExit);
             }
         }
     }
     if literal.is_some_and(|label| label != at || exits.len() > 1) {
-        let list: Vec<_> = exits.iter().map(|b| format!("bb{}", b.0)).collect();
-        return Err(format!("ambiguous return target ({}); select the desired bbN", list.join(", ")));
+        return Err(ReturnSelectionError::Ambiguous(exits));
     }
     Ok(exits)
 }

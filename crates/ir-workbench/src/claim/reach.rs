@@ -26,13 +26,14 @@ pub(super) fn run(
         let literal = ctx.subject.names.as_ref().and_then(|n| n.blocks.get("return")).copied();
         let exits = match return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), None) {
             Ok(exits) => exits,
-            Err(e) if literal.is_some()
-                && (e.starts_with("no explicit or frame-proved machine return")
-                    || e.starts_with("unclassified indirect exit")) =>
-            {
-                return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), literal)?
+            Err(
+                cfg::ReturnSelectionError::NoExplicitReturn
+                | cfg::ReturnSelectionError::IndirectExit,
+            ) if literal.is_some() => {
+                return_blocks(scope, ctx.returns, !ctx.subject.inlined.is_empty(), literal)
+                    .map_err(|e| e.to_string())?
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.to_string()),
         };
         if aligned {
             check_alignment(scope, exits.iter().copied())?;

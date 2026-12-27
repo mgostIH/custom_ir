@@ -127,6 +127,25 @@ fn exhausted(budget: &SolverBudget) -> bool {
     matches!(budget.remaining(), (0, _) | (_, 0..=3))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BranchQueryMode {
+    GeneralOnly,
+    CallerRangesOnly,
+    GeneralThenCallerRanges,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BranchScope {
+    General,
+    CallerRanges,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BranchFact {
+    live: bool,
+    used_caller_ranges: bool,
+}
+
 impl BranchReport {
     fn charge(&mut self, calls: usize, ticks: u64) {
         self.sat_calls += calls;
@@ -140,32 +159,43 @@ impl BranchReport {
     fn branch(
         &mut self,
         budget: &SolverBudget,
-        conditional_only: bool,
-        caller_ranges: bool,
-        solve: impl Fn(bool) -> Result<prune::Constancy<bool>, String>,
-    ) -> Result<Option<(bool, bool)>, String> {
+        mode: BranchQueryMode,
+        solve: impl Fn(BranchScope) -> Result<prune::Constancy<bool>, String>,
+    ) -> Result<Option<BranchFact>, String> {
         use prune::Constancy::*;
-        let mut conditional = conditional_only;
+        let mut current = match mode {
+            BranchQueryMode::CallerRangesOnly => BranchScope::CallerRanges,
+            BranchQueryMode::GeneralOnly | BranchQueryMode::GeneralThenCallerRanges => {
+                BranchScope::General
+            }
+        };
+        let fallback_allowed = matches!(mode, BranchQueryMode::GeneralThenCallerRanges);
         loop {
+            let conditional = current == BranchScope::CallerRanges;
             if exhausted(budget) {
-                self.conditional_truncated |= conditional || caller_ranges;
+                self.conditional_truncated |= conditional || fallback_allowed;
                 self.omitted_branches += 1;
                 return Ok(None);
             }
             if conditional {
                 self.conditional_attempts += 1;
             }
-            match solve(conditional)? {
+            match solve(current)? {
                 Constant(live) => {
                     self.checked_branches += 1;
-                    return Ok(Some((live, conditional)));
+                    return Ok(Some(BranchFact {
+                        live,
+                        used_caller_ranges: conditional,
+                    }));
                 }
                 Interrupted(_) => {
-                    self.conditional_truncated |= conditional || caller_ranges;
+                    self.conditional_truncated |= conditional || fallback_allowed;
                     self.omitted_branches += 1;
                     return Ok(None);
                 }
-                NotEstablished if !conditional && caller_ranges => conditional = true,
+                NotEstablished if !conditional && fallback_allowed => {
+                    current = BranchScope::CallerRanges;
+                }
                 NotEstablished => {
                     self.checked_branches += 1;
                     return Ok(None);
@@ -521,23 +551,27 @@ pub fn branches(
                 report.range_inspections.push((f.entry, closed));
             }
             for (pc, at) in candidates {
-                let Some((live, constrained_query)) =
-                    report.branch(&budget, conditional_call, !ranges.is_empty(), |conditional| {
-                        if conditional {
-                            prune::excluded_branch(&constrained, at, &returns)
-                        } else {
-                            prune::excluded_branch(&scope, at, &[])
-                        }
-                    })?
+                let mode = if conditional_call {
+                    BranchQueryMode::CallerRangesOnly
+                } else if !ranges.is_empty() {
+                    BranchQueryMode::GeneralThenCallerRanges
+                } else {
+                    BranchQueryMode::GeneralOnly
+                };
+                let Some(fact) = report.branch(&budget, mode, |query_scope| match query_scope {
+                    BranchScope::CallerRanges => prune::excluded_branch(&constrained, at, &returns),
+                    BranchScope::General => prune::excluded_branch(&scope, at, &[]),
+                })?
                 else {
                     continue;
                 };
+                let live = fact.live;
                 let stmt = BoundStatement::bind(
                     Subject::Machine(&subject),
                     format!("exclude branch bb{}", at.0),
                     vec![Site::Term(at)],
                     Property::ExcludedBranch,
-                    if constrained_query { &ranges } else { &[] },
+                    if fact.used_caller_ranges { &ranges } else { &[] },
                 );
                 let decision = decide(
                     stmt,
@@ -1707,10 +1741,14 @@ fn budget_interruptions_are_not_completed_obligations() -> Result<(), String> {
     division_witness(&mut report, &budget, &sites, None, |_, _| {
         Ok(Verdict::Unknown(Unknown::Budget(Budget::Ticks)))
     })?;
-    report.branch(&budget, false, false, |_| {
+    report.branch(&budget, BranchQueryMode::GeneralOnly, |_| {
         Ok(prune::Constancy::Interrupted(Budget::Calls))
     })?;
-    report.branch(&SolverBudget::new(0, 1000), true, false, |_| panic!("no calls left"))?;
+    report.branch(
+        &SolverBudget::new(0, 1000),
+        BranchQueryMode::CallerRangesOnly,
+        |_| panic!("no calls left"),
+    )?;
     assert_eq!((report.checked_divisions, report.checked_branches), (0, 0));
     assert_eq!((report.omitted_divisions, report.omitted_branches), (1, 2));
     assert!(report.conditional_truncated);

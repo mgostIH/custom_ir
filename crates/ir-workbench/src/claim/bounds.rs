@@ -23,7 +23,8 @@ pub(super) fn run(
     let inlined = &ctx.subject.inlined;
     let value_text = value_text.trim();
     let exits = if at_text == "return" && register(value_text, arch).is_ok() {
-        let exits = return_blocks(scope, returns, !inlined.is_empty(), None)?;
+        let exits = return_blocks(scope, returns, !inlined.is_empty(), None)
+            .map_err(|e| e.to_string())?;
         if aligned {
             check_alignment(scope, exits.iter().copied())?;
         }

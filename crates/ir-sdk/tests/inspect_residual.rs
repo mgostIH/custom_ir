@@ -304,6 +304,33 @@ fn unverified_bytes_in_a_leaf_prevent_both_summary_and_splice() -> Test {
     Ok(())
 }
 #[test]
+fn unscoped_ir_inspection_rejects_unverified_byte_overlaps() -> Test {
+    use ir_sdk::inspect::{InspectionFormat, InspectionOptions, inspect_image};
+    for offset in [0, 1] {
+        let mut bytes = fixture::relro_with_external_function();
+        bytes[16] = 2; // ET_EXEC
+        bytes[0x2300..0x2308].copy_from_slice(&(0x401180u64 + offset).to_le_bytes());
+        bytes[0x2308..0x2310].copy_from_slice(&37u64.to_le_bytes()); // IRELATIVE inside mov rax,rdi
+        bytes[0x1370..0x1376].copy_from_slice(&[0xe8, 0x0b, 0xfe, 0xff, 0xff, 0xc3]);
+        let p = Program::<Elf64>::from_elf_bytes(bytes)?;
+        let entry = p.function(0x401180)?.address();
+        let listing = inspect_image(
+            p.image(),
+            entry,
+            &InspectionOptions {
+                format: InspectionFormat::Ir,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            listing.contains("DecodeFailed(\"instruction overlaps unverified loader bytes\")")
+                && !listing.contains("fn @"),
+            "unexpected unscoped IR listing for offset {offset}:\n{listing}"
+        );
+    }
+    Ok(())
+}
+#[test]
 fn root_input_binding_does_not_leak_into_native_callee() -> Test {
     let mut bytes = fixture::image();
     // Native leaf at 0x401280: bsf eax, ecx; ret (reads UNDEFINED_RESULT input 1 on ecx == 0).

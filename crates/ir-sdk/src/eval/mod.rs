@@ -5,7 +5,7 @@
 //! owned, lifetime-free results ([`EvalResult`]).
 //!
 //! When the optional `cranelift` feature is enabled,
-//! [`eval_with_cranelift_parity`] and [`eval_ir_with_cranelift_parity`] execute
+//! `eval_with_cranelift_parity` and `eval_ir_with_cranelift_parity` execute
 //! the exact same lifted or standalone IR through both the interpreter and
 //! `ir-cranelift` native JIT code and compare their outcomes honestly.
 

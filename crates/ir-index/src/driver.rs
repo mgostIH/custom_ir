@@ -370,7 +370,7 @@ impl ReplayInput {
                 return Err(format!("{}: replay archive indexed for {}/{}, expected {}/{}",
                     file.display(), source.isa, source.abi, self.isa, self.abi));
             }
-            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --replay)", file.display()))
+            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --index-reusable or --replay)", file.display()))
         }).as_ref().map_err(Clone::clone)
     }
 }

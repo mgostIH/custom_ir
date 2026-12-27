@@ -340,6 +340,35 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: 
   [`SnapshotOrigin::from_trusted_sandbox_evaluation`] is a trusted-materializer
   boundary constructor (bound to `output_key`, non-`Deserialize`), not a
   cross-crate unforgeable capability; detached bytes record `DetachedBytes`.
+- **Bounded emitted SysV leaf evidence (`D2a`, `ir_sdk::emit`):**
+  [`emit::EmittedLeaf`] verifies bounded x86-64 SysV leaf snapshots (no calls,
+  no memory writes, no non-return memory reads, `<= MAX_EMITTED_BYTES`) with
+  exact extensional checks, differential sampling, and explicit-choice witness
+  replay. Resulting evidence retains `AssumesFrozenFetchWindow` and cannot be
+  promoted to `ProvedOnMachine`, `ClosedEquivalence`, or static index
+  authority (enforced by 3 `compile_fail` doctests).
+- **`pseudo v2` JSON envelope (`PSEUDO_JSON_VERSION = 2`):** Shared across
+  `render_pseudo_json` (`P`), `DecompFunc::to_json` (`F`), and `Zoom::to_json`
+  (`Z`):
+  - Always present on `P`, `F`, `Z`: top-level `format`, `format_version`,
+    `isa`, `abi`, `view`, `frame`, `memory`, `strict`, `functions`, nullable
+    `type_analysis_notice`; per-function `subject`, `strict`,
+    `presentation_revision`, `root`, `nodes`, `expressions`, `provenance`,
+    `proof`, `diagnostics`, `accounting_verified`, nullable `annotation`,
+    `zoom` (`null` on `P`/`F`, object on `Z`), `boundary_edges` (`[]` on
+    `P`/`F`, array on `Z`).
+  - Plan-only decorations (present on `P`, absent on `F`/`Z`): nullable
+    `overlay`, `params` array, nullable `capabilities`, `proof_branches` and
+    `site_receipt_annotations` arrays, statement `access` (memory ops only;
+    `endian` is `le|be`, whereas core op endian is `Little|Big`), and transfer
+    nullable `dispatch` / `fp_predicate`.
+  - `proof.status` is one of `Unattempted`, `Incomplete`, `Proved`,
+    `Conditional`, or `Disproven` (with replayable `witness` required for
+    `Disproven`). Deserialized `ProofAuthority` is never accepted as
+    suppression authority.
+  - Bounded `--smt-prune` records `ProofCompleteness::Partial`, the exact
+    `ir_sat::prune::PlanOutcome`, and explicit premises (including
+    `assume-canonical-memory-and-control-targets` on x86-64).
 - **Live session evidence and admission:** `Session::observations` returns
   `Err(EvidenceError)` whenever code generation mutated, evidence diverged, or
   the image binding mismatched. `Checkpoint` is opaque and session-owned;

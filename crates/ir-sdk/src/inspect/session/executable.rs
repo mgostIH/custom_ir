@@ -27,17 +27,14 @@ pub(super) fn elf_listing_decoder<'a>(
     scoped: bool,
 ) -> impl Fn(Address, Address) -> Result<Option<Lifted>, String> + 'a {
     let scoped = scoped || options.specialize.is_some();
-    let pseudo = options.format.is_pseudo_family();
     move |root, at| {
         if scoped {
             admitted_elf_decode(image, root, at, lifter)
-        } else if pseudo {
+        } else {
             admitted_decode(
                 |len| image.overlaps_unverified_bytes(at.pc, len),
                 || image.decode(at, None, lifter),
             )
-        } else {
-            image.decode(at, None, lifter)
         }
     }
 }

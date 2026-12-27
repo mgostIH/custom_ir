@@ -163,9 +163,9 @@ pub(super) fn prepare(
         "{view:?}, {frame:?}, admitted immutable image ranges; bounded SMT: sites={}, per_site={:?}",
         budget.sites, budget.per_site
     );
-    let bounded = || {
+    let bounded = |outcome: prune::PlanOutcome| {
         ProofAuthority::sat_smt(
-            Some(scope.clone()),
+            Some(format!("{scope}; outcome={outcome:?}")),
             ProofCompleteness::Partial,
             premises.clone(),
         )
@@ -220,6 +220,7 @@ pub(super) fn prepare(
             budget.sites,
             contract.context,
         )?;
+        let outcome = proof.outcome();
         if proof.changes_cfg() {
             patches.push((entry, proof));
         } else if proof.has_constants() {
@@ -229,7 +230,7 @@ pub(super) fn prepare(
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body.id()),
-                    authority: bounded(),
+                    authority: bounded(outcome),
                     constants,
                     branches: Vec::new(),
                     site_receipts: Vec::new(),
@@ -238,13 +239,14 @@ pub(super) fn prepare(
         } else {
             notes.insert(
                 entry,
-                incomplete(&format!("no verified branch or constant; {scope}")),
+                incomplete(&format!("no verified branch or constant ({outcome:?}); {scope}")),
             );
         }
     }
     if !patches.is_empty() {
         let bodies = module.bodies.to_mut();
         for (entry, proof) in patches {
+            let outcome = proof.outcome();
             let body = bodies
                 .get_mut(&entry)
                 .ok_or("prune plan lost its function")?;
@@ -267,7 +269,7 @@ pub(super) fn prepare(
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body_id),
-                    authority: bounded(),
+                    authority: bounded(outcome),
                     branches,
                     constants: applied.constants,
                     site_receipts: Vec::new(),
