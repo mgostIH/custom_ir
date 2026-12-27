@@ -236,7 +236,10 @@ pub mod lean;
 ///     let prog = Program::<Elf64>::open_elf(elf)?;
 ///     let rev = prog.apply_patch(patch)?;
 ///     let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
-///     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
+///     // Use `Kill` on disposable targets so a non-`Applied` revert cannot detach with modified bytes.
+///     let mut gdb_cfg = GdbAttachConfig::new("127.0.0.1:1234");
+///     gdb_cfg.on_close = GdbClosePolicy::Kill;
+///     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &gdb_cfg)?;
 ///     let require_applied = |label: &str, outcome: MutationOutcome| -> Result<()> {
 ///         match outcome {
 ///             MutationOutcome::Applied { .. } => Ok(()),

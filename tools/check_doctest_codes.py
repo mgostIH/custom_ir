@@ -21,10 +21,25 @@ import sys
 import tempfile
 from pathlib import Path
 
-OPEN_RE = re.compile(r"^\s*//[/!]\s*```compile_fail,(E\d{4})\s*$")
+FENCE_OPEN_RE = re.compile(r"^\s*//[/!]\s*```(.*)$")
+ERR_CODE_RE = re.compile(r"^E\d{4}$")
 CLOSE_RE = re.compile(r"^\s*//[/!]\s*```\s*$")
 STRIP_DOC_RE = re.compile(r"^\s*//[/!]\s?")
 EXTERN_CRATES = ("ir_sdk", "serde_json", "ir_protocol")
+
+
+def _parse_compile_fail_code(source: Path, lineno: int, info: str) -> str | None:
+    """Return the unique ``E####`` code for a compile_fail fence, or ``None`` otherwise."""
+    tokens = [tok for tok in re.split(r"[,\s]+", info.strip()) if tok]
+    if "compile_fail" not in tokens:
+        return None
+    codes = [tok for tok in tokens if ERR_CODE_RE.match(tok)]
+    unexpected = [tok for tok in tokens if tok not in {"compile_fail", "rust"} and not ERR_CODE_RE.match(tok)]
+    if unexpected or len(codes) != 1:
+        raise ValueError(
+            f"{source}:{lineno}: compile_fail fence {info.strip()!r} must specify exactly one valid E#### code"
+        )
+    return codes[0]
 
 
 def extract_compile_fail_blocks(source: Path) -> list[tuple[int, str, str]]:
@@ -33,24 +48,27 @@ def extract_compile_fail_blocks(source: Path) -> list[tuple[int, str, str]]:
     blocks: list[tuple[int, str, str]] = []
     idx = 0
     while idx < len(lines):
-        match = OPEN_RE.match(lines[idx])
+        match = FENCE_OPEN_RE.match(lines[idx])
         if not match:
             idx += 1
             continue
-        expected = match.group(1)
         start_line = idx + 1
+        info = match.group(1)
+        expected = _parse_compile_fail_code(source, start_line, info)
         idx += 1
         body: list[str] = []
         while idx < len(lines) and not CLOSE_RE.match(lines[idx]):
             body.append(STRIP_DOC_RE.sub("", lines[idx]))
             idx += 1
         if idx >= len(lines):
-            raise ValueError(f"{source}:{start_line}: unclosed compile_fail fence")
+            raise ValueError(f"{source}:{start_line}: unclosed fenced doc block")
+        idx += 1
+        if expected is None:
+            continue
         code = "\n".join(body) + "\n"
         if "fn " not in code:
             code = f"fn main() {{\n{code}}}\n"
         blocks.append((start_line, expected, code))
-        idx += 1
     return blocks
 
 
@@ -120,6 +138,7 @@ def resolve_externs(
 
 
 def check_blocks(
+    repo_root: Path,
     blocks: list[tuple[int, str, str]],
     externs: dict[str, Path],
     dep_dirs: list[Path],
@@ -141,6 +160,7 @@ def check_blocks(
             src_path.write_text(code, encoding="utf-8")
             proc = subprocess.run(
                 [*base_args, str(src_path), "-o", str(out_path)],
+                cwd=repo_root,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -213,7 +233,7 @@ def main() -> int:
         return 1
 
     externs, dep_dirs = resolve_externs(repo_root, args.target_dir, args.profile)
-    mismatches = check_blocks(blocks, externs, dep_dirs, args.edition)
+    mismatches = check_blocks(repo_root, blocks, externs, dep_dirs, args.edition)
     passed = len(blocks) - mismatches
     print(f"Verified {passed}/{len(blocks)} compile_fail doctests")
     return 0 if mismatches == 0 else 1
