@@ -16,6 +16,22 @@ pub use module::{CheckContract, CheckDiscovery, ExecutableMap, PreparedFunction,
 /// In addition to the ABI frame contract, required by any client observing the promoted IR.
 pub const PRIVATE_STACK_CONTRACT: &str = "private stack bytes are mapped, nonfaulting, plain RAM; only their exact slot accesses observe them (no bus trace, aliases, host/interrupt inspection, or post-exit observations of these bytes)";
 
+/// Lift and memory-view policy for an admitted image. Distinct policies can
+/// yield identical L1 while still describing different inspection subjects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiftDiscipline {
+    /// Concrete numeric evaluation view.
+    Numeric,
+    /// Conservative static-dispatch view.
+    StaticDispatch,
+    /// Exception-inclusive proof lifting (retains address and undefined-flag guards).
+    ProofLossless,
+    /// Canonicalized IR export for Lean 4 semantics.
+    LeanCanonical,
+    /// Matched cartridge ROM + ELF evidence for GBA claims.
+    MatchedCartridge,
+}
+
 /// The exact L1 view used for the function analysis and its separate provenance table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrView {

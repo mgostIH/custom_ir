@@ -24,6 +24,13 @@ pub use disasm::{
     DisasmRequest, MAX_AFTER, MAX_BEFORE, MAX_BYTES_CAP, disassemble, resolve_disasm_symbol,
     write_disasm_report,
 };
+pub(crate) use lift::PseudoInput;
+pub use ir_report::pseudo::{
+    BoundaryEdge, DecompEdge, DecompExpr, DecompFunc, DecompNode, DecompSource, DecompSubject,
+    DecompVerifier, EditError, ElisionReason, ExprId, ExprKind, NodeId, NodeKind, NodeOrigins,
+    OmittedRegion, ParallelBind, PlanDisposition, ProofAnnotation, ProofAuthority, ProofCompleteness,
+    ProofSource, ProofValidity, ProvenanceMap, SummaryKind, TransferKind, Zoom,
+};
 pub use lift::{
     CfgBlockSummary, CfgSummary, IrListing, LiftedFunction, PseudoListing, SliceDirection,
     SliceReport, SpecializeBudget, SpecializeReport, lift_function,

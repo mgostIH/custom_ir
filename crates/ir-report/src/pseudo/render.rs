@@ -256,6 +256,12 @@ impl std::fmt::Display for EntryName<'_> {
 }
 
 pub(super) fn function(out: &mut impl Write, listing: &PseudoPlan<'_>) -> io::Result<()> {
+    listing.function_name(out)?;
+    function_after_name(out, listing)
+}
+
+// Leave the editable header separate from the immutable, planned body.
+pub(super) fn function_after_name(out: &mut impl Write, listing: &PseudoPlan<'_>) -> io::Result<()> {
     let state = &mut RenderState::for_plan(listing);
     state.pc_base = choose_pc_base(listing);
     let opts = listing.opts;
@@ -634,6 +640,7 @@ pub(super) fn window(
         }
     };
     let omitted = total.saturating_sub(shown.len());
+    listing.function_name(out)?;
     listing.header(out, state, listing.elided_flags)?;
     if !listing.opts.strict {
         listing.call_legend_in(out, state)?;
@@ -1028,12 +1035,12 @@ impl<'a> PseudoPlan<'a> {
         writeln!(out)
     }
 
+    fn function_name(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "fn {}", calls::display_name(self.input, self.overlay, self.entry, !self.opts.strict))
+    }
+
     fn header(&self, out: &mut impl Write, state: &mut RenderState, elided: bool) -> io::Result<()> {
-        write!(
-            out,
-            "fn {}(",
-            calls::display_name(self.input, self.overlay, self.entry, !self.opts.strict)
-        )?;
+        write!(out, "(")?;
         let open = self.signature.open;
         for (i, param) in self.body.params.iter().enumerate() {
             if i != 0 {

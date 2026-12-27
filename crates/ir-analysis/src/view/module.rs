@@ -284,7 +284,20 @@ pub fn prepare_module<'a>(
     Ok(PreparedModule { bodies: Cow::Owned(bodies) })
 }
 
-impl PreparedModule<'_> {
+impl<'d> PreparedModule<'d> {
+    /// Project exactly one discovered entry without re-verifying raw IR or
+    /// detaching its provenance, observation contract, or canonical owner.
+    pub fn canonical_entry(discovery: &'d Discovery, entry: Address) -> Result<Self, String> {
+        let body = discovery.bodies.get(&entry).filter(|body| body.address() == entry)
+            .ok_or_else(|| format!("missing canonical body at {entry:?}"))?;
+        let bodies = if discovery.bodies.len() == 1 {
+            Cow::Borrowed(&discovery.bodies)
+        } else {
+            Cow::Owned(BTreeMap::from([(entry, Arc::clone(body))]))
+        };
+        Ok(Self { bodies })
+    }
+
     pub fn single(address: Address, function: Function, source: Provenance) -> Result<Self, String> {
         let body = CanonicalBody::new(address, function, source).map_err(|e| e.to_string())?;
         Ok(Self { bodies: Cow::Owned(BTreeMap::from([(address, Arc::new(body))])) })
@@ -367,6 +380,26 @@ mod tests {
         let prepared = PreparedFunction::from_body(body, &image, Some(&arch_common::abi::SYSV), false)?;
         assert!(prepared.frame().is_some());
         assert_eq!(prepared.canonical_body().ok_or("missing verified body")?.verified().layout(), Some(&layout));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_entry_projects_only_the_selected_owner_and_context() -> Result<(), String> {
+        use crate::body::BodyTable;
+        let arm = Address { context: arch_common::registers::gba::ARM, pc: 0x0800_0000 };
+        let thumb = Address { context: arch_common::registers::gba::THUMB, ..arm };
+        let mut discovery = Discovery::declared(arm, ir_core::text::parse("fn @arm() -> () { entry: ret }")?)?;
+        assert!(PreparedModule::canonical_entry(&discovery, thumb).is_err());
+        discovery.insert_standalone(thumb, ir_core::text::parse("fn @thumb() -> () { entry: ret }")?, Provenance::new())?;
+        let module = PreparedModule::canonical_entry(&discovery, thumb)?;
+        let owner = &discovery.bodies[&thumb];
+        let functions: &dyn BodyTable<Function> = &module;
+        let provenance: &dyn BodyTable<Provenance> = &module;
+        assert!(!functions.contains_key(&arm));
+        assert_eq!(functions.body_id(&thumb), Some(owner.id()));
+        assert_eq!(provenance.body_id(&thumb), Some(owner.id()));
+        assert!(std::ptr::eq(&functions[&thumb], owner.function()));
+        assert!(std::ptr::eq(&provenance[&thumb], owner.provenance()));
         Ok(())
     }
 

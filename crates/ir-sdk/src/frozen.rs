@@ -21,20 +21,15 @@ use std::{
 };
 
 use arch_common::{Isa, Lifter, MachineTarget, target::ExecutionPc};
-use ir_analysis::{
-    discover::{Discovery, Limits},
-    frame::FrameContract,
-    view::IrView,
-};
+use ir_analysis::discover::{Discovery, Limits};
 use ir_core::{
-    MemoryContract,
     ast::{Bits, ContextId, Function, RegId},
     provenance::{Address, Provenance},
 };
 use ir_eval::sandbox::{self, CalleeResolver, MemoryRegion, ScratchBufferSpec, Verdict};
 use ir_report::{
-    dossier::{Image as DossierImage, Input as DossierInput, ReadonlyContract},
-    pseudo::{PseudoOptions, render_pseudo_to_string},
+    dossier::{Image as DossierImage, ReadonlyContract},
+    pseudo::{DecompFunc, DecompRequest},
 };
 use ir_sat::{
     compare::Observe,
@@ -50,7 +45,7 @@ use crate::{
         ANALYST_MEM, Guest, MAX_BUFFER, MAX_BUFFERS, MAX_MAPPED_BYTES, MAX_MEMORY_BYTES,
         MAX_MEMORY_REGIONS, MAX_REGS, MAX_STEPS, Resolver, cartridge_elf,
     },
-    inspect::{CfgBlockSummary, CfgSummary, DisasmInst, DisasmListing, IrListing, PseudoListing},
+    inspect::{CfgBlockSummary, CfgSummary, DisasmInst, DisasmListing, IrListing, PseudoInput, PseudoListing},
     options::{ByteLen, GuestSpan, PseudoStyle, StackLayout},
     program::{Code, CodeState},
     target::{Gba, N64, Register, Target, X86Target},
@@ -1030,6 +1025,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
         Ok(FrozenLift {
             discovered,
+            limits,
             origin: self.code.origin().clone(),
         })
     }
@@ -1092,6 +1088,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
 /// control closure.
 pub struct FrozenLift {
     discovered: SnapshotDiscovery,
+    limits: Limits,
     origin: SnapshotOrigin,
 }
 
@@ -1175,60 +1172,31 @@ impl FrozenLift {
         }
     }
 
-    /// Render pseudo-C via `ir-report` using an explicitly empty immutable-data view.
-    pub fn pseudo_listing(&self, style: PseudoStyle) -> Result<PseudoListing> {
-        let strict = style == PseudoStyle::Strict;
-        let f = self.function();
-        let entry = self.entry();
-        let target = self.snapshot().placement().target();
-        let (isa, abi_name) = target.identity();
-        let functions = BTreeMap::from([(entry, f.clone())]);
-        let provenance = BTreeMap::from([(entry, self.provenance().clone())]);
-        let analysis =
-            ir_analysis::analyze(&functions, target.abi()).map_err(SdkError::analysis)?;
-        let name = format!("frozen_{:#x}", entry.pc);
-        let names = BTreeMap::from([(entry, name.clone())]);
-        let reg_names = |id: RegId| target.bank().name(id);
-        let digest = self.key().to_hex();
-        let input = DossierInput {
-            module: &name,
-            isa,
-            abi_name,
-            abi: target.abi(),
+    fn pseudo_input(&self) -> PseudoInput<'_> {
+        PseudoInput {
+            request: DecompRequest::Frozen(self.discovery_result()),
+            name: format!("frozen_{:#x}", self.entry().pc),
+            discovery: self.discovery(),
+            limits: self.limits,
             image: DossierImage {
                 origin: "ir-sdk-frozen",
-                digest: Some(&digest),
+                digest: None,
                 mappings: &[],
-                readonly: &[],
-                readonly_contract: ReadonlyContract::LoadBound,
+                readonly: self.snapshot().readonly_spans(),
+                readonly_contract: ReadonlyContract::Supplied,
                 placement: ir_index::ImagePlacement::Unmapped,
             },
-            discovery: self.discovery(),
-            view: IrView::Canonical,
-            functions: &functions,
-            provenance: &provenance,
-            analysis: &analysis,
-            memory: MemoryContract::Normal,
-            frame: FrameContract::AbiPrivateLocals,
-            limits: Limits::default(),
-            supplements: ir_report::dossier::Supplements {
-                names: Some(&names),
-                reg_names: Some(&reg_names),
-                ..ir_report::dossier::Supplements::default()
-            },
-        };
-        let opts = PseudoOptions {
-            strict,
-            ..PseudoOptions::default()
-        };
-        let text = render_pseudo_to_string(&input, &opts, None)
-            .map_err(|e| SdkError::analysis(e.to_string()))?;
-        Ok(PseudoListing {
-            name,
-            entry: format!("{:#x}/ctx{}", entry.pc, entry.context.0),
-            strict,
-            text,
-        })
+        }
+    }
+
+    /// Render pseudo-C using the snapshot's explicitly empty immutable-data view.
+    pub fn pseudo_listing(&self, style: PseudoStyle) -> Result<PseudoListing> {
+        self.pseudo_input().listing(style)
+    }
+
+    /// Return a verified AST bound to this snapshot key, never a static image or index.
+    pub fn decompile(&self, style: PseudoStyle) -> Result<DecompFunc> {
+        self.pseudo_input().decompile(style)
     }
 }
 
