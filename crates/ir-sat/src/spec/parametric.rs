@@ -56,8 +56,8 @@ pub fn check_frame(
             );
         }
     }
-    let below = match contract.registers.get(&SP) {
-        Some(WordInit::Fixed(x)) => contract
+    let below = match contract.registers.get(&SP).and_then(WordInit::fixed_bits) {
+        Some(x) => contract
             .regions
             .iter()
             .find(|r| {
@@ -67,7 +67,7 @@ pub fn check_frame(
                     == Some(x.low_u64())
             })
             .map_or(0, |r| r.bytes.len() as u64),
-        _ => 0,
+        None => 0,
     };
     check(
         program.original().function(),
@@ -241,11 +241,16 @@ fn check(
     below_sp: u64,
     limits: ExactLimits,
 ) -> Result<String, String> {
-    let fixed = |register: RegId| match contract.registers.get(&register) {
-        Some(WordInit::Fixed(bits)) => Ok(bits.low_u64()),
-        Some(WordInit::Full(_) | WordInit::Range { .. }) | None => {
-            Err(format!("the proof does not fix r{}", register.0))
+    let fixed = |register: RegId| {
+        let bits = contract
+            .registers
+            .get(&register)
+            .and_then(WordInit::fixed_bits)
+            .ok_or_else(|| format!("the proof does not fix r{}", register.0))?;
+        if bits.width() != Width::B32 {
+            return Err(format!("the proof must fix r{} at 32 bits", register.0));
         }
+        Ok(bits.low_u64())
     };
     let (sp, link) = (fixed(SP)?, fixed(LR)?);
     if link & 1 != u64::from(entry.context.0) {
@@ -354,7 +359,7 @@ impl Checker<'_> {
     fn run(&mut self, contract: &Contract) -> Result<(), String> {
         let mut registers = BTreeMap::new();
         for (register, init) in &contract.registers {
-            if let WordInit::Fixed(bits) = init {
+            if let Some(bits) = init.fixed_bits() {
                 registers.insert(*register, Abs::Clean(Some(bits.clone())));
             }
         }
@@ -637,9 +642,9 @@ impl Checker<'_> {
             self.dependent.insert((block, index));
             return Ok(());
         };
-        let (start, end) = (self.sp.wrapping_sub(self.window as u64), self.sp);
+        let (start, end) = (self.sp - self.window as u64, self.sp);
         let at = address.low_u64();
-        if at < end && at.wrapping_add(bytes as u64) > start {
+        if at < end && at.saturating_add(bytes as u64) > start {
             return Err(format!(
                 "bb{} accesses constant address {at:#010x} inside the proof's fixed stack window",
                 block.0
@@ -1030,6 +1035,14 @@ mod tests {
     fn the_proofs_entry_must_be_an_abi_call() -> Result<(), String> {
         let f = guest("jump tail", "indirect_jump %mode, %to")?;
         let fixed = |value: u64| WordInit::Fixed(Bits::from_u64(Width::B32, value));
+        for (reg, value) in [(SP, 0x0300_7f00), (LR, 0x0800_ff01)] {
+            let mut wide = contract();
+            wide.registers
+                .insert(reg, WordInit::Fixed(Bits::from_u64(Width::B64, value)));
+            let error = check(&f, &wide, ENTRY, 0x40, 4, ExactLimits::default())
+                .expect_err("wrong ABI width");
+            assert!(error.contains("32 bits"), "{error}");
+        }
         let mut misaligned = contract();
         misaligned.registers.insert(SP, fixed(0x0300_7f04));
         let mut inside = contract();

@@ -103,6 +103,16 @@ impl WordInit {
         }
     }
 
+    /// Borrow the value that `canonical` would encode as `Fixed`, including
+    /// singleton ranges supplied as struct literals.
+    fn fixed_bits(&self) -> Option<&Bits> {
+        match self {
+            Self::Fixed(value) => Some(value),
+            Self::Range { lo, hi } if lo == hi => Some(lo),
+            Self::Full(_) | Self::Range { .. } => None,
+        }
+    }
+
     /// Exact inclusive `(lo, hi)` bounds as `Bits`.
     pub fn bounds(&self) -> (Bits, Bits) {
         match self {
