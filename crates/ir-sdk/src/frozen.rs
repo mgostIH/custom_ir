@@ -121,16 +121,17 @@ fn check_fixed_output_overlap(
                 if std::mem::replace(&mut visited[((at.pc - payload.start) / 4) as usize], true) {
                     continue;
                 }
-                let unit = n64.decode(at, None).ok().flatten();
-                let inst_len = unit.as_ref().map_or(4, |u| u.len as u64);
-                if let Some(pc) = overlap_at(at.pc, inst_len) {
+                let unit = n64
+                    .decode(at, None)
+                    .map_err(|e| format!("cannot verify output_span against N64 code: {e}"))?
+                    .ok_or_else(|| {
+                        format!("cannot verify output_span: missing N64 instruction at {:#x}", at.pc)
+                    })?;
+                if let Some(pc) = overlap_at(at.pc, unit.len as u64) {
                     return Err(format!(
                         "output_span overlaps N64 executable code at {pc:#x}"
                     ));
                 }
-                let Some(unit) = unit else {
-                    continue;
-                };
                 if let Some(call) = unit.exits.direct_call() {
                     pending.push(call.target);
                 }

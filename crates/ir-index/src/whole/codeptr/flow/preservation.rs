@@ -152,7 +152,7 @@ pub fn run_frame_trial(
         None,
         Some(&mut pass),
         load,
-    )?;
+    )??;
     Ok(pass.outcomes)
 }
 

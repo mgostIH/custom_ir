@@ -660,12 +660,23 @@ pub struct Products {
     pub schedule: [u8; 32],
 }
 
-/// Replay could not prove that the shared trampoline budget was sufficient.
-const REUSE_FALLBACK: &str = "reuse: a build without the records might exhaust the trampoline evaluation budget";
+/// Only the shared trampoline budget can request another build. Ordinary
+/// failures (including arbitrary loader diagnostics) leave the loop via `?`.
+enum Retry {
+    WithoutReplay,
+    Serial,
+}
 
-/// Set when a parallel build refused trampoline evaluations: which ones
-/// depended on its schedule, so the serial build replaces it.
-const SERIAL_RERUN: &str = "parallel build exhausted the trampoline evaluation budget";
+type BuildAttempt = Result<(Vec<PublishedSummary>, RunProfile), Retry>;
+
+impl From<Retry> for String {
+    fn from(retry: Retry) -> Self {
+        match retry {
+            Retry::WithoutReplay => "replay could not certify the trampoline evaluation budget".into(),
+            Retry::Serial => "parallel build exhausted the trampoline evaluation budget".into(),
+        }
+    }
+}
 
 /// [`build_with_options`], also giving its [`Products`].
 pub fn build_exporting(
@@ -754,16 +765,30 @@ fn build_cached(
     mut load: impl FnMut(Address) -> Result<Discovery, String>,
 ) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     let mut first_cache = Some(cache);
+    with_budget_retries(options.jobs, |jobs, allow_replay| {
+        options.jobs = jobs;
+        let cache = first_cache.take().unwrap_or_else(|| {
+            if let Some(products) = products.as_deref_mut() {
+                *products = Products::default();
+            }
+            cache::Cache::new(options.cache)
+        });
+        build_once(entries, abi, readonly, limits, options, cache, seed_code, allow_replay,
+            audit.as_deref_mut(), products.as_deref_mut(), None, &mut load)
+    })
+}
+
+fn with_budget_retries(
+    mut jobs: usize,
+    mut attempt: impl FnMut(usize, bool) -> Result<BuildAttempt, String>,
+) -> Result<(Vec<PublishedSummary>, RunProfile), String> {
     let mut allow_replay = true;
     let mut parallel_fallback = false;
     loop {
-        let cache = first_cache.take().unwrap_or_else(|| cache::Cache::new(options.cache));
-        match build_once(entries, abi, readonly, limits, options, cache, seed_code, allow_replay,
-            audit.as_deref_mut(), products.as_deref_mut(), None, &mut load)
-        {
-            Err(error) if error == REUSE_FALLBACK && allow_replay => allow_replay = false,
-            Err(error) if error == SERIAL_RERUN && options.jobs > 1 => {
-                options.jobs = 1;
+        match attempt(jobs, allow_replay)? {
+            Err(Retry::WithoutReplay) if allow_replay => allow_replay = false,
+            Err(Retry::Serial) if jobs > 1 => {
+                jobs = 1;
                 parallel_fallback = true;
             }
             Ok((rows, mut profile)) => {
@@ -771,10 +796,7 @@ fn build_cached(
                 profile.parallel_fallback = parallel_fallback;
                 return Ok((rows, profile));
             }
-            Err(error) => return Err(error),
-        }
-        if let Some(products) = products.as_deref_mut() {
-            *products = Products::default();
+            Err(retry) => return Err(retry.into()),
         }
     }
 }

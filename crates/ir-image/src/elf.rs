@@ -1130,13 +1130,13 @@ impl Executable {
             }
             // The address point is two words past the ABI vtable symbol.
             // Its adjusted synthetic value may equal an adjacent import.
+            // Keep every candidate until visit_overlaps sees all writers:
+            // a later non-RTTI write must not hide a slot that needs a hole.
             if let Some(value) = value
                 && r.kind == elf::R_X86_64_64 && r.addend == 16
                 && r.symbol.as_ref().is_some_and(|s| s.undefined && abi_typeinfo_vtable(&s.name))
             {
                 self.rtti_import_vptrs.insert(r.slot.0, value);
-            } else if !self.rtti_import_vptrs.is_empty() {
-                self.rtti_import_vptrs.remove(&r.slot.0);
             }
             match value {
                 Some(value) if self.write(r.slot, value) => self.relocated += 1,
@@ -1911,6 +1911,7 @@ impl Encoded<'_> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.byte()?;
+            if shift == 63 && byte > 1 { return None; }
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 { return Some(value); }
         }
@@ -1919,17 +1920,17 @@ impl Encoded<'_> {
 
     fn sleb(&mut self) -> Option<i64> {
         let mut value = 0i64;
-        let mut shift = 0;
-        loop {
+        for shift in (0..64).step_by(7) {
             let byte = self.byte()?;
-            value |= i64::from(byte & 0x7f).checked_shl(shift)?;
-            shift += 7;
+            // Only the sign bit fits in byte ten; all higher bits must replicate it.
+            if shift == 63 && !matches!(byte, 0 | 0x7f) { return None; }
+            value |= i64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
-                if shift < 64 && byte & 0x40 != 0 { value |= -1i64 << shift; }
+                if shift < 63 && byte & 0x40 != 0 { value |= -1i64 << (shift + 7); }
                 return Some(value);
             }
-            if shift >= 64 { return None; }
         }
+        None
     }
 
     /// One pointer in `encoding`: absolute, relative to its own address,
@@ -2278,6 +2279,27 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn competing_rtti_and_relative_writes_punch_the_same_hole_in_either_table_order() -> Result<(), String> {
+        let name = b"\0_ZTVN10__cxxabiv117__class_type_infoE\0";
+        let slot = BASE + 0x320;
+        for (rtti, relative) in [(0x600, 0x618), (0x618, 0x600)] {
+            let mut words = tags(&[(elf::DT_RELA, 0x600), (elf::DT_RELASZ, 24),
+                (elf::DT_JMPREL, 0x618), (elf::DT_PLTRELSZ, 24),
+                (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, name.len() as u64)]);
+            words.extend([(0x418, 1 | (0x11 << 32)),
+                (rtti, 0x320), (rtti + 8, (1 << 32) | u64::from(elf::R_X86_64_64.0)), (rtti + 16, 16),
+                (relative, 0x320), (relative + 8, u64::from(elf::R_X86_64_RELATIVE.0)), (relative + 16, 0x500)]);
+            let mut raw = relro_elf(true, &words);
+            raw[0x480..0x480 + name.len()].copy_from_slice(name);
+            let loaded = Executable::load(&raw, Some(BASE))?;
+            let (&synthetic, _) = loaded.imports.first_key_value().expect("ABI import");
+            assert!(!loaded.imported_typeinfo_vptr(slot, synthetic + 16));
+            assert_eq!(loaded.readonly, [(BASE + 0x300, slot), (slot + 8, BASE + 0x1000)]);
+        }
+        Ok(())
+    }
+
     /// Touching read-only spans of two segments come back one piece per segment.
     #[test]
     fn readonly_spans_split_at_segment_boundaries() {
@@ -2292,6 +2314,22 @@ pub(crate) mod tests {
     fn holes_split_immutable_spans() {
         assert_eq!(immutable(vec![(0x100, 0x200), (0x180, 0x300)], &[(0x110, 0x118), (0x2f8, 0x308)]),
             [(0x100, 0x110), (0x118, 0x2f8)]);
+    }
+
+    #[test]
+    fn leb_pointers_reject_every_overflowing_tenth_byte() {
+        let decode = |prefix, last, encoding| {
+            let mut bytes = [prefix; 10];
+            bytes[9] = last;
+            Encoded { data: &bytes, origin: 0, data_base: 0, pos: 0 }.read(encoding)
+        };
+        for last in 0..=u8::MAX {
+            let unsigned = match last { 0 => Some(i64::MAX as u64), 1 => Some(u64::MAX), _ => None };
+            let signed = match last { 0 => Some(0), 0x7f => Some(i64::MIN as u64), _ => None };
+            assert_eq!(decode(0xff, last, 0x01), unsigned, "ULEB {last:#x}");
+            assert_eq!(decode(0x80, last, 0x09), signed, "SLEB {last:#x}");
+        }
+        assert_eq!(decode(0xff, 0, 0x09), Some(i64::MAX as u64));
     }
 
     #[test]

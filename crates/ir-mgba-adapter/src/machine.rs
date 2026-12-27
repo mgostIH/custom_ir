@@ -124,7 +124,7 @@ pub const MAX_KEY_SCHEDULE_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Supports `#` comments (full-line and inline), blank lines, and comma- or
 /// newline-separated `FRAME[-END]:MASK` entries via [`parse_key_schedule`].
 pub fn parse_key_schedule_file(path: &Path) -> Result<Vec<KeyEvent>, String> {
-    let bytes = read_bounded_regular_file_opts(path, MAX_KEY_SCHEDULE_FILE_BYTES, "key schedule", true)
+    let bytes = read_bounded_regular_file(path, MAX_KEY_SCHEDULE_FILE_BYTES, "key schedule")
         .map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| format!("{}: key schedule file must be valid UTF-8: {e}", path.display()))?;
@@ -436,19 +436,9 @@ const MAX_GBA_ROM_BYTES: usize = 0x0200_0000;
 const MAX_GBA_SAVE_BYTES: usize = 1024 * 1024;
 pub const MAX_GBA_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-fn read_bounded_regular_file(path: &std::path::Path, limit: usize, label: &str) -> Result<Vec<u8>, RuntimeError> {
-    read_bounded_regular_file_opts(path, limit, label, false)
-}
-
-fn read_bounded_regular_file_opts(
-    path: &std::path::Path,
-    limit: usize,
-    label: &str,
-    reject_symlinks: bool,
-) -> Result<Vec<u8>, RuntimeError> {
+fn read_bounded_regular_file(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, RuntimeError> {
     use std::io::Read as _;
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))))]
-    if reject_symlinks {
+    if !cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))) {
         return Err(RuntimeError::Trace(format!(
             "{}: unsupported platform for race-free no-symlink/non-blocking {label} open",
             path.display()
@@ -463,16 +453,12 @@ fn read_bounded_regular_file_opts(
         const LINUX_O_NOFOLLOW: i32 = 0o400000;
         #[cfg(target_arch = "aarch64")]
         const LINUX_O_NOFOLLOW: i32 = 0o100000;
-        let mut flags = 0o4000 | 0o2000000; // O_NONBLOCK | O_CLOEXEC
-        if reject_symlinks {
-            flags |= LINUX_O_NOFOLLOW;
-        }
-        opts.custom_flags(flags);
+        opts.custom_flags(0o4000 | 0o2000000 | LINUX_O_NOFOLLOW); // O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW
     }
     let mut file = match opts.open(path) {
         Ok(f) => f,
         Err(e) => {
-            if reject_symlinks && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(RuntimeError::Trace(format!(
                     "{}: refusing symlink for {label}",
                     path.display()
@@ -521,20 +507,20 @@ impl MgbaMachine {
         }
         // Enforce strict race-free no-symlink/non-blocking regular-file admission on
         // ROM, save, state, and key-schedule inputs.
-        let rom_bytes = read_bounded_regular_file_opts(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM", true)?;
+        let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
         }
         let save_bytes = config
             .save_path
             .as_deref()
-            .map(|p| read_bounded_regular_file_opts(p, MAX_GBA_SAVE_BYTES, "GBA save", true))
+            .map(|p| read_bounded_regular_file(p, MAX_GBA_SAVE_BYTES, "GBA save"))
             .transpose()?;
         let state_bytes = config
             .state_path
             .as_deref()
             .map(|p| {
-                let bytes = read_bounded_regular_file_opts(p, MAX_GBA_STATE_BYTES, "GBA state", true)?;
+                let bytes = read_bounded_regular_file(p, MAX_GBA_STATE_BYTES, "GBA state")?;
                 if bytes.is_empty() {
                     return Err(RuntimeError::Trace(format!("{}: state file is empty", p.display())));
                 }

@@ -146,6 +146,8 @@ fn elf_gba_and_n64_mapped_spans_enforce_immutability_and_boot_scope() -> Result<
     assert_eq!(gba_init.len(), 2);
     assert_eq!(gba_init[0].start, 0x0800_0000);
     assert!(!gba_init[0].immutable && gba_init[0].initial_only);
+    assert!(!gba_init[0].executable, "cartridge header/GPIO is not code");
+    assert!(gba_init[1].executable && gba_ro[0].executable);
     assert_eq!(gba_init[1].start, 0x0800_0100);
     assert!(gba_init[1].immutable && !gba_init[1].initial_only);
 

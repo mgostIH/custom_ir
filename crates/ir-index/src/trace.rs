@@ -140,6 +140,12 @@ pub struct Snapshot {
     pub note: Option<String>,
 }
 
+impl Snapshot {
+    pub(crate) fn register_word(&self, name: &str) -> Option<u64> {
+        u64::from_str_radix(self.regs.get(name)?.strip_prefix("0x")?, 16).ok()
+    }
+}
+
 #[derive(Debug)]
 pub struct Memory {
     pub addr: u64,
@@ -533,14 +539,18 @@ impl Trace {
                 || (e.vptr_offset.is_some() || e.vptr_at_load) && e.vptr.is_none()
                 || !code(s,e.src_context) || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc) || !owner(e.owner,e.owner_context)))
             || self.call_samples.iter().any(|(&s, samples)| samples.iter().any(|c| !code(s,c.site_context)
-                || !code(c.callee,c.callee_context) || !owner(c.owner,c.owner_context) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
+                || !code(c.callee,c.callee_context) || !owner(c.owner,c.owner_context) || !c.return_reg.is_none_or(word)
+                || c.regs.is_empty() || c.regs.len() > MAX_REGS || c.regs.iter().any(|(reg, &v)| !name(reg) || !word(v))))
             || self.vptr_samples.iter().any(|(&s, samples)| samples.iter().any(|v| !code(s,v.site_context)
                 || !owner(v.owner,v.owner_context) || !word(v.receiver_addr) || !match v.vptr { Vptr::Module(p) => pc(p), Vptr::External(p) => word(p) }))
             || self.mem_ranges.iter().any(|(&s, ranges)| ranges.iter().any(|m| !code(s,m.context)
                 || !range(m.min_addr, m.max_addr) || !m.stride.is_none_or(word)))
             || self.observations.values().any(|o| !pc(o.entry) || !o.site.is_none_or(pc)
-                || o.reg_ranges.values().any(|&[min, max]| !range(min, max)))
-            || self.layout_snapshots().any(|(_, s)| !pc(s.entry) || matches!(isa,"gba"|"mips") && (s.regs.values().any(|v|
+                || o.reg_ranges.len() > MAX_REGS || o.non_null_regs.len() > MAX_REGS
+                || o.non_null_regs.iter().any(|reg| !name(reg))
+                || o.reg_ranges.iter().any(|(reg, &[min, max])| !name(reg) || !range(min, max)))
+            || self.layout_snapshots().any(|(_, s)| !pc(s.entry) || !valid_snapshot_regs(&s.regs)
+                || matches!(isa,"gba"|"mips") && (s.regs.values().any(|v|
                 v.strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).is_none_or(|v| !word(v)))
                 || s.memory.iter().any(|m| m.bytes.len().checked_sub(1)
                     .and_then(|last| m.addr.checked_add(last as u64)).is_none_or(|end| !word(end))))) {
@@ -591,7 +601,7 @@ impl Trace {
 
     pub fn snapshot_pc(&self, s: &Snapshot) -> Code {
         let mode = if self.isa == "gba" {
-            s.regs.get("t").and_then(|v| u32::from_str_radix(&v[2..],16).ok()).filter(|&v| v <= 1)
+            s.register_word("t").filter(|&v| v <= 1).map(|v| v as u32)
         } else { None };
         // Snapshot replay gives the architectural T bit precedence over
         // a tagged entry pointer. Preserve the tag only when T is absent.
@@ -839,7 +849,7 @@ impl Trace {
             }
             Record::Snapshot { id, entry_rva, regs, memory, note } => {
                 if !name(&id) || note.as_ref().is_some_and(|s| s.len() > 4096) || memory.len() > 256
-                    || regs.len() > MAX_REGS || regs.iter().any(|(reg, value)| !name(reg) || !reg_hex(value)) {
+                    || !valid_snapshot_regs(&regs) {
                     return Err("invalid snapshot id, note, registers or memory region count".into());
                 }
                 let mut left = MAX_SNAPSHOT_BYTES;
@@ -897,8 +907,9 @@ fn add(total: &mut u64, count: u64) -> Result<(), String> {
 
 fn name(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()) }
 
-fn reg_hex(value: &str) -> bool {
-    value.strip_prefix("0x").is_some_and(|digits| (1..=128).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+fn valid_snapshot_regs(regs: &BTreeMap<String, String>) -> bool {
+    regs.len() <= MAX_REGS && regs.iter().all(|(reg, value)| name(reg) && value.strip_prefix("0x")
+        .is_some_and(|digits| (1..=128).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 #[cfg(test)]
@@ -989,6 +1000,35 @@ mod tests {
             assert_eq!(BoundTrace::bind(&trace, &header).expect_err("borrowed RVA trace"), TraceBindError::RvaMode);
             assert_eq!(BoundTrace::bind_owned(trace, &header).expect_err("owned RVA trace"), TraceBindError::RvaMode);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn x86_binding_rechecks_mutated_registers_without_narrowing_vector_values() -> Result<(), String> {
+        let text = format!(r#"{{"trace_version":2,"image_sha1":"{SHA}","module_base":0,"arch":"x86","records":[
+            {{"kind":"snapshot","id":"s","entry_rva":0,"regs":{{"rdi":"0x10","xmm0":"0x10000000000000000"}},"memory":[]}},
+            {{"kind":"call_sample","site_rva":4,"callee_rva":0,"regs":{{"rdi":16}}}},
+            {{"kind":"observation","entry_rva":0,"reg_ranges":{{"rdi":[1,16]}},"non_null_regs":["rdi"]}}
+        ]}}"#);
+        let header = crate::Header { semantic_contract: crate::SemanticContract::new(SHA, "x86", "sysv",
+            crate::ImagePlacement::Unmapped), ..Default::default() };
+        let parse = || Trace::parse(&text, SHA, 0)?.bind_isa("x86");
+        let trace = parse()?;
+        trace.check_static_image(SHA, "x86", Some(0))?;
+        assert_eq!(trace.snapshots["s"].register_word("rdi"), Some(16));
+        for (reg, value) in [("", "0x1"), ("r di", "0x1"), ("rdi", ""), ("rdi", "0"), ("rdi", "0x"),
+            ("rdi", "€1"), ("rdi", "ab10"), ("rdi", "0x+1"), ("rdi", "0xgg")] {
+            let mut trace = parse()?;
+            trace.snapshots.get_mut("s").expect("snapshot").regs.insert(reg.into(), value.into());
+            assert!(matches!(trace.check_query_header(&header), Err(TraceBindError::InvalidTrace(_))));
+            assert!(matches!(BoundTrace::bind_owned(trace, &header), Err(TraceBindError::InvalidTrace(_))));
+        }
+        let mut trace = parse()?;
+        trace.call_samples.get_mut(&4).expect("calls")[0].regs.insert("bad name".into(), 1);
+        assert!(matches!(BoundTrace::bind(&trace, &header), Err(TraceBindError::InvalidTrace(_))));
+        let mut trace = parse()?;
+        trace.observations.get_mut(&2).expect("observation").non_null_regs.insert(String::new());
+        assert!(trace.check_static_image(SHA, "x86", Some(0)).is_err());
         Ok(())
     }
 

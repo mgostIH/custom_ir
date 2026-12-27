@@ -1115,6 +1115,36 @@ fn check_snapshot_rejects_caller_ranges() -> Result<()> {
 }
 
 #[test]
+fn n64_output_span_requires_complete_reachable_boot_decodes() -> Result<()> {
+    const BASE: u64 = 0xffff_ffff_8000_0400;
+    let mut rom = vec![0u8; 0x1000];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&(BASE as u32).to_be_bytes());
+    for word in [
+        0x0800_0106u32, 0, // boot: j 0x80000418; nop
+        0xac80_0000, 0x03e0_0008, 0, // producer: sw $zero, 0($a0); jr $ra; nop
+        0, // candidate output word, not on either decoded path
+        0x03e0_0008, // reachable jr $ra with no delay slot
+    ] {
+        rom.extend_from_slice(&word.to_be_bytes());
+    }
+    let prog = Program::<N64>::from_n64_bytes(rom)?;
+    let pc = N64::MACHINE.pc(arch_common::registers::mips::MIPS, BASE + 8).expect("producer");
+    let producer = prog.function_at(pc)?;
+    let emit = |address| {
+        materialize(&prog, producer)?
+            .output_span(GuestSpan::new(address, ByteLen::new(4)))
+            .reg_u64(MipsReg::A0, address)?
+            .run()
+    };
+    let err = emit(BASE + 0x14).expect_err("incomplete reachability must not authorize output");
+    let detail = err.to_string();
+    assert!(detail.contains("output_span") && detail.contains("0xffffffff80000418"), "{detail}");
+    assert_eq!(emit(BASE + 0x40)?.bytes(), [0; 4]);
+    Ok(())
+}
+
+#[test]
 fn n64_dynamic_callee_overlapping_output_span_fails_closed() -> Result<()> {
     // Minimal N64 ROM:
     //   0x80000400 (file 0x1000): jalr $t0; nop; jr $ra; nop
