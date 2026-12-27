@@ -3790,7 +3790,9 @@ mod tests {
         let base_digest = program.digest().to_owned();
         let entry_pc = match program.image().bytes() {
             ImageBytes::Elf(e) => e.entry.pc,
-            _ => panic!("expected ELF"),
+            ImageBytes::Pe(_) | ImageBytes::N64(_) | ImageBytes::Gba { .. } => {
+                panic!("expected ELF")
+            }
         };
         let orig_byte = program
             .image()

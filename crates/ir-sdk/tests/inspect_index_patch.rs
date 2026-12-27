@@ -246,7 +246,7 @@ fn verify_boot_ranges_enforces_full_boot_memory_policy() {
     let index = build_index(
         &n64,
         &IndexBuildOptions {
-            n64_immutable_rodata: vec![ro_start..ro_end],
+            n64_immutable_rodata: vec![std::ops::Range { start: ro_start, end: ro_end }],
             ..IndexBuildOptions::default()
         },
     )

@@ -94,7 +94,7 @@ pub fn run_scenario() -> Result<N64Summary> {
     let ro_start = z_info.kernel_start + RODATA_OFFSET as u64;
     let ro_end = ro_start + 4;
     let opts = IndexBuildOptions {
-        n64_immutable_rodata: vec![ro_start..ro_end],
+        n64_immutable_rodata: vec![std::ops::Range { start: ro_start, end: ro_end }],
         ..IndexBuildOptions::default()
     };
     let index = build_index(&z64, &opts)?;
