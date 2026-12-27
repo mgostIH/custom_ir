@@ -421,7 +421,7 @@ if [[ -x "$GDB_ADAPTER" && -x /usr/bin/qemu-x86_64 && -x /usr/bin/cc ]] && comma
         echo "error: demo07 qemu_patch_live skipped unexpectedly" >&2
         exit 1
     fi
-    echo "  demo07 OK: CLI patch/compare + real QEMU apply_revision/readback/exec(exit=1)/revert/CodeGenerationMutated(2)"
+    echo "  demo07 OK: CLI patch/compare + independent real QEMU qemu_patch_live (apply_revision/readback/exec(exit=1)/revert/CodeGenerationMutated(2))"
     PASSED=$((PASSED + 1))
 else
     echo "  demo07 SKIP: live QEMU apply_revision requires ir-gdb-adapter, /usr/bin/qemu-x86_64, /usr/bin/cc, and cargo"

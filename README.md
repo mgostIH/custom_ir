@@ -124,8 +124,10 @@ exits 2. See [comparison modes and Lean](docs/wiki/verification-smt.html).
 - Use `overlay` for names and notes. Use `patch init`, `add` and `verify` for
   fixed-length edits in a JSON patch file (`"format_version": 1`). `--patch`
   selects derived bytes; `patch export` writes a new binary. [Demo 07](examples/07_patch_revision_loop/)
-  compares the base and revision via CLI; live QEMU/GDB `apply_revision` runs
-  through `ir-sdk`'s typed `Session<T, Gdb>` API (`08_live_patch_attestation`).
+  compares the base and revision via CLI; real QEMU `apply_revision` runs in
+  `crates/ir-cli/tests/qemu_patch_live.rs` via `ir-sdk`'s typed
+  `Session<Elf64, Gdb>` API (`08_live_patch_attestation` uses Linux `diff_exec`
+  and a mock GDB RSP server).
 
 ## Agents and live execution
 
