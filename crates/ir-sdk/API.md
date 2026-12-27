@@ -51,7 +51,7 @@ Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
 | [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program `Index` (`find_symbols`, `list_functions`, `callees_of`, `callers_of`). |
 | Archive path | `open_index(path)`, `open_index_with_cache(src, cache)` | `WorkspaceSession` (for `query_xrefs(&mut session, target, overlay)` and `session.report_snapshot()`). |
 | [`Code<T, K>`] | `materialize(producer)` -> `.output_span(GuestSpan)` / `.output_buffer(reg, ByteLen)`, `.memory(...)`, `.reg_u64(...)`, `.run()` | Sibling [`FrozenCode<T>`] (`SandboxEvaluated` origin, empty readonly view). |
-| [`FrozenCode<T>`] | `from_bytes` (x86) / `from_{arm,thumb}_bytes` (`Gba`) / `from_{fr0,fr1}_bytes` (`N64`), `function_at(ExecutionPc)`, `entry_function()` | [`FrozenFuncRef<'a, T>`] (`disasm`, `lift`, `check`, `compare`, `compare_against_program`). |
+| [`FrozenCode<T>`] | `from_bytes` (`ctx=0`) / `from_{arm,thumb}_bytes` (`Gba`) / `from_{fr0,fr1}_bytes` (`N64`), `function_at(ExecutionPc)`, `entry_function()` | [`FrozenFuncRef<'a, T>`] (`disasm`, `lift`, `check`, `compare`, `compare_against_program`). |
 | [`Revision<T>`] | `analyze_patch_impact(&index, &revision)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
 | `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
 
@@ -248,7 +248,7 @@ fn patch_and_checkpoint(
 use std::path::Path;
 use ir_sdk::prelude::*;
 
-fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8]) -> Result<()> {
+fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: u64, fixup: u64) -> Result<()> {
     let prog = Program::<Elf64>::open_elf(elf)?;
     let unpacker = prog.function_by_name("unpack_and_fixup")?;
     let ref_fn = prog.function_by_name("ref_compute")?;
@@ -259,6 +259,8 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8]) -> Res
         .reg_u64(X86Reg::RDI, dst)?
         .reg_u64(X86Reg::RSI, src)?
         .reg_u64(X86Reg::RDX, cipher.len() as u64)?
+        .reg_u64(X86Reg::RCX, seed)?
+        .reg_u64(X86Reg::R8, fixup)?
         .run()?;
     let f = frozen.entry_function()?;
     let lifted = f.lift()?;
