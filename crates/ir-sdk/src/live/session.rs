@@ -548,7 +548,7 @@ pub(crate) fn admit_program_copy<T: Target>(
         )?,
         ImageBytes::Pe(_) => ir_image::admit(
             ImageSource::Pe(program.source_bytes()),
-            placement(false),
+            placement(true),
             AdmissionPolicy::default(),
         )?,
         ImageBytes::N64(_) => ir_image::admit(
@@ -1069,9 +1069,17 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         }
     }
 
-    /// Borrow the session's append-only event journal.
-    pub fn journal(&self) -> &EventJournal {
+    /// Borrow the session's append-only event journal (crate-internal so
+    /// external callers cannot bypass [`Self::observations`] with raw
+    /// `ir_workbench::evidence` selection over pre-mutation segments).
+    #[allow(dead_code)]
+    pub(crate) fn journal(&self) -> &EventJournal {
         &self.journal
+    }
+
+    /// Whether the journal's active revision has changed from its initial revision.
+    pub fn revision_changed(&self) -> bool {
+        self.journal.revision() != self.journal.initial_revision()
     }
 
     /// Current journal cursor (branch and sequence).
@@ -1311,6 +1319,13 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
 
     pub(crate) fn retain(&mut self, bytes: usize, stop: Option<StopReport>) -> Result<()> {
         if bytes > MAX_HISTORY_BYTES - self.retained {
+            let diverged = make_diverged_attestation(
+                self.journal.attestation(),
+                self.journal.attestation().code_generation,
+                "journal retention limit exceeded".into(),
+            );
+            let _ = self.journal.record_attestation(&diverged);
+            self.diverged_or_mutated_code = true;
             self.journal.close_gap(Gap::RetentionLimit, stop);
             self.terminate("journal retention limit".into());
             return Err(SdkError::analysis(
@@ -1796,6 +1811,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         }
         #[cfg(unix)]
         {
+            if !delta.mem.is_empty() || !delta.inputs.is_empty() {
+                return Err(SdkError::invalid_argument(
+                    "write_regs accepts register edits only (mem and inputs must be empty)",
+                ));
+            }
             let count = delta.regs.len();
             if count == 0 {
                 return Err(SdkError::invalid_argument(
@@ -2566,6 +2586,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                         )
                         .map_err(|e| SdkError::analysis(e.to_string()))?;
                     self.diverged_or_mutated_code = true;
+                    self.image = validated.into_admitted();
                     self.active_revision = target_rev_id;
                     self.active_patches = target_patches.clone();
                 }
@@ -2763,6 +2784,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     return Err(SdkError::analysis(e.to_string()));
                 }
             };
+            self.image = validated.into_admitted();
             self.active_revision = target_rev_id;
             self.active_patches = target_patches.clone();
             if !self.raw_code_mutations_overflow {
@@ -2820,6 +2842,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             }
             return Err(EvidenceError::UnverifiedEvidence(EvidenceLevel::Unverified));
         }
+        let att = self.journal.attestation();
+        let code_gen = att.code_generation;
+        if !code_gen.is_initial() {
+            return Err(EvidenceError::CodeGenerationMutated(code_gen));
+        }
         if B::NAME == Gdb::NAME
             && let Some((snap_id, _)) = &sel.seed
         {
@@ -2829,13 +2856,8 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 _ => return Err(EvidenceError::IneligibleSeed),
             }
         }
-        let att = self.journal.attestation();
-        let code_gen = att.code_generation;
         let diverged =
             self.diverged_or_mutated_code || att.evidence_level == EvidenceLevel::Diverged;
-        if self.journal.revision() != self.journal.initial_revision() && !code_gen.is_initial() {
-            return Err(EvidenceError::CodeGenerationMutated(code_gen));
-        }
         if !self.active_revision.is_base()
             && self
                 .image
@@ -2978,23 +3000,88 @@ mod tests {
         }
     }
 
+    fn hit_event(addr: u64) -> RuntimeEvent {
+        RuntimeEvent {
+            epoch: Epoch(0),
+            probe_id: ProbeId(1),
+            payload: EventPayload::Hit {
+                coord: Coord { context: 0, addr },
+                regs: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn build_minimal_pe64(preferred_base: u64) -> Vec<u8> {
+        let file_align = 0x200usize;
+        let sec_align = 0x1000u32;
+        let nt = 0x80usize;
+        let coff = nt + 4;
+        let opt = coff + 20;
+        let opt_size = 0xf0usize;
+        let sec_table = opt + opt_size;
+        let header_len = (sec_table + 2 * 40).div_ceil(file_align) * file_align;
+        let mut pe = vec![0u8; header_len + 2 * file_align];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&(nt as u32).to_le_bytes());
+        pe[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        pe[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes()); // .text + .reloc
+        pe[coff + 16..coff + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+        pe[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes()); // EXE | LAA | DLL
+        pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+        pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // entry RVA
+        pe[opt + 24..opt + 32].copy_from_slice(&preferred_base.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&sec_align.to_le_bytes());
+        pe[opt + 36..opt + 40].copy_from_slice(&(file_align as u32).to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
+        pe[opt + 60..opt + 64].copy_from_slice(&(header_len as u32).to_le_bytes());
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // CONSOLE
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Base relocation directory (index 5) with one DIR64 entry at .text+8.
+        pe[opt + 112 + 5 * 8..opt + 112 + 5 * 8 + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[opt + 112 + 5 * 8 + 4..opt + 112 + 5 * 8 + 8].copy_from_slice(&12u32.to_le_bytes());
+        pe[sec_table..sec_table + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec_table + 8..sec_table + 12].copy_from_slice(&0x100u32.to_le_bytes()); // VirtualSize
+        pe[sec_table + 12..sec_table + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        pe[sec_table + 16..sec_table + 20].copy_from_slice(&(file_align as u32).to_le_bytes());
+        pe[sec_table + 20..sec_table + 24].copy_from_slice(&(header_len as u32).to_le_bytes());
+        pe[sec_table + 36..sec_table + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // RX code
+        let reloc_ent = sec_table + 40;
+        let reloc_off = header_len + file_align;
+        pe[reloc_ent..reloc_ent + 8].copy_from_slice(b".reloc\0\0");
+        pe[reloc_ent + 8..reloc_ent + 12].copy_from_slice(&12u32.to_le_bytes());
+        pe[reloc_ent + 12..reloc_ent + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[reloc_ent + 16..reloc_ent + 20].copy_from_slice(&(file_align as u32).to_le_bytes());
+        pe[reloc_ent + 20..reloc_ent + 24].copy_from_slice(&(reloc_off as u32).to_le_bytes());
+        pe[reloc_ent + 36..reloc_ent + 40].copy_from_slice(&0x4200_0040u32.to_le_bytes());
+        pe[header_len..header_len + 6].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+        pe[header_len + 8..header_len + 16].copy_from_slice(&(preferred_base + 0x1000).to_le_bytes());
+        pe[reloc_off..reloc_off + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[reloc_off + 4..reloc_off + 8].copy_from_slice(&12u32.to_le_bytes());
+        pe[reloc_off + 8..reloc_off + 10].copy_from_slice(&0xa008u16.to_le_bytes()); // DIR64 @ +8
+        pe[reloc_off + 10..reloc_off + 12].copy_from_slice(&0u16.to_le_bytes()); // padding
+        pe
+    }
+
     #[test]
     fn observations_rejects_diverged_session_even_with_verified_segment_and_initial_codegen() {
         let mut session = synthetic_session();
-        // Append a Verified segment on BranchId::FIRST so `saw_evidence == true`.
+        // Append a real non-empty Verified segment on BranchId::FIRST so `saw_evidence == true`.
         session
             .journal
-            .append(Vec::new(), None, Completeness::Complete, None)
+            .append(vec![hit_event(0x401000)], None, Completeness::Complete, None)
             .expect("verified segment");
-        // Verify baseline accepts cleanly.
-        assert!(
-            session
+        assert_eq!(session.journal.segments().len(), 1);
+        // Verify baseline selects and accepts that verified segment cleanly.
+        {
+            let baseline = session
                 .observations(SelectionRequest {
                     branch: Some(BranchId::FIRST),
                     ..SelectionRequest::default()
                 })
-                .is_ok()
-        );
+                .expect("verified baseline");
+            assert_eq!(baseline.lineage().segments.len(), 1);
+        }
 
         // Simulate `diff_live` / uncertain mutation marking journal Diverged with code_gen == 0.
         let diverged = make_diverged_attestation(
@@ -3048,13 +3135,152 @@ mod tests {
         let mut session = synthetic_session();
         session
             .journal
-            .append(Vec::new(), None, Completeness::Complete, None)
+            .append(vec![hit_event(0x401000)], None, Completeness::Complete, None)
             .expect("verified segment");
+        assert_eq!(session.journal.segments().len(), 1);
         session.diverged_or_mutated_code = true;
         assert_eq!(
             session.observations(SelectionRequest::default()).err(),
             Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged))
         );
+    }
+
+    #[test]
+    fn observations_reports_code_generation_mutated_over_sampled_segment() {
+        let mut session = synthetic_session();
+        let sampled = AttestationReport {
+            evidence_level: EvidenceLevel::Sampled,
+            code_generation: CodeGeneration::INITIAL,
+            verified_bytes: 32,
+            total_exec_bytes: 64,
+            detail: None,
+        };
+        session
+            .journal
+            .record_attestation(&sampled)
+            .expect("record sampled");
+        session
+            .journal
+            .append(vec![hit_event(0x401000)], None, Completeness::Complete, None)
+            .expect("sampled segment");
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Sampled))
+        );
+
+        let mutated = make_diverged_attestation(
+            session.journal.attestation(),
+            CodeGeneration(1),
+            "code mutated after sampled segment".into(),
+        );
+        session
+            .journal
+            .record_attestation(&mutated)
+            .expect("record mutated");
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
+        );
+    }
+
+    #[test]
+    fn retain_failure_clears_verified_bytes_and_blocks_observations() {
+        let mut session = synthetic_session();
+        session
+            .journal
+            .append(vec![hit_event(0x401000)], None, Completeness::Complete, None)
+            .expect("verified segment");
+        assert_eq!(session.journal.attestation().verified_bytes, 64);
+        let pre_gap_through = session.journal.cursor().sequence;
+        session.retained = MAX_HISTORY_BYTES - 10;
+        assert!(session.retain(64, None).is_err());
+        assert_eq!(session.evidence_level(), EvidenceLevel::Diverged);
+        assert_eq!(session.journal.attestation().verified_bytes, 0);
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    through: Some(pre_gap_through),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged))
+        );
+    }
+
+    #[test]
+    fn write_regs_rejects_non_register_fields() {
+        let mut session = synthetic_session();
+        let mut mem_delta = StateDelta::default();
+        mem_delta.mem.push((0x401000, vec![0x90]));
+        assert!(session.write_regs(mem_delta).is_err());
+
+        let mut input_delta = StateDelta::default();
+        input_delta.inputs.insert(0, 1);
+        assert!(session.write_regs(input_delta).is_err());
+    }
+
+    #[test]
+    fn pie_evidence_image_binds_at_static_base_zero() {
+        let program = Program::<Elf64>::from_elf_bytes_at(
+            HOST_ELF.to_vec(),
+            PlacementRequest::at(0x400_000),
+        )
+        .expect("admit PIE host.elf at 0x400000");
+        assert_eq!(program.image().load_base(), 0x400_000);
+        let contract = crate::live::linux::build_elf_contract(&program).expect("linux contract");
+        assert_eq!(contract.placement.static_base, 0);
+
+        let wrong_base_copy = admit_program_copy(&program, None).expect("default copy");
+        let zero_base_copy = admit_program_copy(&program, Some(0)).expect("static_base=0 copy");
+        assert_eq!(zero_base_copy.load_base(), 0);
+
+        let mut session = synthetic_session();
+        session.journal = EventJournal::new_with_attestation(
+            SessionId::new(1).expect("sid"),
+            contract,
+            Vec::new(),
+            AttestationReport::verified_interval(64),
+        )
+        .expect("journal");
+        session
+            .journal
+            .append(vec![hit_event(0x1000)], None, Completeness::Complete, None)
+            .expect("verified segment");
+
+        session.image = wrong_base_copy;
+        assert_eq!(
+            session.observations(SelectionRequest::default()).err(),
+            Some(EvidenceError::ImageMismatch)
+        );
+
+        session.image = zero_base_copy;
+        assert!(session.observations(SelectionRequest::default()).is_ok());
+    }
+
+    #[test]
+    fn admit_program_copy_preserves_rebased_pe_load_base() {
+        let preferred = 0x1_4000_0000u64;
+        let rebased = 0x1_8000_0000u64;
+        let pe_bytes = build_minimal_pe64(preferred);
+        let program = Program::<crate::target::Pe64>::from_pe_bytes_at(
+            pe_bytes,
+            PlacementRequest::at(rebased),
+        )
+        .expect("admit rebased PE");
+        assert_eq!(program.image().load_base(), rebased);
+        let copied = admit_program_copy(&program, None).expect("copy rebased PE");
+        assert_eq!(copied.load_base(), rebased);
     }
 
     #[test]

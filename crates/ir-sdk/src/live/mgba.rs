@@ -41,11 +41,11 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use super::process::{AdapterProcess, MGBA_ADAPTER, MGBA_ADAPTER_ENV, locate_named};
+#[cfg(unix)]
+use super::session::{MAX_STEPS, admit_program_copy, build_session, is_fatal_transport_error};
 use super::{
     process::validate_no_symlink_regular_file,
-    session::{
-        MAX_STEPS, Mgba, Session, admit_program_copy, build_session, is_fatal_transport_error,
-    },
+    session::{Mgba, Session},
 };
 use crate::{
     error::{Result, SdkError},
@@ -365,21 +365,18 @@ pub fn build_gba_contract(program: &Program<Gba>) -> Result<ImageContract> {
 }
 
 /// Spawn and handshake a headless `ir-mgba-adapter` process using `config`.
+///
+/// Interactive step and boot-frame caps (`MAX_STEPS`, `MAX_GBA_BOOT_FRAMES`) are
+/// enforced at [`Session::launch_mgba_with_id`] rather than here so one-shot
+/// CLI replays can keep higher explicit step limits.
 #[cfg(unix)]
 pub fn open_mgba_process(
     rom_path: &Path,
     expected: &ImageContract,
     config: &MgbaLaunchConfig,
 ) -> Result<(AdapterProcess, u64)> {
-    if config.max_steps == 0 || config.max_steps > MAX_STEPS {
-        return Err(SdkError::invalid_argument(format!(
-            "max_steps must be in 1..={MAX_STEPS}"
-        )));
-    }
-    if config.boot_frames > MAX_GBA_BOOT_FRAMES {
-        return Err(SdkError::invalid_argument(format!(
-            "boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"
-        )));
+    if config.max_steps == 0 {
+        return Err(SdkError::invalid_argument("max_steps must be >= 1"));
     }
     if config.timeout_ms == 0 || config.timeout_ms > MAX_GBA_TIMEOUT_MS {
         return Err(SdkError::invalid_argument(format!(

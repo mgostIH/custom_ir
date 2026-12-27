@@ -22,12 +22,16 @@ use ir_protocol::{
     ProbeSpec, Recording, ReturnGoal, RunUntil, StopReason, StopReport, Trigger, TruncationReason,
 };
 
+#[cfg(unix)]
+use super::process::AdapterProcess;
+#[cfg(unix)]
+use super::session::build_session;
 use super::{
     linux::parse_elf64_load_spans,
-    process::{AdapterProcess, GDB_ADAPTER, GDB_ADAPTER_ENV, locate_named},
+    process::{GDB_ADAPTER, GDB_ADAPTER_ENV, locate_named},
     session::{
         Gdb, LiveDiffReport, MAX_EVENTS, MutationOutcome, Session, admit_program_copy,
-        admit_revision_copy, build_session, hex_bytes,
+        admit_revision_copy, hex_bytes,
     },
 };
 use crate::{
@@ -537,9 +541,6 @@ impl GdbTargetSpec {
     /// Overlay a validated [`ImageRevision`] onto expected remote attestation
     /// bytes without modifying the original binary on disk.
     pub fn apply_revision(&mut self, rev: &ImageRevision) -> Result<()> {
-        if !rev.is_patched() {
-            return Ok(());
-        }
         let base_hex = self.sha1.to_string();
         if rev.base_sha1() != base_hex {
             return Err(SdkError::invalid_argument(format!(
@@ -547,6 +548,9 @@ impl GdbTargetSpec {
                 rev.revision_id().short(),
                 rev.base_sha1()
             )));
+        }
+        if !rev.is_patched() {
+            return Ok(());
         }
         let patch_base = rev.admitted_image().load_base();
         let use_patch_base =
@@ -812,6 +816,60 @@ impl GdbAttachConfig {
     }
 }
 
+/// Validate that `spec` is an unmodified base descriptor bound to `program`
+/// (matching target machine, base SHA-1 digest, and base load address).
+fn validate_gdb_spec_for_program<T: Target>(
+    program: &Program<T>,
+    spec: &GdbTargetSpec,
+) -> Result<()> {
+    if !spec.revision_id.is_base()
+        || !spec.patch_overlays.is_empty()
+        || spec.effective_sha1 != spec.sha1
+        || spec.patch_static_base.is_some()
+    {
+        return Err(SdkError::invalid_argument(format!(
+            "expected an unmodified base GdbTargetSpec (got revision {})",
+            spec.revision_id.short()
+        )));
+    }
+    if spec.target != T::MACHINE {
+        return Err(SdkError::target(format!(
+            "GdbTargetSpec target {:?} does not match program target {:?}",
+            spec.target,
+            T::MACHINE
+        )));
+    }
+    let spec_sha1 = spec.sha1.to_string();
+    if spec_sha1 != program.digest() {
+        return Err(SdkError::invalid_argument(format!(
+            "GdbTargetSpec SHA-1 {spec_sha1} does not match program digest {}",
+            program.digest()
+        )));
+    }
+    let prog_base = program.image().load_base();
+    let base_ok = match program.image().bytes() {
+        ImageBytes::Elf(e) if e.pie => spec.static_base == 0 || spec.static_base == prog_base,
+        ImageBytes::Pe(_) => {
+            if spec.static_base == prog_base {
+                true
+            } else {
+                pe::Executable::load(program.source_bytes(), None)
+                    .is_ok_and(|pref| spec.static_base == pref.base())
+            }
+        }
+        ImageBytes::Elf(_) => spec.static_base == prog_base,
+        ImageBytes::Gba { .. } => spec.static_base == gba_image::ROM,
+        ImageBytes::N64(n) => spec.static_base == n.entry.pc,
+    };
+    if !base_ok {
+        return Err(SdkError::invalid_argument(format!(
+            "GdbTargetSpec static_base {:#x} does not match program load base {prog_base:#x}",
+            spec.static_base
+        )));
+    }
+    Ok(())
+}
+
 impl<T: Target> Session<T, Gdb> {
     /// Attach to a running GDB RSP stub for an unmodified [`Program<T>`].
     pub fn attach_gdb(
@@ -836,6 +894,7 @@ impl<T: Target> Session<T, Gdb> {
         }
         #[cfg(unix)]
         {
+            validate_gdb_spec_for_program(program, spec)?;
             if config.loopback_only && !is_loopback_endpoint(&config.endpoint) {
                 return Err(SdkError::invalid_argument(format!(
                     "MCP GDB backend accepts loopback endpoints only (got {:?})",
@@ -911,6 +970,8 @@ impl<T: Target> Session<T, Gdb> {
         }
         #[cfg(unix)]
         {
+            let base_program = rev.base();
+            validate_gdb_spec_for_program(&base_program, base_spec)?;
             if config.loopback_only && !is_loopback_endpoint(&config.endpoint) {
                 return Err(SdkError::invalid_argument(format!(
                     "MCP GDB backend accepts loopback endpoints only (got {:?})",

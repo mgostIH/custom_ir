@@ -395,9 +395,10 @@ impl Session<Elf64, Linux> {
             let op_timeout = Duration::from_millis(config.timeout_ms);
             let deadline = Instant::now() + op_timeout;
             let adapter = locate_linux_adapter(config.adapter.as_deref())?;
-            let admitted = admit_program_copy(program, None)?;
-            let base_copy = admit_program_copy(program, None)?;
             let is_pie = matches!(program.image().bytes(), ImageBytes::Elf(e) if e.pie);
+            let placement = is_pie.then_some(0);
+            let admitted = admit_program_copy(program, placement)?;
+            let base_copy = admit_program_copy(program, placement)?;
             let mut proc = AdapterProcess::start(
                 &adapter,
                 image_path,
@@ -609,11 +610,18 @@ pub fn linux_diff_exec(
                 "stack_bytes must be in 1..={MAX_STACK_BYTES}"
             )));
         }
-        if config.entry_mem_spans.len() > MAX_DIFF_SPANS
+        let explicit_entry_spans = config
+            .entry_mem_spans
+            .iter()
+            .filter(|span| !matches!(span, MemSpanQuery::PointerChase { .. }))
+            .count();
+        let chase_spans = config.entry_mem_spans.len() - explicit_entry_spans;
+        if explicit_entry_spans > MAX_DIFF_SPANS
+            || chase_spans > 1
             || config.final_mem_spans.len() > MAX_DIFF_SPANS
         {
             return Err(SdkError::invalid_argument(format!(
-                "at most {MAX_DIFF_SPANS} explicit memory spans"
+                "at most {MAX_DIFF_SPANS} explicit memory spans (plus optional pointer chase)"
             )));
         }
         let elf_img = match program.image().bytes() {

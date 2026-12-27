@@ -380,7 +380,35 @@ fn handle_rsp_cmd(cmd: &str, state: &Arc<Mutex<MockStubState>>) -> String {
     String::new()
 }
 
-fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<(String, thread::JoinHandle<()>)> {
+struct MockGdbServer {
+    endpoint: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockGdbServer {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MockGdbServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<MockGdbServer> {
     let mut mem = BTreeMap::new();
     for (off, &b) in elf_bytes[0x0..0x2000].iter().enumerate() {
         mem.insert(0x400000 + off as u64, b);
@@ -397,17 +425,34 @@ fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<(String, thread::JoinHandle
     }));
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| SdkError::io("mock gdb bind", e))?;
-    let addr = listener
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| SdkError::io("mock gdb set_nonblocking", e))?;
+    let endpoint = listener
         .local_addr()
         .map_err(|e| SdkError::io("mock gdb local_addr", e))?
         .to_string();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
+        let mut stream = loop {
+            if stop_worker.load(Ordering::Acquire) {
+                return;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
         };
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        while let Some(pkt) = read_rsp_packet(&mut stream, &state) {
+        while !stop_worker.load(Ordering::Acquire)
+            && let Some(pkt) = read_rsp_packet(&mut stream, &state)
+        {
             let cmd = String::from_utf8_lossy(&pkt).into_owned();
             if cmd == "D" || cmd == "k" {
                 if cmd == "D" {
@@ -424,7 +469,11 @@ fn spawn_mock_gdb_server(elf_bytes: &[u8]) -> Result<(String, thread::JoinHandle
             }
         }
     });
-    Ok((addr, handle))
+    Ok(MockGdbServer {
+        endpoint,
+        stop,
+        handle: Some(handle),
+    })
 }
 
 fn require_live() -> bool {
@@ -494,9 +543,9 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
     let gdb_adapter = locate_named(GDB_ADAPTER, GDB_ADAPTER_ENV, None);
     match gdb_adapter {
         Ok(adapter_path) => {
-            let (endpoint, server_handle) = spawn_mock_gdb_server(&elf_bytes)?;
+            let server = spawn_mock_gdb_server(&elf_bytes)?;
             let spec = GdbTargetSpec::from_elf(&program, elf_path)?;
-            let mut cfg = GdbAttachConfig::new(endpoint);
+            let mut cfg = GdbAttachConfig::new(server.endpoint().to_owned());
             cfg.adapter = Some(adapter_path);
             cfg.on_close = GdbClosePolicy::Detach;
             cfg.loopback_only = true;
@@ -507,6 +556,13 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
             if !matches!(applied, MutationOutcome::Applied { changed_bytes: 1, .. }) {
                 return Err(SdkError::analysis(format!(
                     "expected Applied(1 byte), got {applied:?}"
+                )));
+            }
+            if session.effective_digest() != rev.effective_digest() {
+                return Err(SdkError::analysis(format!(
+                    "effective_digest mismatch after apply_revision: expected {}, got {}",
+                    rev.effective_digest(),
+                    session.effective_digest()
                 )));
             }
             let patched_span = AddrSpan::new(PATCH_VA, 3)
@@ -530,6 +586,13 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
             if !matches!(reverted, MutationOutcome::Applied { changed_bytes: 1, .. }) {
                 return Err(SdkError::analysis(format!(
                     "expected revert Applied(1 byte), got {reverted:?}"
+                )));
+            }
+            if session.effective_digest() != program.digest() {
+                return Err(SdkError::analysis(format!(
+                    "effective_digest mismatch after revert_to_base: expected {}, got {}",
+                    program.digest(),
+                    session.effective_digest()
                 )));
             }
             let after_revert = session.inspect(
@@ -561,7 +624,7 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
             let final_code_generation = session.code_generation().0;
 
             let closed = session.close();
-            let _ = server_handle.join();
+            server.stop();
             if !closed.reaped || !closed.detach_ok {
                 return Err(SdkError::analysis(format!(
                     "GDB session cleanup failed: {closed:?}"

@@ -1353,7 +1353,7 @@ impl SessionManager {
                     Some((Some(_), snap_epoch)) if s.active_thread().is_some() && snap_epoch == s.thread_epoch()
                 )
             });
-            let rev_changed = s.journal().revision() != s.journal().initial_revision();
+            let rev_changed = s.revision_changed();
             let sb = s.contract().placement.static_base;
             let bad_initial_base = !s.active_revision().is_base()
                 && s.effective_image()

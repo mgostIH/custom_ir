@@ -9,8 +9,8 @@ use std::fs;
 use ir_image::{AdmissionPolicy, PatchEdit, PatchSet};
 use ir_sdk::{
     live::{
-        Gdb, GdbTargetSpec, KeysSource, Linux, Mgba, RTC_EPOCH_MAX, RTC_EPOCH_MIN, RtcEpoch,
-        Session, parse_gba_key_mask,
+        Gdb, GdbAttachConfig, GdbTargetSpec, KeysSource, Linux, Mgba, RTC_EPOCH_MAX,
+        RTC_EPOCH_MIN, RtcEpoch, Session, parse_gba_key_mask,
     },
     prelude::*,
 };
@@ -23,12 +23,38 @@ mod ex08;
 #[path = "../examples/09_emerald_rtc_gameplay/main.rs"]
 mod ex09;
 
+fn require_live() -> bool {
+    std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
+}
+
 #[test]
-fn example_08_live_patch_attestation() {
+fn portable_example_08_elf_and_patch_validation() {
+    let elf_bytes = ex08::build_tiny_elf();
+    let program = Program::<Elf64>::from_elf_bytes(elf_bytes).expect("admit tiny elf");
+    let spec = GdbTargetSpec::from_elf(&program, "tiny.elf".into()).expect("elf gdb spec");
+    assert_eq!(spec.sha1.to_string(), program.digest());
+    let edit = PatchEdit::new(0x401000, vec![0xb8], vec![0xb9], None).expect("edit");
+    assert!(program.apply_patch(PatchSet::from_edits(vec![edit]).expect("ps")).is_err());
+}
+
+#[test]
+fn live_example_08_patch_attestation() {
     let dir = ex08::PrivateTempDir::new("test").expect("private temp dir");
     let summary = ex08::run_scenario(dir.path()).expect("example 08 scenario");
+    if require_live() {
+        assert!(summary.linux_diff_ran, "CUSTOM_IR_REQUIRE_LIVE=1 requires Linux diff-exec");
+        assert!(summary.gdb_session_ran, "CUSTOM_IR_REQUIRE_LIVE=1 requires GDB session");
+    }
+    if !summary.linux_diff_ran && !summary.gdb_session_ran {
+        eprintln!(
+            "SKIPPED live assertions for example 08: adapters not present (set CUSTOM_IR_REQUIRE_LIVE=1 to require)"
+        );
+        return;
+    }
     if summary.linux_diff_ran {
         assert!(summary.linux_diff_exact_match);
+    } else {
+        eprintln!("SKIPPED Linux diff-exec assertion for example 08: ir-linux-adapter not present");
     }
     if summary.gdb_session_ran {
         assert!(summary.patched_readback_ok, "patched bytes must read back");
@@ -42,11 +68,13 @@ fn example_08_live_patch_attestation() {
             "pre-mutation root branch must also remain rejected after code generation mutated"
         );
         assert!(summary.final_code_generation >= 2);
+    } else {
+        eprintln!("SKIPPED GDB session assertions for example 08: ir-gdb-adapter not present");
     }
 }
 
 #[test]
-fn example_09_emerald_rtc_gameplay() {
+fn live_example_09_emerald_rtc_gameplay() {
     let dir = ex09::PrivateTempDir::new("test").expect("private temp dir");
     let summary = ex09::run_scenario(dir.path()).expect("example 09 scenario");
     assert!(summary.invalid_epochs_rejected);
@@ -55,6 +83,12 @@ fn example_09_emerald_rtc_gameplay() {
     assert!(summary.keys_source_ok);
     assert!(summary.state_inputs_ok);
     assert!(summary.gpio_window_excluded);
+    if require_live() {
+        assert!(
+            summary.live_emerald_ran,
+            "CUSTOM_IR_REQUIRE_LIVE=1 requires POKEEMERALD_DIR and MGBA_BUILD_DIR"
+        );
+    }
     if summary.live_emerald_ran {
         assert!(
             summary.live_deterministic,
@@ -67,6 +101,10 @@ fn example_09_emerald_rtc_gameplay() {
         assert!(
             summary.live_epoch_diverged,
             "changing only RtcEpoch must diverge Emerald state"
+        );
+    } else {
+        eprintln!(
+            "SKIPPED live Emerald replay assertions for example 09: POKEEMERALD_DIR/MGBA_BUILD_DIR not set (set CUSTOM_IR_REQUIRE_LIVE=1 to require)"
         );
     }
 }
@@ -95,7 +133,7 @@ fn keys_file_rejects_symlinks() {
 }
 
 #[test]
-fn gdb_target_spec_rejects_mismatched_revision_base() {
+fn gdb_target_spec_rejects_mismatched_and_empty_foreign_revisions() {
     let elf_bytes = ex08::build_tiny_elf();
     let program = Program::<Elf64>::from_elf_bytes(elf_bytes).expect("admit elf");
     let mut spec =
@@ -108,6 +146,52 @@ fn gdb_target_spec_rejects_mismatched_revision_base() {
         .apply_patch(PatchSet::from_edits(vec![gba_edit]).expect("ps"))
         .expect("rev");
     assert!(spec.apply_revision(gba_rev.revision()).is_err());
+
+    let foreign_empty = gba
+        .image()
+        .with_patch_set(PatchSet::empty())
+        .expect("empty foreign revision");
+    assert!(spec.apply_revision(&foreign_empty).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn attach_gdb_rejects_mismatched_or_patched_spec_before_spawn() {
+    let elf_bytes = ex08::build_tiny_elf();
+    let program = Program::<Elf64>::from_elf_bytes(elf_bytes.clone()).expect("admit elf");
+    let mut cfg = GdbAttachConfig::new("127.0.0.1:1".to_owned());
+    cfg.adapter = Some("/nonexistent/ir-gdb-adapter".into());
+
+    let synth_rom = vec![0u8; 0x200];
+    let gba = Program::<Gba>::from_gba_bytes(synth_rom, None, AdmissionPolicy::AllowRawCartridge)
+        .expect("admit gba");
+    let gba_spec = GdbTargetSpec::from_gba(&gba, "synth.gba".into()).expect("gba spec");
+    let err_target = Session::<Elf64, Gdb>::attach_gdb(&program, &gba_spec, &cfg)
+        .err()
+        .expect("target mismatch must fail before spawn");
+    assert!(!err_target.to_string().contains("nonexistent"), "{err_target}");
+
+    let mut bad_digest = GdbTargetSpec::from_elf(&program, "tiny.elf".into()).expect("elf spec");
+    bad_digest.sha1.0[0] ^= 0xff;
+    bad_digest.effective_sha1 = bad_digest.sha1;
+    let err_digest = Session::<Elf64, Gdb>::attach_gdb(&program, &bad_digest, &cfg)
+        .err()
+        .expect("digest mismatch must fail before spawn");
+    assert!(err_digest.to_string().contains("SHA-1"), "{err_digest}");
+
+    let mut bad_base = GdbTargetSpec::from_elf(&program, "tiny.elf".into()).expect("elf spec");
+    bad_base.static_base = 0xdead_0000;
+    let err_base = Session::<Elf64, Gdb>::attach_gdb(&program, &bad_base, &cfg)
+        .err()
+        .expect("load base mismatch must fail before spawn");
+    assert!(err_base.to_string().contains("static_base"), "{err_base}");
+
+    let mut patched_spec = GdbTargetSpec::from_elf(&program, "tiny.elf".into()).expect("elf spec");
+    patched_spec.effective_sha1.0[0] ^= 0x01;
+    let err_patched = Session::<Elf64, Gdb>::attach_gdb(&program, &patched_spec, &cfg)
+        .err()
+        .expect("patched spec must fail base attach before spawn");
+    assert!(err_patched.to_string().contains("unmodified base"), "{err_patched}");
 }
 
 #[test]
