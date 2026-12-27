@@ -9,7 +9,7 @@ mod publish;
 
 use crate::workspace::Identity;
 use arch_common::{Isa, Lifted, MachineTarget};
-pub use cartridge::{BootSpans, n64_boot_subranges};
+pub use cartridge::{BootSpans, BootView, n64_boot_subranges, code_end as n64_code_end};
 use ir_analysis::{Pc, discover::Limits, frame::FrameContract, project::Project};
 use ir_core::provenance::Address;
 pub use ir_image::fixture::EmbeddedFixture;
@@ -221,8 +221,8 @@ pub fn build(request: &BuildRequest<'_>) -> Result<IndexBuildResult, String> {
             )
         }
         IndexSource::Fixture(mode) => mode.visit(|fixture| {
-            let identity =
-                Identity::target(&fixture.digest, fixture.target, ImagePlacement::Unmapped);
+            let placement = if mode==EmbeddedFixture::N64 {ImagePlacement::MappedBoot{entry:ir_image::fixture::n64::CODE,memory:BootMemory::Mutable}}else{ImagePlacement::Unmapped};
+            let identity=Identity::target(&fixture.digest,fixture.target,placement);
             run(request, identity, fixture.target, start, |ctx| {
                 cartridge::fixture(ctx, &fixture)
             })
@@ -462,7 +462,7 @@ fn analyze(
             origin.to_owned(),
             ir_index::CALL_FACT_SCOPE.to_owned(),
         ];
-        contracts.push("reachable_mapped_boot_only_no_rom_scan".to_owned());
+        if matches!(request.source,IndexSource::Image{..}){contracts.push("reachable_mapped_boot_only_no_rom_scan".to_owned());}
         if let Some(project) = project {
             contracts.extend(
                 project
@@ -554,7 +554,7 @@ fn analyze(
     let admitted = binding.code(decode_admission.ranges);
     semantic.admission = decode_admission.capture(readonly, &admitted);
     let classified_code = if is_boot {
-        if project.is_some_and(|p| !p.manifest.code.is_empty()) {
+        if matches!(request.source,IndexSource::Fixture(_))||project.is_some_and(|p| !p.manifest.code.is_empty()) {
             admitted.as_ref()
         } else {
             &[]

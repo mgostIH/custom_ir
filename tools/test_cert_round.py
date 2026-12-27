@@ -5,9 +5,37 @@ import tempfile
 import unittest
 
 from cert_round import (
-    INDEX_VERSION, _guard_existing_cache, _prepare_cache_dirs, b1_waves, expansion_diff, inventory,
+    INDEX_VERSION, _guard_existing_cache, _prepare_cache_dirs, b1_waves, expansion_diff, index_command, inventory,
     left_jobs_for, load_baseline_cache, sha256, soundness, write_baseline_cache,
 )
+
+
+class LauncherCommands(unittest.TestCase):
+    def test_candidate_and_frozen_baseline(self):
+        for original, candidate in [
+            (['elf', 'test.elf'], ['elf', 'test.elf']),
+            (['pe', 'app.dll', '--index-exports'], ['pe', 'app.dll', '--index-exports']),
+            (['inspect', '--real', '--checkout', 'input', '--index-private-stack-values'],
+             ['gba', '--checkout', 'input', '--index-private-stack-values']),
+            (['n64', '--n64', 'test.z64', '--project', 'p', '--max-functions', '4096'],
+             ['n64', 'test.z64', '--project', 'p', '--max-functions', '4096']),
+        ]:
+            with self.subTest(target=original):
+                target = ('test', original, ())
+                paths = ['--index-out', Path('out/image.index'), '--profile-out', Path('out/profile.json')]
+                self.assertEqual(index_command('new', target, Path('out'), 2, {}),
+                                 ['new', 'index', *candidate, '--jobs', '2', *paths])
+                self.assertEqual(index_command('old', target, Path('out'), 2, {}, baseline=True),
+                                 ['old', *original, '--jobs', '2', '--index-all', *paths])
+
+    def test_link_names_and_replay_stay_in_the_right_tree(self):
+        target = ('app', ['pe', 'app.exe'], ('ext.linked+optin', 'db.alone'))
+        links = dict(zip(target[2], [Path('new/lib index'), Path('new/db')]))
+        argv = index_command('new', target, Path('warm'), 12, links, reusable=True, reuse=Path('cold'))
+        self.assertEqual(argv[-7:], ['--link', 'ext.dll=new/lib index', '--link', 'db.dll=new/db',
+                                    '--replay', '--source', Path('cold')])
+        self.assertNotIn('--index-all', argv)
+        self.assertEqual(index_command('new', target, Path('cold'), 1, links, reusable=True)[-1], '--replay')
 
 
 class SiteSoundness(unittest.TestCase):

@@ -18,7 +18,7 @@ def index_run(out, name, command, args, inputs=()):
     profile = f"{name}.profile.json"
     return {
         "kind": "index",
-        "argv": [*map(str, command), *args, "--index-all", "--index-out", str(out / index),
+        "argv": [*map(str, command), *args, "--index-out", str(out / index),
                  "--profile-out", str(out / profile)],
         "warm_inputs": [str(command[0]), *map(str, inputs)],
         "index": index,
@@ -30,7 +30,7 @@ def query_run(out, binary, source, args):
     index = out / f"{source}.index"
     return {
         "kind": "query",
-        "argv": [str(binary), "query", str(index), *args],
+        "argv": [str(binary), "index", "--query", str(index), *args],
         "warm_inputs": [str(binary), str(index)],
         "source": source,
     }
@@ -71,7 +71,7 @@ def write_jal_roots(rom, project):
 
 
 def matrix(args, out, binary):
-    emerald_cli, n64_cli = [binary, "inspect"], [binary, "n64"]
+    emerald_cli, n64_cli = [binary, "index", "gba"], [binary, "index", "n64"]
     guarded = ["--index-private-stack-values"] if args.private_stack_values else []
     if args.smoke:
         return {
@@ -91,7 +91,7 @@ def matrix(args, out, binary):
     for path in (*inputs, rom):
         if not path.is_file():
             raise ValueError(f"missing benchmark input: {path}")
-    real = ["--real", "--checkout", str(emerald), *guarded]
+    real = ["--checkout", str(emerald), *guarded]
     runs = {"emerald-all": index_run(out, "emerald-all", emerald_cli, real, inputs)}
     for name, symbol, cap in (
         ("emerald-cb2-overworld", "CB2_Overworld", "358"),
@@ -102,11 +102,11 @@ def matrix(args, out, binary):
         runs[name] = index_run(out, name, emerald_cli,
                                [*real, "--symbol", symbol, "--max-functions", cap], inputs)
     runs["sm64-boot"] = index_run(out, "sm64-boot", n64_cli,
-                                ["--n64", str(rom), "--max-functions", "32"], (rom,))
+                                [str(rom), "--max-functions", "32"], (rom,))
     # Entries from a linear `jal`-target sweep, written before timing (see `write_jal_roots`).
     project = out / "sm64-jal-roots.project"
     runs["sm64-jal-roots"] = index_run(out, "sm64-jal-roots", n64_cli,
-                                     ["--n64", str(rom), "--project", str(project), "--max-functions", "4096"],
+                                     [str(rom), "--project", str(project), "--max-functions", "4096"],
                                      (rom,))
     runs["sm64-jal-roots"]["jal_roots"] = {"rom": str(rom), "project": str(project)}
 

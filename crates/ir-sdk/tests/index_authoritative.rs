@@ -71,6 +71,131 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+#[test]
+fn refresh_rejects_stale_cache_mismatched_guests_and_implicit_premise_changes() -> Result<()> {
+    use ir_index::overlay::{ASSUMPTIONS_VERSION, AssumptionProposal, Overlay, OverlayProvenance};
+    use ir_workbench::workspace::{
+        generation::{self, Publication, Refresh},
+        refresh::RefreshAction,
+    };
+    let scratch = Scratch::new()?;
+    let index = scratch.path("guest.index");
+    let cache = scratch.path("guest.qidx");
+    let overlay = scratch.path("overlay.json");
+    let p = Program::<Elf64>::open_elf(fixture("host.elf"))?;
+    let mut request = IndexBuildRequest::new(&p);
+    request.output = Some(IndexOutput::new(&index));
+    request.build()?;
+    write_query_cache(&index, &cache)?;
+    let mut notes = Overlay::new(p.digest())?;
+    notes.image_base = Some(p.image().load_base());
+    notes.write_atomic(&overlay)?;
+    let generation = Refresh {
+        dir: &scratch.0,
+        index: &index,
+        qidx: Some(&cache),
+        image_sha1: p.digest(),
+        overlay: Some(&overlay),
+        placement_digest: None,
+        project: None,
+    };
+    assert_eq!(generation.plan()?.action, RefreshAction::SemanticRebuild);
+    let expected = generation.publish(Publication::Preview)?;
+    assert!(expected.qidx_sha256.is_some());
+    assert!(!scratch.path(refresh::BUILD_PROVENANCE_FILE).exists());
+    assert_eq!(generation.publish(Publication::Commit)?, expected);
+    assert_eq!(generation.plan()?.action, RefreshAction::UpToDate);
+    let invalid = Refresh {
+        image_sha1: &"f".repeat(40),
+        ..generation
+    };
+    assert!(invalid.publish(Publication::Commit).is_err());
+    let wrong = Refresh {
+        placement_digest: Some(&"0".repeat(64)),
+        ..generation
+    };
+    assert!(wrong.publish(Publication::Commit).is_err());
+    let broken = scratch.path("corrupt.qidx");
+    let mut data = fs::read(&cache)?;
+    data[0] ^= 1;
+    fs::write(&broken, data)?;
+    let invalid = Refresh {
+        qidx: Some(&broken),
+        ..generation
+    };
+    assert!(invalid.publish(Publication::Commit).is_err());
+    let proposal = AssumptionProposal {
+        format_version: ASSUMPTIONS_VERSION,
+        id: "mxcsr".into(),
+        entry: None,
+        statement: "default_mxcsr".into(),
+        rationale: None,
+        provenance: OverlayProvenance::Analyst,
+    };
+    let applied = ir_workbench::workspace::tx::commit(
+        &overlay,
+        p.digest(),
+        notes.image_base,
+        None,
+        Default::default(),
+        &[ir_workbench::workspace::tx::EditOp::UpsertAssumption { proposal }],
+    )?;
+    assert!(applied.changed);
+    assert_eq!(generation.plan()?.action, RefreshAction::PresentationOnly);
+    assert!(
+        generation::status(&scratch.0, Some(&overlay))?
+            .accepted_premises
+            .is_empty()
+    );
+    let (changed, premise, _) = refresh::accept_premise_by_proposal_id_bound(
+        &overlay,
+        &scratch.0,
+        "mxcsr",
+        Some(p.digest()),
+        notes.image_base,
+    )?;
+    assert!(changed);
+    assert_eq!(generation.plan()?.action, RefreshAction::SemanticRebuild);
+    assert!(
+        generation
+            .publish(Publication::Commit)
+            .is_err_and(|e| e.contains("default_mxcsr"))
+    );
+    assert_eq!(
+        generation::status(&scratch.0, None)?.build_provenance,
+        Some(expected)
+    );
+    assert!(refresh::revoke_premise(&scratch.0, premise)?.0);
+    assert_eq!(generation.plan()?.action, RefreshAction::PresentationOnly);
+    Ok(())
+}
+
+#[test]
+fn detailed_scorecard_preserves_aggregate_metrics_and_guest_order() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let index = scratch.path("guest.index");
+    let cache = scratch.path("guest.qidx");
+    let p = Program::<Elf64>::open_elf(fixture("host.elf"))?;
+    let mut request = IndexBuildRequest::new(&p);
+    request.output = Some(IndexOutput::new(&index));
+    let archive = request.build()?.artifact;
+    write_query_cache(&index, &cache)?;
+    let mut cold = ir_sdk::index::open_index(&index)?;
+    let mut warm = open_index_with_cache(&index, &cache)?;
+    let summary = ir_sdk::index::index_scorecard(&mut cold)?;
+    assert!(summary.functions.is_none());
+    let detailed = ir_sdk::index::index_function_scorecard(&mut warm)?;
+    assert_eq!(detailed.totals, summary.totals);
+    let rows = detailed.functions.ok_or("missing rows")?;
+    assert_eq!(rows.len(), archive.functions.len());
+    assert!(rows.iter().any(|r| r.name == "host_visit"));
+    assert!(
+        rows.windows(2)
+            .all(|pair| (pair[0].entry.1, pair[0].entry.0) < (pair[1].entry.1, pair[1].entry.0))
+    );
+    Ok(())
+}
+
 fn expect_refusal(request: &IndexBuildRequest<'_>, reason: &str) {
     let error = request.build().err().expect("publication must be refused");
     assert!(error.to_string().contains(reason), "{error}");

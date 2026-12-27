@@ -2,6 +2,7 @@
 //! callback can borrow the query engine and the checked receipt session.
 mod binding;
 mod digest;
+pub mod generation;
 pub use digest::project_semantic_digest;
 pub mod patches;
 pub mod refresh;

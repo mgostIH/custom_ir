@@ -7,12 +7,12 @@ implementation, not a check of library bytes. Review each entry's `evidence`
 before using it. Rows that depend on the pack are marked `declared-contract`.
 
 ```sh
-custom-ir elf image.elf --index-all --index-out image.index
+custom-ir index elf image.elf --index-out image.index
 python3 contracts/runtime/make_project.py image.index contracts/runtime/sysv.jsonl image.project
-custom-ir elf image.elf --index-all --project image.project --index-out image.runtime.index
+custom-ir index elf image.elf --project image.project --index-out image.runtime.index
 ```
 
-For PE, use `custom-ir pe` and `win64.jsonl`. Keep the same loader
+For PE, use `custom-ir index pe` and `win64.jsonl`. Keep the same loader
 `--base` (and analysis flags) on both runs: the indexer checks the image
 SHA-1 and loader base before applying generated declarations. The generator needs
 Python 3 only, creates a new project directory, and reports the number of

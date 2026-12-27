@@ -33,7 +33,18 @@ pub use ir_workbench::index_build::{
     IndexBuildResult, IndexDiagnostic, IndexOutput, IndexProfile, PublishedArchive, Replay,
     ReplayStats,
 };
+pub mod audit;
+pub mod binding;
+pub use crate::options::ReportFormat;
+pub use ir_image::PlacementRequest;
+pub use ir_index::scorecard;
+pub use ir_analysis::frame::FrameContract;
+pub use ir_index::diff;
+pub mod n64;
+pub mod overlay;
+pub mod query;
 pub mod trace;
+pub mod why;
 
 /// The authoritative SDK builder. An in-memory build still returns the complete
 /// per-function profile and replay accounting. Set `output` for atomic publication.
@@ -348,6 +359,11 @@ pub fn callers_of(index: &Index, callee: Pc) -> Vec<CallEdgeSummary> {
 /// Compute the versioned [`Scorecard`] summary for an opened index session.
 pub fn index_scorecard(session: &mut WorkspaceSession) -> Result<Scorecard<'_>> {
     session.scorecard().map_err(SdkError::analysis)
+}
+
+/// Include per-function metrics in address/context order while preserving aggregate totals.
+pub fn index_function_scorecard(session: &mut WorkspaceSession) -> Result<Scorecard<'_>> {
+    Ok(Scorecard::from_index(session.report_snapshot()?, true))
 }
 
 /// Resolve a function selector string using an index session and optional

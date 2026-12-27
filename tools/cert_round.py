@@ -118,20 +118,36 @@ def run(command, log, stdout=None, env=None):
     return round(seconds, 6)
 
 
-def build(binary, target, root, jobs, links, *, reusable=False, reuse=None):
-    name, flags, dependencies = target
+def index_command(binary, target, folder, jobs, links, *, baseline=False, reusable=False, reuse=None):
+    """Keep the frozen R89 argv independent of the candidate launcher."""
+    _, flags, dependencies = target
+    if not baseline:
+        if flags[:2] == ['inspect', '--real']:
+            flags = ['gba', *flags[2:]]
+        elif flags[:2] == ['n64', '--n64']:
+            flags = ['n64', *flags[2:]]
+        flags = ['index', *flags]
+    command = [binary, *flags, '--jobs', str(jobs)]
+    if baseline:
+        command.append('--index-all')
+    command.extend(['--index-out', folder / 'image.index', '--profile-out', folder / 'profile.json'])
+    for dependency in dependencies:
+        dll = dependency.split('.')[0] + '.dll'
+        command.extend(['--link', f'{dll}={links[dependency]}'])
+    if reusable or (reuse and not baseline):
+        command.append('--index-reusable' if baseline else '--replay')
+    if reuse:
+        command.extend(['--reuse-index' if baseline else '--source', reuse])
+    return command
+
+
+def build(binary, target, root, jobs, links, *, baseline=False, reusable=False, reuse=None):
+    name = target[0]
     folder = root / name
     folder.mkdir(parents=True)
     index = folder / 'image.index'
     profile = folder / 'profile.json'
-    command = [binary, *flags, '--jobs', str(jobs), '--index-all', '--index-out', index, '--profile-out', profile]
-    for dependency in dependencies:
-        dll = dependency.split('.')[0] + '.dll'
-        command.extend(['--link', f'{dll}={links[dependency]}'])
-    if reusable:
-        command.append('--index-reusable')
-    if reuse:
-        command.extend(['--reuse-index', reuse])
+    command = index_command(binary, target, folder, jobs, links, baseline=baseline, reusable=reusable, reuse=reuse)
     # Never let concurrent B.1 workers collide on an inherited census sidecar.
     env = {k: v for k, v in os.environ.items() if k != 'IR_FLOW_CENSUS_OUT'}
     elapsed = run(command, folder / 'index.log', env=env)
@@ -1120,7 +1136,7 @@ def certify(args):
             if cached_baseline is not None:
                 baseline[name], a, cached_states = cached_baseline[name]
             else:
-                baseline[name], a = build(args.baseline, target, out / 'baseline', args.jobs, baseline)
+                baseline[name], a = build(args.baseline, target, out / 'baseline', args.jobs, baseline, baseline=True)
             if name in b1_j12 and args.jobs == 12:
                 candidate[name], b = b1_j12[name]
             else:

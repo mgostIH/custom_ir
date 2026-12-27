@@ -694,3 +694,40 @@ fn probe_admission(base: &AdmittedImage, index: &ir_index::Index) -> std::result
     }
     Ok(())
 }
+
+/// Persistent edits are checked under the same file lock as publication.
+pub use ir_workbench::workspace::patches::{self,PatchSetFile,PatchEditFile,PatchEditDiff,export_patched_bytes,diff_patch_sets,write_patch_file_exclusive};
+
+pub fn add_edit(path:&Path,base:&AdmittedImage,edit:PatchEdit)->Result<ImageRevision>{
+    patches::with_patch_file_lock(path,|lock|{
+        let before=lock.read()?;
+        let current=before.bind_and_apply(base)?;
+        let mut edits=current.patches().edits().to_vec();
+        edits.push(edit);
+        let next=base.with_patch_set(PatchSet::from_edits(edits).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+        lock.write(&PatchSetFile::from_revision(before.name,&next))?;
+        Ok(next)
+    }).map_err(SdkError::workspace)
+}
+
+/// Bind revision metadata to exactly the impact report it describes.
+#[derive(serde::Serialize)]
+pub struct ImpactReport<'a>{
+    pub revision_id:String,
+    pub base_sha1:&'a str,
+    pub effective_sha1:&'a str,
+    pub edit_count:usize,
+    #[serde(flatten)]
+    pub impact:ir_index::PatchImpact<'a>,
+}
+impl<'a> ImpactReport<'a>{
+    pub fn new(base:&'a AdmittedImage,revision:&'a ImageRevision,index:&'a ir_index::Index)->Result<Self>{
+        let image=revision.admitted_image();
+        let impact=analyze_patch_impact_images(base,image,revision.patches(),index)?.into_inner();
+        Ok(Self{revision_id:revision.revision_id().to_id_string(),base_sha1:base.digest(),effective_sha1:image.digest(),edit_count:revision.patches().edits().len(),impact})
+    }
+    pub fn write_json(&self,mut out:impl std::io::Write)->Result<()>{
+        ir_index::display::write_address_json(&mut out,self).map_err(|e|SdkError::analysis(e.to_string()))?;
+        writeln!(out).map_err(|e|SdkError::io("impact report",e))
+    }
+}
