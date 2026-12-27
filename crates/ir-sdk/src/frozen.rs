@@ -116,43 +116,6 @@ impl Lifter for MipsSnapshotLifter {
     }
 }
 
-struct OutputGuardResolver<'g, 'a, 'e> {
-    inner: Resolver<'g, 'a, 'e>,
-    fixed_output: Option<(u64, usize)>,
-}
-
-impl CalleeResolver for OutputGuardResolver<'_, '_, '_> {
-    fn resolve(
-        &mut self,
-        entry: Address,
-    ) -> std::result::Result<Option<sandbox::ResolvedFunction>, String> {
-        let resolved = self.inner.resolve(entry)?;
-        if let (Some((out_start, out_len)), Some(body)) = (self.fixed_output, &resolved)
-            && matches!(self.inner.guest.image.bytes(), ir_image::ImageBytes::N64(_))
-        {
-            let out_last = out_start + (out_len as u64 - 1);
-            for bundle in body.provenance.values() {
-                for inst in bundle.iter() {
-                    let start = inst.address.pc;
-                    let len = inst.bytes.len().max(1) as u64;
-                    let Some(last) = start.checked_add(len - 1) else {
-                        continue;
-                    };
-                    if start <= out_last && last >= out_start {
-                        let at = start.max(out_start);
-                        let err = format!(
-                            "snapshot memory overlaps N64 executable code at {at:#x} with writable or modified bytes"
-                        );
-                        self.inner.mapping_error = Some(err.clone());
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        Ok(resolved)
-    }
-}
-
 fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -545,10 +508,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                 ));
             }
         }
-        let mut resolver = OutputGuardResolver {
-            inner: Resolver::new(&guest, supplied_memory),
-            fixed_output,
-        };
+        let mut resolver = Resolver::new(&guest, supplied_memory).with_fixed_output(fixed_output);
         let body = resolver
             .resolve(entry)
             .map_err(SdkError::analysis)?
@@ -562,7 +522,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             &uninit_spans,
         )
         .map_err(SdkError::analysis)?;
-        if let Some(error) = resolver.inner.mapping_error.take() {
+        if let Some(error) = resolver.mapping_error.take() {
             return Err(SdkError::invalid_argument(error));
         }
         if run.verdict != Verdict::Returned {

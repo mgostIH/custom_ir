@@ -1147,6 +1147,35 @@ fn n64_dynamic_callee_overlapping_output_span_fails_closed() -> Result<()> {
         err.to_string().contains("overlaps N64 executable code"),
         "{err}"
     );
+
+    // Also verify a jump word whose trapping delay slot drops the jump from
+    // linked provenance is still caught on the raw decoded instruction window.
+    let mut rom_trap_slot = vec![0u8; 0x2000];
+    rom_trap_slot[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom_trap_slot[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    for (i, w) in producer.iter().enumerate() {
+        let off = 0x1000 + i * 4;
+        rom_trap_slot[off..off + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    // 0x80000420: j 0x80000440; break  (overlap only the jump word 0x80000420..0x80000424)
+    let jump_trap: [u32; 2] = [0x0800_0110, 0x0000_000d];
+    for (i, w) in jump_trap.iter().enumerate() {
+        let off = 0x1020 + i * 4;
+        rom_trap_slot[off..off + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let prog_trap = Program::<N64>::from_n64_bytes(rom_trap_slot)?;
+    let entry_trap = prog_trap.function_at(entry_pc)?;
+    let trap_err = materialize(&prog_trap, entry_trap)?
+        .output_span(GuestSpan::new(0xffff_ffff_8000_0420, ByteLen::new(4)))
+        .reg_u64(MipsReg::T0, 0xffff_ffff_8000_0420)?
+        .run()
+        .expect_err("decoded N64 jump word with trapping delay slot must fail closed");
+    assert!(
+        trap_err
+            .to_string()
+            .contains("overlaps N64 executable code at 0xffffffff80000420"),
+        "{trap_err}"
+    );
     Ok(())
 }
 
