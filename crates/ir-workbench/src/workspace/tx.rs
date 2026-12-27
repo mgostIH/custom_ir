@@ -709,9 +709,11 @@ pub fn read_consistent_shared(
     read_consistent_shared_inner(overlay_path, expected_sha1, expected_base, true)
 }
 
-/// Read only `overlay.json` consistently under the shared lock without
-/// parsing sibling `hypotheses.jsonl`, while still refusing pending/torn
-/// commits, bad journal ownership, and identity/base mismatches.
+/// Read only the requested overlay JSON consistently under the shared lock
+/// without parsing sibling `hypotheses.jsonl` or enforcing writer journal
+/// ownership against a read-only sibling file (such as `--overlay other.json`
+/// beside a managed `overlay.json`), while still refusing pending/torn commits,
+/// symlinked store paths, and identity/base mismatches.
 pub fn read_consistent_overlay_shared(
     overlay_path: &Path,
     expected_sha1: Option<&str>,
@@ -734,8 +736,10 @@ fn read_consistent_shared_inner(
     store.with_consistent_read_lock(|| {
         store.check_owned_paths()?;
         store.ensure_no_pending_commit()?;
-        let journal = store.read_journal()?;
-        store.check_journal_owner(&journal)?;
+        if load_hypotheses {
+            let journal = store.read_journal()?;
+            store.check_journal_owner(&journal)?;
+        }
         let ov = Overlay::read_optional(&store.overlay_path)?;
         if let (Some(o), Some(sha1)) = (&ov, expected_sha1) {
             o.check_image(sha1, false)?;
