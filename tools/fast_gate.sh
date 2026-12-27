@@ -42,6 +42,7 @@ cargo test --locked -p ir-cli --test audit --test challenge --test inspect -- \
     blast_sites_respect_context flat_memory_return_hint inspection_and_boot_reject_repeated \
     option_diagnostics_are_specific cartridge_command_selectors
 cargo test --locked -p ir-cli -p ir-sat --test eval --test link --test compare
+cargo test --locked -p ir-cli --test contracts
 cargo test --locked -p ir-runtime
 if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
     cargo build --locked -p ir-linux-adapter
