@@ -30,7 +30,8 @@ pub use crate::{
         CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
         VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_index,
         build_linked_index, callees_of, callers_of, find_symbols, list_functions, n64_boot_info,
-        query_xrefs, verify_boot_ranges,
+        open_index, open_index_optional_cache, open_index_with_cache, query_xrefs,
+        verify_boot_ranges,
     },
     inspect::{
         ByteSlice, CfgSummary, DisasmBuilder, DisasmListing, DisasmRequest, EncodingChoice,

@@ -48,8 +48,8 @@ Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
 | `FuncRef<'a, X86, K>` | `isa_safety(IsaCheckOptions)` | Sealed [`IsaSafetyVerdict`] (`NonVacuousDispatch` vs `NoGuardedSites`). |
 | [`FuncRef<'a, T, K>`] | `compare(other)` -> `.observe_ram()`, `.private_stack(sp, StackLayout)`, `.run()` | Ordinary [`CompareOutcome`] with sealed [`CompareVerdict`]. |
 | `FuncRef<'a, Elf64, Base>` | `compare_pinned(right)` -> `.init_reg(...)`, `.ram(GuestSpan)`, `.prepare()` -> `.run()` | [`PreparedPinned`] (pre-solve [`ComparisonContract`]) -> [`CompareOutcome`]. |
-| [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program index (`find_symbols`, `list_functions`, `callees_of`, `callers_of`, `query_xrefs`). |
-| [`Revision<T>`] | `analyze_patch_impact(&rev, &mut session)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
+| [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)`, `open_index(path)` | Whole-program index (`find_symbols`, `list_functions`, `callees_of`, `callers_of`, `query_xrefs`). |
+| [`Revision<T>`] | `analyze_patch_impact(&index, &revision)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
 | `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
 
 Receipts are base-only: [`ReceiptSession::load_program`] and
@@ -193,8 +193,34 @@ fn run_comparisons(elf: &Path, dir: &Path) -> Result<()> {
 
 ### 3.6 Patch and Live Session (Feature `live`)
 
-See the compiled `live` module recipe in [`live`] (`Session<Elf64, Gdb>::attach_gdb`,
-`apply_revision`, `checkpoint`, `restore`, and borrow-checked `observations`).
+```rust,no_run
+#[cfg(feature = "live")]
+fn patch_and_checkpoint(
+    elf: &std::path::Path,
+    rom: &std::path::Path,
+    patch: ir_sdk::prelude::PatchSet,
+    mgba_cfg: &ir_sdk::prelude::MgbaLaunchConfig,
+) -> ir_sdk::prelude::Result<()> {
+    use ir_sdk::prelude::*;
+
+    // GDB RSP (`ir-gdb-adapter`) supports live apply/revert (not `CAP_REVERSIBLE`).
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let rev = prog.apply_patch(patch)?;
+    let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
+    let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
+    let _ = gdb.apply_revision(&rev)?;
+    let _ = gdb.revert_to_base()?;
+    let has_proposal = gdb.observations(SelectionRequest::default()).is_ok();
+    println!("effective={} has_proposal={}", gdb.effective_digest(), has_proposal);
+
+    // Headless mGBA supports session-owned reversible checkpoints.
+    let gba = Program::<Gba>::open_gba(rom, None)?;
+    let mut mgba = Session::<Gba, Mgba>::launch_mgba(&gba, rom, mgba_cfg)?;
+    let ck = mgba.checkpoint()?;
+    let _ = mgba.restore(&ck)?;
+    Ok(())
+}
+```
 
 ## 4. Named Registers, Coordinates, and Units
 
@@ -254,7 +280,7 @@ See the compiled `live` module recipe in [`live`] (`Session<Elf64, Gdb>::attach_
 |---|---|---|---|---|---|---|---|---|
 | [`Elf64`] | yes | yes | yes | yes | `Base` only | yes | yes | `Linux`, `Gdb` |
 | [`Pe64`] | yes | yes | yes | yes | no | yes | yes | `Gdb` |
-| [`Gba`] | yes | yes | yes | yes | no | no | yes | `Mgba` |
+| [`Gba`] | yes | yes | yes | yes | no | no | yes | `Mgba`, `Gdb` (`GdbTargetSpec::from_gba`) |
 | [`N64`] | yes | yes | yes (`assume_aligned_loads`) | yes | no | no | yes | `Gdb` (`.z64`) |
 
 Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline -p ir-sdk --example <NAME>`):
@@ -268,6 +294,10 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `07_n64_boot_ranges` — `.z64`/`.v64` normalization, FR0/FR1 contexts, delay slots, immutable boot-range verification.
 - `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
+
+- Note: stable `rustdoc` verifies `compile_fail` rejection; the 22 annotated
+  `E####` error codes in `src/lib.rs` are also verified directly against
+  `rustc 1.100.0`.
 
 Generate full HTML API documentation with:
 

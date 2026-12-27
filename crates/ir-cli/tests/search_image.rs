@@ -624,7 +624,15 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     assert!(why_env["metadata"].is_null(), "independent archive metadata must not leak into explain_why: {why_env}");
     let why_ind = mcp.tool_text("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"}), true);
     assert!(why_ind.contains("independent query-only archive"), "{why_ind}");
-    // INDEPENDENT_REJECT and early-error envelopes on explain_why, inspect, check, and eval must never leak foreign archive metadata.
+    let foreign_stats = mcp.request("tools/call", json!({"name": "query_index", "arguments": {"option": "stats"}}));
+    assert_eq!(foreign_stats["result"]["isError"], false, "{foreign_stats}");
+    let foreign_env: Value = serde_json::from_str(foreign_stats["result"]["content"][0]["text"].as_str().expect("stats env")).expect("json");
+    let foreign_sha = foreign_env["metadata"]["sha1"]
+        .as_str()
+        .expect("foreign archive sha1 in query_index(stats) metadata")
+        .to_owned();
+    assert_eq!(foreign_sha.len(), 40, "{foreign_env}");
+    // INDEPENDENT_REJECT and early-error envelopes on explain_why, inspect, check, and eval must never leak foreign archive metadata or SHA-1 in output.
     for (tool_name, args) in [
         ("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"})),
         ("inspect", json!({"target": "0x401000"})),
@@ -637,14 +645,18 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
         assert_eq!(resp["result"]["isError"], true, "{tool_name}: {resp}");
         let env: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("env")).expect("json");
         assert!(env["metadata"].is_null(), "foreign metadata leaked on {tool_name}: {env}");
+        let out_str = env["output"].as_str().unwrap_or_default();
+        assert!(!out_str.contains(&foreign_sha), "foreign archive SHA-1 leaked in output of {tool_name}: {out_str}");
     }
-    // Image-only check (isa_safety and reach without use_caller_ranges) suppresses foreign metadata.
+    // Image-only check (isa_safety and reach without use_caller_ranges) suppresses foreign metadata and SHA-1.
     let isa_resp = mcp.request("tools/call", json!({"name": "check", "arguments": {"kind": "isa_safety", "target": "0x401000"}}));
     let isa_env: Value = serde_json::from_str(isa_resp["result"]["content"][0]["text"].as_str().expect("isa env")).expect("json");
     assert!(isa_env["metadata"].is_null(), "foreign metadata leaked on isa_safety: {isa_env}");
+    assert!(!isa_env["output"].as_str().unwrap_or_default().contains(&foreign_sha), "foreign SHA-1 leaked in isa_safety: {isa_env}");
     let reach_resp = mcp.request("tools/call", json!({"name": "check", "arguments": {"kind": "reach", "target": "0x401000", "query": "return"}}));
     let reach_env: Value = serde_json::from_str(reach_resp["result"]["content"][0]["text"].as_str().expect("reach env")).expect("json");
     assert!(reach_env["metadata"].is_null(), "foreign metadata leaked on image-only check: {reach_env}");
+    assert!(!reach_env["output"].as_str().unwrap_or_default().contains(&foreign_sha), "foreign SHA-1 leaked in image-only check: {reach_env}");
     // Patch create/inspect under Archive::Independent must not emit the foreign archive SHA-1 in patch.index_joins.
     let patch_resp = mcp.request("tools/call", json!({
         "name": "patch",
@@ -657,14 +669,6 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     let patch_env: Value = serde_json::from_str(patch_resp["result"]["content"][0]["text"].as_str().expect("patch env")).expect("json");
     assert!(patch_env["metadata"].is_null(), "foreign metadata leaked on patch: {patch_env}");
     let patch_out: Value = serde_json::from_str(patch_env["output"].as_str().expect("patch output")).expect("patch json");
-    let foreign_stats = mcp.request("tools/call", json!({"name": "query_index", "arguments": {"option": "stats"}}));
-    assert_eq!(foreign_stats["result"]["isError"], false, "{foreign_stats}");
-    let foreign_env: Value = serde_json::from_str(foreign_stats["result"]["content"][0]["text"].as_str().expect("stats env")).expect("json");
-    let foreign_sha = foreign_env["metadata"]["sha1"]
-        .as_str()
-        .expect("foreign archive sha1 in query_index(stats) metadata")
-        .to_owned();
-    assert_eq!(foreign_sha.len(), 40, "{foreign_env}");
     assert!(
         patch_out.get("index_joins").is_none() && !patch_out.to_string().contains(&foreign_sha),
         "foreign archive SHA-1 leaked into patch response: {patch_out}"

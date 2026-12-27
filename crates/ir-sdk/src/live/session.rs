@@ -3693,6 +3693,7 @@ mod tests {
         struct MockReversibleMachine {
             contract: ImageContract,
             attestation: AttestationReport,
+            entry_pc: u64,
             mem: BTreeMap<u64, u8>,
             checkpoints: BTreeMap<u64, (BTreeMap<u64, u8>, AttestationReport)>,
             next_ck: u64,
@@ -3716,7 +3717,7 @@ mod tests {
                     }
                 }
                 Ok(PartialState {
-                    location: TargetAddr::Module(Coord { context: 0, addr: 0x401000 }),
+                    location: TargetAddr::Module(Coord { context: 0, addr: self.entry_pc }),
                     chase_ends: Vec::new(),
                     epoch: Epoch(1),
                     regs: BTreeMap::new(),
@@ -3729,7 +3730,7 @@ mod tests {
             fn remove(&mut self, _id: ProbeId) -> std::result::Result<(), RuntimeError> { Ok(()) }
             fn run(&mut self, _until: RunUntil) -> std::result::Result<StopReport, RuntimeError> {
                 Ok(StopReport {
-                    location: TargetAddr::Module(Coord { context: 0, addr: 0x401000 }),
+                    location: TargetAddr::Module(Coord { context: 0, addr: self.entry_pc }),
                     epoch: Epoch(1),
                     reason: StopReason::StepLimit,
                     steps: 0,
@@ -3808,7 +3809,11 @@ mod tests {
         let mut session = synthetic_session();
         let contract = session.journal.contract().clone();
         let mut initial_mem = BTreeMap::new();
-        initial_mem.insert(entry_pc, orig_byte);
+        for (start, bytes) in base_exec_slices(program.image()) {
+            for (off, &b) in bytes.iter().enumerate() {
+                initial_mem.insert(start + off as u64, b);
+            }
+        }
         let restored = Arc::new(Mutex::new(Vec::new()));
         let restored_srv = Arc::clone(&restored);
         let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
@@ -3817,6 +3822,7 @@ mod tests {
             let mut machine = MockReversibleMachine {
                 contract,
                 attestation: srv_att,
+                entry_pc,
                 mem: initial_mem,
                 checkpoints: BTreeMap::new(),
                 next_ck: 1,
@@ -3843,34 +3849,33 @@ mod tests {
             .expect("verified segment");
         let base_branch = session.cursor().branch;
 
-        // Apply patched revision through the mock RPC transport.
-        let mut delta = StateDelta::default();
-        delta.mem.push((entry_pc, vec![repl_byte]));
-        let patched_img = session
-            .base_image
-            .with_patch_set(patches.clone())
-            .expect("patched image");
-        let rev_id = patched_img.revision_id();
-        session.image = patched_img.into_admitted();
-        session.active_revision = rev_id;
-        session.active_patches = patches;
-        session.process_mut().expect("proc").machine().apply(&delta).expect("mock apply");
-        let mutated_att = make_diverged_attestation(
-            session.journal.attestation(),
-            CodeGeneration(1),
-            "mock patch applied".into(),
+        // Drive the real public `Session::apply_revision` path end-to-end.
+        let mut_outcome = session.apply_revision(&revision).expect("public apply_revision");
+        assert!(
+            matches!(mut_outcome, MutationOutcome::Applied { .. }),
+            "expected Applied apply_revision outcome: {mut_outcome:?}"
         );
-        session
-            .journal
-            .apply_revision_scoped(
-                delta,
-                CodeGeneration(1),
-                Some(*revision.revision_id().as_bytes()),
-                &mutated_att,
-            )
-            .expect("journal revision");
         assert_eq!(session.effective_digest(), revision.effective_digest());
         assert_ne!(session.effective_digest(), base_digest);
+        let read_byte = |sess: &mut Session<Elf64, Gdb>| -> u8 {
+            let snap = sess
+                .inspect(StateQuery {
+                    regs: Vec::new(),
+                    mem_spans: vec![MemSpanQuery::Absolute(
+                        AddrSpan::new(entry_pc, 1).expect("1-byte span"),
+                    )],
+                })
+                .expect("inspect entry byte");
+            snap.snapshot
+                .mem
+                .segments()
+                .find_map(|(start, seg)| {
+                    let off = usize::try_from(entry_pc.checked_sub(start)?).ok()?;
+                    seg.bytes.get(off).copied()
+                })
+                .expect("entry byte present in snapshot")
+        };
+        assert_eq!(read_byte(&mut session), repl_byte);
 
         // Restore through mock RPC + journal publication + atomic image rebuild.
         let (restored_branch, _seq) = session.restore(&ck).expect("mock restore");
@@ -3879,8 +3884,11 @@ mod tests {
         assert_eq!(session.active_revision(), RevisionId::BASE);
         assert!(session.active_patches().is_empty());
         assert_eq!(session.effective_digest(), base_digest);
+        // Confirm backend memory itself was restored over RPC, not just session metadata.
+        assert_eq!(read_byte(&mut session), orig_byte);
         // Code generation stays monotonic so prior-branch observations stay refused.
-        assert_eq!(session.code_generation(), CodeGeneration(1));
+        let code_gen = session.code_generation();
+        assert!(code_gen.0 >= 1, "expected mutated code generation >= 1, got {code_gen:?}");
         assert_eq!(
             session
                 .observations(SelectionRequest {
@@ -3888,7 +3896,7 @@ mod tests {
                     ..SelectionRequest::default()
                 })
                 .err(),
-            Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
+            Some(EvidenceError::CodeGenerationMutated(code_gen))
         );
 
         drop(session.process.take());

@@ -323,6 +323,7 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
         if let Some(active) = active {
             if !active.is_bound() {
                 *index_metadata = false;
+                return Err(super::INDEPENDENT_REJECT.into());
             }
             image.check_index(active.header())?;
             if !options.directional_or_specialized() {

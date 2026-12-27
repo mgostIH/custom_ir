@@ -20,6 +20,21 @@
 //!     let prog = Program::<Elf64>::open_elf(elf)?;
 //!     let _rev = prog.apply_patch(patch)?;
 //!     let _rcpt = ReceiptSession::load_program(receipts, &prog, MxcsrPolicy::Checked);
+//!     if let Ok(rcpt) = &_rcpt {
+//!         let _chk_rcpt = prog.function_by_name("f")?.check().with_receipts(rcpt);
+//!         let _cmp_both = prog
+//!             .function_by_name("f")?
+//!             .compare(prog.function_by_name("g")?)
+//!             .with_receipts(Some(rcpt), None);
+//!         let _cmp_l = prog
+//!             .function_by_name("f")?
+//!             .compare(prog.function_by_name("g")?)
+//!             .with_left_receipts(rcpt);
+//!         let _cmp_r = prog
+//!             .function_by_name("f")?
+//!             .compare(prog.function_by_name("g")?)
+//!             .with_right_receipts(rcpt);
+//!     }
 //!     let _x86_ok = prog.function_by_name("f")?.eval().reg_u64(X86Reg::RAX, 1)?;
 //!     let _bytes = prog.read_bytes_at(0x401000, ByteLen::new(8))?;
 //!     let _gba = Program::<Gba>::open_gba(rom, None)?;
@@ -216,16 +231,22 @@ pub mod lean;
 /// use std::path::Path;
 /// use ir_sdk::prelude::*;
 ///
-/// fn patch_and_observe(elf: &Path, patch: PatchSet) -> Result<()> {
+/// fn patch_and_checkpoint(elf: &Path, rom: &Path, patch: PatchSet, mgba_cfg: &MgbaLaunchConfig) -> Result<()> {
+///     // GDB RSP (`ir-gdb-adapter`) supports patch apply/revert (not reversible checkpoints).
 ///     let prog = Program::<Elf64>::open_elf(elf)?;
 ///     let rev = prog.apply_patch(patch)?;
 ///     let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
-///     let mut session = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
-///     let ck = session.checkpoint()?;
-///     let _ = session.apply_revision(&rev)?;
-///     let _ = session.restore(&ck)?;
-///     let has_proposal = session.observations(SelectionRequest::default()).is_ok();
-///     println!("effective={} has_proposal={}", session.effective_digest(), has_proposal);
+///     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
+///     let _ = gdb.apply_revision(&rev)?;
+///     let _ = gdb.revert_to_base()?;
+///     let has_proposal = gdb.observations(SelectionRequest::default()).is_ok();
+///     println!("effective={} has_proposal={}", gdb.effective_digest(), has_proposal);
+///
+///     // Headless mGBA supports session-owned reversible checkpoints.
+///     let gba = Program::<Gba>::open_gba(rom, None)?;
+///     let mut mgba = Session::<Gba, Mgba>::launch_mgba(&gba, rom, mgba_cfg)?;
+///     let ck = mgba.checkpoint()?;
+///     let _ = mgba.restore(&ck)?;
 ///     Ok(())
 /// }
 /// ```
@@ -357,7 +378,7 @@ pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
     VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_index,
     build_linked_index, callees_of, callers_of, find_symbols, list_functions, n64_boot_info,
-    query_xrefs, verify_boot_ranges,
+    open_index, open_index_optional_cache, open_index_with_cache, query_xrefs, verify_boot_ranges,
 };
 pub use inspect::{
     ByteSlice, CfgBlockSummary, CfgSummary, DecodedWord, DisasmInst, DisasmListing,
