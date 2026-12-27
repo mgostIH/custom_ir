@@ -1,6 +1,6 @@
 //! Pin inputs and destinations before analysis. Managed workspaces publish
 //! the archive and provenance as one generation, never a partial rewrite.
-use super::IndexBuildResult;
+use super::{BuildRequest, IndexBuildResult, Replay};
 use crate::workspace::{
     Identity, project_semantic_digest,
     refresh::{self, AcceptedPremise},
@@ -21,8 +21,7 @@ pub struct IndexOutput {
     pub profile: Option<PathBuf>,
     /// Presentation revision only; never included in the semantic digest.
     pub overlay: Option<PathBuf>,
-    /// Original binary, ROM or symbol paths to protect against output aliases
-    /// when the admitted program came from a file.
+    /// Additional inputs to protect alongside the program's origin paths.
     pub sources: Vec<PathBuf>,
 }
 impl IndexOutput {
@@ -136,11 +135,11 @@ impl ProjectInput {
 
     // Protect the complete facts/receipt subtrees, including children that
     // do not yet exist or whose containing directory was just renamed.
-    fn protect(&self, pin: &PinnedOutput) -> Result<(), String> {
+    fn protect(&self, parent: &Path, leaf: &std::ffi::OsStr) -> Result<(), String> {
         let Some(project_path) = self.path.as_deref() else {
             return Ok(());
         };
-        let target = pin.pinned_parent().join(pin.leaf());
+        let target = parent.join(leaf);
         let reject = || {
             Err(format!(
                 "output {} cannot target project input metadata under {}",
@@ -163,8 +162,8 @@ impl ProjectInput {
                     .metadata()
                     .map_err(|e| format!("cannot stat loaded project directory: {e}"))?,
             );
-            let prof_parent_path = pin.pinned_parent();
-            let prof_name = pin.leaf();
+            let prof_parent_path = parent.to_path_buf();
+            let prof_name = leaf;
             let prof_entry_path = prof_parent_path.join(prof_name);
             let prof_entry_id = std::fs::symlink_metadata(&prof_entry_path)
                 .ok()
@@ -235,7 +234,8 @@ impl ProjectInput {
                         match std::fs::symlink_metadata(&walk) {
                             Ok(m) if m.file_type().is_symlink() => break,
                             Ok(m) if is_last => {
-                                if (prof_id == walk_parent_id && same_leaf_ci(prof_name, seg))
+                                if (prof_id == walk_parent_id
+                                    && (same_leaf_ci(prof_name, seg) || non_ascii_in_casefold))
                                     || aliases_entry(&walk)
                                     || (m.is_dir() && ancestors.contains(&dir_id(&m)))
                                 {
@@ -337,22 +337,30 @@ pub(super) struct Destination<'a> {
     archive: PinnedOutput,
     profile: Option<PinnedOutput>,
     premises: Option<BTreeSet<AcceptedPremise>>,
+    inputs: Vec<(&'static str, &'a Path)>,
 }
 impl<'a> Destination<'a> {
     pub fn prepare(
         output: &'a IndexOutput,
-        links: &[(String, PathBuf)],
-        project: &ProjectInput,
+        request: &'a BuildRequest<'_>,
+        project: &'a ProjectInput,
     ) -> Result<Self, String> {
         let mut destinations = vec![("index", output.archive.as_path(), WritePolicy::Replace)];
         if let Some(path) = output.profile.as_deref() {
             destinations.push(("profile", path, WritePolicy::Replace));
         }
         let mut inputs = Vec::new();
-        inputs.extend(output.sources.iter().map(|p| ("source", p.as_path())));
+        inputs.extend(
+            request
+                .origin_sources
+                .iter()
+                .chain(&output.sources)
+                .map(|p| ("source", p.as_path())),
+        );
         inputs.extend(output.overlay.as_deref().map(|p| ("overlay", p)));
         inputs.extend(
-            links
+            request
+                .links
                 .iter()
                 .chain(project.data.iter().flat_map(|p| &p.linked_libraries))
                 .map(|(_, p)| ("linked library", p.as_path())),
@@ -362,12 +370,13 @@ impl<'a> Destination<'a> {
         let profile = pins.next();
         let parent = archive.pinned_parent();
         for pin in std::iter::once(&archive).chain(&profile) {
-            let dest = pin.pinned_parent().join(pin.leaf());
+            let output_dir = pin.pinned_parent();
+            let dest = output_dir.join(pin.leaf());
             refresh::ensure_no_reserved_alias(&parent, &dest, "output")?;
-            if pin.pinned_parent() != parent {
-                refresh::ensure_no_reserved_alias(&pin.pinned_parent(), &dest, "output")?;
+            if output_dir != parent {
+                refresh::ensure_no_reserved_alias(&output_dir, &dest, "output")?;
             }
-            project.protect(pin)?;
+            project.protect(&output_dir, pin.leaf())?;
         }
         if let Some(pin) = &profile {
             let (idx_dir, idx_leaf) = refresh::target_key(&parent.join(archive.leaf()))?;
@@ -376,20 +385,33 @@ impl<'a> Destination<'a> {
                 return Err("profile and index must have different output paths".into());
             }
         }
-        let managed = [
-            refresh::BUILD_PROVENANCE_FILE,
-            refresh::ACCEPTED_PREMISES_FILE,
-        ]
-        .iter()
-        .any(|name| std::fs::symlink_metadata(parent.join(name)).is_ok());
-        let premises = managed
-            .then(|| refresh::read_accepted_premises(&parent))
-            .transpose()?;
+        let present = |name: &str| match std::fs::symlink_metadata(parent.join(name)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{}: {e}", parent.join(name).display())),
+        };
+        let premises = if present(refresh::BUILD_PROVENANCE_FILE)?
+            || present(refresh::ACCEPTED_PREMISES_FILE)?
+        {
+            // A replay may intentionally replace its own archive, but it can
+            // never be an implicit workspace destination.
+            if let Replay::From(path) = &request.options.replay {
+                inputs.push(("replay archive", path.as_path()));
+            }
+            refresh::check_build_inputs(&parent, &inputs)?;
+            for name in refresh::BUILD_METADATA_FILES {
+                project.protect(&parent, name.as_ref())?;
+            }
+            Some(refresh::read_accepted_premises(&parent)?)
+        } else {
+            None
+        };
         Ok(Self {
             output,
             archive,
             profile,
             premises,
+            inputs,
         })
     }
     pub fn default_mxcsr(&self) -> bool {
@@ -448,14 +470,17 @@ impl<'a> Destination<'a> {
                 qidx_version: ir_index::QIDX_VERSION,
             };
 
-            refresh::stage_and_publish_archive(
+            refresh::publish_archive(
                 &parent,
                 &target,
                 &archive.bytes,
                 None,
                 &inputs,
-                revision,
-                false,
+                refresh::PublishOptions {
+                    presentation_revision: revision,
+                    protected_inputs: &self.inputs,
+                    fail_before_publish: false,
+                },
             )?;
             (archive.bytes.len() as u64, elapsed)
         } else {

@@ -39,6 +39,8 @@ pub mod trace;
 /// per-function profile and replay accounting. Set `output` for atomic publication.
 pub struct IndexBuildRequest<'a> {
     source: IndexSource<'a>,
+    /// Files backing the admitted image. Changing the output never replaces this list.
+    pub origin_sources: &'a [PathBuf],
     pub options: IndexBuildOptions,
     pub links: Vec<(String, PathBuf)>,
     pub project: Option<PathBuf>,
@@ -47,16 +49,17 @@ pub struct IndexBuildRequest<'a> {
 
 impl<'a> IndexBuildRequest<'a> {
     pub fn new<T: Target>(program: &'a Program<T>) -> Self {
-        Self::from_source(source(program))
+        Self::from_source(source(program), &[])
     }
 
     pub fn fixture(fixture: EmbeddedFixture) -> Self {
-        Self::from_source(IndexSource::Fixture(fixture))
+        Self::from_source(IndexSource::Fixture(fixture), &[])
     }
 
-    fn from_source(source: IndexSource<'a>) -> Self {
+    fn from_source(source: IndexSource<'a>, origin_sources: &'a [PathBuf]) -> Self {
         Self {
             source,
+            origin_sources,
             options: IndexBuildOptions::default(),
             links: Vec::new(),
             project: None,
@@ -90,6 +93,7 @@ impl<'a> IndexBuildRequest<'a> {
     pub fn build(&self) -> Result<IndexBuildResult> {
         execute(BuildRequest {
             source: self.source,
+            origin_sources: self.origin_sources,
             options: &self.options,
             links: &self.links,
             project: self.project.as_deref(),
@@ -229,6 +233,7 @@ pub fn build_linked_index<T: Target>(
 ) -> Result<Index> {
     Ok(execute(BuildRequest {
         source: source(program),
+        origin_sources: &[],
         options: opts,
         links,
         project: None,

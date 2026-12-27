@@ -111,6 +111,8 @@ pub enum IndexSource<'a> {
 /// resolved together with the checked project's declared links.
 pub struct BuildRequest<'a> {
     pub source: IndexSource<'a>,
+    /// Original binary, ROM and symbol files, independent of the selected output.
+    pub origin_sources: &'a [PathBuf],
     pub options: &'a IndexBuildOptions,
     pub links: &'a [(String, PathBuf)],
     pub project: Option<&'a Path>,
@@ -235,21 +237,21 @@ fn run(
     {
         return Err("project linked libraries require ELF64 or PE32+".into());
     }
-    let output = request
-        .output
-        .map(|o| publish::Destination::prepare(o, request.links, &project))
-        .transpose()?;
-    let mxcsr = options.assume_default_mxcsr
-        || x86
-            && output
-                .as_ref()
-                .is_some_and(publish::Destination::default_mxcsr);
     let mut diagnostics = Vec::new();
     if let IndexSource::Image { image, .. } = request.source
         && isa == Isa::MipsO32
     {
         cartridge::restrict_project(image, project.data.as_mut(), &mut diagnostics);
     }
+    let output = request
+        .output
+        .map(|o| publish::Destination::prepare(o, request, &project))
+        .transpose()?;
+    let mxcsr = options.assume_default_mxcsr
+        || x86
+            && output
+                .as_ref()
+                .is_some_and(publish::Destination::default_mxcsr);
     let mut result = analyze(&Context {
         request,
         project: project.data.as_ref(),

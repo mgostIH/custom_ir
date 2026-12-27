@@ -151,9 +151,14 @@ pub(super) fn gba(
                 ));
             }
             for &at in selected {
-                input
-                    .roots
-                    .insert(at, selection.names.get(&at).cloned().unwrap_or_default());
+                input.roots.insert(
+                    at,
+                    selection
+                        .names
+                        .get(&at)
+                        .cloned()
+                        .unwrap_or_else(|| root_name(at, ctx.project)),
+                );
             }
         }
         if selected.is_empty() {
