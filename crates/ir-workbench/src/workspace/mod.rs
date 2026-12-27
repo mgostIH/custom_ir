@@ -1,6 +1,8 @@
 //! Image-bound, generation-scoped workspace resources. Only the opening
 //! callback can borrow the query engine and the checked receipt session.
 mod binding;
+mod digest;
+pub use digest::project_semantic_digest;
 pub mod patches;
 pub mod refresh;
 pub mod tx;

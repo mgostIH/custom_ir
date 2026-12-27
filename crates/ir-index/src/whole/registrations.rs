@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Pc;
 
+mod authority;
+pub use authority::publish_partition;
+
 /// Header contract emitted when `--index-import-callbacks` is enabled.
 pub const CONTRACT: &str = "import-callbacks: opt-in recovery of unnamed callback targets passed to curated authenticated external imports (ELF SysV: qsort arg 3, pthread_create arg 2; PE Win64: user32.dll!EnumWindows arg 0, kernel32.dll!CreateThread arg 2); one bounded secondary structural partition; no direct caller->callback CFG edge; non-exhaustive";
 

@@ -368,7 +368,7 @@ impl ReplayInput {
 
 /// Microseconds in image admission, per-instruction lifting and linking/canonicalization.
 /// The latter two are subsets of whole::RunProfile's discovery wall time, not extra stages.
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct DriverTiming {
     pub load_us: u64,
     pub decode_us: u64,
@@ -391,7 +391,7 @@ impl TryFrom<QueryRequest> for IndexOptions {
                 options.stats_top_globals = top_globals;
             }
             QueryRequest::Find { pattern } => {
-                // Typed/MCP substring search intentionally treats leading `--` as a literal pattern.
+                // Typed substring search intentionally treats leading `--` as a literal pattern.
                 options.queries.push(("--find".into(), Some(pattern)));
             }
             QueryRequest::Function { selector, verbose } => {
@@ -559,7 +559,15 @@ impl TryFrom<QueryRequest> for IndexOptions {
     }
 }
 
-impl IndexOptions {
+/// Build controls independent of command-line parsing and query selection.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildSettings {
+    pub jobs: usize,
+    pub sample_memory: bool,
+    pub private_stack_values: bool,
+}
+
+impl BuildSettings {
     pub fn build_options<'a>(
         &self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>,
     ) -> Result<crate::whole::BuildOptions<'a>, String> {
@@ -573,10 +581,123 @@ impl IndexOptions {
             contracts.push(crate::whole::PRIVATE_STACK_VALUE_CONTRACT.to_owned());
         }
         Ok(crate::whole::BuildOptions {
-            frame_contract: frame, sample_memory: self.profile_out.is_some(), private_stack_values: self.private_stack_values,
-            jobs: self.jobs(),
+            frame_contract: frame, sample_memory: self.sample_memory, private_stack_values: self.private_stack_values,
+            jobs: self.jobs,
             ..Default::default()
         })
+    }
+
+}
+
+/// Record reusable SCCs on a cold build or read and validate an earlier archive.
+#[derive(Clone, Debug, Default)]
+pub enum Replay {
+    #[default]
+    Disabled,
+    Record,
+    From(PathBuf),
+}
+
+impl Replay {
+    pub fn prepare(&self, header: &crate::Header) -> Result<Reuse, String> {
+        prepare_reuse(header, match self {
+            Self::Disabled => return Ok(Reuse {fingerprint: None, old: None}),
+            Self::Record => None,
+            Self::From(path) => Some(path.as_path()),
+        })
+    }
+}
+
+fn prepare_reuse(header: &crate::Header, previous: Option<&Path>) -> Result<Reuse, String> {
+    let exe = std::env::current_exe().and_then(|exe| exe.canonicalize()).map_err(|e| format!("reuse fingerprint: {e}"))?;
+    let meta = fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|time| time.as_nanos());
+    #[cfg(unix)]
+    let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+    #[cfg(not(unix))]
+    let file = ();
+    let semantic = &header.semantic_contract;
+    // Keep native path bytes distinct even when both paths would render
+    // with the same replacement characters. Hex is only the archive key.
+    let digest = crate::session::sha256::serialized((
+        "custom-ir-reuse-contract-v1",
+        (exe.as_os_str().as_encoded_bytes(), meta.len(), modified, file),
+        (&semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement,
+            semantic.assumptions, semantic.admission.code_sha256, semantic.admission.split_views_sha256,
+            semantic.assumptions.observation_descriptor()),
+    ));
+    let mut fingerprint = String::with_capacity(2 * digest.len());
+    for byte in digest {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        fingerprint.push(char::from(HEX[usize::from(byte >> 4)]));
+        fingerprint.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    // Bind the file before starting discovery, not on the reader thread.
+    let old = previous.map(|path| {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok::<_, String>(ReplayInput { path: path.to_owned(), file, records: std::sync::OnceLock::new() })
+    }).transpose()?;
+    Ok(Reuse { fingerprint: Some(fingerprint), old })
+}
+
+/// V34 records, uncompressed or split into reproducible independent gzip members.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveFormat { JsonLines, Gzip }
+
+impl ArchiveFormat {
+    pub fn for_path(path: &Path) -> Self {
+        if path.extension().is_some_and(|ext| ext == "jsonl") { Self::JsonLines } else { Self::Gzip }
+    }
+
+    pub fn write(self, index: &Index, out: &mut impl Write, jobs: usize) -> Result<(), String> {
+        match self {
+            Self::JsonLines => index.write_with_jobs(out, jobs),
+            Self::Gzip => {
+                let mut members = GzipMembers::new(out, jobs);
+                index.write_with_jobs(&mut members, jobs)?;
+                members.finish()
+            }
+        }
+    }
+}
+
+/// Census of fitted, published rows; compute before replacing the previous archive.
+pub struct ProfileCensus {
+    global_counts: super::globals::Counts,
+    global_synthesis_us: u128,
+}
+
+impl ProfileCensus {
+    pub fn measure(index: &Index, jobs: usize) -> Result<Self, String> {
+        let start = Instant::now();
+        let published = index.fitted_with_jobs(jobs);
+        let layouts = super::globals::synthesize(&published)?;
+        let global_counts = super::globals::counts(&layouts);
+        Ok(Self { global_counts, global_synthesis_us: start.elapsed().as_micros() })
+    }
+
+    pub fn write(self, out: &mut impl Write, run: &RunProfile, driver: DriverTiming, serialization: std::time::Duration) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct Profile<'a> {
+            run: &'a RunProfile,
+            driver: DriverTiming,
+            serialization_us: u128,
+            global_synthesis_us: u128,
+            global_counts: super::globals::Counts,
+        }
+
+        serde_json::to_writer(out, &Profile { run, driver, serialization_us: serialization.as_micros(),
+            global_counts: self.global_counts, global_synthesis_us: self.global_synthesis_us })
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl IndexOptions {
+    pub fn build_options<'a>(
+        &self, frame: ir_analysis::frame::FrameContract, contracts: &mut Vec<String>,
+    ) -> Result<crate::whole::BuildOptions<'a>, String> {
+        BuildSettings { jobs: self.jobs(), sample_memory: self.profile_out.is_some(),
+            private_stack_values: self.private_stack_values }.build_options(frame, contracts)
     }
 
     /// Worker threads the build uses: `--jobs`, 0 meaning one per available CPU.
@@ -595,35 +716,7 @@ impl IndexOptions {
         if !self.reusable && self.reuse_index.is_none() {
             return Ok(Reuse { fingerprint: None, old: None });
         }
-        let exe = std::env::current_exe().and_then(|exe| exe.canonicalize()).map_err(|e| format!("reuse fingerprint: {e}"))?;
-        let meta = fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        let modified = meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|time| time.as_nanos());
-        #[cfg(unix)]
-        let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
-        #[cfg(not(unix))]
-        let file = ();
-        let semantic = &header.semantic_contract;
-        // Keep native path bytes distinct even when both paths would render
-        // with the same replacement characters. Hex is only the archive key.
-        let digest = crate::session::sha256::serialized((
-            "custom-ir-reuse-contract-v1",
-            (exe.as_os_str().as_encoded_bytes(), meta.len(), modified, file),
-            (&semantic.isa, &semantic.abi, semantic.execution_mode, semantic.view, semantic.placement,
-                semantic.assumptions, semantic.admission.code_sha256, semantic.admission.split_views_sha256,
-                semantic.assumptions.observation_descriptor()),
-        ));
-        let mut fingerprint = String::with_capacity(2 * digest.len());
-        for byte in digest {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            fingerprint.push(char::from(HEX[usize::from(byte >> 4)]));
-            fingerprint.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-        // Bind the file before starting discovery, not on the reader thread.
-        let old = self.reuse_index.as_ref().map(|path| {
-            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok::<_, String>(ReplayInput { path: path.clone(), file, records: std::sync::OnceLock::new() })
-        }).transpose()?;
-        Ok(Reuse { fingerprint: Some(fingerprint), old })
+        prepare_reuse(header, self.reuse_index.as_deref())
     }
 
     /// Leave architecture-specific arguments intact, including non-UTF8 ROM paths.
@@ -1275,69 +1368,29 @@ impl IndexOptions {
         // potentially huge field memberships in both layouts and functions.
         // The census counts the rows as published, after record fitting.
         let jobs = self.jobs();
-        let census = self.profile_out.as_ref().map(|_| {
-            let start=Instant::now();
-            let published = index.fitted_with_jobs(jobs);
-            let layouts=super::globals::synthesize(&published)?;
-            let counts=super::globals::counts(&layouts);
-            Ok::<_,String>((counts,start.elapsed().as_micros()))
-        }).transpose()?;
+        let census = self.profile_out.as_ref().map(|_| ProfileCensus::measure(index, jobs)).transpose()?;
         let start = Instant::now();
         let pinned_index = self
             .pinned_index_out
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let written_bytes = match pinned_index {
-            Some(pinned) => pinned.write_atomic_with_len(|out| {
-                if path.extension().is_some_and(|ext| ext == "jsonl") {
-                    return index.write_with_jobs(out, jobs);
-                }
-                // Reproducible gzip members; no CLI compressor or C library.
-                let mut members = GzipMembers::new(out, jobs);
-                index.write_with_jobs(&mut members, jobs)?;
-                members.finish()
-            })?,
-            None => ir_core::io::PinnedOutput::prepare(path, ir_core::io::WritePolicy::Replace)?
-                .write_atomic_with_len(|out| {
-                    if path.extension().is_some_and(|ext| ext == "jsonl") {
-                        return index.write_with_jobs(out, jobs);
-                    }
-                    let mut members = GzipMembers::new(out, jobs);
-                    index.write_with_jobs(&mut members, jobs)?;
-                    members.finish()
-                })?,
+        let pin = match pinned_index {
+            Some(pin) => pin,
+            None => ir_core::io::PinnedOutput::prepare(path, ir_core::io::WritePolicy::Replace)?,
         };
+        let written_bytes = pin.write_atomic_with_len(|out| ArchiveFormat::for_path(path).write(index, out, jobs))?;
         *wrote_index = true;
-        let serialization_us = start.elapsed().as_micros();
-        #[derive(Serialize)]
-        struct Profile<'a> {
-            run: &'a RunProfile,
-            driver: DriverTiming,
-            serialization_us: u128,
-            global_synthesis_us: u128,
-            global_counts: super::globals::Counts,
-        }
+        let serialization = start.elapsed();
+        let serialization_us = serialization.as_micros();
         if let Some(file) = &self.profile_out {
-            let (global_counts,global_synthesis_us)=census.expect("requested census");
+            let census = census.expect("requested census");
             let pinned_profile = self
                 .pinned_profile_out
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            let write_profile = |out: &mut BufWriter<File>| {
-                serde_json::to_writer(
-                    out,
-                    &Profile {
-                        run: profile,
-                        driver: timing,
-                        serialization_us,
-                        global_counts,
-                        global_synthesis_us,
-                    },
-                )
-                .map_err(|e| e.to_string())
-            };
+            let write_profile = |out: &mut BufWriter<File>| census.write(out, profile, timing, serialization);
             match pinned_profile {
                 Some(pinned) => pinned.write_atomic_with(write_profile)?,
                 None => atomic_write(file, write_profile)?,

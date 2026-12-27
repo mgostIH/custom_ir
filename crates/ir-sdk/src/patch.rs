@@ -675,11 +675,20 @@ fn probe_admission(base: &AdmittedImage, index: &ir_index::Index) -> std::result
     if admission != contract.admission {
         return Err("readonly_admission_mismatch");
     }
+    // A full PE build enables the structural leaf pass even if the image has
+    // no table fixups. In that case neither revision can admit *any* word
+    // through `table_word`. Checking only the published leaves would be
+    // unsound: an edit could make a previously rejected table admissible.
+    let structural_leaves = contract.assumptions.leaf_vtables
+        && !matches!(loaded, ir_image::LoadedExecutable::Pe(pe) if !pe.has_table_fixups());
     if !contract.declared.is_empty()
         || !contract.proved.is_empty()
         || !contract.linked_exports.is_empty()
         || contract.assumptions.seed_parameter_tables
-        || contract.assumptions.leaf_vtables
+        || structural_leaves
+        || contract.assumptions.sat_indirect
+        || contract.assumptions.observed_vptr_stability
+        || index.header.contracts.iter().any(|c| c == ir_index::whole::registrations::CONTRACT)
     {
         return Err("unbounded_discovery_projection");
     }

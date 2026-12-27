@@ -17,7 +17,7 @@ use crate::driver::IndexOptions;
 pub const MAX_QUERY_HOPS: usize = 16;
 pub const MAX_TOUCH_LANDMARKS: usize = 16;
 
-/// Allowlisted CLI/MCP query flags that map onto closed [`QueryRequest`] variants.
+/// Allowlisted query flags that map onto closed [`QueryRequest`] variants.
 pub const FILTERED_QUERY_OPTIONS: &[&str] = &[
     "--callers", "--callees", "--indirect-sites", "--indirect-tables", "--table-entries", "--who-touches",
     "--global-struct", "--top-globals", "--address", "--symbol", "--call-paths", "--field-search",
@@ -150,7 +150,7 @@ impl QueryRequest {
         }
     }
 
-    /// Construct a typed request from an allowlisted CLI/MCP flag and filter bundle.
+    /// Construct a typed request from an allowlisted flag and filter bundle.
     #[allow(clippy::too_many_arguments)]
     pub fn from_allowlisted(
         option: &str,
@@ -173,7 +173,7 @@ impl QueryRequest {
         )
     }
 
-    /// Construct a typed request from an allowlisted CLI/MCP flag and extended filter bundle.
+    /// Construct a typed request from an allowlisted flag and extended filter bundle.
     #[allow(clippy::too_many_arguments)]
     pub fn from_allowlisted_with_filters(
         option: &str,
