@@ -547,7 +547,8 @@ fn failure_terms(s: &mut Terms, facts: &mut Vec<Pred>, states: &[State; 2]) -> V
 fn refine(s: &Terms, facts: &mut Vec<Pred>, failures: Vec<Term>, model: &Model) -> bool {
     let before = facts.len();
     let mut failures = failures.into_iter();
-    facts.retain(|_| model.eval_bool(s, failures.next().expect("one failure per predicate")) == Some(false));
+    let mut eval = model.evaluator(s);
+    facts.retain(|_| eval.eval_bool(failures.next().expect("one failure per predicate")) == Some(false));
     facts.len() < before
 }
 

@@ -975,8 +975,9 @@ impl Prover<'_> {
 
     /// The concrete values a replay starting in `state` needs: every bound value.
     fn concrete_values(&self, model: &Model, state: &State) -> Result<HashMap<ValueId, Bits>, String> {
+        let mut eval = model.evaluator(&self.engine.s);
         state.values.iter().map(|(&id, &term)| {
-            let value = model.eval_bv(&self.engine.s, term).ok_or("value without a model value")?;
+            let value = eval.eval_bv(term).ok_or("value without a model value")?;
             Ok((id, bits_of(&value)?))
         }).collect()
     }
@@ -984,23 +985,34 @@ impl Prover<'_> {
     /// The cut point state of the witness: registers, parameters and memory bytes.
     fn cut_state(&mut self, model: &Model, header: usize, state: &State) -> Result<CutState, String> {
         let contract = self.engine.contract;
-        let s = &mut self.engine.s;
-        let registers = state.registers.iter().map(|(&reg, &term)| {
-            let value = model.eval_bv(s, term).ok_or("register without a model value")?;
-            Ok((reg, bits_of(&value)?))
-        }).collect::<Result<BTreeMap<_, _>, String>>()?;
-        let params = self.binary.blocks[header].params.iter().map(|p| {
-            let term = state.values[&p.id];
-            bits_of(&model.eval_bv(s, term).ok_or("parameter without a model value")?)
-        }).collect::<Result<Vec<_>, String>>()?;
-        let mut memory = Vec::with_capacity(contract.regions.len());
+        let (registers, params) = {
+            let mut eval = model.evaluator(&self.engine.s);
+            let registers = state.registers.iter().map(|(&reg, &term)| {
+                let value = eval.eval_bv(term).ok_or("register without a model value")?;
+                Ok((reg, bits_of(&value)?))
+            }).collect::<Result<BTreeMap<_, _>, String>>()?;
+            let params = self.binary.blocks[header].params.iter().map(|p| {
+                let term = state.values[&p.id];
+                bits_of(&eval.eval_bv(term).ok_or("parameter without a model value")?)
+            }).collect::<Result<Vec<_>, String>>()?;
+            (registers, params)
+        };
+        let mut region_terms = Vec::with_capacity(contract.regions.len());
         for (i, region) in contract.regions.iter().enumerate() {
-            let mut bytes = Vec::with_capacity(region.bytes.len());
+            let mut byte_terms = Vec::with_capacity(region.bytes.len());
             let base = self.engine.windows[i].base;
             for offset in 0..region.bytes.len() {
                 let at = super::physical::add(&mut self.engine.s, base, offset as u64);
-                let byte = self.engine.read(state.memory, at, 1, ast::Endian::Little);
-                bytes.push(model.eval_bv(&self.engine.s, byte).ok_or("memory byte without a model value")?.low_u64() as u8);
+                byte_terms.push(self.engine.read(state.memory, at, 1, ast::Endian::Little));
+            }
+            region_terms.push(byte_terms);
+        }
+        let mut eval = model.evaluator(&self.engine.s);
+        let mut memory = Vec::with_capacity(region_terms.len());
+        for byte_terms in region_terms {
+            let mut bytes = Vec::with_capacity(byte_terms.len());
+            for byte in byte_terms {
+                bytes.push(eval.eval_bv(byte).ok_or("memory byte without a model value")?.low_u64() as u8);
             }
             memory.push(bytes);
         }
