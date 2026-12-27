@@ -1700,7 +1700,7 @@ impl<'a> PseudoPlan<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ElisionReason {
+pub enum ElisionReason {
     DominatedControlGuard, DominatedAlignmentGuard, FrameAlignment, DeadStatusUpdate, DeadRegister, UnusedProducer,
 }
 
@@ -1717,12 +1717,12 @@ pub(super) struct RetainedCallSummary<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SummaryKind {
+pub enum SummaryKind {
     Frame, FpStatusUpdate, StructuredTransfer, ReturnJoin, RetainedState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PlanDisposition {
+pub enum PlanDisposition {
     Printed,
     FoldedInto(Site),
     Elided(ElisionReason),

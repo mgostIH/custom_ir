@@ -16,24 +16,7 @@ use crate::{
     target::Target,
 };
 
-/// Lifting and memory-view policy selected by each SDK operation.
-///
-/// Unifying subject selection via [`FuncRef`] does not flatten these distinct
-/// semantic disciplines: numeric evaluation, static dispatch, proof lifting,
-/// Lean export, and matched-cartridge GBA claims keep their exact policies.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiftDiscipline {
-    /// Numeric evaluation view (`AdmittedImage::numeric()`).
-    Numeric,
-    /// Conservative static-dispatch view (`AdmittedImage::static_dispatch()`).
-    StaticDispatch,
-    /// Exception-inclusive proof lifting (retains address and undefined-flag guards).
-    ProofLossless,
-    /// Canonicalized IR export for Lean 4 semantics.
-    LeanCanonical,
-    /// Matched cartridge ROM + ELF evidence for GBA claims.
-    MatchedCartridge,
-}
+pub use ir_analysis::view::LiftDiscipline;
 
 /// Borrowed handle to a function entry within a [`Code<T, K>`] image or revision.
 ///

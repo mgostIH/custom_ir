@@ -1,0 +1,408 @@
+//! Freeze the already-accounted plan. No opcode matching, effect recovery,
+//! or structuring heuristics live here.
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    sync::Arc,
+};
+
+use ir_analysis::{
+    body::{AnalysisContext, BodyOrigin, BodyView, CanonicalBody},
+    region::{RegionParent, RegionTree},
+    view::IrView,
+};
+use ir_core::{
+    ast::{Binding, BlockId, Operand, Term, ValueId},
+    verified::DefSite,
+};
+use ir_index::ImagePlacement;
+
+use super::{
+    DecompEdge, DecompExpr, DecompFunc, DecompNode, DecompRequest, DecompSource, DecompSubject,
+    DecompVerifier, ExprId, ExprKind, NodeId, NodeKind, ParallelBind, ProvenanceMap, PseudoOptions,
+    ReadonlyContract, TransferKind, calls,
+    plan::{PseudoPlan, Step},
+    render, render_pseudo_inner,
+};
+use crate::dossier::Input;
+
+/// Lower a canonical report entry. The function, provenance, and discovery
+/// must project the very same owner. In particular a raw table (even one with
+/// identical IR bytes) cannot be promoted to an admitted inspection subject.
+pub fn decompile(
+    input: &Input<'_>,
+    request: DecompRequest<'_>,
+    opts: &PseudoOptions<'_>,
+) -> io::Result<DecompFunc> {
+    let entry = request.entry();
+    let owner = input
+        .discovery
+        .bodies
+        .get(&entry)
+        .ok_or_else(|| io::Error::other("missing canonical entry"))?;
+    if input.view != IrView::Canonical
+        || (input.isa, input.abi_name) != request.target().identity()
+        || owner.address() != entry
+        || owner.origin() != BodyOrigin::Decoded
+        || input.memory != owner.observation().memory()
+        || input.functions.body_id(&entry) != Some(owner.id())
+        || input.provenance.body_id(&entry) != Some(owner.id())
+        || !input
+            .functions
+            .get(&entry)
+            .is_some_and(|f| std::ptr::eq(f, owner.function()))
+        || !input
+            .provenance
+            .get(&entry)
+            .is_some_and(|p| std::ptr::eq(p, owner.provenance()))
+    {
+        return Err(io::Error::other("canonical subject or projection mismatch"));
+    }
+    if opts.window.is_some() || opts.proofs.is_some() {
+        return Err(io::Error::other(
+            "apply zoom and subject-bound annotations to the verified AST",
+        ));
+    }
+    let source = match request {
+        DecompRequest::Image { discipline, .. } => DecompSource::Image {
+            digest: input
+                .image
+                .digest
+                .ok_or_else(|| io::Error::other("missing image digest"))?
+                .to_owned(),
+            placement: input.image.placement,
+            discipline,
+        },
+        DecompRequest::Frozen(snapshot) => {
+            if !std::ptr::eq(input.discovery, snapshot.discovery())
+                || !Arc::ptr_eq(owner, snapshot.body())
+                || input.supplements.index.is_some()
+                || input.supplements.register_admission.is_some()
+                || input.image.placement != ImagePlacement::Unmapped
+                || input.image.digest.is_some()
+                || input.image.readonly_contract != ReadonlyContract::Supplied
+                || !input.image.readonly.is_empty()
+                || !input.image.mappings.is_empty()
+            {
+                return Err(io::Error::other(
+                    "frozen subject cannot import a static image or index",
+                ));
+            }
+            DecompSource::Frozen(snapshot.snapshot().key())
+        }
+    };
+    let mut source = Some(source);
+    let mut result = None;
+    let mut preamble = Vec::new();
+    render_pseudo_inner(
+        &mut preamble,
+        input,
+        opts,
+        None,
+        Some(entry),
+        |out, plan| {
+            let prefix = String::from_utf8(std::mem::take(out)).map_err(io::Error::other)?;
+            let source = source
+                .take()
+                .ok_or_else(|| io::Error::other("duplicate selected entry"))?;
+            result = Some(lower(plan, owner, request.target(), source, prefix)?);
+            Ok(())
+        },
+    )?;
+    result.ok_or_else(|| io::Error::other("entry excluded by report roots"))
+}
+
+/// Operand order excluding outgoing edges, whose RHSs belong to their own
+/// parallel transfers (two arms may even target the very same block).
+pub(super) fn inputs(term: &Term) -> impl Iterator<Item = &Operand> {
+    let (prefix, returns): (_, &[Operand]) = match term {
+        Term::Jump(_) | Term::TrapExit(_) => ([None, None], &[]),
+        Term::BranchIf { cond, .. } => ([Some(cond), None], &[]),
+        Term::Call {
+            context, target, ..
+        }
+        | Term::IndirectJump { context, target } => ([Some(context), Some(target)], &[]),
+        Term::Return(values) => ([None, None], values),
+    };
+    prefix.into_iter().flatten().chain(returns)
+}
+
+fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
+    let mut kinds: Vec<_> = plan
+        .body
+        .blocks
+        .iter()
+        .map(|block| match block.term {
+            Term::Jump(_) => TransferKind::Jump,
+            Term::BranchIf { .. } => TransferKind::Branch,
+            Term::Call { .. } => TransferKind::Call,
+            Term::IndirectJump { .. } => TransferKind::IndirectJump,
+            Term::Return(_) => TransferKind::Return,
+            Term::TrapExit(reason) => TransferKind::TrapExit(reason),
+        })
+        .collect();
+    for &step in &plan.layout {
+        match step {
+            Step::Guard(n, _) => kinds[n] = TransferKind::Guard,
+            Step::Term(n, _) if plan.guards[n].is_some() => kinds[n] = TransferKind::Guard,
+            Step::If(n, _, inverted, _) => kinds[n] = TransferKind::If { inverted },
+            Step::While(n, _, inverted) => kinds[n] = TransferKind::While { inverted },
+            Step::DoWhile(n, _, inverted, _) | Step::LoopTest(_, n, _, inverted) => {
+                kinds[n] = TransferKind::DoWhile { inverted }
+            }
+            Step::Case(n, (context, key), _) => kinds[n] = TransferKind::Case { context, key },
+            Step::Block(..)
+            | Step::Label(..)
+            | Step::Instructions(..)
+            | Step::Term(..)
+            | Step::Call(..)
+            | Step::Linear { .. }
+            | Step::Preheader(..)
+            | Step::Bind(..)
+            | Step::Goto(..)
+            | Step::Join(_)
+            | Step::ElseIf(_)
+            | Step::Else(_)
+            | Step::Close(_)
+            | Step::Switch(..)
+            | Step::Default(_)
+            | Step::Break(_)
+            | Step::Do
+            | Step::Continue(_) => {}
+        }
+    }
+    kinds
+}
+
+struct Expressions {
+    arena: Vec<DecompExpr>,
+    ids: HashMap<ValueId, ExprId>,
+}
+
+impl Expressions {
+    fn new(owner: &CanonicalBody) -> Self {
+        let count = owner.verified().binding_count();
+        let mut exprs = Self {
+            arena: Vec::with_capacity(count),
+            ids: HashMap::with_capacity(count),
+        };
+        let mut define = |binding: &Binding, definition| {
+            let id = binding.id;
+            exprs.ids.insert(id, ExprId(exprs.arena.len()));
+            exprs.arena.push(DecompExpr {
+                width: binding.width,
+                kind: ExprKind::Value { id, definition },
+            });
+        };
+        for param in &owner.function().params {
+            define(param, DefSite::FunctionParam);
+        }
+        for (n, b) in owner.function().blocks.iter().enumerate() {
+            let block = BlockId(n as u32);
+            for param in &b.params {
+                define(param, DefSite::BlockParam(block));
+            }
+            for (inst, statement) in b.insts.iter().enumerate() {
+                for result in &statement.results {
+                    define(result, DefSite::InstResult { block, inst });
+                }
+            }
+        }
+        exprs
+    }
+
+    fn bindings(&self, bindings: &[Binding]) -> Vec<ExprId> {
+        bindings
+            .iter()
+            .map(|binding| self.ids[&binding.id])
+            .collect()
+    }
+
+    fn operand(&mut self, operand: &Operand) -> ExprId {
+        match operand {
+            Operand::Value(id) => self.ids[id],
+            Operand::Imm(bits) => {
+                let id = ExprId(self.arena.len());
+                self.arena.push(DecompExpr {
+                    width: bits.width(),
+                    kind: ExprKind::Literal(bits.clone()),
+                });
+                id
+            }
+        }
+    }
+}
+
+fn child(nodes: &mut Vec<DecompNode>, parent: NodeId, kind: NodeKind) -> NodeId {
+    let id = NodeId(nodes.len());
+    nodes[parent.0].children.push(id);
+    nodes.push(DecompNode {
+        parent: Some(parent),
+        children: Vec::new(),
+        kind,
+    });
+    id
+}
+
+pub(super) fn lower(
+    plan: &PseudoPlan<'_>,
+    owner: &Arc<CanonicalBody>,
+    target: arch_common::MachineTarget,
+    source: DecompSource,
+    preamble: String,
+) -> io::Result<DecompFunc> {
+    let body = plan.body;
+    let input = plan.input;
+    let context = AnalysisContext::from_image(
+        input.abi,
+        input.frame,
+        owner.observation(),
+        (!plan.image.is_empty()).then_some(plan.image),
+        BodyView::Canonical,
+    );
+    let subject = DecompSubject {
+        entry: plan.entry,
+        target,
+        body_id: owner.id(),
+        context,
+        source,
+        limits: input.limits,
+    };
+    let mut expressions = Expressions::new(owner);
+    let root = NodeId(0);
+    let mut nodes = vec![DecompNode {
+        parent: None,
+        children: Vec::new(),
+        kind: NodeKind::Function {
+            name: calls::display_name(input, plan.overlay, plan.entry, !plan.opts.strict)
+                .into_owned(),
+            comment: None,
+            parameters: expressions.bindings(&body.params),
+        },
+    }];
+    // Use the analysis crate's SCC partition, including all latches, rather
+    // than inferring ownership from indentation or the renderer's choice of
+    // a single-latch while/do spelling. Unreachable labels remain at root.
+    let tree = RegionTree::build(body).map_err(io::Error::other)?;
+    let mut regions = BTreeMap::new();
+    let mut pending: Vec<_> = tree
+        .root_loops
+        .iter()
+        .rev()
+        .map(|&header| (root, header))
+        .collect();
+    while let Some((parent, header)) = pending.pop() {
+        let region = &tree.loops[&header];
+        let kind = if region.irreducible {
+            NodeKind::Labels {
+                entries: region.headers.clone(),
+            }
+        } else {
+            NodeKind::Loop {
+                header,
+                latches: region.latches.clone(),
+            }
+        };
+        let id = child(&mut nodes, parent, kind);
+        regions.insert(header, id);
+        pending.extend(region.children.iter().rev().map(|&inner| (id, inner)));
+    }
+    for (n, (b, kind)) in body.blocks.iter().zip(transfers(plan)).enumerate() {
+        let block = BlockId(n as u32);
+        let parent = match tree.parents.get(&block) {
+            Some(RegionParent::Loop(header)) => regions[header],
+            Some(RegionParent::Acyclic(_)) | None => root,
+        };
+        let id = child(
+            &mut nodes,
+            parent,
+            NodeKind::Block {
+                block,
+                parameters: expressions.bindings(&b.params),
+            },
+        );
+        nodes[id.0].children.reserve_exact(b.insts.len() + 1);
+        for (index, row) in plan.statements[n].iter().enumerate() {
+            child(
+                &mut nodes,
+                id,
+                NodeKind::Statement {
+                    block,
+                    index,
+                    results: expressions.bindings(&row.inst.results),
+                    operands: row
+                        .inst
+                        .args
+                        .iter()
+                        .map(|arg| expressions.operand(arg))
+                        .collect(),
+                },
+            );
+        }
+        let operands = inputs(&b.term)
+            .map(|arg| expressions.operand(arg))
+            .collect();
+        let edges = b
+            .term
+            .edges()
+            .map(|edge| {
+                let params = &body.blocks[edge.block.0 as usize].params;
+                let bindings = edge
+                    .args
+                    .iter()
+                    .zip(params)
+                    .map(|(arg, param)| ParallelBind {
+                        parameter: param.id,
+                        argument: expressions.operand(arg),
+                    })
+                    .collect();
+                DecompEdge {
+                    target: edge.block,
+                    bindings,
+                }
+            })
+            .collect();
+        child(
+            &mut nodes,
+            id,
+            NodeKind::Transfer {
+                block,
+                kind,
+                operands,
+                edges,
+            },
+        );
+    }
+    let provenance = ProvenanceMap::build(plan, &nodes);
+    let diagnostics = input
+        .discovery
+        .graph
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            input
+                .supplements
+                .report_roots
+                .is_none_or(|roots| roots.contains(&d.function))
+        })
+        .cloned()
+        .collect();
+    let mut tail = Vec::new();
+    render::function_after_name(&mut tail, plan)?;
+    let function = DecompFunc {
+        owner: Arc::clone(owner),
+        subject,
+        nodes,
+        expressions: expressions.arena,
+        root,
+        provenance,
+        diagnostics,
+        strict: plan.opts.strict,
+        proof: None,
+        revision: 0,
+        preamble,
+        after_name: String::from_utf8(tail).map_err(io::Error::other)?,
+    };
+    DecompVerifier::verify_with_regions(&function, &tree).map_err(io::Error::other)?;
+    Ok(function)
+}

@@ -6,7 +6,7 @@ use ir_analysis::{
     discover::{self, Discovery, Limits},
     frame::FrameContract,
     slice::{MemoryPolicy, Seed, Slice, SliceGraph},
-    view::IrView,
+    view::{IrView, PreparedModule},
 };
 use ir_core::{
     ast::{BlockId, Function, ValueId},
@@ -21,7 +21,7 @@ use ir_passes::{
 };
 use ir_report::{
     dossier::{Image as DossierImage, Input as DossierInput, ReadonlyContract},
-    pseudo::{PseudoOptions, render_pseudo_to_string},
+    pseudo::{DecompFunc, DecompRequest, PseudoOptions, decompile, render_pseudo_to_string},
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,8 @@ pub struct LiftedFunction {
     target: (&'static str, &'static str),
     machine: arch_common::MachineTarget,
     readonly_contract: ReadonlyContract,
+    placement: ir_index::ImagePlacement,
+    limits: Limits,
     digest: String,
 }
 
@@ -325,6 +327,8 @@ pub fn lift_function<T: Target, K: CodeState>(
         target: image.target().identity(),
         machine: image.target(),
         readonly_contract,
+        placement: ir_workbench::claim::index_placement(image.mapping().placement()),
+        limits: single_limit,
         digest: image.digest().to_owned(),
     })
 }
@@ -426,63 +430,39 @@ impl LiftedFunction {
         })
     }
 
-    /// Render pseudo-C for this function via `ir-report`.
-    pub fn pseudo_listing(&self, style: PseudoStyle) -> Result<PseudoListing> {
-        let strict = style == PseudoStyle::Strict;
-        let f = self.function()?;
-        let ro_refs: Vec<(u64, &[u8])> = self
-            .readonly
-            .iter()
-            .map(|(start, bytes)| (*start, bytes.as_slice()))
-            .collect();
-        let functions = BTreeMap::from([(self.entry, f.clone())]);
-        let provenance = match self.provenance() {
-            Ok(p) => BTreeMap::from([(self.entry, p.clone())]),
-            Err(_) => BTreeMap::new(),
-        };
-        let analysis =
-            ir_analysis::analyze(&functions, self.machine.abi()).map_err(SdkError::analysis)?;
-        let names = BTreeMap::from([(self.entry, self.name.clone())]);
-        let reg_names = |id: ir_core::ast::RegId| self.machine.bank().name(id);
-        let input = DossierInput {
-            module: &self.name,
-            isa: self.target.0,
-            abi_name: self.target.1,
-            abi: self.machine.abi(),
+    fn readonly_spans(&self) -> Vec<(u64, &[u8])> {
+        self.readonly.iter().map(|(start, bytes)| (*start, bytes.as_slice())).collect()
+    }
+
+    fn pseudo_input<'a>(&'a self, readonly: &'a [(u64, &'a [u8])]) -> PseudoInput<'a> {
+        PseudoInput {
+            request: DecompRequest::Image {
+                entry: self.entry,
+                target: self.machine,
+                discipline: self.discipline,
+            },
+            name: self.name.clone(),
+            discovery: &self.discovery,
+            limits: self.limits,
             image: DossierImage {
                 origin: "ir-sdk",
                 digest: Some(&self.digest),
                 mappings: &[],
-                readonly: &ro_refs,
+                readonly,
                 readonly_contract: self.readonly_contract,
-                placement: ir_index::ImagePlacement::Unmapped,
+                placement: self.placement,
             },
-            discovery: &self.discovery,
-            view: IrView::Canonical,
-            functions: &functions,
-            provenance: &provenance,
-            analysis: &analysis,
-            memory: MemoryContract::Normal,
-            frame: FrameContract::AbiPrivateLocals,
-            limits: Limits::default(),
-            supplements: ir_report::dossier::Supplements {
-                names: Some(&names),
-                reg_names: Some(&reg_names),
-                ..ir_report::dossier::Supplements::default()
-            },
-        };
-        let opts = PseudoOptions {
-            strict,
-            ..PseudoOptions::default()
-        };
-        let text = render_pseudo_to_string(&input, &opts, None)
-            .map_err(|e| SdkError::analysis(e.to_string()))?;
-        Ok(PseudoListing {
-            name: self.name.clone(),
-            entry: format!("{:#x}/ctx{}", self.entry.pc, self.entry.context.0),
-            strict,
-            text,
-        })
+        }
+    }
+
+    /// Render pseudo-C for this function via `ir-report`.
+    pub fn pseudo_listing(&self, style: PseudoStyle) -> Result<PseudoListing> {
+        self.pseudo_input(&self.readonly_spans()).listing(style)
+    }
+
+    /// Lower the already lifted canonical body to an owned, verified pseudocode AST.
+    pub fn decompile(&self, style: PseudoStyle) -> Result<DecompFunc> {
+        self.pseudo_input(&self.readonly_spans()).decompile(style)
     }
 
     /// Compute a directional may-dependence slice for this function.
@@ -541,11 +521,7 @@ impl LiftedFunction {
                 .map_err(|e| SdkError::invalid_argument(format!("specialize {reg_name}: {e}")))?;
             parsed.insert(desc.id, bits);
         }
-        let ro_refs: Vec<(u64, &[u8])> = self
-            .readonly
-            .iter()
-            .map(|(start, bytes)| (*start, bytes.as_slice()))
-            .collect();
+        let ro_refs = self.readonly_spans();
         let readonly = ReadOnlyImage::new(&ro_refs).map_err(SdkError::analysis)?;
         let observation =
             ir_passes::ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus);
@@ -568,6 +544,72 @@ impl LiftedFunction {
             removed_blocks,
             residual_ir: residual.function.to_string(),
         })
+    }
+}
+
+/// Both projections borrow the same canonical entry. The full discovery graph
+/// remains available for diagnostics, not as a second table of analyzed peers.
+pub(crate) struct PseudoInput<'a> {
+    pub request: DecompRequest<'a>,
+    pub name: String,
+    pub discovery: &'a Discovery,
+    pub limits: Limits,
+    pub image: DossierImage<'a>,
+}
+
+impl PseudoInput<'_> {
+    fn with_input<R>(
+        self,
+        style: PseudoStyle,
+        emit: impl FnOnce(&DossierInput<'_>, &PseudoOptions<'_>) -> std::io::Result<R>,
+    ) -> Result<R> {
+        let entry = self.request.entry();
+        let module = PreparedModule::canonical_entry(self.discovery, entry).map_err(SdkError::analysis)?;
+        let frame = FrameContract::AbiPrivateLocals;
+        let machine = self.request.target();
+        let abi = machine.abi();
+        let analysis = module.analyze(abi, 100_000, frame, self.image.readonly)
+            .map_err(SdkError::analysis)?;
+        let names = BTreeMap::from([(entry, self.name)]);
+        let reg_names = |id| machine.bank().name(id);
+        let (isa, abi_name) = machine.identity();
+        let input = DossierInput {
+            module: &names[&entry],
+            isa,
+            abi_name,
+            abi,
+            image: self.image,
+            discovery: self.discovery,
+            view: IrView::Canonical,
+            functions: &module,
+            provenance: &module,
+            analysis: &analysis,
+            memory: module.bodies[&entry].observation().memory(),
+            frame,
+            limits: self.limits,
+            supplements: ir_report::dossier::Supplements {
+                names: Some(&names),
+                reg_names: Some(&reg_names),
+                ..Default::default()
+            },
+        };
+        let opts = PseudoOptions { strict: style == PseudoStyle::Strict, ..Default::default() };
+        emit(&input, &opts).map_err(|error| SdkError::analysis(error.to_string()))
+    }
+
+    pub fn listing(self, style: PseudoStyle) -> Result<PseudoListing> {
+        let entry = self.request.entry();
+        self.with_input(style, |input, opts| Ok(PseudoListing {
+            name: input.module.to_owned(),
+            entry: format!("{:#x}/ctx{}", entry.pc, entry.context.0),
+            strict: opts.strict,
+            text: render_pseudo_to_string(input, opts, None)?,
+        }))
+    }
+
+    pub fn decompile(self, style: PseudoStyle) -> Result<DecompFunc> {
+        let request = self.request;
+        self.with_input(style, |input, opts| decompile(input, request, opts))
     }
 }
 

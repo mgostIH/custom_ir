@@ -1,14 +1,31 @@
-//! Structured, read-only presentation of the supplied L1 view.
+//! Structured presentation of the supplied L1 view. Edits never modify L1.
+mod ast;
 mod calls;
 mod cfg;
 mod display_types;
+mod edit;
 mod facts;
 mod json;
+mod lower;
 mod mechanics;
 mod plan;
 mod predicate;
+mod provenance;
 mod status;
 mod render;
+mod verify;
+#[cfg(test)]
+mod tests;
+
+pub use ast::{
+    BoundaryEdge, DecompEdge, DecompExpr, DecompFunc, DecompNode, DecompRequest, DecompSource,
+    DecompSubject, ExprId, ExprKind, NodeId, NodeKind, OmittedRegion, ParallelBind, TransferKind, Zoom,
+};
+pub use edit::{EditError, ProofAnnotation};
+pub use lower::decompile;
+pub use plan::{ElisionReason, PlanDisposition, SummaryKind};
+pub use provenance::{NodeOrigins, ProvenanceMap};
+pub use verify::DecompVerifier;
 
 pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_to_string};
 
@@ -711,15 +728,25 @@ pub fn render_pseudo(
     // Buffer output until rendering succeeds so errors (such as an `--around-pc`
     // address folded out of L1) never leak partial header comments to stdout.
     let mut buf = Vec::new();
-    render_pseudo_inner(&mut buf, input, opts, overlay)?;
+    render_pseudo_inner(&mut buf, input, opts, overlay, None, |out, plan| {
+        if let Some(window) = opts.window.filter(|_| opts.window_root.is_none_or(|r| r == plan.entry)) {
+            render::window(out, plan, window)
+        } else {
+            render::function(out, plan)
+        }
+    })?;
     out.write_all(&buf)
 }
 
-fn render_pseudo_inner(
-    out: &mut impl Write,
+// The text renderer and owned AST consume the very same completed plan,
+// including the strict fallback on unavailable effects or unmodeled instructions.
+fn render_pseudo_inner<W: Write>(
+    out: &mut W,
     input: &Input<'_>,
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
+    focus: Option<Address>,
+    mut emit: impl FnMut(&mut W, &plan::PseudoPlan<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     indexed::validate(input)?;
     indexed::validate_pseudo_placement(input)?;
@@ -779,6 +806,8 @@ fn render_pseudo_inner(
         let registers = reads.register_returns(input, effects);
         (reads, registers)
     };
+    // A single-function AST narrows plan emission, not the discovery scope
+    // of the listing. In particular retain the strict peer diagnostics.
     let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
     write_diagnostics(
         out,
@@ -789,7 +818,7 @@ fn render_pseudo_inner(
     )?;
     let register_names = std::cell::OnceCell::new();
     for (&entry, body) in input.functions {
-        if selected(entry) {
+        if selected(entry) && focus.is_none_or(|at| entry == at) {
             if input.discovery.is_declared(entry) {
                 let evidence = input.supplements.declared_evidence(input.discovery, entry).unwrap_or("project declaration");
                 writeln!(out, "// declared-contract at {entry:?}: {}", render::note_text(evidence))?;
@@ -852,11 +881,7 @@ fn render_pseudo_inner(
                     reads: &flag_reads,
                 },
             ).map_err(io::Error::other)?;
-            if let Some(window) = opts.window.filter(|_| opts.window_root.is_none_or(|r| r == entry)) {
-                render::window(out, &plan, window)?;
-            } else {
-                render::function(out, &plan)?;
-            }
+            emit(out, &plan)?;
         }
     }
     Ok(())
