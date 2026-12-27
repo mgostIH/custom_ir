@@ -379,7 +379,7 @@ fn diff(include: impl Iterator<Item=Result<String, String>>, exclude: impl Itera
     charge(&mut remaining, result.size(), "result")?;
     let writers = index.filter(|_| !result.functions.is_empty())
         .map(|idx| writer_sites(idx, &result.functions, &mut remaining, &mut work)).transpose()?.unwrap_or_default();
-    // Avoid partial CLI responses and MCP prefix truncation on large joins.
+    // Avoid partial CLI responses on large joins.
     let mut buffer = Output { bytes: Vec::new(), cap };
     let render = || -> io::Result<()> {
         let out = &mut buffer;

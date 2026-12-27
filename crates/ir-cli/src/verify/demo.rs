@@ -139,9 +139,9 @@ pub(super) fn load_lifting(name:&str,real:Option<&Path>,mutant:bool,assume_align
     }).transpose()?;
     let cart = ExecutableRom::new(&elf, &rom)?;
     let entry = elf_entry(&cart,ElfEntry::Symbol(name),Some(THUMB))?;
-    let export = package.map(|dir| export::prepare(&cart,entry,dir,lift_budget)).transpose()?;
+    let export = package.map(|dir| export::prepare(entry, dir, |at| super::gba_program(&cart, at, lift_budget))).transpose()?;
     let binary = match &export {
-        Some(p) => p.program.original().function().clone(),
+        Some(p) => p.program().original().function().clone(),
         None => elf_guest(&executable_map(&cart)?,entry,assume_aligned_loads,lift_budget)?,
     };
     let table = if matches!(demo, Demo::Helper(Kind::Item)) {

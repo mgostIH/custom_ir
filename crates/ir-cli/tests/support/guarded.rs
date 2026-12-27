@@ -1,5 +1,5 @@
 use serde_json::{Value,json};
-use std::{io::Write, path::Path, process::{Command, Stdio}};
+use std::{path::Path, process::Command};
 
 pub fn consume(checkout: &Path, receipts: &Path) -> Result<(),Box<dyn std::error::Error>> {
     let checkout = checkout.to_str().ok_or("checkout")?;
@@ -34,26 +34,5 @@ pub fn consume(checkout: &Path, receipts: &Path) -> Result<(),Box<dyn std::error
     assert_eq!(row["lifted_cfg"]["status"],"proved","{row}");
     assert_eq!(row["site_reachability"],"witnessed","{row}");
     assert_eq!(row["reachability_witness"]["provenance"],"original_body_replay","{row}");
-    let mut mcp = Command::new(exe).args(["mcp","--real",checkout,"--project",package])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = mcp.stdin.take().ok_or("MCP stdin")?;
-    for (id,(tool,args)) in [
-        ("check",json!({"kind":"bounds","target":name,"query":"return:r0","require_reachable":true,"format":"json"})),
-        ("explain_why",json!({"target":name,"kind":"guarded-return","format":"json"})),
-        ("explain_why",json!({"target":"ScrCmd_random","kind":"guarded-return","format":"json"})),
-    ].into_iter().enumerate() {
-        writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":id+1,"method":"tools/call","params":{"name":tool,"arguments":args}}))?;
-    }
-    drop(stdin);
-    let result=mcp.wait_with_output()?;
-    assert!(result.status.success());
-    let replies = String::from_utf8(result.stdout)?;
-    assert_eq!(replies.lines().count(),3);
-    for (line,expected) in replies.lines().zip([check,nature,random]) {
-        let response:Value=serde_json::from_str(line)?;
-        let tool:Value=serde_json::from_str(response["result"]["content"][0]["text"].as_str().ok_or_else(||response.to_string())?)?;
-        let body:Value=serde_json::from_str(tool["output"].as_str().ok_or_else(||tool.to_string())?)?;
-        assert_eq!(body,expected);
-    }
     Ok(())
 }

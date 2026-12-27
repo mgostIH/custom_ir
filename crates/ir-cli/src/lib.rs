@@ -26,7 +26,6 @@ mod guest;
 mod image_bytes;
 pub mod inspect;
 mod learn;
-mod mcp;
 pub mod n64;
 mod overlay;
 mod opt;
@@ -47,7 +46,7 @@ pub mod verify;
 mod why;
 mod workspace;
 
-/// Shared bounded register lookup across CLI/MCP parsers.
+/// Shared bounded register lookup across CLI parsers.
 pub(crate) fn find_lifter_register(
     lifter: &dyn arch_common::Lifter,
     name: &str,
@@ -103,11 +102,10 @@ Run and check functions:
   learn         Infer a finite state machine under an input contract
   export-lean   Emit Lean 4 definitions for one or two functions; does not run Lean
 
-Work with images and agents:
+Work with images and workspaces:
   overlay       Manage names, types and notes without changing machine code
   patch         Manage fixed-length edits in JSON or export a new binary
   workspace     Plan refreshes and manage accepted premises
-  mcp           Serve JSON-RPC tools on stdin/stdout; disk writes and live control are opt-in
 
 Observe executions:
   runtime       Plan probes or control Linux x86-64, mGBA or GDB RSP targets
@@ -300,10 +298,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         Some((Some("diff"), _)) => finish("diff", stdout(|out| diff::run(&rest, out))),
         Some((Some("scorecard"), _)) if first_is_help => help(command.as_ref()),
         Some((Some("scorecard"), _)) => finish("scorecard", stdout(|out| scorecard::run(&rest, out))),
-        Some((Some("mcp"), _)) if first_is_help => help(command.as_ref()),
-        Some((Some("mcp"), _)) => {
-            finish("mcp", strings(rest).and_then(|args| stdout(|out| mcp::run(args, io::stdin().lock(), out))))
-        }
         Some((Some("overlay"), _)) => finish("overlay", strings(rest).and_then(|args| stdout(|out| overlay::run(args, out)))),
         Some((Some("patch"), _)) => finish("patch", strings(rest).and_then(|args| stdout(|out| patch::run(args, out)))),
         Some((Some("workspace"), _)) => finish("workspace", strings(rest).and_then(|args| stdout(|out| workspace::run(args, out)))),
@@ -404,7 +398,6 @@ fn help(command: Option<&OsString>) -> ExitCode {
         Some((Some("runtime"), _)) => runtime::USAGE,
         Some((Some("diff"), _)) => diff::USAGE,
         Some((Some("scorecard"), _)) => scorecard::USAGE,
-        Some((Some("mcp"), _)) => mcp::USAGE,
         Some((Some("overlay"), _)) => overlay::USAGE,
         Some((Some("patch"), _)) => patch::USAGE,
         Some((Some("workspace"), _)) => workspace::USAGE,

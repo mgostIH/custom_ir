@@ -1,11 +1,11 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[path = "support/eval_elf.rs"]
 mod eval_elf;
@@ -49,61 +49,6 @@ fn ok_bytes(args: &[&str]) -> Vec<u8> {
 
 fn ok_json(args: &[&str]) -> Value {
     serde_json::from_slice(&ok_bytes(args)).expect("JSON output")
-}
-
-struct Mcp {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Mcp {
-    fn start(args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-            .arg("mcp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp");
-        let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut client = Self { child, stdin, stdout };
-        let init = client.request("initialize", json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "search-image-test", "version": "1"}
-        }));
-        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        client
-    }
-
-    fn send(&mut self, value: &Value) {
-        let input = self.stdin.as_mut().expect("stdin");
-        writeln!(input, "{value}").expect("write jsonrpc");
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        self.send(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
-        let mut line = String::new();
-        assert_ne!(self.stdout.read_line(&mut line).expect("read jsonrpc"), 0, "unexpected EOF");
-        serde_json::from_str(&line).expect("jsonrpc response")
-    }
-
-    fn tool_text(&mut self, name: &str, arguments: Value, is_error: bool) -> String {
-        let resp = self.request("tools/call", json!({"name": name, "arguments": arguments}));
-        let result = &resp["result"];
-        assert_eq!(result["isError"], is_error, "{resp}");
-        let env: Value = serde_json::from_str(result["content"][0]["text"].as_str().expect("tool text"))
-            .expect("MCP tool envelope JSON");
-        env["output"].as_str().expect("MCP tool output string").to_owned()
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin.take());
-        assert!(self.child.wait().expect("wait mcp").success());
-    }
 }
 
 fn u32_at(buf: &mut [u8], at: usize, v: u32) { buf[at..at + 4].copy_from_slice(&v.to_le_bytes()); }
@@ -300,8 +245,8 @@ fn search_image_handles_pe_import_holes_gba_arm_thumb_and_n64_o32_wide_pointers(
 }
 
 #[test]
-fn cli_and_mcp_share_byte_identical_search_preview_and_xref_pointers() {
-    let dir = TempDir::new("search-mcp");
+fn archive_and_cache_share_search_preview_and_xref_pointers() {
+    let dir = TempDir::new("search-cache");
     let elf = dir.join("search.elf");
     let index = dir.join("search.index");
     let cache = dir.join("search.qidx");
@@ -310,50 +255,40 @@ fn cli_and_mcp_share_byte_identical_search_preview_and_xref_pointers() {
     eval_elf::build_index(elf_s, idx_s);
     ok_bytes(&["query", idx_s, "--write-query-cache", cache_s]);
 
-    for cache_args in [&[][..], &["--cache", cache_s][..]] {
-        let mut mcp = Mcp::start(&[&["--elf", elf_s, "--index", idx_s][..], cache_args].concat());
-        for format in ["text", "json"] {
-            // read_image search parity
-            let cli_s = String::from_utf8(ok_bytes(&["search-image", "--elf", elf_s, "--index", idx_s, "--text", ".ogg", "--format", format])).expect("utf8");
-            let mcp_s = mcp.tool_text("read_image", json!({"mode": "search", "text": ".ogg", "format": format}), false);
-            assert_eq!(mcp_s, cli_s, "read_image search format={format}");
-
-            // --refs-from --preview parity
-            let cli_r = String::from_utf8(ok_bytes(&["query", idx_s, "--elf", elf_s, "--refs-from", "0x401000", "--preview", "--format", format])).expect("utf8");
-            let mcp_r = mcp.tool_text("query_index", json!({"option": "--refs-from", "arg": "0x401000", "preview": true, "format": format}), false);
-            assert_eq!(mcp_r, cli_r, "refs-from --preview format={format}");
-
-            // --xrefs image_preview + separated image_pointer_matches parity
-            let cli_x = String::from_utf8(ok_bytes(&["query", idx_s, "--elf", elf_s, "--xrefs", "0x401000", "--format", format])).expect("utf8");
-            let mcp_x = mcp.tool_text("query_index", json!({"option": "--xrefs", "arg": "0x401000", "format": format}), false);
-            assert_eq!(mcp_x, cli_x, "xrefs format={format}");
-            if format == "json" {
-                let doc: Value = serde_json::from_str(&cli_x).expect("xrefs json");
-                assert_eq!(doc["image_pointer_scope"], "concrete_readonly");
-                assert_eq!(doc["image_pointer_matches"][0]["address"], 0x402080);
-                assert_eq!(doc["references"].as_array().expect("refs").len(), 0, "raw pointer must never enter references");
-            } else {
-                assert!(cli_x.contains("Raw image pointer candidates"));
-                assert!(cli_x.contains("NOT added to call graph"));
-            }
-
-            // --who-touches initial-image-bytes preview parity (text mode; --who-touches JSON requires --selector-breakdown).
-            if format == "text" {
-                let cli_w = String::from_utf8(ok_bytes(&["query", idx_s, "--elf", elf_s, "--who-touches", "0x402040"])).expect("utf8");
-                let mcp_w = mcp.tool_text("query_index", json!({"option": "--who-touches", "arg": "0x402040"}), false);
-                assert_eq!(mcp_w, cli_w, "who-touches text");
-                assert!(cli_w.contains("menu.ogg"), "{cli_w}");
-            }
+    let cached = |args: &[&str]| {
+        let plain = ok_bytes(args);
+        assert_eq!(ok_bytes(&[args, &["--cache", cache_s]].concat()), plain);
+        String::from_utf8(plain).expect("utf8")
+    };
+    let program = ir_sdk::Program::<ir_sdk::Elf64>::open_elf(elf_s).expect("image");
+    let mut session = ir_index::WorkspaceSession::open_with_cache(idx_s, cache_s).expect("QIDX");
+    for (format, style) in [("text", ir_sdk::ReportFormat::Text), ("json", ir_sdk::ReportFormat::Json)] {
+        use ir_sdk::inspect::{SearchMode, SearchRequest, search_bound};
+        let search = ok_bytes(&["search-image", "--elf", elf_s, "--index", idx_s, "--text", ".ogg", "--format", format]);
+        let mut output = Vec::new();
+        search_bound(program.image(), Some(&mut session), SearchRequest {
+            mode: SearchMode::Text { pattern: ".ogg".into(), encoding: Default::default(), ignore_case: false },
+            scope: Default::default(), referenced_only: false, limit: None, result_offset: 0,
+        }, style, &mut output).expect("cached search");
+        assert_eq!(search, output);
+        let refs = cached(&["query", idx_s, "--elf", elf_s, "--refs-from", "0x401000", "--preview", "--format", format]);
+        assert!(!refs.is_empty());
+        let cli_x = cached(&["query", idx_s, "--elf", elf_s, "--xrefs", "0x401000", "--format", format]);
+        if format == "json" {
+            let doc: Value = serde_json::from_str(&cli_x).expect("xrefs json");
+            assert_eq!(doc["image_pointer_scope"], "concrete_readonly");
+            assert_eq!(doc["image_pointer_matches"][0]["address"], 0x402080);
+            assert_eq!(doc["references"].as_array().expect("refs").len(), 0, "raw pointer must never enter references");
+        } else {
+            assert!(cli_x.contains("Raw image pointer candidates"));
+            assert!(cli_x.contains("NOT added to call graph"));
         }
-        // Reject request-supplied image or index paths.
-        for bad in [
-            json!({"text": ".ogg", "image": elf_s}),
-            json!({"text": ".ogg", "index": idx_s}),
-        ] {
-            let resp = mcp.request("tools/call", json!({"name": "read_image", "arguments": bad}));
-            assert_eq!(resp["error"]["code"], -32602, "{resp}");
+
+        // --who-touches initial-image-bytes preview parity (text mode; --who-touches JSON requires --selector-breakdown).
+        if format == "text" {
+            let cli_w = cached(&["query", idx_s, "--elf", elf_s, "--who-touches", "0x402040"]);
+            assert!(cli_w.contains("menu.ogg"), "{cli_w}");
         }
-        mcp.finish();
     }
 
     // --refs-from --preview without a bound image fails cleanly.
@@ -474,7 +409,7 @@ fn search_image_helium_b_regressions_utf16_truncation_flags_and_overlay_xref_hea
     assert!(xtext.contains("0x402300"), "structural target_addr must ignore overlay text: {xtext}");
     assert!(xtext.contains("sneaky (0xdeadbeef)"), "{xtext}");
 
-    // 5) Incompatible/repeated flags are rejected cleanly on CLI and MCP.
+    // 5) Incompatible/repeated flags are rejected cleanly on CLI.
     for bad in [
         &["search-image", "--elf", elf_s, "--pointer", "0x401000", "--encoding", "utf8"][..],
         &["search-image", "--elf", elf_s, "--pointer", "0x401000", "--ignore-case"][..],
@@ -486,17 +421,6 @@ fn search_image_helium_b_regressions_utf16_truncation_flags_and_overlay_xref_hea
     ] {
         assert!(!run(bad).status.success(), "expected error for {bad:?}");
     }
-    let mut mcp = Mcp::start(&["--elf", elf_s, "--index", idx_s]);
-    for bad in [
-        json!({"pointer": "0x401000", "encoding": "utf8"}),
-        json!({"pointer": "0x401000", "ignore_case": true}),
-        json!({"pointer": "0x401000", "referenced": true}),
-        json!({"bytes": "00", "encoding": "utf8"}),
-    ] {
-        let resp = mcp.request("tools/call", json!({"name": "read_image", "arguments": bad}));
-        assert_eq!(resp["error"]["code"], -32602, "{resp}");
-    }
-    mcp.finish();
 }
 
 #[test]
@@ -599,98 +523,35 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     let bidi_txt = String::from_utf8(ok_bytes(&["overlay", "search", "--overlay", ov_s, "--kind", "site", "--pattern", "a"])).expect("utf8");
     assert!(!bidi_txt.contains('\u{202e}') && bidi_txt.contains("\\u{202e}"), "{bidi_txt:?}");
 
-    // 7) MCP Archive::Independent beside unrelated image B never leaks B's bytes into archive A queries.
+    // Unrelated image bytes cannot be joined to the original archive.
     let other_elf = dir.join("other.elf");
     let mut other = elf_search_fixture();
     other[0x2040..0x2048].copy_from_slice(b"LEAKED!\0");
     fs::write(&other_elf, &other).expect("other elf");
-    let mut mcp = Mcp::start(&["--elf", path_str(&other_elf), "--index", idx_s]);
-    let prev_err = mcp.tool_text("query_index", json!({"option": "--refs-from", "arg": "0x401000", "preview": true}), true);
-    assert!(prev_err.contains("--preview requires a matching guest image"), "{prev_err}");
-    let xref_ind = mcp.tool_text("query_index", json!({"option": "--xrefs", "arg": "0x402040", "format": "json"}), false);
-    assert!(!xref_ind.contains("LEAKED!") && !xref_ind.contains("image_preview"), "{xref_ind}");
-    let wt_ind = mcp.tool_text("query_index", json!({"option": "--who-touches", "arg": "0x402040"}), false);
-    assert!(!wt_ind.contains("LEAKED!"), "{wt_ind}");
-    // Image-only read_image search, eval, and explain_why still work beside an independent archive without leaking foreign metadata; mixed/index-dependent queries reject cleanly.
-    let img_only = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "format": "json"}), false);
-    assert!(img_only.contains("\"total_matches\":1"), "{img_only}");
-    let eval_resp = mcp.request("tools/call", json!({"name": "eval", "arguments": {"entry": "0x401000"}}));
-    assert_eq!(eval_resp["result"]["isError"], false, "{eval_resp}");
-    let eval_env: Value = serde_json::from_str(eval_resp["result"]["content"][0]["text"].as_str().expect("eval env")).expect("json");
-    assert!(eval_env["metadata"].is_null(), "independent archive metadata must not leak into eval: {eval_env}");
-    let why_resp = mcp.request("tools/call", json!({"name": "explain_why", "arguments": {"target": "0x401000", "kind": "smt_proof", "format": "json"}}));
-    assert_eq!(why_resp["result"]["isError"], false, "{why_resp}");
-    let why_env: Value = serde_json::from_str(why_resp["result"]["content"][0]["text"].as_str().expect("why env")).expect("json");
-    assert!(why_env["metadata"].is_null(), "independent archive metadata must not leak into explain_why: {why_env}");
-    let why_ind = mcp.tool_text("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"}), true);
-    assert!(why_ind.contains("independent query-only archive"), "{why_ind}");
-    let foreign_stats = mcp.request("tools/call", json!({"name": "query_index", "arguments": {"option": "stats"}}));
-    assert_eq!(foreign_stats["result"]["isError"], false, "{foreign_stats}");
-    let foreign_env: Value = serde_json::from_str(foreign_stats["result"]["content"][0]["text"].as_str().expect("stats env")).expect("json");
-    let foreign_sha = foreign_env["metadata"]["sha1"]
-        .as_str()
-        .expect("foreign archive sha1 in query_index(stats) metadata")
-        .to_owned();
-    assert_eq!(foreign_sha.len(), 40, "{foreign_env}");
-    // INDEPENDENT_REJECT and early-error envelopes on explain_why, inspect, check, and eval must never leak foreign archive metadata or SHA-1 in output.
-    for (tool_name, args) in [
-        ("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"})),
-        ("inspect", json!({"target": "0x401000"})),
-        ("inspect", json!({"target": "0x401000", "revision_id": "deadbeef"})),
-        ("eval", json!({"entry": "0x401000", "revision_id": "deadbeef"})),
-        ("check", json!({"kind": "reach", "target": "0x401000", "query": "return", "use_caller_ranges": true})),
-        ("check", json!({"kind": "reach", "target": "0x401000", "query": "not-a-valid-block::"})),
+    let other_path = path_str(&other_elf);
+    for args in [
+        &["query", idx_s, "--elf", other_path, "--refs-from", "0x401000", "--preview"][..],
+        &["query", idx_s, "--elf", other_path, "--xrefs", "0x402040", "--format", "json"],
+        &["query", idx_s, "--elf", other_path, "--who-touches", "0x402040"],
+        &["search-image", "--elf", other_path, "--index", idx_s, "--text", "LEAKED!", "--referenced"],
+        &["check", "--elf", other_path, "--index", idx_s, "--entry", "0x401000", "--reach", "return", "--use-caller-ranges"],
     ] {
-        let resp = mcp.request("tools/call", json!({"name": tool_name, "arguments": args}));
-        assert_eq!(resp["result"]["isError"], true, "{tool_name}: {resp}");
-        let env: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("env")).expect("json");
-        assert!(env["metadata"].is_null(), "foreign metadata leaked on {tool_name}: {env}");
-        let out_str = env["output"].as_str().unwrap_or_default();
-        assert!(!out_str.contains(&foreign_sha), "foreign archive SHA-1 leaked in output of {tool_name}: {out_str}");
+        let failed = run(args);
+        assert!(!failed.status.success() && failed.stdout.is_empty(), "{args:?}: {failed:?}");
     }
-    // Image-only check (isa_safety and reach without use_caller_ranges) suppresses foreign metadata and SHA-1.
-    let isa_resp = mcp.request("tools/call", json!({"name": "check", "arguments": {"kind": "isa_safety", "target": "0x401000"}}));
-    let isa_env: Value = serde_json::from_str(isa_resp["result"]["content"][0]["text"].as_str().expect("isa env")).expect("json");
-    assert!(isa_env["metadata"].is_null(), "foreign metadata leaked on isa_safety: {isa_env}");
-    assert!(!isa_env["output"].as_str().unwrap_or_default().contains(&foreign_sha), "foreign SHA-1 leaked in isa_safety: {isa_env}");
-    let reach_resp = mcp.request("tools/call", json!({"name": "check", "arguments": {"kind": "reach", "target": "0x401000", "query": "return"}}));
-    let reach_env: Value = serde_json::from_str(reach_resp["result"]["content"][0]["text"].as_str().expect("reach env")).expect("json");
-    assert!(reach_env["metadata"].is_null(), "foreign metadata leaked on image-only check: {reach_env}");
-    assert!(!reach_env["output"].as_str().unwrap_or_default().contains(&foreign_sha), "foreign SHA-1 leaked in image-only check: {reach_env}");
-    // Patch create/inspect under Archive::Independent must not emit the foreign archive SHA-1 in patch.index_joins.
-    let patch_resp = mcp.request("tools/call", json!({
-        "name": "patch",
-        "arguments": {
-            "action": "create",
-            "edits": [{"addr": "0x40100e", "original_hex": "c3", "replacement_hex": "90", "label": "nop"}]
-        }
-    }));
-    assert_eq!(patch_resp["result"]["isError"], false, "{patch_resp}");
-    let patch_env: Value = serde_json::from_str(patch_resp["result"]["content"][0]["text"].as_str().expect("patch env")).expect("json");
-    assert!(patch_env["metadata"].is_null(), "foreign metadata leaked on patch: {patch_env}");
-    let patch_out: Value = serde_json::from_str(patch_env["output"].as_str().expect("patch output")).expect("patch json");
-    assert!(
-        patch_out.get("index_joins").is_none() && !patch_out.to_string().contains(&foreign_sha),
-        "foreign archive SHA-1 leaked into patch response: {patch_out}"
-    );
-    let rev_id = patch_out["revision_id"].as_str().expect("revision_id").to_owned();
-    let patch_insp_resp = mcp.request("tools/call", json!({
-        "name": "patch",
-        "arguments": {"action": "inspect", "revision_id": rev_id}
-    }));
-    assert_eq!(patch_insp_resp["result"]["isError"], false, "{patch_insp_resp}");
-    let patch_insp_env: Value = serde_json::from_str(patch_insp_resp["result"]["content"][0]["text"].as_str().expect("patch inspect env")).expect("json");
-    let patch_insp_out: Value = serde_json::from_str(patch_insp_env["output"].as_str().expect("patch inspect output")).expect("patch inspect json");
-    assert!(
-        !patch_insp_out.to_string().contains(&foreign_sha),
-        "foreign archive SHA-1 leaked into patch inspect: {patch_insp_out}"
-    );
-    let ref_err = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "referenced": true}), true);
-    assert!(ref_err.contains("referenced requires a matching index"), "{ref_err}");
-    // Embedded NUL in text pattern is rejected cleanly.
-    let nul_err = mcp.tool_text("read_image", json!({"mode": "search", "text": "A\u{0000}B"}), true);
-    assert!(nul_err.contains("NUL"), "{nul_err}");
-    mcp.finish();
+    let foreign = arch_common::image_sha1(&fs::read(&elf).expect("image"));
+    let foreign = ir_image::hex_digest(foreign);
+    let search = ok_json(&["search-image", "--elf", other_path, "--text", "LEAKED!", "--format", "json"]);
+    assert_eq!(search["total_matches"], 1);
+    for args in [
+        &["eval", "--elf", other_path, "--entry", "0x401000", "--format", "json"][..],
+        &["why", "--elf", other_path, "--entry", "0x401000", "--smt-prune", "--format", "json"],
+        &["check", "--elf", other_path, "--entry", "0x401000", "--reach", "return", "--format", "json"],
+        &["check", "--elf", other_path, "--entry", "0x401000", "--isa-safety", "--format", "json"],
+    ] {
+        let report = ok_json(args);
+        assert!(!report.to_string().contains(&foreign), "{report}");
+    }
 
     // --literals "--batch" consumes the needle before parsing workspace flags.
     let lit_batch_flag = ok_json(&["query", idx_s, "--elf", elf_s, "--literals", "--batch", "--format", "json"]);

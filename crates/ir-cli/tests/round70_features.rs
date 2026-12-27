@@ -13,11 +13,11 @@ use ir_core::ast::ContextId;
 use ir_image::{AdmissionPolicy, ImageSource, PatchEdit, PatchSet, PlacementRequest, admit};
 use ir_index::overlay::{FunctionNote, GlobalNote, Overlay, OverlayProvenance, Stamped};
 use ir_workbench::workspace::patches::rebind_overlay_for_revision;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[path = "support/live_gdb.rs"]
 mod live_gdb;
-use live_gdb::{McpClient, TempDir, hex};
+use live_gdb::TempDir;
 
 fn run_cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_custom-ir"))
@@ -65,7 +65,7 @@ fn minimal_z64_rom(words: &[u32]) -> Vec<u8> {
 }
 
 #[test]
-fn disasm_cli_and_mcp_cover_elf_gba_n64_patched_and_unanchored_warning() {
+fn disasm_covers_elf_gba_n64_patched_and_unanchored_warning() {
     let dir = TempDir::new("ir-r70", "disasm");
 
     // 1. x86-64 ELF unanchored warning + include_l0 + patched disassembly + read-bytes/search-image --patch.
@@ -126,42 +126,13 @@ fn disasm_cli_and_mcp_cover_elf_gba_n64_patched_and_unanchored_warning() {
     assert!(sr_doc["revision_id"].as_str().is_some_and(|s| s.len() == 64), "{sr_doc}");
     assert!(sr_doc["literals"].as_array().is_some_and(|m| !m.is_empty()), "{sr_doc}");
 
-    // MCP disasm with alias `addr`, read_image alias `addr`, conflict refusal, and named patch persistence!
-    let elf_sha1 = hex(&arch_common::image_sha1(&fs::read(&elf_path).expect("read elf")));
-    let ov_path = ws.join("overlay.json");
-    fs::write(&ov_path, serde_json::to_vec(&Overlay::new(&elf_sha1).expect("ov")).expect("json")).expect("write ov");
-    let mut mcp = McpClient::start(&["--elf", elf_s, "--overlay", ov_path.to_str().expect("utf8"), "--writable-patches"]);
-    let d_mcp = mcp.tool_json("disasm", json!({"addr": "0x401003", "before": 0, "after": 1, "format": "json"}));
-    assert_eq!(d_mcp["instructions"][0]["text"], "nop", "{d_mcp}");
-    let conflict = mcp.tool_raw("disasm", json!({"address": "0x401000", "addr": "0x401003"}));
-    assert_eq!(conflict["error"]["code"], -32602, "{conflict}");
-    assert!(conflict["error"]["message"].as_str().is_some_and(|m| m.contains("conflicting")), "{conflict}");
-    let r_mcp = mcp.tool_json("read_image", json!({"mode": "bytes", "addr": "0x401003", "length": 1}));
-    assert_eq!(r_mcp["hex"], "90", "{r_mcp}");
-    let created = mcp.tool_json(
-        "patch",
-        json!({
-            "action": "create",
-            "name": "exported_p",
-            "edits": [{"addr": "0x401003", "original_hex": "90", "replacement_hex": "c3"}]
-        }),
-    );
-    let rev_id = created["revision_id"].as_str().expect("rev_id").to_owned();
-    assert_eq!(created["persisted"], true, "{created}");
-    mcp.tool(
-        "patch",
-        json!({
-            "action": "create",
-            "name": "exported_p",
-            "edits": [{"addr": "0x401003", "original_hex": "90", "replacement_hex": "c3"}]
-        }),
-        true,
-    );
-    let insp = mcp.tool_json("patch", json!({"action": "inspect", "revision_id": rev_id}));
-    assert_eq!(insp["gdb_reattach_eligible"], true, "{insp}");
+    let dupe = run_cli(&["patch", "init", "--workspace", ws.to_str().expect("utf8"), "--name", "p1", "--elf", elf_s]);
+    assert!(!dupe.status.success(), "a named patch must not overwrite an existing one");
+    let verified = run_cli(&["patch", "verify", "--file", patch_s, "--elf", elf_s, "--format", "json"]);
+    let insp: Value = serde_json::from_slice(&verified.stdout).expect("verified patch");
+    assert_eq!(insp["patch"]["revision_id"], rb_doc["revision_id"]);
     assert_eq!(insp["affected_symbols_total"], 0, "{insp}");
     assert_eq!(insp["affected_symbols_omitted"], 0, "{insp}");
-    mcp.finish();
 
     // 2. GBA ARM (ctx 0) and Thumb (ctx 1) disassembly via existing unarm crate.
     let gba_path = dir.join("g.gba");
@@ -296,24 +267,13 @@ fn patched_compare_rejects_mode_on_x86_and_handles_standalone_eval_and_inputs() 
     let dir = TempDir::new("ir-r70", "cmp");
     let elf_path = dir.join("x.elf");
     fs::write(&elf_path, minimal_x86_elf(&[0x90, 0xc3])).expect("write elf");
-    let mut mcp = McpClient::start(&["--elf", elf_path.to_str().expect("utf8")]);
-    let created = mcp.tool_json(
-        "patch",
-        json!({"action": "create", "edits": [{"addr": "0x401000", "original_hex": "90", "replacement_hex": "cc"}]}),
-    );
-    let rev_id = created["revision_id"].as_str().expect("rev_id");
-    // Mode arm/thumb must be rejected on patched x86 compare!
-    let err = mcp.tool(
-        "compare",
-        json!({
-            "revision_id": rev_id,
-            "left": {"entry": "0x401000", "mode": "arm"},
-            "right": {"entry": "0x401000"}
-        }),
-        true,
-    );
-    assert!(err["output"].as_str().is_some_and(|s| s.contains("GBA")), "{err}");
-    mcp.finish();
+    let patch = dir.join("x.json");
+    let file = patch.to_str().expect("utf8");
+    let elf = elf_path.to_str().expect("utf8");
+    assert!(run_cli(&["patch", "init", "--elf", elf, "--file", file]).status.success());
+    assert!(run_cli(&["patch", "add", "--elf", elf, "--file", file, "--addr", "0x401000", "--original", "90", "--replacement", "cc"]).status.success());
+    let err = run_cli(&["compare", "--base-vs-patch", "--elf", elf, "--patch", file, "--entry", "0x401000", "--mode", "arm"]);
+    assert!(!err.status.success() && String::from_utf8_lossy(&err.stderr).contains("GBA"), "{err:?}");
 
     // Non-numeric `--input` key is rejected cleanly by CLI `eval`, and standalone IR evaluates via `ir_sdk::eval`.
     let ir_path = dir.join("add1.ir");

@@ -1,14 +1,13 @@
-//! Portable CLI/MCP tests and external-ELF stress tests for `custom-ir concolic`.
+//! Portable CLI tests and external-ELF stress tests for `custom-ir concolic`.
 //!
 //! External benchmark tests read `CUSTOM_IR_BENCHMARKS_DIR`. When
 //! `CUSTOM_IR_REQUIRE_LIVE=1` is set and the directory is missing, they fail
 //! loudly; otherwise they skip cleanly.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_custom-ir"))
@@ -397,42 +396,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
 }
 
 #[test]
-fn portable_mcp_hides_concolic_explore_and_cli_covers_ir_validation() {
-    let mut child = bin()
-        .args(["mcp"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp");
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).expect("write req");
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                "name":"concolic_explore",
-                "arguments":{
-                    "ir":"fn @t(%x: bv16) -> bv16 { entry:\n %m: bv1 = eq %x, 0x4242:bv16\n br_if %m, bad, ok\n bad:\n trap[7]\n trap_exit[7]\n ok:\n ret 0:bv16\n }",
-                    "sink":"trap",
-                    "format":"json"
-                }
-            }})
-        )
-        .expect("write req");
-    }
-    let output = child.wait_with_output().expect("wait mcp");
-    assert!(output.status.success(), "mcp failed: {:?}", output.status);
-    let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("rpc json"))
-        .collect();
-    assert_eq!(lines.len(), 2);
-    let tools = lines[0]["result"]["tools"].as_array().expect("tools list");
-    assert!(!tools.iter().any(|t| t["name"] == "concolic_explore"), "{tools:?}");
-    assert_eq!(lines[1]["error"]["code"], -32602, "{}", lines[1]);
-    assert_eq!(lines[1]["error"]["message"], "unknown tool", "{}", lines[1]);
-
+fn portable_cli_covers_ir_validation() {
     // Cover standalone IR reach (0x4242), >64 regs rejection, and reach+sink rejection via CLI concolic --ir.
     let tmp = TempDirGuard::new("ir_validation");
     let trap_ir = tmp.join("trap.ir");

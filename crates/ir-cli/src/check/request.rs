@@ -4,12 +4,6 @@ use super::{BoundImage,CheckQuery,CheckKind};
 use crate::format::TextFormat;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SeedOutput<'a> {
-    File(&'a Path),
-    Inline,
-}
-
-#[derive(Clone, Copy)]
 pub(crate) struct BoundOptions {
     pub limits: Limits,
     pub replay_steps: usize,
@@ -41,12 +35,6 @@ impl Default for BoundOptions {
             synthesize: false,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ProofPolicy {
-    Local,
-    Bounded,
 }
 
 /// Request admission does not require the image to have been loaded.
@@ -84,7 +72,7 @@ pub(crate) struct CheckConfig<'a> {
     pub format: TextFormat,
     pub use_caller_ranges: bool,
     pub emit_ir: bool,
-    pub seed: Option<SeedOutput<'a>>,
+    pub seed: Option<&'a Path>,
     pub telemetry: Option<&'a Path>,
 }
 
@@ -93,7 +81,6 @@ impl CheckConfig<'_> {
     pub(crate) fn validate(
         self,
         mode: CheckMode,
-        policy: ProofPolicy,
         mut kinds: impl ExactSizeIterator<Item = CheckKind> + Clone,
     ) -> Result<(), String> {
         use CheckKind::{Assert, Bounds, Reach};
@@ -113,12 +100,9 @@ impl CheckConfig<'_> {
         {
             return Err("caller ranges require image-backed --reach or --bounds".into());
         }
-        if let Some(output) = self.seed {
+        if self.seed.is_some() {
             if !image || count != 1 || !matches!(kinds.next(), Some(Reach)) {
                 return Err("seed export requires exactly one image-backed reachability query".into());
-            }
-            if matches!(output, SeedOutput::Inline) && self.format != TextFormat::Json {
-                return Err("inline seed export requires JSON format".into());
             }
             if matches!(mode, CheckMode::Image { modified: true }) {
                 return Err("seed export requires an unmodified image without project or summary overrides".into());
@@ -130,7 +114,7 @@ impl CheckConfig<'_> {
         if !image {
             self.validate_inline_contract()?;
         }
-        validate_budgets(self.settings, policy)
+        validate_budgets(self.settings)
     }
 
     fn validate_inline_contract(self) -> Result<(), String> {
@@ -182,59 +166,34 @@ impl<'a> CheckRequest<'a> {
         Self { queries, config }
     }
 
-    pub(crate) fn validate_inline(self, policy: ProofPolicy) -> Result<ValidatedInlineCheck<'a>, String> {
-        self.config.validate(CheckMode::Inline, policy, self.queries.iter().map(CheckQuery::kind))?;
+    pub(crate) fn validate_inline(self) -> Result<ValidatedInlineCheck<'a>, String> {
+        self.config.validate(CheckMode::Inline, self.queries.iter().map(CheckQuery::kind))?;
         Ok(ValidatedInlineCheck(self))
     }
 
     pub(crate) fn validate_image<'b, 'guest, 'elf>(
         self,
         image: &'b BoundImage<'guest, 'elf>,
-        policy: ProofPolicy,
     ) -> Result<ValidatedImageCheck<'a, 'b, 'guest, 'elf>, String> {
         let modified = image.has_overrides();
-        self.config.validate(CheckMode::Image { modified }, policy, self.queries.iter().map(CheckQuery::kind))?;
+        self.config.validate(CheckMode::Image { modified }, self.queries.iter().map(CheckQuery::kind))?;
         image.image_kind().validate_contract(self.config.settings, modified)?;
         Ok(ValidatedImageCheck { image, request: self })
     }
 }
 
-fn validate_budgets(settings: BoundOptions, policy: ProofPolicy) -> Result<(), String> {
-    let bounded = matches!(policy, ProofPolicy::Bounded);
-    let max_steps = if bounded { DEFAULT_REPLAY_STEPS } else { usize::MAX };
-    if !(1..=max_steps).contains(&settings.replay_steps) {
-        return Err(format!("max_steps must be in 1..={max_steps}"));
-    }
-    if bounded && settings.inline_depth > MAX_INLINE_DEPTH {
-        return Err(format!("inline_depth must be at most {MAX_INLINE_DEPTH}"));
-    }
-    validate_limits(settings.limits, policy)
-}
-
-pub(crate) fn validate_limits(limits: Limits, policy: ProofPolicy) -> Result<(), String> {
-    let caps = Limits::default();
-    let bounded = matches!(policy, ProofPolicy::Bounded);
-    for (name, value, cap) in [
-        ("max_blocks", limits.max_blocks, caps.max_blocks),
-        ("max_ops", limits.max_ops, caps.max_ops),
-        ("max_gates", limits.max_gates, caps.max_gates),
-        ("max_calls", limits.max_calls, caps.max_calls),
-        ("max_table_bytes", limits.max_table_cells, caps.max_table_cells),
+fn validate_budgets(settings: BoundOptions) -> Result<(), String> {
+    let limits = settings.limits;
+    for (name, value) in [
+        ("max_steps", settings.replay_steps),
+        ("max_blocks", limits.max_blocks),
+        ("max_ops", limits.max_ops),
+        ("max_gates", limits.max_gates),
+        ("max_calls", limits.max_calls),
+        ("max_table_bytes", limits.max_table_cells),
     ] {
-        if value == 0 || bounded && value > cap {
-            return Err(if bounded {
-                format!("{name} must be in 1..={cap}")
-            } else {
-                format!("{name} must be positive")
-            });
-        }
+        if value == 0 { return Err(format!("{name} must be positive")); }
     }
-    if limits.max_ticks == 0 || bounded && limits.max_ticks > caps.max_ticks {
-        return Err(if bounded {
-            format!("max_ticks must be in 1..={}", caps.max_ticks)
-        } else {
-            "max_ticks must be positive".into()
-        });
-    }
+    if limits.max_ticks == 0 { return Err("max_ticks must be positive".into()); }
     Ok(())
 }

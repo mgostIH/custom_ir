@@ -30,6 +30,24 @@ use crate::{
 };
 
 pub use ir_workbench::claim::receipts::DEFAULT_LIFT_BUDGET;
+use ir_workbench::claim::publication as publishing;
+mod publication;
+pub use publication::Verification;
+pub use publishing::CheckedReceipt;
+pub use ir_sat::spec::{EntryScope, ProofScope};
+
+fn callee_policy(policy: CalleePolicy) -> publishing::Callees {
+    match policy {
+        CalleePolicy::ProjectVerified => publishing::Callees::Verified,
+        CalleePolicy::ForceOriginal => publishing::Callees::Original,
+    }
+}
+
+/// Publish and immediately re-admit the persisted v5 package against the same requests.
+pub fn publish_checked(dir: &Path, requests: &[Request], policy: CalleePolicy)
+    -> std::result::Result<(Plan, EliminationTelemetry), Refusal> {
+    publishing::publish_checked(dir, requests, callee_policy(policy))
+}
 
 /// Re-verified v5 receipt session bound to one unmodified admitted image.
 pub struct ReceiptSession<'a> {
@@ -109,7 +127,7 @@ pub fn publish_package(
     requests: &[Request],
     policy: CalleePolicy,
 ) -> std::result::Result<EliminationTelemetry, Refusal> {
-    receipt::publish_with_options(dir, requests, policy == CalleePolicy::ForceOriginal)
+    publishing::publish(dir, requests, callee_policy(policy))
 }
 
 /// Re-open and verify a v5 receipt package in `dir` against `requests`.
@@ -118,7 +136,7 @@ pub fn admit_package(
     requests: &[Request],
     policy: CalleePolicy,
 ) -> std::result::Result<(Plan, EliminationTelemetry), Refusal> {
-    receipt::admit_with_options(dir, requests, policy == CalleePolicy::ForceOriginal)
+    publishing::admit(dir, requests, callee_policy(policy))
 }
 
 fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {

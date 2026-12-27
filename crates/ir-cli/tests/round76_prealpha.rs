@@ -2,11 +2,10 @@
 #![allow(clippy::unwrap_used, reason = "integration test assertions")]
 //! Round 76 pre-alpha hardening regressions:
 //! D1 (patch > st_size into NOP padding across inspect/eval/compare/check),
-//! D3/D5/D6/D7/D19a (MCP schema slim <= 55 KB + runtime validation),
 //! D4 (0777 staging cleanup), D8/D9 (compare hints), D10/D19e (eval ymm/eax/rflags),
 //! D12 (query --index / --unmodeled), D16 (proof bogus / help help),
 //! disasm --symbol & --include-l0 reg names, standalone compare --ram/--observe ram,
-//! export-lean CLI + MCP parity.
+//! export-lean.
 
 use std::{
     fs,
@@ -17,10 +16,6 @@ use std::{
 };
 
 use serde_json::{Value, json};
-
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use mcp_client::McpClient;
 
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -160,7 +155,7 @@ next_fn:
 }
 
 #[test]
-fn d3_d4_d10_d12_d16_d19_and_disasm_symbol_regressions() {
+fn d4_d10_d12_d16_and_disasm_symbol_regressions() {
     let dir = TempDir::new("misc");
     let src = r#"
 .text
@@ -186,33 +181,12 @@ has_cpuid:
     let elf = compile_elf(dir.path(), "misc", src);
     let elf_s = elf.to_str().unwrap();
 
-    // Slim 12-tool surface: tools/list compact JSON <= 16,000 B (11 tools without --index/--writable-overlay).
-    let mut mcp = McpClient::start(&["--elf", elf_s]);
-    let list = mcp.request("tools/list", json!({}));
-    let compact = serde_json::to_string(&list["result"]).unwrap();
-    assert!(
-        compact.len() <= 16_000,
-        "MCP tools/list exceeded 16 KB budget: {} bytes",
-        compact.len()
-    );
-    let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11, "{tools:?}");
-    let patch_tool = tools.iter().find(|t| t["name"] == "patch").unwrap();
-    assert!(patch_tool["description"].as_str().unwrap().contains("disjoint"), "D6: {patch_tool}");
-
-    // disasm via MCP --symbol + --include-l0 architectural reg names
-    let d_mcp = mcp.tool("disasm", json!({"symbol": "add_ymm", "include_l0": true, "format": "json"}), false);
-    let d_json: Value = serde_json::from_str(d_mcp["output"].as_str().unwrap()).unwrap();
+    let disasm = run(&["disasm", "--elf", elf_s, "--symbol", "add_ymm", "--include-l0", "--format", "json"]);
+    assert!(disasm.status.success(), "{disasm:?}");
+    let d_json: Value = serde_json::from_slice(&disasm.stdout).unwrap();
     let l0_joined = d_json["instructions"][0]["l0_ops"].as_array().unwrap()
         .iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
     assert!(l0_joined.contains("xmm0") || l0_joined.contains("ymm0h"), "expected arch reg names in L0: {l0_joined}");
-    mcp.finish();
-
-    // D19a: --max-output-bytes 0 rejected
-    let bad_mcp = run(&["mcp", "--max-output-bytes", "0"]);
-    assert!(!bad_mcp.status.success());
-    assert!(String::from_utf8_lossy(&bad_mcp.stderr).contains("positive"));
-
     // D4: --index-out in 0777 non-sticky dir leaves no .ir.stage.* dir behind
     let open_dir = dir.path().join("open777");
     fs::create_dir(&open_dir).unwrap();
@@ -259,7 +233,7 @@ has_cpuid:
 }
 
 #[test]
-fn standalone_compare_ram_and_export_lean_cli_mcp_parity() {
+fn standalone_compare_ram_and_export_lean() {
     let dir = TempDir::new("ram_lean");
     let src = r#"
 .text
@@ -339,7 +313,7 @@ xor_add_buggy:
     let bad_doc: Value = serde_json::from_slice(&bad_cmp.stdout).unwrap();
     assert_eq!(bad_doc["failure_kind"], "ReplayedCounterexample");
 
-    // Phase 76.4: export-lean CLI + MCP parity (dual + --with-semantics + --out)
+    // Phase 76.4: export-lean (dual + --with-semantics + --out)
     let out_lean = dir.path().join("pair.lean");
     let exp = run(&[
         "export-lean",
@@ -351,12 +325,6 @@ xor_add_buggy:
     let cli_lean = fs::read_to_string(&out_lean).unwrap();
     assert!(cli_lean.contains("def scalarFn : Function") && cli_lean.contains("def avx2Fn : Function"));
     assert!(cli_lean.contains("def runFunction"));
-
-    // export_lean was retired from the slim 12-tool MCP surface; confirm CLI stays intact.
-    let mut mcp = McpClient::start(&["--elf", elf_s]);
-    let retired = mcp.request("tools/call", json!({"name": "export_lean", "arguments": {"symbol": "xor_add_scalar"}}));
-    assert_eq!(retired["error"]["code"], -32602, "{retired}");
-    mcp.finish();
 
     // Optional live Lean kernel check if `lean` is installed on PATH.
     if Command::new("lean").arg("--version").output().is_ok_and(|o| o.status.success()) {

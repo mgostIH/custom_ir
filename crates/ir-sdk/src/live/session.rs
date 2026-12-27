@@ -126,7 +126,7 @@ mod sealed {
 
 /// Sealed marker trait naming a live execution backend.
 pub trait LiveBackend: sealed::LiveBackend + Copy + Eq + fmt::Debug + 'static {
-    /// Short lowercase identifier matching CLI and MCP payloads.
+    /// Short lowercase identifier matching CLI payloads.
     const NAME: &'static str;
 }
 
@@ -312,7 +312,7 @@ pub enum LiveDiffKind {
 }
 
 impl LiveDiffKind {
-    /// Stable lowercase identifier used in CLI and MCP JSON payloads.
+    /// Stable lowercase identifier used in CLI JSON payloads.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MatchesActivePatch => "matches_active_patch",
@@ -374,7 +374,7 @@ pub enum RevisionRecordStatus {
 }
 
 impl RevisionRecordStatus {
-    /// Stable lowercase identifier used in CLI and MCP JSON payloads.
+    /// Stable lowercase identifier used in CLI JSON payloads.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoOp => "no_op",

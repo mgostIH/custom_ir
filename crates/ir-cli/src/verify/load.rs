@@ -125,7 +125,7 @@ pub(super) fn raw_program(guest: Guest<'_>, budget: usize) -> Result<ir_sat::rec
         }
     };
     let window = raw_windows(bytes, entry)?;
-    let sites = super::export::windows(entry, budget, Width::B32, |at| window(at).map(|w| Gba.lift(w)).transpose())?;
+    let sites = ir_workbench::claim::receipts::windows(entry, budget, Width::B32, |at| window(at).map(|w| Gba.lift(w)).transpose())?;
     let ranges = [ROM, HEADER_END].into_iter().filter_map(|pc| {
         let address = Address { pc, ..entry };
         window(address).map(|w| (address, pc + w.bytes.len() as u64))

@@ -1130,7 +1130,6 @@ fn intervening_host(escape: bool) -> Vec<u8> {
 }
 
 fn why_fresh(index: &str, pc: u64) -> Result<()> {
-    use std::{io::Write, process::Stdio};
     let selector = format!("{pc:#x}");
     for format in ["text", "json"] {
         let cli = invoke(&["why", "--indirect-site", "--index", index, "--site", &selector, "--format", format]);
@@ -1142,14 +1141,6 @@ fn why_fresh(index: &str, pc: u64) -> Result<()> {
             assert!(cli.contains("targets: [factory.dll+0x") && cli.contains("writer=factory.dll+0x")
                 && cli.contains("table=factory.dll+0x6000") && !cli.contains("0x7e0000"), "{cli}");
         }
-        let mut server = Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(["mcp", "--index", index])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-            "name":"explain_why","arguments":{"kind":"indirect_site","site":selector,"format":format}}});
-        writeln!(server.stdin.take().expect("stdin"), "{request}")?;
-        let answer: serde_json::Value = serde_json::from_slice(&server.wait_with_output()?.stdout)?;
-        let body: serde_json::Value = serde_json::from_str(answer["result"]["content"][0]["text"].as_str().expect("MCP reply"))?;
-        assert_eq!(body["output"], cli);
     }
     Ok(())
 }

@@ -382,7 +382,6 @@ pub(crate) use loader::{
     cartridge_elf, guard_loader_bytes, unverified_instruction,
 };
 pub(crate) use render::{write_json, write_text};
-pub(crate) use single::inline_memory_size;
 
 #[cfg(test)]
 use render::record_overlay;

@@ -73,9 +73,7 @@ pub(super) fn report_queries(
                 block
             };
             let payload = reach_seed(options, machine, seed_target, &w)?;
-            if let SeedOutput::File(path) = seed {
-                publish_seed(path, &payload)?;
-            }
+            publish_seed(seed, &payload)?;
             *output.seed = Some(payload);
         }
         if let Some(rows) = output.records.as_deref_mut() {

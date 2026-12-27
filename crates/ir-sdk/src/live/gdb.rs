@@ -796,7 +796,7 @@ pub struct GdbAttachConfig {
     pub adapter: Option<PathBuf>,
     /// Permit attachment despite remote byte mismatches or refused reads.
     pub allow_unverified: bool,
-    /// Restrict endpoint strictly to loopback addresses (used by MCP).
+    /// Reject non-loopback endpoints before connecting to the GDB server.
     pub loopback_only: bool,
     /// Whether to forward adapter stderr tail on close.
     pub forward_stderr: bool,
@@ -1175,7 +1175,7 @@ impl<T: Target> Session<T, Gdb> {
             validate_gdb_spec_for_program(program, spec)?;
             if config.loopback_only && !is_loopback_endpoint(&config.endpoint) {
                 return Err(SdkError::invalid_argument(format!(
-                    "MCP GDB backend accepts loopback endpoints only (got {:?})",
+                    "GDB backend accepts loopback endpoints only (got {:?})",
                     config.endpoint
                 )));
             }
@@ -1260,7 +1260,7 @@ impl<T: Target> Session<T, Gdb> {
             validate_gdb_spec_for_program(&base_program, base_spec)?;
             if config.loopback_only && !is_loopback_endpoint(&config.endpoint) {
                 return Err(SdkError::invalid_argument(format!(
-                    "MCP GDB backend accepts loopback endpoints only (got {:?})",
+                    "GDB backend accepts loopback endpoints only (got {:?})",
                     config.endpoint
                 )));
             }

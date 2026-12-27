@@ -58,11 +58,10 @@ pub(super) fn report(
 ) -> Result<ReportStatus, String> {
     let mut session;
     let premise = match options.caller_index {
-        Some(CallerSource::Archive(path)) => {
+        Some(path) => {
             session = ir_index::WorkspaceSession::open(path)?;
             Some(caller_premise(session.report_snapshot()?, subject, &options.source)?)
         }
-        Some(CallerSource::Bound(index)) => Some(caller_premise(index, subject, &options.source)?),
         None => None,
     };
     let ranges = premise.as_ref().map(|p| p.ranges);

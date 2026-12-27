@@ -8,37 +8,42 @@ use super::{MAX_FUNCTIONS, MAX_OOB_INDICES, MAX_RESULTS, Mode, USAGE};
 
 const MAX_OPTION_STR_LEN: usize = 64;
 
+// An absent optional field is allowed; an explicit null is not.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditRequest {
     pub(super) mode: Mode,
     #[serde(default)]
     pub(super) format: TextFormat,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) max_results: Option<usize>,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) min_majority: Option<f64>,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) min_callers: Option<usize>,
     #[serde(default)]
     pub(super) exclude_pointers: bool,
     #[serde(default)]
     pub functions: Vec<String>,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) max_functions: Option<usize>,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) max_ticks: Option<u64>,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) per_function_ticks: Option<u64>,
     #[serde(default)]
     pub(super) include_trap_guards: bool,
     #[serde(default)]
     pub(super) divisions_only: bool,
-    #[serde(default, deserialize_with = "crate::mcp::present_number")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) max_oob_indices: Option<usize>,
-    #[serde(default, deserialize_with = "crate::mcp::present_string")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) site: Option<String>,
-    #[serde(default, deserialize_with = "crate::mcp::present_string")]
+    #[serde(default, deserialize_with = "present")]
     pub(super) index_range: Option<String>,
 }
 

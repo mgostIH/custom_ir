@@ -26,7 +26,7 @@ use ir_workbench::workspace::patches::{
     PATCHED_OVERLAY_MARKER, PatchSetFile, read_patch_file, rebind_overlay_for_revision,
     write_patch_file,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[allow(dead_code)]
 #[path = "support/eval_elf.rs"]
@@ -65,10 +65,6 @@ fn sha1_hex(bytes: &[u8]) -> String { hex_digest(image_sha1(bytes)) }
 fn run_cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_custom-ir")).args(args).output().expect("run custom-ir")
 }
-
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use mcp_client::McpClient;
 
 fn hex_enc(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -381,7 +377,7 @@ fn scenario04_matched_gba_mismatch_and_staleness() {
 }
 
 /// Scenario 5, 6, 7: Sub-second local CLI re-analysis, compare --base-vs-patch prove & refute
-/// (incl. callee-saved rbx clobber), and stale-index Unavailable honesty across CLI & MCP.
+/// (incl. callee-saved rbx clobber), and stale-index Unavailable honesty.
 #[test]
 fn scenario05_06_07_local_reanalysis_compare_and_stale_index_guard() {
     let dir = TempDir::new("cli");
@@ -436,6 +432,7 @@ fn scenario05_06_07_local_reanalysis_compare_and_stale_index_guard() {
     let ins_text = run_cli(&["inspect", "--elf", path_str(&elf_p), "--entry", "0x401150", "--format", "pseudo", "--patch", path_str(&val_p), "--index", path_str(&idx_p)]);
     assert!(ins_text.status.success(), "{}", String::from_utf8_lossy(&ins_text.stderr));
     assert!(String::from_utf8_lossy(&ins_text.stdout).contains("# index_joins: Unavailable"), "{}", String::from_utf8_lossy(&ins_text.stdout));
+    assert!(String::from_utf8_lossy(&ins_text.stdout).contains("0x2b"));
 
     let ins_json = run_cli(&["inspect", "--elf", path_str(&elf_p), "--entry", "0x401150", "--format", "pseudo-json", "--patch", path_str(&val_p), "--index", path_str(&idx_p)]);
     assert!(ins_json.status.success(), "{}", String::from_utf8_lossy(&ins_json.stderr));
@@ -490,27 +487,6 @@ fn scenario05_06_07_local_reanalysis_compare_and_stale_index_guard() {
 
     // Original binary untouched on disk.
     assert_eq!(sha1_hex(&fs::read(&elf_p).expect("re-read")), orig_sha1);
-
-    // MCP stale-index disclosure + round-trip.
-    let mut mcp = McpClient::start(&["--elf", path_str(&elf_p), "--index", path_str(&idx_p)]);
-    let created = mcp.tool("patch", json!({
-        "action": "create",
-        "edits": [{"addr": "0x40115a", "original_hex": "b82a000000", "replacement_hex": "b82b000000", "label": "ret43"}]
-    }), false);
-    let cr_val: Value = serde_json::from_str(created["output"].as_str().expect("out")).expect("json");
-    let rev_id = cr_val["revision_id"].as_str().expect("rev_id");
-    assert!(cr_val["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{cr_val}");
-    let dec = mcp.tool("inspect", json!({"target": "0x401150", "revision_id": rev_id}), false);
-    assert!(dec["metadata"].is_null(), "patched inspect must not attach base index metadata: {dec}");
-    assert!(dec["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{dec}");
-    assert!(dec["output"].as_str().expect("pseudo").contains("0x2b"), "{dec}");
-    let ev_mcp = mcp.tool("eval", json!({"entry": "0x401150", "regs": {"rdi": 5}, "revision_id": rev_id}), false);
-    assert!(ev_mcp["metadata"].is_null(), "{ev_mcp}");
-    assert!(ev_mcp["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{ev_mcp}");
-    let inspected_patch = mcp.tool("patch", json!({"action": "inspect", "revision_id": rev_id, "compare_revision_id": "base"}), false);
-    let ip_val: Value = serde_json::from_str(inspected_patch["output"].as_str().expect("out")).expect("json");
-    assert!(ip_val["diff"].as_array().is_some_and(|d| !d.is_empty()), "expected base-vs-rev diff: {ip_val}");
-    mcp.finish();
 }
 
 /// Scenario 8: Overlay v2 names/structs carry over to ImageRevision, and notes on patched sites

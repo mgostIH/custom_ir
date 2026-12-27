@@ -5,8 +5,6 @@
 //! - Magic-byte loader hints (ELF32, PE32, unsupported machine, .NET/CLR, Mach-O, WASM, cross-format)
 //! - `"ELF image has no entry point"` and missing adapter `CUSTOM_IR_*_ADAPTER` diagnostics
 //! - `inspect --around-pc` L1-folded interior PC zero-stdout-on-error
-//! - R70 MCP UX fixes (outer `truncated` envelope at `--max-output-bytes 256`, `slice`/`inspect` dual target/selector,
-//!   `patch(list)` workspace `name` & `patch(inspect)` `short_id`, overlap watchpoint clean message)
 //! - Mismatched GBA ROM/ELF/index refusal in `runtime` CLI
 //! - Concurrent overlay+hypotheses coherence in `challenge` (`E1`) and `workspace refresh` QIDX validation (`E2`)
 //! - Deep-function `--jobs 1` vs `--jobs 4` bit-identical V34 output (`A4` 8 MiB worker stacks).
@@ -18,11 +16,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use mcp_client::McpClient;
 
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -300,7 +295,7 @@ fn magic_byte_loader_hints_entry_point_and_missing_adapter_diagnostics() {
 }
 
 #[test]
-fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
+fn inspect_around_pc_error_emits_zero_stdout_and_remote_gdb_is_denied() {
     let dir = TempDir::new("r70-ux");
     let elf = compile_c(
         dir.path(),
@@ -323,163 +318,7 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // 2. MCP R70 UX checks:
-    //    - slice / inspect with both target & selector
-    //    - patch(list) includes `name`, patch(inspect) accepts 8+ hex `short_id`
-    //    - --max-output-bytes 256 truncates cleanly on the slim MCP surface
-    //    - retired --allow-live-runtime flag is rejected; live attach checks live in ir_sdk::live::Session
-    let idx = dir.path().join("fold.index");
-    check_ok(
-        Command::new(CLI)
-            .args(["inspect", "--elf"])
-            .arg(&elf)
-            .args(["--index-all", "--index-out"])
-            .arg(&idx)
-            .output()
-            .expect("index fold"),
-    );
-    let f_json: Value = serde_json::from_str(&check_ok(
-        Command::new(CLI)
-            .args(["query"])
-            .arg(&idx)
-            .args(["--function", "f", "--format", "json"])
-            .output()
-            .expect("query f"),
-    ))
-    .expect("parse f json");
-    let f_pc_num = f_json["function"]["entry"][1].as_u64().expect("f entry pc");
-    let f_pc = format!("{f_pc_num:#x}");
-    let ws_dir = dir.path().join("ws");
-    fs::create_dir_all(&ws_dir).unwrap();
-    let elf_sha1 = {
-        let bytes = fs::read(&elf).unwrap();
-        let d = arch_common::image_sha1(&bytes);
-        d.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
-    check_ok(
-        Command::new(CLI)
-            .args(["workspace", "refresh", "--dir"])
-            .arg(&ws_dir)
-            .args(["--index"])
-            .arg(&idx)
-            .args(["--image-sha1", &elf_sha1])
-            .output()
-            .expect("ws refresh"),
-    );
-
-
-
-    let elf_s = elf.to_str().unwrap();
-    let idx_s = idx.to_str().unwrap();
-    let ws_s = ws_dir.to_str().unwrap();
-    fs::write(
-        ws_dir.join("manifest.json"),
-        json!({"version": 1, "sha1": elf_sha1, "isa": "x86", "abi": "sysv", "load_base": 0}).to_string(),
-    )
-    .expect("write manifest");
-    let elf_bytes = fs::read(&elf).unwrap();
-    let exe = ir_image::elf::Executable::load(&elf_bytes, None).expect("load elf");
-    let f_off = exe
-        .mappings()
-        .iter()
-        .find_map(|m| {
-            let s = m.guest.pc;
-            let e = s + m.len;
-            (f_pc_num >= s && f_pc_num < e).then(|| (m.file_offset + (f_pc_num - s)) as usize)
-        })
-        .expect("f file offset");
-    let orig_hex = format!("{:02x}", elf_bytes[f_off]);
-    let mut mcp = McpClient::start_initialized(CLI, &["--elf", elf_s, "--index", idx_s, "--project", ws_s, "--writable-patches"]);
-
-    // Dual target + selector wording.
-    for (tool, args) in [
-        ("slice", json!({"target": "f", "selector": "f", "direction": "backward", "seed": "return"})),
-        ("inspect", json!({"target": "f", "selector": "f"})),
-    ] {
-        let resp = mcp.tool_raw(tool, args);
-        let msg = resp["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("pass either 'target' or 'selector', not both"),
-            "{tool}: expected crisp target/selector error, got {resp}"
-        );
-    }
-
-    // Named patch -> patch(list) includes `name`, patch(inspect) accepts 8-char `short_id`.
-    let applied = mcp.tool_raw(
-        "patch",
-        json!({
-            "action": "create",
-            "name": "r71_nop",
-            "edits": [{
-                "addr": f_pc,
-                "original_hex": orig_hex,
-                "replacement_hex": "90"
-            }]
-        }),
-    );
-    let parse_tool_json = |resp: &Value| -> Value {
-        let env_text = resp["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("content text missing in {resp}"));
-        let env: Value = serde_json::from_str(env_text)
-            .unwrap_or_else(|e| panic!("envelope json ({e}): {env_text}"));
-        let out_text = env["output"]
-            .as_str()
-            .unwrap_or_else(|| panic!("output missing in {env}"));
-        serde_json::from_str(out_text)
-            .unwrap_or_else(|e| panic!("inner json ({e}): {out_text}"))
-    };
-    let applied_json = parse_tool_json(&applied);
-    let full_id = applied_json["revision_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("revision_id missing in {applied_json} (full={applied})"))
-        .to_owned();
-    let short_id = applied_json["short_id"].as_str().unwrap_or(&full_id[..8]).to_owned();
-    assert!(short_id.len() >= 8);
-
-    let listed = mcp.tool_raw("patch", json!({"action": "list"}));
-    let list_json = parse_tool_json(&listed);
-    let named_entry = list_json["revisions"]
-        .as_array()
-        .expect("revisions array")
-        .iter()
-        .find(|r| r["revision_id"].as_str() == Some(full_id.as_str()))
-        .expect("applied revision in patch(list)");
-    assert_eq!(named_entry["name"].as_str(), Some("r71_nop"), "patch(list) must include name: {list_json}");
-
-    let inspected = mcp.tool_raw("patch", json!({"action": "inspect", "revision_id": short_id}));
-    assert_ne!(inspected["result"]["isError"], json!(true), "patch(inspect) must accept short_id: {inspected}");
-    mcp.finish();
-
-    // --allow-live-runtime is retired on the slim MCP surface.
-    let retired_live = Command::new(CLI)
-        .args(["mcp", "--elf", elf_s, "--allow-live-runtime"])
-        .output()
-        .expect("mcp retired flag");
-    assert!(!retired_live.status.success(), "retired live flag must be rejected");
-    assert!(
-        String::from_utf8_lossy(&retired_live.stderr).contains("unknown option"),
-        "{}",
-        String::from_utf8_lossy(&retired_live.stderr)
-    );
-
-    // At --max-output-bytes 256, slim MCP reports truncation accurately in the outer envelope.
-    let mut mcp_small = McpClient::start_initialized(CLI, &[
-        "--elf",
-        elf_s,
-        "--max-output-bytes",
-        "256",
-    ]);
-    let cfg_resp = mcp_small.tool_raw("inspect", json!({"target": "f", "format": "cfg"}));
-    assert_ne!(cfg_resp["result"]["isError"], json!(true), "inspect cfg failed: {cfg_resp}");
-    let env_text = cfg_resp["result"]["content"][0]["text"].as_str().expect("env text");
-    let env: Value = serde_json::from_str(env_text).expect("env json");
-    let out_len = env["output"].as_str().expect("inner output").len();
-    let orig_bytes = env["original_bytes"].as_u64().expect("original_bytes") as usize;
-    assert_eq!(env["truncated"].as_bool(), Some(out_len < orig_bytes), "{cfg_resp}");
-    assert!(out_len <= 256, "output exceeded 256 bytes: {cfg_resp}");
-    mcp_small.finish();
-
+    let elf_bytes = fs::read(&elf).expect("ELF");
     // Live GDB attach negative controls now live on ir_sdk::live::Session.
     let program = ir_sdk::prelude::Program::<ir_sdk::prelude::Elf64>::from_elf_bytes(elf_bytes)
         .expect("admit elf program");

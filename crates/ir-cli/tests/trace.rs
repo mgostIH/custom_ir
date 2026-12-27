@@ -463,13 +463,8 @@ fn gba_trace_rva_base_does_not_bind_overlay_to_the_rom_window() {
         let hyps = ir_index::overlay::read_hypotheses_optional(&ir_index::overlay::stores::hypotheses_path(&overlay)).expect("hypotheses");
         assert_eq!(hyps[0].entry, "0x8000100");
     }
-    for args in [
-        &["mcp","--real",path(&rom),"--overlay",path(&overlay)][..],
-        &["inspect","--rom",path(&rom),"--thumb","--entry","0x08000100","--format","pseudo","--overlay",path(&overlay)][..],
-    ] {
-        let run = fixture::invoke(args);
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    }
+    let run = fixture::invoke(&["inspect","--rom",path(&rom),"--thumb","--entry","0x08000100","--format","pseudo","--overlay",path(&overlay)]);
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
 }
 
 #[test]
@@ -504,7 +499,6 @@ fn sha_only_trace_import_cannot_mix_overlay_placements() {
     assert_eq!(hyps.len(), 1);
 }
 
-// --- Relocated unique non-MCP CLI/core assertions from retired tests/mcp/trace.rs ---
 
 fn cli_out(args: &[&str]) -> String {
     let out = fixture::invoke(args);

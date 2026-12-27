@@ -210,7 +210,7 @@ pub(super) fn run<'a>(args: impl Iterator<Item = &'a OsString>, out: &mut impl W
     let mut request = Request { entry: None, handlers: None, format: None };
     while let Some(flag) = args.next() {
         // Selector names can themselves look like flags. Consume exactly
-        // one argument and let the shared CLI/MCP validator check its text.
+        // one argument and let the validator check its text.
         let mut selector = || args.next().ok_or_else(|| format!("{flag} requires a selector"));
         let repeated = match flag.as_str() {
             "--index" => index.replace(crate::image_bytes::value(&flag, &mut args)?).is_some(),

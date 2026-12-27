@@ -457,6 +457,48 @@ fn program(
     }
 }
 
+pub(super) fn with_originals<R>(
+    image: &AdmittedImage,
+    raw: Option<&[u8]>,
+    project: Option<&Project>,
+    mxcsr: bool,
+    verify_raw_sha1: bool,
+    apply: impl FnOnce(&mut dyn FnMut(Address) -> Result<Program, Refusal>) -> Result<R, Refusal>,
+) -> Result<R, Refusal> {
+    if image.is_patched() {
+        return Err(Refusal::Invalid(
+            "receipt sessions require an unmodified base image (patched revision rejected)".into(),
+        ));
+    }
+    if verify_raw_sha1
+        && let Some(raw_bytes) = raw
+        && ir_image::hex_digest(arch_common::image_sha1(raw_bytes)) != image.digest()
+    {
+        return Err(Refusal::ImageMismatch);
+    }
+    crate::workspace::Identity::image(image).bind(project)?;
+    if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
+        return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));
+    }
+    if project.is_some_and(|p| p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)) {
+        return Err(Refusal::Invalid(
+            "checked guest applications require the ABI-private frame contract".into(),
+        ));
+    }
+    let elf;
+    let cart = if let ImageBytes::Gba {
+        rom,
+        symbols: Some(symbols),
+    } = image.bytes()
+    {
+        elf = gba_image::parse_elf(symbols)?;
+        Some(ExecutableRom::new(&elf, rom)?)
+    } else {
+        None
+    };
+    apply(&mut |entry| admit_program(program(image, cart.as_ref(), raw, entry, mxcsr, project)?, project))
+}
+
 impl<'a> Session<'a> {
     pub fn load(
         dir: &Path,
@@ -486,40 +528,7 @@ impl<'a> Session<'a> {
         mxcsr: bool,
         verify_raw_sha1: bool,
     ) -> Result<Self, Refusal> {
-        if image.is_patched() {
-            return Err(Refusal::Invalid(
-                "receipt sessions require an unmodified base image (patched revision rejected)".into(),
-            ));
-        }
-        if verify_raw_sha1
-            && let Some(raw_bytes) = raw
-            && ir_image::hex_digest(arch_common::image_sha1(raw_bytes)) != image.digest()
-        {
-            return Err(Refusal::ImageMismatch);
-        }
-        crate::workspace::Identity::image(image).bind(project)?;
-        if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
-            return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));
-        }
-        if project.is_some_and(|p| p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)) {
-            return Err(Refusal::Invalid(
-                "checked guest applications require the ABI-private frame contract".into(),
-            ));
-        }
-        let elf;
-        let cart = if let ImageBytes::Gba {
-            rom,
-            symbols: Some(symbols),
-        } = image.bytes()
-        {
-            elf = gba_image::parse_elf(symbols)?;
-            Some(ExecutableRom::new(&elf, rom)?)
-        } else {
-            None
-        };
-        let plan = receipt::session(dir, |entry| {
-            admit_program(program(image, cart.as_ref(), raw, entry, mxcsr, project)?, project)
-        })?;
+        let plan = with_originals(image, raw, project, mxcsr, verify_raw_sha1, |lift| receipt::session(dir, lift))?;
         Ok(Self {
             image,
             plan: Arc::new(plan),

@@ -392,7 +392,6 @@ fn pe_relocation_rejects_an_absolute_project_before_symbol_resolution() -> Resul
     for (command, extra) in [
         ("inspect", &["--symbol","entry_probe"][..]),
         ("check", &["--symbol","entry_probe","--reach","return"][..]),
-        ("mcp", &[][..]),
     ] {
         let args = [&[command][..], &common, &["--base","0x180000000"], extra].concat();
         let result = invoke(&args);

@@ -440,8 +440,7 @@ pub(super) fn resolve_entry(entry: Option<ir_index::overlay::PcSelector>, mode: 
     Ok((Some(at), at.selector().context.map(ContextId).or(mode)))
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct GuardedReturn { pub result:u16, pub divisor:u16, pub min:u64 }
+use ir_workbench::claim::publication::GuardedReturn;
 
 fn parse_guarded_return(text: &str) -> Result<GuardedReturn, String> {
     let bad = || format!("--guarded-return expects rOUT:rIN:MIN, got {text:?}");
