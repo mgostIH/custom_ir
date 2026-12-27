@@ -286,29 +286,39 @@ fn boot_subranges<'a>(project: Option<&Project>, rom: Option<&'a image::Image>) 
     ir_sdk::index::n64_boot_subranges(project, rom).map_err(|e| e.to_string())
 }
 
-/// Only an automatic (name-or-PC) selector may denote a project entry.
-/// A context qualifier always denotes an instruction, even on failure.
+/// A qualified name must agree with the project at the selected PC. A bare
+/// explicit symbol is never parsed as a PC, even if its spelling is aligned.
+fn qualified_project_site(text: &str, project: Option<&Project>) -> Result<Option<ir_index::GuestSite>, String> {
+    let Some((name, _)) = text.rsplit_once('@') else { return Ok(None) };
+    let Some(pc) = ir_index::overlay::PcSelector::function(text)? else { return Ok(None) };
+    let site = ir_index::GuestSite::resolve(&O32, pc)?;
+    if project.and_then(|p| p.entries.get(&site.code().address())).map(String::as_str) != Some(name) {
+        return Err(format!("no matching project entry at {text:?}"));
+    }
+    Ok(Some(site))
+}
+
+/// Only an automatic selector gives aligned PCs priority over bare project names.
 pub(super) fn automatic<'a>(text: &'a str, project: Option<&Project>) -> Result<crate::check::ElfRoot<'a>, String> {
     use crate::check::ElfRoot;
     use ir_index::overlay::PcSelector;
+    if let Some(site) = qualified_project_site(text, project)? {
+        return Ok(ElfRoot::Entry(site));
+    }
     let candidate = PcSelector::function(text)?.or_else(|| PcSelector::parse(text));
     let Some(pc) = candidate else { return Ok(ElfRoot::Symbol(text)) };
-    let qualifier = text.rsplit_once('@').map(|(name, _)| name);
-    if qualifier.is_none() && pc.context.is_none() && !pc.pc.is_multiple_of(4)
+    if pc.context.is_none() && !pc.pc.is_multiple_of(4)
         && project.is_some_and(|p| p.entries.values().any(|name| name == text)) {
         ir_index::GuestDataAddr::resolve(&O32, pc.pc)?;
         return Ok(ElfRoot::Symbol(text));
     }
-    let site = ir_index::GuestSite::resolve(&O32, pc)?;
-    if let Some(name) = qualifier
-        && project.and_then(|p| p.entries.get(&site.code().address())).map(String::as_str) != Some(name)
-    {
-        return Err(format!("no matching project entry at {text:?}"));
-    }
-    Ok(ElfRoot::Entry(site))
+    Ok(ElfRoot::Entry(ir_index::GuestSite::resolve(&O32, pc)?))
 }
 
 pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_index::GuestCodePc, String> {
+    if let Some(site) = qualified_project_site(name, project)? {
+        return Ok(site.code());
+    }
     let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
         .filter_map(|(&address, text)| (text == name).then_some(address));
     let root = matching.next().ok_or_else(|| format!("no N64 project entry named {name:?}; select a mapped boot PC or a name from the matching project"))?;
@@ -1434,6 +1444,47 @@ mod tests {
             assert_eq!(s.evidence.boot_memory.is_some(), dependent, "{s:?}");
             assert_eq!(s.completeness == ir_index::Completeness::Corroborated, dependent, "{s:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn check_symbol_beats_an_aligned_pc_but_auto_selects_the_pc() -> Result<(), Box<dyn Error>> {
+        use crate::{check::{BoundOptions, BoundRoot}, image_bytes::Image};
+        use ir_core::observation::CommitPoint;
+
+        let scratch = Scratch::new()?;
+        let rom_path = scratch.0.join("named.z64");
+        let root = fixture::ENTRY.pc;
+        let mut rom = vec![0; image::BOOT_START];
+        rom[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        rom[8..12].copy_from_slice(&(root as u32).to_be_bytes());
+        // jr ra; li v0,7 and jr ra; li v0,9.
+        rom.extend([0x03e0_0008, 0x2402_0007, 0x03e0_0008, 0x2402_0009].into_iter().flat_map(u32::to_be_bytes));
+        fs::write(&rom_path, &rom)?;
+        fs::write(scratch.0.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sha1": dossier::sha1_hex(arch_common::image_sha1(&rom)), "isa": "mips", "abi": "o32",
+        }))?)?;
+        let name = "0x80001000";
+        fs::create_dir(scratch.0.join("facts"))?;
+        fs::write(scratch.0.join("facts/entries.jsonl"), serde_json::to_vec(&serde_json::json!({
+            "address": [MIPS.0, root + 8], "name": name,
+        }))?)?;
+        let mut out = Vec::new();
+        crate::check::run_to(&[
+            "--n64", rom_path.to_str().ok_or("ROM path")?, "--project", scratch.0.to_str().ok_or("project path")?,
+            "--symbol", name, "--assert", "return:reg2==9", "--format", "json",
+        ], &mut out)?;
+        let report: Value = serde_json::from_slice(&out)?;
+        assert_eq!(report["subject"]["entry"], name);
+        assert_eq!(report["subject"]["entry_address"], serde_json::json!([MIPS.0, root + 8]));
+        assert_eq!(report["verdict"], "holds", "{report}");
+
+        let image = Image::admit(&rom_path, ir_image::ImageSource::N64(rom), None)?;
+        let auto = crate::guest::with_image(&image, None, Some(&scratch.0), |bound| {
+            bound.with_subject(BoundRoot::Auto(name), BoundOptions::default(), CommitPoint::Terminator,
+                |subject, _, _| Ok(subject.entry))
+        })?;
+        assert_eq!(auto, Some(fixture::ENTRY));
         Ok(())
     }
 

@@ -157,6 +157,14 @@ pub fn predicate(c: &mut Contract, spec: &Function, bound: GuardedReturn) -> Res
     Ok(())
 }
 
+// v5 cannot carry the invocation-specific site axiom plan.
+fn check_publishable(contract: &Contract) -> Result<(), Refusal> {
+    if contract.site_axioms.is_some() {
+        return Err(Refusal::UnsupportedOperation);
+    }
+    Ok(())
+}
+
 pub fn package(
     prepared: Option<Prepared>,
     binary: &Function,
@@ -164,6 +172,7 @@ pub fn package(
     contract: &Contract,
     certificate: &Certificate,
 ) -> Result<Vec<Request>, Refusal> {
+    check_publishable(contract)?;
     let (program, mut requests) = match prepared {
         Some(p) => (p.program, p.dependencies),
         None => (
@@ -251,23 +260,19 @@ impl Prepared {
         method: receipt::ExactMethod,
         policy: Callees,
     ) -> Result<CheckedReceipt, Refusal> {
-        if contract.site_axioms.is_some() {
-            return Err(Refusal::UnsupportedOperation);
-        }
+        check_publishable(&contract)?;
         self.bind(
             &mut contract,
             ir_sat::spec::ExactLimits::default().max_bytes,
         )?;
         let entry = self.program.entry();
-        let domain = ir_sat::spec::EntryScope::of(&contract);
         let mut requests = self.dependencies;
         requests.push(Request::verification(self.program, spec, contract, method)?);
         let (plan, _) = match operation {
             Operation::Publish => publish_checked(dir, &requests, policy)?,
             Operation::Admit => admit(dir, &requests, policy)?,
         };
-        let proof = plan.receipt(entry).ok_or(Refusal::UnavailableProof)?;
-        let scope = ProofScope::admitted(domain, proof);
+        let scope = ProofScope::admitted(&plan, entry)?;
         Ok(CheckedReceipt { plan, entry, scope })
     }
 }

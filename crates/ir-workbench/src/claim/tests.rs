@@ -1,5 +1,20 @@
 use super::*;
 use cartridge::inlined_size;
+
+#[test]
+fn packaging_refuses_even_an_empty_site_axiom_plan() -> Result<(), String> {
+    use ir_sat::{receipt::Refusal, spec::{Certificate, Contract}};
+    let body = ir_core::text::parse("fn @nop() -> () { entry: ret }")?;
+    let package = |contract: &Contract| {
+        publication::package(None, &body, &body, contract, &Certificate::SmtUnsat)
+    };
+    let mut contract = Contract::default();
+    assert!(package(&contract).is_ok());
+    contract.site_axioms = Some(Default::default());
+    assert!(matches!(package(&contract), Err(Refusal::UnsupportedOperation)));
+    Ok(())
+}
+
 #[test]
 fn repeated_return_selectors_charge_their_own_dead_exit_proofs() -> Result<(), String> {
     let image = ReadOnlyImage::new(&[])?;

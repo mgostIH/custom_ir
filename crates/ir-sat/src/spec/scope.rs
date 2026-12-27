@@ -1,7 +1,10 @@
 //! Descriptive proof metadata, never a proof token. Termination, environment
 //! premises and the fixed AAPCS entry domain are independent axes.
 use super::{BinaryExit, Certificate, Contract, WordInit};
-use crate::receipt::{Admission, ExactMethod, MachineKind, PremiseId, Termination};
+use crate::receipt::{
+    ExactMethod, MachineKind, Plan, PremiseId, Refusal, Termination, wire::RegisterInit,
+};
+use ir_core::{ast::RegId, provenance::Address};
 use std::collections::BTreeSet;
 
 impl From<&Certificate> for ExactMethod {
@@ -23,16 +26,25 @@ pub enum EntryScope {
 
 impl EntryScope {
     pub fn of(contract: &Contract) -> Self {
+        let BinaryExit::Indirect(_) = contract.binary_exit else {
+            return Self::Contract;
+        };
+        let machine = contract
+            .machine
+            .as_ref()
+            .map_or(MachineKind::GbaAapcs, |p| p.machine());
+        Self::indirect(machine, |r| {
+            contract
+                .registers
+                .get(&r)
+                .and_then(WordInit::fixed_bits)
+                .is_some()
+        })
+    }
+
+    fn indirect(machine: MachineKind, fixed: impl FnMut(RegId) -> bool) -> Self {
         use arch_common::registers::gba::{LR, SP};
-        if matches!(contract.binary_exit, BinaryExit::Indirect(_))
-            && contract
-                .machine
-                .as_ref()
-                .is_none_or(|p| p.machine() == MachineKind::GbaAapcs)
-            && [SP, LR]
-                .into_iter()
-                .all(|r| matches!(contract.registers.get(&r), Some(WordInit::Fixed(_))))
-        {
+        if machine == MachineKind::GbaAapcs && [SP, LR].into_iter().all(fixed) {
             Self::FixedStackAndLink
         } else {
             Self::Contract
@@ -73,14 +85,28 @@ impl ProofScope {
         }
     }
 
-    /// Use the kernel's transitive premise set and checked termination claim.
-    pub fn admitted(entry: EntryScope, proof: &Admission) -> Self {
-        Self {
+    /// Read all axes from the same checked root. The admitted claim's wire
+    /// domain must encode singletons as `Fixed`, regardless of caller spelling.
+    pub fn admitted(plan: &Plan, at: Address) -> Result<Self, Refusal> {
+        let proof = plan.receipt(at).ok_or(Refusal::UnavailableProof)?;
+        let (_, domain) = plan.contract(at).ok_or(Refusal::BodyMismatch)?;
+        let entry = if domain.target.is_some() {
+            let program = plan.program(at).ok_or(Refusal::BodyMismatch)?;
+            EntryScope::indirect(program.machine(), |r| {
+                domain
+                    .registers
+                    .iter()
+                    .any(|d| d.reg == r && matches!(d.init, RegisterInit::Fixed { .. }))
+            })
+        } else {
+            EntryScope::Contract
+        };
+        Ok(Self {
             method: proof.method(),
             termination: proof.statement().claim().exits.termination,
             premises: proof.premises().clone(),
             entry,
-        }
+        })
     }
 
     pub fn is_total(&self) -> bool {

@@ -118,7 +118,7 @@ impl BoundImage<'_, '_> {
 
     fn source<'a>(&'a self, root: BoundRoot<'a>, settings: BoundOptions) -> Result<Source<'a>, String> {
         let root = match (self.image.bytes(), root) {
-            (ImageBytes::N64(_), BoundRoot::Auto(text) | BoundRoot::Explicit(ElfRoot::Symbol(text))) => {
+            (ImageBytes::N64(_), BoundRoot::Auto(text)) => {
                 BoundRoot::Explicit(crate::n64::automatic(text, self.project_data)?)
             }
             _ => root,

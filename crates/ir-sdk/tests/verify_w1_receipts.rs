@@ -1,4 +1,6 @@
 //! v5 publication is scoped to the expected live code, policy and entry contract.
+#[path = "../../ir-image/tests/support/cartridge.rs"]
+mod cartridge;
 #[path = "verify_support/leaf.rs"]
 mod leaf;
 use ir_core::{
@@ -168,6 +170,59 @@ fn inductive_receipt_without_measure_does_not_prove_termination() {
 }
 
 #[test]
+fn singleton_sp_and_lr_ranges_remain_conditional_on_publish_and_admit() {
+    use arch_common::registers::gba::{LR, SP, THUMB};
+    use ir_sdk::Gba;
+
+    let dir = PrivateTempDir::new("singleton-frame");
+    let start = 0x0800_0100;
+    let (elf, rom) = cartridge::cartridge(
+        &[0x70, 0x47, 0, 0], // Thumb bx lr
+        &[
+            ("$t", start, 0, 0),
+            ("$d", start + 2, 0, 0),
+            ("leaf", start | 1, 2, 0x12),
+        ],
+    );
+    let gba = Program::<Gba>::from_gba_bytes(
+        rom,
+        Some(elf),
+        ir_image::AdmissionPolicy::RequireMatchedCartridge,
+    )
+    .expect("matched Thumb leaf");
+    let leaf = gba.thumb_function(start.into()).expect("Thumb entry");
+    let singleton = |value| {
+        let lo = Bits::from_u64(Width::B32, value);
+        WordInit::Range { hi: lo.clone(), lo }
+    };
+    let contract = Contract {
+        registers: [(SP, singleton(0x0300_7f00)), (LR, singleton(0x0800_0201))].into(),
+        preserved: vec![SP, LR],
+        binary_bus: spec::Bus::Gba,
+        binary_exit: spec::BinaryExit::Indirect(Address {
+            context: THUMB,
+            pc: 0x0800_0200,
+        }),
+        ..Default::default()
+    };
+    let spec = parse("fn @nop() -> () { entry: ret }").expect("specification");
+    let verify = || leaf.verification(spec.clone(), contract.clone());
+    let published = verify()
+        .publish(dir.path())
+        .expect("publish singleton ranges");
+    let readmitted = verify()
+        .admit(dir.path())
+        .expect("re-admit singleton ranges");
+    assert_eq!(published.admission().root(), readmitted.admission().root());
+    for checked in [published, readmitted] {
+        let scope = checked.scope();
+        assert_eq!(scope.entry, EntryScope::FixedStackAndLink);
+        assert!(scope.is_total() && scope.premises.is_empty());
+        assert!(scope.is_conditional() && !scope.is_closed_total());
+    }
+}
+
+#[test]
 fn successful_frame_analysis_keeps_fixed_sp_and_same_mode_link_restrictions() {
     use arch_common::registers::gba::{LR, SP, THUMB};
     let entry = Address {
@@ -212,6 +267,16 @@ fn successful_frame_analysis_keeps_fixed_sp_and_same_mode_link_restrictions() {
     let scope = ProofScope::proved(&domain, &certificate, Termination::Total);
     assert_eq!(scope.entry, EntryScope::FixedStackAndLink);
     assert!(scope.is_conditional() && !scope.is_closed_total());
+    let (lo, hi) = domain.registers[&SP].bounds();
+    domain.registers.insert(SP, WordInit::Range { lo, hi });
+    assert_eq!(
+        ProofScope::proved(&domain, &certificate, Termination::Total),
+        scope
+    );
+    assert_eq!(
+        spec::parametric::check_frame(&program, &domain, limits).expect("singleton SP"),
+        frame
+    );
     domain.registers.insert(LR, fixed(ret.pc));
     assert!(spec::parametric::check_frame(&program, &domain, limits).is_err());
     domain.registers.insert(LR, fixed(ret.pc | 1));
