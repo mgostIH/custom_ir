@@ -131,6 +131,49 @@ fn annotate_binds_base_and_handles_n64_and_mips_contexts() {
     let bad_base = eval_elf::invoke(&["mcp", "--elf", elf_s, "--base", "0x200000", "--overlay", ov_s, "--writable-overlay"]);
     assert!(!bad_base.status.success() && String::from_utf8_lossy(&bad_base.stderr).contains("overlay image_base mismatch"));
 
+    // Index-only overlay reopened at another load base must be rejected.
+    let idx_orig = dir.join("original.index");
+    let idx_rebased = dir.join("rebased.index");
+    fs::create_dir_all(dir.join("idx_ov")).expect("idx_ov dir");
+    let idx_ov = dir.join("idx_ov/overlay.json");
+    for (path, base) in [(&idx_orig, "0x100000"), (&idx_rebased, "0x200000")] {
+        let snapshot = Index {
+            header: Header {
+                semantic_contract: ir_index::SemanticContract::new(
+                    &"a".repeat(40),
+                    "x86",
+                    "win64",
+                    ir_index::ImagePlacement::Pe32Plus {
+                        load_base: u64::from_str_radix(base.trim_start_matches("0x"), 16)
+                            .expect("fixture base"),
+                        loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+                    },
+                ),
+                contracts: vec![format!("Windows x86-64 PE32+ at base {base}: fixture")],
+            },
+            ..Default::default()
+        };
+        snapshot
+            .write(fs::File::create(path).expect("index"))
+            .expect("write index");
+    }
+    let idx_ov_s = path_text(&idx_ov);
+    let mut idx_client = Client::start(&["--index", path_text(&idx_orig), "--overlay", idx_ov_s, "--writable-overlay"]);
+    idx_client.tool(
+        "annotate",
+        json!({"action": "rename", "kind": "global", "target": "0x101000", "name": "data"}),
+        false,
+    );
+    idx_client.finish();
+    for (idx_path, success) in [(&idx_orig, true), (&idx_rebased, false)] {
+        let reopen = eval_elf::invoke(&["mcp", "--index", path_text(idx_path), "--overlay", idx_ov_s, "--writable-overlay"]);
+        let stderr = String::from_utf8_lossy(&reopen.stderr);
+        assert_eq!(reopen.status.success(), success, "{stderr}");
+        if !success {
+            assert!(stderr.contains("overlay image_base mismatch"), "{stderr}");
+        }
+    }
+
     // N64 sign-extended keys.
     let rom = dir.join("boot.z64");
     fs::create_dir_all(dir.join("n64")).expect("n64 dir");

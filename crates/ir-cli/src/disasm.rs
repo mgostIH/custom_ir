@@ -1,4 +1,4 @@
-//! Read-only instruction-with-bytes disassembly (`custom-ir disasm` and MCP `disasm_around_pc`).
+//! Read-only instruction-with-bytes disassembly (`custom-ir disasm` and MCP `disasm`).
 //!
 //! Core disassembly orchestration lives in [`ir_sdk::inspect`].
 use std::io::Write;
@@ -56,7 +56,12 @@ pub(crate) fn disasm_around(image: &AdmittedImage, req: &DisasmRequest) -> Resul
 }
 
 pub(crate) fn write_report(out: &mut impl Write, report: &DisasmReport, json: bool) -> Result<(), String> {
-    ir_sdk::inspect::write_disasm_report(out, report, json).map_err(|e| e.to_string())
+    let format = if json {
+        ir_sdk::ReportFormat::Json
+    } else {
+        ir_sdk::ReportFormat::Text
+    };
+    ir_sdk::inspect::write_disasm_report(out, report, format).map_err(|e| e.to_string())
 }
 
 pub(crate) fn run(args: Vec<String>, out: &mut impl Write) -> Result<(), String> {

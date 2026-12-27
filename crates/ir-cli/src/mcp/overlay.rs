@@ -16,7 +16,6 @@ use crate::image_bytes::Image;
 #[derive(Default)]
 pub(super) struct State {
     pub value: Option<Overlay>,
-    pub hypotheses: Vec<ir_index::overlay::HypothesisRecord>,
     pub(super) output: Option<PathBuf>,
     /// Immutable startup-bound identity/placement (never derived from mutable overlay metadata).
     pub(super) startup_sha1: Option<String>,
@@ -86,11 +85,10 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
             let text = serde_json::to_string_pretty(&preview).map_err(|e| invalid(e.to_string()))?;
             return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
         }
-        let (res, ov, hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(rev), policy, &ops)
+        let (res, ov, _hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(rev), policy, &ops)
             .map_err(invalid)?;
         let next_ov = ov.ok_or_else(|| invalid("batch committed but no overlay returned; check status before retrying"))?;
         context.overlay.value = Some(next_ov);
-        context.overlay.hypotheses = hyps;
         let text = serde_json::to_string_pretty(&res).map_err(|e| invalid(e.to_string()))?;
         return Ok(writeln!(context.out, "{text}").map_err(|e| e.to_string()));
     }
@@ -122,7 +120,7 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         };
         proposal.validate().map_err(invalid)?;
         let op = EditOp::UpsertAssumption { proposal };
-        let (res, ov, hyps) = tx::commit_returning_state_with_placement(
+        let (res, ov, _hyps) = tx::commit_returning_state_with_placement(
             &path,
             &expected_sha1,
             placement,
@@ -133,7 +131,6 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         .map_err(invalid)?;
         let next_ov = ov.ok_or_else(|| invalid("assumption committed but no overlay returned; check assumption_list before retrying"))?;
         context.overlay.value = Some(next_ov);
-        context.overlay.hypotheses = hyps;
         let report = serde_json::json!({
             "id": id,
             "revision": res.revision.get(),
@@ -168,7 +165,7 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
         if expected_base.is_none() && current.image_base.is_some() {
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
-        let (next, ov, hyps) = tx::undo_returning_state_with_placement(&path, Some(retained_rev), Some(&expected_sha1), placement)
+        let (next, ov, _hyps) = tx::undo_returning_state_with_placement(&path, Some(retained_rev), Some(&expected_sha1), placement)
             .map_err(invalid)?;
         let next_ov = ov.ok_or_else(|| invalid("undo completed but no overlay returned; check status before retrying"))?;
         // Defense-in-depth; undo_returning_state_with_placement already enforced this before publication under lock.
@@ -176,7 +173,6 @@ fn write(edit: Edit, arguments: Value, context: &mut ToolContext<'_, '_, '_>) ->
             return Err(invalid("overlay image_base is set for an unmapped index placement"));
         }
         context.overlay.value = Some(next_ov);
-        context.overlay.hypotheses = hyps;
         return Ok(writeln!(context.out, "undone to revision {}", next.get()).map_err(|e| e.to_string()));
     }
     let image = context.bound.map(|bound| bound.image);
@@ -283,10 +279,9 @@ impl State {
             }
             Edit::Batch | Edit::Status | Edit::Undo | Edit::AssumptionAdd | Edit::AssumptionList => unreachable!("handled in write()"),
         };
-        let (_, ov, hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(expected_rev), ConflictPolicy::Replace, &[op])
+        let (_, ov, _hyps) = tx::commit_returning_state_with_placement(&path, &expected_sha1, placement, Some(expected_rev), ConflictPolicy::Replace, &[op])
             .map_err(invalid)?;
         self.value = Some(ov.ok_or_else(|| invalid("edit committed but no overlay returned; check status before retrying"))?);
-        self.hypotheses = hyps;
         Ok(())
     }
 }

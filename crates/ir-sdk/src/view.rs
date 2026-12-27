@@ -6,9 +6,15 @@
 //! dynamic/writable code views cannot forge static machine proof authority.
 
 use arch_common::target::ExecutionPc;
+use ir_analysis::discover::Limits;
 use ir_core::provenance::Address;
 
-use crate::{program::{Code, CodeState}, target::Target};
+use crate::{
+    error::Result,
+    inspect::{DisasmBuilder, LiftedFunction, lift_function},
+    program::{Code, CodeState},
+    target::Target,
+};
 
 /// Lifting and memory-view policy selected by each SDK operation.
 ///
@@ -86,5 +92,24 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
             .functions()
             .get(&self.entry.address())
             .map(|(name, _)| name.as_str())
+    }
+
+    /// Start a fluent disassembly window centered on this function entry.
+    pub fn disasm(&self) -> DisasmBuilder<'a, T, K> {
+        DisasmBuilder::new(*self)
+    }
+
+    /// Lift this function with default discovery limits under `discipline`.
+    pub fn lift(&self, discipline: LiftDiscipline) -> Result<LiftedFunction> {
+        lift_function(*self, discipline, Limits::default())
+    }
+
+    /// Lift this function with explicit discovery limits under `discipline`.
+    pub fn lift_with_limits(
+        &self,
+        discipline: LiftDiscipline,
+        limits: Limits,
+    ) -> Result<LiftedFunction> {
+        lift_function(*self, discipline, limits)
     }
 }

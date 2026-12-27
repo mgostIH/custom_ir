@@ -611,9 +611,19 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     assert!(!xref_ind.contains("LEAKED!") && !xref_ind.contains("image_preview"), "{xref_ind}");
     let wt_ind = mcp.tool_text("query_index", json!({"option": "--who-touches", "arg": "0x402040"}), false);
     assert!(!wt_ind.contains("LEAKED!"), "{wt_ind}");
-    // Image-only read_image search still works beside an independent archive; referenced:true rejects cleanly.
+    // Image-only read_image search, eval, and explain_why still work beside an independent archive without leaking foreign metadata; mixed/index-dependent queries reject cleanly.
     let img_only = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "format": "json"}), false);
     assert!(img_only.contains("\"total_matches\":1"), "{img_only}");
+    let eval_resp = mcp.request("tools/call", json!({"name": "eval", "arguments": {"entry": "0x401000"}}));
+    assert_eq!(eval_resp["result"]["isError"], false, "{eval_resp}");
+    let eval_env: Value = serde_json::from_str(eval_resp["result"]["content"][0]["text"].as_str().expect("eval env")).expect("json");
+    assert!(eval_env["metadata"].is_null(), "independent archive metadata must not leak into eval: {eval_env}");
+    let why_resp = mcp.request("tools/call", json!({"name": "explain_why", "arguments": {"target": "0x401000", "kind": "smt_proof", "format": "json"}}));
+    assert_eq!(why_resp["result"]["isError"], false, "{why_resp}");
+    let why_env: Value = serde_json::from_str(why_resp["result"]["content"][0]["text"].as_str().expect("why env")).expect("json");
+    assert!(why_env["metadata"].is_null(), "independent archive metadata must not leak into explain_why: {why_env}");
+    let why_ind = mcp.tool_text("explain_why", json!({"target": "0x401000", "kind": "indirect_site", "site": "0x401000"}), true);
+    assert!(why_ind.contains("independent query-only archive"), "{why_ind}");
     let ref_err = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "referenced": true}), true);
     assert!(ref_err.contains("referenced requires a matching index"), "{ref_err}");
     // Embedded NUL in text pattern is rejected cleanly.

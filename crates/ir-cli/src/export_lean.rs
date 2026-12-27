@@ -1,4 +1,4 @@
-//! Agent-reachable Lean 4 export (`custom-ir export-lean` and MCP `export_lean`).
+//! Lean 4 export front-end (`custom-ir export-lean`).
 //! Thin front-end delegating formatting and assembly to `ir_sdk::lean`.
 use std::{io::Write, path::Path};
 
@@ -75,6 +75,26 @@ pub(crate) struct ExportOptions {
     pub with_semantics: bool,
 }
 
+impl ExportOptions {
+    fn to_sdk(self) -> ir_sdk::lean::LeanExportOptions {
+        ir_sdk::lean::LeanExportOptions {
+            view: self.view,
+            mem2reg: self.mem2reg,
+            mxcsr: if self.assume_default_mxcsr {
+                ir_sdk::MxcsrPolicy::DefaultControlsAtOpSites
+            } else {
+                ir_sdk::MxcsrPolicy::Checked
+            },
+            format: if self.with_semantics {
+                ir_sdk::LeanModuleFormat::WithSemantics
+            } else {
+                ir_sdk::LeanModuleFormat::DefinitionsOnly
+            },
+            ..ir_sdk::lean::LeanExportOptions::default()
+        }
+    }
+}
+
 fn lift_one(
     bound: &BoundImage<'_, '_>,
     side: &ExportLeanSide,
@@ -98,14 +118,14 @@ fn lift_one(
         include_exceptions: true,
         ..BoundOptions::default()
     };
+    let sdk_opts = opts.to_sdk();
     bound.with_subject(root, settings, CommitPoint::Exit, |subject, _, _| {
         ir_sdk::lean::format_prepared_definition(
             subject,
             bound.abi(),
             bound.image.target(),
             ident,
-            opts.view,
-            opts.mem2reg,
+            &sdk_opts,
         )
         .map_err(|e| e.to_string())
     })
@@ -134,15 +154,17 @@ pub(crate) fn render_bound(
         Some((right_bound, right_side)) => Some(lift_one(right_bound, right_side, "rightFunction", opts)?),
         None => None,
     };
-    let patched = left_bound.image.is_patched() || right.is_some_and(|(b, _)| b.image.is_patched());
+    let origin = if left_bound.image.is_patched() || right.is_some_and(|(b, _)| b.image.is_patched()) {
+        ir_sdk::LeanModuleOrigin::Patched
+    } else {
+        ir_sdk::LeanModuleOrigin::Base
+    };
+    let sdk_opts = opts.to_sdk();
     let (source, _) = ir_sdk::lean::assemble_module(
         &left_def,
         right_def.as_deref(),
-        opts.view,
-        opts.mem2reg,
-        opts.assume_default_mxcsr,
-        patched,
-        opts.with_semantics,
+        &sdk_opts,
+        origin,
     );
     Ok(source)
 }

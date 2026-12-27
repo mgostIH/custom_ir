@@ -28,9 +28,11 @@ use serde::{Deserialize, Serialize};
 use super::bytes::{admitted_elf_decode, elf_start};
 use crate::{
     error::{Result, SdkError},
+    options::PseudoStyle,
     program::CodeState,
     target::Target,
-    view::{FuncRef, LiftDiscipline},
+    view::FuncRef,
+    view::LiftDiscipline,
 };
 
 // ---------------------------------------------------------------------------
@@ -111,7 +113,7 @@ pub struct PseudoListing {
     pub text: String,
 }
 
-/// Direction for [`slice_function`].
+/// Direction for [`LiftedFunction::slice`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SliceDirection {
@@ -425,7 +427,8 @@ impl LiftedFunction {
     }
 
     /// Render pseudo-C for this function via `ir-report`.
-    pub fn pseudo_listing(&self, strict: bool) -> Result<PseudoListing> {
+    pub fn pseudo_listing(&self, style: PseudoStyle) -> Result<PseudoListing> {
+        let strict = style == PseudoStyle::Strict;
         let f = self.function()?;
         let ro_refs: Vec<(u64, &[u8])> = self
             .readonly

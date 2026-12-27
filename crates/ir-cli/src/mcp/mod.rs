@@ -446,7 +446,7 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
         out.extend(message.as_bytes());
     }
     let metadata = active.as_ref().filter(|_| index_metadata).map(|active|
-        active.metadata(include_contracts || spec.metadata == Metadata::Full));
+        active.metadata(include_contracts));
     let output = out.text();
     let text = serde_json::to_string(&ToolOutput {
         metadata, patch: patch_meta, output, truncated: !is_error && output.len() < out.original_bytes, original_bytes: out.original_bytes,

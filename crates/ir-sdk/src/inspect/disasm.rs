@@ -14,6 +14,7 @@ use serde::Serialize;
 use super::bytes::{elf_symbol, pe_symbol};
 use crate::{
     error::{Result, SdkError},
+    options::ReportFormat,
     program::CodeState,
     target::Target,
     view::FuncRef,
@@ -744,33 +745,69 @@ pub fn disassemble(image: &AdmittedImage, req: &DisasmRequest) -> Result<DisasmL
     })
 }
 
-/// Disassemble instructions around a typed [`FuncRef`] (preserving target and context).
-pub fn disassemble_func<T: Target, K: CodeState>(
-    func: FuncRef<'_, T, K>,
-    before: usize,
-    after: usize,
-    max_bytes: usize,
-    include_l0: bool,
-) -> Result<DisasmListing> {
-    let addr = func.address();
-    disassemble(
-        func.code().image(),
-        &DisasmRequest {
-            selector: PcSelector {
-                pc: addr.pc,
-                context: Some(addr.context.0),
+/// Fluent disassembly builder returned by [`FuncRef::disasm`].
+///
+/// Wraps [`DisasmRequest`] without duplicating configuration fields.
+pub struct DisasmBuilder<'a, T: Target, K: CodeState> {
+    func: FuncRef<'a, T, K>,
+    req: DisasmRequest,
+}
+
+impl<'a, T: Target, K: CodeState> DisasmBuilder<'a, T, K> {
+    pub(crate) fn new(func: FuncRef<'a, T, K>) -> Self {
+        let addr = func.address();
+        Self {
+            func,
+            req: DisasmRequest {
+                selector: PcSelector {
+                    pc: addr.pc,
+                    context: Some(addr.context.0),
+                },
+                before: DEFAULT_BEFORE,
+                after: DEFAULT_AFTER,
+                max_bytes: DEFAULT_MAX_BYTES,
+                include_l0: false,
             },
-            before,
-            after,
-            max_bytes,
-            include_l0,
-        },
-    )
+        }
+    }
+
+    /// Set the maximum number of instructions decoded before the target PC.
+    pub fn before(mut self, count: usize) -> Self {
+        self.req.before = count;
+        self
+    }
+
+    /// Set the maximum number of instructions decoded after the target PC.
+    pub fn after(mut self, count: usize) -> Self {
+        self.req.after = count;
+        self
+    }
+
+    /// Set the total machine-byte budget for the disassembly window.
+    pub fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.req.max_bytes = max_bytes;
+        self
+    }
+
+    /// Include lifted L0 IR operations (or lift errors) for each instruction.
+    pub fn include_l0(mut self) -> Self {
+        self.req.include_l0 = true;
+        self
+    }
+
+    /// Execute disassembly against the function's owning image and context.
+    pub fn run(self) -> Result<DisasmListing> {
+        disassemble(self.func.code().image(), &self.req)
+    }
 }
 
 /// Format a [`DisasmListing`] as human-readable text or pretty-printed JSON.
-pub fn write_disasm_report(out: &mut impl Write, report: &DisasmListing, json: bool) -> Result<()> {
-    if json {
+pub fn write_disasm_report(
+    out: &mut impl Write,
+    report: &DisasmListing,
+    format: ReportFormat,
+) -> Result<()> {
+    if format == ReportFormat::Json {
         let text = serde_json::to_string_pretty(report).map_err(|e| SdkError::analysis(e.to_string()))?;
         return writeln!(out, "{text}").map_err(|e| SdkError::analysis(e.to_string()));
     }

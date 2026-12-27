@@ -316,11 +316,16 @@ def check_mcp_stdio(
         timeout=15,
         check=False,
     )
-    rej_out = rej.stderr + rej.stdout
-    if rej.returncode == 0 or 'unknown option --allow-live-runtime' not in rej_out:
+    rej_lines = rej.stderr.splitlines()
+    if (
+        rej.returncode != 1
+        or rej.stdout != ''
+        or not rej_lines
+        or rej_lines[0] != 'custom-ir mcp: unknown option --allow-live-runtime'
+    ):
         raise ValueError(
             f'custom-ir mcp --allow-live-runtime did not fail with expected diagnostic '
-            f'(rc={rej.returncode}): {rej_out!r}'
+            f'(rc={rej.returncode}, stdout={rej.stdout!r}): {rej.stderr!r}'
         )
 
     rom_rej = subprocess.run(
@@ -333,11 +338,14 @@ def check_mcp_stdio(
         timeout=15,
         check=False,
     )
-    rom_out = rom_rej.stderr + rom_rej.stdout
-    if rom_rej.returncode == 0 or 'use --n64 PATH' not in rom_out:
+    if (
+        rom_rej.returncode != 1
+        or rom_rej.stdout != ''
+        or rom_rej.stderr.strip() != 'custom-ir mcp: use --n64 PATH to select an N64 ROM'
+    ):
         raise ValueError(
             f'custom-ir mcp --rom did not fail with expected diagnostic '
-            f'(rc={rom_rej.returncode}): {rom_out!r}'
+            f'(rc={rom_rej.returncode}, stdout={rom_rej.stdout!r}): {rom_rej.stderr!r}'
         )
 
     summary: dict = {
@@ -392,8 +400,17 @@ def check_mcp_stdio(
         find_doc = json.loads(find_payload.get('output', ''))
         find_fns = find_doc.get('functions') if isinstance(find_doc, dict) else None
         if (
-            not isinstance(find_fns, list)
-            or not any(isinstance(row, dict) and row.get('name') == 'smoke_fn' for row in find_fns)
+            not isinstance(find_doc, dict)
+            or find_doc.get('pattern') != 'smoke_fn'
+            or find_doc.get('rtti_truncated') is not False
+            or not isinstance(find_fns, list)
+            or not any(
+                isinstance(row, dict)
+                and row.get('name') == 'smoke_fn'
+                and row.get('indexed') is True
+                and type(row.get('entry')) is int
+                for row in find_fns
+            )
         ):
             raise ValueError(f'unexpected bound find_symbols MCP output (no smoke_fn match row): {find_doc}')
         summary['full_tools_count'] = len(FULL_MCP_TOOLS)

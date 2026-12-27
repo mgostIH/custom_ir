@@ -19,7 +19,7 @@ impl fmt::Display for TargetBindError {
             Self::DigestMismatch { expected, actual } => write!(f, "image SHA-1 mismatch: expected {expected}, got {actual}"),
             Self::IsaMismatch { expected, actual } => write!(f, "image ISA mismatch: expected {expected}, got {actual}"),
             Self::BaseMismatch { expected, actual } => write!(f, "image base mismatch: expected {expected:#x}, got {actual:#x}"),
-            Self::LiveRuntimeRequired => f.write_str("live runtime requires --elf and --allow-live-runtime at startup"),
+            Self::LiveRuntimeRequired => f.write_str("live runtime requires an explicit execution target"),
         }
     }
 }

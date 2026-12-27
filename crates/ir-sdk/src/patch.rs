@@ -312,14 +312,14 @@ pub fn rebind_overlay(
     overlay: &ir_index::overlay::Overlay,
     base: &AdmittedImage,
     patches: &PatchSet,
-    func_bounds: Option<(u64, u64)>,
+    func_bounds: Option<std::ops::Range<u64>>,
 ) -> Result<ReboundOverlay> {
     let rev = base.with_patch_set(patches.clone())?;
     Ok(rebind_overlay_for_revision(
         overlay,
         base,
         &rev,
-        func_bounds,
+        func_bounds.map(|r| (r.start, r.end)),
         &BTreeSet::new(),
     ))
 }

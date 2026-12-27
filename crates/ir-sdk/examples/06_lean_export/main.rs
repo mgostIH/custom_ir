@@ -1,7 +1,7 @@
 //! Example 06: Lean 4 export with operational semantics and optional kernel check.
 //!
 //! Exports an integer-only x86-64 ELF64 function via [`ir_sdk::lean::export_lean`]
-//! with `with_semantics = true`. When `lean` is installed on `$PATH`, verifies:
+//! with `LeanModuleFormat::WithSemantics`. When `lean` is installed on `$PATH`, verifies:
 //! 1. the exported module type-checks cleanly,
 //! 2. a concrete `CustomIR.runFunction` evaluation reduces to `some ...` (never
 //!    `none = none`), and
@@ -11,7 +11,7 @@
 //! When `lean` is absent, reports an honest [`LeanKernelStatus::SkippedMissingLean`].
 
 #[cfg(feature = "lean")]
-use ir_sdk::prelude::*;
+use ir_sdk::{options::LeanModuleFormat, prelude::*};
 
 #[cfg(feature = "lean")]
 const TEXT_BASE: u64 = 0x401000;
@@ -71,7 +71,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         LeanExportOptions {
             name: "addAndMask".to_owned(),
             view: LeanView::Clean,
-            with_semantics: true,
+            format: LeanModuleFormat::WithSemantics,
             discipline: LiftDiscipline::LeanCanonical,
             ..LeanExportOptions::default()
         },
@@ -138,13 +138,41 @@ example : runRax = some 0x0e := by decide
 #[cfg(feature = "lean")]
 fn main() -> Result<()> {
     let s = run_scenario()?;
+    if !s.with_semantics || s.exported_bytes <= 1000 {
+        return Err(SdkError::analysis(format!(
+            "06_lean_export export invariant failed: {s:?}"
+        )));
+    }
     println!("06_lean_export:");
     println!("  exported bytes:          {}", s.exported_bytes);
     println!("  with_semantics:          {}", s.with_semantics);
     println!("  kernel check:            {:?}", s.kernel_status);
     println!("  concrete some = 0x0d:    {:?}", s.concrete_some_status);
     println!("  negative some = 0x0e:    {:?}", s.negative_control_status);
-    Ok(())
+    match &s.kernel_status {
+        LeanKernelStatus::SkippedMissingLean => {
+            println!("  SKIPPED live Lean 4 kernel check (lean not found on PATH)");
+            Ok(())
+        }
+        LeanKernelStatus::Failed(err) => Err(SdkError::analysis(format!(
+            "Lean 4 kernel rejected exported module: {err}"
+        ))),
+        LeanKernelStatus::Checked => {
+            if s.concrete_some_status != LeanKernelStatus::Checked {
+                return Err(SdkError::analysis(format!(
+                    "concrete `runRax = some 0x0d` failed Lean 4 check: {:?}",
+                    s.concrete_some_status
+                )));
+            }
+            if !matches!(s.negative_control_status, LeanKernelStatus::Failed(_)) {
+                return Err(SdkError::analysis(format!(
+                    "negative control `runRax = some 0x0e` did not fail Lean 4 check: {:?}",
+                    s.negative_control_status
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(feature = "lean"))]

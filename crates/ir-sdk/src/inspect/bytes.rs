@@ -19,8 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Result, SdkError},
-    program::{Code, CodeState},
-    target::Target,
+    options::{ByteLen, ReportFormat},
 };
 
 /// Default byte count for [`read_bytes`] when callers do not pick a length.
@@ -71,7 +70,7 @@ impl WordFormat {
     }
 }
 
-/// Owned byte slice returned by [`read_bytes_at`].
+/// Owned byte slice returned by [`Code::read_bytes_at`](crate::program::Code::read_bytes_at).
 #[derive(Clone, Debug, Serialize)]
 pub struct ByteSlice {
     /// Guest virtual address of the first byte.
@@ -176,10 +175,11 @@ pub fn parse_address(text: &str) -> Option<u64> {
 }
 
 /// Check that a byte read length is within `1..=MAX_BYTE_LENGTH`.
-pub fn check_byte_length(length: usize) -> Result<()> {
-    if !(1..=MAX_BYTE_LENGTH).contains(&length) {
+pub fn check_byte_length(length: ByteLen) -> Result<()> {
+    let raw = length.get();
+    if !(1..=MAX_BYTE_LENGTH).contains(&raw) {
         return Err(SdkError::invalid_argument(format!(
-            "length must be in 1..={MAX_BYTE_LENGTH} bytes; requested {length}"
+            "length must be in 1..={MAX_BYTE_LENGTH} bytes; requested {raw}"
         )));
     }
     Ok(())
@@ -238,9 +238,10 @@ fn build_preview(image: &AdmittedImage, address: u64, span: Span<'_>, length: us
 pub fn read_bytes(
     image: &AdmittedImage,
     address: GuestDataAddr,
-    length: usize,
+    length: ByteLen,
 ) -> Result<ImagePreview> {
     check_byte_length(length)?;
+    let length = length.get();
     let addr = address.get();
     let (addr, span) = image.locate(addr).ok_or_else(|| {
         SdkError::target(format!(
@@ -258,25 +259,15 @@ pub fn read_bytes(
     Ok(build_preview(image, addr, span, length))
 }
 
-/// Typed convenience wrapper reading owned [`ByteSlice`] from a [`Code<T, K>`].
-pub fn read_bytes_at<T: Target, K: CodeState>(
-    code: &Code<T, K>,
-    address: u64,
-    length: usize,
-) -> Result<ByteSlice> {
-    let addr = GuestDataAddr::resolve(code.image().abi(), address).map_err(SdkError::target)?;
-    let preview = read_bytes(code.image(), addr, length)?;
-    Ok(ByteSlice::from(preview))
-}
-
 /// Read mapped initial image bytes and decode aligned target-endian words.
 pub fn read_words(
     image: &AdmittedImage,
     address: GuestDataAddr,
-    length: usize,
+    length: ByteLen,
     format: WordFormat,
 ) -> Result<WordsPreview> {
     check_byte_length(length)?;
+    let length = length.get();
     let addr = address.get();
     let (addr, span) = image.locate(addr).ok_or_else(|| {
         SdkError::target(format!(
@@ -342,21 +333,10 @@ pub fn read_words(
     })
 }
 
-/// Typed convenience wrapper decoding words from a [`Code<T, K>`].
-pub fn read_words_at<T: Target, K: CodeState>(
-    code: &Code<T, K>,
-    address: u64,
-    length: usize,
-    format: WordFormat,
-) -> Result<WordsPreview> {
-    let addr = GuestDataAddr::resolve(code.image().abi(), address).map_err(SdkError::target)?;
-    read_words(code.image(), addr, length, format)
-}
-
 /// Best-effort concrete prefix preview for a validated data address.
-pub fn preview_at(image: &AdmittedImage, address: GuestDataAddr, length: usize) -> Option<ImagePreview> {
+pub fn preview_at(image: &AdmittedImage, address: GuestDataAddr, length: ByteLen) -> Option<ImagePreview> {
     let (addr, span) = image.locate(address.get())?;
-    let max_len = length.min(span.bytes.len()).min(MAX_BYTE_LENGTH);
+    let max_len = length.get().min(span.bytes.len()).min(MAX_BYTE_LENGTH);
     let len = image.concrete_prefix(addr, max_len)?;
     if len == 0 {
         return None;
@@ -365,7 +345,7 @@ pub fn preview_at(image: &AdmittedImage, address: GuestDataAddr, length: usize) 
 }
 
 /// Exact-address preview for archive queries without re-resolving coordinates.
-pub fn exact_preview(image: &AdmittedImage, at: u64, length: usize) -> Option<ImagePreview> {
+pub fn exact_preview(image: &AdmittedImage, at: u64, length: ByteLen) -> Option<ImagePreview> {
     let address = GuestDataAddr::resolve(image.abi(), at)
         .ok()
         .filter(|addr| addr.get() == at)?;
@@ -373,12 +353,13 @@ pub fn exact_preview(image: &AdmittedImage, at: u64, length: usize) -> Option<Im
 }
 
 /// Write an [`ImagePreview`] as text or single-line JSON.
-pub fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -> io::Result<()> {
-    if json {
-        serde_json::to_writer(&mut *out, preview)?;
-        writeln!(out)
-    } else {
-        writeln!(out, "{preview}")
+pub fn write_preview(out: &mut impl Write, preview: &ImagePreview, format: ReportFormat) -> io::Result<()> {
+    match format {
+        ReportFormat::Json => {
+            serde_json::to_writer(&mut *out, preview)?;
+            writeln!(out)
+        }
+        ReportFormat::Text => writeln!(out, "{preview}"),
     }
 }
 
@@ -386,9 +367,9 @@ pub fn write_preview(out: &mut impl Write, preview: &ImagePreview, json: bool) -
 pub fn write_words_preview(
     out: &mut impl Write,
     preview: &WordsPreview,
-    json: bool,
+    format: ReportFormat,
 ) -> io::Result<()> {
-    if json {
+    if format == ReportFormat::Json {
         write_address_json(&mut *out, preview)?;
         return writeln!(out);
     }

@@ -12,11 +12,14 @@ use ir_image::{
     AdmittedImage, AdmissionPolicy, ImageBytes, ImageRevision, ImageSource, PatchSet, Placement,
     PlacementRequest, RevisionId, admit,
 };
+use ir_index::GuestDataAddr;
 
 const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 use crate::{
     error::{Result, SdkError},
+    inspect::{self, ByteSlice, TextSearch, WordFormat, WordsPreview},
+    options::ByteLen,
     target::{Elf64, Gba, N64, Pe64, Target, X86Target},
     view::FuncRef,
 };
@@ -128,6 +131,24 @@ impl<T: Target, K: CodeState> Code<T, K> {
     /// Resolve a unique function symbol name from the image's catalog.
     pub fn function_by_name(&self, name: &str) -> Result<FuncRef<'_, T, K>> {
         resolve_symbol(self.image(), T::MACHINE, name).map(|pc| FuncRef::new(self, pc))
+    }
+
+    /// Read mapped initial image bytes at `addr` without crossing a section boundary.
+    pub fn read_bytes_at(&self, addr: u64, len: ByteLen) -> Result<ByteSlice> {
+        let resolved = GuestDataAddr::resolve(self.image().abi(), addr).map_err(SdkError::target)?;
+        let preview = inspect::read_bytes(self.image(), resolved, len)?;
+        Ok(ByteSlice::from(preview))
+    }
+
+    /// Read mapped initial image bytes at `addr` and decode target-endian words.
+    pub fn read_words_at(&self, addr: u64, len: ByteLen, format: WordFormat) -> Result<WordsPreview> {
+        let resolved = GuestDataAddr::resolve(self.image().abi(), addr).map_err(SdkError::target)?;
+        inspect::read_words(self.image(), resolved, len, format)
+    }
+
+    /// Start a fluent text literal search over this program or revision.
+    pub fn search_text(&self, pattern: impl Into<String>) -> TextSearch<'_, T, K> {
+        TextSearch::new(self, pattern)
     }
 }
 
