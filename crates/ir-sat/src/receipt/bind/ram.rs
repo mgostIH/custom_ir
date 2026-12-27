@@ -2,7 +2,7 @@
 //! writes unobserved by the producing specification. An entry guard must
 //! follow from the current host path; it never becomes a new assumption.
 use super::*;
-use crate::{compare::{Contract, Observe, Projection, ProjectionHost, Side}, equiv::PrivateStack};
+use crate::{compare::{Contract, Observe, Projection, ProjectionHost, RamError, RamFailure, Side}, equiv::PrivateStack};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
@@ -731,7 +731,7 @@ impl RamPlan {
     pub(crate) fn project_comparison(
         &self, call: &RamActivation, callers: &[(Address, BlockId)], host: ProjectionHost,
         s: &mut sat_smt::Solver, regs: &mut transition::Bank,
-    ) -> Result<Projection, String> {
+    ) -> Result<Projection, RamError> {
         let site = &self.sites[&(call.owner, call.block)];
         let producer = match &site.producer {
             Ok(p) => p,
@@ -777,7 +777,7 @@ impl RamPlan {
             if !host.discharges(s, guard)? { return Ok(Projection::Original("entry_guard")); }
         }
         let updates = proj.evaluate_registers(s)?;
-        if s.over_limit() { return Err("solver term budget exhausted".into()); }
+        if s.over_limit() { return Err(RamFailure::SolverBudget.error("solver term budget exhausted")); }
         for &(r, value) in &updates {
             if regs.get(&r).is_none_or(|&existing| s.sort(existing) != s.sort(value)) {
                 return Ok(Projection::Original("width_mismatch"));
@@ -883,8 +883,8 @@ impl RamActivation {
     }
     fn entry_token_matches(
         &self, s: &mut sat_smt::Solver, boundary: ReturnBoundary, resume: Address,
-        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, String>,
-    ) -> Result<Term, String> {
+        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, RamError>,
+    ) -> Result<Term, RamError> {
         let raw = match boundary.storage() {
             ReturnStorage::Stack { sp, width, endian, .. } => {
                 if !matches!(boundary.rule(), TokenRule::Exact { .. }) { return Ok(s.ff()); }
@@ -901,8 +901,8 @@ impl RamActivation {
     /// even if that instruction faults or never returns.
     pub fn entry_condition(
         &self, plan: &RamPlan, s: &mut sat_smt::Solver, canonical: bool,
-        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, String>,
-    ) -> Result<Term, String> {
+        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, RamError>,
+    ) -> Result<Term, RamError> {
         use transition::memory::fits;
         let Some(m) = plan.bodies.programs[&self.target].machine_body() else { return Ok(s.tt()) };
         let sp = low(s, self.saved[&m.sp], 64);
@@ -1123,6 +1123,29 @@ mod tests {
         spec.iter()
             .map(|&(r, w)| (r, s.declare_bv(&format!("r{}", r.0), w)))
             .collect()
+    }
+
+    #[test]
+    fn eliminated_callee_replay_exhaustion_is_a_budget_refusal() -> Result<(), Refusal> {
+        use crate::spec::{ExactError, ExactLimits, Verdict, exact_checked};
+        use ir_core::text::parse;
+        let leaf = supplied_prog(4, "fn @leaf() -> () { entry: jump a\n a: jump b\n b: jump c
+            c: jump d\n d: write_reg[0,bv8] 1:bv8\n ret }")?;
+        let mut contract = base_scalar_contract();
+        let plan = publish_and_admit(&[Request::verification(
+            leaf, parse("fn @one(%x:bv8) -> bv8 { entry: ret 1:bv8 }")?,
+            contract.clone(), ExactMethod::ExactSmtUnsat,
+        )?])?;
+        let root = supplied_prog(0, "fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: ret }")?;
+        contract.calls = Some(std::sync::Arc::new(plan.calls(&root, &contract)?));
+        let spec = parse("fn @zero(%x:bv8) -> bv8 { entry: ret 0:bv8 }")?;
+        let run = |max_blocks| exact_checked(root.original().function(), &spec, &contract,
+            ExactLimits { max_blocks, ..Default::default() }, &mut Vec::new(), None);
+        let err = run(4).expect_err("projection fits but replay executes all seven original blocks");
+        assert!(matches!(&err, ExactError::Budget(why) if why.contains("original-body replay")), "{err:?}");
+        assert_eq!(Refusal::from(err), Refusal::Budget("exact solver"));
+        assert!(matches!(run(7)?, Verdict::Counterexample(_)));
+        Ok(())
     }
 
     #[test]

@@ -900,11 +900,11 @@ mod tests {
         };
         for i in 0..(MAX_FUNCTIONS / 2) as u64 {
             resolver.resolve(at(i))?;
-            resolver.analysis_body(at(i));
+            resolver.analysis_body(at(i))?;
         }
         let extra = at(MAX_FUNCTIONS as u64);
         resolver.resolve(extra)?;
-        resolver.analysis_body(extra);
+        assert!(matches!(resolver.analysis_body(extra), Err(why) if why.contains("lift limit")));
         assert_eq!(resolver.lift_count(), MAX_FUNCTIONS);
         assert!(
             !resolver.functions.contains_key(&extra) && !resolver.analysis.contains_key(&extra)
@@ -1058,7 +1058,7 @@ mod tests {
         };
         let mut budget = 8;
         let (facts, block) = caller
-            .prove(&mut resolver, at(0x74), &site, &mut budget)
+            .prove(&mut resolver, at(0x74), &site, &mut budget)?
             .expect("native call");
         assert_eq!(budget, 0);
         assert_eq!(facts.constant(block, RegId(0)), None); // The ninth predecessor is unproved.

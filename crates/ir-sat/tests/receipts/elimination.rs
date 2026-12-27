@@ -232,6 +232,25 @@ fn x86_program(pc: u64, body: &str) -> Program {
 }
 
 #[test]
+fn receipt_differential_samples_and_records_live_flags_across_calls() -> Result<(), Refusal> {
+    let leaf = "fn @leaf() -> () { entry: %u:bv16 = read_input[0,bv16]\n %z:bv16 = xor %u,%u\n %b:bv8 = trunc[bv8] %z\n write_reg[0,bv8] %b\n ret }";
+    let root = x86_program(0, &ROOT.replace("done: ret", "done: %u:bv16 = read_input[0,bv16]\n %b:bv8 = trunc[bv8] %u\n write_reg[0,bv8] %b\n ret"));
+    let mut c = Contract { symbolic_undefined_flags: true, ..scalar() };
+    let plan = checked(&[Request::verification(x86_program(4, leaf), parse(ZERO)?, c.clone(), ExactSmtUnsat)?])?;
+    c.calls = Some(Arc::new(plan.calls(&root, &c)?));
+    let f = root.original().function();
+    let rhs = parse(ONE)?;
+    let opts = spec::DifferentialOptions { cases: 1, ..Default::default() };
+    let Verdict::Counterexample(w) = spec::differential(f, &rhs, &c, opts)? else { panic!("sample mismatch") };
+    assert_eq!(w.undef_flags.len(), 2);
+    assert!(spec::replay(f, &rhs, &c, &w.inputs, 128).is_err());
+    assert!(spec::replay_with_choices(f, &rhs, &c, &w.inputs, 128, &w.undef_flags[1..]).is_err());
+    let replay = spec::replay_with_choices(f, &rhs, &c, &w.inputs, 128, &w.undef_flags)?;
+    assert_eq!(replay, (w.binary_outputs, w.spec_outputs));
+    Ok(())
+}
+
+#[test]
 fn hidden_undefined_choices_never_shift_following_caller_witness() -> Result<(), Refusal> {
     let leaf = "fn @leaf() -> () { entry: %u:bv16 = read_input[0,bv16]\n write_reg[0,bv8] 1:bv8\n ret }";
     let root_src = ROOT.replace("done: ret", "done: %u:bv16 = read_input[0,bv16]\n %b:bv8 = trunc[bv8] %u\n write_reg[0,bv8] %b\n ret");

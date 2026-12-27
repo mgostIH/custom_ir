@@ -593,6 +593,9 @@ struct LazyElfLifter<'a> {
     observation: ObservationContract,
     image: &'a elf::Executable,
     segments: Vec<(u64, u64, Vec<OnceCell<LiftPage>>)>,
+    // IrProgram::load can only return Option. Preserve the first failure until
+    // diff_exec returns, even if it reports an ordinary missing-code boundary.
+    failure: OnceCell<SdkError>,
 }
 
 impl<'a> LazyElfLifter<'a> {
@@ -613,7 +616,32 @@ impl<'a> LazyElfLifter<'a> {
             observation: eval_status::replay(eval_status::X86_LAYOUT.clone()),
             image,
             segments,
+            failure: OnceCell::new(),
         }
+    }
+
+    fn decode(&self, addr: u64) -> Result<Option<Box<arch_common::Lifted>>> {
+        let at = Address { context: arch_common::registers::x86::LONG, pc: addr };
+        let Some(mut lift) = self.image.decode(at, None, &arch_x86::X86)
+            .map_err(|e| SdkError::analysis(format!("ELF decode at {addr:#x}: {e}")))?
+        else {
+            return Ok(None);
+        };
+        eval_status::guard(&mut lift)
+            .map_err(|e| SdkError::analysis(format!("x86 status guard at {addr:#x}: {e}")))?;
+        Ok(Some(Box::new(lift)))
+    }
+
+    fn finish(self, report: DifferentialReport) -> Result<DifferentialReport> {
+        // IrEvalMachine probes a transfer's destination before recognizing
+        // the ABI return. Only a code boundary actually required that lift.
+        if matches!(report, DifferentialReport::StoppedAtBoundary {
+            side: DiffSide::Ir,
+            kind: BoundaryKind::UnmappedCode(_) | BoundaryKind::ExternalCall(_) | BoundaryKind::ExternalJump(_),
+        }) && let Some(error) = self.failure.into_inner() {
+            return Err(error);
+        }
+        Ok(report)
     }
 
     fn load(&self, at: Coord) -> Option<IrUnit<'_>> {
@@ -629,20 +657,12 @@ impl<'a> LazyElfLifter<'a> {
         let page = pages[offset / PAGE]
             .get_or_init(|| Box::new(std::array::from_fn(|_| OnceCell::new())));
         page[offset % PAGE]
-            .get_or_init(|| {
-                let mut lift = self
-                    .image
-                    .decode(
-                        Address {
-                            context: arch_common::registers::x86::LONG,
-                            pc: addr,
-                        },
-                        None,
-                        &arch_x86::X86,
-                    )
-                    .ok()??;
-                eval_status::guard(&mut lift).ok()?;
-                Some(Box::new(lift))
+            .get_or_init(|| match self.decode(addr) {
+                Ok(lift) => lift,
+                Err(error) => {
+                    self.failure.get_or_init(|| error);
+                    None
+                }
             })
             .as_deref()
             .map(|lift| IrUnit::lifted(lift, &self.observation))
@@ -848,9 +868,9 @@ pub fn linux_diff_exec(
             },
             ReturnGoal::Abi,
             &diff_cfg,
-        )
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
-        Ok(LinuxDiffOutcome { arch, report })
+        );
+        let report = report.map_err(|e| SdkError::analysis(e.to_string()))?;
+        Ok(LinuxDiffOutcome { arch, report: lifter.finish(report)? })
     }
 }
 
@@ -859,6 +879,72 @@ mod tests {
     use super::{MAX_DIFF_SPANS, parse_elf64_load_spans, validate_diff_span_counts};
     use ir_core::ast::{Endian, RegId, Width};
     use ir_protocol::{ChaseMode, MemSpanQuery};
+
+    #[test]
+    fn lazy_lift_errors_only_fail_a_diff_that_needs_the_instruction() {
+        use super::{Coord, DiffConfig, DifferentialReport, ImageContract, ImageDigest, IrEvalMachine,
+            LazyElfLifter, MachineTarget, MemoryMap, Placement, ReturnGoal, diff_exec};
+        use ir_core::ast::Bits;
+        use ir_protocol::{Epoch, PartialState};
+
+        let mut bytes = crate::eval::test_elf::image();
+        bytes[0x1000] = 0xc3; // ret
+        bytes[0x13ff] = 0xb8; // mov eax,imm32: the immediate is in mapped zero-fill
+        bytes[104..112].copy_from_slice(&0x500u64.to_le_bytes()); // executable PT_LOAD p_memsz
+        let live_image = ir_image::elf::Executable::load(&bytes, None).expect("live image");
+        let live_lifter = LazyElfLifter::new(&live_image);
+        let contract = ImageContract {
+            target: MachineTarget::X86_SYSV,
+            sha1: ImageDigest([1; 20]),
+            placement: Placement { static_base: 0, runtime_base: live_image.base, mapping_spans: vec![] },
+        };
+        let mut mem = MemoryMap::default();
+        mem.insert(0x7000, 0x4013ffu64.to_le_bytes().to_vec(), true).expect("return slot");
+        let initial = PartialState {
+            location: Coord { context: 0, addr: 0x401000 - live_image.base }.into(),
+            epoch: Epoch(0),
+            regs: [(RegId(4), Bits::from_u64(Width::B64, 0x7000)),
+                   (RegId(0), Bits::from_u64(Width::B64, 0))].into(),
+            mem,
+            chase_ends: vec![],
+        };
+        let cfg = DiffConfig { final_regs: vec![RegId(0)], ..Default::default() };
+        let run = |code: &[u8]| {
+            let mut changed = bytes.clone();
+            changed[0x1000..0x1000 + code.len()].copy_from_slice(code);
+            let image = ir_image::elf::Executable::load(&changed, None).expect("replay image");
+            let lifter = LazyElfLifter::new(&image);
+            let mut live = IrEvalMachine::new(contract.clone(), |at| live_lifter.load(at), initial.clone())
+                .expect("live machine");
+            let report = diff_exec(&mut live, |state| {
+                IrEvalMachine::new(contract.clone(), |at| lifter.load(at), state)
+            }, ReturnGoal::Abi, &cfg).expect("diff");
+            lifter.finish(report)
+        };
+        assert!(matches!(run(&[0xc3]), Ok(DifferentialReport::ExactMatch { .. })));
+        assert!(matches!(run(&[0xb8, 1, 0, 0, 0, 0xc3]), Ok(DifferentialReport::Mismatch { .. })));
+        // Jumping to that same destination without consuming the token is
+        // not an ABI return. The failed lift must reach the caller.
+        let error = run(&[0xe9, 0xfa, 3, 0, 0]).expect_err("invalid jump destination");
+        assert!(error.to_string().contains("ELF decode at 0x4013ff"), "{error}");
+        let error = run(&[0x06]).expect_err("invalid first instruction");
+        assert!(error.to_string().contains("ELF decode at 0x401000"), "{error}");
+    }
+
+    #[test]
+    fn lazy_lifter_distinguishes_unmapped_code_from_decode_failure() -> Result<(), String> {
+        let mut bytes = crate::eval::test_elf::image();
+        bytes[0x1000] = 0x06; // push es: invalid in long mode
+        let image = ir_image::elf::Executable::load(&bytes, None)?;
+        let lifter = super::LazyElfLifter::new(&image);
+        let at = |pc| ir_protocol::Coord { context: 0, addr: pc - image.base };
+        assert!(lifter.load(at(0x402000)).is_none());
+        assert!(lifter.failure.get().is_none());
+        assert!(lifter.load(at(0x401000)).is_none());
+        let error = lifter.failure.into_inner().expect("decode failure").to_string();
+        assert!(error.contains("ELF decode at 0x401000") && error.contains("invalid"), "{error}");
+        Ok(())
+    }
 
     fn chase_query() -> MemSpanQuery {
         MemSpanQuery::PointerChase {

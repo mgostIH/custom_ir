@@ -39,6 +39,11 @@ mod selector;
 mod snapshot;
 mod standalone;
 
+#[cfg(test)]
+#[path = "../../tests/inspect_support/eval_elf.rs"]
+#[allow(dead_code, reason = "only the ordinary executable fixture is needed")]
+pub(crate) mod test_elf;
+
 pub use batch::{
     BatchCallSite, BatchOptions, BatchReport, BatchSiteOutcome, BatchSiteResult, CallerFacts,
     EvidenceProvenance, evaluate_call_sites, lifted_input_registers, site_inputs,
@@ -68,6 +73,37 @@ pub use standalone::{
     eval_image_ir, eval_ir, eval_ir_with_options, image_ir_input_widths, inline_ir,
     inline_ir_structure, parameter_index,
 };
+
+/// Discovery can return a partial graph even when a decoder or analysis failed.
+/// Do not treat those failures as an ordinary unavailable optional body.
+pub(crate) fn discovery_error(d: &ir_analysis::discover::Diagnostic) -> Option<String> {
+    use ir_analysis::discover::DiagnosticKind;
+    match &d.kind {
+        DiagnosticKind::DecodeFailed(_)
+        | DiagnosticKind::InvalidLift(_)
+        | DiagnosticKind::InvalidTarget
+        | DiagnosticKind::ValueAnalysisFailed(_)
+        | DiagnosticKind::ResolverFailed(_) => Some(format!(
+            "discovery at {}: {:?}",
+            ir_analysis::Pc::from(d.target.unwrap_or(d.source)),
+            d.kind
+        )),
+        DiagnosticKind::Unavailable
+        | DiagnosticKind::UnsupportedInstruction
+        | DiagnosticKind::MxcsrControlGuard
+        | DiagnosticKind::FunctionLimit
+        | DiagnosticKind::BlockLimit
+        | DiagnosticKind::IndirectLimit
+        | DiagnosticKind::IndirectAnalysisLimit
+        | DiagnosticKind::ReadOnlyBytesUnavailable
+        | DiagnosticKind::ValueBudgetExceeded
+        | DiagnosticKind::ResolverStopped(_)
+        | DiagnosticKind::MachineReturn
+        | DiagnosticKind::ResidualIndirect
+        | DiagnosticKind::ObservedGuard
+        | DiagnosticKind::ObservedExternalEntry => None,
+    }
+}
 
 /// Maximum default step budget for a single concrete evaluation.
 pub const DEFAULT_EVAL_STEPS: usize = 100_000;

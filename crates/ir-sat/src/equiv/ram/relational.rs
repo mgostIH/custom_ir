@@ -93,7 +93,7 @@ impl<'a> EnginePlan<'a> {
 
     /// Only term declarations precede accounting. Private-stack admission
     /// already runs a SAT query and can exhaust a retry before `run` starts.
-    fn with_engine<E: From<String>>(
+    fn with_engine<E: From<RamError>>(
         &mut self, remaining: &mut RamLimits, tick_cap: Option<u64>,
         run: impl FnOnce(&mut Engine<'a>, RamLimits) -> Result<Verdict, E>,
     ) -> Result<Verdict, E> {
@@ -103,7 +103,7 @@ impl<'a> EnginePlan<'a> {
         let config = Config { tick_limit: Some(limits.max_ticks), gate_limit: limits.max_gates, ..self.config.clone() };
         let mut e = Engine::new_with_residue(
             Solver::with_config(config), self.fs[0], &self.bank, c.private_stack, c.entry_stack_residue,
-        )?;
+        ).map_err(|why| RamFailure::Contract.error(why))?;
         let result = admit_domain(&mut e, c).map_err(E::from).and_then(|()| run(&mut e, limits));
         let gates = debit_solver(remaining, &e.s);
         self.stats.record(&e.roms, gates);
@@ -117,16 +117,16 @@ impl<'a> EnginePlan<'a> {
     }
 }
 
-fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), String> {
+fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), RamError> {
     // Visibility only: even an arbitrary computed address can alias a frame slot.
     e.deps = None;
     e.canonical_48 = c.canonical_48;
     e.force_original = c.force_original;
     for (&id, &bits) in &c.zero_extend {
-        let Some(&word) = e.initial.get(&id) else { return Err(format!("contract: unknown reg{}", id.0)); };
+        let Some(&word) = e.initial.get(&id) else { return Err(RamFailure::Contract.error(format!("contract: unknown reg{}", id.0))); };
         let width = e.s.width(word);
         if bits == 0 || u32::from(bits) >= width {
-            return Err(format!("contract: zero-extension source must be narrower than reg{} ({width} bits)", id.0));
+            return Err(RamFailure::Contract.error(format!("contract: zero-extension source must be narrower than reg{} ({width} bits)", id.0)));
         }
         let high = e.s.extract(word, width - 1, bits.into());
         let zero = e.s.bv_zero(width - u32::from(bits));
@@ -148,7 +148,7 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), String> {
         // Reserve the entire disjointness scan before building any span
         // constraints. A truncated conjunction would weaken the stack contract.
         if c.sides.iter().map(Side::span_count).sum::<usize>() > SEGMENT_WORK {
-            return Err("stack disjointness work budget exhausted".into());
+            return Err(RamFailure::DomainBudget.error("stack disjointness work budget exhausted"));
         }
         for (start, end) in c.sides.iter().flat_map(Side::ranges) {
             let start = s.bv_u64(start, 64);
@@ -157,19 +157,19 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), String> {
             let above = s.bvult(end, lo);
             let outside = s.or2(below, above);
             e.domain = s.and2(e.domain, outside);
-            if s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+            if s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
         }
-        if solve(s, &[e.domain])?.is_none() { return Err("contract: empty stack domain".into()); }
+        if solve(s, &[e.domain])?.is_none() { return Err(RamFailure::Contract.error("contract: empty stack domain")); }
     }
     Ok(())
 }
 
-pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, String> {
-    if s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, RamError> {
+    if s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
     match s.check_sat_assuming(assumptions) {
         SolveResult::Unsat(_) => Ok(None),
         SolveResult::Sat(m) => Ok(Some(m)),
-        SolveResult::Unknown(reason) => Err(format!("solver inconclusive: {reason}")),
+        SolveResult::Unknown(reason) => Err(RamFailure::solver(&reason).error(format!("solver inconclusive: {reason}"))),
     }
 }
 
@@ -192,12 +192,12 @@ impl<'a> Engine<'a> {
         cut: Option<(usize, usize)>,
         start: Option<State>,
         side_index: usize,
-    ) -> Result<Summary, String> {
+    ) -> Result<Summary, RamError> {
         self.run_id = side_index;
         let segment = self.segment(f, limits, cut, start, Some(&c.sides[side_index]), c.calls[side_index]);
         // A path may fail before the executor's next work check. Never
         // propagate that as a state-local failure with a full term store.
-        if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+        if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
         let mut out = segment?;
         out.registers = self.initial.keys().zip(&out.registers)
             .filter_map(|(id, &t)| c.registers.contains(id).then_some(t)).collect();
@@ -222,7 +222,7 @@ impl<'a> Engine<'a> {
         limits: RamLimits,
         cuts: Option<[(usize, usize); 2]>,
         starts: [Option<State>; 2],
-    ) -> Result<[Summary; 2], String> {
+    ) -> Result<[Summary; 2], RamError> {
         let [a, b] = starts;
         Ok([
             self.run_one(fs[0], c, limits, cuts.map(|h| h[0]), a, 0)?,
@@ -230,14 +230,14 @@ impl<'a> Engine<'a> {
         ])
     }
 
-    fn require_domain(&mut self, extra: &[Term]) -> Result<(), String> {
+    fn require_domain(&mut self, extra: &[Term]) -> Result<(), RamError> {
         if !self.canonical_48 { return Ok(()); }
         let mut conj = Vec::with_capacity(2 + extra.len());
         conj.push(self.domain);
         conj.extend(self.outside_image);
         conj.extend_from_slice(extra);
         if solve(&mut self.s, &conj)?.is_none() {
-            return Err("contract: no joint canonical execution".into());
+            return Err(RamFailure::Contract.error("contract: no joint canonical execution"));
         }
         Ok(())
     }
@@ -287,8 +287,9 @@ fn expand(f: &Function, sp: Option<RegId>, limits: RamLimits) -> Result<Option<F
 
 pub(crate) fn complete(
     fs: [&Function; 2], c: &Contract, mut limits: RamLimits, loops: bool, stats: &mut CompareStats,
-) -> Result<Verdict, String> {
-    EnginePlan::new(fs, c, stats)?.with_engine(&mut limits, None, |e, limits| {
+) -> Result<Verdict, RamError> {
+    let mut plan = EnginePlan::new(fs, c, stats).map_err(|why| RamFailure::Contract.error(why))?;
+    plan.with_engine(&mut limits, None, |e, limits| {
         // Keep the original joint entry bank and replay both original functions,
         // even if specialization removes a register read or a branch.
         let sp = c.private_stack.map(|p| p.sp).filter(|r| e.s.width(e.initial[r]) == 64);
@@ -311,13 +312,13 @@ pub(crate) fn complete(
             // A clipped path is not a counterexample. Look for an actual mismatch on
             // the paths both sides finished, never infer equivalence from this query.
             model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
-                .ok_or("block or state budget exhausted")?;
+                .ok_or_else(|| RamFailure::SegmentBudget.error("block or state budget exhausted"))?;
         }
         replay(e, &model, fs, c, limits)
     })
 }
 
-fn replay(e: &Engine<'_>, model: &Model, fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Verdict, String> {
+fn replay(e: &Engine<'_>, model: &Model, fs: [&Function; 2], c: &Contract, limits: RamLimits) -> Result<Verdict, RamError> {
     let (replay, faults) = e.witness(model, fs, c.calls, limits, Some(c))?;
     Ok(match first_difference(c, &replay, &faults) {
         Some(first) => Verdict::Divergent(Box::new(Divergence { first, faults, replay })),
@@ -357,7 +358,7 @@ fn debit_solver(remaining: &mut RamLimits, s: &Solver) -> u64 {
 /// from entry (zero, one or two scalar iterations) before the full fallback.
 fn short_replay(
     plan: &mut EnginePlan<'_>, remaining: &mut RamLimits, cuts: [(usize, usize); 2],
-) -> Result<Verdict, String> {
+) -> Result<Verdict, RamError> {
     let (fs, c) = (plan.fs, plan.contract);
     plan.with_engine(remaining, Some(20_000_000), |e, limits| {
         generalize_reads(e, fs, c);
@@ -428,23 +429,17 @@ enum FailureScope {
     Engine,
     Domain,
     Solver,
+    Internal,
 }
 
 impl FailureScope {
-    fn of(reason: &str) -> Self {
-        // `solve` and the executor's path-feasibility / byte-store
-        // checks report solver failures independently of the specific cap.
-        if reason == SOLVER_TERM_BUDGET
-            || reason.starts_with("solver inconclusive:") || reason.starts_with("RAM equivalence inconclusive:")
-        {
-            Self::Solver
-        } else if reason.starts_with("contract:") || reason.starts_with("stack disjointness") {
-            Self::Domain
-        } else if reason.starts_with("retained ROM") {
-            // ROM retention accumulates across all cuts in this engine.
-            Self::Engine
-        } else {
-            Self::State
+    fn of(failure: RamFailure) -> Self {
+        match failure {
+            RamFailure::SegmentBudget | RamFailure::Unsupported | RamFailure::OpenControl | RamFailure::Replay => Self::State,
+            RamFailure::RetainedRom => Self::Engine,
+            RamFailure::Contract | RamFailure::DomainBudget => Self::Domain,
+            RamFailure::SolverBudget | RamFailure::SolverIncomplete => Self::Solver,
+            RamFailure::SolverInternal => Self::Internal,
         }
     }
 
@@ -468,22 +463,22 @@ struct AlignFailure {
     retry: Retry,
 }
 
-impl From<String> for AlignFailure {
-    fn from(reason: String) -> Self {
-        Self { scope: FailureScope::of(&reason), reason, retry: Retry::None }
+impl From<RamError> for AlignFailure {
+    fn from(error: RamError) -> Self {
+        Self { scope: FailureScope::of(error.failure), reason: error.reason, retry: Retry::None }
     }
 }
 
 impl From<&str> for AlignFailure {
     fn from(reason: &str) -> Self {
-        Self::from(reason.to_owned())
+        Self::from(RamError::from(reason))
     }
 }
 
 impl AlignFailure {
     /// Stronger coupling can exclude a path the weaker cut admitted.
-    fn step(reason: String, retry: Retry) -> Self {
-        let mut failure = Self::from(reason);
+    fn step(error: RamError, retry: Retry) -> Self {
+        let mut failure = Self::from(error);
         if failure.scope.permits_fresh_execution() { failure.retry = retry; }
         failure
     }
@@ -793,7 +788,7 @@ fn induct_aligned<'a>(
             if solve(&mut e.s, &[*step_domain, hypothesis, *bad])?.is_none() {
                 let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
                 if solve(&mut e.s, &[*step_domain, hypothesis, witness])?.is_none() {
-                    return Err("contract: empty paired step domain".into());
+                    return Err(RamFailure::Contract.error("contract: empty paired step domain").into());
                 }
                 let proof = if strides == [1, 1] {
                     Proof::Lockstep { headers, equalities: facts.len() }
@@ -881,7 +876,7 @@ pub(crate) fn induct_phased(
                 }
                 // The hint cannot spend the reserved 1:1 solver budget.
                 // A genuine internal error is never a schedule-local limit.
-                if scope == FailureScope::Solver && (pointers.is_none() || reason.contains("internal error")) {
+                if scope == FailureScope::Internal || (scope == FailureScope::Solver && pointers.is_none()) {
                     return Err(match first_err {
                         Some(first) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
                         None => reason,
@@ -911,6 +906,21 @@ pub(crate) fn induct_phased(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_retry_depends_on_typed_failure_not_diagnostic_text() {
+        for (cause, retry) in [
+            (RamFailure::SegmentBudget, Retry::Sampled),
+            (RamFailure::RetainedRom, Retry::Sampled),
+            (RamFailure::DomainBudget, Retry::None),
+            (RamFailure::Contract, Retry::None),
+            (RamFailure::SolverBudget, Retry::None),
+            (RamFailure::solver(&sat_smt::Reason::Internal("segment work budget exhausted".into())), Retry::None),
+        ] {
+            let failure = AlignFailure::step(cause.error("contract: solver inconclusive: internal error"), Retry::Sampled);
+            assert!(failure.retry == retry, "{cause:?}");
+        }
+    }
 
     #[test]
     fn projection_guards_use_both_host_assumptions_and_pay_even_on_error() -> Result<(), String> {
@@ -1058,7 +1068,7 @@ mod tests {
         let mut replay = RamLimits { max_gates: spare, ..limits };
         let err = short_replay(&mut plan, &mut replay, [(1, 3), (1, 2)])
             .expect_err("short replay cannot afford stack admission");
-        assert!(err.contains("gate limit"), "{err}");
+        assert_eq!(err.failure, RamFailure::SolverBudget);
         assert_eq!(replay.max_gates, 0);
         Ok(())
     }

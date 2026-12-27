@@ -163,9 +163,16 @@ impl CallerFacts {
         resolver: &mut Resolver<'_, '_, '_>,
         entry: Address,
     ) -> std::result::Result<Self, String> {
-        let body = resolver
-            .analysis_body(entry)
-            .ok_or("no closed native caller body")?;
+        Self::analyze(resolver, entry)?.ok_or_else(|| "no closed native caller body".into())
+    }
+
+    fn analyze(
+        resolver: &mut Resolver<'_, '_, '_>,
+        entry: Address,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(body) = resolver.analysis_body(entry)? else {
+            return Ok(None);
+        };
         let mut sites = BTreeMap::new();
         for (n, block) in body.function.blocks.iter().enumerate() {
             if !matches!(block.term, Term::Call { .. }) {
@@ -183,16 +190,15 @@ impl CallerFacts {
                     .or_insert(Some(id));
             }
         }
-        let writes = BTreeMap::new();
-        let (values, frame) = caller_values(resolver.guest, entry, &body, &writes)?;
-        Ok(Self {
+        let (values, frame) = caller_values(resolver.guest, entry, &body, |_| None)?;
+        Ok(Some(Self {
             entry,
             body,
             sites,
-            writes,
+            writes: BTreeMap::new(),
             values,
             frame,
-        })
+        }))
     }
 
     /// Return the unique caller block ID for `call_pc`, if unambiguous.
@@ -223,8 +229,10 @@ impl CallerFacts {
         target: Address,
         site: &BatchCallSite,
         budget: &mut usize,
-    ) -> Option<(&Self, BlockId)> {
-        let block = self.verify_call_site(target, site)?;
+    ) -> std::result::Result<Option<(&Self, BlockId)>, String> {
+        let Some(block) = self.verify_call_site(target, site) else {
+            return Ok(None);
+        };
         let missing: Vec<_> = site
             .args
             .iter()
@@ -242,7 +250,9 @@ impl CallerFacts {
             })
             .collect();
         if !missing.is_empty() {
-            let mut added = false;
+            // A failed predecessor or rebuild must not mark new proofs as
+            // already reflected in the cached values and frame.
+            let mut staged = BTreeMap::new();
             for at in preceding_calls(&self.body.function, block, &missing) {
                 if at == self.entry || self.writes.contains_key(&at) {
                     continue;
@@ -255,16 +265,16 @@ impl CallerFacts {
                     }
                     *budget -= 1;
                 }
-                let proof = concrete_leaf_writes(resolver, at);
-                added |= proof.is_some();
-                self.writes.insert(at, proof);
+                staged.insert(at, concrete_leaf_writes(resolver, at)?);
             }
-            if added {
-                (self.values, self.frame) =
-                    caller_values(resolver.guest, self.entry, &self.body, &self.writes).ok()?;
+            if staged.values().any(Option::is_some) {
+                (self.values, self.frame) = caller_values(resolver.guest, self.entry, &self.body, |at| {
+                    staged.get(&at).or_else(|| self.writes.get(&at))?.as_ref()
+                })?;
             }
+            self.writes.extend(staged);
         }
-        Some((self, block))
+        Ok(Some((self, block)))
     }
 
     /// Return the proven constant unsigned value of `reg` at `block`, if unique.
@@ -371,7 +381,7 @@ pub fn evaluate_call_sites(
         .map(Ok)
         .or_else(|| lifted_inputs.as_ref().map(|r| r.as_deref().map_err(String::as_str)));
 
-    let mut caller_layout: Option<(Pc, Option<CallerFacts>)> = None;
+    let mut caller_layout: Option<(Pc, std::result::Result<Option<CallerFacts>, String>)> = None;
     let mut predecessor_budget = MAX_PREDECESSOR_LIFTS;
     let mut steps = 0usize;
     let mut returned = 0usize;
@@ -389,67 +399,33 @@ pub fn evaluate_call_sites(
             && site.args.iter().any(|arg| {
                 matches!(arg.value, CallArgValue::Frame { .. } | CallArgValue::Const { .. })
             });
-        let mut site_identity_err: Option<String> = None;
-        let mut caller_unverified = false;
-        let proof = if cfg.max_steps != 0 {
-            if caller_layout
-                .as_ref()
-                .is_none_or(|(caller, _)| *caller != site.caller)
-            {
+        let eligibility = if cfg.max_steps == 0 {
+            Err("total step budget exhausted".to_owned())
+        } else {
+            if caller_layout.as_ref().is_none_or(|(caller, _)| *caller != site.caller) {
                 let _ = ensure_root(&mut resolver)?;
                 caller_layout = Some((
                     site.caller,
-                    CallerFacts::new(&mut resolver, site.caller.into()).ok(),
+                    CallerFacts::analyze(&mut resolver, site.caller.into()),
                 ));
             }
-            if needs_caller_facts {
-                match caller_layout.as_mut().and_then(|(_, caller)| caller.as_mut()) {
-                    Some(facts) if facts.verify_call_site(target_entry, &site).is_some() => {
-                        facts.prove(&mut resolver, target_entry, &site, &mut predecessor_budget)
-                    }
-                    Some(_) => {
-                        site_identity_err = Some(
-                            "caller call site could not be verified against target entry".to_owned(),
-                        );
-                        None
-                    }
-                    None => {
-                        caller_unverified = true;
-                        None
-                    }
-                }
-            } else {
-                match caller_layout.as_ref().and_then(|(_, caller)| {
-                    let facts = caller.as_ref()?;
-                    let block = facts.verify_call_site(target_entry, &site)?;
-                    Some((facts, block))
-                }) {
-                    Some(pair) => Some(pair),
-                    None => {
-                        site_identity_err = Some(
-                            "caller call site could not be verified against target entry".to_owned(),
-                        );
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let eligibility = if cfg.max_steps == 0 {
-            Err("total step budget exhausted".to_owned())
-        } else if let Some(reason) = site_identity_err {
-            Err(reason)
-        } else {
-            let checked = match required {
+            let (_, caller) = caller_layout.as_mut().expect("initialized for this caller");
+            let unverified = || "caller call site could not be verified against target entry".to_owned();
+            let mut check_inputs = |proof| match required {
                 Some(Ok(req)) => site_inputs(&guest, &mut cfg, req, &site, proof),
                 Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
                 None => Ok(()),
             };
-            if checked.is_ok() && caller_unverified {
-                Err("caller call site could not be verified against target entry".to_owned())
-            } else {
-                checked
+            match caller {
+                Err(error) => Err(error.clone()),
+                // No closed body: retain the specific reason a frame/constant cannot be verified.
+                Ok(None) if needs_caller_facts => check_inputs(None).and_then(|()| Err(unverified())),
+                Ok(None) => Err(unverified()),
+                Ok(Some(facts)) => match facts.prove(&mut resolver, target_entry, &site, &mut predecessor_budget) {
+                    Err(error) => Err(error),
+                    Ok(None) => Err(unverified()),
+                    Ok(Some(pair)) => check_inputs(Some(pair)),
+                },
             }
         };
         let outcome = if let Err(reason) = eligibility {
@@ -505,15 +481,15 @@ pub fn evaluate_call_sites(
     })
 }
 
-fn caller_values(
+fn caller_values<'a>(
     guest: &Guest<'_, '_>,
     entry: Address,
     body: &ResolvedFunction,
-    writes: &BTreeMap<Address, Option<BTreeSet<RegId>>>,
+    writes: impl Fn(Address) -> Option<&'a BTreeSet<RegId>>,
 ) -> std::result::Result<(ir_analysis::value::ValueAnalysis, ir_analysis::frame::Frame), String> {
     let keeps = |term: &Term, reg| {
         ir_analysis::extract::destination(term)
-            .and_then(|at| writes.get(&at)?.as_ref())
+            .and_then(&writes)
             .is_some_and(|writes| !writes.contains(&reg))
     };
     let readonly = concrete_readonly(guest.image);
@@ -612,12 +588,14 @@ fn preceding_calls(f: &Function, site: BlockId, registers: &[RegId]) -> BTreeSet
 fn concrete_leaf_writes(
     resolver: &mut Resolver<'_, '_, '_>,
     entry: Address,
-) -> Option<BTreeSet<RegId>> {
-    let body = resolver.analysis_body(entry)?;
+) -> std::result::Result<Option<BTreeSet<RegId>>, String> {
+    let Some(body) = resolver.analysis_body(entry)? else {
+        return Ok(None);
+    };
     let mut writes = BTreeSet::new();
     for block in &body.function.blocks {
         if matches!(block.term, Term::Call { .. }) {
-            return None;
+            return Ok(None);
         }
         for inst in &block.insts {
             if let Op::WriteReg(reg, _) = inst.op {
@@ -625,11 +603,11 @@ fn concrete_leaf_writes(
             } else if MemoryContract::Normal.register_effect(&inst.op) == RegisterEffect::Clobber
                 && !(matches!(inst.op, Op::Trap(_)) && matches!(block.term, Term::TrapExit(_)))
             {
-                return None;
+                return Ok(None);
             }
         }
     }
-    Some(writes)
+    Ok(Some(writes))
 }
 
 /// Re-verify and install indexed call-site arguments into `cfg`.
@@ -742,6 +720,82 @@ pub fn site_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_later_predecessor_does_not_hide_an_earlier_proof_on_retry() -> std::result::Result<(), String> {
+        let mut bytes = crate::eval::test_elf::image();
+        // mov edi,42; call leaf; call invalid; call target; ret
+        bytes[0x1000..0x1015].copy_from_slice(&[
+            0xbf, 42, 0, 0, 0, 0xe8, 0x16, 0, 0, 0, 0xe8, 0x21, 0, 0, 0,
+            0xe8, 0x2c, 0, 0, 0, 0xc3,
+        ]);
+        bytes[0x1020] = 0xc3;
+        bytes[0x1030] = 0x06; // push es: invalid in long mode
+        let image = ir_image::admit(ir_image::ImageSource::Elf(&bytes), Default::default(),
+            ir_image::AdmissionPolicy::AllowRawCartridge).map_err(|e| e.to_string())?;
+        let guest = Guest::new(&image, None)?;
+        let mut resolver = Resolver::new(&guest, &[]);
+        let at = |offset: u64| Address { context: arch_common::registers::x86::LONG, pc: 0x401000 + offset };
+        let mut caller = CallerFacts::new(&mut resolver, at(0))?;
+        let site = |offset| BatchCallSite {
+            caller: at(0).into(),
+            caller_name: String::new(),
+            call_pc: at(offset).into(),
+            args: vec![CallSiteArg { register: 7, value: CallArgValue::Const { v: 42 } }],
+            call_args_truncated: false,
+            caller_provenance: EvidenceProvenance {
+                declared: false, proved_receipt: false, linked_library: false,
+            },
+        };
+        let mut budget = 2;
+        assert!(matches!(caller.prove(&mut resolver, at(0x40), &site(15), &mut budget),
+            Err(why) if why.contains("DecodeFailed")));
+        assert_eq!(budget, 0);
+        // Reuse the resolver's cached leaf with no fresh lifts. Only the
+        // earlier call site is queried, so the failing callee is not needed.
+        let (facts, block) = caller.prove(&mut resolver, at(0x30), &site(10), &mut budget)?
+            .expect("second call");
+        assert_eq!(facts.constant(block, RegId(7)), Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_gba_coordinates_are_errors_not_cached_misses_or_generic_skips() {
+        let image = ir_image::admit(
+            ir_image::ImageSource::Gba { rom: &[0; 4], symbols: None },
+            Default::default(),
+            ir_image::AdmissionPolicy::AllowRawCartridge,
+        ).expect("admit GBA");
+        let guest = Guest::new(&image, None).expect("guest");
+        let mut resolver = Resolver::new(&guest, &[]);
+        let absent = Address { context: arch_common::registers::gba::ARM, pc: gba_image::ROM + 8 };
+        assert!(guest.decode_machine(absent, absent).expect("unmapped").is_none());
+        assert!(resolver.analysis_body(absent).expect("unmapped").is_none());
+        let invalid = Address { context: ir_core::ast::ContextId(7), ..absent };
+        for at in [invalid, Address { pc: absent.pc + 2, ..absent }] {
+            let error = image.target().pc(at.context, at.pc).expect_err("invalid PC").to_string();
+            assert!(matches!(guest.decode_machine(at, at), Err(why) if why == error));
+            for _ in 0..2 {
+                assert!(matches!(resolver.analysis_body(at), Err(why) if why.contains(&error)));
+            }
+        }
+        let site = BatchCallSite {
+            caller: invalid.into(),
+            caller_name: "invalid".into(),
+            call_pc: invalid.into(),
+            args: Vec::new(),
+            call_args_truncated: false,
+            caller_provenance: EvidenceProvenance {
+                declared: false, proved_receipt: false, linked_library: false,
+            },
+        };
+        let report = evaluate_call_sites(&image, absent, Some(&[]), vec![site], &BatchOptions::default())
+            .expect("batch");
+        assert!(matches!(
+            &report.rows[0].outcome,
+            BatchSiteOutcome::Skipped { reason } if reason.contains("context 7")
+        ));
+    }
 
     #[test]
     fn verify_call_site_rejects_mismatched_caller_entry() {

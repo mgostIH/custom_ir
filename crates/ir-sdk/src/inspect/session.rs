@@ -942,9 +942,7 @@ fn run(
                         ast,
                     },
                     |_, at| {
-                        let Ok(pc) = image.target().pc(at.context, at.pc) else {
-                            return Ok(None);
-                        };
+                        let pc = guest.execution_pc(at)?;
                         if aligned && let ImageBytes::Gba { rom, .. } = image.bytes() {
                             let ranges = image.executable().ranges();
                             let past = ranges.partition_point(|r| r.start <= at.pc);
@@ -1446,26 +1444,30 @@ fn report_discovery(
             }
             let mut leaves = BTreeMap::new();
             let mut resolve = |block, target| {
-                let source = discovered
-                    .source(&entry)?
-                    .get(&ir_core::provenance::Site::Term(block))?
-                    .first()?;
-                let unit = decode(entry, source.address).ok()??;
-                let (_, resume) = unit.exits.call_site()?;
-                if leaves.len() >= 16 && !leaves.contains_key(&target) {
-                    return None;
-                }
-                let (function, provenance) = leaves
-                    .entry(target)
-                    .or_insert_with(|| {
+                use std::collections::btree_map::Entry;
+                let Some(source) = discovered
+                    .source(&entry)
+                    .and_then(|map| map.get(&ir_core::provenance::Site::Term(block)))
+                    .and_then(|bundle| bundle.first())
+                else {
+                    return Ok(None);
+                };
+                let Some(unit) = decode(entry, source.address)? else {
+                    return Ok(None);
+                };
+                let Some((_, resume)) = unit.exits.call_site() else {
+                    return Ok(None);
+                };
+                let full = leaves.len() >= 16;
+                let leaf = match leaves.entry(target) {
+                    Entry::Occupied(slot) => slot.into_mut(),
+                    Entry::Vacant(_) if full => return Ok(None),
+                    Entry::Vacant(slot) => {
                         // No ambient data assumptions in the leaf: transfer uses the
                         // caller's current store facts, not the initial image anew.
                         let limits = ir_analysis::discover::Limits {
                             max_functions: 1,
-                            max_blocks_per_function: options
-                                .limits
-                                .max_blocks_per_function
-                                .min(256),
+                            max_blocks_per_function: options.limits.max_blocks_per_function.min(256),
                             max_indirect_targets: 0,
                         };
                         let mut lift = SpecializationLift::new(module, options);
@@ -1487,26 +1489,25 @@ fn report_discovery(
                             None,
                             ir_analysis::discover::Tails::REFUSED,
                             observation,
-                        )
-                        .ok()?;
-                        if leaf.graph.diagnostics.iter().any(|d| {
-                            !lift.status_guard(d)
-                                && !matches!(
-                                    d.kind,
-                                    ir_analysis::discover::DiagnosticKind::MachineReturn
-                                )
-                        }) {
-                            return None;
+                        )?;
+                        let mut closed = true;
+                        for d in &leaf.graph.diagnostics {
+                            if let Some(error) = crate::eval::discovery_error(d) {
+                                return Err(error);
+                            }
+                            closed &= lift.status_guard(d)
+                                || matches!(d.kind, ir_analysis::discover::DiagnosticKind::MachineReturn);
                         }
-                        let body = leaf.bodies.get(&target)?;
-                        Some((body.verified().shared_function(), body.shared_provenance()))
-                    })
-                    .clone()?;
-                Some(ir_passes::specialize::Leaf {
-                    function,
-                    provenance,
+                        slot.insert(leaf.bodies.get(&target).filter(|_| closed).map(|body| {
+                            (body.verified().shared_function(), body.shared_provenance())
+                        }))
+                    }
+                };
+                Ok(leaf.as_ref().map(|(function, provenance)| ir_passes::specialize::Leaf {
+                    function: function.clone(),
+                    provenance: provenance.clone(),
                     resume,
-                })
+                }))
             };
             return specialize::write(
                 out,

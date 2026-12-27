@@ -396,6 +396,36 @@ fn split_cases_wider_than_their_value_are_rejected() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn unsupported_gba_encoding_is_not_a_reproduced_fault() -> Result<(), String> {
+    let mut contract = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
+    contract.binary_bus = ir_sat::spec::Bus::Gba;
+    let binary = |endian| parse(&format!("fn @g() -> bv8 {{
+        entry: jump cut
+        cut:
+            write_mem[bv32, {endian}, align=4] 0x02000001:bv32, 0:bv32
+            ret 0:bv8
+    }}"));
+    let spec = parse(ZERO)?;
+    let error = exact(&binary("be")?, &spec, &contract, ExactLimits::default())
+        .expect_err("unsupported bus encoding must not reproduce a witness");
+    assert!(error.contains("unexpected replay error") && error.contains("unsupported GBA bus access"), "{error}");
+    let witness = failure(exact(&binary("le")?, &spec, &contract, ExactLimits::default())?);
+    assert_eq!(witness.obligation, Obligation::Fault);
+    assert!(matches!(&witness.replay, StepReplay::Failed(why) if why.contains("alignment precondition")));
+    Ok(())
+}
+
+#[test]
+fn unconfigured_input_is_not_a_reproduced_fault() -> Result<(), String> {
+    let binary = parse("fn @g() -> bv8 { entry: jump cut\n cut: %v:bv8 = read_input[1,bv8]\n ret %v }")?;
+    let contract = register_contract(&[], &[(1, TRUE, Vec::new(), None)])?;
+    let error = exact(&binary, &parse(ZERO)?, &contract, ExactLimits::default())
+        .expect_err("unconfigured replay input must be inconclusive");
+    assert!(error.contains("unexpected replay error") && error.contains("unconfigured input 1"), "{error}");
+    Ok(())
+}
+
 /// Review regression: a witness whose spec faults in replay (a trap) was an error
 /// instead of a postcondition failure.
 #[test]

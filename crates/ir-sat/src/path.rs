@@ -980,17 +980,21 @@ impl<'b> Encoder<'_, '_, 'b> {
                             }
                             for (loss,cause) in application.losses { self.lose(loss,Site::Term(id),cause); }
                         } else {
-                            self.lose(reach, Site::Term(id), Cause::Call);
                             self.clobber_regs(&mut state, false)?;
                             state.memory.clear();
                             state.array = None;
                             state.ram.clobber(&mut self.s);
-                        }
-                        for &(_,reg,value) in inputs.continuation_ranges.iter().filter(|v| v.0 == id) {
-                            if let Some(&(index,width)) = self.regs.get(&reg) && width == value.width() {
-                                let test = constraints::scalar(&mut self.s,state.regs[index],value);
-                                reach = self.s.and2(reach,test);
+                            // The audit-only continuation model is havoc plus the
+                            // supplied ranges at this call, never at other sites.
+                            let mut modeled = false;
+                            for &(_, reg, value) in inputs.continuation_ranges.iter().filter(|v| v.0 == id) {
+                                if let Some(&(index, width)) = self.regs.get(&reg) && width == value.width() {
+                                    let test = constraints::scalar(&mut self.s, state.regs[index], value);
+                                    reach = self.s.and2(reach, test);
+                                    modeled = true;
+                                }
                             }
+                            if !modeled { self.lose(reach, Site::Term(id), Cause::Call); }
                         }
                     }
                     ([reach, none], [control, none])

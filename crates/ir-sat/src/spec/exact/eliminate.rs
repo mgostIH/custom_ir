@@ -63,7 +63,7 @@ impl Engine<'_> {
         Ok(self.read(e.entry.ram, p, word.span.len.get() as usize, word.endian))
     }
 
-    fn child_guard(&mut self, e: &Elimination<'_>) -> Result<Term, String> {
+    fn child_guard(&mut self, e: &Elimination<'_>) -> Result<Term, ExactError> {
         let c = e.contract();
         let mut guard = self.s.tt();
         for (reg, init) in &c.registers {
@@ -137,7 +137,7 @@ impl Engine<'_> {
     }
 
     pub(super) fn project_call(&mut self, e: Elimination<'_>, id: SiteId, summary: &mut Summary)
-        -> Result<Option<Projection>, String> {
+        -> Result<Option<Projection>, ExactError> {
         let mut guard = self.child_guard(&e)?;
         let mut writes = Vec::new();
         for write in [false, true] {

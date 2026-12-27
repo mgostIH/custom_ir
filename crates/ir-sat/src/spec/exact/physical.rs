@@ -134,7 +134,7 @@ impl Engine<'_> {
         Ok((start, valid))
     }
 
-    pub(super) fn init_memory(&mut self, registers: &Registers, domain: &mut Term, universal: bool) -> Result<Term, String> {
+    pub(super) fn init_memory(&mut self, registers: &Registers, domain: &mut Term, universal: bool) -> Result<Term, ExactError> {
         let c = self.contract;
         let ram = self.s.declare_array("entry_ram", 64, 8);
         self.entry_ram = Some(ram);
@@ -241,7 +241,7 @@ impl Engine<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn transfer(&mut self, memory: &mut Term, bus: Bus, access: Access, address: Term,
-        write: Option<Term>, watched: bool, producer: bool) -> Result<Transfer, String> {
+        write: Option<Term>, watched: bool, producer: bool) -> Result<Transfer, ExactError> {
         let len = usize::from(access.width.bits() / 8);
         if write.is_some() { self.telemetry.physical_store_bytes = self.telemetry.physical_store_bytes.saturating_add(len as u64); }
         self.spend((self.windows.len() + 8).saturating_mul(len))?;

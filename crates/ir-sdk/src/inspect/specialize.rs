@@ -104,7 +104,7 @@ pub(crate) fn write(
     query: &Query,
     format: Format,
     context: Context<'_>,
-    resolve: &mut specialize::ResolveLeaf<'_>,
+    resolve: &mut impl FnMut(ir_core::ast::BlockId, Address) -> Result<Option<specialize::Leaf>, String>,
 ) -> Result<(), String> {
     let Context {
         entry,
@@ -163,6 +163,21 @@ pub(crate) fn write(
         min_token_width: ir_core::ast::Width::B64,
         status_input: (arch_x86::UNDEFINED_FLAGS, ir_core::ast::Width::B16),
     });
+    // The pass has an Option-only leaf hook. Never publish a partial residual
+    // when discovery failed rather than simply declining an optional leaf.
+    let mut failure = None;
+    let mut lookup = |block, target| {
+        if failure.is_some() {
+            return None;
+        }
+        match resolve(block, target) {
+            Ok(leaf) => leaf,
+            Err(error) => {
+                failure = Some(error);
+                None
+            }
+        }
+    };
     let calls = if query.closed_image {
         let immutable = ReadOnlyImage::new(image.readonly)?;
         let closed = specialize::Closed {
@@ -172,11 +187,11 @@ pub(crate) fn write(
             result_regs: [abi.results, abi.fp_results],
             leaf_abi,
         };
-        Some((closed, resolve))
+        Some((closed, &mut lookup as &mut specialize::ResolveLeaf<'_>))
     } else {
         None
     };
-    let mut residual = ir_passes::specialize(
+    let result = ir_passes::specialize(
         ir_passes::SpecializationInput {
             function: f,
             source,
@@ -186,7 +201,11 @@ pub(crate) fn write(
             calls,
         },
         observation,
-    )?;
+    );
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut residual = result?;
     let origins: std::collections::BTreeSet<_> = residual.blocks.iter().copied().collect();
     let removed = f.blocks.len() - origins.len();
     // Both tracked transformations include dominator CSE and verified cleanup.

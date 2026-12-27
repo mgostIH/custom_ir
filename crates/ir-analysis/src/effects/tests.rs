@@ -13,6 +13,23 @@ use ir_core::provenance::Address;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn effects_exhaustion_is_distinct_from_invalid_analysis() -> Result<(), String> {
+    use super::{Budget, SummaryError};
+    let mut budget = Budget(2);
+    budget.spend(2)?;
+    assert_eq!(budget.spend(1), Err(SummaryError::BudgetExceeded));
+    assert_eq!(SummaryError::BudgetExceeded.to_string(), "effect summary work budget exceeded");
+
+    let entry = Address { context: ContextId(0), pc: 0 };
+    let bodies = BTreeMap::from([(entry, ir_core::text::parse("fn @f() -> () { entry: ret }")?)]);
+    let abi = &arch_common::abi::SYSV;
+    let mut analysis = crate::analyze(&bodies, abi)?;
+    analysis.ranges.remove(&entry);
+    assert!(matches!(super::summarize(&bodies, &analysis, abi), Err(SummaryError::Invalid(_))));
+    Ok(())
+}
+
+#[test]
 fn a_branch_refined_machine_call_cannot_resolve_to_a_detached_body() -> Result<(), String> {
     use ir_core::text::parse;
     let entry = Address { context: ContextId(0), pc: 0x4000 };
@@ -754,7 +771,7 @@ fn sink_fixture(programs: &[(u64, &str)]) -> Result<BTreeMap<Address, Effects>, 
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let abi = &arch_common::abi::AAPCS;
     let (analysis, _) = analyze_fixture(&functions, abi, &BTreeMap::new(), Some(fixture_address(DECLARED_SINK.0)))?;
-    super::summarize(&functions, &analysis, abi)
+    super::summarize(&functions, &analysis, abi).map_err(Into::into)
 }
 
 #[test]

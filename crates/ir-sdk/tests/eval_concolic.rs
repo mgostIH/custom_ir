@@ -768,6 +768,28 @@ fn replay_verify_guest_pops_callee_frame_when_return_pc_matches_callee_entry() {
 
 #[cfg(feature = "cranelift")]
 #[test]
+fn cranelift_parity_reports_rejected_callee_compilation() {
+    // The caller has no flag accesses. The callee writes flags, requiring replay observers.
+    let elf = build_test_elf(&[
+        (TEST_TEXT_BASE, "caller", &[0xe8, 0x0b, 0, 0, 0, 0xc3]),
+        (TEST_TEXT_BASE + 0x10, "callee", &[0x31, 0xc0, 0xc3]),
+    ]);
+    let program = Program::<Elf64>::from_elf_bytes(elf).expect("ELF");
+    let report = program
+        .function(TEST_TEXT_BASE)
+        .expect("caller")
+        .eval()
+        .run_with_cranelift_parity()
+        .expect("interpreter result");
+    assert_eq!(report.interpreted.stop, EvalStop::Returned);
+    assert!(matches!(
+        report.status,
+        CraneliftParityStatus::CompileFailed { reason } if reason.contains("replay observers")
+    ));
+}
+
+#[cfg(feature = "cranelift")]
+#[test]
 fn cranelift_parity_nested_call_depth_limit_and_uninit_scratch_buffer() {
     // 0x401000 outer: call inner; lea eax, [rax + 10]; ret  (avoids RFLAGS so no Op::Observe)
     let outer: &[u8] = &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0x8d, 0x40, 0x0a, 0xc3];

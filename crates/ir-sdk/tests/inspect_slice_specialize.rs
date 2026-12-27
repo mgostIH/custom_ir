@@ -836,6 +836,23 @@ fn raw_thumb_nonleaf_return_is_a_seed() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn closed_image_surfaces_decode_failure_in_a_reachable_leaf() -> Test {
+    let scratch = fixture("invalid-leaf")?;
+    // call read_frame; ret. The callee starts with push es, invalid in long mode.
+    let path = synthetic_elf(&scratch, &[0xe8, 0x2b, 0xff, 0xff, 0xff, 0xc3], &[])?;
+    let mut bytes = fs::read(&path)?;
+    bytes[0x12a0] = 0x06;
+    fs::write(&path, bytes)?;
+    let mut opts = special("rdi=0x402000", Ir)?;
+    let query = opts.specialize.as_mut().expect("specialization options");
+    query.closed_image = true;
+    query.inline_leaves = true;
+    let error = report(&path, "401370", &opts).expect_err("invalid leaf").to_string();
+    assert!(error.contains("0x4012a0") && error.contains("invalid"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn closed_image_prunes_only_permanent_reads_and_keeps_leaf_fault_pc()
 -> Result<(), Box<dyn std::error::Error>> {
     let scratch = fixture("inline-fault")?;

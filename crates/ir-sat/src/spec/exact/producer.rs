@@ -544,7 +544,7 @@ impl Engine<'_> {
         valid
     }
 
-    pub(super) fn capture_return(&mut self, regs: &Registers, ram: Term, domain: &mut Term) -> Result<Option<Term>, String> {
+    pub(super) fn capture_return(&mut self, regs: &Registers, ram: Term, domain: &mut Term) -> Result<Option<Term>, ExactError> {
         if self.contract.binary_exit != BinaryExit::MachineReturn { return Ok(None); }
         let p = self.contract.machine.as_ref().ok_or("missing live machine program")?;
         let body = p.machine_body().ok_or("missing machine provenance")?;

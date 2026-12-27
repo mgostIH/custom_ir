@@ -37,6 +37,66 @@ use super::{
     Source, Verdict,
 };
 
+/// Only a concrete guest fault can discharge a fault witness. Interpreter,
+/// binding and observation errors are failures of replay, not of the guest.
+#[derive(Debug)]
+pub(super) enum StepReplayError {
+    Fault(String),
+    UndefinedFlags,
+    OutOfFuel,
+    Unexpected(String),
+}
+
+impl From<String> for StepReplayError {
+    fn from(error: String) -> Self { Self::Unexpected(error) }
+}
+
+impl From<&str> for StepReplayError {
+    fn from(error: &str) -> Self { Self::Unexpected(error.into()) }
+}
+
+impl std::fmt::Display for StepReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unexpected(why) | Self::Fault(why) => why,
+            Self::UndefinedFlags => "unconfigured input 0",
+            Self::OutOfFuel => OUT_OF_FUEL,
+        })
+    }
+}
+
+/// A full replay must finish both sides. Retain the exhausted side until
+/// the caller chooses between a budget refusal and a diagnostic.
+#[derive(Debug)]
+pub(super) enum ReplayError {
+    OutOfFuel(&'static str),
+    Failed(String),
+}
+
+impl ReplayError {
+    fn at(stage: &'static str, error: StepReplayError) -> Self {
+        match error {
+            StepReplayError::OutOfFuel => Self::OutOfFuel(stage),
+            StepReplayError::UndefinedFlags | StepReplayError::Unexpected(_) | StepReplayError::Fault(_) => {
+                Self::Failed(format!("{stage}: {error}"))
+            }
+        }
+    }
+}
+
+impl From<String> for ReplayError {
+    fn from(error: String) -> Self { Self::Failed(error) }
+}
+
+impl From<ReplayError> for String {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::OutOfFuel(stage) => format!("{stage}: {OUT_OF_FUEL}"),
+            ReplayError::Failed(why) => why,
+        }
+    }
+}
+
 /// Where one concrete step of the binary (see [`step`]) ended.
 pub(super) enum StepEnd {
     /// It entered cut block `block` with these parameter values, registers and memory.
@@ -66,7 +126,7 @@ pub(super) fn step(
     uncut: &std::collections::BTreeSet<(usize, usize)>,
     block_budget: u64,
     undef_flags: &[(ChoiceKey, u16)],
-) -> Result<StepEnd, String> {
+) -> Result<StepEnd, StepReplayError> {
     let executable = Executable::new(binary)?;
     let block_id = BlockId(u32::try_from(block).map_err(|_| "block index out of range")?);
     let params = &binary.blocks.get(block).ok_or("resume block out of range")?.params;
@@ -98,7 +158,7 @@ pub(super) fn step(
                 let site = machine.site().ok_or("missing replay site")?;
                 host.set_site(site);
                 let mut at = match site { Site::Term(b) => Some(b.0 as usize), Site::Inst(..) => None };
-                if let Step::Exit(exit) = machine.step(&mut host)? {
+                if let Step::Exit(exit) = machine.step(&mut host).map_err(host.replay_failure)? {
                     if let Some(stack) = &mut stack
                         && let Some(Site::Term(caller)) = host.advance(stack, &mut machine, site, &exit)? {
                         at = Some(caller.0 as usize);
@@ -133,7 +193,7 @@ pub(super) fn step(
             }
         }
     }
-    match end.ok_or(OUT_OF_FUEL)? {
+    match end.ok_or(StepReplayError::OutOfFuel)? {
         Err(StepEnd::Cut { block: cut, .. }) => {
             let params = binary.blocks[cut]
                 .params
@@ -307,15 +367,11 @@ pub(super) fn spec_observations(
     let frozen = c.frozen(&case.registers)?;
     let mut state = State::new(&frozen);
     let mut expected = empty_observations(c);
-    let mut out_of_fuel = false;
-    let run = state.run(case, Side::Spec, 0, &mut expected, |args, host| {
-        let exit = interpret(&spec, args, host, block_budget)?;
-        out_of_fuel = exit.is_none();
-        exit.ok_or_else(|| OUT_OF_FUEL.into())
-    });
-    match run {
+    match state.run(case, Side::Spec, 0, &mut expected, |args, host| {
+        interpret(&spec, args, host, block_budget)
+    }) {
         Ok(()) => Ok(Some(expected)),
-        Err(_) if out_of_fuel => Ok(None),
+        Err(StepReplayError::OutOfFuel) => Ok(None),
         Err(error) => Err(format!("spec replay: {error}")),
     }
 }
@@ -334,18 +390,18 @@ fn observe(
     entry: &Case,
     out: &mut Observations,
     machine_side: bool,
-) -> Result<(), String> {
+) -> Result<(), StepReplayError> {
     let returns = match (expected_exit, exit) {
         (BinaryExit::Return, Exit::Return(values)) => values,
         (BinaryExit::MachineReturn, Exit::IndirectJump(actual)) => {
             let (target, sp, expected) = return_state(c, entry)?;
             if target != actual || register(registers, sp)?.low_u64() != expected {
-                return Err("machine return token or SP mismatch".into());
+                return Err(StepReplayError::Fault("machine return token or SP mismatch".into()));
             }
             Vec::new()
         }
         (BinaryExit::Indirect(expected), Exit::IndirectJump(actual)) if expected == actual => Vec::new(),
-        (expected, actual) => return Err(format!("wrong exit: expected {expected:?}, got {actual:?}")),
+        (expected, actual) => return Err(StepReplayError::Fault(format!("wrong exit: expected {expected:?}, got {actual:?}"))),
     };
     out.outputs.clear();
     for &(left, right) in &c.outputs {
@@ -591,12 +647,12 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
         let undef_flags = if let Some((binary, spec)) = &native {
             state
                 .run(&cases.input, Side::Binary, binary_windows, &mut actual, |args, host| {
-                    run_native(binary, args, host, binary_windows, options.block_budget)
+                    run_native(binary, args, host, binary_windows, options.block_budget).map_err(Into::into)
                 })
                 .map_err(|error| format!("binary case {i}: {error}"))?;
             state
                 .run(&cases.input, Side::Spec, spec_windows, &mut expected, |args, host| {
-                    run_native(spec, args, host, spec_windows, options.block_budget)
+                    run_native(spec, args, host, spec_windows, options.block_budget).map_err(Into::into)
                 })
                 .map_err(|error| format!("spec case {i}: {error}"))?;
             if actual == expected {
@@ -608,10 +664,9 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
             }
             recorded
         } else {
-            // A sampled invocation of a lifted x86 leaf may choose concrete
-            // undefined flags. Record every choice; SMT replay and explicit
-            // witness tapes must never use this sampling policy.
-            let flags = if c.symbolic_undefined_flags && c.machine.is_some() && c.calls.is_none() {
+            // Only differential execution may sample undefined flags. Record
+            // every dynamic choice, including those in receipt-backed calls.
+            let flags = if c.symbolic_undefined_flags && (c.machine.is_some() || c.calls.is_some()) {
                 ReplayFlags::Sample
             } else {
                 ReplayFlags::Model(&[])
@@ -713,7 +768,7 @@ pub(super) fn replay_with_undef_flags_recorded(
     case: &Case,
     block_budget: u64,
     undef_flags: &[(ChoiceKey, u16)],
-) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), ReplayError> {
     replay_with_undef_flags_inner(binary, spec, c, case, block_budget, ReplayFlags::Model(undef_flags))
 }
 
@@ -730,19 +785,13 @@ fn replay_with_undef_flags_inner(
     case: &Case,
     block_budget: u64,
     flags: ReplayFlags<'_>,
-) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
-    let explicit_undef_flags = matches!(flags, ReplayFlags::Explicit(_));
-    let sample_undef_flags = matches!(flags, ReplayFlags::Sample);
-    let undef_flags = match flags {
-        ReplayFlags::Explicit(tape) | ReplayFlags::Model(tape) => tape,
-        ReplayFlags::Sample => &[],
-    };
+) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), ReplayError> {
     c.validate(binary, spec)?;
     c.validate_case(case)?;
     let frozen = c.frozen(&case.registers)?;
     let c = frozen.as_ref();
     if !entry_requires_hold(c, case)? {
-        return Err("case violates entry preconditions".into());
+        return Err(ReplayError::Failed("case violates entry preconditions".into()));
     }
     let spec = Executable::new(spec).map_err(|error| format!("spec: {error}"))?;
     let mut state = State::new(c);
@@ -752,7 +801,7 @@ fn replay_with_undef_flags_inner(
     if let Some(plan) = &c.calls {
         // Replay with the complete bank and RAM, not the receipt observation:
         // SP and postcondition inputs may be absent from that projection.
-        state.run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
+        state.run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
             host.set_dead_undef_sites(host::dead_undef_flag_sites(binary));
             let mut stack = crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH);
             let mut machine = Executable::new(binary)?.start(args)?;
@@ -760,35 +809,35 @@ fn replay_with_undef_flags_inner(
             loop {
                 let site = machine.site().ok_or("missing replay site")?;
                 if matches!(site, Site::Term(_)) {
-                    remaining = remaining.checked_sub(1).ok_or(OUT_OF_FUEL)?;
+                    remaining = remaining.checked_sub(1).ok_or(StepReplayError::OutOfFuel)?;
                 }
                 host.set_site(site);
-                if let Step::Exit(exit) = machine.step(host)? {
+                if let Step::Exit(exit) = machine.step(host).map_err(host.replay_failure)? {
                     if host.advance(&mut stack, &mut machine, site, &exit)?.is_some() { continue; }
                     host.check_return(Some(site), &machine, &exit)?;
                     recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
                     return Ok(exit);
                 }
             }
-        }).map_err(|error| format!("original-body replay: {error}"))?;
+        }).map_err(|error| ReplayError::at("original-body replay", error))?;
     } else {
         let binary_dead = host::dead_undef_flag_sites(binary);
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
             .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0,
-                undef_flags, sample_undef_flags, explicit_undef_flags, true, &mut actual, |args, host| {
+                flags, true, &mut actual, |args, host| {
                 host.set_dead_undef_sites(binary_dead);
-                let res = interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into());
+                let exit = interpret(&binary, args, host, block_budget)?;
                 recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
-                res
+                Ok(exit)
             })
-            .map_err(|error| format!("binary replay: {error}"))?;
+            .map_err(|error| ReplayError::at("binary replay", error))?;
     }
     state
         .run(case, Side::Spec, 0, &mut expected, |args, host| {
-            interpret(&spec, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into())
+            interpret(&spec, args, host, block_budget)
         })
-        .map_err(|error| format!("spec replay: {error}"))?;
+        .map_err(|error| ReplayError::at("spec replay", error))?;
     Ok((actual, expected, recorded))
 }
 
@@ -845,7 +894,7 @@ fn replay_with_callees_inner(
     let left_plan = c.site_axioms.as_deref();
     if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
         let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
-        return replay_with_undef_flags_inner(left, right, c, case, block_budget, flags);
+        return replay_with_undef_flags_inner(left, right, c, case, block_budget, flags).map_err(Into::into);
     }
     c.validate(left, right)?;
     c.validate_case(case)?;
@@ -860,8 +909,9 @@ fn replay_with_callees_inner(
     let mut recorded = Vec::new();
     let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
     let left_dead = host::dead_undef_flag_sites(left);
+    let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
     state
-        .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, left_undef_flags, false, explicit_choices, true, &mut actual, |args, host| {
+        .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
             host.set_dead_undef_sites(left_dead);
             let res = run_callee_frame(
                 None,
@@ -873,7 +923,7 @@ fn replay_with_callees_inner(
                 &mut left_remaining,
                 0,
             )?
-            .ok_or_else(|| OUT_OF_FUEL.into());
+            .ok_or(StepReplayError::OutOfFuel);
             recorded.extend(host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)));
             res
         })
@@ -884,7 +934,7 @@ fn replay_with_callees_inner(
     let right_dead = compare_mode.then(|| host::dead_undef_flag_sites(right));
     let mut right_remaining = block_budget.saturating_mul(16).max(block_budget);
     state
-        .run_with_undef_flags_mode_explicit(case, Side::Spec, right_bus, right_exit, 0, right_undef, false, false, compare_mode, &mut expected, |args, host| {
+        .run_with_undef_flags_mode_explicit(case, Side::Spec, right_bus, right_exit, 0, ReplayFlags::Model(right_undef), compare_mode, &mut expected, |args, host| {
             if compare_mode {
                 if let Some(dead) = right_dead {
                     host.set_dead_undef_sites(dead);
@@ -900,12 +950,11 @@ fn replay_with_callees_inner(
                     0,
                 )?;
                 recorded.extend(host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)));
-                res
+                res.ok_or(StepReplayError::OutOfFuel)
             } else {
                 let exec = Executable::new(right).map_err(|error| format!("spec: {error}"))?;
-                interpret(&exec, args, host, block_budget)?
+                interpret(&exec, args, host, block_budget)
             }
-            .ok_or_else(|| OUT_OF_FUEL.into())
         })
         .map_err(|error| format!("right replay: {error}"))?;
     Ok((actual, expected, recorded))
@@ -1007,7 +1056,7 @@ fn run_callee_frame(
                     break;
                 }
                 Step::Exit(exit) => {
-                    if depth == 0 { host.check_return(site, &machine, &exit)?; }
+                    if depth == 0 { host.check_return(site, &machine, &exit).map_err(|e| e.to_string())?; }
                     return Ok(Some(exit));
                 }
                 Step::Advanced(_) => {
@@ -1096,22 +1145,21 @@ fn run_native(
 
 pub(super) const OUT_OF_FUEL: &str = "interpreter block budget exhausted";
 
-/// The exit of a run, or `None` if it executes `block_budget` blocks without exiting.
 fn interpret(
     program: &Executable<'_>,
     args: &[Bits],
     host: &mut Host<'_>,
     block_budget: u64,
-) -> Result<Option<Exit>, String> {
+) -> Result<Exit, StepReplayError> {
     let mut machine = program.start(args)?;
     for _ in 0..block_budget {
         loop {
             let site = machine.site();
             if let Some(site) = site { host.set_site(site); }
             let terminator = matches!(site, Some(Site::Term(_)));
-            if let Step::Exit(exit) = machine.step(host)? {
+            if let Step::Exit(exit) = machine.step(host).map_err(host.replay_failure)? {
                 host.check_return(site, &machine, &exit)?;
-                return Ok(Some(exit));
+                return Ok(exit);
             }
             // Every executed terminator starts a new block, including self-loops.
             if terminator {
@@ -1119,7 +1167,7 @@ fn interpret(
             }
         }
     }
-    Ok(None)
+    Err(StepReplayError::OutOfFuel)
 }
 
 /// Number of fast memory windows to enable. The fast-path guard checks bounds,
@@ -1213,37 +1261,10 @@ impl<'a> State<'a> {
         side: Side,
         fast_count: usize,
         observations: &mut Observations,
-        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
-    ) -> Result<(), String> {
-        self.run_with_undef_flags(case, side, fast_count, &[], observations, execute)
-    }
-
-    fn run_with_undef_flags(
-        &mut self,
-        case: &Case,
-        side: Side,
-        fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
-        observations: &mut Observations,
-        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
-    ) -> Result<(), String> {
-        self.run_with_undef_flags_explicit(case, side, fast_count, undef_flags, false, observations, execute)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_with_undef_flags_explicit(
-        &mut self,
-        case: &Case,
-        side: Side,
-        fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
-        explicit_undef_flags: bool,
-        observations: &mut Observations,
-        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
-    ) -> Result<(), String> {
-        let bus = side.bus(self.contract);
-        let expected_exit = side.exit(self.contract);
-        self.run_with_undef_flags_mode_explicit(case, side, bus, expected_exit, fast_count, undef_flags, false, explicit_undef_flags, side == Side::Binary, observations, execute)
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, StepReplayError>,
+    ) -> Result<(), StepReplayError> {
+        self.run_with_undef_flags_mode_explicit(case, side, side.bus(self.contract), side.exit(self.contract),
+            fast_count, ReplayFlags::Model(&[]), side == Side::Binary, observations, execute)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1254,13 +1275,11 @@ impl<'a> State<'a> {
         bus: Bus,
         expected_exit: BinaryExit,
         fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
-        default_undef_flags: bool,
-        explicit_undef_flags: bool,
+        flags: ReplayFlags<'_>,
         machine_side: bool,
         observations: &mut Observations,
-        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, String>,
-    ) -> Result<(), String> {
+        execute: impl FnOnce(&[Bits], &mut Host<'_>) -> Result<Exit, StepReplayError>,
+    ) -> Result<(), StepReplayError> {
         let c = self.contract;
         self.memory.reset_all(c, case);
         self.registers.retain(|reg, value| {
@@ -1283,6 +1302,11 @@ impl<'a> State<'a> {
             });
         }
         observations.stores.clear();
+        let (undef_flags, sample, explicit) = match flags {
+            ReplayFlags::Model(tape) => (tape, false, false),
+            ReplayFlags::Explicit(tape) => (tape, false, true),
+            ReplayFlags::Sample => (&[][..], true, false),
+        };
         let mut host = Host::with_undef_flags_mode(
             c,
             side,
@@ -1292,9 +1316,9 @@ impl<'a> State<'a> {
             &mut observations.stores,
             fast_count,
             undef_flags,
-            default_undef_flags,
+            sample,
         );
-        host.set_explicit_undef_flags(explicit_undef_flags);
+        host.set_explicit_undef_flags(explicit);
         host.set_allow_dead_undef(machine_side);
         if matches!(side, Side::Binary) {
             host.protected.extend(active_slot(c, case));
@@ -1319,6 +1343,132 @@ impl<'a> State<'a> {
 mod tests {
     use super::*;
     use ir_core::text::parse;
+
+    #[test]
+    fn replay_distinguishes_guest_faults_from_incomplete_and_unexpected_steps() -> Result<(), String> {
+        let c = Contract::default();
+        let case = Case { registers: BTreeMap::new(), memory: Vec::new() };
+        let run = |body: &str, budget| {
+            let f = parse(body).expect("valid test IR");
+            step(&f, &c, 0, HashMap::new(), &case, &case, &[], &Default::default(), budget, &[])
+        };
+        assert!(matches!(run("fn @f() -> () { entry: ret }", 0), Err(StepReplayError::OutOfFuel)));
+        assert!(matches!(run("fn @f() -> () { entry: trap_exit[7] }", 1), Err(StepReplayError::Fault(_))));
+        assert!(matches!(run("fn @f() -> () { entry: %u:bv16 = read_input[0,bv16]\n ret }", 1),
+            Err(StepReplayError::UndefinedFlags)));
+        assert!(matches!(run("fn @f() -> () { entry: %u:bv8 = read_input[0,bv8]\n ret }", 1),
+            Err(StepReplayError::Unexpected(_))));
+        assert!(matches!(run("fn @f(%x:bv8) -> bv8 { entry: ret %x }", 1), Err(StepReplayError::Unexpected(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn authentic_return_with_a_changed_raw_link_is_a_guest_fault() -> Result<(), String> {
+        use arch_common::registers::gba::{LR, SP, THUMB};
+        use crate::receipt::{MachineKind, Program};
+        use ir_core::{ast::Width, provenance::Address};
+
+        let at = Address { context: THUMB, pc: 0x0800_0000 };
+        let program = Program::lift(MachineKind::GbaAapcs, &arch_common::abi::AAPCS,
+            &arch_gba::Gba, at.pc, &0x4770_u16.to_le_bytes(), at)?; // bx lr
+        let c = Contract { binary_exit: BinaryExit::MachineReturn, machine: Some(program), ..Default::default() };
+        let binary = c.machine.as_ref().expect("lifted BX").original().function();
+        let entry = Case {
+            registers: [(LR, Bits::from_u64(Width::B32, 0x0800_0010)),
+                        (SP, Bits::from_u64(Width::B32, 0x0300_7f00))].into(),
+            memory: Vec::new(),
+        };
+        let run = |c: &Contract, state: &Case, entry: &Case| {
+            step(binary, c, 0, HashMap::new(), state, entry, &[], &Default::default(), 8, &[])
+        };
+        assert!(matches!(run(&c, &entry, &entry), Ok(StepEnd::Exit(_))));
+        // BX masks bit 1 in ARM mode: even a matching destination must not
+        // conceal consumption of a different raw link token.
+        let mut state = entry.clone();
+        state.registers.insert(LR, Bits::from_u64(Width::B32, 0x0800_0012));
+        assert!(matches!(run(&c, &state, &entry),
+            Err(StepReplayError::Fault(why)) if why.contains("different link token")));
+        state.registers.remove(&LR);
+        assert!(matches!(run(&c, &entry, &state), Err(StepReplayError::Unexpected(_))));
+        let unbound = Contract { binary_exit: BinaryExit::MachineReturn, ..Default::default() };
+        assert!(matches!(run(&unbound, &entry, &entry), Err(StepReplayError::Unexpected(_))));
+
+        let memory = PhysicalMemory::all(&c);
+        let mut registers = entry.registers.clone();
+        let mut stores = Vec::new();
+        let mut host = Host::new(&c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
+        host.bind_return(&entry)?;
+        let machine = Executable::new(binary)?.start(&[])?;
+        // An unexecuted return site has no consumed SSA token.
+        for site in [None, Some(Site::Term(BlockId(0)))] {
+            assert!(matches!(host.check_return(site, &machine, &Exit::IndirectJump(at)),
+                Err(StepReplayError::Unexpected(_))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_valid_memory_events_can_reproduce_guest_faults() {
+        use ir_core::ast::{Access, Endian, Width};
+        use ir_eval::{Event, MachineEnv};
+        let contract = Contract { binary_bus: Bus::Gba, ..Default::default() };
+        let memory = PhysicalMemory::all(&contract);
+        let reject = |event| {
+            let mut registers = BTreeMap::new();
+            let mut stores = Vec::new();
+            let mut host = Host::new(&contract, Bus::Gba, &memory, &mut registers, &mut stores, 0);
+            let error = host.event(event).expect_err("rejected memory event");
+            (host.replay_failure)(error)
+        };
+        let half = Access { width: Width::B16, endian: Endian::Little, align: 2 };
+        let value = Bits::from_u64(Width::B8, 1);
+        // An invalid encoding or value must not be hidden by misalignment or an unmapped address.
+        assert!(matches!(reject(Event::WriteMem(1, half, &value)),
+            StepReplayError::Unexpected(why) if why.contains("write width mismatch")));
+        assert!(matches!(reject(Event::ReadMem(1, Access { align: 3, ..half })),
+            StepReplayError::Unexpected(why) if why.contains("unsupported memory access")));
+        assert!(matches!(reject(Event::ReadMem(1, Access { endian: Endian::Big, ..half })),
+            StepReplayError::Unexpected(why) if why.contains("unsupported GBA bus access")));
+        assert!(matches!(reject(Event::ReadMem(1, half)),
+            StepReplayError::Fault(why) if why.contains("alignment precondition")));
+        assert!(matches!(reject(Event::ReadMem(2, half)),
+            StepReplayError::Fault(why) if why.contains("unmapped")));
+    }
+
+    #[test]
+    fn protected_and_invalid_guest_addresses_remain_memory_faults() -> Result<(), String> {
+        use crate::{receipt::{MachineKind, Program}, spec::{Byte, Region}};
+        use ir_core::{ast::{Access, ContextId, Endian, Width}, provenance::Address};
+        use ir_eval::{Event, MachineEnv};
+        let mut contract = Contract {
+            regions: vec![
+                Region::absolute(0x1000, vec![Byte::fixed(0); 2], RegionKind::ReadOnly)?,
+                Region::absolute(0x2000, vec![Byte::fixed(0); 2], RegionKind::MmioWrite)?,
+            ],
+            ..Default::default()
+        };
+        let memory = PhysicalMemory::all(&contract);
+        let half = Access { width: Width::B16, endian: Endian::Little, align: 1 };
+        let value = Bits::from_u64(Width::B16, 1);
+        let fault = |c: &Contract, event, reason: &str| {
+            let mut registers = BTreeMap::new();
+            let mut stores = Vec::new();
+            let mut host = Host::new(c, Bus::Flat, &memory, &mut registers, &mut stores, 0);
+            host.protected.push(0x3000);
+            let error = host.event(event).expect_err("guest memory fault");
+            assert!(matches!((host.replay_failure)(error), StepReplayError::Fault(why) if why.contains(reason)));
+        };
+        fault(&contract, Event::WriteMem(0x1000, half, &value), "read-only");
+        fault(&contract, Event::ReadMem(0x2000, half), "write-only");
+        fault(&contract, Event::WriteMem(0x3000, half, &value), "active return slot");
+        fault(&contract, Event::ReadMem(u64::MAX, half), "unmapped");
+        contract.machine = Some(Program::supplied(
+            Address { context: ContextId(0), pc: 0 }, MachineKind::MipsO32N64,
+            &arch_common::abi::O32, parse("fn @f() -> () { entry: ret }")?,
+        )?);
+        fault(&contract, Event::ReadMem(0x8000_0000, half), "non-sign-extended O32");
+        Ok(())
+    }
 
     #[test]
     fn cut_trace_reports_only_actual_limit_stops() -> Result<(), String> {
