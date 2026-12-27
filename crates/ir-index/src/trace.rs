@@ -504,6 +504,16 @@ impl Trace {
     }
 
     fn validate_coordinates(&self, isa: &str) -> Result<(), String> {
+        // A typed caller can edit observations after parsing. Recheck wire
+        // invariants here so zero-count records cannot become witnesses.
+        if !(1..=VERSION).contains(&self.trace_version) {
+            return Err(format!("unsupported trace_version {}; expected 1 or {VERSION}", self.trace_version));
+        }
+        let legacy = self.trace_version == 1;
+        if legacy && !(self.call_samples.is_empty() && self.mem_ranges.is_empty()
+            && self.vptr_samples.is_empty() && self.contextual_hits.is_empty()) {
+            return Err("samples and contextual hits require trace_version 2".into());
+        }
         let word = |n: u64| isa != "gba" || u32::try_from(n).is_ok();
         let coordinate = |n: u64| match isa {
             "mips" => Code::selector(isa,n).is_ok(),
@@ -515,10 +525,13 @@ impl Trace {
         let code = |n, c| pc(n) && context(c) && !(isa == "gba" && n & 1 != 0 && c == Some(0));
         let owner = |o: Option<u64>, c: Option<u32>| o.map_or(c.is_none(), |n| code(n,c));
         let range = |min, max| word(min) && word(max) && min <= max;
-        if !coordinate(self.module_base) || !coordinate(self.image_base) || !self.hits.keys().copied().all(pc)
-            || self.contextual_hits.keys().any(|&Pc(c,n)| !code(n,Some(c)))
-            || self.edges.iter().any(|(&s, edges)| edges.keys().any(|e| !code(s,e.src_context)
-                || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc) || !owner(e.owner,e.owner_context)))
+        if !coordinate(self.module_base) || !coordinate(self.image_base)
+            || self.hits.iter().any(|(&n, &count)| count == 0 || !pc(n))
+            || self.contextual_hits.iter().any(|(&Pc(c,n), &count)| count == 0 || !code(n,Some(c)))
+            || self.edges.iter().any(|(&s, edges)| edges.iter().any(|(e, &count)| count == 0
+                || legacy && (e.src_context.is_some() || e.dst_context.is_some() || e.owner.is_some() || e.vptr_offset.is_some() || e.vptr_at_load)
+                || (e.vptr_offset.is_some() || e.vptr_at_load) && e.vptr.is_none()
+                || !code(s,e.src_context) || !code(e.dst,e.dst_context) || !e.vptr.is_none_or(pc) || !owner(e.owner,e.owner_context)))
             || self.call_samples.iter().any(|(&s, samples)| samples.iter().any(|c| !code(s,c.site_context)
                 || !code(c.callee,c.callee_context) || !owner(c.owner,c.owner_context) || !c.return_reg.is_none_or(word) || !c.regs.values().copied().all(word)))
             || self.vptr_samples.iter().any(|(&s, samples)| samples.iter().any(|v| !code(s,v.site_context)
@@ -531,7 +544,7 @@ impl Trace {
                 v.strip_prefix("0x").and_then(|v| u64::from_str_radix(v, 16).ok()).is_none_or(|v| !word(v)))
                 || s.memory.iter().any(|m| m.bytes.len().checked_sub(1)
                     .and_then(|last| m.addr.checked_add(last as u64)).is_none_or(|end| !word(end))))) {
-            return Err(format!("invalid trace context, range or out-of-width coordinate/register for {isa}"));
+            return Err(format!("invalid trace context, count, range or out-of-width coordinate/register for {isa}"));
         }
         Ok(())
     }

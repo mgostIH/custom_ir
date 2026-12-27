@@ -352,6 +352,8 @@ pub struct Reuse {
 pub struct ReplayInput {
     path: PathBuf,
     file: File,
+    isa: arch_common::Isa,
+    abi: arch_common::target::AbiId,
     records: std::sync::OnceLock<Result<crate::ReuseTable, String>>,
 }
 
@@ -361,7 +363,14 @@ impl ReplayInput {
             let file = &self.path;
             let index = Index::read_with_jobs(BufReader::new(&self.file), jobs)
                 .map_err(|e| format!("{}: {e}", file.display()))?;
-            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --index-reusable)", file.display()))
+            // The archive reader validates each artifact in isolation. Check
+            // its declared target before dropping the header and exposing SCCs.
+            let source = &index.header.semantic_contract;
+            if source.isa != self.isa.as_str() || source.abi != self.abi.as_str() {
+                return Err(format!("{}: replay archive indexed for {}/{}, expected {}/{}",
+                    file.display(), source.isa, source.abi, self.isa, self.abi));
+            }
+            index.reuse.ok_or_else(|| format!("{}: the index holds no reuse records (build it with --replay)", file.display()))
         }).as_ref().map_err(Clone::clone)
     }
 }
@@ -635,7 +644,11 @@ fn prepare_reuse(header: &crate::Header, previous: Option<&Path>) -> Result<Reus
     // Bind the file before starting discovery, not on the reader thread.
     let old = previous.map(|path| {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok::<_, String>(ReplayInput { path: path.to_owned(), file, records: std::sync::OnceLock::new() })
+        Ok::<_, String>(ReplayInput {
+            path: path.to_owned(), file,
+            isa: semantic.isa.parse()?, abi: semantic.abi.parse()?,
+            records: std::sync::OnceLock::new(),
+        })
     }).transpose()?;
     Ok(Reuse { fingerprint: Some(fingerprint), old })
 }

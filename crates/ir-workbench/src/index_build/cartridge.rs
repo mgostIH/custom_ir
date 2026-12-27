@@ -214,6 +214,7 @@ pub(super) fn gba(
 pub(super) fn fixture(
     ctx: &Context<'_>,
     fixture: &Fixture<'_>,
+    boot: Option<BootView<'_>>,
 ) -> Result<IndexBuildResult, String> {
     let ranges = fixture.decode_ranges();
     let selected = &ctx.request.options.roots;
@@ -236,14 +237,13 @@ pub(super) fn fixture(
                 .unwrap_or_else(|| format!("{:#x}", at.pc)),
         );
     }
-    let boot = if fixture.target == arch_common::MachineTarget::MIPS_O32 {
-        Some(BootView::linked_fixture(
+    let boot = match (boot, ctx.project) {
+        (Some(_), Some(project)) => Some(BootView::linked_fixture(
             fixture.readonly[0].1,
-            ctx.project,
+            Some(project),
             ctx.request.options,
-        )?)
-    } else {
-        None
+        )?),
+        (boot, _) => boot,
     };
     let (extent, data_ranges) = if boot.is_some() {
         let (start, bytes) = fixture.readonly[0];

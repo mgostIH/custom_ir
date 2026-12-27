@@ -221,13 +221,25 @@ pub fn build(request: &BuildRequest<'_>) -> Result<IndexBuildResult, String> {
             )
         }
         IndexSource::Fixture(mode) => mode.visit(|fixture| {
-            let placement = if mode==EmbeddedFixture::N64 {ImagePlacement::MappedBoot{entry:ir_image::fixture::n64::CODE,memory:BootMemory::Mutable}}else{ImagePlacement::Unmapped};
-            let identity=Identity::target(&fixture.digest,fixture.target,placement);
+            let (identity, boot) = fixture_binding(&fixture, request.options)?;
             run(request, identity, fixture.target, start, |ctx| {
-                cartridge::fixture(ctx, &fixture)
+                cartridge::fixture(ctx, &fixture, boot)
             })
         }),
     }
+}
+
+/// Bind project coordinates using the same linked-image view as the decoder.
+/// A project may later narrow the admitted immutable spans, never widen them.
+fn fixture_binding<'a>(
+    fixture: &'a ir_image::fixture::Fixture<'_>,
+    options: &IndexBuildOptions,
+) -> Result<(Identity<'a>, Option<BootView<'a>>), String> {
+    let boot = (fixture.target == MachineTarget::MIPS_O32)
+        .then(|| BootView::linked_fixture(fixture.readonly[0].1, None, options))
+        .transpose()?;
+    let placement = boot.as_ref().map_or(ImagePlacement::Unmapped, |view| view.placement);
+    Ok((Identity::target(&fixture.digest, fixture.target, placement), boot))
 }
 
 fn run(
@@ -982,6 +994,32 @@ fn reconcile_leaves<'a>(
         }
         flow.sync_preserved_slots();
     }
+}
+
+#[test]
+fn linked_fixture_identity_matches_the_published_boot_contract() -> Result<(), String> {
+    let options = IndexBuildOptions::default();
+    let request = BuildRequest {
+        source: IndexSource::Fixture(EmbeddedFixture::N64),
+        origin_sources: &[],
+        options: &options,
+        links: &[],
+        project: None,
+        output: None,
+    };
+    let mut contract = build(&request)?.artifact.header.semantic_contract;
+    EmbeddedFixture::N64.visit(|fixture| {
+        let (identity, _) = fixture_binding(&fixture, &options)?;
+        let mxcsr = contract.assumptions.assume_default_mxcsr;
+        identity.check_executable(&contract, mxcsr)?;
+        let ImagePlacement::MappedBoot { memory, .. } = &mut contract.placement else {
+            panic!("the linked image must have mapped boot coordinates")
+        };
+        assert!(matches!(memory, BootMemory::ImmutableRanges { .. }));
+        *memory = BootMemory::Mutable;
+        assert!(identity.check_executable(&contract, mxcsr).is_err());
+        Ok(())
+    })
 }
 
 #[test]
