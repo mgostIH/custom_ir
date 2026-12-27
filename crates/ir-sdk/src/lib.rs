@@ -190,6 +190,7 @@ pub mod lean;
 /// ```
 #[cfg(feature = "live")]
 pub mod live;
+pub mod options;
 pub mod patch;
 pub mod prelude;
 pub mod program;
@@ -249,6 +250,11 @@ pub use live::{
     MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
     SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
     WriteMemoryOutcome, WriteRegsOutcome,
+};
+pub use options::{
+    ByteLen, CalleePolicy, CaseSensitivity, GuestSpan, IsaEmitPolicy, LeanModuleFormat,
+    LeanModuleOrigin, MxcsrPolicy, OverlayIdentityPolicy, PseudoStyle, ReplayStatus, ReportFormat,
+    StackLayout,
 };
 pub use patch::{
     AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
