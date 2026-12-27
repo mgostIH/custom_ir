@@ -891,3 +891,17 @@ fn pe_leaf_excludes_conflicting_callback_and_foreign_flow_loss() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn open_elf_automatically_protects_its_source_binary() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let source = scratch.path("host.elf");
+    let bytes = fs::read(fixture("host.elf"))?;
+    fs::write(&source, &bytes)?;
+    let program = Program::<Elf64>::open_elf(&source)?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.output = Some(IndexOutput::new(&source));
+    expect_refusal(&request, "refusing to overwrite source");
+    assert_eq!(fs::read(&source)?, bytes);
+    Ok(())
+}

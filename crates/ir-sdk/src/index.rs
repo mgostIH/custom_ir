@@ -49,7 +49,7 @@ pub struct IndexBuildRequest<'a> {
 
 impl<'a> IndexBuildRequest<'a> {
     pub fn new<T: Target>(program: &'a Program<T>) -> Self {
-        Self::from_source(source(program), &[])
+        Self::from_source(source(program), program.source_paths())
     }
 
     pub fn fixture(fixture: EmbeddedFixture) -> Self {
@@ -233,7 +233,7 @@ pub fn build_linked_index<T: Target>(
 ) -> Result<Index> {
     Ok(execute(BuildRequest {
         source: source(program),
-        origin_sources: &[],
+        origin_sources: program.source_paths(),
         options: opts,
         links,
         project: None,
