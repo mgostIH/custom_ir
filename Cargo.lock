@@ -1251,6 +1251,7 @@ dependencies = [
  "ir-runtime",
  "ir-sat",
  "ir-workbench",
+ "object 0.41.0",
  "serde",
  "serde_json",
 ]
