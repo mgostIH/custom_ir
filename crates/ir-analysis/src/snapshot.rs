@@ -690,7 +690,7 @@ pub fn discover_snapshot(
     let code_map = snapshot.executable_map()?;
     let observation = snapshot.policy.observation_contract();
     let mut first_decode_error: Option<SnapshotError> = None;
-    let discovery = discover::discover_scoped_observed(
+    let mut discovery = discover::discover_scoped_observed(
         &[entry],
         snapshot.placement.target.abi(),
         snapshot.readonly_spans(),
@@ -777,6 +777,11 @@ pub fn discover_snapshot(
             }
         }
     }
+    // Bind every decoded peer, not just the requested entry. Discovery::single
+    // and canonical module projections both retain this owner restriction.
+    for body in discovery.bodies.values_mut() {
+        CanonicalBody::bind_snapshot(body);
+    }
     let body = discovery
         .bodies
         .get(&entry)
@@ -855,6 +860,12 @@ mod tests {
             &arch_x86::X86,
         )?;
         assert!(discovered.readonly().is_empty());
+        let owner = discovered.body();
+        assert!(owner.is_snapshot_bound());
+        let restored = owner.seal().restore(owner.function().clone(), owner.provenance().clone())
+            .map_err(|e| SnapshotError::DiscoveryFailed(e.to_string()))?;
+        assert_eq!(restored.id(), owner.id());
+        assert!(restored.is_snapshot_bound());
         let insts: Vec<_> = discovered
             .body()
             .function()

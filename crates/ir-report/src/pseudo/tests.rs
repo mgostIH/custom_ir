@@ -379,6 +379,75 @@ fn matching_elision_tags_cannot_hide_a_device_write_or_transfer()
 }
 
 #[test]
+fn unrelated_folds_and_summaries_cannot_suppress_effects_or_calls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "fn @effects(%x: bv32) -> () {
+        entry:
+            barrier[1]
+            device_write[3, bv32] %x
+            call 0:bv32, 0x2000:bv64, next
+        next: ret
+    }";
+    let block = BlockId(0);
+    let unrelated = Site::Term(BlockId(1));
+    for effect in [
+        Site::Inst(block, 0),
+        Site::Inst(block, 1),
+        Site::Term(block),
+    ] {
+        let mut f = fixture(source, PseudoOptions::default())?;
+        // Rebuild both directions so an unrelated fold cannot be rejected
+        // merely because the provenance links for its target are absent.
+        f.provenance = ProvenanceMap::build(f.body(), f.nodes(), |site| {
+            if site == effect {
+                PlanDisposition::FoldedInto(unrelated)
+            } else {
+                f.provenance.disposition(site).expect("site")
+            }
+        });
+        rejected(&f, "unwitnessed fold");
+        for kind in [
+            SummaryKind::RetainedState,
+            SummaryKind::StructuredTransfer,
+            SummaryKind::ReturnJoin,
+            SummaryKind::FpStatusUpdate,
+        ] {
+            stamp(&mut f, effect, PlanDisposition::Summarized(kind));
+            rejected(&f, "unwitnessed summary");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pure_folds_require_the_selected_consumer() -> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(
+        "fn @choose(%x: bv32) -> bv32 {
+        entry:
+            %y: bv32 = add %x, 1:bv32
+            barrier[1]
+            ret %y
+        }",
+        PseudoOptions::default(),
+    )?;
+    let def = Site::Inst(BlockId(0), 0);
+    assert_eq!(
+        f.provenance.disposition(def),
+        Some(PlanDisposition::FoldedInto(Site::Term(BlockId(0))))
+    );
+    DecompVerifier::verify(&f)?;
+    f.provenance = ProvenanceMap::build(f.body(), f.nodes(), |site| {
+        if site == def {
+            PlanDisposition::FoldedInto(Site::Inst(BlockId(0), 1))
+        } else {
+            PlanDisposition::Printed
+        }
+    });
+    rejected(&f, "unwitnessed fold");
+    Ok(())
+}
+
+#[test]
 fn only_the_plan_proved_trap_edge_can_discharge_effects() -> Result<(), Box<dyn std::error::Error>>
 {
     let mut f = fixture_in_frame(
@@ -585,7 +654,9 @@ fn non_operand_folds_reach_the_final_transfer_and_its_block()
             PlanDisposition::Printed
         }
     });
-    DecompVerifier::verify(&f)?;
+    // The map still projects a transitive non-operand chain, but invented
+    // jump folds have no witness in the original plan.
+    rejected(&f, "unwitnessed fold");
     let map = f.provenance();
     let end = map.statement(c).ok_or("end")?;
     for id in [end, f.nodes[end.0].parent.ok_or("end block")?] {
@@ -644,6 +715,28 @@ fn direct_decompile_rejects_static_supplements_and_unbound_proofs()
     let opts = PseudoOptions::default();
     let clean = decompile(&input, request, &opts)?;
     assert_eq!(clean.subject().source, DecompSource::Frozen(snapshot.key()));
+    let image = DecompRequest::Image {
+        entry,
+        target,
+        discipline: LiftDiscipline::Numeric,
+    };
+    input.image.digest = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    input.image.placement = ir_index::ImagePlacement::Cartridge {
+        load_base: 0x0800_0000,
+    };
+    let projected = Discovery::single(Arc::clone(lifted.body()));
+    for discovery in [lifted.discovery(), &projected] {
+        input.discovery = discovery;
+        assert!(
+            decompile(&input, image, &opts)
+                .expect_err("relabelled snapshot")
+                .to_string()
+                .contains("snapshot owner")
+        );
+    }
+    input.discovery = lifted.discovery();
+    input.image.digest = None;
+    input.image.placement = ir_index::ImagePlacement::Unmapped;
     input.view = IrView::Unconditional;
     assert!(
         decompile(&input, request, &opts)

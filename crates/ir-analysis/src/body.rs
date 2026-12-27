@@ -380,6 +380,9 @@ pub enum BodyOrigin { Decoded, Declared, Standalone }
 #[derive(Debug, Eq, PartialEq)]
 struct BodyMetadata {
     origin: BodyOrigin,
+    // Run-local admission authority, not part of the L1 content digest. Kept
+    // on the sealed owner so projecting a new Discovery cannot shed it.
+    snapshot_bound: bool,
     observation: ObservationContract,
     windows: Vec<(Address, u64)>,
     folded_writes: BTreeMap<Site, ValueId>,
@@ -400,7 +403,7 @@ impl LiftedBody {
         folded_writes: BTreeMap<Site, ValueId>, static_only_reads: bool) -> Self {
         let (verified, provenance, observation) = body.into_verified();
         Self { address, verified, provenance, metadata: BodyMetadata {
-            origin: BodyOrigin::Decoded, observation, windows, folded_writes, static_only_reads,
+            origin: BodyOrigin::Decoded, snapshot_bound: false, observation, windows, folded_writes, static_only_reads,
         } }
     }
 
@@ -553,14 +556,14 @@ impl CanonicalBody {
         canonical_map: Option<CanonicalMap>,
     ) -> Result<Self, BodyError> {
         let verified = OwnedVerifiedFunction::verify(function).map_err(BodyError::Verify)?;
-        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, observation: ir_passes::CANONICAL.clone(),
+        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, snapshot_bound: false, observation: ir_passes::CANONICAL.clone(),
             windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
         Self::assemble(address, verified, provenance, metadata, canonical_map)
     }
 
     pub fn declared(address: Address, function: Function) -> Result<Self, BodyError> {
         let verified = OwnedVerifiedFunction::verify(function).map_err(BodyError::Verify)?;
-        let metadata = BodyMetadata { origin: BodyOrigin::Declared, observation: ir_passes::CANONICAL.clone(),
+        let metadata = BodyMetadata { origin: BodyOrigin::Declared, snapshot_bound: false, observation: ir_passes::CANONICAL.clone(),
             windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads: false };
         Self::assemble(address, verified, Provenance::new(), metadata, None)
     }
@@ -571,7 +574,7 @@ impl CanonicalBody {
 
     pub fn standalone_with_authority(address: Address, body: ir_passes::VerifiedBody, static_only_reads: bool) -> Self {
         let (verified, provenance, observation) = body.into_verified();
-        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, observation,
+        let metadata = BodyMetadata { origin: BodyOrigin::Standalone, snapshot_bound: false, observation,
             windows: Vec::new(), folded_writes: BTreeMap::new(), static_only_reads };
         Self::assemble(address, verified, provenance, metadata, None).expect("verified standalone body")
     }
@@ -608,6 +611,16 @@ impl CanonicalBody {
     pub(crate) fn shared_verified(&self) -> Arc<OwnedVerifiedFunction> { Arc::clone(&self.verified) }
 
     pub fn origin(&self) -> BodyOrigin { self.metadata.origin }
+
+    /// A snapshot decode is still `Decoded`, but cannot admit static image facts.
+    pub fn is_snapshot_bound(&self) -> bool { self.metadata.snapshot_bound }
+
+    /// Called only on fresh machine discovery, before any owner or seal escapes.
+    pub(crate) fn bind_snapshot(body: &mut Arc<Self>) {
+        let body = Arc::get_mut(body).expect("unpublished discovery body");
+        Arc::get_mut(&mut body.metadata).expect("unpublished body metadata").snapshot_bound = true;
+    }
+
     pub fn observation(&self) -> &ObservationContract { &self.metadata.observation }
     pub fn admitted_windows(&self) -> &[(Address, u64)] { &self.metadata.windows }
     pub fn static_only_reads(&self) -> bool { self.metadata.static_only_reads }
