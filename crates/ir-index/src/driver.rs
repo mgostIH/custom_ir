@@ -1491,9 +1491,15 @@ mod tests {
             index_out: Some(path.clone()),
             ..Default::default()
         };
+        let mut index = Index::default();
+        index.header.semantic_contract = crate::SemanticContract::new(&"0".repeat(40), "gba", "aapcs",
+            crate::ImagePlacement::Cartridge { load_base: 0 });
+        index.write(std::io::sink())?;
         fs::write(&path, b"collision")?;
-        let publish = || options.publish(&Index::default(), &Default::default(), Default::default(), &mut std::io::sink());
-        assert!(publish().is_err());
+        let publish = || options.publish(&index, &Default::default(), Default::default(), &mut std::io::sink());
+        let err = publish().expect_err("CreateNew must reject the existing archive");
+        let exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        assert_eq!(err, format!("{}: {exists}", path.display()));
         assert!(publish().is_err_and(|e| e.contains("already consumed")));
         assert_eq!(fs::read(path)?, b"collision");
         Ok(())
