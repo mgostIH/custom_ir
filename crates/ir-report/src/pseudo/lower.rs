@@ -24,6 +24,7 @@ use super::{
     ReadonlyContract, TransferKind, calls,
     plan::{PseudoPlan, Step},
     render, render_pseudo_inner,
+    verify::PlanWitnesses,
 };
 use crate::dossier::Input;
 
@@ -65,6 +66,9 @@ pub fn decompile(
         ));
     }
     let source = match request {
+        DecompRequest::Image { .. } if owner.is_snapshot_bound() => {
+            return Err(io::Error::other("snapshot owner requires a frozen request"));
+        }
         DecompRequest::Image { discipline, .. } => DecompSource::Image {
             digest: input
                 .image
@@ -383,16 +387,6 @@ pub(super) fn lower(
         Site::Inst(b, j) => plan.statements[b.0 as usize][j].disposition,
         Site::Term(b) => plan.terms[b.0 as usize],
     });
-    let proved_traps = plan
-        .guards
-        .iter()
-        .enumerate()
-        .filter_map(|(n, guard)| {
-            let (kind, trap, _, _) = guard.as_ref()?;
-            kind.proved()
-                .then_some((trap.block, (BlockId(n as u32), plan.terms[n])))
-        })
-        .collect();
     let diagnostics = input
         .discovery
         .graph
@@ -415,7 +409,7 @@ pub(super) fn lower(
         expressions: expressions.arena,
         root,
         provenance,
-        proved_traps,
+        witnesses: PlanWitnesses::capture(plan),
         diagnostics,
         strict: plan.opts.strict,
         proof: None,

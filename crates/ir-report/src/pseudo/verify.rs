@@ -1,16 +1,115 @@
 //! Independent checks at the borrowed plan -> owned arena boundary.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use ir_analysis::region::{RegionParent, RegionTree};
 use ir_core::{
-    ast::{Binding, BlockId, Op, Operand, Term, ValueId},
+    ast::{Binding, BlockId, Function, Inst, Op, Operand, Term, ValueId},
     provenance::Site,
 };
 
 use super::{
-    DecompEdge, DecompFunc, DecompNode, ElisionReason, ExprId, ExprKind, NodeId, NodeKind,
-    NodeOrigins, PlanDisposition, SummaryKind, TransferKind, lower::inputs,
+    DecompEdge, DecompFunc, DecompNode, DecompSource, ElisionReason, ExprId, ExprKind, NodeId,
+    NodeKind, NodeOrigins, PlanDisposition, SummaryKind, TransferKind, lower::inputs,
+    plan::PseudoPlan,
 };
+
+/// Keep only evidence that cannot be recovered from a direct L1 def-use.
+#[derive(Debug, Default)]
+pub(super) struct PlanWitnesses {
+    proved_traps: BTreeMap<BlockId, (BlockId, PlanDisposition)>,
+    implicit: BTreeMap<Site, PlanDisposition>,
+}
+
+impl PlanWitnesses {
+    pub(super) fn capture(plan: &PseudoPlan<'_>) -> Self {
+        use PlanDisposition::{FoldedInto, InlineGuard, Summarized};
+        let mut result = Self::default();
+        for (n, rows) in plan.statements.iter().enumerate() {
+            let block = BlockId(n as u32);
+            let term = Site::Term(block);
+            if let Some((kind, trap, _, _)) = plan.guards[n] {
+                if kind.proved() {
+                    result
+                        .proved_traps
+                        .insert(trap.block, (block, plan.terms[n]));
+                } else {
+                    result.implicit.insert(
+                        term,
+                        InlineGuard {
+                            trap_block: trap.block,
+                        },
+                    );
+                    result
+                        .implicit
+                        .insert(Site::Term(trap.block), FoldedInto(term));
+                }
+            }
+            // These are the exact transfer summaries of the verified layout,
+            // not permission to summarize another transfer of the same kind.
+            if let d @ Summarized(SummaryKind::StructuredTransfer | SummaryKind::ReturnJoin) =
+                plan.terms[n]
+            {
+                result.implicit.insert(term, d);
+            }
+            for (index, row) in rows.iter().enumerate() {
+                let site = Site::Inst(block, index);
+                if let Summarized(
+                    SummaryKind::Frame | SummaryKind::FpStatusUpdate | SummaryKind::RetainedState,
+                ) = row.disposition
+                {
+                    result.implicit.insert(site, row.disposition);
+                }
+                let FoldedInto(target) = row.disposition else {
+                    continue;
+                };
+                if direct_fold(plan.body, row.inst, target) {
+                    continue;
+                }
+                // A rendered operand may be an alias, dispatch load, or call
+                // result. Bind that use to the plan's actual selected result.
+                let inst = row.inst;
+                if plan.folded_assignments.contains(&site)
+                    && matches!(inst.op, Op::WriteReg(..))
+                    && target == term
+                    || (inst.op.is_total_pure()
+                        || matches!(inst.op, Op::ReadReg(..) | Op::ReadMem(_)))
+                        && inst.results.first().is_some_and(|binding| {
+                            plan.folded.contains_key(&binding.id)
+                                && plan
+                                    .uses
+                                    .get(&binding.id)
+                                    .is_some_and(|&(user, _)| user == target)
+                        })
+                {
+                    result.implicit.insert(site, row.disposition);
+                }
+            }
+        }
+        result
+    }
+}
+
+fn direct_fold(body: &Function, inst: &Inst, target: Site) -> bool {
+    if !inst.op.is_total_pure() {
+        return false;
+    }
+    let Some(result) = inst.results.first() else {
+        return false;
+    };
+    let value = Operand::Value(result.id);
+    match target {
+        Site::Inst(block, index) => body
+            .blocks
+            .get(block.0 as usize)
+            .and_then(|b| b.insts.get(index))
+            .is_some_and(|user| user.args.contains(&value)),
+        Site::Term(block) => body.blocks.get(block.0 as usize).is_some_and(|b| {
+            let mut used = false;
+            b.term.visit_operands(|arg| used |= *arg == value);
+            used
+        }),
+    }
+}
 
 /// The plan verifies its own layout and accounting on construction. This
 /// verifier checks the *owned* representation against the immutable source,
@@ -28,7 +127,11 @@ impl DecompVerifier {
         tree: &RegionTree,
     ) -> Result<(), String> {
         let owner = function.body();
-        if owner.id() != function.subject.body_id || owner.address() != function.subject.entry {
+        if owner.id() != function.subject.body_id
+            || owner.address() != function.subject.entry
+            || owner.is_snapshot_bound()
+                != matches!(function.subject.source, DecompSource::Frozen(_))
+        {
             return Err("canonical body mismatch".into());
         }
         if function
@@ -262,7 +365,7 @@ fn operand(f: &DecompFunc, id: ExprId, expected: &Operand) -> bool {
 }
 
 fn proved_trap(f: &DecompFunc, block: BlockId) -> Option<PlanDisposition> {
-    let &(guard, disposition) = f.proved_traps.get(&block)?;
+    let &(guard, disposition) = f.witnesses.proved_traps.get(&block)?;
     let guard_site = Site::Term(guard);
     let transfer = f.node(f.provenance.statement(guard_site)?)?;
     (matches!(
@@ -315,6 +418,20 @@ fn verify_block(
             .ok_or("missing disposition")?;
         if f.strict && disposition != PlanDisposition::PreservedFallback {
             return Err(format!("strict site was elided at {site:?}"));
+        }
+        if let PlanDisposition::FoldedInto(target) = disposition {
+            let direct = original
+                .insts
+                .get(index)
+                .is_some_and(|inst| direct_fold(f.body().function(), inst, target));
+            if (!direct && f.witnesses.implicit.get(&site) != Some(&disposition))
+                || !f
+                    .provenance
+                    .statement(target)
+                    .is_some_and(|user| f.provenance.for_site(site).binary_search(&user).is_ok())
+            {
+                return Err(format!("unwitnessed fold at {site:?}"));
+            }
         }
         let hidden = matches!(
             disposition,
@@ -372,6 +489,13 @@ fn verify_block(
             | NodeKind::Loop { .. }
             | NodeKind::Labels { .. }
             | NodeKind::Block { .. } => return Err("non-site in block".into()),
+        }
+        if matches!(
+            disposition,
+            PlanDisposition::Summarized(_) | PlanDisposition::InlineGuard { .. }
+        ) && f.witnesses.implicit.get(&site) != Some(&disposition)
+        {
+            return Err(format!("unwitnessed summary or guard at {site:?}"));
         }
     }
     Ok(())

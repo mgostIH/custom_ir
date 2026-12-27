@@ -4,7 +4,7 @@
 //! rejects empty [`PatchSet`]s so a [`Revision<T>`] always represents at least
 //! one validated byte edit against its base image.
 
-use std::{marker::PhantomData, path::Path, sync::Arc};
+use std::{marker::PhantomData, path::{Path, PathBuf}, sync::Arc};
 
 use arch_common::target::{ExecutionPc, MachineTarget};
 use ir_core::ast::ContextId;
@@ -30,6 +30,7 @@ pub(crate) struct BaseData {
     /// Original file bytes for ELF/PE or normalized big-endian `.z64` bytes for N64.
     /// `None` for GBA cartridges (owned directly inside `ImageBytes::Gba`).
     source: Option<Arc<[u8]>>,
+    origin_paths: Vec<PathBuf>,
 }
 
 impl BaseData {
@@ -37,6 +38,7 @@ impl BaseData {
         Self {
             admitted,
             source: source.map(Arc::from),
+            origin_paths: Vec::new(),
         }
     }
 
@@ -114,6 +116,12 @@ impl<T: Target, K: CodeState + Clone> Clone for Code<T, K> {
 }
 
 impl<T: Target, K: CodeState> Code<T, K> {
+    /// Absolute input identities shared by all revisions, image before symbols.
+    /// Byte-only admissions have no filesystem origins.
+    pub(crate) fn source_paths(&self) -> &[PathBuf] {
+        &self.base.origin_paths
+    }
+
     /// Borrow the active [`AdmittedImage`] view (base or patched).
     pub fn image(&self) -> &AdmittedImage {
         self.kind.patched_image().unwrap_or_else(|| self.base.admitted())
@@ -162,6 +170,17 @@ impl<T: Target, K: CodeState> Code<T, K> {
 }
 
 impl<T: Target> Code<T, Base> {
+    fn from_file(path: &Path, admit_bytes: fn(Vec<u8>) -> Result<Self>) -> Result<Self> {
+        let (path, bytes) = read_file(path)?;
+        Ok(admit_bytes(bytes)?.with_origins(vec![path]))
+    }
+
+    fn with_origins(mut self, paths: Vec<PathBuf>) -> Self {
+        debug_assert!(self.source_paths().is_empty(), "cannot replace admission origins");
+        Arc::get_mut(&mut self.base).expect("fresh admission").origin_paths = paths;
+        self
+    }
+
     pub(crate) fn from_base(base: BaseData) -> Self {
         Self {
             base: Arc::new(base),
@@ -278,8 +297,7 @@ impl<T: X86Target> Code<T, Patched> {
 impl Code<Elf64, Base> {
     /// Open and admit an x86-64 SysV ELF64 file from disk.
     pub fn open_elf(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = read_file(path.as_ref())?;
-        Self::from_elf_bytes(bytes)
+        Self::from_file(path.as_ref(), Self::from_elf_bytes)
     }
 
     /// Admit an x86-64 SysV ELF64 image from in-memory bytes.
@@ -297,8 +315,7 @@ impl Code<Elf64, Base> {
 impl Code<Pe64, Base> {
     /// Open and admit an x86-64 Win64 PE32+ file from disk.
     pub fn open_pe(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = read_file(path.as_ref())?;
-        Self::from_pe_bytes(bytes)
+        Self::from_file(path.as_ref(), Self::from_pe_bytes)
     }
 
     /// Admit an x86-64 Win64 PE32+ image from in-memory bytes.
@@ -316,14 +333,14 @@ impl Code<Pe64, Base> {
 impl Code<Gba, Base> {
     /// Open and admit a GBA ROM and optional matched ELF symbol file from disk.
     pub fn open_gba(rom_path: impl AsRef<Path>, elf_path: Option<&Path>) -> Result<Self> {
-        let rom = read_file(rom_path.as_ref())?;
-        let elf = elf_path.map(read_file).transpose()?;
-        let policy = if elf.is_some() {
-            AdmissionPolicy::RequireMatchedCartridge
+        let (rom_path, rom) = read_file(rom_path.as_ref())?;
+        let (paths, elf, policy) = if let Some(path) = elf_path {
+            let (path, elf) = read_file(path)?;
+            (vec![rom_path, path], Some(elf), AdmissionPolicy::RequireMatchedCartridge)
         } else {
-            AdmissionPolicy::AllowRawCartridge
+            (vec![rom_path], None, AdmissionPolicy::AllowRawCartridge)
         };
-        Self::from_gba_bytes(rom, elf, policy)
+        Ok(Self::from_gba_bytes(rom, elf, policy)?.with_origins(paths))
     }
 
     /// Admit a GBA ROM and optional matched ELF from in-memory bytes without extra copies.
@@ -358,8 +375,7 @@ impl<K: CodeState> Code<Gba, K> {
 impl Code<N64, Base> {
     /// Open and admit an N64 ROM file from disk.
     pub fn open_n64(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = read_file(path.as_ref())?;
-        Self::from_n64_bytes(bytes)
+        Self::from_file(path.as_ref(), Self::from_n64_bytes)
     }
 
     /// Admit an N64 ROM from in-memory bytes (`.z64`, `.v64`, or `.n64`), storing
@@ -398,10 +414,14 @@ impl<K: CodeState> Code<N64, K> {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
+fn read_file(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
     let limit = usize::try_from(MAX_IMAGE_FILE_BYTES).unwrap_or(usize::MAX);
-    ir_core::io::read_file(path, limit)
-        .map_err(|source| SdkError::io(path.display().to_string(), source))
+    // Resolve before reading so a later chdir or symlink retarget cannot
+    // redirect the source-overwrite check to a different file.
+    let origin = path.canonicalize().map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    let bytes = ir_core::io::read_file(&origin, limit)
+        .map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    Ok((origin, bytes))
 }
 
 fn resolve_symbol(image: &AdmittedImage, target: MachineTarget, name: &str) -> Result<ExecutionPc> {
@@ -420,4 +440,66 @@ fn resolve_symbol(image: &AdmittedImage, target: MachineTarget, name: &str) -> R
     target
         .pc(first.context, first.pc)
         .map_err(|e| SdkError::target(e.to_string()))
+}
+
+#[cfg(test)]
+#[path = "../../ir-image/tests/support/pe_fixture.rs"]
+mod pe_fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn source_paths_follow_elf_revisions_and_gba_symbol_admission() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let host = crate_dir.join("../../tests/fixtures/link/host.elf");
+        let elf = Program::<Elf64>::open_elf(&host)?;
+        let host = host.canonicalize()?;
+        assert_eq!(elf.source_paths(), std::slice::from_ref(&host));
+        let pc = elf.function_by_name("host_fill")?.pc();
+        let before = elf.read_bytes_at(pc, ByteLen::new(1))?.bytes;
+        let replacement = vec![before[0] ^ 1];
+        let edit = ir_image::PatchEdit::new(pc, before, replacement, None)?;
+        let revision = elf.apply_patch(PatchSet::from_edits(vec![edit])?)?;
+        assert_eq!(revision.source_paths(), elf.source_paths());
+        assert_eq!(revision.base().source_paths(), elf.source_paths());
+        assert!(Program::<Elf64>::from_elf_bytes(fs::read(host)?)?.source_paths().is_empty());
+
+        let pair = crate_dir.join("../ir-analysis/tests/fixtures/two-build");
+        let rom = pair.join("A.gba").canonicalize()?;
+        let symbols = pair.join("A.elf").canonicalize()?;
+        let gba = Program::<Gba>::open_gba(&rom, Some(&symbols))?;
+        assert_eq!(Program::<Gba>::open_gba(&rom, None)?.source_paths(), std::slice::from_ref(&rom));
+        let from_memory = Program::<Gba>::from_gba_bytes(
+            fs::read(&rom)?, Some(fs::read(&symbols)?), AdmissionPolicy::RequireMatchedCartridge,
+        )?;
+        assert_eq!(gba.source_paths(), [rom, symbols]);
+        assert!(from_memory.source_paths().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_paths_distinguish_pe_and_n64_files_from_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("ir-sdk-origins-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        fs::create_dir(&dir)?;
+        let pe = pe_fixture::fixture(false);
+        let mut n64 = vec![0; 0x1004];
+        n64[..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        n64[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let exe = dir.join("input.exe");
+        let rom = dir.join("input.z64");
+        fs::write(&exe, &pe)?;
+        fs::write(&rom, &n64)?;
+        let from_pe = Program::<Pe64>::open_pe(&exe)?;
+        let from_rom = Program::<N64>::open_n64(&rom)?;
+        assert_eq!(from_pe.source_paths(), [exe.canonicalize()?]);
+        assert_eq!(from_rom.source_paths(), [rom.canonicalize()?]);
+        fs::remove_dir_all(dir)?;
+        assert!(Program::<Pe64>::from_pe_bytes(pe)?.source_paths().is_empty());
+        assert!(Program::<N64>::from_n64_bytes(n64)?.source_paths().is_empty());
+        Ok(())
+    }
 }
