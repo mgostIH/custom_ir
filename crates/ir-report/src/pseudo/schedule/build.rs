@@ -355,6 +355,7 @@ impl DisplayProgram {
         }
         Builder {
             program: &mut program,
+            witness: &mut witness,
             refs: &refs,
             open: Vec::new(),
             instructions: vec![false; plan.body.blocks.len()],
@@ -366,6 +367,7 @@ impl DisplayProgram {
 
 struct Builder<'a, 'b> {
     program: &'a mut DisplayProgram,
+    witness: &'a mut LayoutWitness,
     refs: &'a Refs<'b>,
     open: Vec<usize>,
     instructions: Vec<bool>,
@@ -392,7 +394,11 @@ impl Builder<'_, '_> {
 
     fn close(&mut self) -> Result<(), String> {
         let i = self.open.pop().ok_or("unmatched schedule close")?;
-        self.program.nodes[i].end = self.program.nodes.len();
+        let end = self.program.nodes.len();
+        // Witness the paired plan events, not a traversal of the resulting
+        // display intervals. A scope may be empty and still owns a boundary.
+        self.witness.close_scope(i..end);
+        self.program.nodes[i].end = end;
         Ok(())
     }
 
@@ -437,7 +443,8 @@ impl Builder<'_, '_> {
         self.begin(DisplayKind::Sequence(Sequence::Then(first)));
         if !structured {
             self.close()?;
-            self.leaf(DisplayKind::Sequence(Sequence::Else(other(first))));
+            self.begin(DisplayKind::Sequence(Sequence::Else(other(first))));
+            self.close()?;
             self.close()?;
         }
         Ok(())

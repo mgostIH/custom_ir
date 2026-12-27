@@ -1,6 +1,6 @@
 //! Independent schedule/semantic relation. The only layout authority is the
 //! borrowed plan's original order and edge choices, not a second display tree.
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use ir_analysis::{discover::DiagnosticKind, extract::destination};
 use ir_core::{
@@ -47,6 +47,10 @@ enum Mark {
 #[derive(Debug)]
 pub(in crate::pseudo) struct LayoutWitness {
     order: Vec<Mark>,
+    // Each balanced enter/exit pair in the plan expansion, in closing order.
+    // Both positions matter: a last child can close at the same cursor as
+    // its parent, and one plan Close may unwind several nested scopes.
+    scopes: Vec<Range<usize>>,
     // Sparse, in canonical site order. Full-width constants, annotations and
     // ABI vectors are shared immutably, not hashed, serialized or deep-copied.
     choices: Vec<(RecipeId, Recovery)>,
@@ -81,6 +85,10 @@ fn planned(choice: &Recovery) -> Option<&Recovery> {
 }
 
 impl LayoutWitness {
+    pub(in crate::pseudo) fn close_scope(&mut self, span: Range<usize>) {
+        self.scopes.push(span);
+    }
+
     pub(in crate::pseudo) fn bind(
         &mut self,
         id: RecipeId,
@@ -178,6 +186,7 @@ impl LayoutWitness {
         }
         Self {
             order,
+            scopes: Vec::new(),
             choices: Vec::new(),
             projection,
             single_result: Vec::new(),
@@ -594,6 +603,7 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
         return Err("missing display root".into());
     }
     let mut marks = witness.order.iter();
+    let mut scopes = witness.scopes.iter();
     let mut expect = |mark| {
         if marks.next() == Some(&mark) {
             Ok(())
@@ -614,6 +624,12 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
     for i in 0..=p.nodes.len() {
         while let Some(&j) = stack.last().filter(|&&j| p.nodes[j].end == i) {
             stack.pop();
+            // A legal preorder alone cannot distinguish a shared successor
+            // from the last child of an arm. Replay every exit, even those
+            // without a textual close (raw branches, snapshots, cases, ...).
+            if scopes.next() != Some(&(j..i)) {
+                return Err(format!("wrong display scope boundary at {j}..{i}"));
+            }
             let parent = stack.last().map(|&k| p.nodes[k].kind);
             let kind = p.nodes[j].kind;
             if matches!(kind, D::Loop { .. } | D::Switch { .. })
@@ -692,9 +708,13 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
                     (
                         Sequence::Else(id) | Sequence::ImplicitElse(id) | Sequence::ElseIf(id),
                         Some(D::Conditional { first, structured }),
-                    ) if first.source == id.source && id.ordinal == 1 - first.ordinal => (structured
-                        && !matches!(seq, Sequence::ImplicitElse(_)))
-                    .then_some(Mark::Else(matches!(seq, Sequence::ElseIf(_)))),
+                    ) if first.source == id.source
+                        && id.ordinal == 1 - first.ordinal
+                        && (structured || matches!(seq, Sequence::Else(_))) =>
+                    {
+                        (structured && !matches!(seq, Sequence::ImplicitElse(_)))
+                            .then_some(Mark::Else(matches!(seq, Sequence::ElseIf(_))))
+                    }
                     (Sequence::Snapshot(id), Some(D::Guard { fault, .. })) if id == fault => None,
                     _ => return Err("invalid display sequence or arm polarity".into()),
                 }
@@ -795,6 +815,9 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
         } else if node.end != i + 1 {
             return Err("display leaf has children".into());
         }
+    }
+    if scopes.next().is_some() {
+        return Err("missing display scope boundary".into());
     }
     if corridors.next().is_some() {
         return Err("extra return join metadata".into());

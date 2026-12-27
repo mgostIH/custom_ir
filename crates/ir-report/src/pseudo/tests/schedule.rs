@@ -123,6 +123,33 @@ fn else_barrier_cannot_move_past_the_then_terminator() -> Test {
 }
 
 #[test]
+fn raw_else_cannot_enclose_a_same_target_shared_barrier() -> Test {
+    let mut f = fixture(
+        "fn @shared(%c: bv1) -> () {
+            entry: br_if %c, shared, shared
+            shared: barrier[7]
+                ret
+        }",
+    )?;
+    let p = &mut f.display;
+    let branch = p.site(Site::Term(ENTRY)).ok_or("branch")?.owner;
+    assert_eq!(p.nodes[branch.0].kind, D::Conditional { first: edge(0, 0), structured: false });
+    let otherwise = p.children(branch).last().ok_or("else")?.0;
+    assert_eq!(p.nodes[otherwise.0].kind, D::Sequence(Sequence::Else(edge(0, 1))));
+    assert!(p.children(otherwise).next().is_none());
+    let barrier = p.site(Site::Inst(BlockId(1), 0)).ok_or("shared barrier")?.owner;
+    assert!(p.children(p.root()).any(|(id, _)| id == barrier));
+
+    // Change only the two closing positions. Preorder, instruction runs,
+    // semantic owners and both original edge ordinals remain unchanged.
+    p.nodes[branch.0].end = barrier.0 + 1;
+    p.nodes[otherwise.0].end = barrier.0 + 1;
+    assert_eq!(p.children(otherwise).last().map(|(id, _)| id), Some(barrier));
+    reject(&f, "display scope boundary");
+    Ok(())
+}
+
+#[test]
 fn loop_tests_distinguish_backedges_and_exit_arguments() -> Test {
     let f = fixture(
         "fn @swap(%x: bv64, %y: bv64) -> (bv64, bv64) {
@@ -207,6 +234,29 @@ fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
     for kind in [D::Switch { selector: bad, context }, D::Switch { selector, context: Some(bad) }] {
         f.display.nodes[switch.0].kind = kind;
         reject(&f, "unknown switch expression");
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_arm_contents_cannot_slide_out_before_the_next_case_or_close() -> Test {
+    let mut f = fixture(SWITCH)?;
+    for default in [false, true] {
+        let arm = f
+            .display
+            .nodes
+            .iter()
+            .position(|n| {
+                if default { matches!(n.kind, D::Default(_)) } else { matches!(n.kind, D::Case { .. }) }
+            })
+            .ok_or("switch arm")?;
+        let end = f.display.nodes[arm].end;
+        assert!(end > arm + 1);
+        // Detach the arm's children into the surrounding switch without
+        // moving any nodes or changing the switch's own closing position.
+        f.display.nodes[arm].end = arm + 1;
+        reject(&f, "display scope boundary");
+        f.display.nodes[arm].end = end;
     }
     Ok(())
 }
