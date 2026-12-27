@@ -23,6 +23,33 @@ use super::{
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, bits_of, is_set};
 
+/// Preserve the cause until the consumer selects its public error boundary.
+#[derive(Debug)]
+pub(crate) enum ExactError {
+    Budget(String),
+    Invalid(String),
+}
+
+impl ExactError {
+    fn detail(&self) -> &str {
+        match self { Self::Budget(why) | Self::Invalid(why) => why }
+    }
+}
+
+impl From<String> for ExactError {
+    fn from(why: String) -> Self { Self::Invalid(why) }
+}
+
+impl From<&str> for ExactError {
+    fn from(why: &str) -> Self { Self::Invalid(why.into()) }
+}
+
+impl From<ExactError> for String {
+    fn from(error: ExactError) -> Self {
+        match error { ExactError::Budget(why) | ExactError::Invalid(why) => why }
+    }
+}
+
 /// Mirrors `arch_x86::UNDEFINED_FLAGS` (`arch-x86` is not a dependency of `ir-sat`).
 const X86_UNDEFINED_FLAGS: u32 = 0;
 
@@ -122,13 +149,24 @@ pub fn exact_with_telemetry(
     trace: &mut Vec<super::ObligationTrace>,
     telemetry: Option<&mut super::EliminationTelemetry>,
 ) -> Result<Verdict, String> {
+    exact_checked(binary, spec, contract, limits, trace, telemetry).map_err(Into::into)
+}
+
+pub(crate) fn exact_checked(
+    binary: &Function,
+    spec: &Function,
+    contract: &Contract,
+    limits: ExactLimits,
+    trace: &mut Vec<super::ObligationTrace>,
+    telemetry: Option<&mut super::EliminationTelemetry>,
+) -> Result<Verdict, ExactError> {
     if contract
         .regions
         .iter()
         .try_fold(0_usize, |sum, r| sum.checked_add(r.bytes.len()))
         .is_none_or(|bytes| bytes > limits.max_bytes)
     {
-        return Err("exact mapped byte budget exhausted".into());
+        return Err(ExactError::Budget("exact mapped byte budget exhausted".into()));
     }
     contract.validate(binary, spec)?;
     if !contract.loops.is_empty() {
@@ -182,14 +220,14 @@ fn miter(
     universal_tables: bool,
     mut telemetry: Option<&mut super::EliminationTelemetry>,
     planner: &mut eliminate::Planner,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, ExactError> {
     let config = solver_config(limits);
     check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);
     engine.planning = Some(std::mem::take(planner));
     let mut retry_concrete = false;
     let mut drat_stats = DratStats::default();
-    let result = (|| -> Result<Verdict, String> {
+    let result = (|| -> Result<Verdict, ExactError> {
         let (entry, domain) = engine.entry_with_tables(universal_tables)?;
         engine.prepare_frame(binary, &entry)?;
         let binary_summary = engine.run(binary, &entry, Side::Binary, limits)?;
@@ -243,7 +281,7 @@ fn miter(
         }
         // A witness for a resource cutoff is not necessarily a behavior difference.
         if holds(binary_summary.clipped) || holds(spec_summary.clipped) {
-            return Err("exact verification incomplete: block or path-state budget exhausted".into());
+            return Err(ExactError::Budget("exact verification incomplete: block or path-state budget exhausted".into()));
         }
         let inputs = entry.decode(terms, &model, contract)?;
         let undef_flags = binary_summary.choices(terms, &model);
@@ -406,7 +444,7 @@ pub(super) fn miter_with_axioms(
                 premises,
             });
         }
-        SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+        SolveResult::Unknown(reason) => return Err(inconclusive(reason).into()),
         SolveResult::Sat(model) => model,
     };
     let terms: &Terms = s;
@@ -594,14 +632,18 @@ fn query_binary<'a>(
     } else {
         match s.check_sat() {
             SolveResult::Unsat(_) => Answer::Unsat(None),
-            SolveResult::Unknown(reason) => return Err(inconclusive(reason)),
+            SolveResult::Unknown(reason) => return Err(inconclusive(reason).into()),
             SolveResult::Sat(model) => Answer::Sat(model),
         }
     };
     Ok((engine, entry, summary, answer))
 }
-fn inconclusive(reason: Reason) -> String {
-    format!("exact verification inconclusive: {reason}")
+fn inconclusive(reason: Reason) -> ExactError {
+    let detail = format!("exact verification inconclusive: {reason}");
+    match reason {
+        Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit | Reason::TermLimit => ExactError::Budget(detail),
+        Reason::Internal(_) | Reason::Incomplete(_) => ExactError::Invalid(detail),
+    }
 }
 
 struct Entry {
@@ -935,7 +977,7 @@ fn read_bytes(s: &mut Terms, array: Term, address: Term, len: usize, endian: End
 
 /// Domain existence is independent of the bad formula (and of any stronger
 /// universal-ROM retry). A model must decode to one coherent concrete entry.
-pub(crate) fn check_entry(contract: &Contract, config: &Config) -> Result<(), String> {
+pub(crate) fn check_entry(contract: &Contract, config: &Config) -> Result<(), ExactError> {
     if contract.requires.is_none() && !contract.dynamic_layout() && !contract.has_overlaps()
         && contract.binary_exit != BinaryExit::MachineReturn && contract.address_rule() != super::AddressRule::MipsSignExtended32 {
         // Independent, validated ranges and masked bytes have a constructive
@@ -954,9 +996,9 @@ pub(crate) fn check_entry(contract: &Contract, config: &Config) -> Result<(), St
     }
     check.s.assert(domain);
     match check.s.check_sat() {
-        SolveResult::Unsat(_) => Err(diagnose_unsat_entry(contract, config)),
+        SolveResult::Unsat(_) => Err(diagnose_unsat_entry(contract, config).into()),
         SolveResult::Unknown(reason) => Err(inconclusive(reason)),
-        SolveResult::Sat(model) => entry.decode(&check.s, &model, contract).map(drop),
+        SolveResult::Sat(model) => entry.decode(&check.s, &model, contract).map(drop).map_err(Into::into),
     }
 }
 
@@ -1087,11 +1129,9 @@ impl<'a> Engine<'a> {
         self.aux_counter += 1;
         self.s.declare_bv(&format!("{prefix}_{id}"), width)
     }
-    fn spend(&mut self, amount: usize) -> Result<(), String> {
-        self.work = self
-            .work
-            .checked_sub(amount)
-            .ok_or("exact symbolic work budget exhausted")?;
+    fn spend(&mut self, amount: usize) -> Result<(), ExactError> {
+        self.work = self.work.checked_sub(amount)
+            .ok_or_else(|| ExactError::Budget("exact symbolic work budget exhausted".into()))?;
         Ok(())
     }
 
@@ -1102,11 +1142,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn entry(&mut self) -> Result<(Entry, Term), String> {
+    fn entry(&mut self) -> Result<(Entry, Term), ExactError> {
         self.entry_with_tables(false)
     }
 
-    fn entry_with_tables(&mut self, universal: bool) -> Result<(Entry, Term), String> {
+    fn entry_with_tables(&mut self, universal: bool) -> Result<(Entry, Term), ExactError> {
         let mut registers = Registers::new();
         let mut domain = self.s.tt();
         for (&reg, init) in &self.contract.registers {
@@ -1173,7 +1213,7 @@ impl<'a> Engine<'a> {
         ))
     }
 
-    fn run(&mut self, function: &Function, entry: &Entry, side: Side, limits: ExactLimits) -> Result<Summary, String> {
+    fn run(&mut self, function: &Function, entry: &Entry, side: Side, limits: ExactLimits) -> Result<Summary, ExactError> {
         let state = self.start(function, entry, side)?;
         Ok(self
             .explore(function, 0, state, entry, side, limits, &[], &Default::default())?
@@ -1228,7 +1268,7 @@ impl<'a> Engine<'a> {
         limits: ExactLimits,
         cuts: &[bool],
         uncut: &std::collections::BTreeSet<(usize, usize)>,
-    ) -> Result<(Summary, Vec<(usize, State)>), String> {
+    ) -> Result<(Summary, Vec<(usize, State)>), ExactError> {
         let depths = Depths::new(&mut self.s, 1);
         let mut remaining = limits.max_states;
         self.explore_invocation(function, block, state, entry, side, limits, cuts, uncut, None, depths, &mut remaining)
@@ -1248,7 +1288,7 @@ impl<'a> Engine<'a> {
         invocation: Option<Invocation<'_>>,
         depths: Depths,
         remaining: &mut usize,
-    ) -> Result<(Summary, Vec<(usize, State)>), String> {
+    ) -> Result<(Summary, Vec<(usize, State)>), ExactError> {
         self.explore_invocation_inner(function, block, state, entry, side, limits, cuts, uncut, invocation, None, None, depths, remaining)
     }
 
@@ -1268,7 +1308,7 @@ impl<'a> Engine<'a> {
         owner_override: Option<Address>,
         depths: Depths,
         remaining: &mut usize,
-    ) -> Result<(Summary, Vec<(usize, State)>), String> {
+    ) -> Result<(Summary, Vec<(usize, State)>), ExactError> {
         let c = self.contract;
         let (bus, mut exit) = match side {
             Side::Binary => (c.binary_bus, c.binary_exit),
@@ -1944,7 +1984,7 @@ impl<'a> Engine<'a> {
     }
 
     // Boundary probes are not machine accesses: never emit stores or watch hits.
-    fn stack_token(&mut self, memory: &mut Memory, sp: Term, token: u64) -> Result<Term,String> {
+    fn stack_token(&mut self, memory: &mut Memory, sp: Term, token: u64) -> Result<Term, ExactError> {
         let slot = Access { width: ast::Width::B64, endian: Endian::Little, align: 1 };
         let probe = self.transfer(memory,Bus::Flat,slot,sp,None,false,false)?;
         let Some(value) = probe.read else { return Ok(self.s.ff()) };
@@ -1952,7 +1992,7 @@ impl<'a> Engine<'a> {
         Ok(self.s.and2(probe.valid,valid))
     }
 
-    fn stack_mapped(&mut self, sp: Term, size: u32) -> Result<Term,String> {
+    fn stack_mapped(&mut self, sp: Term, size: u32) -> Result<Term, ExactError> {
         self.spend(self.contract.regions.len() * size as usize)?;
         let sp = self.coordinates.index(&mut self.s, sp);
         let s = &mut self.s;
@@ -2000,7 +2040,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn fork(&mut self, state: &State) -> Result<State, String> {
+    fn fork(&mut self, state: &State) -> Result<State, ExactError> {
         self.spend(state.values.len() + state.registers.len() + 1 + state.stores.len())?;
         Ok(state.clone())
     }
@@ -2012,7 +2052,7 @@ impl<'a> Engine<'a> {
         returns: &[Operand],
         entry: &Entry,
         side: Side,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExactError> {
         if matches!(side, Side::Binary) {
             let frame = self.frame_holds(entry, state.memory);
             state.path = self.s.and2(state.path, frame);
@@ -2274,6 +2314,27 @@ fn unequal_unsigned(s: &mut Terms, a: Term, b: Term) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_refusals_preserve_exact_limits_and_invalid_solver_diagnostics() -> Result<(), String> {
+        use crate::{receipt::Refusal, spec::Output};
+        let f = ir_core::text::parse("fn @f() -> bv8 { entry: ret 42:bv8 }")?;
+        let contract = Contract {
+            outputs: vec![(Output::Return(0), Output::Return(0))],
+            ..Default::default()
+        };
+        let limits = ExactLimits { max_blocks: 0, ..Default::default() };
+        let error = exact_checked(&f, &f, &contract, limits, &mut Vec::new(), None)
+            .expect_err("no block budget for the entry");
+        assert_eq!(Refusal::from(error), Refusal::Budget("exact solver"));
+        for reason in [Reason::GateLimit, Reason::TickLimit, Reason::TermLimit, Reason::RefinementLimit] {
+            assert_eq!(Refusal::from(inconclusive(reason)), Refusal::Budget("exact solver"));
+        }
+        for reason in [Reason::Incomplete("limit".into()), Reason::Internal("budget".into())] {
+            assert!(matches!(Refusal::from(inconclusive(reason)), Refusal::Invalid(_)));
+        }
+        Ok(())
+    }
 
     /// Review regression: only a binary-only query records the paths an unmodeled
     /// operation (here a register outside the contract) cuts; a proof never reads that

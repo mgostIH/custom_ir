@@ -593,6 +593,9 @@ struct LazyElfLifter<'a> {
     observation: ObservationContract,
     image: &'a elf::Executable,
     segments: Vec<(u64, u64, Vec<OnceCell<LiftPage>>)>,
+    // IrProgram::load can only return Option. Preserve the first failure until
+    // diff_exec returns, even if it reports an ordinary missing-code boundary.
+    failure: OnceCell<SdkError>,
 }
 
 impl<'a> LazyElfLifter<'a> {
@@ -613,7 +616,20 @@ impl<'a> LazyElfLifter<'a> {
             observation: eval_status::replay(eval_status::X86_LAYOUT.clone()),
             image,
             segments,
+            failure: OnceCell::new(),
         }
+    }
+
+    fn decode(&self, addr: u64) -> Result<Option<Box<arch_common::Lifted>>> {
+        let at = Address { context: arch_common::registers::x86::LONG, pc: addr };
+        let Some(mut lift) = self.image.decode(at, None, &arch_x86::X86)
+            .map_err(|e| SdkError::analysis(format!("ELF decode at {addr:#x}: {e}")))?
+        else {
+            return Ok(None);
+        };
+        eval_status::guard(&mut lift)
+            .map_err(|e| SdkError::analysis(format!("x86 status guard at {addr:#x}: {e}")))?;
+        Ok(Some(Box::new(lift)))
     }
 
     fn load(&self, at: Coord) -> Option<IrUnit<'_>> {
@@ -629,20 +645,12 @@ impl<'a> LazyElfLifter<'a> {
         let page = pages[offset / PAGE]
             .get_or_init(|| Box::new(std::array::from_fn(|_| OnceCell::new())));
         page[offset % PAGE]
-            .get_or_init(|| {
-                let mut lift = self
-                    .image
-                    .decode(
-                        Address {
-                            context: arch_common::registers::x86::LONG,
-                            pc: addr,
-                        },
-                        None,
-                        &arch_x86::X86,
-                    )
-                    .ok()??;
-                eval_status::guard(&mut lift).ok()?;
-                Some(Box::new(lift))
+            .get_or_init(|| match self.decode(addr) {
+                Ok(lift) => lift,
+                Err(error) => {
+                    self.failure.get_or_init(|| error);
+                    None
+                }
             })
             .as_deref()
             .map(|lift| IrUnit::lifted(lift, &self.observation))
@@ -848,17 +856,40 @@ pub fn linux_diff_exec(
             },
             ReturnGoal::Abi,
             &diff_cfg,
-        )
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
+        );
+        if let Some(error) = lifter.failure.into_inner() {
+            return Err(error);
+        }
+        let report = report.map_err(|e| SdkError::analysis(e.to_string()))?;
         Ok(LinuxDiffOutcome { arch, report })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/inspect_support/eval_elf.rs"]
+#[allow(dead_code, reason = "only the ordinary executable fixture is needed")]
+mod test_elf;
 
 #[cfg(test)]
 mod tests {
     use super::{MAX_DIFF_SPANS, parse_elf64_load_spans, validate_diff_span_counts};
     use ir_core::ast::{Endian, RegId, Width};
     use ir_protocol::{ChaseMode, MemSpanQuery};
+
+    #[test]
+    fn lazy_lifter_distinguishes_unmapped_code_from_decode_failure() -> Result<(), String> {
+        let mut bytes = super::test_elf::image();
+        bytes[0x1000] = 0x06; // push es: invalid in long mode
+        let image = ir_image::elf::Executable::load(&bytes, None)?;
+        let lifter = super::LazyElfLifter::new(&image);
+        let at = |pc| ir_protocol::Coord { context: 0, addr: pc - image.base };
+        assert!(lifter.load(at(0x402000)).is_none());
+        assert!(lifter.failure.get().is_none());
+        assert!(lifter.load(at(0x401000)).is_none());
+        let error = lifter.failure.into_inner().expect("decode failure").to_string();
+        assert!(error.contains("ELF decode at 0x401000") && error.contains("invalid"), "{error}");
+        Ok(())
+    }
 
     fn chase_query() -> MemSpanQuery {
         MemSpanQuery::PointerChase {

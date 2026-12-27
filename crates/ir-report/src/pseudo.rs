@@ -602,7 +602,7 @@ impl EffectRun {
         };
         match summarized {
             Ok(effects) => Self::Available(effects),
-            Err(error) => Self::Unavailable(error),
+            Err(error) => Self::Unavailable(error.into()),
         }
     }
 

@@ -11,6 +11,64 @@ use sat_smt::{Kind, RomId, RomTable, Solver, Term, Terms};
 use crate::equiv::{PrivateStack, RamCounterexample, RamExit, RamLimits, relational};
 pub use relational::register_widths;
 
+/// Keep retry scope and the public unknown kind independent of the diagnostic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RamFailure {
+    Unsupported,
+    OpenControl,
+    Replay,
+    Contract,
+    SegmentBudget,
+    RetainedRom,
+    DomainBudget,
+    SolverBudget,
+    SolverIncomplete,
+    SolverInternal,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct RamError {
+    pub failure: RamFailure,
+    pub reason: String,
+}
+
+impl RamFailure {
+    pub(crate) fn solver(reason: &sat_smt::Reason) -> Self {
+        use sat_smt::Reason;
+        match reason {
+            Reason::TickLimit | Reason::RefinementLimit | Reason::GateLimit | Reason::TermLimit => Self::SolverBudget,
+            Reason::Incomplete(_) => Self::SolverIncomplete,
+            Reason::Internal(_) => Self::SolverInternal,
+        }
+    }
+
+    pub(crate) fn error(self, reason: impl Into<String>) -> RamError {
+        RamError { failure: self, reason: reason.into() }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::OpenControl => "open_cfg",
+            Self::Replay => "replay",
+            Self::Contract => "contract",
+            Self::SegmentBudget | Self::RetainedRom | Self::DomainBudget | Self::SolverBudget => "budget",
+            Self::Unsupported | Self::SolverIncomplete | Self::SolverInternal => "unsupported",
+        }
+    }
+}
+
+impl From<String> for RamError {
+    fn from(reason: String) -> Self { RamFailure::Unsupported.error(reason) }
+}
+
+impl From<&str> for RamError {
+    fn from(reason: &str) -> Self { RamFailure::Unsupported.error(reason) }
+}
+
+impl From<RamError> for String {
+    fn from(error: RamError) -> Self { error.reason }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observe {
     /// Terminal kind/reason, outputs, selected registers, control target, first
@@ -94,7 +152,7 @@ impl Side<'_> {
     /// Only a *single* surviving slice covering the entire nonwrapping load
     /// envelope can replace the per-byte ROM/RAM selection.
     fn prepare_read<'a>(&'a self, s: &mut Terms, address: Term, count: usize,
-        pool: &mut RomPool<'a>, work: &mut SegmentWork) -> Result<Option<WholeRead<'a>>, String> {
+        pool: &mut RomPool<'a>, work: &mut SegmentWork) -> Result<Option<WholeRead<'a>>, RamError> {
         work.active.clear();
         if self.span_count() == 0 { return Ok(None); }
         let constant = s.bv_value(address).map(|v| v.low_u64());
@@ -108,7 +166,7 @@ impl Side<'_> {
         // loads, which still need the exact (clipped) bytewise fallback.
         let last = end.unwrap_or(u64::MAX);
         let mut whole = None;
-        let mut admit = |layer, base: u64, bytes: &'a [u8], from: u64, to: u64| -> Result<(), String> {
+        let mut admit = |layer, base: u64, bytes: &'a [u8], from: u64, to: u64| -> Result<(), RamError> {
             let full = count <= 8 && from == lo && Some(to) == end;
             let bytes = &bytes[(from - base) as usize..=(to - base) as usize];
             if constant.is_some() {
@@ -269,7 +327,7 @@ pub(crate) struct ProjectionHost {
 }
 
 impl ProjectionHost {
-    pub(crate) fn discharges(self, s: &mut Solver, guard: Term) -> Result<bool, String> {
+    pub(crate) fn discharges(self, s: &mut Solver, guard: Term) -> Result<bool, RamError> {
         let invalid = s.not(guard);
         Ok(relational::solve(s, &[self.domain, self.path, invalid])?.is_none())
     }
@@ -332,13 +390,13 @@ pub(crate) struct RomPool<'a> {
 }
 
 impl<'a> RomPool<'a> {
-    fn intern(&mut self, s: &mut Terms, layer: Layer, from: u64, bytes: &'a [u8]) -> Result<RomId, String> {
+    fn intern(&mut self, s: &mut Terms, layer: Layer, from: u64, bytes: &'a [u8]) -> Result<RomId, RamError> {
         const EXHAUSTED: &str = "retained ROM byte budget exhausted";
-        if bytes.len() > MAX_ROM_BYTES { return Err(EXHAUSTED.into()); }
+        if bytes.len() > MAX_ROM_BYTES { return Err(RamFailure::RetainedRom.error(EXHAUSTED)); }
         match self.ids.entry((layer, from, bytes)) {
             Entry::Occupied(slot) => Ok(*slot.get()),
             Entry::Vacant(slot) => {
-                if bytes.len() > MAX_ROM_BYTES - self.retained { return Err(EXHAUSTED.into()); }
+                if bytes.len() > MAX_ROM_BYTES - self.retained { return Err(RamFailure::RetainedRom.error(EXHAUSTED)); }
                 self.retained += bytes.len();
                 Ok(*slot.insert(s.add_rom(RomTable::new(from, bytes))))
             }
@@ -356,16 +414,16 @@ pub(crate) struct SegmentWork {
 }
 
 impl SegmentWork {
-    pub(crate) fn charge(&mut self, amount: usize) -> Result<(), String> {
+    pub(crate) fn charge(&mut self, amount: usize) -> Result<(), RamError> {
         self.used = self.used.saturating_add(amount);
-        if self.used > SEGMENT_WORK { return Err("segment work budget exhausted".into()); }
+        if self.used > SEGMENT_WORK { return Err(RamFailure::SegmentBudget.error("segment work budget exhausted")); }
         Ok(())
     }
 
     /// The caller checks faults and charges the byte count and span scan
     /// before deciding whether a generalized read should omit the image.
     pub(crate) fn read<'a>(&mut self, s: &mut Solver, address: Term, ram: Term, access: Access,
-        side: Option<&'a Side<'a>>, pool: &mut RomPool<'a>) -> Result<Term, String> {
+        side: Option<&'a Side<'a>>, pool: &mut RomPool<'a>) -> Result<Term, RamError> {
         let count = usize::from(access.width.bits() / 8);
         if let Some(side) = side
             && let Some(read) = side.prepare_read(s, address, count, pool, self)?
@@ -762,13 +820,9 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
     // from entry can give a replayable model (or exhaust all finite paths).
     match relational::complete(functions, contract, limits, why.is_some(), stats) {
         Ok(verdict) => verdict,
-        Err(reason) => {
+        Err(RamError { failure, reason }) => {
             if let Some(why) = why { return unknown("loop", format!("lockstep: {why}; entry: {reason}")); }
-            let kind = if reason.contains("open machine transfer") || reason.contains("RAM application: invalid") { "open_cfg" }
-                else if reason.contains("budget") || reason.contains("limit") { "budget" }
-                else if reason.contains("replay") { "replay" }
-                else if reason.contains("contract") { "contract" } else { "unsupported" };
-            unknown(kind, reason)
+            unknown(failure.kind(), reason)
         }
     }
 }
@@ -776,6 +830,15 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_classifies_unsupported_calls_by_cause_not_contract_wording() -> Result<(), String> {
+        let f = ir_core::text::parse("fn @caller() -> () { entry: call 0:bv32, 4:bv64, done\n done: ret }")?;
+        let verdict = compare(&f, &f, &Contract::default(), RamLimits::default());
+        assert!(matches!(verdict, Verdict::Unknown { kind: "unsupported", ref reason }
+            if reason.contains("without a callee contract")), "{verdict:?}");
+        Ok(())
+    }
 
     #[test]
     fn affine_preflight_preserves_the_exact_read_at_tight_limits() -> Result<(), String> {
@@ -921,7 +984,7 @@ mod tests {
             let mut pool = RomPool { retained: MAX_ROM_BYTES - 255, ..RomPool::default() };
             let mut work = SegmentWork::default();
             let err = work.read(&mut s, address, ram, access, Some(&side), &mut pool).expect_err("retention limit");
-            assert!(err.contains("retained ROM"), "{err}");
+            assert_eq!(err.failure, RamFailure::RetainedRom);
             assert_eq!(pool.affine_checks, 0);
         }
         Ok(())

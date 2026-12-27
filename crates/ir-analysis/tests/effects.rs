@@ -32,7 +32,7 @@ fn run_for<const N: usize>(
         .into_iter()
         .map(|(pc, body)| Ok((Address { context, pc }, parse(body)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
-    summarize(&functions, &analyze(&functions, abi)?, abi)
+    summarize(&functions, &analyze(&functions, abi)?, abi).map_err(Into::into)
 }
 
 fn region(base: RegionBase, offset: i64, width: Width) -> MemoryRegion {

@@ -2,7 +2,7 @@
 //! writes unobserved by the producing specification. An entry guard must
 //! follow from the current host path; it never becomes a new assumption.
 use super::*;
-use crate::{compare::{Contract, Observe, Projection, ProjectionHost, Side}, equiv::PrivateStack};
+use crate::{compare::{Contract, Observe, Projection, ProjectionHost, RamError, RamFailure, Side}, equiv::PrivateStack};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use arch_common::call::{ReturnBoundary, ReturnStorage, TokenRule};
@@ -731,7 +731,7 @@ impl RamPlan {
     pub(crate) fn project_comparison(
         &self, call: &RamActivation, callers: &[(Address, BlockId)], host: ProjectionHost,
         s: &mut sat_smt::Solver, regs: &mut transition::Bank,
-    ) -> Result<Projection, String> {
+    ) -> Result<Projection, RamError> {
         let site = &self.sites[&(call.owner, call.block)];
         let producer = match &site.producer {
             Ok(p) => p,
@@ -777,7 +777,7 @@ impl RamPlan {
             if !host.discharges(s, guard)? { return Ok(Projection::Original("entry_guard")); }
         }
         let updates = proj.evaluate_registers(s)?;
-        if s.over_limit() { return Err("solver term budget exhausted".into()); }
+        if s.over_limit() { return Err(RamFailure::SolverBudget.error("solver term budget exhausted")); }
         for &(r, value) in &updates {
             if regs.get(&r).is_none_or(|&existing| s.sort(existing) != s.sort(value)) {
                 return Ok(Projection::Original("width_mismatch"));
@@ -883,8 +883,8 @@ impl RamActivation {
     }
     fn entry_token_matches(
         &self, s: &mut sat_smt::Solver, boundary: ReturnBoundary, resume: Address,
-        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, String>,
-    ) -> Result<Term, String> {
+        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, RamError>,
+    ) -> Result<Term, RamError> {
         let raw = match boundary.storage() {
             ReturnStorage::Stack { sp, width, endian, .. } => {
                 if !matches!(boundary.rule(), TokenRule::Exact { .. }) { return Ok(s.ff()); }
@@ -901,8 +901,8 @@ impl RamActivation {
     /// even if that instruction faults or never returns.
     pub fn entry_condition(
         &self, plan: &RamPlan, s: &mut sat_smt::Solver, canonical: bool,
-        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, String>,
-    ) -> Result<Term, String> {
+        read_entry: impl FnOnce(&mut sat_smt::Solver, Term, Term, ir_core::ast::Access) -> Result<Term, RamError>,
+    ) -> Result<Term, RamError> {
         use transition::memory::fits;
         let Some(m) = plan.bodies.programs[&self.target].machine_body() else { return Ok(s.tt()) };
         let sp = low(s, self.saved[&m.sp], 64);

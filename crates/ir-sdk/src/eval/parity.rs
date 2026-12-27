@@ -3,9 +3,9 @@
 //! Compiles the exact same lifted (or standalone) verified IR function with
 //! `ir-cranelift` and executes it from identical initial registers, memory,
 //! and observation state. Features outside the parity host's model (such as
-//! `stop_at`, bump allocators, opaque callee-saved register reads, or
-//! `Op::Observe` replay observers) are reported explicitly as
-//! [`CraneliftParityStatus::Unsupported`] rather than claimed as matched.
+//! `stop_at`, bump allocators, or opaque callee-saved register reads) are
+//! [`CraneliftParityStatus::Unsupported`]. A native compiler rejection, including
+//! `Op::Observe` replay observers, is [`CraneliftParityStatus::CompileFailed`].
 //!
 //! `ir-cranelift::Machine::run` does not expose guest instruction provenance
 //! (`pc: None`) or `Term::Call` continuation metadata, so [`CraneliftParityStatus::Matched`]
@@ -52,6 +52,11 @@ pub enum CraneliftParityStatus {
     Mismatch {
         /// Human-readable description of every observed difference.
         differences: Vec<String>,
+    },
+    /// The native backend could not compile or start a frame.
+    CompileFailed {
+        /// Original backend diagnostic.
+        reason: String,
     },
     /// The Cranelift parity host declined comparison for an explicit reason.
     Unsupported {
@@ -232,8 +237,7 @@ pub fn eval_with_cranelift_parity(
     );
     let status = match jit_run {
         Ok(jit_outcome) => compare_guest_outcomes(&interpreted, &jit_outcome, &host),
-        Err(JitAbort::Unsupported(reason)) => CraneliftParityStatus::Unsupported { reason },
-        Err(JitAbort::Compile(reason)) => CraneliftParityStatus::Unsupported { reason },
+        Err(abort) => abort.into(),
     };
     Ok(CraneliftParityReport {
         interpreted,
@@ -345,7 +349,7 @@ pub fn eval_ir_with_cranelift_parity(
         Err(reason) => {
             return Ok(CraneliftParityReport {
                 interpreted,
-                status: CraneliftParityStatus::Unsupported { reason },
+                status: CraneliftParityStatus::CompileFailed { reason },
             });
         }
     };
@@ -354,7 +358,7 @@ pub fn eval_ir_with_cranelift_parity(
         Err(reason) => {
             return Ok(CraneliftParityReport {
                 interpreted,
-                status: CraneliftParityStatus::Unsupported { reason },
+                status: CraneliftParityStatus::CompileFailed { reason },
             });
         }
     };
@@ -388,8 +392,7 @@ pub fn eval_ir_with_cranelift_parity(
             compare_guest_outcomes(&interpreted, &outcome, &host)
         }
         Err(reason) => match host.abort_reason.take() {
-            Some(JitAbort::Unsupported(why)) => CraneliftParityStatus::Unsupported { reason: why },
-            Some(JitAbort::Compile(why)) => CraneliftParityStatus::Unsupported { reason: why },
+            Some(abort) => abort.into(),
             None => {
                 if let Some(stop) = host.fault.take() {
                     let outcome = JitOutcome {
@@ -412,6 +415,15 @@ pub fn eval_ir_with_cranelift_parity(
 enum JitAbort {
     Unsupported(String),
     Compile(String),
+}
+
+impl From<JitAbort> for CraneliftParityStatus {
+    fn from(abort: JitAbort) -> Self {
+        match abort {
+            JitAbort::Unsupported(reason) => Self::Unsupported { reason },
+            JitAbort::Compile(reason) => Self::CompileFailed { reason },
+        }
+    }
 }
 
 struct JitOutcome {

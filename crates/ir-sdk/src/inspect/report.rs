@@ -1258,8 +1258,8 @@ fn show_module(
     };
     let (effects, effects_err) = match effects::summarize(report.module.functions, analysis, abi) {
         Ok(map) => (Some(map), None),
-        Err(err) if err == "effect summary work budget exceeded" => (None, Some(err)),
-        Err(err) => return Err(err),
+        Err(err @ effects::SummaryError::BudgetExceeded) => (None, Some(err)),
+        Err(effects::SummaryError::Invalid(reason)) => return Err(reason),
     };
     let io_err = |error: io::Error| error.to_string();
     writeln!(out, "\n=== {label} — L2 module inspection ===").map_err(io_err)?;

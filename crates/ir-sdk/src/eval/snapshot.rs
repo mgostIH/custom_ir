@@ -156,7 +156,7 @@ pub fn check_boot_code(
         if std::mem::replace(&mut visited[((at.pc - payload.start) / 4) as usize], true) {
             continue;
         }
-        let unit = image.decode(at, None).ok().flatten();
+        let unit = image.decode(at, None)?;
         let end = at.pc + unit.as_ref().map_or(4, |u| u.len as u64);
         if let Some(pc) = overlap(at.pc, end) {
             return Err(format!("--mem overlaps N64 executable code at {pc:#x}"));
@@ -173,6 +173,29 @@ pub fn check_boot_code(
         let (_, exits) = ir_passes::cfg::window_exits(at, &unit)?;
         pending.extend(exits.into_iter().map(|(_, target)| target));
     }
+    Ok(())
+}
+
+#[test]
+fn boot_overlap_check_rejects_a_reachable_missing_delay_slot() -> std::result::Result<(), String> {
+    let mut rom = vec![0u8; 0x1010];
+    rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    // jr ra; nop; data; jr ra (missing delay slot at the end of the payload).
+    for offset in [0x1000, 0x100c] {
+        rom[offset..offset + 4].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+    }
+    let image = ir_image::n64::Image::parse(rom)?;
+    let data = MemoryRegion {
+        start: image.entry.pc + 8,
+        bytes: vec![0; 4],
+        writable: true,
+        name: ANALYST_MEM.into(),
+    };
+    check_boot_code(&image, image.entry, None, std::slice::from_ref(&data))?;
+    let tail = Address { pc: image.entry.pc + 12, ..image.entry };
+    let error = check_boot_code(&image, tail, None, &[data]).expect_err("truncated jump");
+    assert!(error.contains("delay slot") && error.contains(&format!("{:#x}", tail.pc)), "{error}");
     Ok(())
 }
 

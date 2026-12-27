@@ -15,14 +15,46 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const MAX_WORK: usize = 2_000_000;
 
+/// Only exhaustion permits a report to continue without effect summaries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SummaryError {
+    BudgetExceeded,
+    Invalid(String),
+}
+
+impl std::fmt::Display for SummaryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::BudgetExceeded => "effect summary work budget exceeded",
+            Self::Invalid(reason) => reason,
+        })
+    }
+}
+
+impl std::error::Error for SummaryError {}
+
+impl From<SummaryError> for String {
+    fn from(error: SummaryError) -> Self {
+        match error {
+            SummaryError::BudgetExceeded => error.to_string(),
+            SummaryError::Invalid(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for SummaryError {
+    fn from(reason: String) -> Self { Self::Invalid(reason) }
+}
+
+impl From<&str> for SummaryError {
+    fn from(reason: &str) -> Self { Self::Invalid(reason.into()) }
+}
+
 pub struct Budget(pub(super) usize);
 
 impl Budget {
-    pub fn spend(&mut self, work: usize) -> Result<(), String> {
-        self.0 = self
-            .0
-            .checked_sub(work)
-            .ok_or("effect summary work budget exceeded")?;
+    pub fn spend(&mut self, work: usize) -> Result<(), SummaryError> {
+        self.0 = self.0.checked_sub(work).ok_or(SummaryError::BudgetExceeded)?;
         Ok(())
     }
 }
@@ -89,7 +121,7 @@ fn transfer(
     merge: bool,
     policy: TransferPolicy,
     budget: &mut Budget,
-) -> Result<bool, String> {
+) -> Result<bool, SummaryError> {
     let stack = kept.stack;
     let TransferPolicy { keep_origins, legacy_register_inputs } = policy;
     budget.spend(
@@ -199,7 +231,7 @@ fn transfer_through(
     (kept, limits, component): (Kept<'_>, (usize, usize), &[usize]),
     policy: TransferPolicy,
     budget: &mut Budget,
-) -> Result<bool, String> {
+) -> Result<bool, SummaryError> {
     let summary = |effects: &[Effects], callee: &Callee| -> Result<Effects, String> {
         Ok(match *callee {
             Callee::Resident(i) => effects[i].clone(),
@@ -260,7 +292,7 @@ fn transfer_self(
     limits: (usize, usize),
     scratch: &mut Vec<Option<MemoryRegion>>,
     budget: &mut Budget,
-) -> Result<bool, String> {
+) -> Result<bool, SummaryError> {
     // All non-memory information from a self-edge is already included. Stage only
     // the rebased regions so a single edge observes the previous iteration's set.
     // The nested activation writes what this one may write and, by induction on
@@ -318,7 +350,7 @@ pub fn summarize(
     functions: &dyn crate::body::BodyTable<Function>,
     analysis: &Analysis,
     abi: &Abi<'_>,
-) -> Result<BTreeMap<Address, Effects>, String> {
+) -> Result<BTreeMap<Address, Effects>, SummaryError> {
     summarize_with_memory(functions, analysis, abi, MemoryContract::Normal)
 }
 
@@ -328,7 +360,7 @@ pub fn summarize_with_memory(
     analysis: &Analysis,
     abi: &Abi<'_>,
     memory: MemoryContract,
-) -> Result<BTreeMap<Address, Effects>, String> {
+) -> Result<BTreeMap<Address, Effects>, SummaryError> {
     summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, None), false)
         .map(|run| run.effects)
 }
@@ -337,7 +369,7 @@ pub fn summarize_with_memory(
 /// machine callee. The original, callable entry remains a separate body.
 pub fn summarize_detached(
     functions: &dyn crate::body::BodyTable<Function>, analysis: &Analysis, abi: &Abi<'_>, memory: MemoryContract, detached: Address,
-) -> Result<BTreeMap<Address, Effects>, String> {
+) -> Result<BTreeMap<Address, Effects>, SummaryError> {
     summarize_bodies(functions, analysis, abi, None, &Transfers::default(), None, (memory, Some(detached)), false)
         .map(|run| run.effects)
 }
@@ -357,7 +389,7 @@ pub(super) fn summarize_impl<'a>(
     transfers: &Transfers,
     sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     memory: MemoryContract,
-) -> Result<Run<'a>, String> {
+) -> Result<Run<'a>, SummaryError> {
     summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None), false)
 }
 
@@ -370,7 +402,7 @@ pub(super) fn summarize_verified_impl<'a>(
     transfers: &Transfers,
     sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     memory: MemoryContract,
-) -> Result<Run<'a>, String> {
+) -> Result<Run<'a>, SummaryError> {
     summarize_bodies(functions, analysis, abi, imports, transfers, sources, (memory, None), true)
 }
 
@@ -384,7 +416,7 @@ fn summarize_bodies<'a>(
     sources: Option<&dyn crate::body::BodyTable<Provenance>>,
     (memory, detached): (MemoryContract, Option<Address>),
     already_verified: bool,
-) -> Result<Run<'a>, String> {
+) -> Result<Run<'a>, SummaryError> {
     let keep_origins = imports.is_none();
     let may_project = !analysis.declared_noreturn.is_empty() || imports.is_some_and(Imports::has_pruned_footprints);
     if abi.pointer_width.bits() > 64 {

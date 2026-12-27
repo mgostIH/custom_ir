@@ -7,13 +7,13 @@ use ir_core::ast::{self, Bits, Function, Op, RegId, ValueId};
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 
 use super::{
-    Engine, Entry, Registers, Side, State, Summary, inconclusive, is_false, DRAT_ROM_LIMIT,
+    Engine, Entry, ExactError, Registers, Side, State, Summary, inconclusive, is_false, DRAT_ROM_LIMIT,
 };
 use crate::frontier::{back_edge, rpo_ranks};
 use crate::spec::{
     Case, Certificate, Contract, CutState, CutValue, ExactLimits, InductiveProof, InvariantFailure, LoopAnnotation,
     MAX_SPLIT_CASES, MemoryWord, Obligation, ObligationProof, ObligationTrace, RegionKind, StepReplay, Verdict,
-    native::{StepEnd, spec_observations, step},
+    native::{StepEnd, StepReplayError, spec_observations, step},
     proof::{Certified, DratStats, query_with_stats},
 };
 use crate::word::{self, bits_of, bv_of, is_set};
@@ -408,7 +408,7 @@ pub(super) fn prove_traced(
     limits: ExactLimits,
     trace: &mut Vec<ObligationTrace>,
 ) -> Result<Verdict, String> {
-    prove_traced_with_telemetry(binary, spec, contract, limits, trace, None)
+    prove_traced_with_telemetry(binary, spec, contract, limits, trace, None).map_err(Into::into)
 }
 
 pub(super) fn prove_traced_with_telemetry(
@@ -418,7 +418,7 @@ pub(super) fn prove_traced_with_telemetry(
     limits: ExactLimits,
     trace: &mut Vec<ObligationTrace>,
     telemetry: Option<&mut crate::spec::EliminationTelemetry>,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, ExactError> {
     let mut telemetry = telemetry;
     let mut planner = super::eliminate::Planner::default();
     let start = trace.len();
@@ -439,7 +439,7 @@ fn attempt(
     trace: &mut Vec<ObligationTrace>,
     telemetry: Option<&mut crate::spec::EliminationTelemetry>,
     planner: &mut super::eliminate::Planner,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, ExactError> {
     let plan = Plan::new(binary, contract)?;
     let config = sat_smt::Config {
         tick_limit: Some(limits.max_ticks),
@@ -466,7 +466,7 @@ fn attempt(
         engine, entry, domain, spec: spec_summary, plan, binary, spec_function: spec, limits, queries: Vec::new(), trace,
         measure_cost: telemetry.is_some(),
     };
-    let result = (|| -> Result<Verdict, String> {
+    let result = (|| -> Result<Verdict, ExactError> {
         if let Some(failure) = prover.segment(&Start::Entry, None, &exits, &arrivals)? {
             return Ok(failure);
         }
@@ -659,7 +659,7 @@ impl Prover<'_> {
     }
 
     /// The obligations of one cut point, once per split case.
-    fn cut(&mut self, header: usize, state: State) -> Result<Option<Verdict>, String> {
+    fn cut(&mut self, header: usize, state: State) -> Result<Option<Verdict>, ExactError> {
         let annotation = self.plan.loops[&header];
         let invariant = self.invariant(header, &state)?;
         let measure = if self.plan.termination { self.measure(header, &state)? } else { None };
@@ -674,7 +674,7 @@ impl Prover<'_> {
                 let value = self.cut_value(header, start_state, split.value)?;
                 let width = self.engine.s.width(value);
                 if let Some(&c) = split.cases.iter().find(|&&c| width < 64 && c >> width != 0) {
-                    return Err(format!("bb{header} split case {c} exceeds its {width}-bit value"));
+                    return Err(format!("bb{header} split case {c} exceeds its {width}-bit value").into());
                 }
                 let cases: Vec<_> = split.cases.iter().map(|&c| {
                     let k = self.engine.s.bv_u64(c, width);
@@ -704,7 +704,7 @@ impl Prover<'_> {
         Ok(None)
     }
 
-    fn segment(&mut self, start: &Start, case: Option<u64>, exits: &Summary, arrivals: &[(usize, State)]) -> Result<Option<Verdict>, String> {
+    fn segment(&mut self, start: &Start, case: Option<u64>, exits: &Summary, arrivals: &[(usize, State)]) -> Result<Option<Verdict>, ExactError> {
         let context = vec![self.domain];
         self.segment_with(start, &context, case, exits, arrivals)
     }
@@ -719,7 +719,7 @@ impl Prover<'_> {
         case: Option<u64>,
         exits: &Summary,
         arrivals: &[(usize, State)],
-    ) -> Result<Option<Verdict>, String> {
+    ) -> Result<Option<Verdict>, ExactError> {
         let from = match start {
             Start::Entry => None,
             Start::Cut { header, .. } => Some(*header),
@@ -774,7 +774,7 @@ impl Prover<'_> {
                 }
                 // A witness inside a resource cutoff is not a failure of the annotations.
                 if self.holds(&model, exits.clipped) {
-                    return Err("inductive verification incomplete: block or path-state budget exhausted".into());
+                    return Err(ExactError::Budget("inductive verification incomplete: block or path-state budget exhausted".into()));
                 }
                 return self.failure(&model, obligation, start, case, Some(exits), Some(arrivals)).map(Some);
             }
@@ -795,7 +795,7 @@ impl Prover<'_> {
         obligation: Obligation,
         from: Option<usize>,
         case: Option<u64>,
-    ) -> Result<Option<Model>, String> {
+    ) -> Result<Option<Model>, ExactError> {
         let s = &mut self.engine.s;
         if self.measure_cost {
             self.engine.telemetry.reachable_terms += super::reachable_terms(s, context, violation);
@@ -834,7 +834,7 @@ impl Prover<'_> {
             outcome: match &outcome {
                 Ok(Err(_)) => "unsat".into(),
                 Ok(Ok(_)) => "sat".into(),
-                Err(why) => why.clone(),
+                Err(why) => why.detail().to_owned(),
             },
             micros: started.elapsed().as_micros(),
             counted: !self.limits.drat,
@@ -861,7 +861,7 @@ impl Prover<'_> {
         case: Option<u64>,
         exits: Option<&Summary>,
         arrivals: Option<&[(usize, State)]>,
-    ) -> Result<Verdict, String> {
+    ) -> Result<Verdict, ExactError> {
         let contract = self.engine.contract;
         let inputs = self.entry.decode(&self.engine.s, model, contract)?;
         let budget = u64::try_from(self.limits.max_blocks).unwrap_or(u64::MAX);
@@ -898,18 +898,21 @@ impl Prover<'_> {
                 entry_undef_flags = undef_flags.clone();
             }
             match step(self.binary, contract, block, values, &state, &inputs, &self.plan.cuts, &self.plan.uncut, budget, &undef_flags) {
-                Err(error) if error.contains("unconfigured input 0") => {
+                Err(StepReplayError::UndefinedFlags) => {
                     return Err("inductive verification inconclusive: undefined-flag replay values unavailable".into());
                 }
-                Err(error) if error == crate::spec::native::OUT_OF_FUEL => {
-                    return Err("inductive verification inconclusive: replay ran out of blocks".into());
+                Err(StepReplayError::OutOfFuel) => {
+                    return Err(ExactError::Budget("inductive verification inconclusive: replay ran out of blocks".into()));
                 }
-                Err(error) => StepReplay::Failed(error),
+                Err(StepReplayError::Unexpected(error)) => {
+                    return Err(format!("inductive verification inconclusive: unexpected replay error: {error}").into());
+                }
+                Err(StepReplayError::Fault(error)) => StepReplay::Failed(error),
                 Ok(StepEnd::Uncut { from, to }) => StepReplay::UncutCycle { from, to },
                 Ok(StepEnd::Exit(binary)) => match spec_observations(self.spec_function, contract, &inputs, budget) {
                     Ok(Some(spec)) => StepReplay::Exited { binary, spec },
                     Ok(None) => {
-                        return Err("inductive verification incomplete: the spec's replay of a witness ran out of blocks".into());
+                        return Err(ExactError::Budget("inductive verification incomplete: the spec's replay of a witness ran out of blocks".into()));
                     }
                     Err(error) => StepReplay::SpecFailed { binary, error },
                 },
@@ -937,12 +940,12 @@ impl Prover<'_> {
             }
             (StepReplay::Exited { binary, spec }, Obligation::Postcondition) => binary != spec,
             (StepReplay::SpecFailed { .. }, Obligation::Postcondition) => true,
-            (StepReplay::Failed(_), Obligation::Fault | Obligation::Postcondition) => true,
+            (StepReplay::Failed(_), Obligation::Fault) => true,
             (StepReplay::UncutCycle { .. }, Obligation::UncutCycle) => true,
             _ => false,
         };
         if !reproduced {
-            return Err(format!("{obligation:?} witness did not reproduce in concrete replay: {replay:?}"));
+            return Err(format!("{obligation:?} witness did not reproduce in concrete replay: {replay:?}").into());
         }
         // Whatever the obligation, the witness's entry inputs are a real input: when the
         // whole run from them mismatches, that is a counterexample of the contract (it
@@ -1070,11 +1073,14 @@ fn concrete_args(contract: &Contract, header: usize, inputs: &Case, cut: &CutSta
     }).collect()
 }
 
-fn inconclusive_at(reason: Reason, from: Option<usize>) -> String {
+fn inconclusive_at(reason: Reason, from: Option<usize>) -> ExactError {
+    let mut error = inconclusive(reason);
+    let (ExactError::Budget(detail) | ExactError::Invalid(detail)) = &mut error;
     match from {
-        None => format!("{} (initiation)", inconclusive(reason)),
-        Some(header) => format!("{} (obligations from bb{header})", inconclusive(reason)),
+        None => detail.push_str(" (initiation)"),
+        Some(header) => detail.push_str(&format!(" (obligations from bb{header})")),
     }
+    error
 }
 
 /// A pure function's return values in the IR interpreter.

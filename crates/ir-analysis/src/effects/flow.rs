@@ -656,7 +656,7 @@ pub(super) fn origins<'a>(
     out: OutPaths<'_, '_>,
     budget: &mut Budget,
     dispatch_loads: &mut BTreeMap<ValueId, (u64, bool)>,
-) -> Result<(Values, Vec<Option<Entry>>), String> {
+) -> Result<(Values, Vec<Option<Entry>>), super::SummaryError> {
     let mut values = Values::default();
     for (index, p) in f.params.iter().enumerate() {
         values.insert(

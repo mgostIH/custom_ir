@@ -31,7 +31,7 @@ use sat_smt::{Config, ForwardConfig, Model, SolveResult, Solver, Term, Terms, Vi
 use super::ObservationKind;
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
 use crate::word::{self, is_set};
-use crate::compare::{Fault, Projection, ProjectionHost, ProjectionTelemetry, RomPool, SegmentWork, Side};
+use crate::compare::{Fault, Projection, ProjectionHost, ProjectionTelemetry, RamError, RamFailure, RomPool, SegmentWork, Side};
 
 pub(crate) mod relational;
 
@@ -277,13 +277,13 @@ fn is_false(s: &Terms, t: Term) -> bool {
 const SOLVER_TERM_BUDGET: &str = "solver term budget exhausted";
 const BYTE_STORE_BUDGET: &str = "RAM equivalence inconclusive: byte-store term budget exhausted";
 
-fn reserve_byte_stores(s: &Solver, count: u64) -> Result<(), String> {
+fn reserve_byte_stores(s: &Solver, count: u64) -> Result<(), RamError> {
     // Reserve room for the four ordinary construction steps per byte: the byte
     // value, offset, address arithmetic, and array store. Rewrites can use more
     // terms; each lowering loop also stops as soon as the store is over its limit.
     let remaining = s.config().term_limit.saturating_sub(s.len() as u64);
     if count * 4 > remaining {
-        return Err(BYTE_STORE_BUDGET.into());
+        return Err(RamFailure::SolverBudget.error(BYTE_STORE_BUDGET));
     }
     Ok(())
 }
@@ -699,11 +699,11 @@ impl<'a> Engine<'a> {
         state.events.push(Observed { tag, notification, values, ram: state.memory });
     }
 
-    fn external_call(&mut self, state: &mut State, context: Term, target: Term, external: &ExternalTransition) -> Result<bool, String> {
+    fn external_call(&mut self, state: &mut State, context: Term, target: Term, external: &ExternalTransition) -> Result<bool, RamError> {
         let kept = match self.frame_at_call(state) {
             Ok(kept) => kept,
             Err(what) => {
-                self.unreachable_or(state.path, &what)?;
+                self.unreachable_or(state.path, RamFailure::Unsupported, &what)?;
                 return Ok(false);
             }
         };
@@ -736,7 +736,7 @@ impl<'a> Engine<'a> {
                 let byte = s.select(state.memory, at);
                 ram = s.store(ram, at, byte);
                 if s.over_limit() {
-                    return Err(BYTE_STORE_BUDGET.into());
+                    return Err(RamFailure::SolverBudget.error(BYTE_STORE_BUDGET));
                 }
             }
         }
@@ -764,14 +764,13 @@ impl<'a> Engine<'a> {
     /// Drops a path that reaches an operation outside the model when no input takes it
     /// (a path condition need not fold to false where none does: merged states, or arms
     /// excluded only by the contract's domain); otherwise reports `what`.
-    fn unreachable_or(&mut self, path: Term, what: &str) -> Result<(), String> {
-        if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+    fn unreachable_or(&mut self, path: Term, failure: RamFailure, what: &str) -> Result<(), RamError> {
+        if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
         match self.s.check_sat_assuming(&[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
-            SolveResult::Sat(_) => Err(what.into()),
-            SolveResult::Unknown(reason) => {
-                Err(format!("RAM equivalence inconclusive: {reason}, deciding whether a path reaches this: {what}"))
-            }
+            SolveResult::Sat(_) => Err(failure.error(what)),
+            SolveResult::Unknown(reason) => Err(RamFailure::solver(&reason).error(format!(
+                "RAM equivalence inconclusive: {reason}, deciding whether a path reaches this: {what}"))),
         }
     }
 
@@ -841,7 +840,7 @@ impl<'a> Engine<'a> {
 
     fn segment(&mut self, f: &Function, limits: RamLimits, cut: Option<(usize, usize)>, resume: Option<State>,
         comparison: Option<&'a Side<'a>>, plan: Option<&RamPlan>,
-    ) -> Result<Summary, String> {
+    ) -> Result<Summary, RamError> {
         let (header, stride) = match cut {
             Some((header, stride)) => {
                 debug_assert!(stride >= 1);
@@ -891,7 +890,7 @@ impl<'a> Engine<'a> {
             }
             let body = &f.blocks[block];
             if comparison.is_some() {
-                if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
                 work.charge(body.insts.len() + state.events.len() + state.values.len() + state.registers.len())?;
             }
             for inst in &body.insts {
@@ -944,7 +943,7 @@ impl<'a> Engine<'a> {
                                 let at = s.bvadd(address, offset);
                                 state.memory = s.store(state.memory, at, byte);
                                 if s.over_limit() {
-                                    return Err(BYTE_STORE_BUDGET.into());
+                                    return Err(RamFailure::SolverBudget.error(BYTE_STORE_BUDGET));
                                 }
                             }
                         } else {
@@ -992,7 +991,7 @@ impl<'a> Engine<'a> {
                         self.host_event(&mut state, ObservationKind::Trap(*reason), None);
                     }
                     Op::Trap(reason) => {
-                        self.unreachable_or(state.path, &format!("unsupported synthetic trap notification: {reason}"))?;
+                        self.unreachable_or(state.path, RamFailure::Unsupported, &format!("unsupported synthetic trap notification: {reason}"))?;
                         continue 'path;
                     }
                     Op::Fp(fp) => {
@@ -1001,14 +1000,14 @@ impl<'a> Engine<'a> {
                             Ok(lowered) => {
                                 let trap = s.or2(lowered.rounding_trap, lowered.subnormal_trap);
                                 let trapping = s.and2(state.path, trap);
-                                self.unreachable_or(trapping, "RAM equivalence does not model floating-point traps")?;
+                                self.unreachable_or(trapping, RamFailure::Unsupported, "RAM equivalence does not model floating-point traps")?;
                                 let s = &mut self.s;
                                 let completes = s.not(trap);
                                 state.path = s.and2(state.path, completes);
                                 state.values.extend(inst.results.iter().map(|r| r.id).zip(lowered.results));
                             }
                             Err(what) => {
-                                self.unreachable_or(state.path, &format!("RAM equivalence: {what}"))?;
+                                self.unreachable_or(state.path, RamFailure::Unsupported, &format!("RAM equivalence: {what}"))?;
                                 continue 'path;
                             }
                         }
@@ -1025,16 +1024,16 @@ impl<'a> Engine<'a> {
                         match word::lower(s, pure, &args) {
                             Ok(values) => state.values.extend(inst.results.iter().map(|r| r.id).zip(values)),
                             Err(what) => {
-                                self.unreachable_or(state.path, &format!("RAM equivalence: {what}"))?;
+                                self.unreachable_or(state.path, RamFailure::Unsupported, &format!("RAM equivalence: {what}"))?;
                                 continue 'path;
                             }
                         }
                     }
                 }
                 if comparison.is_some() {
-                    if self.s.over_limit() { return Err(SOLVER_TERM_BUDGET.into()); }
+                    if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
                     if state.events.len() > 256 || state.events.len().saturating_mul(state.registers.len()) > 65_536 {
-                        return Err("host snapshot budget exhausted".into());
+                        return Err(RamFailure::SegmentBudget.error("host snapshot budget exhausted"));
                     }
                 }
                 if is_false(&self.s, state.path) {
@@ -1086,7 +1085,7 @@ impl<'a> Engine<'a> {
                         let other = s.not(matches);
                         let unmatched = s.and2(state.path,other);
                         if comparison.is_some() && !is_false(s,unmatched) {
-                            self.unreachable_or(unmatched,"open machine transfer: callee did not return to caller")?;
+                            self.unreachable_or(unmatched, RamFailure::OpenControl, "open machine transfer: callee did not return to caller")?;
                         } else if !is_false(s,unmatched) {
                             let mut stopped = state.clone();
                             stopped.path = unmatched;
@@ -1099,7 +1098,7 @@ impl<'a> Engine<'a> {
                             (&state.registers,state.memory),|s,a|Ok(state.operand(s,a))).map_err(|why|why.to_string())?;
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path,invalid);
-                        if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid return token, slot or SP")?; }
+                        if !is_false(s,bad) { self.unreachable_or(bad, RamFailure::OpenControl, "RAM application: invalid return token, slot or SP")?; }
                         paths.resume(&mut self.s, root, plan, (epoch, depths), state, cuts_remaining);
                         continue;
                     }
@@ -1124,7 +1123,7 @@ impl<'a> Engine<'a> {
                         let valid = s.and2(valid, same);
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path,invalid);
-                        if !is_false(s,bad) { self.unreachable_or(bad,"open machine transfer: original return token or SP not recovered")?; }
+                        if !is_false(s,bad) { self.unreachable_or(bad, RamFailure::OpenControl, "open machine transfer: original return token or SP not recovered")?; }
                     }
                     if comparison.is_some()
                         && let Some((lr, sp)) = plan.and_then(RamPlan::root_interwork)
@@ -1147,9 +1146,9 @@ impl<'a> Engine<'a> {
                         let expected_pc = if target_w > lr_w {
                             s.zext(expected_pc, target_w - lr_w)
                         } else if target_w < lr_w {
-                            return Err(format!(
+                            return Err(RamFailure::Contract.error(format!(
                                 "root interwork target width {target_w} is narrower than link register width {lr_w}"
-                            ));
+                            )));
                         } else {
                             expected_pc
                         };
@@ -1159,7 +1158,7 @@ impl<'a> Engine<'a> {
                         let invalid = s.not(valid);
                         let bad = s.and2(state.path, invalid);
                         if !is_false(s, bad) {
-                            self.unreachable_or(bad, "open machine transfer: original LR, mode bit or SP not recovered")?;
+                            self.unreachable_or(bad, RamFailure::OpenControl, "open machine transfer: original LR, mode bit or SP not recovered")?;
                         }
                     }
                     finish(&mut self.s, &mut summary, state, JUMP, &[], Some((context, target)));
@@ -1184,7 +1183,7 @@ impl<'a> Engine<'a> {
                             })?;
                             let invalid = s.not(valid);
                             let bad = s.and2(state.path,invalid);
-                            if !is_false(s,bad) { self.unreachable_or(bad,"RAM application: invalid entry token or SP")?; }
+                            if !is_false(s,bad) { self.unreachable_or(bad, RamFailure::OpenControl, "RAM application: invalid entry token or SP")?; }
                             let s = &mut self.s;
                             let projected = if let Some(side) = comparison {
                                 let decision = if self.force_original {
@@ -1215,19 +1214,19 @@ impl<'a> Engine<'a> {
                                 continue;
                             }
                             let depth = state.frame.as_ref().map_or(1,|f|f.depth+1);
-                            if depth > receipt::wire::MAX_DEPTH { return Err("RAM equivalence incomplete: call depth".into()); }
+                            if depth > receipt::wire::MAX_DEPTH { return Err(RamFailure::SegmentBudget.error("RAM equivalence incomplete: call depth")); }
                             state.frame = Some(Rc::new(Suspended { call, values: std::mem::take(&mut state.values), parent:state.frame, depth }));
                             depths.step();
                             paths.push(s, Cursor { state, depths, block: 0, epoch, cuts_remaining, entering: false });
                             continue;
                         }
                         if !matches!((context,target),(Operand::Imm(_),Operand::Imm(_))) {
-                            self.unreachable_or(state.path,"RAM equivalence: unresolved computed call target")?;
+                            self.unreachable_or(state.path, RamFailure::OpenControl, "RAM equivalence: unresolved computed call target")?;
                             continue;
                         }
                     }
                     let Some(external) = self.external else {
-                        self.unreachable_or(state.path,"RAM equivalence does not model calls without a callee contract")?;
+                        self.unreachable_or(state.path, RamFailure::Unsupported, "RAM equivalence does not model calls without a callee contract")?;
                         continue;
                     };
                     let (context,target) = (state.operand(s,context),state.operand(s,target));
@@ -1240,7 +1239,7 @@ impl<'a> Engine<'a> {
                     finish(s, &mut summary, state, TRAP, &[], Some(detail));
                 }
                 ast::Term::TrapExit(reason) => {
-                    self.unreachable_or(state.path, &format!("unsupported synthetic trap exit: {reason}"))?;
+                    self.unreachable_or(state.path, RamFailure::Unsupported, &format!("unsupported synthetic trap exit: {reason}"))?;
                 }
             }
         }
@@ -1251,10 +1250,11 @@ impl<'a> Engine<'a> {
     fn witness(
         &self, model: &Model, functions: [&Function; 2], plans: [Option<&RamPlan>;2], limits: RamLimits,
         comparison: Option<&crate::compare::Contract>,
-    ) -> Result<(RamCounterexample, [Option<Fault>; 2]), String> {
+    ) -> Result<(RamCounterexample, [Option<Fault>; 2]), RamError> {
         let s: &Terms = &self.s;
         let receipt::RamAssignments { initial, reads: host_reads, replacements: host_registers, .. } =
-            receipt::RamAssignments::decode(s,model,&self.params,&self.initial,self.memory,&self.responses)?;
+            receipt::RamAssignments::decode(s,model,&self.params,&self.initial,self.memory,&self.responses)
+                .map_err(|why| RamFailure::Replay.error(why))?;
         let receipt::InitialState { params, registers, mut memory, default_byte } = initial;
         let inputs = params.into_vec();
         let default_byte = default_byte.unwrap_or_default();
@@ -1263,7 +1263,7 @@ impl<'a> Engine<'a> {
             memory.retain(|&addr, _| c.sides.iter().any(|side| side.byte(addr).is_none()));
         }
         let window = match self.window {
-            Some((lo, size, _)) => Some((model.eval_bv(s, lo).ok_or("missing frame bound")?.low_u64(), size)),
+            Some((lo, size, _)) => Some((model.eval_bv(s, lo).ok_or_else(|| RamFailure::Replay.error("missing frame bound"))?.low_u64(), size)),
             None => None,
         };
         let initial_ram = ReplayRam { bytes: Rc::new(memory.clone()), default: default_byte };
@@ -1280,20 +1280,23 @@ impl<'a> Engine<'a> {
                 .map(|(transfer, at)| { *site = Some(at); transfer });
             exits.push(match run {
                 Err(_) if host.fault.is_some() => RamExit::Fault,
-                Err(reason) => return Err(format!("RAM replay failed: {reason}")),
+                Err(reason) => {
+                    let failure = if matches!(reason, Refusal::Budget(_)) { RamFailure::SegmentBudget } else { RamFailure::Replay };
+                    return Err(failure.error(format!("RAM replay failed: {reason}")));
+                }
                 Ok(Exit::Return(v)) => RamExit::Return(v),
                 Ok(Exit::IndirectJump(a)) => {
-                    host.check_pointer(a.pc).map_err(|e|e.to_string())?;
+                    host.check_pointer(a.pc).map_err(|e| RamFailure::Replay.error(e.to_string()))?;
                     RamExit::IndirectJump(a)
                 }
                 Ok(Exit::Trap(reason @ TrapReason::Arch(_))) => RamExit::Trap(reason),
-                Ok(Exit::Call(_) | Exit::Trap(_)) => return Err("RAM replay reached an unmodeled exit".into()),
+                Ok(Exit::Call(_) | Exit::Trap(_)) => return Err(RamFailure::Replay.error("RAM replay reached an unmodeled exit")),
             });
         }
         if comparison.is_some() {
             let events = hosts.iter().map(|h| h.events.len()).sum::<usize>();
             let bytes = hosts.iter().map(|h| h.memory.bytes.len()).sum::<usize>();
-            if (events + 2).saturating_mul(bytes) > 250_000 { return Err("replay snapshot budget exhausted".into()); }
+            if (events + 2).saturating_mul(bytes) > 250_000 { return Err(RamFailure::SegmentBudget.error("replay snapshot budget exhausted")); }
         }
         let visible = |a: u64| window.is_none_or(|(lo, size)| a.wrapping_sub(lo) >= size);
         let touched: BTreeSet<u64> = hosts.iter()
@@ -1303,7 +1306,7 @@ impl<'a> Engine<'a> {
             .filter(|&a| visible(a)).collect();
         let [l, r] = hosts;
         let faults = [l.fault, r.fault];
-        let [le, re]: [RamExit; 2] = exits.try_into().map_err(|_| "missing replay exit")?;
+        let [le, re]: [RamExit; 2] = exits.try_into().map_err(|_| RamFailure::Replay.error("missing replay exit"))?;
         let outcome = |host: Host<'_>, exit: RamExit| {
             let memory = host.memory.at(&touched);
             let host_state = host.seen_host.into_iter().map(|(ordinal, (memory, registers))| {
@@ -1611,7 +1614,8 @@ mod tests {
         let mut engine = Engine::new(Solver::with_config(config), &f, &BTreeMap::new(), None)?;
         let path = engine.s.ff();
         for _ in 0..65 { engine.s.declare_bool("padding"); }
-        assert_eq!(engine.unreachable_or(path, "invalid control"), Err(SOLVER_TERM_BUDGET.into()));
+        assert_eq!(engine.unreachable_or(path, RamFailure::OpenControl, "invalid control"),
+            Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)));
         Ok(())
     }
 
@@ -1628,7 +1632,7 @@ mod tests {
         let faulting = program(1)?;
         assert!(engine.segment(&faulting, RamLimits::default(),None,None,None,None).is_ok(), "an always-faulting store expands no bytes");
         let error = engine.segment(&store, RamLimits::default(),None,None,None,None).err().ok_or("expected a byte-store budget error")?;
-        assert_eq!(error, BYTE_STORE_BUDGET);
+        assert_eq!(error, RamFailure::SolverBudget.error(BYTE_STORE_BUDGET));
         assert!(!engine.s.over_limit(), "the oversized store must not consume the term budget");
         Ok(())
     }

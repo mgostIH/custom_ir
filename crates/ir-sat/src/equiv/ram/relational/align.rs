@@ -2,7 +2,7 @@
 use super::predicates::parity_peel_guards;
 use super::*;
 
-fn merge_summary(s: &mut Terms, dst: &mut Summary, src: Summary) -> Result<(), String> {
+fn merge_summary(s: &mut Terms, dst: &mut Summary, src: Summary) -> Result<(), RamError> {
     dst.clipped = s.or2(dst.clipped, src.clipped);
     if !is_false(s, src.covered) {
         let path = src.covered;
@@ -73,7 +73,7 @@ impl<'a> ScheduleCtx<'a> {
     /// instead of mixing an infeasible tail into the live cursor/CRC phis.
     pub(super) fn finish_tail(
         &self, e: &mut Engine<'a>, dst: &mut Summary, start: State, side: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), RamError> {
         let count = if self.pointers.is_some() { 1 } else { 2 };
         let cut = Some((self.headers[side], count));
         let mut tail = e.run_one(self.fs[side], self.contract, self.limits, cut, Some(start), side)?;
@@ -93,7 +93,7 @@ pub(super) fn advance_entry<'a>(
     two: usize,
     advance_exit: bool,
     peel_cond: Option<Term>,
-) -> Result<(), String> {
+) -> Result<(), RamError> {
     let Some(mut base) = entry[two].cut.take() else { return Ok(()) };
     if advance_exit {
         let peer = 1 - two;
@@ -150,7 +150,7 @@ pub(super) fn align_entries<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
     entry: [Summary; 2],
-) -> Result<Vec<Alignment>, String> {
+) -> Result<Vec<Alignment>, RamError> {
     // `induct_aligned` checks non-vacuity on the selected alignment.
     let pre_align_domain = e.domain;
     let bad = e.violation(&entry, ctx.contract, unequal);
@@ -167,7 +167,7 @@ pub(super) fn align_entries<'a>(
     let has_one_exit = !is_false(&e.s, entry[one].covered);
     let mut out = Vec::new();
     let mut last_align_err = None;
-    let mut attempt = |e: &mut Engine<'a>, guard| -> Result<(), String> {
+    let mut attempt = |e: &mut Engine<'a>, guard| -> Result<(), RamError> {
         e.domain = pre_align_domain;
         let mut aligned = entry.clone();
         let (advanced, projections) = e.stage_projections(|e| advance_entry(e, ctx, &mut aligned, two, has_one_exit, guard));
@@ -180,7 +180,7 @@ pub(super) fn align_entries<'a>(
             Ok(Some(_)) => {}
             // A speculative peel can exceed its own segment or snapshot
             // budget without invalidating the direct alignment.
-            Err(why) if FailureScope::of(&why) != FailureScope::State => return Err(why),
+            Err(why) if FailureScope::of(why.failure) != FailureScope::State => return Err(why),
             Err(why) => last_align_err = Some(why),
         }
         Ok(())

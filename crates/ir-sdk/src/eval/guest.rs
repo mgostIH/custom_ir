@@ -474,6 +474,13 @@ impl<'a, 'e> Guest<'a, 'e> {
         Ok(unit)
     }
 
+    pub(crate) fn execution_pc(
+        &self,
+        at: Address,
+    ) -> std::result::Result<arch_common::target::ExecutionPc, String> {
+        self.image.target().pc(at.context, at.pc).map_err(|e| e.to_string())
+    }
+
     /// Decode one raw machine window without replay status instrumentation.
     pub fn decode_machine(
         &self,
@@ -486,12 +493,9 @@ impl<'a, 'e> Guest<'a, 'e> {
                 ir_workbench::claim::receipts::elf_decode(image, root, at, self.lifter)
             }
             ImageBytes::N64(image) => image.decode(at, None),
-            ImageBytes::Gba { .. } => {
-                let Ok(pc) = self.image.target().pc(at.context, at.pc) else {
-                    return Ok(None);
-                };
-                self.image.decode(pc).map_err(|error| error.to_string())
-            }
+            ImageBytes::Gba { .. } => self.image
+                .decode(self.execution_pc(at)?)
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -619,8 +623,8 @@ pub struct Resolver<'g, 'a, 'e> {
     pub mapping_error: Option<String>,
     /// Cached executable bodies lifted with replay observers.
     pub functions: BTreeMap<Address, Option<ResolvedFunction>>,
-    /// Cached discovery bodies lifted without replay observers.
-    pub analysis: BTreeMap<Address, Option<ResolvedFunction>>,
+    /// Cached discovery results, including errors so retries still count against the lift cap.
+    pub analysis: BTreeMap<Address, std::result::Result<Option<ResolvedFunction>, String>>,
 }
 
 impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
@@ -652,21 +656,31 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
     }
 
     /// Lift and cache one closed native function body for static caller analysis.
-    pub fn analysis_body(&mut self, entry: Address) -> Option<ResolvedFunction> {
-        use ir_analysis::discover::{DiagnosticKind, Limits, Tails, discover_scoped};
+    /// `Ok(None)` means no closed body is available, not that discovery failed.
+    pub fn analysis_body(
+        &mut self,
+        entry: Address,
+    ) -> std::result::Result<Option<ResolvedFunction>, String> {
         if let Some(body) = self.analysis.get(&entry) {
             return body.clone();
         }
         if self.lift_count() >= MAX_FUNCTIONS {
-            return None;
+            return Err("caller analysis exhausted the shared function lift limit".into());
         }
+        let body = self.discover_body(entry);
+        self.analysis.insert(entry, body.clone());
+        body
+    }
+
+    fn discover_body(&self, entry: Address) -> std::result::Result<Option<ResolvedFunction>, String> {
+        use ir_analysis::discover::{DiagnosticKind, Limits, Tails, discover_scoped};
         let readonly = concrete_readonly(self.guest.image);
         let limits = Limits {
             max_functions: 1,
             ..Limits::default()
         };
         let mut native_calls = BTreeMap::new();
-        let body = discover_scoped(
+        let found = discover_scoped(
             &[entry],
             self.guest.abi,
             &readonly,
@@ -702,43 +716,39 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             },
             None,
             Tails::REFUSED,
-        )
-        .ok()
-        .and_then(|found| {
-            if found.graph.diagnostics.iter().any(|d| {
-                d.function == entry
-                    && !matches!(
-                        d.kind,
-                        DiagnosticKind::MachineReturn
-                            | DiagnosticKind::FunctionLimit
-                            | DiagnosticKind::MxcsrControlGuard
-                    )
-            }) {
-                return None;
+        )?;
+        let mut closed = true;
+        for d in found.graph.diagnostics.iter().filter(|d| d.function == entry) {
+            if let Some(error) = super::discovery_error(d) {
+                return Err(error);
             }
-            let body = found.bodies.get(&entry)?;
-            let function = body.verified().shared_function();
-            let provenance = body.shared_provenance();
-            if function.blocks.iter().enumerate().any(|(id, block)| {
-                matches!(block.term, Term::Call { .. })
-                    && (ir_analysis::extract::destination(&block.term).is_none()
-                        || !provenance
-                            .get(&IrSite::Term(BlockId(id as u32)))
-                            .is_some_and(|bundle| {
-                                bundle.last().is_some_and(|point| {
-                                    native_calls.get(&point.address) == Some(bundle)
-                                })
-                            }))
-            }) {
-                return None;
+            closed &= matches!(
+                d.kind,
+                DiagnosticKind::MachineReturn
+                    | DiagnosticKind::FunctionLimit
+                    | DiagnosticKind::MxcsrControlGuard
+            );
+        }
+        let Some(body) = found.bodies.get(&entry).filter(|_| closed) else {
+            return Ok(None);
+        };
+        let function = body.verified().shared_function();
+        let provenance = body.shared_provenance();
+        for (id, block) in function.blocks.iter().enumerate() {
+            if !matches!(block.term, Term::Call { .. }) {
+                continue;
             }
-            Some(ResolvedFunction {
-                function,
-                provenance,
-            })
-        });
-        self.analysis.insert(entry, body.clone());
-        body
+            if ir_analysis::extract::destination(&block.term).is_none() {
+                return Ok(None);
+            }
+            let site = IrSite::Term(BlockId(id as u32));
+            if !provenance.get(&site).is_some_and(|bundle| {
+                bundle.last().is_some_and(|point| native_calls.get(&point.address) == Some(bundle))
+            }) {
+                return Err(format!("unverified native call provenance at {} bb{id}", ir_analysis::Pc::from(entry)));
+            }
+        }
+        Ok(Some(ResolvedFunction { function, provenance }))
     }
 }
 

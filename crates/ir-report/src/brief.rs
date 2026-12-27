@@ -32,8 +32,8 @@ pub fn write_with_verbosity(out: &mut impl Write, input: &Input<'_>, verbose: bo
     let focus = compute_focus(input, None);
     let (effects, effects_err) = match effects::summarize_with_memory(input.functions, input.analysis, input.abi, input.memory) {
         Ok(map) => (Some(map), None),
-        Err(err) if err == "effect summary work budget exceeded" => (None, Some(err)),
-        Err(err) => return Err(io::Error::other(err)),
+        Err(err @ effects::SummaryError::BudgetExceeded) => (None, Some(String::from(err))),
+        Err(err @ effects::SummaryError::Invalid(_)) => return Err(io::Error::other(err)),
     };
     let layout = Layout::build(input.analysis).map_err(io::Error::other)?;
     let globals = effects.as_ref().map(|map| globals::aggregate(input.analysis, input.functions, map));

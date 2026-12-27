@@ -10,6 +10,15 @@ const SOLVER: &str = include_str!("../../../../sat_solver.rev");
 const CHECK_WORK: u64 = 1 << 34;
 const CASE_LIMIT: u64 = 1 << 20;
 
+impl From<spec::ExactError> for Refusal {
+    fn from(error: spec::ExactError) -> Self {
+        match error {
+            spec::ExactError::Budget(_) => Self::Budget("exact solver"),
+            spec::ExactError::Invalid(reason) => Self::Invalid(reason),
+        }
+    }
+}
+
 pub(super) struct Task<'a> {
     request: &'a Request,
     binary: &'a Function,
@@ -584,14 +593,7 @@ impl<'a> Task<'a> {
                 force_original,
                 ..Default::default()
             };
-            let result =
-                spec::exact_with_telemetry(self.binary, &self.model, &self.contract, limits, &mut trace, Some(telemetry)).map_err(|e| {
-                    if e.contains("budget") || e.contains("limit") {
-                        Refusal::Budget("exact solver")
-                    } else {
-                        Refusal::Invalid(e)
-                    }
-                })?;
+            let result = spec::exact_checked(self.binary, &self.model, &self.contract, limits, &mut trace, Some(telemetry))?;
             let certificate = match result {
                 Verdict::ProvedEquivalent { certificate }
                     if self.statement.claim().exits.termination == Termination::Total =>

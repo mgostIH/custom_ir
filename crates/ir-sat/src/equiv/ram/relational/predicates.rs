@@ -403,7 +403,7 @@ pub(super) fn parity_peel_guards(
     pre_align_domain: Term,
     two_cut: &State,
     one_cut: &State,
-) -> Result<Vec<Term>, String> {
+) -> Result<Vec<Term>, RamError> {
     let one_vars = parity_terms(&e.s, one_cut);
     let two_vars = parity_terms(&e.s, two_cut);
     let mut seen = HashSet::<(Term, u64)>::new();

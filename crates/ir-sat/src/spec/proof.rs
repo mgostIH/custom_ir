@@ -6,7 +6,7 @@ use std::{
 
 use sat_types::{Cnf, dimacs::write_dimacs};
 
-use super::Proof;
+use super::{ExactError, Proof};
 use crate::{Cdcl, SatSolver, solver::Search};
 
 pub(super) enum Certified {
@@ -34,14 +34,14 @@ pub(super) struct DratStats {
 }
 
 pub(super) fn query(cnf: &Cnf, max_ticks: u64) -> Result<Certified, String> {
-    query_with_stats(cnf, max_ticks, None)
+    query_with_stats(cnf, max_ticks, None).map_err(Into::into)
 }
 
 pub(super) fn query_with_stats(
     cnf: &Cnf,
     max_ticks: u64,
     mut stats_out: Option<&mut DratStats>,
-) -> Result<Certified, String> {
+) -> Result<Certified, ExactError> {
     let output = Arc::new(Mutex::new(Vec::new()));
     let mut solver = Cdcl::with_proof(cnf.num_vars(), ProofOutput(Arc::clone(&output)))?;
     let mut clause = Vec::new();
@@ -56,7 +56,7 @@ pub(super) fn query_with_stats(
                 s.clauses = clause_count;
                 s.ticks = solver.ticks();
             }
-            return Err("SAT proof query tick limit exhausted".into());
+            return Err(ExactError::Budget("SAT proof query tick limit exhausted".into()));
         }
     }
     let (search, ticks) = solver.search_with_proof_and_ticks(max_ticks);
@@ -79,7 +79,7 @@ pub(super) fn query_with_stats(
             write_dimacs(&mut dimacs, cnf).map_err(|e| format!("writing DIMACS formula: {e}"))?;
             Ok(Certified::Unsat(Proof { dimacs, drat }))
         }
-        Search::Limit => Err("SAT proof query tick limit exhausted".into()),
+        Search::Limit => Err(ExactError::Budget("SAT proof query tick limit exhausted".into())),
     }
 }
 

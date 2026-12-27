@@ -231,7 +231,7 @@ pub(super) fn local<'a, 'r>(
     transfers: &Transfers,
     memory: MemoryContract,
     may_project: bool,
-) -> Result<(Effects, Vec<Call<'a>>), String> {
+) -> Result<(Effects, Vec<Call<'a>>), super::SummaryError> {
     let dead = &transfers.dead;
     let ranges = analysis
         .ranges

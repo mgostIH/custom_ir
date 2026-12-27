@@ -226,7 +226,7 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<(Option<
         if p.solver.terms().bool_value(p.capped) != Some(false) {
             return Ok((None, Interrupted(Interruption::Budget(path::Budget::TableBytes))));
         }
-        if scope.continuation_ranges.is_empty() { return Ok((None, Skipped(SkipReason::Inexact))); }
+        return Ok((None, Skipped(SkipReason::Inexact)));
     }
     let word = p.outputs[0];
     let mut q = Queries::from_budget(p.solver, p.query_budget);
@@ -249,11 +249,13 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<(Option<
 /// Surviving condition of a reachable branch in the supplied IR. Unlike a
 /// detached rewrite plan this borrows the subject and examines only one edge.
 /// Machine clients must rule out transfers missing from the CFG separately.
+/// An interrupted query is an error, not a completed non-decision.
 pub fn constant_branch(scope: &Scope<'_, '_>, at: BlockId) -> Result<Option<bool>, String> {
-    Ok(match excluded_branch(scope, at, scope.continuation_ranges)? {
-        Constancy::Constant(live) => Some(live),
-        Constancy::NotEstablished | Constancy::Interrupted(_) => None,
-    })
+    match excluded_branch(scope, at, &[])? {
+        Constancy::Constant(live) => Ok(Some(live)),
+        Constancy::NotEstablished => Ok(None),
+        Constancy::Interrupted(limit) => Err(format!("branch proof interrupted: {limit}")),
+    }
 }
 
 /// Audit-only exclusion under supplied normal-continuation postconditions.
@@ -272,7 +274,8 @@ pub fn excluded_branch(scope: &Scope<'_, '_>, at: BlockId,
     Ok(match unique(&scoped, Site::Term(at), cond)? {
         (Some(bit), _) => Constancy::Constant(bit.low_u64() != 0),
         (_, PlanOutcome::Interrupted(Interruption::Budget(limit))) => Constancy::Interrupted(limit),
-        _ => Constancy::NotEstablished,
+        (_, PlanOutcome::Interrupted(reason)) => return Err(format!("branch proof interrupted: {reason:?}")),
+        (_, PlanOutcome::Complete | PlanOutcome::Skipped(_)) => Constancy::NotEstablished,
     })
 }
 
@@ -432,7 +435,9 @@ mod tests {
         assert_eq!(constant_branch(&scope, BlockId(1))?, Some(false));
         assert_eq!(constant_branch(&scope, BlockId(2))?, None);
         let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
-        assert_eq!(constant_branch(&scope.with_solver_budget(&budget), BlockId(1))?, None);
+        let error = constant_branch(&scope.with_solver_budget(&budget), BlockId(1))
+            .expect_err("interrupted constant-branch query");
+        assert!(error.contains("call limit"), "{error}");
         let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
         assert_eq!(excluded_branch(&scope.with_solver_budget(&budget), BlockId(1), &[])?,
             Constancy::Interrupted(path::Budget::Calls));
@@ -480,6 +485,30 @@ mod tests {
         assert_eq!(excluded_branch(&scope,BlockId(1),&[(BlockId(0),RegId(0),result)])?,Constancy::Constant(true));
         assert_eq!(constant_branch(&scope,BlockId(1))?,None);
         assert!(!matches!(crate::check::reach(&scope,BlockId(2))?,crate::check::Verdict::Witnessed(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_ranges_cannot_cover_other_losses() -> Result<(), String> {
+        let image = ReadOnlyImage::new(&[])?;
+        let result = ir_analysis::value::AbsVal::top(ir_core::ast::Width::B32).restrict_unsigned(0, 7).expect("bounded");
+        for (prefix, at) in [
+            ("call 0:bv32, 8192:bv32, second\n second:", BlockId(2)),
+            ("%load:bv32 = read_mem[bv32,le,align=4] 0x1000:bv32", BlockId(1)),
+        ] {
+            let f = parse(&format!("fn @caller() -> () {{ entry:
+                {prefix}
+                call 0:bv32, 4096:bv32, after
+                after: %x:bv32 = read_reg[0,bv32]
+                %test:bv1 = ult %x,8:bv32
+                br_if %test, yes, no
+                yes: ret
+                no: ret }}"))?;
+            let prepared = PreparedFunction::new(Cow::Owned(f), &image, None, false)?;
+            let scope = Scope::new(&prepared, Limits::default());
+            assert_eq!(excluded_branch(&scope, at, &[(BlockId(at.0 - 1), RegId(0), result)])?,
+                Constancy::NotEstablished, "{prefix}");
+        }
         Ok(())
     }
 
