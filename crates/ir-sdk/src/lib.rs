@@ -254,9 +254,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod challenge;
 pub mod check;
 pub mod compare;
 pub mod concolic;
+pub mod emit;
 pub mod error;
 pub mod eval;
 pub mod frozen;
@@ -264,6 +266,7 @@ pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]
 pub mod lean;
+pub mod learn;
 /// # Live Session Recipe (`ir_sdk::prelude::*` + `std` Only)
 ///
 /// Recipe 3.6 from the crate reference (`API.md`), compiled when `feature = "live"` is enabled:
@@ -393,9 +396,11 @@ pub mod lean;
 #[cfg(feature = "live")]
 pub mod live;
 pub mod options;
+pub mod opt;
 pub mod patch;
 pub mod prelude;
 pub mod program;
+pub mod standalone;
 pub mod target;
 pub mod verify;
 pub mod view;
