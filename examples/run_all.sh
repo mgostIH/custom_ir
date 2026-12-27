@@ -219,7 +219,18 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     qemu-x86_64 -g "$PORT" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
     QEMU_PID=$!
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-    sleep 0.25
+    python3 -c '
+import socket, sys, time
+port = int(sys.argv[1])
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.02)
+sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
+' "$PORT"
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT" --elf "$TMP/demo04.elf" \
         --probe exec:dispatch \
         --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.probe.json"
@@ -229,7 +240,18 @@ if [[ -x "$GDB_ADAPTER" ]] && command -v qemu-x86_64 >/dev/null 2>&1; then
     qemu-x86_64 -g "$PORT2" "$TMP/demo04.elf" 1 >/dev/null 2>&1 &
     QEMU_PID=$!
     trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
-    sleep 0.25
+    python3 -c '
+import socket, sys, time
+port = int(sys.argv[1])
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.02)
+sys.exit(f"timed out waiting for qemu-x86_64 gdbstub on 127.0.0.1:{port}")
+' "$PORT2"
     "$BIN" runtime probe --gdb "127.0.0.1:$PORT2" --elf "$TMP/demo04.elf" \
         --probe exec:dispatch --probe exec:handler_mul --max-events 1 --trace-out "$TMP/demo05.trace.json" \
         --adapter "$GDB_ADAPTER" --on-close kill --timeout-ms 5000 --format json >"$TMP/demo05.stop.json"
@@ -319,9 +341,16 @@ try:
     add = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "assumption_add", "id": "a1", "statement": "items != NULL", "rationale": "caller contract"}}})
     assert not add["result"].get("isError", False), add
     lst = rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "assumption_list"}}})
-    assert not lst["result"].get("isError", False) and "a1" in lst["result"]["content"][0]["text"], lst
+    assert not lst["result"].get("isError", False), lst
+    lst_env = json.loads(lst["result"]["content"][0]["text"])
+    lst_doc = json.loads(lst_env["output"])
+    rows = lst_doc.get("assumptions") if isinstance(lst_doc, dict) else None
+    assert isinstance(rows, list) and any(isinstance(r, dict) and r.get("id") == "a1" and r.get("statement") == "items != NULL" and r.get("rationale") == "caller contract" for r in rows), lst_doc
     batch = rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "batch", "ops": [{"op": "set-enum", "name": "McpMode", "def": {"width": 32, "members": {"0": {"value": "ZERO", "provenance": "agent"}}}}], "policy": "fail"}}})
     assert not batch["result"].get("isError", False), batch
+    batch_env = json.loads(batch["result"]["content"][0]["text"])
+    batch_doc = json.loads(batch_env["output"])
+    assert batch_doc.get("changed") is True and batch_doc.get("revision", 0) >= 1, batch_doc
     proc.stdin.close()
     assert proc.wait(timeout=10) == 0
     rej = subprocess.run([bin_path, "mcp", "--allow-live-runtime"], input="", capture_output=True, text=True, timeout=15)

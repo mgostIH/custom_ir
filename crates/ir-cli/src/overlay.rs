@@ -120,7 +120,12 @@ impl Options {
     }
 
     pub(crate) fn load(&self, project: Option<&Path>, identity: Option<ir_workbench::workspace::Identity<'_>>) -> Result<Option<Overlay>, String> {
-        ir_sdk::index::load_presentation_overlay(identity, self.path.as_deref(), project, self.allow_mismatch)
+        let policy = if self.allow_mismatch {
+            ir_sdk::OverlayIdentityPolicy::AllowMismatchForDisplay
+        } else {
+            ir_sdk::OverlayIdentityPolicy::RequireMatch
+        };
+        ir_sdk::index::load_presentation_overlay(identity, self.path.as_deref(), project, policy)
             .map_err(|e| e.to_string())
     }
 }

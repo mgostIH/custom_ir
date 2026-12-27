@@ -97,6 +97,9 @@ fn run_isa_safety(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -
         return Err(invalid(format!("max_steps must be in 1..={DEFAULT_REPLAY_STEPS}")));
     }
     validate_limits(opts.limits, ProofPolicy::Bounded).map_err(invalid)?;
+    if context.active.as_ref().is_some_and(|active| !active.is_bound()) {
+        context.index_metadata = false;
+    }
     let Some(bound) = context.bound else {
         return Ok(Err("no guest image was bound at MCP startup".into()));
     };
@@ -324,6 +327,9 @@ fn check_image(
 ) -> Result<ReportStatus, check::AnalysisError> {
     let _bound = context.bound.ok_or("no guest image was bound at MCP startup")?;
     let use_caller_ranges = request.config.use_caller_ranges;
+    if context.active.as_ref().is_some_and(|active| !active.is_bound()) {
+        context.index_metadata = false;
+    }
     if let Some(raw_rev) = rev_id
         && let Some(stored) = context.revisions.resolve(raw_rev)?
     {

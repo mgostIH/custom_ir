@@ -254,13 +254,12 @@ fn fmt_placement(placement: ImagePlacement) -> String {
 
 pub(super) fn read_overlay(explicit: Option<&Path>, project: Option<&Path>) -> Result<Option<Overlay>, String> {
     if let Some(path) = explicit {
-        return super::tx::read_consistent_shared(path, None, None)?
-            .0
+        return super::tx::read_consistent_overlay_shared(path, None, None)?
             .ok_or_else(|| format!("{}: overlay file not found", path.display()))
             .map(Some);
     }
     if let Some(dir) = project {
-        return Ok(super::tx::read_consistent_shared(&dir.join("overlay.json"), None, None)?.0);
+        return super::tx::read_consistent_overlay_shared(&dir.join("overlay.json"), None, None);
     }
     Ok(None)
 }

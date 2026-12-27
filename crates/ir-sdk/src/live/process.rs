@@ -508,7 +508,7 @@ pub type AdapterMachine = TransportMachine<BufReader<DeadlineIo>, BufWriter<Dead
 /// for graceful exit/detach, kills the child if still running, and reaps it.
 #[cfg(unix)]
 pub struct AdapterProcess {
-    child: Child,
+    child: Option<Child>,
     machine: Option<AdapterMachine>,
     stderr: Option<StderrCapture>,
     forward_stderr: bool,
@@ -558,7 +558,7 @@ impl AdapterProcess {
         // delivers EOF to `TransportMachine::connect` instead of waiting until timeout.
         drop(cmd);
         let mut process = Self {
-            child,
+            child: Some(child),
             machine: None,
             stderr,
             forward_stderr: true,
@@ -582,22 +582,45 @@ impl AdapterProcess {
         }
     }
 
+    /// Wrap an already connected in-process mock `IRPB v8` transport for unit tests.
+    #[cfg(test)]
+    pub(crate) fn from_mock_machine(
+        stream: UnixStream,
+        deadline: Instant,
+        expected: &ImageContract,
+    ) -> std::result::Result<Self, RuntimeError> {
+        let reader = BufReader::new(DeadlineIo {
+            stream: stream.try_clone()?,
+            deadline,
+        });
+        let writer = BufWriter::new(DeadlineIo { stream, deadline });
+        let machine = TransportMachine::connect(reader, writer, expected)?;
+        Ok(Self {
+            child: None,
+            machine: Some(machine),
+            stderr: None,
+            forward_stderr: false,
+        })
+    }
+
     fn reap_and_take_stderr(&mut self, grace: Duration) -> Option<String> {
-        let deadline = Instant::now() + grace;
-        let mut exited = false;
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    exited = true;
-                    break;
+        if let Some(child) = self.child.as_mut() {
+            let deadline = Instant::now() + grace;
+            let mut exited = false;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
-                Err(_) => break,
             }
-        }
-        if !exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         // Brief grace so the drain thread reads final stderr bytes without hanging on grandchildren.
         thread::sleep(Duration::from_millis(25));
@@ -631,17 +654,22 @@ impl AdapterProcess {
             let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
             drop((writer, reader));
         }
-        let deadline = Instant::now() + Duration::from_millis(1000);
-        let (reaped, clean_exit) = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => break (true, status.success()),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    let waited = self.child.wait().is_ok();
-                    break (waited, false);
+        let (reaped, clean_exit) = match self.child.as_mut() {
+            None => (true, true),
+            Some(child) => {
+                let deadline = Instant::now() + Duration::from_millis(1000);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break (true, status.success()),
+                        Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+                        Ok(None) => {
+                            let _ = child.kill();
+                            let waited = child.wait().is_ok();
+                            break (waited, false);
+                        }
+                        Err(_) => break (false, false),
+                    }
                 }
-                Err(_) => break (false, false),
             }
         };
         let stderr_tail = self
@@ -664,21 +692,23 @@ impl Drop for AdapterProcess {
             let _ = writer.get_ref().stream.shutdown(Shutdown::Write);
             drop((writer, reader));
         }
-        let deadline = Instant::now() + Duration::from_millis(700);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    if let Some(cap) = self.stderr.take() {
-                        cap.stop_after_close(self.forward_stderr);
+        if let Some(child) = self.child.as_mut() {
+            let deadline = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        if let Some(cap) = self.stderr.take() {
+                            cap.stop_after_close(self.forward_stderr);
+                        }
+                        return;
                     }
-                    return;
+                    Ok(None) => thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
-                Err(_) => break,
             }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         if let Some(cap) = self.stderr.take() {
             cap.stop_after_close(self.forward_stderr);
         }

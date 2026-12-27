@@ -1116,5 +1116,27 @@ fn main() -> Result<()> {
         "  observe_callee_saved_gprs:       without_equiv={}, with_divergent={}",
         s.callee_saved_without_flag_equiv, s.callee_saved_with_flag_divergent
     );
+    if !s.simd_conditional_contract_matched
+        || !s.simd_require_closed_rejected
+        || s.mutation_exit_code != 1
+        || s.overlap_exit_code != 1
+        || s.snan_left_rax != 0x7fc0_0001
+        || s.snan_right_rax != 0x7fc0_0003
+        || s.crc32c_gates != 0
+        || s.crc32c_affine_reads != 1
+        || !s.crc32c_bad_diverged
+        || !s.pclmul_both_orders_zero_gate
+        || s.phased_strides != [2, 1]
+        || s.phased_strides_rev != [1, 2]
+        || s.leaf_attempted == 0
+        || s.leaf_projected_activations == 0
+        || s.leaf_force_original_activations == 0
+        || !s.callee_saved_without_flag_equiv
+        || !s.callee_saved_with_flag_divergent
+    {
+        return Err(SdkError::analysis(format!(
+            "04_simd_and_crc32c_equivalence predicate failed: {s:?}"
+        )));
+    }
     Ok(())
 }

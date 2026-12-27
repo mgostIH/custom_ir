@@ -535,6 +535,11 @@ pub struct GuestConcolicSpec {
     /// when emitting a seed on a patched `Revision`.
     pub base_digest: Option<String>,
     /// Independently replay the winning run on a fresh concrete host.
+    ///
+    /// Defaults to `true` on [`GuestConcolicSpec::default`] (guest exploration
+    /// verifies winners automatically unless [`ConcolicRequest::without_winner_verification`]
+    /// is called). Contrast with [`StandaloneConcolicSpec::verify_winner`], which
+    /// defaults to `false`.
     pub verify_winner: bool,
 }
 
@@ -789,6 +794,10 @@ pub struct StandaloneConcolicSpec {
     /// Exploration resource limits.
     pub limits: ConcolicLimits,
     /// Independently replay the winning run on a fresh concrete host.
+    ///
+    /// Defaults to `false` on [`StandaloneConcolicSpec::default`] (contrast with
+    /// [`GuestConcolicSpec::verify_winner`], which defaults to `true`). Set to
+    /// `true` to populate [`ReplayStatus::TargetVerified`] / [`ReplayStatus::Failed`].
     pub verify_winner: bool,
 }
 

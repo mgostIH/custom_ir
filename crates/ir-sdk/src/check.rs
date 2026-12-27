@@ -26,11 +26,11 @@ use crate::{
 };
 
 pub use ir_workbench::claim::{
-    CheckKind, CheckQuery, CheckResult, CheckedConclusion, ConclusionScope, ConclusionStatus,
-    ConditionalClaim, Decision as CheckVerdict, Inconclusive, IsaCheckOptions, IsaModel,
-    IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses, NonVacuousDispatch,
-    Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryBatch, QueryLimits, WitnessClaim,
-    check_isa_safety_sealed,
+    AddressGuardPolicy, CheckKind, CheckQuery, CheckResult, CheckedConclusion, ConclusionScope,
+    ConclusionStatus, ConditionalClaim, Decision as CheckVerdict, Inconclusive, IsaCheckOptions,
+    IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
+    NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryBatch, QueryLimits,
+    WitnessClaim, check_isa_safety_sealed,
 };
 
 /// One queued property query built via [`CheckBuilder`].

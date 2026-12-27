@@ -219,7 +219,9 @@ pub(super) fn peel_revision_id(arguments: &mut Value) -> Result<Option<String>, 
 }
 
 pub(super) fn index_unavailable_note(active: Option<&Active<'_>>, meta: &PatchMeta) -> Option<String> {
-    active.map(|a| meta.unavailable_note(&a.header().semantic_contract.sha1))
+    active
+        .filter(|a| a.is_bound())
+        .map(|a| meta.unavailable_note(&a.header().semantic_contract.sha1))
 }
 
 pub(super) fn rebind_overlay_for_meta(

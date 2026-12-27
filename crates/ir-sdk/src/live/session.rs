@@ -3679,4 +3679,219 @@ mod tests {
             Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_rpc_checkpoint_apply_revision_and_restore_round_trip() {
+        use std::io::{BufReader, BufWriter};
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        use ir_protocol::transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, serve};
+
+        struct MockReversibleMachine {
+            contract: ImageContract,
+            attestation: AttestationReport,
+            mem: BTreeMap<u64, u8>,
+            checkpoints: BTreeMap<u64, (BTreeMap<u64, u8>, AttestationReport)>,
+            next_ck: u64,
+            restored: Arc<Mutex<Vec<u64>>>,
+        }
+
+        impl ObservableMachine for MockReversibleMachine {
+            fn contract(&self) -> &ImageContract { &self.contract }
+            fn attestation(&self) -> AttestationReport { self.attestation.clone() }
+            fn snapshot(&mut self, query: &StateQuery) -> std::result::Result<PartialState, RuntimeError> {
+                let mut mem = ir_protocol::MemoryMap::default();
+                for q in &query.mem_spans {
+                    match q {
+                        MemSpanQuery::Absolute(span) => {
+                            let bytes: Vec<u8> = (span.start..span.start + span.len)
+                                .map(|a| self.mem.get(&a).copied().unwrap_or(0))
+                                .collect();
+                            mem.insert(span.start, bytes, true)?;
+                        }
+                        MemSpanQuery::RegRelative { .. } | MemSpanQuery::PointerChase { .. } => {}
+                    }
+                }
+                Ok(PartialState {
+                    location: TargetAddr::Module(Coord { context: 0, addr: 0x401000 }),
+                    chase_ends: Vec::new(),
+                    epoch: Epoch(1),
+                    regs: BTreeMap::new(),
+                    mem,
+                })
+            }
+            fn install(&mut self, _spec: ProbeSpec) -> std::result::Result<ProbeId, RuntimeError> {
+                Ok(ProbeId(1))
+            }
+            fn remove(&mut self, _id: ProbeId) -> std::result::Result<(), RuntimeError> { Ok(()) }
+            fn run(&mut self, _until: RunUntil) -> std::result::Result<StopReport, RuntimeError> {
+                Ok(StopReport {
+                    location: TargetAddr::Module(Coord { context: 0, addr: 0x401000 }),
+                    epoch: Epoch(1),
+                    reason: StopReason::StepLimit,
+                    steps: 0,
+                    events_truncated: false,
+                })
+            }
+            fn drain_events(&mut self) -> std::result::Result<Vec<RuntimeEvent>, RuntimeError> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl MutableMachine for MockReversibleMachine {
+            fn apply(&mut self, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
+                for (addr, bytes) in &delta.mem {
+                    for (off, &b) in bytes.iter().enumerate() {
+                        self.mem.insert(*addr + off as u64, b);
+                    }
+                }
+                if !delta.mem.is_empty() {
+                    let next_gen = CodeGeneration(self.attestation.code_generation.0 + 1);
+                    self.attestation = make_diverged_attestation(
+                        &self.attestation,
+                        next_gen,
+                        "mock patch applied".into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        impl ReversibleMachine for MockReversibleMachine {
+            fn checkpoint(&mut self) -> std::result::Result<CheckpointId, RuntimeError> {
+                let id = self.next_ck;
+                self.next_ck += 1;
+                self.checkpoints
+                    .insert(id, (self.mem.clone(), self.attestation.clone()));
+                Ok(CheckpointId(id))
+            }
+            fn restore(&mut self, id: CheckpointId) -> std::result::Result<(), RuntimeError> {
+                let (mem, att) = self
+                    .checkpoints
+                    .get(&id.0)
+                    .cloned()
+                    .ok_or_else(|| RuntimeError::Trace(format!("missing ck {}", id.0)))?;
+                self.mem = mem;
+                self.attestation = att;
+                self.restored.lock().expect("lock").push(id.0);
+                Ok(())
+            }
+            fn release_checkpoint(&mut self, id: CheckpointId) -> std::result::Result<(), RuntimeError> {
+                self.checkpoints.remove(&id.0);
+                Ok(())
+            }
+        }
+
+        let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+        let base_digest = program.digest().to_owned();
+        let entry_pc = match program.image().bytes() {
+            ImageBytes::Elf(e) => e.entry.pc,
+            _ => panic!("expected ELF"),
+        };
+        let orig_byte = program
+            .image()
+            .locate(entry_pc)
+            .expect("entry byte")
+            .1
+            .bytes[0];
+        let repl_byte = if orig_byte == 0x90 { 0xc3 } else { 0x90 };
+        let patches = PatchSet::from_edits(vec![
+            ir_image::PatchEdit::new(entry_pc, vec![orig_byte], vec![repl_byte], Some("mock".into()))
+                .expect("edit"),
+        ])
+        .expect("patchset");
+        let revision = program.apply_patch(patches.clone()).expect("apply patch");
+
+        let mut session = synthetic_session();
+        let contract = session.journal.contract().clone();
+        let mut initial_mem = BTreeMap::new();
+        initial_mem.insert(entry_pc, orig_byte);
+        let restored = Arc::new(Mutex::new(Vec::new()));
+        let restored_srv = Arc::clone(&restored);
+        let (client_stream, server_stream) = UnixStream::pair().expect("socket pair");
+        let srv_att = AttestationReport::verified_interval(64);
+        let server_thread = thread::spawn(move || {
+            let mut machine = MockReversibleMachine {
+                contract,
+                attestation: srv_att,
+                mem: initial_mem,
+                checkpoints: BTreeMap::new(),
+                next_ck: 1,
+                restored: restored_srv,
+            };
+            let reader = BufReader::new(server_stream.try_clone().expect("clone server"));
+            let writer = BufWriter::new(server_stream);
+            let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("caps");
+            let _ = serve(reader, writer, &mut machine, caps);
+        });
+
+        let expected = session.journal.contract().clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        session.process = Some(
+            AdapterProcess::from_mock_machine(client_stream, deadline, &expected)
+                .expect("connect mock RPC"),
+        );
+
+        let ck = session.checkpoint().expect("mock checkpoint");
+        // Seed a verified event before patch mutation so we confirm permanent refusal after restore.
+        session
+            .journal
+            .append(vec![hit_event(entry_pc)], None, Completeness::Complete, None)
+            .expect("verified segment");
+        let base_branch = session.cursor().branch;
+
+        // Apply patched revision through the mock RPC transport.
+        let mut delta = StateDelta::default();
+        delta.mem.push((entry_pc, vec![repl_byte]));
+        let patched_img = session
+            .base_image
+            .with_patch_set(patches.clone())
+            .expect("patched image");
+        let rev_id = patched_img.revision_id();
+        session.image = patched_img.into_admitted();
+        session.active_revision = rev_id;
+        session.active_patches = patches;
+        session.process_mut().expect("proc").machine().apply(&delta).expect("mock apply");
+        let mutated_att = make_diverged_attestation(
+            session.journal.attestation(),
+            CodeGeneration(1),
+            "mock patch applied".into(),
+        );
+        session
+            .journal
+            .apply_revision_scoped(
+                delta,
+                CodeGeneration(1),
+                Some(*revision.revision_id().as_bytes()),
+                &mutated_att,
+            )
+            .expect("journal revision");
+        assert_eq!(session.effective_digest(), revision.effective_digest());
+        assert_ne!(session.effective_digest(), base_digest);
+
+        // Restore through mock RPC + journal publication + atomic image rebuild.
+        let (restored_branch, _seq) = session.restore(&ck).expect("mock restore");
+        assert_ne!(restored_branch, base_branch);
+        assert_eq!(*restored.lock().expect("lock"), vec![ck.id.0]);
+        assert_eq!(session.active_revision(), RevisionId::BASE);
+        assert!(session.active_patches().is_empty());
+        assert_eq!(session.effective_digest(), base_digest);
+        // Code generation stays monotonic so prior-branch observations stay refused.
+        assert_eq!(session.code_generation(), CodeGeneration(1));
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(base_branch),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
+        );
+
+        drop(session.process.take());
+        server_thread.join().expect("join mock server");
+    }
 }

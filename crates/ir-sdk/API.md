@@ -1,0 +1,277 @@
+# `ir-sdk` API Reference
+
+`ir-sdk` is the typed, `#![forbid(unsafe_code)]` Rust API for `custom_ir`.
+Every analysis, proof check, equivalence proof, concrete evaluation, concolic
+search, patch impact query, Lean 4 export, and live runtime session flows
+through typed handles that enforce target, revision, and evidence boundaries at
+compile time.
+
+## 1. Crate Features and Import
+
+Import everything needed for common scripts with a single line:
+
+```rust
+use ir_sdk::prelude::*;
+```
+
+| Feature | Default | Enables |
+|---|---|---|
+| `live` | on | Interactive `Session<T, Linux \| Gdb \| Mgba>`, `Checkpoint`, `UntrustedProposal`, and launch/probe config types. |
+| `lean` | on | Optional `ir-lean` export (`export_lean`, `export_lean_pair`, `LeanExportOptions`) and kernel checking (`check_with_lean_kernel`). |
+| `gba-replay` | on | Verified mGBA trace replay and Emerald button-branch helpers inside `live::mgba`. |
+| `cranelift` | off | Opt-in JIT parity helpers (`eval_with_cranelift_parity`, `eval_ir_with_cranelift_parity`). |
+
+Core inspection, indexing, evaluation, concolic, checking, comparison, receipts,
+and patching compile with `--no-default-features`.
+
+## 2. Receiver-Oriented Operations
+
+Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
+[`Revision<T>`] (`Code<T, Patched>`). Functions are context-preserving
+[`FuncRef<'a, T, K>`] handles that carry both the target marker `T`
+([`Elf64`], [`Pe64`], [`Gba`], [`N64`]) and the revision state `K` ([`Base`] or
+[`Patched`]).
+
+| Receiver | Entry point | Result |
+|---|---|---|
+| [`Program<T>`] | `open_elf`, `from_elf_bytes`, `open_pe`, `open_gba`, `open_n64`, `from_n64_bytes` | Admitted base program (`Base`). |
+| [`Program<T>`] | `apply_patch(PatchSet)` | Immutable [`Revision<T>`] (`Patched`); rejects empty patch sets. |
+| [`Program<T>`] | `with_workspace(WorkspaceOptions, \|ws\| ...)` | Generation-scoped [`Workspace<'_, T>`] for writable overlays and base-only receipts. |
+| [`Code<T, K>`] | `read_bytes_at(addr, ByteLen)`, `read_words_at(addr, ByteLen, WordFormat)` | Section-bounded [`ByteSlice`] or [`WordsPreview`]. |
+| [`Code<T, K>`] | `search_text(pattern)` -> `.encoding(...)`, `.case(CaseSensitivity)`, `.scope(ScopeChoice)`, `.run()` | [`SearchReport`] (presentation/discovery aid only). |
+| [`Code<T, K>`] | `function_at(ExecutionPc)`, `function_by_name(name)`, `function(pc)` (x86), `arm_function`/`thumb_function` (GBA), `fr0_function`/`fr1_function` (N64) | Context-preserving [`FuncRef<'a, T, K>`]. |
+| [`FuncRef<'a, T, K>`] | `disasm()` -> `.before(n)`, `.after(n)`, `.max_bytes(n)`, `.include_l0()`, `.run()` | [`DisasmListing`] with delay-slot/context metadata. |
+| [`FuncRef<'a, T, K>`] | `lift(LiftDiscipline)` -> `ir_listing()`, `cfg_summary()`, `pseudo_listing(PseudoStyle)` | [`LiftedFunction`] views preserving discipline. |
+| [`FuncRef<'a, T, K>`] | `eval()` -> `.reg_u64(...)`, `.buffer(reg, ByteLen)`, `.inspect_mem(reg, ByteLen)`, `.run()` | Owned [`EvalResult`] with architectural checks. |
+| [`FuncRef<'a, T, K>`] | `concolic()` -> `.sym_reg(...)`, `.sym_ram(GuestSpan)`, `.sink_trap()`, `.run()` | [`ConcolicReport`] with `ReplayStatus` and limitations. |
+| [`FuncRef<'a, T, K>`] | `check()` -> `.reach(...)`, `.bounds(...)`, `.assert(...)`, `.run()` / `.run_one()` | Sealed [`CheckReport`] / [`CheckResult`]. |
+| `FuncRef<'a, X86, K>` | `isa_safety(IsaCheckOptions)` | Sealed [`IsaSafetyVerdict`] (`NonVacuousDispatch` vs `NoGuardedSites`). |
+| [`FuncRef<'a, T, K>`] | `compare(other)` -> `.observe_ram()`, `.private_stack(sp, StackLayout)`, `.run()` | Ordinary [`CompareOutcome`] with sealed [`CompareVerdict`]. |
+| `FuncRef<'a, Elf64, Base>` | `compare_pinned(right)` -> `.init_reg(...)`, `.ram(GuestSpan)`, `.prepare()` -> `.run()` | [`PreparedPinned`] (pre-solve [`ComparisonContract`]) -> [`CompareOutcome`]. |
+| [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program index (`find_symbols`, `list_functions`, `callees_of`, `callers_of`, `query_xrefs`). |
+| [`Revision<T>`] | `analyze_patch_impact(&rev, &mut session)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
+| `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
+
+Receipts are base-only: [`ReceiptSession::load_program`] and
+[`CheckBuilder::with_receipts`] accept only [`Program<T>`] / [`Base`] handles
+and take [`MxcsrPolicy`] rather than raw booleans. On ordinary
+[`CompareRequest`], `.with_left_receipts` / `.with_right_receipts` /
+`.with_receipts` are likewise restricted to [`Base`] sides.
+
+## 3. Compiled Recipes (`ir_sdk::prelude::*` + `std` Only)
+
+### 3.1 Inspection and Text Search
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn inspect_and_search(elf: &Path) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let func = prog.function_by_name("host_fill")?;
+    let bytes = prog.read_bytes_at(func.pc(), ByteLen::new(16))?;
+    let hits = prog
+        .search_text("libfill.so")
+        .encoding(EncodingChoice::Utf8)
+        .case(CaseSensitivity::Sensitive)
+        .scope(ScopeChoice::Readonly)
+        .run()?;
+    let listing = func.disasm().before(0).after(8).max_bytes(256).include_l0().run()?;
+    let lifted = func.lift(LiftDiscipline::Numeric)?;
+    let pseudo = lifted.pseudo_listing(PseudoStyle::BestEffort)?;
+    println!("bytes={} hits={} insts={} pseudo_len={}", bytes.length, hits.total_matches, listing.instructions.len(), pseudo.text.len());
+    Ok(())
+}
+```
+
+### 3.2 Indexing and Atomic Presentation Annotations
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn index_and_annotate(elf: &Path, overlay: &Path) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let func = prog.function_by_name("host_fill")?;
+    let idx = build_index(&prog, &IndexBuildOptions::default())?;
+    let entry = find_symbols(&idx, "host_fill")[0].entry;
+    println!("functions={} callees={}", list_functions(&idx).len(), callees_of(&idx, entry).len());
+
+    prog.with_workspace(WorkspaceOptions::writable_overlay(overlay), |ws| {
+        let rev = ws.annotation_revision()?;
+        let op = ws.function_annotation(func, "renamed_fill", None, OverlayProvenance::Analyst)?;
+        let committed = ws.annotate(Some(rev), ConflictPolicy::Fail, &[op])?;
+        println!("overlay_rev={}", committed.revision.get());
+        Ok(())
+    })
+}
+```
+
+### 3.3 Concrete Evaluation
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn run_concrete_eval(elf: &Path) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let func = prog.function_by_name("sum_bytes")?;
+    let out = func
+        .eval()
+        .reg_u64(X86Reg::RSI, 4)?
+        .buffer_bytes(X86Reg::RDI, [1u8, 2, 3, 4])?
+        .run()?;
+    assert!(out.stop.is_returned());
+    println!("rax={:?}", out.register(X86Reg::RAX));
+    Ok(())
+}
+```
+
+### 3.4 Property Checks and ISA-Feature Dispatch Safety
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn run_checks(elf: &Path, rom: &Path) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let func = prog.function_by_name("guarded")?;
+    let result = func
+        .check()
+        .ordinary_ram()
+        .private_stack()
+        .reach("return")
+        .run_one()?;
+    let isa = func.isa_safety(IsaCheckOptions::default())?;
+    println!("check={:?} isa={:?}", result.outcome(), isa);
+
+    // `assume_aligned_loads()` is type-gated to N64 targets only.
+    let n64 = Program::<N64>::open_n64(rom)?;
+    let n64_res = n64.fr0_function(0x8000_1000)?.check().assume_aligned_loads().sink("trap").run_one()?;
+    println!("n64={:?}", n64_res.outcome());
+    Ok(())
+}
+```
+
+### 3.5 Ordinary and Pinned-RAM Comparisons
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn run_comparisons(elf: &Path, dir: &Path) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let left = prog.function_by_name("scalar_zero")?;
+    let right = prog.function_by_name("avx2_zero")?;
+    let stack = StackLayout::new(256, 16, 8);
+
+    // Ordinary comparison (optionally backed by base-only receipts).
+    let rcpt = ReceiptSession::load_program(dir, &prog, MxcsrPolicy::Checked)
+        .map_err(|e| SdkError::analysis(e.to_string()))?;
+    let ordinary = left
+        .compare(right)
+        .private_stack(X86Reg::RSP, stack)
+        .register(X86Reg::RAX)
+        .with_left_receipts(&rcpt)
+        .run()?;
+    println!("ordinary={:?}", ordinary.verdict());
+
+    // Pinned-RAM comparison on two unmodified Elf64 Base functions.
+    let prepared = left
+        .compare_pinned(right)
+        .private_stack(X86Reg::RSP, stack)
+        .ram(GuestSpan::new(0x50_0000, ByteLen::new(32)))
+        .observe_mapped_ram()
+        .register(X86Reg::RAX)
+        .prepare()?;
+    assert_eq!(prepared.expected_contract().observe, Observe::Return);
+    let pinned = prepared.run()?;
+    println!("pinned={:?}", pinned.verdict());
+    Ok(())
+}
+```
+
+### 3.6 Patch and Live Session (Feature `live`)
+
+See the compiled `live` module recipe in [`live`] (`Session<Elf64, Gdb>::attach_gdb`,
+`apply_revision`, `checkpoint`, `restore`, and borrow-checked `observations`).
+
+## 4. Named Registers, Coordinates, and Units
+
+- **x86-64 ([`X86Reg`]):** `RAX`, `RCX`, `RDX`, `RBX`, `RSP`, `RBP`, `RSI`, `RDI`,
+  `R8`..`R15`, `RIP`, `RFLAGS`, `CF`, `PF`, `AF`, `ZF`, `SF`, `OF`, `DF`,
+  `FS_BASE`, `GS_BASE`, `MXCSR`, `XMM0`..`XMM15`, `YMM0H`..`YMM15H`.
+- **GBA ([`GbaReg`]):** `R0`..`R12`, `SP`, `LR`, `PC`, and individual flag cells
+  `N`, `Z`, `C`, `V`, `T` (there is no packed `CPSR` register cell).
+- **N64 MIPS O32 ([`MipsReg`]):** `ZERO`, `AT`, `V0`, `V1`, `A0`..`A3`, `T0`..`T9`,
+  `S0`..`S7`, `K0`, `K1`, `GP`, `SP`, `FP`, `RA`, `HI`, `LO`, `PC`, `F0`..`F31`, `FCSR`.
+- **Dynamic IDs:** `from_id(reg_id)` validates membership in the target bank.
+- **Coordinates ([`ExecutionPc`]):** Always preserve architectural context
+  (ARM `ctx=0` vs Thumb `ctx=1` on GBA; FR0 `ctx=0` vs FR1 `ctx=1` on N64).
+  `Workspace::function_annotation` emits canonical `pc_key` strings (`0xpc` for
+  `ctx=0`, `0xpc/ctxN` for non-zero contexts like Thumb/FR1).
+- **Units:** [`ByteLen`] wraps raw byte counts; [`GuestSpan`] pairs a start
+  address with [`ByteLen`] (half-open `[start, end)` ranges such as
+  `IndexBuildOptions::n64_immutable_rodata` use `std::ops::Range<u64>`);
+  [`StackLayout`] encodes `(frame_bytes, alignment, entry_residue)`.
+- **Policies:** [`MxcsrPolicy`], [`CalleePolicy`], [`CaseSensitivity`],
+  [`PseudoStyle`], [`ReportFormat`], [`OverlayIdentityPolicy`],
+  [`IsaEmitPolicy`], [`LeanModuleFormat`], and [`LeanModuleOrigin`] replace
+  ambiguous positional booleans.
+
+## 5. Verdicts, Contracts, and Error Handling
+
+- **Closed vs. conditional equivalence:** [`CompareVerdict`] separates
+  [`ClosedEquivalence`] (unconditional), [`ConditionalEquivalence`] (non-empty
+  premises such as pinned RAM or receipts), [`ReplayedDifference`] (concrete
+  divergent witness), and `Inconclusive` ([`CompareBlocker`]). Sealed proof
+  tokens cannot be forged or deserialized with `serde_json::from_str`.
+- **Pinned RAM observation contract:** `PinnedCompareRequest::observe_mapped_ram()`
+  sets `expected_contract().observe == Observe::Return` with `observed_ram:*`
+  entries recorded in `spec_constraints` — it does **not** implicitly observe
+  `rax`. Add `.register(X86Reg::RAX)` explicitly to check return values.
+- **Address guards:** Check statements record [`AddressGuardPolicy`]
+  (`NotApplicable`, `Retained`, or `AssumeCanonicalMemoryAndControlTargets`)
+  derived from actual lifting, including receipt-forced lossless lifts.
+- **Concolic replay honesty:** [`ConcolicReport`] never mints proof tokens.
+  Every triggered [`SearchLimitation`] stays in `incomplete` even when a goal
+  is reached. [`ReplayStatus`] reports `NotRequested`, `TargetVerified`, or
+  `Failed`. `GuestConcolicSpec::default()` enables `verify_winner: true`,
+  whereas `StandaloneConcolicSpec::default()` defaults to `verify_winner: false`.
+- **Patch impact:** [`PatchImpact`] separates `ExactUnderIndex` from `Widened`
+  (carrying a non-empty `WideningReasons` slice).
+- **Live session evidence and admission:** `Session::observations` returns
+  `Err(EvidenceError)` whenever code generation mutated, evidence diverged, or
+  the image binding mismatched. `Checkpoint` is opaque and session-owned;
+  `restore` rebuilds the effective image atomically while keeping
+  `code_generation` monotonic so prior-branch observations stay refused.
+  Headless mGBA launches enforce Linux `x86` / `x86_64` / `aarch64` race-free
+  no-symlink regular-file admission on ROM, save, state, and keys inputs.
+
+## 6. Capability Matrix and Examples
+
+| Target | `eval` | `concolic` | `check` | `compare` | `compare_pinned` | `isa_safety` | `lean` | `live` |
+|---|---|---|---|---|---|---|---|---|
+| [`Elf64`] | yes | yes | yes | yes | `Base` only | yes | yes | `Linux`, `Gdb` |
+| [`Pe64`] | yes | yes | yes | yes | no | yes | yes | `Gdb` |
+| [`Gba`] | yes | yes | yes | yes | no | no | yes | `Mgba` |
+| [`N64`] | yes | yes | yes (`assume_aligned_loads`) | yes | no | no | yes | `Gdb` (`.z64`) |
+
+Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline -p ir-sdk --example <NAME>`):
+
+- `01_inspect_and_annotate` — ELF64 inspection, indexing, and atomic overlay edits (`ir_sdk::prelude::*` + `std` only).
+- `02_gd_noclip_and_patch_impact` — Win64 PE32+ linked indexing, empty-patch rejection, and widened `PatchImpact`.
+- `03_checks_and_isa_safety` — x86-64 property checks and sealed CPUID/XGETBV ISA-feature dispatch safety.
+- `04_simd_and_crc32c_equivalence` — AVX2 pinned RAM, sNaN MXCSR, zero-gate CRC32C/PCLMULQDQ, phased loops, receipts, callee-saved GPRs.
+- `05_concolic_trap_and_patch` — AVX2/FMA eval, optional Cranelift parity, concolic trap discovery, seed binding, patch re-check.
+- `06_lean_export` — Lean 4 module export and optional `lean` kernel check (`lean` feature).
+- `07_n64_boot_ranges` — `.z64`/`.v64` normalization, FR0/FR1 contexts, delay slots, immutable boot-range verification.
+- `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
+- `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
+
+Generate full HTML API documentation with:
+
+```sh
+RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
+  cargo doc --locked --offline -p ir-sdk --all-features --no-deps
+```

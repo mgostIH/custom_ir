@@ -52,6 +52,9 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
     }
     let settings = BoundOptions { private_stack, ordinary_ram: ram, aligned, mxcsr, synthesize, ..BoundOptions::default() };
     let result = if matches!(request.kind, why::Kind::IndirectSite) && bound.is_none() {
+        if active.as_ref().is_some_and(|a| !a.is_bound()) {
+            *index_metadata = false;
+        }
         active.as_mut().ok_or_else(|| "indirect_site requires --index FILE at MCP startup".to_owned())
             .and_then(|active| active.with_bound_session(|session| {
                 let report = why::indirect::report(session, target.as_deref(),
@@ -63,6 +66,9 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
         bound.ok_or_else(|| "no guest image was bound at MCP startup".into())
             .and_then(|bound| {
                 let is_bound = active.as_ref().is_some_and(super::Active::is_bound);
+                if active.as_ref().is_some_and(|a| !a.is_bound()) {
+                    *index_metadata = false;
+                }
                 if is_bound || (index_dependent && active.is_some()) {
                     active.as_mut().expect("active index").with_bound_session(|session| {
                         let report = why::bound(bound, Some(session), target.as_deref().map(Into::into), request, settings,
@@ -70,9 +76,6 @@ pub(super) fn explain_why(arguments: Value, context: &mut ToolContext<'_, '_, '_
                         why::write(out, report, format, Some(session))
                     })?
                 } else {
-                    if active.is_some() {
-                        *index_metadata = false;
-                    }
                     let report = why::bound(bound, None, target.as_deref().map(Into::into), request, settings,
                         trace.map(|t| t.trace))?;
                     why::write(out, report, format, None)

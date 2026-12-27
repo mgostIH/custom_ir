@@ -519,12 +519,12 @@ impl MgbaMachine {
                 return Err(RuntimeError::Trace(format!("pinned in-process RTC requires TZ=UTC0 and {dir} at startup")));
             }
         }
-        let rom_bytes = read_bounded_regular_file(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM")?;
+        // Enforce strict race-free no-symlink/non-blocking regular-file admission on
+        // ROM, save, state, and key-schedule inputs.
+        let rom_bytes = read_bounded_regular_file_opts(&config.rom_path, MAX_GBA_ROM_BYTES, "GBA ROM", true)?;
         if rom_bytes.is_empty() {
             return Err(RuntimeError::Trace("ROM file is empty".into()));
         }
-        // Enforce strict race-free no-symlink/non-blocking regular-file admission on
-        // save, state, and key-schedule inputs (intentionally stricter than symlink-following).
         let save_bytes = config
             .save_path
             .as_deref()

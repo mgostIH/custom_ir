@@ -4,7 +4,7 @@
 //! ([`Elf64`], [`Pe64`], [`Gba`], [`N64`]). Shared x86-64 operations bound on
 //! [`X86Target`] rather than inventing singleton capability traits.
 
-use arch_common::target::MachineTarget;
+pub use arch_common::target::{ExecutionPc, MachineTarget};
 use ir_core::ast::{RegId, Width};
 
 mod sealed {

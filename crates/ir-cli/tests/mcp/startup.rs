@@ -323,6 +323,7 @@ fn startup_image_is_bound_and_read_image_unifies_bytes_and_search() {
         json!({"address":0x0800_0200, "length":1}),
         json!({"mode":"bytes", "address":0x0800_0100, "length":4, "format":"text"}),
         json!({"mode":"search", "bytes":"426f", "ignore_case":true}),
+        json!({"mode":"search", "pointer":"0x08000100", "ignore_case":true}),
         json!({"mode":"search", "pointer":"0x08000100", "referenced":true}),
     ] {
         assert_eq!(client.request("tools/call", json!({"name":"read_image", "arguments":bad}))["error"]["code"], -32602, "{bad}");

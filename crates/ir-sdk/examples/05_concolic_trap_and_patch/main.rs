@@ -539,11 +539,23 @@ fn main() -> Result<()> {
         println!("optional_benchmarks_executed={executed}");
     }
     if summary.fma_rax != F32_14
+        || !summary.fma_ymm0h_zeroed
+        || !summary.fma_returned_with_mxcsr
+        || summary.cranelift_parity_matched == Some(false)
+        || summary.discovered_rdi != 0x1337
+        || summary.discovered_trap_pc != Some(TRAP_PC)
         || summary.winner_replay_status != ir_sdk::ReplayStatus::TargetVerified
+        || !summary.base_seed_binding_checked
+        || !summary.revision_seed_binding_checked
+        || !summary.reached_with_concretization
+        || !summary.base_replay_trapped
         || !summary.patched_replay_clean
         || !summary.patched_concolic_no_trap_found
+        || summary.patched_concolic_branches.0 < 2
     {
-        return Err(SdkError::analysis("example 05 scenario assertions failed"));
+        return Err(SdkError::analysis(format!(
+            "example 05 scenario assertions failed: {summary:?}"
+        )));
     }
     Ok(())
 }

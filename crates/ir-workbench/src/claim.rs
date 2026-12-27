@@ -124,8 +124,9 @@ pub use comparison::{
     PinnedComparisonResult, PinnedStackSpec, PreparedPinnedComparison, PropertySummary,
     RelationalProofKind, RelationalVerdict, ReplayedDifference, SubjectScope,
     build_pinned_comparison, callee_saved_gprs, compare, compare_axioms, compare_pinned_sealed,
-    compare_properties, compare_sealed, compare_spec_sealed, compare_spec_sealed_with_diagnostics,
-    contract_for_prepared_pinned, expected_pinned_contract,
+    compare_prepared_pinned, compare_properties, compare_sealed, compare_spec_sealed,
+    compare_spec_sealed_with_diagnostics, contract_for_prepared_pinned, expected_pinned_contract,
+    prepare_pinned_comparison,
 };
 pub use isa::{
     IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,

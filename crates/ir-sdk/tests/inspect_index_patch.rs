@@ -246,7 +246,7 @@ fn verify_boot_ranges_enforces_full_boot_memory_policy() {
     let index = build_index(
         &n64,
         &IndexBuildOptions {
-            n64_immutable_rodata: vec![(ro_start, ro_end)],
+            n64_immutable_rodata: vec![ro_start..ro_end],
             ..IndexBuildOptions::default()
         },
     )
@@ -402,6 +402,18 @@ fn fluent_inspect_builders_preserve_units_and_thumb_context() {
         let noop = ws.annotate(Some(committed.revision), ConflictPolicy::Replace, &ops)?;
         assert!(!noop.changed);
         assert_eq!(noop.revision, committed.revision);
+        // Pending commit marker refuses annotation_revision() rather than returning a torn state.
+        let commit_marker = dir.join(".presentation.commit.json");
+        std::fs::write(&commit_marker, "{}").expect("write pending commit marker");
+        let pending_err = ws
+            .annotation_revision()
+            .expect_err("pending commit marker must refuse annotation_revision()");
+        assert!(
+            pending_err.to_string().contains("incomplete presentation transaction"),
+            "{pending_err}"
+        );
+        std::fs::remove_file(&commit_marker).expect("remove pending commit marker");
+        assert_eq!(ws.annotation_revision()?.get(), 1);
         Ok(())
     })
     .expect("thumb workspace annotation");
@@ -443,6 +455,33 @@ fn lean_assemble_module_uses_typed_format_and_origin() {
     );
     assert!(!full.contains("patched=true"));
     assert!(full.contains("def runFunction"));
+
+    // LeanView::Canonical + mem2reg: true still emits clean + AbiPrivateLocals + mxcsr premises.
+    let canonical_mem2reg = LeanExportOptions {
+        view: LeanView::Canonical,
+        mem2reg: true,
+        mxcsr: MxcsrPolicy::DefaultControlsAtOpSites,
+        format: LeanModuleFormat::DefinitionsOnly,
+        ..LeanExportOptions::default()
+    };
+    let (promoted, promoted_premises) = ir_sdk::lean::assemble_module(
+        "def demoFn : Function := {}",
+        None,
+        &canonical_mem2reg,
+        LeanModuleOrigin::Base,
+    );
+    assert!(promoted.contains("view=clean"), "{promoted}");
+    assert!(promoted.contains("mem2reg=true (AbiPrivateLocals)"), "{promoted}");
+    assert!(promoted.contains("assume_default_mxcsr=true"), "{promoted}");
+    assert!(promoted_premises.iter().any(|p| p == "view=clean"), "{promoted_premises:?}");
+    assert!(
+        promoted_premises.iter().any(|p| p == "mem2reg=true (AbiPrivateLocals)"),
+        "{promoted_premises:?}"
+    );
+    assert!(
+        promoted_premises.iter().any(|p| p == "assume_default_mxcsr=true"),
+        "{promoted_premises:?}"
+    );
 }
 
 #[test]

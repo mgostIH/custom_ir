@@ -348,16 +348,16 @@ class ReleasePackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
                 check_mcp_stdio(int_entry_cli, root, env, elf=dummy_elf, work_dir=root)
 
-            # Non-zero context or mismatched id must fail.
-            for label, old, new in [
-                ('bad-ctx', '"entry": [0, 4198720]', '"entry": [1, 4198720]'),
-                ('bad-id', '"id": "0x401140/ctx0"', '"id": "4198720"'),
+            # Non-zero context (with matching /ctx1 id) or mismatched id must fail.
+            for label, edits in [
+                ('bad-ctx', [('"entry": [0, 4198720]', '"entry": [1, 4198720]'), ('"id": "0x401140/ctx0"', '"id": "0x401140/ctx1"')]),
+                ('bad-id', [('"id": "0x401140/ctx0"', '"id": "4198720"')]),
             ]:
                 bad_cli = root / f'{label}-cli'
-                bad_cli.write_text(
-                    fake_cli.read_text(encoding='utf-8').replace(old, new),
-                    encoding='utf-8',
-                )
+                text = fake_cli.read_text(encoding='utf-8')
+                for old, new in edits:
+                    text = text.replace(old, new)
+                bad_cli.write_text(text, encoding='utf-8')
                 bad_cli.chmod(0o755)
                 with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
                     check_mcp_stdio(bad_cli, root, env, elf=dummy_elf, work_dir=root)

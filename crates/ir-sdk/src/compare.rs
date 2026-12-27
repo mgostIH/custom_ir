@@ -41,8 +41,9 @@ pub use ir_workbench::claim::{
     PinnedComparisonMetadata, PinnedComparisonOptions, PinnedComparisonResult, PinnedStackSpec,
     PreparedPinnedComparison, RelationalProofKind, RelationalVerdict as CompareVerdict,
     ReplayedDifference, SubjectScope, build_pinned_comparison, callee_saved_gprs,
-    compare_pinned_sealed, compare_sealed, compare_spec_sealed,
+    compare_pinned_sealed, compare_prepared_pinned, compare_sealed, compare_spec_sealed,
     compare_spec_sealed_with_diagnostics, contract_for_prepared_pinned, expected_pinned_contract,
+    prepare_pinned_comparison,
 };
 
 /// Which side of a comparison an option targets.
@@ -161,14 +162,14 @@ impl PreparedPinned {
         &self.prepared.metadata
     }
 
-    /// Execute the prepared comparison without re-admitting or cloning either image.
+    /// Execute the prepared comparison without re-admitting, cloning either image,
+    /// or re-authenticating unchanged site axiom plans.
     pub fn run(self) -> Result<CompareOutcome> {
-        let (verdict, axiom_descriptions, _) = compare_spec_sealed_with_diagnostics(
+        let (verdict, axiom_descriptions, _) = compare_prepared_pinned(
             &self.left,
             &self.right,
-            &self.prepared.contract,
+            &self.prepared,
             self.r_plan,
-            self.prepared.limits,
         )
         .map_err(SdkError::analysis)?;
         Ok(CompareOutcome {
@@ -386,11 +387,11 @@ impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
             max_blocks: self.max_blocks,
             max_bytes: self.max_bytes.map(ByteLen::get),
         };
-        let prepared = build_pinned_comparison(
+        let prepared = prepare_pinned_comparison(
             &left,
             &right,
             self.left_axioms,
-            self.right_axioms.as_deref(),
+            self.right_axioms.clone(),
             &opts,
         )
         .map_err(SdkError::analysis)?;
@@ -735,7 +736,7 @@ pub fn compare_ir(
 impl<'a, 'b, 'w, T: X86Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, 'w, T, K, R> {
     /// Assume 48-bit canonical x86-64 memory accesses and near targets.
     ///
-    /// Available on both [`Elf64`](crate::target::Elf64) and [`Pe64`](crate::target::Pe64)
+    /// Available on both [`Elf64`] and [`Pe64`](crate::target::Pe64)
     /// in ordinary mode; combining with receipt projection is restricted to SysV `Elf64`.
     pub fn canonical_inputs(mut self) -> Self {
         self.canonical_inputs = true;

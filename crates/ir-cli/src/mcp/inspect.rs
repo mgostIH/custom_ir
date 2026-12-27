@@ -321,6 +321,9 @@ pub(super) fn run(kind: Kind, arguments: Value, context: &mut ToolContext<'_, '_
             receipts: bound.and_then(|b| b.receipts.map(|r| &r.checked)),
         };
         if let Some(active) = active {
+            if !active.is_bound() {
+                *index_metadata = false;
+            }
             image.check_index(active.header())?;
             if !options.directional_or_specialized() {
                 if active.callees.is_none() {

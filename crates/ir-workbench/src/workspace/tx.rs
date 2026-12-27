@@ -706,6 +706,26 @@ pub fn read_consistent_shared(
     expected_sha1: Option<&str>,
     expected_base: Option<u64>,
 ) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
+    read_consistent_shared_inner(overlay_path, expected_sha1, expected_base, true)
+}
+
+/// Read only `overlay.json` consistently under the shared lock without
+/// parsing sibling `hypotheses.jsonl`, while still refusing pending/torn
+/// commits, bad journal ownership, and identity/base mismatches.
+pub fn read_consistent_overlay_shared(
+    overlay_path: &Path,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+) -> Result<Option<Overlay>, String> {
+    Ok(read_consistent_shared_inner(overlay_path, expected_sha1, expected_base, false)?.0)
+}
+
+fn read_consistent_shared_inner(
+    overlay_path: &Path,
+    expected_sha1: Option<&str>,
+    expected_base: Option<u64>,
+    load_hypotheses: bool,
+) -> Result<(Option<Overlay>, Vec<HypothesisRecord>), String> {
     let store = StoreState::new(overlay_path)?;
     let _ = store.overlay_name()?;
     if !store.parent.try_exists().map_err(|e| format!("{}: {e}", store.parent.display()))? {
@@ -723,7 +743,11 @@ pub fn read_consistent_shared(
         if let (Some(o), Some(base)) = (&ov, expected_base) {
             o.check_base(Some(base))?;
         }
-        let hyps = read_hypotheses_optional(&store.hyp_path)?;
+        let hyps = if load_hypotheses {
+            read_hypotheses_optional(&store.hyp_path)?
+        } else {
+            Vec::new()
+        };
         Ok((ov, hyps))
     })
 }

@@ -4,7 +4,9 @@ Primary typed Rust API for `custom_ir`. `ir-sdk` wraps analysis, indexing,
 lifting, property checking, relational equivalence, concolic exploration,
 patching, Lean 4 export, and live runtime sessions behind `#![forbid(unsafe_code)]`.
 
-For the command-line interface and slim 12-tool MCP server, see the
+For the complete compiler-checked API reference and runnable recipes using only
+`ir_sdk::prelude::*` + `std`, see [`API.md`](API.md). For the command-line
+interface and slim 12-tool MCP server, see the
 [repository README](../../README.md).
 
 ## Prerequisites and features
@@ -31,11 +33,10 @@ For the command-line interface and slim 12-tool MCP server, see the
 ## Five-minute quickstart
 
 ```rust
-use ir_index::overlay::{OverlayProvenance, Stamped};
+use std::path::Path;
 use ir_sdk::prelude::*;
-use ir_workbench::workspace::{Capabilities, Capability, tx};
 
-fn run(elf_path: &std::path::Path, overlay_path: &std::path::Path) -> Result<()> {
+fn run(elf_path: &Path, overlay_path: &Path) -> Result<()> {
     let program = Program::<Elf64>::open_elf(elf_path)?;
     let f: FuncRef<'_, Elf64, Base> = program.function_by_name("sum_items")?;
     let g: FuncRef<'_, Elf64, Base> = program.function_by_name("sum_items_fast")?;
@@ -43,22 +44,15 @@ fn run(elf_path: &std::path::Path, overlay_path: &std::path::Path) -> Result<()>
     let outcome = f.compare(g).run()?;
     println!("verdict: {:?}", outcome.verdict());
 
-    let opts = WorkspaceOptions {
-        capabilities: Capabilities::default().with(Capability::WritableOverlay),
-        overlay: Some(overlay_path.to_path_buf()),
-        ..WorkspaceOptions::default()
-    };
-    let ops = [tx::EditOp::SetFunction {
-        key: format!("{:#x}", f.pc()),
-        name: Some(Stamped::new("sum_items_renamed".to_owned(), OverlayProvenance::Analyst)),
-        comment: None,
-        return_hint: None,
-        param_names: Default::default(),
-        param_types: Default::default(),
-        locals: Vec::new(),
-    }];
-    program.with_workspace(opts, |ws| {
-        let preview = ws.preview_annotations(Some(tx::Revision(0)), tx::ConflictPolicy::Fail, &ops)?;
+    program.with_workspace(WorkspaceOptions::writable_overlay(overlay_path), |ws| {
+        let rev = ws.annotation_revision()?;
+        let op = ws.function_annotation(
+            f,
+            "sum_items_renamed",
+            Some("presentation note only".to_owned()),
+            OverlayProvenance::Analyst,
+        )?;
+        let preview = ws.preview_annotations(Some(rev), ConflictPolicy::Fail, &[op])?;
         println!("pending change: {}", preview.any_change());
         Ok(())
     })?;
@@ -121,8 +115,9 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
 - **Borrow-checked observations:** `Session::observations` borrows `&mut self`
   for the lifetime of `UntrustedProposal<'_>`, preventing stepping, running, or
   patch mutation while observations are live.
-- **Doctests:** The `no_run` positive control and nine `compile_fail` doctests
-  live in `crates/ir-sdk/src/lib.rs` and run under
+- **Doctests:** The `no_run` positive control, compiler-checked [`API.md`](API.md)
+  recipes, and 22 `compile_fail` doctests (9 retained + 13 Round 88) live in
+  `crates/ir-sdk/src/lib.rs` and run under
   `cargo test --locked --offline -p ir-sdk --doc`.
 
 ## CLI and MCP

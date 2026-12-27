@@ -1,27 +1,4 @@
-//! Primary typed Rust API for `custom_ir`.
-//!
-//! `ir-sdk` places orchestration, workspace scoping, target safety, and sealed
-//! proof tokens behind a safe Rust library (`#![forbid(unsafe_code)]`).
-//!
-//! # Core Types
-//!
-//! - [`target`]: sealed zero-sized target markers ([`Elf64`], [`Pe64`], [`Gba`],
-//!   [`N64`]), shared [`X86Target`], and architecture-scoped register types.
-//! - [`program`]: [`Code<T, K>`] with aliases [`Program<T>`] (`Base`) and
-//!   [`Revision<T>`] (`Patched`), rejecting empty patch sets.
-//! - [`view`]: context-preserving [`FuncRef<'a, T, K>`] handles and explicit
-//!   lifting disciplines.
-//! - [`workspace`]: generation-scoped [`Workspace<'a, T>`] openings with atomic
-//!   overlay transactions that never become semantic premises.
-//! - [`inspect`], [`index`], [`patch`]: image inspection, indexing, N64 boot
-//!   verification, and sealed patch-impact reporting.
-//! - [`check`], [`compare`], [`verify`], [`lean`]: property/ISA checks, sealed
-//!   relational comparisons, receipt verification, and feature-gated Lean export.
-//! - [`eval`], [`concolic`]: concrete sandbox evaluation (with optional
-//!   `cranelift` JIT parity) and concolic path/trap exploration with
-//!   replay-verified concrete witnesses and explicit search limitations.
-//! - [`live`]: feature-gated interactive runtime sessions over Linux `ptrace`,
-//!   GDB RSP, and headless mGBA with compile-time backend and mutation safety.
+#![doc = include_str!("../API.md")]
 //!
 //! # Compile-Time Soundness Guarantees
 //!
@@ -29,7 +6,6 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use ir_image::PatchSet;
 //! use ir_sdk::prelude::*;
 //!
 //! fn check_positive(
@@ -37,21 +13,31 @@
 //!     rom: &Path,
 //!     receipts: &Path,
 //!     patch: PatchSet,
-//!     gba_entry: arch_common::target::ExecutionPc,
-//!     gba_r0: GbaReg,
+//!     gba_entry: ExecutionPc,
 //!     closed: ClosedEquivalence,
+//!     n64: &Program<N64>,
 //! ) -> Result<()> {
 //!     let prog = Program::<Elf64>::open_elf(elf)?;
 //!     let _rev = prog.apply_patch(patch)?;
-//!     let _rcpt = ReceiptSession::load_program(receipts, &prog, false);
-//!     let _x86_ok = prog.function_by_name("f")?.eval().reg_u64(X86Reg::from_id(ir_core::ast::RegId(0)).unwrap(), 1)?;
+//!     let _rcpt = ReceiptSession::load_program(receipts, &prog, MxcsrPolicy::Checked);
+//!     let _x86_ok = prog.function_by_name("f")?.eval().reg_u64(X86Reg::RAX, 1)?;
+//!     let _bytes = prog.read_bytes_at(0x401000, ByteLen::new(8))?;
 //!     let _gba = Program::<Gba>::open_gba(rom, None)?;
-//!     let _gba_ok = _gba.function_at(gba_entry)?.eval().reg_u64(gba_r0, 1)?;
+//!     let _gba_ok = _gba.function_at(gba_entry)?.eval().reg_u64(GbaReg::R0, 1)?;
+//!     let _n64_ok = n64.fr0_function(0x8000_1000)?.check().assume_aligned_loads();
+//!     let _pinned_ok = prog
+//!         .function_by_name("f")?
+//!         .compare_pinned(prog.function_by_name("g")?)
+//!         .init_reg(X86Reg::RDI, 1)
+//!         .observe_mapped_ram()
+//!         .register(X86Reg::RAX);
 //!     let _need_closed = |_: ClosedEquivalence| {};
 //!     _need_closed(closed);
 //!     Ok(())
 //! }
 //! ```
+//!
+//! ## Retained Soundness Checks (1–5)
 //!
 //! 1. Passing `GbaReg` to an `Elf64` function fails to compile:
 //!
@@ -69,7 +55,7 @@
 //! use std::path::Path;
 //! use ir_sdk::prelude::*;
 //! fn bad<'a>(dir: &Path, rev: &'a Revision<Elf64>) {
-//!     let _ = ReceiptSession::load_program(dir, rev, false);
+//!     let _ = ReceiptSession::load_program(dir, rev, MxcsrPolicy::Checked);
 //! }
 //! ```
 //!
@@ -96,6 +82,120 @@
 //! use ir_sdk::NonVacuousDispatch;
 //! let _: NonVacuousDispatch = serde_json::from_str("{}").unwrap();
 //! ```
+//!
+//! ## Round 88 Soundness Checks (6–17)
+//!
+//! 6. Calling `.assume_aligned_loads()` on an `Elf64` `CheckBuilder` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(prog: &Program<Elf64>) -> Result<()> {
+//!     let _ = prog.function_by_name("f")?.check().assume_aligned_loads();
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 7. Calling `.assume_aligned_loads()` on concrete `EvalRequest` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(prog: &Program<N64>) -> Result<()> {
+//!     let _ = prog.fr0_function(0x8000_1000)?.eval().assume_aligned_loads();
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 8. Calling `compare_pinned` on `Pe64` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Pe64, Base>, b: FuncRef<'_, Pe64, Base>) {
+//!     let _ = a.compare_pinned(b);
+//! }
+//! ```
+//!
+//! 9. Calling `compare_pinned` with a `Patched` left `FuncRef` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Elf64, Patched>, b: FuncRef<'_, Elf64, Base>) {
+//!     let _ = a.compare_pinned(b);
+//! }
+//! ```
+//!
+//! 10. Calling pinned-only `.init_reg(...)` on ordinary `CompareRequest` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Elf64, Base>, b: FuncRef<'_, Elf64, Base>) {
+//!     let _ = a.compare(b).init_reg(X86Reg::RDI, 1);
+//! }
+//! ```
+//!
+//! 11. Calling ordinary `.with_receipts(...)` on `PinnedCompareRequest` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Elf64, Base>, b: FuncRef<'_, Elf64, Base>, rcpt: &ReceiptSession<'_>) {
+//!     let _ = a.compare_pinned(b).with_receipts(Some(rcpt), None);
+//! }
+//! ```
+//!
+//! 12. Binding receipts to a `Patched` `CheckBuilder` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(f: FuncRef<'_, Elf64, Patched>, rcpt: &ReceiptSession<'_>) {
+//!     let _ = f.check().with_receipts(rcpt);
+//! }
+//! ```
+//!
+//! 13. Calling raw `ReceiptSession::load` through `ir-sdk` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! fn bad(dir: &Path, prog: &Program<Elf64>) {
+//!     let _ = ReceiptSession::load(dir, prog.image(), None, None, false);
+//! }
+//! ```
+//!
+//! 14. Importing removed `ir_sdk::eval::ImageIrInput` fails to compile:
+//!
+//! ```compile_fail,E0432
+//! use ir_sdk::eval::ImageIrInput;
+//! fn bad(_: ImageIrInput) {}
+//! ```
+//!
+//! 15. Passing a bare `bool` instead of `MxcsrPolicy` fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! fn bad(dir: &Path, prog: &Program<Elf64>) {
+//!     let _ = ReceiptSession::load_program(dir, prog, false);
+//! }
+//! ```
+//!
+//! 16. Passing a bare `usize` where `ByteLen` is required fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn bad(prog: &Program<Elf64>) -> Result<()> {
+//!     let _ = prog.read_bytes_at(0x401000, 16)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! 17. Passing `MipsReg::A0` to an `Elf64` function fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn bad(prog: &Program<Elf64>) -> Result<()> {
+//!     let _ = prog.function_by_name("f")?.eval().reg_u64(MipsReg::A0, 1)?;
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -108,15 +208,35 @@ pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]
 pub mod lean;
+/// # Live Session Recipe (`ir_sdk::prelude::*` + `std` Only)
+///
+/// Recipe 3.6 from the crate reference (`API.md`), compiled when `feature = "live"` is enabled:
+///
+/// ```rust,no_run
+/// use std::path::Path;
+/// use ir_sdk::prelude::*;
+///
+/// fn patch_and_observe(elf: &Path, patch: PatchSet) -> Result<()> {
+///     let prog = Program::<Elf64>::open_elf(elf)?;
+///     let rev = prog.apply_patch(patch)?;
+///     let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
+///     let mut session = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
+///     let ck = session.checkpoint()?;
+///     let _ = session.apply_revision(&rev)?;
+///     let _ = session.restore(&ck)?;
+///     let has_proposal = session.observations(SelectionRequest::default()).is_ok();
+///     println!("effective={} has_proposal={}", session.effective_digest(), has_proposal);
+///     Ok(())
+/// }
+/// ```
+///
 /// # Live Compile-Time Soundness Guarantees
 ///
 /// Positive control (must compile cleanly when `feature = "live"` is enabled):
 ///
 /// ```no_run
 /// use std::path::Path;
-/// use ir_image::PatchSet;
 /// use ir_sdk::prelude::*;
-/// use ir_sdk::live::{Gdb, GdbAttachConfig, GdbTargetSpec, Linux, LinuxLaunchConfig, Mgba, MgbaLaunchConfig, SelectionRequest, Session};
 ///
 /// fn check_live_positive(
 ///     elf: &Path,
@@ -146,7 +266,6 @@ pub mod lean;
 /// ```compile_fail,E0599
 /// use std::path::Path;
 /// use ir_sdk::prelude::*;
-/// use ir_sdk::live::{Mgba, MgbaLaunchConfig, Session};
 /// fn bad(prog: &Program<Elf64>, p: &Path, cfg: &MgbaLaunchConfig) -> Result<()> {
 ///     let _ = Session::<Elf64, Mgba>::launch_mgba(prog, p, cfg)?;
 ///     Ok(())
@@ -158,7 +277,6 @@ pub mod lean;
 /// ```compile_fail,E0599
 /// use std::path::Path;
 /// use ir_sdk::prelude::*;
-/// use ir_sdk::live::{Linux, LinuxLaunchConfig, Session};
 /// fn bad(prog: &Program<Pe64>, p: &Path, cfg: &LinuxLaunchConfig) -> Result<()> {
 ///     let _ = Session::<Pe64, Linux>::launch_linux(prog, p, cfg)?;
 ///     Ok(())
@@ -169,7 +287,6 @@ pub mod lean;
 ///
 /// ```compile_fail,E0599
 /// use ir_sdk::prelude::*;
-/// use ir_sdk::live::{Linux, Session};
 /// fn bad(session: &mut Session<Elf64, Linux>, rev: &Revision<Elf64>) -> Result<()> {
 ///     let _ = session.apply_revision(rev)?;
 ///     Ok(())
@@ -180,12 +297,20 @@ pub mod lean;
 ///
 /// ```compile_fail,E0499
 /// use ir_sdk::prelude::*;
-/// use ir_sdk::live::{Linux, SelectionRequest, Session};
 /// fn bad(session: &mut Session<Elf64, Linux>) -> Result<()> {
 ///     let proposal = session.observations(SelectionRequest::default()).unwrap();
 ///     let _ = session.step()?;
 ///     let _keep_alive = proposal;
 ///     Ok(())
+/// }
+/// ```
+///
+/// 5. Constructing an opaque `Checkpoint` from raw fields fails to compile:
+///
+/// ```compile_fail,E0451
+/// use ir_sdk::prelude::*;
+/// fn bad(id: ir_protocol::CheckpointId) -> Checkpoint {
+///     Checkpoint { owner: 1, id }
 /// }
 /// ```
 #[cfg(feature = "live")]
@@ -200,19 +325,20 @@ pub mod view;
 pub mod workspace;
 
 pub use check::{
-    CheckBuilder, CheckReport, CheckResult, CheckVerdict, ConditionalClaim, IsaCheckOptions,
-    IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict, IsaWitnesses,
-    NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits, WitnessClaim,
+    AddressGuardPolicy, CheckBuilder, CheckReport, CheckResult, CheckVerdict, ConditionalClaim,
+    IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,
+    IsaWitnesses, NonVacuousDispatch, Outcome, ProvedOnLiftedCfg, ProvedOnMachine, QueryLimits,
+    WitnessClaim,
 };
 pub use compare::{
-    CompareObserve, CompareOutcome, CompareRequest, CompareSide, callee_saved_gprs, compare_ir,
-    expected_pinned_contract,
+    CompareObserve, CompareOutcome, CompareRequest, CompareSide, Observe, PinnedCompareRequest,
+    PreparedPinned, callee_saved_gprs, compare_ir, expected_pinned_contract,
 };
 pub use concolic::{
     ConcolicCase, ConcolicFailure, ConcolicIndirectTarget, ConcolicInputs, ConcolicLimits,
     ConcolicOutcome, ConcolicReport, ConcolicRequest, ConcolicSolverStats, ConcolicTarget,
-    ConcolicTrap, GuestConcolicSpec, SearchLimitation, SeedBinding, SeedBindingKind,
-    StandaloneConcolicSpec, VerifiedSeed, collect_limitations, execute_concolic,
+    ConcolicTrap, GuestConcolicSpec, SearchLimitation, SeedAlignment, SeedBinding, SeedBindingKind,
+    SeedInitialData, StandaloneConcolicSpec, VerifiedSeed, collect_limitations, execute_concolic,
     execute_concolic_ir, replay_seed_on_code, verify_seed_binding,
 };
 pub use error::{Result, SdkError};
@@ -229,13 +355,15 @@ pub use eval::{
 };
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
-    VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_linked_index, query_xrefs,
+    VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_index,
+    build_linked_index, callees_of, callers_of, find_symbols, list_functions, n64_boot_info,
+    query_xrefs, verify_boot_ranges,
 };
 pub use inspect::{
     ByteSlice, CfgBlockSummary, CfgSummary, DecodedWord, DisasmInst, DisasmListing,
-    DisasmRequest, EncodingChoice, IrListing, LiftedFunction, LiteralHit, PointerMatch,
-    PseudoListing, ScopeChoice, SearchMode, SearchReport, SearchRequest, SliceDirection,
-    SliceReport, SpecializeReport, WordFormat, WordsPreview,
+    DisasmRequest, DisasmBuilder, EncodingChoice, IrListing, LiftedFunction, LiteralHit,
+    PointerMatch, PseudoListing, ScopeChoice, SearchMode, SearchReport, SearchRequest,
+    SliceDirection, SliceReport, SpecializeReport, TextSearch, WordFormat, WordsPreview,
 };
 #[cfg(feature = "lean")]
 pub use lean::{
@@ -244,12 +372,14 @@ pub use lean::{
 };
 #[cfg(feature = "live")]
 pub use live::{
-    CloseOutcome, EvidenceError, GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig,
-    GdbClosePolicy, GdbTargetSpec, KeysSource, Linux, LinuxDiffConfig, LinuxDiffOutcome,
-    LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport, Mgba,
-    MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
-    SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
-    WriteMemoryOutcome, WriteRegsOutcome,
+    Checkpoint, CloseOutcome, DiffAddrSpace, DiffMemSpan, ElfPlacementMode, EvidenceError,
+    GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig, GdbClosePolicy, GdbProbeAddressMode,
+    GdbProbeSpec, GdbTargetSpec, GdbVerificationPolicy, KeysSource, Linux, LinuxDiffConfig,
+    LinuxDiffOutcome, LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport,
+    Mgba, MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind,
+    RawCodeMutationSpan, RtcEpoch, SelectionRequest, Session, SessionEvent, SnapshotOutcome,
+    StderrPolicy, StopOutcome, TransitionBaseline, UntrustedProposal, WriteMemoryOutcome,
+    WriteRegsOutcome,
 };
 pub use options::{
     ByteLen, CalleePolicy, CaseSensitivity, GuestSpan, IsaEmitPolicy, LeanModuleFormat,
@@ -257,14 +387,18 @@ pub use options::{
     StackLayout,
 };
 pub use patch::{
-    AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
-    WidenedPatchImpact, WideningReasons,
+    AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchEdit,
+    PatchImpact, PatchSet, WidenedPatchImpact, WideningReasons, analyze_patch_impact,
 };
 pub use program::{Base, Code, CodeState, Patched, Program, Revision};
-pub use target::{Elf64, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target};
+pub use target::{
+    Elf64, ExecutionPc, Gba, GbaReg, MipsReg, N64, Pe64, Register, Target, X86Reg, X86Target,
+};
 pub use verify::ReceiptSession;
 pub use view::{FuncRef, LiftDiscipline};
-pub use workspace::{Workspace, WorkspaceOptions};
+pub use workspace::{
+    ConflictPolicy, EditOp, OverlayProvenance, OverlayRevision, Workspace, WorkspaceOptions,
+};
 
 // Re-export sealed relational proof authority from `ir-workbench`.
 pub use ir_workbench::claim::{

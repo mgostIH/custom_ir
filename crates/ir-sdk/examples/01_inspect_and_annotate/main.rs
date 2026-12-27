@@ -10,12 +10,7 @@
 
 use std::path::Path;
 
-use ir_sdk::{
-    ByteLen, CaseSensitivity, PseudoStyle,
-    index::{IndexBuildOptions, build_index, callees_of, find_symbols, list_functions},
-    prelude::*,
-    workspace::{ConflictPolicy, OverlayProvenance},
-};
+use ir_sdk::prelude::*;
 
 /// Synthetic x86-64 SysV ELF64 fixture committed inside the repository.
 const HOST_ELF: &[u8] = include_bytes!("../../../ir-cli/tests/fixtures/link/host.elf");

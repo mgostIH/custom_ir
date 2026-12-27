@@ -709,7 +709,7 @@ fn index_build_options_matrix_rejects_incompatible_targets() {
 
     // n64_immutable_rodata rejected on ELF64, PE64, and GBA.
     let rodata_opts = IndexBuildOptions {
-        n64_immutable_rodata: vec![(0x402000, 0x402010)],
+        n64_immutable_rodata: vec![0x402000..0x402010],
         ..IndexBuildOptions::default()
     };
     let elf_ro = build_index(&elf_prog, &rodata_opts).expect_err("elf rodata");

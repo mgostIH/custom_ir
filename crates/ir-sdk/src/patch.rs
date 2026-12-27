@@ -20,7 +20,8 @@ use ir_core::{
     ast::{Op, Term, TrapReason},
     provenance::Address,
 };
-use ir_image::{AdmittedImage, ImageBytes, ImageRevision, PatchSet};
+use ir_image::{AdmittedImage, ImageBytes, ImageRevision};
+pub use ir_image::{PatchEdit, PatchSet};
 use ir_index::{ImpactProbe, ImpactWidening};
 use ir_workbench::workspace::{
     Identity,

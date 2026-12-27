@@ -1,8 +1,8 @@
 //! Linux x86-64 `ptrace` runtime orchestration (`ir-linux-adapter`).
 //!
 //! Launching a local ELF executable under `ptrace` is restricted at compile time
-//! to [`Elf64`] targets (`Session<Elf64, Linux>::launch_linux`), never [`Pe64`],
-//! [`Gba`], or [`N64`].
+//! to [`crate::target::Elf64`] targets (`Session<Elf64, Linux>::launch_linux`),
+//! never [`crate::target::Pe64`], [`crate::target::Gba`], or [`crate::target::N64`].
 
 use std::{
     cell::OnceCell,

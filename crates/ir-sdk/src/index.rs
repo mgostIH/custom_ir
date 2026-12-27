@@ -3,7 +3,7 @@
 //!
 //! Ordinary index construction works directly on [`Program<T>`] across ELF64,
 //! PE32+, GBA, and N64 images. Existing `.index` / `.qidx` archives open via
-//! [`WorkspaceSession`] (standalone or pinned inside [`Workspace`]). Presentation
+//! [`WorkspaceSession`] (standalone or pinned inside [`crate::workspace::Workspace`]). Presentation
 //! overlays loaded through this module remain display-only metadata.
 
 use std::{
@@ -37,6 +37,7 @@ use ir_workbench::{
 
 use crate::{
     error::{Result, SdkError},
+    options::OverlayIdentityPolicy,
     program::Program,
     target::{N64, Target},
 };
@@ -59,7 +60,7 @@ pub struct IndexBuildOptions {
     /// Compute and attach export summaries for linking downstream consumers via [`build_linked_index`].
     pub index_exports: bool,
     /// Optional opt-in immutable boot ranges for N64 ROMs (empty leaves boot RAM mutable).
-    pub n64_immutable_rodata: Vec<(u64, u64)>,
+    pub n64_immutable_rodata: Vec<std::ops::Range<u64>>,
 }
 
 impl Default for IndexBuildOptions {
@@ -163,14 +164,15 @@ pub fn index_overlay_base(header: &Header) -> Option<u64> {
 
 /// Load a presentation-only overlay sidecar validated against an optional identity.
 ///
-/// Foreign sidecars are only accepted when `allow_sha1_mismatch` is explicitly `true`
-/// and remain display-only metadata.
+/// Foreign sidecars are only accepted when `policy` is
+/// [`OverlayIdentityPolicy::AllowMismatchForDisplay`] and remain display-only metadata.
 pub fn load_presentation_overlay(
     identity: Option<Identity<'_>>,
     explicit: Option<&Path>,
     project: Option<&Path>,
-    allow_sha1_mismatch: bool,
+    policy: OverlayIdentityPolicy,
 ) -> Result<Option<Overlay>> {
+    let allow_sha1_mismatch = policy == OverlayIdentityPolicy::AllowMismatchForDisplay;
     presentation_overlay(identity, explicit, project, allow_sha1_mismatch).map_err(SdkError::workspace)
 }
 
@@ -482,9 +484,15 @@ pub fn build_linked_index<T: Target>(
             }
             if !opts.n64_immutable_rodata.is_empty() {
                 let mut sorted = opts.n64_immutable_rodata.clone();
-                sorted.sort_unstable();
+                sorted.sort_unstable_by_key(|r| (r.start, r.end));
                 let mut prev_end: Option<u64> = None;
-                for (start, end) in sorted {
+                for range in sorted {
+                    let (start, end) = (range.start, range.end);
+                    if start >= end {
+                        return Err(SdkError::invalid_argument(format!(
+                            "empty or inverted N64 immutable boot range [{start:#x}, {end:#x})"
+                        )));
+                    }
                     if let Some(pe) = prev_end
                         && start < pe
                     {

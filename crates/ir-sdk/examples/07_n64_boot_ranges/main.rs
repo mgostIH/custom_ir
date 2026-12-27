@@ -94,7 +94,7 @@ pub fn run_scenario() -> Result<N64Summary> {
     let ro_start = z_info.kernel_start + RODATA_OFFSET as u64;
     let ro_end = ro_start + 4;
     let opts = IndexBuildOptions {
-        n64_immutable_rodata: vec![(ro_start, ro_end)],
+        n64_immutable_rodata: vec![ro_start..ro_end],
         ..IndexBuildOptions::default()
     };
     let index = build_index(&z64, &opts)?;
@@ -106,7 +106,9 @@ pub fn run_scenario() -> Result<N64Summary> {
     let workspace_digest_match = v64.with_workspace(WorkspaceOptions::default(), |ws| {
         let v_entry = v64.fr0_function(v_info.effective_entry.pc)?;
         let op = ws.function_annotation(v_entry, "boot_entry", None, OverlayProvenance::Analyst)?;
-        let keyed_ok = matches!(op, EditOp::SetFunction { .. });
+        // `ir_index::overlay::pc_key` omits `/ctx0` for context 0 and appends `/ctxN` for non-zero contexts (e.g. Thumb/FR1).
+        let expected_key = format!("{:#x}", v_info.effective_entry.pc);
+        let keyed_ok = matches!(&op, EditOp::SetFunction { key, .. } if key == &expected_key);
         let gen_ok = ws.id().get() > 0 && ws.project().is_none();
         Ok(keyed_ok && gen_ok && v64.digest() == index.header.semantic_contract.sha1)
     })?;
