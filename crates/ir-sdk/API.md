@@ -51,7 +51,7 @@ Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
 | [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program `Index` (`find_symbols`, `list_functions`, `callees_of`, `callers_of`). |
 | Archive path | `open_index(path)`, `open_index_with_cache(src, cache)` | `WorkspaceSession` (for `query_xrefs(&mut session, target, overlay)` and `session.report_snapshot()`). |
 | [`Code<T, K>`] | `materialize(producer)` -> `.output_span(GuestSpan)` / `.output_buffer(reg, ByteLen)`, `.memory(...)`, `.reg_u64(...)`, `.run()` | Sibling [`FrozenCode<T>`] (`SandboxEvaluated` origin, empty readonly view). |
-| [`FrozenCode<T>`] | `from_bytes` / `from_{arm,thumb,fr0,fr1}_bytes` (`DetachedBytes`), `function_at(ExecutionPc)`, `entry_function()` | [`FrozenFuncRef<'a, T>`] (`disasm()`, `lift()`, `check()`, `compare()`, `compare_against_program()`). |
+| [`FrozenCode<T>`] | `from_bytes` (x86) / `from_{arm,thumb}_bytes` (`Gba`) / `from_{fr0,fr1}_bytes` (`N64`), `function_at(ExecutionPc)`, `entry_function()` | [`FrozenFuncRef<'a, T>`] (`disasm`, `lift`, `check`, `compare`, `compare_against_program`). |
 | [`Revision<T>`] | `analyze_patch_impact(&index, &revision)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
 | `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
 
@@ -323,23 +323,21 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8]) -> Res
   whereas `StandaloneConcolicSpec::default()` defaults to `verify_winner: false`.
 - **Patch impact:** [`PatchImpact`] separates `ExactUnderIndex` from `Widened`
   (carrying a non-empty `WideningReasons` slice).
-- **Dynamic frozen snapshots (D1):** [`FrozenCode<T>`] is a sibling type — never a
-  [`CodeState`] — with no `.image()`, no `Into<Program<T>>`, and no
-  `ReceiptSession` compatibility. Its [`SnapshotKey`] commits exact bytes,
-  concrete VA, context, target, and policy (zero session epochs), and every
-  snapshot binds an empty immutable-data view so loads targeting generated code
-  are never folded as constants. [`FrozenDecision`] and
-  [`FrozenCompareVerdict::Conditional`] never produce [`ProvedOnMachine`] or
-  [`ClosedEquivalence`]: inspect `status()`, `conclusion().scope`,
-  `conclusion().domain`, and `premises` rather than treating a bare verdict as
-  unconditional; [`FrozenDivergence`] retains premises, origins, and entries
-  on divergence. [`FrozenLift`] / `discover_snapshot` may still contain
-  `DiagnosticKind::ResidualIndirect` until `check_snapshot` or
-  `compare_snapshot` enforces control closure using the workbench-selected
-  lifter. [`SnapshotOrigin::from_trusted_sandbox_evaluation`] is a documented
-  trusted-materializer boundary constructor (bound to `output_key`,
-  non-`Deserialize`), not a cross-crate unforgeable capability; detached bytes
-  always record `DetachedBytes`.
+- **Dynamic frozen snapshots (D1):** [`FrozenCode<T>`] is a sibling type (not
+  [`CodeState`]) with no `.image()`, `Into<Program<T>>`, or `ReceiptSession`
+  support. [`SnapshotKey`] commits bytes, VA, context, target, and policy (no
+  session epochs); the immutable-data view is empty so self-loads never fold.
+  [`FrozenDecision`] and [`FrozenCompareVerdict::Conditional`] never yield
+  [`ProvedOnMachine`] or [`ClosedEquivalence`]: inspect
+  [`FrozenCheckResult::conclusion()`] (`scope`, `domain`, `premises`),
+  `FrozenDecision::status()` / `premise()` / `domain()`, and
+  `FrozenConditionalEquivalence::premises()`; [`FrozenDivergence`] retains
+  premises, origins, and entries on divergence. [`FrozenLift`] /
+  `discover_snapshot` may retain `ResidualIndirect` until `check_snapshot` or
+  `compare_snapshot` enforces control closure.
+  [`SnapshotOrigin::from_trusted_sandbox_evaluation`] is a trusted-materializer
+  boundary constructor (bound to `output_key`, non-`Deserialize`), not a
+  cross-crate unforgeable capability; detached bytes record `DetachedBytes`.
 - **Live session evidence and admission:** `Session::observations` returns
   `Err(EvidenceError)` whenever code generation mutated, evidence diverged, or
   the image binding mismatched. `Checkpoint` is opaque and session-owned;

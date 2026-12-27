@@ -118,9 +118,10 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
   patch mutation while observations are live.
 - **Dynamic frozen code firewall:** `FrozenCode<T>` is a sibling type (not a
   `CodeState`), exposing no `.image()` and binding an empty immutable-data
-  view. `FrozenDecision` and `FrozenCompareVerdict` remain conditioned on
-  `AssumesFrozenFetchWindow` and never yield `ProvedOnMachine` or
-  `ClosedEquivalence`; `FrozenDivergence` retains provenance on divergence.
+  view. `FrozenDecision` carries `AssumesFrozenFetchWindow` on all three
+  variants; `FrozenCompareVerdict::Conditional` and `Divergent` carry it
+  (`Inconclusive` does not), and neither yields `ProvedOnMachine` or
+  `ClosedEquivalence`.
 - **Doctests:** The `no_run` positive control, compiler-checked [`API.md`](API.md)
   recipes, and 26 `compile_fail` doctests (9 retained + 13 Round 88 + 4 Round
   89) live in `crates/ir-sdk/src/lib.rs` and run under
