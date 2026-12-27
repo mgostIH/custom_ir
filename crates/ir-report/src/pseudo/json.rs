@@ -1,28 +1,21 @@
-//! Versioned JSON projection of a completed [`PseudoPlan`].
-//!
-//! Serializes `PseudoPlan<'a>` directly (zero second AST), preserving `%N`
-//! `ValueId`s, `bbN` block coordinates, `0xPC` provenance, Retypd capability
-//! headers, `AccessView` strides, `Overlay v2` provenance tags,
-//! `SiteReceiptAnnotation`, and `verify_accounting` parity.
+//! Versioned structured AST. The borrowed report adds plan-only decorations
+//! to the same arena projection used for retained functions and zooms.
+mod arena;
 use std::io::{self, Write};
 
 use ir_core::{
-    ast::{BlockId, Op, Operand, Term},
+    ast::Operand,
     provenance::{Address, Site},
-    text::display_inst,
 };
 use serde_json::{Value, json};
 
 use super::{
-    EffectRun, PresentationOverlay, ProofCompleteness, ProofSource, ProofValidity,
-    PseudoOptions, SiteReceiptAnnotation,
-    facts::{CallFlagReads, FlagObservations},
-    indexed, locally_unmodeled,
+    PresentationOverlay, ProofCompleteness, ProofSource, ProofValidity,
+    PseudoOptions, SiteReceiptAnnotation, lower, render_pseudo_inner,
     plan::{AccessView, FieldLabel, MemoryAddress, PseudoPlan},
     render::note_text,
 };
 use crate::dossier::Input;
-use ir_passes::ReadOnlyImage;
 
 pub const PSEUDO_JSON_VERSION: u32 = 1;
 
@@ -114,25 +107,13 @@ fn receipt_annotation_json(ann: &SiteReceiptAnnotation) -> Value {
     })
 }
 
-fn source_pcs(plan: &PseudoPlan<'_>, site: Site) -> Vec<Value> {
-    plan.annotations
-        .provenance
-        .and_then(|prov| prov.get(&site))
-        .map(|bundle| {
-            bundle
-                .iter()
-                .map(|src| json!({"pc": format!("{:#x}", src.address.pc), "context": src.address.context.0}))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn plan_to_json(
     plan: &PseudoPlan<'_>,
     overlay: Option<&dyn PresentationOverlay>,
     strict: bool,
-) -> Result<Value, String> {
-    plan.verify_accounting(plan.body)?;
+) -> io::Result<Value> {
+    let function = lower::prepared(plan, None)?;
+    let mut doc = arena::function(&function, None);
     let overlay_fn = if strict {
         None
     } else {
@@ -187,123 +168,17 @@ fn plan_to_json(
             })
         })
         .collect();
-    let mut receipts_by_block: Vec<Vec<Value>> = (0..plan.body.blocks.len()).map(|_| Vec::new()).collect();
-    if !strict
-        && let Some(proofs) = plan.sat_proofs()
-    {
-        for ann in &proofs.site_receipts {
-            if let Some(slot) = receipts_by_block.get_mut(ann.call_block.0 as usize) {
-                slot.push(receipt_annotation_json(ann));
-            }
+    for (&site, view) in &plan.accesses {
+        let id = function.provenance().statement(site).expect("accounted access");
+        let mut access = access_view_json(view);
+        if let Some(MemoryAddress::Local(off)) = plan.addresses.get(&site)
+            && let Some(name) = plan.resolved_locals.get(off) {
+            access["local_name"] = json!(name);
         }
+        doc["nodes"][id.0]["access"] = access;
     }
-    let mut blocks = Vec::with_capacity(plan.body.blocks.len());
-    for (n, block) in plan.body.blocks.iter().enumerate() {
-        let b_id = BlockId(n as u32);
-        let block_params: Vec<Value> = block
-            .params
-            .iter()
-            .map(|p| json!({"id": format!("%{}", p.id.0), "width_bits": p.width.bits()}))
-            .collect();
-        let mut insts = Vec::with_capacity(block.insts.len());
-        for (i, inst) in block.insts.iter().enumerate() {
-            let site = Site::Inst(b_id, i);
-            let mut rendered = String::new();
-            let _ = std::fmt::Write::write_fmt(&mut rendered, format_args!("{}", display_inst(inst, plan.input.supplements.reg_names)));
-            let mut access = plan.accesses.get(&site).map(access_view_json);
-            if let Some(access) = &mut access
-                && let Some(MemoryAddress::Local(off)) = plan.addresses.get(&site)
-                && let Some(name) = plan.resolved_locals.get(off) {
-                access["local_name"] = json!(name);
-            }
-            let dead = plan.dead.get(n).and_then(|row| row.get(i)).copied().unwrap_or(false);
-            let op_kind = match &inst.op {
-                Op::ReadMem(_) => "read_mem",
-                Op::WriteMem(_) => "write_mem",
-                Op::ReadReg(..) => "read_reg",
-                Op::WriteReg(..) => "write_reg",
-                Op::Const(_) => "const",
-                Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
-                | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. }
-                | Op::ByteSelect | Op::Fp(_) | Op::ReadInput(..) | Op::Havoc(_) | Op::Trap(_)
-                | Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Observe(_) => "op",
-            };
-            let op_detail = match &inst.op {
-                Op::ReadMem(_) => "read_mem",
-                Op::WriteMem(_) => "write_mem",
-                Op::ReadReg(..) => "read_reg",
-                Op::WriteReg(..) => "write_reg",
-                Op::Const(_) => "const",
-                Op::Unary(_) => "unary",
-                Op::Binary(_) => "binary",
-                Op::Adc => "adc",
-                Op::Sbb => "sbb",
-                Op::Select => "select",
-                Op::Extract { .. } => "extract",
-                Op::Concat => "concat",
-                Op::ZExt(_) => "zext",
-                Op::SExt(_) => "sext",
-                Op::Trunc(_) => "trunc",
-                Op::LaneMap { .. } => "lane_map",
-                Op::ByteSelect => "byte_select",
-                Op::Fp(_) => "fp",
-                Op::ReadInput(..) => "read_input",
-                Op::Havoc(_) => "havoc",
-                Op::Trap(_) => "trap",
-                Op::Barrier(_) => "barrier",
-                Op::DeviceRead(..) => "device_read",
-                Op::DeviceWrite(..) => "device_write",
-                Op::Observe(_) => "observe",
-            };
-            insts.push(json!({
-                "index": i,
-                "site": format!("bb{n}:{i}"),
-                "op_kind": op_kind,
-                "op_detail": op_detail,
-                "ir": rendered,
-                "results": inst.results.iter().map(|b| json!({"id": format!("%{}", b.id.0), "width_bits": b.width.bits()})).collect::<Vec<_>>(),
-                "args": inst.args.iter().map(fmt_operand).collect::<Vec<_>>(),
-                "dead": dead,
-                "sources": source_pcs(plan, site),
-                "access": access,
-            }));
-        }
-        let term_site = Site::Term(b_id);
-        let (term_kind, term_edges, term_payload): (&'static str, Vec<Value>, Value) = match &block.term {
-            Term::Jump(e) => (
-                "jump",
-                vec![json!({"to": format!("bb{}", e.block.0), "args": e.args.iter().map(fmt_operand).collect::<Vec<_>>()})],
-                Value::Null,
-            ),
-            Term::BranchIf { cond, yes, no } => (
-                "br_if",
-                vec![
-                    json!({"branch": "then", "cond": fmt_operand(cond), "to": format!("bb{}", yes.block.0), "args": yes.args.iter().map(fmt_operand).collect::<Vec<_>>()}),
-                    json!({"branch": "else", "cond": fmt_operand(cond), "to": format!("bb{}", no.block.0), "args": no.args.iter().map(fmt_operand).collect::<Vec<_>>()}),
-                ],
-                json!({"cond": fmt_operand(cond)}),
-            ),
-            Term::Call { context, target, continuation } => (
-                "call",
-                vec![json!({"resume": format!("bb{}", continuation.block.0), "args": continuation.args.iter().map(fmt_operand).collect::<Vec<_>>()})],
-                json!({"context": fmt_operand(context), "target": fmt_operand(target)}),
-            ),
-            Term::IndirectJump { context, target } => (
-                "indirect_jump",
-                vec![],
-                json!({"context": fmt_operand(context), "target": fmt_operand(target)}),
-            ),
-            Term::Return(values) => (
-                "return",
-                vec![],
-                json!({"values": values.iter().map(fmt_operand).collect::<Vec<_>>()}),
-            ),
-            Term::TrapExit(reason) => (
-                "trap_exit",
-                vec![],
-                json!({"reason": format!("{reason:?}")}),
-            ),
-        };
+    for n in 0..plan.body.blocks.len() {
+        let id = function.provenance().statement(Site::Term(ir_core::ast::BlockId(n as u32))).expect("accounted transfer");
         let dispatch = plan.dispatches.get(&n).map(|d| {
             json!({
                 "base": fmt_operand(d.base),
@@ -330,21 +205,9 @@ fn plan_to_json(
                     })
                 })
         };
-        let receipts: Vec<Value> = std::mem::take(&mut receipts_by_block[n]);
-        blocks.push(json!({
-            "id": format!("bb{n}"),
-            "params": block_params,
-            "insts": insts,
-            "term": {
-                "kind": term_kind,
-                "payload": term_payload,
-                "edges": term_edges,
-                "sources": source_pcs(plan, term_site),
-                "dispatch": dispatch,
-                "fp_predicate": fp_predicate,
-                "receipt_annotations": receipts,
-            },
-        }));
+        let term = &mut doc["nodes"][id.0];
+        term["dispatch"] = json!(dispatch);
+        term["fp_predicate"] = json!(fp_predicate);
     }
     let proof_branches: Vec<String> = plan
         .sat_proofs()
@@ -357,17 +220,12 @@ fn plan_to_json(
             .map(|p| p.site_receipts.iter().map(receipt_annotation_json).collect())
             .unwrap_or_default()
     };
-    Ok(json!({
-        "entry": fmt_addr(plan.entry),
-        "strict": strict,
-        "accounting_verified": true,
-        "capabilities": capabilities,
-        "params": params,
-        "overlay": overlay_fn,
-        "proof_branches": proof_branches,
-        "site_receipt_annotations": all_receipts,
-        "blocks": blocks,
-    }))
+    doc["overlay"] = json!(overlay_fn);
+    doc["params"] = Value::Array(params);
+    doc["capabilities"] = json!(capabilities);
+    doc["proof_branches"] = json!(proof_branches);
+    doc["site_receipt_annotations"] = Value::Array(all_receipts);
+    Ok(doc)
 }
 
 /// Render selected functions as a single versioned JSON document derived
@@ -378,60 +236,14 @@ pub fn render_pseudo_json(
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
-    indexed::validate(input)?;
-    indexed::validate_pseudo_placement(input)?;
-    let effect_run = EffectRun::compute(input, opts.strict);
-    let fallback;
-    let opts = if matches!(effect_run, EffectRun::Unavailable(_)) {
-        fallback = PseudoOptions { strict: true, infix: opts.strict && opts.infix, proofs: None, ..*opts };
-        &fallback
-    } else {
-        opts
-    };
-    let image = ReadOnlyImage::new(input.image.readonly).map_err(io::Error::other)?;
-    let none = std::collections::BTreeMap::new();
-    let effects = match &effect_run {
-        EffectRun::Available(effects) => effects,
-        EffectRun::NotNeeded | EffectRun::Unavailable(_) => &none,
-    };
-    let (flag_reads, caller_registers) = if opts.strict {
-        (CallFlagReads::default(), std::collections::BTreeMap::new())
-    } else {
-        let reads = CallFlagReads::new(input, effects);
-        let registers = reads.register_returns(input, effects);
-        (reads, registers)
-    };
-    let selected = |entry| input.supplements.report_roots.is_none_or(|roots| roots.contains(&entry));
-    let register_names = std::cell::OnceCell::new();
-    let mut functions = Vec::new();
-    for (&entry, body) in input.functions {
-        if !selected(entry) {
-            continue;
-        }
-        let function_options = if !opts.strict && locally_unmodeled(body) {
-            PseudoOptions { strict: true, infix: false, proofs: None, ..*opts }
-        } else {
-            *opts
-        };
-        let plan = super::plan::PseudoPlan::build(
-            input,
-            entry,
-            body,
-            &function_options,
-            overlay,
-            &image,
-            effects,
-            &register_names,
-            FlagObservations {
-                callers: flag_reads.flags_at_return(entry),
-                registers: caller_registers.get(&entry),
-                reads: &flag_reads,
-            },
-        )
-        .map_err(io::Error::other)?;
-        let fn_json = plan_to_json(&plan, overlay, function_options.strict).map_err(io::Error::other)?;
-        functions.push(fn_json);
+    if opts.window.is_some() {
+        return Err(io::Error::other("use DecompFunc::zoom for structured JSON windows"));
     }
+    let mut functions = Vec::new();
+    render_pseudo_inner(&mut io::sink(), input, opts, overlay, None, |_, plan| {
+        functions.push(plan_to_json(plan, overlay, plan.opts.strict)?);
+        Ok(())
+    })?;
     let mut doc = serde_json::Map::new();
     doc.insert("format".into(), json!("custom-ir-pseudo-json"));
     doc.insert("format_version".into(), json!(PSEUDO_JSON_VERSION));
@@ -514,11 +326,18 @@ mod tests {
         assert_eq!(doc["format"], "custom-ir-pseudo-json");
         assert_eq!(doc["format_version"], PSEUDO_JSON_VERSION);
         assert_eq!(doc["functions"][0]["accounting_verified"], true);
-        assert_eq!(doc["functions"][0]["blocks"][0]["term"]["fp_predicate"]["operator"], "f32.lt_or_unordered");
+        let function = &doc["functions"][0];
+        let transfer = |f: &Value| f["nodes"].as_array().expect("arena").iter()
+            .find(|n| n["kind"] == "transfer" && n["block"] == 0).expect("entry transfer")["fp_predicate"].clone();
+        assert_eq!(transfer(function)["operator"], "f32.lt_or_unordered");
+        assert_eq!(function["proof"]["status"], "Unattempted");
+        assert_eq!(function["nodes"][0]["kind"], "function");
+        assert!(!function["expressions"].as_array().expect("expressions").is_empty());
+        assert_eq!(function["subject"]["body_id"].as_str().expect("body").len(), 64);
         // Strict mode suppresses FP folding annotations.
         let strict_rendered = render_pseudo_json_to_string(&input, &PseudoOptions { strict: true, ..Default::default() }, None).map_err(|e| e.to_string())?;
         let strict_doc: Value = serde_json::from_str(&strict_rendered).map_err(|e| e.to_string())?;
-        assert!(strict_doc["functions"][0]["blocks"][0]["term"]["fp_predicate"].is_null());
+        assert!(transfer(&strict_doc["functions"][0]).is_null());
         // Text pseudo renderer also emits the exact NaN-preserving predicate.
         let text = super::super::render_pseudo_to_string(&input, &PseudoOptions::default(), None).map_err(|e| e.to_string())?;
         assert!(text.contains("f32.lt_or_unordered("), "{text}");

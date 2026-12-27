@@ -74,7 +74,7 @@ pub struct DecodedText {
     pub control_char: bool,
 }
 
-/// Safe printable characters for terminal/MCP presentation (rejects controls and bidi/format code points).
+/// Safe printable characters for terminal presentation (rejects controls and bidi/format code points).
 pub fn is_safe_printable(ch: char) -> bool {
     !ch.is_control()
         && !matches!(
@@ -114,7 +114,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Escape control, bidi, and format code points as `\u{...}` for terminal/MCP text output.
+/// Escape control, bidi, and format code points as `\u{...}` for terminal text output.
 pub fn escape_safe_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

@@ -44,6 +44,9 @@ impl PlanWitnesses {
                         .insert(Site::Term(trap.block), FoldedInto(term));
                 }
             }
+            if matches!(plan.terms[n], PlanDisposition::Elided(_)) {
+                result.implicit.insert(term, plan.terms[n]);
+            }
             // These are the exact transfer summaries of the verified layout,
             // not permission to summarize another transfer of the same kind.
             if let d @ Summarized(SummaryKind::StructuredTransfer | SummaryKind::ReturnJoin) =
@@ -53,6 +56,9 @@ impl PlanWitnesses {
             }
             for (index, row) in rows.iter().enumerate() {
                 let site = Site::Inst(block, index);
+                if matches!(row.disposition, PlanDisposition::Elided(_)) {
+                    result.implicit.insert(site, row.disposition);
+                }
                 if let Summarized(
                     SummaryKind::Frame | SummaryKind::FpStatusUpdate | SummaryKind::RetainedState,
                 ) = row.disposition
@@ -119,7 +125,20 @@ pub struct DecompVerifier;
 impl DecompVerifier {
     pub fn verify(function: &DecompFunc) -> Result<(), String> {
         let tree = RegionTree::build(function.body().function())?;
-        Self::verify_with_regions(function, &tree)
+        Self::verify_with_regions(function, &tree)?;
+        // An external audit also checks symmetric forgeries: a well-formed
+        // bidirectional index is not evidence that these nodes share a PC.
+        // On initial lowering the projection has just been built once.
+        let expected = super::ProvenanceMap::build(function.body(), function.nodes(), |site| {
+            function
+                .provenance
+                .disposition(site)
+                .expect("verified ledger")
+        });
+        if expected.origins != function.provenance.origins {
+            return Err("fabricated or missing provenance link".into());
+        }
+        Ok(())
     }
 
     pub(super) fn verify_with_regions(
@@ -140,6 +159,20 @@ impl DecompVerifier {
             .is_some_and(|proof| proof.subject != function.subject)
         {
             return Err("proof subject mismatch".into());
+        }
+        if let Some(facts) = function.facts.as_deref()
+            && (facts.subject_entry != Some(function.subject.entry)
+                || facts.body_id != Some(owner.id())
+                || !facts.authority.is_verified_sat())
+        {
+            return Err("proof subject mismatch".into());
+        }
+        if let super::ProofStatus::Disproven(witness) = &function.status {
+            if !witness.replay(function) {
+                return Err("counterexample does not replay".into());
+            }
+        } else if function.status != super::ProofStatus::from_facts(function.facts.as_deref()) {
+            return Err("unwitnessed proof status".into());
         }
         let mut values = HashSet::with_capacity(owner.verified().binding_count());
         for expr in &function.expressions {
@@ -168,6 +201,28 @@ impl DecompVerifier {
         let body = owner.function();
         let mut seen = vec![false; function.nodes.len()];
         let mut blocks = vec![false; body.blocks.len()];
+        if function.blocks.len() != body.blocks.len()
+            || function.predecessors.len() != body.blocks.len()
+        {
+            return Err("missing block index".into());
+        }
+        let mut cursors = vec![0; body.blocks.len()];
+        for (n, original) in body.blocks.iter().enumerate() {
+            for edge in original.term.edges() {
+                let i = edge.block.0 as usize;
+                if function.predecessors[i].get(cursors[i]) != Some(&BlockId(n as u32)) {
+                    return Err("invalid predecessor edge".into());
+                }
+                cursors[i] += 1;
+            }
+        }
+        if cursors
+            .iter()
+            .zip(&function.predecessors)
+            .any(|(&n, pred)| n != pred.len())
+        {
+            return Err("extra predecessor edge".into());
+        }
         let root = claim(function, &mut seen, function.root, None)?;
         let NodeKind::Function { parameters, .. } = &root.kind else {
             return Err("invalid root".into());
@@ -209,6 +264,9 @@ impl DecompVerifier {
                         let visited = blocks.get_mut(block.0 as usize).ok_or("unknown block")?;
                         if std::mem::replace(visited, true) {
                             return Err("duplicate block ownership".into());
+                        }
+                        if function.block(*block) != Some(id) {
+                            return Err("invalid block index".into());
                         }
                         let enclosing = match tree.parents.get(block) {
                             Some(RegionParent::Loop(header)) => Some(*header),
@@ -496,6 +554,11 @@ fn verify_block(
         ) && f.witnesses.implicit.get(&site) != Some(&disposition)
         {
             return Err(format!("unwitnessed summary or guard at {site:?}"));
+        }
+        if matches!(disposition, PlanDisposition::Elided(_))
+            && f.witnesses.implicit.get(&site) != Some(&disposition)
+        {
+            return Err(format!("unwitnessed elision at {site:?}"));
         }
     }
     Ok(())

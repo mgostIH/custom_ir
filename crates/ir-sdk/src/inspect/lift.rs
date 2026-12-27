@@ -5,14 +5,13 @@ use std::collections::BTreeMap;
 use ir_analysis::{
     discover::{self, Discovery, Limits},
     frame::FrameContract,
-    slice::{MemoryPolicy, Seed, Slice, SliceGraph},
     view::{IrView, PreparedModule},
 };
 use ir_core::{
-    ast::{BlockId, Function, ValueId},
+    ast::Function,
     memory::MemoryContract,
     observation::HostBus,
-    provenance::{Address, Provenance, Site},
+    provenance::{Address, Provenance},
 };
 use ir_image::ImageBytes;
 use ir_passes::{
@@ -100,6 +99,21 @@ pub struct CfgSummary {
     pub edge_count: usize,
     /// Per-block summary records.
     pub blocks: Vec<CfgBlockSummary>,
+}
+
+impl CfgSummary {
+    pub fn render(&self, format: crate::ReportFormat) -> Result<String> {
+        use std::fmt::Write as _;
+        if format == crate::ReportFormat::Json {
+            return serde_json::to_string_pretty(self).map_err(|e| SdkError::analysis(e.to_string()));
+        }
+        let mut result = format!("{}: {} blocks, {} edges; entry bb{}\n", self.name, self.block_count, self.edge_count, self.entry_block);
+        for block in &self.blocks {
+            writeln!(result, "bb{} ({} instructions): {}", block.id, block.inst_count, block.terminator)
+                .expect("String write");
+        }
+        Ok(result)
+    }
 }
 
 /// Rendered pseudo-C listing derived from a [`LiftedFunction`].
@@ -467,36 +481,27 @@ impl LiftedFunction {
 
     /// Compute a directional may-dependence slice for this function.
     ///
-    /// Supported `seed_spec` forms: `"return"`, `"reg:NAME"`, `"site:bbN:M"`,
-    /// `"site:bbN:term"`, and `"val:%N"`.
+    /// Accepts the same selectors as [`super::SliceQuery`]. This projection of
+    /// an existing lift keeps the conservative, generic memory discipline.
     pub fn slice(&self, direction: SliceDirection, seed_spec: &str) -> Result<SliceReport> {
-        let f = self.function()?;
-        let graph =
-            SliceGraph::with_policy(f, MemoryPolicy::Generic).map_err(SdkError::analysis)?;
-        let seeds = parse_slice_seeds(f, self.machine, seed_spec)?;
-        let slice: Slice = match direction {
-            SliceDirection::Backward => graph.backward_all(seeds).map_err(SdkError::analysis)?,
-            SliceDirection::Forward => graph.forward_all(seeds).map_err(SdkError::analysis)?,
-        };
-        let sites = slice
-            .sites
-            .iter()
-            .map(|site| match site {
-                Site::Inst(bb, i) => format!("bb{}:{i}", bb.0),
-                Site::Term(bb) => format!("bb{}:term", bb.0),
-            })
-            .collect();
-        let blocks = slice.blocks.iter().map(|b| b.0).collect();
-        Ok(SliceReport {
-            name: self.name.clone(),
-            direction,
-            seed: seed_spec.to_owned(),
-            site_count: slice.sites.len(),
-            blocks,
-            sites,
-            entry_memory: slice.entry_memory,
-            entry_host_state: slice.entry_host_state,
-        })
+        let query = super::SliceQuery::new(direction, seed_spec.to_owned())
+            .map_err(SdkError::invalid_argument)?;
+        let report = super::slice::run(super::slice::Body {
+            entry: self.entry,
+            name: &self.name,
+            function: self.function()?,
+            source: self.provenance()?,
+            discovery: &self.discovery,
+            lifter: super::target::lifter(self.machine),
+            abi: self.machine.abi(),
+            view: IrView::Canonical,
+            frame: FrameContract::StrictFlatMemory,
+            memory: MemoryContract::Normal,
+            image_contract: "already lifted canonical body",
+            aligned_loads: false,
+            non_ram: super::slice::non_ram(None, self.machine == arch_common::MachineTarget::GBA),
+        }, &query).map_err(SdkError::analysis)?;
+        Ok(report.compact())
     }
 
     /// Run bounded constant specialization on this function under its concrete numeric read-only view.
@@ -567,6 +572,10 @@ impl PseudoInput<'_> {
         let module = PreparedModule::canonical_entry(self.discovery, entry).map_err(SdkError::analysis)?;
         let frame = FrameContract::AbiPrivateLocals;
         let machine = self.request.target();
+        let policy = match self.request {
+            DecompRequest::Frozen(frozen) => Some(frozen.snapshot().policy()),
+            DecompRequest::Image { .. } => None,
+        };
         let abi = machine.abi();
         let analysis = module.analyze(abi, 100_000, frame, self.image.readonly)
             .map_err(SdkError::analysis)?;
@@ -590,6 +599,12 @@ impl PseudoInput<'_> {
             supplements: ir_report::dossier::Supplements {
                 names: Some(&names),
                 reg_names: Some(&reg_names),
+                assume_aligned_loads: policy.is_some_and(|p| p.aligned_loads),
+                assume_default_mxcsr: if policy.is_some_and(|p| p.default_mxcsr) {
+                    ir_index::MxcsrAssumption::DefaultControlsAtOpSites
+                } else {
+                    ir_index::MxcsrAssumption::Checked
+                },
                 ..Default::default()
             },
         };
@@ -625,66 +640,6 @@ fn find_register(machine: arch_common::MachineTarget, name: &str) -> Result<arch
     }
     Err(SdkError::invalid_argument(format!(
         "unknown architectural register {name:?}"
-    )))
-}
-
-fn parse_slice_seeds<'a>(
-    function: &Function,
-    machine: arch_common::MachineTarget,
-    spec: &'a str,
-) -> Result<Vec<Seed<'a>>> {
-    if spec == "return" {
-        let returns: Vec<Seed<'a>> = function
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, bb)| {
-                matches!(bb.term, ir_core::ast::Term::Return(_))
-                    .then_some(Seed::Site(Site::Term(BlockId(idx as u32))))
-            })
-            .collect();
-        return Ok(returns);
-    }
-    if let Some((kind, value)) = spec.split_once(':') {
-        match kind {
-            "reg" => {
-                let desc = find_register(machine, value)?;
-                return Ok(vec![Seed::EntryRegister(desc.id)]);
-            }
-            "val" => {
-                let id_str = value.strip_prefix('%').ok_or_else(|| {
-                    SdkError::invalid_argument(format!("invalid val seed {spec:?}"))
-                })?;
-                let id: u32 = id_str.parse().map_err(|_| {
-                    SdkError::invalid_argument(format!("invalid val seed {spec:?}"))
-                })?;
-                return Ok(vec![Seed::Value(ValueId(id))]);
-            }
-            "site" => {
-                let (blk, point) = value
-                    .strip_prefix("bb")
-                    .and_then(|s| s.split_once(':'))
-                    .ok_or_else(|| {
-                        SdkError::invalid_argument(format!("invalid site seed {spec:?}"))
-                    })?;
-                let blk_id: u32 = blk.parse().map_err(|_| {
-                    SdkError::invalid_argument(format!("invalid site seed {spec:?}"))
-                })?;
-                let site = if point == "term" {
-                    Site::Term(BlockId(blk_id))
-                } else {
-                    let idx: usize = point.parse().map_err(|_| {
-                        SdkError::invalid_argument(format!("invalid site seed {spec:?}"))
-                    })?;
-                    Site::Inst(BlockId(blk_id), idx)
-                };
-                return Ok(vec![Seed::Site(site)]);
-            }
-            _ => {}
-        }
-    }
-    Err(SdkError::invalid_argument(format!(
-        "invalid slice seed {spec:?}; expected return, reg:NAME, val:%N, site:bbN:M, or site:bbN:term"
     )))
 }
 

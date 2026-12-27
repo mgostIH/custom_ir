@@ -53,6 +53,13 @@ pub enum DecompSource {
         discipline: LiftDiscipline,
     },
     Frozen(SnapshotKey),
+    /// A prepared report projection, not an admission token for a static
+    /// or frozen image. Carries the source identity across verified rewrites.
+    Report {
+        digest: Option<String>,
+        placement: ir_index::ImagePlacement,
+        original: Option<BodyId>,
+    },
 }
 
 /// Presentation revisions and runtime epochs are deliberately not semantic keys.
@@ -64,6 +71,9 @@ pub struct DecompSubject {
     pub context: AnalysisContext,
     pub source: DecompSource,
     pub limits: Limits,
+    pub readonly_contract: crate::dossier::ReadonlyContract,
+    pub assume_aligned_loads: bool,
+    pub mxcsr: ir_index::MxcsrAssumption,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -196,6 +206,11 @@ pub struct DecompFunc {
     pub(super) strict: bool,
     pub(super) proof: Option<ProofAnnotation>,
     pub(super) revision: u64,
+    pub(super) presentation: super::presentation::Presentation,
+    pub(super) status: super::ProofStatus,
+    pub(super) facts: Option<Box<super::FunctionProofs>>,
+    pub(super) blocks: Vec<NodeId>,
+    pub(super) predecessors: Vec<Vec<BlockId>>,
     // Immutable fragments from the original renderer, split at the editable
     // function header. No text parsing, substitution, or plan rebuild on edit.
     pub(super) preamble: String,
@@ -230,8 +245,31 @@ impl DecompFunc {
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
+    /// Only the unedited strict listing has the byte-compatibility contract.
+    /// Any presentation edit produces a non-strict projection; the original
+    /// strict site's no-elision invariant still applies in the verifier.
     pub fn strict(&self) -> bool {
-        self.strict
+        self.strict && self.revision == 0
+    }
+
+    pub fn proof_status(&self) -> &super::ProofStatus {
+        &self.status
+    }
+
+    pub fn block(&self, block: BlockId) -> Option<NodeId> {
+        self.blocks.get(block.0 as usize).copied()
+    }
+
+    /// Iterative ownership preorder. SSA references and CFG cycles are not
+    /// children, even when two arms carry different arguments to one target.
+    pub fn walk(&self) -> impl Iterator<Item = (NodeId, &DecompNode)> {
+        let mut stack = vec![self.root];
+        std::iter::from_fn(move || {
+            let id = stack.pop()?;
+            let node = &self.nodes[id.0];
+            stack.extend(node.children.iter().rev());
+            Some((id, node))
+        })
     }
     pub fn presentation_revision(&self) -> u64 {
         self.revision
@@ -271,6 +309,8 @@ impl DecompFunc {
 #[derive(Debug)]
 pub struct BoundaryEdge<'a> {
     pub from: BlockId,
+    /// Edge ordinal in the original terminator, not the displayed arm order.
+    pub ordinal: usize,
     /// Retains the exact target and every parallel binding, even on a cut edge.
     pub edge: &'a DecompEdge,
 }
@@ -287,5 +327,9 @@ pub struct OmittedRegion<'a> {
 pub struct Zoom<'a> {
     pub function: &'a DecompFunc,
     pub blocks: Vec<NodeId>,
+    pub entry_omitted: bool,
+    /// Values needed by visible instructions or cut-edge parallel assignments
+    /// whose defining statement/parameter is outside the selection.
+    pub external_defs: Vec<ExprId>,
     pub omitted: Option<OmittedRegion<'a>>,
 }

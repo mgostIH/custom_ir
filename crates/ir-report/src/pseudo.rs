@@ -10,6 +10,8 @@ mod lower;
 mod mechanics;
 mod plan;
 mod predicate;
+mod presentation;
+mod proof;
 mod provenance;
 mod status;
 mod render;
@@ -22,7 +24,9 @@ pub use ast::{
     DecompSubject, ExprId, ExprKind, NodeId, NodeKind, OmittedRegion, ParallelBind, TransferKind, Zoom,
 };
 pub use edit::{EditError, ProofAnnotation};
-pub use lower::decompile;
+pub use presentation::{DisplayHint, Invalidation, Refresh};
+pub use proof::{BranchArm, BranchWitness, ProofStatus};
+pub use lower::{decompile, decompile_report};
 pub use plan::{ElisionReason, PlanDisposition, SummaryKind};
 pub use provenance::{NodeOrigins, ProvenanceMap};
 pub use verify::DecompVerifier;
@@ -452,7 +456,7 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
         hint: &str,
         offset: i64,
         access_bits: u16,
-        _endian: ir_core::ast::Endian,
+        endian: ir_core::ast::Endian,
     ) -> Option<FieldMatch<'_>> {
         let hint = hint.trim_end_matches('*').trim();
         let hint = hint.strip_prefix("struct ").unwrap_or(hint);
@@ -490,6 +494,11 @@ impl PresentationOverlay for ir_index::overlay::Overlay {
             && candidates[0].width_bits == access_bits
         {
             return Some(FieldMatch::Exact(candidates[0]));
+        }
+        // Fields use byte offsets, independent of byte order. For a combined
+        // view present alternatives from low to high significance in the load.
+        if endian == ir_core::ast::Endian::Big {
+            candidates.sort_by_key(|field| std::cmp::Reverse(field.offset));
         }
         Some(FieldMatch::Overlapping {
             access_offset: offset,

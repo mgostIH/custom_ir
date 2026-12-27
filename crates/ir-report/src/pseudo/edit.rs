@@ -5,10 +5,10 @@ use std::{
     fmt::{self, Write},
 };
 
-use ir_core::ast::BlockId;
+use ir_core::{ast::BlockId, provenance::Address, verified::DefSite};
 
 use super::{
-    BoundaryEdge, DecompFunc, DecompSubject, NodeId, NodeKind, OmittedRegion, ProofAuthority,
+    BoundaryEdge, DecompFunc, DecompSubject, NodeKind, OmittedRegion, ProofAuthority,
     ProofCompleteness, ProofSource, ProofValidity, Zoom,
     render::{note_text, simple_identifier},
 };
@@ -28,6 +28,12 @@ pub enum EditError {
     ProofSubjectMismatch,
     UnknownBlock(BlockId),
     EmptySelection,
+    UnknownNode,
+    InvalidExpression,
+    NotARegion,
+    NotAConditional,
+    InvalidHint,
+    InvalidWitness,
 }
 
 impl fmt::Display for EditError {
@@ -39,12 +45,24 @@ impl fmt::Display for EditError {
             }
             Self::UnknownBlock(block) => write!(f, "unknown block bb{}", block.0),
             Self::EmptySelection => f.write_str("zoom requires at least one block"),
+            Self::UnknownNode => f.write_str("unknown AST node"),
+            Self::InvalidExpression => f.write_str("expected an eligible SSA expression"),
+            Self::NotARegion => f.write_str("expected a block or loop/labels region"),
+            Self::NotAConditional => {
+                f.write_str("expected a two-arm branch, not a guard or switch")
+            }
+            Self::InvalidHint => f.write_str("expected a nonempty printable display hint"),
+            Self::InvalidWitness => {
+                f.write_str("counterexample does not replay on the selected body")
+            }
         }
     }
 }
 impl std::error::Error for EditError {}
 
 impl DecompFunc {
+    /// Rename only the display header. As for comments, editing a strict
+    /// listing explicitly leaves the byte-compatible projection (`strict()`).
     pub fn rename(&mut self, new_name: impl Into<String>) -> Result<(), EditError> {
         let new_name = new_name.into();
         if !new_name.split("::").all(simple_identifier) {
@@ -119,7 +137,14 @@ impl DecompFunc {
         }
         text.push_str("fn ");
         text.push_str(self.name());
-        text.push_str(&self.after_name);
+        if self.presentation.is_empty() {
+            text.push_str(&self.after_name);
+        } else {
+            let blocks = self.visible_blocks();
+            self.project(&blocks)
+                .write_body(&mut text)
+                .expect("String write");
+        }
         text
     }
 
@@ -137,38 +162,145 @@ impl DecompFunc {
         if last.0 as usize >= total {
             return Err(EditError::UnknownBlock(last));
         }
-        let mut blocks = Vec::with_capacity(selected.len());
-        let mut omitted = OmittedRegion {
-            blocks: total - selected.len(),
-            sites: 0,
-            boundary: Vec::new(),
-        };
-        for (index, node) in self.nodes.iter().enumerate() {
-            let NodeKind::Block { block, .. } = node.kind else {
-                continue;
-            };
-            let visible = selected.contains(&block);
-            if visible {
-                blocks.push(NodeId(index));
-            } else {
-                omitted.sites += node.children.len();
+        Ok(self.project(&selected))
+    }
+
+    /// Reverse machine lookup uses the full context and includes folded uses.
+    /// The entry address also names the entry block even when the lifter
+    /// attached no bundle to pure setup instructions.
+    pub fn zoom_at(&self, pc: Address, radius: usize) -> Result<Zoom<'_>, EditError> {
+        let mut selected: BTreeSet<_> = self
+            .provenance
+            .for_pc(pc)
+            .iter()
+            .filter_map(|&id| {
+                if let NodeKind::Block { block, .. } = self.nodes[id.0].kind {
+                    Some(block)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if pc == self.subject.entry {
+            selected.insert(BlockId(0));
+        }
+        if selected.is_empty() {
+            return Err(EditError::EmptySelection);
+        }
+        let mut wave: Vec<_> = selected.iter().copied().collect();
+        for _ in 0..radius {
+            if wave.is_empty() {
+                break;
             }
-            if omitted.blocks != 0 {
-                let term = node.children.last().expect("verified block terminator");
-                let NodeKind::Transfer { edges, .. } = &self.nodes[term.0].kind else {
-                    unreachable!()
-                };
-                for edge in edges {
-                    if visible != selected.contains(&edge.target) {
-                        omitted.boundary.push(BoundaryEdge { from: block, edge });
+            let mut next = Vec::new();
+            for block in wave {
+                let i = block.0 as usize;
+                for other in self.predecessors[i].iter().copied().chain(
+                    self.owner.function().blocks[i]
+                        .term
+                        .edges()
+                        .map(|e| e.block),
+                ) {
+                    if selected.insert(other) {
+                        next.push(other);
                     }
                 }
             }
+            wave = next;
         }
-        Ok(Zoom {
+        Ok(self.project(&selected))
+    }
+
+    pub(super) fn project(&self, selected: &BTreeSet<BlockId>) -> Zoom<'_> {
+        let mut blocks = Vec::with_capacity(selected.len());
+        let mut omitted = OmittedRegion {
+            blocks: self.blocks.len() - selected.len(),
+            sites: self.provenance.sites.len(),
+            boundary: Vec::new(),
+        };
+        let mut external = BTreeSet::new();
+        let mut require = |id: super::ExprId| {
+            if let super::ExprKind::Value { definition, .. } = self.expressions[id.0].kind {
+                let outside = match definition {
+                    DefSite::FunctionParam => !selected.contains(&BlockId(0)),
+                    DefSite::BlockParam(b) | DefSite::InstResult { block: b, .. } => {
+                        !selected.contains(&b)
+                    }
+                };
+                if outside {
+                    external.insert(id);
+                }
+            }
+        };
+        let mut inspect_edges = |from: BlockId, incoming: Option<BlockId>| {
+            let id = self.blocks[from.0 as usize];
+            let term = self.nodes[id.0].children.last().expect("verified block");
+            let NodeKind::Transfer { edges, .. } = &self.nodes[term.0].kind else {
+                unreachable!()
+            };
+            for (ordinal, edge) in edges.iter().enumerate() {
+                if incoming.map_or_else(|| !selected.contains(&edge.target), |to| edge.target == to)
+                {
+                    omitted.boundary.push(BoundaryEdge {
+                        from,
+                        ordinal,
+                        edge,
+                    });
+                }
+            }
+        };
+        for &block in selected {
+            let i = block.0 as usize;
+            let id = self.blocks[i];
+            blocks.push(id);
+            let children = &self.nodes[id.0].children;
+            omitted.sites -= children.len();
+            if omitted.blocks == 0 {
+                continue;
+            }
+            for child in children {
+                match &self.nodes[child.0].kind {
+                    NodeKind::Statement { operands, .. } => {
+                        operands.iter().copied().for_each(&mut require)
+                    }
+                    NodeKind::Transfer {
+                        operands, edges, ..
+                    } => {
+                        operands.iter().copied().for_each(&mut require);
+                        edges
+                            .iter()
+                            .flat_map(|edge| &edge.bindings)
+                            .for_each(|b| require(b.argument));
+                    }
+                    NodeKind::Function { .. }
+                    | NodeKind::Loop { .. }
+                    | NodeKind::Labels { .. }
+                    | NodeKind::Block { .. } => unreachable!("verified block"),
+                }
+            }
+            inspect_edges(block, None);
+            let mut last = None;
+            for &from in &self.predecessors[i] {
+                if last != Some(from) && !selected.contains(&from) {
+                    inspect_edges(from, Some(block));
+                }
+                last = Some(from);
+            }
+        }
+        omitted
+            .boundary
+            .sort_unstable_by_key(|e| (e.from, e.ordinal));
+        for cut in &omitted.boundary {
+            for binding in &cut.edge.bindings {
+                require(binding.argument);
+            }
+        }
+        Zoom {
             function: self,
             blocks,
+            entry_omitted: !selected.contains(&BlockId(0)),
+            external_defs: external.into_iter().collect(),
             omitted: (omitted.blocks != 0).then_some(omitted),
-        })
+        }
     }
 }

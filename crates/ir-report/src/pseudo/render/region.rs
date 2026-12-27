@@ -381,7 +381,29 @@ impl<'a> PseudoPlan<'a> {
         emitted: &mut [bool], fallthrough: &mut Option<usize>,
     ) -> bool {
         let Some(lp) = &cfg.loops[n] else { return false; };
-        let latch = lp.latch;
+        let [latch] = lp.latches.as_slice() else {
+            // No distinguished bottom test. Keep labels and explicit exits,
+            // but convert each unconditional backedge to one parallel bind
+            // followed by continue. Conditional latches retain both arms.
+            if lp.members.iter().any(|&i| emitted[i] || self.guards[i].is_some()) {
+                return false;
+            }
+            if let Some((p, edge)) = preheader { out.push(Step::Preheader(p, edge)); }
+            out.push(Step::Loop);
+            for i in std::iter::once(n).chain(lp.members.iter().copied().filter(|&i| i != n)) {
+                emitted[i] = true;
+                out.push(Step::Block(i, 3));
+                if let Term::Jump(edge) = &self.body.blocks[i].term && index(edge.block) == n {
+                    out.push(Step::Bind(edge, 4, Some(Site::Term(BlockId(i as u32)))));
+                    out.push(Step::Backedge(4));
+                } else {
+                    out.push(Step::Term(i, 4));
+                }
+            }
+            out.push(Step::Close(2));
+            return true;
+        };
+        let latch = *latch;
         if self.guards[latch].is_some() { return false; }
         let complete = |claimed: &[bool], emitted: &[bool], exit: &'a Edge| {
             let exit = index(exit.block);

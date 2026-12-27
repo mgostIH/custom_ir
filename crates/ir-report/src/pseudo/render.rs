@@ -987,6 +987,8 @@ impl<'a> PseudoPlan<'a> {
                 writeln!(out)?;
                 }
                 Step::Do => writeln!(out, "    do {{")?,
+                Step::Loop => writeln!(out, "    loop {{")?,
+                Step::Backedge(d) => { indent(out, d)?; writeln!(out, "continue;")?; }
                 Step::LoopTest(n, test, cond, inverted) => {
                     write!(out, "      loop_more_bb{n}: bv1 = ")?;
                     self.condition(out, state, test, cond, inverted)?;

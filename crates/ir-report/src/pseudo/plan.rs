@@ -106,6 +106,7 @@ pub(super) enum Step<'a> {
     Case(usize, (Option<u64>, u64), usize), Default(usize), Break(usize),
     While(usize, &'a Operand, bool), Do, DoWhile(usize, &'a Operand, bool, Option<usize>),
     LoopTest(usize, usize, &'a Operand, bool), Continue(usize),
+    Loop, Backedge(usize),
 }
 
 impl Step<'_> {
@@ -192,6 +193,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) image: &'a ReadOnlyImage<'a>,
     pub(super) body: &'a Function,
     pub(super) cfg: Cfg,
+    pub(super) regions: Option<ir_analysis::region::RegionTree>,
     pub(super) values: Values<'a>,
     pub(super) dead: Vec<Vec<bool>>,
     pub(super) folded: HashMap<ValueId, expr::Size>,
@@ -392,6 +394,7 @@ impl<'a> PseudoPlan<'a> {
             signature: Signature::default(),
             accesses: HashMap::new(),
             layout: Vec::new(),
+            regions: (!opts.strict).then(|| ir_analysis::region::RegionTree::build(body)).transpose()?,
             repeated,
             elided_flags: elided,
             dispatches: HashMap::new(),
@@ -568,7 +571,24 @@ impl<'a> PseudoPlan<'a> {
         let mut steps = Vec::with_capacity(body.blocks.len() * 2);
         let out = &mut steps;
         let mut fallthrough = None;
+        // Reserve every multi-entry SCC before trying to consume diamonds,
+        // chains or switches. External transfers must keep their actual
+        // destination labels; no entry may acquire a second copy of an effect.
+        let mut labels = vec![false; body.blocks.len()];
+        if let Some(tree) = &self.regions {
+            for scc in tree.loops.values().filter(|scc| scc.irreducible) {
+                for &block in &scc.body {
+                    let i = index(block);
+                    if !emitted[i] { labels[i] = true; emitted[i] = true; }
+                }
+            }
+        }
         for n in 0..body.blocks.len() {
+            if labels[n] {
+                out.push(Step::Block(n, 1));
+                out.push(Step::Term(n, 2));
+                continue;
+            }
             if emitted[n] {
                 continue;
             }
@@ -612,7 +632,7 @@ impl<'a> PseudoPlan<'a> {
                 let header = index(edge.block);
                 if header > n && emitted[..header].iter().all(|&done| done)
                     && let Some(lp) = &structure.loops[header]
-                    && structure.pred[header].iter().filter(|&&p| p != lp.latch).copied().eq([n])
+                    && structure.pred[header].iter().filter(|p| lp.latches.binary_search(p).is_err()).copied().eq([n])
                     && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &mut fallthrough)
                 { continue; }
             }
@@ -1989,7 +2009,7 @@ impl<'a> PseudoPlan<'a> {
                 Step::Linear { .. } | Step::Preheader(..) |
                 Step::Bind(..) | Step::Goto(..) | Step::Join(_) | Step::Switch(..) | Step::Default(_)
                 | Step::Break(_) | Step::Close(_) | Step::Else(_) | Step::ElseIf(_) | Step::Label(..)
-                | Step::Do | Step::Continue(_) => {}
+                | Step::Do | Step::Continue(_) | Step::Loop | Step::Backedge(_) => {}
             }
         }
         for (&start, &end) in &self.return_joins {

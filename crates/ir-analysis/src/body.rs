@@ -422,6 +422,8 @@ pub trait BodyTable<T> {
     fn iter(&self) -> TableIter<'_, T>;
     fn first_at_or_after(&self, address: Address) -> Option<&Address>;
     fn body_id(&self, _address: &Address) -> Option<BodyId> { None }
+    /// Retain the verified allocation behind a projection, never a reconstructed raw map.
+    fn owner(&self, _address: &Address) -> Option<&Arc<CanonicalBody>> { None }
 }
 
 pub enum TableIter<'a, T> {
@@ -459,6 +461,9 @@ macro_rules! projection {
             }
             fn body_id(&self, a: &Address) -> Option<BodyId> {
                 self.bodies.get(a).map(|body| body.id())
+            }
+            fn owner(&self, a: &Address) -> Option<&Arc<CanonicalBody>> {
+                self.bodies.get(a)
             }
         }
     };

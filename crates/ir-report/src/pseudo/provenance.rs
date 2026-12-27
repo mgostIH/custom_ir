@@ -11,7 +11,7 @@ use ir_core::{
 
 use super::{DecompNode, NodeId, NodeKind, PlanDisposition};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct NodeOrigins {
     pub sites: Vec<Site>,
     pub values: Vec<ValueId>,

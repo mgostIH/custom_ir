@@ -3820,7 +3820,8 @@ entry:
             assert_eq!(text.matches("never_attached").count(), 1);
             let params = doc["params"].as_array().unwrap();
             assert!(params.iter().any(|p| p["reg"] == "rcx" && p["alias"] == "input_word"), "{params:?}");
-            let insts = &doc["blocks"][0]["insts"];
+            let insts: Vec<_> = doc["nodes"].as_array().unwrap().iter()
+                .filter(|node| node["kind"] == "statement" && node["block"] == 0).collect();
             for (i, name) in [(4, "saved_input"), (5, "answer"), (6, "saved_input"), (7, "answer")] {
                 assert_eq!(insts[i]["access"]["local_name"], name, "{}", insts[i]);
             }

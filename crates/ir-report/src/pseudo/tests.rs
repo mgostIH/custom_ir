@@ -15,6 +15,11 @@ use ir_core::{
 use super::*;
 use crate::dossier::{Image, Supplements};
 
+mod wave2;
+thread_local! {
+    static ANALYSIS_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const ENTRY: Address = Address {
     context: ContextId(0),
     pc: 0x1000,
@@ -64,6 +69,7 @@ fn fixture_in_frame(
     discovery.insert_standalone(ENTRY, body, source)?;
     let module = PreparedModule::canonical_entry(&discovery, ENTRY)?;
     let abi = &arch_common::abi::SYSV;
+    ANALYSIS_RUNS.with(|count| count.set(count.get() + 1));
     let analysis = module.analyze(abi, 100_000, frame, &[])?;
     let input = Input {
         module: "fixture",
