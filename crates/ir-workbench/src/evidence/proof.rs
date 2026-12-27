@@ -1,0 +1,1234 @@
+//! Admission of equation DAGs, transient byte frame proofs, and explicitly conditional site bindings.
+use crate::frames::{resolve_elf_frames, resolve_pe_frames};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    path::Path,
+    sync::Arc,
+};
+
+use ir_analysis::receipt::{
+    AdditionalAxiom, Axiom, ByteFootprint, ByteSpan, ChannelId, Coupling, DispatchRestriction,
+    EntropySource, EntropyStatus, PureSymbol, SymbolId,
+};
+use ir_core::{
+    ast::{Bits, BlockId, RegId, Width},
+    provenance::Address,
+};
+#[cfg(test)]
+use ir_sat::receipt::wire;
+use ir_sat::{
+    receipt::{self, PremiseId, environment, frame::PreservationRefusal},
+    theorem::{Lemma, ProvedLemma, TheoremExpr, TheoremFailure, TheoremSubject},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+const LEMMA_FORMAT: &str = "custom-ir-proof-lemma-v1";
+const FRAME_FORMAT: &str = "custom-ir-proof-frame-v1";
+mod proposal;
+pub use proposal::{Coordinate, ProposeRequest, render_proposal, run_propose};
+
+fn parse_u64(text: &str, what: &str) -> Result<u64, String> {
+    let (radix, digits) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, hex)
+        } else {
+            (10, text)
+        };
+    u64::from_str_radix(digits, radix).map_err(|e| format!("invalid {what} {text:?}: {e}"))
+}
+
+fn parse_width(bits: u16) -> Result<Width, String> {
+    match bits {
+        1 => Ok(Width::B1),
+        8 => Ok(Width::B8),
+        16 => Ok(Width::B16),
+        32 => Ok(Width::B32),
+        64 => Ok(Width::B64),
+        other => Width::try_from(other).map_err(|_| format!("invalid bit width {other}")),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(out, "{b:02x}").expect("writing hex");
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum NumberOrHex {
+    Num(u64),
+    Text(String),
+}
+
+impl NumberOrHex {
+    fn get(&self, what: &str) -> Result<u64, String> {
+        match self {
+            Self::Num(n) => Ok(*n),
+            Self::Text(s) => parse_u64(s, what),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Typed Environmental Axioms & Universal Lemmas (`theorem::prove_lemma`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CouplingSpec {
+    Independent,
+    SharedChannel { channel: u32 },
+}
+
+impl From<CouplingSpec> for Coupling {
+    fn from(c: CouplingSpec) -> Self {
+        match c {
+            CouplingSpec::Independent => Coupling::Independent,
+            CouplingSpec::SharedChannel { channel } => Coupling::SharedChannel(ChannelId(channel)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntropyStatusSpec {
+    AlwaysValue,
+    SuccessAndValue,
+}
+
+impl From<EntropyStatusSpec> for EntropyStatus {
+    fn from(s: EntropyStatusSpec) -> Self {
+        match s {
+            EntropyStatusSpec::AlwaysValue => EntropyStatus::AlwaysValue,
+            EntropyStatusSpec::SuccessAndValue => EntropyStatus::SuccessAndValue,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AxiomSpec {
+    Pure {
+        label: String,
+        domain: u64,
+        id: u64,
+        args: Vec<u16>,
+        results: Vec<u16>,
+    },
+    Entropy {
+        label: String,
+        domain: u64,
+        id: u64,
+        width: u16,
+        coupling: CouplingSpec,
+        #[serde(default = "default_always_value")]
+        status: EntropyStatusSpec,
+    },
+    External {
+        label: String,
+        domain: u64,
+        id: u64,
+        args: Vec<u16>,
+        #[serde(default)]
+        preserved: Vec<u16>,
+        coupling: CouplingSpec,
+    },
+    /// Explicit Conditional dispatch restriction premise: restricts an open or
+    /// corroborated indirect call site to a witnessed target set. Always yields
+    /// `Conditional` trust and keeps `site` + `targets` visible in reports.
+    ConditionalDispatch {
+        label: String,
+        domain: u64,
+        id: u64,
+        site: Coordinate,
+        targets: Vec<Coordinate>,
+    },
+}
+
+fn default_always_value() -> EntropyStatusSpec {
+    EntropyStatusSpec::AlwaysValue
+}
+
+impl AxiomSpec {
+    fn label(&self) -> &str {
+        match self {
+            Self::Pure { label, .. }
+            | Self::Entropy { label, .. }
+            | Self::External { label, .. }
+            | Self::ConditionalDispatch { label, .. } => label,
+        }
+    }
+
+    fn build(&self) -> Result<(Axiom, Value), String> {
+        match self {
+            Self::Pure {
+                label,
+                domain,
+                id,
+                args,
+                results,
+            } => {
+                let args: Box<[Width]> = args
+                    .iter()
+                    .map(|&w| parse_width(w))
+                    .collect::<Result<_, _>>()?;
+                let results: Box<[Width]> = results
+                    .iter()
+                    .map(|&w| parse_width(w))
+                    .collect::<Result<_, _>>()?;
+                let ax = Axiom::Pure(PureSymbol {
+                    id: SymbolId::new(*domain, *id),
+                    arguments: args,
+                    results,
+                });
+                let desc = json!({"label": label, "kind": "pure", "domain": domain, "id": id, "args": args_json(ax_pure_args(&ax)), "results": args_json(ax_pure_results(&ax))});
+                Ok((ax, desc))
+            }
+            Self::Entropy {
+                label,
+                domain,
+                id,
+                width,
+                coupling,
+                status,
+            } => {
+                let w = parse_width(*width)?;
+                let c: Coupling = match coupling {
+                    CouplingSpec::Independent => Coupling::Independent,
+                    CouplingSpec::SharedChannel { channel } => {
+                        Coupling::SharedChannel(ChannelId(*channel))
+                    }
+                };
+                let s: EntropyStatus = match status {
+                    EntropyStatusSpec::AlwaysValue => EntropyStatus::AlwaysValue,
+                    EntropyStatusSpec::SuccessAndValue => EntropyStatus::SuccessAndValue,
+                };
+                let ax = Axiom::Entropy(EntropySource {
+                    id: SymbolId::new(*domain, *id),
+                    width: w,
+                    coupling: c,
+                    status: s,
+                });
+                let desc = json!({"label": label, "kind": "entropy", "domain": domain, "id": id, "width": width, "coupling": c, "status": s});
+                Ok((ax, desc))
+            }
+            Self::External {
+                label,
+                domain,
+                id,
+                args,
+                preserved,
+                coupling,
+            } => {
+                let c: Coupling = match coupling {
+                    CouplingSpec::Independent => Coupling::Independent,
+                    CouplingSpec::SharedChannel { channel } => {
+                        Coupling::SharedChannel(ChannelId(*channel))
+                    }
+                };
+                let ext = environment::external(
+                    SymbolId::new(*domain, *id),
+                    args.iter().copied().map(RegId),
+                    preserved.iter().copied().map(RegId),
+                    c,
+                );
+                let ax = Axiom::External(ext);
+                let desc = json!({"label": label, "kind": "external", "domain": domain, "id": id, "args": args, "preserved": preserved, "coupling": c});
+                Ok((ax, desc))
+            }
+            Self::ConditionalDispatch {
+                label,
+                domain,
+                id,
+                site,
+                targets,
+            } => {
+                if targets.is_empty() {
+                    return Err(format!(
+                        "conditional_dispatch {label:?} must declare at least one witnessed target"
+                    ));
+                }
+                let targets: BTreeSet<Address> = targets.iter().copied().map(Into::into).collect();
+                let desc = json!({
+                    "label": label,
+                    "kind": "conditional_dispatch",
+                    "domain": domain,
+                    "id": id,
+                    "site": site,
+                    "targets": targets.iter().copied().map(Coordinate::from).collect::<Vec<_>>(),
+                    "epistemic_note": "Restricts indirect dispatch to the listed declared targets; proof is strictly Conditional."
+                });
+                let ax = Axiom::ConditionalDispatch(DispatchRestriction {
+                    id: SymbolId::new(*domain, *id),
+                    site: (*site).into(),
+                    targets: targets.into_iter().collect(),
+                });
+                Ok((ax, desc))
+            }
+        }
+    }
+}
+
+fn ax_pure_args(ax: &Axiom) -> &[Width] {
+    match ax {
+        Axiom::Pure(p) => &p.arguments,
+        Axiom::Entropy(_) | Axiom::External(_) | Axiom::ConditionalDispatch(_) => &[],
+    }
+}
+fn ax_pure_results(ax: &Axiom) -> &[Width] {
+    match ax {
+        Axiom::Pure(p) => &p.results,
+        Axiom::Entropy(_) | Axiom::External(_) | Axiom::ConditionalDispatch(_) => &[],
+    }
+}
+fn args_json(widths: &[Width]) -> Vec<u16> {
+    widths.iter().map(|w| w.bits()).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdditionalSpec {
+    Injective { domain: u64, id: u64 },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExprSpec {
+    Var {
+        name: String,
+        width: u16,
+    },
+    Const {
+        value: NumberOrHex,
+        width: u16,
+    },
+    ApplyPure {
+        domain: u64,
+        id: u64,
+        args: Vec<ExprSpec>,
+    },
+    SampleEntropy {
+        domain: u64,
+        id: u64,
+    },
+    Then {
+        first: Box<ExprSpec>,
+        second: Box<ExprSpec>,
+    },
+    Eq {
+        left: Box<ExprSpec>,
+        right: Box<ExprSpec>,
+    },
+}
+
+impl ExprSpec {
+    fn build(&self) -> Result<TheoremExpr, String> {
+        Ok(match self {
+            Self::Var { name, width } => TheoremExpr::Var(name.clone(), parse_width(*width)?),
+            Self::Const { value, width } => {
+                let w = parse_width(*width)?;
+                let v = value.get("const.value")?;
+                TheoremExpr::Const(Bits::from_u64(w, v))
+            }
+            Self::ApplyPure { domain, id, args } => TheoremExpr::ApplyPure {
+                function: SymbolId::new(*domain, *id),
+                args: args.iter().map(Self::build).collect::<Result<_, _>>()?,
+            },
+            Self::SampleEntropy { domain, id } => {
+                TheoremExpr::SampleEntropy(SymbolId::new(*domain, *id))
+            }
+            Self::Then { first, second } => {
+                TheoremExpr::Then(Box::new(first.build()?), Box::new(second.build()?))
+            }
+            Self::Eq { left, right } => {
+                TheoremExpr::Eq(Box::new(left.build()?), Box::new(right.build()?))
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LemmaSpec {
+    pub name: String,
+    pub lhs: ExprSpec,
+    pub rhs: ExprSpec,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub additional: Vec<AdditionalSpec>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LemmaRequest {
+    #[serde(default)]
+    pub axioms: Vec<AxiomSpec>,
+    pub lemmas: Vec<LemmaSpec>,
+}
+
+/// Only successfully discharged equations appear here. Failed nodes cannot become dependencies.
+pub struct LemmaReport {
+    proved: BTreeMap<String, ProvedLemma>,
+    record: Value,
+}
+impl LemmaReport {
+    pub fn proved(&self) -> &BTreeMap<String, ProvedLemma> {
+        &self.proved
+    }
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
+}
+pub fn run_lemma(request: LemmaRequest) -> Result<LemmaReport, String> {
+    if request.lemmas.is_empty() {
+        return Err(
+            "proof lemma: `lemmas` must contain at least one equation with name, lhs and rhs"
+                .into(),
+        );
+    }
+    let mut axioms = BTreeMap::<String, (Axiom, receipt::PremiseId, Value)>::new();
+    for spec in &request.axioms {
+        if matches!(spec, AxiomSpec::ConditionalDispatch { .. }) {
+            return Err(
+                "conditional dispatch requires binary site binding, not an equation lemma".into(),
+            );
+        }
+        let (ax, desc) = spec.build()?;
+        let pid = receipt::PremiseId::declaration(&ax);
+        if axioms
+            .insert(spec.label().to_owned(), (ax, pid, desc))
+            .is_some()
+        {
+            return Err(format!("duplicate axiom label {:?}", spec.label()));
+        }
+    }
+    let mut by_id = BTreeMap::<String, Value>::new();
+    for (_, pid, desc) in axioms.values() {
+        by_id.insert(hex(pid.key().bytes()), desc.clone());
+    }
+    let mut proved = BTreeMap::<String, ProvedLemma>::new();
+    let mut reports = Vec::new();
+    let mut any_failure = false;
+    let mut overall_conditional = false;
+    let mut names = BTreeSet::new();
+    for spec in &request.lemmas {
+        if !names.insert(&spec.name) {
+            return Err(format!("duplicate lemma name {:?}", spec.name));
+        }
+        let mut assumptions = Vec::new();
+        for label in &spec.assumptions {
+            let (ax, _, _) = axioms.get(label).ok_or_else(|| {
+                format!("lemma {:?} references unknown axiom {label:?}", spec.name)
+            })?;
+            assumptions.push(ax.clone());
+        }
+        let mut additional = BTreeSet::new();
+        for add in &spec.additional {
+            match add {
+                AdditionalSpec::Injective { domain, id } => {
+                    let sym = SymbolId::new(*domain, *id);
+                    let extra = AdditionalAxiom::Injective(sym);
+                    by_id.entry(hex(extra.key().bytes())).or_insert_with(
+                        || json!({"kind": "injective", "domain": domain, "id": id}),
+                    );
+                    additional.insert(extra);
+                }
+            }
+        }
+        let mut deps = Vec::new();
+        for dep in &spec.dependencies {
+            let child = proved.get(dep).ok_or_else(|| {
+                format!(
+                    "lemma {:?} references unproved or later dependency {dep:?}",
+                    spec.name
+                )
+            })?;
+            deps.push(child.clone());
+        }
+        let lemma = Lemma {
+            name: spec.name.clone(),
+            statement: TheoremSubject {
+                name: spec.name.clone(),
+                lhs: spec.lhs.build()?,
+                rhs: spec.rhs.build()?,
+                assumptions,
+                additional,
+            },
+            dependencies: deps,
+        };
+        match ir_sat::theorem::prove_lemma(&lemma) {
+            Ok(done) => {
+                let premise_ids: Vec<String> = done
+                    .assumptions()
+                    .iter()
+                    .map(|p| hex(p.key().bytes()))
+                    .collect();
+                let premises: Vec<Value> = premise_ids
+                    .iter()
+                    .map(|k| {
+                        by_id
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| json!({"premise_id": k}))
+                    })
+                    .collect();
+                let trust = if premise_ids.is_empty() {
+                    "Closed"
+                } else {
+                    "Conditional"
+                };
+                if !premise_ids.is_empty() {
+                    overall_conditional = true;
+                }
+                let cert = match done.certificate() {
+                    ir_sat::Certificate::SmtUnsat => json!({"kind": "ExactSmtUnsat"}),
+                    ir_sat::Certificate::Exhaustive { cases } => {
+                        json!({"kind": "ExactExhaustive", "cases": cases})
+                    }
+                    other @ (ir_sat::Certificate::Drat(_) | ir_sat::Certificate::Inductive) => {
+                        json!({"kind": format!("{other:?}")})
+                    }
+                };
+                reports.push(json!({
+                    "name": spec.name,
+                    "verdict": "proved",
+                    "trust": trust,
+                    "certificate": cert,
+                    "premise_ids": premise_ids,
+                    "premises": premises,
+                    "dependencies": spec.dependencies,
+                }));
+                proved.insert(spec.name.clone(), done);
+            }
+            Err(TheoremFailure::Abstract(model)) => {
+                any_failure = true;
+                let reasons: Vec<String> = model.reasons.iter().map(|r| format!("{r:?}")).collect();
+                let assignments: BTreeMap<String, String> = model
+                    .assignments
+                    .iter()
+                    .map(|(k, v)| (format!("v{k}"), v.to_string()))
+                    .collect();
+                reports.push(json!({
+                    "name": spec.name,
+                    "verdict": "countermodel",
+                    "failure_kind": "AbstractCountermodel",
+                    "witness_provenance": "Abstract",
+                    "claim": hex(model.claim.bytes()),
+                    "reasons": reasons,
+                    "assignments": assignments,
+                    "dependencies": spec.dependencies,
+                }));
+            }
+            Err(TheoremFailure::Inconclusive(reason)) => {
+                any_failure = true;
+                reports.push(json!({
+                    "name": spec.name,
+                    "verdict": "inconclusive",
+                    "failure_kind": "Inconclusive",
+                    "witness_provenance": "Abstract",
+                    "reason": format!("{reason:?}"),
+                    "dependencies": spec.dependencies,
+                }));
+            }
+        }
+    }
+    let verdict = if any_failure { "not_proved" } else { "proved" };
+    let trust = if any_failure {
+        "Unproved"
+    } else if overall_conditional {
+        "Conditional"
+    } else {
+        "Closed"
+    };
+    Ok(LemmaReport {
+        proved,
+        record: json!({
+            "format": LEMMA_FORMAT,
+            "verdict": verdict,
+            "trust": trust,
+            "lemmas": reports,
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Transient ByteFrame Crossing (`resolve_frames`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameBoundSpec {
+    pub entry: NumberOrHex,
+    pub base_reg: u16,
+    #[serde(default)]
+    pub displacement: i64,
+    pub len: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameRequest {
+    /// Win64 PE32+ image path (mutually exclusive with `elf`).
+    #[serde(default)]
+    pub pe: Option<String>,
+    /// x86-64 SysV ELF64 image path (mutually exclusive with `pe`).
+    #[serde(default)]
+    pub elf: Option<String>,
+    /// Optional load bias for PIE ELF64 images.
+    #[serde(default)]
+    pub base: Option<NumberOrHex>,
+    /// Directory containing an admitted v5 receipt package.
+    pub receipts_dir: String,
+    /// Executable entry PCs to relift from the immutable image.
+    pub entries: Vec<NumberOrHex>,
+    /// Bounded-writer `ByteFrame` claims to verify against the admitted receipts.
+    pub bounds: Vec<FrameBoundSpec>,
+}
+pub struct FrameReport {
+    sites: Vec<crate::frames::FrameResolution>,
+    record: Value,
+}
+impl FrameReport {
+    pub fn sites(&self) -> &[crate::frames::FrameResolution] {
+        &self.sites
+    }
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
+}
+pub fn run_frame(request: FrameRequest) -> Result<FrameReport, String> {
+    if request.entries.is_empty() {
+        return Err("proof frame: list at least one executable PC in `entries`".into());
+    }
+    if request.bounds.is_empty() {
+        return Err(
+            "proof frame: add at least one write bound with entry, base_reg and len to `bounds`"
+                .into(),
+        );
+    }
+    let (is_elf, image_path) = match (&request.pe, &request.elf) {
+        (Some(pe), None) => {
+            if request.base.is_some() {
+                return Err("proof frame `base` applies only to ELF64 images".into());
+            }
+            (false, pe.as_str())
+        }
+        (None, Some(elf)) => (true, elf.as_str()),
+        (Some(_), Some(_)) => {
+            return Err("proof frame accepts either `pe` or `elf`, not both".into());
+        }
+        (None, None) => return Err("proof frame requires either `pe` or `elf`".into()),
+    };
+    let elf_base = request
+        .base
+        .as_ref()
+        .map(|b| b.get("frame.base"))
+        .transpose()?;
+    let raw = ir_core::io::read_file(Path::new(image_path), 64 * 1024 * 1024)
+        .map_err(|e| format!("{image_path}: {e}"))?;
+    let mut programs = BTreeMap::<Address, receipt::Program>::new();
+    let mut bounds = Vec::with_capacity(request.bounds.len());
+    for spec in &request.bounds {
+        let pc = spec.entry.get("frame.bound.entry")?;
+        let at = Address {
+            context: arch_common::registers::x86::LONG,
+            pc,
+        };
+        let len = NonZeroU64::new(spec.len)
+            .ok_or_else(|| format!("ByteFrame bound len for {pc:#x} must be non-zero"))?;
+        let span = ByteSpan {
+            base: ir_analysis::receipt::Base::EntryReg(RegId(spec.base_reg)),
+            displacement: spec.displacement,
+            len,
+        };
+        bounds.push((at, ByteFootprint::Bounded(Box::new([span]))));
+    }
+    let rows = if is_elf {
+        let image = ir_image::elf::Executable::load(&raw, elf_base)?;
+        let lift_elf = |at: Address| {
+            crate::claim::receipts::x86_program(
+                &image,
+                &raw,
+                at,
+                false,
+                crate::claim::receipts::DEFAULT_LIFT_BUDGET,
+            )
+        };
+        for entry_spec in &request.entries {
+            let pc = entry_spec.get("frame.entry")?;
+            let at = Address {
+                context: arch_common::registers::x86::LONG,
+                pc,
+            };
+            programs.insert(at, lift_elf(at).map_err(|e| e.to_string())?);
+        }
+        let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
+            if let Some(p) = programs.get(&entry) {
+                return Ok(p.clone());
+            }
+            lift_elf(entry)
+        })
+        .map_err(|e| e.to_string())?;
+        let frames = plan
+            .checked_frames(programs.values().cloned(), bounds)
+            .map_err(|e| e.to_string())?;
+        resolve_elf_frames(&raw, elf_base, &frames)?
+    } else {
+        let image = ir_image::pe::Executable::load(&raw, None)?;
+        let lift_pe = |at: Address| {
+            crate::claim::receipts::pe_program(
+                &image,
+                &raw,
+                at,
+                false,
+                crate::claim::receipts::DEFAULT_LIFT_BUDGET,
+            )
+        };
+        for entry_spec in &request.entries {
+            let pc = entry_spec.get("frame.entry")?;
+            let at = Address {
+                context: arch_common::registers::x86::LONG,
+                pc,
+            };
+            programs.insert(at, lift_pe(at).map_err(|e| e.to_string())?);
+        }
+        // Relift any valid package node independently of the caller's transient catalog.
+        let plan = receipt::session(Path::new(&request.receipts_dir), |entry| {
+            if let Some(p) = programs.get(&entry) {
+                return Ok(p.clone());
+            }
+            lift_pe(entry)
+        })
+        .map_err(|e| e.to_string())?;
+        let frames = plan
+            .checked_frames(programs.values().cloned(), bounds)
+            .map_err(|e| e.to_string())?;
+        resolve_pe_frames(&raw, &frames)?
+    };
+    let sites: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let rejected: BTreeMap<String, usize> = r
+                .metrics
+                .rejected
+                .iter()
+                .map(|(k, &v)| (rejection_name(*k).to_owned(), v))
+                .collect();
+            let proofs: Vec<Value> = r
+                .proofs
+                .iter()
+                .map(|p| {
+                    let protected: Vec<Value> = p
+                        .protected()
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "base": format!("{:?}", s.base),
+                                "displacement": s.displacement,
+                                "len": s.len.get(),
+                            })
+                        })
+                        .collect();
+                    let crossing = p.crossing().map(|c| {
+                        json!({
+                            "source": format!("{:#x}", c.source.pc),
+                            "entry": format!("{:#x}", c.key.entry.pc),
+                            "resume": format!("{:#x}", c.resume.pc),
+                            "writes": c.writes.iter().map(|w| json!([format!("{:#x}", w.start), format!("{:#x}", w.end)])).collect::<Vec<_>>(),
+                            "proof": hex(c.proof.bytes()),
+                            "dependencies": c.dependencies.len(),
+                        })
+                    });
+                    json!({"protected": protected, "crossing": crossing})
+                })
+                .collect();
+            json!({
+                "site": r.site.map(|s| format!("{s}")),
+                "initial_blocker": format!("{:?}", r.initial.blocker),
+                "remaining_blocker": r.remaining.as_ref().map(|b| format!("{:?}", b.blocker)),
+                "completeness": format!("{:?}", r.completeness),
+                "examined": r.metrics.examined,
+                "discharged": r.metrics.discharged,
+                "unlocked": r.metrics.unlocked,
+                "rejected": rejected,
+                "targets": r.targets.iter().map(|t| format!("{t}")).collect::<Vec<_>>(),
+                "observed_vptr_stability": r.provider.as_ref().map(|p| p.conditions.observed_vptr_stability),
+                "proofs": proofs,
+            })
+        })
+        .collect();
+    Ok(FrameReport {
+        sites: rows,
+        record: json!({
+            "format": FRAME_FORMAT,
+            "verdict": "checked",
+            "destination": "Transient",
+            "index_mutated": false,
+            "sites": sites,
+        }),
+    })
+}
+
+fn rejection_name(r: PreservationRefusal) -> &'static str {
+    match r {
+        PreservationRefusal::UnavailableProof => "UnavailableProof",
+        PreservationRefusal::Subject => "Subject",
+        PreservationRefusal::Control => "Control",
+        PreservationRefusal::Guard => "Guard",
+        PreservationRefusal::UnknownGeneration => "UnknownGeneration",
+        PreservationRefusal::UnknownActual => "UnknownActual",
+        PreservationRefusal::Extent => "Extent",
+        PreservationRefusal::Arithmetic => "Arithmetic",
+        PreservationRefusal::Overlap => "Overlap",
+        PreservationRefusal::Stack => "Stack",
+        PreservationRefusal::Retirement => "Retirement",
+        PreservationRefusal::Capture => "Capture",
+        PreservationRefusal::Register => "Register",
+        PreservationRefusal::Observation => "Observation",
+        PreservationRefusal::Budget => "Budget",
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteBindingSpec {
+    /// Exact call instruction or unique direct callee, never an inferred context.
+    pub call: Option<Coordinate>,
+    pub target: Option<Coordinate>,
+    /// Label of an entry declared in `axioms`.
+    pub axiom: String,
+    /// Optional explicit argument register IDs (defaults to ABI args).
+    #[serde(default)]
+    pub arg_regs: Vec<u16>,
+    /// Optional explicit result register IDs (defaults to ABI results).
+    #[serde(default)]
+    pub result_regs: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxiomFile {
+    #[serde(default)]
+    pub axioms: Vec<AxiomSpec>,
+    #[serde(default)]
+    pub sites: Vec<SiteBindingSpec>,
+}
+
+fn call_source(
+    provenance: &ir_core::provenance::Provenance,
+    id: BlockId,
+) -> Result<Address, String> {
+    let source = provenance
+        .get(&ir_core::provenance::Site::Term(id))
+        .ok_or_else(|| format!("missing call source for {id:?}"))?;
+    if source.len() != 1 {
+        return Err(format!("missing or ambiguous call source for {id:?}"));
+    }
+    Ok(source[0].address)
+}
+
+fn unique_site<T>(matches: impl Iterator<Item = T>, label: &str) -> Result<T, String> {
+    let mut matches = matches;
+    let found = matches.next().ok_or_else(|| format!("axiom binding {label:?} matched no call site; check the selected function, address and context"))?;
+    if matches.next().is_some() {
+        return Err(format!(
+            "ambiguous call site for {label:?}; specify the exact call instruction in `call` instead of `target`"
+        ));
+    }
+    Ok(found)
+}
+
+/// Parse an `AxiomFile` (reusing `AxiomSpec`) and bind its declarations to the
+/// call sites of `program`. Returns `(plan, descriptors)`.
+pub fn load_site_axioms(
+    path: &Path,
+    program: &receipt::Program,
+    image: &ir_image::elf::Executable,
+    lift_target: impl Fn(Address) -> Result<receipt::Program, receipt::Refusal>,
+) -> Result<(Arc<ir_sat::spec::SiteAxiomPlan>, Vec<Value>), String> {
+    use ir_sat::spec::{SiteAxiom, SiteAxiomPlan};
+    let raw_text = ir_core::io::read_file(path, 4 * 1024 * 1024)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Proposal(Box<ProposeRequest>),
+        Explicit(AxiomFile),
+    }
+    let file = match serde_json::from_slice(&raw_text)
+        .map_err(|e| format!("{}: invalid axiom binding file: {e}", path.display()))?
+    {
+        Input::Proposal(p) => p.bindings(program, image)?,
+        Input::Explicit(file) => file,
+    };
+    if file.sites.is_empty() {
+        return Err(format!(
+            "{}: axiom binding file must declare at least one site binding",
+            path.display()
+        ));
+    }
+    let machine = program
+        .machine_body()
+        .ok_or("binary call-site axiom binding requires machine provenance")?;
+    let abi = program
+        .stack_abi()
+        .ok_or("binary call-site axiom binding requires a known ABI")?;
+    let (sp, adjust) = (Some(machine.sp), i64::from(abi.call_return_stack_adjust));
+    let mut by_label = BTreeMap::<String, (Axiom, Value)>::new();
+    for spec in &file.axioms {
+        let label = spec.label().to_owned();
+        let (ax, desc) = spec.build()?;
+        if let Axiom::Entropy(e) = &ax
+            && e.status != EntropyStatus::AlwaysValue
+        {
+            return Err(format!(
+                "entropy axiom {label:?}: status-bearing entropy is not supported on binary call sites"
+            ));
+        }
+        if by_label.insert(label.clone(), (ax, desc)).is_some() {
+            return Err(format!("duplicate axiom label {label:?}"));
+        }
+    }
+    let mut call_blocks = Vec::new();
+    for (n, block) in program.original().function().blocks.iter().enumerate() {
+        use ir_core::ast::{Operand, Term};
+        let Term::Call {
+            context, target, ..
+        } = &block.term
+        else {
+            continue;
+        };
+        let id = BlockId(n as u32);
+        let source = call_source(&machine.provenance, id)?;
+        if machine
+            .calls
+            .get(&id)
+            .is_none_or(|meta| meta.source() != source)
+        {
+            return Err(format!("unauthenticated call source at {source:?}"));
+        }
+        let direct = match (context, target) {
+            (Operand::Imm(c), Operand::Imm(pc)) => Some(Address {
+                context: ir_core::ast::ContextId(
+                    u32::try_from(c.low_u64()).map_err(|_| "invalid direct call context")?,
+                ),
+                pc: pc.low_u64(),
+            }),
+            (_, Operand::Value(_)) => None,
+            (Operand::Value(_), Operand::Imm(_)) => {
+                return Err("ambiguous direct call context".into());
+            }
+        };
+        call_blocks.push((id, source, direct));
+    }
+    let mut plan = SiteAxiomPlan::default();
+    let mut descriptors = Vec::new();
+    for binding in &file.sites {
+        let (ax, desc) = by_label
+            .get(&binding.axiom)
+            .ok_or_else(|| format!("site binding references unknown axiom {:?}", binding.axiom))?;
+        let premise = PremiseId::declaration(ax);
+        let (block_id, site_addr, direct) = match (binding.call, binding.target) {
+            (Some(call), None) => unique_site(
+                call_blocks
+                    .iter()
+                    .copied()
+                    .filter(|(_, at, _)| *at == call.into()),
+                &binding.axiom,
+            )?,
+            (None, Some(target)) => unique_site(
+                call_blocks
+                    .iter()
+                    .copied()
+                    .filter(|(_, _, at)| *at == Some(target.into())),
+                &binding.axiom,
+            )?,
+            _ => return Err("site binding requires exactly one of `call` or `target`".into()),
+        };
+        if plan.sites.contains_key(&(None, block_id)) {
+            return Err(format!("ambiguous binding at {site_addr:?}"));
+        }
+        plan.premises.entry(premise).or_insert_with(|| ax.clone());
+        let mut enriched = desc.clone();
+        enriched["premise_id"] = json!(hex(premise.key().bytes()));
+        descriptors.push(enriched);
+        let resume = machine.calls[&block_id].resume();
+        plan.call_resumes.insert(
+            (None, block_id),
+            (resume, program.boundary().ok_or("missing return boundary")?),
+        );
+        let site_axiom = match ax {
+            Axiom::Pure(symbol) => {
+                if let Some(addr) = direct
+                    && let std::collections::btree_map::Entry::Vacant(slot) =
+                        plan.callee_bodies.entry(addr)
+                    && let Ok(lifted) = lift_target(addr)
+                {
+                    if lifted.entry() != addr {
+                        return Err("lifted callee address mismatch".into());
+                    }
+                    slot.insert(Arc::new(lifted.original().function().clone()));
+                }
+                let arg_regs: Box<[RegId]> = if binding.arg_regs.is_empty() {
+                    abi.args
+                        .iter()
+                        .copied()
+                        .take(symbol.arguments.len())
+                        .collect()
+                } else {
+                    binding.arg_regs.iter().copied().map(RegId).collect()
+                };
+                if arg_regs.len() != symbol.arguments.len() {
+                    return Err(format!(
+                        "pure axiom {:?} expects {} argument register(s), got {}",
+                        binding.axiom,
+                        symbol.arguments.len(),
+                        arg_regs.len()
+                    ));
+                }
+                let result_regs: Box<[RegId]> = if binding.result_regs.is_empty() {
+                    abi.results
+                        .iter()
+                        .copied()
+                        .take(symbol.results.len())
+                        .collect()
+                } else {
+                    binding.result_regs.iter().copied().map(RegId).collect()
+                };
+                if result_regs.len() != symbol.results.len() {
+                    return Err(format!(
+                        "pure axiom {:?} expects {} result register(s), got {}",
+                        binding.axiom,
+                        symbol.results.len(),
+                        result_regs.len()
+                    ));
+                }
+                let preserved: Box<[RegId]> = abi.callee_saved.iter().copied().collect();
+                SiteAxiom::Pure {
+                    premise,
+                    site: site_addr,
+                    arg_regs,
+                    result_regs,
+                    preserved,
+                    stack_pointer: sp,
+                    stack_adjust: adjust,
+                }
+            }
+            Axiom::ConditionalDispatch(decl) => {
+                if direct.is_some() || site_addr != decl.site {
+                    return Err(format!(
+                        "conditional_dispatch {:?} requires the exact indirect call at {:?}",
+                        binding.axiom, decl.site
+                    ));
+                }
+                let mut targets = Vec::with_capacity(decl.targets.len());
+                for &addr in &decl.targets {
+                    use std::collections::btree_map::Entry;
+                    let body = match plan.callee_bodies.entry(addr) {
+                        Entry::Occupied(slot) => slot.into_mut(),
+                        Entry::Vacant(slot) => {
+                            let lifted = lift_target(addr).map_err(|e| e.to_string())?;
+                            if lifted.entry() != addr {
+                                return Err("lifted dispatch target address mismatch".into());
+                            }
+                            slot.insert(Arc::new(lifted.original().function().clone()))
+                        }
+                    };
+                    targets.push((addr, Arc::clone(body)));
+                }
+                SiteAxiom::ConditionalDispatch {
+                    premise,
+                    site: site_addr,
+                    resume,
+                    targets: targets.into_boxed_slice(),
+                    stack_pointer: sp,
+                    stack_adjust: adjust,
+                }
+            }
+            Axiom::Entropy(_) => {
+                if !binding.arg_regs.is_empty() || binding.result_regs.len() > 1 {
+                    return Err("entropy binding takes no arguments and one result".into());
+                }
+                let result_reg = binding
+                    .result_regs
+                    .first()
+                    .copied()
+                    .map(RegId)
+                    .or_else(|| abi.results.first().copied())
+                    .ok_or("entropy axiom requires a result register")?;
+                SiteAxiom::Entropy {
+                    premise,
+                    site: site_addr,
+                    result_reg,
+                    preserved: abi.callee_saved.iter().copied().collect(),
+                    stack_pointer: sp,
+                    stack_adjust: adjust,
+                }
+            }
+            Axiom::External(_) => {
+                return Err(
+                    "ExternalTransition site binding is not yet supported on binary call sites"
+                        .into(),
+                );
+            }
+        };
+        plan.sites.insert((None, block_id), site_axiom);
+        plan.check_machine_site(program, None, block_id)?;
+    }
+    Ok((Arc::new(plan), descriptors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lemma_closed_conditional_and_abstract_countermodel() -> Result<(), String> {
+        // Pure congruence with an opaque hash axiom => Conditional trust with premise_id.
+        let req: LemmaRequest = serde_json::from_value(json!({
+            "axioms": [{"kind": "pure", "label": "hash64", "domain": 7, "id": 1, "args": [64], "results": [64]}],
+            "lemmas": [{
+                "name": "congruence",
+                "lhs": {"apply_pure": {"domain": 7, "id": 1, "args": [{"var": {"name": "x", "width": 64}}]}},
+                "rhs": {"apply_pure": {"domain": 7, "id": 1, "args": [{"var": {"name": "x", "width": 64}}]}},
+                "assumptions": ["hash64"]
+            }]
+        }))
+        .map_err(|e| e.to_string())?;
+        let out = run_lemma(req)?.record;
+        assert_eq!(out["verdict"], "proved");
+        assert_eq!(out["trust"], "Conditional");
+        assert_eq!(
+            out["lemmas"][0]["premise_ids"]
+                .as_array()
+                .expect("premise_ids array")
+                .len(),
+            1
+        );
+
+        // Two independent draws of entropy are NOT equal => AbstractCountermodel.
+        let bad: LemmaRequest = serde_json::from_value(json!({
+            "axioms": [{"kind": "entropy", "label": "rng", "domain": 9, "id": 2, "width": 32, "coupling": {"kind": "independent"}}],
+            "lemmas": [{
+                "name": "same_draw",
+                "lhs": {"sample_entropy": {"domain": 9, "id": 2}},
+                "rhs": {"sample_entropy": {"domain": 9, "id": 2}},
+                "assumptions": ["rng"]
+            }]
+        }))
+        .map_err(|e| e.to_string())?;
+        let out = run_lemma(bad)?.record;
+        assert_eq!(out["verdict"], "not_proved");
+        assert_eq!(out["lemmas"][0]["failure_kind"], "AbstractCountermodel");
+        assert_eq!(out["lemmas"][0]["witness_provenance"], "Abstract");
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_rejects_all_authority_keys_and_missing_or_ambiguous_sources() -> Result<(), String>
+    {
+        let valid = json!({"format": "custom-ir-proof-propose-v2", "candidate_spec_ir": "fn @id(%x: bv32) -> bv32 { entry:\n ret %x }"});
+        let out = run_propose(serde_json::from_value(valid.clone()).map_err(|e| e.to_string())?)?;
+        assert_eq!(out["epistemic_status"], "untrusted_proposal");
+        for (k, v) in [
+            ("trust", json!("Conditional")),
+            ("trust", Value::Null),
+            ("claim_closed", json!(false)),
+            ("claim_closed", json!(true)),
+        ] {
+            let mut input = valid.clone();
+            input[k] = v;
+            assert!(serde_json::from_value::<ProposeRequest>(input).is_err());
+        }
+        assert!(call_source(&Default::default(), BlockId(0)).is_err());
+        assert!(unique_site([BlockId(0), BlockId(1)].into_iter(), "ambiguous").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_dispatch_has_distinct_premise_ids_and_is_rejected_by_lemma() -> Result<(), String>
+    {
+        let req: LemmaRequest = serde_json::from_value(json!({
+            "axioms": [{"kind": "conditional_dispatch", "label": "disp", "domain": 42, "id": 1,
+                "site": {"context":0,"addr":"0x401020"}, "targets": [{"context":0,"addr":"0x401100"},{"context":1,"addr":"0x401100"}]}],
+            "lemmas": [{
+                "name": "refl",
+                "lhs": {"var": {"name": "x", "width": 32}},
+                "rhs": {"var": {"name": "x", "width": 32}},
+                "assumptions": ["disp"]
+            }]
+        }))
+        .map_err(|e| e.to_string())?;
+        let (Axiom::ConditionalDispatch(decl), _) = req.axioms[0].build()? else {
+            panic!("dispatch premise")
+        };
+        assert_eq!(decl.targets.len(), 2);
+        assert_ne!(decl.targets[0].context, decl.targets[1].context);
+        assert!(
+            run_lemma(req)
+                .err()
+                .expect("not an equation")
+                .contains("binary site binding")
+        );
+        // Two conditional_dispatch declarations sharing (domain, id) with different
+        // sites or targets MUST get distinct PremiseIds and serialize canonically.
+        let ctx = ir_core::ast::ContextId(0);
+        let d1 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address {
+                context: ctx,
+                pc: 0x401020,
+            },
+            targets: Box::new([Address {
+                context: ctx,
+                pc: 0x401100,
+            }]),
+        });
+        let d2 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address {
+                context: ctx,
+                pc: 0x401020,
+            },
+            targets: Box::new([Address {
+                context: ctx,
+                pc: 0x401200,
+            }]),
+        });
+        let d3 = Axiom::ConditionalDispatch(DispatchRestriction {
+            id: SymbolId::new(42, 1),
+            site: Address {
+                context: ctx,
+                pc: 0x401024,
+            },
+            targets: Box::new([Address {
+                context: ctx,
+                pc: 0x401100,
+            }]),
+        });
+        let p1 = PremiseId::declaration(&d1);
+        let p2 = PremiseId::declaration(&d2);
+        let p3 = PremiseId::declaration(&d3);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p2, p3);
+        let rec = wire::Declaration::from(&d1);
+        assert!(Axiom::try_from(&rec).is_ok());
+        let mut bad_rec = rec.clone();
+        if let wire::Signature::ConditionalDispatch {
+            ref mut targets, ..
+        } = bad_rec.signature
+        {
+            targets.push(targets[0]);
+        }
+        assert!(Axiom::try_from(&bad_rec).is_err());
+        Ok(())
+    }
+}

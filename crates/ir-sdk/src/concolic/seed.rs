@@ -126,6 +126,32 @@ pub struct VerifiedSeed {
 }
 
 impl VerifiedSeed {
+    /// Strictly decode a schema v1 artifact and replay it before returning.
+    /// V1 does not encode patch ancestry; only the typed seed carries that binding.
+    pub fn replay_json<T:Target>(code:&Code<T,crate::program::Base>, data:&[u8], max_steps:usize) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            seed_version:u32,provenance:String,replayed:bool,entry:String,image_sha1:String,
+            image_base:String,isa:String,abi:String,target:String,registers:BTreeMap<String,String>,
+            memory:BTreeMap<u64,u8>,inputs:Vec<SeedInputEntry>,private_stack:bool,ram:bool,
+            aligned:bool,mxcsr:bool,inline_depth:usize,
+        }
+        if data.len()>MAX_SEED_JSON_BYTES {
+            return Err(SdkError::invalid_argument("oversized reach seed; exceeds 16 MiB limit"));
+        }
+        let w:Wire=serde_json::from_slice(data).map_err(|e|SdkError::invalid_argument(format!("invalid reach seed: {e}")))?;
+        let image_base=crate::inspect::parse_address(&w.image_base).ok_or_else(||SdkError::invalid_argument("invalid seed load base"))?;
+        let seed=Self{
+            binding:SeedBinding{kind:SeedBindingKind::Base,active_digest:w.image_sha1.clone(),base_digest:None,image_base},
+            seed_version:w.seed_version,provenance:w.provenance,replayed:w.replayed,entry:w.entry,image_sha1:w.image_sha1,
+            image_base:w.image_base,isa:w.isa,abi:w.abi,target:w.target,registers:w.registers,memory:w.memory,inputs:w.inputs,
+            private_stack:w.private_stack,ram:w.ram,aligned:w.aligned,mxcsr:w.mxcsr,inline_depth:w.inline_depth,
+        };
+        seed.verify_on(code,max_steps)?;
+        Ok(seed)
+    }
+
     /// Serialize strictly into the `eval --seed` schema v1 JSON object.
     ///
     /// Keeps exact schema v1 field names so `#[serde(deny_unknown_fields)]`
@@ -428,6 +454,9 @@ pub fn replay_seed_on_code<T: Target, K: CodeState>(
     max_steps: usize,
 ) -> Result<()> {
     validate_seed(seed).map_err(SdkError::invalid_argument)?;
+    if !(1..=MAX_SEED_STEPS).contains(&max_steps) {
+        return Err(SdkError::invalid_argument(format!("max_steps must be in 1..={MAX_SEED_STEPS}")));
+    }
     let image = code.image();
     verify_seed_binding(image, seed)?;
     if image.is_patched()

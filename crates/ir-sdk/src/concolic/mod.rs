@@ -608,9 +608,9 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
                 "symbolic RAM length must be 1..={MAX_SYM_RAM_REGION}"
             )));
         }
-        span.start
-            .checked_add((len - 1) as u64)
-            .ok_or_else(|| SdkError::invalid_argument("symbolic RAM range overflows address space"))?;
+        span.start.checked_add((len - 1) as u64).ok_or_else(|| {
+            SdkError::invalid_argument("symbolic RAM range overflows address space")
+        })?;
         self.spec.sym_ram.push(SymRamSpec {
             start: span.start,
             len,
@@ -662,7 +662,9 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
     /// Steer exploration toward a specific guest PC.
     pub fn reach_pc(mut self, pc: Address) -> Result<Self> {
         if self.spec.target.is_some() {
-            return Err(SdkError::invalid_argument("specify only one concolic target"));
+            return Err(SdkError::invalid_argument(
+                "specify only one concolic target",
+            ));
         }
         self.spec.target = Some(ConcolicTarget::Pc(pc));
         Ok(self)
@@ -671,7 +673,9 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
     /// Steer exploration toward a block index inside the root function.
     pub fn reach_block(mut self, block: BlockId) -> Result<Self> {
         if self.spec.target.is_some() {
-            return Err(SdkError::invalid_argument("specify only one concolic target"));
+            return Err(SdkError::invalid_argument(
+                "specify only one concolic target",
+            ));
         }
         self.spec.target = Some(ConcolicTarget::Block(block));
         Ok(self)
@@ -680,7 +684,9 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
     /// Steer exploration toward any trap site.
     pub fn sink_trap(mut self) -> Result<Self> {
         if self.spec.target.is_some() {
-            return Err(SdkError::invalid_argument("specify only one concolic target"));
+            return Err(SdkError::invalid_argument(
+                "specify only one concolic target",
+            ));
         }
         self.spec.target = Some(ConcolicTarget::Trap);
         Ok(self)
@@ -806,10 +812,7 @@ pub struct StandaloneConcolicSpec {
 pub type SeedValidator<'a> = dyn Fn(&serde_json::Value) -> std::result::Result<(), String> + 'a;
 
 /// Non-generic entry point for guest concolic exploration over an [`AdmittedImage`].
-pub fn execute_concolic(
-    image: &AdmittedImage,
-    spec: GuestConcolicSpec,
-) -> Result<ConcolicReport> {
+pub fn execute_concolic(image: &AdmittedImage, spec: GuestConcolicSpec) -> Result<ConcolicReport> {
     execute_concolic_inner(image, spec, None)
 }
 
@@ -840,10 +843,9 @@ fn execute_concolic_inner(
         .map_err(SdkError::invalid_argument)?;
 
     for (&reg_id, bits) in &spec.regs {
-        let reg = guest
-            .lifter
-            .register(reg_id)
-            .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", reg_id.0)))?;
+        let reg = guest.lifter.register(reg_id).ok_or_else(|| {
+            SdkError::target(format!("unknown architectural register {}", reg_id.0))
+        })?;
         if reg.id == cfg.sp_reg || Some(reg.id) == cfg.link_reg || Some(reg.id) == cfg.pc_reg {
             return Err(SdkError::invalid_argument(format!(
                 "conflicting or reserved input register {}",
@@ -860,10 +862,9 @@ fn execute_concolic_inner(
         }
     }
     for &reg_id in &spec.sym_regs {
-        guest
-            .lifter
-            .register(reg_id)
-            .ok_or_else(|| SdkError::target(format!("unknown architectural register {}", reg_id.0)))?;
+        guest.lifter.register(reg_id).ok_or_else(|| {
+            SdkError::target(format!("unknown architectural register {}", reg_id.0))
+        })?;
     }
 
     let layout = GuestLayout::build(
@@ -877,8 +878,8 @@ fn execute_concolic_inner(
         true,
     )
     .map_err(SdkError::invalid_argument)?;
-    let program = lift_program(image, &guest, spec.entry, spec.inline_depth)
-        .map_err(SdkError::analysis)?;
+    let program =
+        lift_program(image, &guest, spec.entry, spec.inline_depth).map_err(SdkError::analysis)?;
     program
         .check_writable_code_overlap(&layout)
         .map_err(SdkError::invalid_argument)?;
@@ -1022,7 +1023,8 @@ fn execute_concolic_inner(
         if let Some(validator) = seed_validator {
             validator(&built.to_json_value()).map_err(SdkError::analysis)?;
         }
-        publish_seed(path, &built.to_json_value()).map_err(|e| SdkError::io(path.display().to_string(), std::io::Error::other(e)))?;
+        publish_seed(path, &built.to_json_value())
+            .map_err(|e| SdkError::io(path.display().to_string(), std::io::Error::other(e)))?;
         seed_file = Some(path.display().to_string());
         verified_seed = Some(built);
     }
@@ -1197,8 +1199,12 @@ pub fn execute_concolic_ir(
     }
     let standalone_ram_len = all_ranges
         .iter()
-        .try_fold(0u64, |acc, r| r.end().checked_add(1).map(|end| acc.max(end)))
-        .ok_or_else(|| SdkError::invalid_argument("standalone RAM range overflows address space"))?;
+        .try_fold(0u64, |acc, r| {
+            r.end().checked_add(1).map(|end| acc.max(end))
+        })
+        .ok_or_else(|| {
+            SdkError::invalid_argument("standalone RAM range overflows address space")
+        })?;
     let standalone_ram_len = usize::try_from(standalone_ram_len)
         .ok()
         .filter(|&n| n <= 64 * 1024)
@@ -1484,16 +1490,21 @@ fn replay_verify_guest(
     let hit_site = |scope: Option<Address>, site: Site| match goal {
         TargetGoal::Trap => false,
         TargetGoal::Block { function, block } => {
-            *function == scope
-                && matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block)
+            *function == scope && matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block)
         }
-        TargetGoal::Site { function, site: target } => *function == scope && site == *target,
+        TargetGoal::Site {
+            function,
+            site: target,
+        } => *function == scope && site == *target,
         TargetGoal::Any(list) => list.iter().any(|g| match g {
             TargetGoal::Block { function, block } => {
                 *function == scope
                     && matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block)
             }
-            TargetGoal::Site { function, site: target } => *function == scope && site == *target,
+            TargetGoal::Site {
+                function,
+                site: target,
+            } => *function == scope && site == *target,
             TargetGoal::Trap | TargetGoal::Any(_) => false,
         }),
     };
@@ -1518,7 +1529,10 @@ fn replay_verify_guest(
                         },
                     };
                     if let Site::Inst(b, idx) = site
-                        && let Some(inst) = func.blocks.get(b.0 as usize).and_then(|blk| blk.insts.get(idx))
+                        && let Some(inst) = func
+                            .blocks
+                            .get(b.0 as usize)
+                            .and_then(|blk| blk.insts.get(idx))
                         && let ir_core::ast::Op::Trap(reason) = inst.op
                         && frame.scope == expected.function
                         && site == expected.site
@@ -1564,8 +1578,9 @@ fn replay_verify_guest(
                     if let Some(exec) = execs.get(&target)
                         && let Ok(next) = exec.start(&[])
                     {
-                        let return_to = site_now
-                            .and_then(|site| program.call_returns.get(&(frame.scope, site)).copied());
+                        let return_to = site_now.and_then(|site| {
+                            program.call_returns.get(&(frame.scope, site)).copied()
+                        });
                         stack.push(frame);
                         stack.push(ReplayFrame {
                             scope: Some(target),
@@ -1609,9 +1624,10 @@ fn replay_verify_standalone(
         let site_now = machine.site();
         if let Some(site) = site_now {
             match goal {
-                TargetGoal::Block { function: None, block }
-                    if matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block) =>
-                {
+                TargetGoal::Block {
+                    function: None,
+                    block,
+                } if matches!(site, Site::Inst(b, _) | Site::Term(b) if b == *block) => {
                     return true;
                 }
                 TargetGoal::Trap => {
@@ -1619,7 +1635,10 @@ fn replay_verify_standalone(
                         return false;
                     };
                     if let Site::Inst(b, idx) = site
-                        && let Some(inst) = function.blocks.get(b.0 as usize).and_then(|blk| blk.insts.get(idx))
+                        && let Some(inst) = function
+                            .blocks
+                            .get(b.0 as usize)
+                            .and_then(|blk| blk.insts.get(idx))
                         && let ir_core::ast::Op::Trap(reason) = inst.op
                         && expected.function.is_none()
                         && site == expected.site
@@ -1641,7 +1660,11 @@ fn replay_verify_standalone(
                             && reason == expected.reason
                     });
             }
-            Ok(ir_eval::Step::Exit(Exit::Return(_)) | ir_eval::Step::Exit(Exit::IndirectJump(_)) | ir_eval::Step::Exit(Exit::Call(_))) => {
+            Ok(
+                ir_eval::Step::Exit(Exit::Return(_))
+                | ir_eval::Step::Exit(Exit::IndirectJump(_))
+                | ir_eval::Step::Exit(Exit::Call(_)),
+            ) => {
                 return false;
             }
             Err(_) => return false,
@@ -1702,7 +1725,13 @@ fn build_report(
         })
         .collect();
 
-    let traps = exploration.coverage.traps.iter().copied().map(map_trap).collect();
+    let traps = exploration
+        .coverage
+        .traps
+        .iter()
+        .copied()
+        .map(map_trap)
+        .collect();
     let indirect_targets = exploration
         .coverage
         .scoped_indirect
@@ -1867,14 +1896,19 @@ mod tests {
                 runs: 8,
                 indirect_targets: 4,
             },
-            |_| Ok(StandaloneHost {
-                ram: Ram::default(),
-                regs: BTreeMap::new(),
-            }),
+            |_| {
+                Ok(StandaloneHost {
+                    ram: Ram::default(),
+                    regs: BTreeMap::new(),
+                })
+            },
         )
         .expect("explore");
         let win_idx = exploration.winning_run.expect("winning run");
-        assert!(exploration.runs.len() >= 2, "expected non-winning + winning runs");
+        assert!(
+            exploration.runs.len() >= 2,
+            "expected non-winning + winning runs"
+        );
         let report = build_report(
             None,
             None,

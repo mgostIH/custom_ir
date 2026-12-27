@@ -644,7 +644,14 @@ impl Checker<'_> {
         };
         let (start, end) = (self.sp - self.window as u64, self.sp);
         let at = address.low_u64();
-        if at < end && at.saturating_add(bytes as u64) > start {
+        let stop = at.saturating_add(bytes as u64);
+        if address.width() != Width::B32 || stop > 1 << 32 {
+            return Err(format!(
+                "bb{} constant access at {at:#x} exceeds the 32-bit address space",
+                block.0
+            ));
+        }
+        if at < end && stop > start {
             return Err(format!(
                 "bb{} accesses constant address {at:#010x} inside the proof's fixed stack window",
                 block.0
@@ -996,6 +1003,13 @@ mod tests {
                     "indirect_jump %mode, %to",
                 )?,
                 "constant address",
+            ),
+            (
+                guest(
+                    "%wrap: bv32 = read_mem[bv32, le, align=1] 0xfffffffe:bv32\n jump tail",
+                    "indirect_jump %mode, %to",
+                )?,
+                "exceeds the 32-bit address space",
             ),
             // A halfword at SP-3 touches SP-4..SP-2 on a bus that rounds it down.
             (

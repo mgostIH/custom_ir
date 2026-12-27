@@ -391,7 +391,7 @@ pub fn eval_image_ir(
         function: root.function.into(),
         provenance: root.provenance.into(),
     };
-    execute_guest_eval(image, spec, None, Some((body, inputs)))
+    execute_guest_eval(image, spec, None, Some((body, inputs)), None)
 }
 
 fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {

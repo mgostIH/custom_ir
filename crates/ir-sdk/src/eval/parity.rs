@@ -81,7 +81,7 @@ pub fn eval_with_cranelift_parity(
     image: &AdmittedImage,
     spec: GuestEvalSpec,
 ) -> Result<CraneliftParityReport> {
-    let interpreted = super::guest::execute_guest_eval(image, spec.clone(), None, None)?;
+    let interpreted = super::guest::execute_guest_eval(image, spec.clone(), None, None, None)?;
     if matches!(interpreted.stop, EvalStop::StepLimit { .. }) {
         return Ok(CraneliftParityReport {
             interpreted,

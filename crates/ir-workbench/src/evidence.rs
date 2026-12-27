@@ -10,6 +10,10 @@
 //! use ir_runtime::journal::CapturedSnapshot as ReplaySeed;
 //! fn detach(s: PartialState) -> ReplaySeed { s.into() }
 //! ```
+pub mod challenge;
+pub mod learn;
+pub mod proof;
+
 use std::{collections::{BTreeMap, BTreeSet}, fmt};
 
 use arch_common::{Rva, Transfer};

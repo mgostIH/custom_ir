@@ -564,7 +564,7 @@ pub fn collect_linux_recording(
                     "Linux event queue full; use fewer probes or capture fewer registers per hit",
                 ));
             }
-            Err(error) => return Err(SdkError::analysis(error.to_string())),
+            Err(error) => return Err(SdkError::analysis(format!("Linux observation incomplete: {error}"))),
         };
         let events = machine
             .drain_events()
