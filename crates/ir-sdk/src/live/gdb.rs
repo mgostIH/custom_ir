@@ -232,14 +232,16 @@ impl GdbTargetSpec {
     }
 
     /// Build a [`GdbTargetSpec`] from an admitted [`Program<Pe64>`].
+    ///
+    /// Always derives the transport descriptor from raw file bytes at the PE
+    /// preferred image base (matching `ir-gdb-adapter` relocation-slide math)
+    /// while leaving `program`'s analysis load base untouched.
     pub fn from_pe(program: &Program<Pe64>, image_path: PathBuf) -> Result<Self> {
-        let parsed = match program.image().bytes() {
-            ImageBytes::Pe(p) => p.as_ref(),
-            ImageBytes::Elf(_) | ImageBytes::Gba { .. } | ImageBytes::N64(_) => {
-                return Err(SdkError::target("expected Pe64 program"));
-            }
-        };
+        if !matches!(program.image().bytes(), ImageBytes::Pe(_)) {
+            return Err(SdkError::target("expected Pe64 program"));
+        }
         let bytes = program.source_bytes().to_vec();
+        let parsed = pe::Executable::load(&bytes, None).map_err(SdkError::analysis)?;
         let sha1 = ImageDigest(arch_common::image_sha1(&bytes));
         let mut exec_spans = Vec::new();
         let mut reloc_dir64_specs = Vec::new();
@@ -824,7 +826,7 @@ impl GdbAttachConfig {
 /// For PE images, `spec.static_base` must stay at the preferred file base
 /// because `ir-gdb-adapter` derives relocation slides against raw file bytes;
 /// any rebased analysis load base lives solely on `program.image().load_base()`.
-fn validate_gdb_spec_for_program<T: Target>(
+pub(crate) fn validate_gdb_spec_for_program<T: Target>(
     program: &Program<T>,
     spec: &GdbTargetSpec,
 ) -> Result<()> {

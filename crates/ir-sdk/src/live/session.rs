@@ -3229,10 +3229,13 @@ mod tests {
         let mem_err = session
             .write_regs(mem_delta)
             .expect_err("mixed reg+mem write_regs must fail");
+        #[cfg(unix)]
         assert!(
             mem_err.to_string().contains("register edits only"),
             "{mem_err}"
         );
+        #[cfg(not(unix))]
+        assert!(mem_err.to_string().contains("require Unix"), "{mem_err}");
 
         let mut input_delta = StateDelta::default();
         input_delta
@@ -3242,10 +3245,13 @@ mod tests {
         let input_err = session
             .write_regs(input_delta)
             .expect_err("mixed reg+inputs write_regs must fail");
+        #[cfg(unix)]
         assert!(
             input_err.to_string().contains("register edits only"),
             "{input_err}"
         );
+        #[cfg(not(unix))]
+        assert!(input_err.to_string().contains("require Unix"), "{input_err}");
     }
 
     #[test]
@@ -3301,6 +3307,13 @@ mod tests {
         assert_eq!(program.image().load_base(), rebased);
         let copied = admit_program_copy(&program, None).expect("copy rebased PE");
         assert_eq!(copied.load_base(), rebased);
+
+        let spec = crate::live::gdb::GdbTargetSpec::from_pe(&program, "rebased.dll".into())
+            .expect("canonical preferred-base PE spec");
+        assert_eq!(spec.static_base, preferred);
+        assert_eq!(program.image().load_base(), rebased);
+        crate::live::gdb::validate_gdb_spec_for_program(&program, &spec)
+            .expect("canonical PE spec must validate against rebased program");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 #![cfg(feature = "live")]
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::fs;
 
 use ir_image::{AdmissionPolicy, PatchEdit, PatchSet};
@@ -39,9 +40,14 @@ fn portable_example_09_rtc_keys_and_gpio_checks() {
     let min = RtcEpoch::new(RTC_EPOCH_MIN).expect("min");
     let max = RtcEpoch::new(RTC_EPOCH_MAX).expect("max");
     assert!(min.get() < max.get());
-    let keys_path = dir.path().join("sample.keys");
-    fs::write(&keys_path, "10:Start\n").expect("write keys");
-    KeysSource::File(keys_path).validate().expect("valid keys file");
+    #[cfg(unix)]
+    {
+        let keys_path = dir.path().join("sample.keys");
+        fs::write(&keys_path, "10:Start\n").expect("write keys");
+        KeysSource::File(keys_path)
+            .validate()
+            .expect("valid keys file");
+    }
     let synth_rom = vec![0u8; 0x200];
     let synth_prog = Program::<Gba>::from_gba_bytes(synth_rom, None, AdmissionPolicy::AllowRawCartridge)
         .expect("admit synth gba");
