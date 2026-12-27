@@ -547,6 +547,13 @@ impl CodeSnapshot {
         };
         let window_bytes = &self.bytes[offset..];
         let isa = self.placement.target.profile().isa();
+        if window_bytes.len() < alignment as usize {
+            return Err(SnapshotError::TruncatedInstruction {
+                address,
+                available: window_bytes.len(),
+                detail: "incomplete instruction fetch at snapshot boundary".into(),
+            });
+        }
         // `arch-gba` treats a lone Thumb BL prefix halfword (0xf000..=0xf7ff)
         // without a complete 4-byte pair (2- or 3-byte trailing slice) as a
         // 2-byte prefix instruction rather than failing. Reject it explicitly
@@ -566,7 +573,7 @@ impl CodeSnapshot {
                 address,
                 bytes: window_bytes,
             })
-            .map_err(|detail| classify_decode_error(address, window_bytes.len(), detail))?;
+            .map_err(|detail| classify_decode_error(isa, address, window_bytes.len(), detail))?;
         if unit.len == 0
             || unit.len > window_bytes.len()
             || !extent.contains_range(address.pc, unit.len)
@@ -584,32 +591,17 @@ impl CodeSnapshot {
     }
 }
 
-fn classify_decode_error(address: Address, available: usize, detail: String) -> SnapshotError {
-    // `arch-x86` formats both `NoMoreBytes` and `InvalidInstruction` with
-    // `"invalid or truncated x86 instruction at ...: {:?}", decoder.last_error()`.
-    // Check the structured iced-x86 error variant name before generic substrings.
-    if detail.contains("NoMoreBytes") {
-        return SnapshotError::TruncatedInstruction {
-            address,
-            available,
-            detail,
-        };
-    }
-    if detail.contains("InvalidInstruction") {
-        return SnapshotError::DecodeFailed { address, detail };
-    }
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("truncat")
-        || lower.contains("unexpected end")
-        || lower.contains("no more bytes")
-        || lower.contains("eof")
-        || lower.contains("too short")
-    {
-        SnapshotError::TruncatedInstruction {
-            address,
-            available,
-            detail,
-        }
+fn classify_decode_error(isa: Isa, address: Address, available: usize, detail: String) -> SnapshotError {
+    // The Lifter boundary still returns text. Only recognize the decoder's
+    // specific exhaustion discriminant, not prose such as "invalid or truncated".
+    let truncated = match isa {
+        Isa::X86_64 => detail.ends_with(": NoMoreBytes"),
+        Isa::MipsO32 => available < 8 && detail == "truncated MIPS instruction or delay slot",
+        // Incomplete halfwords, words and BL pairs were checked before lifting.
+        Isa::Gba => false,
+    };
+    if truncated {
+        SnapshotError::TruncatedInstruction { address, available, detail }
     } else {
         SnapshotError::DecodeFailed { address, detail }
     }
@@ -685,12 +677,10 @@ pub fn discover_snapshot(
             extent,
         });
     }
-    // Probe the entry first to preserve typed TruncatedInstruction / DecodeFailed errors.
-    let _ = snapshot.decode_at(entry, lifter)?;
     let code_map = snapshot.executable_map()?;
     let observation = snapshot.policy.observation_contract();
     let mut first_decode_error: Option<SnapshotError> = None;
-    let mut discovery = discover::discover_scoped_observed(
+    let discovery = discover::discover_scoped_observed(
         &[entry],
         snapshot.placement.target.abi(),
         snapshot.readonly_spans(),
@@ -726,12 +716,13 @@ pub fn discover_snapshot(
         None,
         discover::Tails::REFUSED,
         observation,
-    )
-    .map_err(SnapshotError::DiscoveryFailed)?;
-
+    );
+    // Prefer the typed fetch failure even if discovery itself rejected the
+    // entry. No second decode or fallible string round-trip is necessary.
     if let Some(err) = first_decode_error {
         return Err(err);
     }
+    let mut discovery = discovery.map_err(SnapshotError::DiscoveryFailed)?;
     for diag in &discovery.graph.diagnostics {
         match &diag.kind {
             DiagnosticKind::MachineReturn

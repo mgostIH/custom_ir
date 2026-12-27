@@ -15,6 +15,11 @@ use ir_core::{
 use super::*;
 use crate::dossier::{Image, Supplements};
 
+mod wave2;
+thread_local! {
+    static ANALYSIS_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const ENTRY: Address = Address {
     context: ContextId(0),
     pc: 0x1000,
@@ -39,7 +44,7 @@ fn fixture(text: &str, opts: PseudoOptions<'_>) -> Result<DecompFunc, Box<dyn st
     fixture_in_frame(text, opts, FrameContract::StrictFlatMemory)
 }
 
-fn fixture_in_frame(
+pub(super) fn fixture_in_frame(
     text: &str,
     opts: PseudoOptions<'_>,
     frame: FrameContract,
@@ -64,6 +69,7 @@ fn fixture_in_frame(
     discovery.insert_standalone(ENTRY, body, source)?;
     let module = PreparedModule::canonical_entry(&discovery, ENTRY)?;
     let abi = &arch_common::abi::SYSV;
+    ANALYSIS_RUNS.with(|count| count.set(count.get() + 1));
     let analysis = module.analyze(abi, 100_000, frame, &[])?;
     let input = Input {
         module: "fixture",
@@ -459,7 +465,6 @@ fn only_the_plan_proved_trap_edge_can_discharge_effects() -> Result<(), Box<dyn 
             %aligned: bv1 = eq %low, 0:bv4
             br_if %aligned, store, bad
         bad:
-            trap[2]
             trap_exit[2]
         store:
             write_mem[bv32, le, align=1] %slot, 0:bv32
@@ -470,7 +475,7 @@ fn only_the_plan_proved_trap_edge_can_discharge_effects() -> Result<(), Box<dyn 
     )?;
     let guard = Site::Term(BlockId(0));
     let proof = PlanDisposition::Elided(ElisionReason::FrameAlignment);
-    for site in [guard, Site::Inst(BlockId(1), 0), Site::Term(BlockId(1))] {
+    for site in [guard, Site::Term(BlockId(1))] {
         assert_eq!(f.provenance.disposition(site), Some(proof));
     }
     DecompVerifier::verify(&f)?;

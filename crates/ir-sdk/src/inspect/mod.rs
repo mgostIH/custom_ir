@@ -10,6 +10,24 @@ mod bytes;
 mod disasm;
 mod lift;
 mod search;
+mod dossier;
+mod report;
+mod slice;
+mod specialize;
+mod prune;
+mod session;
+mod target;
+#[cfg(feature = "gba-replay")]
+pub use session::inspect_captures;
+
+pub use dossier::indexed_hardware;
+pub use session::{InspectionFormat, InspectionOptions, InspectionResources, InspectionView, inspect_image, inspect_fixture, inspect_fixture_set, decompile_image, read_index};
+pub use slice::Query as SliceQuery;
+pub use specialize::Query as Specialization;
+pub use ir_analysis::{discover::Limits, frame::FrameContract, view::IrView};
+pub use ir_image::{AdmittedImage,fixture::EmbeddedFixture};
+pub use ir_core::{ast::{BlockId,ContextId},provenance::Address};
+pub use ir_index::{GuestCodePc, GuestDataAddr, GuestSite, overlay::PcSelector};
 
 pub use bytes::{
     ByteSlice, DEFAULT_BYTE_LENGTH, DecodedWord, MAX_BYTE_LENGTH, SELECTOR_BYTES, WordFormat,
@@ -26,6 +44,7 @@ pub use disasm::{
 };
 pub(crate) use lift::PseudoInput;
 pub use ir_report::pseudo::{
+    BranchArm, BranchWitness, ProofStatus, DisplayHint, Invalidation, Refresh, PSEUDO_JSON_VERSION,
     BoundaryEdge, DecompEdge, DecompExpr, DecompFunc, DecompNode, DecompSource, DecompSubject,
     DecompVerifier, EditError, ElisionReason, ExprId, ExprKind, NodeId, NodeKind, NodeOrigins,
     OmittedRegion, ParallelBind, PlanDisposition, ProofAnnotation, ProofAuthority, ProofCompleteness,

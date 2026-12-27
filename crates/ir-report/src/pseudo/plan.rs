@@ -106,6 +106,7 @@ pub(super) enum Step<'a> {
     Case(usize, (Option<u64>, u64), usize), Default(usize), Break(usize),
     While(usize, &'a Operand, bool), Do, DoWhile(usize, &'a Operand, bool, Option<usize>),
     LoopTest(usize, usize, &'a Operand, bool), Continue(usize),
+    Loop, Backedge(usize),
 }
 
 impl Step<'_> {
@@ -192,6 +193,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) image: &'a ReadOnlyImage<'a>,
     pub(super) body: &'a Function,
     pub(super) cfg: Cfg,
+    pub(super) regions: Option<ir_analysis::region::RegionTree>,
     pub(super) values: Values<'a>,
     pub(super) dead: Vec<Vec<bool>>,
     pub(super) folded: HashMap<ValueId, expr::Size>,
@@ -262,9 +264,19 @@ impl<'a> PseudoPlan<'a> {
         let mut guards: Vec<_> = (0..body.blocks.len())
             .map(|n| (!opts.strict).then(|| matcher.guard(n)).flatten())
             .collect();
-        let repeated = if !opts.strict && abi_elisions(input) {
+        let mut repeated = if !opts.strict && abi_elisions(input) {
             forward::dominated_guards(&matcher, &mut guards)
         } else { HashSet::new() };
+        // A proven predicate may discharge a bare terminal edge, never
+        // a trap callback or its register snapshot. Keep those inline.
+        for (n, guard) in guards.iter_mut().enumerate() {
+            if let Some((Guard::Alignment { proved, .. } | Guard::ControlState { proved, .. }, trap, ..)) = guard
+                && *proved && body.blocks[index(trap.block)].insts.iter().any(|i| !i.op.is_total_pure())
+            {
+                *proved = false;
+                repeated.remove(&n);
+            }
+        }
         let mut hidden = vec![false; body.blocks.len()];
         // Rendering an inline guard does not discharge the fault's reaching
         // state, even for an empty trap_exit without a host callback.
@@ -392,6 +404,7 @@ impl<'a> PseudoPlan<'a> {
             signature: Signature::default(),
             accesses: HashMap::new(),
             layout: Vec::new(),
+            regions: (!opts.strict).then(|| ir_analysis::region::RegionTree::build(body)).transpose()?,
             repeated,
             elided_flags: elided,
             dispatches: HashMap::new(),
@@ -568,7 +581,24 @@ impl<'a> PseudoPlan<'a> {
         let mut steps = Vec::with_capacity(body.blocks.len() * 2);
         let out = &mut steps;
         let mut fallthrough = None;
+        // Reserve every multi-entry SCC before trying to consume diamonds,
+        // chains or switches. External transfers must keep their actual
+        // destination labels; no entry may acquire a second copy of an effect.
+        let mut labels = vec![false; body.blocks.len()];
+        if let Some(tree) = &self.regions {
+            for scc in tree.loops.values().filter(|scc| scc.irreducible) {
+                for &block in &scc.body {
+                    let i = index(block);
+                    if !emitted[i] { labels[i] = true; emitted[i] = true; }
+                }
+            }
+        }
         for n in 0..body.blocks.len() {
+            if labels[n] {
+                out.push(Step::Block(n, 1));
+                out.push(Step::Term(n, 2));
+                continue;
+            }
             if emitted[n] {
                 continue;
             }
@@ -612,7 +642,7 @@ impl<'a> PseudoPlan<'a> {
                 let header = index(edge.block);
                 if header > n && emitted[..header].iter().all(|&done| done)
                     && let Some(lp) = &structure.loops[header]
-                    && structure.pred[header].iter().filter(|&&p| p != lp.latch).copied().eq([n])
+                    && structure.pred[header].iter().filter(|p| lp.latches.binary_search(p).is_err()).copied().eq([n])
                     && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &mut fallthrough)
                 { continue; }
             }
@@ -1989,7 +2019,7 @@ impl<'a> PseudoPlan<'a> {
                 Step::Linear { .. } | Step::Preheader(..) |
                 Step::Bind(..) | Step::Goto(..) | Step::Join(_) | Step::Switch(..) | Step::Default(_)
                 | Step::Break(_) | Step::Close(_) | Step::Else(_) | Step::ElseIf(_) | Step::Label(..)
-                | Step::Do | Step::Continue(_) => {}
+                | Step::Do | Step::Continue(_) | Step::Loop | Step::Backedge(_) => {}
             }
         }
         for (&start, &end) in &self.return_joins {
@@ -2001,14 +2031,17 @@ impl<'a> PseudoPlan<'a> {
                 n = self.cfg.pred[n][0];
             }
         }
-        let mut proved_trap_blocks = vec![false; body.blocks.len()];
         for (owner, guard) in self.guards.iter().enumerate() {
             if let Some((kind, trap, _, _)) = guard
                 && emitted_guards[owner]
             {
                 let trap_idx = index(trap.block);
                 claim(trap_idx, true, true)?;
-                if kind.proved() { proved_trap_blocks[trap_idx] = true; }
+                if kind.proved() && (!matches!(body.blocks[trap_idx].term, Term::TrapExit(_))
+                    || body.blocks[trap_idx].insts.iter().any(|i| !i.op.is_total_pure()))
+                {
+                    return Err(format!("invalid proved trap bb{trap_idx}"));
+                }
             }
         }
         let valid = |site: Site, d: PlanDisposition| {
@@ -2045,7 +2078,6 @@ impl<'a> PseudoPlan<'a> {
                     }
                 }
                 if matches!(stmt.disposition, Elided(_) | Summarized(SummaryKind::Frame))
-                    && !proved_trap_blocks[n]
                     && matches!(stmt.inst.op, Op::Fp(_) | Op::Observe(_) | Op::Havoc(_) | Op::Barrier(_) | Op::Trap(_) | Op::DeviceRead(..) | Op::DeviceWrite(..))
                 {
                     return Err(format!("undischarged effect at bb{n}:{i}"));
@@ -2069,8 +2101,14 @@ fn control_guards_need_dominance_and_unchanged_control_bits() -> Result<(), Box<
         ("x86", &WIN64, StatusRegisterModel::MXCSR, 0xffff9fc0u32, 0x1f80, 1, 0x40),
         ("mips", &O32, StatusRegisterModel::FCSR, 0xf80, 0, 4, 0x80),
     ] {
-        for (change, bypass, redundant) in [(sticky, false, true), (control, false, false), (sticky, true, false)] {
+        for (change, bypass, redundant, callback) in [
+            (sticky, false, true, false), (control, false, false, false),
+            (sticky, true, false, false), (sticky, false, false, true),
+        ] {
             let reg = model.reg.0;
+            let snapshot = if callback {
+                format!("write_reg[{reg}, bv32] %again\n    trap[fp_control_state]")
+            } else { String::new() };
             let other = if bypass { "update" } else { "check" };
             let body = parse(&format!("fn @guards(%branch: bv1) -> () {{
 entry:
@@ -2090,8 +2128,7 @@ update:
     %good: bv1 = eq %b, {expected}:bv32
     br_if %good, done, snapshot
 snapshot:
-    write_reg[{reg}, bv32] %again
-    trap[fp_control_state]
+    {snapshot}
     trap_exit[fp_control_state]
 done:
     ret
@@ -2114,9 +2151,9 @@ done:
                 let listing = super::render_pseudo_to_string(&input, &PseudoOptions { strict, ..Default::default() }, None)?;
                 if strict {
                     assert_eq!(listing.matches("trap_exit[fp_control_state]").count(), 2, "{listing}");
-                    assert!(listing.contains("trap[fp_control_state];"), "{listing}");
+                    assert_eq!(listing.contains("trap[fp_control_state];"), callback, "{listing}");
                 } else {
-                    assert_eq!(listing.contains("snapshot: {"), !redundant, "{listing}");
+                    assert_eq!(listing.contains("snapshot: {"), callback, "{listing}");
                     assert_eq!(listing.contains("dominated"), redundant, "{listing}");
                 }
             }

@@ -43,7 +43,8 @@ pub fn decompile(
         .get(&entry)
         .ok_or_else(|| io::Error::other("missing canonical entry"))?;
     if input.view != IrView::Canonical
-        || (input.isa, input.abi_name) != request.target().identity()
+        || (input.isa, input.abi.name) != request.target().identity()
+        || input.abi_name != input.abi.name
         || owner.address() != entry
         || owner.origin() != BodyOrigin::Decoded
         || input.memory != owner.observation().memory()
@@ -81,6 +82,12 @@ pub fn decompile(
         DecompRequest::Frozen(snapshot) => {
             if !std::ptr::eq(input.discovery, snapshot.discovery())
                 || !Arc::ptr_eq(owner, snapshot.body())
+                || input.supplements.assume_aligned_loads
+                    != snapshot.snapshot().policy().aligned_loads
+                || matches!(
+                    input.supplements.assume_default_mxcsr,
+                    ir_index::MxcsrAssumption::DefaultControlsAtOpSites
+                ) != snapshot.snapshot().policy().default_mxcsr
                 || input.supplements.index.is_some()
                 || input.supplements.project.is_some()
                 || !input.supplements.declared_contracts.is_empty()
@@ -178,6 +185,8 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
             | Step::Default(_)
             | Step::Break(_)
             | Step::Do
+            | Step::Loop
+            | Step::Backedge(_)
             | Step::Continue(_) => {}
         }
     }
@@ -254,12 +263,88 @@ fn child(nodes: &mut Vec<DecompNode>, parent: NodeId, kind: NodeKind) -> NodeId 
     id
 }
 
+/// Projection of a prepared report. This API never grants image or snapshot
+/// admission; the subject records both the input and rewritten body identities.
+pub fn decompile_report(
+    input: &Input<'_>,
+    entry: ir_core::provenance::Address,
+    opts: &PseudoOptions<'_>,
+    overlay: Option<&dyn super::PresentationOverlay>,
+) -> io::Result<DecompFunc> {
+    if opts.window.is_some() {
+        return Err(io::Error::other("zoom the completed AST"));
+    }
+    let mut result = None;
+    render_pseudo_inner(
+        &mut Vec::new(),
+        input,
+        opts,
+        overlay,
+        Some(entry),
+        |out, plan| {
+            let prefix = String::from_utf8(std::mem::take(out)).map_err(io::Error::other)?;
+            result = Some(prepared(plan, Some(prefix))?);
+            Ok(())
+        },
+    )?;
+    result.ok_or_else(|| io::Error::other("missing selected report body"))
+}
+
+pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: Option<String>) -> io::Result<DecompFunc> {
+    use arch_common::MachineTarget as Target;
+    let input = plan.input;
+    let entry = plan.entry;
+    let owner = input
+        .functions
+        .owner(&entry)
+        .ok_or_else(|| io::Error::other("AST requires a prepared body projection"))?;
+    if owner.address() != entry
+        || owner.is_snapshot_bound()
+        || !std::ptr::eq(plan.body, owner.function())
+        || !input
+            .provenance
+            .owner(&entry)
+            .is_some_and(|p| Arc::ptr_eq(p, owner))
+    {
+        return Err(io::Error::other(
+            "mismatched or frozen prepared report owner",
+        ));
+    }
+    let target = [
+        Target::X86_SYSV,
+        Target::X86_WIN64,
+        Target::GBA,
+        Target::MIPS_O32,
+    ]
+    .into_iter()
+    .find(|machine| {
+        machine.identity() == (input.isa, input.abi.name) && input.abi_name == input.abi.name
+    })
+    .ok_or_else(|| io::Error::other("unknown or mismatched report ISA/ABI"))?;
+    let source = DecompSource::Report {
+        digest: input.image.digest.map(str::to_owned),
+        placement: input.image.placement,
+        original: input.discovery.bodies.get(&entry).map(|body| body.id()),
+    };
+    freeze(plan, owner, target, source, prefix)
+}
+
 pub(super) fn lower(
     plan: &PseudoPlan<'_>,
     owner: &Arc<CanonicalBody>,
     target: arch_common::MachineTarget,
     source: DecompSource,
     preamble: String,
+) -> io::Result<DecompFunc> {
+    freeze(plan, owner, target, source, Some(preamble))
+}
+
+fn freeze(
+    plan: &PseudoPlan<'_>,
+    owner: &Arc<CanonicalBody>,
+    target: arch_common::MachineTarget,
+    source: DecompSource,
+    preamble: Option<String>,
 ) -> io::Result<DecompFunc> {
     let body = plan.body;
     let input = plan.input;
@@ -268,7 +353,11 @@ pub(super) fn lower(
         input.frame,
         owner.observation(),
         (!plan.image.is_empty()).then_some(plan.image),
-        BodyView::Canonical,
+        if input.view == IrView::Canonical {
+            BodyView::Canonical
+        } else {
+            BodyView::Rewritten
+        },
     );
     let subject = DecompSubject {
         entry: plan.entry,
@@ -277,6 +366,9 @@ pub(super) fn lower(
         context,
         source,
         limits: input.limits,
+        readonly_contract: input.image.readonly_contract,
+        assume_aligned_loads: input.supplements.assume_aligned_loads,
+        mxcsr: input.supplements.assume_default_mxcsr,
     };
     let mut expressions = Expressions::new(owner);
     let root = NodeId(0);
@@ -293,7 +385,13 @@ pub(super) fn lower(
     // Use the analysis crate's SCC partition, including all latches, rather
     // than inferring ownership from indentation or the renderer's choice of
     // a single-latch while/do spelling. Unreachable labels remain at root.
-    let tree = RegionTree::build(body).map_err(io::Error::other)?;
+    let strict_tree;
+    let tree = if let Some(tree) = plan.regions.as_ref() {
+        tree
+    } else {
+        strict_tree = RegionTree::build(body).map_err(io::Error::other)?;
+        &strict_tree
+    };
     let mut regions = BTreeMap::new();
     let mut pending: Vec<_> = tree
         .root_loops
@@ -317,6 +415,7 @@ pub(super) fn lower(
         regions.insert(header, id);
         pending.extend(region.children.iter().rev().map(|&inner| (id, inner)));
     }
+    let mut blocks = Vec::with_capacity(body.blocks.len());
     for (n, (b, kind)) in body.blocks.iter().zip(transfers(plan)).enumerate() {
         let block = BlockId(n as u32);
         let parent = match tree.parents.get(&block) {
@@ -331,6 +430,7 @@ pub(super) fn lower(
                 parameters: expressions.bindings(&b.params),
             },
         );
+        blocks.push(id);
         nodes[id.0].children.reserve_exact(b.insts.len() + 1);
         for (index, row) in plan.statements[n].iter().enumerate() {
             child(
@@ -401,7 +501,14 @@ pub(super) fn lower(
         .cloned()
         .collect();
     let mut tail = Vec::new();
-    render::function_after_name(&mut tail, plan)?;
+    if preamble.is_some() {
+        render::function_after_name(&mut tail, plan)?;
+    }
+    let facts = if plan.opts.strict {
+        None
+    } else {
+        plan.sat_proofs()
+    };
     let function = DecompFunc {
         owner: Arc::clone(owner),
         subject,
@@ -409,14 +516,25 @@ pub(super) fn lower(
         expressions: expressions.arena,
         root,
         provenance,
-        witnesses: PlanWitnesses::capture(plan),
+        witnesses: PlanWitnesses::capture(plan, context, target),
         diagnostics,
+        type_notice: input.supplements.type_notice.map(Into::into),
         strict: plan.opts.strict,
         proof: None,
         revision: 0,
-        preamble,
+        presentation: Default::default(),
+        status: super::ProofStatus::from_facts(facts),
+        facts: facts.map(|facts| Box::new(facts.clone())),
+        blocks,
+        predecessors: plan
+            .cfg
+            .pred
+            .iter()
+            .map(|pred| pred.iter().map(|&n| BlockId(n as u32)).collect())
+            .collect(),
+        preamble: preamble.unwrap_or_default(),
         after_name: String::from_utf8(tail).map_err(io::Error::other)?,
     };
-    DecompVerifier::verify_with_regions(&function, &tree).map_err(io::Error::other)?;
+    DecompVerifier::verify_with_regions(&function, tree).map_err(io::Error::other)?;
     Ok(function)
 }

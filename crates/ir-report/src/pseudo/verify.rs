@@ -13,17 +13,46 @@ use super::{
     plan::PseudoPlan,
 };
 
-/// Keep only evidence that cannot be recovered from a direct L1 def-use.
-#[derive(Debug, Default)]
+/// Private trust boundary: the checked plan owns the liveness and frame
+/// analysis behind `Elided`/`Frame`, the call observation behind
+/// `RetainedState` and the layout proof behind `ReturnJoin`. The verifier
+/// checks their exact site/disposition, not those underlying analyses. Never
+/// construct these witnesses from a document, an editor or a proof annotation.
+#[derive(Debug)]
 pub(super) struct PlanWitnesses {
+    pub(super) view: ir_analysis::view::IrView,
+    pub(super) frame: ir_analysis::frame::FrameContract,
+    memory: ir_core::MemoryContract,
+    context: ir_analysis::body::AnalysisContext,
+    target: arch_common::MachineTarget,
+    // These lift assumptions are not fields of ObservationContract.
+    readonly_contract: crate::dossier::ReadonlyContract,
+    assume_aligned_loads: bool,
+    mxcsr: ir_index::MxcsrAssumption,
     proved_traps: BTreeMap<BlockId, (BlockId, PlanDisposition)>,
     implicit: BTreeMap<Site, PlanDisposition>,
 }
 
 impl PlanWitnesses {
-    pub(super) fn capture(plan: &PseudoPlan<'_>) -> Self {
+    pub(super) fn capture(
+        plan: &PseudoPlan<'_>,
+        context: ir_analysis::body::AnalysisContext,
+        target: arch_common::MachineTarget,
+    ) -> Self {
         use PlanDisposition::{FoldedInto, InlineGuard, Summarized};
-        let mut result = Self::default();
+        let input = plan.input;
+        let mut result = Self {
+            view: input.view,
+            frame: input.frame,
+            memory: input.memory,
+            context,
+            target,
+            readonly_contract: input.image.readonly_contract,
+            assume_aligned_loads: input.supplements.assume_aligned_loads,
+            mxcsr: input.supplements.assume_default_mxcsr,
+            proved_traps: BTreeMap::new(),
+            implicit: BTreeMap::new(),
+        };
         for (n, rows) in plan.statements.iter().enumerate() {
             let block = BlockId(n as u32);
             let term = Site::Term(block);
@@ -44,6 +73,9 @@ impl PlanWitnesses {
                         .insert(Site::Term(trap.block), FoldedInto(term));
                 }
             }
+            if matches!(plan.terms[n], PlanDisposition::Elided(_)) {
+                result.implicit.insert(term, plan.terms[n]);
+            }
             // These are the exact transfer summaries of the verified layout,
             // not permission to summarize another transfer of the same kind.
             if let d @ Summarized(SummaryKind::StructuredTransfer | SummaryKind::ReturnJoin) =
@@ -53,6 +85,9 @@ impl PlanWitnesses {
             }
             for (index, row) in rows.iter().enumerate() {
                 let site = Site::Inst(block, index);
+                if matches!(row.disposition, PlanDisposition::Elided(_)) {
+                    result.implicit.insert(site, row.disposition);
+                }
                 if let Summarized(
                     SummaryKind::Frame | SummaryKind::FpStatusUpdate | SummaryKind::RetainedState,
                 ) = row.disposition
@@ -89,6 +124,42 @@ impl PlanWitnesses {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn forged_proved_trap_cannot_discharge_a_host_callback() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{PseudoOptions, tests::fixture_in_frame};
+    let mut f = fixture_in_frame(
+        "fn @checked(%ok: bv1) -> () {
+         entry: br_if %ok, done, fault
+         fault: trap[2]
+             trap_exit[2]
+         done: ret
+        }",
+        PseudoOptions::default(),
+        ir_analysis::frame::FrameContract::AbiPrivateLocals,
+    )?;
+    let guard = BlockId(0);
+    let trap = BlockId(1);
+    assert_eq!(
+        f.provenance.disposition(Site::Term(guard)),
+        Some(PlanDisposition::InlineGuard { trap_block: trap })
+    );
+    let disposition = PlanDisposition::Elided(ElisionReason::FrameAlignment);
+    // Forge even the internal site witnesses so only the effect check can
+    // distinguish this exit from a genuinely dischargeable bare trap.
+    f.witnesses.proved_traps.insert(trap, (guard, disposition));
+    for site in [Site::Term(guard), Site::Inst(trap, 0), Site::Term(trap)] {
+        f.provenance.sites.get_mut(&site).ok_or("site")?.disposition = disposition;
+        f.witnesses.implicit.insert(site, disposition);
+    }
+    assert!(
+        DecompVerifier::verify(&f)
+            .expect_err("effectful trap")
+            .contains("invalid proved trap")
+    );
+    Ok(())
+}
+
 fn direct_fold(body: &Function, inst: &Inst, target: Site) -> bool {
     if !inst.op.is_total_pure() {
         return false;
@@ -119,7 +190,20 @@ pub struct DecompVerifier;
 impl DecompVerifier {
     pub fn verify(function: &DecompFunc) -> Result<(), String> {
         let tree = RegionTree::build(function.body().function())?;
-        Self::verify_with_regions(function, &tree)
+        Self::verify_with_regions(function, &tree)?;
+        // An external audit also checks symmetric forgeries: a well-formed
+        // bidirectional index is not evidence that these nodes share a PC.
+        // On initial lowering the projection has just been built once.
+        let expected = super::ProvenanceMap::build(function.body(), function.nodes(), |site| {
+            function
+                .provenance
+                .disposition(site)
+                .expect("verified ledger")
+        });
+        if expected.origins != function.provenance.origins {
+            return Err("fabricated or missing provenance link".into());
+        }
+        Ok(())
     }
 
     pub(super) fn verify_with_regions(
@@ -134,12 +218,38 @@ impl DecompVerifier {
         {
             return Err("canonical body mismatch".into());
         }
+        let policy = &function.witnesses;
+        let subject = &function.subject;
+        if owner.observation().memory() != policy.memory
+            || subject.context != policy.context
+            || subject.target != policy.target
+            || subject.readonly_contract != policy.readonly_contract
+            || subject.assume_aligned_loads != policy.assume_aligned_loads
+            || subject.mxcsr != policy.mxcsr
+        {
+            return Err("canonical observation or lift policy mismatch".into());
+        }
         if function
             .proof
             .as_ref()
             .is_some_and(|proof| proof.subject != function.subject)
         {
             return Err("proof subject mismatch".into());
+        }
+        if let Some(facts) = function.facts.as_deref()
+            && (function.strict
+                || facts.subject_entry != Some(function.subject.entry)
+                || facts.body_id != Some(owner.id())
+                || !facts.authority.is_verified_sat())
+        {
+            return Err("proof subject mismatch".into());
+        }
+        if let super::ProofStatus::Disproven(witness) = &function.status {
+            if !witness.replay(function) {
+                return Err("counterexample does not replay".into());
+            }
+        } else if function.status != super::ProofStatus::from_facts(function.facts.as_deref()) {
+            return Err("unwitnessed proof status".into());
         }
         let mut values = HashSet::with_capacity(owner.verified().binding_count());
         for expr in &function.expressions {
@@ -168,6 +278,28 @@ impl DecompVerifier {
         let body = owner.function();
         let mut seen = vec![false; function.nodes.len()];
         let mut blocks = vec![false; body.blocks.len()];
+        if function.blocks.len() != body.blocks.len()
+            || function.predecessors.len() != body.blocks.len()
+        {
+            return Err("missing block index".into());
+        }
+        let mut cursors = vec![0; body.blocks.len()];
+        for (n, original) in body.blocks.iter().enumerate() {
+            for edge in original.term.edges() {
+                let i = edge.block.0 as usize;
+                if function.predecessors[i].get(cursors[i]) != Some(&BlockId(n as u32)) {
+                    return Err("invalid predecessor edge".into());
+                }
+                cursors[i] += 1;
+            }
+        }
+        if cursors
+            .iter()
+            .zip(&function.predecessors)
+            .any(|(&n, pred)| n != pred.len())
+        {
+            return Err("extra predecessor edge".into());
+        }
         let root = claim(function, &mut seen, function.root, None)?;
         let NodeKind::Function { parameters, .. } = &root.kind else {
             return Err("invalid root".into());
@@ -209,6 +341,9 @@ impl DecompVerifier {
                         let visited = blocks.get_mut(block.0 as usize).ok_or("unknown block")?;
                         if std::mem::replace(visited, true) {
                             return Err("duplicate block ownership".into());
+                        }
+                        if function.block(*block) != Some(id) {
+                            return Err("invalid block index".into());
                         }
                         let enclosing = match tree.parents.get(block) {
                             Some(RegionParent::Loop(header)) => Some(*header),
@@ -368,17 +503,18 @@ fn proved_trap(f: &DecompFunc, block: BlockId) -> Option<PlanDisposition> {
     let &(guard, disposition) = f.witnesses.proved_traps.get(&block)?;
     let guard_site = Site::Term(guard);
     let transfer = f.node(f.provenance.statement(guard_site)?)?;
-    (matches!(
-        f.body().function().blocks[block.0 as usize].term,
-        Term::TrapExit(_)
-    ) && matches!(
-        disposition,
-        PlanDisposition::Elided(
-            ElisionReason::DominatedControlGuard
-                | ElisionReason::DominatedAlignmentGuard
-                | ElisionReason::FrameAlignment
+    let original = &f.body().function().blocks[block.0 as usize];
+    (matches!(original.term, Term::TrapExit(_))
+        && original.insts.iter().all(|i| i.op.is_total_pure())
+        && matches!(
+            disposition,
+            PlanDisposition::Elided(
+                ElisionReason::DominatedControlGuard
+                    | ElisionReason::DominatedAlignmentGuard
+                    | ElisionReason::FrameAlignment
+            )
         )
-    ) && matches!(&transfer.kind, NodeKind::Transfer { kind: TransferKind::Guard, edges, .. }
+        && matches!(&transfer.kind, NodeKind::Transfer { kind: TransferKind::Guard, edges, .. }
             if edges.iter().any(|e| e.target == block))
         && f.provenance.disposition(guard_site) == Some(disposition)
         && f.provenance.disposition(Site::Term(block)) == Some(disposition))
@@ -394,6 +530,11 @@ fn verify_block(
     let original = &f.body().function().blocks[block.0 as usize];
     let children = &f.nodes[parent.0].children;
     let proved = proved_trap(f, block);
+    if proved.is_none() && f.witnesses.proved_traps.contains_key(&block) {
+        return Err(format!(
+            "invalid proved trap or observable effect at {block:?}"
+        ));
+    }
     if children.len() != original.insts.len() + 1 {
         return Err(format!(
             "missing or duplicated instruction/effect at {block:?}"
@@ -496,6 +637,11 @@ fn verify_block(
         ) && f.witnesses.implicit.get(&site) != Some(&disposition)
         {
             return Err(format!("unwitnessed summary or guard at {site:?}"));
+        }
+        if matches!(disposition, PlanDisposition::Elided(_))
+            && f.witnesses.implicit.get(&site) != Some(&disposition)
+        {
+            return Err(format!("unwitnessed elision at {site:?}"));
         }
     }
     Ok(())

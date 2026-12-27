@@ -1,0 +1,309 @@
+//! Sparse projections keep the same node and expression IDs as the full AST.
+use super::super::{
+    DecompEdge, DecompFunc, DecompSource, ExprId, ExprKind, NodeId, NodeKind, PlanDisposition,
+    ProofStatus, TransferKind, Zoom,
+};
+use ir_core::{
+    ast::{Bits, Op},
+    provenance::{Address, Site},
+    verified::DefSite,
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, fmt::Write as _, io};
+
+fn digest(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(result, "{byte:02x}").expect("String write");
+    }
+    result
+}
+fn addr(pc: Address) -> Value {
+    json!({"pc":format!("{:#x}", pc.pc), "context":pc.context.0})
+}
+fn site(s: Site) -> String {
+    match s {
+        Site::Inst(b, i) => format!("bb{}:{i}", b.0),
+        Site::Term(b) => format!("bb{}:term", b.0),
+    }
+}
+fn disposition(d: PlanDisposition) -> Value {
+    match d {
+        PlanDisposition::Printed => json!({"kind":"printed"}),
+        PlanDisposition::PreservedFallback => json!({"kind":"preserved_fallback"}),
+        PlanDisposition::FoldedInto(s) => json!({"kind":"folded_into", "target":site(s)}),
+        PlanDisposition::InlineGuard { trap_block } => {
+            json!({"kind":"inline_guard", "trap_block":trap_block.0})
+        }
+        PlanDisposition::Summarized(kind) => {
+            json!({"kind":"summarized", "summary":format!("{kind:?}")})
+        }
+        PlanDisposition::Elided(reason) => json!({"kind":"elided", "reason":format!("{reason:?}")}),
+    }
+}
+fn bits(b: &Bits) -> Value {
+    json!({"value":b.to_string(), "width_bits":b.width().bits()})
+}
+fn expr_ids(ids: &[ExprId], used: &mut BTreeSet<ExprId>) -> Vec<usize> {
+    used.extend(ids.iter().copied());
+    ids.iter().map(|id| id.0).collect()
+}
+fn edge(e: &DecompEdge, used: &mut BTreeSet<ExprId>) -> Value {
+    let bindings: Vec<_> = e
+        .bindings
+        .iter()
+        .map(|b| {
+            used.insert(b.argument);
+            json!({"parameter":b.parameter.0, "argument":b.argument.0})
+        })
+        .collect();
+    json!({"target":e.target.0, "parallel_bindings":bindings})
+}
+fn transfer(kind: TransferKind) -> Value {
+    match kind {
+        TransferKind::If { inverted } => json!({"kind":"if", "inverted":inverted}),
+        TransferKind::While { inverted } => json!({"kind":"while", "inverted":inverted}),
+        TransferKind::DoWhile { inverted } => json!({"kind":"do_while", "inverted":inverted}),
+        TransferKind::Case { context, key } => {
+            json!({"kind":"case", "context":context, "key":format!("{key:#x}")})
+        }
+        TransferKind::TrapExit(reason) => json!({"kind":"trap_exit", "reason":reason.to_string()}),
+        TransferKind::Guard => json!({"kind":"guard"}),
+        TransferKind::Jump => json!({"kind":"jump"}),
+        TransferKind::Branch => json!({"kind":"branch"}),
+        TransferKind::Call => json!({"kind":"call"}),
+        TransferKind::IndirectJump => json!({"kind":"indirect_jump"}),
+        TransferKind::Return => json!({"kind":"return"}),
+    }
+}
+fn operation(op: &Op) -> Value {
+    match op {
+        Op::Const(value) => json!({"kind":"const", "literal": bits(value)}),
+        Op::Unary(op) => json!({"kind":"unary", "operator":format!("{op:?}")}),
+        Op::Binary(op) => json!({"kind":"binary", "operator":format!("{op:?}")}),
+        Op::Adc => json!({"kind":"adc"}),
+        Op::Sbb => json!({"kind":"sbb"}),
+        Op::Select => json!({"kind":"select"}),
+        Op::Concat => json!({"kind":"concat"}),
+        Op::Extract { lo, width } => json!({"kind":"extract", "lo":lo,"width_bits":width.bits()}),
+        Op::ZExt(w) => json!({"kind":"zext", "width_bits":w.bits()}),
+        Op::SExt(w) => json!({"kind":"sext", "width_bits":w.bits()}),
+        Op::Trunc(w) => json!({"kind":"trunc", "width_bits":w.bits()}),
+        Op::LaneMap { lane, op } => {
+            json!({"kind":"lane_map", "lane_bits":lane.bits(),"operator":format!("{op:?}")})
+        }
+        Op::ByteSelect => json!({"kind":"byte_select"}),
+        Op::Fp(op) => json!({"kind":"fp", "operator":format!("{op:?}")}),
+        Op::ReadReg(r, w) | Op::WriteReg(r, w) => {
+            json!({"kind":if matches!(op,Op::ReadReg(..)) {"read_reg"} else {"write_reg"},"register":r.0,"width_bits":w.bits()})
+        }
+        Op::ReadMem(a) | Op::WriteMem(a) => {
+            json!({"kind":if matches!(op,Op::ReadMem(_)) {"read_mem"} else {"write_mem"},"width_bits":a.width.bits(),"align":a.align,"endian":format!("{:?}",a.endian)})
+        }
+        Op::ReadInput(n, w) => json!({"kind":"read_input", "port":n,"width_bits":w.bits()}),
+        Op::Havoc(w) => json!({"kind":"havoc", "width_bits":w.bits()}),
+        Op::DeviceRead(n, w) | Op::DeviceWrite(n, w) => {
+            json!({"kind":if matches!(op,Op::DeviceRead(..)) {"device_read"} else {"device_write"}, "port":n,"width_bits":w.bits()})
+        }
+        Op::Trap(reason) => json!({"kind":"trap", "reason":reason.to_string()}),
+        Op::Barrier(reason) => json!({"kind":"barrier", "reason":reason.to_string()}),
+        Op::Observe(op) => json!({"kind":"observe", "operator":format!("{op:?}")}),
+    }
+}
+fn proof(function: &DecompFunc) -> Value {
+    let status = function.proof_status();
+    let mut row = json!({"status":status.label()});
+    // Coverage and validity are independent: bounded pruning is incomplete
+    // even when a particular fact was verified under explicit premises.
+    if let Some(facts) = function.facts.as_deref() {
+        let authority = facts.effective_authority();
+        row["validity"] = json!(format!("{:?}", authority.validity));
+        row["completeness"] = json!(format!("{:?}", authority.completeness));
+        row["premises"] = json!(authority.premises);
+        row["scope"] = json!(authority.scope);
+    }
+    match status {
+        ProofStatus::Incomplete { reason } => row["reason"] = json!(reason),
+        ProofStatus::Disproven(w) => {
+            row["witness"] = json!({"entry_arm":format!("{:?}",w.arm()),"arguments":w.arguments().iter().map(bits).collect::<Vec<_>>()})
+        }
+        ProofStatus::Unattempted | ProofStatus::Proved | ProofStatus::Conditional { .. } => {}
+    }
+    row
+}
+
+pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
+    let subject = f.subject();
+    let source = match &subject.source {
+        DecompSource::Frozen(key) => json!({"kind":"frozen", "snapshot_key":key.to_hex()}),
+        DecompSource::Image {
+            digest,
+            placement,
+            discipline,
+        } => {
+            json!({"kind":"image", "digest":digest, "placement":format!("{placement:?}"), "discipline":format!("{discipline:?}")})
+        }
+        DecompSource::Report {
+            digest: hash,
+            placement,
+            original,
+        } => {
+            json!({"kind":"report", "digest":hash, "placement":format!("{placement:?}"),"original_body_id":original.map(|b|digest(b.digest()))})
+        }
+    };
+    let mut used = BTreeSet::new();
+    let mut visible = BTreeSet::new();
+    let mut boundary = Vec::new();
+    let projection = zoom.map(|z| {
+        visible.insert(f.root());
+        for &block in &z.blocks {
+            visible.extend(f.nodes[block.0].children.iter().copied());
+            let mut cursor = Some(block);
+            while let Some(id) = cursor {
+                if !visible.insert(id) {break;}
+                cursor = f.nodes[id.0].parent;
+            }
+        }
+        let omitted = z.omitted.as_ref().map(|summary| {
+            for cut in &summary.boundary {
+                boundary.push(json!({"from":cut.from.0, "ordinal":cut.ordinal, "edge":edge(cut.edge, &mut used)}));
+            }
+            json!({"blocks":summary.blocks,"sites":summary.sites})
+        });
+        json!({"entry_omitted":z.entry_omitted, "omitted":omitted, "external_defs":expr_ids(&z.external_defs,&mut used)})
+    });
+    let selected = |id: &NodeId| zoom.is_none() || visible.contains(id);
+    let keep = |ids: &[NodeId]| {
+        ids.iter()
+            .filter(|id| selected(id))
+            .map(|id| id.0)
+            .collect::<Vec<_>>()
+    };
+    let map = &f.provenance;
+    let mut sites = BTreeSet::new();
+    let mut values = BTreeSet::new();
+    let mut pcs = BTreeSet::new();
+    let mut nodes = Vec::new();
+    let emit = |id: NodeId| {
+        let node = &f.nodes[id.0];
+        let origins = &map.origins[id.0];
+        sites.extend(origins.sites.iter().copied());
+        values.extend(origins.values.iter().copied());
+        pcs.extend(origins.pcs.iter().copied());
+        let mut row = match &node.kind {
+            NodeKind::Function {
+                name, parameters, ..
+            } => {
+                json!({"kind":"function", "name":name, "parameters":expr_ids(parameters,&mut used)})
+            }
+            NodeKind::Loop { header, latches } => {
+                json!({"kind":"loop", "header":header.0, "latches":latches.iter().map(|b|b.0).collect::<Vec<_>>()})
+            }
+            NodeKind::Labels { entries } => {
+                json!({"kind":"labels", "entries":entries.iter().map(|b|b.0).collect::<Vec<_>>()})
+            }
+            NodeKind::Block { block, parameters } => {
+                json!({"kind":"block", "block":block.0, "parameters":expr_ids(parameters,&mut used)})
+            }
+            NodeKind::Statement {
+                block,
+                index,
+                results,
+                operands,
+            } => {
+                json!({"kind":"statement", "block":block.0,"index":index,"operation":operation(f.operation(id).expect("statement")),"results":expr_ids(results,&mut used),"operands":expr_ids(operands,&mut used)})
+            }
+            NodeKind::Transfer {
+                block,
+                kind,
+                operands,
+                edges,
+            } => {
+                json!({"kind":"transfer", "block":block.0,"transfer":transfer(*kind),"invert_display":f.inverted(id),"operands":expr_ids(operands,&mut used),"edges":edges.iter().map(|e|edge(e,&mut used)).collect::<Vec<_>>()})
+            }
+        };
+        row["id"] = json!(id.0);
+        row["parent"] = json!(node.parent.map(|p| p.0));
+        row["children"] = json!(keep(&node.children));
+        row["comment"] = json!(f.node_comment(id));
+        row["collapsed"] = json!(f.collapsed(id));
+        row["origins"] = json!({"sites":origins.sites.iter().copied().map(site).collect::<Vec<_>>(),"values":origins.values.iter().map(|v|v.0).collect::<Vec<_>>(),"pcs":origins.pcs.iter().copied().map(addr).collect::<Vec<_>>()});
+        nodes.push(row);
+    };
+    if zoom.is_some() {
+        visible.iter().copied().for_each(emit);
+    } else {
+        (0..f.nodes.len()).map(NodeId).for_each(emit);
+    }
+    let expressions: Vec<_> = used
+        .into_iter()
+        .map(|id| {
+            let e = &f.expressions[id.0];
+            let mut row = match &e.kind {
+                ExprKind::Literal(b) => json!({"kind":"literal", "value":b.to_string()}),
+                ExprKind::Value {
+                    id: value,
+                    definition,
+                } => {
+                    let def = match definition {
+                        DefSite::FunctionParam => json!({"kind":"function_param"}),
+                        DefSite::BlockParam(b) => json!({"kind":"block_param", "block":b.0}),
+                        DefSite::InstResult { block, inst } => {
+                            json!({"kind":"instruction", "site":site(Site::Inst(*block,*inst))})
+                        }
+                    };
+                    json!({"kind":"value", "value_id":value.0, "definition":def})
+                }
+            };
+            row["id"] = json!(id.0);
+            row["width_bits"] = json!(e.width.bits());
+            row["name"] = json!(f.expression_name(id));
+            row["expanded"] = json!(f.expanded(id));
+            row["hint"] = json!(
+                f.display_hint(id)
+                    .map(|h| json!({"kind":h.kind(),"text":h.text()}))
+            );
+            row
+        })
+        .collect();
+    let site_rows: Vec<_> = sites.into_iter().map(|s| {
+        let row = &map.sites[&s];
+        json!({"site":site(s), "statement":row.statement.0, "external_owner":!selected(&row.statement), "disposition":disposition(row.disposition), "nodes":keep(&row.nodes)})
+    }).collect();
+    let value_rows: Vec<_> = values
+        .into_iter()
+        .map(|v| json!({"value":v.0,"nodes":keep(map.for_value(v))}))
+        .collect();
+    let pc_rows: Vec<_> = pcs
+        .into_iter()
+        .map(|pc| json!({"address":addr(pc),"nodes":keep(map.for_pc(pc))}))
+        .collect();
+    let diagnostics: Vec<_> = f.diagnostics().iter().map(|d|json!({"function":addr(d.function), "source":addr(d.source), "target":d.target.map(addr), "kind":format!("{:?}",d.kind)})).collect();
+    let limits = subject.limits;
+    let annotation = f.proof_annotation().map(|a| json!({"note":a.note,"source":format!("{:?}",a.authority.source),"scope":a.authority.scope,"validity":format!("{:?}",a.authority.validity),"completeness":format!("{:?}",a.authority.completeness),"premises":a.authority.premises,"descriptive_only":true}));
+    json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":format!("{:?}",subject.readonly_contract),"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":format!("{:?}",subject.mxcsr),"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
+        "strict":f.strict(),"presentation_revision":f.presentation_revision(),"root":f.root.0,"nodes":nodes,"expressions":expressions,"zoom":projection,"boundary_edges":boundary,
+        "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true})
+}
+fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
+    let doc = super::Envelope {
+        target: f.subject().target.identity(),
+        view: f.witnesses.view,
+        frame: f.witnesses.frame,
+        memory: f.body().observation().memory(),
+        strict: f.strict(),
+        type_notice: f.type_notice.as_deref(),
+    }
+    .document(vec![function(f, zoom)]);
+    serde_json::to_string_pretty(&doc).map_err(io::Error::other)
+}
+impl DecompFunc {
+    pub fn to_json(&self) -> io::Result<String> {
+        document(self, None)
+    }
+}
+impl Zoom<'_> {
+    pub fn to_json(&self) -> io::Result<String> {
+        document(self.function, Some(self))
+    }
+}

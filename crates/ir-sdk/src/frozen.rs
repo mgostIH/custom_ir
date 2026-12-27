@@ -64,14 +64,6 @@ pub use ir_workbench::claim::snapshot::{
     SnapshotOrigin, SnapshotOriginView,
 };
 
-fn lifter_for(target: MachineTarget) -> &'static dyn Lifter {
-    match target.profile().isa() {
-        Isa::X86_64 => &arch_x86::X86,
-        Isa::Gba => &arch_gba::Gba,
-        Isa::MipsO32 => &arch_mips::Vr4300,
-    }
-}
-
 fn snapshot_lifter(snapshot: &CodeSnapshot) -> Box<dyn Lifter> {
     let policy = snapshot.policy();
     match snapshot.placement().target().profile().isa() {
@@ -960,13 +952,13 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
         let snap = self.code.snapshot();
         let placement = snap.placement();
         let extent = placement.extent();
-        let lifter = lifter_for(T::MACHINE);
+        let lifter = snapshot_lifter(snap);
         let isa = T::MACHINE.profile().isa();
         let mut cursor = self.address();
         let mut instructions = Vec::new();
         while extent.contains_range(cursor.pc, 1) {
             let unit = snap
-                .decode_at(cursor, lifter)
+                .decode_at(cursor, lifter.as_ref())
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
             let off = extent
                 .offset_of(cursor.pc)

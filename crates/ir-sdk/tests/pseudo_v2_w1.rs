@@ -102,6 +102,7 @@ fn static_entry_preserves_owner_context_and_unelided_strict_bytes() -> TestResul
     let f = lifted.decompile(PseudoStyle::Strict)?;
     assert_ownership(&f, &lifted.discovery().bodies[&lifted.entry()])?;
     assert_eq!(f.subject().target, lifted.machine());
+    assert!(!f.zoom_at(f.subject().entry, 0)?.entry_omitted);
     assert_eq!(f.diagnostics(), lifted.discovery().graph.diagnostics);
     assert!(
         matches!(&f.subject().source, DecompSource::Image { digest, placement, discipline: LiftDiscipline::Numeric }

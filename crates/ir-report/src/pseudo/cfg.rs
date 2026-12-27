@@ -8,7 +8,8 @@ pub(super) struct Cfg {
 }
 
 pub(super) struct NaturalLoop {
-    pub latch: usize,
+    /// Sorted unique sources. Parallel arms retain distinct edges in the L1.
+    pub latches: Vec<usize>,
     pub members: Vec<usize>,
 }
 
@@ -67,31 +68,26 @@ impl Cfg {
         }
         let post = Dominators::new(&reverse, &forward, n);
         let mut loops: Vec<_> = (0..n).map(|_| None).collect();
-        let mut multiple = vec![false; n];
         let mut members = vec![usize::MAX; n];
         for (header, predecessors) in pred.iter().enumerate() {
-            for &latch in predecessors {
-                if !dom.dominates(header, latch) || multiple[header] {
-                    continue;
+            // Each predecessor list is already in block order. Walk the union
+            // once, stopping at the header (including for a self backedge).
+            let mut latches: Vec<_> = predecessors.iter().copied()
+                .filter(|&p| dom.dominates(header, p)).collect();
+            latches.dedup();
+            if latches.is_empty() { continue; }
+            let mut region = vec![header];
+            members[header] = header;
+            work.extend_from_slice(&latches);
+            while let Some(i) = work.pop() {
+                if members[i] != header && dom.dominates(header, i) {
+                    members[i] = header;
+                    region.push(i);
+                    work.extend(&pred[i]);
                 }
-                if loops[header].is_some() {
-                    loops[header] = None;
-                    multiple[header] = true;
-                    continue;
-                }
-                let mut region = vec![header];
-                members[header] = header;
-                work.push(latch);
-                while let Some(i) = work.pop() {
-                    if members[i] != header && dom.dominates(header, i) {
-                        members[i] = header;
-                        region.push(i);
-                        work.extend(&pred[i]);
-                    }
-                }
-                region.sort_unstable();
-                loops[header] = Some(NaturalLoop { latch, members: region });
             }
+            region.sort_unstable();
+            loops[header] = Some(NaturalLoop { latches, members: region });
         }
         Self {
             pred,
