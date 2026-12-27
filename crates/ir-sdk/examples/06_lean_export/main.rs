@@ -117,6 +117,7 @@ private def runRax : Option Nat := do
   pure rax.bits.toNat
 
 example : runRax = some 0x0d := by decide
+example : runRax ≠ some 0x0e := by decide
 "#;
     let negative_theorem = r#"
 example : runRax = some 0x0e := by decide
@@ -133,6 +134,14 @@ example : runRax = some 0x0e := by decide
         concrete_some_status,
         negative_control_status,
     })
+}
+
+#[cfg(feature = "lean")]
+fn is_expected_negative_rejection(err: &str) -> bool {
+    err.starts_with("<stdin>:")
+        && err.contains(": error: Tactic `decide` proved that the proposition")
+        && err.contains("runRax = some 14")
+        && err.contains("is false")
 }
 
 #[cfg(feature = "lean")]
@@ -160,17 +169,19 @@ fn main() -> Result<()> {
         LeanKernelStatus::Checked => {
             if s.concrete_some_status != LeanKernelStatus::Checked {
                 return Err(SdkError::analysis(format!(
-                    "concrete `runRax = some 0x0d` failed Lean 4 check: {:?}",
+                    "concrete `runRax = some 0x0d` (and `!= some 0x0e`) failed Lean 4 check: {:?}",
                     s.concrete_some_status
                 )));
             }
-            if !matches!(s.negative_control_status, LeanKernelStatus::Failed(_)) {
-                return Err(SdkError::analysis(format!(
-                    "negative control `runRax = some 0x0e` did not fail Lean 4 check: {:?}",
+            match &s.negative_control_status {
+                LeanKernelStatus::Failed(err) if is_expected_negative_rejection(err) => Ok(()),
+                LeanKernelStatus::Failed(_)
+                | LeanKernelStatus::Checked
+                | LeanKernelStatus::SkippedMissingLean => Err(SdkError::analysis(format!(
+                    "negative control `runRax = some 0x0e` did not produce expected Lean 4 kernel rejection: {:?}",
                     s.negative_control_status
-                )));
+                ))),
             }
-            Ok(())
         }
     }
 }

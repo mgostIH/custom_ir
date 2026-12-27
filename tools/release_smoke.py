@@ -408,7 +408,13 @@ def check_mcp_stdio(
                 isinstance(row, dict)
                 and row.get('name') == 'smoke_fn'
                 and row.get('indexed') is True
-                and type(row.get('entry')) is int
+                and isinstance((entry := row.get('entry')), list)
+                and len(entry) == 2
+                and type(entry[0]) is int
+                and type(entry[1]) is int
+                and entry[0] == 0
+                and entry[1] >= 0
+                and row.get('id') == f'{entry[1]:#x}/ctx{entry[0]}'
                 for row in find_fns
             )
         ):

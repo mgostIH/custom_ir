@@ -270,9 +270,9 @@ class ReleasePackageTests(unittest.TestCase):
                 '                inner = json.dumps({\n'
                 '                    "pattern": a["pattern"],\n'
                 '                    "functions": [{\n'
-                '                        "id": "4198400",\n'
-                '                        "display": "smoke_fn",\n'
-                '                        "entry": 4198400,\n'
+                '                        "id": "0x401140/ctx0",\n'
+                '                        "display": "smoke_fn@0x401140/ctx0",\n'
+                '                        "entry": [0, 4198720],\n'
                 '                        "name": "smoke_fn",\n'
                 '                        "demangled": None,\n'
                 '                        "indexed": True,\n'
@@ -329,7 +329,7 @@ class ReleasePackageTests(unittest.TestCase):
             zero_cli = root / 'zero-find-cli'
             zero_cli.write_text(
                 fake_cli.read_text(encoding='utf-8').replace(
-                    '"functions": [{\n                        "id": "4198400",\n                        "display": "smoke_fn",\n                        "entry": 4198400,\n                        "name": "smoke_fn",\n                        "demangled": None,\n                        "indexed": True,\n                    }],',
+                    '"functions": [{\n                        "id": "0x401140/ctx0",\n                        "display": "smoke_fn@0x401140/ctx0",\n                        "entry": [0, 4198720],\n                        "name": "smoke_fn",\n                        "demangled": None,\n                        "indexed": True,\n                    }],',
                     '"functions": [],',
                 ),
                 encoding='utf-8',
@@ -337,6 +337,30 @@ class ReleasePackageTests(unittest.TestCase):
             zero_cli.chmod(0o755)
             with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
                 check_mcp_stdio(zero_cli, root, env, elf=dummy_elf, work_dir=root)
+
+            # Scalar integer entry (instead of serialized Pc tuple [ctx, pc]) must fail.
+            int_entry_cli = root / 'int-entry-cli'
+            int_entry_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace('"entry": [0, 4198720]', '"entry": 4198720'),
+                encoding='utf-8',
+            )
+            int_entry_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
+                check_mcp_stdio(int_entry_cli, root, env, elf=dummy_elf, work_dir=root)
+
+            # Non-zero context or mismatched id must fail.
+            for label, old, new in [
+                ('bad-ctx', '"entry": [0, 4198720]', '"entry": [1, 4198720]'),
+                ('bad-id', '"id": "0x401140/ctx0"', '"id": "4198720"'),
+            ]:
+                bad_cli = root / f'{label}-cli'
+                bad_cli.write_text(
+                    fake_cli.read_text(encoding='utf-8').replace(old, new),
+                    encoding='utf-8',
+                )
+                bad_cli.chmod(0o755)
+                with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
+                    check_mcp_stdio(bad_cli, root, env, elf=dummy_elf, work_dir=root)
 
             # Unindexed smoke_fn row must fail structured JSON check.
             unindexed_cli = root / 'unindexed-find-cli'
