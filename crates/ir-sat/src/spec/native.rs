@@ -55,29 +55,6 @@ impl From<&str> for StepReplayError {
     fn from(error: &str) -> Self { Self::Unexpected(error.into()) }
 }
 
-// MachineEnv has a String error boundary. Tag a rejected event at its source;
-// no other interpreter error (including a failed resume) is a guest fault.
-struct StepHost<'a, 'b> {
-    host: &'a mut Host<'b>,
-    failure: fn(String) -> StepReplayError,
-}
-
-impl ir_eval::MachineEnv for StepHost<'_, '_> {
-    fn memory_address(&self, operand: &Bits) -> u64 { self.host.memory_address(operand) }
-
-    fn event(&mut self, event: ir_eval::Event<'_>) -> Result<Option<Bits>, String> {
-        use ir_eval::Event;
-        self.host.event(event).inspect_err(|_| {
-            self.failure = match event {
-                Event::ReadInput(0, ir_core::ast::Width::B16) => |_| StepReplayError::UndefinedFlags,
-                Event::ReadMem(..) | Event::WriteMem(..) | Event::Trap(_) => StepReplayError::Fault,
-                Event::ReadReg(..) | Event::WriteReg(..) | Event::ReadInput(..)
-                | Event::Barrier(_) | Event::DeviceRead(..) | Event::DeviceWrite(..) => StepReplayError::Unexpected,
-            };
-        })
-    }
-}
-
 /// Where one concrete step of the binary (see [`step`]) ended.
 pub(super) enum StepEnd {
     /// It entered cut block `block` with these parameter values, registers and memory.
@@ -139,8 +116,7 @@ pub(super) fn step(
                 let site = machine.site().ok_or("missing replay site")?;
                 host.set_site(site);
                 let mut at = match site { Site::Term(b) => Some(b.0 as usize), Site::Inst(..) => None };
-                let mut env = StepHost { host: &mut host, failure: StepReplayError::Unexpected };
-                if let Step::Exit(exit) = machine.step(&mut env).map_err(env.failure)? {
+                if let Step::Exit(exit) = machine.step(&mut host).map_err(host.replay_failure)? {
                     if let Some(stack) = &mut stack
                         && let Some(Site::Term(caller)) = host.advance(stack, &mut machine, site, &exit)? {
                         at = Some(caller.0 as usize);
@@ -1350,6 +1326,69 @@ mod tests {
         assert!(matches!(run("fn @f() -> () { entry: %u:bv8 = read_input[0,bv8]\n ret }", 1),
             Err(StepReplayError::Unexpected(_))));
         assert!(matches!(run("fn @f(%x:bv8) -> bv8 { entry: ret %x }", 1), Err(StepReplayError::Unexpected(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn only_valid_memory_events_can_reproduce_guest_faults() {
+        use ir_core::ast::{Access, Endian, Width};
+        use ir_eval::{Event, MachineEnv};
+        let contract = Contract { binary_bus: Bus::Gba, ..Default::default() };
+        let memory = PhysicalMemory::all(&contract);
+        let reject = |event| {
+            let mut registers = BTreeMap::new();
+            let mut stores = Vec::new();
+            let mut host = Host::new(&contract, Bus::Gba, &memory, &mut registers, &mut stores, 0);
+            let error = host.event(event).expect_err("rejected memory event");
+            (host.replay_failure)(error)
+        };
+        let half = Access { width: Width::B16, endian: Endian::Little, align: 2 };
+        let value = Bits::from_u64(Width::B8, 1);
+        // An invalid encoding or value must not be hidden by misalignment or an unmapped address.
+        assert!(matches!(reject(Event::WriteMem(1, half, &value)),
+            StepReplayError::Unexpected(why) if why.contains("write width mismatch")));
+        assert!(matches!(reject(Event::ReadMem(1, Access { align: 3, ..half })),
+            StepReplayError::Unexpected(why) if why.contains("unsupported memory access")));
+        assert!(matches!(reject(Event::ReadMem(1, Access { endian: Endian::Big, ..half })),
+            StepReplayError::Unexpected(why) if why.contains("unsupported GBA bus access")));
+        assert!(matches!(reject(Event::ReadMem(1, half)),
+            StepReplayError::Fault(why) if why.contains("alignment precondition")));
+        assert!(matches!(reject(Event::ReadMem(2, half)),
+            StepReplayError::Fault(why) if why.contains("unmapped")));
+    }
+
+    #[test]
+    fn protected_and_invalid_guest_addresses_remain_memory_faults() -> Result<(), String> {
+        use crate::{receipt::{MachineKind, Program}, spec::{Byte, Region}};
+        use ir_core::{ast::{Access, ContextId, Endian, Width}, provenance::Address};
+        use ir_eval::{Event, MachineEnv};
+        let mut contract = Contract {
+            regions: vec![
+                Region::absolute(0x1000, vec![Byte::fixed(0); 2], RegionKind::ReadOnly)?,
+                Region::absolute(0x2000, vec![Byte::fixed(0); 2], RegionKind::MmioWrite)?,
+            ],
+            ..Default::default()
+        };
+        let memory = PhysicalMemory::all(&contract);
+        let half = Access { width: Width::B16, endian: Endian::Little, align: 1 };
+        let value = Bits::from_u64(Width::B16, 1);
+        let fault = |c: &Contract, event, reason: &str| {
+            let mut registers = BTreeMap::new();
+            let mut stores = Vec::new();
+            let mut host = Host::new(c, Bus::Flat, &memory, &mut registers, &mut stores, 0);
+            host.protected.push(0x3000);
+            let error = host.event(event).expect_err("guest memory fault");
+            assert!(matches!((host.replay_failure)(error), StepReplayError::Fault(why) if why.contains(reason)));
+        };
+        fault(&contract, Event::WriteMem(0x1000, half, &value), "read-only");
+        fault(&contract, Event::ReadMem(0x2000, half), "write-only");
+        fault(&contract, Event::WriteMem(0x3000, half, &value), "active return slot");
+        fault(&contract, Event::ReadMem(u64::MAX, half), "unmapped");
+        contract.machine = Some(Program::supplied(
+            Address { context: ContextId(0), pc: 0 }, MachineKind::MipsO32N64,
+            &arch_common::abi::O32, parse("fn @f() -> () { entry: ret }")?,
+        )?);
+        fault(&contract, Event::ReadMem(0x8000_0000, half), "non-sign-extended O32");
         Ok(())
     }
 

@@ -67,28 +67,46 @@ impl GbaWindow {
     }
 }
 
+/// An invalid transfer description is not evidence that the guest faulted.
+#[derive(Debug)]
+pub(super) enum MemoryError {
+    Fault(String),
+    Invalid(String),
+}
+
+impl From<MemoryError> for String {
+    fn from(error: MemoryError) -> Self {
+        match error {
+            MemoryError::Fault(reason) | MemoryError::Invalid(reason) => reason,
+        }
+    }
+}
+
 impl Bus {
     /// Address of the first physical byte in this explicitly supplied memory model.
     /// `align` constrains the original CPU address; a checked aligned-analysis
     /// lift cannot establish its precondition by rounding the address down first.
     pub fn physical(self, address: u64, access: Access) -> Result<u64, String> {
+        self.checked_physical(address, access).map_err(Into::into)
+    }
+
+    pub(super) fn checked_physical(self, address: u64, access: Access) -> Result<u64, MemoryError> {
         if !access.width.bits().is_multiple_of(8) || !access.align.is_power_of_two() {
-            return Err(format!("unsupported memory access {access:?}"));
+            return Err(MemoryError::Invalid(format!("unsupported memory access {access:?}")));
         }
+        let size = access.width.bits() / 8;
+        if self == Self::Gba && (address > u64::from(u32::MAX) || access.endian != Endian::Little
+            || !matches!(size, 1 | 2 | 4) || !(access.align == 1 || access.align == size)) {
+            return Err(MemoryError::Invalid(format!("unsupported GBA bus access: {access:?}")));
+        }
+        // Only a supported access can fault on its original CPU alignment.
         if !address.is_multiple_of(u64::from(access.align)) {
-            return Err(format!("alignment precondition failed at {address:#x}: {access:?}"));
+            return Err(MemoryError::Fault(format!("alignment precondition failed at {address:#x}: {access:?}")));
         }
-        match self {
-            Self::Flat => Ok(address),
-            Self::Gba => {
-                let size = access.width.bits() / 8;
-                if address > u64::from(u32::MAX) || access.endian != Endian::Little || !matches!(size, 1 | 2 | 4)
-                    || !(access.align == 1 || access.align == size) {
-                    return Err(format!("unsupported GBA bus access: {access:?}"));
-                }
-                Ok(address & !u64::from(size - 1))
-            }
-        }
+        Ok(match self {
+            Self::Flat => address,
+            Self::Gba => address & !u64::from(size - 1),
+        })
     }
 }
 
