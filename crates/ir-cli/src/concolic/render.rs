@@ -1,33 +1,25 @@
+//! Render owned [`ir_sdk::concolic::ConcolicReport`] values as CLI JSON or text.
+//!
+//! Limitation classification lives exclusively in `ir_sdk::concolic::SearchLimitation`
+//! and `ir_sdk::concolic::collect_limitations`.
+
 use std::collections::BTreeMap;
 use std::io::Write;
 
 use ir_core::ast::Bits;
-use ir_core::provenance::Address;
-use ir_sat::concolic::{Exploration, Inputs};
+use ir_sdk::concolic::{ConcolicInputs, ConcolicReport, SearchLimitation};
 use serde_json::{Value, json};
 
-use crate::eval::Guest;
-
-use super::lift::LiftedProgram;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_json(
-    machine: Option<(&Guest<'_, '_>, &LiftedProgram)>,
-    entry: Option<Address>,
-    target: Option<&str>,
-    exploration: &Exploration,
-    root_branch_outcomes: usize,
-    undefined_flags_reads: u64,
-    elapsed_ms: f64,
-    seed_file: Option<String>,
-) -> Value {
-    let format_inputs = |inputs: &Inputs| -> Value {
+pub(super) fn render_json(report: &ConcolicReport) -> Value {
+    let format_inputs = |inputs: &ConcolicInputs| -> Value {
         let regs: BTreeMap<String, String> = inputs
             .registers
             .iter()
             .map(|(&id, bits)| {
-                let name = machine
-                    .and_then(|(g, _)| g.reg_name(id).ok().map(str::to_owned))
+                let name = report
+                    .reg_names
+                    .get(&id)
+                    .map(|s| (*s).to_owned())
                     .unwrap_or_else(|| format!("r{}", id.0));
                 (name, format_bits(bits))
             })
@@ -41,39 +33,31 @@ pub(super) fn render_json(
         json!({"params": params, "registers": regs, "memory": mem})
     };
 
-    let winner = exploration.winning_run.map(|idx| {
-        let run = &exploration.runs[idx];
-        let trap_pc = run
-            .trap
-            .and_then(|t| machine.and_then(|(_, p)| p.pc_of_site(t.function, t.site)))
-            .map(|a| format!("{:#x}", a.pc));
+    let winner = report.winner().map(|case| {
+        let trap_pc = case.trap.as_ref().and_then(|t| t.pc).map(|a| format!("{:#x}", a.pc));
         json!({
-            "run_index": idx,
-            "exit": format!("{:?}", run.exit),
+            "run_index": case.run_index,
+            "exit": format!("{:?}", case.exit),
             "trap_pc": trap_pc,
-            "inputs": format_inputs(&run.inputs),
+            "inputs": format_inputs(&case.inputs),
         })
     });
 
-    let traps: Vec<Value> = exploration
-        .coverage
+    let traps: Vec<Value> = report
         .traps
         .iter()
         .map(|trap| {
-            let pc = machine
-                .and_then(|(_, p)| p.pc_of_site(trap.function, trap.site))
-                .map(|a| format!("{:#x}", a.pc));
+            let pc = trap.pc.map(|a| format!("{:#x}", a.pc));
             json!({"site": format!("{:?}", trap.site), "pc": pc, "reason": trap.reason.to_string()})
         })
         .collect();
 
-    let indirect_targets: Vec<Value> = exploration
-        .coverage
-        .scoped_indirect
+    let indirect_targets: Vec<Value> = report
+        .indirect_targets
         .iter()
-        .map(|(scope, ind)| {
+        .map(|ind| {
             json!({
-                "function": scope.map(|a| format!("{:#x}", a.pc)),
+                "function": ind.function.map(|a| format!("{:#x}", a.pc)),
                 "site": format!("{:?}", ind.site),
                 "target": format!("{:#x}", ind.address.pc),
                 "context": ind.address.context.0,
@@ -81,93 +65,47 @@ pub(super) fn render_json(
         })
         .collect();
 
-    let failures: Vec<Value> = exploration
+    let failures: Vec<Value> = report
         .failures
         .iter()
-        .take(16)
-        .map(|f| json!({"goal": format!("{:?}", f.candidate.goal), "error": f.error}))
+        .map(|f| json!({"goal": f.goal, "error": f.error}))
         .collect();
 
-    let s = exploration.solver_stats;
-    let mut incomplete_reasons: Vec<&'static str> = Vec::new();
-    if exploration.run_limit_reached {
-        incomplete_reasons.push("run_limit_reached");
-    }
-    if !exploration.indirect_complete {
-        incomplete_reasons.push("indirect_incomplete");
-    }
-    if s.clipped_queries > 0 {
-        incomplete_reasons.push("solver_budget_clipped");
-    }
-    if !exploration.failures.is_empty() {
-        incomplete_reasons.push("run_failures");
-    }
-    if exploration.coverage_pruned > 0 {
-        incomplete_reasons.push("coverage_pruned");
-    }
-    if exploration.concretizations > 0 {
-        incomplete_reasons.push("address_or_payload_concretized");
-    }
-    if exploration.fp_non_trapping_pins > 0 {
-        incomplete_reasons.push("fp_non_trapping_assumed");
-    }
-    if exploration.fp_trap_exit_pruned > 0 {
-        incomplete_reasons.push("fp_trap_exit_pruned");
-    }
-    if exploration.rom_table_restricted > 0 {
-        incomplete_reasons.push("rom_table_restricted");
-    }
-    if exploration.rom_address_class_restricted > 0 {
-        incomplete_reasons.push("rom_address_class_restricted");
-    }
-    if exploration.unimplemented_traps > 0 {
-        incomplete_reasons.push("unimplemented_instruction_hit");
-    }
-    if exploration.consistency_unevaluated > 0 {
-        incomplete_reasons.push("consistency_check_unevaluated");
-    }
-    if undefined_flags_reads > 0 {
-        incomplete_reasons.push("x86_undefined_flags_fixed_zero");
-    }
-    let verdict = if target.is_some() {
-        if exploration.target_reached {
-            "reached"
-        } else if !incomplete_reasons.is_empty() {
-            "unknown"
-        } else {
-            "not_reached"
-        }
-    } else {
-        "explored"
-    };
+    let incomplete_reasons: Vec<&'static str> = report
+        .incomplete
+        .iter()
+        .copied()
+        .map(SearchLimitation::as_str)
+        .collect();
 
+    let s = report.solver;
     json!({
-        "verdict": verdict,
-        "entry": entry.map(|a| format!("{:#x}", a.pc)),
-        "target": target,
-        "target_reached": exploration.target_reached,
-        "runs": exploration.runs.len(),
-        "failures_count": exploration.failures.len(),
+        "verdict": report.outcome.as_str(),
+        "entry": report.entry.map(|a| format!("{:#x}", a.pc)),
+        "target": report.target,
+        "target_reached": report.outcome == ir_sdk::concolic::ConcolicOutcome::Reached,
+        "runs": report.runs,
+        "failures_count": report.failures_count,
         "failures": failures,
-        "run_limit_reached": exploration.run_limit_reached,
-        "indirect_complete": exploration.indirect_complete,
+        "run_limit_reached": report.run_limit_reached,
+        "indirect_complete": report.indirect_complete,
         "incomplete_reasons": incomplete_reasons,
-        "coverage_pruned": exploration.coverage_pruned,
-        "fp_trap_exit_pruned": exploration.fp_trap_exit_pruned,
-        "rom_table_restricted": exploration.rom_table_restricted,
-        "rom_address_class_restricted": exploration.rom_address_class_restricted,
-        "unimplemented_traps": exploration.unimplemented_traps,
-        "consistency_unevaluated": exploration.consistency_unevaluated,
-        "undefined_flags_reads": undefined_flags_reads,
-        "concretizations": exploration.concretizations,
-        "branches_covered": exploration.coverage.branches.len(),
-        "scoped_branches_covered": exploration.coverage.total_branches(),
-        "root_branch_outcomes": root_branch_outcomes,
+        "coverage_pruned": report.coverage_pruned,
+        "fp_trap_exit_pruned": report.fp_trap_exit_pruned,
+        "rom_table_restricted": report.rom_table_restricted,
+        "rom_address_class_restricted": report.rom_address_class_restricted,
+        "unimplemented_traps": report.unimplemented_traps,
+        "consistency_unevaluated": report.consistency_unevaluated,
+        "undefined_flags_reads": report.undefined_flags_reads,
+        "concretizations": report.concretizations,
+        "branches_covered": report.branches_covered,
+        "scoped_branches_covered": report.scoped_branches_covered,
+        "root_branch_outcomes": report.root_branch_outcomes,
         "indirect_targets": indirect_targets,
         "traps": traps,
         "winner": winner,
-        "seed_file": seed_file,
-        "elapsed_ms": elapsed_ms,
+        "seed_file": report.seed_file,
+        "elapsed_ms": report.elapsed_ms,
         "solver": {
             "queries": s.queries,
             "sat": s.sat,

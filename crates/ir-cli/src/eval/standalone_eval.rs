@@ -77,7 +77,12 @@ pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Litera
 }
 
 impl ImageIr<'_> {
-    pub(super) fn prepare(self, guest: &Guest<'_, '_>, entry: Address, cfg: &mut SandboxConfig) -> Result<ResolvedFunction, String> {
+    pub(super) fn prepare(
+        self,
+        guest: &Guest<'_, '_>,
+        entry: Address,
+        cfg: &mut SandboxConfig,
+    ) -> Result<ir_sdk::eval::ImageIrInput, String> {
         let (function, _) = standalone::inline_structure(self.text)?;
         if !function.params.is_empty() || !function.returns.is_empty() {
             return Err("image-backed replay requires a machine L1 signature with no parameters or return values; use standalone --ir for SSA arguments".into());
@@ -89,23 +94,34 @@ impl ImageIr<'_> {
             {
                 return Err(format!("invalid machine register {} or width", id.0));
             }
-            if let Op::ReadInput(id, width) = inst.op && widths.insert(id, width).is_some_and(|w| w != width) {
+            if let Op::ReadInput(id, width) = inst.op
+                && widths.insert(id, width).is_some_and(|w| w != width)
+            {
                 return Err(format!("conflicting widths for input {id}"));
             }
         }
+        let mut inputs = BTreeMap::new();
         for (id, value) in self.inputs {
             value.validate()?;
             let width = *widths.get(&id).ok_or_else(|| format!("unknown root input {id}"))?;
-            cfg.inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
+            inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
         let provenance = replay_provenance(self.text, &function, guest, entry)?;
         // Re-establish use obligations before accepting any imported observer.
         let mut root = Lifted::new(function, provenance, 0);
         let layout = cfg.replay.as_ref().ok_or("missing image replay layout")?;
-        if guest.x86() { status::guard(&mut root)?; }
+        if guest.x86() {
+            status::guard(&mut root)?;
+        }
         eval_lift::preserve_uses(&mut root, layout.opaque_widths())?;
         ir_core::verify::verify_with_layout(&root.function, layout)?;
-        Ok(ResolvedFunction { function: root.function.into(), provenance: root.provenance.into() })
+        Ok(ir_sdk::eval::ImageIrInput {
+            body: ir_eval::sandbox::ResolvedFunction {
+                function: root.function.into(),
+                provenance: root.provenance.into(),
+            },
+            inputs,
+        })
     }
 }
 
@@ -342,44 +358,84 @@ pub(super) fn evaluate(input: &(Function, Names), abi: Option<GuestAbi>, args: &
         };
         if initial_regs.insert(id, bits).is_some() { return Err(format!("duplicate register binding {key:?}")); }
     }
-    let mut buffers_config = BTreeMap::new();
+    let mut buffers_config = Vec::new();
+    let mut seen_buf = BTreeSet::new();
     let mut pointer_width = None;
     for (key, buf) in &opts.buffers {
         let id = register(key, abi)?;
-        if initial_regs.contains_key(&id) || buffers_config.insert(id, buf.spec(key)?).is_some() {
+        if initial_regs.contains_key(&id) || !seen_buf.insert(id) {
             return Err(format!("duplicate register binding {key:?}"));
         }
         if let Some(width) = widths.get(&id).copied().or_else(|| desc(id).map(|r| r.width)) {
-            if !matches!(width.bits(), 32 | 64) { return Err(format!("buffer {key} requires a 32- or 64-bit pointer register")); }
+            if !matches!(width.bits(), 32 | 64) {
+                return Err(format!("buffer {key} requires a 32- or 64-bit pointer register"));
+            }
             if pointer_width.replace(width).is_some_and(|prior| prior != width) {
                 return Err("standalone buffers must use a common pointer width".into());
             }
         }
+        let spec = buf.spec(key)?;
+        buffers_config.push(ir_sdk::eval::EvalBufferSpec {
+            reg: id,
+            name: spec.name,
+            initial_bytes: spec.initial_bytes,
+            size: spec.size,
+            uninitialized: spec.uninitialized,
+        });
     }
-    let inspections = opts.inspect_mem.iter().map(|text| {
-        let (key, len) = inspect_spec(text)?;
-        let id = register(key, abi)?;
-        Ok::<_, String>((id, len))
-    }).collect::<Result<Vec<_>, _>>()?;
-    let config = SandboxConfig {
-        addr_bits: pointer_width.or_else(|| abi.map(|a| a.frame().pointer_width)).unwrap_or(Width::B64).bits(),
-        arguments, initial_regs,
-        buffers: buffers_config.into_iter().collect(),
-        observed_regs: inspections.iter().map(|&(id, _)| id).collect(),
-        max_steps: opts.max_steps, ..SandboxConfig::default()
+    let inspections = opts
+        .inspect_mem
+        .iter()
+        .map(|text| {
+            let (key, len) = inspect_spec(text)?;
+            let id = register(key, abi)?;
+            Ok::<_, String>((id, spelling(id), len))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let addr_bits = pointer_width
+        .or_else(|| abi.map(|a| a.frame().pointer_width))
+        .unwrap_or(Width::B64)
+        .bits();
+    let arg_texts: Vec<String> = arguments.iter().map(bits_text).collect();
+    let run = ir_sdk::eval::eval_ir_with_options(
+        f,
+        ir_sdk::eval::StandaloneIrEvalRequest {
+            arguments,
+            registers: initial_regs,
+            buffers: buffers_config,
+            inspect_mem: inspections,
+            addr_bits,
+            abi_label: abi.map_or_else(|| "none".to_owned(), |a| a.frame().name.to_owned()),
+            max_steps: opts.max_steps,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let regs = |map: &BTreeMap<RegId, Bits>| {
+        map.iter()
+            .map(|(&id, bits)| (spelling(id), bits_text(bits)))
+            .collect::<BTreeMap<_, _>>()
     };
-    let run = sandbox::evaluate_standalone(f, &config)?;
-    let regs = |map: &BTreeMap<RegId, Bits>| map.iter()
-        .map(|(&id, bits)| (spelling(id), bits_text(bits))).collect::<BTreeMap<_, _>>();
-    let inspected: Vec<_> = inspections.into_iter().map(|(id, len)| memory(&run, id, &spelling(id), len, config.addr_bits)).collect();
+    let inspected = render::render_inspected(&run.inspected_memory);
     Ok(json!({
-        "source":standalone::SOURCE, "function":f.name,
-        "contracts":{"source":standalone::SOURCE, "register_abi":abi.map(|a| a.frame().name),
-            "address_bits":config.addr_bits, "max_steps":config.max_steps, "external_callees":false},
-        "inputs":{"arguments":config.arguments.iter().map(bits_text).collect::<Vec<_>>(), "registers":regs(&config.initial_regs)},
-        "steps":run.steps, "verdict":declared_verdict(&run.verdict),
-        "return_values":run.return_values.iter().map(bits_text).collect::<Vec<_>>(),
-        "final_regs":regs(&run.state.registers), "buffers":buffers(&run), "inspected_memory":inspected,
+        "source": standalone::SOURCE,
+        "function": f.name,
+        "contracts": {
+            "source": standalone::SOURCE,
+            "register_abi": abi.map(|a| a.frame().name),
+            "address_bits": run.contract.addr_bits,
+            "max_steps": run.contract.max_steps,
+            "external_callees": false,
+        },
+        "inputs": {
+            "arguments": arg_texts,
+            "registers": regs(&run.initial_regs),
+        },
+        "steps": run.steps,
+        "verdict": declared_verdict(&run.stop.to_verdict()),
+        "return_values": run.return_values.iter().map(bits_text).collect::<Vec<_>>(),
+        "final_regs": regs(&run.registers),
+        "buffers": render::render_buffers(&run.buffers),
+        "inspected_memory": inspected,
     }))
 }
 

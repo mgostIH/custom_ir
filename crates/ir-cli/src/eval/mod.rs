@@ -4,18 +4,16 @@ use std::{
     io::{self, Write},
 };
 
-use arch_common::{Abi, Lifted, Lifter, PointerDisplacement, RegDesc, ReturnAddress};
+use arch_common::{Abi, Lifted, Lifter, RegDesc};
 use ir_analysis::Pc;
 use ir_core::{
-    ast::{Bits, BlockId, Endian, RegId, Term},
+    ast::{Bits, BlockId, RegId, Term},
     provenance::{Address, Site as IrSite},
 };
 use ir_eval::sandbox::{
-    self, BumpAllocatorConfig, BytePreview, CalleeResolver, MemoryRegion, ResolvedFunction, SandboxConfig,
-    SandboxResult, ScratchBufferAlias, ScratchBufferSpec, Verdict,
+    BytePreview, MemoryRegion, SandboxConfig, ScratchBufferSpec, Verdict,
 };
-use ir_index::{CallArgValue, CallSiteArg, PublishedSummary, WorkspaceSession};
-use ir_sat::deobf::{self, ConcretizeConfig, ConcretizeVerdict};
+use ir_index::{CallSiteArg, PublishedSummary, WorkspaceSession};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -33,18 +31,13 @@ pub(super) const MAX_BUFFER: usize = 64 << 10;
 pub(super) const MAX_BUFFERS: usize = 8;
 pub(super) const MAX_INSPECTIONS: usize = 8;
 pub(super) const MAX_REGS: usize = 64;
-const MAX_MAPPED_BYTES: usize = 128 << 20;
 pub(super) const MAX_MEMORY_REGIONS: usize = 256;
 pub(super) const MAX_MEMORY_BYTES: usize = 1 << 20;
 const ANALYST_MEM: &str = "analyst_mem";
 const MAX_INDEX_QUERY_BYTES: usize = 16 << 20;
 const MAX_NAME: usize = 1024;
 const MAX_FUNCTIONS: usize = 64;
-const MAX_PREDECESSOR_LIFTS: usize = 8;
-const RESERVED_EXECUTION_LIFTS: usize = 8;
 const FRAME_BUFFER: usize = 256;
-const FRAME_BACKING: RegId = RegId(u16::MAX);
-const FRAME_BACKING_NAME: &str = "caller_frame_backing";
 const IMMUTABLE: &str = "immutable-image-bytes";
 const INITIAL: &str = "initial-data-bytes";
 const INITIAL_CODE: &str = "initial-code-bytes";
@@ -365,11 +358,13 @@ fn coordinate(value: &Literal) -> Result<(u64, Option<u32>), String> {
 }
 
 mod batch;
+#[cfg(test)]
 mod caller;
 mod cli;
 mod guest;
 mod loader;
 mod render;
+#[cfg(test)]
 mod resolver;
 mod seed;
 mod single;
@@ -378,6 +373,10 @@ mod snapshot;
 mod tests;
 
 pub(crate) use cli::{USAGE, run};
+#[cfg(test)]
+use caller::CallerFacts;
+#[cfg(test)]
+use resolver::Resolver;
 pub(crate) use guest::Guest;
 pub(crate) use loader::{
     cartridge_elf, concrete_readonly, guard_loader_bytes, unverified_instruction,
@@ -385,14 +384,11 @@ pub(crate) use loader::{
 pub(crate) use render::{write_json, write_text};
 pub(crate) use single::inline_memory_size;
 
-use batch::Site;
-use caller::{CallerFacts, site_inputs};
 use guest::interwork_return;
 #[cfg(test)]
 use render::record_overlay;
-use render::{bits_text, buffers, contracts, declared_verdict, memory, record_overlay_ops, registrations};
-use resolver::Resolver;
+use render::{bits_text, declared_verdict, record_overlay_ops, registrations};
 pub(crate) use seed::validate_seed_json;
 use seed::replay_seed;
-use single::{RunOptions, number, single_run};
-use snapshot::{check_boot_code, check_captured_code, check_image_code, prepare_capture};
+use single::{RunOptions, single_run};
+use snapshot::check_boot_code;

@@ -1,83 +1,9 @@
+//! CLI single-function evaluation delegating execution directly to `ir_sdk::eval`.
+
 use ir_image::ImageBytes;
+use ir_sdk::eval::{EvalBufferSpec, GuestEvalSpec, eval_image_ir, execute_eval};
+
 use super::*;
-
-fn smt(
-    guest: &Guest<'_, '_>,
-    body: &ResolvedFunction,
-    entry: Address,
-    cfg: &SandboxConfig,
-    reg: RegDesc,
-    resolver: &mut impl CalleeResolver,
-    supplied: bool,
-) -> Value {
-    if guest.x86() && status::may_be_undefined(&body.function, reg.id) {
-        return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":"output status bit may be undefined", "solver_calls":0}});
-    }
-    let mut observation = ConcretizeConfig {
-        abi: Some((cfg, entry)),
-        addr_bits: cfg.addr_bits,
-        stop_at: cfg.stop_at,
-        output_reg: reg.id,
-        output_width: Some(reg.width),
-        ..Default::default()
-    };
-    observation.limits.max_steps = observation.limits.max_steps.min(cfg.max_steps);
-    // Keep witness replay on the checked executable. Only native bytes can
-    // be lifted independently for symbolic evaluation, never supplied IR.
-    let symbolic = if guest.x86() && !supplied {
-        if let Err(reason) = status::check_reads(&body.function) {
-            return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":reason, "solver_calls":0}});
-        }
-        let mut proof = status::ProofStatus::default();
-        let decoded = eval_lift::body(entry, guest.abi.pointer_width, false, |at| {
-            let mut unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
-                |_, _| Err("unverified instruction bytes".into()))?;
-            if let Some(unit) = &mut unit { proof.prepare(unit, at)?; }
-            Ok(unit)
-        });
-        match decoded.and_then(|body| body.ok_or_else(|| "missing proof entry".into())) {
-            Ok(body) => Some(body),
-            Err(reason) => return json!({"register":reg.name, "verdict":{"kind":"Unknown", "reason":reason, "solver_calls":0}}),
-        }
-    } else { None };
-    let solver_body = symbolic.as_ref().unwrap_or(body);
-    let result = deobf::concretize_output(&solver_body.function, &solver_body.provenance, &observation);
-    let mut witness = |inputs: &deobf::WitnessInputs, value: &Bits| {
-        deobf::verify_witness(
-            &body.function,
-            &body.provenance,
-            entry,
-            cfg.clone(),
-            resolver,
-            &observation,
-            (inputs, value),
-        )?;
-        Ok::<_, String>(json!({"inputs":registrations(guest, inputs, None), "value":bits_text(value)}))
-    };
-    let report = match result {
-        ConcretizeVerdict::Unique { value, witness_inputs, solver_calls } => match witness(&witness_inputs, &value) {
-            Ok(witness) => {
-                json!({"kind":"Unique", "value":bits_text(&value), "witness":witness, "solver_calls":solver_calls})
-            }
-            Err(reason) => unknown_witness(&reason, solver_calls),
-        },
-        ConcretizeVerdict::Ambiguous { witness_a: (a, av), witness_b: (b, bv), solver_calls } => {
-            match witness(&a, &av).and_then(|a| witness(&b, &bv).map(|b| (a, b))) {
-                Ok((a, b)) => json!({"kind":"Ambiguous", "witness_a":a, "witness_b":b, "solver_calls":solver_calls}),
-                Err(reason) => unknown_witness(&reason, solver_calls),
-            }
-        }
-        ConcretizeVerdict::Unfeasible { solver_calls } => json!({"kind":"Unfeasible", "solver_calls":solver_calls}),
-        ConcretizeVerdict::Unknown { reason, solver_calls } => {
-            json!({"kind":"Unknown", "reason":reason, "solver_calls":solver_calls})
-        }
-    };
-    json!({"register":reg.name, "verdict":report})
-}
-
-fn unknown_witness(reason: &str, solver_calls: usize) -> Value {
-    json!({"kind":"Unknown", "reason":format!("witness replay failed: {reason}"), "solver_calls":solver_calls})
-}
 
 #[derive(Default)]
 pub(super) struct RunOptions<'a> {
@@ -99,13 +25,6 @@ pub(crate) fn inline_memory_size(pair: &str) -> Result<usize, String> {
     inline_memory(pair).map(|(_, _, len)| len)
 }
 
-fn map_analyst_memory(abi: &Abi<'_>, region: AnalystMemory) -> Result<MemoryRegion, String> {
-    let len = region.bytes.len() as u64;
-    let start = ir_index::GuestDataAddr::span(abi, region.start, len)?.get();
-    start.checked_add(len).ok_or("--mem address range overflows")?;
-    Ok(MemoryRegion { start, bytes: region.bytes, writable: true, name: ANALYST_MEM.into() })
-}
-
 impl ValidatedSingle {
     pub(crate) fn evaluate(self, image: &Image, index: Option<&mut WorkspaceSession>) -> Result<Value, String> {
         single_run(image, index, self, RunOptions::default())
@@ -125,16 +44,13 @@ pub(super) fn single_run(
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
     let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
-    let supplied_start = install_memory(&guest, &mut cfg, memory, captured.map(|(snapshot, _)| snapshot))?;
+
+    let mut registers = BTreeMap::new();
     let mut used = BTreeSet::new();
-    apply_registers(&guest, &mut cfg, &opts, &mut used)?;
+    apply_registers(&guest, &cfg, &mut registers, &opts, &mut used)?;
+
     let entry = if let Some((snapshot, explicit)) = captured {
-        let raw = if matches!(image.bytes(), ImageBytes::Gba { .. }) {
-            cfg.initial_regs.get(&arch_common::registers::gba::T).map_or(snapshot.entry, |t| (snapshot.entry & !1) | t.low_u64())
-        } else {
-            snapshot.entry
-        };
-        let entry = guest.captured_pc(raw)?;
+        let entry = ir_sdk::eval::resolve_captured_entry(guest.inner(), snapshot, &registers)?;
         if explicit && guest.select(&opts.entry, index.as_deref_mut())? != entry {
             return Err("--entry does not match the captured snapshot entry".into());
         }
@@ -142,99 +58,84 @@ pub(super) fn single_run(
     } else {
         guest.select(&opts.entry, index.as_deref_mut())?
     };
+
     if captured.is_none()
-        && supplied_start < cfg.regions.len()
-        && let ImageBytes::N64(image) = image.bytes()
+        && !memory.is_empty()
+        && let ImageBytes::N64(n64) = image.bytes()
+        && index.is_some()
     {
-        check_boot_code(image, entry, index.as_deref_mut(), &cfg.regions[supplied_start..])?;
+        let regions: Vec<MemoryRegion> = memory
+            .iter()
+            .map(|r| {
+                let len = r.bytes.len() as u64;
+                let start = ir_index::GuestDataAddr::span(guest.abi, r.start, len)?.get();
+                start
+                    .checked_add(len)
+                    .ok_or("memory region address overflows")?;
+                Ok(MemoryRegion {
+                    start,
+                    bytes: r.bytes.clone(),
+                    writable: true,
+                    name: ANALYST_MEM.into(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut sorted = regions;
+        sorted.sort_unstable_by_key(|r| r.start);
+        if sorted
+            .windows(2)
+            .any(|w| w[0].start.saturating_add(w[0].bytes.len() as u64) > w[1].start)
+        {
+            return Err("overlapping --mem regions".into());
+        }
+        check_boot_code(n64, entry, index.as_deref_mut(), &sorted)?;
     }
-    configure_control(&guest, &mut cfg, &opts, entry, index)?;
-    install_buffers(&guest, &mut cfg, &opts, &mut used)?;
-    let inspections = opts
+
+    let stop_at = resolve_stop_at(&guest, &opts, entry)?;
+    let allocator = resolve_allocator(&guest, &opts, index)?;
+    let buffers = resolve_buffers(&guest, &cfg, &opts, &mut used)?;
+    let inspect_mem = opts
         .inspect_mem
         .iter()
         .map(|text| {
             let (reg, len) = inspect_spec(text)?;
-            Ok((guest.register(reg)?, len))
+            Ok((guest.register(reg)?.id, len))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let concretize = opts.smt_concretize.as_deref().map(|reg| guest.register(reg)).transpose()?;
-    cfg.observed_regs.extend(inspections.iter().map(|(reg, _)| reg.id));
-    cfg.observed_regs.extend(concretize.iter().map(|reg| reg.id));
-    let inline = inline.map(|ir| ir.prepare(&guest, entry, &mut cfg)).transpose()?;
-    let supplied_memory = &cfg.regions[supplied_start..];
-    let mut resolver = Resolver::new(&guest, supplied_memory);
-    let supplied = inline.is_some();
-    let body = if let Some(body) = inline {
-        body
-    } else {
-        resolver.resolve(entry)?.ok_or_else(|| format!("no executable body at {}", Pc::from(entry)))?
-    };
-    let run = if supplied {
-        sandbox::evaluate_inline(&body.function, &body.provenance, entry, &cfg, &mut resolver)?
-    } else {
-        sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)?
-    };
-    if let Some(error) = resolver.mapping_error.take() {
-        return Err(error);
-    }
-    let checked = concretize.map(|reg| smt(&guest, &body, entry, &cfg, reg, &mut resolver, supplied));
-    if let Some(error) = resolver.mapping_error {
-        return Err(error);
-    }
-    Ok(render::single_report(
-        &guest,
-        &cfg,
-        &run,
-        render::SingleReport {
-            entry,
-            inspections,
-            checked,
-            inline: supplied,
-            captured: captured.is_some(),
-            include_initial_data: opts.include_initial_data,
-            supplied_memory,
-        },
-    ))
-}
+    let smt_concretize = opts
+        .smt_concretize
+        .as_deref()
+        .map(|reg| guest.register(reg).map(|r| r.id))
+        .transpose()?;
 
-fn install_memory(
-    guest: &Guest<'_, '_>,
-    cfg: &mut SandboxConfig,
-    mappings: Vec<AnalystMemory>,
-    captured: Option<&ir_index::trace::Snapshot>,
-) -> Result<usize, String> {
-    let supplied_start = if let Some(snapshot) = captured {
-        prepare_capture(guest, cfg, snapshot)?
-    } else {
-        let first = cfg.regions.len();
-        if !mappings.is_empty() {
-            cfg.regions.reserve(mappings.len());
-            for region in mappings {
-                cfg.regions.push(map_analyst_memory(guest.abi, region)?);
-            }
-            let supplied = &mut cfg.regions[first..];
-            supplied.sort_unstable_by_key(|r| r.start);
-            if supplied.windows(2).any(|w| w[0].start + w[0].bytes.len() as u64 > w[1].start) {
-                return Err("overlapping --mem regions".into());
-            }
-            // The sandbox inserts all regions, synthetic stack, scratch and
-            // heap into one checked address map; none may shadow another.
-            if cfg.regions.iter().map(|r| r.bytes.len()).sum::<usize>() > MAX_MAPPED_BYTES {
-                return Err("--mem and image exceed the 128 MiB eval cap".into());
-            }
-        }
-        first
+    let spec = GuestEvalSpec {
+        entry,
+        registers,
+        memory: memory.into_iter().map(|r| (r.start, r.bytes)).collect(),
+        buffers,
+        inspect_mem,
+        max_steps: opts.max_steps,
+        assume_default_mxcsr: opts.assume_default_mxcsr,
+        include_initial_data: opts.include_initial_data,
+        stop_at,
+        allocator,
+        smt_concretize,
     };
-    if supplied_start < cfg.regions.len() {
-        check_image_code(guest.image, &cfg.regions[supplied_start..])?;
-    }
-    Ok(supplied_start)
+
+    let result = if let Some(ir) = inline {
+        let input = ir.prepare(&guest, entry, &mut cfg)?;
+        eval_image_ir(image, spec, input).map_err(|e| e.to_string())?
+    } else {
+        execute_eval(image, spec, captured.map(|(snap, _)| snap)).map_err(|e| e.to_string())?
+    };
+
+    Ok(render::render_single_result(&guest, &result, captured.is_some()))
 }
 
 fn apply_registers(
     guest: &Guest<'_, '_>,
-    cfg: &mut SandboxConfig,
+    cfg: &SandboxConfig,
+    out: &mut BTreeMap<RegId, Bits>,
     opts: &SingleOptions,
     used: &mut BTreeSet<RegId>,
 ) -> Result<(), String> {
@@ -264,10 +165,8 @@ fn apply_registers(
             };
             let bytes = bits.to_le_bytes();
             let half = ir_core::ast::Width::new(128).expect("128-bit xmm/ymm half");
-            let lo_bits = Bits::from_le_bytes(half, &bytes[..16]);
-            let hi_bits = Bits::from_le_bytes(half, &bytes[16..32]);
-            cfg.initial_regs.insert(lo.id, lo_bits);
-            cfg.initial_regs.insert(hi.id, hi_bits);
+            out.insert(lo.id, Bits::from_le_bytes(half, &bytes[..16]));
+            out.insert(hi.id, Bits::from_le_bytes(half, &bytes[16..32]));
             continue;
         }
         let reg = guest.register(name)?;
@@ -280,7 +179,7 @@ fn apply_registers(
             Literal::Text(text) => Bits::parse(reg.width, text)?,
             Literal::Number(word) => number(reg, *word)?,
         };
-        cfg.initial_regs.insert(reg.id, bits);
+        out.insert(reg.id, bits);
     }
     if let Some(value) = rflags_entry {
         if let Some((flag_reg, _)) = deferred_flags.first() {
@@ -300,7 +199,10 @@ fn apply_registers(
                 let flag_name = guest.reg_name(flag_id)?;
                 return Err(format!("--reg rflags conflicts with explicit --reg {flag_name}"));
             }
-            cfg.initial_regs.insert(flag_id, Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1));
+            out.insert(
+                flag_id,
+                Bits::from_u64(ir_core::ast::Width::B1, (flags >> bit) & 1),
+            );
         }
     } else {
         for (reg, value) in deferred_flags {
@@ -309,7 +211,7 @@ fn apply_registers(
                 Literal::Text(text) => Bits::parse(reg.width, text)?,
                 Literal::Number(word) => number(reg, *word)?,
             };
-            cfg.initial_regs.insert(reg.id, bits);
+            out.insert(reg.id, bits);
         }
     }
     Ok(())
@@ -329,65 +231,92 @@ fn parse_ymm_index(name: &str) -> Option<u8> {
     (idx < 16).then_some(idx)
 }
 
-fn configure_control(
+fn resolve_stop_at(
     guest: &Guest<'_, '_>,
-    cfg: &mut SandboxConfig,
     opts: &SingleOptions,
     entry: Address,
-    mut index: Option<&mut WorkspaceSession>,
-) -> Result<(), String> {
-    if let Some(stop) = &opts.stop_at {
-        let (pc, context) = coordinate(stop)?;
-        // An untagged cartridge stop PC uses the entry's instruction mode.
-        cfg.stop_at = Some(if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) && pc & 1 == 0 && context.is_none() {
-            let raw = if entry.context == arch_common::registers::gba::THUMB { pc | 1 } else { pc };
-            guest.code_pc(raw, None)?
+) -> Result<Option<Address>, String> {
+    let Some(stop) = &opts.stop_at else {
+        return Ok(None);
+    };
+    let (pc, context) = coordinate(stop)?;
+    let addr = if matches!(guest.image.bytes(), ImageBytes::Gba { .. })
+        && pc & 1 == 0
+        && context.is_none()
+    {
+        let raw = if entry.context == arch_common::registers::gba::THUMB {
+            pc | 1
         } else {
-            guest.code_pc(pc, context)?
-        });
-    }
-    if let Some(alloc) = &opts.alloc {
-        let alloc = guest.select(alloc, index.as_deref_mut())?;
-        let free = opts.free.as_ref().map(|free| guest.select(free, index)).transpose()?;
-        cfg.allocator = Some(BumpAllocatorConfig {
-            alloc_entries: vec![alloc],
-            free_entries: free.into_iter().collect(),
-            size_arg_reg: guest.abi.args[0],
-            result_reg: guest.abi.results[0],
-            heap_base: if cfg.addr_bits == 64 && !cfg.sign_extended_pointers { 0x7100_0000_0000 } else { 0x7100_0000 },
-            heap_size: 1 << 20,
-        });
-    }
-    Ok(())
+            pc
+        };
+        guest.code_pc(raw, None)?
+    } else {
+        guest.code_pc(pc, context)?
+    };
+    Ok(Some(addr))
 }
 
-fn install_buffers(
+type AllocatorEntries = (Vec<Address>, Vec<Address>);
+
+fn resolve_allocator(
     guest: &Guest<'_, '_>,
-    cfg: &mut SandboxConfig,
+    opts: &SingleOptions,
+    mut index: Option<&mut WorkspaceSession>,
+) -> Result<Option<AllocatorEntries>, String> {
+    let Some(alloc) = &opts.alloc else {
+        return Ok(None);
+    };
+    let alloc = guest.select(alloc, index.as_deref_mut())?;
+    let free = opts
+        .free
+        .as_ref()
+        .map(|free| guest.select(free, index))
+        .transpose()?;
+    Ok(Some((vec![alloc], free.into_iter().collect())))
+}
+
+fn resolve_buffers(
+    guest: &Guest<'_, '_>,
+    cfg: &SandboxConfig,
     opts: &SingleOptions,
     used: &mut BTreeSet<RegId>,
-) -> Result<(), String> {
+) -> Result<Vec<EvalBufferSpec>, String> {
+    let mut out = Vec::with_capacity(opts.buffers.len());
     for (name, buffer) in &opts.buffers {
         let reg = guest.register(name)?;
         bind(cfg, used, reg)?;
         if !guest.abi.args.contains(&reg.id) {
             return Err(format!("{} is not an ABI integer argument register", reg.name));
         }
-        cfg.buffers.push((reg.id, buffer.spec(reg.name)?));
+        let spec = buffer.spec(reg.name)?;
+        out.push(EvalBufferSpec {
+            reg: reg.id,
+            name: spec.name,
+            initial_bytes: spec.initial_bytes,
+            size: spec.size,
+            uninitialized: spec.uninitialized,
+        });
     }
-    cfg.buffers.sort_unstable_by_key(|(reg, _)| *reg);
-    Ok(())
+    out.sort_unstable_by_key(|b| b.reg);
+    Ok(out)
 }
 
 fn bind(cfg: &SandboxConfig, used: &mut BTreeSet<RegId>, reg: RegDesc) -> Result<(), String> {
-    if reg.id == cfg.sp_reg || Some(reg.id) == cfg.link_reg || Some(reg.id) == cfg.pc_reg || !used.insert(reg.id) {
+    if reg.id == cfg.sp_reg
+        || Some(reg.id) == cfg.link_reg
+        || Some(reg.id) == cfg.pc_reg
+        || !used.insert(reg.id)
+    {
         return Err(format!("conflicting or reserved input register {}", reg.name));
     }
     Ok(())
 }
 
 pub(super) fn number(reg: RegDesc, word: u64) -> Result<Bits, String> {
-    if word.checked_shr(u32::from(reg.width.bits())).is_some_and(|high| high != 0) {
+    if word
+        .checked_shr(u32::from(reg.width.bits()))
+        .is_some_and(|high| high != 0)
+    {
         return Err(format!("value {word:#x} does not fit {} ({})", reg.name, reg.width));
     }
     Ok(Bits::from_u64(reg.width, word))

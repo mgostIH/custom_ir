@@ -1,11 +1,23 @@
-use ir_image::ImageBytes;
+//! CLI rendering of owned [`ir_sdk::eval::EvalResult`] values preserving exact
+//! JSON and text output formats.
+
+use ir_sdk::eval::{
+    EvalBufferSpec, EvalContract, EvalResult, InspectedMemory, OwnedScratchBuffer,
+    SmtConcretizeReport, SmtConcretizeVerdict,
+};
 use super::*;
 
-pub(super) fn registrations(guest: &Guest<'_, '_>, regs: &BTreeMap<RegId, Bits>, state: Option<&ir_eval::ObservationState>) -> BTreeMap<&'static str, String> {
+pub(super) fn registrations(
+    guest: &Guest<'_, '_>,
+    regs: &BTreeMap<RegId, Bits>,
+    state: Option<&ir_eval::ObservationState>,
+) -> BTreeMap<&'static str, String> {
     regs.iter()
         .filter_map(|(&id, bits)| {
             if guest.x86()
-                && status::X86_LAYOUT.slot(id).is_some_and(|slot| state.is_some_and(|s| !s.valid(slot)))
+                && status::X86_LAYOUT
+                    .slot(id)
+                    .is_some_and(|slot| state.is_some_and(|s| !s.valid(slot)))
             {
                 return None;
             }
@@ -22,7 +34,9 @@ pub(super) fn bits_text(bits: &Bits) -> String {
 }
 
 pub(super) fn declared_verdict(v: &Verdict) -> Value {
-    let memory = |kind, addr, size, pc: Option<Address>| json!({"kind":kind, "address":addr, "size":size, "pc":pc.map(Pc::from)});
+    let memory = |kind, addr, size, pc: Option<Address>| {
+        json!({"kind":kind, "address":addr, "size":size, "pc":pc.map(Pc::from)})
+    };
     match v {
         Verdict::Returned => json!({"kind":"Returned"}),
         Verdict::StoppedAtPc => json!({"kind":"StoppedAtPc"}),
@@ -35,7 +49,9 @@ pub(super) fn declared_verdict(v: &Verdict) -> Value {
         Verdict::UnmodeledEvent { detail, pc } => {
             json!({"kind":"UnmodeledEvent", "detail":detail, "pc":pc.map(Pc::from)})
         }
-        Verdict::CallDepthLimit { depth, pc } => json!({"kind":"CallDepthLimit", "depth":depth, "pc":pc.map(Pc::from)}),
+        Verdict::CallDepthLimit { depth, pc } => {
+            json!({"kind":"CallDepthLimit", "depth":depth, "pc":pc.map(Pc::from)})
+        }
         Verdict::StepLimit { pc } => json!({"kind":"StepLimit", "pc":pc.map(Pc::from)}),
         Verdict::UnmappedRead { addr, size, pc } => memory("UnmappedRead", addr, size, *pc),
         Verdict::UnmappedWrite { addr, size, pc } => memory("UnmappedWrite", addr, size, *pc),
@@ -68,78 +84,175 @@ pub(super) fn preview(bytes: &[u8], limit: usize) -> Value {
     json!({"hex":hex, "utf8":utf8, "utf16le":utf16le})
 }
 
-pub(super) fn buffers<'a>(run: &SandboxResult<'a>) -> BTreeMap<&'a str, Value> {
-    run.state
-        .buffers
+pub(super) fn render_buffers(buffers: &BTreeMap<String, OwnedScratchBuffer>) -> BTreeMap<&str, Value> {
+    buffers
         .iter()
-        .filter_map(|(&name, buffer)| {
-            if name == FRAME_BACKING_NAME {
-                return None;
-            }
-            let bytes = run.state.memory.read_memory(buffer.addr, buffer.size.min(image_bytes::MAX_LENGTH + 1))?;
-            let truncated = bytes.len() > image_bytes::MAX_LENGTH;
-            Some((
-                name,
-                json!({"address":buffer.addr, "size":buffer.size,
-            "length":bytes.len().min(image_bytes::MAX_LENGTH), "truncated":truncated,
-            "stopped_at_uninitialized_byte": !truncated && bytes.len() < buffer.size,
-            "preview":preview(bytes, image_bytes::MAX_LENGTH)}),
-            ))
+        .map(|(name, buffer)| {
+            (
+                name.as_str(),
+                json!({
+                    "address": buffer.addr,
+                    "size": buffer.size,
+                    "length": buffer.bytes.len(),
+                    "truncated": buffer.truncated,
+                    "stopped_at_uninitialized_byte": buffer.stopped_at_uninitialized_byte,
+                    "preview": preview(&buffer.bytes, image_bytes::MAX_LENGTH),
+                }),
+            )
         })
         .collect()
 }
 
-pub(super) fn memory(run: &SandboxResult<'_>, reg: RegId, name: &str, len: usize, addr_bits: u16) -> Value {
-    let Some(address) =
-        run.state.registers.get(&reg).filter(|bits| bits.width().bits() == addr_bits).map(Bits::low_u64)
-    else {
-        return json!({"register":name, "requested_length":len, "error":"register has no known pointer-width value"});
-    };
-    let Some(first) = run.state.memory.read_memory(address, len) else {
-        return json!({"register":name, "address":address, "requested_length":len, "error":"unmapped guest address"});
-    };
-    let mut additional = Vec::new();
-    let mut read = first.len();
-    // A mapped but empty prefix means the next byte is unknown, not zero.
-    let mut stopped_at_uninitialized_byte = first.is_empty();
-    while read < len && !stopped_at_uninitialized_byte {
-        let Some(next) = address.checked_add(read as u64).and_then(|at| run.state.memory.read_memory(at, len - read))
-        else {
-            break;
-        };
-        if next.is_empty() {
-            stopped_at_uninitialized_byte = true;
-            break;
-        }
-        if additional.is_empty() {
-            additional = Vec::with_capacity(len);
-            additional.extend_from_slice(first);
-        }
-        additional.extend_from_slice(next);
-        read += next.len();
-    }
-    let bytes = if additional.is_empty() { first } else { &additional };
-    json!({"register":name, "address":address, "requested_length":len, "length":bytes.len(),
-        "truncated":bytes.len() < len, "stopped_at_uninitialized_byte":stopped_at_uninitialized_byte,
-        "preview":preview(bytes, len)})
+pub(super) fn render_inspected(items: &[InspectedMemory]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            if let Some(err) = &item.error {
+                if let Some(address) = item.address {
+                    json!({
+                        "register": item.register,
+                        "address": address,
+                        "requested_length": item.requested_length,
+                        "error": err,
+                    })
+                } else {
+                    json!({
+                        "register": item.register,
+                        "requested_length": item.requested_length,
+                        "error": err,
+                    })
+                }
+            } else {
+                json!({
+                    "register": item.register,
+                    "address": item.address.unwrap_or(0),
+                    "requested_length": item.requested_length,
+                    "length": item.bytes.len(),
+                    "truncated": item.truncated,
+                    "stopped_at_uninitialized_byte": item.stopped_at_uninitialized_byte,
+                    "preview": preview(&item.bytes, item.requested_length),
+                })
+            }
+        })
+        .collect()
 }
 
-pub(super) fn contracts(guest: &Guest<'_, '_>, config: &SandboxConfig, initial_data: bool) -> Value {
-    json!({"abi":guest.abi.name, "immutable_image_bytes":IMMUTABLE,
-        "relro":matches!(guest.image.bytes(), ImageBytes::Elf(image) if image.eval_relro.is_some())
-            .then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
-        "initial_code_bytes":(initial_data && config.has_delay_slots).then_some(INITIAL_CODE),
-        "initial_data_bytes":(initial_data && guest.x86()).then_some(INITIAL),
-        "initial_data_copy_on_write":initial_data && guest.x86(),
-        "assume_default_mxcsr":config.assume_default_mxcsr,
-        "stack_bytes":if config.captured_return.is_some() { 0 } else { config.stack_size },
-        "register_home_bytes":if config.captured_return.is_some() { 0 } else { guest.abi.call_stack_home },
-        "max_call_depth":config.max_call_depth,
-        "undefined_status_is_not_observed":guest.x86(),
-        "max_lifted_functions":MAX_FUNCTIONS, "stop_at":config.stop_at.map(Pc::from),
-        "allocator":config.allocator.as_ref().map(|alloc| json!({"kind":"private-bump", "heap_base":alloc.heap_base,
-            "heap_size":alloc.heap_size, "alloc_entries":alloc.alloc_entries.iter().copied().map(Pc::from).collect::<Vec<_>>(),
-            "free_entries":alloc.free_entries.iter().copied().map(Pc::from).collect::<Vec<_>>()}))})
+pub(super) fn render_contracts(guest: &Guest<'_, '_>, contract: &EvalContract) -> Value {
+    json!({
+        "abi": contract.abi,
+        "immutable_image_bytes": IMMUTABLE,
+        "relro": contract.relro_assumed.then_some("assumes dynamic linker enforces eager PT_GNU_RELRO"),
+        "initial_code_bytes": contract.initial_code_mapped.then_some(INITIAL_CODE),
+        "initial_data_bytes": (contract.include_initial_data && guest.x86()).then_some(INITIAL),
+        "initial_data_copy_on_write": contract.include_initial_data && guest.x86(),
+        "assume_default_mxcsr": contract.assume_default_mxcsr,
+        "stack_bytes": contract.stack_bytes,
+        "register_home_bytes": contract.register_home_bytes,
+        "max_call_depth": contract.max_call_depth,
+        "undefined_status_is_not_observed": contract.undefined_status_is_not_observed,
+        "max_lifted_functions": contract.max_lifted_functions,
+        "stop_at": contract.stop_at.map(Pc::from),
+        "allocator": contract.allocator.as_ref().map(|alloc| json!({
+            "kind": "private-bump",
+            "heap_base": alloc.heap_base,
+            "heap_size": alloc.heap_size,
+            "alloc_entries": alloc.alloc_entries.iter().copied().map(Pc::from).collect::<Vec<_>>(),
+            "free_entries": alloc.free_entries.iter().copied().map(Pc::from).collect::<Vec<_>>(),
+        })),
+    })
+}
+
+fn render_smt(guest: &Guest<'_, '_>, report: &SmtConcretizeReport) -> Value {
+    let witness_json = |inputs: &BTreeMap<RegId, Bits>, value: &Bits| {
+        json!({"inputs": registrations(guest, inputs, None), "value": bits_text(value)})
+    };
+    let verdict = match &report.verdict {
+        SmtConcretizeVerdict::Unique { value, witness, solver_calls } => json!({
+            "kind": "Unique",
+            "value": bits_text(value),
+            "witness": witness_json(&witness.inputs, &witness.value),
+            "solver_calls": solver_calls,
+        }),
+        SmtConcretizeVerdict::Ambiguous { witness_a, witness_b, solver_calls } => json!({
+            "kind": "Ambiguous",
+            "witness_a": witness_json(&witness_a.inputs, &witness_a.value),
+            "witness_b": witness_json(&witness_b.inputs, &witness_b.value),
+            "solver_calls": solver_calls,
+        }),
+        SmtConcretizeVerdict::Unfeasible { solver_calls } => json!({
+            "kind": "Unfeasible",
+            "solver_calls": solver_calls,
+        }),
+        SmtConcretizeVerdict::Unknown { reason, solver_calls } => json!({
+            "kind": "Unknown",
+            "reason": reason,
+            "solver_calls": solver_calls,
+        }),
+    };
+    json!({"register": report.register, "verdict": verdict})
+}
+
+pub(super) fn render_single_result(
+    guest: &Guest<'_, '_>,
+    run: &EvalResult,
+    captured: bool,
+) -> Value {
+    let input_buffers: Vec<Value> = run
+        .initial_buffers
+        .iter()
+        .map(|buffer: &EvalBufferSpec| {
+            json!({
+                "name": buffer.name,
+                "size": buffer.size,
+                "initial": preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
+                "initial_length": buffer.initial_bytes.len(),
+            })
+        })
+        .collect();
+    let inputs = json!({
+        "registers": registrations(guest, &run.initial_regs, None),
+        "buffers": input_buffers,
+    });
+    let verdict_raw = run.stop.to_verdict();
+    let mut result = json!({
+        "image_sha1": run.image_sha1,
+        "entry": run.entry.map(Pc::from),
+        "inputs": inputs,
+        "steps": run.steps,
+        "verdict": guest.verdict(&verdict_raw, !captured && !run.contract.include_initial_data),
+        "final_regs": registrations(guest, &run.registers, Some(&run.observations)),
+        "buffers": render_buffers(&run.buffers),
+        "inspected_memory": render_inspected(&run.inspected_memory),
+        "contracts": render_contracts(guest, &run.contract),
+        "smt_concretization": run.smt_concretization.as_ref().map(|r| render_smt(guest, r)),
+    });
+    if !captured && !run.supplied_memory.is_empty() {
+        result["provenance"] = json!(ANALYST_MEM);
+        result["inputs"]["memory"] = json!(
+            run.supplied_memory
+                .iter()
+                .map(|r| json!({
+                    "address": r.start,
+                    "size": r.bytes.len(),
+                    "writable": r.writable,
+                    "initial": preview(&r.bytes, image_bytes::MAX_LENGTH),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if run.contract.inline_ir {
+        result["source"] = json!(ir_sdk::eval::IMAGE_IR_SOURCE);
+        result["inputs"]["read_input"] = json!(
+            run.initial_inputs
+                .iter()
+                .map(|(id, bits)| (id, bits_text(bits)))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+    if let Some(stop_pc) = run.stop_pc {
+        result["stop_pc"] = json!(Pc::from(stop_pc));
+    }
+    result
 }
 
 pub(crate) fn write_json(out: &mut impl Write, value: &Value) -> Result<(), String> {
@@ -407,54 +520,4 @@ pub(super) fn record_overlay(overlay: &mut ir_index::overlay::Overlay, result: &
         }
     }
     Ok(changed)
-}
-
-pub(super) struct SingleReport<'a> {
-    pub entry: Address,
-    pub inspections: Vec<(RegDesc, usize)>,
-    pub checked: Option<Value>,
-    pub inline: bool,
-    pub captured: bool,
-    pub include_initial_data: bool,
-    pub supplied_memory: &'a [MemoryRegion],
-}
-
-pub(super) fn single_report(
-    guest: &Guest<'_, '_>,
-    cfg: &SandboxConfig,
-    run: &SandboxResult<'_>,
-    report: SingleReport<'_>,
-) -> Value {
-    let SingleReport { entry, inspections, checked, inline, captured, include_initial_data, supplied_memory } = report;
-    let inputs = json!({"registers":registrations(guest, &cfg.initial_regs, None), "buffers":cfg.buffers.iter().map(|(_, buffer)| {
-        json!({"name":buffer.name, "size":buffer.size, "initial":preview(&buffer.initial_bytes, image_bytes::MAX_LENGTH),
-            "initial_length":buffer.initial_bytes.len()})
-    }).collect::<Vec<_>>()});
-    let inspected: Vec<_> =
-        inspections.into_iter().map(|(reg, len)| memory(run, reg.id, reg.name, len, cfg.addr_bits)).collect();
-    let mut result = json!({"image_sha1":guest.image.digest(), "entry":Pc::from(entry), "inputs":inputs, "steps":run.steps,
-        "verdict":guest.verdict(&run.verdict, !captured && !include_initial_data), "final_regs":registrations(guest, &run.state.registers, Some(&run.state.observations)), "buffers":buffers(run),
-        "inspected_memory":inspected, "contracts":contracts(guest, cfg, include_initial_data), "smt_concretization":checked});
-    if !captured && !supplied_memory.is_empty() {
-        result["provenance"] = json!(ANALYST_MEM);
-        result["inputs"]["memory"] = json!(
-            supplied_memory
-                .iter()
-                .map(|r| json!({
-                    "address":r.start, "size":r.bytes.len(), "writable":r.writable,
-                    "initial":preview(&r.bytes, image_bytes::MAX_LENGTH)
-                }))
-                .collect::<Vec<_>>()
-        );
-    }
-    if inline {
-        result["source"] = json!("image-backed-ir");
-        result["inputs"]["read_input"] =
-            json!(cfg.inputs.iter().map(|(id, bits)| (id, bits_text(bits))).collect::<BTreeMap<_, _>>());
-    }
-    // The stopping address is reported only when execution reached it.
-    if run.verdict == Verdict::StoppedAtPc {
-        result["stop_pc"] = json!(cfg.stop_at.map(Pc::from));
-    }
-    result
 }
