@@ -256,7 +256,7 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
-    pub(super) fn if_at(&self, out: &mut Layout<'a>, n: usize, emitted: &mut [bool], pending: &[bool], fallthrough: &mut Option<usize>) -> bool {
+    pub(super) fn if_at(&self, out: &mut Layout<'a>, n: usize, placement: &mut Placement) -> bool {
         let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
             return false;
         };
@@ -268,40 +268,39 @@ impl<'a> PseudoPlan<'a> {
                 for (early, next, inverted) in [(yes, no, false), (no, yes, true)] {
                     let k = index(early.block);
                     let go = index(next.block);
-                    if k == 0 || go == 0 || emitted[k] || emitted[go] || k == go
+                    if k == 0 || go == 0 || placement.occupied[k] || k == go
                         || self.cfg.pred[k].as_slice() != [n] || self.cfg.pred[go].as_slice() != [n]
                         || self.edge_args(next).next().is_some() || self.cfg.loops[go].is_some()
                         || !matches!(self.body.blocks[k].term, Term::Return(_) | Term::TrapExit(_))
                         || matches!(self.body.blocks[go].term, Term::Return(_) | Term::TrapExit(_))
-                        || (0..go).any(|p| (!emitted[p] || pending[p]) && p != k)
+                        || !placement.can_follow(0..go, |p| p == k)
                     { continue; }
                     out.push(Step::If(n, cond, inverted, 2));
-                    emitted[k] = true;
+                    placement.occupied[k] = true;
                     out.push(Step::Bind(early, 3, None));
                     let depth = self.region_instructions(out, k, 3);
                     out.push(Step::Term(k, depth));
                     out.push(Step::Close(2));
-                    *fallthrough = Some(go);
+                    placement.fallthrough = Some(go);
                     return true;
                 }
             }
-            return self.terminal_if(out, n, cond, yes, no, emitted);
+            return self.terminal_if(out, n, cond, yes, no, &mut placement.occupied);
         };
         if !self.opts.verbose && yes.block != no.block {
-            let mut claimed = emitted.to_vec();
+            let mut claimed = placement.occupied.clone();
             if let Some(y) = self.region(&self.cfg, n, index(yes.block), join, &mut claimed, 24, None)
                 && let Some(z) = self.region(&self.cfg, n, index(no.block), join, &mut claimed, 24, None)
             {
                 // No separately emitted edge may enter the join. Keep its label
                 // when it is needed by a parallel SSA binding or a loop.
-                let can_fall_through = !emitted[join]
-                    && claimed[..join].iter().enumerate().all(|(p, &b)| b && !pending[p])
-                    && self.cfg.pred[join].iter().all(|&p| p == n || claimed[p] && !emitted[p])
+                let can_fall_through = placement.can_follow(0..join, |p| claimed[p])
+                    && self.cfg.pred[join].iter().all(|&p| p == n || claimed[p] && !placement.occupied[p])
                     && self.cfg.loops[join].is_none()
                     && !self.body.blocks[join].params.iter().any(|p| self.live_params.contains(&p.id));
-                self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, 2, emitted);
+                self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, 2, &mut placement.occupied);
                 if can_fall_through {
-                    *fallthrough = Some(join);
+                    placement.fallthrough = Some(join);
                 } else if !self.return_joins.contains_key(&join) {
                     out.push(Step::Join(join));
                 }
@@ -314,6 +313,7 @@ impl<'a> PseudoPlan<'a> {
         let Some(z) = self.cfg.chain(self.body, n, index(no.block), join) else {
             return false;
         };
+        let emitted = &mut placement.occupied;
         if y.iter().chain(&z).any(|&i| emitted[i]) || yes.block == no.block {
             return false;
         }
@@ -377,11 +377,11 @@ impl<'a> PseudoPlan<'a> {
         true
     }
 
-    #[allow(clippy::too_many_arguments, reason = "borrowed CFG, pending SCC labels and fallthrough cursor")]
-    pub(super) fn loop_at(&self, out: &mut Layout<'a>, cfg: &Cfg, n: usize, preheader: Option<(usize, &'a Edge)>,
-        emitted: &mut [bool], pending: &[bool], fallthrough: &mut Option<usize>,
+    pub(super) fn loop_at(&self, out: &mut Layout<'a>, cfg: &Cfg, n: usize,
+        preheader: Option<(usize, &'a Edge)>, placement: &mut Placement,
     ) -> bool {
         let Some(lp) = &cfg.loops[n] else { return false; };
+        let emitted = placement.occupied.as_mut_slice();
         let [latch] = lp.latches.as_slice() else {
             // No distinguished bottom test. Keep labels and explicit exits,
             // but convert each unconditional backedge to one parallel bind
@@ -429,7 +429,7 @@ impl<'a> PseudoPlan<'a> {
                 out.push(Step::While(n, cond, inverted));
                 self.region_arm(out, enter, &nodes, 3, emitted);
                 out.push(Step::Close(2));
-                self.loop_exit(out, n, n, exit, emitted, pending, fallthrough);
+                self.loop_exit(out, n, n, exit, placement);
                 return true;
             }
         }
@@ -477,7 +477,7 @@ impl<'a> PseudoPlan<'a> {
         } else {
             out.push(Step::DoWhile(test, cond, inverted, jump.map(|_| latch)));
         }
-        self.loop_exit(out, n, test, exit, emitted, pending, fallthrough);
+        self.loop_exit(out, n, test, exit, placement);
         true
     }
 
@@ -487,13 +487,12 @@ impl<'a> PseudoPlan<'a> {
         { out.push(Step::Label(n, 1)); }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "borrowed loop bounds, pending SCC labels and fallthrough cursor")]
-    fn loop_exit(&self, out: &mut Layout<'a>, header: usize, test: usize, exit: &'a Edge, emitted: &[bool], pending: &[bool], fallthrough: &mut Option<usize>) {
+    fn loop_exit(&self, out: &mut Layout<'a>, header: usize, test: usize, exit: &'a Edge, placement: &mut Placement) {
         let n = index(exit.block);
         if !self.opts.verbose && self.cfg.pred[n].as_slice() == [test] && self.edge_args(exit).next().is_none()
-            && (header + 1..emitted.len()).find(|&i| !emitted[i] || pending[i]) == Some(n)
+            && placement.can_follow(header + 1..n, |_| false)
         {
-            *fallthrough = Some(n);
+            placement.fallthrough = Some(n);
         } else {
             out.push(Step::Goto(exit, 2, None))
         }

@@ -6,7 +6,7 @@ use ir_core::{ast::BlockId, provenance::Site};
 use ir_image::{PatchEdit, PatchSet};
 use ir_sdk::{
     ByteLen, LiftDiscipline, Program, PseudoStyle, Revision,
-    frozen::materialize,
+    frozen::{FrozenCode, SnapshotOriginView, materialize},
     inspect::{
         DecompFunc, DecompSource, DecompVerifier, EditError, NodeId, NodeKind, PlanDisposition,
         ProofAnnotation, ProofAuthority, ProofCompleteness,
@@ -154,6 +154,26 @@ fn materialized_x86_uses_snapshot_key_empty_data_and_no_static_contract() -> Tes
     let compact = lifted.decompile(PseudoStyle::BestEffort)?;
     assert_eq!(compact.subject(), f.subject());
     assert!(!compact.render().contains("load-bound"));
+
+    // Reconstruct from the actual detached byte contract, not the AST JSON.
+    // Origin authority cannot round-trip, but placement, lift policy, content
+    // identity, and the complete projected function must.
+    let restored = FrozenCode::<Elf64>::from_bytes_with_policy(
+        frozen.placement().base(),
+        frozen.bytes(),
+        frozen.snapshot().policy(),
+    )?;
+    assert!(matches!(frozen.origin().view(), SnapshotOriginView::SandboxEvaluated { .. }));
+    assert!(matches!(restored.origin().view(), SnapshotOriginView::DetachedBytes { .. }));
+    let decoded = restored.entry_function()?.lift()?;
+    assert!(decoded.discovery_result().readonly().is_empty());
+    assert_eq!(decoded.key(), frozen.key());
+    let round_trip = decoded.decompile(PseudoStyle::BestEffort)?;
+    assert_ownership(&round_trip, decoded.discovery_result().body())?;
+    assert!(!std::ptr::eq(round_trip.body(), compact.body()));
+    assert_eq!(round_trip.subject(), compact.subject());
+    assert_eq!(round_trip.to_json()?, compact.to_json()?);
+    assert_eq!(decoded.decompile(PseudoStyle::Strict)?.render(), f.render());
     Ok(())
 }
 
