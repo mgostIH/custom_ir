@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Run all 9 zero-copyright showcase demos and all 10 ir-sdk Rust examples.
+# Run the 8 active zero-copyright showcase demos (01..05, 07..09; Demo 06 retired with legacy MCP) and all 10 ir-sdk Rust examples.
 set -euo pipefail
 
 REQUIRE_ALL="${REQUIRE_ALL:-0}"
@@ -308,91 +308,6 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== Demo 06: Scripted MCP Agent Loop (slim 12-tool contract) ==="
-python3 - "$BIN" "$TMP/demo01.elf" "$TMP/demo01.index.gz" "$TMP/demo01.overlay.json" <<'PY'
-import json, os, select, subprocess, sys, time
-bin_path, elf, idx, ov = sys.argv[1:]
-expected_tools = {
-    "find_symbols", "query_index", "disasm", "read_image", "inspect",
-    "explain_why", "slice", "annotate", "eval", "compare", "check", "patch",
-}
-proc = subprocess.Popen(
-    [bin_path, "mcp", "--elf", elf, "--index", idx, "--overlay", ov, "--writable-overlay"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-)
-rx_buf = bytearray()
-def read_line(timeout_s=30.0):
-    deadline = time.monotonic() + timeout_s
-    fd = proc.stdout.fileno()
-    while True:
-        nl = rx_buf.find(b"\n")
-        if nl != -1:
-            line = bytes(rx_buf[:nl])
-            del rx_buf[:nl + 1]
-            return line.decode("utf-8")
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
-        ready, _, _ = select.select([fd], [], [], rem)
-        if not ready:
-            raise TimeoutError(f"timed out waiting for MCP reply after {timeout_s}s")
-        chunk = os.read(fd, 65536)
-        if not chunk:
-            raise EOFError("MCP stdout closed before reply")
-        rx_buf.extend(chunk)
-def notify(msg):
-    proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
-    proc.stdin.flush()
-def rpc(req):
-    notify(req)
-    return json.loads(read_line())
-
-try:
-    init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "demo06", "version": "1"}}})
-    assert "result" in init, init
-    notify({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-    names = {t["name"] for t in tools["result"]["tools"]}
-    assert names == expected_tools and len(names) == 12, f"expected slim 12 tools, got {sorted(names)}"
-    compact_bytes = len(json.dumps(tools["result"], separators=(",", ":")).encode("utf-8"))
-    assert compact_bytes <= 16_000, f"compact tools/list exceeded 16000 B: {compact_bytes}"
-    syms = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "find_symbols", "arguments": {"pattern": "sum_items", "json": True}}})
-    assert not syms["result"].get("isError", False), syms
-    syms_payload = json.loads(syms["result"]["content"][0]["text"])
-    assert not syms_payload.get("truncated"), syms_payload
-    syms_doc = json.loads(syms_payload.get("output", ""))
-    syms_fns = syms_doc.get("functions") if isinstance(syms_doc, dict) else None
-    assert isinstance(syms_fns, list) and any(isinstance(row, dict) and row.get("name") == "sum_items" for row in syms_fns), syms_doc
-    qidx = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "query_index", "arguments": {"option": "--list-functions", "format": "json"}}})
-    assert not qidx["result"].get("isError", False), qidx
-    insp = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "inspect", "arguments": {"target": "sum_items", "format": "pseudo"}}})
-    assert not insp["result"].get("isError", False), insp
-    add = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "assumption_add", "id": "a1", "statement": "items != NULL", "rationale": "caller contract"}}})
-    assert not add["result"].get("isError", False), add
-    lst = rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "assumption_list"}}})
-    assert not lst["result"].get("isError", False), lst
-    lst_env = json.loads(lst["result"]["content"][0]["text"])
-    lst_doc = json.loads(lst_env["output"])
-    rows = lst_doc.get("assumptions") if isinstance(lst_doc, dict) else None
-    assert isinstance(rows, list) and any(isinstance(r, dict) and r.get("id") == "a1" and r.get("statement") == "items != NULL" and r.get("rationale") == "caller contract" for r in rows), lst_doc
-    batch = rpc({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "annotate", "arguments": {"action": "batch", "ops": [{"op": "set-enum", "name": "McpMode", "def": {"width": 32, "members": {"0": {"value": "ZERO", "provenance": "agent"}}}}], "policy": "fail"}}})
-    assert not batch["result"].get("isError", False), batch
-    batch_env = json.loads(batch["result"]["content"][0]["text"])
-    batch_doc = json.loads(batch_env["output"])
-    assert batch_doc.get("changed") is True and batch_doc.get("revision", 0) >= 1, batch_doc
-    proc.stdin.close()
-    assert proc.wait(timeout=10) == 0
-    rej = subprocess.run([bin_path, "mcp", "--allow-live-runtime"], input="", capture_output=True, text=True, timeout=15)
-    rej_out = rej.stderr + rej.stdout
-    assert rej.returncode != 0 and "unknown option --allow-live-runtime" in rej_out, (rej.returncode, rej_out)
-    print(f"  demo06 OK: MCP tools=12 compact_bytes={compact_bytes} (--allow-live-runtime rejected)")
-finally:
-    if proc.poll() is None:
-        proc.kill()
-        proc.wait(timeout=5)
-PY
-PASSED=$((PASSED + 1))
-
 echo "=== Demo 07: First-Class Patch Revision Loop (CLI + compare + live QEMU apply_revision) ==="
 cc -O0 -no-pie -g0 "$ROOT/examples/07_patch_revision_loop/demo.c" -o "$TMP/demo07.elf"
 python3 - "$BIN" "$TMP/demo07.elf" "$TMP/demo07.patch.json" <<'PY'
@@ -669,7 +584,7 @@ fi
 SKIPPED=$((SKIPPED + SDK_SKIPPED))
 
 if [[ "$SKIPPED" -eq 0 ]]; then
-    echo "All $PASSED showcase demos and $SDK_PASSED ir-sdk examples PASSED."
+    echo "All $PASSED active showcase demos (01..05, 07..09) and $SDK_PASSED ir-sdk examples PASSED."
 else
     echo "Showcase: $PASSED passed; ir-sdk: $SDK_PASSED passed; $SKIPPED skipped (build missing adapters or install lean to run all)."
     if [[ "$REQUIRE_ALL" -eq 1 ]]; then
