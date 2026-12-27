@@ -66,10 +66,19 @@ impl ToolSpec {
     }
 
     pub fn invoke(&self, arguments: Value, context: &mut ToolContext<'_, '_, '_>) -> ToolResult {
-        if self.capabilities.contains(&RequiresWritableOverlay) && !context.overlay.writable() {
+        if self.startup_only
+            && ((self.capabilities.contains(&RequiresWritableOverlay) && !context.overlay.writable())
+                || (self.capabilities.contains(&RequiresTarget) && context.bound.is_none()))
+        {
             return Err(invalid("unknown tool"));
         }
         (self.handler)(arguments, context)
+    }
+
+    pub fn startup_allowed(&self, context_writable: bool, context_targeted: bool) -> bool {
+        !self.startup_only
+            || ((!self.capabilities.contains(&RequiresWritableOverlay) || context_writable)
+                && (!self.capabilities.contains(&RequiresTarget) || context_targeted))
     }
 
     // Handlers acquire resources at their validation point so a missing
@@ -180,12 +189,12 @@ mod tests {
             let actual: Value = serde_json::from_str(content["text"].as_str().expect("MCP tool payload")).expect("decode tool payload");
             assert_eq!(actual, json!({"metadata":null,"output":message,"truncated":false,"original_bytes":message.len()}));
         }
-        for name in ["annotate", "audit", "learn_machine", "runtime_probe", "proof_frame", "read_image_bytes", "decompile_pseudo", "eval_function", "patch_list"] {
+        for name in ["annotate", "patch", "audit", "learn_machine", "runtime_probe", "proof_frame", "read_image_bytes", "decompile_pseudo", "eval_function", "patch_list"] {
             assert_eq!(call(name, json!({})), json!({"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown tool"}}), "{name}");
         }
         assert_eq!(
             call("annotate", json!({"include_contracts":null})),
-            json!({"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"include_contracts must be a boolean"}}),
+            json!({"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"unknown tool"}}),
         );
         Ok(())
     }

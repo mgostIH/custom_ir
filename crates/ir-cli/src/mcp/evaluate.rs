@@ -83,8 +83,11 @@ pub(super) fn read_image(mut arguments: Value, context: &mut ToolContext<'_, '_,
         || r.referenced.is_some() || r.limit.is_some() || r.result_offset.is_some();
     let mode = match r.mode {
         Some(ReadMode::Bytes) => {
-            if has_search_fields || r.format == Some(Format::Text) {
+            if has_search_fields {
                 return Err(invalid("conflicting search fields with mode='bytes'"));
+            }
+            if r.format == Some(Format::Text) {
+                return Err(invalid("bytes reads emit JSON only"));
             }
             ReadMode::Bytes
         }

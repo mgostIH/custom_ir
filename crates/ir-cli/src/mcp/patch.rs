@@ -183,6 +183,9 @@ pub(super) fn patch(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>)
     let Some(obj) = arguments.as_object_mut() else {
         return Err(invalid("expected an object"));
     };
+    if obj.values().any(Value::is_null) {
+        return Err(invalid("patch arguments do not accept null"));
+    }
     let action = obj.remove("action")
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| invalid("patch requires a string action"))?;

@@ -1,20 +1,42 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 //! End-to-end live Stage A<->B test: real `qemu-x86_64 -g` paired with
-//! `custom-ir mcp --elf ... --allow-live-runtime` exercising `patch_create`,
-//! `apply_revision`, memory readback, patched execution, revert to `base`,
-//! diverged-session metadata suppression, and observation-extraction refusal.
+//! `ir_sdk::live::Session<Elf64, Gdb>` exercising `Program::apply_patch`,
+//! `Session::apply_revision`, memory readback, patched execution, revert to
+//! `base`, permanent `CodeGenerationMutated` lineage, and data-only mutation
+//! isolation.
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
+use ir_image::{PatchEdit, PatchSet, RevisionId};
+use ir_protocol::{
+    AddrSpan, CodeGeneration, Coord, EvidenceLevel, MemSpanQuery, RunUntil, StateQuery, StopReason,
+};
+use ir_sdk::{
+    live::{
+        EvidenceError, Gdb, GdbAttachConfig, GdbClosePolicy, GdbTargetSpec, MutationOutcome,
+        MutationScopeKind, SelectionRequest, Session,
+    },
+    program::Program,
+    target::Elf64,
+};
 use object::{Object, ObjectSymbol};
-use serde_json::{Value, json};
 
 #[path = "support/live_gdb.rs"]
 mod live_gdb;
-use live_gdb::{ChildGuard, McpClient, ensure_gdb_adapter, free_port, hex, wait_child_owns_port};
+use live_gdb::{ChildGuard, ensure_gdb_adapter, free_port, hex, wait_child_owns_port};
+
+fn gdb_adapter_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CUSTOM_IR_GDB_ADAPTER") {
+        return PathBuf::from(path);
+    }
+    Path::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .parent()
+        .expect("bin dir")
+        .join("ir-gdb-adapter")
+}
 
 struct TempDir(live_gdb::TempDir);
 impl TempDir {
@@ -117,178 +139,160 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
         .expect("build index");
     assert!(idx_out.status.success(), "{}", String::from_utf8_lossy(&idx_out.stderr));
 
-    let elf_s = bin.to_str().expect("utf8");
-    let idx_s = idx.to_str().expect("utf8");
-    let mut mcp = McpClient::start(&["--elf", elf_s, "--index", idx_s, "--allow-live-runtime"]);
-
-    let created_raw = mcp.tool(
-        "patch_create",
-        json!({
-            "edits": [{
-                "addr": format!("{patch_va:#x}"),
-                "original_hex": "b829000000",
-                "replacement_hex": "b82a000000",
-                "label": "answer_42"
-            }]
-        }),
-        false,
-    );
-    let created: Value = serde_json::from_str(created_raw["output"].as_str().expect("out")).expect("created");
-    let rev_id = created["revision_id"].as_str().expect("rev_id").to_owned();
+    let prog = Program::<Elf64>::open_elf(&bin).expect("open elf");
+    let spec = GdbTargetSpec::from_elf(&prog, bin.clone()).expect("gdb spec");
+    let patch_set = PatchSet::sorted(vec![
+        PatchEdit::new(
+            patch_va,
+            vec![0xb8, 0x29, 0x00, 0x00, 0x00],
+            vec![0xb8, 0x2a, 0x00, 0x00, 0x00],
+            Some("answer_42".to_owned()),
+        )
+        .expect("patch edit"),
+    ])
+    .expect("patch set");
+    let rev = prog.apply_patch(patch_set).expect("apply_patch");
+    let adapter = gdb_adapter_path();
+    let _ = &idx;
 
     // Session 1: attach to live qemu-x86_64, apply revision, read back, revert to base,
-    // verify extraction refusal and diverged close metadata suppression.
+    // verify permanent CodeGenerationMutated observation refusal.
     let (_guard1, port1) = spawn_qemu_listening(&bin);
+    let mut cfg1 = GdbAttachConfig::new(format!("127.0.0.1:{port1}"));
+    cfg1.adapter = Some(adapter.clone());
+    cfg1.on_close = GdbClosePolicy::Kill;
+    let mut session1 = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &cfg1).expect("attach session1");
+    assert_eq!(session1.code_generation(), CodeGeneration::INITIAL);
 
-    let start1_raw = mcp.tool(
-        "runtime_session_start",
-        json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port1}")}),
-        false,
+    session1
+        .continue_to_pc(Coord { context: 0, addr: entry })
+        .expect("continue to entry");
+    let applied = session1.apply_revision(&rev).expect("apply_revision");
+    assert!(
+        matches!(
+            applied,
+            MutationOutcome::Applied {
+                changed_bytes: 1,
+                code_generation: CodeGeneration(1),
+                evidence_level: EvidenceLevel::Diverged,
+                ..
+            }
+        ),
+        "{applied:?}"
     );
-    let start1: Value = serde_json::from_str(start1_raw["output"].as_str().expect("out")).expect("start1");
-    let sid1 = start1["session_id"].as_u64().expect("sid1");
-    assert_eq!(start1["code_generation"], 0);
 
-    let _ = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid1, "action": "continue_to_pc", "addr": format!("{entry:#x}")}),
-        false,
-    );
-    let app_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid1, "action": "apply_revision", "revision_id": rev_id}),
-        false,
-    );
-    assert!(app_raw["metadata"].is_null(), "apply_revision must suppress base metadata: {app_raw}");
-    let applied: Value = serde_json::from_str(app_raw["output"].as_str().expect("out")).expect("applied");
-    assert_eq!(applied["changed_bytes"], 1, "{applied}");
-    assert_eq!(applied["code_generation"], 1, "{applied}");
-    assert_eq!(applied["evidence_level"], "diverged", "{applied}");
+    let insp1 = session1
+        .inspect(
+            StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(patch_va, 5).expect("patch span"),
+                )],
+            },
+            false,
+        )
+        .expect("inspect patched bytes");
+    let mem_patched = insp1.snapshot.mem.read_exact(patch_va, 5).expect("patched bytes");
+    assert_eq!(hex(&mem_patched), hex(&[0xb8, 0x2a, 0x00, 0x00, 0x00]), "{insp1:?}");
 
-    let insp1_raw = mcp.tool(
-        "runtime_session_inspect",
-        json!({"session_id": sid1, "memory": [format!("{patch_va:#x}:5")]}),
-        false,
+    let reverted = session1.revert_to_base().expect("revert_to_base");
+    assert!(
+        matches!(
+            reverted,
+            MutationOutcome::Applied {
+                revision_id,
+                changed_bytes: 1,
+                code_generation: CodeGeneration(2),
+                evidence_level: EvidenceLevel::Diverged,
+                ..
+            } if revision_id == RevisionId::BASE
+        ),
+        "{reverted:?}"
     );
-    assert!(insp1_raw["metadata"].is_null(), "diverged inspect must suppress metadata: {insp1_raw}");
-    let insp1: Value = serde_json::from_str(insp1_raw["output"].as_str().expect("out")).expect("insp1");
-    let mem_patched = insp1["memory"][0]["hex"].as_str().expect("hex");
-    assert_eq!(mem_patched, hex(&[0xb8, 0x2a, 0x00, 0x00, 0x00]), "{insp1}");
 
-    let rev_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid1, "action": "apply_revision", "revision_id": "base"}),
-        false,
+    let insp2 = session1
+        .inspect(
+            StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(patch_va, 5).expect("patch span"),
+                )],
+            },
+            false,
+        )
+        .expect("inspect reverted bytes");
+    assert_eq!(
+        hex(&insp2.snapshot.mem.read_exact(patch_va, 5).expect("reverted bytes")),
+        "b829000000",
+        "{insp2:?}"
     );
-    assert!(rev_raw["metadata"].is_null(), "post-revert apply_revision must suppress metadata: {rev_raw}");
-    let reverted: Value = serde_json::from_str(rev_raw["output"].as_str().expect("out")).expect("reverted");
-    assert_eq!(reverted["changed_bytes"], 1, "{reverted}");
-    assert_eq!(reverted["code_generation"], 2, "{reverted}");
-    assert_eq!(reverted["evidence_level"], "diverged", "{reverted}");
-    assert_eq!(reverted["revision_id"], "base", "{reverted}");
 
-    let insp2_raw = mcp.tool(
-        "runtime_session_inspect",
-        json!({"session_id": sid1, "memory": [format!("{patch_va:#x}:5")]}),
-        false,
+    let refused = session1
+        .observations(SelectionRequest::default())
+        .err()
+        .expect("reverted mutated session must permanently refuse observations");
+    assert_eq!(
+        refused,
+        EvidenceError::CodeGenerationMutated(CodeGeneration(2)),
+        "{refused:?}"
     );
-    assert!(insp2_raw["metadata"].is_null(), "post-revert diverged inspect must suppress metadata");
-    let insp2: Value = serde_json::from_str(insp2_raw["output"].as_str().expect("out")).expect("insp2");
-    assert_eq!(insp2["memory"][0]["hex"].as_str(), Some("b829000000"), "{insp2}");
-
-    let refused = mcp.tool(
-        "runtime_session_extract_observations",
-        json!({"session_id": sid1}),
-        true,
-    );
-    assert!(refused["metadata"].is_null(), "diverged extract must suppress metadata: {refused}");
-    let ref_msg = refused["output"].as_str().expect("err");
-    assert!(ref_msg.contains("MutatedLineage") || ref_msg.contains("apply_revision") || ref_msg.contains("diverged") || ref_msg.contains("Diverged"), "{ref_msg}");
-
-    let closed1 = mcp.tool("runtime_session_close", json!({"session_id": sid1}), false);
-    assert!(closed1["metadata"].is_null(), "diverged close must suppress base index metadata: {closed1}");
+    let closed1 = session1.close();
+    assert!(closed1.reaped && closed1.detach_ok, "{closed1:?}");
 
     // Session 2: apply revision and run to exit — live patched guest must return exit code 1 (42 - 41).
     let (_guard2, port2) = spawn_qemu_listening(&bin);
-
-    let start2_raw = mcp.tool(
-        "runtime_session_start",
-        json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port2}")}),
-        false,
+    let mut cfg2 = GdbAttachConfig::new(format!("127.0.0.1:{port2}"));
+    cfg2.adapter = Some(adapter.clone());
+    cfg2.on_close = GdbClosePolicy::Kill;
+    let mut session2 = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &cfg2).expect("attach session2");
+    session2
+        .continue_to_pc(Coord { context: 0, addr: entry })
+        .expect("continue to entry");
+    session2.apply_revision(&rev).expect("apply_revision session2");
+    let exited = session2.run(RunUntil::Exit).expect("run patched guest to exit");
+    assert_eq!(
+        exited.reason,
+        StopReason::Exited(1),
+        "expected exit code 1 from patched answer(): {exited:?}"
     );
-    let start2: Value = serde_json::from_str(start2_raw["output"].as_str().expect("out")).expect("start2");
-    let sid2 = start2["session_id"].as_u64().expect("sid2");
-    let _ = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid2, "action": "continue_to_pc", "addr": format!("{entry:#x}")}),
-        false,
-    );
-    let _ = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid2, "action": "apply_revision", "revision_id": rev_id}),
-        false,
-    );
-    let exited_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid2, "action": "continue_to_exit"}),
-        false,
-    );
-    assert!(exited_raw["metadata"].is_null(), "diverged continue_to_exit must suppress metadata: {exited_raw}");
-    let exited: Value = serde_json::from_str(exited_raw["output"].as_str().expect("out")).expect("exited");
-    assert_eq!(exited["stop_reason"], "exited:1", "{exited}");
-    assert_eq!(exited["stop_detail"]["kind"], "Exited", "{exited}");
-    assert_eq!(exited["stop_detail"]["code"], 1, "expected exit code 1 from patched answer(): {exited}");
-    assert_eq!(exited["evidence_level"], "diverged", "{exited}");
-    let closed2 = mcp.tool("runtime_session_close", json!({"session_id": sid2}), false);
-    assert!(closed2["metadata"].is_null(), "session 2 diverged close must suppress base index metadata");
+    assert_eq!(exited.evidence_level, EvidenceLevel::Diverged, "{exited:?}");
+    let closed2 = session2.close();
+    assert!(closed2.reaped && closed2.detach_ok, "{closed2:?}");
 
     // Session 3: data-only GDB RAM write keeps code_generation == 0 but isolates mutation lineage
     // so observation extraction is refused.
     let (_guard3, port3) = spawn_qemu_listening(&bin);
-    let start3_raw = mcp.tool(
-        "runtime_session_start",
-        json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port3}")}),
-        false,
-    );
-    let start3: Value = serde_json::from_str(start3_raw["output"].as_str().expect("out")).expect("start3");
-    let sid3 = start3["session_id"].as_u64().expect("sid3");
-    let _ = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid3, "action": "continue_to_pc", "addr": format!("{entry:#x}")}),
-        false,
-    );
-    let insp3_raw = mcp.tool(
-        "runtime_session_inspect",
-        json!({"session_id": sid3, "registers": ["rsp"]}),
-        false,
-    );
-    let insp3: Value = serde_json::from_str(insp3_raw["output"].as_str().expect("out")).expect("insp3");
-    let rsp_str = insp3["registers"]["r4"].as_str().expect("rsp (r4)");
-    let rsp_val = if let Some(h) = rsp_str.strip_prefix("0x").or_else(|| rsp_str.strip_prefix("0X")) {
-        u64::from_str_radix(h, 16).expect("rsp hex")
-    } else {
-        rsp_str.parse::<u64>().expect("rsp dec")
-    };
-    let dm_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid3, "action": "write_memory", "addr": format!("{:#x}", rsp_val - 64), "hex": "deadbeef"}),
-        false,
-    );
-    let dm: Value = serde_json::from_str(dm_raw["output"].as_str().expect("out")).expect("dm");
-    assert_eq!(dm["mutation_scope"], "data_only", "{dm}");
-    assert_eq!(dm["code_generation"], 0, "{dm}");
-    let refused_data = mcp.tool(
-        "runtime_session_extract_observations",
-        json!({"session_id": sid3}),
-        true,
-    );
-    let ref_data_msg = refused_data["output"].as_str().expect("err");
+    let mut cfg3 = GdbAttachConfig::new(format!("127.0.0.1:{port3}"));
+    cfg3.adapter = Some(adapter);
+    cfg3.on_close = GdbClosePolicy::Kill;
+    let mut session3 = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &cfg3).expect("attach session3");
+    session3
+        .continue_to_pc(Coord { context: 0, addr: entry })
+        .expect("continue to entry");
+    let rsp_id = arch_common::registers::x86::RSP;
+    let insp3 = session3
+        .inspect(StateQuery { regs: vec![rsp_id], mem_spans: Vec::new() }, false)
+        .expect("inspect rsp");
+    let rsp_val = insp3.snapshot.regs.get(&rsp_id).expect("rsp").low_u64();
+    let dm = session3
+        .write_memory(rsp_val - 64, vec![0xde, 0xad, 0xbe, 0xef])
+        .expect("data-only stack write");
+    assert_eq!(dm.mutation_scope, MutationScopeKind::DataOnly, "{dm:?}");
+    assert_eq!(dm.code_generation, CodeGeneration::INITIAL, "{dm:?}");
+    let refused_data = session3
+        .observations(SelectionRequest::default())
+        .err()
+        .expect("data-only GDB write must block observation extraction");
     assert!(
-        ref_data_msg.contains("MutatedLineage") || ref_data_msg.contains("mutat"),
-        "data-only GDB write must block observation extraction: {ref_data_msg}"
+        matches!(
+            refused_data,
+            EvidenceError::MutatedLineage
+                | EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged)
+        ),
+        "data-only GDB write must block observation extraction: {refused_data:?}"
     );
-    let _ = mcp.tool("runtime_session_close", json!({"session_id": sid3}), false);
+    let closed3 = session3.close();
+    assert!(closed3.reaped && closed3.detach_ok, "{closed3:?}");
 
-    mcp.finish();
     assert_eq!(arch_common::image_sha1(&fs::read(&bin).expect("re-read elf")), orig_sha1, "input ELF must stay byte-identical");
 }

@@ -5,8 +5,8 @@
 //! - Magic-byte loader hints (ELF32, PE32, unsupported machine, .NET/CLR, Mach-O, WASM, cross-format)
 //! - `"ELF image has no entry point"` and missing adapter `CUSTOM_IR_*_ADAPTER` diagnostics
 //! - `inspect --around-pc` L1-folded interior PC zero-stdout-on-error
-//! - R70 MCP UX fixes (`runtime_session_start` truncation alignment, `slice_function` dual target/selector,
-//!   `patch_list` workspace `name` & `patch_inspect` `short_id`, overlap watchpoint clean message)
+//! - R70 MCP UX fixes (outer `truncated` envelope at `--max-output-bytes 256`, `slice`/`inspect` dual target/selector,
+//!   `patch(list)` workspace `name` & `patch(inspect)` `short_id`, overlap watchpoint clean message)
 //! - Mismatched GBA ROM/ELF/index refusal in `runtime` CLI
 //! - Concurrent overlay+hypotheses coherence in `challenge` (`E1`) and `workspace refresh` QIDX validation (`E2`)
 //! - Deep-function `--jobs 1` vs `--jobs 4` bit-identical V34 output (`A4` 8 MiB worker stacks).
@@ -324,9 +324,10 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
     );
 
     // 2. MCP R70 UX checks:
-    //    - slice_function / specialize_function with both target & selector
-    //    - patch_list includes `name`, patch_inspect accepts 8+ hex `short_id`
-    //    - runtime_session_start at --max-output-bytes 256 aligns inner & outer `truncated`
+    //    - slice / inspect with both target & selector
+    //    - patch(list) includes `name`, patch(inspect) accepts 8+ hex `short_id`
+    //    - --max-output-bytes 256 truncates cleanly on the slim MCP surface
+    //    - retired --allow-live-runtime flag is rejected; live attach checks live in ir_sdk::live::Session
     let idx = dir.path().join("fold.index");
     check_ok(
         Command::new(CLI)
@@ -392,8 +393,8 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
 
     // Dual target + selector wording.
     for (tool, args) in [
-        ("slice_function", json!({"target": "f", "selector": "f", "direction": "backward", "seed": "return"})),
-        ("specialize_function", json!({"target": "f", "selector": "f", "regs": {"rdi": 1}})),
+        ("slice", json!({"target": "f", "selector": "f", "direction": "backward", "seed": "return"})),
+        ("inspect", json!({"target": "f", "selector": "f"})),
     ] {
         let resp = mcp.tool_raw(tool, args);
         let msg = resp["error"]["message"].as_str().unwrap_or("");
@@ -403,10 +404,11 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
         );
     }
 
-    // Named patch -> patch_list includes `name`, patch_inspect accepts 8-char `short_id`.
+    // Named patch -> patch(list) includes `name`, patch(inspect) accepts 8-char `short_id`.
     let applied = mcp.tool_raw(
-        "patch_apply_inline",
+        "patch",
         json!({
+            "action": "create",
             "name": "r71_nop",
             "edits": [{
                 "addr": f_pc,
@@ -435,41 +437,62 @@ fn inspect_around_pc_error_emits_zero_stdout_and_r70_mcp_ux_fixes_hold() {
     let short_id = applied_json["short_id"].as_str().unwrap_or(&full_id[..8]).to_owned();
     assert!(short_id.len() >= 8);
 
-    let listed = mcp.tool_raw("patch_list", json!({}));
+    let listed = mcp.tool_raw("patch", json!({"action": "list"}));
     let list_json = parse_tool_json(&listed);
     let named_entry = list_json["revisions"]
         .as_array()
         .expect("revisions array")
         .iter()
         .find(|r| r["revision_id"].as_str() == Some(full_id.as_str()))
-        .expect("applied revision in patch_list");
-    assert_eq!(named_entry["name"].as_str(), Some("r71_nop"), "patch_list must include name: {list_json}");
+        .expect("applied revision in patch(list)");
+    assert_eq!(named_entry["name"].as_str(), Some("r71_nop"), "patch(list) must include name: {list_json}");
 
-    let inspected = mcp.tool_raw("patch_inspect", json!({"revision_id": short_id}));
-    assert_ne!(inspected["result"]["isError"], json!(true), "patch_inspect must accept short_id: {inspected}");
+    let inspected = mcp.tool_raw("patch", json!({"action": "inspect", "revision_id": short_id}));
+    assert_ne!(inspected["result"]["isError"], json!(true), "patch(inspect) must accept short_id: {inspected}");
     mcp.finish();
 
-    // runtime_session_start at --max-output-bytes 256: inner & outer `truncated` must agree!
+    // --allow-live-runtime is retired on the slim MCP surface.
+    let retired_live = Command::new(CLI)
+        .args(["mcp", "--elf", elf_s, "--allow-live-runtime"])
+        .output()
+        .expect("mcp retired flag");
+    assert!(!retired_live.status.success(), "retired live flag must be rejected");
+    assert!(
+        String::from_utf8_lossy(&retired_live.stderr).contains("unknown option"),
+        "{}",
+        String::from_utf8_lossy(&retired_live.stderr)
+    );
+
+    // At --max-output-bytes 256, slim MCP reports truncation accurately in the outer envelope.
     let mut mcp_small = McpClient::start_initialized(CLI, &[
         "--elf",
         elf_s,
-        "--allow-live-runtime",
         "--max-output-bytes",
         "256",
     ]);
-    let started = mcp_small.tool_raw("runtime_session_start", json!({}));
-    assert_ne!(started["result"]["isError"], json!(true), "runtime_session_start failed: {started}");
-    let env_text = started["result"]["content"][0]["text"].as_str().expect("env text");
+    let cfg_resp = mcp_small.tool_raw("inspect", json!({"target": "f", "format": "cfg"}));
+    assert_ne!(cfg_resp["result"]["isError"], json!(true), "inspect cfg failed: {cfg_resp}");
+    let env_text = cfg_resp["result"]["content"][0]["text"].as_str().expect("env text");
     let env: Value = serde_json::from_str(env_text).expect("env json");
-    let outer_trunc = env["truncated"].as_bool().expect("outer truncated bool");
-    let inner_text = env["output"].as_str().expect("inner output");
-    let inner: Value = serde_json::from_str(inner_text).expect("inner json");
-    let inner_trunc = inner.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-    assert_eq!(
-        inner_trunc, outer_trunc,
-        "inner and outer `truncated` must agree at --max-output-bytes 256: {started}"
-    );
+    let out_len = env["output"].as_str().expect("inner output").len();
+    let orig_bytes = env["original_bytes"].as_u64().expect("original_bytes") as usize;
+    assert_eq!(env["truncated"].as_bool(), Some(out_len < orig_bytes), "{cfg_resp}");
+    assert!(out_len <= 256, "output exceeded 256 bytes: {cfg_resp}");
     mcp_small.finish();
+
+    // Live GDB attach negative controls now live on ir_sdk::live::Session.
+    let program = ir_sdk::prelude::Program::<ir_sdk::prelude::Elf64>::from_elf_bytes(elf_bytes)
+        .expect("admit elf program");
+    let spec = ir_sdk::live::GdbTargetSpec::from_elf(&program, elf.clone()).expect("elf gdb spec");
+    let mut cfg = ir_sdk::live::GdbAttachConfig::new("192.0.2.1:1234");
+    cfg.loopback_only = true;
+    let non_loopback = ir_sdk::live::Session::<ir_sdk::prelude::Elf64, ir_sdk::live::Gdb>::attach_gdb(
+        &program, &spec, &cfg,
+    );
+    assert!(
+        non_loopback.is_err_and(|e| e.to_string().contains("loopback")),
+        "loopback_only must reject non-loopback endpoint"
+    );
 }
 
 #[test]

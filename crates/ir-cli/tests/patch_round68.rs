@@ -493,20 +493,21 @@ fn scenario05_06_07_local_reanalysis_compare_and_stale_index_guard() {
 
     // MCP stale-index disclosure + round-trip.
     let mut mcp = McpClient::start(&["--elf", path_str(&elf_p), "--index", path_str(&idx_p)]);
-    let created = mcp.tool("patch_create", json!({
+    let created = mcp.tool("patch", json!({
+        "action": "create",
         "edits": [{"addr": "0x40115a", "original_hex": "b82a000000", "replacement_hex": "b82b000000", "label": "ret43"}]
     }), false);
     let cr_val: Value = serde_json::from_str(created["output"].as_str().expect("out")).expect("json");
     let rev_id = cr_val["revision_id"].as_str().expect("rev_id");
     assert!(cr_val["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{cr_val}");
-    let dec = mcp.tool("decompile_pseudo", json!({"target": "0x401150", "revision_id": rev_id}), false);
-    assert!(dec["metadata"].is_null(), "patched decompile must not attach base index metadata: {dec}");
+    let dec = mcp.tool("inspect", json!({"target": "0x401150", "revision_id": rev_id}), false);
+    assert!(dec["metadata"].is_null(), "patched inspect must not attach base index metadata: {dec}");
     assert!(dec["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{dec}");
     assert!(dec["output"].as_str().expect("pseudo").contains("0x2b"), "{dec}");
-    let ev_mcp = mcp.tool("eval_function", json!({"entry": "0x401150", "regs": {"rdi": 5}, "revision_id": rev_id}), false);
+    let ev_mcp = mcp.tool("eval", json!({"entry": "0x401150", "regs": {"rdi": 5}, "revision_id": rev_id}), false);
     assert!(ev_mcp["metadata"].is_null(), "{ev_mcp}");
     assert!(ev_mcp["patch"]["index_joins"].as_str().is_some_and(|s| s.contains("Unavailable")), "{ev_mcp}");
-    let inspected_patch = mcp.tool("patch_inspect", json!({"revision_id": rev_id, "compare_revision_id": "base"}), false);
+    let inspected_patch = mcp.tool("patch", json!({"action": "inspect", "revision_id": rev_id, "compare_revision_id": "base"}), false);
     let ip_val: Value = serde_json::from_str(inspected_patch["output"].as_str().expect("out")).expect("json");
     assert!(ip_val["diff"].as_array().is_some_and(|d| !d.is_empty()), "expected base-vs-rev diff: {ip_val}");
     mcp.finish();
@@ -661,12 +662,18 @@ fn ensure_gdb_adapter() -> PathBuf {
     sibling
 }
 
-/// Scenario 9 & Scenario 10: Live GDB attestation against patched bytes (CLI Trace v2 + MCP
-/// runtime_session_start) and `apply_revision` preflight + breakpoint protection + monotonic
+/// Scenario 9 & Scenario 10: Live GDB attestation against patched bytes (CLI Trace v2 +
+/// `ir_sdk::live::Session`) and `apply_revision` preflight + breakpoint protection + monotonic
 /// CodeGeneration + blocking base-image extraction leakage.
 #[test]
 fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
-    let _adapter = ensure_gdb_adapter();
+    use ir_protocol::{CodeGeneration, Coord, EvidenceLevel, ProbeMode, ProbeSpec, Trigger};
+    use ir_sdk::{
+        live::{EvidenceError, Gdb, GdbAttachConfig, GdbTargetSpec, MutationOutcome, SelectionRequest, Session},
+        prelude::{Gba, Program},
+    };
+
+    let adapter = ensure_gdb_adapter();
     let dir = TempDir::new("gdb");
     let rom_p = dir.join("game.gba");
     let mut rom = vec![0u8; 0x200];
@@ -687,6 +694,18 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     let eff_sha1 = rev.effective_sha1().to_owned();
     let patch_p = dir.join("ret2.json");
     write_patch_file(&patch_p, &PatchSetFile::from_patch_set(Some("ret2".into()), &base, &ps)).expect("write patch");
+
+    let program = Program::<Gba>::from_gba_bytes(rom.clone(), None, AdmissionPolicy::AllowRawCartridge).expect("gba program");
+    let base_spec = GdbTargetSpec::from_gba(&program, rom_p.clone()).expect("gba spec");
+    let sdk_rev = program.apply_patch(ps.clone()).expect("sdk rev");
+    assert_eq!(sdk_rev.revision_id(), rev.revision_id());
+    let gdb_cfg = |endpoint: String, allow_unverified: bool| {
+        let mut cfg = GdbAttachConfig::new(endpoint);
+        cfg.adapter = Some(adapter.clone());
+        cfg.allow_unverified = allow_unverified;
+        cfg.loopback_only = true;
+        cfg
+    };
 
     let mut base_mem = BTreeMap::new();
     let mut patched_mem = BTreeMap::new();
@@ -725,29 +744,25 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     patched_stub.lock().expect("lock").no_ack = false;
     patched_stub.lock().expect("lock").breakpoints.clear();
     let (p_addr2, p_h2) = spawn_rsp_stub(Arc::clone(&patched_stub));
-    let mut mcp = McpClient::start(&["--real", path_str(&rom_p), "--allow-live-runtime"]);
-    let created: Value = serde_json::from_str(
-        mcp.tool("patch_create", json!({"edits": [{"addr": "0x08000100", "original_hex": "0120", "replacement_hex": "0220"}]}), false)["output"].as_str().expect("out")
-    ).expect("json");
-    let rev_id = created["revision_id"].as_str().expect("rev_id").to_owned();
-    assert_eq!(rev_id, rev.revision_id().to_id_string());
-
-    let started: Value = serde_json::from_str(
-        mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": p_addr2, "revision_id": rev_id}), false)["output"].as_str().expect("out")
-    ).expect("start json");
-    assert_eq!(started["evidence_level"], "verified_at_stop", "{started}");
-    assert_eq!(started["patched"], true, "{started}");
-    assert_eq!(started["base_sha1"], orig_sha1, "{started}");
-    assert_eq!(started["effective_sha1"], eff_sha1, "{started}");
-    assert_eq!(started["sha1"], eff_sha1, "{started}");
-    mcp.tool("runtime_session_close", json!({"session_id": started["session_id"]}), false);
+    let started = Session::<Gba, Gdb>::attach_gdb_revision(&sdk_rev, &base_spec, &gdb_cfg(p_addr2, false))
+        .expect("attach patched gba");
+    assert_eq!(started.evidence_level(), EvidenceLevel::VerifiedAtStop);
+    assert!(!started.active_revision().is_base());
+    assert_eq!(started.active_revision(), sdk_rev.revision_id());
+    assert_eq!(started.base_digest(), orig_sha1);
+    assert_eq!(started.effective_digest(), eff_sha1);
+    assert_eq!(started.contract().sha1.to_string(), eff_sha1);
+    let closed = started.close();
+    assert!(closed.reaped && closed.detach_ok, "{closed:?}");
     let _ = p_h2.join();
 
     // Scenario 9b: Unpatched stub fails against patched revision_id.
     let base_stub = Arc::new(Mutex::new(StubState { mem: base_mem.clone(), regs: gba_regs(), ..Default::default() }));
     let (b_addr0, b_h0) = spawn_rsp_stub(Arc::clone(&base_stub));
-    let fail_rev = mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": b_addr0, "revision_id": rev_id}), true);
-    assert!(fail_rev["output"].as_str().expect("out").contains("do not match"), "{fail_rev}");
+    let fail_rev = Session::<Gba, Gdb>::attach_gdb_revision(&sdk_rev, &base_spec, &gdb_cfg(b_addr0, false))
+        .err()
+        .expect("unpatched stub must fail patched attach");
+    assert!(fail_rev.to_string().contains("do not match"), "{fail_rev}");
     let _ = b_h0.join();
 
     // Scenario 10a: apply_revision preflight rejects mismatched remote bytes without writing M or bumping gen.
@@ -755,31 +770,54 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
     wrong_mem.insert(0x0800_0100, 0xff);
     let wrong_stub = Arc::new(Mutex::new(StubState { mem: wrong_mem, regs: gba_regs(), ..Default::default() }));
     let (w_addr, w_h) = spawn_rsp_stub(Arc::clone(&wrong_stub));
-    let ws: Value = serde_json::from_str(
-        mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": w_addr, "allow_unverified": true}), false)["output"].as_str().expect("out")
-    ).expect("start");
-    let preflight_err = mcp.tool("runtime_session_control", json!({"session_id": ws["session_id"], "action": "apply_revision", "revision_id": rev_id}), true);
-    assert!(preflight_err["output"].as_str().expect("err").contains("preflight original byte mismatch"), "{preflight_err}");
+    let mut ws = Session::<Gba, Gdb>::attach_gdb(&program, &base_spec, &gdb_cfg(w_addr, true))
+        .expect("attach unverified");
+    let preflight = ws.apply_revision(&sdk_rev).expect("preflight outcome");
+    assert!(
+        matches!(
+            preflight,
+            MutationOutcome::PreflightMismatch {
+                static_addr: 0x0800_0100,
+                offset: 0,
+                expected: 0x01,
+                remote: 0xff,
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: CodeGeneration::INITIAL,
+                ..
+            }
+        ),
+        "{preflight:?}"
+    );
     assert!(wrong_stub.lock().expect("lock").events.iter().all(|e| !e.starts_with("M:")), "must not write on preflight failure");
-    mcp.tool("runtime_session_close", json!({"session_id": ws["session_id"]}), false);
+    let ws_closed = ws.close();
+    assert!(ws_closed.reaped && ws_closed.detach_ok, "{ws_closed:?}");
     let _ = w_h.join();
 
     // Scenario 10b: apply_revision removes/re-arms overlapping Z0 breakpoint, writes M, bumps code_generation,
     // sets diverged, and blocks base-image extraction leakage.
     let live_stub = Arc::new(Mutex::new(StubState { mem: base_mem.clone(), regs: gba_regs(), ..Default::default() }));
     let (l_addr, l_h) = spawn_rsp_stub(Arc::clone(&live_stub));
-    let ls: Value = serde_json::from_str(
-        mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": l_addr}), false)["output"].as_str().expect("out")
-    ).expect("start");
-    let sid = ls["session_id"].as_u64().expect("sid");
-    mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "install_probe", "addr": "0x08000100", "context": 1, "mode": "break"}), false);
-    let applied: Value = serde_json::from_str(
-        mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "apply_revision", "revision_id": rev_id}), false)["output"].as_str().expect("out")
-    ).expect("applied");
-    assert_eq!(applied["revision_id"], rev_id, "{applied}");
-    assert_eq!(applied["changed_bytes"], 1, "{applied}");
-    assert_eq!(applied["code_generation"], 1, "{applied}");
-    assert_eq!(applied["evidence_level"], "diverged", "{applied}");
+    let mut ls = Session::<Gba, Gdb>::attach_gdb(&program, &base_spec, &gdb_cfg(l_addr, false))
+        .expect("attach live");
+    ls.install_probe(ProbeSpec {
+        trigger: Trigger::Exec(Coord { context: 1, addr: 0x0800_0100 }),
+        projections: vec![],
+        mode: ProbeMode::Break,
+    }).expect("install break probe");
+    let applied = ls.apply_revision(&sdk_rev).expect("apply revision");
+    assert!(
+        matches!(
+            applied,
+            MutationOutcome::Applied {
+                revision_id,
+                changed_bytes: 1,
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: CodeGeneration(1),
+                ..
+            } if revision_id == sdk_rev.revision_id()
+        ),
+        "{applied:?}"
+    );
     {
         let st = live_stub.lock().expect("lock");
         assert_eq!(st.mem[&0x0800_0100], 0x02);
@@ -789,64 +827,91 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
         let z_re = st.events.iter().rposition(|e| e == "Z0:0x8000100").expect("Z0 rearm");
         assert!(z_rm < m_wr && m_wr < z_re, "expected z0 -> M -> Z0 order: {:?}", st.events);
     }
-    let blocked = mcp.tool("runtime_session_extract_observations", json!({"session_id": sid}), true);
-    assert!(blocked["output"].as_str().expect("err").contains("apply_revision"), "{blocked}");
+    let blocked = ls.observations(SelectionRequest::default()).err();
+    assert_eq!(
+        blocked,
+        Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1))),
+        "{blocked:?}"
+    );
 
     // Scenario 10c: Switching to distinct RevisionId with identical effective bytes transitions metadata cleanly.
-    let split_created: Value = serde_json::from_str(
-        mcp.tool("patch_create", json!({"edits": [{"addr": "0x08000100", "original_hex": "01", "replacement_hex": "02"}]}), false)["output"].as_str().expect("out")
-    ).expect("split json");
-    let split_rev_id = split_created["revision_id"].as_str().expect("split rev_id").to_owned();
-    assert_ne!(split_rev_id, rev_id, "distinct edit boundaries yield distinct canonical RevisionId");
-    let noop_applied: Value = serde_json::from_str(
-        mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "apply_revision", "revision_id": split_rev_id}), false)["output"].as_str().expect("out")
-    ).expect("noop json");
-    assert_eq!(noop_applied["no_op"], false, "{noop_applied}");
-    assert_eq!(noop_applied["changed_bytes"], 0, "{noop_applied}");
-    assert_eq!(noop_applied["previous_revision_id"], rev_id, "{noop_applied}");
-    assert_eq!(noop_applied["revision_id"], split_rev_id, "equivalent-byte transition must adopt target revision_id: {noop_applied}");
-    assert_eq!(noop_applied["requested_revision_id"], split_rev_id, "{noop_applied}");
+    let split_rev = program
+        .apply_patch(
+            PatchSet::from_edits(vec![
+                PatchEdit::new(0x0800_0100, vec![0x01], vec![0x02], None).expect("split edit"),
+            ]).expect("split ps"),
+        )
+        .expect("split rev");
+    assert_ne!(split_rev.revision_id(), sdk_rev.revision_id(), "distinct edit boundaries yield distinct canonical RevisionId");
+    let noop_applied = ls.apply_revision(&split_rev).expect("metadata transition");
+    assert!(
+        matches!(
+            noop_applied,
+            MutationOutcome::MetadataOnly {
+                previous_revision_id,
+                revision_id,
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: CodeGeneration(2),
+                ..
+            } if previous_revision_id == sdk_rev.revision_id() && revision_id == split_rev.revision_id()
+        ),
+        "equivalent-byte transition must adopt target revision_id: {noop_applied:?}"
+    );
 
     // Scenario 10d: Shared-byte corruption across active ∪ target revisions fails preflight without writing disjoint edit
     // and conservatively downgrades evidence_level without bumping code_generation.
-    let rev2_created: Value = serde_json::from_str(
-        mcp.tool("patch_create", json!({"edits": [
-            {"addr": "0x08000100", "original_hex": "0120", "replacement_hex": "0220"},
-            {"addr": "0x08000102", "original_hex": "7047", "replacement_hex": "00bf"}
-        ]}), false)["output"].as_str().expect("out")
-    ).expect("rev2 json");
-    let rev2_id = rev2_created["revision_id"].as_str().expect("rev2_id").to_owned();
+    let rev2 = program
+        .apply_patch(
+            PatchSet::from_edits(vec![
+                PatchEdit::new(0x0800_0100, vec![0x01, 0x20], vec![0x02, 0x20], None).expect("rev2 e1"),
+                PatchEdit::new(0x0800_0102, vec![0x70, 0x47], vec![0x00, 0xbf], None).expect("rev2 e2"),
+            ]).expect("rev2 ps"),
+        )
+        .expect("rev2");
     live_stub.lock().expect("lock").mem.insert(0x0800_0100, 0xff);
-    let shared_err = mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "apply_revision", "revision_id": rev2_id}), true);
-    assert!(shared_err["output"].as_str().expect("err").contains("preflight original byte mismatch"), "{shared_err}");
-    assert!(shared_err["output"].as_str().expect("err").contains("evidence_level=diverged"), "{shared_err}");
+    let shared_err = ls.apply_revision(&rev2).expect("shared preflight");
+    assert!(
+        matches!(
+            shared_err,
+            MutationOutcome::PreflightMismatch {
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: CodeGeneration(2),
+                ..
+            }
+        ),
+        "{shared_err:?}"
+    );
     assert_eq!(live_stub.lock().expect("lock").mem[&0x0800_0102], 0x70, "disjoint edit must not be written when shared byte fails preflight");
 
-    mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
+    let ls_closed = ls.close();
+    assert!(ls_closed.reaped && ls_closed.detach_ok, "{ls_closed:?}");
 
     // Scenario 10e: Preflight mismatch on a VerifiedAtStop session downgrades evidence_level to diverged without bumping code_generation.
     let mut fresh_mem = base_mem.clone();
     fresh_mem.insert(0x0800_0100, 0x02);
     let verify_stub = Arc::new(Mutex::new(StubState { mem: fresh_mem, regs: gba_regs(), ..Default::default() }));
     let (v_addr, v_h) = spawn_rsp_stub(Arc::clone(&verify_stub));
-    let vs: Value = serde_json::from_str(
-        mcp.tool("runtime_session_start", json!({"backend": "gdb", "gdb_endpoint": v_addr, "revision_id": rev_id}), false)["output"].as_str().expect("start")
-    ).expect("vs json");
-    assert_eq!(vs["evidence_level"], "verified_at_stop", "{vs}");
-    let vsid = vs["session_id"].as_u64().expect("vsid");
+    let mut vs = Session::<Gba, Gdb>::attach_gdb_revision(&sdk_rev, &base_spec, &gdb_cfg(v_addr, false))
+        .expect("attach vs");
+    assert_eq!(vs.evidence_level(), EvidenceLevel::VerifiedAtStop);
     verify_stub.lock().expect("lock").mem.insert(0x0800_0100, 0xee);
-    let downgrade_err = mcp.tool("runtime_session_control", json!({"session_id": vsid, "action": "apply_revision", "revision_id": rev_id}), true);
-    let dg_msg = downgrade_err["output"].as_str().expect("err");
-    assert!(dg_msg.contains("evidence_level=diverged"), "{dg_msg}");
-    assert!(dg_msg.contains("code_generation=0"), "{dg_msg}");
-    let inspected: Value = serde_json::from_str(
-        mcp.tool("runtime_session_inspect", json!({"session_id": vsid}), false)["output"].as_str().expect("insp")
-    ).expect("insp json");
-    assert_eq!(inspected["evidence_level"], "diverged", "{inspected}");
-    assert_eq!(inspected["code_generation"], 0, "{inspected}");
-    mcp.tool("runtime_session_close", json!({"session_id": vsid}), false);
+    let downgrade_err = vs.apply_revision(&sdk_rev).expect("downgrade preflight");
+    assert!(
+        matches!(
+            downgrade_err,
+            MutationOutcome::PreflightMismatch {
+                evidence_level: EvidenceLevel::Diverged,
+                code_generation: CodeGeneration::INITIAL,
+                ..
+            }
+        ),
+        "{downgrade_err:?}"
+    );
+    assert_eq!(vs.evidence_level(), EvidenceLevel::Diverged);
+    assert_eq!(vs.code_generation(), CodeGeneration::INITIAL);
+    let vs_closed = vs.close();
+    assert!(vs_closed.reaped && vs_closed.detach_ok, "{vs_closed:?}");
     let _ = v_h.join();
-    mcp.finish();
     let _ = l_h.join();
 
     // Ensure original ROM stayed untouched on disk and read_patch_file agrees.
@@ -860,7 +925,12 @@ fn scenario09_10_live_gdb_revision_attestation_and_apply_revision() {
 /// must resolve file-backed section offsets via `ir_image::pe::Executable`.
 #[test]
 fn pe_gdb_revision_attach_and_apply_revision() {
-    let _adapter = ensure_gdb_adapter();
+    use ir_sdk::{
+        live::{EvidenceError, Gdb, GdbAttachConfig, GdbTargetSpec, MutationOutcome, SelectionRequest, Session},
+        prelude::{Pe64, Program},
+    };
+
+    let adapter = ensure_gdb_adapter();
     let dir = TempDir::new("pe-gdb-rev");
 
     let mut pe = pe_fixture::PeBuilder::new(true);
@@ -887,75 +957,58 @@ fn pe_gdb_revision_attach_and_apply_revision() {
     let stub = Arc::new(Mutex::new(StubState { mem, regs: x86_regs, ..Default::default() }));
     let (addr, handle) = spawn_rsp_stub(Arc::clone(&stub));
 
-    let mut mcp = McpClient::start(&["--pe", path_str(&pe_p), "--allow-live-runtime"]);
-    let rev8_created: Value = serde_json::from_str(
-        mcp.tool(
-            "patch_create",
-            json!({"edits": [{"addr": format!("{entry_va:#x}"), "original_hex": "b807000000", "replacement_hex": "b808000000"}]}),
-            false,
-        )["output"]
-            .as_str()
-            .expect("rev8"),
-    )
-    .expect("rev8 json");
-    let rev8_id = rev8_created["revision_id"].as_str().expect("rev8_id").to_owned();
+    let program = Program::<Pe64>::from_pe_bytes(pe_bytes.clone()).expect("pe program");
+    let base_spec = GdbTargetSpec::from_pe(&program, pe_p.clone()).expect("pe spec");
+    let rev8 = program
+        .apply_patch(
+            PatchSet::from_edits(vec![
+                PatchEdit::new(entry_va, vec![0xb8, 0x07, 0x00, 0x00, 0x00], vec![0xb8, 0x08, 0x00, 0x00, 0x00], None)
+                    .expect("rev8 edit"),
+            ]).expect("rev8 ps"),
+        )
+        .expect("rev8");
+    let rev9 = program
+        .apply_patch(
+            PatchSet::from_edits(vec![
+                PatchEdit::new(entry_va, vec![0xb8, 0x07, 0x00, 0x00, 0x00], vec![0xb8, 0x09, 0x00, 0x00, 0x00], None)
+                    .expect("rev9 edit"),
+            ]).expect("rev9 ps"),
+        )
+        .expect("rev9");
 
-    let rev9_created: Value = serde_json::from_str(
-        mcp.tool(
-            "patch_create",
-            json!({"edits": [{"addr": format!("{entry_va:#x}"), "original_hex": "b807000000", "replacement_hex": "b809000000"}]}),
-            false,
-        )["output"]
-            .as_str()
-            .expect("rev9"),
-    )
-    .expect("rev9 json");
-    let rev9_id = rev9_created["revision_id"].as_str().expect("rev9_id").to_owned();
+    let mut cfg = GdbAttachConfig::new(addr);
+    cfg.adapter = Some(adapter);
+    cfg.loopback_only = true;
 
     // Attach to already-patched PE stub using `revision_id` (exercises PE `resolve_patch_file_offset`).
-    let started: Value = serde_json::from_str(
-        mcp.tool(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": addr, "revision_id": rev8_id}),
-            false,
-        )["output"]
-            .as_str()
-            .expect("start"),
-    )
-    .expect("start json");
-    assert_eq!(started["patched"], true, "{started}");
-    assert_eq!(started["revision_id"], rev8_id, "{started}");
-    let sid = started["session_id"].as_u64().expect("sid");
+    let mut session = Session::<Pe64, Gdb>::attach_gdb_revision(&rev8, &base_spec, &cfg)
+        .expect("attach pe rev8");
+    assert!(!session.active_revision().is_base());
+    assert_eq!(session.active_revision(), rev8.revision_id());
 
     // Transition rev8 -> rev9 -> base live and verify memory bytes at each step.
-    let to9: Value = serde_json::from_str(
-        mcp.tool(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "apply_revision", "revision_id": rev9_id}),
-            false,
-        )["output"]
-            .as_str()
-            .expect("to9"),
-    )
-    .expect("to9 json");
-    assert_eq!(to9["revision_id"], rev9_id, "{to9}");
+    let to9 = session.apply_revision(&rev9).expect("to9");
+    assert!(
+        matches!(to9, MutationOutcome::Applied { revision_id, .. } if revision_id == rev9.revision_id()),
+        "{to9:?}"
+    );
     assert_eq!(stub.lock().expect("lock").mem[&(entry_va + 1)], 0x09);
 
-    let to_base: Value = serde_json::from_str(
-        mcp.tool(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "apply_revision", "revision_id": "base"}),
-            false,
-        )["output"]
-            .as_str()
-            .expect("to_base"),
-    )
-    .expect("to_base json");
-    assert_eq!(to_base["revision_id"], "base", "{to_base}");
+    let to_base = session.revert_to_base().expect("revert_to_base");
+    assert!(
+        matches!(to_base, MutationOutcome::Applied { revision_id, .. } if revision_id.is_base()),
+        "{to_base:?}"
+    );
     assert_eq!(stub.lock().expect("lock").mem[&(entry_va + 1)], 0x07);
 
-    mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
-    mcp.finish();
+    let blocked = session.observations(SelectionRequest::default()).err();
+    assert!(
+        matches!(blocked, Some(EvidenceError::CodeGenerationMutated(_))),
+        "{blocked:?}"
+    );
+
+    let closed = session.close();
+    assert!(closed.reaped && closed.detach_ok, "{closed:?}");
     let _ = handle.join();
     assert_eq!(sha1_hex(&fs::read(&pe_p).expect("pe")), orig_sha1);
 }

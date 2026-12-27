@@ -426,14 +426,15 @@ fn call(params: Value, active: &mut Option<Active<'_>>, bound: Option<&BoundImag
     revisions: &mut patch::RevisionStore, cap: usize,
 ) -> Result<Value, InvalidParams> {
     let ToolCall { name, mut arguments, .. } = parse(params)?;
-    let spec = registry::specs().iter().find(|spec| spec.name == name);
-    normalize_options(spec.map_or(Options::Flat, |spec| spec.options), &mut arguments)?;
-    let index_metadata = spec.is_none_or(|spec| spec.metadata != Metadata::None);
+    let spec = registry::specs().iter().find(|spec| spec.name == name)
+        .filter(|spec| spec.startup_allowed(overlay.writable(), bound.is_some()))
+        .ok_or_else(|| invalid("unknown tool"))?;
+    normalize_options(spec.options, &mut arguments)?;
+    let index_metadata = spec.metadata != Metadata::None;
     let include_contracts = index_metadata && arguments.as_object_mut()
         .and_then(|args| args.remove("include_contracts"))
         .map(|value| value.as_bool().ok_or_else(|| invalid("include_contracts must be a boolean")))
         .transpose()?.unwrap_or(false);
-    let spec = spec.ok_or_else(|| invalid("unknown tool"))?;
     let mut context = ToolContext { spec, active, bound, project, overlay, trace, revisions, cap,
         out: Bounded::new(cap), query_error: false, index_metadata, patch_meta: None };
     let result = spec.invoke(arguments, &mut context)?;

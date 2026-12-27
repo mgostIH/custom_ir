@@ -1253,7 +1253,7 @@ fn compact_cartridge_reports_admit_scoped_v20_register_evidence() -> Result<(), 
         use std::io::Write;
         writeln!(mcp.stdin.take().ok_or("MCP stdin")?, "{}", json!({
             "jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"decompile_pseudo","arguments":{"target":"arbitrary_root"}}
+            "params":{"name":"inspect","arguments":{"target":"arbitrary_root"}}
         }))?;
     }
     let reply = mcp.wait_with_output()?;
@@ -1403,8 +1403,8 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
         let result: Value = serde_json::from_slice(&out.stdout)?;
         assert_eq!(result["observations"][0]["verdict"], "proved", "{result}");
     }
-    let request = |name, query| serde_json::json!({"jsonrpc":"2.0","id":name,"method":"tools/call",
-        "params":{"name":name,"arguments":{"target":"arbitrary_root","query":query}}});
+    let request = |kind, query| serde_json::json!({"jsonrpc":"2.0","id":kind,"method":"tools/call",
+        "params":{"name":"check","arguments":{"kind":kind,"target":"arbitrary_root","query":query}}});
     let mut child = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
         .args(["mcp","--real",dir.path(),"--project",&project])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn()?;
@@ -1422,7 +1422,7 @@ fn check_project_observes_volatile_outputs_of_an_original_application() -> Resul
     fs::remove_dir_all(&project)?;
     let mut checks: Vec<Value> = Vec::new();
     for (name, query) in [
-        ("check_bounds", "return:r0"), ("check_assert", "return:r2 == 9"), ("check_depends_on", "return:r0:r3"),
+        ("bounds", "return:r0"), ("assert", "return:r2 == 9"), ("depends_on", "return:r0:r3"),
     ] {
         writeln!(input, "{}", request(name, query))?;
         let response = read(&mut output)?;
@@ -2192,7 +2192,7 @@ fn check_solver_calls_are_shared_with_indirect_discovery() -> Result<(), Box<dyn
         let mut input = child.stdin.take().ok_or("MCP stdin")?;
         for max_calls in [1, 128] {
             writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":max_calls,"method":"tools/call",
-                "params":{"name":"check_reach","arguments":{"target":"arbitrary_root","query":"bb0","max_calls":max_calls}}}))?;
+                "params":{"name":"check","arguments":{"kind":"reach","target":"arbitrary_root","query":"bb0","max_calls":max_calls}}}))?;
         }
     }
     let run = child.wait_with_output()?;
@@ -2233,10 +2233,9 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
         .args(["mcp","--real",dir.path(),"--project",dir.path()])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let tools = [
-        ("decompile_pseudo", json!({"target":"odd_load","verbose":true})),
-        ("export_ir", json!({"target":"odd_load"})),
-        ("slice_function", json!({"target":"odd_load","direction":"backward","seed":"return"})),
-        ("specialize_function", json!({"target":"odd_load","regs":{"r0":42}})),
+        ("inspect", json!({"target":"odd_load","verbose":true})),
+        ("inspect", json!({"target":"odd_load","format":"ir"})),
+        ("slice", json!({"target":"odd_load","direction":"backward","seed":"return"})),
     ];
     {
         let mut input = child.stdin.take().ok_or("MCP stdin")?;
@@ -2249,7 +2248,7 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
     assert!(result.status.success(), "{result:?}");
     let records = rows(&result.stdout);
     for (i, flags) in [&["--root-only","--format","pseudo","--verbose"][..], &["--root-only","--format","ir-json"],
-        &["--slice-to","return"], &["--specialize","r0=42"]].into_iter().enumerate()
+        &["--slice-to","return"]].into_iter().enumerate()
     {
         let result = &records[i]["result"];
         let payload: Value = serde_json::from_str(result["content"][0]["text"].as_str().ok_or("tool text")?)?;
@@ -2263,6 +2262,7 @@ fn checked_cartridge_project_keeps_original_machine_views_in_cli_and_mcp() -> Re
             assert!(!output.to_ascii_lowercase().contains("emerald"), "{output}");
         }
     }
+    assert!(!run(&[&base[..], &["--specialize","r0=42"]].concat())?.is_empty());
     manifest["code"] = json!([{"context":1,"start":ROOT,"end":ROOT+8}]);
     fs::write(&file,manifest.to_string())?;
     assert!(why().expect_err("callee outside project code").contains("executable mapping does not match receipt"));

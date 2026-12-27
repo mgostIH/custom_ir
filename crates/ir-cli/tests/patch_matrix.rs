@@ -225,7 +225,7 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
         n64_cmp_err.contains("unknown option --n64"),
         "expected exact CLI rejection for --n64, got: {n64_cmp_err:?}"
     );
-    // Test O32 check_callee_saved refusal directly via revisioned MCP proof_compare.
+    // Test O32 check_callee_saved refusal directly via revisioned MCP compare.
     {
         struct KillOnDrop(std::process::Child);
         impl Drop for KillOnDrop {
@@ -255,7 +255,8 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
             assert_eq!(resp["result"]["isError"].as_bool(), Some(expect_err), "{name}: {resp}");
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("payload")
         };
-        let created = call(1, "patch_create", json!({
+        let created = call(1, "patch", json!({
+            "action": "create",
             "edits": [{
                 "addr": "0xffffffff80000400",
                 "original_hex": "24020001",
@@ -264,7 +265,7 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
         }), false);
         let rev_id = serde_json::from_str::<Value>(created["output"].as_str().expect("out"))
             .expect("rev json")["revision_id"].as_str().expect("rev id").to_owned();
-        let o32_err = call(2, "proof_compare", json!({
+        let o32_err = call(2, "compare", json!({
             "left": {"entry": "0xffffffff80000400"},
             "right": {"entry": "0xffffffff80000400"},
             "revision_id": rev_id,

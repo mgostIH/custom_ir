@@ -1,6 +1,6 @@
-//! Deterministic Round 70 tests covering zero-crate `disasm` / `disasm_around_pc`,
+//! Deterministic Round 70 tests covering zero-crate `disasm`,
 //! `--around-pc` L1-folded fallback, standalone `--limit-blocks`, `Overlay v2`
-//! dirty markers, patched `proof_compare` validation, patch continuity, and
+//! dirty markers, patched `compare` validation, patch continuity, and
 //! CLI `--patch` coverage across ELF, PE, GBA, and N64.
 use std::{
     collections::BTreeSet,
@@ -126,27 +126,38 @@ fn disasm_cli_and_mcp_cover_elf_gba_n64_patched_and_unanchored_warning() {
     assert!(sr_doc["revision_id"].as_str().is_some_and(|s| s.len() == 64), "{sr_doc}");
     assert!(sr_doc["literals"].as_array().is_some_and(|m| !m.is_empty()), "{sr_doc}");
 
-    // MCP disasm_around_pc with alias `addr`, read_image_bytes alias `addr`, conflict refusal, and patch_export!
+    // MCP disasm with alias `addr`, read_image alias `addr`, conflict refusal, and named patch persistence!
     let elf_sha1 = hex(&arch_common::image_sha1(&fs::read(&elf_path).expect("read elf")));
     let ov_path = ws.join("overlay.json");
     fs::write(&ov_path, serde_json::to_vec(&Overlay::new(&elf_sha1).expect("ov")).expect("json")).expect("write ov");
     let mut mcp = McpClient::start(&["--elf", elf_s, "--overlay", ov_path.to_str().expect("utf8"), "--writable-patches"]);
-    let d_mcp = mcp.tool_json("disasm_around_pc", json!({"addr": "0x401003", "before": 0, "after": 1, "format": "json"}));
+    let d_mcp = mcp.tool_json("disasm", json!({"addr": "0x401003", "before": 0, "after": 1, "format": "json"}));
     assert_eq!(d_mcp["instructions"][0]["text"], "nop", "{d_mcp}");
-    let conflict = mcp.tool_raw("disasm_around_pc", json!({"address": "0x401000", "addr": "0x401003"}));
+    let conflict = mcp.tool_raw("disasm", json!({"address": "0x401000", "addr": "0x401003"}));
     assert_eq!(conflict["error"]["code"], -32602, "{conflict}");
     assert!(conflict["error"]["message"].as_str().is_some_and(|m| m.contains("conflicting")), "{conflict}");
-    let r_mcp = mcp.tool_json("read_image_bytes", json!({"addr": "0x401003", "length": 1}));
+    let r_mcp = mcp.tool_json("read_image", json!({"mode": "bytes", "addr": "0x401003", "length": 1}));
     assert_eq!(r_mcp["hex"], "90", "{r_mcp}");
     let created = mcp.tool_json(
-        "patch_create",
-        json!({"edits": [{"addr": "0x401003", "original_hex": "90", "replacement_hex": "c3"}]}),
+        "patch",
+        json!({
+            "action": "create",
+            "name": "exported_p",
+            "edits": [{"addr": "0x401003", "original_hex": "90", "replacement_hex": "c3"}]
+        }),
     );
     let rev_id = created["revision_id"].as_str().expect("rev_id").to_owned();
-    let exported = mcp.tool_json("patch_export", json!({"revision_id": rev_id, "name": "exported_p"}));
-    assert_eq!(exported["persisted"], true, "{exported}");
-    mcp.tool("patch_export", json!({"revision_id": rev_id, "name": "exported_p"}), true);
-    let insp = mcp.tool_json("patch_inspect", json!({"revision_id": rev_id}));
+    assert_eq!(created["persisted"], true, "{created}");
+    mcp.tool(
+        "patch",
+        json!({
+            "action": "create",
+            "name": "exported_p",
+            "edits": [{"addr": "0x401003", "original_hex": "90", "replacement_hex": "c3"}]
+        }),
+        true,
+    );
+    let insp = mcp.tool_json("patch", json!({"action": "inspect", "revision_id": rev_id}));
     assert_eq!(insp["gdb_reattach_eligible"], true, "{insp}");
     assert_eq!(insp["affected_symbols_total"], 0, "{insp}");
     assert_eq!(insp["affected_symbols_omitted"], 0, "{insp}");
@@ -281,19 +292,19 @@ fn overlay_v2_marks_globals_stripped_body_and_bare_gba_dirty() {
 }
 
 #[test]
-fn patched_proof_compare_rejects_mode_on_x86_and_handles_eval_ir_inputs_schema() {
+fn patched_compare_rejects_mode_on_x86_and_handles_standalone_eval_and_inputs() {
     let dir = TempDir::new("ir-r70", "cmp");
     let elf_path = dir.join("x.elf");
     fs::write(&elf_path, minimal_x86_elf(&[0x90, 0xc3])).expect("write elf");
     let mut mcp = McpClient::start(&["--elf", elf_path.to_str().expect("utf8")]);
     let created = mcp.tool_json(
-        "patch_create",
-        json!({"edits": [{"addr": "0x401000", "original_hex": "90", "replacement_hex": "cc"}]}),
+        "patch",
+        json!({"action": "create", "edits": [{"addr": "0x401000", "original_hex": "90", "replacement_hex": "cc"}]}),
     );
     let rev_id = created["revision_id"].as_str().expect("rev_id");
-    // Mode arm/thumb must be rejected on patched x86 proof_compare!
+    // Mode arm/thumb must be rejected on patched x86 compare!
     let err = mcp.tool(
-        "proof_compare",
+        "compare",
         json!({
             "revision_id": rev_id,
             "left": {"entry": "0x401000", "mode": "arm"},
@@ -302,18 +313,25 @@ fn patched_proof_compare_rejects_mode_on_x86_and_handles_eval_ir_inputs_schema()
         true,
     );
     assert!(err["output"].as_str().is_some_and(|s| s.contains("GBA")), "{err}");
-    // Verify eval_ir.inputs uses propertyNames pattern `^[0-9]+$` in tools/list schema.
-    let list = mcp.request("tools/list", json!({}));
-    let eval_ir_tool = list["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .iter()
-        .find(|t| t["name"] == "eval_ir")
-        .expect("eval_ir tool");
-    assert_eq!(
-        eval_ir_tool["inputSchema"]["properties"]["inputs"]["propertyNames"]["pattern"],
-        "^[0-9]+$",
-        "{eval_ir_tool}"
-    );
     mcp.finish();
+
+    // Non-numeric `--input` key is rejected cleanly by CLI `eval`, and standalone IR evaluates via `ir_sdk::eval`.
+    let ir_path = dir.join("add1.ir");
+    let ir_text = "fn @add1(%x: bv64) -> bv64 {\nentry:\n  %y: bv64 = add %x, 1:bv64\n  ret %y\n}\n";
+    fs::write(&ir_path, ir_text).expect("write ir");
+    let bad_input = run_cli(&[
+        "eval", "--elf", elf_path.to_str().expect("utf8"), "--entry", "0x401000",
+        "--ir", ir_path.to_str().expect("utf8"), "--input", "abc=1",
+    ]);
+    assert!(!bad_input.status.success(), "expected non-decimal --input rejection");
+    assert!(
+        String::from_utf8_lossy(&bad_input.stderr).contains("decimal input ID"),
+        "{}",
+        String::from_utf8_lossy(&bad_input.stderr)
+    );
+    let (func, _) = ir_sdk::eval::inline_ir(ir_text).expect("inline ir");
+    let res = ir_sdk::eval::eval_ir(&func, vec![ir_core::bits::Bits::from_u64(ir_core::ast::Width::B64, 41)])
+        .expect("standalone eval");
+    assert_eq!(res.stop, ir_sdk::eval::EvalStop::Returned);
+    assert_eq!(res.return_values, vec![ir_core::bits::Bits::from_u64(ir_core::ast::Width::B64, 42)]);
 }

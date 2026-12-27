@@ -19,8 +19,13 @@ use ir_protocol::{
     AddrSpan, ImageContract, ImageDigest, MemSpanQuery, ObservableMachine, Placement, RegId,
     StateQuery, transport::TransportMachine,
 };
+use ir_sdk::{
+    live::{GbaSaveRamInput, GbaStateInput, KeysSource, Mgba, MgbaLaunchConfig, RtcEpoch, Session},
+    program::Program,
+    target::Gba,
+};
 use object::{Object, ObjectSymbol};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const CLI: &str = env!("CARGO_BIN_EXE_custom-ir");
 const GBA_ROM_BASE: u64 = 0x0800_0000;
@@ -30,10 +35,6 @@ const GBA_IWRAM_BASE: u64 = 0x0300_0000;
 const GBA_IWRAM_SIZE: u64 = 0x0000_8000;
 const RTC_EPOCH: i64 = 1_710_053_999;
 static NONCE: AtomicU64 = AtomicU64::new(1);
-
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use mcp_client::McpClient;
 
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
@@ -306,134 +307,71 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     assert_ne!(snap_a.gmain, snap_idle.gmain, "gMain bytes must reflect --keys-file inputs");
     let gmain_a = snap_a.gmain;
 
-    // Verify `runtime session` starts cleanly with `keys_file` and matches CLI/adapter replay.
-    let mut mcp = McpClient::start(&[
-        "--real",
-        "--checkout",
-        dir.to_str().expect("utf8"),
-        "--allow-live-runtime",
-        "--max-output-bytes", "131072",
-    ]);
-    let listed = mcp.request("tools/list", json!({}));
-    let start_schema = listed["result"]["tools"].as_array().expect("tools").iter()
-        .find(|tool| tool["name"] == "runtime_session_start").expect("runtime_session_start");
-    assert_eq!(
-        start_schema["inputSchema"]["properties"]["rtc_epoch"],
-        json!({"type": "integer", "minimum": 946684800, "maximum": 4030862011_i64})
-    );
-    let start_raw = mcp.tool(
-        "runtime_session_start",
-        json!({
-            "backend": "gba",
-            "boot_frames": 450,
-            "rtc_epoch": RTC_EPOCH,
-            "keys_file": keys_path.to_str().expect("utf8"),
-            "max_steps": 500000,
-            "timeout_ms": 30000
-        }),
-        false,
-    );
-    let started: Value = serde_json::from_str(start_raw["output"].as_str().expect("out")).expect("start json");
-    let sid = started["session_id"].as_u64().expect("session_id");
-    assert_eq!(started["backend"], "gba");
-    assert_eq!(started["gba_scope"]["boot_frames"], 450);
-    assert_eq!(started["gba_scope"]["rtc_epoch"], RTC_EPOCH);
-    assert_eq!(started["gba_scope"]["savestate_bound"], false);
+    // Verify `ir_sdk::live::Session<Gba, Mgba>` starts cleanly with `keys_file` and matches direct adapter replay.
+    let elf_path = dir.join("pokeemerald.elf");
+    let prog = Program::<Gba>::open_gba(&rom, Some(&elf_path)).expect("open gba");
+    let cfg = MgbaLaunchConfig {
+        boot_frames: 450,
+        rtc_epoch: Some(RtcEpoch::new(RTC_EPOCH).expect("rtc_epoch")),
+        keys: Some(KeysSource::File(keys_path.clone())),
+        max_steps: 500_000,
+        timeout_ms: 30_000,
+        adapter: Some(adapter.clone()),
+        ..MgbaLaunchConfig::default()
+    };
+    let mut session = Session::<Gba, Mgba>::launch_mgba(&prog, &rom, &cfg).expect("launch mgba");
+    assert_eq!(session.backend_name(), "gba");
+    let scope = session.mgba_scope().expect("mgba_scope");
+    assert_eq!(scope.boot_frames, 450);
+    assert_eq!(scope.rtc_epoch, Some(RTC_EPOCH));
+    assert!(!scope.savestate_bound);
 
-    let insp_raw = mcp.tool(
-        "runtime_session_inspect",
-        json!({"session_id": sid, "memory": [format!("{sym_gmain:#x}:128")]}),
-        false,
-    );
-    let insp: Value = serde_json::from_str(insp_raw["output"].as_str().expect("out")).expect("insp json");
-    let expected_hex: String = gmain_a.iter().map(|b| format!("{b:02x}")).collect();
+    let insp = session
+        .inspect(
+            StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![
+                    MemSpanQuery::Absolute(AddrSpan::new(sym_gmain, 128).expect("gMain")),
+                    MemSpanQuery::Absolute(AddrSpan::new(GBA_IWRAM_BASE, GBA_IWRAM_SIZE).expect("iwram")),
+                ],
+            },
+            false,
+        )
+        .expect("inspect gMain and IWRAM");
     assert_eq!(
-        insp["memory"][0]["hex"].as_str(),
-        Some(expected_hex.as_str()),
-        "runtime_session_start with keys_file must match direct adapter replay"
+        insp.snapshot.mem.read_exact(sym_gmain, 128).expect("gMain bytes"),
+        gmain_a,
+        "ir_sdk::live Session<Gba, Mgba> with keys_file must match direct adapter replay"
     );
-    let ram = mcp.tool_json(
-        "runtime_session_inspect",
-        json!({"session_id": sid, "memory": [format!("{GBA_IWRAM_BASE:#x}:{GBA_IWRAM_SIZE}")]}),
+    assert_eq!(
+        insp.snapshot.mem.read_exact(GBA_IWRAM_BASE, GBA_IWRAM_SIZE).expect("iwram bytes"),
+        snap_a.iwram,
+        "ir_sdk::live must reproduce all 32 KiB including sRtc"
     );
-    let mut hex = String::with_capacity(snap_a.iwram.len() * 2);
-    for byte in &snap_a.iwram {
-        use std::fmt::Write;
-        write!(hex, "{byte:02x}").expect("hex");
-    }
-    assert!(ram["memory"][0]["hex"] == hex, "MCP must reproduce all 32 KiB including sRtc");
-    mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
+    let closed = session.close();
+    assert!(closed.reaped && closed.detach_ok, "{closed:?}");
 
-    // Session negative controls.
+    // SDK negative controls (GBA-only scope and KeysSource mutual exclusion are now enforced at compile time).
     for epoch in [-1, 946_684_799, 4_030_862_012_i64] {
-        let err = mcp.tool("runtime_session_start", json!({"backend": "gba", "rtc_epoch": epoch}), true);
-        assert!(err["output"].as_str().expect("error").contains("rtc_epoch"), "{err}");
+        let err = RtcEpoch::new(epoch).expect_err("out-of-range rtc_epoch");
+        assert!(err.to_string().contains("rtc_epoch"), "{err}");
     }
-    for backend in ["linux", "gdb"] {
-        let err = mcp.tool("runtime_session_start", json!({"backend": backend, "rtc_epoch": RTC_EPOCH}), true);
-        assert!(err["output"].as_str().expect("error").contains("only to GBA"), "{err}");
-    }
-    let null = mcp.tool_raw("runtime_session_start", json!({"backend": "gba", "rtc_epoch": null}));
-    assert_eq!(null["error"]["code"], -32602);
-    let err_both = mcp.tool(
-        "runtime_session_start",
-        json!({
-            "backend": "gba",
-            "keys": "0:A",
-            "keys_file": keys_path.to_str().expect("utf8")
-        }),
-        true,
-    );
-    assert!(err_both["output"].as_str().expect("err").contains("not both"), "{err_both}");
-
     for empty_keys in ["", "   "] {
-        let err_empty = mcp.tool(
-            "runtime_session_start",
-            json!({
-                "backend": "gba",
-                "keys": empty_keys
-            }),
-            true,
-        );
-        assert!(
-            err_empty["output"].as_str().expect("err").contains("non-empty"),
-            "{err_empty}"
-        );
+        let err_empty = KeysSource::Inline(empty_keys.to_owned())
+            .validate()
+            .expect_err("empty keys");
+        assert!(err_empty.to_string().contains("non-empty"), "{err_empty}");
     }
-
-    let err_state = mcp.tool(
-        "runtime_session_start",
-        json!({
-            "backend": "gba",
-            "state_path": tmp.path().join("missing.ss1").to_str().expect("utf8")
-        }),
-        true,
-    );
-    assert!(err_state["output"].as_str().expect("err").contains("state_path"), "{err_state}");
-
-    let err_save = mcp.tool(
-        "runtime_session_start",
-        json!({
-            "backend": "gba",
-            "save_path": tmp.path().join("missing.sav").to_str().expect("utf8")
-        }),
-        true,
-    );
-    assert!(err_save["output"].as_str().expect("err").contains("save_path"), "{err_save}");
+    let err_state = GbaStateInput::new(tmp.path().join("missing.ss1")).expect_err("missing state");
+    assert!(err_state.to_string().contains("--state"), "{err_state}");
+    let err_save = GbaSaveRamInput::new(tmp.path().join("missing.sav")).expect_err("missing save");
+    assert!(err_save.to_string().contains("--save"), "{err_save}");
 
     let sym_link = tmp.path().join("link.keys");
     std::os::unix::fs::symlink(&keys_path, &sym_link).expect("symlink keys");
-    let err_sym = mcp.tool(
-        "runtime_session_start",
-        json!({
-            "backend": "gba",
-            "keys_file": sym_link.to_str().expect("utf8")
-        }),
-        true,
-    );
-    assert!(err_sym["output"].as_str().expect("err").contains("symlink"), "{err_sym}");
+    let err_sym = KeysSource::File(sym_link).validate().expect_err("symlink keys");
+    assert!(err_sym.to_string().contains("symlink"), "{err_sym}");
 
-    mcp.finish();
     assert_eq!(arch_common::image_sha1(&fs::read(&rom).expect("re-read rom")), rom_sha1);
 }
 

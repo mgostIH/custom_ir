@@ -30,12 +30,12 @@ fn short_and_extended_guest_coordinates_select_identical_evidence() {
         let entry = format!("0x{high}80004200");
         let address = format!("0x{high}80004220");
         let mut reports = Vec::new();
-        for (flag, tool, query, verdict, code) in [
-            ("--depends-on", "check_depends_on", format!("return:$v0:mem:{address}:4"), "dependent", 1),
-            ("--reach", "check_reach", format!("0x{high}80004208"), "reachable", 0),
+        for (flag, kind, query, verdict, code) in [
+            ("--depends-on", "depends_on", format!("return:$v0:mem:{address}:4"), "dependent", 1),
+            ("--reach", "reach", format!("0x{high}80004208"), "reachable", 0),
         ] {
             let report = paired(&mut mcp, &["check", "--n64", rom, "--entry", &entry, "--ram", flag, &query, "--format", "json"], code,
-                tool, json!({"target":entry, "ram":true, "query":query, "format":"json"}));
+                "check", json!({"kind":kind, "target":entry, "ram":true, "query":query, "format":"json"}));
             let row = &report["observations"][0];
             assert_eq!(row["verdict"], verdict);
             if code == 1 { assert_eq!(row["dependence_kind"], "value"); }
@@ -44,7 +44,7 @@ fn short_and_extended_guest_coordinates_select_identical_evidence() {
         let mapping = format!("{address}=1234567800000000");
         let cli = cli_output(&["eval", "--n64", rom, "--index", index, "--entry", &entry, "--mem", &mapping,
             "--reg", "a0=0x80004220", "--format", "json"]);
-        let guest = mcp.tool("eval_function", json!({"entry":entry,"memory":[mapping],"regs":{"a0":"0x80004220"}}), false);
+        let guest = mcp.tool("eval", json!({"entry":entry,"memory":[mapping],"regs":{"a0":"0x80004220"}}), false);
         assert_tool_bytes(&guest, &cli);
         let eval: Value = serde_json::from_str(&cli).expect("eval JSON");
         assert_eq!(eval["verdict"]["kind"], "Returned", "{eval}");
@@ -56,7 +56,7 @@ fn short_and_extended_guest_coordinates_select_identical_evidence() {
         reports.push(stop);
         let unaligned = format!("0x{high}80004221");
         let preview = paired(&mut mcp, &["read-bytes", "--n64", rom, "--address", &unaligned, "--length", "3", "--format", "json"], 0,
-            "read_image_bytes", json!({"address":unaligned,"length":3}));
+            "read_image", json!({"mode":"bytes","address":unaligned,"length":3}));
         assert_eq!(preview["hex"], "112211");
         assert_eq!(preview["immutable"], false);
         reports.push(preview);
@@ -70,7 +70,7 @@ fn short_and_extended_guest_coordinates_select_identical_evidence() {
                 let seed = format!("{kind}0x{high}800042{pc}");
                 let target = format!("0x{high}800042{root}");
                 let mut slice = paired(&mut mcp, &["n64", rom, "--entry", &target, flag, &seed, "--format", "json"], 0,
-                    "slice_function", json!({"target":target, "direction":direction, "seed":seed, "format":"json"}));
+                    "slice", json!({"target":target, "direction":direction, "seed":seed, "format":"json"}));
                 assert_eq!(slice["seed_sites"][0]["machine_pcs"][0]["pc"], format!("0xffffffff800042{pc}"));
                 slice.as_object_mut().expect("slice").remove("seed"); // original spelling, not a result
                 reports.push(slice);
@@ -102,7 +102,7 @@ fn explicit_coordinates_cannot_be_reinterpreted_as_project_names() {
         assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("invalid instruction context"), "{command}: {result:?}");
     }
     let mut mcp = Client::start(&["--n64", rom, "--project", project]);
-    let result = mcp.tool("check_assert", json!({"target":invalid,"query":"return:reg2==9"}), true);
+    let result = mcp.tool("check", json!({"kind":"assert","target":invalid,"query":"return:reg2==9"}), true);
     assert!(output(&result).contains("invalid instruction context"), "{result}");
     mcp.finish();
 }
@@ -121,11 +121,11 @@ fn live_image_rejects_abstract_named_contexts_and_accepts_unaligned_data() {
     let result = eval_elf::invoke(&["why", "--n64", rom, "--index", index, "--function", "other_context", "--bounds", "return:$v0"]);
     assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("invalid instruction context"), "{result:?}");
     let mut mcp = Client::start(&["--n64", rom, "--index", index, "--overlay", overlay, "--writable-overlay"]);
-    let reply = mcp.request("tools/call", json!({"name":"annotate_symbol","arguments":{
-        "kind":"function","target":"other_context","name":"wrong"}}));
+    let reply = mcp.request("tools/call", json!({"name":"annotate","arguments":{
+        "action":"rename","kind":"function","target":"other_context","name":"wrong"}}));
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
-    mcp.tool("annotate_symbol", json!({"kind":"function","target":"0x80004204","name":"0x80004205"}), false);
-    mcp.tool("annotate_symbol", json!({"kind":"global","target":"0x80004205","name":"byte"}), false);
+    mcp.tool("annotate", json!({"action":"rename","kind":"function","target":"0x80004204","name":"0x80004205"}), false);
+    mcp.tool("annotate", json!({"action":"rename","kind":"global","target":"0x80004205","name":"byte"}), false);
     for addr in ["0x80004205", "0xffffffff80004205"] {
         let note = mcp.tool("query_index", json!({"option":"--address","arg":addr,"format":"json"}), false);
         let row: Value = serde_json::from_str(output(&note)).expect("address");
@@ -169,7 +169,7 @@ fn eval_numeric_and_text_entries_share_thumb_mapping() {
     assert_eq!(result["entry"], json!([1,0x0800_0102]));
     assert_eq!(result["final_regs"]["r0"], "0x7");
     for entry in [json!(0x0800_0102), json!("0x08000102")] {
-        assert_tool_bytes(&mcp.tool("eval_function", json!({"entry":entry}), false), &cli);
+        assert_tool_bytes(&mcp.tool("eval", json!({"entry":entry}), false), &cli);
     }
     mcp.finish();
 }
@@ -229,7 +229,7 @@ fn guest_limits_are_checked_before_mapping_or_execution() {
         assert!(!run.status.success() && String::from_utf8_lossy(&run.stderr).contains(reason), "{flags:?}: {run:?}");
         if flags[0] == "--mem" {
             let memory: Vec<_> = flags.as_chunks::<2>().0.iter().filter_map(|&[flag, value]| (flag == "--mem").then_some(value)).collect();
-            let failure = client.tool("eval_function", json!({"entry":"0x80004200", "memory":memory}), true);
+            let failure = client.tool("eval", json!({"entry":"0x80004200", "memory":memory}), true);
             assert!(output(&failure).contains(reason), "{failure}");
         }
     }

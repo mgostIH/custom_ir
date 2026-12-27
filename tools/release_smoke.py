@@ -319,11 +319,25 @@ def check_mcp_stdio(
     if rej.returncode == 0:
         raise ValueError('custom-ir mcp --allow-live-runtime unexpectedly exited 0')
 
+    rom_rej = subprocess.run(
+        [str(cli), 'mcp', '--rom', str(cwd / 'missing.gba')],
+        input='',
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if rom_rej.returncode == 0:
+        raise ValueError('custom-ir mcp --rom unexpectedly exited 0')
+
     summary: dict = {
         'bare_tools_count': len(BARE_MCP_TOOLS),
         'bare_tools_bytes': bare_tools_bytes,
         'compare_inline': 'Equivalent',
         'allow_live_runtime_rejected': True,
+        'rom_flag_rejected': True,
     }
     if elf is not None and work_dir is not None:
         idx_path = work_dir / 'mcp_smoke.index.gz'
@@ -344,6 +358,10 @@ def check_mcp_stdio(
             init_req,
             {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
             {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list', 'params': {}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
+                'name': 'find_symbols',
+                'arguments': {'pattern': 'smoke_fn', 'json': True},
+            }},
         ]
         full_replies = _mcp_exchange(
             [
@@ -353,12 +371,19 @@ def check_mcp_stdio(
                 '--overlay', str(ov_path),
                 '--writable-overlay',
             ],
-            full_requests, cwd, env, expect_ids=[1, 2],
+            full_requests, cwd, env, expect_ids=[1, 2, 3],
         )
         _validate_mcp_init(full_replies[0]['result'])
         full_tools_bytes = _check_tools_list(full_replies[1]['result'], FULL_MCP_TOOLS, 'full')
+        find_res = full_replies[2]['result']
+        if find_res.get('isError'):
+            raise ValueError(f'bound find_symbols MCP call returned isError: {find_res}')
+        find_payload = json.loads(find_res['content'][0]['text'])
+        if find_payload.get('truncated') or 'smoke_fn' not in find_payload.get('output', ''):
+            raise ValueError(f'unexpected bound find_symbols MCP output: {find_payload}')
         summary['full_tools_count'] = len(FULL_MCP_TOOLS)
         summary['full_tools_bytes'] = full_tools_bytes
+        summary['bound_find_symbols_ok'] = True
     return summary
 
 

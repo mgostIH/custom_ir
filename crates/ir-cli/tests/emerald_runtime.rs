@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! Headless real Emerald (`ir-mgba-adapter`) regression tests gated on `POKEEMERALD_DIR`.
 //! Zero guest source files are read; only binary symbols from `pokeemerald.elf`
-//! and runtime execution via `ir-mgba-adapter` / `custom-ir mcp --real` are used.
+//! and runtime execution via `ir-mgba-adapter` / `ir_sdk::live::Session<Gba, Mgba>` are used.
 use std::{
     collections::BTreeMap,
     fs,
@@ -13,12 +13,20 @@ use std::{
 
 use arch_common::MachineTarget;
 use ir_protocol::{
-    AddrSpan, Bits, ImageContract, ImageDigest, MemSpanQuery, MutableMachine, ObservableMachine,
-    Placement, RegId, ReturnGoal, ReversibleMachine, RunUntil, RuntimeError, StateDelta,
-    StateQuery, StopReason, Width, transport::TransportMachine,
+    AddrSpan, Bits, Coord, EvidenceLevel, ImageContract, ImageDigest, MemSpanQuery,
+    MutableMachine, ObservableMachine, Placement, RegId, ReturnGoal, ReversibleMachine, RunUntil,
+    RuntimeError, StateDelta, StateQuery, StopReason, Width, transport::TransportMachine,
+};
+use ir_sdk::{
+    live::{
+        EvidenceError, Mgba, MgbaLaunchConfig, MutationScopeKind, SelectionRequest, Session,
+        parse_reg_name, parse_write_regs,
+    },
+    program::Program,
+    target::Gba,
 };
 use object::{Object, ObjectSymbol};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const GBA_ROM_BASE: u64 = 0x0800_0000;
 const GBA_EWRAM_BASE: u64 = 0x0200_0000;
@@ -43,10 +51,6 @@ impl Drop for ChildGuard {
         }
     }
 }
-
-#[path = "support/mcp_client.rs"]
-mod mcp_client;
-use mcp_client::McpClient;
 
 fn require_live() -> bool {
     std::env::var_os("CUSTOM_IR_REQUIRE_LIVE").is_some_and(|v| v == "1")
@@ -122,7 +126,7 @@ fn elf_sym(elf_bytes: &[u8], name: &str) -> u64 {
 
 #[test]
 fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
-    let Some((dir, rom, _adapter)) = locate_emerald_and_adapter() else {
+    let Some((dir, rom, adapter)) = locate_emerald_and_adapter() else {
         return;
     };
     let elf_path = dir.join("pokeemerald.elf");
@@ -135,176 +139,163 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     let sym_seed_rng = elf_sym(&elf_bytes, "SeedRng");
     let sym_gmain = elf_sym(&elf_bytes, "gMain");
 
-    let mut mcp = McpClient::start(&[
-        "--real",
-        "--checkout",
-        dir.to_str().expect("utf8"),
-        "--allow-live-runtime",
-    ]);
+    let prog = Program::<Gba>::open_gba(&rom, Some(&elf_path)).expect("open gba");
 
     // 1. Boot to frame 285 and exercise ReadKeys positive/negative key oracles.
-    let start_raw = mcp.tool(
-        "runtime_session_start",
-        json!({"backend": "gba", "boot_frames": 285, "max_steps": 500000, "timeout_ms": 30000}),
-        false,
-    );
-    let started: Value = serde_json::from_str(start_raw["output"].as_str().expect("out")).expect("start");
-    let sid = started["session_id"].as_u64().expect("sid");
-    assert_eq!(started["backend"], "gba");
+    let cfg = MgbaLaunchConfig {
+        boot_frames: 285,
+        max_steps: 500_000,
+        timeout_ms: 30_000,
+        adapter: Some(adapter.clone()),
+        ..MgbaLaunchConfig::default()
+    };
+    let mut session = Session::<Gba, Mgba>::launch_mgba(&prog, &rom, &cfg).expect("launch mgba");
+    assert_eq!(session.backend_name(), "gba");
 
-    let hit_keys_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid, "action": "continue_to_pc", "addr": format!("{sym_read_keys:#x}"), "context": 1}),
-        false,
-    );
-    let hit_keys: Value = serde_json::from_str(hit_keys_raw["output"].as_str().expect("out")).expect("hit");
-    assert_eq!(hit_keys["stop_reason"], "probe_hit", "{hit_keys}");
+    let hit_keys = session
+        .continue_to_pc(Coord { context: 1, addr: sym_read_keys })
+        .expect("continue to ReadKeys");
+    assert!(matches!(hit_keys.reason, StopReason::ProbeHit(_)), "{hit_keys:?}");
 
-    let cp_raw = mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "checkpoint"}), false);
-    let cp_id = serde_json::from_str::<Value>(cp_raw["output"].as_str().expect("out"))
-        .expect("cp")["checkpoint_id"]
-        .as_u64()
-        .expect("cp_id");
+    let cp_id = session.checkpoint().expect("checkpoint");
 
-    let run_read_keys = |mcp: &mut McpClient, mask: &str| -> String {
-        mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "restore", "checkpoint_id": cp_id}), false);
-        mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "set_keys", "mask": mask}), false);
-        let ret_raw = mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "continue_to_return"}), false);
-        let ret: Value = serde_json::from_str(ret_raw["output"].as_str().expect("out")).expect("ret");
-        assert_eq!(ret["stop_reason"], "returned", "ReadKeys return with mask {mask}: {ret}");
-        let insp_raw = mcp.tool(
-            "runtime_session_inspect",
-            json!({"session_id": sid, "memory": [format!("{sym_gmain:#x}:64")]}),
-            false,
+    let run_read_keys = |session: &mut Session<Gba, Mgba>, mask: u64| -> Vec<u8> {
+        session.restore(cp_id).expect("restore");
+        session.set_keys(mask).expect("set_keys");
+        let ret = session
+            .run(RunUntil::Return(ReturnGoal::Abi))
+            .expect("return ReadKeys");
+        assert!(
+            matches!(ret.reason, StopReason::Returned(_)),
+            "ReadKeys return with mask {mask:#x}: {ret:?}"
         );
-        let insp: Value = serde_json::from_str(insp_raw["output"].as_str().expect("out")).expect("insp");
-        insp["memory"][0]["hex"].as_str().expect("gMain hex").to_owned()
+        let insp = session
+            .inspect(
+                StateQuery {
+                    regs: Vec::new(),
+                    mem_spans: vec![MemSpanQuery::Absolute(
+                        AddrSpan::new(sym_gmain, 64).expect("gMain"),
+                    )],
+                },
+                false,
+            )
+            .expect("inspect gMain");
+        insp.snapshot.mem.read_exact(sym_gmain, 64).expect("gMain bytes")
     };
 
-    let none_a = run_read_keys(&mut mcp, "0x0000");
-    let none_b = run_read_keys(&mut mcp, "0x0000");
+    let none_a = run_read_keys(&mut session, 0x0000);
+    let none_b = run_read_keys(&mut session, 0x0000);
     assert_eq!(none_a, none_b, "identical key input must replay identically");
-    let pressed_a = run_read_keys(&mut mcp, "0x0001");
+    let pressed_a = run_read_keys(&mut session, 0x0001);
     assert_ne!(none_a, pressed_a, "pressing A must change gMain key state after ReadKeys");
 
     // 2. ROM write must stay refused.
-    mcp.tool("runtime_session_control", json!({"session_id": sid, "action": "restore", "checkpoint_id": cp_id}), false);
-    let rom_err = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid, "action": "write_memory", "addr": format!("{GBA_ROM_BASE:#x}"), "hex": "00"}),
-        true,
-    );
-    assert!(rom_err["output"].as_str().expect("err").to_ascii_lowercase().contains("read-only")
-        || rom_err["output"].as_str().expect("err").to_ascii_lowercase().contains("readonly"),
-        "expected read-only ROM refusal: {rom_err}");
-
-    // 3. WRAM mutation isolation must refuse Trace v2 / observation promotion.
-    let wm_raw = mcp.tool(
-        "runtime_session_control",
-        json!({"session_id": sid, "action": "write_memory", "addr": format!("{GBA_EWRAM_BASE:#x}"), "hex": "deadbeef"}),
-        false,
-    );
-    let wm: Value = serde_json::from_str(wm_raw["output"].as_str().expect("out")).expect("wm");
-    assert_eq!(wm["mutation_scope"], "data_only", "{wm}");
-    let after_wm_raw = mcp.tool(
-        "runtime_session_inspect",
-        json!({"session_id": sid, "memory": [format!("{GBA_EWRAM_BASE:#x}:4")]}),
-        false,
-    );
-    let after_wm: Value = serde_json::from_str(after_wm_raw["output"].as_str().expect("out")).expect("insp");
-    assert_eq!(after_wm["memory"][0]["hex"].as_str(), Some("deadbeef"), "{after_wm}");
-    let refused = mcp.tool(
-        "runtime_session_extract_observations",
-        json!({"session_id": sid}),
-        true,
-    );
-    let ref_msg = refused["output"].as_str().expect("err");
+    session.restore(cp_id).expect("restore");
+    let rom_err = session
+        .write_memory(GBA_ROM_BASE, vec![0x00])
+        .expect_err("ROM write must stay refused");
+    let rom_msg = rom_err.to_string().to_ascii_lowercase();
     assert!(
-        ref_msg.contains("Mutated") || ref_msg.contains("mutat") || ref_msg.contains("Mutation"),
-        "WRAM mutation must block unpatched observation extraction: {ref_msg}"
+        rom_msg.contains("read-only") || rom_msg.contains("readonly"),
+        "expected read-only ROM refusal: {rom_err}"
     );
-    mcp.tool("runtime_session_close", json!({"session_id": sid}), false);
+
+    // 3. WRAM mutation isolation must refuse observation extraction.
+    let wm = session
+        .write_memory(GBA_EWRAM_BASE, vec![0xde, 0xad, 0xbe, 0xef])
+        .expect("ewram write");
+    assert_eq!(wm.mutation_scope, MutationScopeKind::DataOnly, "{wm:?}");
+    let after_wm = session
+        .inspect(
+            StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(GBA_EWRAM_BASE, 4).expect("ewram"),
+                )],
+            },
+            false,
+        )
+        .expect("inspect ewram");
+    assert_eq!(
+        after_wm.snapshot.mem.read_exact(GBA_EWRAM_BASE, 4).expect("ewram bytes"),
+        vec![0xde, 0xad, 0xbe, 0xef]
+    );
+    let refused = session
+        .observations(SelectionRequest::default())
+        .err()
+        .expect("WRAM mutation must block observation extraction");
+    assert!(
+        matches!(
+            refused,
+            EvidenceError::MutatedLineage
+                | EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged)
+                | EvidenceError::CodeGenerationMutated(_)
+        ),
+        "WRAM mutation must block unpatched observation extraction: {refused:?}"
+    );
+    let closed = session.close();
+    assert!(closed.reaped && closed.detach_ok, "{closed:?}");
 
     // 4. SeedRng / Random positive & negative determinism oracles (fast 1-frame boot).
-    let rng_start_raw = mcp.tool(
-        "runtime_session_start",
-        json!({"backend": "gba", "boot_frames": 1, "max_steps": 500000, "timeout_ms": 30000}),
-        false,
-    );
-    let rng_sid = serde_json::from_str::<Value>(rng_start_raw["output"].as_str().expect("out"))
-        .expect("rng start")["session_id"]
-        .as_u64()
-        .expect("rng sid");
-    let rng_cp = serde_json::from_str::<Value>(
-        mcp.tool("runtime_session_control", json!({"session_id": rng_sid, "action": "checkpoint"}), false)["output"]
-            .as_str()
-            .expect("out"),
-    )
-    .expect("rng cp")["checkpoint_id"]
-        .as_u64()
-        .expect("rng cp id");
+    let rng_cfg = MgbaLaunchConfig {
+        boot_frames: 1,
+        max_steps: 500_000,
+        timeout_ms: 30_000,
+        adapter: Some(adapter),
+        ..MgbaLaunchConfig::default()
+    };
+    let mut rng_session = Session::<Gba, Mgba>::launch_mgba(&prog, &rom, &rng_cfg).expect("launch rng mgba");
+    let rng_cp = rng_session.checkpoint().expect("rng checkpoint");
+    let r0_id = parse_reg_name(MachineTarget::GBA, "r0").expect("r0");
 
-    let call_seed_then_random = |mcp: &mut McpClient, seed_hex: &str| -> String {
-        mcp.tool("runtime_session_control", json!({"session_id": rng_sid, "action": "restore", "checkpoint_id": rng_cp}), false);
+    let call_seed_then_random = |session: &mut Session<Gba, Mgba>, seed_hex: &str| -> u64 {
+        session.restore(rng_cp).expect("restore rng cp");
         // Disable REG_IME (0x04000208) so a pending VBlank/HBlank IRQ doesn't preempt the isolated call.
-        mcp.tool("runtime_session_control", json!({"session_id": rng_sid, "action": "write_memory", "addr": "0x04000208", "hex": "0000"}), false);
-        mcp.tool(
-            "runtime_session_control",
-            json!({
-                "session_id": rng_sid,
-                "action": "write_regs",
-                "registers": {
-                    "r0": seed_hex,
-                    "sp": "0x03007f00",
-                    "lr": "0x09fffff1",
-                    "t": "0x1",
-                    "pc": format!("{sym_seed_rng:#x}")
-                }
-            }),
-            false,
-        );
-        let sret: Value = serde_json::from_str(
-            mcp.tool("runtime_session_control", json!({"session_id": rng_sid, "action": "continue_to_return"}), false)["output"]
-                .as_str()
-                .expect("out"),
+        session
+            .write_memory(0x0400_0208, vec![0x00, 0x00])
+            .expect("disable REG_IME");
+        let seed_regs = parse_write_regs(
+            MachineTarget::GBA,
+            &BTreeMap::from([
+                ("r0".to_owned(), seed_hex.to_owned()),
+                ("sp".to_owned(), "0x03007f00".to_owned()),
+                ("lr".to_owned(), "0x09fffff1".to_owned()),
+                ("t".to_owned(), "0x1".to_owned()),
+                ("pc".to_owned(), format!("{sym_seed_rng:#x}")),
+            ]),
         )
-        .expect("seed ret");
-        assert_eq!(sret["stop_reason"], "returned", "SeedRng return: {sret}");
-        mcp.tool(
-            "runtime_session_control",
-            json!({
-                "session_id": rng_sid,
-                "action": "write_regs",
-                "registers": {
-                    "sp": "0x03007f00",
-                    "lr": "0x09fffff1",
-                    "t": "0x1",
-                    "pc": format!("{sym_random:#x}")
-                }
-            }),
-            false,
-        );
-        let rret: Value = serde_json::from_str(
-            mcp.tool("runtime_session_control", json!({"session_id": rng_sid, "action": "continue_to_return"}), false)["output"]
-                .as_str()
-                .expect("out"),
+        .expect("parse SeedRng regs");
+        session.write_regs(seed_regs).expect("write SeedRng regs");
+        let sret = session
+            .run(RunUntil::Return(ReturnGoal::Abi))
+            .expect("SeedRng return");
+        assert!(matches!(sret.reason, StopReason::Returned(_)), "SeedRng return: {sret:?}");
+        let rand_regs = parse_write_regs(
+            MachineTarget::GBA,
+            &BTreeMap::from([
+                ("sp".to_owned(), "0x03007f00".to_owned()),
+                ("lr".to_owned(), "0x09fffff1".to_owned()),
+                ("t".to_owned(), "0x1".to_owned()),
+                ("pc".to_owned(), format!("{sym_random:#x}")),
+            ]),
         )
-        .expect("random ret");
-        assert_eq!(rret["stop_reason"], "returned", "Random return: {rret}");
-        let insp: Value = serde_json::from_str(
-            mcp.tool("runtime_session_inspect", json!({"session_id": rng_sid, "registers": ["r0"]}), false)["output"]
-                .as_str()
-                .expect("out"),
-        )
-        .expect("insp");
-        insp["registers"]["r0"].as_str().expect("r0").to_owned()
+        .expect("parse Random regs");
+        session.write_regs(rand_regs).expect("write Random regs");
+        let rret = session
+            .run(RunUntil::Return(ReturnGoal::Abi))
+            .expect("Random return");
+        assert!(matches!(rret.reason, StopReason::Returned(_)), "Random return: {rret:?}");
+        let insp = session
+            .inspect(StateQuery { regs: vec![r0_id], mem_spans: Vec::new() }, false)
+            .expect("inspect r0");
+        insp.snapshot.regs.get(&r0_id).expect("r0").low_u64()
     };
 
-    let rand_a1 = call_seed_then_random(&mut mcp, "0x12345678");
-    let rand_a2 = call_seed_then_random(&mut mcp, "0x12345678");
-    assert_eq!(rand_a1, rand_a2, "same SeedRng seed must yield identical Random()");
-    let rand_b = call_seed_then_random(&mut mcp, "0x87654321");
-    assert_ne!(rand_a1, rand_b, "different SeedRng seeds must diverge Random()");
+    let native_a1 = call_seed_then_random(&mut rng_session, "0x12345678");
+    let native_a2 = call_seed_then_random(&mut rng_session, "0x12345678");
+    assert_eq!(native_a1, native_a2, "same SeedRng seed must yield identical Random()");
+    let native_b = call_seed_then_random(&mut rng_session, "0x87654321");
+    assert_ne!(native_a1, native_b, "different SeedRng seeds must diverge Random()");
 
     // 5. Native-vs-lifted differential agreement + divergence on real Emerald Random().
     let sym_rng_val = elf_sym(&elf_bytes, "gRngValue");
@@ -326,32 +317,23 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
         let r0 = doc["final_regs"]["r0"].as_str().expect("r0");
         u64::from_str_radix(r0.trim_start_matches("0x"), 16).expect("r0 hex")
     };
-    let parse_u64_auto = |s: &str| -> u64 {
-        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16).expect("hex")
-        } else {
-            s.parse::<u64>().expect("dec")
-        }
-    };
-    let native_a1 = parse_u64_auto(&rand_a1);
-    let native_b = parse_u64_auto(&rand_b);
     // Read sRandCount after SeedRng -> Random (Random increments sRandCount by 1).
-    let cnt_hex = serde_json::from_str::<Value>(
-        mcp.tool(
-            "runtime_session_inspect",
-            json!({"session_id": rng_sid, "memory": [format!("{sym_rand_count:#x}:4")]}),
+    let cnt_insp = rng_session
+        .inspect(
+            StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(sym_rand_count, 4).expect("sRandCount"),
+                )],
+            },
             false,
-        )["output"]
-            .as_str()
-            .expect("out"),
-    )
-    .expect("cnt")["memory"][0]["hex"]
-        .as_str()
-        .expect("cnt hex")
-        .to_owned();
-    let cnt_bytes = (0..4)
-        .map(|i| u8::from_str_radix(&cnt_hex[i * 2..i * 2 + 2], 16).expect("byte"))
-        .collect::<Vec<_>>();
+        )
+        .expect("inspect sRandCount");
+    let cnt_bytes = cnt_insp
+        .snapshot
+        .mem
+        .read_exact(sym_rand_count, 4)
+        .expect("sRandCount bytes");
     let pre_cnt = u32::from_le_bytes(cnt_bytes.try_into().expect("4 bytes")).wrapping_sub(1);
     let pre_cnt_hex = pre_cnt.to_le_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
     // SeedRng masks/stores the low 16-bit seed (`0x5678`, `0x4321`) into gRngValue.
@@ -361,8 +343,8 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     assert_eq!(lifted_b, native_b, "lifted Random(0x4321) must match native mGBA");
     assert_ne!(lifted_a, native_b, "mismatched seed must diverge lifted vs native");
 
-    mcp.tool("runtime_session_close", json!({"session_id": rng_sid}), false);
-    mcp.finish();
+    let rng_closed = rng_session.close();
+    assert!(rng_closed.reaped && rng_closed.detach_ok, "{rng_closed:?}");
 
     assert_eq!(arch_common::image_sha1(&fs::read(&rom).expect("re-read rom")), rom_sha1_before);
     assert_eq!(arch_common::image_sha1(&fs::read(&elf_path).expect("re-read elf")), elf_sha1_before);

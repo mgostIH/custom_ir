@@ -75,7 +75,7 @@ fn query_premises(client: &mut Client, case: &Case, image: &str, index: &str) ->
     let tools = client.request("tools/list", json!({}));
     for tool in tools["result"]["tools"].as_array().expect("tool schema") {
         let properties = &tool["inputSchema"]["properties"];
-        let supports = matches!(tool["name"].as_str(), Some("check_bounds" | "check_reach"));
+        let supports = matches!(tool["name"].as_str(), Some("check"));
         assert_eq!(properties["use_caller_ranges"]["type"] == "boolean", supports, "{}", tool["name"]);
         // Boot ranges are an index-build premise, not a query switch.
         assert!(properties.get("immutable_boot_rodata").is_none());
@@ -86,7 +86,7 @@ fn query_premises(client: &mut Client, case: &Case, image: &str, index: &str) ->
         let mut args = vec!["check", case.loader, image, "--symbol", selector, "--bounds", "return:rax", "--format", "json"];
         if enabled { args.extend(["--index", index, "--use-caller-ranges"]); }
         let cli = cli_output(&args);
-        let tool = client.tool("check_bounds", json!({"target":selector,"query":"return:rax","format":"json",
+        let tool = client.tool("check", json!({"kind":"bounds","target":selector,"query":"return:rax","format":"json",
             "use_caller_ranges":enabled}), false);
         assert_tool_bytes(&tool, &cli);
         let report: Value = serde_json::from_str(&cli)?;
@@ -139,9 +139,9 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
     let metadata = client.initialize("2025-11-25");
     assert_eq!(metadata["contracts"], json!(index.header.contracts));
     assert_eq!(metadata["contracts_sha256"], ir_index::display::contracts_sha256(&index.header)?);
-    assert_tool_bytes(&client.tool("query_function", json!({"selector":case.selector,"format":"json"}), false), &cli);
+    assert_tool_bytes(&client.tool("query_index", json!({"option":"function","selector":case.selector,"format":"json"}), false), &cli);
     if !enabled && case.loader != BOOT.loader { query_premises(&mut client, case, image, source)?; }
-    for (flag, mode) in AUDITS {
+    for (flag, _mode) in AUDITS {
         let cli = cli_output(&["audit",source,case.loader,image,flag,"--format","json"]);
         let report: Value = serde_json::from_str(&cli)?;
         let admitted = !enabled || case.loader == BOOT.loader;
@@ -153,7 +153,6 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
             assert!(text.contains(reason), "{text}");
         } else { assert_eq!(report.get("numeric_rejection"), Some(&Value::Null)); }
         assert!(text.contains(&format!("numeric_admitted: {admitted}")), "{text}");
-        assert_tool_bytes(&client.tool("audit",json!({"mode":mode,"format":"json"}),false), &cli);
     }
     if case.loader == PE.loader {
         assert!(contract.admission.split_views_sha256.is_some());
@@ -163,7 +162,7 @@ fn check_snapshot(case: &Case, image: &str, source: &str, other: &str, cache: &s
                 assert!(listing.contains("eval immutable mappings only; no synthetic import bytes"), "{listing}");
                 assert!(listing.contains("rest on the matched canonical snapshot"), "{listing}");
                 if name == "data_call" { assert!(listing.contains("0x140002100"), "{listing}"); }
-                assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name}),false), &listing);
+                assert_tool_bytes(&client.tool("inspect",json!({"target":name}),false), &listing);
             }
             let mut changed = fs::read(image)?;
             changed[0x200] ^= 1;
@@ -304,7 +303,7 @@ fn elf_pseudo_discloses_only_project_admitted_relro() -> Result<()> {
             assert_eq!(text.contains("includes verified RELRO bytes"), !filtered, "{text}");
             let mut client = Client::start(&opts);
             client.initialize("2025-11-25");
-            assert_tool_bytes(&client.tool("decompile_pseudo", json!({"target":"decrypt"}), false), &text);
+            assert_tool_bytes(&client.tool("inspect", json!({"target":"decrypt"}), false), &text);
             client.finish();
         }
     }
@@ -332,7 +331,7 @@ fn split_elf_pseudo_requires_concrete_data_and_verified_code() -> Result<()> {
         assert_eq!(pseudo.contains("rest on the matched canonical snapshot"), eligible, "{pseudo}");
         let mut client = Client::start(&["--elf",elf,"--index",index]);
         client.initialize("2025-11-25");
-        assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &pseudo);
+        assert_tool_bytes(&client.tool("inspect",json!({"target":"first_caller"}),false), &pseudo);
         client.finish();
     }
     Ok(())
@@ -352,7 +351,7 @@ fn compact_elf_refuses_an_unverified_immediate() -> Result<()> {
     assert!(listing.contains("unverified loader bytes") && !listing.contains("call decrypt"), "{listing}");
     let mut client = Client::start(&["--elf",elf,"--index",index]);
     client.initialize("2025-11-25");
-    assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":"first_caller"}),false), &listing);
+    assert_tool_bytes(&client.tool("inspect",json!({"target":"first_caller"}),false), &listing);
     client.finish();
     Ok(())
 }
@@ -423,10 +422,9 @@ fn split_elf_numeric_contract() -> Result<()> {
     let cli = cli_output(&audit);
     let report: Value = serde_json::from_str(&cli)?;
     assert_eq!(report["numeric_admitted"], true, "{report}");
-    assert_tool_bytes(&mcp.tool("audit",json!({"mode":"arithmetic_anomalies","format":"json"}),false), &cli);
-    assert_tool_bytes(&mcp.tool("query_function",json!({"selector":"inline_decode","format":"json"}),false),
+    assert_tool_bytes(&mcp.tool("query_index",json!({"option":"function","selector":"inline_decode","format":"json"}),false),
         &cli_output(&["query",source,"--function","inline_decode","--format","json"]));
-    assert_tool_bytes(&mcp.tool("index_stats", json!({}), false), &cli_output(&["query",source,"--stats"]));
+    assert_tool_bytes(&mcp.tool("query_index", json!({"option":"stats"}), false), &cli_output(&["query",source,"--stats"]));
     let pseudo = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol","first_caller","--root-only",
         "--format","pseudo","--pseudo-strict"]);
     assert!(pseudo.contains("indexed callees"), "{pseudo}");
@@ -461,7 +459,7 @@ fn split_elf_numeric_contract() -> Result<()> {
     client.initialize("2025-11-25");
     for name in ["first_caller", "caller_unavailable"] {
         let listing = cli_output(&["inspect","--elf",elf,"--index",source,"--symbol",name,"--root-only","--format","pseudo"]);
-        assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name}),false), &listing);
+        assert_tool_bytes(&client.tool("inspect",json!({"target":name}),false), &listing);
         if name == "first_caller" {
             assert!(listing.contains("decrypt") && listing.contains("0x402500"), "{listing}");
             assert!(!listing.contains("0x50000"), "{listing}");
@@ -472,7 +470,7 @@ fn split_elf_numeric_contract() -> Result<()> {
             // No instruction may use one of those addresses as its value.
             assert!(!strict.contains("500000:bv64"), "{strict}");
             assert!(strict.contains("write_reg[rsi, bv64] %"), "{strict}");
-            assert_tool_bytes(&client.tool("decompile_pseudo",json!({"target":name,"strict":true}),false), &strict);
+            assert_tool_bytes(&client.tool("inspect",json!({"target":name,"strict":true}),false), &strict);
         } else {
             assert!(listing.contains("opaque") && listing.contains("arity unproved"), "{listing}");
             assert!(!listing.contains("snapshot arguments"), "{listing}");
@@ -609,10 +607,9 @@ fn shared_numeric_admission_matrix() -> Result<()> {
             let rejected = eval_elf::invoke(&aligned);
             assert!(!rejected.status.success() && String::from_utf8_lossy(&rejected.stderr).contains("Alignment"), "{case:?}: {rejected:?}");
         }
-        assert_tool_bytes(&client.tool("check_bounds", json!({"target":target,"query":arg,"format":"json","use_caller_ranges":true}),false), &proof);
-        for (flag, mode) in AUDITS {
+        assert_tool_bytes(&client.tool("check", json!({"kind":"bounds","target":target,"query":arg,"format":"json","use_caller_ranges":true}),false), &proof);
+        for (flag, _mode) in AUDITS {
             let cli = cli_output(&["audit", source, model.loader, image, flag, "--format", "json"]);
-            assert_tool_bytes(&client.tool("audit", json!({"mode":mode,"format":"json"}), false), &cli);
             let report: Value = serde_json::from_str(&cli)?;
             if matches!(case, ProjectN64) {
                 // The matched project check above can use the clipped envelope;

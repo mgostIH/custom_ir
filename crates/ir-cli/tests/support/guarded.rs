@@ -38,7 +38,7 @@ pub fn consume(checkout: &Path, receipts: &Path) -> Result<(),Box<dyn std::error
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut stdin = mcp.stdin.take().ok_or("MCP stdin")?;
     for (id,(tool,args)) in [
-        ("check_bounds",json!({"target":name,"query":"return:r0","require_reachable":true,"format":"json"})),
+        ("check",json!({"kind":"bounds","target":name,"query":"return:r0","require_reachable":true,"format":"json"})),
         ("explain_why",json!({"target":name,"kind":"guarded-return","format":"json"})),
         ("explain_why",json!({"target":"ScrCmd_random","kind":"guarded-return","format":"json"})),
     ].into_iter().enumerate() {

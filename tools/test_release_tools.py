@@ -239,8 +239,8 @@ class ReleasePackageTests(unittest.TestCase):
                 '    Path(args[args.index("--output") + 1]).write_text("{}", encoding="utf-8")\n'
                 '    sys.exit(0)\n'
                 'if args[0] == "mcp":\n'
-                '    if "--allow-live-runtime" in args:\n'
-                '        print("error: --allow-live-runtime removed", file=sys.stderr)\n'
+                '    if "--allow-live-runtime" in args or "--rom" in args:\n'
+                '        print("error: removed flag", file=sys.stderr)\n'
                 '        sys.exit(2)\n'
                 f'    bare = {bare_names!r}\n'
                 f'    full = {full_names!r}\n'
@@ -255,11 +255,15 @@ class ReleasePackageTests(unittest.TestCase):
                 '        elif req["method"] == "tools/list":\n'
                 '            res = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in names]}\n'
                 '        elif req["method"] == "tools/call":\n'
-                '            assert req["params"]["name"] == "compare"\n'
-                '            a = req["params"]["arguments"]\n'
-                '            assert "left_ir" in a and "right_ir" in a and a["format"] == "json"\n'
-                '            inner = json.dumps({"verdict": "Equivalent"})\n'
-                '            res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
+                '            if req["params"]["name"] == "compare":\n'
+                '                a = req["params"]["arguments"]\n'
+                '                assert "left_ir" in a and "right_ir" in a and a["format"] == "json"\n'
+                '                inner = json.dumps({"verdict": "Equivalent"})\n'
+                '                res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
+                '            else:\n'
+                '                assert req["params"]["name"] == "find_symbols"\n'
+                '                inner = json.dumps([{"name": "smoke_fn"}])\n'
+                '                res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
                 '        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))\n',
                 encoding='utf-8',
             )
@@ -275,6 +279,8 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertLessEqual(summary['full_tools_bytes'], MCP_TOOLS_LIST_MAX_BYTES)
             self.assertEqual(summary['compare_inline'], 'Equivalent')
             self.assertTrue(summary['allow_live_runtime_rejected'])
+            self.assertTrue(summary['rom_flag_rejected'])
+            self.assertTrue(summary['bound_find_symbols_ok'])
 
             # Bare MCP leaking `annotate` must fail.
             leak_cli = root / 'leak-cli'

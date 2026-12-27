@@ -313,10 +313,10 @@ fn cli_and_mcp_share_byte_identical_search_preview_and_xref_pointers() {
     for cache_args in [&[][..], &["--cache", cache_s][..]] {
         let mut mcp = Mcp::start(&[&["--elf", elf_s, "--index", idx_s][..], cache_args].concat());
         for format in ["text", "json"] {
-            // search_image parity
+            // read_image search parity
             let cli_s = String::from_utf8(ok_bytes(&["search-image", "--elf", elf_s, "--index", idx_s, "--text", ".ogg", "--format", format])).expect("utf8");
-            let mcp_s = mcp.tool_text("search_image", json!({"text": ".ogg", "format": format}), false);
-            assert_eq!(mcp_s, cli_s, "search_image format={format}");
+            let mcp_s = mcp.tool_text("read_image", json!({"mode": "search", "text": ".ogg", "format": format}), false);
+            assert_eq!(mcp_s, cli_s, "read_image search format={format}");
 
             // --refs-from --preview parity
             let cli_r = String::from_utf8(ok_bytes(&["query", idx_s, "--elf", elf_s, "--refs-from", "0x401000", "--preview", "--format", format])).expect("utf8");
@@ -350,7 +350,7 @@ fn cli_and_mcp_share_byte_identical_search_preview_and_xref_pointers() {
             json!({"text": ".ogg", "image": elf_s}),
             json!({"text": ".ogg", "index": idx_s}),
         ] {
-            let resp = mcp.request("tools/call", json!({"name": "search_image", "arguments": bad}));
+            let resp = mcp.request("tools/call", json!({"name": "read_image", "arguments": bad}));
             assert_eq!(resp["error"]["code"], -32602, "{resp}");
         }
         mcp.finish();
@@ -493,7 +493,7 @@ fn search_image_helium_b_regressions_utf16_truncation_flags_and_overlay_xref_hea
         json!({"pointer": "0x401000", "referenced": true}),
         json!({"bytes": "00", "encoding": "utf8"}),
     ] {
-        let resp = mcp.request("tools/call", json!({"name": "search_image", "arguments": bad}));
+        let resp = mcp.request("tools/call", json!({"name": "read_image", "arguments": bad}));
         assert_eq!(resp["error"]["code"], -32602, "{resp}");
     }
     mcp.finish();
@@ -611,13 +611,13 @@ fn search_image_astra_sol_regressions_multiquery_batch_cap_o32_bidi_and_isolatio
     assert!(!xref_ind.contains("LEAKED!") && !xref_ind.contains("image_preview"), "{xref_ind}");
     let wt_ind = mcp.tool_text("query_index", json!({"option": "--who-touches", "arg": "0x402040"}), false);
     assert!(!wt_ind.contains("LEAKED!"), "{wt_ind}");
-    // Image-only search_image still works beside an independent archive; referenced:true rejects cleanly.
-    let img_only = mcp.tool_text("search_image", json!({"text": "LEAKED!", "format": "json"}), false);
+    // Image-only read_image search still works beside an independent archive; referenced:true rejects cleanly.
+    let img_only = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "format": "json"}), false);
     assert!(img_only.contains("\"total_matches\":1"), "{img_only}");
-    let ref_err = mcp.tool_text("search_image", json!({"text": "LEAKED!", "referenced": true}), true);
+    let ref_err = mcp.tool_text("read_image", json!({"mode": "search", "text": "LEAKED!", "referenced": true}), true);
     assert!(ref_err.contains("referenced requires a matching index"), "{ref_err}");
     // Embedded NUL in text pattern is rejected cleanly.
-    let nul_err = mcp.tool_text("search_image", json!({"text": "A\u{0000}B"}), true);
+    let nul_err = mcp.tool_text("read_image", json!({"mode": "search", "text": "A\u{0000}B"}), true);
     assert!(nul_err.contains("NUL"), "{nul_err}");
     mcp.finish();
 

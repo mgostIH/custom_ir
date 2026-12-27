@@ -6,19 +6,58 @@
 //! launch and `--attach` on a sandbox child process) on `127.0.0.1:<ephemeral>`.
 //! Gated on `CUSTOM_IR_REQUIRE_LIVE=1` (skips cleanly if `gdbserver` is absent).
 use std::{
+    collections::BTreeMap,
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+use arch_common::MachineTarget;
+use ir_image::{PatchEdit, PatchSet, RevisionId};
+use ir_protocol::{
+    AccessKind, AddrSpan, Coord, EvidenceLevel, MemSpanQuery, ProbeMode, ProbeSpec, RunUntil,
+    StateQuery, StopReason, TargetAddr, TransferKind, Trigger,
+};
+use ir_sdk::{
+    live::{
+        Gdb, GdbAttachConfig, GdbTargetSpec, LiveDiffKind, MutationOutcome, SelectionRequest,
+        Session, parse_reg_name, parse_write_regs,
+    },
+    program::Program,
+    target::Elf64,
+};
 use serde_json::{Value, json};
 
 #[path = "support/live_gdb.rs"]
 mod live_gdb;
 use live_gdb::{ChildGuard, McpClient, TempDir, ensure_gdb_adapter, free_port, hex, wait_child_owns_port};
+
+fn gdb_adapter_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CUSTOM_IR_GDB_ADAPTER") {
+        return PathBuf::from(path);
+    }
+    Path::new(env!("CARGO_BIN_EXE_custom-ir"))
+        .parent()
+        .expect("bin dir")
+        .join("ir-gdb-adapter")
+}
+
+fn attach_elf(
+    bin: &Path,
+    port: u16,
+    max_events: usize,
+) -> (Program<Elf64>, Session<Elf64, Gdb>) {
+    let prog = Program::<Elf64>::open_elf(bin).expect("open elf");
+    let spec = GdbTargetSpec::from_elf(&prog, bin.to_path_buf()).expect("gdb spec");
+    let mut cfg = GdbAttachConfig::new(format!("127.0.0.1:{port}"));
+    cfg.max_events = max_events;
+    cfg.adapter = Some(gdb_adapter_path());
+    let session = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &cfg).expect("attach gdb");
+    (prog, session)
+}
 
 const GDBSERVER: &str = "/usr/bin/gdbserver";
 const CODE_VA: u64 = 0x401000;
@@ -202,27 +241,22 @@ fn scenarios_01_02_03_detach_cleanup_bp_watch_and_cli_probe() {
     write_exec_elf(&bin, &code, &[0u8; 16]);
     let bin_s = bin.to_str().expect("utf8");
 
-    // 1a. Launch + install Z0 SW BP + MCP close -> detach cleanly & exit 0 (not SIGTRAP).
+    // 1a. Launch + install Z0 SW BP + session close -> detach cleanly & exit 0 (not SIGTRAP).
     {
         let (mut gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--allow-live-runtime"]);
-        let start = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        );
-        let sid = start["session_id"].as_u64().expect("sid");
-        assert!(start["address_space"]["static_base"].is_string());
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_probe", "addr": format!("{bp_pc:#x}"), "mode": "break"}),
-        );
-        let close = mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        assert_eq!(close["closed"], true, "{close}");
-        assert_eq!(close["reaped"], true, "{close}");
-        assert_eq!(close["detach_ok"], true, "{close}");
+        let (_prog, mut session) = attach_elf(&bin, port, 1024);
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Exec(Coord { context: 0, addr: bp_pc }),
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect("install Z0 BP");
+        let close = session.close();
+        assert!(close.reaped, "{close:?}");
+        assert!(close.detach_ok, "{close:?}");
         let status = wait_exit_status(&mut gs, Duration::from_secs(5));
         assert!(status.success(), "gdbserver after Z0 detach exited with {status}");
-        mcp.finish();
     }
 
     // 1b. Attach to live sleeping child + install Z0 BP + detach -> inferior exits 0!
@@ -263,42 +297,38 @@ fn scenarios_01_02_03_detach_cleanup_bp_watch_and_cli_probe() {
         let pid = target.0.id();
         thread::sleep(Duration::from_millis(20));
         let (_gs, port) = spawn_gdbserver_attach(pid);
-        let mut mcp = McpClient::start(&["--elf", attach_bin.to_str().expect("utf8"), "--allow-live-runtime"]);
-        let start = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        );
-        let sid = start["session_id"].as_u64().expect("sid");
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_probe", "addr": format!("{loop_pc:#x}"), "mode": "break"}),
-        );
-        let close = mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        assert_eq!(close["detach_ok"], true, "{close}");
+        let (_prog, mut session) = attach_elf(&attach_bin, port, 1024);
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Exec(Coord { context: 0, addr: loop_pc }),
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect("install Z0 BP");
+        let close = session.close();
+        assert!(close.detach_ok, "{close:?}");
         let status = wait_exit_status(&mut target, Duration::from_secs(5));
         assert!(status.success(), "attached inferior after Z0 detach exited with {status}");
-        mcp.finish();
     }
 
     // 2. Detach with installed Z2 HW write watchpoint -> exits 0.
     {
         let (mut gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--allow-live-runtime"]);
-        let start = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        );
-        let sid = start["session_id"].as_u64().expect("sid");
-        let w = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_watch", "addr": format!("{DATA_VA:#x}"), "len": 8, "access": "w"}),
-        );
-        assert_eq!(w["write_delta_supported"], false, "{w}");
-        let close = mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        assert_eq!(close["detach_ok"], true, "{close}");
+        let (_prog, mut session) = attach_elf(&bin, port, 1024);
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::MemAccess {
+                    span: AddrSpan::new(DATA_VA, 8).expect("watch span"),
+                    access: AccessKind::Write,
+                },
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect("install Z2 watch");
+        let close = session.close();
+        assert!(close.detach_ok, "{close:?}");
         let status = wait_exit_status(&mut gs, Duration::from_secs(5));
         assert!(status.success(), "gdbserver after Z2 detach exited with {status}");
-        mcp.finish();
     }
 
     // 3. One-shot CLI `runtime probe --gdb` with probe -> exits 0 cleanly!
@@ -383,30 +413,22 @@ fn scenario_04_live_sigusr1_signal_stop_resumes_to_exit_zero() {
 
     write_exec_elf(&bin, &code, &data);
     let (_gs, port) = spawn_gdbserver_launch(&bin);
-    let mut mcp = McpClient::start(&["--elf", bin.to_str().expect("utf8"), "--allow-live-runtime"]);
-    let start = mcp.tool_json(
-        "runtime_session_start",
-        json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-    );
-    let sid = start["session_id"].as_u64().unwrap_or_else(|| panic!("no sid: {start}"));
-    let sig_stop = mcp.tool_json(
-        "runtime_session_control",
-        json!({"session_id": sid, "action": "continue_to_exit"}),
-    );
-    assert_eq!(sig_stop["terminated"], false, "live signal stop must stay resumable: {sig_stop}");
+    let (_prog, mut session) = attach_elf(&bin, port, 1024);
+    let sig_stop = session.run(RunUntil::Exit).expect("run to SIGUSR1");
+    assert!(!sig_stop.terminated, "live signal stop must stay resumable: {sig_stop:?}");
     // GDB_SIGNAL_USR1 is 30 in GDB RSP numbering (Linux POSIX SIGUSR1 is 10).
-    assert_eq!(sig_stop["stop_reason"], "gdb_signal:30", "expected GDB_SIGNAL_USR1 stop_reason: {sig_stop}");
-    assert_eq!(sig_stop["stop_detail"]["numbering"], "gdb", "{sig_stop}");
-    let exit_stop = mcp.tool_json(
-        "runtime_session_control",
-        json!({"session_id": sid, "action": "continue_to_exit"}),
+    assert_eq!(
+        sig_stop.reason,
+        StopReason::SignalStop(30),
+        "expected GDB_SIGNAL_USR1 stop_reason: {sig_stop:?}"
     );
-    assert_eq!(exit_stop["terminated"], true, "{exit_stop}");
+    let exit_stop = session.run(RunUntil::Exit).expect("resume to exit");
+    assert!(exit_stop.terminated, "{exit_stop:?}");
     // Plain RSP `c` / `vCont;c` suppresses the pending SIGUSR1 instead of delivering it, so the
     // test's handler flag stays 0 and `_start` exits with status 1 (0 ^ 1).
-    assert_eq!(exit_stop["stop_reason"], "exited:1", "{exit_stop}");
-    mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-    mcp.finish();
+    assert_eq!(exit_stop.reason, StopReason::Exited(1), "{exit_stop:?}");
+    let close = session.close();
+    assert!(close.reaped && close.detach_ok, "{close:?}");
 }
 
 #[test]
@@ -418,128 +440,130 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
     let bin = dir.join("prog");
     let (code, bp_pc, _read_pc) = simple_store_and_exit_code();
     write_exec_elf(&bin, &code, &[0u8; 16]);
-    let bin_s = bin.to_str().expect("utf8");
+    let rax_id = parse_reg_name(MachineTarget::X86_SYSV, "rax").expect("rax");
+    let rip_id = parse_reg_name(MachineTarget::X86_SYSV, "rip").expect("rip");
 
     // 5. write_regs succeeds cleanly on GNU gdbserver 18.1 (even on AVX-512 targets with `pl3_ssp` `xx`).
     // 8. Unrelated data write_memory & re-selecting current thread while stopped at Z0 does not duplicate hit.
     // 10. Overlapping Z2 + Z4 watchpoints refused!
     {
         let (_gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--allow-live-runtime"]);
-        let sid = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid");
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "write_regs", "registers": {"rax": "0x123456"}}),
-        );
-        let insp = mcp.tool_json(
-            "runtime_session_inspect",
-            json!({"session_id": sid, "registers": ["rax"], "memory": [{"addr": format!("{DATA_VA:#x}"), "len": 8}]}),
-        );
-        assert_eq!(insp["named_registers"]["rax"], "1193046", "{insp}");
-        assert_eq!(insp["memory"][0]["permissions"], "unknown", "{insp}");
+        let (_prog, mut session) = attach_elf(&bin, port, 1024);
+        let delta = parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &BTreeMap::from([("rax".to_owned(), "0x123456".to_owned())]),
+        )
+        .expect("parse rax");
+        session.write_regs(delta).expect("write_regs rax");
+        let insp = session
+            .inspect(
+                StateQuery {
+                    regs: vec![rax_id],
+                    mem_spans: vec![MemSpanQuery::Absolute(
+                        AddrSpan::new(DATA_VA, 8).expect("data span"),
+                    )],
+                },
+                false,
+            )
+            .expect("inspect rax and data");
+        assert_eq!(insp.snapshot.regs.get(&rax_id).expect("rax").low_u64(), 0x123456, "{insp:?}");
+        assert_eq!(insp.snapshot.mem.read_exact(DATA_VA, 8).expect("data bytes").len(), 8);
 
         // Install Z0 at bp_pc (0x401015), run to hit it.
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_probe", "addr": format!("{bp_pc:#x}"), "mode": "break"}),
-        );
-        let hit = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "continue_to_exit"}),
-        );
-        assert_eq!(hit["stop_reason"], "probe_hit", "{hit}");
-        let threads = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "list_threads"}),
-        );
-        let tid = threads["threads"][0]["id"].as_str().expect("tid").to_owned();
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Exec(Coord { context: 0, addr: bp_pc }),
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect("install Z0 BP");
+        let hit = session.run(RunUntil::Exit).expect("run to Z0");
+        assert!(matches!(hit.reason, StopReason::ProbeHit(_)), "{hit:?}");
+        let threads = session.list_threads().expect("list_threads");
+        let tid = threads[0].id.clone();
         // Unrelated data write + re-selecting same thread must NOT clear last_handled_probe.
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "write_memory", "addr": format!("{DATA_VA:#x}"), "hex": "2a"}),
+        session.write_memory(DATA_VA, vec![0x2a]).expect("write data");
+        session.select_thread(&tid).expect("select_thread");
+        let stepped = session.step().expect("step past Z0");
+        assert_eq!(stepped.steps, 1, "{stepped:?}");
+        assert_ne!(
+            stepped.location,
+            TargetAddr::Module(Coord { context: 0, addr: bp_pc }),
+            "must advance past Z0: {stepped:?}"
         );
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "select_thread", "thread_id": tid}),
-        );
-        let stepped = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "step", "steps": 1}),
-        );
-        assert_eq!(stepped["steps"], 1, "{stepped}");
-        assert_ne!(stepped["location"]["pc"], format!("{bp_pc:#x}"), "must advance past Z0: {stepped}");
 
         // 10. Overlapping Z2 + Z4 rejected cleanly!
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_watch", "addr": format!("{DATA_VA:#x}"), "len": 4, "access": "w"}),
-        );
-        let overlap = mcp.tool(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_watch", "addr": format!("{DATA_VA:#x}"), "len": 4, "access": "rw"}),
-            true,
-        );
-        assert!(
-            overlap["output"].as_str().is_some_and(|s| s.contains("overlapping")),
-            "{overlap}"
-        );
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        mcp.finish();
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::MemAccess {
+                    span: AddrSpan::new(DATA_VA, 4).expect("watch span"),
+                    access: AccessKind::Write,
+                },
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect("install Z2 watch");
+        let overlap = session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::MemAccess {
+                    span: AddrSpan::new(DATA_VA, 4).expect("watch span"),
+                    access: AccessKind::ReadWrite,
+                },
+                projections: Vec::new(),
+                mode: ProbeMode::Break,
+            })
+            .expect_err("overlapping Z2 + Z4 must fail");
+        assert!(overlap.to_string().contains("overlapping"), "{overlap}");
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
     }
 
     // 6. max_events=1 with streaming probe + normal exit still reports Exited(0) (`terminated: true`, `events_truncated: true`).
     // 7. Ordinary 1-instruction step with active probe does NOT emit false event_limit loss.
     {
         let (_gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--allow-live-runtime"]);
-        let sid = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}"), "max_events": 1}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid");
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_probe", "addr": format!("{CODE_VA:#x}"), "mode": "stream"}),
-        );
-        let stop = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "continue_to_exit"}),
-        );
-        assert_eq!(stop["terminated"], true, "{stop}");
-        assert_eq!(stop["stop_reason"], "exited:0", "{stop}");
-        assert_eq!(stop["events_truncated"], true, "{stop}");
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        mcp.finish();
+        let (_prog, mut session) = attach_elf(&bin, port, 1);
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Exec(Coord { context: 0, addr: CODE_VA }),
+                projections: Vec::new(),
+                mode: ProbeMode::Stream,
+            })
+            .expect("install stream probe");
+        let stop = session.run(RunUntil::Exit).expect("run to exit");
+        assert!(stop.terminated, "{stop:?}");
+        assert_eq!(stop.reason, StopReason::Exited(0), "{stop:?}");
+        assert!(stop.events_truncated, "{stop:?}");
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
     }
 
     {
         let (_gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&["--elf", bin_s, "--allow-live-runtime"]);
-        let sid = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}"), "max_events": 64}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid");
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_probe", "addr": format!("{bp_pc:#x}"), "mode": "stream"}),
+        let (_prog, mut session) = attach_elf(&bin, port, 64);
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Exec(Coord { context: 0, addr: bp_pc }),
+                projections: Vec::new(),
+                mode: ProbeMode::Stream,
+            })
+            .expect("install stream probe");
+        let st = session.step().expect("step 1");
+        assert!(!st.events_truncated, "{st:?}");
+        let prop = session
+            .observations(SelectionRequest::default())
+            .expect("observations");
+        assert!(
+            prop.lineage()
+                .segments
+                .iter()
+                .all(|s| s.gap.is_none() && !format!("{s:?}").contains("event_limit") && !format!("{s:?}").contains("EventLimit")),
+            "false event_limit loss on 1-instruction step: {:?}",
+            prop.lineage().segments
         );
-        let st = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "step", "steps": 1}),
-        );
-        assert_eq!(st["events_truncated"], false, "{st}");
-        let ex = mcp.tool_json("runtime_session_extract_observations", json!({"session_id": sid}));
-        assert!(!ex.to_string().contains("event_limit"), "false event_limit loss: {ex}");
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        mcp.finish();
+        drop(prop);
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
     }
 
     // 9. continue_to_pc at PC holding a transfer probe refuses/stops BEFORE executing transfer.
@@ -554,27 +578,23 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
         let xfer_bin = dir.join("xfer_prog");
         write_exec_elf(&xfer_bin, &xfer_code, &[0u8; 8]);
         let (_gs, port) = spawn_gdbserver_launch(&xfer_bin);
-        let mut mcp = McpClient::start(&["--elf", xfer_bin.to_str().expect("utf8"), "--allow-live-runtime"]);
-        let sid = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid");
-        mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "install_transfer_probe", "addr": format!("{call_pc:#x}"), "kind": "indirect_call"}),
-        );
-        let err = mcp.tool(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "continue_to_pc", "addr": format!("{call_pc:#x}")}),
-            true,
-        );
-        assert!(err["output"].as_str().is_some_and(|s| s.contains("transfer probe")), "{err}");
-        let insp = mcp.tool_json("runtime_session_inspect", json!({"session_id": sid, "registers": ["rip"]}));
-        assert_eq!(insp["named_registers"]["rip"], CODE_VA.to_string(), "{insp}");
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        mcp.finish();
+        let (_prog, mut session) = attach_elf(&xfer_bin, port, 1024);
+        session
+            .install_probe(ProbeSpec::transfer(
+                Coord { context: 0, addr: call_pc },
+                TransferKind::IndirectCall,
+            ))
+            .expect("install transfer probe");
+        let err = session
+            .continue_to_pc(Coord { context: 0, addr: call_pc })
+            .expect_err("continue_to_pc must refuse transfer probe");
+        assert!(err.to_string().contains("transfer probe"), "{err}");
+        let insp = session
+            .inspect(StateQuery { regs: vec![rip_id], mem_spans: Vec::new() }, false)
+            .expect("inspect rip");
+        assert_eq!(insp.snapshot.regs.get(&rip_id).expect("rip").low_u64(), CODE_VA, "{insp:?}");
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
     }
 }
 
@@ -591,20 +611,20 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         let pie_bin = dir.join("pie_prog");
         write_pie_elf(&pie_bin, &pie_code);
         let (_gs, port) = spawn_gdbserver_launch(&pie_bin);
-        let mut mcp = McpClient::start(&["--elf", pie_bin.to_str().expect("utf8"), "--allow-live-runtime"]);
-        let start = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
+        let (_prog, session) = attach_elf(&pie_bin, port, 1024);
+        assert_eq!(session.evidence_level(), EvidenceLevel::VerifiedAtStop);
+        assert_ne!(
+            session.contract().placement.runtime_base,
+            0,
+            "PIE must relocate via auxv: {:?}",
+            session.contract().placement
         );
-        let sid = start["session_id"].as_u64().expect("sid");
-        assert_eq!(start["evidence_level"], "verified_at_stop", "{start}");
-        assert_ne!(start["address_space"]["runtime_base"], "0x0", "PIE must relocate via auxv: {start}");
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
-        mcp.finish();
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
     }
 
-    // 12. Raw code write_memory -> diff_live detects unknown mismatch -> apply_revision(from_observed: true) restores base;
-    //     MCP restart reloads persisted <workspace>/patches/*.json via startup + patch_load.
+    // 12. Raw code write_memory -> diff_live detects unknown mismatch -> apply_revision_transition(from_observed: true)
+    //     restores base; slim MCP `patch` persists <workspace>/patches/*.json and reloads it on restart.
     {
         let ws = dir.join("ws");
         fs::create_dir_all(&ws).expect("mkdir ws");
@@ -622,11 +642,11 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
             "--elf", bin_s,
             "--overlay", ov_s,
             "--writable-patches",
-            "--allow-live-runtime",
         ]);
         let created = mcp1.tool_json(
-            "patch_create",
+            "patch",
             json!({
+                "action": "create",
                 "name": "nop_patch",
                 "edits": [{"addr": format!("{CODE_VA:#x}"), "original_hex": "90", "replacement_hex": "cc"}]
             }),
@@ -635,8 +655,9 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         assert_eq!(created["persisted"], true, "{created}");
         // Exclusive default: second create with same name without overwrite=true fails!
         mcp1.tool(
-            "patch_create",
+            "patch",
             json!({
+                "action": "create",
                 "name": "nop_patch",
                 "edits": [{"addr": format!("{CODE_VA:#x}"), "original_hex": "90", "replacement_hex": "cc"}]
             }),
@@ -644,118 +665,128 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         );
 
         let (_gs, port) = spawn_gdbserver_launch(&bin);
-        let sid = mcp1.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid");
+        let (prog, mut session) = attach_elf(&bin, port, 1024);
+        let patch_set = PatchSet::sorted(vec![
+            PatchEdit::new(CODE_VA, vec![0x90], vec![0xcc], None).expect("patch edit"),
+        ])
+        .expect("patch set");
+        let rev = prog.apply_patch(patch_set).expect("apply_patch");
+        assert_eq!(rev.revision_id().to_id_string(), rev_id);
+
         // Raw code mutation at CODE_VA (0x90 -> 0xeb).
-        mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "write_memory", "addr": format!("{CODE_VA:#x}"), "hex": "eb"}),
-        );
-        let diff = mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "diff_live", "max_bytes": 64}),
-        );
-        assert_eq!(diff["read_only"], true, "{diff}");
+        session.write_memory(CODE_VA, vec![0xeb]).expect("raw code write");
+        let diff = session.diff_live(64).expect("diff_live");
         assert!(
-            diff["diffs"].as_array().is_some_and(|a| a.iter().any(|d| d["classification"] == "unknown" && d["live_hex"] == "eb")),
-            "{diff}"
+            diff.diffs
+                .iter()
+                .any(|d| d.kind == LiveDiffKind::Unknown && d.live_bytes == vec![0xeb]),
+            "{diff:?}"
         );
         // Recovery without from_observed refuses; recovery with from_observed restores base while keeping Diverged sticky!
-        mcp1.tool(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "apply_revision", "revision_id": "base"}),
-            true,
-        );
-        let rec = mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "apply_revision", "revision_id": "base", "from_observed": true}),
-        );
-        assert_eq!(rec["evidence_level"], "diverged", "Diverged must stay sticky: {rec}");
-        let diff2 = mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "diff_live", "max_bytes": 64}),
-        );
-        assert_eq!(diff2["diff_count"], 0, "base bytes must be restored: {diff2}");
-        // Apply managed patch `rev_id` (0x90 -> 0xcc) and verify `diff_live` does not double-scan it.
-        mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "apply_revision", "revision_id": rev_id}),
-        );
-        let diff3 = mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "diff_live", "max_bytes": 64}),
-        );
-        assert_eq!(diff3["scanned_bytes"], 64, "diff_live must not double-scan active patch bytes: {diff3}");
-        assert_eq!(diff3["diff_count"], 1, "diff_live must emit single diff for patched byte: {diff3}");
-        assert_eq!(diff3["diffs"][0]["classification"], "matches_active_patch", "{diff3}");
-        let insp = mcp1.tool_json("runtime_session_inspect", json!({"session_id": sid}));
+        let mismatch = session
+            .apply_revision_transition(
+                RevisionId::BASE,
+                &PatchSet::empty(),
+                &sha1,
+                prog.image().load_base(),
+                None,
+                false,
+            )
+            .expect("preflight mismatch");
         assert!(
-            insp["revision_history"].as_array().is_some_and(|h| !h.is_empty()),
-            "{insp}"
+            matches!(mismatch, MutationOutcome::PreflightMismatch { .. }),
+            "{mismatch:?}"
         );
-        mcp1.tool_json("runtime_session_close", json!({"session_id": sid}));
+        let rec = session
+            .apply_revision_transition(
+                RevisionId::BASE,
+                &PatchSet::empty(),
+                &sha1,
+                prog.image().load_base(),
+                None,
+                true,
+            )
+            .expect("recover base from_observed");
+        assert!(
+            matches!(
+                rec,
+                MutationOutcome::Applied { evidence_level: EvidenceLevel::Diverged, .. }
+            ),
+            "Diverged must stay sticky: {rec:?}"
+        );
+        let diff2 = session.diff_live(64).expect("diff_live 2");
+        assert_eq!(diff2.diffs.len(), 0, "base bytes must be restored: {diff2:?}");
+        // Apply managed patch `rev` (0x90 -> 0xcc) and verify `diff_live` does not double-scan it.
+        session.apply_revision(&rev).expect("apply nop_patch");
+        let diff3 = session.diff_live(64).expect("diff_live 3");
+        assert_eq!(diff3.scanned_bytes, 64, "diff_live must not double-scan active patch bytes: {diff3:?}");
+        assert_eq!(diff3.diffs.len(), 1, "diff_live must emit single diff for patched byte: {diff3:?}");
+        assert_eq!(diff3.diffs[0].kind, LiveDiffKind::MatchesActivePatch, "{diff3:?}");
+        assert!(!session.revision_history().is_empty());
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
 
-        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision(from_observed: true)
+        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision_transition(from_observed: true)
         // with 0 writes MUST still taint evidence_level = diverged and update active_revision!
         let (_gs2, port2) = spawn_gdbserver_launch(&bin);
-        let sid2 = mcp1.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port2}")}),
-        )["session_id"]
-            .as_u64()
-            .expect("sid2");
-        mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid2, "action": "write_memory", "addr": format!("{CODE_VA:#x}"), "hex": "cc"}),
+        let (_prog2, mut session2) = attach_elf(&bin, port2, 1024);
+        session2.write_memory(CODE_VA, vec![0xcc]).expect("raw write matching patch");
+        let obs_zero = session2
+            .apply_revision_transition(
+                rev.revision_id(),
+                rev.patches(),
+                rev.base_digest(),
+                rev.base().image().load_base(),
+                None,
+                true,
+            )
+            .expect("from_observed zero writes");
+        assert!(
+            matches!(
+                obs_zero,
+                MutationOutcome::MetadataOnly {
+                    revision_id,
+                    from_observed: true,
+                    evidence_level: EvidenceLevel::Diverged,
+                    ..
+                } if revision_id == rev.revision_id()
+            ),
+            "{obs_zero:?}"
         );
-        let obs_zero = mcp1.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid2, "action": "apply_revision", "revision_id": rev_id, "from_observed": true}),
-        );
-        assert_eq!(obs_zero["changed_bytes"], 0, "{obs_zero}");
-        assert_eq!(obs_zero["revision_id"], rev_id, "{obs_zero}");
-        assert_eq!(obs_zero["evidence_level"], "diverged", "{obs_zero}");
-        mcp1.tool_json("runtime_session_close", json!({"session_id": sid2}));
+        let close2 = session2.close();
+        assert!(close2.reaped && close2.detach_ok, "{close2:?}");
         mcp1.finish();
 
-        // Restart MCP and verify startup reload + patch_load continuity!
+        // Restart slim MCP and verify startup reload continuity via patch(action: "list")!
         let mut mcp2 = McpClient::start(&["--elf", bin_s, "--overlay", ov_s]);
-        let list = mcp2.tool_json("patch_list", json!({}));
+        let list = mcp2.tool_json("patch", json!({"action": "list"}));
         assert!(
-            list["revisions"].as_array().is_some_and(|r| r.iter().any(|x| x["revision_id"] == rev_id)),
+            list["revisions"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|x| x["revision_id"] == rev_id && x["name"] == "nop_patch")),
             "expected startup-reloaded patch: {list}"
         );
-        let loaded = mcp2.tool_json("patch_load", json!({"name": "nop_patch"}));
-        assert_eq!(loaded["revision_id"], rev_id, "{loaded}");
         mcp2.finish();
     }
 
-    // 13. --max-output-bytes 256 on runtime_session_start / runtime_session_control always emits valid JSON.
+    // 13. --max-output-bytes 256 on slim MCP `inspect` emits valid JSON envelope; SDK step works cleanly.
     {
         let bin = dir.join("prog_trunc");
         let (code, _, _) = simple_store_and_exit_code();
         write_exec_elf(&bin, &code, &[0u8; 16]);
+        let bin_s = bin.to_str().expect("utf8");
         let (_gs, port) = spawn_gdbserver_launch(&bin);
-        let mut mcp = McpClient::start(&[
-            "--elf", bin.to_str().expect("utf8"),
-            "--allow-live-runtime",
-            "--max-output-bytes", "256",
-        ]);
-        let start = mcp.tool_json(
-            "runtime_session_start",
-            json!({"backend": "gdb", "gdb_endpoint": format!("127.0.0.1:{port}")}),
-        );
-        let sid = start["session_id"].as_u64().expect("sid");
-        let ctrl = mcp.tool_json(
-            "runtime_session_control",
-            json!({"session_id": sid, "action": "step", "steps": 1}),
-        );
-        assert!(ctrl.is_object(), "{ctrl}");
-        mcp.tool_json("runtime_session_close", json!({"session_id": sid}));
+        let (_prog, mut session) = attach_elf(&bin, port, 1024);
+        let st = session.step().expect("step 1");
+        assert_eq!(st.steps, 1, "{st:?}");
+        let close = session.close();
+        assert!(close.reaped && close.detach_ok, "{close:?}");
+
+        let mut mcp = McpClient::start(&["--elf", bin_s, "--max-output-bytes", "256"]);
+        let env = mcp.tool("inspect", json!({"target": format!("{CODE_VA:#x}")}), false);
+        assert!(env.is_object(), "{env}");
+        assert!(env["output"].is_string(), "{env}");
+        assert!(env["truncated"].is_boolean(), "{env}");
         mcp.finish();
     }
 }
