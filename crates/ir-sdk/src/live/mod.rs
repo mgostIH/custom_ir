@@ -2,7 +2,7 @@
 //!
 //! # Key Guarantees
 //!
-//! - [`Session<T, B>`] binds a concrete [`Target`](crate::target::Target) to a
+//! - [`Session<T, B>`] binds a concrete [`Target`] to a
 //!   sealed [`LiveBackend`] ([`Linux`], [`Gdb`], or [`Mgba`]).
 //! - [`Session::observations`] borrows `&mut self` for the lifetime of the
 //!   returned [`UntrustedProposal<'_>`], preventing stepping, running, or patch

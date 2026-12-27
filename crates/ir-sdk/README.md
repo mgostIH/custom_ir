@@ -72,7 +72,7 @@ cargo run --locked --offline -p ir-sdk --example 01_inspect_and_annotate
 
 ## Runnable examples
 
-All nine examples live under `crates/ir-sdk/examples/` and run with:
+All ten examples live under `crates/ir-sdk/examples/` and run with:
 
 ```sh
 cargo run --locked --offline -p ir-sdk --example <NAME>
@@ -89,6 +89,7 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
 | `07_n64_boot_ranges` | default | Synthetic N64 `.z64`/`.v64` normalization (matching SHA-1), FR0/FR1 context preservation, delay-slot tagging, immutable boot-range verification, and negative controls for tampered ranges/digests. | none |
 | `08_live_patch_attestation` | `live` | Self-contained ELF64 live patch/revert attestation via a pure-Rust mock GDB RSP server (`Session<Elf64, Gdb>`) confirming permanent `EvidenceError::CodeGenerationMutated` after revert, plus Linux `diff_exec` when `ir-linux-adapter` is present. | `CUSTOM_IR_PTRACE_ADAPTER`, `CUSTOM_IR_GDB_ADAPTER`, `CUSTOM_IR_REQUIRE_LIVE=1` |
 | `09_emerald_rtc_gameplay` | `live` | Portable GBA `RtcEpoch` bounds (`946_684_800..=4_030_862_011`), `TZ=UTC0`/`TZDIR=/dev/null` isolation, `KeysSource`, distinct `GbaSaveRamInput`/`GbaStateInput` types, and GPIO/RTC MMIO exclusion. Optional headless Emerald replay checks determinism, idle divergence, and epoch divergence. | `POKEEMERALD_DIR`, `MGBA_BUILD_DIR`, `CUSTOM_IR_MGBA_ADAPTER`, `CUSTOM_IR_REQUIRE_LIVE=1` |
+| `10_dynamic_materialize` | default | End-to-end Dynamic Code D1: x86-64 ARX/XOR stream-cipher unpacker + fixup materialized into `FrozenCode<Elf64>`, lifted to IR/pseudo-C, checked and conditionally compared against a static reference, GBA Thumb / N64 RDRAM snapshot isolation, and negative control verifying self-loads remain dynamic. | none |
 
 ## Compile-time soundness guarantees
 
@@ -115,9 +116,14 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
 - **Borrow-checked observations:** `Session::observations` borrows `&mut self`
   for the lifetime of `UntrustedProposal<'_>`, preventing stepping, running, or
   patch mutation while observations are live.
+- **Dynamic frozen code firewall:** `FrozenCode<T>` is a sibling type (not a
+  `CodeState`), exposing no `.image()` and binding an empty immutable-data
+  view. `FrozenDecision` and `FrozenCompareVerdict` remain conditioned on
+  `AssumesFrozenFetchWindow` and never yield `ProvedOnMachine` or
+  `ClosedEquivalence`; `FrozenDivergence` retains provenance on divergence.
 - **Doctests:** The `no_run` positive control, compiler-checked [`API.md`](API.md)
-  recipes, and 22 `compile_fail` doctests (9 retained + 13 Round 88) live in
-  `crates/ir-sdk/src/lib.rs` and run under
+  recipes, and 26 `compile_fail` doctests (9 retained + 13 Round 88 + 4 Round
+  89) live in `crates/ir-sdk/src/lib.rs` and run under
   `cargo test --locked --offline -p ir-sdk --doc`.
 
 ## CLI and MCP

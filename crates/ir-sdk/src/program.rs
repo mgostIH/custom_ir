@@ -150,6 +150,15 @@ impl<T: Target, K: CodeState> Code<T, K> {
     pub fn search_text(&self, pattern: impl Into<String>) -> TextSearch<'_, T, K> {
         TextSearch::new(self, pattern)
     }
+
+    /// Start materializing a dynamically generated code snapshot by evaluating
+    /// `producer` in the concrete sandbox.
+    pub fn materialize<'a>(
+        &'a self,
+        producer: FuncRef<'a, T, K>,
+    ) -> Result<crate::frozen::MaterializeBuilder<'a, T, K>> {
+        crate::frozen::materialize(self, producer)
+    }
 }
 
 impl<T: Target> Code<T, Base> {

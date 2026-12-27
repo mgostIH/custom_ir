@@ -50,6 +50,8 @@ Start from a loaded [`Program<T>`] (`Code<T, Base>`) or a patched
 | `FuncRef<'a, Elf64, Base>` | `compare_pinned(right)` -> `.init_reg(...)`, `.ram(GuestSpan)`, `.prepare()` -> `.run()` | [`PreparedPinned`] (pre-solve [`ComparisonContract`]) -> [`CompareOutcome`]. |
 | [`Program<T>`] | `build_index(&prog, &opts)`, `build_linked_index(&prog, &links, &opts)` | Whole-program `Index` (`find_symbols`, `list_functions`, `callees_of`, `callers_of`). |
 | Archive path | `open_index(path)`, `open_index_with_cache(src, cache)` | `WorkspaceSession` (for `query_xrefs(&mut session, target, overlay)` and `session.report_snapshot()`). |
+| [`Code<T, K>`] | `materialize(producer)` -> `.output_span(GuestSpan)` / `.output_buffer(reg, ByteLen)`, `.memory(...)`, `.reg_u64(...)`, `.run()` | Sibling [`FrozenCode<T>`] (`SandboxEvaluated` origin, empty readonly view). |
+| [`FrozenCode<T>`] | `from_bytes` / `from_{arm,thumb,fr0,fr1}_bytes` (`DetachedBytes`), `function_at(ExecutionPc)`, `entry_function()` | [`FrozenFuncRef<'a, T>`] (`disasm()`, `lift()`, `check()`, `compare()`, `compare_against_program()`). |
 | [`Revision<T>`] | `analyze_patch_impact(&index, &revision)` | Sealed [`PatchImpact`] (`ExactUnderIndex` vs `Widened`). |
 | `Session<T, B>` | `launch_linux`, `attach_gdb`, `launch_mgba` (feature `live`) | Backend-typed session; `apply_revision` is GDB-only, `observations()` borrows `&mut self`. |
 
@@ -240,6 +242,43 @@ fn patch_and_checkpoint(
 }
 ```
 
+### 3.7 Dynamic Code Materialization (Stage D1)
+
+```rust,no_run
+use std::path::Path;
+use ir_sdk::prelude::*;
+
+fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8]) -> Result<()> {
+    let prog = Program::<Elf64>::open_elf(elf)?;
+    let unpacker = prog.function_by_name("unpack_and_fixup")?;
+    let ref_fn = prog.function_by_name("ref_compute")?;
+    let frozen: FrozenCode<Elf64> = prog
+        .materialize(unpacker)?
+        .output_span(GuestSpan::new(dst, ByteLen::new(cipher.len())))
+        .memory(src, cipher)
+        .reg_u64(X86Reg::RDI, dst)?
+        .reg_u64(X86Reg::RSI, src)?
+        .reg_u64(X86Reg::RDX, cipher.len() as u64)?
+        .run()?;
+    let f = frozen.entry_function()?;
+    let lifted = f.lift()?;
+    let chk = f.check().ordinary_ram().reach("bb0").run_one()?;
+    let cmp = f
+        .compare_against_program(ref_fn)
+        .private_stack(X86Reg::RSP, StackLayout::new(256, 16, 8))
+        .register(X86Reg::RAX)
+        .run()?;
+    println!(
+        "key={} insts={} status={} scope={:?} cmp={cmp:?}",
+        frozen.key(),
+        lifted.ir_listing().inst_count,
+        chk.decision().status(),
+        chk.conclusion().scope,
+    );
+    Ok(())
+}
+```
+
 ## 4. Named Registers, Coordinates, and Units
 
 - **x86-64 ([`X86Reg`]):** `RAX`, `RCX`, `RDX`, `RBX`, `RSP`, `RBP`, `RSI`, `RDI`,
@@ -284,6 +323,23 @@ fn patch_and_checkpoint(
   whereas `StandaloneConcolicSpec::default()` defaults to `verify_winner: false`.
 - **Patch impact:** [`PatchImpact`] separates `ExactUnderIndex` from `Widened`
   (carrying a non-empty `WideningReasons` slice).
+- **Dynamic frozen snapshots (D1):** [`FrozenCode<T>`] is a sibling type — never a
+  [`CodeState`] — with no `.image()`, no `Into<Program<T>>`, and no
+  `ReceiptSession` compatibility. Its [`SnapshotKey`] commits exact bytes,
+  concrete VA, context, target, and policy (zero session epochs), and every
+  snapshot binds an empty immutable-data view so loads targeting generated code
+  are never folded as constants. [`FrozenDecision`] and
+  [`FrozenCompareVerdict::Conditional`] never produce [`ProvedOnMachine`] or
+  [`ClosedEquivalence`]: inspect `status()`, `conclusion().scope`,
+  `conclusion().domain`, and `premises` rather than treating a bare verdict as
+  unconditional; [`FrozenDivergence`] retains premises, origins, and entries
+  on divergence. [`FrozenLift`] / `discover_snapshot` may still contain
+  `DiagnosticKind::ResidualIndirect` until `check_snapshot` or
+  `compare_snapshot` enforces control closure using the workbench-selected
+  lifter. [`SnapshotOrigin::from_trusted_sandbox_evaluation`] is a documented
+  trusted-materializer boundary constructor (bound to `output_key`,
+  non-`Deserialize`), not a cross-crate unforgeable capability; detached bytes
+  always record `DetachedBytes`.
 - **Live session evidence and admission:** `Session::observations` returns
   `Err(EvidenceError)` whenever code generation mutated, evidence diverged, or
   the image binding mismatched. `Checkpoint` is opaque and session-owned;
@@ -312,14 +368,15 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `07_n64_boot_ranges` — `.z64`/`.v64` normalization, FR0/FR1 contexts, delay slots, immutable boot-range verification.
 - `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
+- `10_dynamic_materialize` — x86-64 stream-cipher unpacker materialization into `FrozenCode<Elf64>`, conditional comparison, GBA Thumb/N64 RDRAM contexts, and self-load non-folding check.
 
 - Note: stable `rustdoc` verifies `compile_fail` rejection; run
-  `python3 tools/check_doctest_codes.py` to verify all 22 annotated `E####`
+  `python3 tools/check_doctest_codes.py` to verify all 26 annotated `E####`
   error codes directly against `rustc 1.100.0`.
 
 Generate full HTML API documentation with:
 
 ```sh
-RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" \
+RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::redundant_explicit_links" \
   cargo doc --locked --offline -p ir-sdk --all-features --no-deps
 ```

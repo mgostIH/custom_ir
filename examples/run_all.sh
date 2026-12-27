@@ -586,6 +586,7 @@ SDK_EXAMPLES=(
     07_n64_boot_ranges
     08_live_patch_attestation
     09_emerald_rtc_gameplay
+    10_dynamic_materialize
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()

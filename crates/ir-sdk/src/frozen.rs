@@ -1,7 +1,7 @@
 //! Sibling type-safe API for dynamically materialized and detached frozen code.
 //!
 //! [`FrozenCode<T>`] is intentionally a sibling type — **not** a
-//! [`CodeState`](crate::program::CodeState) — enforcing a compile-time
+//! [`CodeState`] — enforcing a compile-time
 //! authority firewall against static image and proof APIs:
 //! - Zero `.image()` / `.as_admitted_image()` / `Into<Program<T>>`
 //! - Zero `Into<ProvedOnMachine>` / `Into<ClosedEquivalence>`

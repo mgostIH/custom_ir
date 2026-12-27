@@ -211,6 +211,46 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! ## Round 89 Dynamic Code D1 Soundness Checks (18–21)
+//!
+//! 18. Passing `FrozenCode<Elf64>` to `ReceiptSession::load_program` fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use std::path::Path;
+//! use ir_sdk::prelude::*;
+//! fn bad(dir: &Path, frozen: &FrozenCode<Elf64>) {
+//!     let _ = ReceiptSession::load_program(dir, frozen, MxcsrPolicy::Checked);
+//! }
+//! ```
+//!
+//! 19. Calling `.image()` on `FrozenCode<Elf64>` fails to compile:
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(frozen: &FrozenCode<Elf64>) {
+//!     let _ = frozen.image();
+//! }
+//! ```
+//!
+//! 20. Passing `FrozenDecision` where `ProvedOnMachine` is required fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn need_machine(_: ProvedOnMachine) {}
+//! fn bad(decision: FrozenDecision) {
+//!     need_machine(decision);
+//! }
+//! ```
+//!
+//! 21. Mixing `GbaReg::R0` into `FrozenFuncRef<'_, Elf64>` fails to compile:
+//!
+//! ```compile_fail,E0308
+//! use ir_sdk::prelude::*;
+//! fn bad(func: FrozenFuncRef<'_, Elf64>, r0: GbaReg) {
+//!     let _ = func.compare(func).register(r0);
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -389,6 +429,16 @@ pub use eval::{
     GuestEvalSpec, InspectedMemory, OwnedMemorySnapshot, OwnedScratchBuffer,
     SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest, eval_image_ir,
     eval_ir, eval_ir_with_options, execute_eval,
+};
+pub use frozen::{
+    AssumesFrozenFetchWindow, CodeSnapshot, FetchExtent, FrozenCheckBuilder, FrozenCheckReport,
+    FrozenCheckResult, FrozenCode, FrozenCompareBuilder, FrozenCompareVerdict,
+    FrozenConditionalClaim, FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence,
+    FrozenFuncRef, FrozenInconclusive, FrozenLift, FrozenLocalProof, FrozenProgramCompareBuilder,
+    FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
+    IncompleteInitialization, MaterializeBuilder, PlacementBinding, SNAPSHOT_LIFT_POLICY_VERSION,
+    SnapshotDiscovery, SnapshotError, SnapshotKey, SnapshotLiftPolicy, SnapshotOrigin,
+    SnapshotOriginView, materialize,
 };
 pub use index::{
     CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
