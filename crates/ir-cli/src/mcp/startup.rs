@@ -181,15 +181,7 @@ pub(crate) fn run(args: Vec<String>, mut input: impl BufRead, mut out: impl Writ
                 }
                 (ov.or(sessions.overlay), hyps, want_sha1.map(str::to_owned), want_base)
             }
-            Some(path) => (
-                sessions.overlay,
-                ir_index::overlay::read_hypotheses_optional(
-                    &ir_index::overlay::stores::hypotheses_path(path),
-                )?,
-                image.map(|i| i.digest().to_owned()),
-                image.map(|i| i.load_base()),
-            ),
-            None => (
+            Some(_) | None => (
                 sessions.overlay,
                 Vec::new(),
                 image.map(|i| i.digest().to_owned()),

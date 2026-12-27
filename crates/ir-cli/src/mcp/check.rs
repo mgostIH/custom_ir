@@ -93,6 +93,9 @@ fn run_isa_safety(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -
         },
         replay_steps: args.max_steps,
     };
+    if !(1..=DEFAULT_REPLAY_STEPS).contains(&opts.replay_steps) {
+        return Err(invalid(format!("max_steps must be in 1..={DEFAULT_REPLAY_STEPS}")));
+    }
     validate_limits(opts.limits, ProofPolicy::Bounded).map_err(invalid)?;
     let Some(bound) = context.bound else {
         return Ok(Err("no guest image was bound at MCP startup".into()));
@@ -151,21 +154,7 @@ fn run_isa_safety(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -
         Format::Json => serde_json::to_writer(&mut context.out, r)
             .and_then(|()| context.out.write_all(b"\n").map_err(serde_json::Error::io))
             .map_err(|e| e.to_string()),
-        Format::Text => writeln!(
-            context.out,
-            "ISA-feature dispatch safety: {} ({})\nEntry: {} ({} blocks)\nSites: {} covered, {} guarded, {} reachable guarded, {} vacuous guarded\nViolations: {}\nSolver work: {} call(s), {} tick(s)",
-            r.verdict.as_str().to_uppercase(),
-            r.label,
-            r.entry_pc,
-            r.blocks,
-            r.covered_sites.len(),
-            r.guarded_sites,
-            r.reachable_guarded_sites,
-            r.vacuous_guarded_sites,
-            r.violations.len(),
-            r.solver_calls,
-            r.solver_ticks,
-        ).map_err(|e| e.to_string()),
+        Format::Text => crate::check::write_isa_text(&mut context.out, r).map_err(|e| e.to_string()),
     };
     Ok(write_res)
 }

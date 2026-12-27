@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::path::Path;
 
 use ir_analysis::Pc;
 use ir_index::{Header, Index, PublishedSummary};
@@ -78,7 +79,23 @@ fn check_isa_safety_and_trace_inspect_parity() {
     let cli_isa = cli_output(&["check", "--isa-safety", "--elf", elf_s, "--symbol", "masked_result", "--format", "json"]);
     assert_tool_bytes(&isa_json, &cli_isa);
     let isa_text = client.tool("check", json!({"kind": "isa_safety", "target": "masked_result", "format": "text"}), false);
-    assert!(output(&isa_text).contains("ISA-feature dispatch safety:"), "{}", output(&isa_text));
+    let cli_isa_text = cli_output(&["check", "--isa-safety", "--elf", elf_s, "--symbol", "masked_result", "--format", "text"]);
+    assert_tool_bytes(&isa_text, &cli_isa_text);
+    assert!(output(&isa_text).contains("Declared premises:"), "{}", output(&isa_text));
+    let isa_ir_text = client.tool("check", json!({"kind": "isa_safety", "target": "masked_result", "format": "text", "emit_ir": true}), false);
+    let cli_isa_ir_text = cli_output(&["check", "--isa-safety", "--elf", elf_s, "--symbol", "masked_result", "--format", "text", "--emit-ir"]);
+    assert_tool_bytes(&isa_ir_text, &cli_isa_ir_text);
+    assert!(output(&isa_ir_text).contains("fn @"), "{}", output(&isa_ir_text));
+    let isa_ir_json = client.tool("check", json!({"kind": "isa_safety", "target": "masked_result", "format": "json", "emit_ir": true}), false);
+    let cli_isa_ir_json = cli_output(&["check", "--isa-safety", "--elf", elf_s, "--symbol", "masked_result", "--format", "json", "--emit-ir"]);
+    assert_tool_bytes(&isa_ir_json, &cli_isa_ir_json);
+    for bad_steps in [0, 8193] {
+        let reply = client.request("tools/call", json!({"name": "check", "arguments": {
+            "kind": "isa_safety", "target": "masked_result", "max_steps": bad_steps
+        }}));
+        assert_eq!(reply["error"]["code"], -32602, "{bad_steps}: {reply}");
+        assert!(reply["error"]["message"].as_str().is_some_and(|s| s.contains("max_steps")), "{reply}");
+    }
 
     let bad_q = client.tool("check", json!({"kind": "reach", "target": "masked_result", "query": "bb999999", "format": "json"}), true);
     let invalid: Value = serde_json::from_str(output(&bad_q)).expect("structured query error");
@@ -150,4 +167,97 @@ fn why_qualified_pcs_and_conditional_caller_ranges_match_cli() {
         assert_tool_bytes(&client.tool("check", json!({"kind": kind, "target": "decrypt", "query": query, "format": "json", "use_caller_ranges": true}), false), &cli);
     }
     client.finish();
+}
+
+#[test]
+fn unreachable_loop_bounds_retain_cutpoint_evidence() {
+    let ir = "fn @looping(%x: bv4) -> bv4 {
+        entry: jump header(0:bv4)
+        header(%i: bv4):
+          %more: bv1 = ult %i, 8:bv4
+          br_if %more, body, done
+        body:
+          %square: bv4 = mul %x, %x
+          %low: bv4 = and %square, 3:bv4
+          %impossible: bv1 = eq %low, 2:bv4
+          br_if %impossible, dead, next
+        next:
+          %increment: bv4 = add %i, 1:bv4
+          jump header(%increment)
+        dead: ret %i
+        done: ret %i
+    }";
+    let mut mcp = Client::start(&[]);
+    let body = mcp.tool("check", json!({"kind": "bounds", "ir": ir, "query": "dead:%i", "synthesize": true, "format": "json"}), false);
+    let report: Value = serde_json::from_str(output(&body)).expect("check report");
+    let row = &report["observations"][0];
+    assert_eq!(row["verdict"], "unreachable", "{report}");
+    assert_eq!(row["evidence_kind"], "cutpoint_induction_unreachable");
+    mcp.finish();
+}
+
+#[test]
+fn replayed_reach_seeds_bind_the_image_and_recheck_the_concrete_prefix() {
+    let dir = TempDir::new();
+    let (elf, seed) = (dir.join("seed.elf"), dir.join("seed.json"));
+    let (elf, seed) = (path_text(&elf), path_text(&seed));
+    let mut bytes = eval_elf::image();
+    // cmp byte ptr [rdi], 42; jne other; mov eax, 1; ret; other: ret
+    bytes[0x10c0..0x10cc].copy_from_slice(&[0x80, 0x3f, 42, 0x75, 6, 0xb8, 1, 0, 0, 0, 0xc3, 0xc3]);
+    fs::write(elf, bytes).expect("seed image");
+    let mut mcp = Client::start(&["--elf", elf]);
+    let args = ["check", "--elf", elf, "--entry", "0x4010c0", "--ram", "--reach", "0x4010ca", "--emit-seed", seed, "--format", "json"];
+    let cli = cli_output(&args);
+    let body = mcp.tool("check", json!({"kind": "reach", "target": "0x4010c0", "query": "0x4010ca", "ram": true, "emit_seed": true}), false);
+    assert_tool_bytes(&body, &cli);
+    let report: Value = serde_json::from_str(&cli).expect("check");
+    let bytes = fs::read(seed).expect("seed");
+    let mut payload: Value = serde_json::from_slice(&bytes).expect("seed JSON");
+    assert_eq!(report["seed"], payload);
+    assert_eq!(payload["provenance"], "smt-replayed-witness");
+    assert_eq!(payload["replayed"], true);
+    let addr = u64::from_str_radix(payload["registers"]["rdi"].as_str().expect("rdi").trim_start_matches("0x"), 16).expect("address");
+    assert_eq!(payload["memory"][addr.to_string()], 42);
+    let replay = ["eval", "--elf", elf, "--seed", seed, "--format", "json"];
+    let result: Value = serde_json::from_str(&cli_output(&replay)).expect("replay");
+    assert_eq!(result["verdict"], "reached");
+    assert_eq!(result["witness"], report["observations"][0]["witness"]);
+    assert!(!eval_elf::invoke(&args).status.success());
+    assert_eq!(fs::read(seed).expect("existing seed"), bytes);
+    assert!(!fs::read_dir(&dir.0).expect("files").flatten().any(|e| e.path().extension().is_some_and(|s| s == "tmp")));
+    payload["memory"][addr.to_string()] = json!(41);
+    fs::write(seed, payload.to_string()).expect("modified seed");
+    assert!(!eval_elf::invoke(&replay).status.success(), "changed branch must not report replay");
+    fs::remove_file(seed).expect("delete seed");
+    for query in ["bb0", "return"] {
+        let cli = cli_output(&["check", "--elf", elf, "--symbol", "masked_result", "--private-stack", "--reach", query, "--emit-seed", seed, "--format", "json"]);
+        let body = mcp.tool("check", json!({"kind": "reach", "target": "masked_result", "query": query, "private_stack": true, "emit_seed": true}), false);
+        assert_tool_bytes(&body, &cli);
+        let result: Value = serde_json::from_str(&cli_output(&replay)).expect("replay");
+        assert_eq!(result["witness"], serde_json::from_str::<Value>(&cli).expect("check")["observations"][0]["witness"]);
+        fs::remove_file(seed).expect("delete seed");
+    }
+    for (function, query, cap) in [("opaque", "bb2", "8192"), ("masked_result", "0x401355", "1")] {
+        let cli = eval_elf::invoke(&["check", "--elf", elf, "--symbol", function, "--private-stack", "--reach", query, "--max-steps", cap, "--emit-seed", seed, "--format", "json"]);
+        assert!(!cli.status.success() && !Path::new(seed).exists(), "{cli:?}");
+        let body = mcp.tool("check", json!({"kind": "reach", "target": function, "query": query, "private_stack": true, "max_steps": cap.parse::<usize>().expect("cap"), "emit_seed": true}), false);
+        assert_tool_bytes(&body, &String::from_utf8(cli.stdout).expect("json"));
+        let report: Value = serde_json::from_str(output(&body)).expect("report");
+        assert!(report.get("seed").is_none());
+        assert_eq!(report["observations"][0]["verdict"], if cap == "1" { "unknown" } else { "unreachable" });
+    }
+    for (kind, args) in [
+        ("reach", json!({"emit_seed": seed})),
+        ("reach", json!({"emit_seed": null})),
+        ("reach", json!({"emit_seed": true, "format": "text"})),
+        ("bounds", json!({"emit_seed": false})),
+    ] {
+        let mut args = args;
+        args["kind"] = json!(kind);
+        args["target"] = json!("masked_result");
+        args["query"] = json!("bb0");
+        let r = mcp.request("tools/call", json!({"name": "check", "arguments": args}));
+        assert_eq!(r["error"]["code"], -32602, "{kind}: {r}");
+    }
+    mcp.finish();
 }

@@ -21,7 +21,15 @@ pub(super) fn compare(mut arguments: Value, context: &mut ToolContext<'_, '_, '_
         return Err(invalid("compare requires left_ir+right_ir or left+right"));
     }
     let rev_id = super::patch::peel_revision_id(&mut arguments)?;
+    let explicit_text = arguments
+        .get("options")
+        .and_then(|o| o.get("format"))
+        .and_then(Value::as_str)
+        == Some("text");
     let request: BoundCompareRequest = parse(arguments)?;
+    if explicit_text {
+        return Err(invalid("bound compare emits JSON only"));
+    }
     let Some(bound) = context.bound else {
         return Ok(Err("no guest image was bound at MCP startup".into()));
     };

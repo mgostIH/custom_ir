@@ -56,9 +56,10 @@ fn annotate_is_opt_in_image_bound_and_reflects_updates_live() {
     let status: Value = serde_json::from_str(output(&client.tool("annotate", json!({"action": "status"}), false))).expect("status");
     let rev = status["revision"].as_u64().expect("revision");
     let bad_base = client.request("tools/call", json!({"name": "annotate", "arguments": {
-        "action": "batch", "ops": [{"op": "set-image-base", "image_base": 0}]
+        "action": "batch", "ops": [{"op": "set-image-base", "base": 0}]
     }}));
     assert_eq!(bad_base["error"]["code"], -32602, "{bad_base}");
+    assert!(bad_base["error"]["message"].as_str().is_some_and(|s| s.contains("cannot change image_base")), "{bad_base}");
     let preview = client.tool("annotate", json!({
         "action": "batch", "dry_run": true,
         "ops": [{"op": "delete-struct", "name": "Example"}]
@@ -168,4 +169,80 @@ fn annotate_binds_base_and_handles_n64_and_mips_contexts() {
     let ambig = mips.request("tools/call", json!({"name": "annotate", "arguments": {"action": "rename", "kind": "function", "target": "0x80004210", "name": "ambig"}}));
     assert!(ambig["error"]["message"].as_str().is_some_and(|s| s.contains("ambiguous")), "{ambig}");
     mips.finish();
+}
+
+#[test]
+fn annotate_refuses_duplicate_persisted_unbound_keys() {
+    use ir_index::overlay::Overlay;
+    let dir = TempDir::new();
+    let elf = dir.join("legacy.elf");
+    let path = dir.join("overlay.json");
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let startup = ["--elf", path_text(&elf), "--overlay", path_text(&path), "--writable-overlay"];
+    let mut client = Client::start(&startup);
+    let anchor = json!({"kind": "frame", "entry_sp_offset": -16, "width_bits": 32});
+    client.tool("annotate", json!({"action": "batch", "ops": [{"op": "set-function", "key": "0x4010c0", "locals": [{
+        "anchor": anchor, "name": {"value": "original", "provenance": "analyst"}
+    }]}]}), false);
+    client.finish();
+    // SetFunction coalesces identical keys, but a legacy sidecar can contain both.
+    let mut overlay = Overlay::read(&path).expect("seeded overlay");
+    let locals = &mut overlay.functions.get_mut("0x4010c0").expect("function").locals;
+    let mut duplicate = locals[0].clone();
+    duplicate.name.value = "second".into();
+    locals.push(duplicate);
+    overlay.write_replace_atomic(&path).expect("duplicate unbound keys");
+    let saved = fs::read(&path).expect("ambiguous overlay");
+    let mut client = Client::start(&startup);
+    let update = json!({"action": "rename", "kind": "function", "target": "0x4010c0",
+        "locals": [{"anchor": anchor, "name": "updated"}]});
+    let response = client.request("tools/call", json!({"name": "annotate", "arguments": update}));
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert!(response["error"]["message"].as_str().is_some_and(|s| s.contains("ambiguous existing local")), "{response}");
+    assert_eq!(fs::read(&path).expect("rejected overlay"), saved);
+    client.finish();
+}
+
+#[test]
+fn annotate_updates_original_digest_spelling_and_refuses_ambiguous_keys() {
+    use ir_index::overlay::Overlay;
+    let dir = TempDir::new();
+    let elf = dir.join("legacy.elf");
+    let path = dir.join("overlay.json");
+    fs::write(&elf, eval_elf::image()).expect("fixture");
+    let startup = ["--elf", path_text(&elf), "--overlay", path_text(&path), "--writable-overlay"];
+    let mut client = Client::start(&startup);
+    let anchor = json!({"kind": "frame", "entry_sp_offset": -16, "width_bits": 32});
+    // Batch accepts durable keys verbatim, unlike rename's input normalization.
+    let seed = |id: &str| json!({"action": "batch", "ops": [{"op": "set-function", "key": "0x4010c0", "locals": [{
+        "anchor": anchor, "body_id": id, "name": {"value": "original", "provenance": "analyst"}
+    }]}]});
+    client.tool("annotate", seed("AA01"), false);
+    client.finish();
+    let mut client = Client::start(&startup);
+    let read = || Overlay::read(&path).expect("canonical overlay");
+    assert_eq!(read().functions["0x4010c0"].locals[0].body_id.as_deref(), Some("AA01"));
+    let update = json!({"action": "rename", "kind": "function", "target": "0x4010c0",
+        "locals": [{"anchor": anchor, "body_id": "aa01", "name": "updated"}]});
+    client.tool("annotate", update.clone(), false);
+    let after = read();
+    let locals = &after.functions["0x4010c0"].locals;
+    assert_eq!(locals.len(), 1);
+    assert_eq!(locals[0].body_id.as_deref(), Some("AA01"));
+    assert_eq!(locals[0].name.value, "updated");
+
+    client.tool("annotate", seed("aa01"), false);
+    client.finish();
+    let mut client = Client::start(&startup);
+    let ambiguous = read();
+    assert_eq!(
+        ambiguous.functions["0x4010c0"].locals.iter().map(|l| l.body_id.as_deref()).collect::<Vec<_>>(),
+        [Some("AA01"), Some("aa01")]
+    );
+    let saved = fs::read(&path).expect("ambiguous overlay");
+    let response = client.request("tools/call", json!({"name": "annotate", "arguments": update}));
+    assert_eq!(response["error"]["code"], -32602, "{response}");
+    assert!(response["error"]["message"].as_str().is_some_and(|s| s.contains("ambiguous existing local")), "{response}");
+    assert_eq!(fs::read(&path).expect("rejected overlay"), saved);
+    client.finish();
 }

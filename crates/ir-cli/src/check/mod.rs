@@ -167,6 +167,7 @@ mod solve;
 mod tests;
 
 pub use cli::{USAGE, run_to};
+pub(crate) use isa::write_text as write_isa_text;
 pub(crate) use lift::check_inline;
 pub(crate) use parse::{Operand2, assertion_atom, integer, register, register_name};
 use premise::caller_premise;

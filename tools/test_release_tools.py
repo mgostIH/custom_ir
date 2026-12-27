@@ -239,9 +239,12 @@ class ReleasePackageTests(unittest.TestCase):
                 '    Path(args[args.index("--output") + 1]).write_text("{}", encoding="utf-8")\n'
                 '    sys.exit(0)\n'
                 'if args[0] == "mcp":\n'
-                '    if "--allow-live-runtime" in args or "--rom" in args:\n'
-                '        print("error: removed flag", file=sys.stderr)\n'
-                '        sys.exit(2)\n'
+                '    if "--allow-live-runtime" in args:\n'
+                '        print("unknown option --allow-live-runtime", file=sys.stderr)\n'
+                '        sys.exit(1)\n'
+                '    if "--rom" in args:\n'
+                '        print("use --n64 PATH to select an N64 ROM", file=sys.stderr)\n'
+                '        sys.exit(1)\n'
                 f'    bare = {bare_names!r}\n'
                 f'    full = {full_names!r}\n'
                 '    names = full if "--writable-overlay" in args else bare\n'
@@ -262,7 +265,21 @@ class ReleasePackageTests(unittest.TestCase):
                 '                res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
                 '            else:\n'
                 '                assert req["params"]["name"] == "find_symbols"\n'
-                '                inner = json.dumps([{"name": "smoke_fn"}])\n'
+                '                a = req["params"]["arguments"]\n'
+                '                assert a["json"] is True\n'
+                '                inner = json.dumps({\n'
+                '                    "pattern": a["pattern"],\n'
+                '                    "functions": [{\n'
+                '                        "id": "4198400",\n'
+                '                        "display": "smoke_fn",\n'
+                '                        "entry": 4198400,\n'
+                '                        "name": "smoke_fn",\n'
+                '                        "demangled": None,\n'
+                '                        "indexed": True,\n'
+                '                    }],\n'
+                '                    "objects": [],\n'
+                '                    "rtti_truncated": False,\n'
+                '                })\n'
                 '                res = {"isError": False, "content": [{"text": json.dumps({"output": inner, "truncated": False})}]}\n'
                 '        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}))\n',
                 encoding='utf-8',
@@ -307,3 +324,42 @@ class ReleasePackageTests(unittest.TestCase):
             big_cli.chmod(0o755)
             with self.assertRaisesRegex(ValueError, 'compact JSON is'):
                 check_mcp_stdio(big_cli, root, env)
+
+            # Zero-match find_symbols echoing pattern must fail.
+            zero_cli = root / 'zero-find-cli'
+            zero_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace(
+                    '"functions": [{\n                        "id": "4198400",\n                        "display": "smoke_fn",\n                        "entry": 4198400,\n                        "name": "smoke_fn",\n                        "demangled": None,\n                        "indexed": True,\n                    }],',
+                    '"functions": [],',
+                ),
+                encoding='utf-8',
+            )
+            zero_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'no smoke_fn match row'):
+                check_mcp_stdio(zero_cli, root, env, elf=dummy_elf, work_dir=root)
+
+            # Wrong diagnostic on --rom failure must fail.
+            wrong_rom_cli = root / 'wrong-rom-cli'
+            wrong_rom_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace(
+                    'print("use --n64 PATH to select an N64 ROM", file=sys.stderr)',
+                    'print("error: unrelated failure", file=sys.stderr)',
+                ),
+                encoding='utf-8',
+            )
+            wrong_rom_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'mcp --rom did not fail with expected diagnostic'):
+                check_mcp_stdio(wrong_rom_cli, root, env)
+
+            # Wrong diagnostic on --allow-live-runtime failure must fail.
+            wrong_live_cli = root / 'wrong-live-cli'
+            wrong_live_cli.write_text(
+                fake_cli.read_text(encoding='utf-8').replace(
+                    'print("unknown option --allow-live-runtime", file=sys.stderr)',
+                    'print("error: unrelated failure", file=sys.stderr)',
+                ),
+                encoding='utf-8',
+            )
+            wrong_live_cli.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, 'mcp --allow-live-runtime did not fail with expected diagnostic'):
+                check_mcp_stdio(wrong_live_cli, root, env)

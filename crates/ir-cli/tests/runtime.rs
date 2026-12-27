@@ -899,3 +899,61 @@ fn runtime_pie_uses_link_coordinates_and_relocates_named_watches() {
     let same = report(fixture.cli("diverge").args(["--probe", "transfer:dispatch", "--watch", "state+8:8", "--run-a", "b", "--run-b", "b"]));
     assert_eq!(same["status"], "NoDivergence", "{same}");
 }
+
+#[test]
+fn session_step_rollback_at_event_cap_is_loss_not_seedable_execution() {
+    use ir_protocol::{Completeness, TransferKind, TruncationReason};
+    use ir_sdk::{
+        live::{EvidenceError, Linux, LinuxLaunchConfig, SelectionRequest, Session},
+        program::Program,
+        target::Elf64,
+    };
+
+    let fixture = Fixture::new();
+    let site = fixture.symbol("dispatch");
+    let prog = Program::<Elf64>::open_elf(&fixture.image).expect("open elf");
+    let cfg = LinuxLaunchConfig {
+        max_events: 1,
+        adapter: Some(fixture.adapter.clone()),
+        ..LinuxLaunchConfig::default()
+    };
+    let mut session = Session::<Elf64, Linux>::launch_linux(&prog, &fixture.image, &cfg)
+        .expect("launch linux session");
+    session.continue_to_pc(coord(site)).expect("continue to dispatch");
+    let snapshot = session.inspect(StateQuery::default(), false).expect("entry snapshot");
+    for _ in 0..2 {
+        session
+            .install_probe(ProbeSpec {
+                trigger: Trigger::Transfer { at: coord(site), kind: TransferKind::IndirectCall },
+                mode: ProbeMode::Stream,
+                projections: vec![],
+            })
+            .expect("install transfer probe");
+    }
+    let stop = session.step().expect("single step at event cap");
+    assert_eq!(stop.steps, 1);
+    assert!(stop.events.is_empty(), "{stop:?}");
+    let proposal = session
+        .observations(SelectionRequest { after: Some(snapshot.sequence), ..SelectionRequest::default() })
+        .expect("unseeded proposal preserves loss");
+    assert!(
+        proposal
+            .lineage()
+            .segments
+            .iter()
+            .any(|seg| seg.completeness == Completeness::Truncated(TruncationReason::EventLimit)),
+        "expected EventLimit truncation in {:?}",
+        proposal.lineage().segments
+    );
+    drop(proposal);
+    let refused = session
+        .observations(SelectionRequest {
+            after: Some(snapshot.sequence),
+            seed: Some((snapshot.snapshot_id, coord(site))),
+            ..SelectionRequest::default()
+        })
+        .err();
+    assert_eq!(refused, Some(EvidenceError::IneligibleSeed), "expected IneligibleSeed, got {refused:?}");
+    let close = session.close();
+    assert!(close.reaped && close.detach_ok, "{close:?}");
+}

@@ -349,3 +349,24 @@ fn mcp_rejects_an_immutable_n64_project_at_startup() {
     assert!(!rejected.status.success() && rejected.stdout.is_empty(), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("MCP startup --project does not support the N64 immutable-boot-ranges contract"), "{rejected:?}");
 }
+
+#[test]
+fn readonly_mcp_startup_skips_hypotheses_file() {
+    let dir = TempDir::new();
+    let elf = dir.join("fixture.elf");
+    let overlay = dir.join("overlay.json");
+    let hyps = ir_index::overlay::stores::hypotheses_path(&overlay);
+    let bytes = eval_elf::image();
+    let sha = ir_image::hex_digest(arch_common::image_sha1(&bytes));
+    fs::write(&elf, bytes).expect("ELF");
+    ir_index::overlay::Overlay::new(&sha).expect("overlay").write_atomic(&overlay).expect("write overlay");
+    fs::write(&hyps, "{not valid jsonl\n").expect("corrupt hypotheses");
+    let (elf_s, ov_s) = (path_text(&elf), path_text(&overlay));
+
+    let mut readonly = Client::start(&["--elf", elf_s, "--overlay", ov_s]);
+    assert_eq!(readonly.request("ping", json!({}))["result"], json!({}));
+    readonly.finish();
+
+    let writable = eval_elf::invoke(&["mcp", "--elf", elf_s, "--overlay", ov_s, "--writable-overlay"]);
+    assert!(!writable.status.success(), "writable startup must still validate hypotheses.jsonl");
+}

@@ -116,6 +116,14 @@ fn compare_bound_matches_cli_and_rejects_retired_options() {
     ] {
         assert_eq!(mcp.request("tools/call", json!({"name": "compare", "arguments": bad}))["error"]["code"], -32602, "{bad}");
     }
+    for text_req in [
+        json!({"left": {"symbol": "masked_result"}, "right": {"symbol": "masked_result"}, "options": {"format": "text"}}),
+        json!({"revision_id": "base", "left": {"symbol": "masked_result"}, "right": {"symbol": "masked_result"}, "options": {"format": "text"}}),
+    ] {
+        let reply = mcp.request("tools/call", json!({"name": "compare", "arguments": text_req}));
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(reply["error"]["message"].as_str().is_some_and(|s| s.contains("bound compare emits JSON only")), "{reply}");
+    }
     mcp.finish();
 }
 

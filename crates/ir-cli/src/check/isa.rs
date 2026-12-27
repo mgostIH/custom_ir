@@ -156,7 +156,7 @@ fn write_json_error(out: &mut impl Write, reason: &str) -> Result<(), String> {
     writeln!(out).map_err(|e| e.to_string())
 }
 
-fn write_text(out: &mut impl Write, r: &IsaSafetyReport) -> std::io::Result<()> {
+pub(crate) fn write_text(out: &mut impl Write, r: &IsaSafetyReport) -> std::io::Result<()> {
     writeln!(out, "ISA-feature dispatch safety: {} ({})", r.verdict.as_str().to_uppercase(), r.label)?;
     writeln!(out, "Model scope: {}", r.model_scope)?;
     writeln!(out, "Entry: {} ({} blocks)", r.entry_pc, r.blocks)?;

@@ -305,8 +305,13 @@ try:
     assert names == expected_tools and len(names) == 12, f"expected slim 12 tools, got {sorted(names)}"
     compact_bytes = len(json.dumps(tools["result"], separators=(",", ":")).encode("utf-8"))
     assert compact_bytes <= 16_000, f"compact tools/list exceeded 16000 B: {compact_bytes}"
-    syms = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "find_symbols", "arguments": {"pattern": "sum_items"}}})
-    assert not syms["result"].get("isError", False) and "sum_items" in syms["result"]["content"][0]["text"], syms
+    syms = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "find_symbols", "arguments": {"pattern": "sum_items", "json": True}}})
+    assert not syms["result"].get("isError", False), syms
+    syms_payload = json.loads(syms["result"]["content"][0]["text"])
+    assert not syms_payload.get("truncated"), syms_payload
+    syms_doc = json.loads(syms_payload.get("output", ""))
+    syms_fns = syms_doc.get("functions") if isinstance(syms_doc, dict) else None
+    assert isinstance(syms_fns, list) and any(isinstance(row, dict) and row.get("name") == "sum_items" for row in syms_fns), syms_doc
     qidx = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "query_index", "arguments": {"option": "--list-functions", "format": "json"}}})
     assert not qidx["result"].get("isError", False), qidx
     insp = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "inspect", "arguments": {"target": "sum_items", "format": "pseudo"}}})
@@ -320,7 +325,8 @@ try:
     proc.stdin.close()
     assert proc.wait(timeout=10) == 0
     rej = subprocess.run([bin_path, "mcp", "--allow-live-runtime"], input="", capture_output=True, text=True, timeout=15)
-    assert rej.returncode != 0, "expected mcp --allow-live-runtime to be rejected"
+    rej_out = rej.stderr + rej.stdout
+    assert rej.returncode != 0 and "unknown option --allow-live-runtime" in rej_out, (rej.returncode, rej_out)
     print(f"  demo06 OK: MCP tools=12 compact_bytes={compact_bytes} (--allow-live-runtime rejected)")
 finally:
     if proc.poll() is None:
@@ -329,7 +335,7 @@ finally:
 PY
 PASSED=$((PASSED + 1))
 
-echo "=== Demo 07: First-Class Patch Revision Loop (CLI + compare + ir-sdk live apply_revision) ==="
+echo "=== Demo 07: First-Class Patch Revision Loop (CLI + compare + live QEMU apply_revision) ==="
 cc -O0 -no-pie -g0 "$ROOT/examples/07_patch_revision_loop/demo.c" -o "$TMP/demo07.elf"
 python3 - "$BIN" "$TMP/demo07.elf" "$TMP/demo07.patch.json" <<'PY'
 import hashlib, json, struct, subprocess, sys
@@ -396,23 +402,29 @@ assert 0 in cmp_doc["contract"]["registers"] and 3 in cmp_doc["contract"]["regis
 assert hashlib.sha1(open(elf_path, "rb").read()).hexdigest() == orig_sha1, "input ELF modified!"
 print("  demo07 CLI OK: patch init/add/verify + compare --base-vs-patch --check-callee-saved rev=", cli_rev_id[:12])
 PY
-if [[ -x "$GDB_ADAPTER" ]] && command -v cargo >/dev/null 2>&1; then
+if [[ -x "$GDB_ADAPTER" && -x /usr/bin/qemu-x86_64 && -x /usr/bin/cc ]] && command -v cargo >/dev/null 2>&1; then
     env_args=(CUSTOM_IR_GDB_ADAPTER="$GDB_ADAPTER")
-    if [[ -x "$LINUX_ADAPTER" ]]; then
-        env_args+=(CUSTOM_IR_PTRACE_ADAPTER="$LINUX_ADAPTER")
-    fi
     if [[ "$REQUIRE_ALL" -eq 1 ]]; then
         env_args+=(CUSTOM_IR_REQUIRE_LIVE=1)
     fi
-    env "${env_args[@]}" cargo run --locked --offline --release -p ir-sdk --example 08_live_patch_attestation >"$TMP/demo07.live.txt"
-    grep -q "gdb_session_ran: true" "$TMP/demo07.live.txt"
-    grep -q "patched_readback_ok: true" "$TMP/demo07.live.txt"
-    grep -q "reverted_readback_ok: true" "$TMP/demo07.live.txt"
-    grep -q "mutated_after_revert_rejected: true" "$TMP/demo07.live.txt"
-    echo "  demo07 OK: CLI patch/compare + live apply_revision/revert via ir-sdk Session<Elf64, Gdb>"
+    if ! env "${env_args[@]}" cargo test --locked --offline -p ir-cli --test qemu_patch_live -- --nocapture >"$TMP/demo07.live.txt" 2>&1; then
+        cat "$TMP/demo07.live.txt" >&2
+        exit 1
+    fi
+    if ! grep -q "test live_qemu_x86_64_apply_revision_readback_exec_and_revert ... ok" "$TMP/demo07.live.txt"; then
+        cat "$TMP/demo07.live.txt" >&2
+        echo "error: demo07 qemu_patch_live did not report expected test pass" >&2
+        exit 1
+    fi
+    if grep -q "skipping live_qemu_x86_64_apply_revision_readback_exec_and_revert" "$TMP/demo07.live.txt"; then
+        cat "$TMP/demo07.live.txt" >&2
+        echo "error: demo07 qemu_patch_live skipped unexpectedly" >&2
+        exit 1
+    fi
+    echo "  demo07 OK: CLI patch/compare + real QEMU apply_revision/readback/exec(exit=1)/revert/CodeGenerationMutated(2)"
     PASSED=$((PASSED + 1))
 else
-    echo "  demo07 SKIP: live apply_revision requires ir-gdb-adapter and cargo"
+    echo "  demo07 SKIP: live QEMU apply_revision requires ir-gdb-adapter, /usr/bin/qemu-x86_64, /usr/bin/cc, and cargo"
     SKIPPED=$((SKIPPED + 1))
 fi
 
@@ -569,10 +581,10 @@ if command -v cargo >/dev/null 2>&1; then
                 ;;
             08_live_patch_attestation)
                 if grep -q "linux_diff_ran: true" "$out_file" && grep -q "gdb_session_ran: true" "$out_file"; then
-                    echo "  $ex OK (live linux diff_exec + GDB apply_revision/revert)"
+                    echo "  $ex OK (linux diff_exec + mock GDB RSP)"
                     SDK_PASSED=$((SDK_PASSED + 1))
                 else
-                    echo "  $ex SKIP (build ir-linux-adapter and ir-gdb-adapter for full live attestation)"
+                    echo "  $ex SKIP (build ir-linux-adapter and ir-gdb-adapter for linux diff_exec + mock GDB RSP)"
                     SDK_SKIPPED=$((SDK_SKIPPED + 1))
                 fi
                 ;;

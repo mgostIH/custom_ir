@@ -316,8 +316,12 @@ def check_mcp_stdio(
         timeout=15,
         check=False,
     )
-    if rej.returncode == 0:
-        raise ValueError('custom-ir mcp --allow-live-runtime unexpectedly exited 0')
+    rej_out = rej.stderr + rej.stdout
+    if rej.returncode == 0 or 'unknown option --allow-live-runtime' not in rej_out:
+        raise ValueError(
+            f'custom-ir mcp --allow-live-runtime did not fail with expected diagnostic '
+            f'(rc={rej.returncode}): {rej_out!r}'
+        )
 
     rom_rej = subprocess.run(
         [str(cli), 'mcp', '--rom', str(cwd / 'missing.gba')],
@@ -329,8 +333,12 @@ def check_mcp_stdio(
         timeout=15,
         check=False,
     )
-    if rom_rej.returncode == 0:
-        raise ValueError('custom-ir mcp --rom unexpectedly exited 0')
+    rom_out = rom_rej.stderr + rom_rej.stdout
+    if rom_rej.returncode == 0 or 'use --n64 PATH' not in rom_out:
+        raise ValueError(
+            f'custom-ir mcp --rom did not fail with expected diagnostic '
+            f'(rc={rom_rej.returncode}): {rom_out!r}'
+        )
 
     summary: dict = {
         'bare_tools_count': len(BARE_MCP_TOOLS),
@@ -379,8 +387,15 @@ def check_mcp_stdio(
         if find_res.get('isError'):
             raise ValueError(f'bound find_symbols MCP call returned isError: {find_res}')
         find_payload = json.loads(find_res['content'][0]['text'])
-        if find_payload.get('truncated') or 'smoke_fn' not in find_payload.get('output', ''):
-            raise ValueError(f'unexpected bound find_symbols MCP output: {find_payload}')
+        if find_payload.get('truncated'):
+            raise ValueError(f'bound find_symbols MCP output unexpectedly truncated: {find_payload}')
+        find_doc = json.loads(find_payload.get('output', ''))
+        find_fns = find_doc.get('functions') if isinstance(find_doc, dict) else None
+        if (
+            not isinstance(find_fns, list)
+            or not any(isinstance(row, dict) and row.get('name') == 'smoke_fn' for row in find_fns)
+        ):
+            raise ValueError(f'unexpected bound find_symbols MCP output (no smoke_fn match row): {find_doc}')
         summary['full_tools_count'] = len(FULL_MCP_TOOLS)
         summary['full_tools_bytes'] = full_tools_bytes
         summary['bound_find_symbols_ok'] = True

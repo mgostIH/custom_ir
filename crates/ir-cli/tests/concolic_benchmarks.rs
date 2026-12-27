@@ -397,48 +397,7 @@ fn portable_cli_standalone_ir_and_budget_clipping() {
 }
 
 #[test]
-fn portable_mcp_concolic_explore_lists_and_runs() {
-    let mut too_many_regs = serde_json::Map::new();
-    for i in 0..65 {
-        too_many_regs.insert(format!("r{i}"), json!(0));
-    }
-    let requests = [
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":"concolic_explore",
-            "arguments":{
-                "ir":"fn @t(%x: bv16) -> bv16 { entry:\n %m: bv1 = eq %x, 0x4242:bv16\n br_if %m, bad, ok\n bad:\n trap[7]\n trap_exit[7]\n ok:\n ret 0:bv16\n }",
-                "sink":"trap",
-                "format":"json"
-            }
-        }}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-            "name":"concolic_explore",
-            "arguments":{"entry":"foo"}
-        }}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-            "name":"concolic_explore",
-            "arguments":{
-                "ir":"fn @t() -> () { entry:\n ret\n }",
-                "regs": Value::Object(too_many_regs)
-            }
-        }}),
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
-            "name":"concolic_explore",
-            "arguments":{
-                "ir":"fn @t() -> () { entry:\n ret\n }",
-                "entry": null
-            }
-        }}),
-        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{
-            "name":"concolic_explore",
-            "arguments":{
-                "ir":"fn @t() -> () { entry:\n ret\n }",
-                "reach":"bb0",
-                "sink":"trap"
-            }
-        }}),
-    ];
+fn portable_mcp_hides_concolic_explore_and_cli_covers_ir_validation() {
     let mut child = bin()
         .args(["mcp"])
         .stdin(Stdio::piped())
@@ -447,9 +406,20 @@ fn portable_mcp_concolic_explore_lists_and_runs() {
         .expect("spawn mcp");
     {
         let stdin = child.stdin.as_mut().expect("stdin");
-        for req in &requests {
-            writeln!(stdin, "{req}").expect("write req");
-        }
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).expect("write req");
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":"concolic_explore",
+                "arguments":{
+                    "ir":"fn @t(%x: bv16) -> bv16 { entry:\n %m: bv1 = eq %x, 0x4242:bv16\n br_if %m, bad, ok\n bad:\n trap[7]\n trap_exit[7]\n ok:\n ret 0:bv16\n }",
+                    "sink":"trap",
+                    "format":"json"
+                }
+            }})
+        )
+        .expect("write req");
     }
     let output = child.wait_with_output().expect("wait mcp");
     assert!(output.status.success(), "mcp failed: {:?}", output.status);
@@ -457,23 +427,46 @@ fn portable_mcp_concolic_explore_lists_and_runs() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("rpc json"))
         .collect();
-    assert_eq!(lines.len(), 6);
+    assert_eq!(lines.len(), 2);
     let tools = lines[0]["result"]["tools"].as_array().expect("tools list");
-    assert!(tools.iter().any(|t| t["name"] == "concolic_explore"));
+    assert!(!tools.iter().any(|t| t["name"] == "concolic_explore"), "{tools:?}");
+    assert_eq!(lines[1]["error"]["code"], -32602, "{}", lines[1]);
+    assert_eq!(lines[1]["error"]["message"], "unknown tool", "{}", lines[1]);
 
-    let call = &lines[1]["result"];
-    assert_eq!(call["isError"], false, "{call}");
-    let envelope: Value = serde_json::from_str(call["content"][0]["text"].as_str().expect("text"))
-        .expect("envelope");
-    let payload: Value = serde_json::from_str(envelope["output"].as_str().expect("output"))
-        .expect("payload");
+    // Cover standalone IR reach (0x4242), >64 regs rejection, and reach+sink rejection via CLI concolic --ir.
+    let tmp = TempDirGuard::new("ir_validation");
+    let trap_ir = tmp.join("trap.ir");
+    std::fs::write(
+        &trap_ir,
+        "fn @t(%x: bv16) -> bv16 { entry:\n %m: bv1 = eq %x, 0x4242:bv16\n br_if %m, bad, ok\n bad:\n trap[7]\n trap_exit[7]\n ok:\n ret 0:bv16\n }\n",
+    )
+    .expect("write trap ir");
+    let trap_ir_s = trap_ir.to_str().expect("utf8 path");
+    let payload = run_json(&["concolic", "--ir", trap_ir_s, "--sink", "trap", "--format", "json"]);
     assert_eq!(payload["verdict"], "reached", "{payload}");
-    assert_eq!(payload["winner"]["inputs"]["params"][0], "0x4242");
+    assert_eq!(payload["winner"]["inputs"]["params"][0], "0x4242", "{payload}");
 
-    assert_eq!(lines[2]["result"]["isError"], true);
-    assert_eq!(lines[3]["error"]["code"], -32602, "expected >64 regs rejected: {}", lines[3]);
-    assert_eq!(lines[4]["error"]["code"], -32602, "expected null entry rejected: {}", lines[4]);
-    assert_eq!(lines[5]["error"]["code"], -32602, "expected reach+sink rejected: {}", lines[5]);
+    let trivial_ir = tmp.join("trivial.ir");
+    std::fs::write(&trivial_ir, "fn @t() -> () { entry:\n ret\n }\n").expect("write trivial ir");
+    let trivial_ir_s = trivial_ir.to_str().expect("utf8 path");
+
+    let mut reg_args = vec!["concolic".to_owned(), "--ir".to_owned(), trivial_ir_s.to_owned()];
+    for i in 0..65 {
+        reg_args.push("--reg".to_owned());
+        reg_args.push(format!("r{i}=0"));
+    }
+    let too_many = bin().args(&reg_args).output().expect("spawn concolic >64 regs");
+    assert!(!too_many.status.success(), "expected >64 regs rejected");
+    let too_many_err = String::from_utf8_lossy(&too_many.stderr);
+    assert!(too_many_err.contains("at most 64 register bindings"), "{too_many_err}");
+
+    let conflict = bin()
+        .args(["concolic", "--ir", trivial_ir_s, "--reach", "bb0", "--sink", "trap"])
+        .output()
+        .expect("spawn concolic reach+sink");
+    assert!(!conflict.status.success(), "expected reach+sink rejected");
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(conflict_err.contains("not both"), "{conflict_err}");
 }
 
 #[test]
