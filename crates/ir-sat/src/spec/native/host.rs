@@ -677,7 +677,7 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
-    pub(super) fn check_return(&self, site: Option<Site>, machine: &ir_eval::Machine<'_>, exit: &ir_eval::Exit) -> Result<(), String> {
+    pub(super) fn check_return(&self, site: Option<Site>, machine: &ir_eval::Machine<'_>, exit: &ir_eval::Exit) -> Result<(), StepReplayError> {
         if self.contract.binary_exit != crate::spec::BinaryExit::MachineReturn || !matches!(self.side, super::Side::Binary)
             || !matches!(exit, ir_eval::Exit::IndirectJump(_)) { return Ok(()); }
         let Some(Site::Term(block)) = site else { return Err("missing machine return site".into()); };
@@ -688,7 +688,9 @@ impl<'a> Host<'a> {
                 ir_core::ast::Operand::Imm(bits) => bits,
                 ir_core::ast::Operand::Value(id) => machine.value(*id).ok_or("missing consumed return token")?,
             };
-            if actual.low_u64() != raw { return Err("machine return consumed a different link token".into()); }
+            if actual.low_u64() != raw {
+                return Err(StepReplayError::Fault("machine return consumed a different link token".into()));
+            }
         }
         Ok(())
     }

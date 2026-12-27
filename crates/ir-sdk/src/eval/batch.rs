@@ -190,13 +190,12 @@ impl CallerFacts {
                     .or_insert(Some(id));
             }
         }
-        let writes = BTreeMap::new();
-        let (values, frame) = caller_values(resolver.guest, entry, &body, &writes)?;
+        let (values, frame) = caller_values(resolver.guest, entry, &body, |_| None)?;
         Ok(Some(Self {
             entry,
             body,
             sites,
-            writes,
+            writes: BTreeMap::new(),
             values,
             frame,
         }))
@@ -251,7 +250,9 @@ impl CallerFacts {
             })
             .collect();
         if !missing.is_empty() {
-            let mut added = false;
+            // A failed predecessor or rebuild must not mark new proofs as
+            // already reflected in the cached values and frame.
+            let mut staged = BTreeMap::new();
             for at in preceding_calls(&self.body.function, block, &missing) {
                 if at == self.entry || self.writes.contains_key(&at) {
                     continue;
@@ -264,14 +265,14 @@ impl CallerFacts {
                     }
                     *budget -= 1;
                 }
-                let proof = concrete_leaf_writes(resolver, at)?;
-                added |= proof.is_some();
-                self.writes.insert(at, proof);
+                staged.insert(at, concrete_leaf_writes(resolver, at)?);
             }
-            if added {
-                (self.values, self.frame) =
-                    caller_values(resolver.guest, self.entry, &self.body, &self.writes)?;
+            if staged.values().any(Option::is_some) {
+                (self.values, self.frame) = caller_values(resolver.guest, self.entry, &self.body, |at| {
+                    staged.get(&at).or_else(|| self.writes.get(&at))?.as_ref()
+                })?;
             }
+            self.writes.extend(staged);
         }
         Ok(Some((self, block)))
     }
@@ -480,15 +481,15 @@ pub fn evaluate_call_sites(
     })
 }
 
-fn caller_values(
+fn caller_values<'a>(
     guest: &Guest<'_, '_>,
     entry: Address,
     body: &ResolvedFunction,
-    writes: &BTreeMap<Address, Option<BTreeSet<RegId>>>,
+    writes: impl Fn(Address) -> Option<&'a BTreeSet<RegId>>,
 ) -> std::result::Result<(ir_analysis::value::ValueAnalysis, ir_analysis::frame::Frame), String> {
     let keeps = |term: &Term, reg| {
         ir_analysis::extract::destination(term)
-            .and_then(|at| writes.get(&at)?.as_ref())
+            .and_then(&writes)
             .is_some_and(|writes| !writes.contains(&reg))
     };
     let readonly = concrete_readonly(guest.image);
@@ -719,6 +720,44 @@ pub fn site_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_later_predecessor_does_not_hide_an_earlier_proof_on_retry() -> std::result::Result<(), String> {
+        let mut bytes = crate::eval::test_elf::image();
+        // mov edi,42; call leaf; call invalid; call target; ret
+        bytes[0x1000..0x1015].copy_from_slice(&[
+            0xbf, 42, 0, 0, 0, 0xe8, 0x16, 0, 0, 0, 0xe8, 0x21, 0, 0, 0,
+            0xe8, 0x2c, 0, 0, 0, 0xc3,
+        ]);
+        bytes[0x1020] = 0xc3;
+        bytes[0x1030] = 0x06; // push es: invalid in long mode
+        let image = ir_image::admit(ir_image::ImageSource::Elf(&bytes), Default::default(),
+            ir_image::AdmissionPolicy::AllowRawCartridge).map_err(|e| e.to_string())?;
+        let guest = Guest::new(&image, None)?;
+        let mut resolver = Resolver::new(&guest, &[]);
+        let at = |offset: u64| Address { context: arch_common::registers::x86::LONG, pc: 0x401000 + offset };
+        let mut caller = CallerFacts::new(&mut resolver, at(0))?;
+        let site = |offset| BatchCallSite {
+            caller: at(0).into(),
+            caller_name: String::new(),
+            call_pc: at(offset).into(),
+            args: vec![CallSiteArg { register: 7, value: CallArgValue::Const { v: 42 } }],
+            call_args_truncated: false,
+            caller_provenance: EvidenceProvenance {
+                declared: false, proved_receipt: false, linked_library: false,
+            },
+        };
+        let mut budget = 2;
+        assert!(matches!(caller.prove(&mut resolver, at(0x40), &site(15), &mut budget),
+            Err(why) if why.contains("DecodeFailed")));
+        assert_eq!(budget, 0);
+        // Reuse the resolver's cached leaf with no fresh lifts. Only the
+        // earlier call site is queried, so the failing callee is not needed.
+        let (facts, block) = caller.prove(&mut resolver, at(0x30), &site(10), &mut budget)?
+            .expect("second call");
+        assert_eq!(facts.constant(block, RegId(7)), Some(42));
+        Ok(())
+    }
 
     #[test]
     fn invalid_gba_coordinates_are_errors_not_cached_misses_or_generic_skips() {

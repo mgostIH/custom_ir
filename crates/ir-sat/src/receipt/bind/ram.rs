@@ -1126,6 +1126,29 @@ mod tests {
     }
 
     #[test]
+    fn eliminated_callee_replay_exhaustion_is_a_budget_refusal() -> Result<(), Refusal> {
+        use crate::spec::{ExactError, ExactLimits, Verdict, exact_checked};
+        use ir_core::text::parse;
+        let leaf = supplied_prog(4, "fn @leaf() -> () { entry: jump a\n a: jump b\n b: jump c
+            c: jump d\n d: write_reg[0,bv8] 1:bv8\n ret }")?;
+        let mut contract = base_scalar_contract();
+        let plan = publish_and_admit(&[Request::verification(
+            leaf, parse("fn @one(%x:bv8) -> bv8 { entry: ret 1:bv8 }")?,
+            contract.clone(), ExactMethod::ExactSmtUnsat,
+        )?])?;
+        let root = supplied_prog(0, "fn @root() -> () { entry: call 0:bv32,4:bv64,done\n done: ret }")?;
+        contract.calls = Some(std::sync::Arc::new(plan.calls(&root, &contract)?));
+        let spec = parse("fn @zero(%x:bv8) -> bv8 { entry: ret 0:bv8 }")?;
+        let run = |max_blocks| exact_checked(root.original().function(), &spec, &contract,
+            ExactLimits { max_blocks, ..Default::default() }, &mut Vec::new(), None);
+        let err = run(4).expect_err("projection fits but replay executes all seven original blocks");
+        assert!(matches!(&err, ExactError::Budget(why) if why.contains("original-body replay")), "{err:?}");
+        assert_eq!(Refusal::from(err), Refusal::Budget("exact solver"));
+        assert!(matches!(run(7)?, Verdict::Counterexample(_)));
+        Ok(())
+    }
+
+    #[test]
     fn scalar_projection_refusal_reasons_hit_exact_conditions() -> Result<(), String> {
         use crate::spec::{Byte, Output, RegionKind, Source, WordInit};
         use sat_smt::Solver;

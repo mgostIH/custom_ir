@@ -39,6 +39,11 @@ mod selector;
 mod snapshot;
 mod standalone;
 
+#[cfg(test)]
+#[path = "../../tests/inspect_support/eval_elf.rs"]
+#[allow(dead_code, reason = "only the ordinary executable fixture is needed")]
+pub(crate) mod test_elf;
+
 pub use batch::{
     BatchCallSite, BatchOptions, BatchReport, BatchSiteOutcome, BatchSiteResult, CallerFacts,
     EvidenceProvenance, evaluate_call_sites, lifted_input_registers, site_inputs,

@@ -17,7 +17,7 @@ use super::{
     BinaryExit, Bus, Case, Certificate, Contract, Counterexample, ExactLimits, MemoryWord, Output, Proof, Region,
     RegionKind, Source, Verdict,
     axioms::{AxiomVerdict, SiteAxiom, SiteAxiomPlan},
-    native::{ChoiceCursor, ChoiceKey, replay_binary, replay_with_callees, replay_with_undef_flags_recorded},
+    native::{ChoiceCursor, ChoiceKey, ReplayError, replay_binary, replay_with_callees, replay_with_undef_flags_recorded},
     proof::{Certified, DratStats, query, query_with_stats},
 };
 use crate::frontier::{Depths, Frontier, back_edge, rpo_ranks};
@@ -42,6 +42,16 @@ impl From<String> for ExactError {
 
 impl From<&str> for ExactError {
     fn from(why: &str) -> Self { Self::Invalid(why.into()) }
+}
+
+impl From<ReplayError> for ExactError {
+    fn from(error: ReplayError) -> Self {
+        let context = |why: String| format!("exact SAT input does not complete the contract: {why}");
+        match error {
+            ReplayError::OutOfFuel(_) => Self::Budget(context(error.into())),
+            ReplayError::Failed(why) => Self::Invalid(context(why)),
+        }
+    }
 }
 
 impl From<ExactError> for String {
@@ -286,8 +296,8 @@ fn miter(
         let inputs = entry.decode(terms, &model, contract)?;
         let undef_flags = binary_summary.choices(terms, &model);
         let budget = u64::try_from(limits.max_blocks).unwrap_or(u64::MAX);
-        let (binary_outputs, spec_outputs, recorded_choices) = replay_with_undef_flags_recorded(binary, spec, contract, &inputs, budget, &undef_flags)
-            .map_err(|error| format!("exact SAT input does not complete the contract: {error}"))?;
+        let (binary_outputs, spec_outputs, recorded_choices) =
+            replay_with_undef_flags_recorded(binary, spec, contract, &inputs, budget, &undef_flags)?;
         if !holds(both_succeeded) {
             return Err("exact SAT input reaches an unsupported symbolic path".into());
         }
@@ -2314,6 +2324,28 @@ fn unequal_unsigned(s: &mut Terms, a: Term, b: Term) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_replay_side_can_exhaust_the_exact_budget() -> Result<(), String> {
+        use crate::receipt::Refusal;
+        let short = ir_core::text::parse("fn @short() -> bv8 { entry: ret 1:bv8 }")?;
+        let long = ir_core::text::parse("fn @long() -> bv8 { entry: jump done\n done: ret 1:bv8 }")?;
+        let case = Case { registers: BTreeMap::new(), memory: Vec::new() };
+        let c = Contract {
+            outputs: vec![(Output::Return(0), Output::Return(0))],
+            ..Default::default()
+        };
+        for (binary, spec) in [(&long, &short), (&short, &long)] {
+            let error = replay_with_undef_flags_recorded(binary, spec, &c, &case, 1, &[])
+                .expect_err("second block requires another unit of fuel");
+            assert_eq!(Refusal::from(ExactError::from(error)), Refusal::Budget("exact solver"));
+        }
+        let trap = ir_core::text::parse("fn @trap() -> bv8 { entry: trap_exit[7] }")?;
+        let error = replay_with_undef_flags_recorded(&trap, &short, &c, &case, 1, &[])
+            .expect_err("trap is not a resource refusal");
+        assert!(matches!(Refusal::from(ExactError::from(error)), Refusal::Invalid(_)));
+        Ok(())
+    }
 
     #[test]
     fn receipt_refusals_preserve_exact_limits_and_invalid_solver_diagnostics() -> Result<(), String> {
