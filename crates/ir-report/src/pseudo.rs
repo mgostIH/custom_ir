@@ -13,6 +13,7 @@ mod predicate;
 mod presentation;
 mod proof;
 mod provenance;
+pub mod schedule;
 mod status;
 mod render;
 mod verify;
@@ -29,6 +30,7 @@ pub use proof::{BranchArm, BranchWitness, ProofStatus};
 pub use lower::{decompile, decompile_report};
 pub use plan::{ElisionReason, PlanDisposition, SummaryKind};
 pub use provenance::{NodeOrigins, ProvenanceMap};
+pub use schedule::DisplayProgram;
 pub use verify::DecompVerifier;
 
 pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_to_string};
@@ -76,6 +78,10 @@ pub enum ProofValidity {
 /// Orthogonal evidence authority attached to [`FunctionProofs`].
 /// `ir-report` never depends on `ir-sat`; callers construct this summary
 /// explicitly, and unverified annotations are never stamped as proved.
+/// JSON is descriptive only, never a source of suppression authority.
+/// ```compile_fail,E0277
+/// let _ = serde_json::from_str::<ir_report::pseudo::ProofAuthority>("{}");
+/// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProofAuthority {
     pub source: ProofSource,
@@ -875,7 +881,7 @@ fn render_pseudo_inner<W: Write>(
             } else {
                 *opts
             };
-            let plan = plan::PseudoPlan::build(
+            let mut plan = plan::PseudoPlan::build(
                 input,
                 entry,
                 body,
@@ -890,6 +896,9 @@ fn render_pseudo_inner<W: Write>(
                     reads: &flag_reads,
                 },
             ).map_err(io::Error::other)?;
+            if let EffectRun::Unavailable(error) = &effect_run {
+                plan.effects_error = Some(error);
+            }
             emit(out, &plan)?;
         }
     }

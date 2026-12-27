@@ -14,7 +14,11 @@ use ir_core::{
     verified::DefSite,
 };
 
-use super::{ProofAnnotation, ProvenanceMap, verify::PlanWitnesses};
+use super::{
+    DisplayProgram, ProofAnnotation, ProvenanceMap,
+    schedule::{EdgeId, Recipe, SiteProjection},
+    verify::PlanWitnesses,
+};
 
 /// The immutable owner to select from a report. A frozen request carries the
 /// actual snapshot discovery, not a string pretending to be an image digest.
@@ -201,6 +205,7 @@ pub struct DecompFunc {
     pub(super) expressions: Vec<DecompExpr>,
     pub(super) root: NodeId,
     pub(super) provenance: ProvenanceMap,
+    pub(super) display: DisplayProgram,
     pub(super) witnesses: PlanWitnesses,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) type_notice: Option<Box<str>>,
@@ -243,6 +248,33 @@ impl DecompFunc {
     pub fn provenance(&self) -> &ProvenanceMap {
         &self.provenance
     }
+    pub fn display_program(&self) -> &DisplayProgram {
+        &self.display
+    }
+
+    /// The schedule references this single, ordered parallel assignment.
+    /// Decoding by destination would conflate parallel arms of a branch.
+    pub fn edge(&self, id: EdgeId) -> Option<&DecompEdge> {
+        let term = self.provenance.statement(Site::Term(id.source))?;
+        let NodeKind::Transfer { edges, .. } = &self.node(term)?.kind else {
+            return None;
+        };
+        edges.get(id.ordinal)
+    }
+
+    /// Follow a display alias and then an SSA definition. Parameters (including
+    /// loop-carried phis) and literals are leaves, never recursive edge uses.
+    pub fn definition_recipe(&self, id: ExprId) -> Option<&Recipe> {
+        let ExprKind::Value {
+            definition: DefSite::InstResult { block, inst },
+            ..
+        } = self.expression(self.display.resolve(id))?.kind
+        else {
+            return None;
+        };
+        self.display.site(Site::Inst(block, inst))
+    }
+
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
@@ -348,6 +380,20 @@ impl<'a> Zoom<'a> {
     pub fn external_defs(&self) -> &[ExprId] {
         &self.external_defs
     }
+    /// Selection never changes a site's full-program accounting.
+    pub fn site_projection(&self, site: Site) -> Option<SiteProjection> {
+        let row = self.function.display.site(site)?;
+        let block = match site {
+            Site::Inst(b, _) | Site::Term(b) => b,
+        };
+        let id = self.function.block(block)?;
+        Some(if self.blocks.binary_search(&id).is_ok() {
+            SiteProjection::Selected(row.disposition)
+        } else {
+            SiteProjection::OmittedBySelection
+        })
+    }
+
     pub fn omitted(&self) -> Option<&OmittedRegion<'a>> {
         self.omitted.as_ref()
     }

@@ -24,6 +24,7 @@ use super::{
     ReadonlyContract, TransferKind, calls,
     plan::{PseudoPlan, Step},
     render, render_pseudo_inner,
+    schedule::DisplayProgram,
     verify::PlanWitnesses,
 };
 use crate::dossier::Input;
@@ -487,7 +488,7 @@ fn freeze(
         Site::Inst(b, j) => plan.statements[b.0 as usize][j].disposition,
         Site::Term(b) => plan.terms[b.0 as usize],
     });
-    let diagnostics = input
+    let diagnostics: Vec<_> = input
         .discovery
         .graph
         .diagnostics
@@ -509,6 +510,16 @@ fn freeze(
     } else {
         plan.sat_proofs()
     };
+    let (display, layout) = DisplayProgram::compile(
+        plan,
+        &provenance,
+        &nodes,
+        &expressions.arena,
+        &expressions.ids,
+        &diagnostics,
+    )
+    .map_err(io::Error::other)?;
+    let witnesses = PlanWitnesses::capture(plan, &subject, layout);
     let function = DecompFunc {
         owner: Arc::clone(owner),
         subject,
@@ -516,7 +527,8 @@ fn freeze(
         expressions: expressions.arena,
         root,
         provenance,
-        witnesses: PlanWitnesses::capture(plan, context, target),
+        display,
+        witnesses,
         diagnostics,
         type_notice: input.supplements.type_notice.map(Into::into),
         strict: plan.opts.strict,
