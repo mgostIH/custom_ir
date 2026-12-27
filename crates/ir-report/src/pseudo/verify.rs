@@ -1,4 +1,7 @@
 //! Independent checks at the borrowed plan -> owned arena boundary.
+#[path = "schedule/check.rs"]
+mod check;
+pub(super) use check::LayoutWitness;
 use std::collections::{BTreeMap, HashSet};
 
 use ir_analysis::region::{RegionParent, RegionTree};
@@ -25,6 +28,9 @@ pub(super) struct PlanWitnesses {
     memory: ir_core::MemoryContract,
     context: ir_analysis::body::AnalysisContext,
     target: arch_common::MachineTarget,
+    source: DecompSource,
+    limits: ir_analysis::discover::Limits,
+    layout: LayoutWitness,
     // These lift assumptions are not fields of ObservationContract.
     readonly_contract: crate::dossier::ReadonlyContract,
     assume_aligned_loads: bool,
@@ -36,8 +42,8 @@ pub(super) struct PlanWitnesses {
 impl PlanWitnesses {
     pub(super) fn capture(
         plan: &PseudoPlan<'_>,
-        context: ir_analysis::body::AnalysisContext,
-        target: arch_common::MachineTarget,
+        subject: &super::DecompSubject,
+        layout: LayoutWitness,
     ) -> Self {
         use PlanDisposition::{FoldedInto, InlineGuard, Summarized};
         let input = plan.input;
@@ -45,8 +51,11 @@ impl PlanWitnesses {
             view: input.view,
             frame: input.frame,
             memory: input.memory,
-            context,
-            target,
+            context: subject.context,
+            target: subject.target,
+            source: subject.source.clone(),
+            limits: subject.limits,
+            layout,
             readonly_contract: input.image.readonly_contract,
             assume_aligned_loads: input.supplements.assume_aligned_loads,
             mxcsr: input.supplements.assume_default_mxcsr,
@@ -223,6 +232,8 @@ impl DecompVerifier {
         if owner.observation().memory() != policy.memory
             || subject.context != policy.context
             || subject.target != policy.target
+            || subject.source != policy.source
+            || subject.limits != policy.limits
             || subject.readonly_contract != policy.readonly_contract
             || subject.assume_aligned_loads != policy.assume_aligned_loads
             || subject.mxcsr != policy.mxcsr
@@ -367,7 +378,14 @@ impl DecompVerifier {
         if !seen.into_iter().all(|v| v) || !blocks.into_iter().all(|v| v) {
             return Err("detached node or missing block".into());
         }
-        Ok(())
+        check::schedule(function, &policy.layout)
+    }
+
+    /// Check the cut against the full schedule. Selection counts every site
+    /// in an omitted block, even a site already elided on independent evidence.
+    pub fn verify_zoom(zoom: &super::Zoom<'_>) -> Result<(), String> {
+        Self::verify(zoom.function())?;
+        check::selection(zoom)
     }
 }
 
