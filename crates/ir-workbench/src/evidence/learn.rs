@@ -13,7 +13,7 @@ use std::{
 mod n64;
 pub mod scaffold;
 pub mod wire;
-pub use n64::from_project;
+pub use n64::{ProjectProgram, from_project};
 fn read_initial<'de, D: serde::Deserializer<'de>>(d: D) -> Result<State, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]

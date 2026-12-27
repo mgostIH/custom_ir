@@ -305,10 +305,8 @@ pub(super) fn lift(
                 if matches!(image.bytes(), ImageBytes::N64(_))
                     && let Some(unit) = &unit
                 {
-                    for pc in [at.pc, u64::from(at.pc as u32)] {
-                        let len = decoded.entry(pc).or_default();
-                        *len = (*len).max(unit.len);
-                    }
+                    let len = decoded.entry(at.pc).or_default();
+                    *len = (*len).max(unit.len);
                 }
                 Ok(unit)
             },
@@ -354,9 +352,16 @@ pub(super) fn lift(
             return Err(format!("ambiguous code context at {pc:#x}"));
         }
     }
-    // Keep write protection separate from readable data: decoding does not
-    // opt the caller into reset-time boot payload reads.
-    for (pc, len) in decoded {
+    protect_boot_code(&mut setup, decoded);
+    Ok((p, setup))
+}
+
+// Decoding never grants data reads. O32 stores may present either the short
+// guest address or the sign-extended register value. Both runs are ordered
+// because all decoded windows lie in the same N64 kernel segment.
+pub(super) fn protect_boot_code(setup: &mut Setup, decoded: BTreeMap<u64, usize>) {
+    let short = decoded.iter().map(|(&pc, &len)| (u64::from(pc as u32), len));
+    for (pc, len) in short.chain(decoded.iter().map(|(&pc, &len)| (pc, len))) {
         if let Some((base, size)) = setup.protected_code.last_mut()
             && let Some(offset) = pc
                 .checked_sub(*base)
@@ -368,5 +373,4 @@ pub(super) fn lift(
             setup.protected_code.push((pc, len));
         }
     }
-    Ok((p, setup))
 }

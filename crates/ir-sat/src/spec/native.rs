@@ -608,7 +608,15 @@ pub fn differential_with_register_cases<I: IntoIterator<Item = (RegId, u64)>>(
             }
             recorded
         } else {
-            let (left, right, recorded) = replay_with_undef_flags_recorded(binary, spec, c, &cases.input, options.block_budget, &[])?;
+            // A sampled invocation of a lifted x86 leaf may choose concrete
+            // undefined flags. Record every choice; SMT replay and explicit
+            // witness tapes must never use this sampling policy.
+            let flags = if c.symbolic_undefined_flags && c.machine.is_some() && c.calls.is_none() {
+                ReplayFlags::Sample
+            } else {
+                ReplayFlags::Model(&[])
+            };
+            let (left, right, recorded) = replay_with_undef_flags_inner(binary, spec, c, &cases.input, options.block_budget, flags)?;
             actual = left;
             expected = right;
             recorded
@@ -680,7 +688,7 @@ pub fn replay_with_choices(
     choices: &[crate::spec::ChoiceEntry],
 ) -> Result<(Observations, Observations), String> {
     let keyed = decode_unique_choices(choices)?;
-    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, &keyed, true)?;
+    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, ReplayFlags::Explicit(&keyed))?;
     Ok((actual, expected))
 }
 
@@ -694,7 +702,7 @@ pub(super) fn replay_with_undef_flags(
     block_budget: u64,
     undef_flags: &[(ChoiceKey, u16)],
 ) -> Result<(Observations, Observations), String> {
-    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, undef_flags, false)?;
+    let (actual, expected, _) = replay_with_undef_flags_inner(binary, spec, c, case, block_budget, ReplayFlags::Model(undef_flags))?;
     Ok((actual, expected))
 }
 
@@ -706,7 +714,13 @@ pub(super) fn replay_with_undef_flags_recorded(
     block_budget: u64,
     undef_flags: &[(ChoiceKey, u16)],
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
-    replay_with_undef_flags_inner(binary, spec, c, case, block_budget, undef_flags, false)
+    replay_with_undef_flags_inner(binary, spec, c, case, block_budget, ReplayFlags::Model(undef_flags))
+}
+
+enum ReplayFlags<'a> {
+    Model(&'a [(ChoiceKey, u16)]),
+    Explicit(&'a [(ChoiceKey, u16)]),
+    Sample,
 }
 
 fn replay_with_undef_flags_inner(
@@ -715,9 +729,14 @@ fn replay_with_undef_flags_inner(
     c: &Contract,
     case: &Case,
     block_budget: u64,
-    undef_flags: &[(ChoiceKey, u16)],
-    explicit_undef_flags: bool,
+    flags: ReplayFlags<'_>,
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
+    let explicit_undef_flags = matches!(flags, ReplayFlags::Explicit(_));
+    let sample_undef_flags = matches!(flags, ReplayFlags::Sample);
+    let undef_flags = match flags {
+        ReplayFlags::Explicit(tape) | ReplayFlags::Model(tape) => tape,
+        ReplayFlags::Sample => &[],
+    };
     c.validate(binary, spec)?;
     c.validate_case(case)?;
     let frozen = c.frozen(&case.registers)?;
@@ -756,7 +775,8 @@ fn replay_with_undef_flags_inner(
         let binary_dead = host::dead_undef_flag_sites(binary);
         let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
         state
-            .run_with_undef_flags_explicit(case, Side::Binary, 0, undef_flags, explicit_undef_flags, &mut actual, |args, host| {
+            .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0,
+                undef_flags, sample_undef_flags, explicit_undef_flags, true, &mut actual, |args, host| {
                 host.set_dead_undef_sites(binary_dead);
                 let res = interpret(&binary, args, host, block_budget)?.ok_or_else(|| OUT_OF_FUEL.into());
                 recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
@@ -824,7 +844,8 @@ fn replay_with_callees_inner(
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
     let left_plan = c.site_axioms.as_deref();
     if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
-        return replay_with_undef_flags_inner(left, right, c, case, block_budget, left_undef_flags, explicit_choices);
+        let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
+        return replay_with_undef_flags_inner(left, right, c, case, block_budget, flags);
     }
     c.validate(left, right)?;
     c.validate_case(case)?;

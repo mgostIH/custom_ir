@@ -23,8 +23,56 @@ impl Default for Budget {
     }
 }
 
+/// Coverage of the selected projections, independent of how many facts were proved.
+/// Any interruption takes precedence over skipped sites. Already-proved facts stay valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanOutcome {
+    /// All selected projections ran to a decision, possibly proving no constants.
+    Complete,
+    Interrupted(Interruption),
+    Skipped(SkipReason),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interruption {
+    /// A further eligible site existed beyond the plan's site cap.
+    Sites,
+    Budget(path::Budget),
+    Solver,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkipReason {
+    NoCandidates,
+    OpenControl,
+    Unsupported,
+    Loop,
+    Inexact,
+}
+
+impl PlanOutcome {
+    fn record(&mut self, next: Self) {
+        match (*self, next) {
+            (Self::Interrupted(_), _) => {}
+            (_, Self::Interrupted(_)) | (Self::Complete | Self::Skipped(SkipReason::NoCandidates), _) => *self = next,
+            (Self::Skipped(_), _) => {}
+        }
+    }
+
+    fn unknown(reason: path::Unknown) -> Self {
+        match reason {
+            path::Unknown::Budget(limit) => Self::Interrupted(Interruption::Budget(limit)),
+            path::Unknown::Unsupported => Self::Skipped(SkipReason::Unsupported),
+            path::Unknown::Loop => Self::Skipped(SkipReason::Loop),
+            path::Unknown::Imprecise(_) => Self::Skipped(SkipReason::Inexact),
+            path::Unknown::Incomplete(_) | path::Unknown::Replay(_) => Self::Interrupted(Interruption::Solver),
+        }
+    }
+}
+
 /// Only an exact feasible projection with an UNSAT alternative can produce these facts.
 pub struct Proofs<'i, 'abi> {
+    outcome: PlanOutcome,
     subject: SubjectIdentity<'i>,
     provenance: Provenance,
     abi: &'abi Abi<'abi>,
@@ -57,6 +105,8 @@ pub struct Contract<'a, 'i> {
 }
 
 impl Proofs<'_, '_> {
+    /// Read before consuming the plan with `apply` or `into_constants`.
+    pub fn outcome(&self) -> PlanOutcome { self.outcome }
     pub fn changes_cfg(&self) -> bool { !self.branches.is_empty() }
     pub fn has_constants(&self) -> bool { !self.constants.is_empty() }
 
@@ -163,36 +213,36 @@ pub enum Constancy<T> {
 
 /// A SAT model establishes a feasible observation and supplies its candidate value;
 /// the second query must rule out every different value. Inexact paths are never used.
-fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<Constancy<Bits>, String> {
-    use Constancy::*;
+fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<(Option<Bits>, PlanOutcome), String> {
+    use PlanOutcome::*;
     let p = match path::encode_site(scope, site, &[value], false, None)? {
         Encode::Projected(p) => p,
-        Encode::Limit(limit) => return Ok(Interrupted(limit)),
-        Encode::Unsupported | Encode::Loop => return Ok(NotEstablished),
+        Encode::Limit(limit) => return Ok((None, Interrupted(Interruption::Budget(limit)))),
+        Encode::Unsupported => return Ok((None, Skipped(SkipReason::Unsupported))),
+        Encode::Loop => return Ok((None, Skipped(SkipReason::Loop))),
     };
     if !p.exact {
         // Capped ROM reads are encoded as fresh values, not Encode::Limit.
-        // Do not mistake their loss of precision for a completed check.
         if p.solver.terms().bool_value(p.capped) != Some(false) {
-            return Ok(Interrupted(path::Budget::TableBytes));
+            return Ok((None, Interrupted(Interruption::Budget(path::Budget::TableBytes))));
         }
-        if scope.continuation_ranges.is_empty() { return Ok(NotEstablished); }
+        if scope.continuation_ranges.is_empty() { return Ok((None, Skipped(SkipReason::Inexact))); }
     }
     let word = p.outputs[0];
     let mut q = Queries::from_budget(p.solver, p.query_budget);
     let model = match q.solve(&[p.guard])? {
         Answer::Sat(model) => model,
-        Answer::Unknown(path::Unknown::Budget(limit)) => return Ok(Interrupted(limit)),
-        Answer::Unsat | Answer::Unknown(_) => return Ok(NotEstablished),
+        Answer::Unsat => return Ok((None, Complete)),
+        Answer::Unknown(reason) => return Ok((None, PlanOutcome::unknown(reason))),
     };
     let candidate = q.bits(&model, word)?;
     let constant = crate::word::constant(q.terms(), &candidate);
     let equal = q.terms().eq(word, constant);
     let different = q.terms().not(equal);
     Ok(match q.solve(&[p.guard, different])? {
-        Answer::Unsat => Constant(candidate),
-        Answer::Unknown(path::Unknown::Budget(limit)) => Interrupted(limit),
-        Answer::Sat(_) | Answer::Unknown(_) => NotEstablished,
+        Answer::Unsat => (Some(candidate), Complete),
+        Answer::Sat(_) => (None, Complete),
+        Answer::Unknown(reason) => (None, PlanOutcome::unknown(reason)),
     })
 }
 
@@ -220,9 +270,9 @@ pub fn excluded_branch(scope: &Scope<'_, '_>, at: BlockId,
     let mut scoped = *scope;
     scoped.continuation_ranges = returns;
     Ok(match unique(&scoped, Site::Term(at), cond)? {
-        Constancy::Constant(bit) => Constancy::Constant(bit.low_u64() != 0),
-        Constancy::NotEstablished => Constancy::NotEstablished,
-        Constancy::Interrupted(limit) => Constancy::Interrupted(limit),
+        (Some(bit), _) => Constancy::Constant(bit.low_u64() != 0),
+        (_, PlanOutcome::Interrupted(Interruption::Budget(limit))) => Constancy::Interrupted(limit),
+        _ => Constancy::NotEstablished,
     })
 }
 
@@ -272,7 +322,8 @@ fn plan_selected<'i, 'abi>(
         Some(_) | None => None,
     };
     let returns = scope.frame().or(strict_returns.as_ref());
-    let mut proofs = Proofs { subject: scope.identity(), provenance: provenance.clone(), abi, context,
+    let mut proofs = Proofs { outcome: PlanOutcome::Skipped(SkipReason::NoCandidates),
+        subject: scope.identity(), provenance: provenance.clone(), abi, context,
         branches: Vec::new(), constants: BTreeMap::new() };
     let machine_return = |at| returns.is_some_and(|frame| frame.machine_returns.contains_key(&at));
     // A synthetic bailout is not a hardware exit. Like a non-return jump,
@@ -280,6 +331,7 @@ fn plan_selected<'i, 'abi>(
     if f.blocks.iter().enumerate().any(|(n, block)| {
         synthetic_exit(block) || (matches!(block.term, Term::IndirectJump { .. }) && !machine_return(BlockId(n as u32)))
     }) {
+        proofs.outcome = PlanOutcome::Skipped(SkipReason::OpenControl);
         return Ok(proofs);
     }
     let mut remaining = sites;
@@ -294,9 +346,15 @@ fn plan_selected<'i, 'abi>(
         if !scope.facts().reachable(at) { continue; }
         if branch.is_some_and(|selected| selected != at || !matches!(b.term, Term::BranchIf { .. })) { continue; }
         match &b.term {
-            Term::BranchIf { cond, .. } if remaining > 0 && matches!(cond, Operand::Value(id) if !syntactic_constants.contains(id)) => {
+            Term::BranchIf { cond, .. } if matches!(cond, Operand::Value(id) if !syntactic_constants.contains(id)) => {
+                if remaining == 0 {
+                    proofs.outcome.record(PlanOutcome::Interrupted(Interruption::Sites));
+                    return Ok(proofs);
+                }
                 remaining -= 1;
-                if let Constancy::Constant(bit) = unique(scope, Site::Term(at), cond)? {
+                let (bit, outcome) = unique(scope, Site::Term(at), cond)?;
+                proofs.outcome.record(outcome);
+                if let Some(bit) = bit {
                     proofs.branches.push((at, bit.low_u64() != 0));
                 }
             }
@@ -314,7 +372,6 @@ fn plan_selected<'i, 'abi>(
             }
             Term::Jump(_) | Term::TrapExit(_) | Term::BranchIf { .. } | Term::IndirectJump { .. } => {}
         }
-        if remaining == 0 { return Ok(proofs); }
     }
     if branch.is_some() { return Ok(proofs); }
     for (n, b) in f.blocks.iter().enumerate() {
@@ -323,11 +380,16 @@ fn plan_selected<'i, 'abi>(
             for result in &inst.results {
                 if !candidates.contains(&result.id) { continue; }
                 let site = if i + 1 == b.insts.len() { Site::Term(at) } else { Site::Inst(at, i + 1) };
-                if let Constancy::Constant(value) = unique(scope, site, &Operand::Value(result.id))? {
-                    proofs.constants.insert(result.id, value);
+                if remaining == 0 {
+                    proofs.outcome.record(PlanOutcome::Interrupted(Interruption::Sites));
+                    return Ok(proofs);
                 }
                 remaining -= 1;
-                if remaining == 0 { return Ok(proofs); }
+                let (value, outcome) = unique(scope, site, &Operand::Value(result.id))?;
+                proofs.outcome.record(outcome);
+                if let Some(value) = value {
+                    proofs.constants.insert(result.id, value);
+                }
             }
         }
     }
@@ -361,6 +423,12 @@ mod tests {
         let prepared = PreparedFunction::new(Cow::Borrowed(&f), &image, None, false)?;
         let scope = Scope::new(&prepared, Limits::default());
         assert_eq!(constant_branch(&scope, BlockId(0))?, None);
+        let src = Provenance::new();
+        let check = |scope: &Scope<'_, '_>| plan_branch(scope, &src, &arch_common::abi::AAPCS, None, BlockId(0))
+            .map(|p| p.outcome());
+        assert_eq!(check(&scope)?, PlanOutcome::Complete);
+        let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
+        assert_eq!(check(&scope.with_solver_budget(&budget))?, PlanOutcome::Interrupted(Interruption::Budget(path::Budget::Calls)));
         assert_eq!(constant_branch(&scope, BlockId(1))?, Some(false));
         assert_eq!(constant_branch(&scope, BlockId(2))?, None);
         let budget = path::SolverBudget::new(1, Limits::default().max_ticks);
@@ -387,6 +455,10 @@ mod tests {
         for (max_table_cells, expected) in [(3, Constancy::Interrupted(path::Budget::TableBytes)), (4, Constancy::Constant(true))] {
             let scope = Scope::new(&prepared, Limits { max_table_cells, ..Limits::default() });
             assert_eq!(excluded_branch(&scope, BlockId(0), &[])?, expected);
+            let proof = plan(&scope, &Provenance::new(), &arch_common::abi::AAPCS, 1, None)?;
+            assert_eq!(proof.outcome(), if max_table_cells == 3 {
+                PlanOutcome::Interrupted(Interruption::Budget(path::Budget::TableBytes))
+            } else { PlanOutcome::Complete });
         }
         Ok(())
     }
@@ -433,6 +505,13 @@ mod tests {
         let src = Provenance::from([(site, Arc::from([SourceInst { address: source, bytes: Box::new([0x10]) }]))]);
         let proof = || plan(&scope, &src, abi, 8, None);
         let selected = plan_branch(&scope, &src, abi, None, BlockId(0))?;
+        assert_eq!(selected.outcome(), PlanOutcome::Complete);
+        assert_eq!(proof()?.outcome(), PlanOutcome::Complete);
+        let capped = plan(&scope, &src, abi, 1, None)?;
+        assert_eq!(capped.outcome(), PlanOutcome::Interrupted(Interruption::Sites));
+        assert!(capped.changes_cfg() && !capped.has_constants());
+        assert_eq!(plan_branch(&scope, &src, abi, None, BlockId(1))?.outcome(),
+            PlanOutcome::Skipped(SkipReason::NoCandidates));
         assert_eq!(selected.branch_decisions().collect::<Vec<_>>(), vec![(BlockId(0), false)]);
         assert!(!selected.has_constants());
         assert!(!plan_branch(&scope, &src, abi, None, BlockId(1))?.changes_cfg());
@@ -501,6 +580,7 @@ mod tests {
         for (admission_abi, admission_context) in [(&wrong_abi, context), (abi, Some(arch_common::registers::gba::THUMB))] {
             let rejected = plan(&scope, &src, admission_abi, 8, admission_context)?;
             assert!(!rejected.changes_cfg() && !rejected.has_constants());
+            assert_eq!(rejected.outcome(), PlanOutcome::Skipped(SkipReason::OpenControl));
         }
         let copied_abi = *abi;
         for (replay_abi, replay_context) in [(&wrong_abi, context), (&copied_abi, context), (abi, Some(arch_common::registers::gba::THUMB)), (abi, None)] {

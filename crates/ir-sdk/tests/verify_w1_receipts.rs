@@ -233,6 +233,8 @@ fn mxcsr_is_a_checked_operation_site_premise_not_closed_equivalence() {
 fn inductive_receipt_without_measure_does_not_prove_termination() {
     use ir_workbench::claim::publication::{Callees, Operation, Prepared};
     let dir = PrivateTempDir::new("partial");
+    let caller_dir = PrivateTempDir::new("partial-caller");
+    let mut published = None;
     let guest = parse(
         "fn @loop() -> () {entry: jump head(1:bv8)
         head(%n:bv8): %end:bv1 = eq %n, 0:bv8
@@ -263,6 +265,7 @@ fn inductive_receipt_without_measure_does_not_prove_termination() {
         variant: None,
     });
     for op in [Operation::Publish, Operation::Admit] {
+        let publishing = matches!(op, Operation::Publish);
         let program = ir_sat::receipt::Program::supplied(
             entry,
             MachineKind::GbaAapcs,
@@ -297,20 +300,46 @@ fn inductive_receipt_without_measure_does_not_prove_termination() {
         .expect("supplied caller");
         let mut caller_domain = contract.clone();
         caller_domain.loops.clear();
-        let calls = checked
-            .plan()
-            .calls(&caller, &caller_domain)
-            .expect("bind partial callee");
-        assert_eq!(calls.decisions().count(), 1);
-        caller_domain.calls = Some(std::sync::Arc::new(calls));
-        let scope = ProofScope::proved(
-            &caller_domain,
-            &spec::Certificate::SmtUnsat,
-            Termination::Total,
+        let root = caller.entry();
+        let prepared = ir_workbench::claim::publication::prepare(root, Some(dir.path()), |at| {
+            if at == root {
+                Ok(caller.clone())
+            } else {
+                checked
+                    .plan()
+                    .program(at)
+                    .cloned()
+                    .ok_or(ir_sat::receipt::Refusal::BodyMismatch)
+            }
+        })
+        .expect("reacquire caller and partial callee");
+        let applied = prepared
+            .check(
+                if publishing {
+                    Operation::Publish
+                } else {
+                    Operation::Admit
+                },
+                caller_dir.path(),
+                parse("fn @nop() -> () { entry: ret }").expect("caller spec"),
+                caller_domain,
+                ExactMethod::ExactSmtUnsat,
+                Callees::Verified,
+            )
+            .expect("check and read back the non-inductive caller package");
+        assert_eq!(applied.entry(), root);
+        assert_eq!(
+            applied.plan().receipt(entry).expect("callee in DAG").root(),
+            checked.admission().root(),
         );
-        assert_eq!(scope.method, ExactMethod::ExactSmtUnsat);
-        assert_eq!(scope.termination, Termination::Partial);
-        assert!(!scope.is_closed_total());
+        assert_eq!(applied.scope().method, ExactMethod::ExactSmtUnsat);
+        assert_eq!(applied.scope().termination, Termination::Partial);
+        assert!(!applied.scope().is_closed_total());
+        if publishing {
+            published = Some(applied.admission().root());
+        } else {
+            assert_eq!(Some(applied.admission().root()), published);
+        }
     }
 }
 
