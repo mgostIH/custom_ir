@@ -915,7 +915,7 @@ impl Index {
     ) -> io::Result<()> {
         if preview && image.is_none() {
             return Err(io::Error::other(
-                "--preview requires a matching guest image bound to the active index (--pe/--elf/--real/--n64 on CLI, or matching startup image in MCP)",
+                "--preview requires a matching guest image bound to the active index",
             ));
         }
         let functions = names.callee_view();

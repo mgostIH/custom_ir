@@ -132,6 +132,28 @@ impl DecodedCode {
     }
 }
 
+/// Per-discovery boundary evidence. A second build over the same admitted image
+/// must not inherit boundaries recorded by the first build's secondary passes.
+pub struct LeafCatalog<'a> {
+    image: &'a Executable,
+    decoded: Mutex<DecodedCode>,
+}
+
+impl<'a> LeafCatalog<'a> {
+    pub fn new(image: &'a Executable) -> Self {
+        Self { image, decoded: Mutex::default() }
+    }
+
+    pub fn decode(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        crate::guard_instruction(|len| self.image.overlaps_import_slot(address.pc, len),
+            || self.image.decode_tracking(root, address, lifter, Some(&self.decoded)), crate::reject_unverified)
+    }
+
+    pub fn leaf_end(&self, entry: Address) -> Option<u64> {
+        self.image.tracked_leaf_end(entry, &self.decoded)
+    }
+}
+
 /// One loaded executable, using RVAs internally and guest addresses at its API.
 /// ```compile_fail
 /// fn move_slots(image: &mut ir_image::pe::Executable) { image.base -= 8; }
@@ -444,6 +466,11 @@ impl Executable {
     }
 
     pub fn decode_scoped(&self, root: Address, address: Address, lifter: &dyn Lifter) -> Result<Option<Lifted>, String> {
+        self.decode_tracking(root, address, lifter, self.decoded_code.get())
+    }
+
+    fn decode_tracking(&self, root: Address, address: Address, lifter: &dyn Lifter,
+        decoded: Option<&Mutex<DecodedCode>>) -> Result<Option<Lifted>, String> {
         let owner = va_to_rva(self.base, VAddr(root.pc)).and_then(|rva| self.function_range(rva)).map(|(_, owner)| owner);
         let rva = va_to_rva(self.base, VAddr(address.pc));
         let range = rva.and_then(|rva| self.function_range(rva));
@@ -474,7 +501,7 @@ impl Executable {
             (None, None) => {
                 let unit = self.decode(address, rva.and_then(|rva| self.ranges.range(rva..).next())
                     .map(|(&start, _)| at(self.base, start).pc), lifter)?;
-                if let (Some(decoded), Some(unit), Some(start)) = (self.decoded_code.get(), &unit, rva)
+                if let (Some(decoded), Some(unit), Some(start)) = (decoded, &unit, rva)
                     && unit.len != 0
                 {
                     // The decoder consumes bytes from this mapped section, smaller than MAX_IMAGE.
@@ -740,6 +767,12 @@ impl Executable {
         self.section(rva).filter(|s| s.flags & (EXECUTE | WRITE) == EXECUTE && rva - s.start < s.backed)
     }
 
+    /// Necessary (not sufficient) for a structural table word. In-place
+    /// patches cannot add a DIR64 slot or change loader section permissions.
+    pub fn has_table_fixups(&self) -> bool {
+        !self.table_fixups.is_empty()
+    }
+
     pub fn table_word(&self, pc: u64) -> Option<Address> {
         let rva = va_to_rva(self.base, VAddr(pc))?;
         self.table_fixups.binary_search(&rva).ok()?;
@@ -764,9 +797,13 @@ impl Executable {
     }
 
     pub fn leaf_end(&self, entry: Address) -> Option<u64> {
+        self.tracked_leaf_end(entry, self.decoded_code.get()?)
+    }
+
+    fn tracked_leaf_end(&self, entry: Address, decoded: &Mutex<DecodedCode>) -> Option<u64> {
         use arch_x86::LeafExit;
         if entry.context != LONG || self.roots.contains(&entry) { return None; }
-        let decoded = self.decoded_code.get()?.lock().expect("decoded code ranges");
+        let decoded = decoded.lock().expect("decoded code ranges");
         let mut pc = entry.pc;
         let mut entry_end = None;
         // A tail does not make its destination a vtable root. Validate a

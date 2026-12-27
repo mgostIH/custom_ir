@@ -1,4 +1,13 @@
 //! Image-bound runtime witnesses. Neither a missing edge nor a recorded range is a proof.
+pub mod audit;
+pub mod diff;
+
+/// Unplaced x86 modules require an explicit load bias. Cartridge and boot
+/// coordinates already use the native address space.
+pub fn static_base(isa:&str,placement:crate::ImagePlacement) -> Option<u64> {
+    (placement != crate::ImagePlacement::Unmapped || isa != "x86").then(||placement.load_base())
+}
+
 use crate::IndirectReason;
 use std::{
     collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path,
