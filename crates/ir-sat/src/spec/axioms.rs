@@ -135,13 +135,26 @@ impl SiteAxiomPlan {
 }
 
 /// Validate a [`SiteAxiomPlan`]'s premise declarations and site bindings
-/// (premise ID integrity, `Entropy` support, `ConditionalDispatch` target-set
-/// uniqueness/equality, `Pure` arity, and matching binding kinds).
+/// (premise ID integrity, `External` rejection, `Entropy` support,
+/// `ConditionalDispatch` target-set uniqueness/equality, `Pure` single-result
+/// and binding arity, and matching binding kinds).
 pub fn validate_site_axiom_plan(plan: &SiteAxiomPlan) -> Result<(), String> {
+    validate_site_axiom_plans([plan])
+}
+
+/// Validate one or more [`SiteAxiomPlan`]s together under shared declaration,
+/// entropy-channel width, and premise sets so cross-side conflicts (such as a
+/// shared entropy channel mixing draw widths) fail before solver execution.
+pub fn validate_site_axiom_plans<'a>(
+    plans: impl IntoIterator<Item = &'a SiteAxiomPlan>,
+) -> Result<(), String> {
     let mut declarations = BTreeMap::new();
     let mut channel_widths = BTreeMap::new();
     let mut premises = BTreeSet::new();
-    validate_site_axiom_plan_into(plan, &mut declarations, &mut channel_widths, &mut premises)
+    for plan in plans {
+        validate_site_axiom_plan_into(plan, &mut declarations, &mut channel_widths, &mut premises)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_site_axiom_plan_into(
@@ -158,6 +171,16 @@ pub(crate) fn validate_site_axiom_plan_into(
             && PremiseId::declaration(&prev) != PremiseId::declaration(ax)
         {
             return Err("conflicting axiom declaration across sides".into());
+        }
+        if matches!(ax, Axiom::External(_)) {
+            return Err(
+                "ExternalTransition call-site binding is not supported in miter_with_axioms".into(),
+            );
+        }
+        if let Axiom::Pure(p) = ax
+            && p.results.len() != 1
+        {
+            return Err("pure call-site axiom expects a single scalar result".into());
         }
         if let Axiom::Entropy(e) = ax {
             if e.status != EntropyStatus::AlwaysValue {

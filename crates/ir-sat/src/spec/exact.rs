@@ -345,9 +345,6 @@ pub(super) fn miter_with_axioms(
         )?;
     }
     let has_entropy = declarations.values().any(|a| matches!(a, Axiom::Entropy(_)));
-    if declarations.values().any(|a| matches!(a, Axiom::External(_))) {
-        return Err("ExternalTransition call-site binding is not supported in miter_with_axioms".into());
-    }
     let config = solver_config(limits);
     check_entry(contract, &config)?;
     let mut engine = Engine::new(Solver::with_config(config), contract, None, false);

@@ -19,7 +19,8 @@ use ir_image::{AdmissionPolicy, AdmittedImage, ImageSource, PatchEdit, PatchSet,
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     receipt::{
-        self, Axiom, DispatchRestriction, ExactMethod, PureSymbol, Request, SymbolId,
+        self, Axiom, ChannelId, Coupling, DispatchRestriction, EntropySource, EntropyStatus,
+        ExactMethod, PureSymbol, Request, SymbolId,
     },
     spec::{
         BinaryExit, Bus, Contract as SpecContract, ExactLimits, Output, SiteAxiom, SiteAxiomPlan,
@@ -680,6 +681,112 @@ fn conditional_dispatch_target_mismatch_is_rejected_during_prepare() {
     assert!(
         err.contains("conditional dispatch binding target set does not match"),
         "{err}"
+    );
+}
+
+#[test]
+fn paired_entropy_channel_widths_and_pure_result_arity_are_rejected_during_prepare() {
+    // 0x401000 caller: call 0x401010; ret
+    let caller: &[u8] = &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3];
+    // 0x401010 callee: mov eax, 1; ret
+    let callee: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    let elf = build_elf(&[
+        (TEXT_BASE, "caller", caller),
+        (TEXT_BASE + 0x10, "callee", callee),
+    ]);
+    let left = AxiomSubject::elf(admit_elf(&elf), elf.clone(), Address { context: LONG, pc: TEXT_BASE })
+        .expect("left");
+    let right = AxiomSubject::elf(admit_elf(&elf), elf, Address { context: LONG, pc: TEXT_BASE })
+        .expect("right");
+    let (&block, call) = left
+        .program()
+        .machine_body()
+        .expect("machine")
+        .calls
+        .first_key_value()
+        .expect("call site");
+    let abi = &arch_common::abi::SYSV;
+    let boundary = left.program().boundary().expect("boundary");
+    let opts = PinnedComparisonOptions {
+        observe_ram: false,
+        observed_registers: [RAX].into_iter().collect(),
+        init_regs: Vec::new(),
+        ram_spans: vec![(0x500000, 8)],
+        private_stack: Some(PinnedStackSpec {
+            frame_bytes: 64,
+            alignment: 16,
+            residue: 8,
+        }),
+        assume_default_mxcsr: false,
+        max_blocks: Some(16),
+        max_bytes: None,
+    };
+
+    // (a) Shared entropy channel with bv32 on left and bv64 on right fails during prepare.
+    let make_entropy_plan = |id: SymbolId, width: Width| {
+        let ax = Axiom::Entropy(EntropySource {
+            id,
+            width,
+            coupling: Coupling::SharedChannel(ChannelId(7)),
+            status: EntropyStatus::AlwaysValue,
+        });
+        let premise = ir_sat::receipt::PremiseId::declaration(&ax);
+        let mut plan = SiteAxiomPlan::default();
+        plan.premises.insert(premise, ax);
+        plan.call_resumes.insert((None, block), (call.resume(), boundary));
+        plan.sites.insert(
+            (None, block),
+            SiteAxiom::Entropy {
+                premise,
+                site: call.source(),
+                result_reg: abi.results[0],
+                preserved: abi.callee_saved.into(),
+                stack_pointer: Some(abi.stack_pointer),
+                stack_adjust: i64::from(abi.call_return_stack_adjust),
+            },
+        );
+        plan
+    };
+    let left_ent = Arc::new(make_entropy_plan(SymbolId::new(3, 1), Width::B32));
+    let right_ent = make_entropy_plan(SymbolId::new(3, 2), Width::B64);
+    let ent_err = match build_pinned_comparison(&left, &right, Some(left_ent), Some(&right_ent), &opts) {
+        Ok(_) => panic!("mismatched shared entropy channel width must fail in build_pinned_comparison"),
+        Err(err) => err,
+    };
+    assert!(
+        ent_err.contains("shared entropy channel mixes incompatible draw widths"),
+        "{ent_err}"
+    );
+
+    // (b) Two-result Pure declaration + binding fails during prepare.
+    let pure_ax = Axiom::Pure(PureSymbol {
+        id: SymbolId::new(4, 1),
+        arguments: Box::new([]),
+        results: Box::new([Width::B64, Width::B64]),
+    });
+    let pure_premise = ir_sat::receipt::PremiseId::declaration(&pure_ax);
+    let mut pure_plan = SiteAxiomPlan::default();
+    pure_plan.premises.insert(pure_premise, pure_ax);
+    pure_plan.call_resumes.insert((None, block), (call.resume(), boundary));
+    pure_plan.sites.insert(
+        (None, block),
+        SiteAxiom::Pure {
+            premise: pure_premise,
+            site: call.source(),
+            arg_regs: Box::new([]),
+            result_regs: Box::new([abi.results[0], RegId(2)]),
+            preserved: abi.callee_saved.into(),
+            stack_pointer: Some(abi.stack_pointer),
+            stack_adjust: i64::from(abi.call_return_stack_adjust),
+        },
+    );
+    let pure_err = match build_pinned_comparison(&left, &right, Some(Arc::new(pure_plan)), None, &opts) {
+        Ok(_) => panic!("two-result Pure axiom must fail in build_pinned_comparison"),
+        Err(err) => err,
+    };
+    assert!(
+        pure_err.contains("pure call-site axiom expects a single scalar result"),
+        "{pure_err}"
     );
 }
 
