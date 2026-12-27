@@ -1,6 +1,6 @@
 //! Independent schedule/semantic relation. The only layout authority is the
 //! borrowed plan's original order and edge choices, not a second display tree.
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use ir_analysis::{discover::DiagnosticKind, extract::destination};
 use ir_core::{
@@ -12,7 +12,7 @@ use ir_core::{
 use crate::pseudo::{
     DecompFunc, ExprId, ExprKind, NodeKind, PlanDisposition, ProofCompleteness, SummaryKind, TransferKind,
     Zoom,
-    plan::{PseudoPlan, Step},
+    plan::{PseudoPlan, Statement, Step},
     schedule::{
         self, DisplayId, DisplayKind as D, EdgeAction, EdgeId, LoopForm, RecipeId, Recovery, Sequence,
         TransferStyle as T,
@@ -20,17 +20,18 @@ use crate::pseudo::{
 };
 
 /// The region planner chooses a legal *listing* order, which need not be block
-/// number order. Keep its non-derivable control events, not an instruction log.
-/// Instructions and hidden fault blocks are checked directly against L1.
+/// number order. One mark per nonempty run fixes its position between control
+/// boundaries. L1 determines every instruction within the run.
 #[derive(Debug, Eq, PartialEq)]
 enum Mark {
     Label(BlockId),
+    Instructions(BlockId),
     Term(BlockId, T),
     Guard(BlockId, bool),
     Conditional(EdgeId),
     Else(bool),
     Switch(Option<ExprId>, ExprId),
-    Case(BlockId),
+    Case(BlockId, Option<u64>, u64),
     Default,
     While(EdgeId),
     Loop(bool),
@@ -49,6 +50,9 @@ pub(in crate::pseudo) struct LayoutWitness {
     // Sparse, in canonical site order. Full-width constants, annotations and
     // ABI vectors are shared immutably, not hashed, serialized or deep-copied.
     choices: Vec<(RecipeId, Recovery)>,
+    projection: Arc<schedule::ExpressionProjection>,
+    // All other recipes must retain the full L1 result count.
+    single_result: Vec<RecipeId>,
     strict: bool,
     fp_status: Option<ir_core::ast::RegId>,
     effects_error: Option<Box<str>>,
@@ -77,7 +81,15 @@ fn planned(choice: &Recovery) -> Option<&Recovery> {
 }
 
 impl LayoutWitness {
-    pub(in crate::pseudo) fn bind(&mut self, id: RecipeId, choice: Recovery) -> Recovery {
+    pub(in crate::pseudo) fn bind(
+        &mut self,
+        id: RecipeId,
+        row: Option<&Statement<'_>>,
+        choice: Recovery,
+    ) -> Recovery {
+        if row.is_some_and(|r| r.result_count == 1 && matches!(r.inst.op, Op::Adc | Op::Sbb)) {
+            self.single_result.push(id);
+        }
         if let Some(selected) = planned(&choice) {
             self.choices.push((id, selected.clone()));
         }
@@ -88,14 +100,30 @@ impl LayoutWitness {
         plan: &PseudoPlan<'_>,
         edge: impl Fn(&Edge) -> EdgeId,
         expr: impl Fn(&Operand) -> ExprId,
+        projection: Arc<schedule::ExpressionProjection>,
     ) -> Self {
         let mut order = Vec::with_capacity(plan.layout.len());
         let b = |n: usize| BlockId(n as u32);
         let branch = |n, inverted: bool| EdgeId { source: b(n), ordinal: usize::from(inverted) };
+        // A folded else-if, later case or pre-test loop can omit its explicit
+        // Instructions step. Its hidden definitions then precede the test.
+        let mut last_run = None;
+        let mut run = |order: &mut Vec<Mark>, n: usize| {
+            if last_run != Some(n) && !plan.statements[n].is_empty() {
+                order.push(Mark::Instructions(b(n)));
+                last_run = Some(n);
+            }
+        };
         for &step in &plan.layout {
             let event = match step {
-                Step::Label(n, _) | Step::Block(n, _) => Mark::Label(b(n)),
-                Step::Instructions(..) => continue,
+                Step::Label(n, _) => Mark::Label(b(n)),
+                Step::Block(n, _) | Step::Instructions(n, _) => {
+                    if matches!(step, Step::Block(..)) {
+                        order.push(Mark::Label(b(n)));
+                    }
+                    run(&mut order, n);
+                    continue;
+                }
                 Step::Term(n, _) if plan.guards[n].is_some() => Mark::Guard(b(n), true),
                 Step::Term(n, _) => Mark::Term(b(n), T::Explicit),
                 Step::Guard(n, _) => Mark::Guard(b(n), false),
@@ -112,15 +140,24 @@ impl LayoutWitness {
                     )
                 }
                 Step::Join(n) => Mark::Join(b(n)),
-                Step::If(n, _, inverted, _) => Mark::Conditional(branch(n, inverted)),
+                Step::If(n, _, inverted, _) => {
+                    run(&mut order, n);
+                    Mark::Conditional(branch(n, inverted))
+                }
                 Step::ElseIf(_) => Mark::Else(true),
                 Step::Else(_) => Mark::Else(false),
                 Step::Close(_) | Step::Continue(_) => Mark::Close,
                 Step::Switch((ctx, selector), _) => Mark::Switch(ctx.map(&expr), expr(selector)),
-                Step::Case(n, ..) => Mark::Case(b(n)),
+                Step::Case(n, (context, key), _) => {
+                    run(&mut order, n);
+                    Mark::Case(b(n), context, key)
+                }
                 Step::Default(_) => Mark::Default,
                 Step::Break(_) => Mark::Break,
-                Step::While(n, _, inverted) => Mark::While(branch(n, inverted)),
+                Step::While(n, _, inverted) => {
+                    run(&mut order, n);
+                    Mark::While(branch(n, inverted))
+                }
                 Step::Loop | Step::Do => Mark::Loop(matches!(step, Step::Do)),
                 Step::LoopTest(_, n, _, inverted) => Mark::Test(branch(n, inverted), true),
                 Step::DoWhile(n, _, inverted, jump) => {
@@ -142,6 +179,8 @@ impl LayoutWitness {
         Self {
             order,
             choices: Vec::new(),
+            projection,
+            single_result: Vec::new(),
             strict: plan.opts.strict,
             fp_status: plan.status_model.map(|m| m.reg),
             effects_error: plan.effects_error.map(Into::into),
@@ -174,6 +213,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), St
         return Err("missing display block or recipe".into());
     }
     let mut choices = witness.choices.iter().peekable();
+    let mut single_result = witness.single_result.iter().copied().peekable();
     let mut recipe = 0;
     let mut edge = 0;
     let mut pc = 0;
@@ -242,7 +282,8 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), St
                     }
                 }
             }
-            verify_recipe(f, site, r)?;
+            let shortened = single_result.next_if_eq(&RecipeId(recipe)).is_some();
+            verify_recipe(f, site, r, shortened)?;
             let expected = choices.next_if(|(id, _)| id.0 == recipe).map(|(_, choice)| choice);
             if planned(&r.recovery) != expected {
                 return Err(format!("wrong recovery payload at {site:?}"));
@@ -250,23 +291,26 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), St
             recipe += 1;
         }
     }
-    if choices.next().is_some() {
+    if choices.next().is_some() || single_result.next().is_some() {
         return Err("unclaimed plan recovery".into());
     }
     if edge != p.edges.len() || pc != p.pcs.len() || diagnostics.next().is_some() {
         return Err("extra display edge, address or diagnostic".into());
     }
-    expressions(f)?;
+    expressions(f, witness)?;
     tree(f, witness)
 }
 
-fn verify_recipe(f: &DecompFunc, site: Site, r: &schedule::Recipe) -> Result<(), String> {
+fn verify_recipe(f: &DecompFunc, site: Site, r: &schedule::Recipe, shortened: bool) -> Result<(), String> {
     use PlanDisposition as P;
     let valid = match &f.nodes[r.statement.0].kind {
         NodeKind::Statement { block, index, results, operands } => {
             let op = &f.body().function().blocks[block.0 as usize].insts[*index].op;
-            let correct_results = r.result_count == results.len()
-                || !f.strict && r.result_count == 1 && matches!(op, Op::Adc | Op::Sbb);
+            let correct_results = if shortened {
+                !f.strict && r.result_count == 1 && matches!(op, Op::Adc | Op::Sbb)
+            } else {
+                r.result_count == results.len()
+            };
             let form = match &r.recovery {
                 Recovery::Original => !matches!(op, Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_)),
                 Recovery::FloatingPoint(policy) => matches!(op, Op::Fp(inst) if inst.policy == *policy),
@@ -465,17 +509,21 @@ fn call_recipe(f: &DecompFunc, block: BlockId, call: &schedule::CallRecipe) -> b
 // DFS on value definitions only. Block parameters, literals and function
 // inputs are leaves. In particular a parallel backedge cannot introduce a
 // recursive expression or replay an observable operation.
-fn expressions(f: &DecompFunc) -> Result<(), String> {
+fn expressions(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
     let p = f.display_program();
-    for (&from, &to) in &p.aliases {
+    if p.projection != witness.projection {
+        return Err("display aliases or live parameters differ from plan".into());
+    }
+    let schedule::ExpressionProjection { aliases, live_params } = p.projection.as_ref();
+    for (&from, &to) in aliases {
         if !matches!((f.expression(from), f.expression(to)), (Some(a), Some(b))
-            if a.value().is_some() && a.width == b.width && !p.aliases.contains_key(&to))
+            if a.value().is_some() && a.width == b.width && !aliases.contains_key(&to))
         {
             return Err("invalid display alias".into());
         }
     }
-    if !p.live_params.is_sorted_by(|a, b| a < b)
-        || !p.live_params.iter().all(|&id| {
+    if !live_params.is_sorted_by(|a, b| a < b)
+        || !live_params.iter().all(|&id| {
             matches!(
                 f.expression(id).map(|e| &e.kind),
                 Some(ExprKind::Value { definition: DefSite::BlockParam(_), .. })
@@ -561,6 +609,7 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
     let mut stack = Vec::<usize>::new();
     let mut next = vec![0usize; p.blocks.len()];
     let mut active = None;
+    let mut run_end = 0;
     let mut count = 0;
     for i in 0..=p.nodes.len() {
         while let Some(&j) = stack.last().filter(|&&j| p.nodes[j].end == i) {
@@ -578,11 +627,16 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
             break;
         };
         let parent = stack.last().map(|&j| p.nodes[j].kind);
-        if node.end <= i || node.end > stack.last().map_or(p.nodes.len(), |&j| p.nodes[j].end) {
+        let parent_end = stack.last().map_or(p.nodes.len(), |&j| p.nodes[j].end);
+        if node.end <= i || node.end > parent_end {
             return Err("invalid display subtree interval".into());
         }
         let kind = node.kind;
-        if let Some(site) = kind.site() {
+        let site = kind.site();
+        if i < run_end && !matches!(site, Some(Site::Inst(..))) {
+            return Err("dropped or split display instruction run".into());
+        }
+        if let Some(site) = site {
             let expected = p.recipe_id(site).ok_or("unknown display site")?;
             if node.recipe != Some(expected) {
                 return Err(format!("missing or wrong display recipe at {site:?}"));
@@ -607,6 +661,23 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
             }
             if matches!(kind, D::Verbatim(_)) != f.strict || !owns(f, kind, r) {
                 return Err(format!("wrong transfer polarity or site role at {site:?}"));
+            }
+            if let Site::Inst(block, 0) = site {
+                run_end = i + p.blocks[n].recipes.len() - 1;
+                if run_end > parent_end {
+                    return Err("display instruction run crossed an arm boundary".into());
+                }
+                // Synthetic snapshots and return corridors have no layout
+                // steps. Their block placement follows the verified edge.
+                match parent {
+                    Some(D::Sequence(Sequence::Snapshot(id))) => {
+                        if f.edge(id).is_none_or(|edge| edge.target != block) {
+                            return Err("wrong guard snapshot instruction block".into());
+                        }
+                    }
+                    Some(D::ReturnJoin { .. }) => {}
+                    _ => expect(Mark::Instructions(block))?,
+                }
             }
         } else if node.recipe.is_some() {
             return Err("recipe on non-owner".into());
@@ -674,12 +745,12 @@ fn tree(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
                 scope = true;
                 Some(Mark::Switch(context, selector))
             }
-            D::Case { matched, .. } => {
+            D::Case { matched, context, key } => {
                 scope = true;
                 if !matches!(parent, Some(D::Switch { .. })) {
                     return Err("case outside switch".into());
                 }
-                Some(Mark::Case(matched.source))
+                Some(Mark::Case(matched.source, context, key))
             }
             D::Default(_) => {
                 if !matches!(parent, Some(D::Switch { .. })) {

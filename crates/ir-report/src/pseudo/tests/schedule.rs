@@ -15,7 +15,7 @@ use crate::{
     dossier::{Image, Input, ReadonlyContract, Supplements},
     pseudo::{
         DecompFunc, DecompVerifier, ElisionReason, NodeKind, ProofAnnotation, ProofAuthority, ProofStatus,
-        PseudoOptions, SummaryKind, decompile_report, tests::fixture_in_frame,
+        PseudoOptions, SummaryKind, TransferKind, decompile_report, tests::fixture_in_frame,
     },
 };
 
@@ -59,9 +59,7 @@ fn edge(source: u32, ordinal: usize) -> EdgeId {
     EdgeId { source: BlockId(source), ordinal }
 }
 
-#[test]
-fn diamond_sequences_have_one_join_and_exclusive_effects() -> Test {
-    let source = "fn @cond(%x: bv32, %y: bv32, %ok: bv1) -> (bv32, bv32) {
+const DIAMOND: &str = "fn @cond(%x: bv32, %y: bv32, %ok: bv1) -> (bv32, bv32) {
         entry: br_if %ok, left, right
         left: barrier[1]
             jump end(%x, %y)
@@ -69,9 +67,12 @@ fn diamond_sequences_have_one_join_and_exclusive_effects() -> Test {
             jump end(%y, %x)
         end(%a: bv32, %b: bv32): ret %a, %b
     }";
-    let f = fixture(source)?;
+
+#[test]
+fn diamond_sequences_have_one_join_and_exclusive_effects() -> Test {
+    let f = fixture(DIAMOND)?;
     let p = f.display_program();
-    assert_eq!(p, fixture(source)?.display_program());
+    assert_eq!(p, fixture(DIAMOND)?.display_program());
     let root: Vec<_> = p.children(p.root()).map(|(_, n)| n.kind).collect();
     assert!(root.starts_with(&[
         D::Label(ENTRY),
@@ -88,6 +89,36 @@ fn diamond_sequences_have_one_join_and_exclusive_effects() -> Test {
         assert!(matches!(f.operation(p.site(sites[0]).ok_or("barrier")?.statement), Some(Op::Barrier(_))));
     }
     DecompVerifier::verify(&f)?;
+    Ok(())
+}
+
+#[test]
+fn else_barrier_cannot_move_past_the_then_terminator() -> Test {
+    let mut f = fixture(DIAMOND)?;
+    let p = &mut f.display;
+    let branch = p.site(Site::Term(ENTRY)).ok_or("branch")?.owner;
+    let (then, otherwise) = {
+        let mut arms = p.children(branch).map(|(id, _)| id);
+        (arms.next().ok_or("then")?, arms.next().ok_or("else")?.0)
+    };
+    let site = Site::Inst(BlockId(2), 0);
+    let recipe = p.recipe_id(site).ok_or("right barrier")?;
+    let old = p.recipes[recipe.0].owner.0;
+    // Keep ownership, intervals, per-block order and every transfer intact.
+    // Only the path on which the right-hand barrier executes has changed.
+    p.nodes[otherwise..=old].rotate_right(1);
+    p.nodes[then.0].end += 1;
+    p.nodes[otherwise].end = otherwise + 1;
+    for node in &mut p.nodes[otherwise + 2..=old] {
+        node.end += 1;
+    }
+    p.recipes[recipe.0].owner = DisplayId(otherwise);
+    assert!(p.children(then).filter_map(|(_, n)| n.kind.site()).eq([
+        Site::Inst(BlockId(1), 0),
+        Site::Term(BlockId(1)),
+        site
+    ]));
+    reject(&f, "reordered display control or effect: Instructions");
     Ok(())
 }
 
@@ -136,18 +167,18 @@ fn loop_tests_distinguish_backedges_and_exit_arguments() -> Test {
     Ok(())
 }
 
-#[test]
-fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
-    let mut f = fixture(
-        "fn @switch(%key: bv32, %x: bv64, %y: bv64) -> bv64 {
+const SWITCH: &str = "fn @switch(%key: bv32, %x: bv64, %y: bv64) -> bv64 {
         entry: %first: bv1 = ne %key, 1:bv32
             br_if %first, next, join(%x)
         next: %second: bv1 = eq %key, 2:bv32
             br_if %second, join(%y), fallback
         fallback: jump join(7:bv64)
         join(%out: bv64): ret %out
-    }",
-    )?;
+    }";
+
+#[test]
+fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
+    let mut f = fixture(SWITCH)?;
     let p = f.display_program();
     let switch = p.children(p.root()).find(|(_, n)| matches!(n.kind, D::Switch { .. })).ok_or("switch")?.0;
     let arms: Vec<_> = p
@@ -176,6 +207,74 @@ fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
     for kind in [D::Switch { selector: bad, context }, D::Switch { selector, context: Some(bad) }] {
         f.display.nodes[switch.0].kind = kind;
         reject(&f, "unknown switch expression");
+    }
+    Ok(())
+}
+
+#[test]
+fn switch_cannot_change_a_key_or_context_in_both_arenas() -> Test {
+    let mut f = fixture(SWITCH)?;
+    let recipe = f.display.site(Site::Term(ENTRY)).ok_or("case")?;
+    let (owner, statement) = (recipe.owner, recipe.statement);
+    let D::Case { matched, context: None, key: 1 } = f.display.nodes[owner.0].kind else {
+        panic!("first switch arm")
+    };
+    for (context, key) in [(None, 42), (Some(7), 1)] {
+        f.display.nodes[owner.0].kind = D::Case { matched, context, key };
+        let NodeKind::Transfer { kind, .. } = &mut f.nodes[statement.0].kind else { panic!("transfer") };
+        *kind = TransferKind::Case { context, key };
+        reject(&f, "reordered display control or effect: Case");
+    }
+    Ok(())
+}
+
+#[test]
+fn same_width_alias_cannot_hide_a_definition() -> Test {
+    let mut f = fixture(
+        "fn @alias(%x: bv32, %other: bv32) -> bv32 {
+        entry: %sum: bv32 = add %x, 7:bv32
+            ret %sum
+    }",
+    )?;
+    let add = f.display.site(Site::Inst(ENTRY, 0)).ok_or("add")?;
+    let NodeKind::Statement { results, .. } = &f.nodes[add.statement.0].kind else { panic!("add") };
+    let sum = results[0];
+    assert_eq!(f.definition_recipe(sum), Some(add));
+    Arc::make_mut(&mut f.display.projection).aliases.insert(sum, ExprId(1));
+    assert!(f.definition_recipe(sum).is_none());
+    reject(&f, "aliases");
+    Ok(())
+}
+
+#[test]
+fn swapped_parallel_parameters_must_stay_live() -> Test {
+    let mut f = fixture(PARALLEL)?;
+    let end = f.block(BlockId(1)).ok_or("end")?;
+    let NodeKind::Block { parameters, .. } = &f.nodes[end.0].kind else { panic!("end") };
+    assert_eq!(parameters.len(), 2);
+    assert!(parameters.iter().all(|&id| f.display.live_parameter(id)));
+    Arc::make_mut(&mut f.display.projection).live_params = Box::new([]);
+    reject(&f, "live parameters");
+    Ok(())
+}
+
+#[test]
+fn carry_and_overflow_result_counts_follow_the_plan_in_both_directions() -> Test {
+    for op in ["adc", "sbb"] {
+        for (ty, ret, planned, forged) in
+            [("(bv32, bv1, bv1)", "%sum, %c, %of", 3, 1), ("bv32", "%sum", 1, 3)]
+        {
+            let mut f = fixture(&format!(
+                "fn @flags(%x: bv32, %y: bv32) -> {ty} {{
+                entry: %sum: bv32, %c: bv1, %of: bv1 = {op} %x, %y, 0:bv1
+                    ret {ret}
+            }}"
+            ))?;
+            let id = f.display.recipe_id(Site::Inst(ENTRY, 0)).ok_or("arithmetic")?;
+            assert_eq!(f.display.recipes[id.0].result_count, planned);
+            f.display.recipes[id.0].result_count = forged;
+            reject(&f, "invalid recovery recipe");
+        }
     }
     Ok(())
 }

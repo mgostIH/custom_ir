@@ -253,14 +253,7 @@ impl DisplayProgram {
                 refs.edges.insert(std::ptr::from_ref(edge), EdgeId { source: block(n), ordinal });
             }
         }
-        let mut witness = LayoutWitness::capture(plan, |e| refs.edge(e), |op| refs.expr(op));
-        let count = provenance.sites.len();
-        let mut program = Self {
-            nodes: Vec::with_capacity(count + plan.layout.len()),
-            blocks: Vec::with_capacity(plan.body.blocks.len()),
-            recipes: Vec::with_capacity(count),
-            edges: Vec::new(),
-            pcs: Vec::with_capacity(count),
+        let projection = Arc::new(ExpressionProjection {
             aliases: plan.aliases.iter().map(|(id, arg)| (values[id], refs.expr(arg))).collect(),
             live_params: plan
                 .body
@@ -270,6 +263,17 @@ impl DisplayProgram {
                 .filter(|p| plan.opts.strict || plan.live_params.contains(&p.id))
                 .map(|p| values[&p.id])
                 .collect(),
+        });
+        let mut witness =
+            LayoutWitness::capture(plan, |e| refs.edge(e), |op| refs.expr(op), Arc::clone(&projection));
+        let count = provenance.sites.len();
+        let mut program = Self {
+            nodes: Vec::with_capacity(count + plan.layout.len()),
+            blocks: Vec::with_capacity(plan.body.blocks.len()),
+            recipes: Vec::with_capacity(count),
+            edges: Vec::new(),
+            pcs: Vec::with_capacity(count),
+            projection,
             policy: Policy {
                 strict: plan.opts.strict,
                 infix: plan.opts.infix,
@@ -332,7 +336,7 @@ impl DisplayProgram {
                 } else {
                     refs.transfer(plan, n)
                 };
-                let recovery = witness.bind(RecipeId(program.recipes.len()), choice);
+                let recovery = witness.bind(RecipeId(program.recipes.len()), row, choice);
                 program.recipes.push(Recipe {
                     statement,
                     owner: program.root(),

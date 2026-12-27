@@ -416,6 +416,14 @@ pub(super) struct BlockRange {
     pub return_join: Option<BlockId>,
 }
 
+/// One frozen projection of SSA names and simultaneous parameter liveness.
+/// The verifier holds the plan's reference independently of the display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ExpressionProjection {
+    pub aliases: BTreeMap<ExprId, ExprId>,
+    pub live_params: Box<[ExprId]>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct DisplayProgram {
     pub(super) nodes: Vec<DisplayNode>,
@@ -423,8 +431,7 @@ pub struct DisplayProgram {
     pub(super) recipes: Vec<Recipe>,
     pub(super) edges: Vec<EdgeId>,
     pub(super) pcs: Vec<Address>,
-    pub(super) aliases: BTreeMap<ExprId, ExprId>,
-    pub(super) live_params: Box<[ExprId]>,
+    pub(super) projection: Arc<ExpressionProjection>,
     pub(super) policy: Policy,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) effects_error: Option<Box<str>>,
@@ -486,10 +493,10 @@ impl DisplayProgram {
         self.blocks.get(entry.0 as usize)?.return_join
     }
     pub fn resolve(&self, id: ExprId) -> ExprId {
-        self.aliases.get(&id).copied().unwrap_or(id)
+        self.projection.aliases.get(&id).copied().unwrap_or(id)
     }
     pub fn live_parameter(&self, id: ExprId) -> bool {
-        self.live_params.binary_search(&id).is_ok()
+        self.projection.live_params.binary_search(&id).is_ok()
     }
     pub fn policy(&self) -> Policy {
         self.policy
