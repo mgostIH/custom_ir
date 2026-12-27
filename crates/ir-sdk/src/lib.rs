@@ -237,8 +237,20 @@ pub mod lean;
 ///     let rev = prog.apply_patch(patch)?;
 ///     let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
 ///     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
-///     let _ = gdb.apply_revision(&rev)?;
-///     let _ = gdb.revert_to_base()?;
+///     let require_applied = |label: &str, outcome: MutationOutcome| -> Result<()> {
+///         match outcome {
+///             MutationOutcome::Applied { .. } => Ok(()),
+///             MutationOutcome::NoOp { .. }
+///             | MutationOutcome::MetadataOnly { .. }
+///             | MutationOutcome::PreflightMismatch { .. }
+///             | MutationOutcome::Partial { .. }
+///             | MutationOutcome::Uncertain { .. } => {
+///                 Err(SdkError::analysis(format!("{label} did not apply cleanly: {outcome:?}")))
+///             }
+///         }
+///     };
+///     require_applied("apply_revision", gdb.apply_revision(&rev)?)?;
+///     require_applied("revert_to_base", gdb.revert_to_base()?)?;
 ///     let has_proposal = gdb.observations(SelectionRequest::default()).is_ok();
 ///     println!("effective={} has_proposal={}", gdb.effective_digest(), has_proposal);
 ///

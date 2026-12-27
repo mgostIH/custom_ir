@@ -208,8 +208,20 @@ fn patch_and_checkpoint(
     let rev = prog.apply_patch(patch)?;
     let spec = GdbTargetSpec::from_elf(&prog, elf.to_path_buf())?;
     let mut gdb = Session::<Elf64, Gdb>::attach_gdb(&prog, &spec, &GdbAttachConfig::new("127.0.0.1:1234"))?;
-    let _ = gdb.apply_revision(&rev)?;
-    let _ = gdb.revert_to_base()?;
+    let require_applied = |label: &str, outcome: MutationOutcome| -> Result<()> {
+        match outcome {
+            MutationOutcome::Applied { .. } => Ok(()),
+            MutationOutcome::NoOp { .. }
+            | MutationOutcome::MetadataOnly { .. }
+            | MutationOutcome::PreflightMismatch { .. }
+            | MutationOutcome::Partial { .. }
+            | MutationOutcome::Uncertain { .. } => {
+                Err(SdkError::analysis(format!("{label} did not apply cleanly: {outcome:?}")))
+            }
+        }
+    };
+    require_applied("apply_revision", gdb.apply_revision(&rev)?)?;
+    require_applied("revert_to_base", gdb.revert_to_base()?)?;
     let has_proposal = gdb.observations(SelectionRequest::default()).is_ok();
     println!("effective={} has_proposal={}", gdb.effective_digest(), has_proposal);
 
@@ -295,9 +307,9 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
 
-- Note: stable `rustdoc` verifies `compile_fail` rejection; the 22 annotated
-  `E####` error codes in `src/lib.rs` are also verified directly against
-  `rustc 1.100.0`.
+- Note: stable `rustdoc` verifies `compile_fail` rejection; run
+  `python3 tools/check_doctest_codes.py` to verify all 22 annotated `E####`
+  error codes directly against `rustc 1.100.0`.
 
 Generate full HTML API documentation with:
 
