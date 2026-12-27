@@ -35,6 +35,15 @@ pub use crate::lean::{
     LeanExport, LeanExportOptions, LeanKernelStatus, LeanView, check_lean_source_with_kernel,
     check_with_lean_kernel, export_lean, export_lean_pair,
 };
+#[cfg(feature = "live")]
+pub use crate::live::{
+    CloseOutcome, EvidenceError, GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig,
+    GdbClosePolicy, GdbTargetSpec, KeysSource, Linux, LinuxDiffConfig, LinuxDiffOutcome,
+    LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport, Mgba,
+    MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
+    SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
+    WriteMemoryOutcome, WriteRegsOutcome,
+};
 pub use ir_workbench::claim::{
     ClosedEquivalence, CompareBlocker, CompareExpectationError, ComparisonContract,
     ComparisonPremise, ConditionalEquivalence, EquivalenceRef, RelationalProofKind,

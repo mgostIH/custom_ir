@@ -17,9 +17,10 @@
 //!   verification, and sealed patch-impact reporting.
 //! - [`check`], [`compare`], [`verify`], [`lean`]: property/ISA checks, sealed
 //!   relational comparisons, receipt verification, and feature-gated Lean export.
+//! - [`live`]: feature-gated interactive runtime sessions over Linux `ptrace`,
+//!   GDB RSP, and headless mGBA with compile-time backend and mutation safety.
 //!
-//! Execution (`eval`, `concolic`) and live runtime sessions (`live`) land next
-//! in Wave 2.
+//! Execution (`eval`, `concolic`) lands alongside Wave 2.
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +31,8 @@ pub mod index;
 pub mod inspect;
 #[cfg(feature = "lean")]
 pub mod lean;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod patch;
 pub mod prelude;
 pub mod program;
@@ -62,6 +65,15 @@ pub use inspect::{
 pub use lean::{
     LeanExport, LeanExportOptions, LeanKernelStatus, LeanView, check_lean_source_with_kernel,
     check_with_lean_kernel, export_lean, export_lean_pair,
+};
+#[cfg(feature = "live")]
+pub use live::{
+    CloseOutcome, EvidenceError, GbaSaveRamInput, GbaStateInput, Gdb, GdbAttachConfig,
+    GdbClosePolicy, GdbTargetSpec, KeysSource, Linux, LinuxDiffConfig, LinuxDiffOutcome,
+    LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport, Mgba,
+    MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind, RtcEpoch,
+    SelectionRequest, Session, SessionEvent, SnapshotOutcome, StopOutcome, UntrustedProposal,
+    WriteMemoryOutcome, WriteRegsOutcome,
 };
 pub use patch::{
     AffectedSymbols, ExactPatchImpact, OwnedImpactFunction, OwnedImpactWidening, PatchImpact,
