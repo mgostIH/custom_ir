@@ -2,12 +2,14 @@
 //! accounting ledger. PC keys include architectural context, not just an RVA.
 use std::collections::BTreeMap;
 
+use ir_analysis::CanonicalBody;
 use ir_core::{
     ast::{Operand, ValueId},
     provenance::{Address, Site},
+    verified::DefSite,
 };
 
-use super::{DecompNode, NodeId, NodeKind, PlanDisposition, plan::PseudoPlan};
+use super::{DecompNode, NodeId, NodeKind, PlanDisposition};
 
 #[derive(Debug, Default)]
 pub struct NodeOrigins {
@@ -17,18 +19,18 @@ pub struct NodeOrigins {
 }
 
 #[derive(Debug)]
-struct Accounting {
-    statement: NodeId,
-    disposition: PlanDisposition,
-    nodes: Vec<NodeId>,
+pub(super) struct Accounting {
+    pub(super) statement: NodeId,
+    pub(super) disposition: PlanDisposition,
+    pub(super) nodes: Vec<NodeId>,
 }
 
 #[derive(Debug)]
 pub struct ProvenanceMap {
-    origins: Vec<NodeOrigins>,
-    sites: BTreeMap<Site, Accounting>,
-    values: BTreeMap<ValueId, Vec<NodeId>>,
-    pcs: BTreeMap<Address, Vec<NodeId>>,
+    pub(super) origins: Vec<NodeOrigins>,
+    pub(super) sites: BTreeMap<Site, Accounting>,
+    pub(super) values: BTreeMap<ValueId, Vec<NodeId>>,
+    pub(super) pcs: BTreeMap<Address, Vec<NodeId>>,
 }
 
 impl ProvenanceMap {
@@ -52,20 +54,21 @@ impl ProvenanceMap {
         self.pcs.get(&pc).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn build(plan: &PseudoPlan<'_>, nodes: &[DecompNode]) -> Self {
+    pub(super) fn build(
+        owner: &CanonicalBody,
+        nodes: &[DecompNode],
+        disposition: impl Fn(Site) -> PlanDisposition,
+    ) -> Self {
+        let body = owner.function();
         let mut origins: Vec<_> = (0..nodes.len()).map(|_| NodeOrigins::default()).collect();
         let mut sites = BTreeMap::new();
         for (i, node) in nodes.iter().enumerate() {
             let Some(site) = node.site() else { continue };
-            let disposition = match site {
-                Site::Inst(b, j) => plan.statements[b.0 as usize][j].disposition,
-                Site::Term(b) => plan.terms[b.0 as usize],
-            };
             sites.insert(
                 site,
                 Accounting {
                     statement: NodeId(i),
-                    disposition,
+                    disposition: disposition(site),
                     nodes: Vec::new(),
                 },
             );
@@ -74,12 +77,28 @@ impl ProvenanceMap {
                 .sites
                 .push(site);
         }
-        // FoldedInto names only the first witness. Include other consumers of
-        // that SSA result as well as folds not represented by data operands
-        // (e.g. an inline trap or a call's register preparation).
+        // A block starts with all its own sites. Visiting the same adjacency
+        // from blocks and statements also carries cross-block folds to both.
+        let mut folded_into = BTreeMap::<Site, Vec<Site>>::new();
         for (&site, row) in &sites {
-            if let PlanDisposition::FoldedInto(target) = row.disposition {
-                origins[sites[&target].statement.0].sites.push(site);
+            match row.disposition {
+                PlanDisposition::FoldedInto(target) => {
+                    folded_into.entry(target).or_default().push(site);
+                }
+                PlanDisposition::InlineGuard { trap_block } => {
+                    // The trap term folds into this guard, but snapshot writes
+                    // and callbacks have their own (non-folded) ledger rows.
+                    for index in 0..body.blocks[trap_block.0 as usize].insts.len() {
+                        let source = Site::Inst(trap_block, index);
+                        if !matches!(sites[&source].disposition, PlanDisposition::Elided(_)) {
+                            folded_into.entry(site).or_default().push(source);
+                        }
+                    }
+                }
+                PlanDisposition::Printed
+                | PlanDisposition::Elided(_)
+                | PlanDisposition::Summarized(_)
+                | PlanDisposition::PreservedFallback => {}
             }
         }
         let mut values = BTreeMap::<_, Vec<_>>::new();
@@ -88,15 +107,10 @@ impl ProvenanceMap {
         for (i, (node, origin)) in nodes.iter().zip(&mut origins).enumerate() {
             let id = NodeId(i);
             match node.kind {
-                NodeKind::Function { .. } => {
-                    origin.values.extend(plan.body.params.iter().map(|p| p.id))
-                }
-                NodeKind::Block { block, .. } => origin.values.extend(
-                    plan.body.blocks[block.0 as usize]
-                        .params
-                        .iter()
-                        .map(|p| p.id),
-                ),
+                NodeKind::Function { .. } => origin.values.extend(body.params.iter().map(|p| p.id)),
+                NodeKind::Block { block, .. } => origin
+                    .values
+                    .extend(body.blocks[block.0 as usize].params.iter().map(|p| p.id)),
                 NodeKind::Statement { .. }
                 | NodeKind::Transfer { .. }
                 | NodeKind::Loop { .. }
@@ -112,33 +126,35 @@ impl ProvenanceMap {
                 }
                 *marker = i;
                 row.nodes.push(id);
-                if let Some(bundle) = plan
-                    .annotations
-                    .provenance
-                    .and_then(|table| table.get(&site))
-                {
+                if let Some(folds) = folded_into.get(&site) {
+                    origin.sites.extend_from_slice(folds);
+                }
+                if let Some(bundle) = owner.lookup_provenance(site) {
                     origin.pcs.extend(bundle.iter().map(|src| src.address));
                 }
                 let use_operand = |arg: &Operand| {
                     if let Operand::Value(value) = arg {
                         origin.values.push(*value);
-                        if let Some(def) = plan.values.def(arg)
+                        // FoldedInto records only the first use. Follow every
+                        // additional SSA consumer through the same worklist.
+                        if let Some(DefSite::InstResult { block, inst }) =
+                            owner.verified().value_def(*value).map(|def| def.site)
                             && matches!(
-                                sites[&def.site].disposition,
+                                sites[&Site::Inst(block, inst)].disposition,
                                 PlanDisposition::FoldedInto(_)
                             )
                         {
-                            origin.sites.push(def.site);
+                            origin.sites.push(Site::Inst(block, inst));
                         }
                     }
                 };
                 match site {
                     Site::Inst(block, index) => {
-                        let inst = plan.statements[block.0 as usize][index].inst;
+                        let inst = &body.blocks[block.0 as usize].insts[index];
                         inst.args.iter().for_each(use_operand);
                         origin.values.extend(inst.results.iter().map(|p| p.id));
                     }
-                    Site::Term(block) => plan.body.blocks[block.0 as usize]
+                    Site::Term(block) => body.blocks[block.0 as usize]
                         .term
                         .visit_operands(use_operand),
                 }

@@ -8,7 +8,8 @@ use std::{
 use ir_core::ast::BlockId;
 
 use super::{
-    BoundaryEdge, DecompFunc, DecompSubject, NodeId, NodeKind, OmittedRegion, ProofAuthority, Zoom,
+    BoundaryEdge, DecompFunc, DecompSubject, NodeId, NodeKind, OmittedRegion, ProofAuthority,
+    ProofCompleteness, ProofSource, ProofValidity, Zoom,
     render::{note_text, simple_identifier},
 };
 
@@ -92,11 +93,27 @@ impl DecompFunc {
             writeln!(text, "// {}", note_text(comment)).expect("String write");
         }
         if let Some(annotation) = &self.proof {
+            let authority = &annotation.authority;
+            let source = match authority.source {
+                ProofSource::SatSmt => "sat-smt",
+                ProofSource::External => "external",
+                ProofSource::Unknown => "unknown",
+            };
             writeln!(
                 text,
-                "// Proof note (descriptive): {}{}",
+                "// Proof note (descriptive): {} [source={source}{}{}]{}",
                 note_text(&annotation.note),
-                note_text(&annotation.authority.suffix())
+                if authority.validity == ProofValidity::Unverified {
+                    "; unverified"
+                } else {
+                    ""
+                },
+                if authority.completeness == ProofCompleteness::Unknown {
+                    "; completeness=unknown"
+                } else {
+                    ""
+                },
+                note_text(&authority.suffix())
             )
             .expect("String write");
         }

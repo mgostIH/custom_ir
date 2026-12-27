@@ -36,6 +36,14 @@ done:
 // Standalone L1 fixtures exercise exact CFG shapes without a machine
 // canonicalization pass changing the block numbering or parallel edges.
 fn fixture(text: &str, opts: PseudoOptions<'_>) -> Result<DecompFunc, Box<dyn std::error::Error>> {
+    fixture_in_frame(text, opts, FrameContract::StrictFlatMemory)
+}
+
+fn fixture_in_frame(
+    text: &str,
+    opts: PseudoOptions<'_>,
+    frame: FrameContract,
+) -> Result<DecompFunc, Box<dyn std::error::Error>> {
     let body = parse(text)?;
     let mut source = Provenance::new();
     for (n, b) in body.blocks.iter().enumerate() {
@@ -56,7 +64,6 @@ fn fixture(text: &str, opts: PseudoOptions<'_>) -> Result<DecompFunc, Box<dyn st
     discovery.insert_standalone(ENTRY, body, source)?;
     let module = PreparedModule::canonical_entry(&discovery, ENTRY)?;
     let abi = &arch_common::abi::SYSV;
-    let frame = FrameContract::StrictFlatMemory;
     let analysis = module.analyze(abi, 100_000, frame, &[])?;
     let input = Input {
         module: "fixture",
@@ -315,5 +322,434 @@ fn verifier_rejects_edge_target_arity_parallel_order_width_and_stale_proof()
             .expect_err("proof")
             .contains("proof subject")
     );
+    Ok(())
+}
+
+fn stamp(f: &mut DecompFunc, site: Site, disposition: PlanDisposition) {
+    f.provenance
+        .sites
+        .get_mut(&site)
+        .expect("fixture site")
+        .disposition = disposition;
+}
+
+fn rejected(f: &DecompFunc, reason: &str) {
+    let error = DecompVerifier::verify(f).expect_err(reason);
+    assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
+}
+
+#[test]
+fn matching_elision_tags_cannot_hide_a_device_write_or_transfer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(
+        "fn @output(%x: bv32) -> () { entry: device_write[3, bv32] %x\n ret }",
+        PseudoOptions::default(),
+    )?;
+    assert!(!f.strict());
+    let write = Site::Inst(BlockId(0), 0);
+    let transfer = Site::Term(BlockId(0));
+    for disposition in [
+        PlanDisposition::Elided(ElisionReason::DeadRegister),
+        PlanDisposition::Summarized(SummaryKind::Frame),
+        PlanDisposition::Elided(ElisionReason::FrameAlignment),
+    ] {
+        stamp(&mut f, transfer, disposition);
+        stamp(&mut f, write, disposition);
+        rejected(&f, "observable effect");
+        stamp(&mut f, write, PlanDisposition::Printed);
+        rejected(&f, "observable transfer");
+    }
+    for term in [
+        "trap_exit[2]",
+        "call 0:bv32, 0x2000:bv64, next\nnext: ret",
+        "indirect_jump 0:bv32, 0x2000:bv64",
+    ] {
+        let mut f = fixture(
+            &format!("fn @exit() -> () {{ entry: {term} }}"),
+            PseudoOptions::default(),
+        )?;
+        stamp(
+            &mut f,
+            transfer,
+            PlanDisposition::Elided(ElisionReason::FrameAlignment),
+        );
+        rejected(&f, "observable transfer");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_plan_proved_trap_edge_can_discharge_effects() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut f = fixture_in_frame(
+        "fn @aligned() -> () {
+        entry:
+            %sp: bv64 = read_reg[4, bv64]
+            %slot: bv64 = sub %sp, 24:bv64
+            %low: bv4 = extract[0, bv4] %slot
+            %aligned: bv1 = eq %low, 0:bv4
+            br_if %aligned, store, bad
+        bad:
+            trap[2]
+            trap_exit[2]
+        store:
+            write_mem[bv32, le, align=1] %slot, 0:bv32
+            trap_exit[5]
+        }",
+        PseudoOptions::default(),
+        FrameContract::AbiPrivateLocals,
+    )?;
+    let guard = Site::Term(BlockId(0));
+    let proof = PlanDisposition::Elided(ElisionReason::FrameAlignment);
+    for site in [guard, Site::Inst(BlockId(1), 0), Site::Term(BlockId(1))] {
+        assert_eq!(f.provenance.disposition(site), Some(proof));
+    }
+    DecompVerifier::verify(&f)?;
+    // The other arm also ends in a trap, but is the success edge.
+    stamp(&mut f, Site::Term(BlockId(2)), proof);
+    rejected(&f, "observable transfer");
+    stamp(&mut f, Site::Term(BlockId(2)), PlanDisposition::Printed);
+    stamp(&mut f, guard, PlanDisposition::Printed);
+    rejected(&f, "observable effect");
+    Ok(())
+}
+
+#[test]
+fn verifier_rejects_foreign_subjects_and_invalid_site_coordinates()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(LOOP, PseudoOptions::default())?;
+    f.subject.body_id = fixture("fn @other() -> () { entry: ret }", PseudoOptions::default())?
+        .body()
+        .id();
+    rejected(&f, "canonical body");
+    f.subject.body_id = f.body().id();
+    f.subject.entry.context = ContextId(1);
+    rejected(&f, "canonical body");
+    f.subject.entry = f.body().address();
+    let id = f
+        .provenance
+        .statement(Site::Inst(BlockId(2), 0))
+        .ok_or("effect")?;
+    assert!(matches!(f.operation(id), Some(Op::Barrier(_))));
+    for (b, i) in [(BlockId(2), 1), (BlockId(9), 0)] {
+        let NodeKind::Statement { block, index, .. } = &mut f.nodes[id.0].kind else {
+            panic!("statement")
+        };
+        *block = b;
+        *index = i;
+        assert!(f.operation(id).is_none());
+        rejected(&f, "provenance owner");
+    }
+    Ok(())
+}
+
+#[test]
+fn verifier_rejects_extra_ledger_keys_and_bad_dispositions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(LOOP, PseudoOptions::default())?;
+    let site = Site::Term(BlockId(0));
+    let outside = Site::Term(BlockId(5));
+    let statement = f.provenance.statement(site).ok_or("jump")?;
+    f.provenance.sites.insert(
+        outside,
+        provenance::Accounting {
+            statement,
+            disposition: PlanDisposition::Printed,
+            nodes: vec![statement],
+        },
+    );
+    rejected(&f, "ledger");
+    f.provenance.sites.remove(&outside);
+    let unused = ValueId(u32::MAX);
+    f.provenance.values.insert(unused, vec![statement]);
+    rejected(&f, "ledger");
+    f.provenance.values.remove(&unused);
+    let wrong_pc = Address {
+        context: ContextId(1),
+        ..ENTRY
+    };
+    f.provenance.pcs.insert(wrong_pc, vec![statement]);
+    rejected(&f, "PC ledger");
+    f.provenance.pcs.remove(&wrong_pc);
+    f.provenance.origins.push(NodeOrigins::default());
+    rejected(&f, "ledger");
+    f.provenance.origins.pop();
+    for target in [site, outside, Site::Inst(BlockId(0), 0)] {
+        stamp(&mut f, site, PlanDisposition::FoldedInto(target));
+        rejected(&f, "fold target");
+    }
+    stamp(
+        &mut f,
+        site,
+        PlanDisposition::InlineGuard {
+            trap_block: BlockId(5),
+        },
+    );
+    rejected(&f, "guard target");
+    Ok(())
+}
+
+#[test]
+fn verifier_rejects_one_sided_links_even_with_all_keys_present()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(LOOP, PseudoOptions::default())?;
+    let site = Site::Term(BlockId(0));
+    let statement = f.provenance.statement(site).ok_or("jump")?;
+    let block = f.nodes[statement.0].parent.ok_or("owner")?;
+    f.provenance.origins[block.0].sites.clear();
+    rejected(&f, "asymmetric");
+    f.provenance.origins[block.0].sites.push(site);
+    let value = f.body().function().params[0].id;
+    let removed = f
+        .provenance
+        .values
+        .get_mut(&value)
+        .ok_or("value")?
+        .pop()
+        .ok_or("use")?;
+    rejected(&f, "asymmetric");
+    f.provenance
+        .values
+        .get_mut(&value)
+        .ok_or("value")?
+        .push(removed);
+    // Keep the reverse link count unchanged, but redirect it to the root.
+    let ids = f.provenance.pcs.get_mut(&ENTRY).ok_or("PC")?;
+    assert_eq!(ids[0], block);
+    ids[0] = f.root;
+    rejected(&f, "asymmetric");
+    Ok(())
+}
+
+#[test]
+fn inline_guard_includes_the_fault_snapshot_and_callback() -> Result<(), Box<dyn std::error::Error>>
+{
+    let f = fixture(
+        "fn @guard(%bad: bv1, %sticky: bv1) -> () {
+        entry: br_if %bad, fault, success
+        fault:
+            write_reg[17, bv1] %sticky
+            trap[2]
+            trap_exit[2]
+        success: ret
+        }",
+        PseudoOptions::default(),
+    )?;
+    let site = Site::Term(BlockId(0));
+    let map = f.provenance();
+    assert_eq!(
+        map.disposition(site),
+        Some(PlanDisposition::InlineGuard {
+            trap_block: BlockId(1)
+        })
+    );
+    let guard = map.statement(site).ok_or("guard")?;
+    let sticky = f.body().function().params[1].id;
+    for id in [guard, f.nodes[guard.0].parent.ok_or("guard block")?] {
+        let origins = map.origins(id).ok_or("origin")?;
+        for source in [
+            Site::Inst(BlockId(1), 0),
+            Site::Inst(BlockId(1), 1),
+            Site::Term(BlockId(1)),
+        ] {
+            assert!(origins.sites.contains(&source));
+            assert!(map.for_site(source).contains(&id));
+        }
+        assert!(map.for_value(sticky).contains(&id));
+        assert!(
+            map.for_pc(Address {
+                pc: ENTRY.pc + 1,
+                ..ENTRY
+            })
+            .contains(&id)
+        );
+        assert!(!origins.sites.contains(&Site::Term(BlockId(2))));
+    }
+    Ok(())
+}
+
+#[test]
+fn non_operand_folds_reach_the_final_transfer_and_its_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(
+        "fn @chain() -> () { entry: jump middle\nmiddle: jump end\nend: ret }",
+        PseudoOptions::default(),
+    )?;
+    let [a, b, c] = [0, 1, 2].map(|n| Site::Term(BlockId(n)));
+    f.provenance = ProvenanceMap::build(f.body(), f.nodes(), |site| {
+        if site == a {
+            PlanDisposition::FoldedInto(b)
+        } else if site == b {
+            PlanDisposition::FoldedInto(c)
+        } else {
+            PlanDisposition::Printed
+        }
+    });
+    DecompVerifier::verify(&f)?;
+    let map = f.provenance();
+    let end = map.statement(c).ok_or("end")?;
+    for id in [end, f.nodes[end.0].parent.ok_or("end block")?] {
+        assert_eq!(map.origins(id).ok_or("origin")?.sites, [a, b, c]);
+        assert!(map.for_site(a).contains(&id));
+        assert!(map.for_pc(ENTRY).contains(&id));
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_decompile_rejects_static_supplements_and_unbound_proofs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ir_analysis::{
+        project::Project,
+        snapshot::{CodeSnapshot, PlacementBinding, SnapshotLiftPolicy, discover_snapshot},
+    };
+    let target = arch_common::MachineTarget::GBA;
+    let placement = PlacementBinding::new(0x0300_0000, 2, ContextId(1), target)?;
+    let snapshot = CodeSnapshot::new(
+        placement,
+        [0x70, 0x47].as_slice(), // Thumb bx lr
+        SnapshotLiftPolicy::default_for(target),
+    )?;
+    let limits = Limits::default();
+    let entry = placement.start_address();
+    let lifted = discover_snapshot(&snapshot, entry, limits, &arch_gba::Gba)?;
+    let request = DecompRequest::Frozen(&lifted);
+    let module = PreparedModule::canonical_entry(lifted.discovery(), entry)?;
+    let frame = FrameContract::AbiPrivateLocals;
+    let analysis = module.analyze(target.abi(), 100_000, frame, &[])?;
+    let (isa, abi_name) = target.identity();
+    let mut input = Input {
+        module: "generated",
+        isa,
+        abi_name,
+        abi: target.abi(),
+        image: Image {
+            origin: "frozen",
+            digest: None,
+            mappings: &[],
+            readonly: &[],
+            readonly_contract: ReadonlyContract::Supplied,
+            placement: ir_index::ImagePlacement::Unmapped,
+        },
+        discovery: lifted.discovery(),
+        view: IrView::Canonical,
+        functions: &module,
+        provenance: &module,
+        analysis: &analysis,
+        memory: lifted.body().observation().memory(),
+        frame,
+        limits,
+        supplements: Supplements::default(),
+    };
+    let opts = PseudoOptions::default();
+    let clean = decompile(&input, request, &opts)?;
+    assert_eq!(clean.subject().source, DecompSource::Frozen(snapshot.key()));
+    input.view = IrView::Unconditional;
+    assert!(
+        decompile(&input, request, &opts)
+            .expect_err("view")
+            .to_string()
+            .contains("canonical subject")
+    );
+    input.view = IrView::Canonical;
+    let proofs = BTreeMap::new();
+    let annotated = PseudoOptions {
+        proofs: Some(&proofs),
+        ..opts
+    };
+    assert!(
+        decompile(&input, request, &annotated)
+            .expect_err("proofs")
+            .to_string()
+            .contains("subject-bound")
+    );
+
+    let project = Project {
+        manifest: serde_json::from_value(serde_json::json!({
+            "version": 1, "sha1": "a".repeat(40), "isa": isa, "abi": abi_name,
+        }))?,
+        entries: Default::default(),
+        targets: vec![],
+        annotations: Default::default(),
+        receipt_package: None,
+        contracts: Default::default(),
+        linked_libraries: vec![],
+    };
+    let contracts = ["static contract".to_string()];
+    let declarations = [ir_index::EntryIdentity {
+        entry: entry.into(),
+        sha1: "a".repeat(40),
+    }];
+    for taint in [
+        Supplements {
+            project: Some(&project),
+            ..Default::default()
+        },
+        Supplements {
+            declared_contracts: &contracts,
+            ..Default::default()
+        },
+        Supplements {
+            register_declarations: &declarations,
+            ..Default::default()
+        },
+    ] {
+        input.supplements = taint;
+        assert!(
+            decompile(&input, request, &opts)
+                .expect_err("static evidence")
+                .to_string()
+                .contains("frozen subject")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn descriptive_notes_disclose_source_and_incomplete_authority()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut f = fixture(LOOP, PseudoOptions::default())?;
+    let valid = ProofAuthority::sat_smt(None, ProofCompleteness::Complete, Vec::new());
+    let mut note = |authority| -> Result<String, EditError> {
+        f.annotate_proof(ProofAnnotation {
+            subject: f.subject().clone(),
+            authority,
+            note: "same claim".into(),
+        })?;
+        Ok(f.render())
+    };
+    let sat = note(valid.clone())?;
+    assert!(sat.contains("[source=sat-smt]"));
+    for (authority, tag) in [
+        (
+            ProofAuthority {
+                source: ProofSource::External,
+                ..valid.clone()
+            },
+            "source=external",
+        ),
+        (
+            ProofAuthority {
+                validity: ProofValidity::Unverified,
+                ..valid.clone()
+            },
+            "unverified",
+        ),
+        (
+            ProofAuthority {
+                completeness: ProofCompleteness::Unknown,
+                ..valid
+            },
+            "completeness=unknown",
+        ),
+        (
+            ProofAuthority::default(),
+            "source=unknown; unverified; completeness=unknown",
+        ),
+    ] {
+        let rendered = note(authority)?;
+        assert_ne!(rendered, sat);
+        assert!(rendered.contains(tag), "{rendered}");
+    }
     Ok(())
 }

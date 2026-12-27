@@ -1,6 +1,6 @@
 //! Owned, non-executable projection of a completed plan. Node ownership is a
 //! tree; transfers and SSA references are edges, never additional owners.
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use ir_analysis::{
     body::{AnalysisContext, BodyId, CanonicalBody},
@@ -14,7 +14,7 @@ use ir_core::{
     verified::DefSite,
 };
 
-use super::{ProofAnnotation, ProvenanceMap};
+use super::{PlanDisposition, ProofAnnotation, ProvenanceMap};
 
 /// The immutable owner to select from a report. A frozen request carries the
 /// actual snapshot discovery, not a string pretending to be an image digest.
@@ -191,6 +191,9 @@ pub struct DecompFunc {
     pub(super) expressions: Vec<DecompExpr>,
     pub(super) root: NodeId,
     pub(super) provenance: ProvenanceMap,
+    // Exact trap arm -> proving branch and reason from the checked plan.
+    // Matching elision tags alone cannot establish that an arm was discharged.
+    pub(super) proved_traps: BTreeMap<BlockId, (BlockId, PlanDisposition)>,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) strict: bool,
     pub(super) proof: Option<ProofAnnotation>,
@@ -243,7 +246,13 @@ impl DecompFunc {
         let Site::Inst(block, index) = self.node(node)?.site()? else {
             return None;
         };
-        Some(&self.owner.function().blocks[block.0 as usize].insts[index].op)
+        self.owner
+            .function()
+            .blocks
+            .get(block.0 as usize)?
+            .insts
+            .get(index)
+            .map(|inst| &inst.op)
     }
 
     pub fn name(&self) -> &str {

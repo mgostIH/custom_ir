@@ -3,13 +3,13 @@ use std::collections::HashSet;
 
 use ir_analysis::region::{RegionParent, RegionTree};
 use ir_core::{
-    ast::{Binding, BlockId, Op, Operand, Term},
+    ast::{Binding, BlockId, Op, Operand, Term, ValueId},
     provenance::Site,
 };
 
 use super::{
     DecompEdge, DecompFunc, DecompNode, ElisionReason, ExprId, ExprKind, NodeId, NodeKind,
-    PlanDisposition, SummaryKind, TransferKind, lower::inputs,
+    NodeOrigins, PlanDisposition, SummaryKind, TransferKind, lower::inputs,
 };
 
 /// The plan verifies its own layout and accounting on construction. This
@@ -61,6 +61,7 @@ impl DecompVerifier {
         if values.len() != owner.verified().binding_count() {
             return Err("missing SSA definitions".into());
         }
+        verify_provenance(function, &values)?;
         let body = owner.function();
         let mut seen = vec![false; function.nodes.len()];
         let mut blocks = vec![false; body.blocks.len()];
@@ -132,6 +133,100 @@ impl DecompVerifier {
     }
 }
 
+// Both directions are sorted sets. Reverse membership plus equal link counts
+// proves equality without building a second copy of the complete index.
+fn symmetric<'a, K: Ord + 'a>(
+    origins: &[NodeOrigins],
+    keys: fn(&NodeOrigins) -> &[K],
+    rows: impl Iterator<Item = (&'a K, &'a [NodeId])>,
+) -> bool {
+    let mut links = 0;
+    for origin in origins {
+        let entries = keys(origin);
+        if !entries.is_sorted_by(|a, b| a < b) {
+            return false;
+        }
+        links += entries.len();
+    }
+    for (key, ids) in rows {
+        if ids.is_empty()
+            || ids.len() > links
+            || !ids.is_sorted_by(|a, b| a < b)
+            || !ids.iter().all(|id| {
+                origins
+                    .get(id.0)
+                    .is_some_and(|o| keys(o).binary_search(key).is_ok())
+            })
+        {
+            return false;
+        }
+        links -= ids.len();
+    }
+    links == 0
+}
+
+fn verify_provenance(f: &DecompFunc, values: &HashSet<ValueId>) -> Result<(), String> {
+    let map = &f.provenance;
+    let blocks = &f.body().function().blocks;
+    let count: usize = blocks.iter().map(|b| b.insts.len() + 1).sum();
+    if map.origins.len() != f.nodes.len()
+        || map.sites.len() != count
+        || map.values.len() != values.len()
+        || !map.values.keys().all(|v| values.contains(v))
+    {
+        return Err("provenance ledger mismatch".into());
+    }
+    let mut pcs = HashSet::with_capacity(map.pcs.len());
+    for (&site, row) in &map.sites {
+        if f.node(row.statement).and_then(DecompNode::site) != Some(site)
+            || row.nodes.binary_search(&row.statement).is_err()
+        {
+            return Err(format!("invalid provenance owner at {site:?}"));
+        }
+        if let PlanDisposition::FoldedInto(target) = row.disposition
+            && (target == site || !map.sites.contains_key(&target))
+        {
+            return Err(format!("invalid fold target at {site:?}"));
+        }
+        if let PlanDisposition::InlineGuard { trap_block } = row.disposition
+            && trap_block.0 as usize >= blocks.len()
+        {
+            return Err(format!("invalid guard target at {site:?}"));
+        }
+        if let Some(bundle) = f.body().lookup_provenance(site) {
+            for source in bundle.iter() {
+                pcs.insert(source.address);
+                if map.origins[row.statement.0]
+                    .pcs
+                    .binary_search(&source.address)
+                    .is_err()
+                {
+                    return Err(format!("missing original PC at {site:?}"));
+                }
+            }
+        }
+    }
+    if pcs.len() != map.pcs.len() || !map.pcs.keys().all(|pc| pcs.contains(pc)) {
+        return Err("provenance PC ledger mismatch".into());
+    }
+    if !symmetric(
+        &map.origins,
+        |o| &o.sites,
+        map.sites.iter().map(|(s, row)| (s, row.nodes.as_slice())),
+    ) || !symmetric(
+        &map.origins,
+        |o| &o.values,
+        map.values.iter().map(|(v, ids)| (v, ids.as_slice())),
+    ) || !symmetric(
+        &map.origins,
+        |o| &o.pcs,
+        map.pcs.iter().map(|(pc, ids)| (pc, ids.as_slice())),
+    ) {
+        return Err("asymmetric provenance index".into());
+    }
+    Ok(())
+}
+
 fn claim<'a>(
     f: &'a DecompFunc,
     seen: &mut [bool],
@@ -166,6 +261,27 @@ fn operand(f: &DecompFunc, id: ExprId, expected: &Operand) -> bool {
     })
 }
 
+fn proved_trap(f: &DecompFunc, block: BlockId) -> Option<PlanDisposition> {
+    let &(guard, disposition) = f.proved_traps.get(&block)?;
+    let guard_site = Site::Term(guard);
+    let transfer = f.node(f.provenance.statement(guard_site)?)?;
+    (matches!(
+        f.body().function().blocks[block.0 as usize].term,
+        Term::TrapExit(_)
+    ) && matches!(
+        disposition,
+        PlanDisposition::Elided(
+            ElisionReason::DominatedControlGuard
+                | ElisionReason::DominatedAlignmentGuard
+                | ElisionReason::FrameAlignment
+        )
+    ) && matches!(&transfer.kind, NodeKind::Transfer { kind: TransferKind::Guard, edges, .. }
+            if edges.iter().any(|e| e.target == block))
+        && f.provenance.disposition(guard_site) == Some(disposition)
+        && f.provenance.disposition(Site::Term(block)) == Some(disposition))
+    .then_some(disposition)
+}
+
 fn verify_block(
     f: &DecompFunc,
     seen: &mut [bool],
@@ -174,6 +290,7 @@ fn verify_block(
 ) -> Result<(), String> {
     let original = &f.body().function().blocks[block.0 as usize];
     let children = &f.nodes[parent.0].children;
+    let proved = proved_trap(f, block);
     if children.len() != original.insts.len() + 1 {
         return Err(format!(
             "missing or duplicated instruction/effect at {block:?}"
@@ -199,6 +316,10 @@ fn verify_block(
         if f.strict && disposition != PlanDisposition::PreservedFallback {
             return Err(format!("strict site was elided at {site:?}"));
         }
+        let hidden = matches!(
+            disposition,
+            PlanDisposition::Elided(_) | PlanDisposition::Summarized(SummaryKind::Frame)
+        ) && proved != Some(disposition);
         match &node.kind {
             NodeKind::Statement {
                 results, operands, ..
@@ -213,23 +334,7 @@ fn verify_block(
                 {
                     return Err(format!("operand mismatch at {site:?}"));
                 }
-                // The plan can discharge an entire unreachable trap arm. Its
-                // terminator must carry the same guard evidence as the site.
-                let proved_trap = matches!(
-                    disposition,
-                    PlanDisposition::Elided(
-                        ElisionReason::DominatedControlGuard
-                            | ElisionReason::DominatedAlignmentGuard
-                            | ElisionReason::FrameAlignment
-                    )
-                ) && f.provenance.disposition(Site::Term(block))
-                    == Some(disposition);
-                if !proved_trap
-                    && matches!(
-                        disposition,
-                        PlanDisposition::Elided(_)
-                            | PlanDisposition::Summarized(SummaryKind::Frame)
-                    )
+                if hidden
                     && matches!(
                         inst.op,
                         Op::Fp(_)
@@ -249,7 +354,20 @@ fn verify_block(
                 operands,
                 edges,
                 ..
-            } => verify_transfer(f, &original.term, *kind, operands, edges)?,
+            } => {
+                if hidden
+                    && matches!(
+                        original.term,
+                        Term::TrapExit(_)
+                            | Term::Call { .. }
+                            | Term::Return(_)
+                            | Term::IndirectJump { .. }
+                    )
+                {
+                    return Err(format!("observable transfer elided at {site:?}"));
+                }
+                verify_transfer(f, &original.term, *kind, operands, edges)?;
+            }
             NodeKind::Function { .. }
             | NodeKind::Loop { .. }
             | NodeKind::Labels { .. }

@@ -13,6 +13,7 @@ use ir_analysis::{
 };
 use ir_core::{
     ast::{Binding, BlockId, Operand, Term, ValueId},
+    provenance::Site,
     verified::DefSite,
 };
 use ir_index::ImagePlacement;
@@ -77,7 +78,10 @@ pub fn decompile(
             if !std::ptr::eq(input.discovery, snapshot.discovery())
                 || !Arc::ptr_eq(owner, snapshot.body())
                 || input.supplements.index.is_some()
+                || input.supplements.project.is_some()
+                || !input.supplements.declared_contracts.is_empty()
                 || input.supplements.register_admission.is_some()
+                || !input.supplements.register_declarations.is_empty()
                 || input.image.placement != ImagePlacement::Unmapped
                 || input.image.digest.is_some()
                 || input.image.readonly_contract != ReadonlyContract::Supplied
@@ -132,8 +136,11 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
         .body
         .blocks
         .iter()
-        .map(|block| match block.term {
+        .enumerate()
+        .map(|(n, block)| match block.term {
             Term::Jump(_) => TransferKind::Jump,
+            // A proved guard in a return join has no standalone layout step.
+            Term::BranchIf { .. } if plan.guards[n].is_some() => TransferKind::Guard,
             Term::BranchIf { .. } => TransferKind::Branch,
             Term::Call { .. } => TransferKind::Call,
             Term::IndirectJump { .. } => TransferKind::IndirectJump,
@@ -143,8 +150,6 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
         .collect();
     for &step in &plan.layout {
         match step {
-            Step::Guard(n, _) => kinds[n] = TransferKind::Guard,
-            Step::Term(n, _) if plan.guards[n].is_some() => kinds[n] = TransferKind::Guard,
             Step::If(n, _, inverted, _) => kinds[n] = TransferKind::If { inverted },
             Step::While(n, _, inverted) => kinds[n] = TransferKind::While { inverted },
             Step::DoWhile(n, _, inverted, _) | Step::LoopTest(_, n, _, inverted) => {
@@ -155,6 +160,7 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
             | Step::Label(..)
             | Step::Instructions(..)
             | Step::Term(..)
+            | Step::Guard(..)
             | Step::Call(..)
             | Step::Linear { .. }
             | Step::Preheader(..)
@@ -373,7 +379,20 @@ pub(super) fn lower(
             },
         );
     }
-    let provenance = ProvenanceMap::build(plan, &nodes);
+    let provenance = ProvenanceMap::build(owner, &nodes, |site| match site {
+        Site::Inst(b, j) => plan.statements[b.0 as usize][j].disposition,
+        Site::Term(b) => plan.terms[b.0 as usize],
+    });
+    let proved_traps = plan
+        .guards
+        .iter()
+        .enumerate()
+        .filter_map(|(n, guard)| {
+            let (kind, trap, _, _) = guard.as_ref()?;
+            kind.proved()
+                .then_some((trap.block, (BlockId(n as u32), plan.terms[n])))
+        })
+        .collect();
     let diagnostics = input
         .discovery
         .graph
@@ -396,6 +415,7 @@ pub(super) fn lower(
         expressions: expressions.arena,
         root,
         provenance,
+        proved_traps,
         diagnostics,
         strict: plan.opts.strict,
         proof: None,
