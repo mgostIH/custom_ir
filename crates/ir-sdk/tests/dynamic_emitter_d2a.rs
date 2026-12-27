@@ -107,6 +107,26 @@ fn matching_rax_does_not_hide_a_nonvolatile_clobber() -> Result<(), String> {
 }
 
 #[test]
+fn sysv_direction_flag_must_be_zero_on_exit() -> Result<(), String> {
+    let spec = spec()?;
+    let mut leaves_df_set = vec![0xfd]; // std
+    leaves_df_set.extend_from_slice(ADD);
+    let bad = EmittedLeaf::new(BASE, &leaves_df_set, SYSV)?;
+    let (actual, expected) = bad.replay(&spec, &bad.exact(&spec)?)?;
+    assert_eq!(actual.outputs, expected.outputs);
+    assert_ne!(actual.preserved, expected.preserved);
+
+    let mut restores_df = vec![0xfd, 0xfc]; // std; cld
+    restores_df.extend_from_slice(ADD);
+    let ok = EmittedLeaf::new(BASE, &restores_df, SYSV)?;
+    assert_eq!(
+        ok.exact(&spec)?.premise().to_premise_summary().kind,
+        "assumes_frozen_fetch_window"
+    );
+    Ok(())
+}
+
+#[test]
 fn sandbox_binding_cannot_move_to_identical_code_at_a_different_address() -> Result<(), String> {
     let first = EmittedLeaf::new(BASE, ADD, SYSV)?.exact(&spec()?)?;
     let moved = EmittedLeaf::new(BASE + 16, ADD, SYSV)?.exact(&spec()?)?;

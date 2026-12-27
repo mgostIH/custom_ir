@@ -149,6 +149,13 @@ impl Leaf {
         // Supplies the symbolic stack, ABI congruence, valid live return token,
         // all other read registers, and preservation of written nonvolatiles.
         receipt::bind_machine(&self.program, &mut contract, RETURN_BYTES)?;
+        // SysV psABI requires DF = 0 on function entry and exit.
+        contract
+            .registers
+            .insert(x86::DF, WordInit::Fixed(Bits::from_u64(Width::B1, 0)));
+        if !contract.preserved.contains(&x86::DF) {
+            contract.preserved.push(x86::DF);
+        }
         Ok(contract)
     }
 
