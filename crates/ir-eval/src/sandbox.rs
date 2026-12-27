@@ -9,7 +9,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 const ALIGN: u64 = 16;
 const DELAY_SLOT_OFFSET: u64 = 4;
 const MAX_STACK: usize = 1 << 20;
-const MAX_PRIVATE: usize = 16 << 20;
+pub const MAX_PRIVATE: usize = 16 << 20;
 const MAX_STEPS: usize = 1_000_000;
 const MAX_DEPTH: usize = 256;
 

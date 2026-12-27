@@ -546,7 +546,7 @@ impl CodeSnapshot {
         // without a complete 4-byte pair (2- or 3-byte trailing slice) as a
         // 2-byte prefix instruction rather than failing. Reject it explicitly
         // so snapshot fetch never truncates a 4-byte pair.
-        if isa == Isa::Gba && address.context.0 == 1 && window_bytes.len() < 4 {
+        if isa == Isa::Gba && address.context.0 == 1 && (2..4).contains(&window_bytes.len()) {
             let first = u16::from_le_bytes([window_bytes[0], window_bytes[1]]);
             if first & 0xf800 == 0xf000 {
                 return Err(SnapshotError::TruncatedInstruction {
@@ -868,6 +868,23 @@ mod tests {
                 &arch_x86::X86
             ),
             Err(SnapshotError::TruncatedInstruction { .. })
+        ));
+
+        // 1-byte Thumb window must return TruncatedInstruction without panicking.
+        let thumb1_p = PlacementBinding::new(0x0300_0000, 1, ContextId(1), MachineTarget::GBA)?;
+        let thumb1_s = CodeSnapshot::new(
+            thumb1_p,
+            [0x00u8].as_slice(),
+            SnapshotLiftPolicy::default_for(MachineTarget::GBA),
+        )?;
+        assert!(matches!(
+            discover_snapshot(
+                &thumb1_s,
+                thumb1_p.start_address(),
+                Limits::default(),
+                &arch_gba::Gba
+            ),
+            Err(SnapshotError::TruncatedInstruction { available: 1, .. })
         ));
 
         // Dangling 2-byte Thumb BL prefix halfword at end of snapshot.

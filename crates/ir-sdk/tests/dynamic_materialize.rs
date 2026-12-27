@@ -468,7 +468,10 @@ fn gba_thumb_and_arm_ram_contexts_are_preserved() -> Result<()> {
     assert!(arm_lift.ir_listing().inst_count > 0);
     assert_eq!(arm.arm_function(gba_base)?.disasm()?.instructions.len(), 2);
 
-    // Dangling Thumb BL prefix at end of frozen span (2-byte and 3-byte) must fail closed.
+    // 1-byte Thumb window and dangling BL prefixes (2-byte and 3-byte) must fail closed without panicking.
+    let bad_thumb1 = FrozenCode::<Gba>::from_thumb_bytes(gba_base, [0x00u8])?;
+    assert!(bad_thumb1.thumb_function(gba_base)?.lift().is_err());
+    assert!(bad_thumb1.thumb_function(gba_base)?.disasm().is_err());
     let bad_bl = FrozenCode::<Gba>::from_thumb_bytes(gba_base, [0x00u8, 0xf0])?;
     assert!(bad_bl.thumb_function(gba_base)?.lift().is_err());
     assert!(bad_bl.thumb_function(gba_base)?.disasm().is_err());
@@ -659,36 +662,43 @@ fn output_buffer_and_prevalidation_guards_work() -> Result<()> {
     // Pre-validation rejects non-canonical x86 output_span before running producer.
     let bad_va = materialize(&prog, emitter)?
         .output_span(GuestSpan::new(0x0001_0000_0000_0000, ByteLen::new(4)))
-        .run();
-    assert!(bad_va.is_err(), "non-canonical output_span must be rejected");
+        .run()
+        .expect_err("non-canonical output_span must be rejected");
+    assert!(bad_va.to_string().contains("canonical"), "{bad_va}");
+
+    // Pre-validation rejects oversized output_span before allocating probe buffer.
+    let huge_span = materialize(&prog, emitter)?
+        .output_span(GuestSpan::new(OUT_BASE_A, ByteLen::new(1 << 40)))
+        .run()
+        .expect_err("oversized output_span must be rejected without allocating");
+    assert!(huge_span.to_string().contains("16777216"), "{huge_span}");
 
     // Pre-validation rejects output_span overlapping executable ELF .text.
     let overlap = materialize(&prog, emitter)?
         .output_span(GuestSpan::new(TEXT_BASE, ByteLen::new(4)))
-        .run();
-    assert!(overlap.is_err(), "code-overlapping output_span must be rejected");
+        .run()
+        .expect_err("code-overlapping output_span must be rejected");
+    assert!(overlap.to_string().contains("overlaps"), "{overlap}");
 
     // Enforces MAX_BUFFERS (8) across input_buffers + output_buffer.
     let mut builder = materialize(&prog, emitter)?;
     for reg in [
+        X86Reg::RDI,
         X86Reg::RSI,
         X86Reg::RDX,
         X86Reg::RCX,
         X86Reg::R8,
         X86Reg::R9,
-        X86Reg::RDI,
-        X86Reg::RSI,
-        X86Reg::RDX,
+        X86Reg::R10,
+        X86Reg::R11,
     ] {
         builder = builder.buffer_bytes(reg, [0u8; 4])?;
     }
     let too_many = builder
-        .output_buffer(X86Reg::RCX, ByteLen::new(4))?
-        .run();
-    assert!(
-        too_many.is_err(),
-        "exceeding MAX_BUFFERS across input + output buffers must fail"
-    );
+        .output_buffer(X86Reg::R12, ByteLen::new(4))?
+        .run()
+        .expect_err("exceeding MAX_BUFFERS across input + output buffers must fail");
+    assert!(too_many.to_string().contains("scratch buffers"), "{too_many}");
     Ok(())
 }
 

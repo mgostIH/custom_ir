@@ -6,8 +6,9 @@
 //! - Zero `.image()` / `.as_admitted_image()` / `Into<Program<T>>`
 //! - Zero `Into<ProvedOnMachine>` / `Into<ClosedEquivalence>`
 //! - Zero `Deserialize` on origin, premise, decision, or equivalence tokens
-//!   (`SnapshotOrigin::from_trusted_sandbox_evaluation` is a trusted-materializer
-//!   boundary constructor bound to `output_key` — never re-exported here)
+//!   (`SnapshotOrigin` is re-exported here; its
+//!   `from_trusted_sandbox_evaluation` constructor is a documented
+//!   trusted-materializer boundary constructor bound to `output_key`)
 //! - Target-scoped registers (`T::Reg`) enforced on builders and comparisons
 //!
 //! Every [`FrozenCode<T>`] binds an explicitly empty immutable-data view so
@@ -430,6 +431,13 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             OutputTarget::FixedSpan(span) => {
                 if span.len.is_empty() {
                     return Err(SdkError::invalid_argument("output_span must not be empty"));
+                }
+                if span.len.get() > sandbox::MAX_PRIVATE {
+                    return Err(SdkError::invalid_argument(format!(
+                        "output_span length {} must be in 1..={}",
+                        span.len.get(),
+                        sandbox::MAX_PRIVATE
+                    )));
                 }
                 // Pre-validate concrete placement (alignment, context, canonicality)
                 // and code-overlap before running the producer.

@@ -601,6 +601,28 @@ impl FrozenDecision {
             Self::Unknown(_) => "undetermined",
         };
         let premise_summary = self.premise().to_premise_summary();
+        let build_premises = |domain: Option<&DomainSummary>| {
+            let mut out = vec![premise_summary.clone()];
+            if let Some(d) = domain {
+                if d.default_mxcsr {
+                    out.push(PremiseSummary {
+                        kind: "default_mxcsr",
+                        id: Some(super::format::digest_hex(
+                            ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
+                        )),
+                        detail: None,
+                    });
+                }
+                if d.aligned_loads {
+                    out.push(PremiseSummary {
+                        kind: "aligned_loads",
+                        id: None,
+                        detail: None,
+                    });
+                }
+            }
+            out
+        };
         let local_proof = match self {
             Self::Unknown(u) => u.local().map(|l| LocalProofSummary {
                 scope: ConclusionScope::FrozenSnapshot,
@@ -609,7 +631,7 @@ impl FrozenDecision {
                 query: l.statement().query().to_owned(),
                 sites: l.statement().sites().to_vec(),
                 domain: l.statement().domain().clone(),
-                premises: vec![premise_summary.clone()],
+                premises: build_premises(Some(l.statement().domain())),
             }),
             Self::Conditional(_) | Self::Witnessed(_) => None,
         };
@@ -628,6 +650,11 @@ impl FrozenDecision {
         } else {
             (None, String::new(), Vec::new(), None)
         };
+        let premises = build_premises(
+            domain
+                .as_ref()
+                .or_else(|| local_proof.as_ref().map(|l| &l.domain)),
+        );
         let proof_method = match self {
             Self::Conditional(c) => Some(c.local().method()),
             Self::Witnessed(_) | Self::Unknown(_) => None,
@@ -651,7 +678,7 @@ impl FrozenDecision {
             query,
             sites,
             domain,
-            premises: vec![premise_summary],
+            premises,
             observation_policy: "frozen_snapshot",
             control_coverage,
             proof_method,
