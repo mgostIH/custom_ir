@@ -160,22 +160,31 @@ pub struct Elf64LoadSpans {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| SdkError::invalid_argument("ELF64 header offset overflow"))?;
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| SdkError::invalid_argument("truncated ELF64 header"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| SdkError::invalid_argument("ELF64 header offset overflow"))?;
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| SdkError::invalid_argument("truncated ELF64 header"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64> {
+    let end = off
+        .checked_add(8)
+        .ok_or_else(|| SdkError::invalid_argument("ELF64 header offset overflow"))?;
     let slice = bytes
-        .get(off..off + 8)
+        .get(off..end)
         .ok_or_else(|| SdkError::invalid_argument("truncated ELF64 header"))?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -214,6 +223,17 @@ pub fn parse_elf64_load_spans(bytes: &[u8]) -> Result<Elf64LoadSpans> {
             "ELF64 e_phentsize smaller than 56 bytes",
         ));
     }
+    let ph_table_bytes = usize::from(e_phnum)
+        .checked_mul(e_phentsize)
+        .ok_or_else(|| SdkError::invalid_argument("ELF64 program header table size overflow"))?;
+    let ph_table_end = e_phoff
+        .checked_add(ph_table_bytes)
+        .ok_or_else(|| SdkError::invalid_argument("ELF64 program header table offset overflow"))?;
+    if ph_table_end > bytes.len() {
+        return Err(SdkError::invalid_argument(
+            "ELF64 program header table extends past end of image",
+        ));
+    }
     let mut mapping_spans = Vec::new();
     let mut exec_spans = Vec::new();
     let mut file_spans = Vec::new();
@@ -226,11 +246,31 @@ pub fn parse_elf64_load_spans(bytes: &[u8]) -> Result<Elf64LoadSpans> {
         if p_type != PT_LOAD {
             continue;
         }
-        let p_flags = read_u32_le(bytes, entry_off + 4)?;
-        let p_offset = read_u64_le(bytes, entry_off + 8)?;
-        let p_vaddr = read_u64_le(bytes, entry_off + 16)?;
-        let p_filesz = read_u64_le(bytes, entry_off + 32)?;
-        let p_memsz = read_u64_le(bytes, entry_off + 40)?;
+        let flags_off = entry_off
+            .checked_add(4)
+            .ok_or_else(|| SdkError::invalid_argument("ELF64 phdr offset overflow"))?;
+        let file_off_pos = entry_off
+            .checked_add(8)
+            .ok_or_else(|| SdkError::invalid_argument("ELF64 phdr offset overflow"))?;
+        let vaddr_off = entry_off
+            .checked_add(16)
+            .ok_or_else(|| SdkError::invalid_argument("ELF64 phdr offset overflow"))?;
+        let filesz_off = entry_off
+            .checked_add(32)
+            .ok_or_else(|| SdkError::invalid_argument("ELF64 phdr offset overflow"))?;
+        let memsz_off = entry_off
+            .checked_add(40)
+            .ok_or_else(|| SdkError::invalid_argument("ELF64 phdr offset overflow"))?;
+        let p_flags = read_u32_le(bytes, flags_off)?;
+        let p_offset = read_u64_le(bytes, file_off_pos)?;
+        let p_vaddr = read_u64_le(bytes, vaddr_off)?;
+        let p_filesz = read_u64_le(bytes, filesz_off)?;
+        let p_memsz = read_u64_le(bytes, memsz_off)?;
+        if p_filesz > 0 && p_memsz < p_filesz {
+            return Err(SdkError::invalid_argument(
+                "ELF64 PT_LOAD p_memsz smaller than p_filesz",
+            ));
+        }
         if p_memsz > 0 {
             let span = AddrSpan::new(p_vaddr, p_memsz)
                 .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
@@ -357,6 +397,7 @@ impl Session<Elf64, Linux> {
             let adapter = locate_linux_adapter(config.adapter.as_deref())?;
             let admitted = admit_program_copy(program, None)?;
             let base_copy = admit_program_copy(program, None)?;
+            let is_pie = matches!(program.image().bytes(), ImageBytes::Elf(e) if e.pie);
             let mut proc = AdapterProcess::start(
                 &adapter,
                 image_path,
@@ -367,6 +408,7 @@ impl Session<Elf64, Linux> {
             )
             .map_err(|e| SdkError::analysis(e.to_string()))?;
             proc.set_forward_stderr(config.forward_stderr);
+            verify_runtime_mappings(&expected, &proc.machine().contract().placement, is_pie)?;
             build_session(
                 session_id,
                 proc,
@@ -738,5 +780,38 @@ pub fn linux_diff_exec(
         )
         .map_err(|e| SdkError::analysis(e.to_string()))?;
         Ok(LinuxDiffOutcome { arch, report })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_elf64_load_spans;
+
+    fn header_with_ph(e_phoff: u64, e_phentsize: u16, e_phnum: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[32..40].copy_from_slice(&e_phoff.to_le_bytes());
+        buf[54..56].copy_from_slice(&e_phentsize.to_le_bytes());
+        buf[56..58].copy_from_slice(&e_phnum.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_elf64_load_spans_rejects_overflowing_and_oob_phdr_tables() {
+        let overflow_phoff = header_with_ph((usize::MAX - 1) as u64, 56, 1);
+        assert!(parse_elf64_load_spans(&overflow_phoff).is_err());
+
+        let oob_table = header_with_ph(64, 56, 1);
+        assert!(parse_elf64_load_spans(&oob_table).is_err());
+
+        let mut bad_memsz = vec![0u8; 64 + 56];
+        bad_memsz[..64].copy_from_slice(&header_with_ph(64, 56, 1));
+        bad_memsz[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        bad_memsz[64 + 32..64 + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+        bad_memsz[64 + 40..64 + 48].copy_from_slice(&8u64.to_le_bytes()); // p_memsz < p_filesz
+        assert!(parse_elf64_load_spans(&bad_memsz).is_err());
     }
 }

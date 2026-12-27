@@ -1713,14 +1713,24 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             let prev_adapter_gen = self.process_mut()?.machine().attestation().code_generation;
             let prev_journal_gen = self.journal.attestation().code_generation;
             if let Err(e) = self.process_mut()?.machine().apply(&delta) {
-                if self.record_raw_code_mutation(addr, len) {
+                let overlapped_exec = self.record_raw_code_mutation(addr, len);
+                if overlapped_exec {
                     self.diverged_or_mutated_code = true;
                 }
-                if let Some(proc) = self.process.as_mut() {
-                    let att = proc.machine().attestation();
-                    self.note_attestation(&att);
-                    let _ = self.journal.record_attestation(&att);
+                let mut att = self
+                    .process
+                    .as_mut()
+                    .map(|proc| proc.machine().attestation())
+                    .unwrap_or_else(|| self.journal.attestation().clone());
+                self.note_attestation(&att);
+                if overlapped_exec || att.evidence_level == EvidenceLevel::Diverged {
+                    att = make_diverged_attestation(
+                        &att,
+                        att.code_generation,
+                        format!("write_memory failed over executable memory at {addr:#x}: {e}"),
+                    );
                 }
+                let _ = self.journal.record_attestation(&att);
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error writing memory: {e}"));
                 }
@@ -1742,8 +1752,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 let new_gen = att.code_generation.max(bumped);
                 att.code_generation = new_gen;
                 if att.evidence_level != EvidenceLevel::Diverged {
-                    att.evidence_level = EvidenceLevel::Diverged;
-                    att.verified_bytes = 0;
+                    att = make_diverged_attestation(
+                        &att,
+                        new_gen,
+                        format!("write_memory mutated executable memory at {addr:#x}"),
+                    );
                 }
                 (
                     MutationScope::Code {
@@ -1754,7 +1767,14 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             } else {
                 (MutationScope::DataOnly, MutationScopeKind::DataOnly)
             };
-            self.retain(512 + len, None)?;
+            if let Err(err) = self.retain(512 + len, None) {
+                if scope_kind == MutationScopeKind::Code
+                    || att.evidence_level == EvidenceLevel::Diverged
+                {
+                    let _ = self.journal.record_attestation(&att);
+                }
+                return Err(err);
+            }
             let cursor = self.publish(|j| j.apply_scoped(delta, scope, &att))?;
             let final_att = self.journal.attestation();
             Ok(WriteMemoryOutcome {
@@ -1814,14 +1834,25 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     .next()
                     .map_err(|e| SdkError::analysis(e.to_string()))?;
                 let new_gen = att.code_generation.max(bumped);
-                att.code_generation = new_gen;
+                att = make_diverged_attestation(
+                    &att,
+                    new_gen,
+                    format!("write_regs mutated code generation to {}", new_gen.0),
+                );
                 MutationScope::Code {
                     new_generation: new_gen,
                 }
             } else {
                 MutationScope::DataOnly
             };
-            self.retain(256 + count * 128, None)?;
+            if let Err(err) = self.retain(256 + count * 128, None) {
+                if matches!(scope, MutationScope::Code { .. })
+                    || att.evidence_level == EvidenceLevel::Diverged
+                {
+                    let _ = self.journal.record_attestation(&att);
+                }
+                return Err(err);
+            }
             let cursor = self.publish(|j| j.apply_scoped(delta, scope, &att))?;
             let final_att = self.journal.attestation();
             Ok(WriteRegsOutcome {
@@ -2620,34 +2651,39 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             }
             if let Some(e) = write_err {
                 let applied_runs = applied_delta.mem.len();
-                if let Some(proc) = self.process.as_mut() {
-                    let mut att = proc.machine().attestation();
-                    if applied_runs > 0 {
-                        let partial_gen = max_seen_gen.max(att.code_generation);
-                        let partial_gen = if partial_gen > prev_gen {
-                            partial_gen
-                        } else {
-                            prev_gen.next().unwrap_or(prev_gen)
-                        };
-                        att = AttestationReport {
-                            evidence_level: EvidenceLevel::Diverged,
-                            code_generation: partial_gen,
-                            verified_bytes: 0,
-                            total_exec_bytes: att.total_exec_bytes,
-                            detail: Some(truncate_attestation_detail(format!(
-                                "partial apply_revision failure after {applied_runs} run(s): {e}"
-                            ))),
-                        };
-                        let _ = self.journal.apply_scoped(
-                            applied_delta,
-                            MutationScope::Code {
-                                new_generation: partial_gen,
-                            },
-                            &att,
-                        );
+                let mut att = self
+                    .process
+                    .as_mut()
+                    .map(|proc| proc.machine().attestation())
+                    .unwrap_or_else(|| self.journal.attestation().clone());
+                if applied_runs > 0 {
+                    let partial_gen = max_seen_gen.max(att.code_generation);
+                    let partial_gen = if partial_gen > prev_gen {
+                        partial_gen
                     } else {
-                        let _ = self.journal.record_attestation(&att);
-                    }
+                        prev_gen.next().unwrap_or(prev_gen)
+                    };
+                    att = make_diverged_attestation(
+                        &att,
+                        partial_gen,
+                        format!("partial apply_revision failure after {applied_runs} run(s): {e}"),
+                    );
+                    let _ = self.journal.apply_scoped(
+                        applied_delta,
+                        MutationScope::Code {
+                            new_generation: partial_gen,
+                        },
+                        &att,
+                    );
+                } else {
+                    let uncertain_gen = max_seen_gen.max(att.code_generation).max(prev_gen);
+                    att = make_diverged_attestation(
+                        &att,
+                        uncertain_gen,
+                        format!("uncertain apply_revision failure before confirmation: {e}"),
+                    );
+                    self.diverged_or_mutated_code = true;
+                    let _ = self.journal.record_attestation(&att);
                 }
                 let prev_rev = self.active_revision;
                 self.record_revision_event(RevisionRecord {
@@ -2774,9 +2810,13 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         if self.process.is_some()
             && self.drain(None).is_err()
         {
-            let code_gen = self.journal.attestation().code_generation;
+            let att = self.journal.attestation();
+            let code_gen = att.code_generation;
             if !code_gen.is_initial() {
                 return Err(EvidenceError::CodeGenerationMutated(code_gen));
+            }
+            if self.diverged_or_mutated_code || att.evidence_level == EvidenceLevel::Diverged {
+                return Err(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged));
             }
             return Err(EvidenceError::UnverifiedEvidence(EvidenceLevel::Unverified));
         }
@@ -2789,7 +2829,10 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 _ => return Err(EvidenceError::IneligibleSeed),
             }
         }
-        let code_gen = self.journal.attestation().code_generation;
+        let att = self.journal.attestation();
+        let code_gen = att.code_generation;
+        let diverged =
+            self.diverged_or_mutated_code || att.evidence_level == EvidenceLevel::Diverged;
         if self.journal.revision() != self.journal.initial_revision() && !code_gen.is_initial() {
             return Err(EvidenceError::CodeGenerationMutated(code_gen));
         }
@@ -2814,6 +2857,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             {
                 Err(EvidenceError::CodeGenerationMutated(code_gen))
             }
+            Ok(_) if diverged => Err(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged)),
             other => other,
         }
     }
@@ -2843,11 +2887,192 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
     }
 }
 
+fn make_diverged_attestation(
+    base: &AttestationReport,
+    code_generation: CodeGeneration,
+    detail: String,
+) -> AttestationReport {
+    AttestationReport {
+        evidence_level: EvidenceLevel::Diverged,
+        code_generation,
+        verified_bytes: 0,
+        total_exec_bytes: base.total_exec_bytes,
+        detail: Some(truncate_attestation_detail(detail)),
+    }
+}
+
 impl<T: Target, B: LiveBackend> Drop for Session<T, B> {
     fn drop(&mut self) {
         #[cfg(unix)]
         if self.process.is_some() {
             self.terminate("session dropped".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::Elf64;
+    use ir_protocol::ImageDigest;
+
+    const HOST_ELF: &[u8] = include_bytes!("../../../ir-cli/tests/fixtures/link/host.elf");
+
+    fn synthetic_session() -> Session<Elf64, Gdb> {
+        let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
+        let base_copy = admit_program_copy(&program, None).expect("base copy");
+        let eff_copy = admit_program_copy(&program, None).expect("eff copy");
+        let contract = ImageContract {
+            target: MachineTarget::X86_SYSV,
+            sha1: program.digest().parse::<ImageDigest>().expect("sha1"),
+            placement: Placement {
+                static_base: base_copy.load_base(),
+                runtime_base: base_copy.load_base(),
+                mapping_spans: crate::live::linux::parse_elf64_load_spans(HOST_ELF)
+                    .expect("phdrs")
+                    .mapping_spans
+                    .into_iter()
+                    .map(|s| AddrSpan {
+                        start: s.start + base_copy.load_base(),
+                        len: s.len,
+                    })
+                    .collect(),
+            },
+        };
+        let verified = AttestationReport::verified_interval(64);
+        let journal = EventJournal::new_with_attestation(
+            SessionId::new(1).expect("sid"),
+            contract,
+            Vec::new(),
+            verified,
+        )
+        .expect("journal");
+        Session {
+            #[cfg(unix)]
+            process: None,
+            #[cfg(not(unix))]
+            _no_unix: (),
+            op_timeout: Duration::from_secs(1),
+            terminal_reason: None,
+            base_image: base_copy,
+            image: eff_copy,
+            evidence_image: None,
+            active_revision: RevisionId::BASE,
+            active_patches: PatchSet::empty(),
+            checkpoint_revisions: BTreeMap::new(),
+            journal,
+            retained: 0,
+            probes: BTreeMap::new(),
+            active_thread: None,
+            thread_epoch: 0,
+            snapshot_threads: BTreeMap::new(),
+            diverged_or_mutated_code: false,
+            cleanup_result: None,
+            revision_history: VecDeque::new(),
+            raw_code_mutations: Vec::new(),
+            raw_code_mutations_overflow: false,
+            #[cfg(feature = "live")]
+            mgba_scope: None,
+            _target: PhantomData,
+            _backend: PhantomData,
+        }
+    }
+
+    #[test]
+    fn observations_rejects_diverged_session_even_with_verified_segment_and_initial_codegen() {
+        let mut session = synthetic_session();
+        // Append a Verified segment on BranchId::FIRST so `saw_evidence == true`.
+        session
+            .journal
+            .append(Vec::new(), None, Completeness::Complete, None)
+            .expect("verified segment");
+        // Verify baseline accepts cleanly.
+        assert!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    ..SelectionRequest::default()
+                })
+                .is_ok()
+        );
+
+        // Simulate `diff_live` / uncertain mutation marking journal Diverged with code_gen == 0.
+        let diverged = make_diverged_attestation(
+            session.journal.attestation(),
+            CodeGeneration::INITIAL,
+            "simulated drift".into(),
+        );
+        assert_eq!(diverged.evidence_level, EvidenceLevel::Diverged);
+        assert_eq!(diverged.verified_bytes, 0);
+        session
+            .journal
+            .record_attestation(&diverged)
+            .expect("record diverged");
+        session.diverged_or_mutated_code = true;
+
+        assert_eq!(session.code_generation(), CodeGeneration::INITIAL);
+        assert_eq!(session.evidence_level(), EvidenceLevel::Diverged);
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged))
+        );
+
+        // Bumping code_generation escalates permanently to CodeGenerationMutated.
+        let bumped = make_diverged_attestation(
+            session.journal.attestation(),
+            CodeGeneration(1),
+            "simulated code mutation".into(),
+        );
+        session
+            .journal
+            .record_attestation(&bumped)
+            .expect("record bumped");
+        assert_eq!(
+            session
+                .observations(SelectionRequest {
+                    branch: Some(BranchId::FIRST),
+                    ..SelectionRequest::default()
+                })
+                .err(),
+            Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
+        );
+    }
+
+    #[test]
+    fn observations_rejects_when_only_sticky_diverged_flag_is_set() {
+        let mut session = synthetic_session();
+        session
+            .journal
+            .append(Vec::new(), None, Completeness::Complete, None)
+            .expect("verified segment");
+        session.diverged_or_mutated_code = true;
+        assert_eq!(
+            session.observations(SelectionRequest::default()).err(),
+            Some(EvidenceError::UnverifiedEvidence(EvidenceLevel::Diverged))
+        );
+    }
+
+    #[test]
+    fn make_diverged_attestation_clears_verified_bytes_and_merges_conservatively() {
+        let mut session = synthetic_session();
+        assert_eq!(session.journal.attestation().verified_bytes, 64);
+        let div = make_diverged_attestation(
+            session.journal.attestation(),
+            CodeGeneration::INITIAL,
+            "uncertain apply_revision".into(),
+        );
+        session
+            .journal
+            .record_attestation(&div)
+            .expect("record diverged");
+        let after = session.journal.attestation();
+        assert_eq!(after.evidence_level, EvidenceLevel::Diverged);
+        assert_eq!(after.verified_bytes, 0);
+        assert_eq!(after.code_generation, CodeGeneration::INITIAL);
     }
 }

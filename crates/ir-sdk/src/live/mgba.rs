@@ -155,7 +155,7 @@ impl KeysSource {
 /// reversible checkpoints. `ir-mgba-adapter` loads a private copy and never
 /// writes back to this file.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GbaSaveRamInput(pub PathBuf);
+pub struct GbaSaveRamInput(PathBuf);
 
 impl GbaSaveRamInput {
     /// Validate and wrap a save RAM input file path.
@@ -175,6 +175,11 @@ impl GbaSaveRamInput {
     }
 
     /// Borrow the underlying path.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Borrow the underlying path.
     pub fn as_path(&self) -> &Path {
         &self.0
     }
@@ -186,7 +191,7 @@ impl GbaSaveRamInput {
 /// Restored after loading any save RAM input. Note that `IRPB v8` does not
 /// implement a save-state export RPC.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GbaStateInput(pub PathBuf);
+pub struct GbaStateInput(PathBuf);
 
 impl GbaStateInput {
     /// Validate and wrap an input emulator save-state file path.
@@ -203,6 +208,11 @@ impl GbaStateInput {
         }
         validate_no_symlink_regular_file(&path, MAX_GBA_STATE_BYTES, label)?;
         Ok(Self(path))
+    }
+
+    /// Borrow the underlying path.
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 
     /// Borrow the underlying path.
@@ -361,8 +371,15 @@ pub fn open_mgba_process(
     expected: &ImageContract,
     config: &MgbaLaunchConfig,
 ) -> Result<(AdapterProcess, u64)> {
-    if config.max_steps == 0 {
-        return Err(SdkError::invalid_argument("--max-steps must be positive"));
+    if config.max_steps == 0 || config.max_steps > MAX_STEPS {
+        return Err(SdkError::invalid_argument(format!(
+            "max_steps must be in 1..={MAX_STEPS}"
+        )));
+    }
+    if config.boot_frames > MAX_GBA_BOOT_FRAMES {
+        return Err(SdkError::invalid_argument(format!(
+            "boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"
+        )));
     }
     if config.timeout_ms == 0 || config.timeout_ms > MAX_GBA_TIMEOUT_MS {
         return Err(SdkError::invalid_argument(format!(
