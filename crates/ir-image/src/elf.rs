@@ -146,11 +146,62 @@ struct FdeInfo {
     fde_span: Option<(u64, u64)>,
     cie_span: Option<(u64, u64)>,
 }
-/// Dynamic tags that locate relocations or the symbols they name.
-const RELOCATION_TAGS: [elf::DynamicTag; 14] = [
-    elf::DT_RELA, elf::DT_RELASZ, elf::DT_RELAENT, elf::DT_JMPREL, elf::DT_PLTRELSZ, elf::DT_PLTREL, elf::DT_REL,
-    elf::DT_RELSZ, elf::DT_SYMTAB, elf::DT_STRTAB, elf::DT_STRSZ, elf::DT_RELRSZ, elf::DT_RELR, elf::DT_RELRENT,
+/// Tags whose duplication could change the selected slot, symbol or write span.
+pub(super) const RELOCATION_TAGS: &[elf::DynamicTag] = &[
+    elf::DT_RELA, elf::DT_RELASZ, elf::DT_RELAENT, elf::DT_JMPREL, elf::DT_PLTRELSZ, elf::DT_PLTREL,
+    elf::DT_REL, elf::DT_RELSZ, elf::DT_RELENT, elf::DT_SYMTAB, elf::DT_SYMENT, elf::DT_STRTAB, elf::DT_STRSZ,
+    elf::DT_RELRSZ, elf::DT_RELR, elf::DT_RELRENT,
 ];
+
+/// The loader and original-byte certificates must account for the same tables.
+/// All ranges are checked, half-open guest coordinates (not file offsets).
+pub(super) struct DynamicTables {
+    pub rela: [Option<std::ops::Range<u64>>; 2],
+    pub relr: Option<std::ops::Range<u64>>,
+    pub symtab: Option<u64>,
+    strtab: Option<u64>,
+    strsz: Option<u64>,
+}
+
+impl DynamicTables {
+    pub(super) fn parse(base: u64, tags: &BTreeMap<elf::DynamicTag, u64>) -> Result<Self, String> {
+        let tag = |key| tags.get(&key).copied();
+        // REL has implicit addends. Even a disjoint, well-formed table is not
+        // modeled by this x86-64 loader, so it cannot accompany a certificate.
+        if [elf::DT_REL, elf::DT_RELSZ, elf::DT_RELENT].iter().any(|k| tags.contains_key(k)) {
+            return Err("REL relocation tables are not modeled for x86-64".into());
+        }
+        if tag(elf::DT_RELAENT).is_some_and(|size| size != RELA_SIZE) || tag(elf::DT_SYMENT).is_some_and(|size| size != SYM_SIZE)
+            || tag(elf::DT_RELRENT).is_some_and(|size| size != 8) || tag(elf::DT_PLTREL).is_some_and(|kind| kind != elf::DT_RELA.0 as u64)
+        {
+            return Err("a dynamic relocation or symbol entry has a size or kind this model does not read".into());
+        }
+        let table = |at, size, width| match (dynamic_address(base, tag(at))?, tag(size)) {
+            (Some(start), Some(bytes)) if bytes.is_multiple_of(width) => {
+                let end = start.checked_add(bytes).ok_or("dynamic relocation table extent overflows")?;
+                Ok::<_, String>(Some(start..end))
+            }
+            (None, None) => Ok(None),
+            _ => Err("a dynamic relocation table is incomplete".into()),
+        };
+        let strtab = dynamic_address(base, tag(elf::DT_STRTAB))?;
+        let strsz = tag(elf::DT_STRSZ);
+        if let Some((at, len)) = strtab.zip(strsz) {
+            at.checked_add(len).ok_or("dynamic string table extent overflows")?;
+        }
+        Ok(Self {
+            rela: [table(elf::DT_RELA, elf::DT_RELASZ, RELA_SIZE)?, table(elf::DT_JMPREL, elf::DT_PLTRELSZ, RELA_SIZE)?],
+            relr: table(elf::DT_RELR, elf::DT_RELRSZ, 8)?,
+            symtab: dynamic_address(base, tag(elf::DT_SYMTAB))?,
+            strtab,
+            strsz,
+        })
+    }
+}
+
+fn dynamic_address(base: u64, offset: Option<u64>) -> Result<Option<u64>, String> {
+    offset.map(|at| base.checked_add(at).ok_or_else(|| "dynamic table address overflows".into())).transpose()
+}
 
 struct Relocation {
     slot: VAddr,
@@ -175,9 +226,17 @@ struct DynamicSymbol {
 /// certificates must agree on every bitmap position and overflow.
 pub(super) fn packed_slots(
     base: u64,
+    table: &std::ops::Range<u64>,
     entries: impl IntoIterator<Item = u64>,
-    mut visit: impl FnMut(u64) -> Result<(), String>,
+    mut write: impl FnMut(std::ops::Range<u64>) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut visit = |slot: u64| {
+        let end = slot.checked_add(8).ok_or("packed relocation extent overflows")?;
+        if slot < table.end && table.start < end {
+            return Err(format!("packed relocation slot {slot:#x} lies in its own table"));
+        }
+        write(slot..end)
+    };
     let mut next = None;
     for entry in entries {
         if entry & 1 == 0 {
@@ -205,14 +264,13 @@ pub(super) fn relocation_extent(kind: elf::RelocationType, size: Option<u64>) ->
     }
 }
 
-/// Any second writer invalidates an import, even an equal or partial write.
-pub(super) fn remove_overlaps<T>(spans: &mut [(u64, u64)], slots: &mut BTreeMap<u64, T>) {
-    if slots.is_empty() { return; }
+/// A second writer invalidates the slot, even for an equal or partial write.
+pub(super) fn visit_overlaps(spans: &mut [(u64, u64)], mut conflict: impl FnMut(u64)) {
     spans.sort_unstable();
     let mut past = 0;
     for (i, &(start, end)) in spans.iter().enumerate() {
         if start < past || spans.get(i + 1).is_some_and(|&(next, _)| next < end) {
-            slots.remove(&start);
+            conflict(start);
         }
         past = past.max(end);
     }
@@ -733,7 +791,8 @@ impl Executable {
         let mut tags = BTreeMap::new();
         if let Some((at, len)) = dynamic {
             for n in 0..len / 16 {
-                let (Some(tag), Some(value)) = (self.word(at.wrapping_add(16 * n)), self.word(at.wrapping_add(16 * n + 8))) else {
+                let entry = at.checked_add(16 * n).and_then(|at| Some((self.word(at)?, self.word(at.checked_add(8)?)?)));
+                let Some((tag, value)) = entry else {
                     return Err("the dynamic table is outside the loaded image".into());
                 };
                 let tag = elf::DynamicTag(tag as i64);
@@ -747,32 +806,15 @@ impl Executable {
         let bind_now = tag(elf::DT_BIND_NOW).is_some()
             || tag(elf::DT_FLAGS).is_some_and(|flags| flags & elf::DF_BIND_NOW.0 != 0)
             || tag(elf::DT_FLAGS_1).is_some_and(|flags| flags & elf::DF_1_NOW.0 != 0);
-        if tag(elf::DT_REL).is_some() || tag(elf::DT_RELSZ).is_some() {
-            return Err("REL relocation tables are not modeled for x86-64".into());
+        let DynamicTables { rela, relr, symtab, strtab, strsz } = DynamicTables::parse(base, &tags)?;
+        for table in rela.iter().flatten() {
+            self.structural_spans.push((table.start, table.end, "ELF dynamic relocation table"));
         }
-        if tag(elf::DT_RELAENT).is_some_and(|size| size != RELA_SIZE) || tag(elf::DT_SYMENT).is_some_and(|size| size != SYM_SIZE)
-            || tag(elf::DT_RELRENT).is_some_and(|size| size != 8) || tag(elf::DT_PLTREL).is_some_and(|kind| kind != elf::DT_RELA.0 as u64)
-        {
-            return Err("a dynamic relocation or symbol entry has a size or kind this model does not read".into());
-        }
-        let table = |at: elf::DynamicTag, size: elf::DynamicTag, entry: u64| -> Result<Option<(u64, u64)>, String> {
-            match (tag(at), tag(size)) {
-                (Some(at), Some(size)) if size % entry == 0 => Ok(Some((base.wrapping_add(at), size / entry))),
-                (None, None) => Ok(None),
-                _ => Err("a dynamic relocation table is incomplete".into()),
-            }
-        };
-        let rela = [table(elf::DT_RELA, elf::DT_RELASZ, RELA_SIZE)?, table(elf::DT_JMPREL, elf::DT_PLTRELSZ, RELA_SIZE)?];
-        let relr = table(elf::DT_RELR, elf::DT_RELRSZ, 8)?;
-        let (symtab, strtab, strsz) = (tag(elf::DT_SYMTAB).map(|at| base.wrapping_add(at)), tag(elf::DT_STRTAB).map(|at| base.wrapping_add(at)), tag(elf::DT_STRSZ));
-        for (at, count) in rela.into_iter().flatten() {
-            self.structural_spans.push((at, at.saturating_add(count.saturating_mul(RELA_SIZE)), "ELF dynamic relocation table"));
-        }
-        if let Some((at, count)) = relr {
-            self.structural_spans.push((at, at.saturating_add(count.saturating_mul(8)), "ELF packed relocation table"));
+        if let Some(table) = &relr {
+            self.structural_spans.push((table.start, table.end, "ELF packed relocation table"));
         }
         if let (Some(at), Some(sz)) = (strtab, strsz) && sz > 0 {
-            self.structural_spans.push((at, at.saturating_add(sz), "ELF dynamic string table"));
+            self.structural_spans.push((at, at + sz, "ELF dynamic string table"));
         }
         let mut max_sym_index = 0u64;
         let symbol = |index: u64| -> Result<Option<DynamicSymbol>, String> {
@@ -801,11 +843,12 @@ impl Executable {
             }))
         };
         let mut relocations = Vec::new();
-        for (at, count) in rela.into_iter().flatten() {
-            for n in 0..count {
-                let entry = at.checked_add(n * RELA_SIZE).and_then(|at| Some((self.word(at)?, self.word(at.wrapping_add(8))?, self.word(at.wrapping_add(16))?)))
-                    .ok_or("a dynamic relocation table is outside the loaded image")?;
-                let (offset, info, addend) = entry;
+        for table in rela.iter().flatten() {
+            for at in (table.start..table.end).step_by(RELA_SIZE as usize) {
+                // The whole range was checked and contains only complete entries.
+                let (Some(offset), Some(info), Some(addend)) = (self.word(at), self.word(at + 8), self.word(at + 16)) else {
+                    return Err("a dynamic relocation table is outside the loaded image".into());
+                };
                 max_sym_index = max_sym_index.max(info >> 32);
                 relocations.push(Relocation {
                     slot: VAddr(base.checked_add(offset).ok_or("dynamic relocation address overflows")?),
@@ -829,10 +872,10 @@ impl Executable {
                 (addr < start.saturating_add(data.len() as u64))
                     .then(|| start.saturating_add(data.len() as u64))
             };
-            if let Some(hash_at) = tag(elf::DT_HASH).map(|a| base.wrapping_add(a)) {
+            if let Some(hash_at) = dynamic_address(base, tag(elf::DT_HASH))? {
                 if let (Some(nbucket), Some(nchain)) = (
                     read_u32(&self.memory, hash_at),
-                    read_u32(&self.memory, hash_at.wrapping_add(4)),
+                    hash_at.checked_add(4).and_then(|at| read_u32(&self.memory, at)),
                 ) {
                     let bytes = (2u64)
                         .saturating_add(u64::from(nbucket))
@@ -844,11 +887,11 @@ impl Executable {
                     sym_count = None;
                 }
             }
-            if let Some(gnu_at) = tag(elf::DT_GNU_HASH).map(|a| base.wrapping_add(a))
+            if let Some(gnu_at) = dynamic_address(base, tag(elf::DT_GNU_HASH))?
                 && let (Some(nbuckets), Some(symoffset), Some(bloom_size)) = (
                     read_u32(&self.memory, gnu_at),
-                    read_u32(&self.memory, gnu_at.wrapping_add(4)),
-                    read_u32(&self.memory, gnu_at.wrapping_add(8)),
+                    gnu_at.checked_add(4).and_then(|at| read_u32(&self.memory, at)),
+                    gnu_at.checked_add(8).and_then(|at| read_u32(&self.memory, at)),
                 )
             {
                 const MAX_HASH_WORK: u64 = 1 << 20;
@@ -907,7 +950,7 @@ impl Executable {
             if let Some(count) = sym_count {
                 let count = count.max(max_sym_index.saturating_add(1));
                 extra_spans.push((at, at.saturating_add(count.saturating_mul(SYM_SIZE)), "ELF dynamic symbol table"));
-                if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a)) {
+                if let Some(versym) = dynamic_address(base, tag(elf::DT_VERSYM))? {
                     extra_spans.push((versym, versym.saturating_add(count.saturating_mul(2)), "ELF DT_VERSYM table"));
                 }
             } else if !has_dynsym_section || !dynsym_covers_req {
@@ -916,7 +959,7 @@ impl Executable {
                 } else {
                     extra_spans.push((at, req_sym_end, "ELF dynamic symbol table"));
                 }
-                if let Some(versym) = tag(elf::DT_VERSYM).map(|a| base.wrapping_add(a))
+                if let Some(versym) = dynamic_address(base, tag(elf::DT_VERSYM))?
                     && let Some((VAddr(seg_start), seg)) = self.memory.iter().rev().find(|(start, _)| start.0 <= versym)
                 {
                     extra_spans.push((versym, seg_start.saturating_add(seg.len() as u64), "ELF DT_VERSYM table"));
@@ -933,7 +976,7 @@ impl Executable {
                 (elf::DT_VERNEED, elf::DT_VERNEEDNUM, "ELF DT_VERNEED table"),
                 (elf::DT_VERDEF, elf::DT_VERDEFNUM, "ELF DT_VERDEF table"),
             ] {
-                if let (Some(tbl), Some(cnt)) = (tag(table_tag).map(|a| base.wrapping_add(a)), tag(count_tag)) {
+                if let (Some(tbl), Some(cnt)) = (dynamic_address(base, tag(table_tag))?, tag(count_tag)) {
                     let mut cur = tbl;
                     let mut outer_ok = cnt <= MAX_VER_WORK as u64;
                     for i in 0..cnt.min(MAX_VER_WORK as u64) {
@@ -1044,7 +1087,7 @@ impl Executable {
         let address = |s: &DynamicSymbol| match (s.undefined, s.weak, s.indirect) {
             (_, _, true) | (true, true, false) => None,
             (true, false, false) => bound.get(&s.name).copied(),
-            (false, _, false) => Some(if s.absolute { s.value } else { base.wrapping_add(s.value) }),
+            (false, _, false) => if s.absolute { Some(s.value) } else { base.checked_add(s.value) },
         };
         let mut holes = Vec::new();
         let mut external = Vec::new();
@@ -1071,6 +1114,9 @@ impl Executable {
             };
             let extent = relocation_extent(r.kind, r.symbol.as_ref().map(|s| s.size));
             let end = r.slot.0.checked_add(extent).ok_or("dynamic relocation extent overflows")?;
+            if relr.as_ref().is_some_and(|table| !table.is_empty() && r.slot.0 < table.end && table.start < end) {
+                return Err(format!("relocation at {:#x} writes into the packed relocation table", r.slot.0));
+            }
             self.relocation_spans.push((r.slot.0, end));
             // A loader binding is not a verified integer, even if a local
             // definition let static dispatch resolve its address.
@@ -1104,29 +1150,34 @@ impl Executable {
         // Packed relative relocations: an even word addresses one slot, an odd one is a
         // bitmap of the 63 words that follow the last addressed slot. Each adds the base
         // to the link-time address the slot holds.
-        if let Some((at, count)) = relr {
-            // Read the whole table before writing: no relocation may change an entry not yet read,
-            // and none may land in the table itself.
-            let entries = (0..count).map(|n| self.word(at.wrapping_add(8 * n)))
+        if let Some(table) = relr {
+            // No earlier relocation may have modified this metadata.
+            let entries = (table.start..table.end).step_by(8).map(|at| self.word(at))
                 .collect::<Option<Vec<_>>>().ok_or("a packed relocation table is outside the loaded image")?;
-            let table = at..at.saturating_add(8 * count);
-            packed_slots(base, entries, |slot| self.relative(VAddr(slot), &table))?;
+            packed_slots(base, &table, entries, |span| self.relative(span))?;
         }
-        remove_overlaps(&mut self.relocation_spans, &mut self.import_words);
+        if !slots.is_empty() || !self.rtti_import_vptrs.is_empty() {
+            // Never authorize a PLT stub, immutable jump slot or synthetic RTTI
+            // value simply because the last writer left a plausible address.
+            visit_overlaps(&mut self.relocation_spans, |start| {
+                self.import_words.remove(&start);
+                let symbol = slots.remove(&VAddr(start));
+                let vptr = self.rtti_import_vptrs.remove(&start);
+                if symbol.is_some() || vptr.is_some() { holes.push((start, start + 8)); }
+            });
+        }
         self.imports = bound.into_iter().map(|(name, at)| (at, name)).collect();
         Ok((holes, slots, bind_now, external))
     }
 
     /// Add the base to the link-time address the slot at `slot` holds.
-    fn relative(&mut self, VAddr(slot): VAddr, table: &std::ops::Range<u64>) -> Result<(), String> {
-        if slot < table.end && table.start < slot.saturating_add(8) {
-            return Err(format!("packed relocation slot {slot:#x} lies in its own table"));
-        }
+    fn relative(&mut self, span: std::ops::Range<u64>) -> Result<(), String> {
+        let slot = span.start;
         let value = self.word(slot).map(|link| self.base.wrapping_add(link));
         if !value.is_some_and(|value| self.write(VAddr(slot), value)) {
             return Err(format!("packed relocation slot {slot:#x} is outside the loaded image"));
         }
-        self.relocation_spans.push((slot, slot + 8));
+        self.relocation_spans.push((slot, span.end));
         self.relocated += 1;
         Ok(())
     }
@@ -1973,7 +2024,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.table_data_range(BASE + 0x20c, true), Some((BASE + 0x200, BASE + 0x208)));
     }
 
-    fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
+    pub(crate) fn tags(entries: &[(elf::DynamicTag, u64)]) -> Vec<(u64, u64)> {
         entries.iter().enumerate().flat_map(|(n, &(tag, value))| [(0x100 + 16 * n as u64, tag.0 as u64), (0x108 + 16 * n as u64, value)]).collect()
     }
 
@@ -2107,6 +2158,38 @@ pub(crate) mod tests {
         assert_eq!(loaded.word(BASE + 0x1020), Some(BASE + 0x500));
         assert_eq!(loaded.readonly, [(BASE + 0x280, BASE + 0x288)]);
         Ok(())
+    }
+
+    #[test]
+    fn competing_writes_remove_both_slot_and_static_import_authority() -> Result<(), String> {
+        let load = |offset| {
+            let mut words = tags(&[(elf::DT_JMPREL, 0x600), (elf::DT_PLTRELSZ, 24),
+                (elf::DT_SYMTAB, 0x400), (elf::DT_STRTAB, 0x480), (elf::DT_STRSZ, 3),
+                (elf::DT_RELR, 0x200), (elf::DT_RELRSZ, 8)]);
+            words.extend([(0x600, 0x280), (0x608, (1 << 32) | u64::from(elf::R_X86_64_JUMP_SLOT.0)),
+                (0x418, 1 | (0x12 << 32)), (0x480, 0x6600), (0x200, offset)]);
+            Executable::load(&relro_elf(true, &words), Some(BASE))
+        };
+        let adjacent = load(0x288)?;
+        assert!(adjacent.import_words.contains_key(&(BASE + 0x280)));
+        assert!(adjacent.readonly.contains(&(BASE + 0x280, BASE + 0x288)));
+        for offset in [0x27e, 0x280, 0x286] {
+            let conflict = load(offset)?;
+            assert!(conflict.import_words.is_empty());
+            assert!(!conflict.readonly.iter().any(|&(lo, hi)| lo <= BASE + 0x280 && BASE + 0x280 < hi));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rela_cannot_rewrite_subsequent_packed_metadata() {
+        let mut words = tags(&[(elf::DT_RELA, 0x600), (elf::DT_RELASZ, 24),
+            (elf::DT_RELR, 0x200), (elf::DT_RELRSZ, 8)]);
+        words.extend([(0x600, 0x200), (0x608, u64::from(elf::R_X86_64_RELATIVE.0)),
+            (0x610, 0x328u64.wrapping_sub(BASE)), (0x200, 0x320)]);
+        let mut loaded = image(&words, &[]);
+        let err = loaded.relocate(Some((BASE + 0x100, 0x80)), BASE + 0x1000).expect_err("RELR table rewrite");
+        assert!(err.contains("writes into the packed relocation table"), "{err}");
     }
 
     /// Packed relative relocations add the base to the slots their address and

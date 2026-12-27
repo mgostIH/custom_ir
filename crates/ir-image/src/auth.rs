@@ -4,21 +4,8 @@ use crate::{AdmittedImage, ImageBytes, LoadedExecutable};
 use arch_common::registers::x86::LONG;
 use ir_analysis::{elf as elf_layout, geometry::Permissions, pe as pe_layout};
 use ir_core::provenance::Address;
+use object::elf;
 use std::collections::BTreeMap;
-
-const DT_NULL: i64 = 0;
-const DT_PLTRELSZ: i64 = 2;
-const DT_PLTGOT: i64 = 3;
-const DT_SYMTAB: i64 = 6;
-const DT_RELA: i64 = 7;
-const DT_RELASZ: i64 = 8;
-const DT_RELAENT: i64 = 9;
-const DT_SYMENT: i64 = 11;
-const DT_PLTREL: i64 = 20;
-const DT_JMPREL: i64 = 23;
-const DT_RELRSZ: i64 = 35;
-const DT_RELR: i64 = 36;
-const DT_RELRENT: i64 = 37;
 const R_X86_64_GLOB_DAT: u32 = 6;
 const R_X86_64_JUMP_SLOT: u32 = 7;
 const STB_GLOBAL: u8 = 1;
@@ -80,32 +67,24 @@ impl RawImageAuth {
         {
             let mut tags = BTreeMap::new();
             for entry in dyn_bytes.as_chunks::<16>().0 {
-                let tag = i64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
-                if tag == DT_NULL {
+                let tag =
+                    elf::DynamicTag(i64::from_le_bytes(entry[0..8].try_into().expect("8 bytes")));
+                if tag == elf::DT_NULL {
                     break;
                 }
                 let val = u64::from_le_bytes(entry[8..16].try_into().expect("8 bytes"));
+                // The loader may continue without a certificate when PLTGOT
+                // repeats, but neither resolver header is safe to authenticate.
                 if tags.insert(tag, val).is_some()
-                    && matches!(
-                        tag,
-                        DT_PLTGOT
-                            | DT_SYMTAB
-                            | DT_RELA
-                            | DT_RELASZ
-                            | DT_RELAENT
-                            | DT_SYMENT
-                            | DT_JMPREL
-                            | DT_PLTRELSZ
-                            | DT_PLTREL
-                            | DT_RELR
-                            | DT_RELRSZ
-                            | DT_RELRENT
-                    )
+                    && (tag == elf::DT_PLTGOT || crate::elf::RELOCATION_TAGS.contains(&tag))
                 {
                     return Ok(Self::None);
                 }
             }
-            if let Some(&raw_pltgot) = tags.get(&DT_PLTGOT) {
+            let Ok(tables) = crate::elf::DynamicTables::parse(load_base, &tags) else {
+                return Ok(Self::None);
+            };
+            if let Some(&raw_pltgot) = tags.get(&elf::DT_PLTGOT) {
                 match load_base
                     .checked_add(raw_pltgot)
                     .and_then(|start| Some((start, start.checked_add(24)?)))
@@ -114,25 +93,12 @@ impl RawImageAuth {
                     None => pltgot_overflow = true,
                 }
             }
-            let syment_ok = tags.get(&DT_SYMENT).is_none_or(|&n| n == 24);
-            let relaent_ok = tags.get(&DT_RELAENT).is_none_or(|&n| n == 24);
-            let pltrel_ok = tags.get(&DT_PLTREL).is_none_or(|&k| k == DT_RELA as u64);
-            let symtab = tags.get(&DT_SYMTAB).and_then(|&v| load_base.checked_add(v));
-            if syment_ok
-                && relaent_ok
-                && pltrel_ok
-                && let Some(symtab) = symtab
-            {
+            if let Some(symtab) = tables.symtab {
                 let mut writes = Vec::new();
-                let table = |address, size, width| match (tags.get(&address), tags.get(&size)) {
-                    (None, None) => Some(&[][..]),
-                    (Some(&at), Some(&len)) if len.is_multiple_of(width) => {
-                        read_seg(load_base.checked_add(at)?, len)
-                    }
-                    _ => None,
-                };
-                for (addr_tag, size_tag) in [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)] {
-                    let Some(entries) = table(addr_tag, size_tag, 24) else {
+                let read_table =
+                    |span: &std::ops::Range<u64>| read_seg(span.start, span.end - span.start);
+                for span in tables.rela.into_iter().flatten() {
+                    let Some(entries) = read_table(&span) else {
                         return Ok(Self::None);
                     };
                     for entry in entries.as_chunks::<24>().0 {
@@ -153,15 +119,20 @@ impl RawImageAuth {
                                 u64::from_le_bytes(s[16..24].try_into().expect("8 bytes"))
                             }),
                         );
-                        if extent == 0 {
-                            continue;
-                        }
                         let Some(slot) = load_base.checked_add(r_offset) else {
                             return Ok(Self::None);
                         };
+                        if extent == 0 {
+                            continue;
+                        }
                         let Some(end) = slot.checked_add(extent) else {
                             return Ok(Self::None);
                         };
+                        if tables.relr.as_ref().is_some_and(|table| {
+                            !table.is_empty() && slot < table.end && table.start < end
+                        }) {
+                            return Ok(Self::None);
+                        }
                         writes.push((slot, end));
                         if !matches!(kind.0, R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT) {
                             continue;
@@ -178,29 +149,30 @@ impl RawImageAuth {
                         reloc_syms.insert(slot, valid_sym);
                     }
                 }
-                let Some(relr) = table(DT_RELR, DT_RELRSZ, 8) else {
-                    return Ok(Self::None);
-                };
-                let words = relr
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u64::from_le_bytes);
-                if tags.get(&DT_RELRENT).is_some_and(|&n| n != 8)
-                    || crate::elf::packed_slots(load_base, words, |slot| {
-                        writes.push((
-                            slot,
-                            slot.checked_add(8)
-                                .ok_or("packed relocation extent overflows")?,
-                        ));
+                if let Some(table) = tables.relr {
+                    let Some(relr) = read_table(&table) else {
+                        return Ok(Self::None);
+                    };
+                    let words = relr
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u64::from_le_bytes);
+                    if crate::elf::packed_slots(load_base, &table, words, |span| {
+                        writes.push((span.start, span.end));
                         Ok(())
                     })
                     .is_err()
-                {
-                    return Ok(Self::None);
+                    {
+                        return Ok(Self::None);
+                    }
                 }
-                crate::elf::remove_overlaps(&mut writes, &mut reloc_syms);
+                if !reloc_syms.is_empty() {
+                    crate::elf::visit_overlaps(&mut writes, |slot| {
+                        reloc_syms.remove(&slot);
+                    });
+                }
             }
         }
         Ok(Self::Elf {
@@ -523,21 +495,140 @@ fn elf_span_unverified(executable: LoadedExecutable<'_>, addr: u64, len: u64) ->
 mod tests {
     use super::*;
 
+    // One GLOB_DAT and one JUMP_SLOT, both otherwise certifiable. Also
+    // include an independent packed write so all three formats coexist.
+    fn with_tables(extra: &[(elf::DynamicTag, u64)], offset: u64) -> Vec<u8> {
+        let mut table = vec![
+            (elf::DT_SYMTAB, 0x400),
+            (elf::DT_STRTAB, 0x480),
+            (elf::DT_STRSZ, 3),
+            (elf::DT_RELA, 0x600),
+            (elf::DT_RELASZ, 24),
+            (elf::DT_JMPREL, 0x640),
+            (elf::DT_PLTRELSZ, 24),
+            (elf::DT_RELR, 0x200),
+            (elf::DT_RELRSZ, 8),
+        ];
+        for &(tag, value) in extra {
+            if let Some(entry) = table.iter_mut().find(|(t, _)| *t == tag) {
+                entry.1 = value;
+            } else {
+                table.push((tag, value));
+            }
+        }
+        let mut words = crate::elf::tests::tags(&table);
+        words.extend([
+            (0x418, 1 | (0x12 << 32)),
+            (0x480, 0x6600),
+            (0x600, 0x320),
+            (0x608, (1 << 32) | u64::from(elf::R_X86_64_GLOB_DAT.0)),
+            (0x640, 0x340),
+            (0x648, (1 << 32) | u64::from(elf::R_X86_64_JUMP_SLOT.0)),
+            (0x200, 0x360),
+            (0x500, offset),
+            (0x508, u64::from(elf::R_X86_64_RELATIVE.0)),
+        ]);
+        crate::elf::tests::relro_elf(true, &words)
+    }
+
+    #[test]
+    fn implicit_addend_tables_never_grant_a_raw_certificate() -> Result<(), String> {
+        let base = 0x400000;
+        let clean = with_tables(&[], 0x328);
+        let image = crate::elf::Executable::load(&clean, Some(base))?;
+        let auth = RawImageAuth::from_elf(&clean, base)?;
+        for slot in [base + 0x320, base + 0x340] {
+            assert!(image.import_words.contains_key(&slot));
+            assert!(auth.elf_slot_certified(slot));
+        }
+        let rel = [(elf::DT_REL, 0x500), (elf::DT_RELSZ, 16)];
+        // A complete, disjoint REL table is still unsupported for ELF64.
+        // Include partial overlaps on both sides, a packed slot, and wrap.
+        for offset in [
+            0x328,
+            0x31f,
+            0x320,
+            0x347,
+            0x360,
+            u64::MAX - base - 4,
+            u64::MAX,
+        ] {
+            let raw = with_tables(&rel, offset);
+            let error = crate::elf::Executable::load(&raw, Some(base))
+                .err()
+                .expect("unsupported REL");
+            assert!(error.contains("REL relocation tables"), "{error}");
+            assert!(matches!(
+                RawImageAuth::from_elf(&raw, base)?,
+                RawImageAuth::None
+            ));
+        }
+        for extra in [
+            &rel[..1],
+            &rel[1..],
+            &[(elf::DT_RELENT, 16)],
+            &[(elf::DT_REL, u64::MAX), (elf::DT_RELSZ, 16)],
+            &[(elf::DT_REL, 0x500), (elf::DT_RELSZ, u64::MAX)],
+            &[(elf::DT_PLTREL, elf::DT_REL.0 as u64)],
+        ] {
+            let raw = with_tables(extra, 0x328);
+            assert!(crate::elf::Executable::load(&raw, Some(base)).is_err());
+            assert!(matches!(
+                RawImageAuth::from_elf(&raw, base)?,
+                RawImageAuth::None
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_coordinates_cannot_wrap_to_another_mapped_address() -> Result<(), String> {
+        let base = 0x400000;
+        for tag in [
+            elf::DT_RELA,
+            elf::DT_JMPREL,
+            elf::DT_RELR,
+            elf::DT_SYMTAB,
+            elf::DT_STRTAB,
+        ] {
+            let raw = with_tables(&[(tag, u64::MAX - base + 1)], 0x328);
+            let err = crate::elf::Executable::load(&raw, Some(base))
+                .err()
+                .expect("table address");
+            assert!(err.contains("address overflows"), "{tag:?}: {err}");
+            assert!(matches!(
+                RawImageAuth::from_elf(&raw, base)?,
+                RawImageAuth::None
+            ));
+        }
+        for tag in [elf::DT_RELA, elf::DT_JMPREL, elf::DT_RELR, elf::DT_STRTAB] {
+            let raw = with_tables(&[(tag, u64::MAX - base - 1)], 0x328);
+            let err = crate::elf::Executable::load(&raw, Some(base))
+                .err()
+                .expect("table extent");
+            assert!(err.contains("extent overflows"), "{tag:?}: {err}");
+            assert!(matches!(
+                RawImageAuth::from_elf(&raw, base)?,
+                RawImageAuth::None
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn original_elf_certificates_require_an_exclusive_nonwrapping_write() -> Result<(), String> {
-        use object::elf;
         let base = 0x400000;
         // RELA GLOB_DAT and JMPREL JUMP_SLOT. A second write need not start
         // at either slot to invalidate it, nor carry another imported symbol.
         let check = |offset, kind: elf::RelocationType, packed| -> Result<(bool, bool), String> {
             let tags = [
-                (DT_SYMTAB, 0x400),
-                (DT_RELA, 0x600),
-                (DT_RELASZ, 48),
-                (DT_JMPREL, 0x640),
-                (DT_PLTRELSZ, 24),
-                (DT_RELR, 0x200),
-                (DT_RELRSZ, 16),
+                (elf::DT_SYMTAB, 0x400),
+                (elf::DT_RELA, 0x600),
+                (elf::DT_RELASZ, 48),
+                (elf::DT_JMPREL, 0x640),
+                (elf::DT_PLTRELSZ, 24),
+                (elf::DT_RELR, 0x200),
+                (elf::DT_RELRSZ, 16),
             ];
             let mut words = vec![
                 (0x418, 0x12 << 32),
@@ -559,10 +650,7 @@ mod tests {
                 (0x200, 0x300),
                 (0x208, packed),
             ];
-            for (n, (tag, value)) in tags.into_iter().enumerate() {
-                let at = 0x100 + n as u64 * 16;
-                words.extend([(at, tag as u64), (at + 8, value)]);
-            }
+            words.extend(crate::elf::tests::tags(&tags));
             let raw = crate::elf::tests::relro_elf(true, &words);
             let auth = RawImageAuth::from_elf(&raw, base)?;
             Ok((

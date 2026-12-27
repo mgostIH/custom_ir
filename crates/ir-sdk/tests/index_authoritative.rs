@@ -367,6 +367,14 @@ fn replay<T: Target>(
 ) -> Result<IndexBuildResult> {
     let mut request = IndexBuildRequest::new(program);
     request.links.extend_from_slice(links);
+    replay_request(scratch, label, request)
+}
+
+fn replay_request(
+    scratch: &Scratch,
+    label: &str,
+    mut request: IndexBuildRequest<'_>,
+) -> Result<IndexBuildResult> {
     let cold_path = scratch.path(&format!("{label}.cold.index"));
     let warm_path = scratch.path(&format!("{label}.warm.index"));
     let profile = scratch.path(&format!("{label}.profile.json"));
@@ -407,11 +415,126 @@ fn replay<T: Target>(
     assert_eq!(fs::read(&cold_path)?, fs::read(&warm_path)?);
     let cache = scratch.path(&format!("{label}.qidx"));
     write_query_cache(&cold_path, &cache)?;
-    let mut session = open_index_with_cache(&cold_path, &cache)?;
+    let warm_cache = scratch.path(&format!("{label}.warm.qidx"));
+    write_query_cache(&warm_path, &warm_cache)?;
+    assert_eq!(fs::read(&cache)?, fs::read(&warm_cache)?);
+    let mut session = open_index_with_cache(&warm_path, &cache)?;
     let cached = session.report_snapshot()?;
     assert_eq!(cached.header, cold.artifact.header);
     assert_eq!(cached.functions, cold.artifact.functions);
     Ok(cold)
+}
+
+#[test]
+fn replay_accepts_a_slide_as_a_cold_miss_but_refuses_a_foreign_target() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let program = |at| -> Result<_> {
+        Ok(Program::<Elf64>::from_elf_bytes_at(
+            fs::read(fixture("host.elf"))?,
+            ir_image::PlacementRequest::at(at),
+        )?)
+    };
+    let exports = scratch.path("libfill.index");
+    library(
+        &Program::<Elf64>::open_elf(fixture("libfill.so"))?,
+        &exports,
+    )?;
+    let links = [("libfill.so".into(), exports)];
+    let before = replay(&scratch, "before", &program(0x400000)?, &links)?;
+    let after_program = program(0x800000)?;
+    let after = replay(&scratch, "after", &after_program, &links)?;
+    assert_eq!(
+        row(&after.artifact, "host_peek").entry.1,
+        row(&before.artifact, "host_peek").entry.1 + 0x400000
+    );
+    assert!(!unknown(row(&after.artifact, "host_peek")));
+    let previous = scratch.path("before.cold.index");
+    let mut request = IndexBuildRequest::new(&after_program);
+    request.links.extend_from_slice(&links);
+    request.options.replay = Replay::From(previous.clone());
+    let out = scratch.path("after.from-before.index");
+    request.output = Some(IndexOutput::new(&out));
+    let result = request.build()?;
+    assert_eq!(result.replay.reused_sccs, 0);
+    assert_eq!(result.replay.reanalyzed_sccs, after.replay.reanalyzed_sccs);
+    assert_eq!(fs::read(out)?, fs::read(scratch.path("after.cold.index"))?);
+
+    let pe = Program::<Pe64>::from_pe_bytes(pe_fixture::fixture(false))?;
+    let refused = scratch.path("foreign.index");
+    for (mut foreign, rejection) in [
+        (
+            IndexBuildRequest::fixture(EmbeddedFixture::Thumb),
+            "linking is only supported",
+        ),
+        (
+            IndexBuildRequest::fixture(EmbeddedFixture::N64),
+            "linking is only supported",
+        ),
+        (IndexBuildRequest::new(&pe), "indexed for x86/sysv"),
+    ] {
+        foreign.options.jobs = 3;
+        foreign.output = Some(IndexOutput::new(&refused));
+        foreign.options.replay = Replay::From(previous.clone());
+        expect_refusal(&foreign, "replay archive indexed for x86/sysv");
+        assert!(!refused.exists());
+        foreign.options.replay = Replay::Disabled;
+        foreign.links.extend_from_slice(&links);
+        expect_refusal(&foreign, rejection);
+        assert!(!refused.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_can_replace_its_archive_but_not_with_a_profile() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let source = scratch.path("source.index");
+    let host = Program::<Elf64>::open_elf(fixture("host.elf"))?;
+    let mut request = IndexBuildRequest::new(&host);
+    request.output = Some(IndexOutput::new(&source));
+    request.options.replay = Replay::Record;
+    let cold = request.build()?;
+    let expected = fs::read(&source)?;
+    request.options.replay = Replay::From(source.clone());
+    let in_place = request.build()?;
+    assert_eq!(in_place.replay.reused_sccs, cold.replay.reanalyzed_sccs);
+    assert_eq!(fs::read(&source)?, expected);
+    let alias = scratch.path("alias");
+    fs::hard_link(&source, &alias)?;
+    let dest = scratch.path("new.index");
+    for profile in [&source, &alias] {
+        let mut output = IndexOutput::new(&dest);
+        output.profile = Some(profile.to_owned());
+        request.output = Some(output);
+        expect_refusal(&request, "profile cannot overwrite replay archive");
+        assert_eq!(fs::read(profile)?, expected);
+        assert!(!dest.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_n64_fixture_replays_the_same_immutable_archive_and_cache() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let result = replay_request(
+        &scratch,
+        "linked-boot",
+        IndexBuildRequest::fixture(EmbeddedFixture::N64),
+    )?;
+    let contract = &result.artifact.header.semantic_contract;
+    assert!(matches!(
+        contract.placement,
+        ir_index::ImagePlacement::MappedBoot {
+            memory: ir_index::BootMemory::ImmutableRanges { .. },
+            ..
+        }
+    ));
+    assert_eq!(contract.boot_rodata.len(), 1);
+    assert!(
+        contract.boot_rodata[0].0 <= row(&result.artifact, "entry").entry.1
+            && row(&result.artifact, "entry").entry.1 < contract.boot_rodata[0].1
+    );
+    Ok(())
 }
 
 #[test]
@@ -939,18 +1062,27 @@ fn pe_leaf_excludes_conflicting_callback_and_foreign_flow_loss() -> Result<()> {
     // flow loss owned by D (`flow_losses.owner == D`).
 
     let analyze = |bytes| -> Result<_> {
+        let scratch = Scratch::new()?;
         let pe = Program::<Pe64>::from_pe_bytes(bytes)?;
         let mut request = IndexBuildRequest::new(&pe);
         request.options.import_callbacks = true;
+        let path = scratch.path("callbacks.index");
+        request.options.replay = Replay::Record;
+        request.output = Some(IndexOutput::new(&path));
         let cold = request.build()?;
+        let expected = fs::read(&path)?;
         request.options.jobs = 3;
-        let parallel = request.build()?;
-        let mut bytes = Vec::new();
-        cold.artifact.write(&mut bytes)?;
-        let mut again = Vec::new();
-        parallel.artifact.write(&mut again)?;
-        assert_eq!(again, bytes);
-        Ok((Index::read(bytes.as_slice())?, cold.diagnostics))
+        let parallel = scratch.path("parallel.index");
+        request.output = Some(IndexOutput::new(&parallel));
+        request.build()?;
+        assert_eq!(fs::read(&parallel)?, expected);
+        request.options.replay = Replay::From(path);
+        let warm = request.build()?;
+        assert!(warm.replay.reused_sccs > 0);
+        assert_eq!(warm.diagnostics, cold.diagnostics);
+        let bytes = fs::read(&parallel)?;
+        assert_eq!(bytes, expected);
+        Ok((Index::read(bytes.as_slice())?, warm.diagnostics))
     };
     let (pos_idx, _) = analyze(build_pe(false))?;
     assert!(

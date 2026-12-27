@@ -332,6 +332,13 @@ fn same_leaf_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
         .eq_ignore_ascii_case(b.as_encoded_bytes())
 }
 
+fn check_profile_replay(dest: &Path, replay: Option<&Path>) -> Result<(), String> {
+    if replay.is_some_and(|path| ir_core::io::paths_alias(path, dest)) {
+        return Err("profile cannot overwrite replay archive".into());
+    }
+    Ok(())
+}
+
 pub(super) struct Destination<'a> {
     output: &'a IndexOutput,
     archive: PinnedOutput,
@@ -339,6 +346,7 @@ pub(super) struct Destination<'a> {
     premises: Option<BTreeSet<AcceptedPremise>>,
     inputs: Vec<(&'static str, &'a Path)>,
     origins: &'a [super::OriginFile],
+    replay_path: Option<&'a Path>,
 }
 impl<'a> Destination<'a> {
     pub fn prepare(
@@ -382,9 +390,17 @@ impl<'a> Destination<'a> {
             }
             project.protect(&output_dir, pin.leaf())?;
         }
+        // Replacing a replay archive with its successor is supported. A
+        // profile, however, must never truncate the file supplying replay.
+        let replay_path = match &request.options.replay {
+            Replay::From(path) => Some(path.as_path()),
+            Replay::Disabled | Replay::Record => None,
+        };
         if let Some(pin) = &profile {
+            let dest = pin.pinned_parent().join(pin.leaf());
+            check_profile_replay(&dest, replay_path)?;
             let (idx_dir, idx_leaf) = refresh::target_key(&parent.join(archive.leaf()))?;
-            let (prof_dir, prof_leaf) = refresh::target_key(&pin.pinned_parent().join(pin.leaf()))?;
+            let (prof_dir, prof_leaf) = refresh::target_key(&dest)?;
             if idx_dir == prof_dir && same_leaf_ci(&idx_leaf, &prof_leaf) {
                 return Err("profile and index must have different output paths".into());
             }
@@ -399,8 +415,8 @@ impl<'a> Destination<'a> {
         {
             // A replay may intentionally replace its own archive, but it can
             // never be an implicit workspace destination.
-            if let Replay::From(path) = &request.options.replay {
-                inputs.push(("replay archive", path.as_path()));
+            if let Some(path) = replay_path {
+                inputs.push(("replay archive", path));
             }
             refresh::check_build_inputs(&parent, &inputs)?;
             for name in refresh::BUILD_METADATA_FILES {
@@ -418,6 +434,7 @@ impl<'a> Destination<'a> {
             premises,
             inputs,
             origins: request.origin_sources,
+            replay_path,
         })
     }
     pub fn default_mxcsr(&self) -> bool {
@@ -500,6 +517,7 @@ impl<'a> Destination<'a> {
         };
         if let Some(pin) = self.profile {
             let dest = pin.pinned_parent().join(pin.leaf());
+            check_profile_replay(&dest, self.replay_path)?;
             refresh::check_origin_aliases(self.origins, &dest, "profile")?;
             if ir_core::io::paths_alias(&dest, &target) {
                 return Err("profile cannot overwrite committed archive".into());

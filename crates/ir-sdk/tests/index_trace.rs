@@ -16,6 +16,86 @@ const HOST: &[u8] = include_bytes!("../../../tests/fixtures/link/host.elf");
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[test]
+fn trace_audit_v2_refuses_cross_isa_stale_versions_and_zero_count_witnesses() -> Result<()> {
+    let base = 0x400000;
+    let host =
+        Program::<Elf64>::from_elf_bytes_at(HOST.to_vec(), ir_image::PlacementRequest::at(base))?;
+    let index = IndexBuildRequest::new(&host).build()?.artifact;
+    let capture = |arch: &str, module_base: u64| {
+        json!({
+            "trace_version":2,"image_sha1":host.digest(),"arch":arch,"module_base":module_base,
+            "records":[{"kind":"edge","edge_kind":trace::EdgeKind::IndirectCall,
+                "src_rva":0x1000,"src_context":0,"dst_rva":0x1004,"dst_context":0,"count":1}]
+        })
+        .to_string()
+    };
+    let refusal = |trace: &Trace| {
+        trace::trace_audit(TraceAuditRequest {
+            index: &index,
+            trace,
+        })
+        .err()
+        .expect("invalid witness")
+        .to_string()
+    };
+    for arch in ["gba", "mips"] {
+        let foreign = Trace::parse(&capture(arch, base), host.digest(), base)?.bind_isa(arch)?;
+        assert!(refusal(&foreign).contains("trace architecture mismatch"));
+    }
+    let mut trace =
+        Trace::parse(&capture("x86", 0x60000000), host.digest(), base)?.bind_isa("x86")?;
+    let report = trace::trace_audit(TraceAuditRequest {
+        index: &index,
+        trace: &trace,
+    })?;
+    assert_eq!(report.counts.unmatched_site, 1);
+    for version in [0, 1, 3] {
+        trace.trace_version = version;
+        assert!(
+            trace::trace_audit(TraceAuditRequest {
+                index: &index,
+                trace: &trace
+            })
+            .is_err()
+        );
+    }
+    trace.trace_version = 2;
+    *trace
+        .edges
+        .get_mut(&(base + 0x1000))
+        .expect("source")
+        .values_mut()
+        .next()
+        .expect("edge") = 0;
+    assert!(refusal(&trace).contains("count"));
+    Ok(())
+}
+
+#[test]
+fn relocated_v2_witness_checks_static_and_runtime_endpoints_independently() -> Result<()> {
+    let host = Program::<Elf64>::from_elf_bytes(HOST.to_vec())?;
+    let parse = |runtime: u64, image_base: u64| {
+        Trace::parse(&json!({"trace_version":2,"image_sha1":host.digest(),
+        "arch":"x86","module_base":runtime,"records":[{"kind":"call_sample","site_rva":1,"callee_rva":4,"regs":{"rsp":0x8000}}]
+    }).to_string(),host.digest(),image_base)
+    };
+    let last = u64::MAX - 4;
+    let valid = parse(last, last)?.bind_isa("x86")?;
+    assert_eq!(valid.call_samples[&(last + 1)][0].callee, u64::MAX);
+    assert!(
+        parse(last + 1, 0)
+            .expect_err("runtime overflow")
+            .contains("runtime address space")
+    );
+    assert!(
+        parse(0, last + 1)
+            .expect_err("static overflow")
+            .contains("static address space")
+    );
+    Ok(())
+}
+
+#[test]
 fn trace_audit_v2_accepts_machine_target_and_reports_discrepancy() -> Result<()> {
     let host = Program::<Elf64>::from_elf_bytes(HOST.to_vec())?;
     let index = IndexBuildRequest::new(&host).build()?.artifact;
