@@ -298,7 +298,7 @@ fn published_receipt_embeds_new_solver_pin_and_rejects_old_pin() {
         wire::decode(&fs::read(path_for(&dir.0, "proofs", &old_key)).expect("proof")).expect("decode proof");
     match &mut proof.evidence {
         wire::EvidenceRecord::Exact(wire::ExactRecord::ExactSmtUnsat { solver_revision, .. }) => {
-            assert_eq!(solver_revision, "8ad8abfbae520a5dc501153b6884d26c42ba86d0");
+            assert_eq!(solver_revision, "eb4374daaa543ef9674ac3704e9c1b9ed370de5b");
             *solver_revision = "efe94012608a8ae23565ca161cc480d25723339d".into();
         }
         other @ (wire::EvidenceRecord::Exact(_)
