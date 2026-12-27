@@ -195,10 +195,30 @@ pub fn replay_seed_on_subject(
         .replay_reach(site, witness)
 }
 
+/// Whether seed replay assumes naturally aligned guest loads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SeedAlignment {
+    /// Leave loads unaligned.
+    #[default]
+    Unaligned,
+    /// Assume naturally aligned loads (N64 only).
+    Aligned,
+}
+
+/// Whether the originating exploration included initial writable/boot data.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SeedInitialData {
+    /// No initial data was mapped (required by seed schema v1).
+    #[default]
+    Omitted,
+    /// Initial data was mapped (rejected by seed schema v1).
+    Included,
+}
+
 /// Build and independently replay-verify a schema v1 seed from a winning concolic witness.
 ///
 /// Mirrors `concolic/seed.rs` replay semantics: constructs `MachinePreparation`
-/// with `private_stack = true`, `ordinary_ram = !memory.is_empty()`, `aligned`,
+/// with `private_stack = true`, `ordinary_ram = !memory.is_empty()`, `alignment`,
 /// `mxcsr`, `inline_depth`, and `CommitPoint::Exit`, then verifies reachability
 /// through `ir_sat::check::Scope::replay_reach` before setting `replayed = true`.
 #[allow(clippy::too_many_arguments)]
@@ -210,14 +230,15 @@ pub fn build_and_verify_seed(
     target_label: &str,
     witness: &Inputs,
     inline_depth: usize,
-    aligned: bool,
-    include_initial_data: bool,
+    alignment: SeedAlignment,
+    initial_data: SeedInitialData,
     max_steps: usize,
     base_digest: Option<&str>,
 ) -> std::result::Result<VerifiedSeed, String> {
-    if include_initial_data {
+    if initial_data == SeedInitialData::Included {
         return Err("seed v1 does not carry --include-initial-data".into());
     }
+    let aligned = alignment == SeedAlignment::Aligned;
     if target_label.starts_with("bb") {
         return Err(
             "--emit-seed requires a guest PC target (0xPC), not raw block index bbN".into(),

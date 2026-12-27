@@ -271,11 +271,6 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
                 "assume_default_mxcsr requires an ELF or PE image",
             ));
         }
-        if self.assume_aligned_loads && T::MACHINE != MachineTarget::MIPS_O32 {
-            return Err(SdkError::invalid_argument(
-                "assume_aligned_loads requires an N64 image",
-            ));
-        }
         let has_receipts = self.receipts.is_some();
         if has_receipts {
             if self.ordinary_ram == Some(false) {

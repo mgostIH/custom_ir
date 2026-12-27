@@ -27,6 +27,27 @@ use ir_protocol::{ImageContract, RuntimeError, transport::TransportMachine};
 
 use crate::error::{Result, SdkError};
 
+/// Adapter stderr forwarding policy on session/collector close.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StderrPolicy {
+    /// Do not forward adapter stderr tail on close.
+    Suppress,
+    /// Forward the bounded adapter stderr tail on close.
+    #[default]
+    Forward,
+}
+
+impl StderrPolicy {
+    /// Convert a configuration flag into an explicit [`StderrPolicy`].
+    pub const fn from_forward_flag(forward: bool) -> Self {
+        if forward {
+            Self::Forward
+        } else {
+            Self::Suppress
+        }
+    }
+}
+
 /// Executable name of the Linux x86-64 `ptrace` adapter.
 pub const LINUX_ADAPTER: &str = "ir-linux-adapter";
 /// Environment variable overriding [`LINUX_ADAPTER`] discovery.
@@ -583,9 +604,9 @@ impl AdapterProcess {
         self.stderr.take().and_then(|cap| cap.finish())
     }
 
-    /// Enable or disable forwarding the adapter's rolling stderr tail on close.
-    pub fn set_forward_stderr(&mut self, forward: bool) {
-        self.forward_stderr = forward;
+    /// Configure whether the adapter's rolling stderr tail is forwarded on close.
+    pub fn set_forward_stderr(&mut self, policy: StderrPolicy) {
+        self.forward_stderr = policy == StderrPolicy::Forward;
     }
 
     /// Borrow the connected `IRPB v8` transport machine.

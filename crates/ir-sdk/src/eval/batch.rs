@@ -394,7 +394,7 @@ pub fn evaluate_call_sites(
                     CallerFacts::new(&mut resolver, site.caller.into()).ok(),
                 ));
             }
-            let verified = if needs_caller_facts {
+            if needs_caller_facts {
                 match caller_layout.as_mut().and_then(|(_, caller)| caller.as_mut()) {
                     Some(facts) if facts.verify_call_site(target_entry, &site).is_some() => {
                         facts.prove(&mut resolver, target_entry, &site, &mut predecessor_budget)
@@ -424,8 +424,7 @@ pub fn evaluate_call_sites(
                         None
                     }
                 }
-            };
-            verified
+            }
         } else {
             None
         };

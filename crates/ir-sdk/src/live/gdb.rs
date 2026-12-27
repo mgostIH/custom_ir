@@ -710,7 +710,7 @@ impl GdbTargetSpec {
         timeout_ms: u64,
         max_events: usize,
         on_close: GdbClosePolicy,
-        allow_unverified: bool,
+        verification: GdbVerificationPolicy,
     ) -> Command {
         let mut cmd = Command::new(adapter);
         cmd.arg("--connect")
@@ -736,7 +736,7 @@ impl GdbTargetSpec {
         if let Some(rb) = runtime_base {
             cmd.arg("--runtime-base").arg(format!("{rb:#x}"));
         }
-        if allow_unverified {
+        if verification == GdbVerificationPolicy::AllowUnverified {
             cmd.arg("--allow-unverified");
         }
         for s in &self.exec_spans {
@@ -1198,6 +1198,11 @@ impl<T: Target> Session<T, Gdb> {
             };
             let expected = spec.expected_contract()?;
             let adapter = locate_named(GDB_ADAPTER, GDB_ADAPTER_ENV, config.adapter.as_deref())?;
+            let verification = if config.allow_unverified {
+                GdbVerificationPolicy::AllowUnverified
+            } else {
+                GdbVerificationPolicy::VerifiedOnly
+            };
             let cmd = spec.command(
                 &adapter,
                 &config.endpoint,
@@ -1205,11 +1210,13 @@ impl<T: Target> Session<T, Gdb> {
                 timeout_ms,
                 config.max_events,
                 config.on_close,
-                config.allow_unverified,
+                verification,
             );
             let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
-            proc.set_forward_stderr(config.forward_stderr);
+            proc.set_forward_stderr(super::process::StderrPolicy::from_forward_flag(
+                config.forward_stderr,
+            ));
             build_session(
                 session_id,
                 proc,
@@ -1270,6 +1277,11 @@ impl<T: Target> Session<T, Gdb> {
             spec.apply_revision(rev.revision())?;
             let expected = spec.expected_contract()?;
             let adapter = locate_named(GDB_ADAPTER, GDB_ADAPTER_ENV, config.adapter.as_deref())?;
+            let verification = if config.allow_unverified {
+                GdbVerificationPolicy::AllowUnverified
+            } else {
+                GdbVerificationPolicy::VerifiedOnly
+            };
             let cmd = spec.command(
                 &adapter,
                 &config.endpoint,
@@ -1277,11 +1289,13 @@ impl<T: Target> Session<T, Gdb> {
                 timeout_ms,
                 config.max_events,
                 config.on_close,
-                config.allow_unverified,
+                verification,
             );
             let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
-            proc.set_forward_stderr(config.forward_stderr);
+            proc.set_forward_stderr(super::process::StderrPolicy::from_forward_flag(
+                config.forward_stderr,
+            ));
             build_session(
                 session_id,
                 proc,
@@ -1324,7 +1338,7 @@ impl<T: Target> Session<T, Gdb> {
     }
 
     /// Apply an explicit revision transition with optional live-revision guard
-    /// and `from_observed` reconciliation.
+    /// and [`TransitionBaseline`] reconciliation policy.
     pub fn apply_revision_transition(
         &mut self,
         revision_id: RevisionId,
@@ -1332,7 +1346,7 @@ impl<T: Target> Session<T, Gdb> {
         rev_base_sha1: &str,
         rev_static_base: u64,
         expected_live_revision_id: Option<RevisionId>,
-        from_observed: bool,
+        baseline: TransitionBaseline,
     ) -> Result<MutationOutcome> {
         self.apply_revision_inner(
             revision_id,
@@ -1340,7 +1354,7 @@ impl<T: Target> Session<T, Gdb> {
             rev_base_sha1,
             rev_static_base,
             expected_live_revision_id,
-            from_observed,
+            baseline == TransitionBaseline::ObservedLive,
         )
     }
 
@@ -1349,6 +1363,16 @@ impl<T: Target> Session<T, Gdb> {
     pub fn diff_live(&mut self, max_bytes: usize) -> Result<LiveDiffReport> {
         self.diff_live_inner(max_bytes)
     }
+}
+
+/// Expected pre-transition live byte baseline for [`Session::apply_revision_transition`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TransitionBaseline {
+    /// Require live bytes to match the session's tracked active revision.
+    #[default]
+    TrackedState,
+    /// Reconcile from observed live bytes (marks evidence level diverged).
+    ObservedLive,
 }
 
 /// Whether a GDB probe's span address is fixed or slides with runtime relocation.
@@ -1437,7 +1461,7 @@ pub fn collect_gdb_recording(
             timeout_ms,
             max_events,
             on_close,
-            verification == GdbVerificationPolicy::AllowUnverified,
+            verification,
         );
         let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)
@@ -1525,7 +1549,7 @@ pub fn gdb_return_check(
             timeout_ms,
             1024,
             on_close,
-            verification == GdbVerificationPolicy::AllowUnverified,
+            verification,
         );
         let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)

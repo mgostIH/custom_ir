@@ -46,9 +46,9 @@ pub use host::{
 };
 pub use lift::{LiftedProgram, lift_program};
 pub use seed::{
-    MAX_INLINE_DEPTH as MAX_SEED_INLINE_DEPTH, SEED_PROVENANCE, SeedBinding, SeedBindingKind,
-    SeedInputEntry, VerifiedSeed, build_and_verify_seed, publish_seed, replay_seed_on_code,
-    replay_seed_on_subject, validate_seed, verify_seed_binding,
+    MAX_INLINE_DEPTH as MAX_SEED_INLINE_DEPTH, SEED_PROVENANCE, SeedAlignment, SeedBinding,
+    SeedBindingKind, SeedInitialData, SeedInputEntry, VerifiedSeed, build_and_verify_seed,
+    publish_seed, replay_seed_on_code, replay_seed_on_subject, validate_seed, verify_seed_binding,
 };
 
 /// Maximum number of symbolic registers accepted per exploration.
@@ -1000,8 +1000,12 @@ fn execute_concolic_inner(
             &seed_target,
             &win.inputs,
             spec.inline_depth,
-            false,
-            spec.include_initial_data,
+            SeedAlignment::Unaligned,
+            if spec.include_initial_data {
+                SeedInitialData::Included
+            } else {
+                SeedInitialData::Omitted
+            },
             spec.limits.max_steps,
             spec.base_digest.as_deref(),
         )

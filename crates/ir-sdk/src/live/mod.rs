@@ -27,12 +27,12 @@ pub use gdb::{
     DEFAULT_GDB_TIMEOUT_MS, GDB_INTERRUPT_CUSHION_MS, GdbAttachConfig, GdbClosePolicy,
     GdbExecSpan, GdbPatchOverlay, GdbProbeAddressMode, GdbProbeSpec, GdbTargetSpec,
     GdbVerificationPolicy, MAX_ARGV_PATCH_BYTES, MAX_GDB_TIMEOUT_MS, MIN_GDB_TIMEOUT_MS,
-    bounded_gdb_timeout, is_loopback_endpoint,
+    TransitionBaseline, bounded_gdb_timeout, is_loopback_endpoint,
 };
 pub use linux::{
     DiffAddrSpace, DiffMemSpan, ElfPlacementMode, LinuxDiffConfig, LinuxDiffOutcome,
-    LinuxLaunchConfig, StderrPolicy, build_elf_contract, parse_elf64_load_spans,
-    validate_linux_arguments, verify_runtime_mappings,
+    LinuxLaunchConfig, build_elf_contract, parse_elf64_load_spans, validate_linux_arguments,
+    verify_runtime_mappings,
 };
 pub use mgba::{
     DEFAULT_GBA_STEPS, DEFAULT_GBA_TIMEOUT_MS, GbaSaveRamInput, GbaStateInput, KeysSource,
@@ -47,7 +47,7 @@ pub use mgba::{
 };
 pub use process::{
     GDB_ADAPTER, GDB_ADAPTER_ENV, LINUX_ADAPTER, LINUX_ADAPTER_ENV, MGBA_ADAPTER, MGBA_ADAPTER_ENV,
-    ReapReport, locate_linux_adapter, locate_named, read_no_symlink_regular_file,
+    ReapReport, StderrPolicy, locate_linux_adapter, locate_named, read_no_symlink_regular_file,
     validate_no_symlink_regular_file,
 };
 pub use session::{

@@ -115,15 +115,7 @@ pub enum ElfPlacementMode {
     Pie,
 }
 
-/// Adapter stderr forwarding policy on session/collector close.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum StderrPolicy {
-    /// Do not forward adapter stderr tail on close.
-    Suppress,
-    /// Forward the bounded adapter stderr tail on close.
-    #[default]
-    Forward,
-}
+pub use super::process::StderrPolicy;
 
 /// Configuration for one-shot live-vs-IR differential execution on Linux x86-64.
 #[derive(Clone, Debug)]
@@ -365,7 +357,7 @@ pub fn build_elf_contract(program: &Program<Elf64>) -> Result<ImageContract> {
 pub fn verify_runtime_mappings(
     expected: &ImageContract,
     actual: &Placement,
-    pie: bool,
+    placement_mode: ElfPlacementMode,
 ) -> Result<()> {
     let mut exp_spans = expected
         .placement
@@ -382,7 +374,8 @@ pub fn verify_runtime_mappings(
     exp_spans.sort_unstable();
     let mut observed = actual.mapping_spans.clone();
     observed.sort_unstable();
-    if exp_spans != observed || (!pie && actual.runtime_base != 0) {
+    if exp_spans != observed || (placement_mode == ElfPlacementMode::Fixed && actual.runtime_base != 0)
+    {
         return Err(SdkError::analysis(
             "adapter runtime mappings do not match ELF load segments",
         ));
@@ -478,8 +471,13 @@ impl Session<Elf64, Linux> {
                 &expected,
             )
             .map_err(|e| SdkError::analysis(e.to_string()))?;
-            proc.set_forward_stderr(config.forward_stderr);
-            verify_runtime_mappings(&expected, &proc.machine().contract().placement, is_pie)?;
+            proc.set_forward_stderr(StderrPolicy::from_forward_flag(config.forward_stderr));
+            let placement_mode = if is_pie {
+                ElfPlacementMode::Pie
+            } else {
+                ElfPlacementMode::Fixed
+            };
+            verify_runtime_mappings(&expected, &proc.machine().contract().placement, placement_mode)?;
             build_session(
                 session_id,
                 proc,
@@ -536,11 +534,11 @@ pub fn collect_linux_recording(
         validate_linux_arguments(args)?;
         let mut process = AdapterProcess::start(adapter, image_path, args, deadline, max_events, expected)
             .map_err(|e| SdkError::analysis(e.to_string()))?;
-        process.set_forward_stderr(stderr_policy == StderrPolicy::Forward);
+        process.set_forward_stderr(stderr_policy);
         verify_runtime_mappings(
             expected,
             &process.machine().contract().placement,
-            placement_mode == ElfPlacementMode::Pie,
+            placement_mode,
         )?;
         let machine = process.machine();
         let contract = machine.contract().clone();
@@ -713,8 +711,13 @@ pub fn linux_diff_exec(
             &expected,
         )
         .map_err(|e| SdkError::analysis(e.to_string()))?;
-        process.set_forward_stderr(config.forward_stderr);
-        verify_runtime_mappings(&expected, &process.machine().contract().placement, elf_img.pie)?;
+        process.set_forward_stderr(StderrPolicy::from_forward_flag(config.forward_stderr));
+        let placement_mode = if elf_img.pie {
+            ElfPlacementMode::Pie
+        } else {
+            ElfPlacementMode::Fixed
+        };
+        verify_runtime_mappings(&expected, &process.machine().contract().placement, placement_mode)?;
         let machine = process.machine();
         let id = machine
             .install(ProbeSpec {

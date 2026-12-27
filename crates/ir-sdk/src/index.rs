@@ -48,7 +48,7 @@ pub struct IndexBuildOptions {
     pub frame: FrameContract,
     /// Assume default MXCSR rounding/exception bits on x86-64 images.
     pub assume_default_mxcsr: bool,
-    /// Assume naturally aligned loads on targets that support it (GBA/N64).
+    /// Assume naturally aligned loads on targets that support it (N64 only).
     pub assume_aligned_loads: bool,
     /// Optional upper bound on discovered functions (`None` indexes all reachable roots).
     pub max_functions: Option<usize>,

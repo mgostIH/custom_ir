@@ -413,7 +413,9 @@ pub fn open_mgba_process(
     cmd.arg("--max-steps").arg(config.max_steps.to_string());
     let mut proc = AdapterProcess::start_command(cmd, deadline, expected)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
-    proc.set_forward_stderr(config.forward_stderr);
+    proc.set_forward_stderr(super::process::StderrPolicy::from_forward_flag(
+        config.forward_stderr,
+    ));
     Ok((proc, config.max_steps))
 }
 

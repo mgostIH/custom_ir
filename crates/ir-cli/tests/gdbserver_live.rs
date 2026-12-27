@@ -687,7 +687,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 &sha1,
                 prog.image().load_base(),
                 None,
-                false,
+                ir_sdk::live::TransitionBaseline::TrackedState,
             )
             .expect("preflight mismatch");
         assert!(
@@ -701,7 +701,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 &sha1,
                 prog.image().load_base(),
                 None,
-                true,
+                ir_sdk::live::TransitionBaseline::ObservedLive,
             )
             .expect("recover base from_observed");
         assert!(
@@ -723,7 +723,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         let close = session.close();
         assert!(close.reaped && close.detach_ok, "{close:?}");
 
-        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision_transition(from_observed: true)
+        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision_transition(ObservedLive)
         // with 0 writes MUST still taint evidence_level = diverged and update active_revision!
         let (_gs2, port2) = spawn_gdbserver_launch(&bin);
         let (_prog2, mut session2) = attach_elf(&bin, port2, 1024);
@@ -735,7 +735,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 rev.base_digest(),
                 rev.base().image().load_base(),
                 None,
-                true,
+                ir_sdk::live::TransitionBaseline::ObservedLive,
             )
             .expect("from_observed zero writes");
         assert!(
