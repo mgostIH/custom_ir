@@ -12,7 +12,7 @@ use std::{
 };
 
 use ir_core::{
-    ast::{Bits, RegId, Width},
+    ast::{Bits, Width},
     provenance::Address,
 };
 use ir_image::{PatchEdit, PatchSet};
@@ -48,8 +48,8 @@ pub struct ScenarioSummary {
     pub discovered_rdi: u64,
     /// Guest PC of the discovered trap hit (`CHECK_INPUT_PC + 8`).
     pub discovered_trap_pc: Option<u64>,
-    /// True when independent replay of the winning case succeeded.
-    pub winner_replay_verified: bool,
+    /// Replay verification status of the winning case.
+    pub winner_replay_status: ir_sdk::ReplayStatus,
     /// True when `Base`-bound seed verified on `Program<Elf64>` and failed on `Revision<Elf64>`.
     pub base_seed_binding_checked: bool,
     /// True when `Revision`-bound seed verified on `Revision<Elf64>` and failed on `Program<Elf64>`.
@@ -226,10 +226,10 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         (DEREF_TRAP_PC, "deref_and_trap", deref_trap_bytes),
     ]);
     let program = Program::<Elf64>::from_elf_bytes(elf)?;
-    let rax = X86Reg::from_id(RegId(0)).ok_or_else(|| SdkError::target("missing rax"))?;
-    let rdi = X86Reg::from_id(RegId(7)).ok_or_else(|| SdkError::target("missing rdi"))?;
-    let rsi = X86Reg::from_id(RegId(6)).ok_or_else(|| SdkError::target("missing rsi"))?;
-    let ymm0h = X86Reg::from_id(RegId(48)).ok_or_else(|| SdkError::target("missing ymm0h"))?;
+    let rax = X86Reg::RAX;
+    let rdi = X86Reg::RDI;
+    let rsi = X86Reg::RSI;
+    let ymm0h = X86Reg::YMM0H;
 
     // Step 1: Concrete AVX2/FMA evaluation (with optional Cranelift JIT parity).
     let fma_eval = program
@@ -305,7 +305,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         .map(Bits::low_u64)
         .ok_or_else(|| SdkError::analysis("winning case missing rdi"))?;
     let discovered_trap_pc = winner.trap.as_ref().and_then(|t| t.pc).map(|a| a.pc);
-    let winner_replay_verified = winner.replay_verified;
+    let winner_replay_status = winner.replay_status;
     let base_seed = base_seed_report
         .verified_seed
         .as_ref()
@@ -428,7 +428,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
                     },
                     "magic_and_bounds",
                 )?;
-                let rdx = X86Reg::from_id(RegId(2)).ok_or_else(|| SdkError::target("missing rdx"))?;
+                let rdx = X86Reg::RDX;
                 let reach = bench_prog
                     .function(sym.pc)?
                     .concolic()
@@ -495,7 +495,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         cranelift_parity_matched,
         discovered_rdi,
         discovered_trap_pc,
-        winner_replay_verified,
+        winner_replay_status,
         base_seed_binding_checked,
         revision_seed_binding_checked,
         reached_with_concretization,
@@ -517,10 +517,10 @@ fn main() -> Result<()> {
     println!("fma_rax={:#x} ymm0h_zeroed={} mxcsr={}", summary.fma_rax, summary.fma_ymm0h_zeroed, summary.fma_returned_with_mxcsr);
     println!("cranelift_parity={:?}", summary.cranelift_parity_matched);
     println!(
-        "discovered_rdi={:#x} trap_pc={:?} replay_verified={} reached_with_concretization={}",
+        "discovered_rdi={:#x} trap_pc={:?} replay_status={:?} reached_with_concretization={}",
         summary.discovered_rdi,
         summary.discovered_trap_pc.map(|p| format!("{p:#x}")),
-        summary.winner_replay_verified,
+        summary.winner_replay_status,
         summary.reached_with_concretization
     );
     println!(
@@ -538,7 +538,11 @@ fn main() -> Result<()> {
     if let Some(executed) = summary.optional_benchmark_count {
         println!("optional_benchmarks_executed={executed}");
     }
-    if summary.fma_rax != F32_14 || !summary.patched_replay_clean || !summary.patched_concolic_no_trap_found {
+    if summary.fma_rax != F32_14
+        || summary.winner_replay_status != ir_sdk::ReplayStatus::TargetVerified
+        || !summary.patched_replay_clean
+        || !summary.patched_concolic_no_trap_found
+    {
         return Err(SdkError::analysis("example 05 scenario assertions failed"));
     }
     Ok(())

@@ -28,20 +28,18 @@ use std::{
 
 use arch_common::{Lifter, Window, registers::x86::LONG};
 use ir_core::{
-    ast::{Binary, Binding, Bits, Block, Function, Inst, Op, Operand, RegId, Term, ValueId, Width},
+    ast::{Binary, Binding, Bits, Block, Function, Inst, Op, Operand, Term, ValueId, Width},
     provenance::Address,
 };
-use ir_image::{AdmissionPolicy, ImageSource, PatchEdit, PatchSet, PlacementRequest, admit};
+use ir_image::{PatchEdit, PatchSet};
 use ir_sat::{
     equiv::RamLimits,
     receipt::{self, ExactMethod, Request},
     spec::{BinaryExit, Bus, Contract as SpecContract, Output, WordInit},
 };
 use ir_sdk::{
-    compare::{
-        AxiomSubject, CompareVerdict, PinnedComparisonOptions, RelationalProofKind, compare_ir,
-        expected_pinned_contract,
-    },
+    ByteLen, GuestSpan, MxcsrPolicy, StackLayout,
+    compare::{CompareVerdict, RelationalProofKind, compare_ir},
     prelude::*,
 };
 
@@ -67,12 +65,7 @@ const CRC32_R32_R8: &[u8] = &[0xf2, 0x40, 0x0f, 0x38, 0xf0, 0xc6]; // crc32 eax,
 const PCLMUL_KEY_LO: u64 = 0x82f6_3b78_0000_0001;
 const PCLMUL_KEY_HI: u64 = 0x0001_5444_2bd4_a5a5;
 const PCLMUL_KEY_PAIR: u128 = (PCLMUL_KEY_LO as u128) | ((PCLMUL_KEY_HI as u128) << 64);
-const REG_RAX: RegId = RegId(0);
-const REG_RDI: RegId = RegId(7);
-const REG_RSI: RegId = RegId(6);
-const REG_XMM0: RegId = RegId(32);
-const REG_XMM1: RegId = RegId(33);
-const REG_MXCSR: RegId = arch_common::registers::x86::MXCSR;
+const SYSV_STACK: StackLayout = StackLayout::new(256, 16, 8);
 const XMM_WIDTH: Width = Width::new(128).expect("positive XMM width");
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -336,9 +329,8 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
     );
     let good_prog = Program::<Elf64>::from_elf_bytes(good_elf)?;
     let bad_prog = Program::<Elf64>::from_elf_bytes(bad_elf)?;
-    let rax = X86Reg::from_id(REG_RAX).ok_or_else(|| SdkError::target("missing rax"))?;
-    let rsp = X86Reg::from_id(arch_common::registers::x86::RSP)
-        .ok_or_else(|| SdkError::target("missing rsp"))?;
+    let rax = X86Reg::RAX;
+    let rsp = X86Reg::RSP;
 
     // Route CRC32C lookup comparison directly through `ir_sdk::compare` (machine
     // ELF with `.rodata` table AND zero-gate IR check via `compare_ir`).
@@ -346,7 +338,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
         .function(CRC32_HW_PC)?
         .compare(good_prog.function(CRC32_TBL_PC)?)
         .canonical_inputs()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .run()?;
     if !matches!(machine_out.verdict(), CompareVerdict::Equivalent(_) | CompareVerdict::Conditional(_))
@@ -362,7 +354,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
         .function(CRC32_HW_PC)?
         .compare(bad_prog.function(CRC32_TBL_PC)?)
         .canonical_inputs()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .run()?;
     let bad_diverged = matches!(machine_bad_out.verdict(), CompareVerdict::Divergent(_));
@@ -403,7 +395,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
     let good_ir_out = compare_ir(
         &hardware,
         &lookup_ir,
-        BTreeSet::from([REG_RAX]),
+        BTreeSet::from([X86Reg::RAX.id()]),
         &[],
         &[(RODATA_BASE, good_bytes.as_slice())],
         RamLimits { max_gates: 0, ..RamLimits::default() },
@@ -418,7 +410,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
     let bad_ir_out = compare_ir(
         &hardware,
         &lookup_ir,
-        BTreeSet::from([REG_RAX]),
+        BTreeSet::from([X86Reg::RAX.id()]),
         &[],
         &[(RODATA_BASE, bad_bytes.as_slice())],
         RamLimits::default(),
@@ -440,8 +432,8 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
         insts.push(Inst { results, op, args });
         out
     };
-    let rax_v = emit(Some(Width::B64), Op::ReadReg(REG_RAX, Width::B64), vec![]).expect("rax");
-    let rsi_v = emit(Some(Width::B64), Op::ReadReg(REG_RSI, Width::B64), vec![]).expect("rsi");
+    let rax_v = emit(Some(Width::B64), Op::ReadReg(X86Reg::RAX.id(), Width::B64), vec![]).expect("rax");
+    let rsi_v = emit(Some(Width::B64), Op::ReadReg(X86Reg::RSI.id(), Width::B64), vec![]).expect("rsi");
     let acc_bits: Vec<_> = (0..32u16)
         .filter_map(|bit| emit(Some(Width::B1), Op::Extract { width: Width::B1, lo: bit }, vec![rax_v.clone()]))
         .collect();
@@ -475,7 +467,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
         packed = emit(Some(w), Op::Concat, vec![packed, out_bits[out_bit].clone()]).expect("concat");
     }
     let zext = emit(Some(Width::B64), Op::ZExt(Width::B64), vec![packed]).expect("zext");
-    emit(None, Op::WriteReg(REG_RAX, Width::B64), vec![zext]);
+    emit(None, Op::WriteReg(X86Reg::RAX.id(), Width::B64), vec![zext]);
     let gf2_ref = Function {
         name: "gf2_crc32c".into(),
         params: vec![],
@@ -485,7 +477,7 @@ fn verify_crc32c_zero_gate() -> Result<(u64, u64, bool)> {
     let gf2_out = compare_ir(
         &hardware,
         &gf2_ref,
-        BTreeSet::from([REG_RAX]),
+        BTreeSet::from([X86Reg::RAX.id()]),
         &[],
         &[],
         RamLimits::default(),
@@ -532,7 +524,7 @@ fn verify_pclmulqdq_zero_gate() -> Result<bool> {
             l_insts.push(Inst { results, op, args });
             out
         };
-        let const_reg = if key_in_src1 { REG_XMM0 } else { REG_XMM1 };
+        let const_reg = if key_in_src1 { X86Reg::XMM0.id() } else { X86Reg::XMM1.id() };
         emit_l(
             None,
             Op::WriteReg(const_reg, XMM_WIDTH),
@@ -594,7 +586,7 @@ fn verify_pclmulqdq_zero_gate() -> Result<bool> {
             r_insts.push(Inst { results, op, args });
             out
         };
-        let sym_reg = if key_in_src1 { REG_XMM1 } else { REG_XMM0 };
+        let sym_reg = if key_in_src1 { X86Reg::XMM1.id() } else { X86Reg::XMM0.id() };
         let sym_vec = emit_r(Some(XMM_WIDTH), Op::ReadReg(sym_reg, XMM_WIDTH), vec![]).expect("sym");
         let sym_bits: Vec<_> = (0..64u16)
             .filter_map(|j| emit_r(Some(Width::B1), Op::Extract { lo: j, width: Width::B1 }, vec![sym_vec.clone()]))
@@ -616,7 +608,7 @@ fn verify_pclmulqdq_zero_gate() -> Result<bool> {
             out_bits.push(expr.unwrap_or_else(|| Operand::Imm(Bits::from_u64(Width::B1, 0))));
         }
         let packed = concat_balanced(&mut emit_r, &out_bits);
-        emit_r(None, Op::WriteReg(REG_XMM0, XMM_WIDTH), vec![packed]);
+        emit_r(None, Op::WriteReg(X86Reg::XMM0.id(), XMM_WIDTH), vec![packed]);
         let right_fn = Function {
             name: "pclmul_xor_ref".into(),
             params: vec![],
@@ -628,7 +620,7 @@ fn verify_pclmulqdq_zero_gate() -> Result<bool> {
         let out = compare_ir(
             &left_fn,
             &right_fn,
-            BTreeSet::from([REG_XMM0]),
+            BTreeSet::from([X86Reg::XMM0.id()]),
             &[],
             &[],
             limits,
@@ -668,12 +660,12 @@ fn build_leaf_receipt_dir(elf_bytes: &[u8], mxcsr: bool) -> Result<TempDir> {
     )
     .map_err(SdkError::analysis)?;
     let mut contract = SpecContract {
-        registers: BTreeSet::from([REG_RDI])
+        registers: BTreeSet::from([X86Reg::RDI.id()])
             .into_iter()
             .map(|r| (r, WordInit::Full(Width::B64)))
             .collect(),
-        spec_args: vec![ir_sat::spec::Source::Register(REG_RDI)],
-        outputs: vec![(Output::Register(REG_RAX), Output::Return(0))],
+        spec_args: vec![ir_sat::spec::Source::Register(X86Reg::RDI.id())],
+        outputs: vec![(Output::Register(X86Reg::RAX.id()), Output::Return(0))],
         binary_exit: BinaryExit::MachineReturn,
         binary_bus: Bus::Flat,
         spec_bus: Bus::Flat,
@@ -720,17 +712,20 @@ pub fn check_receipt_mxcsr_mismatch() -> Result<()> {
         (CALLER_INLINE_PC, "caller_inline", &[0x8d, 0x47, 0x07, 0xc3]),
     ]);
     let program = Program::<Elf64>::from_elf_bytes(elf.clone())?;
-    let rsp = X86Reg::from_id(arch_common::registers::x86::RSP)
-        .ok_or_else(|| SdkError::target("missing rsp"))?;
-    let rax = X86Reg::from_id(REG_RAX).ok_or_else(|| SdkError::target("missing rax"))?;
+    let rsp = X86Reg::RSP;
+    let rax = X86Reg::RAX;
     let mxcsr_receipt_dir = build_leaf_receipt_dir(&elf, true)?;
-    let mxcsr_session = ReceiptSession::load_program(&mxcsr_receipt_dir.0, &program, true)
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
+    let mxcsr_session = ReceiptSession::load_program(
+        &mxcsr_receipt_dir.0,
+        &program,
+        MxcsrPolicy::DefaultControlsAtOpSites,
+    )
+    .map_err(|e| SdkError::analysis(e.to_string()))?;
     let err_missing_flag = program
         .function(CALLER_LEAF_PC)?
         .compare(program.function(CALLER_INLINE_PC)?)
         .canonical_inputs()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .with_left_receipts(&mxcsr_session)
         .run()
@@ -741,14 +736,18 @@ pub fn check_receipt_mxcsr_mismatch() -> Result<()> {
     }
 
     let plain_receipt_dir = build_leaf_receipt_dir(&elf, false)?;
-    let plain_session = ReceiptSession::load_program(&plain_receipt_dir.0, &program, false)
-        .map_err(|e| SdkError::analysis(e.to_string()))?;
+    let plain_session = ReceiptSession::load_program(
+        &plain_receipt_dir.0,
+        &program,
+        MxcsrPolicy::Checked,
+    )
+    .map_err(|e| SdkError::analysis(e.to_string()))?;
     let err_extra_flag = program
         .function(CALLER_LEAF_PC)?
         .compare(program.function(CALLER_INLINE_PC)?)
         .canonical_inputs()
         .assume_default_mxcsr()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .with_right_receipts(&plain_session)
         .run()
@@ -806,9 +805,8 @@ pub fn check_workspace_receipts_flow() -> Result<()> {
     fs::write(proj_dir.0.join("manifest.json"), manifest.to_string())
         .map_err(|e| SdkError::io("write manifest.json", e))?;
 
-    let rsp = X86Reg::from_id(arch_common::registers::x86::RSP)
-        .ok_or_else(|| SdkError::target("missing rsp"))?;
-    let rax = X86Reg::from_id(REG_RAX).ok_or_else(|| SdkError::target("missing rax"))?;
+    let rsp = X86Reg::RSP;
+    let rax = X86Reg::RAX;
     let opts = WorkspaceOptions {
         capabilities: Capabilities::default().with(Capability::Proof),
         project: Some(proj_dir.0.clone()),
@@ -828,7 +826,7 @@ pub fn check_workspace_receipts_flow() -> Result<()> {
             .function(CALLER_LEAF_PC)?
             .compare(program.function(CALLER_INLINE_PC)?)
             .canonical_inputs()
-            .private_stack(rsp, 256, 16, 8)
+            .private_stack(rsp, SYSV_STACK)
             .register(rax)
             .with_left_receipts(receipts)
             .run()?;
@@ -913,64 +911,28 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         (CLOBBER_BASE_PC, "clobber_base", &[0x89, 0xf8, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90]),
     ]);
     let program = Program::<Elf64>::from_elf_bytes(elf.clone())?;
-    let rdi = X86Reg::from_id(REG_RDI).ok_or_else(|| SdkError::target("missing rdi"))?;
-    let rsp = X86Reg::from_id(arch_common::registers::x86::RSP)
-        .ok_or_else(|| SdkError::target("missing rsp"))?;
-    let rsi = X86Reg::from_id(REG_RSI).ok_or_else(|| SdkError::target("missing rsi"))?;
-    let mxcsr = X86Reg::from_id(REG_MXCSR).ok_or_else(|| SdkError::target("missing mxcsr"))?;
-    let rax = X86Reg::from_id(REG_RAX).ok_or_else(|| SdkError::target("missing rax"))?;
+    let rdi = X86Reg::RDI;
+    let rsp = X86Reg::RSP;
+    let rsi = X86Reg::RSI;
+    let mxcsr = X86Reg::MXCSR;
+    let rax = X86Reg::RAX;
 
     // 1a. Scalar 8x32-bit stores vs AVX2 1x256-bit store under pinned RAM.
-    let simd_out = program
+    let simd_prepared = program
         .function(SCALAR_ZERO_32_PC)?
-        .compare(program.function(AVX2_ZERO_32_PC)?)
+        .compare_pinned(program.function(AVX2_ZERO_32_PC)?)
         .init_reg(rdi, 0x500000)
         .init_reg(mxcsr, 0x1f80)
-        .ram(0x500000, 32)
-        .observe_ram()
+        .ram(GuestSpan::new(0x500000, ByteLen::new(32)))
+        .observe_mapped_ram()
         .assume_default_mxcsr()
-        .run()?;
+        .prepare()?;
+    let expected = simd_prepared.expected_contract().clone();
+    let simd_out = simd_prepared.run()?;
     let simd_require_closed_rejected = matches!(
         simd_out.verdict().require_closed(),
         Err(CompareExpectationError::NotClosed { .. })
     );
-    // Construct the expected ComparisonContract independently from inputs (never cloning the verdict).
-    let left_admitted = admit(
-        ImageSource::Elf(&elf),
-        PlacementRequest::bound(None, false, None),
-        AdmissionPolicy::AllowRawCartridge,
-    )?;
-    let right_admitted = admit(
-        ImageSource::Elf(&elf),
-        PlacementRequest::bound(None, false, None),
-        AdmissionPolicy::AllowRawCartridge,
-    )?;
-    let left_subj = AxiomSubject::elf_with_mxcsr(
-        left_admitted,
-        elf.clone(),
-        Address { context: LONG, pc: SCALAR_ZERO_32_PC },
-        true,
-    )
-    .map_err(SdkError::analysis)?;
-    let right_subj = AxiomSubject::elf_with_mxcsr(
-        right_admitted,
-        elf.clone(),
-        Address { context: LONG, pc: AVX2_ZERO_32_PC },
-        true,
-    )
-    .map_err(SdkError::analysis)?;
-    let independent_opts = PinnedComparisonOptions {
-        observe_ram: true,
-        observed_registers: BTreeSet::new(),
-        init_regs: vec![(REG_RDI, 0x500000), (REG_MXCSR, 0x1f80)],
-        ram_spans: vec![(0x500000, 32)],
-        private_stack: None,
-        assume_default_mxcsr: true,
-        max_blocks: None,
-        max_bytes: None,
-    };
-    let expected = expected_pinned_contract(&left_subj, &right_subj, None, None, &independent_opts)
-        .map_err(SdkError::analysis)?;
     let mut wrong_mxcsr = expected.clone();
     wrong_mxcsr.assume_default_mxcsr = false;
     let simd_conditional_contract_matched = expected.assume_default_mxcsr
@@ -986,28 +948,28 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     // 1b. 1-byte mutation -> Divergent exit code 1 with concrete replay.
     let mut_out = program
         .function(SCALAR_ZERO_32_PC)?
-        .compare(program.function(SCALAR_MUT_32_PC)?)
+        .compare_pinned(program.function(SCALAR_MUT_32_PC)?)
         .init_reg(rdi, 0x500000)
-        .ram(0x500000, 32)
-        .observe_ram()
+        .ram(GuestSpan::new(0x500000, ByteLen::new(32)))
+        .observe_mapped_ram()
         .run()?;
     let mutation_exit_code = mut_out.verdict().exit_code();
 
     // 1c. Overlapping src/dst pointers never assumed disjoint.
     let ov_out = program
         .function(COPY_FWD_PC)?
-        .compare(program.function(COPY_QWORD_PC)?)
+        .compare_pinned(program.function(COPY_QWORD_PC)?)
         .init_reg(rsi, 0x100000)
         .init_reg(rdi, 0x100004)
-        .ram(0x100000, 12)
-        .observe_ram()
+        .ram(GuestSpan::new(0x100000, ByteLen::new(12)))
+        .observe_mapped_ram()
         .run()?;
     let overlap_exit_code = ov_out.verdict().exit_code();
 
     // 2. Two-sNaN payload divergence under explicit MXCSR profile (0x1f80).
     let snan_out = program
         .function(SNAN_AB_PC)?
-        .compare(program.function(SNAN_BA_PC)?)
+        .compare_pinned(program.function(SNAN_BA_PC)?)
         .init_reg(mxcsr, 0x1f80)
         .register(rax)
         .assume_default_mxcsr()
@@ -1058,13 +1020,13 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
 
     // 5. SysV ELF64 machine leaf projection telemetry.
     let receipt_dir = build_leaf_receipt_dir(&elf, false)?;
-    let session = ReceiptSession::load_program(&receipt_dir.0, &program, false)
+    let session = ReceiptSession::load_program(&receipt_dir.0, &program, MxcsrPolicy::Checked)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
     let proj_out = program
         .function(CALLER_LEAF_PC)?
         .compare(program.function(CALLER_INLINE_PC)?)
         .canonical_inputs()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .with_left_receipts(&session)
         .run()?;
@@ -1073,7 +1035,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         .function(CALLER_LEAF_PC)?
         .compare(program.function(CALLER_INLINE_PC)?)
         .canonical_inputs()
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .register(rax)
         .with_left_receipts(&session)
         .force_original()
@@ -1093,12 +1055,12 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     let without_cs = program
         .function(CLOBBER_BASE_PC)?
         .compare(patched.function(CLOBBER_BASE_PC)?)
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .run()?;
     let with_cs = program
         .function(CLOBBER_BASE_PC)?
         .compare(patched.function(CLOBBER_BASE_PC)?)
-        .private_stack(rsp, 256, 16, 8)
+        .private_stack(rsp, SYSV_STACK)
         .observe_callee_saved_gprs()
         .run()?;
 

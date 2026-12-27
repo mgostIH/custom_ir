@@ -123,7 +123,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     let assert_res = masked
         .check()
         .assert("return", "rax <= 31")
-        .require_reachable(true)
+        .require_reachable()
         .run_one()?;
     let assert_proved_on_machine = matches!(assert_res.decision(), CheckVerdict::Machine(_));
 
@@ -143,7 +143,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
         .check()
         .assume_default_mxcsr()
         .assert("return", "rax <= 31")
-        .require_reachable(true)
+        .require_reachable()
         .run_one()?;
     let default_mxcsr_conditional = matches!(cond_res.decision(), CheckVerdict::Conditional(_));
 
@@ -206,5 +206,19 @@ fn main() -> Result<()> {
     );
     println!("  baseline NoGuardedSites:  {}", s.baseline_no_guarded_sites);
     println!("  unguarded AVX2 Violation: {} witness(es)", s.unguarded_violation_count);
+    if !s.assert_proved_on_machine
+        || !s.bounds_proved_on_machine
+        || !s.reach_witnessed
+        || !s.trap_sink_witnessed
+        || !s.default_mxcsr_conditional
+        || s.avx2_guarded_sites < 1
+        || s.avx2_reachable_guarded_sites < 1
+        || !s.baseline_no_guarded_sites
+        || s.unguarded_violation_count < 1
+    {
+        return Err(SdkError::analysis(format!(
+            "example 03 scenario assertions failed: {s:?}"
+        )));
+    }
     Ok(())
 }

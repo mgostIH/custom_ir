@@ -28,8 +28,9 @@ use serde_json::Value;
 
 use crate::{
     error::{Result, SdkError},
+    options::{ByteLen, GuestSpan, StackLayout},
     program::{Base, CodeState},
-    target::{Register, Target, X86Target},
+    target::{Elf64, Register, Target, X86Reg, X86Target},
     view::FuncRef,
 };
 
@@ -41,7 +42,7 @@ pub use ir_workbench::claim::{
     PreparedPinnedComparison, RelationalProofKind, RelationalVerdict as CompareVerdict,
     ReplayedDifference, SubjectScope, build_pinned_comparison, callee_saved_gprs,
     compare_pinned_sealed, compare_sealed, compare_spec_sealed,
-    compare_spec_sealed_with_diagnostics, expected_pinned_contract,
+    compare_spec_sealed_with_diagnostics, contract_for_prepared_pinned, expected_pinned_contract,
 };
 
 /// Which side of a comparison an option targets.
@@ -95,7 +96,7 @@ impl CompareOutcome {
     pub fn pinned_metadata(&self) -> Option<&PinnedComparisonMetadata> { self.pinned_metadata.as_ref() }
 }
 
-/// Typed relational comparison builder connecting two [`FuncRef`]s of the same target `T`.
+/// Typed ordinary relational comparison builder connecting two [`FuncRef`]s of the same target `T`.
 pub struct CompareRequest<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> {
     left: FuncRef<'a, T, K>,
     right: FuncRef<'b, T, R>,
@@ -103,22 +104,80 @@ pub struct CompareRequest<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> {
     registers: BTreeSet<RegId>,
     observe_callee_saved_gprs: bool,
     zero_extend: BTreeMap<RegId, u16>,
-    private_stack: Option<(RegId, u64, u64, u64)>,
-    left_table: Option<(u64, usize)>,
-    right_table: Option<(u64, usize)>,
+    private_stack: Option<(RegId, StackLayout)>,
+    left_table: Option<GuestSpan>,
+    right_table: Option<GuestSpan>,
     canonical_inputs: bool,
     assume_default_mxcsr: bool,
     force_original: bool,
     limits: RamLimits,
-    limits_override: bool,
     max_blocks_override: Option<usize>,
-    init_regs: Vec<(RegId, u64)>,
-    ram_spans: Vec<(u64, usize)>,
-    left_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
-    right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
     left_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
     right_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
     _state: PhantomData<&'w ()>,
+}
+
+/// Typed pinned-RAM / call-site-axiom comparison builder for two unmodified
+/// x86-64 SysV [`Elf64`] [`Base`] functions.
+///
+/// Pinned RAM observation ([`Self::observe_mapped_ram`]) compares only the
+/// explicitly mapped [`.ram(...)`](Self::ram) spans and does **not** implicitly
+/// include `rax`. Pass `.register(X86Reg::RAX)` explicitly to compare return
+/// values alongside mapped RAM.
+pub struct PinnedCompareRequest<'a, 'b> {
+    left: FuncRef<'a, Elf64, Base>,
+    right: FuncRef<'b, Elf64, Base>,
+    observe_mapped_ram: bool,
+    registers: BTreeSet<RegId>,
+    private_stack: Option<(RegId, StackLayout)>,
+    assume_default_mxcsr: bool,
+    max_blocks: Option<usize>,
+    max_bytes: Option<ByteLen>,
+    init_regs: Vec<(RegId, u64)>,
+    ram_spans: Vec<GuestSpan>,
+    left_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+    right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
+}
+
+/// Authenticated, pre-built pinned comparison ready to inspect its expected
+/// [`ComparisonContract`] before executing the solver.
+pub struct PreparedPinned {
+    left: AxiomSubject,
+    right: AxiomSubject,
+    prepared: PreparedPinnedComparison,
+    r_plan: Option<std::sync::Arc<SiteAxiomPlan>>,
+    expected: ComparisonContract,
+}
+
+impl PreparedPinned {
+    /// Borrow the exact [`ComparisonContract`] derived from authenticated inputs
+    /// before solving.
+    pub fn expected_contract(&self) -> &ComparisonContract {
+        &self.expected
+    }
+
+    /// Borrow the non-authoritative pinned comparison metadata built during preparation.
+    pub fn metadata(&self) -> &PinnedComparisonMetadata {
+        &self.prepared.metadata
+    }
+
+    /// Execute the prepared comparison without re-admitting or cloning either image.
+    pub fn run(self) -> Result<CompareOutcome> {
+        let (verdict, axiom_descriptions, _) = compare_spec_sealed_with_diagnostics(
+            &self.left,
+            &self.right,
+            &self.prepared.contract,
+            self.r_plan,
+            self.prepared.limits,
+        )
+        .map_err(SdkError::analysis)?;
+        Ok(CompareOutcome {
+            verdict,
+            stats: CompareStats::default(),
+            axiom_descriptions,
+            pinned_metadata: Some(self.prepared.metadata),
+        })
+    }
 }
 
 impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
@@ -138,12 +197,7 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
             assume_default_mxcsr: false,
             force_original: false,
             limits: RamLimits::default(),
-            limits_override: false,
             max_blocks_override: None,
-            init_regs: Vec::new(),
-            ram_spans: Vec::new(),
-            left_axioms: None,
-            right_axioms: None,
             left_receipts: None,
             right_receipts: None,
             _state: PhantomData,
@@ -151,8 +205,218 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
     }
 }
 
+impl<'a> FuncRef<'a, Elf64, Base> {
+    /// Start building a pinned-RAM or call-site-axiom comparison against another
+    /// unmodified x86-64 SysV [`Elf64`] [`Base`] function.
+    ///
+    /// Note: [`PinnedCompareRequest::observe_mapped_ram`] observes only the
+    /// mapped RAM spans and does **not** implicitly include `rax`. Add
+    /// `.register(X86Reg::RAX)` explicitly to compare return values as well.
+    pub fn compare_pinned<'b>(
+        self,
+        right: FuncRef<'b, Elf64, Base>,
+    ) -> PinnedCompareRequest<'a, 'b> {
+        PinnedCompareRequest {
+            left: self,
+            right,
+            observe_mapped_ram: false,
+            registers: BTreeSet::new(),
+            private_stack: None,
+            assume_default_mxcsr: false,
+            max_blocks: None,
+            max_bytes: None,
+            init_regs: Vec::new(),
+            ram_spans: Vec::new(),
+            left_axioms: None,
+            right_axioms: None,
+        }
+    }
+}
+
+impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
+    /// Compare final bytes of every explicitly mapped `.ram(...)` span.
+    ///
+    /// Does **not** implicitly observe `rax`; pass `.register(X86Reg::RAX)`
+    /// explicitly when return-value equivalence is also desired.
+    pub fn observe_mapped_ram(mut self) -> Self {
+        self.observe_mapped_ram = true;
+        self
+    }
+
+    /// Add an explicit output register to compare on exit (usable alongside
+    /// [`Self::observe_mapped_ram`]).
+    pub fn register(mut self, reg: X86Reg) -> Self {
+        self.registers.insert(reg.id());
+        self
+    }
+
+    /// Configure the private ABI stack geometry (must use [`X86Reg::RSP`]).
+    pub fn private_stack(mut self, sp: X86Reg, layout: StackLayout) -> Self {
+        self.private_stack = Some((sp.id(), layout));
+        self
+    }
+
+    /// Pin a shared entry register to `value`.
+    pub fn init_reg(mut self, reg: X86Reg, value: u64) -> Self {
+        self.init_regs.push((reg.id(), value));
+        self
+    }
+
+    /// Map a shared writable RAM span.
+    ///
+    /// Uses `RegionKind::Ram` for final-RAM equivalence without axioms and
+    /// `RegionKind::ObservedRam` when call-site axioms are attached.
+    pub fn ram(mut self, span: GuestSpan) -> Self {
+        self.ram_spans.push(span);
+        self
+    }
+
+    /// Attach non-empty authenticated call-site axioms on the left side.
+    pub fn left_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
+        self.left_axioms = Some(plan);
+        self
+    }
+
+    /// Attach non-empty authenticated call-site axioms on the right side.
+    pub fn right_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
+        self.right_axioms = Some(plan);
+        self
+    }
+
+    /// Assume default MXCSR controls (`MXCSR & !0x603f == 0x1f80`) at modeled FP sites.
+    pub fn assume_default_mxcsr(mut self) -> Self {
+        self.assume_default_mxcsr = true;
+        self
+    }
+
+    /// Override the maximum block entries per path.
+    pub fn max_blocks(mut self, max_blocks: usize) -> Self {
+        self.max_blocks = Some(max_blocks);
+        self
+    }
+
+    /// Override the maximum mapped byte budget (capped at 64 KiB).
+    pub fn max_bytes(mut self, max_bytes: ByteLen) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Authenticate both subjects, validate the pinned contract (including
+    /// rejecting empty `SiteAxiomPlan`s), and derive the expected
+    /// [`ComparisonContract`] before running the solver.
+    pub fn prepare(self) -> Result<PreparedPinned> {
+        for (side, plan) in [
+            ("left", self.left_axioms.as_deref()),
+            ("right", self.right_axioms.as_deref()),
+        ] {
+            if let Some(plan) = plan
+                && plan.sites.is_empty()
+            {
+                return Err(SdkError::invalid_argument(format!(
+                    "{side} SiteAxiomPlan must bind at least one call site"
+                )));
+            }
+        }
+        let left_img = self.left.code().image();
+        let right_img = self.right.code().image();
+        if left_img.is_patched() || right_img.is_patched() {
+            return Err(SdkError::invalid_argument(
+                "pinned RAM, init_reg, and axioms require two unpatched ELF64 images",
+            ));
+        }
+        let left_raw = self
+            .left
+            .code()
+            .base
+            .source()
+            .map(|s| s.to_vec())
+            .ok_or_else(|| SdkError::invalid_argument("left ELF64 source bytes unavailable"))?;
+        let right_raw = self
+            .right
+            .code()
+            .base
+            .source()
+            .map(|s| s.to_vec())
+            .ok_or_else(|| SdkError::invalid_argument("right ELF64 source bytes unavailable"))?;
+        let left_admitted = admit_elf_for_axiom(left_img, &left_raw)?;
+        let right_admitted = admit_elf_for_axiom(right_img, &right_raw)?;
+        let left = AxiomSubject::elf_with_mxcsr(
+            left_admitted,
+            left_raw,
+            self.left.address(),
+            self.assume_default_mxcsr,
+        )
+        .map_err(SdkError::analysis)?;
+        let right = AxiomSubject::elf_with_mxcsr(
+            right_admitted,
+            right_raw,
+            self.right.address(),
+            self.assume_default_mxcsr,
+        )
+        .map_err(SdkError::analysis)?;
+        let private_stack = match self.private_stack {
+            Some((sp, layout)) => {
+                if sp != arch_common::registers::x86::RSP {
+                    return Err(SdkError::invalid_argument(
+                        "pinned RAM/axioms require rsp for private_stack",
+                    ));
+                }
+                let frame_bytes = usize::try_from(layout.frame_bytes).map_err(|_| {
+                    SdkError::invalid_argument("private_stack frame_bytes overflows usize")
+                })?;
+                Some(PinnedStackSpec {
+                    frame_bytes,
+                    alignment: layout.alignment,
+                    residue: layout.entry_residue,
+                })
+            }
+            None => None,
+        };
+        let opts = PinnedComparisonOptions {
+            observe_ram: self.observe_mapped_ram,
+            observed_registers: self.registers,
+            init_regs: self.init_regs,
+            ram_spans: self
+                .ram_spans
+                .into_iter()
+                .map(|span| (span.start, span.len.get()))
+                .collect(),
+            private_stack,
+            assume_default_mxcsr: self.assume_default_mxcsr,
+            max_blocks: self.max_blocks,
+            max_bytes: self.max_bytes.map(ByteLen::get),
+        };
+        let prepared = build_pinned_comparison(
+            &left,
+            &right,
+            self.left_axioms,
+            self.right_axioms.as_deref(),
+            &opts,
+        )
+        .map_err(SdkError::analysis)?;
+        let expected = contract_for_prepared_pinned(
+            &left,
+            &right,
+            &prepared,
+            self.right_axioms.as_deref(),
+        );
+        Ok(PreparedPinned {
+            left,
+            right,
+            prepared,
+            r_plan: self.right_axioms,
+            expected,
+        })
+    }
+
+    /// Prepare and execute this pinned comparison in one step.
+    pub fn run(self) -> Result<CompareOutcome> {
+        self.prepare()?.run()
+    }
+}
+
 impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, 'w, T, K, R> {
-    /// Compare final public RAM bytes (or all pinned `ram` spans in pinned mode).
+    /// Compare final public RAM bytes.
     pub fn observe_ram(mut self) -> Self {
         self.observe = CompareObserve::Ram;
         self
@@ -187,45 +451,18 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
         self
     }
 
-    /// Hide `[sp - frame_bytes, sp)` from public RAM under the given alignment and residue.
-    pub fn private_stack(mut self, sp: T::Reg, frame_bytes: u64, alignment: u64, residue: u64) -> Self {
-        self.private_stack = Some((sp.id(), frame_bytes, alignment, residue));
+    /// Hide `[sp - layout.frame_bytes, sp)` from public RAM under `layout`.
+    pub fn private_stack(mut self, sp: T::Reg, layout: StackLayout) -> Self {
+        self.private_stack = Some((sp.id(), layout));
         self
     }
 
-    /// Overlay `len` read-only bytes starting at `base` on `side` in ordinary mode.
-    pub fn table(mut self, side: CompareSide, base: u64, len: usize) -> Self {
+    /// Overlay a read-only span on `side` in ordinary mode.
+    pub fn table(mut self, side: CompareSide, span: GuestSpan) -> Self {
         match side {
-            CompareSide::Left => self.left_table = Some((base, len)),
-            CompareSide::Right => self.right_table = Some((base, len)),
+            CompareSide::Left => self.left_table = Some(span),
+            CompareSide::Right => self.right_table = Some(span),
         }
-        self
-    }
-
-    /// Pin a shared entry register to `value` (unpatched SysV `Elf64` pinned mode).
-    pub fn init_reg(mut self, reg: T::Reg, value: u64) -> Self {
-        self.init_regs.push((reg.id(), value));
-        self
-    }
-
-    /// Map a shared writable RAM span `[base, base + len)` (unpatched SysV `Elf64` pinned mode).
-    ///
-    /// Uses `RegionKind::Ram` for final-RAM equivalence without axioms and
-    /// `RegionKind::ObservedRam` when call-site axioms are attached.
-    pub fn ram(mut self, base: u64, len: usize) -> Self {
-        self.ram_spans.push((base, len));
-        self
-    }
-
-    /// Attach authenticated call-site axioms on the left side (unpatched SysV `Elf64`).
-    pub fn left_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
-        self.left_axioms = Some(plan);
-        self
-    }
-
-    /// Attach authenticated call-site axioms on the right side (unpatched SysV `Elf64`).
-    pub fn right_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
-        self.right_axioms = Some(plan);
         self
     }
 
@@ -238,7 +475,6 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
     /// Override relational solver and state limits (ordinary behavioral mode only).
     pub fn limits(mut self, limits: RamLimits) -> Self {
         self.limits = limits;
-        self.limits_override = true;
         self
     }
 
@@ -250,8 +486,6 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
 
     /// Execute the comparison and return a sealed [`CompareOutcome`].
     pub fn run(self) -> Result<CompareOutcome> {
-        let has_axioms = self.left_axioms.is_some() || self.right_axioms.is_some();
-        let is_pinned = has_axioms || !self.ram_spans.is_empty() || !self.init_regs.is_empty();
         let has_receipts = self.left_receipts.is_some() || self.right_receipts.is_some();
 
         if has_receipts && self.canonical_inputs && T::MACHINE != MachineTarget::X86_SYSV {
@@ -259,37 +493,10 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
                 "only SysV ELF receipt packages support canonical_inputs",
             ));
         }
-        if self.force_original && (!has_receipts || is_pinned) {
+        if self.force_original && !has_receipts {
             return Err(SdkError::invalid_argument(
                 "force_original requires a behavioral comparison with receipts",
             ));
-        }
-        if is_pinned {
-            return execute_pinned(PinnedParams {
-                machine: T::MACHINE,
-                has_receipts,
-                left_img: self.left.code().image(),
-                left_raw: self.left.code().base.source().map(|s| s.to_vec()),
-                left_addr: self.left.address(),
-                right_img: self.right.code().image(),
-                right_raw: self.right.code().base.source().map(|s| s.to_vec()),
-                right_addr: self.right.address(),
-                observe: self.observe,
-                registers: self.registers,
-                observe_callee_saved_gprs: self.observe_callee_saved_gprs,
-                zero_extend_empty: self.zero_extend.is_empty(),
-                private_stack: self.private_stack,
-                left_table_set: self.left_table.is_some(),
-                right_table_set: self.right_table.is_some(),
-                canonical_inputs: self.canonical_inputs,
-                assume_default_mxcsr: self.assume_default_mxcsr,
-                limits_override: self.limits_override,
-                max_blocks_override: self.max_blocks_override,
-                init_regs: self.init_regs,
-                ram_spans: self.ram_spans,
-                left_axioms: self.left_axioms,
-                right_axioms: self.right_axioms,
-            });
         }
         execute_behavioral(BehavioralParams {
             machine: T::MACHINE,
@@ -316,33 +523,6 @@ impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, '
     }
 }
 
-/// Type-erased inputs for pinned-RAM and call-site-axiom comparisons.
-struct PinnedParams<'a, 'b> {
-    machine: MachineTarget,
-    has_receipts: bool,
-    left_img: &'a ir_image::AdmittedImage,
-    left_raw: Option<Vec<u8>>,
-    left_addr: ir_core::provenance::Address,
-    right_img: &'b ir_image::AdmittedImage,
-    right_raw: Option<Vec<u8>>,
-    right_addr: ir_core::provenance::Address,
-    observe: CompareObserve,
-    registers: BTreeSet<RegId>,
-    observe_callee_saved_gprs: bool,
-    zero_extend_empty: bool,
-    private_stack: Option<(RegId, u64, u64, u64)>,
-    left_table_set: bool,
-    right_table_set: bool,
-    canonical_inputs: bool,
-    assume_default_mxcsr: bool,
-    limits_override: bool,
-    max_blocks_override: Option<usize>,
-    init_regs: Vec<(RegId, u64)>,
-    ram_spans: Vec<(u64, usize)>,
-    left_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
-    right_axioms: Option<std::sync::Arc<SiteAxiomPlan>>,
-}
-
 /// Type-erased inputs for ordinary behavioral and receipt-projected comparisons.
 struct BehavioralParams<'a, 'b, 'w> {
     machine: MachineTarget,
@@ -355,9 +535,9 @@ struct BehavioralParams<'a, 'b, 'w> {
     registers: BTreeSet<RegId>,
     observe_callee_saved_gprs: bool,
     zero_extend: BTreeMap<RegId, u16>,
-    private_stack: Option<(RegId, u64, u64, u64)>,
-    left_table: Option<(u64, usize)>,
-    right_table: Option<(u64, usize)>,
+    private_stack: Option<(RegId, StackLayout)>,
+    left_table: Option<GuestSpan>,
+    right_table: Option<GuestSpan>,
     canonical_inputs: bool,
     assume_default_mxcsr: bool,
     force_original: bool,
@@ -365,108 +545,6 @@ struct BehavioralParams<'a, 'b, 'w> {
     max_blocks_override: Option<usize>,
     left_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
     right_receipts: Option<&'w ir_workbench::claim::receipts::Session<'w>>,
-}
-
-fn execute_pinned(p: PinnedParams<'_, '_>) -> Result<CompareOutcome> {
-    if p.machine != MachineTarget::X86_SYSV {
-        return Err(SdkError::invalid_argument(
-            "pinned RAM, init_reg, and call-site axioms require two unpatched x86-64 SysV ELF64 programs",
-        ));
-    }
-    if p.has_receipts {
-        return Err(SdkError::invalid_argument(
-            "pinned RAM/init_reg/axioms cannot be combined with receipt sessions",
-        ));
-    }
-    if p.canonical_inputs {
-        return Err(SdkError::invalid_argument(
-            "canonical_inputs is not supported with pinned RAM or init_reg",
-        ));
-    }
-    if p.observe_callee_saved_gprs {
-        return Err(SdkError::invalid_argument(
-            "observe_callee_saved_gprs is not supported with pinned RAM, init_reg, or axioms",
-        ));
-    }
-    if p.observe == CompareObserve::Events {
-        return Err(SdkError::invalid_argument(
-            "observe_events is not supported with pinned RAM, init_reg, or axioms",
-        ));
-    }
-    if !p.zero_extend_empty || p.left_table_set || p.right_table_set {
-        return Err(SdkError::invalid_argument(
-            "pinned RAM, init_reg, and axioms cannot be combined with zero_extend or table overlays",
-        ));
-    }
-    if p.limits_override {
-        return Err(SdkError::invalid_argument(
-            "custom RamLimits are not supported in pinned-RAM or call-site-axiom mode; use max_blocks instead",
-        ));
-    }
-    if p.left_img.is_patched() || p.right_img.is_patched() {
-        return Err(SdkError::invalid_argument(
-            "pinned RAM, init_reg, and axioms require two unpatched ELF64 images",
-        ));
-    }
-    let left_raw = p
-        .left_raw
-        .ok_or_else(|| SdkError::invalid_argument("left ELF64 source bytes unavailable"))?;
-    let right_raw = p
-        .right_raw
-        .ok_or_else(|| SdkError::invalid_argument("right ELF64 source bytes unavailable"))?;
-    let left_admitted = admit_elf_for_axiom(p.left_img, &left_raw)?;
-    let right_admitted = admit_elf_for_axiom(p.right_img, &right_raw)?;
-    let left_subj = AxiomSubject::elf_with_mxcsr(
-        left_admitted,
-        left_raw,
-        p.left_addr,
-        p.assume_default_mxcsr,
-    )
-    .map_err(SdkError::analysis)?;
-    let right_subj = AxiomSubject::elf_with_mxcsr(
-        right_admitted,
-        right_raw,
-        p.right_addr,
-        p.assume_default_mxcsr,
-    )
-    .map_err(SdkError::analysis)?;
-    let private_stack = match p.private_stack {
-        Some((sp, frame_bytes, alignment, residue)) => {
-            if sp != arch_common::registers::x86::RSP {
-                return Err(SdkError::invalid_argument(
-                    "pinned RAM/axioms require rsp for private_stack",
-                ));
-            }
-            let frame_bytes = usize::try_from(frame_bytes)
-                .map_err(|_| SdkError::invalid_argument("private_stack frame_bytes overflows usize"))?;
-            Some(PinnedStackSpec { frame_bytes, alignment, residue })
-        }
-        None => None,
-    };
-    let opts = PinnedComparisonOptions {
-        observe_ram: p.observe == CompareObserve::Ram,
-        observed_registers: p.registers,
-        init_regs: p.init_regs,
-        ram_spans: p.ram_spans,
-        private_stack,
-        assume_default_mxcsr: p.assume_default_mxcsr,
-        max_blocks: p.max_blocks_override,
-        max_bytes: None,
-    };
-    let result = compare_pinned_sealed(
-        &left_subj,
-        &right_subj,
-        p.left_axioms,
-        p.right_axioms,
-        &opts,
-    )
-    .map_err(SdkError::analysis)?;
-    Ok(CompareOutcome {
-        verdict: result.verdict,
-        stats: CompareStats::default(),
-        axiom_descriptions: result.axiom_descriptions,
-        pinned_metadata: Some(result.metadata),
-    })
 }
 
 fn execute_behavioral(p: BehavioralParams<'_, '_, '_>) -> Result<CompareOutcome> {
@@ -492,12 +570,12 @@ fn execute_behavioral(p: BehavioralParams<'_, '_, '_>) -> Result<CompareOutcome>
     if p.zero_extend.len() > 64 {
         return Err(SdkError::invalid_argument("at most 64 zero-extension premises"));
     }
-    let private_stack = p.private_stack.map(|(sp, frame, alignment, _)| PrivateStack {
+    let private_stack = p.private_stack.map(|(sp, layout)| PrivateStack {
         sp,
-        frame,
-        alignment,
+        frame: layout.frame_bytes,
+        alignment: layout.alignment,
     });
-    let entry_stack_residue = p.private_stack.map_or(0, |(_, _, _, residue)| residue);
+    let entry_stack_residue = p.private_stack.map_or(0, |(_, layout)| layout.entry_residue);
     let entry_widths: BTreeMap<RegId, ir_core::ast::Width> = registers
         .iter()
         .chain(p.zero_extend.keys())
@@ -699,12 +777,7 @@ impl<'a, 'b, 'w, T: Target, R: CodeState> CompareRequest<'a, 'b, 'w, T, Base, R>
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
-            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
-            init_regs: self.init_regs,
-            ram_spans: self.ram_spans,
-            left_axioms: self.left_axioms,
-            right_axioms: self.right_axioms,
             left_receipts: Some(receipts),
             right_receipts: self.right_receipts,
             _state: PhantomData,
@@ -740,12 +813,7 @@ impl<'a, 'b, 'w, T: Target, K: CodeState> CompareRequest<'a, 'b, 'w, T, K, Base>
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
-            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
-            init_regs: self.init_regs,
-            ram_spans: self.ram_spans,
-            left_axioms: self.left_axioms,
-            right_axioms: self.right_axioms,
             left_receipts: self.left_receipts,
             right_receipts: Some(receipts),
             _state: PhantomData,
@@ -779,12 +847,7 @@ impl<'a, 'b, 'w, T: Target> CompareRequest<'a, 'b, 'w, T, Base, Base> {
             assume_default_mxcsr: self.assume_default_mxcsr,
             force_original: self.force_original,
             limits: self.limits,
-            limits_override: self.limits_override,
             max_blocks_override: self.max_blocks_override,
-            init_regs: self.init_regs,
-            ram_spans: self.ram_spans,
-            left_axioms: self.left_axioms,
-            right_axioms: self.right_axioms,
             left_receipts: left,
             right_receipts: right,
             _state: PhantomData,
@@ -814,13 +877,15 @@ fn admit_elf_for_axiom(
 }
 
 fn build_table(
-    spec: Option<(u64, usize)>,
+    spec: Option<GuestSpan>,
     abi: &arch_common::Abi<'_>,
     image: &ir_passes::ReadOnlyImage<'_>,
 ) -> Result<Option<Table>> {
-    let Some((base, len)) = spec else {
+    let Some(span) = spec else {
         return Ok(None);
     };
+    let base = span.start;
+    let len = span.len.get();
     if !(1..=compare::SEGMENT_WORK).contains(&len) {
         return Err(SdkError::invalid_argument(format!(
             "table length must be 1..={} bytes, got {len}",

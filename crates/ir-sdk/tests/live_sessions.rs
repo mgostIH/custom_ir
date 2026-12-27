@@ -235,7 +235,7 @@ fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
         1000,
         64,
         ir_sdk::live::GdbClosePolicy::Detach,
-        false,
+        ir_sdk::live::GdbVerificationPolicy::VerifiedOnly,
         &[],
     )
     .expect_err("shortened exec_spans must fail before spawn");
@@ -256,7 +256,7 @@ fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
         1000,
         64,
         ir_sdk::live::GdbClosePolicy::Detach,
-        false,
+        ir_sdk::live::GdbVerificationPolicy::VerifiedOnly,
         &[],
     )
     .expect_err("caller-mutated raw_bytes must fail against disk image before spawn");
@@ -284,7 +284,7 @@ fn collect_gdb_recording_rejects_tampered_spec_before_spawn() {
         1000,
         64,
         ir_sdk::live::GdbClosePolicy::Detach,
-        false,
+        ir_sdk::live::GdbVerificationPolicy::VerifiedOnly,
         &[],
     )
     .expect_err("missing adapter after validation passes");
@@ -423,4 +423,28 @@ fn cross_arm_seed_binding_tracks_apply_revert_and_reapply() {
     let closed = session.close();
     server.stop();
     assert!(closed.reaped && closed.detach_ok);
+}
+
+#[test]
+fn launch_mgba_rejects_symlink_rom_before_spawning() {
+    let dir = ex09::PrivateTempDir::new("mgba_symlink").expect("private temp dir");
+    let rom = vec![0u8; 0x200];
+    let rom_path = dir.path().join("real.gba");
+    std::fs::write(&rom_path, &rom).expect("write real rom");
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("link.gba");
+        std::os::unix::fs::symlink(&rom_path, &link_path).expect("create symlink");
+        let prog = Program::<Gba>::from_gba_bytes(rom, None, AdmissionPolicy::AllowRawCartridge)
+            .expect("admit gba");
+        let cfg = ir_sdk::live::MgbaLaunchConfig::default();
+        let err = match Session::<Gba, Mgba>::launch_mgba(&prog, &link_path, &cfg) {
+            Ok(_) => panic!("symlink ROM path must be rejected before spawning"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().to_lowercase().contains("symlink"),
+            "expected symlink error, got: {err}"
+        );
+    }
 }

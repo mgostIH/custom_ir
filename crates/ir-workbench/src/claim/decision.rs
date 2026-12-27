@@ -20,12 +20,26 @@ pub struct BoundStatement {
     observation: Property,
     assumptions: Domain,
 }
+/// Whether architectural canonical-address / control-target exception guards
+/// were retained during lifting of this subject.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddressGuardPolicy {
+    /// Target architecture or standalone IR does not use x86-64 canonical-address guards.
+    NotApplicable,
+    /// Lossless lifting retained architectural canonical-address guards (including receipt-forced lifting).
+    Retained,
+    /// Specialized x86-64 analysis lift omitted guards assuming canonical memory and control targets.
+    AssumeCanonicalMemoryAndControlTargets,
+}
+
 #[derive(Clone, Debug)]
 pub struct Domain {
     pub ordinary_ram: bool,
     pub private_stack: bool,
     pub aligned_loads: bool,
     pub default_mxcsr: bool,
+    pub address_guard_policy: AddressGuardPolicy,
     pub premises: Vec<Premise>,
 }
 impl BoundStatement {
@@ -62,6 +76,7 @@ impl BoundStatement {
             private_stack: subject.prepared.frame().is_some(),
             aligned_loads: subject.aligned(),
             default_mxcsr: subject.machine().is_some_and(|s| s.mxcsr),
+            address_guard_policy: subject.address_guard_policy(),
             premises,
         };
         Self {
@@ -449,14 +464,18 @@ pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool
     if let Some(local) = decision.local() {
         let mut property = local.proof.facts.clone();
         property["kind"] = json!(local.statement.observation);
+        let agp = json!(local.statement.assumptions.address_guard_policy);
         if matches!(decision, Decision::Unknown(_)) {
-            row["lifted_cfg"] = json!({"status":"proved","property":property,"method":local.method()});
+            row["lifted_cfg"] = json!({"status":"proved","property":property,"method":local.method(),"address_guard_policy":agp});
         } else {
             if let Some(facts) = local.facts().as_object() {
                 row.as_object_mut().expect("record").extend(facts.clone());
             }
             row["property"] = property;
+            row["address_guard_policy"] = agp;
         }
+    } else if let Decision::Witnessed(w) = decision {
+        row["address_guard_policy"] = json!(w.statement.assumptions.address_guard_policy);
     }
     if let Decision::Conditional(c) = decision {
         row["premises"] = c.premises().map(|p| match p {
@@ -526,6 +545,7 @@ pub struct DomainSummary {
     pub private_stack: bool,
     pub aligned_loads: bool,
     pub default_mxcsr: bool,
+    pub address_guard_policy: AddressGuardPolicy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -617,6 +637,7 @@ impl Decision {
                     private_stack: a.private_stack,
                     aligned_loads: a.aligned_loads,
                     default_mxcsr: a.default_mxcsr,
+                    address_guard_policy: a.address_guard_policy,
                 },
                 premises,
             )

@@ -167,11 +167,15 @@ pub fn eval_with_cranelift_parity(
         cfg.initial_regs.insert(reg_id, value);
     }
     for buf in spec.buffers {
-        let name = guest.reg_name(buf.reg).map_err(SdkError::target)?;
+        let name = if buf.name.is_empty() {
+            guest.reg_name(buf.reg).map_err(SdkError::target)?.to_owned()
+        } else {
+            buf.name
+        };
         cfg.buffers.push((
             buf.reg,
             sandbox::ScratchBufferSpec {
-                name: name.to_owned(),
+                name,
                 initial_bytes: buf.initial_bytes,
                 size: buf.size,
                 uninitialized: buf.uninitialized,
@@ -1130,10 +1134,22 @@ fn compare_guest_outcomes(
             interpreted.return_values, jit.return_values
         ));
     }
-    for (id, expected) in interpreted.defined_registers() {
-        match host.regs.get(&id) {
-            Some(actual) if actual == expected => {}
-            Some(actual) => differences.push(format!(
+    let interp_defined = interpreted.defined_registers();
+    let jit_defined: BTreeMap<RegId, &Bits> = host
+        .regs
+        .iter()
+        .filter(|&(&id, _)| {
+            !(interpreted.contract.undefined_status_is_not_observed
+                && ir_workbench::eval_status::X86_LAYOUT
+                    .slot(id)
+                    .is_some_and(|slot| !host.observations.valid(slot)))
+        })
+        .map(|(&id, bits)| (id, bits))
+        .collect();
+    for (&id, &expected) in &interp_defined {
+        match jit_defined.get(&id) {
+            Some(&actual) if actual == expected => {}
+            Some(&actual) => differences.push(format!(
                 "register r{} mismatch: interpreter={expected:?}, cranelift={actual:?}",
                 id.0
             )),
@@ -1143,8 +1159,8 @@ fn compare_guest_outcomes(
             )),
         }
     }
-    for (id, actual) in &host.regs {
-        if !interpreted.registers.contains_key(id) {
+    for (&id, &actual) in &jit_defined {
+        if !interp_defined.contains_key(&id) {
             differences.push(format!(
                 "register r{} present in Cranelift final state ({actual:?}) but absent from interpreter",
                 id.0
@@ -1201,5 +1217,146 @@ fn compare_guest_outcomes(
         CraneliftParityStatus::Matched
     } else {
         CraneliftParityStatus::Mismatch { differences }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{EvalContract, OwnedMemorySnapshot};
+    use arch_common::MachineTarget;
+    use ir_core::ast::Width;
+    use ir_eval::{Event, Executable, MachineEnv};
+    use ir_workbench::eval_status::{X86_LAYOUT, layout as status_layout};
+
+    struct ObsEnv(ObservationState);
+    impl MachineEnv for ObsEnv {
+        fn observations(&mut self) -> Option<&mut ObservationState> {
+            Some(&mut self.0)
+        }
+        fn event(&mut self, _event: Event<'_>) -> std::result::Result<Option<Bits>, String> {
+            Ok(None)
+        }
+    }
+
+    fn invalid_state(slot: ir_core::observation::StatusSlot) -> ObservationState {
+        let f = ir_core::text::parse(&format!(
+            "fn @inv() -> () {{\n  entry:\n    invalidate[{}]\n    ret\n}}",
+            slot.index()
+        ))
+        .expect("parse invalidate IR");
+        let replay = status_layout(true, &[]);
+        let exec = Executable::bind(&f, Some(&replay)).expect("bind invalidate IR");
+        let mut env = ObsEnv(ObservationState::default());
+        exec.start(&[]).expect("start").run(&mut env, 16).expect("run invalidate IR");
+        assert!(!env.0.valid(slot));
+        env.0
+    }
+
+    fn empty_eval_result(
+        regs: BTreeMap<RegId, Bits>,
+        observations: ObservationState,
+    ) -> EvalResult {
+        EvalResult {
+            stop: EvalStop::Returned,
+            registers: regs,
+            memory: OwnedMemorySnapshot::default(),
+            contract: EvalContract {
+                abi: "sysv".to_owned(),
+                addr_bits: 64,
+                max_steps: 100,
+                include_initial_data: false,
+                relro_assumed: false,
+                assume_default_mxcsr: false,
+                initial_code_mapped: false,
+                stack_bytes: 0,
+                register_home_bytes: 0,
+                max_call_depth: 1,
+                undefined_status_is_not_observed: true,
+                max_lifted_functions: 1,
+                stop_at: None,
+                allocator: None,
+                external_callees: false,
+                captured: false,
+                inline_ir: false,
+            },
+            steps: 1,
+            return_values: Vec::new(),
+            buffers: BTreeMap::new(),
+            inspected_memory: Vec::new(),
+            observations,
+            entry: None,
+            stop_pc: None,
+            image_sha1: None,
+            machine_target: Some(MachineTarget::X86_SYSV),
+            smt_concretization: None,
+            initial_regs: BTreeMap::new(),
+            initial_buffers: Vec::new(),
+            initial_inputs: BTreeMap::new(),
+            supplied_memory: Vec::new(),
+        }
+    }
+
+    fn empty_parity_host(
+        regs: BTreeMap<RegId, Bits>,
+        observations: ObservationState,
+    ) -> ParityHost {
+        ParityHost {
+            regs,
+            regions: Vec::new(),
+            observations,
+            inputs: BTreeMap::new(),
+            callee_saved: BTreeSet::new(),
+            sign_extended_pointers: false,
+            allow_guest_faults: false,
+            fault: None,
+            abort_reason: None,
+        }
+    }
+
+    #[test]
+    fn compare_guest_outcomes_filters_undefined_x86_flags_symmetrically() {
+        let cf = arch_common::registers::x86::CF;
+        let cf_slot = X86_LAYOUT.slot(cf).expect("CF slot");
+        let invalid = invalid_state(cf_slot);
+        let valid = ObservationState::default();
+        let outcome = JitOutcome {
+            stop: EvalStop::Returned,
+            return_values: Vec::new(),
+        };
+
+        // Both invalid with different raw CF bits: must match symmetrically.
+        let interp_both_inv = empty_eval_result(
+            BTreeMap::from([(cf, Bits::from_u64(Width::B1, 0))]),
+            invalid.clone(),
+        );
+        let host_both_inv = empty_parity_host(
+            BTreeMap::from([(cf, Bits::from_u64(Width::B1, 1))]),
+            invalid,
+        );
+        assert_eq!(
+            compare_guest_outcomes(&interp_both_inv, &outcome, &host_both_inv),
+            CraneliftParityStatus::Matched
+        );
+
+        // Interpreter defines CF, Cranelift leaves CF invalid: must mismatch.
+        let interp_def = empty_eval_result(
+            BTreeMap::from([(cf, Bits::from_u64(Width::B1, 0))]),
+            valid.clone(),
+        );
+        assert!(matches!(
+            compare_guest_outcomes(&interp_def, &outcome, &host_both_inv),
+            CraneliftParityStatus::Mismatch { .. }
+        ));
+
+        // Cranelift defines CF, interpreter leaves CF invalid: must mismatch.
+        let host_def = empty_parity_host(
+            BTreeMap::from([(cf, Bits::from_u64(Width::B1, 0))]),
+            valid,
+        );
+        assert!(matches!(
+            compare_guest_outcomes(&interp_both_inv, &outcome, &host_def),
+            CraneliftParityStatus::Mismatch { .. }
+        ));
     }
 }

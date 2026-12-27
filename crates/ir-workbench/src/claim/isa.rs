@@ -618,6 +618,7 @@ pub fn check_isa_safety_sealed(
         aligned: false,
         mxcsr: default_mxcsr,
         canonical_inputs: false,
+        address_guard_policy: crate::claim::AddressGuardPolicy::Retained,
     };
 
     // 1. Refuse immediately on any unknown/unsupported feature-bearing encoding.

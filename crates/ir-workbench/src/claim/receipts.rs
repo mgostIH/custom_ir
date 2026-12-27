@@ -465,6 +465,38 @@ impl<'a> Session<'a> {
         project: Option<&'a Project>,
         mxcsr: bool,
     ) -> Result<Self, Refusal> {
+        Self::load_inner(dir, image, raw, project, mxcsr, true)
+    }
+
+    pub(crate) fn load_with_verified_source(
+        dir: &Path,
+        image: &'a AdmittedImage,
+        raw: Option<&'a [u8]>,
+        project: Option<&'a Project>,
+        mxcsr: bool,
+    ) -> Result<Self, Refusal> {
+        Self::load_inner(dir, image, raw, project, mxcsr, false)
+    }
+
+    fn load_inner(
+        dir: &Path,
+        image: &'a AdmittedImage,
+        raw: Option<&'a [u8]>,
+        project: Option<&'a Project>,
+        mxcsr: bool,
+        verify_raw_sha1: bool,
+    ) -> Result<Self, Refusal> {
+        if image.is_patched() {
+            return Err(Refusal::Invalid(
+                "receipt sessions require an unmodified base image (patched revision rejected)".into(),
+            ));
+        }
+        if verify_raw_sha1
+            && let Some(raw_bytes) = raw
+            && ir_image::hex_digest(arch_common::image_sha1(raw_bytes)) != image.digest()
+        {
+            return Err(Refusal::ImageMismatch);
+        }
         crate::workspace::Identity::image(image).bind(project)?;
         if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
             return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));

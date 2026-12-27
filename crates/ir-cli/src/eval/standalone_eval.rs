@@ -1,7 +1,6 @@
-use ir_image::ImageBytes;
 use super::*;
 
-use ir_core::{ast::{Function, Op, Width}, provenance::{Bundle, Provenance, SourceInst}, text::Names};
+use ir_core::{ast::{Function, Op, Width}, text::Names};
 use serde::de::value::{BorrowedStrDeserializer, Error as DeError};
 
 use crate::{learn::wire::Abi as GuestAbi, standalone};
@@ -27,234 +26,17 @@ pub(super) fn image_eval(image: &Image, text: &str, inputs: BTreeMap<u32, Litera
     single_run(image, None, opts, RunOptions { inline: Some(ImageIr { text, inputs }), ..Default::default() })
 }
 
-impl ImageIr<'_> {
-    pub(super) fn prepare(
-        self,
-        guest: &Guest<'_, '_>,
-        entry: Address,
-        cfg: &mut SandboxConfig,
-    ) -> Result<ir_sdk::eval::ImageIrInput, String> {
-        let (function, _) = standalone::inline_structure(self.text)?;
-        if !function.params.is_empty() || !function.returns.is_empty() {
-            return Err("image-backed replay requires a machine L1 signature with no parameters or return values; use standalone --ir for SSA arguments".into());
-        }
-        let mut widths = BTreeMap::new();
-        for inst in function.blocks.iter().flat_map(|b| &b.insts) {
-            if let Op::ReadReg(id, width) | Op::WriteReg(id, width) = inst.op
-                && guest.lifter.register(id).is_none_or(|reg| reg.width != width)
-            {
-                return Err(format!("invalid machine register {} or width", id.0));
-            }
-            if let Op::ReadInput(id, width) = inst.op
-                && widths.insert(id, width).is_some_and(|w| w != width)
-            {
-                return Err(format!("conflicting widths for input {id}"));
-            }
-        }
+impl<'a> ImageIr<'a> {
+    pub(super) fn into_sdk_args(self) -> Result<(&'a str, BTreeMap<u32, Bits>), String> {
+        let widths = ir_sdk::eval::image_ir_input_widths(self.text).map_err(|e| e.to_string())?;
         let mut inputs = BTreeMap::new();
         for (id, value) in self.inputs {
             value.validate()?;
             let width = *widths.get(&id).ok_or_else(|| format!("unknown root input {id}"))?;
             inputs.insert(id, Bits::parse(width, &value.into_spelling())?);
         }
-        let provenance = replay_provenance(self.text, &function, guest, entry)?;
-        // Re-establish use obligations before accepting any imported observer.
-        let mut root = Lifted::new(function, provenance, 0);
-        let layout = cfg.replay.as_ref().ok_or("missing image replay layout")?;
-        if guest.x86() {
-            status::guard(&mut root)?;
-        }
-        eval_lift::preserve_uses(&mut root, layout.opaque_widths())?;
-        ir_core::verify::verify_with_layout(&root.function, layout)?;
-        Ok(ir_sdk::eval::ImageIrInput {
-            body: ir_eval::sandbox::ResolvedFunction {
-                function: root.function.into(),
-                provenance: root.provenance.into(),
-            },
-            inputs,
-        })
+        Ok((self.text, inputs))
     }
-}
-
-fn valid_address(guest: &Guest<'_, '_>, at: Address) -> bool {
-    let pointer = if matches!(guest.image.bytes(), ImageBytes::Gba { .. }) { interwork_return(at) } else { Some(at.pc) };
-    pointer.and_then(|v| guest.abi.code_pointer.decode(v)) == Some(at)
-}
-
-// A jump through a register may be constant only in its predecessor's
-// context. Rediscover once from the machine entry, without supplied IR.
-fn resolved_tails(guest: &Guest<'_, '_>, entry: Address, spans: &[(u64,&[u8])]) -> Result<BTreeSet<(Address,Address)>,String> {
-    use ir_analysis::discover::{Limits, Tails, discover_scoped};
-    let starts = |at| match guest.image.bytes() {
-        ImageBytes::Elf(image) => executable::elf_start(image, at),
-        ImageBytes::Pe(image) => image.roots.contains(&at),
-        ImageBytes::Gba { .. } | ImageBytes::N64(_) => false,
-    };
-    let found = discover_scoped(&[entry], guest.abi, spans, Limits { max_functions: 1, ..Limits::default() },
-        |root, at| {
-            if root != entry { return Ok(None); }
-            guard_loader_bytes(guest.image, at, || guest.decode_machine(root, at), |_, _| Ok(None))
-        }, None, Tails { starts: &starts, ..Tails::REFUSED })?;
-    let body = found.function(&entry).ok_or("missing machine entry")?;
-    let sources = found.source(&entry).ok_or("missing machine provenance")?;
-    Ok(body.blocks.iter().enumerate().filter_map(|(i,b)| {
-        let dest = ir_analysis::extract::destination(&b.term)?;
-        let at = sources.get(&IrSite::Term(BlockId(i as u32)))?.first()?.address;
-        Some((at,dest))
-    }).collect())
-}
-
-fn tail_bundle(guest: &Guest<'_, '_>, mut unit: Lifted, at: Address, term: &Term, image: &ir_passes::ReadOnlyImage<'_>,
-    resolved: impl Fn(Address) -> bool)
-    -> Result<ir_core::provenance::Bundle, String>
-{
-    use ir_core::ast::Operand;
-    let invalid = "call-site PC is neither a machine call nor a matching tail jump";
-    let dest = ir_analysis::extract::destination(term)
-        .filter(|&dest| unit.exits.is_jump() && valid_address(guest, dest)).ok_or(invalid)?;
-    // Prune constant branches and resolve local targets on the decoded
-    // window, never on supplied IR. Only surviving exits can justify a tail.
-    let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
-    (unit.function, unit.provenance) = ir_passes::canonicalize(input, image)?.transformed.body.into_parts();
-    let matches = |operand: &Operand, expected: u64| match operand {
-        Operand::Imm(bits) => bits.low_u64() == expected,
-        Operand::Value(_) => resolved(dest),
-    };
-    // The branch PC can differ from the source of a delay-slot guard.
-    // Take the evidence from the matching exit, not the entry block.
-    unit.function.blocks.iter().enumerate().find_map(|(i, block)| {
-        let Term::IndirectJump { context, target } = &block.term else { return None };
-        if !matches(context, dest.context.0.into()) || !matches(target, dest.pc) { return None; }
-        unit.provenance.get(&IrSite::Term(BlockId(i as u32)))
-            .filter(|bundle| bundle.first().is_some_and(|s| s.address == at)).cloned()
-    }).ok_or_else(|| invalid.into())
-}
-
-fn replay_provenance(text: &str, function: &Function, guest: &Guest<'_, '_>, entry: Address)
-    -> Result<Provenance, String>
-{
-    let mut provenance = Provenance::new();
-    let spans = std::cell::LazyCell::new(|| concrete_readonly(guest.image));
-    let image = std::cell::LazyCell::new(|| ir_passes::ReadOnlyImage::new(&spans));
-    let tails = std::cell::LazyCell::new(|| resolved_tails(guest, entry, &spans));
-    for line in text.lines() {
-        if let Some((site, point)) = diagnostic_source(guest, function, line)? {
-            if provenance.insert(site, [point].into()).is_some() {
-                return Err("duplicate diagnostic site".into());
-            }
-            continue;
-        }
-        let Some(line) = line.strip_prefix("// call-site bb") else { continue };
-        let (index, pc) = line.split_once(" 0x").ok_or("invalid call-site metadata")?;
-        let block = BlockId(index.parse().map_err(|_| "invalid call-site block")?);
-        let at = provenance_address(guest, pc)?;
-        let Some(term @ Term::Call { continuation, .. }) = function.blocks.get(block.0 as usize).map(|b| &b.term)
-            else { return Err("invalid call-site block".into()) };
-        if provenance.contains_key(&IrSite::Term(block)) { return Err("duplicate call-site block".into()); }
-        let unit = guard_loader_bytes(guest.image, at, || guest.decode_machine(entry, at),
-            |_, _| Err("call-site overlaps unverified loader bytes".into()))?.ok_or("unavailable call site")?;
-        let bundle = if let Some((site, resume)) = unit.exits.call_site() {
-            let parts = call_fallthrough(&unit, site, at, resume, matches!(guest.image.bytes(), ImageBytes::N64(_)))?;
-            // Metadata describes the taken exit even for a statically
-            // false conditional link. Check its original terminator survives.
-            if unit.function.blocks.len() > 1 {
-                let input = ir_passes::VerifiedBody::canonical(unit.function, unit.provenance)?;
-                let view = ir_passes::canonicalize(input, image.as_ref().map_err(Clone::clone)?)?;
-                if !view.terminators.contains(&site) { return Err("infeasible machine call exit".into()); }
-            }
-            parts
-        } else {
-            // Discovery links an eligible jump as a call and a synthetic
-            // empty return with identical source. Reconstruct only that pair.
-            let next = &function.blocks[continuation.block.0 as usize];
-            let bundle = tail_bundle(guest, unit, at, term, image.as_ref().map_err(Clone::clone)?,
-                |dest| tails.as_ref().is_ok_and(|set| set.contains(&(at,dest))))?;
-            if !next.params.is_empty() || !next.insts.is_empty() || !matches!(&next.term, Term::Return(v) if v.is_empty())
-            {
-                return Err("call-site PC is neither a machine call nor a matching tail jump".into());
-            }
-            if provenance.insert(IrSite::Term(continuation.block), bundle.clone()).is_some_and(|prior| prior != bundle) {
-                return Err("ambiguous tail continuation".into());
-            }
-            bundle
-        };
-        provenance.insert(IrSite::Term(block), bundle);
-    }
-    if function.blocks.iter().enumerate().any(|(i, b)| matches!(b.term, Term::Call { .. })
-        && !provenance.contains_key(&IrSite::Term(BlockId(i as u32))))
-    {
-        return Err("missing call-site metadata; preserve the // call-site comments in exported machine IR".into());
-    }
-    Ok(provenance)
-}
-
-fn provenance_address(guest: &Guest<'_, '_>, text: &str) -> Result<Address, String> {
-    let (pc, context) = text.split_once("/ctx").ok_or("missing site context")?;
-    let at = Address {
-        pc: u64::from_str_radix(pc, 16).map_err(|_| "invalid site PC")?,
-        context: ir_core::ast::ContextId(context.parse().map_err(|_| "invalid site context")?),
-    };
-    if !valid_address(guest, at) {
-        return Err("invalid site PC/context".into());
-    }
-    Ok(at)
-}
-
-fn diagnostic_source(guest: &Guest<'_, '_>, function: &Function, line: &str)
-    -> Result<Option<(IrSite, SourceInst)>, String>
-{
-    let Some((kind, metadata)) = line.strip_prefix("// ").and_then(|s| s.split_once("-site bb")) else {
-        return Ok(None);
-    };
-    if !matches!(kind, "mem" | "input" | "fp" | "device" | "barrier" | "trap" | "reg" | "havoc" | "indirect" | "branch" | "return" | "observe") {
-        return Ok(None);
-    }
-    let (location, pc) = metadata.split_once(" 0x").ok_or("invalid diagnostic site metadata")?;
-    let (block, index) = location.split_once(':').map_or((location, None), |(b, n)| (b, Some(n)));
-    let block = BlockId(block.parse().map_err(|_| "invalid diagnostic site block")?);
-    let body = function.blocks.get(block.0 as usize).ok_or("missing diagnostic site block")?;
-    let site = if let Some(index) = index {
-        let index = index.parse::<usize>().map_err(|_| "invalid diagnostic site index")?;
-        let op = &body.insts.get(index).ok_or("missing diagnostic site instruction")?.op;
-        if crate::emit::diagnostic_kind(op) != Some(kind) {
-            return Err("diagnostic site does not match the operation".into());
-        }
-        IrSite::Inst(block, index)
-    } else if crate::emit::diagnostic_term(&body.term) == Some(kind) {
-        IrSite::Term(block)
-    } else {
-        return Err("invalid diagnostic terminator site".into());
-    };
-    // These comments provide attribution, not machine bytes or transfer authority.
-    let point = SourceInst { address: provenance_address(guest, pc)?, bytes: Box::default() };
-    Ok(Some((site, point)))
-}
-
-fn call_fallthrough(unit: &Lifted, site: BlockId, at: Address, resume: Address, delay_slot: bool)
-    -> Result<Bundle, String>
-{
-    let bundle = unit.provenance.get(&IrSite::Term(site)).ok_or("missing machine call provenance")?;
-    // Delayed transfers label slot effects separately. Include the slot in
-    // the fallthrough witness, just as a paired instruction includes both parts.
-    let parts = if delay_slot {
-        let [branch] = bundle.as_ref() else { return Err("invalid delayed call bundle".into()) };
-        let slot = at.pc.checked_add(4).ok_or("call-site offset overflows")?;
-        let point = unit.provenance.values().flat_map(|b| b.iter())
-            .find(|s| s.address == Address { pc: slot, ..at }).ok_or("missing decoded delay slot")?;
-        [branch.clone(), point.clone()].into()
-    } else {
-        bundle.clone()
-    };
-    let end = parts.iter().try_fold(at, |pc, source| {
-        if pc != source.address || source.bytes.is_empty() {
-            return None;
-        }
-        Some(Address { pc: pc.pc.checked_add(source.bytes.len() as u64)?, ..pc })
-    });
-    if resume.context != at.context || at.pc.checked_add(unit.len as u64) != Some(resume.pc) || end != Some(resume) {
-        return Err("call-site fallthrough differs from decoded resume".into());
-    }
-    Ok(parts)
 }
 
 pub(super) fn parse_abi(text: &str) -> Result<GuestAbi, String> {

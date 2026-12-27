@@ -86,6 +86,45 @@ impl Default for LinuxLaunchConfig {
     }
 }
 
+/// Address interpretation for a [`DiffMemSpan`] captured during `diff_exec`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffAddrSpace {
+    /// Absolute runtime virtual address.
+    Absolute,
+    /// Module-relative offset translated via `placement.static_to_runtime`.
+    ModuleRelative,
+}
+
+/// Named final memory span compared at return during [`linux_diff_exec`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiffMemSpan {
+    /// Starting address or module-relative offset.
+    pub addr: u64,
+    /// Length in bytes.
+    pub len: u64,
+    /// Whether `addr` is absolute or module-relative.
+    pub addr_space: DiffAddrSpace,
+}
+
+/// ELF placement mode passed to [`collect_linux_recording`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElfPlacementMode {
+    /// Fixed-address `ET_EXEC` ELF (`runtime_base` must be 0).
+    Fixed,
+    /// Position-independent `ET_DYN` ELF relocated by the kernel.
+    Pie,
+}
+
+/// Adapter stderr forwarding policy on session/collector close.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StderrPolicy {
+    /// Do not forward adapter stderr tail on close.
+    Suppress,
+    /// Forward the bounded adapter stderr tail on close.
+    #[default]
+    Forward,
+}
+
 /// Configuration for one-shot live-vs-IR differential execution on Linux x86-64.
 #[derive(Clone, Debug)]
 pub struct LinuxDiffConfig {
@@ -96,7 +135,7 @@ pub struct LinuxDiffConfig {
     /// Additional memory span queries captured at function entry.
     pub entry_mem_spans: Vec<MemSpanQuery>,
     /// Additional absolute/relocated runtime spans compared at return.
-    pub final_mem_spans: Vec<(u64, u64, bool)>,
+    pub final_mem_spans: Vec<DiffMemSpan>,
     /// Bytes captured below RSP (`1..=MAX_STACK_BYTES`).
     pub stack_bytes: u32,
     /// Maximum IR evaluation steps (`1..=MAX_STEPS`).
@@ -364,7 +403,7 @@ pub(crate) fn linux_admit_placement(program: &Program<Elf64>) -> Option<u64> {
 /// explicit non-chase spans plus one optional CLI `--chase-depth` query.
 pub(crate) fn validate_diff_span_counts(
     entry_mem_spans: &[MemSpanQuery],
-    final_mem_spans: &[(u64, u64, bool)],
+    final_mem_spans: &[DiffMemSpan],
 ) -> Result<()> {
     let explicit_entry_spans = entry_mem_spans
         .iter()
@@ -391,7 +430,8 @@ impl Session<Elf64, Linux> {
         image_path: &Path,
         config: &LinuxLaunchConfig,
     ) -> Result<Self> {
-        Self::launch_linux_with_id(1, program, image_path, config)
+        let session_id = crate::live::session::next_default_session_id()?;
+        Self::launch_linux_with_id(session_id, program, image_path, config)
     }
 
     /// Launch a local x86-64 Linux ELF assigning an explicit journal session ID.
@@ -466,26 +506,26 @@ impl Session<Elf64, Linux> {
 pub fn collect_linux_recording(
     image_path: &Path,
     expected: &ImageContract,
-    pie: bool,
+    placement_mode: ElfPlacementMode,
     adapter: &Path,
     specs: &[ProbeSpec],
     args: &[String],
     max_events: usize,
     deadline: Instant,
-    forward_stderr: bool,
+    stderr_policy: StderrPolicy,
 ) -> Result<Recording> {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = (
             image_path,
             expected,
-            pie,
+            placement_mode,
             adapter,
             specs,
             args,
             max_events,
             deadline,
-            forward_stderr,
+            stderr_policy,
         );
         Err(SdkError::analysis(
             "local ELF execution requires Linux x86-64",
@@ -496,8 +536,12 @@ pub fn collect_linux_recording(
         validate_linux_arguments(args)?;
         let mut process = AdapterProcess::start(adapter, image_path, args, deadline, max_events, expected)
             .map_err(|e| SdkError::analysis(e.to_string()))?;
-        process.set_forward_stderr(forward_stderr);
-        verify_runtime_mappings(expected, &process.machine().contract().placement, pie)?;
+        process.set_forward_stderr(stderr_policy == StderrPolicy::Forward);
+        verify_runtime_mappings(
+            expected,
+            &process.machine().contract().placement,
+            placement_mode == ElfPlacementMode::Pie,
+        )?;
         let machine = process.machine();
         let contract = machine.contract().clone();
         let objects = machine.loaded_objects().to_vec();
@@ -740,14 +784,13 @@ pub fn linux_diff_exec(
         let spans = config
             .final_mem_spans
             .iter()
-            .map(|&(addr, len, module)| {
-                let relocated = if module {
-                    contract
+            .map(|&DiffMemSpan { addr, len, addr_space }| {
+                let relocated = match addr_space {
+                    DiffAddrSpace::ModuleRelative => contract
                         .placement
                         .static_to_runtime(addr)
-                        .ok_or_else(|| SdkError::analysis("relocated capture overflows"))?
-                } else {
-                    addr
+                        .ok_or_else(|| SdkError::analysis("relocated capture overflows"))?,
+                    DiffAddrSpace::Absolute => addr,
                 };
                 AddrSpan::new(relocated, len).map_err(|e| SdkError::analysis(e.to_string()))
             })

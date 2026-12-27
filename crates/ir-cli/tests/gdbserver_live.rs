@@ -456,15 +456,12 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
         .expect("parse rax");
         session.write_regs(delta).expect("write_regs rax");
         let insp = session
-            .inspect(
-                StateQuery {
-                    regs: vec![rax_id],
-                    mem_spans: vec![MemSpanQuery::Absolute(
-                        AddrSpan::new(DATA_VA, 8).expect("data span"),
-                    )],
-                },
-                false,
-            )
+            .inspect(StateQuery {
+                regs: vec![rax_id],
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(DATA_VA, 8).expect("data span"),
+                )],
+            })
             .expect("inspect rax and data");
         assert_eq!(insp.snapshot.regs.get(&rax_id).expect("rax").low_u64(), 0x123456, "{insp:?}");
         assert_eq!(insp.snapshot.mem.read_exact(DATA_VA, 8).expect("data bytes").len(), 8);
@@ -590,7 +587,7 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
             .expect_err("continue_to_pc must refuse transfer probe");
         assert!(err.to_string().contains("transfer probe"), "{err}");
         let insp = session
-            .inspect(StateQuery { regs: vec![rip_id], mem_spans: Vec::new() }, false)
+            .inspect(StateQuery { regs: vec![rip_id], mem_spans: Vec::new() })
             .expect("inspect rip");
         assert_eq!(insp.snapshot.regs.get(&rip_id).expect("rip").low_u64(), CODE_VA, "{insp:?}");
         let close = session.close();

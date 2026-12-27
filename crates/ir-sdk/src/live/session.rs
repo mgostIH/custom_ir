@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     marker::PhantomData,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -82,6 +83,41 @@ pub const MAX_ARGUMENTS: usize = 64;
 pub const MAX_ARGUMENT_BYTES: usize = 4096;
 
 const GBA_ROM_BASE: u64 = 0x0800_0000;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SESSION_OWNER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_default_session_id() -> Result<u64> {
+    NEXT_SESSION_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| SdkError::analysis("live session ID counter exhausted"))
+}
+
+pub(crate) fn next_session_owner() -> Result<u64> {
+    NEXT_SESSION_OWNER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| SdkError::analysis("live session owner counter exhausted"))
+}
+
+/// Opaque, session-owned handle to an ephemeral in-session reversible checkpoint.
+///
+/// Distinct from GBA save RAM files and emulator save-state files. Carries a
+/// private per-session owner identity so handles cannot be constructed from raw
+/// integers or passed across sessions.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Checkpoint {
+    owner: u64,
+    id: CheckpointId,
+}
+
+/// Disjoint raw executable-byte mutation span tracked by a live session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawCodeMutationSpan {
+    /// Static virtual start address of the mutated executable slice.
+    pub start: u64,
+    /// Length in bytes of the mutated executable slice.
+    pub len: u64,
+}
 
 mod sealed {
     pub trait LiveBackend {}
@@ -496,6 +532,7 @@ pub struct Session<T: Target, B: LiveBackend> {
     process: Option<AdapterProcess>,
     #[cfg(not(unix))]
     _no_unix: (),
+    owner_id: u64,
     op_timeout: Duration,
     terminal_reason: Option<String>,
     base_image: AdmittedImage,
@@ -513,7 +550,7 @@ pub struct Session<T: Target, B: LiveBackend> {
     diverged_or_mutated_code: bool,
     cleanup_result: Option<CloseOutcome>,
     revision_history: VecDeque<RevisionRecord>,
-    raw_code_mutations: Vec<(u64, u64)>,
+    raw_code_mutations: Vec<RawCodeMutationSpan>,
     raw_code_mutations_overflow: bool,
     #[cfg(feature = "live")]
     mgba_scope: Option<MgbaReplayScope>,
@@ -521,9 +558,16 @@ pub struct Session<T: Target, B: LiveBackend> {
     _backend: PhantomData<B>,
 }
 
-/// Contiguous `(static_addr, expected_current, target_bytes)` run used by
-/// live patch preflight verification and write planning.
-pub type PatchTransitionRun = (u64, Vec<u8>, Vec<u8>);
+/// Contiguous byte run used by live patch preflight verification and write planning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PatchTransitionRun {
+    /// Static virtual address where this contiguous run begins.
+    pub static_addr: u64,
+    /// Expected current bytes prior to applying the transition.
+    pub expected_current: Vec<u8>,
+    /// Target replacement bytes after applying the transition.
+    pub target_bytes: Vec<u8>,
+}
 
 /// Build an owned copy of an unmodified [`Program<T>`]'s admitted image.
 pub(crate) fn admit_program_copy<T: Target>(
@@ -629,8 +673,10 @@ pub(crate) fn build_session<T: Target, B: LiveBackend>(
     };
     let diverged_or_mutated =
         attestation.evidence_level == EvidenceLevel::Diverged || attestation.code_generation.0 > 0;
+    let owner_id = next_session_owner()?;
     Ok(Session {
         process: Some(process),
+        owner_id,
         op_timeout,
         terminal_reason: None,
         base_image,
@@ -915,14 +961,18 @@ pub fn runtime_exec_expected_bytes(
 pub fn compute_patch_transition_runs_with_raw(
     current: &PatchSet,
     target: &PatchSet,
-    raw_mutations: &[(u64, u64)],
+    raw_mutations: &[RawCodeMutationSpan],
     base_image: &AdmittedImage,
     placement: &Placement,
 ) -> Result<(Vec<PatchTransitionRun>, Vec<PatchTransitionRun>)> {
     let mut map: BTreeMap<u64, (u8, Option<u8>, Option<u8>)> = BTreeMap::new();
     if !raw_mutations.is_empty() {
         let exec = base_exec_slices(base_image);
-        for &(mut_start, mut_len) in raw_mutations {
+        for &RawCodeMutationSpan {
+            start: mut_start,
+            len: mut_len,
+        } in raw_mutations
+        {
             let mut_end = mut_start.saturating_add(mut_len);
             for &(seg_start, seg_bytes) in &exec {
                 let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
@@ -980,22 +1030,30 @@ pub fn compute_patch_transition_runs_with_raw(
     for (addr, (base, cur_opt, next_opt)) in map {
         let cur = cur_opt.unwrap_or(base);
         let next = next_opt.unwrap_or(base);
-        if let Some((start, exp, repl)) = preflight_runs.last_mut()
-            && *start + exp.len() as u64 == addr
+        if let Some(last) = preflight_runs.last_mut()
+            && last.static_addr + last.expected_current.len() as u64 == addr
         {
-            exp.push(cur);
-            repl.push(next);
+            last.expected_current.push(cur);
+            last.target_bytes.push(next);
         } else {
-            preflight_runs.push((addr, vec![cur], vec![next]));
+            preflight_runs.push(PatchTransitionRun {
+                static_addr: addr,
+                expected_current: vec![cur],
+                target_bytes: vec![next],
+            });
         }
         if cur != next {
-            if let Some((start, exp, repl)) = write_runs.last_mut()
-                && *start + exp.len() as u64 == addr
+            if let Some(last) = write_runs.last_mut()
+                && last.static_addr + last.expected_current.len() as u64 == addr
             {
-                exp.push(cur);
-                repl.push(next);
+                last.expected_current.push(cur);
+                last.target_bytes.push(next);
             } else {
-                write_runs.push((addr, vec![cur], vec![next]));
+                write_runs.push(PatchTransitionRun {
+                    static_addr: addr,
+                    expected_current: vec![cur],
+                    target_bytes: vec![next],
+                });
             }
         }
     }
@@ -1227,16 +1285,19 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             overlapped_exec = true;
             let mut merged = (ov_start, ov_end);
             let mut retained = Vec::with_capacity(self.raw_code_mutations.len() + 1);
-            for &(s, l) in &self.raw_code_mutations {
-                let e = s.saturating_add(l);
-                if e >= merged.0 && s <= merged.1 {
-                    merged = (merged.0.min(s), merged.1.max(e));
+            for &span in &self.raw_code_mutations {
+                let e = span.start.saturating_add(span.len);
+                if e >= merged.0 && span.start <= merged.1 {
+                    merged = (merged.0.min(span.start), merged.1.max(e));
                 } else {
-                    retained.push((s, l));
+                    retained.push(span);
                 }
             }
-            retained.push((merged.0, merged.1 - merged.0));
-            retained.sort_unstable();
+            retained.push(RawCodeMutationSpan {
+                start: merged.0,
+                len: merged.1 - merged.0,
+            });
+            retained.sort_unstable_by_key(|span| (span.start, span.len));
             if retained.len() > MAX_RAW_CODE_MUTATION_SPANS {
                 self.raw_code_mutations_overflow = true;
                 retained.truncate(MAX_RAW_CODE_MUTATION_SPANS);
@@ -1639,7 +1700,17 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
     }
 
     /// Capture registers and memory spans and record a query-bound snapshot.
-    pub fn inspect(
+    pub fn inspect(&mut self, query: StateQuery) -> Result<SnapshotOutcome> {
+        self.inspect_inner(query, false)
+    }
+
+    /// Capture registers, memory spans, and the adapter's loaded-object table,
+    /// recording a query-bound snapshot.
+    pub fn inspect_with_objects(&mut self, query: StateQuery) -> Result<SnapshotOutcome> {
+        self.inspect_inner(query, true)
+    }
+
+    fn inspect_inner(
         &mut self,
         query: StateQuery,
         include_objects: bool,
@@ -1885,11 +1956,63 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         }
     }
 
+    fn validate_checkpoint(&self, ck: &Checkpoint) -> Result<Option<[u8; 32]>> {
+        if ck.owner != self.owner_id {
+            return Err(SdkError::invalid_argument(
+                "checkpoint handle belongs to a different runtime session",
+            ));
+        }
+        self.journal
+            .binding(ck.id)
+            .map(|b| b.revision)
+            .map_err(|e| SdkError::invalid_argument(e.to_string()))
+    }
+
+    fn stage_checkpoint_image(
+        &self,
+        ck: &Checkpoint,
+        saved_journal_revision: Option<[u8; 32]>,
+    ) -> Result<Option<(AdmittedImage, RevisionId, PatchSet)>> {
+        let Some((saved_rev, saved_patches)) = self.checkpoint_revisions.get(&ck.id.0) else {
+            return Err(SdkError::analysis(format!(
+                "checkpoint {} is missing saved revision metadata",
+                ck.id.0
+            )));
+        };
+        let expected_journal_rev = (!saved_rev.is_base()).then_some(*saved_rev.as_bytes());
+        if expected_journal_rev != saved_journal_revision {
+            return Err(SdkError::analysis(format!(
+                "checkpoint {} revision metadata disagrees with journal binding",
+                ck.id.0
+            )));
+        }
+        if *saved_rev == self.active_revision {
+            return Ok(None);
+        }
+        let rebuilt = self
+            .base_image
+            .with_patch_set(saved_patches.clone())
+            .map_err(SdkError::Patch)?;
+        if rebuilt.revision_id() != *saved_rev {
+            return Err(SdkError::analysis(format!(
+                "checkpoint {} revision id mismatch: expected {}, rebuilt {}",
+                ck.id.0,
+                saved_rev.short(),
+                rebuilt.revision_id().short()
+            )));
+        }
+        Ok(Some((
+            rebuilt.into_admitted(),
+            *saved_rev,
+            saved_patches.clone(),
+        )))
+    }
+
     /// Capture an in-session reversible checkpoint on backends supporting rewind.
     ///
     /// Note that in-session checkpoints are ephemeral rollback handles distinct
     /// from GBA save RAM files and input emulator save-state files.
-    pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+    pub fn checkpoint(&mut self) -> Result<Checkpoint> {
         #[cfg(not(unix))]
         {
             Err(SdkError::analysis("live runtime sessions require Unix"))
@@ -1909,39 +2032,46 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             self.publish(|j| j.checkpoint(ck))?;
             self.checkpoint_revisions
                 .insert(ck.0, (self.active_revision, self.active_patches.clone()));
-            Ok(ck)
+            Ok(Checkpoint {
+                owner: self.owner_id,
+                id: ck,
+            })
         }
     }
 
     /// Restore a previously captured in-session checkpoint.
     ///
-    /// Code generation remains monotonic and evidence levels remain conservative.
-    pub fn restore(&mut self, checkpoint_id: CheckpointId) -> Result<(BranchId, Sequence)> {
+    /// Rejects foreign, released, or missing checkpoint handles before issuing
+    /// any backend RPC. When the checkpoint revision differs from the active
+    /// revision, stages and validates the rebuilt admitted image before
+    /// restoring backend state and installs `(image, active_revision,
+    /// active_patches)` atomically only after restore and journal publication
+    /// succeed. Code generation remains monotonic and evidence levels remain
+    /// conservative.
+    pub fn restore(&mut self, ck: &Checkpoint) -> Result<(BranchId, Sequence)> {
         #[cfg(not(unix))]
         {
-            let _ = checkpoint_id;
+            let _ = ck;
             Err(SdkError::analysis("live runtime sessions require Unix"))
         }
         #[cfg(unix)]
         {
-            self.journal
-                .binding(checkpoint_id)
-                .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+            let saved_journal_rev = self.validate_checkpoint(ck)?;
+            let staged = self.stage_checkpoint_image(ck, saved_journal_rev)?;
             self.drain(None)?;
-            if let Err(e) = self.process_mut()?.machine().restore(checkpoint_id) {
+            if let Err(e) = self.process_mut()?.machine().restore(ck.id) {
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error restoring: {e}"));
                 }
                 return Err(SdkError::analysis(format!(
                     "could not restore checkpoint {}: {e}",
-                    checkpoint_id.0
+                    ck.id.0
                 )));
             }
             self.retain(256, None)?;
-            let cursor = self.publish(|j| j.restore(checkpoint_id))?;
-            if let Some((saved_rev, saved_patches)) =
-                self.checkpoint_revisions.get(&checkpoint_id.0).cloned()
-            {
+            let cursor = self.publish(|j| j.restore(ck.id))?;
+            if let Some((rebuilt_image, saved_rev, saved_patches)) = staged {
+                self.image = rebuilt_image;
                 self.active_revision = saved_rev;
                 self.active_patches = saved_patches;
             }
@@ -1950,33 +2080,30 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
     }
 
     /// Release a previously captured in-session checkpoint.
-    pub fn release_checkpoint(&mut self, checkpoint_id: CheckpointId) -> Result<()> {
+    ///
+    /// Rejects foreign, released, or missing checkpoint handles before issuing
+    /// any backend RPC.
+    pub fn release_checkpoint(&mut self, ck: &Checkpoint) -> Result<()> {
         #[cfg(not(unix))]
         {
-            let _ = checkpoint_id;
+            let _ = ck;
             Err(SdkError::analysis("live runtime sessions require Unix"))
         }
         #[cfg(unix)]
         {
-            self.journal
-                .binding(checkpoint_id)
-                .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+            self.validate_checkpoint(ck)?;
             self.drain(None)?;
-            if let Err(e) = self
-                .process_mut()?
-                .machine()
-                .release_checkpoint(checkpoint_id)
-            {
+            if let Err(e) = self.process_mut()?.machine().release_checkpoint(ck.id) {
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error releasing checkpoint: {e}"));
                 }
                 return Err(SdkError::analysis(format!(
                     "could not release checkpoint {}: {e}",
-                    checkpoint_id.0
+                    ck.id.0
                 )));
             }
-            self.publish(|j| j.release(checkpoint_id))?;
-            self.checkpoint_revisions.remove(&checkpoint_id.0);
+            self.publish(|j| j.release(ck.id))?;
+            self.checkpoint_revisions.remove(&ck.id.0);
             Ok(())
         }
     }
@@ -2161,7 +2288,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     covered.sort_unstable();
                 }
             };
-            for &(mut_start, mut_len) in &self.raw_code_mutations {
+            for &RawCodeMutationSpan {
+                start: mut_start,
+                len: mut_len,
+            } in &self.raw_code_mutations
+            {
                 let mut_end = mut_start.saturating_add(mut_len);
                 for &(seg_start, seg_bytes) in &exec_slices {
                     let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
@@ -2399,7 +2530,12 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             )?;
             let max_chunk_bytes = MAX_MEM_READ_BYTES as usize;
             let mut rt_preflight = Vec::with_capacity(preflight_runs.len());
-            for (static_addr, expected_cur, target_bytes) in preflight_runs {
+            for PatchTransitionRun {
+                static_addr,
+                expected_current: expected_cur,
+                target_bytes,
+            } in preflight_runs
+            {
                 let mut off = 0usize;
                 while off < expected_cur.len() {
                     let take = (expected_cur.len() - off).min(max_chunk_bytes);
@@ -2530,11 +2666,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                             while i < target_bytes.len() && obs_run[i] != target_bytes[i] {
                                 i += 1;
                             }
-                            observed_writes.push((
-                                static_addr + start_i as u64,
-                                obs_run[start_i..i].to_vec(),
-                                target_bytes[start_i..i].to_vec(),
-                            ));
+                            observed_writes.push(PatchTransitionRun {
+                                static_addr: static_addr + start_i as u64,
+                                expected_current: obs_run[start_i..i].to_vec(),
+                                target_bytes: target_bytes[start_i..i].to_vec(),
+                            });
                         }
                     }
                 }
@@ -2544,7 +2680,12 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             }
             let mut rt_writes = Vec::with_capacity(write_runs.len());
             let mut total_changed = 0usize;
-            for (static_addr, _, next_bytes) in write_runs {
+            for PatchTransitionRun {
+                static_addr,
+                target_bytes: next_bytes,
+                ..
+            } in write_runs
+            {
                 let mut off = 0usize;
                 while off < next_bytes.len() {
                     let take = (next_bytes.len() - off).min(max_chunk_bytes);
@@ -2962,8 +3103,10 @@ mod tests {
             },
         };
         let verified = AttestationReport::verified_interval(64);
+        let sid = next_default_session_id().expect("sid");
+        let owner_id = next_session_owner().expect("owner");
         let journal = EventJournal::new_with_attestation(
-            SessionId::new(1).expect("sid"),
+            SessionId::new(sid).expect("sid"),
             contract,
             Vec::new(),
             verified,
@@ -2974,6 +3117,7 @@ mod tests {
             process: None,
             #[cfg(not(unix))]
             _no_unix: (),
+            owner_id,
             op_timeout: Duration::from_secs(1),
             terminal_reason: None,
             base_image: base_copy,
@@ -3333,5 +3477,192 @@ mod tests {
         assert_eq!(after.evidence_level, EvidenceLevel::Diverged);
         assert_eq!(after.verified_bytes, 0);
         assert_eq!(after.code_generation, CodeGeneration::INITIAL);
+    }
+
+    #[test]
+    fn default_sessions_have_distinct_ids_and_owners() {
+        let a = synthetic_session();
+        let b = synthetic_session();
+        assert_ne!(a.journal.cursor().session, b.journal.cursor().session);
+        assert_ne!(a.owner_id, b.owner_id);
+    }
+
+    #[test]
+    fn checkpoint_owner_and_release_checks_reject_before_rpc() {
+        let mut a = synthetic_session();
+        let mut b = synthetic_session();
+        let ck_raw = CheckpointId(1);
+        a.journal.checkpoint(ck_raw).expect("journal ck a");
+        b.journal.checkpoint(ck_raw).expect("journal ck b");
+        a.checkpoint_revisions
+            .insert(ck_raw.0, (a.active_revision, a.active_patches.clone()));
+        b.checkpoint_revisions
+            .insert(ck_raw.0, (b.active_revision, b.active_patches.clone()));
+
+        let ck_a = Checkpoint {
+            owner: a.owner_id,
+            id: ck_raw,
+        };
+        let ck_b = Checkpoint {
+            owner: b.owner_id,
+            id: ck_raw,
+        };
+
+        // Cross-session restore and release must fail on owner mismatch before touching process.
+        let restore_err = b.restore(&ck_a).expect_err("foreign checkpoint restore must fail");
+        assert!(
+            restore_err.to_string().contains("different runtime session"),
+            "{restore_err}"
+        );
+        let release_err = b
+            .release_checkpoint(&ck_a)
+            .expect_err("foreign checkpoint release must fail");
+        assert!(
+            release_err.to_string().contains("different runtime session"),
+            "{release_err}"
+        );
+
+        // Self-validation accepts ck_a while present; once released from journal it fails.
+        assert_eq!(a.validate_checkpoint(&ck_a).expect("valid ck_a"), None);
+        assert_eq!(b.validate_checkpoint(&ck_b).expect("valid ck_b"), None);
+        a.journal.release(ck_raw).expect("release journal ck_a");
+        a.checkpoint_revisions.remove(&ck_raw.0);
+        assert!(a.validate_checkpoint(&ck_a).is_err());
+    }
+
+    #[test]
+    fn stage_checkpoint_image_and_failed_restore_preserve_state_and_monotonic_gen() {
+        let preferred = 0x1_4000_0000u64;
+        let pe_bytes = build_minimal_pe64(preferred);
+        let program = Program::<crate::target::Pe64>::from_pe_bytes(pe_bytes)
+            .expect("admit minimal PE64");
+        let exec_pc = preferred + 0x1000;
+        let orig = 0xb8u8;
+        let ps1 = PatchSet::from_edits(vec![
+            ir_image::PatchEdit::new(exec_pc, vec![orig], vec![orig ^ 1], Some("p1".into()))
+                .expect("e1"),
+        ])
+        .expect("ps1");
+        let ps2 = PatchSet::from_edits(vec![
+            ir_image::PatchEdit::new(exec_pc, vec![orig], vec![orig ^ 2], Some("p2".into()))
+                .expect("e2"),
+        ])
+        .expect("ps2");
+        let rev1 = program.apply_patch(ps1.clone()).expect("rev1");
+        let rev2 = program.apply_patch(ps2.clone()).expect("rev2");
+
+        let mut s = synthetic_session();
+        s.base_image = admit_program_copy(&program, None).expect("base pe");
+        s.image = admit_program_copy(&program, None).expect("eff pe");
+        let ck_base_id = CheckpointId(10);
+        let ck_rev1_id = CheckpointId(11);
+        let ck_rev2_id = CheckpointId(12);
+        s.journal.checkpoint(ck_base_id).expect("ck base");
+        s.checkpoint_revisions
+            .insert(ck_base_id.0, (RevisionId::BASE, PatchSet::empty()));
+
+        // Advance active state to rev1 and record ck_rev1.
+        let r1_img = s.base_image.with_patch_set(ps1.clone()).expect("apply p1");
+        let r1_id = r1_img.revision_id();
+        assert_eq!(r1_id.short(), rev1.revision_id().short());
+        s.image = r1_img.into_admitted();
+        s.active_revision = r1_id;
+        s.active_patches = ps1.clone();
+        s.journal
+            .apply_scoped(
+                StateDelta::default(),
+                MutationScope::Code {
+                    new_generation: CodeGeneration(1),
+                },
+                &make_diverged_attestation(
+                    s.journal.attestation(),
+                    CodeGeneration(1),
+                    "apply rev1".into(),
+                ),
+            )
+            .expect("journal rev1");
+        s.journal.checkpoint(ck_rev1_id).expect("ck rev1");
+        s.checkpoint_revisions
+            .insert(ck_rev1_id.0, (r1_id, ps1.clone()));
+        s.journal
+            .append(vec![hit_event(exec_pc)], None, Completeness::Complete, None)
+            .expect("segment after rev1");
+
+        // Stage rev1 -> base and verify rebuilt effective digest matches base digest.
+        let ck_base = Checkpoint {
+            owner: s.owner_id,
+            id: ck_base_id,
+        };
+        let (rebuilt_base, base_rev, base_patches) = s
+            .stage_checkpoint_image(&ck_base, None)
+            .expect("stage base")
+            .expect("differs from rev1");
+        assert_eq!(base_rev, RevisionId::BASE);
+        assert!(base_patches.is_empty());
+        assert_eq!(rebuilt_base.digest(), s.base_image.digest());
+
+        // Stage rev1 -> rev2 (revision-to-revision) rejects journal/saved revision mismatch.
+        s.journal.checkpoint(ck_rev2_id).expect("ck rev2");
+        s.checkpoint_revisions
+            .insert(ck_rev2_id.0, (rev2.revision_id(), ps2.clone()));
+        let ck_rev2 = Checkpoint {
+            owner: s.owner_id,
+            id: ck_rev2_id,
+        };
+        let mismatched = s.stage_checkpoint_image(&ck_rev2, Some(*r1_id.as_bytes()));
+        assert!(mismatched.is_err(), "journal/saved revision mismatch must fail");
+
+        // With matching journal revision metadata, stage succeeds and matches rev2 digest.
+        let mut s2 = synthetic_session();
+        s2.base_image = admit_program_copy(&program, None).expect("base pe s2");
+        s2.image = s2.base_image.with_patch_set(ps1.clone()).expect("p1").into_admitted();
+        s2.active_revision = r1_id;
+        s2.active_patches = ps1.clone();
+        let rev2_att = make_diverged_attestation(
+            s2.journal.attestation(),
+            CodeGeneration(1),
+            "apply rev2".into(),
+        );
+        s2.journal
+            .apply_revision_scoped(
+                StateDelta::default(),
+                CodeGeneration(1),
+                Some(*rev2.revision_id().as_bytes()),
+                &rev2_att,
+            )
+            .expect("journal rev2");
+        s2.journal.checkpoint(ck_rev2_id).expect("ck rev2 s2");
+        s2.checkpoint_revisions
+            .insert(ck_rev2_id.0, (rev2.revision_id(), ps2.clone()));
+        let ck_rev2_s2 = Checkpoint {
+            owner: s2.owner_id,
+            id: ck_rev2_id,
+        };
+        let (rebuilt_rev2, r2_id, _) = s2
+            .stage_checkpoint_image(&ck_rev2_s2, Some(*rev2.revision_id().as_bytes()))
+            .expect("stage rev2")
+            .expect("differs from rev1");
+        assert_eq!(r2_id, rev2.revision_id());
+        assert_eq!(rebuilt_rev2.digest(), rev2.effective_digest());
+
+        // Failed restore (no live process) leaves active image/revision/patches untouched.
+        let before_digest = s.image.digest().to_owned();
+        let before_rev = s.active_revision;
+        assert!(s.restore(&ck_base).is_err());
+        assert_eq!(s.image.digest(), before_digest);
+        assert_eq!(s.active_revision, before_rev);
+        assert_eq!(s.active_patches, ps1);
+
+        // Journal restore keeps code_generation monotonic so observations stay refused.
+        s.journal.restore(ck_base_id).expect("restore journal to base");
+        assert_eq!(s.journal.attestation().code_generation, CodeGeneration(1));
+        assert_eq!(
+            s.observations(SelectionRequest {
+                branch: Some(BranchId::FIRST),
+                ..SelectionRequest::default()
+            })
+            .err(),
+            Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
+        );
     }
 }

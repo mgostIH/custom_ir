@@ -44,7 +44,11 @@ fn concolic_trap_and_patch_example_scenario() {
     assert!(s.fma_returned_with_mxcsr, "fma_lane0 must return under default MXCSR: {s:?}");
     assert_eq!(s.discovered_rdi, 0x1337, "concolic must find magic input 0x1337: {s:?}");
     assert_eq!(s.discovered_trap_pc, Some(0x401028), "trap must map back to ud2 PC: {s:?}");
-    assert!(s.winner_replay_verified, "winning case must pass independent replay: {s:?}");
+    assert_eq!(
+        s.winner_replay_status,
+        ir_sdk::ReplayStatus::TargetVerified,
+        "winning case must pass independent replay: {s:?}"
+    );
     assert!(s.base_seed_binding_checked, "base seed must reject patched revision: {s:?}");
     assert!(s.revision_seed_binding_checked, "revision seed must reject base program: {s:?}");
     assert!(
@@ -116,7 +120,7 @@ fn standalone_eval_and_concolic_ir_work_without_cli() {
     .expect("concolic IR");
     assert_eq!(report.outcome, ConcolicOutcome::Reached);
     let winner = report.winner().expect("winner");
-    assert!(winner.replay_verified);
+    assert_eq!(winner.replay_status, ir_sdk::ReplayStatus::TargetVerified);
     assert_eq!(winner.inputs.params[0].low_u64(), 42);
 }
 
@@ -623,8 +627,9 @@ fn non_terminating_trap_event_is_retained_and_verified_past_earlier_unimplemente
     .expect("concolic two_traps");
     assert_eq!(report.outcome, ConcolicOutcome::Reached);
     let winner = report.winner().expect("winner");
-    assert!(
-        winner.replay_verified,
+    assert_eq!(
+        winner.replay_status,
+        ir_sdk::ReplayStatus::TargetVerified,
         "winning non-terminating trap[7] must pass replay verification past earlier unimplemented trap"
     );
     let trap = winner.trap.as_ref().expect("retained non-terminating trap");
@@ -657,7 +662,7 @@ fn non_terminating_trap_event_is_retained_and_verified_past_earlier_unimplemente
     .expect("concolic trailing unimpl");
     assert_eq!(trailing_report.outcome, ConcolicOutcome::Reached);
     let trailing_win = trailing_report.winner().expect("trailing winner");
-    assert!(trailing_win.replay_verified);
+    assert_eq!(trailing_win.replay_status, ir_sdk::ReplayStatus::TargetVerified);
     assert_eq!(
         trailing_win.trap.as_ref().map(|t| t.reason),
         Some(ir_core::ast::TrapReason::Arch(7))
@@ -751,8 +756,9 @@ fn replay_verify_guest_pops_callee_frame_when_return_pc_matches_callee_entry() {
         .expect("concolic run");
     assert_eq!(report.outcome, ConcolicOutcome::Reached);
     let winner = report.winner().expect("winner");
-    assert!(
-        winner.replay_verified,
+    assert_eq!(
+        winner.replay_status,
+        ir_sdk::ReplayStatus::TargetVerified,
         "callee returning to a PC that is also a callee entry must pop cleanly"
     );
     let trap = winner.trap.as_ref().expect("trap info");
@@ -925,4 +931,175 @@ fn cranelift_parity_nested_call_depth_limit_and_uninit_scratch_buffer() {
         fin_tail.status
     );
     assert_eq!(fin_tail.interpreted.register(rax).map(Bits::low_u64), Some(42));
+}
+
+#[test]
+fn eval_contract_stack_bytes_buffer_names_and_concolic_not_requested() {
+    // Standalone IR has stack_bytes == 0 and inline_ir == false.
+    let ir_fn = ir_core::text::parse("fn @id() -> bv32 { entry: ret 0:bv32 }").expect("parse");
+    let standalone = eval_ir(&ir_fn, Vec::new()).expect("standalone eval");
+    assert_eq!(standalone.contract.stack_bytes, 0);
+    assert_eq!(standalone.contract.register_home_bytes, 0);
+    assert!(!standalone.contract.inline_ir);
+    assert!(!standalone.contract.captured);
+
+    // Caller-supplied EvalBufferSpec.name is honored in standalone IR.
+    let named_ir = ir_core::text::parse(
+        "fn @buf_ir() -> bv32 {
+           entry:
+             %p: bv64 = read_reg[7, bv64]
+             write_mem[bv32, le, align=1] %p, 0x11223344:bv32
+             ret 0:bv32
+         }",
+    )
+    .expect("parse buf_ir");
+    let named_standalone = eval_ir_with_options(
+        &named_ir,
+        StandaloneIrEvalRequest {
+            buffers: vec![ir_sdk::eval::EvalBufferSpec {
+                reg: RegId(7),
+                name: "my_payload".to_owned(),
+                initial_bytes: Vec::new(),
+                size: 8,
+                uninitialized: true,
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("named standalone buffer");
+    assert!(named_standalone.buffers.contains_key("my_payload"));
+    assert!(!named_standalone.buffers.contains_key("r7"));
+
+    // Ordinary guest eval allocates a stack (> 0); captured snapshot has stack_bytes == 0.
+    let ret_code: &[u8] = &[0xc3];
+    let write_code: &[u8] = &[0xc7, 0x07, 0x55, 0x66, 0x77, 0x88, 0xc3];
+    let elf = build_test_elf(&[
+        (TEST_TEXT_BASE, "ret_fn", ret_code),
+        (TEST_TEXT_BASE + 0x10, "write_fn", write_code),
+    ]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf).expect("load elf");
+    let ordinary = prog.function(TEST_TEXT_BASE).expect("f").eval().run().expect("ordinary");
+    assert!(ordinary.contract.stack_bytes > 0);
+    assert!(!ordinary.contract.captured);
+
+    let snap = ir_index::trace::Snapshot {
+        entry: TEST_TEXT_BASE,
+        regs: BTreeMap::from([("rsp".to_owned(), "0x7fff00000ff8".to_owned())]),
+        memory: vec![ir_index::trace::Memory {
+            addr: 0x7fff_0000_0ff8,
+            bytes: 0x7ffe_0000_0000u64.to_le_bytes().to_vec(),
+            writable: true,
+        }],
+        note: None,
+    };
+    let captured = evaluate_snapshot(prog.image(), &snap, GuestEvalSpec::default())
+        .expect("captured eval");
+    assert_eq!(captured.contract.stack_bytes, 0);
+    assert!(captured.contract.captured);
+
+    // Caller-supplied EvalBufferSpec.name is honored in guest eval (and Cranelift parity).
+    let guest_named = execute_eval(
+        prog.image(),
+        GuestEvalSpec {
+            entry: Address {
+                context: ir_core::ast::ContextId(0),
+                pc: TEST_TEXT_BASE + 0x10,
+            },
+            buffers: vec![ir_sdk::eval::EvalBufferSpec {
+                reg: TEST_RDI,
+                name: "custom_out".to_owned(),
+                initial_bytes: Vec::new(),
+                size: 8,
+                uninitialized: true,
+            }],
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("named guest eval");
+    assert!(guest_named.buffers.contains_key("custom_out"));
+    assert!(!guest_named.buffers.contains_key("rdi"));
+
+    #[cfg(feature = "cranelift")]
+    {
+        let parity_named = eval_with_cranelift_parity(
+            prog.image(),
+            GuestEvalSpec {
+                entry: Address {
+                    context: ir_core::ast::ContextId(0),
+                    pc: TEST_TEXT_BASE + 0x10,
+                },
+                buffers: vec![EvalBufferSpec {
+                    reg: TEST_RDI,
+                    name: "custom_parity".to_owned(),
+                    initial_bytes: Vec::new(),
+                    size: 8,
+                    uninitialized: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("named parity eval");
+        assert!(parity_named.matched(), "{:?}", parity_named.status);
+        assert!(parity_named.interpreted.buffers.contains_key("custom_parity"));
+    }
+
+    // Misaligned N64 word load faults cleanly with architectural AdEL (trap 4).
+    let mut n64_rom = vec![0u8; 0x2000];
+    n64_rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+    n64_rom[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+    // lw $v0, 1($zero); jr $ra; nop
+    n64_rom[0x1000..0x100c].copy_from_slice(&[
+        0x8c, 0x02, 0x00, 0x01,
+        0x03, 0xe0, 0x00, 0x08,
+        0x00, 0x00, 0x00, 0x00,
+    ]);
+    let n64 = Program::<N64>::from_n64_bytes(n64_rom).expect("load n64");
+    let n64_eval = n64
+        .fr0_function(0xffff_ffff_8000_0400)
+        .expect("n64 fn")
+        .eval()
+        .run()
+        .expect("n64 eval");
+    assert!(
+        matches!(n64_eval.stop, EvalStop::Trapped { .. }),
+        "expected misaligned N64 load trap, got {:?}",
+        n64_eval.stop
+    );
+    #[cfg(feature = "cranelift")]
+    {
+        let n64_parity = n64
+            .fr0_function(0xffff_ffff_8000_0400)
+            .expect("n64 fn")
+            .eval()
+            .run_with_cranelift_parity()
+            .expect("n64 parity");
+        assert!(
+            matches!(
+                n64_parity.status,
+                CraneliftParityStatus::Matched | CraneliftParityStatus::Unsupported { .. }
+            ),
+            "unexpected misaligned N64 parity mismatch: {:?}",
+            n64_parity.status
+        );
+    }
+
+    // Concolic .without_winner_verification() reports ReplayStatus::NotRequested.
+    let trap_code: &[u8] = &[0x0f, 0x0b];
+    let trap_elf = build_test_elf(&[(TEST_TEXT_BASE, "trap_fn", trap_code)]);
+    let trap_prog = Program::<Elf64>::from_elf_bytes(trap_elf).expect("load trap elf");
+    let unverified_report = trap_prog
+        .function(TEST_TEXT_BASE)
+        .expect("trap fn")
+        .concolic()
+        .sink_trap()
+        .expect("sink trap")
+        .without_winner_verification()
+        .run()
+        .expect("unverified guest concolic");
+    assert_eq!(unverified_report.outcome, ConcolicOutcome::Reached);
+    assert_eq!(
+        unverified_report.winner().expect("winner").replay_status,
+        ir_sdk::ReplayStatus::NotRequested
+    );
 }

@@ -19,8 +19,9 @@ use ir_sat::path::{Limits, SolverBudget};
 
 use crate::{
     error::{Result, SdkError},
+    options::IsaEmitPolicy,
     program::{Base, CodeState},
-    target::{Target, X86Target},
+    target::{N64, Target, X86Target},
     view::FuncRef,
 };
 
@@ -74,8 +75,8 @@ impl CheckReport {
 pub struct CheckBuilder<'a, 'w, T: Target, K: CodeState> {
     func: FuncRef<'a, T, K>,
     queries: Vec<QuerySpec>,
-    ordinary_ram: bool,
-    private_stack: bool,
+    ordinary_ram: Option<bool>,
+    private_stack: Option<bool>,
     assume_default_mxcsr: bool,
     assume_aligned_loads: bool,
     include_exceptions: bool,
@@ -95,8 +96,8 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
         CheckBuilder {
             func: *self,
             queries: Vec::new(),
-            ordinary_ram: false,
-            private_stack: false,
+            ordinary_ram: None,
+            private_stack: None,
             assume_default_mxcsr: false,
             assume_aligned_loads: false,
             include_exceptions: false,
@@ -117,7 +118,7 @@ impl<'a, T: X86Target, K: CodeState> FuncRef<'a, T, K> {
     /// dispatch safety, returning a sealed [`IsaSafetyVerdict`] that separates
     /// non-vacuous [`NonVacuousDispatch`] from [`IsaSafetyVerdict::NoGuardedSites`].
     pub fn isa_safety(&self, opts: IsaCheckOptions) -> Result<IsaSafetyVerdict> {
-        check_isa_safety_image(self.code().image(), self.address(), opts, false)
+        check_isa_safety_image(self.code().image(), self.address(), opts, IsaEmitPolicy::OmitIr)
     }
 }
 
@@ -168,32 +169,48 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
     }
 
     /// Model ordinary flat byte RAM for loads and stores.
-    pub fn ordinary_ram(mut self, enable: bool) -> Self {
-        self.ordinary_ram = enable;
+    pub fn ordinary_ram(mut self) -> Self {
+        self.ordinary_ram = Some(true);
+        self
+    }
+
+    /// Explicitly disable ordinary flat byte RAM modeling.
+    ///
+    /// Conflicts with [`CheckBuilder::with_receipts`] regardless of call order.
+    pub fn without_ordinary_ram(mut self) -> Self {
+        self.ordinary_ram = Some(false);
         self
     }
 
     /// Assume private ABI stack locals (`AbiPrivateLocals`).
-    pub fn private_stack(mut self, enable: bool) -> Self {
-        self.private_stack = enable;
+    pub fn private_stack(mut self) -> Self {
+        self.private_stack = Some(true);
+        self
+    }
+
+    /// Explicitly disable private ABI stack modeling.
+    ///
+    /// Conflicts with [`CheckBuilder::with_receipts`] regardless of call order.
+    pub fn without_private_stack(mut self) -> Self {
+        self.private_stack = Some(false);
         self
     }
 
     /// Retain architectural canonical-address exception guards during lifting.
-    pub fn include_exceptions(mut self, enable: bool) -> Self {
-        self.include_exceptions = enable;
+    pub fn include_exceptions(mut self) -> Self {
+        self.include_exceptions = true;
         self
     }
 
     /// Require a concretely replayed witness reaching the queried site.
-    pub fn require_reachable(mut self, enable: bool) -> Self {
-        self.require_reachable = enable;
+    pub fn require_reachable(mut self) -> Self {
+        self.require_reachable = true;
         self
     }
 
     /// Enable checked recurrence invariant synthesis on residual loops.
-    pub fn synthesize(mut self, enable: bool) -> Self {
-        self.synthesize = enable;
+    pub fn synthesize(mut self) -> Self {
+        self.synthesize = true;
         self
     }
 
@@ -239,17 +256,6 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
         }
     }
 
-    /// Assume natural alignment for dynamic loads on N64 MIPS O32 targets.
-    pub fn assume_aligned_loads(mut self) -> Result<Self> {
-        if T::MACHINE != MachineTarget::MIPS_O32 {
-            return Err(SdkError::invalid_argument(
-                "assume_aligned_loads requires an N64 image",
-            ));
-        }
-        self.assume_aligned_loads = true;
-        Ok(self)
-    }
-
     /// Execute all queued queries against the bound machine function.
     pub fn run(self) -> Result<CheckReport> {
         if self.queries.is_empty() {
@@ -269,6 +275,19 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
             return Err(SdkError::invalid_argument(
                 "assume_aligned_loads requires an N64 image",
             ));
+        }
+        let has_receipts = self.receipts.is_some();
+        if has_receipts {
+            if self.ordinary_ram == Some(false) {
+                return Err(SdkError::invalid_argument(
+                    "cannot combine without_ordinary_ram() with with_receipts()",
+                ));
+            }
+            if self.private_stack == Some(false) {
+                return Err(SdkError::invalid_argument(
+                    "cannot combine without_private_stack() with with_receipts()",
+                ));
+            }
         }
         if self.synthesize
             && self
@@ -309,9 +328,8 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
             CommitPoint::Exit
         };
         let mut req = ir_workbench::claim::MachinePreparation::new(&memory, self.func.address());
-        let has_receipts = self.receipts.is_some();
-        req.private_stack = self.private_stack || has_receipts;
-        req.ordinary_ram = self.ordinary_ram || has_receipts;
+        req.private_stack = self.private_stack.unwrap_or(has_receipts);
+        req.ordinary_ram = self.ordinary_ram.unwrap_or(has_receipts);
         req.aligned = self.assume_aligned_loads;
         req.mxcsr = self.assume_default_mxcsr;
         req.include_exceptions = self.include_exceptions;
@@ -366,6 +384,14 @@ impl<'a, 'w, T: Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
     }
 }
 
+impl<'a, 'w, K: CodeState> CheckBuilder<'a, 'w, N64, K> {
+    /// Assume natural alignment for dynamic loads on N64 MIPS O32 targets.
+    pub fn assume_aligned_loads(mut self) -> Self {
+        self.assume_aligned_loads = true;
+        self
+    }
+}
+
 impl<'a, 'w, T: X86Target, K: CodeState> CheckBuilder<'a, 'w, T, K> {
     /// Assume default MXCSR controls (`MXCSR & !0x603f == 0x1f80`) at modeled FP sites.
     pub fn assume_default_mxcsr(mut self) -> Self {
@@ -382,6 +408,10 @@ impl<'a, 'w, T: Target> CheckBuilder<'a, 'w, T, Base> {
     /// `&ReceiptSession<'_>` via `Deref`. Excluded at compile time for patched
     /// [`Revision<T>`](crate::program::Revision) handles so base receipts can
     /// never bind to modified code.
+    ///
+    /// Explicitly calling [`CheckBuilder::without_ordinary_ram`] or
+    /// [`CheckBuilder::without_private_stack`] either before or after this
+    /// call fails during [`CheckBuilder::run`].
     pub fn with_receipts<'nw>(
         self,
         receipts: &'nw ir_workbench::claim::receipts::Session<'_>,
@@ -392,8 +422,8 @@ impl<'a, 'w, T: Target> CheckBuilder<'a, 'w, T, Base> {
         CheckBuilder {
             func: self.func,
             queries: self.queries,
-            ordinary_ram: true,
-            private_stack: true,
+            ordinary_ram: self.ordinary_ram,
+            private_stack: self.private_stack,
             assume_default_mxcsr: self.assume_default_mxcsr,
             assume_aligned_loads: self.assume_aligned_loads,
             include_exceptions: self.include_exceptions,
@@ -415,7 +445,8 @@ pub fn check_isa_safety_image(
     image: &AdmittedImage,
     entry: Address,
     opts: IsaCheckOptions,
-    emit_ir: bool,
+    emit_policy: IsaEmitPolicy,
 ) -> Result<IsaSafetyVerdict> {
-    check_isa_safety_sealed(image, entry, opts, emit_ir).map_err(SdkError::analysis)
+    check_isa_safety_sealed(image, entry, opts, emit_policy == IsaEmitPolicy::EmitIr)
+        .map_err(SdkError::analysis)
 }

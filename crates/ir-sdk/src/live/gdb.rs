@@ -1091,88 +1091,7 @@ fn validate_gdb_spec_bytes(
 }
 
 #[cfg(unix)]
-fn read_no_symlink_regular_file(path: &Path, limit: usize, flag: &str) -> Result<Vec<u8>> {
-    #[cfg(not(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-    )))]
-    {
-        let _ = limit;
-        Err(SdkError::analysis(format!(
-            "{flag} {}: unsupported platform for race-free no-symlink/non-blocking open",
-            path.display()
-        )))
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-    ))]
-    {
-        use std::io::Read as _;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        const LINUX_O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(target_arch = "aarch64")]
-        const LINUX_O_NOFOLLOW: i32 = 0o100000;
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).custom_flags(LINUX_O_NOFOLLOW | 0o4000 | 0o2000000);
-        let mut file = match opts.open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(SdkError::invalid_argument(format!(
-                        "{flag} {}: refusing symlink",
-                        path.display()
-                    )));
-                }
-                return Err(SdkError::invalid_argument(format!(
-                    "{flag} {}: {e}",
-                    path.display()
-                )));
-            }
-        };
-        let meta = file
-            .metadata()
-            .map_err(|e| SdkError::invalid_argument(format!("{flag} {}: {e}", path.display())))?;
-        if !meta.file_type().is_file() {
-            return Err(SdkError::invalid_argument(format!(
-                "{flag} {}: expected a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() > limit as u64 {
-            return Err(SdkError::invalid_argument(format!(
-                "{flag} {}: file exceeds {limit}-byte limit",
-                path.display()
-            )));
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        (&mut file).take(limit as u64).read_to_end(&mut bytes).map_err(|e| {
-            SdkError::invalid_argument(format!("{flag} {}: {e}", path.display()))
-        })?;
-        if bytes.len() == limit {
-            let mut extra = [0u8; 1];
-            match file.read(&mut extra) {
-                Ok(0) => {}
-                Ok(_) => {
-                    return Err(SdkError::invalid_argument(format!(
-                        "{flag} {}: file exceeds {limit}-byte limit",
-                        path.display()
-                    )));
-                }
-                Err(e) => {
-                    return Err(SdkError::invalid_argument(format!(
-                        "{flag} {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        Ok(bytes)
-    }
-}
+use super::process::read_no_symlink_regular_file;
 
 /// Validate that `spec` is an unmodified base descriptor derived from
 /// `program` (matching target, format flags, SHA-1, transport `static_base`,
@@ -1235,7 +1154,8 @@ impl<T: Target> Session<T, Gdb> {
         spec: &GdbTargetSpec,
         config: &GdbAttachConfig,
     ) -> Result<Self> {
-        Self::attach_gdb_with_id(1, program, spec, config)
+        let session_id = crate::live::session::next_default_session_id()?;
+        Self::attach_gdb_with_id(session_id, program, spec, config)
     }
 
     /// Attach to a running GDB RSP stub with an explicit session identifier.
@@ -1310,7 +1230,8 @@ impl<T: Target> Session<T, Gdb> {
         base_spec: &GdbTargetSpec,
         config: &GdbAttachConfig,
     ) -> Result<Self> {
-        Self::attach_gdb_revision_with_id(1, rev, base_spec, config)
+        let session_id = crate::live::session::next_default_session_id()?;
+        Self::attach_gdb_revision_with_id(session_id, rev, base_spec, config)
     }
 
     /// Attach to a running GDB RSP stub already executing a validated [`Revision<T>`]
@@ -1430,14 +1351,42 @@ impl<T: Target> Session<T, Gdb> {
     }
 }
 
+/// Whether a GDB probe's span address is fixed or slides with runtime relocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GdbProbeAddressMode {
+    /// Leave the span address unchanged at attach time.
+    Fixed,
+    /// Shift the span address by `runtime_base - static_base`.
+    Relocatable,
+}
+
+/// Probe specification paired with its relocation mode for [`collect_gdb_recording`].
+#[derive(Clone, Debug)]
+pub struct GdbProbeSpec {
+    /// Probe or watchpoint definition.
+    pub probe: ProbeSpec,
+    /// Whether watchpoint span addresses relocate with `runtime_base`.
+    pub address_mode: GdbProbeAddressMode,
+}
+
+/// Whether GDB recording/return-check permits unverified remote targets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GdbVerificationPolicy {
+    /// Require remote code verification.
+    #[default]
+    VerifiedOnly,
+    /// Allow unverified remote code.
+    AllowUnverified,
+}
+
 /// Shift a relocatable watchpoint span from static coordinates to runtime coordinates.
 pub fn relocate_watch_spec(
     mut spec: ProbeSpec,
-    relocatable: bool,
+    address_mode: GdbProbeAddressMode,
     static_base: u64,
     runtime_base: u64,
 ) -> Result<ProbeSpec> {
-    if relocatable
+    if address_mode == GdbProbeAddressMode::Relocatable
         && let ir_protocol::Trigger::MemAccess { ref mut span, .. } = spec.trigger
     {
         let slide = runtime_base.wrapping_sub(static_base);
@@ -1457,8 +1406,8 @@ pub fn collect_gdb_recording(
     timeout_ms: u64,
     max_events: usize,
     on_close: GdbClosePolicy,
-    allow_unverified: bool,
-    specs: &[(ProbeSpec, bool)],
+    verification: GdbVerificationPolicy,
+    specs: &[GdbProbeSpec],
 ) -> Result<Recording> {
     #[cfg(not(unix))]
     {
@@ -1470,7 +1419,7 @@ pub fn collect_gdb_recording(
             timeout_ms,
             max_events,
             on_close,
-            allow_unverified,
+            verification,
             specs,
         );
         Err(SdkError::analysis("GDB runtime requires a Unix host"))
@@ -1488,14 +1437,19 @@ pub fn collect_gdb_recording(
             timeout_ms,
             max_events,
             on_close,
-            allow_unverified,
+            verification == GdbVerificationPolicy::AllowUnverified,
         );
         let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)
             .map_err(|e| SdkError::analysis(e.to_string()))?;
         let negotiated_base = proc.machine().contract().placement.runtime_base;
-        for (probe, reloc) in specs {
-            let relocated = relocate_watch_spec(probe.clone(), *reloc, spec.static_base, negotiated_base)?;
+        for entry in specs {
+            let relocated = relocate_watch_spec(
+                entry.probe.clone(),
+                entry.address_mode,
+                spec.static_base,
+                negotiated_base,
+            )?;
             proc.machine()
                 .install(relocated)
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
@@ -1541,7 +1495,7 @@ pub fn gdb_return_check(
     runtime_base: Option<u64>,
     timeout_ms: u64,
     on_close: GdbClosePolicy,
-    allow_unverified: bool,
+    verification: GdbVerificationPolicy,
     entry: Coord,
 ) -> Result<StopReport> {
     #[cfg(not(unix))]
@@ -1553,7 +1507,7 @@ pub fn gdb_return_check(
             runtime_base,
             timeout_ms,
             on_close,
-            allow_unverified,
+            verification,
             entry,
         );
         Err(SdkError::analysis("GDB runtime requires a Unix host"))
@@ -1571,7 +1525,7 @@ pub fn gdb_return_check(
             timeout_ms,
             1024,
             on_close,
-            allow_unverified,
+            verification == GdbVerificationPolicy::AllowUnverified,
         );
         let deadline = Instant::now() + Duration::from_millis(timeout_ms + GDB_INTERRUPT_CUSHION_MS);
         let mut proc = AdapterProcess::start_command(cmd, deadline, &expected)

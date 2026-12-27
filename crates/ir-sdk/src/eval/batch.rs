@@ -196,6 +196,18 @@ impl CallerFacts {
         })
     }
 
+    /// Verify that `site.call_pc` uniquely identifies a direct call to `target` in this caller.
+    pub fn verify_call_site(
+        &self,
+        target: Address,
+        site: &BatchCallSite,
+    ) -> Option<BlockId> {
+        use ir_analysis::extract::destination;
+        let block = self.sites.get(&site.call_pc).copied().flatten()?;
+        (destination(&self.body.function.blocks[block.0 as usize].term) == Some(target))
+            .then_some(block)
+    }
+
     /// Re-verify arguments passed from `site` to `target`, proving leaf clobbers within `budget`.
     pub fn prove(
         &mut self,
@@ -204,11 +216,7 @@ impl CallerFacts {
         site: &BatchCallSite,
         budget: &mut usize,
     ) -> Option<(&Self, BlockId)> {
-        use ir_analysis::extract::destination;
-        let block = self.sites.get(&site.call_pc).copied().flatten()?;
-        if destination(&self.body.function.blocks[block.0 as usize].term) != Some(target) {
-            return None;
-        }
+        let block = self.verify_call_site(target, site)?;
         let missing: Vec<_> = site
             .args
             .iter()
@@ -369,37 +377,72 @@ pub fn evaluate_call_sites(
         cfg.buffer_aliases.clear();
         cfg.stack_buffer = None;
         cfg.max_steps = opts.max_steps.min(opts.max_total_steps - steps);
-        let needs_caller = cfg.max_steps != 0
+        let needs_caller_facts = cfg.max_steps != 0
             && site.args.iter().any(|arg| {
                 matches!(arg.value, CallArgValue::Frame { .. } | CallArgValue::Const { .. })
             });
-        if needs_caller
-            && caller_layout
+        let mut site_identity_err: Option<String> = None;
+        let mut caller_unverified = false;
+        let proof = if cfg.max_steps != 0 {
+            if caller_layout
                 .as_ref()
                 .is_none_or(|(caller, _)| *caller != site.caller)
-        {
-            let _ = ensure_root(&mut resolver)?;
-            caller_layout = Some((
-                site.caller,
-                CallerFacts::new(&mut resolver, site.caller.into()).ok(),
-            ));
-        }
-        let proof = if needs_caller {
-            caller_layout.as_mut().and_then(|(_, caller)| {
-                caller
-                    .as_mut()?
-                    .prove(&mut resolver, target_entry, &site, &mut predecessor_budget)
-            })
+            {
+                let _ = ensure_root(&mut resolver)?;
+                caller_layout = Some((
+                    site.caller,
+                    CallerFacts::new(&mut resolver, site.caller.into()).ok(),
+                ));
+            }
+            let verified = if needs_caller_facts {
+                match caller_layout.as_mut().and_then(|(_, caller)| caller.as_mut()) {
+                    Some(facts) if facts.verify_call_site(target_entry, &site).is_some() => {
+                        facts.prove(&mut resolver, target_entry, &site, &mut predecessor_budget)
+                    }
+                    Some(_) => {
+                        site_identity_err = Some(
+                            "caller call site could not be verified against target entry".to_owned(),
+                        );
+                        None
+                    }
+                    None => {
+                        caller_unverified = true;
+                        None
+                    }
+                }
+            } else {
+                match caller_layout.as_ref().and_then(|(_, caller)| {
+                    let facts = caller.as_ref()?;
+                    let block = facts.verify_call_site(target_entry, &site)?;
+                    Some((facts, block))
+                }) {
+                    Some(pair) => Some(pair),
+                    None => {
+                        site_identity_err = Some(
+                            "caller call site could not be verified against target entry".to_owned(),
+                        );
+                        None
+                    }
+                }
+            };
+            verified
         } else {
             None
         };
         let eligibility = if cfg.max_steps == 0 {
             Err("total step budget exhausted".to_owned())
+        } else if let Some(reason) = site_identity_err {
+            Err(reason)
         } else {
-            match required {
+            let checked = match required {
                 Some(Ok(req)) => site_inputs(&guest, &mut cfg, req, &site, proof),
                 Some(Err(error)) => Err(format!("cannot establish required arguments: {error}")),
                 None => Ok(()),
+            };
+            if checked.is_ok() && caller_unverified {
+                Err("caller call site could not be verified against target entry".to_owned())
+            } else {
+                checked
             }
         };
         let outcome = if let Err(reason) = eligibility {

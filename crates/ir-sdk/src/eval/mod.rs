@@ -24,6 +24,7 @@ use ir_image::{AdmittedImage, ImageBytes};
 
 use crate::{
     error::{Result, SdkError},
+    options::ByteLen,
     program::CodeState,
     target::{Register, Target, X86Target},
     view::FuncRef,
@@ -58,10 +59,10 @@ pub use snapshot::{
     resolve_captured_entry,
 };
 pub use standalone::{
-    IMAGE_IR_SOURCE, ImageIrInput, MAX_INLINE_IR_BYTES, MAX_INLINE_LANES, MAX_INLINE_WIDTH,
-    STANDALONE_ABI, STANDALONE_ENTRY, STANDALONE_SOURCE, StandaloneIrEvalRequest,
-    eval_image_ir, eval_ir, eval_ir_with_options, inline_ir, inline_ir_structure,
-    parameter_index,
+    IMAGE_IR_SOURCE, MAX_INLINE_IR_BYTES, MAX_INLINE_LANES, MAX_INLINE_WIDTH, STANDALONE_ABI,
+    STANDALONE_ENTRY, STANDALONE_SOURCE, StandaloneIrEvalRequest, diagnostic_kind, diagnostic_term,
+    eval_image_ir, eval_ir, eval_ir_with_options, image_ir_input_widths, inline_ir,
+    inline_ir_structure, parameter_index,
 };
 
 /// Maximum default step budget for a single concrete evaluation.
@@ -328,9 +329,9 @@ pub struct EvalContract {
     pub assume_default_mxcsr: bool,
     /// Whether N64 boot code was mapped read-only.
     pub initial_code_mapped: bool,
-    /// Synthetic stack size in bytes (0 for captured snapshot runs).
+    /// Synthetic stack size in bytes (0 for captured snapshot and standalone IR runs).
     pub stack_bytes: usize,
-    /// ABI call-stack home area size in bytes (0 for captured snapshot runs).
+    /// ABI call-stack home area size in bytes (0 for captured snapshot and standalone IR runs).
     pub register_home_bytes: u16,
     /// Maximum nested call depth.
     pub max_call_depth: usize,
@@ -346,7 +347,8 @@ pub struct EvalContract {
     pub external_callees: bool,
     /// True when replaying a captured runtime snapshot.
     pub captured: bool,
-    /// True when replaying caller-supplied inline IR.
+    /// True when replaying caller-supplied image-backed inline machine IR
+    /// (`false` for standalone IR via [`eval_ir`] / [`eval_ir_with_options`]).
     pub inline_ir: bool,
 }
 
@@ -555,7 +557,6 @@ impl Default for GuestEvalSpec {
 pub struct EvalRequest<'a, T: Target, K: CodeState> {
     func: FuncRef<'a, T, K>,
     spec: GuestEvalSpec,
-    assume_aligned_loads: bool,
     snapshot: Option<ir_index::trace::Snapshot>,
 }
 
@@ -569,7 +570,6 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
         EvalRequest {
             func: *self,
             spec,
-            assume_aligned_loads: false,
             snapshot: None,
         }
     }
@@ -618,7 +618,8 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
     }
 
     /// Bind a zeroed scratch buffer of `size` bytes to ABI argument register `reg`.
-    pub fn buffer(mut self, reg: T::Reg, size: usize) -> Result<Self> {
+    pub fn buffer(mut self, reg: T::Reg, size: ByteLen) -> Result<Self> {
+        let size = size.get();
         if !(1..=MAX_BUFFER).contains(&size) {
             return Err(SdkError::invalid_argument(format!(
                 "buffer size must be in 1..={MAX_BUFFER}"
@@ -626,7 +627,7 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
         }
         self.spec.buffers.push(EvalBufferSpec {
             reg: reg.id(),
-            name: format!("r{}", reg.id().0),
+            name: String::new(),
             initial_bytes: Vec::new(),
             size,
             uninitialized: false,
@@ -645,7 +646,7 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
         let size = bytes.len();
         self.spec.buffers.push(EvalBufferSpec {
             reg: reg.id(),
-            name: format!("r{}", reg.id().0),
+            name: String::new(),
             initial_bytes: bytes,
             size,
             uninitialized: false,
@@ -654,7 +655,8 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
     }
 
     /// Read up to `len` bytes through final pointer register `reg`.
-    pub fn inspect_mem(mut self, reg: T::Reg, len: usize) -> Result<Self> {
+    pub fn inspect_mem(mut self, reg: T::Reg, len: ByteLen) -> Result<Self> {
+        let len = len.get();
         if !(1..=MAX_PREVIEW_BYTES).contains(&len) {
             return Err(SdkError::invalid_argument(format!(
                 "inspect_mem length must be in 1..={MAX_PREVIEW_BYTES}"
@@ -676,8 +678,8 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
     }
 
     /// Map initial writable ELF/PE data or read-only N64 boot payload.
-    pub fn include_initial_data(mut self, enable: bool) -> Self {
-        self.spec.include_initial_data = enable;
+    pub fn include_initial_data(mut self) -> Self {
+        self.spec.include_initial_data = true;
         self
     }
 
@@ -703,21 +705,6 @@ impl<'a, T: Target, K: CodeState> EvalRequest<'a, T, K> {
     pub fn snapshot(mut self, capture: ir_index::trace::Snapshot) -> Self {
         self.snapshot = Some(capture);
         self
-    }
-
-    /// Assume natural alignment for dynamic loads on N64 MIPS O32 targets.
-    ///
-    /// Concrete evaluation executes architectural alignment checks directly;
-    /// this flag is validated to N64 targets only so callers keep explicit
-    /// target discipline consistent with `CheckBuilder::assume_aligned_loads`.
-    pub fn assume_aligned_loads(mut self) -> Result<Self> {
-        if T::MACHINE != MachineTarget::MIPS_O32 {
-            return Err(SdkError::invalid_argument(
-                "assume_aligned_loads requires an N64 image",
-            ));
-        }
-        self.assume_aligned_loads = true;
-        Ok(self)
     }
 
     /// Execute the configured request via the non-generic [`execute_eval`] engine.
@@ -806,6 +793,7 @@ pub(crate) fn build_contract(
         alloc_entries: a.alloc_entries.clone(),
         free_entries: a.free_entries.clone(),
     });
+    let no_guest_stack = config.captured_return.is_some() || image.is_none();
     EvalContract {
         abi: abi.to_owned(),
         addr_bits: config.addr_bits,
@@ -814,12 +802,12 @@ pub(crate) fn build_contract(
         relro_assumed,
         assume_default_mxcsr: config.assume_default_mxcsr,
         initial_code_mapped: include_initial_data && config.has_delay_slots,
-        stack_bytes: if config.captured_return.is_some() {
+        stack_bytes: if no_guest_stack {
             0
         } else {
             config.stack_size
         },
-        register_home_bytes: if config.captured_return.is_some() {
+        register_home_bytes: if no_guest_stack {
             0
         } else {
             config.stack_home_size

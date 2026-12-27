@@ -916,10 +916,15 @@ pub(crate) fn execute_guest_eval(
                 reg.name
             )));
         }
+        let buf_name = if buf.name.is_empty() {
+            reg.name.to_owned()
+        } else {
+            buf.name
+        };
         cfg.buffers.push((
             reg.id,
             ScratchBufferSpec {
-                name: reg.name.to_owned(),
+                name: buf_name,
                 initial_bytes: buf.initial_bytes,
                 size: buf.size,
                 uninitialized: buf.uninitialized,

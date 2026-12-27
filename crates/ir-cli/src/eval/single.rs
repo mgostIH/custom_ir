@@ -43,7 +43,7 @@ pub(super) fn single_run(
     }
     let elf = cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
-    let mut cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
+    let cfg = guest.config(opts.max_steps, opts.assume_default_mxcsr, opts.include_initial_data)?;
 
     let mut registers = BTreeMap::new();
     let mut used = BTreeSet::new();
@@ -123,8 +123,8 @@ pub(super) fn single_run(
     };
 
     let result = if let Some(ir) = inline {
-        let input = ir.prepare(&guest, entry, &mut cfg)?;
-        eval_image_ir(image, spec, input).map_err(|e| e.to_string())?
+        let (text, inputs) = ir.into_sdk_args()?;
+        eval_image_ir(image, spec, text, inputs).map_err(|e| e.to_string())?
     } else {
         execute_eval(image, spec, captured.map(|(snap, _)| snap)).map_err(|e| e.to_string())?
     };

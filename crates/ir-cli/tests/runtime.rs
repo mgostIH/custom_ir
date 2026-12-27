@@ -920,7 +920,7 @@ fn session_step_rollback_at_event_cap_is_loss_not_seedable_execution() {
     let mut session = Session::<Elf64, Linux>::launch_linux(&prog, &fixture.image, &cfg)
         .expect("launch linux session");
     session.continue_to_pc(coord(site)).expect("continue to dispatch");
-    let snapshot = session.inspect(StateQuery::default(), false).expect("entry snapshot");
+    let snapshot = session.inspect(StateQuery::default()).expect("entry snapshot");
     for _ in 0..2 {
         session
             .install_probe(ProbeSpec {

@@ -85,7 +85,6 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
     let dir = TempDir::new("x86");
     let src = dir.join("prog.c");
     let bin = dir.join("prog");
-    let idx = dir.join("prog.index");
     fs::write(
         &src,
         "__attribute__((noinline)) int answer(void) { return 41; }\nint main(void) { return answer() - 41; }\n",
@@ -129,16 +128,6 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
         .expect("expected mov $0x29, %eax in answer");
     let patch_va = answer_va + imm_rel as u64;
 
-    // Build a matching base index so we can prove metadata is suppressed once diverged.
-    let idx_out = Command::new(env!("CARGO_BIN_EXE_custom-ir"))
-        .args(["inspect", "--elf"])
-        .arg(&bin)
-        .args(["--index-all", "--index-out"])
-        .arg(&idx)
-        .output()
-        .expect("build index");
-    assert!(idx_out.status.success(), "{}", String::from_utf8_lossy(&idx_out.stderr));
-
     let prog = Program::<Elf64>::open_elf(&bin).expect("open elf");
     let spec = GdbTargetSpec::from_elf(&prog, bin.clone()).expect("gdb spec");
     let patch_set = PatchSet::sorted(vec![
@@ -153,7 +142,6 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
     .expect("patch set");
     let rev = prog.apply_patch(patch_set).expect("apply_patch");
     let adapter = gdb_adapter_path();
-    let _ = &idx;
 
     // Session 1: attach to live qemu-x86_64, apply revision, read back, revert to base,
     // verify permanent CodeGenerationMutated observation refusal.
@@ -182,15 +170,12 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
     );
 
     let insp1 = session1
-        .inspect(
-            StateQuery {
-                regs: Vec::new(),
-                mem_spans: vec![MemSpanQuery::Absolute(
-                    AddrSpan::new(patch_va, 5).expect("patch span"),
-                )],
-            },
-            false,
-        )
+        .inspect(StateQuery {
+            regs: Vec::new(),
+            mem_spans: vec![MemSpanQuery::Absolute(
+                AddrSpan::new(patch_va, 5).expect("patch span"),
+            )],
+        })
         .expect("inspect patched bytes");
     let mem_patched = insp1.snapshot.mem.read_exact(patch_va, 5).expect("patched bytes");
     assert_eq!(hex(&mem_patched), hex(&[0xb8, 0x2a, 0x00, 0x00, 0x00]), "{insp1:?}");
@@ -211,15 +196,12 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
     );
 
     let insp2 = session1
-        .inspect(
-            StateQuery {
-                regs: Vec::new(),
-                mem_spans: vec![MemSpanQuery::Absolute(
-                    AddrSpan::new(patch_va, 5).expect("patch span"),
-                )],
-            },
-            false,
-        )
+        .inspect(StateQuery {
+            regs: Vec::new(),
+            mem_spans: vec![MemSpanQuery::Absolute(
+                AddrSpan::new(patch_va, 5).expect("patch span"),
+            )],
+        })
         .expect("inspect reverted bytes");
     assert_eq!(
         hex(&insp2.snapshot.mem.read_exact(patch_va, 5).expect("reverted bytes")),
@@ -271,7 +253,7 @@ fn live_qemu_x86_64_apply_revision_readback_exec_and_revert() {
         .expect("continue to entry");
     let rsp_id = arch_common::registers::x86::RSP;
     let insp3 = session3
-        .inspect(StateQuery { regs: vec![rsp_id], mem_spans: Vec::new() }, false)
+        .inspect(StateQuery { regs: vec![rsp_id], mem_spans: Vec::new() })
         .expect("inspect rsp");
     let rsp_val = insp3.snapshot.regs.get(&rsp_id).expect("rsp").low_u64();
     let dm = session3

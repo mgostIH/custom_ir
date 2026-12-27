@@ -67,8 +67,13 @@ pub(super) fn publish(
         let path = dir.join("manifest.json");
         let key = directory_key(dir)?;
         if previous.as_ref() != Some(&key) {
-            ir_sdk::verify::publish_package(dir, requests, force_original)?;
-            let (plan, recheck_telemetry) = ir_sdk::verify::admit_package(dir, requests, force_original)?;
+            let policy = if force_original {
+                ir_sdk::CalleePolicy::ForceOriginal
+            } else {
+                ir_sdk::CalleePolicy::ProjectVerified
+            };
+            ir_sdk::verify::publish_package(dir, requests, policy)?;
+            let (plan, recheck_telemetry) = ir_sdk::verify::admit_package(dir, requests, policy)?;
             if previous.is_none() {
                 evidence::checked(&plan, out, record)?;
                 if let Some(record) = record {

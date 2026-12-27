@@ -40,7 +40,9 @@ use ir_runtime::journal::{BranchId, Sequence};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
-use super::process::{AdapterProcess, MGBA_ADAPTER, MGBA_ADAPTER_ENV, locate_named};
+use super::process::{
+    AdapterProcess, MGBA_ADAPTER, MGBA_ADAPTER_ENV, locate_named, read_no_symlink_regular_file,
+};
 #[cfg(unix)]
 use super::session::{MAX_STEPS, admit_program_copy, build_session, is_fatal_transport_error};
 use super::{
@@ -425,7 +427,8 @@ impl Session<Gba, Mgba> {
         rom_path: &Path,
         config: &MgbaLaunchConfig,
     ) -> Result<Self> {
-        Self::launch_mgba_with_id(1, program, rom_path, config)
+        let session_id = crate::live::session::next_default_session_id()?;
+        Self::launch_mgba_with_id(session_id, program, rom_path, config)
     }
 
     /// Launch a headless mGBA session assigning an explicit journal session ID.
@@ -452,13 +455,8 @@ impl Session<Gba, Mgba> {
                     "boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"
                 )));
             }
-            let meta = std::fs::metadata(rom_path)
-                .map_err(|e| SdkError::io(rom_path.display().to_string(), e))?;
-            if !meta.is_file() {
-                return Err(SdkError::invalid_argument("--rom requires a regular file"));
-            }
-            let disk_bytes = ir_core::io::read_file(rom_path, gba_image::MAX_ROM_BYTES)
-                .map_err(|e| SdkError::analysis(format!("{}: {e}", rom_path.display())))?;
+            let disk_bytes =
+                read_no_symlink_regular_file(rom_path, gba_image::MAX_ROM_BYTES, "--rom")?;
             if disk_bytes.is_empty() {
                 return Err(SdkError::invalid_argument("ROM file is empty"));
             }
