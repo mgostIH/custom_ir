@@ -73,7 +73,7 @@ fn linked_lines(index: &Index) -> Vec<&str> {
 }
 
 fn fixture(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/link").join(name).to_str().expect("UTF-8 fixture path").to_owned()
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/link").join(name).to_str().expect("UTF-8 fixture path").to_owned()
 }
 
 #[test]

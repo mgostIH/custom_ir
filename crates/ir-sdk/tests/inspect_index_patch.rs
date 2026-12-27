@@ -15,7 +15,7 @@ use ir_sdk::{
     workspace::{ConflictPolicy, EditOp, OverlayProvenance},
 };
 
-const HOST_ELF: &[u8] = include_bytes!("../../ir-cli/tests/fixtures/link/host.elf");
+const HOST_ELF: &[u8] = include_bytes!("../../../tests/fixtures/link/host.elf");
 
 #[allow(dead_code)]
 #[path = "../examples/01_inspect_and_annotate/main.rs"]

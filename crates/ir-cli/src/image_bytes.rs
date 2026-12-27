@@ -24,7 +24,7 @@ pub(crate) const USAGE: &str = "\
 Read initial image bytes at a guest address, with hex and text previews.
 Usage: custom-ir read-bytes IMAGE --address HEX [--length N] [--words u32|u64]
        [--base HEX] [--patch FILE] [--format text|json]
-Example: custom-ir read-bytes --elf crates/ir-cli/tests/fixtures/link/host.elf --address 0x555555555040 --length 16
+Example: custom-ir read-bytes --elf tests/fixtures/link/host.elf --address 0x555555555040 --length 16
 
 Choose one IMAGE
   --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.

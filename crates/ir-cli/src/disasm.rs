@@ -22,7 +22,7 @@ Show instructions and their machine bytes around a guest program counter (PC).
 Usage: custom-ir disasm IMAGE (--address HEX[/ctxN] | --symbol NAME)
        [--before N] [--after N] [--max-bytes N] [--include-l0]
        [--base HEX] [--patch FILE] [--format text|json]
-Example: custom-ir disasm --elf crates/ir-cli/tests/fixtures/link/host.elf --symbol host_fill
+Example: custom-ir disasm --elf tests/fixtures/link/host.elf --symbol host_fill
 
 Choose one IMAGE
   --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.

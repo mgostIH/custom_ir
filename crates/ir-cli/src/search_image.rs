@@ -18,7 +18,7 @@ Usage: custom-ir search-image IMAGE (--text PATTERN | --bytes HEX | --pointer HE
        [--encoding all|utf8|utf16le|utf16be] [--ignore-case] [--scope readonly|initial]
        [--index FILE [--referenced]] [--limit N] [--result-offset N]
        [--base HEX] [--patch FILE] [--format text|json]
-Example: custom-ir search-image --elf crates/ir-cli/tests/fixtures/link/host.elf --text libfill.so
+Example: custom-ir search-image --elf tests/fixtures/link/host.elf --text libfill.so
 
 Choose one IMAGE
   --elf PATH | --pe PATH   Load an x86-64 ELF64 or PE32+ image.

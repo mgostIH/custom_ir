@@ -13,7 +13,7 @@ use std::path::Path;
 use ir_sdk::prelude::*;
 
 /// Synthetic x86-64 SysV ELF64 fixture committed inside the repository.
-const HOST_ELF: &[u8] = include_bytes!("../../../ir-cli/tests/fixtures/link/host.elf");
+const HOST_ELF: &[u8] = include_bytes!("../../../../tests/fixtures/link/host.elf");
 
 /// Summary values verified by the automated integration test.
 #[derive(Debug)]

@@ -3101,7 +3101,7 @@ mod tests {
     use crate::target::Elf64;
     use ir_protocol::ImageDigest;
 
-    const HOST_ELF: &[u8] = include_bytes!("../../../ir-cli/tests/fixtures/link/host.elf");
+    const HOST_ELF: &[u8] = include_bytes!("../../../../tests/fixtures/link/host.elf");
 
     fn synthetic_session() -> Session<Elf64, Gdb> {
         let program = Program::<Elf64>::from_elf_bytes(HOST_ELF.to_vec()).expect("admit host.elf");
