@@ -1064,6 +1064,29 @@ fn compare_snapshot_refuses_open_control_on_either_operand() -> Result<()> {
         ),
         "open control on right frozen operand must be inconclusive: {right_open:?}"
     );
+
+    // Policy parity vs MachineSubject must run before open-control assessment.
+    let elf = build_elf(&[(TEXT_BASE, "ref_a", &closed)]);
+    let prog = Program::<Elf64>::from_elf_bytes(elf)?;
+    let ref_fn = prog.function_by_name("ref_a")?;
+    let mem = ir_workbench::claim::MachineMemory::new(prog.image(), None).expect("mem");
+    let mut req = ir_workbench::claim::MachinePreparation::new(&mem, ref_fn.address());
+    req.include_exceptions = false;
+    let m_canon = ir_workbench::claim::prepare_machine(prog.image(), req).expect("machine");
+    let left_open_subj = FrozenSubject::from_snapshot(
+        snap_a.snapshot(),
+        snap_a.entry_function()?.address(),
+        snap_a.origin().clone(),
+        FrozenSubjectOptions::default(),
+    )
+    .expect("valid open lossless subject");
+    let err = compare_snapshot(
+        &left_open_subj,
+        SnapshotCompareTarget::Machine(&m_canon),
+        SnapshotCompareOptions::default(),
+    )
+    .expect_err("include_exceptions mismatch must be rejected before open-control handling");
+    assert!(err.contains("include_exceptions"), "{err}");
     Ok(())
 }
 

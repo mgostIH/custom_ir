@@ -1402,6 +1402,24 @@ pub fn compare_snapshot(
             if abi.name != m.image().abi().name {
                 return Err("compared snapshot and machine subject must share the same ABI".into());
             }
+            if side_policy.default_mxcsr != m.mxcsr {
+                return Err(
+                    "frozen snapshot and machine subject have mismatched default_mxcsr policies"
+                        .into(),
+                );
+            }
+            if side_policy.aligned_loads != m.aligned {
+                return Err(
+                    "frozen snapshot and machine subject have mismatched aligned_loads policies"
+                        .into(),
+                );
+            }
+            if side_policy.is_x86 && side_policy.include_exceptions != !m.canonical_inputs {
+                return Err(
+                    "frozen snapshot and machine subject have mismatched include_exceptions policies"
+                        .into(),
+                );
+            }
             m.address_guard_policy
         }
         SnapshotCompareTarget::Ir(..) => AddressGuardPolicy::NotApplicable,

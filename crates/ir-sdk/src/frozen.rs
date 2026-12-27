@@ -116,6 +116,43 @@ impl Lifter for MipsSnapshotLifter {
     }
 }
 
+struct OutputGuardResolver<'g, 'a, 'e> {
+    inner: Resolver<'g, 'a, 'e>,
+    fixed_output: Option<(u64, usize)>,
+}
+
+impl CalleeResolver for OutputGuardResolver<'_, '_, '_> {
+    fn resolve(
+        &mut self,
+        entry: Address,
+    ) -> std::result::Result<Option<sandbox::ResolvedFunction>, String> {
+        let resolved = self.inner.resolve(entry)?;
+        if let (Some((out_start, out_len)), Some(body)) = (self.fixed_output, &resolved)
+            && matches!(self.inner.guest.image.bytes(), ir_image::ImageBytes::N64(_))
+        {
+            let out_last = out_start + (out_len as u64 - 1);
+            for bundle in body.provenance.values() {
+                for inst in bundle.iter() {
+                    let start = inst.address.pc;
+                    let len = inst.bytes.len().max(1) as u64;
+                    let Some(last) = start.checked_add(len - 1) else {
+                        continue;
+                    };
+                    if start <= out_last && last >= out_start {
+                        let at = start.max(out_start);
+                        let err = format!(
+                            "snapshot memory overlaps N64 executable code at {at:#x} with writable or modified bytes"
+                        );
+                        self.inner.mapping_error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(resolved)
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -427,7 +464,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             ));
         }
 
-        let (out_name, uninit_spans, expected_len, fixed_output_probe) = match output {
+        let (out_name, uninit_spans, expected_len, fixed_output) = match output {
             OutputTarget::FixedSpan(span) => {
                 if span.len.is_empty() {
                     return Err(SdkError::invalid_argument("output_span must not be empty"));
@@ -464,7 +501,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                     None,
                     vec![(span.start, span.len.get())],
                     span.len.get(),
-                    Some(check_probe),
+                    Some((span.start, span.len.get())),
                 )
             }
             OutputTarget::ScratchBuffer { reg: reg_id, size } => {
@@ -494,23 +531,24 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
 
         let entry = self.producer.address();
         let supplied_memory = &cfg.regions[supplied_start..];
-        let mut checked_regions = supplied_memory.to_vec();
-        if let Some(probe) = fixed_output_probe {
-            checked_regions.push(probe);
-            checked_regions.sort_unstable_by_key(|r| r.start);
-            if checked_regions.windows(2).any(|w| {
-                w[0].bytes
+        if let Some((out_start, out_len)) = fixed_output {
+            let out_last = out_start + (out_len as u64 - 1);
+            if supplied_memory.iter().any(|r| {
+                r.bytes
                     .len()
                     .checked_sub(1)
-                    .and_then(|last| w[0].start.checked_add(last as u64))
-                    .is_some_and(|last| last >= w[1].start)
+                    .and_then(|last| r.start.checked_add(last as u64))
+                    .is_some_and(|r_last| r.start <= out_last && r_last >= out_start)
             }) {
                 return Err(SdkError::invalid_argument(
                     "output_span overlaps input memory region",
                 ));
             }
         }
-        let mut resolver = Resolver::new(&guest, &checked_regions);
+        let mut resolver = OutputGuardResolver {
+            inner: Resolver::new(&guest, supplied_memory),
+            fixed_output,
+        };
         let body = resolver
             .resolve(entry)
             .map_err(SdkError::analysis)?
@@ -524,7 +562,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             &uninit_spans,
         )
         .map_err(SdkError::analysis)?;
-        if let Some(error) = resolver.mapping_error.take() {
+        if let Some(error) = resolver.inner.mapping_error.take() {
             return Err(SdkError::invalid_argument(error));
         }
         if run.verdict != Verdict::Returned {
