@@ -50,23 +50,7 @@ pub(super) fn single_run(
     apply_registers(&guest, &cfg, &mut registers, &opts, &mut used)?;
 
     let entry = if let Some((snapshot, explicit)) = captured {
-        let raw = if matches!(image.bytes(), ImageBytes::Gba { .. }) {
-            let t_bit = registers
-                .get(&arch_common::registers::gba::T)
-                .map(Bits::low_u64)
-                .or_else(|| {
-                    snapshot
-                        .regs
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("t"))
-                        .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
-                        .map(|b| b.low_u64())
-                });
-            t_bit.map_or(snapshot.entry, |t| (snapshot.entry & !1) | t)
-        } else {
-            snapshot.entry
-        };
-        let entry = guest.captured_pc(raw)?;
+        let entry = ir_sdk::eval::resolve_captured_entry(guest.inner(), snapshot, &registers)?;
         if explicit && guest.select(&opts.entry, index.as_deref_mut())? != entry {
             return Err("--entry does not match the captured snapshot entry".into());
         }

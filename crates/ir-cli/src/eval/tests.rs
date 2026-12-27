@@ -212,3 +212,48 @@ fn predecessor_lifts_stop_at_the_definition_and_preserve_execution_budget() -> R
     assert!(resolver.resolve(at(0x74))?.is_some());
     Ok(())
 }
+
+#[test]
+fn thumb_snapshot_honors_dollar_t_alias_in_cli_single_run() -> Result<(), String> {
+    let mut rom = vec![0u8; 0x200];
+    rom[0xc0..0xc2].copy_from_slice(&0x4770u16.to_le_bytes()); // Thumb: bx lr
+    let image = Image::admit(
+        std::path::Path::new("rom"),
+        ir_image::ImageSource::Gba {
+            rom: &rom,
+            symbols: None,
+        },
+        None,
+    )?;
+    let snapshot = ir_index::trace::Snapshot {
+        entry: 0x0800_00c0,
+        regs: BTreeMap::from([
+            ("$t".to_owned(), "0x1".to_owned()),
+            ("sp".to_owned(), "0x03007f00".to_owned()),
+            ("lr".to_owned(), "0x080000c5".to_owned()),
+        ]),
+        memory: Vec::new(),
+        note: None,
+    };
+    let validated = SingleOptions {
+        entry: Literal::Number(0x0800_00c1),
+        ..Default::default()
+    }
+    .validate()?;
+    let out = single::single_run(
+        &image,
+        None,
+        validated,
+        single::RunOptions {
+            captured: Some((&snapshot, false)),
+            inline: None,
+        },
+    )?;
+    assert_eq!(out["verdict"]["kind"], "Returned", "{out}");
+    assert_eq!(
+        out["entry"],
+        json!([arch_common::registers::gba::THUMB.0, 0x0800_00c0u64]),
+        "{out}"
+    );
+    Ok(())
+}

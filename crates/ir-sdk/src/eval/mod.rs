@@ -55,6 +55,7 @@ pub use parity::{
 };
 pub use snapshot::{
     check_boot_code, check_captured_code, check_image_code, evaluate_snapshot, prepare_capture,
+    resolve_captured_entry,
 };
 pub use standalone::{
     IMAGE_IR_SOURCE, ImageIrInput, MAX_INLINE_IR_BYTES, MAX_INLINE_LANES, MAX_INLINE_WIDTH,

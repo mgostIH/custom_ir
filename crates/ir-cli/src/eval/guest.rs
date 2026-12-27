@@ -33,7 +33,6 @@ impl<'a, 'e> Guest<'a, 'e> {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn inner(&self) -> &ir_sdk::eval::Guest<'a, 'e> {
         &self.inner
     }
@@ -48,10 +47,6 @@ impl<'a, 'e> Guest<'a, 'e> {
 
     pub(crate) fn code_pc(&self, raw: u64, context: Option<u32>) -> Result<Address, String> {
         self.inner.code_pc(raw, context)
-    }
-
-    pub(super) fn captured_pc(&self, raw: u64) -> Result<Address, String> {
-        self.inner.captured_pc(raw)
     }
 
     pub(crate) fn symbol(&self, text: &str) -> Result<Address, String> {

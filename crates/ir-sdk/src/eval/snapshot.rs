@@ -190,8 +190,8 @@ pub(crate) fn validate_capture_memory(capture: &Snapshot) -> std::result::Result
     Ok(())
 }
 
-/// Resolve the captured entry PC, honoring GBA `T`-bit overrides.
-pub(crate) fn resolve_captured_entry(
+/// Resolve the captured entry PC, honoring GBA `T`-bit overrides (`t` or `$t`).
+pub fn resolve_captured_entry(
     guest: &Guest<'_, '_>,
     capture: &Snapshot,
     registers: &BTreeMap<RegId, Bits>,
