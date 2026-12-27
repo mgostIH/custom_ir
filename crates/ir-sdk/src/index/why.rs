@@ -173,7 +173,7 @@ impl Report {
 }
 
 impl Report {
-    /// Address-aware serialization is available through [write].
+    /// Address-aware serialization is available through [write()].
     pub fn observations(&self) -> &Value {
         &self.body
     }

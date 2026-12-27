@@ -372,7 +372,15 @@ fn zoom<'a>(f: &'a inspect::DecompFunc, spec: &str) -> Result<inspect::Zoom<'a>>
             at.pc, at.context.0
         )
         .into(),
-        other => other.into(),
+        other @ (inspect::EditError::InvalidName
+        | inspect::EditError::ProofSubjectMismatch
+        | inspect::EditError::UnknownBlock(_)
+        | inspect::EditError::UnknownNode
+        | inspect::EditError::InvalidExpression
+        | inspect::EditError::NotARegion
+        | inspect::EditError::NotAConditional
+        | inspect::EditError::InvalidHint
+        | inspect::EditError::InvalidWitness) => other.into(),
     })
 }
 
@@ -418,7 +426,9 @@ fn render<T: Target>(program: Program<T>, args: &Args, out: &mut impl Write) -> 
         let raw = match &args.selector {
             Selector::Entry(sel) if sel.context.is_none() => sel.pc,
             Selector::Auto(s) => addr(s)?,
-            _ => return Err("bytes requires a data address without a context".into()),
+            Selector::Entry(_) | Selector::Symbol(_) => {
+                return Err("bytes requires a data address without a context".into());
+            }
         };
         let data = inspect::read_bytes(
             image,
@@ -431,7 +441,7 @@ fn render<T: Target>(program: Program<T>, args: &Args, out: &mut impl Write) -> 
     let resolve = |name: &str| -> Result<_> {
         let entry = match args.kind {
             Kind::Elf | Kind::Pe => inspect::resolve_disasm_symbol(image, name)?,
-            _ => {
+            Kind::Gba | Kind::N64 => {
                 let at = program.function_by_name(name)?.address();
                 PcSelector {
                     pc: at.pc,
