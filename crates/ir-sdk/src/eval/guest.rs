@@ -593,6 +593,8 @@ pub struct Resolver<'g, 'a, 'e> {
     pub guest: &'g Guest<'a, 'e>,
     /// Snapshot or analyst memory spans checked against dynamically lifted N64 code.
     pub captured_code: &'g [MemoryRegion],
+    /// Optional fixed output extent `(start, len)` checked against raw decoded N64 instructions.
+    fixed_output: Option<(u64, usize)>,
     /// Fatal input-mapping error captured during resolution.
     pub mapping_error: Option<String>,
     /// Cached executable bodies lifted with replay observers.
@@ -604,9 +606,20 @@ pub struct Resolver<'g, 'a, 'e> {
 impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
     /// Create a new resolver over `guest` and any analyst/captured memory spans.
     pub fn new(guest: &'g Guest<'a, 'e>, captured_code: &'g [MemoryRegion]) -> Self {
+        Self::new_with_fixed_output(guest, captured_code, None)
+    }
+
+    /// Create a new resolver that also rejects any raw decoded N64 instruction
+    /// overlapping `fixed_output` before CFG linking.
+    pub fn new_with_fixed_output(
+        guest: &'g Guest<'a, 'e>,
+        captured_code: &'g [MemoryRegion],
+        fixed_output: Option<(u64, usize)>,
+    ) -> Self {
         Self {
             guest,
             captured_code,
+            fixed_output,
             mapping_error: None,
             functions: BTreeMap::new(),
             analysis: BTreeMap::new(),
@@ -728,14 +741,34 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
                     || self.guest.decode(entry, at),
                     |bundle, len| Ok(Some(unverified_instruction(bundle, len))),
                 )?;
-                if !self.captured_code.is_empty()
+                if (!self.captured_code.is_empty() || self.fixed_output.is_some())
                     && let (ImageBytes::N64(image), Some(unit)) = (self.guest.image.bytes(), &unit)
                 {
-                    let bytes = image
-                        .payload_slice(at.pc..at.pc + unit.len as u64)
-                        .ok_or("decoded boot instruction missing payload slice")?;
-                    snapshot::check_captured_code(self.captured_code, at.pc, bytes, "N64 ")
-                        .inspect_err(|error| self.mapping_error = Some(error.clone()))?;
+                    if let Some((out_start, out_len)) = self.fixed_output
+                        && let Some(out_last) = out_len
+                            .checked_sub(1)
+                            .and_then(|last| out_start.checked_add(last as u64))
+                        && let Some(inst_last) = unit
+                            .len
+                            .checked_sub(1)
+                            .and_then(|last| at.pc.checked_add(last as u64))
+                        && at.pc <= out_last
+                        && inst_last >= out_start
+                    {
+                        let overlap = at.pc.max(out_start);
+                        let error = format!(
+                            "snapshot memory overlaps N64 executable code at {overlap:#x} with writable or modified bytes"
+                        );
+                        self.mapping_error = Some(error.clone());
+                        return Err(error);
+                    }
+                    if !self.captured_code.is_empty() {
+                        let bytes = image
+                            .payload_slice(at.pc..at.pc + unit.len as u64)
+                            .ok_or("decoded boot instruction missing payload slice")?;
+                        snapshot::check_captured_code(self.captured_code, at.pc, bytes, "N64 ")
+                            .inspect_err(|error| self.mapping_error = Some(error.clone()))?;
+                    }
                 }
                 Ok(unit)
             },

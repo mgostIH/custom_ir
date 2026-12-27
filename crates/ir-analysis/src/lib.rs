@@ -39,6 +39,7 @@ pub mod project;
 pub mod receipt;
 pub mod region;
 pub mod slice;
+pub mod snapshot;
 pub mod solve;
 pub mod stride;
 pub mod specialization;

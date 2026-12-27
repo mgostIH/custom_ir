@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Run all 9 zero-copyright showcase demos and all 9 ir-sdk Rust examples.
+# Run all 9 zero-copyright showcase demos and all 10 ir-sdk Rust examples.
 set -euo pipefail
 
 REQUIRE_ALL="${REQUIRE_ALL:-0}"
@@ -573,7 +573,7 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== ir-sdk Rust Examples (01..09) ==="
+echo "=== ir-sdk Rust Examples (01..10) ==="
 SDK_PASSED=0
 SDK_SKIPPED=0
 SDK_EXAMPLES=(
@@ -586,6 +586,7 @@ SDK_EXAMPLES=(
     07_n64_boot_ranges
     08_live_patch_attestation
     09_emerald_rtc_gameplay
+    10_dynamic_materialize
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()

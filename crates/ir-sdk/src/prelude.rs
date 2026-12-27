@@ -26,6 +26,16 @@ pub use crate::{
         SmtConcretizeReport, SmtConcretizeVerdict, SmtWitness, StandaloneIrEvalRequest,
         eval_image_ir, eval_ir, eval_ir_with_options, execute_eval,
     },
+    frozen::{
+        AssumesFrozenFetchWindow, CodeSnapshot, FetchExtent, FrozenCheckBuilder, FrozenCheckReport,
+        FrozenCheckResult, FrozenCode, FrozenCompareBuilder, FrozenCompareVerdict,
+        FrozenConditionalClaim, FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence,
+        FrozenFuncRef, FrozenInconclusive, FrozenLift, FrozenLocalProof,
+        FrozenProgramCompareBuilder, FrozenStatement, FrozenSubject, FrozenSubjectOptions,
+        FrozenWitnessClaim, IncompleteInitialization, MaterializeBuilder, PlacementBinding,
+        SNAPSHOT_LIFT_POLICY_VERSION, SnapshotDiscovery, SnapshotError, SnapshotKey,
+        SnapshotLiftPolicy, SnapshotOrigin, SnapshotOriginView, materialize,
+    },
     index::{
         CallEdgeSummary, FunctionSummaryRow, IndexBuildOptions, N64BootInfo, SymbolHit,
         VerifiedBootRanges, XrefKind, XrefReport, XrefRow, XrefStrideGeometry, build_index,

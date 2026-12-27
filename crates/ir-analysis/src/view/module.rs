@@ -157,13 +157,31 @@ impl<'i> ExecutableMap<'i> {
             {
                 return Err("invalid executable span".into());
             }
-            if previous.is_some_and(|(context, end)| context == span.address.context && end > span.address.pc) {
+            if previous.is_some_and(|(context, last)| context == span.address.context && last >= span.address.pc) {
                 return Err("overlapping executable spans in one execution mode".into());
             }
-            let end = span.address.pc.checked_add(span.bytes.len() as u64).ok_or("executable span crosses the address space")?;
-            previous = Some((span.address.context, end));
+            let last = span
+                .address
+                .pc
+                .checked_add((span.bytes.len() - 1) as u64)
+                .ok_or("executable span crosses the address space")?;
+            previous = Some((span.address.context, last));
         }
         Ok(Self { image, spans, scopes: Vec::new() })
+    }
+
+    /// Construct an executable map over one contiguous backing slice.
+    pub fn from_contiguous(
+        address: Address,
+        bytes: &'i [u8],
+        alignment: u8,
+    ) -> Result<Self, String> {
+        Self::new(bytes, [(Window { address, bytes }, alignment)])
+    }
+
+    /// Return whether `address` falls on an aligned start inside a mapped span.
+    pub fn contains_address(&self, address: Address) -> bool {
+        self.window(address).is_some()
     }
 
     /// Per-root extents constrain discovery without changing the underlying executable map.
