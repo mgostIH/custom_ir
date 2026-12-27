@@ -36,6 +36,12 @@ const LINUX_O_NONBLOCK_CLOEXEC: i32 = 0o4000 | 0o2000000;
 /// Reject overlarge files before allocating. Also enforce the limit while reading:
 /// metadata alone cannot bound a file that grows after opening.
 pub fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_file_with_metadata(path, limit).map(|(_, bytes)| bytes)
+}
+
+/// Same bounded nonblocking regular-file read as [`read_file`], also returning
+/// metadata captured from the opened file descriptor.
+pub fn read_file_with_metadata(path: &Path, limit: usize) -> io::Result<(fs::Metadata, Vec<u8>)> {
     // Open with O_NONBLOCK on Unix so a regular-file-to-FIFO swap between stat
     // and open fails immediately on the open descriptor instead of blocking.
     let mut opts = OpenOptions::new();
@@ -62,7 +68,7 @@ pub fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
             Err(error) => return Err(error),
         }
     }
-    Ok(bytes)
+    Ok((meta, bytes))
 }
 
 /// Canonicalize `path`'s parent directory and join its leaf name so outputs that

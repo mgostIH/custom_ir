@@ -904,6 +904,7 @@ fn open_elf_automatically_protects_its_source_binary() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn renamed_source_binary_remains_protected_by_descriptor_identity() -> Result<()> {
     let scratch = Scratch::new()?;

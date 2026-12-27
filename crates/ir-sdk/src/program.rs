@@ -422,26 +422,14 @@ impl<K: CodeState> Code<N64, K> {
 }
 
 fn read_file(path: &Path) -> Result<(OriginFile, Vec<u8>)> {
-    use std::io::Read;
     let limit = usize::try_from(MAX_IMAGE_FILE_BYTES).unwrap_or(usize::MAX);
     // Resolve before opening so a later chdir or symlink retarget cannot
-    // redirect the recorded path, and capture inode identity from the opened
-    // descriptor so renaming the file after admission still blocks overwrites.
+    // redirect the recorded path, and capture descriptor metadata from the
+    // shared nonblocking regular-file reader so renaming still blocks overwrites.
     let origin_path = path.canonicalize().map_err(|e| SdkError::io(path.display().to_string(), e))?;
-    let file = std::fs::File::open(&origin_path).map_err(|e| SdkError::io(path.display().to_string(), e))?;
-    let meta = file.metadata().map_err(|e| SdkError::io(path.display().to_string(), e))?;
-    let origin = OriginFile::from_metadata(origin_path.clone(), &meta);
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
+    let (meta, bytes) = ir_core::io::read_file_with_metadata(&origin_path, limit)
         .map_err(|e| SdkError::io(path.display().to_string(), e))?;
-    if bytes.len() > limit {
-        return Err(SdkError::io(
-            path.display().to_string(),
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("file exceeds {limit} bytes")),
-        ));
-    }
-    Ok((origin, bytes))
+    Ok((OriginFile::from_metadata(origin_path, &meta), bytes))
 }
 
 fn resolve_symbol(image: &AdmittedImage, target: MachineTarget, name: &str) -> Result<ExecutionPc> {
