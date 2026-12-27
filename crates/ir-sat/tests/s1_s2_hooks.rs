@@ -27,6 +27,9 @@ fn model_evaluator_memo_hits_and_matches_direct_eval() {
     let expected: Vec<_> = queries.iter().map(|&t| model.eval_bool(&s, t)).collect();
     assert_eq!(got, expected);
     assert_eq!(eval.eval_bv(mixed), model.eval_bv(&s, mixed));
+    let visits_before = eval.stats().visits;
+    assert_eq!(eval.eval_bool(p0), expected[0]);
+    assert_eq!(eval.stats().visits, visits_before, "re-evaluating cached root must add 0 visits");
     assert!(eval.stats().memo_hits > 0, "expected memo reuse across shared DAG: {:?}", eval.stats());
 }
 
@@ -53,6 +56,36 @@ fn visible_ram_diff_exact_vs_fallback_and_extensional_window() {
     assert!(matches!(s.check_sat_assuming(&[exact.term()]), SolveResult::Unsat(_)));
     assert_eq!(s.last_check_telemetry().refinements_array, 0);
 
+    // Genuine extensional private-frame window: visible(k) <=> (k - lo) >=u 16.
+    let lo = s.declare_bv("lo", 64);
+    let priv_off = s.bv_u64(4, 64);
+    let priv_addr = s.bvadd(lo, priv_off);
+    let pub_off = s.bv_u64(16, 64);
+    let pub_addr = s.bvadd(lo, pub_off);
+    let c_aa = s.bv_u64(0xaa, 8);
+    let c_55 = s.bv_u64(0x55, 8);
+    let only_priv = s.store(base, priv_addr, c_aa);
+    let d_priv = s.visible_ram_diff_or_witness(only_priv, base, "priv_w", &ForwardConfig::default(), |t, k| {
+        let into = t.bvsub(k, lo);
+        let size = t.bv_u64(16, 64);
+        t.bvuge(into, size)
+    });
+    assert!(d_priv.is_exact(), "private-only write must produce Exact");
+    assert_eq!(s.last_ram_diff_stats().finite_diff_fired, 1);
+    assert_eq!(s.last_ram_diff_stats().fallback_count, 0);
+    assert!(matches!(s.check_sat_assuming(&[d_priv.term()]), SolveResult::Unsat(_)));
+
+    let with_pub = s.store(only_priv, pub_addr, c_55);
+    let d_pub = s.visible_ram_diff_or_witness(with_pub, base, "pub_w", &ForwardConfig::default(), |t, k| {
+        let into = t.bvsub(k, lo);
+        let size = t.bv_u64(16, 64);
+        t.bvuge(into, size)
+    });
+    assert!(d_pub.is_exact(), "public write over common tail must produce Exact");
+    assert_eq!(s.last_ram_diff_stats().finite_diff_fired, 1);
+    assert_eq!(s.last_ram_diff_stats().fallback_count, 0);
+    assert!(matches!(s.check_sat_assuming(&[d_pub.term()]), SolveResult::Sat(_)));
+
     // Forced SupportLimit fallback returns PositiveWitness (only sound in positive polarity).
     let c1 = s.store(base, p, v1);
     let c = s.store(c1, q, v2);
@@ -76,6 +109,11 @@ fn slice_shifts_default_on_fires_for_byte_select_shape_and_matches_full_blast() 
             ..Config::default()
         });
         // Same lowering shape as `crates/ir-sat/src/word.rs::byte_select`.
+        // Keep `src` pinned to 32 distinct bytes (0x01..=0x20) while `idx` ranges
+        // over two nonzero indices {5, 13} so neither assumption-level folding
+        // nor unconstrained source bytes can hide a wrong shift lane.
+        let pattern_bytes: [u8; 32] = std::array::from_fn(|i| (i as u8) + 1);
+        let pattern = sat_smt::BvVal::from_le_bytes(&pattern_bytes, 256);
         let src = s.declare_bv("src", 256);
         let idx = s.declare_bv("idx", 8);
         let idx_wide = s.zext(idx, 248);
@@ -83,14 +121,29 @@ fn slice_shifts_default_on_fires_for_byte_select_shape_and_matches_full_blast() 
         let sh = s.bvshl(idx_wide, three);
         let moved = s.bvlshr(src, sh);
         let byte = s.extract(moved, 7, 0);
-        let lo = s.bv_u64(0x1f, 8);
-        let cond = s.bvult(idx, lo);
-        let target = s.bv_u64(0xa5, 8);
-        let eq = s.eq(byte, target);
-        s.assert(cond);
-        s.assert(eq);
-        let res = s.check_sat();
-        assert!(matches!(res, SolveResult::Sat(_)));
+        let pat_term = s.bv(pattern);
+        let src_eq = s.eq(src, pat_term);
+        let i5 = s.bv_u64(5, 8);
+        let i13 = s.bv_u64(13, 8);
+        let is_5 = s.eq(idx, i5);
+        let is_13 = s.eq(idx, i13);
+        let idx_domain = s.or2(is_5, is_13);
+        let want_5 = s.bv_u64(u64::from(pattern_bytes[5]), 8);
+        let want_13 = s.bv_u64(u64::from(pattern_bytes[13]), 8);
+        let expected_byte = s.ite(is_5, want_5, want_13);
+        let eq_expected = s.eq(byte, expected_byte);
+        let ne_expected = s.not(eq_expected);
+        s.assert(src_eq);
+        s.assert(idx_domain);
+        // Must be UNSAT: for every idx in {5, 13}, extracted byte equals pattern[idx].
+        assert!(matches!(s.check_sat_assuming(&[ne_expected]), SolveResult::Unsat(_)));
+        // Non-vacuity: selecting pattern[5] yields idx == 5 and byte == pattern[5].
+        let eq_5 = s.eq(byte, want_5);
+        let SolveResult::Sat(model) = s.check_sat_assuming(&[eq_5]) else {
+            panic!("expected Sat when matching pattern[5]");
+        };
+        assert_eq!(model.eval_bv(&s, idx).map(|v| v.low_u64()), Some(5));
+        assert_eq!(model.eval_bv(&s, byte).map(|v| v.low_u64()), Some(u64::from(pattern_bytes[5])));
         (s.stats().sliced_shifts, s.stats().gates)
     };
 
@@ -99,8 +152,8 @@ fn slice_shifts_default_on_fires_for_byte_select_shape_and_matches_full_blast() 
     assert!(sliced_count > 0, "expected demand-sliced shift to fire");
     assert_eq!(full_count, 0, "slice_shifts=false must not slice shifts");
     assert!(
-        sliced_gates <= full_gates,
-        "demand-sliced gates ({sliced_gates}) should not exceed full barrel shifter ({full_gates})"
+        sliced_gates < full_gates,
+        "demand-sliced gates ({sliced_gates}) should be strictly fewer than full barrel shifter ({full_gates})"
     );
     eprintln!("[s1_s2_hooks] byte_select 256b: sliced_shifts={sliced_count} gates={sliced_gates} vs full_gates={full_gates}");
 
@@ -164,7 +217,11 @@ fn family_reuse_sets_telemetry_and_matches_persistent_results() {
         let mut results = Vec::new();
         let mut any_family = false;
         for p in probes {
-            let r = matches!(s.check_sat_assuming(&[p]), SolveResult::Sat(_));
+            let r = match s.check_sat_assuming(&[p]) {
+                SolveResult::Sat(_) => true,
+                SolveResult::Unsat(_) => false,
+                SolveResult::Unknown(reason) => panic!("unexpected Unknown: {reason}"),
+            };
             any_family |= s.last_check_telemetry().family_active;
             results.push(r);
         }

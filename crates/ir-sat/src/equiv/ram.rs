@@ -1666,22 +1666,22 @@ mod tests {
         assert_eq!(engine.s.bool_value(diff), Some(false), "swapped disjoint writes must simplify to false");
         assert!(verify_ram_equivalence(&left, &right, &contract, limits)?.is_none());
 
-        // Forced SupportLimit fallback produces PositiveWitness and preserves positive polarity.
+        // Route DepthLimit fallback directly through `visible_difference` (129 linear
+        // stores exceed `ForwardConfig::default().max_chain_depth == 128`).
         let mut s = Solver::new();
         let base = s.declare_array("m", 64, 8);
         let p = s.declare_bv("p", 64);
-        let one = s.bv_u64(1, 64);
-        let q = s.bvadd(p, one);
-        let v1 = s.declare_bv("v1", 8);
-        let v2 = s.declare_bv("v2", 8);
-        let a = s.store(base, p, v1);
-        let a = s.store(a, q, v2);
-        let capped = ForwardConfig { max_support: 1, ..ForwardConfig::default() };
-        let fallback = s.visible_ram_diff_or_witness(a, base, "fb_k", &capped, |t, _| t.tt());
-        assert!(matches!(fallback, VisibleDiffFormula::PositiveWitness { .. }));
+        let mut chain = base;
+        for i in 0..129u64 {
+            let off = s.bv_u64(i, 64);
+            let addr = s.bvadd(p, off);
+            let val = s.bv_u64(i & 0xff, 8);
+            chain = s.store(chain, addr, val);
+        }
+        let fallback = visible_difference(&mut s, chain, base, None, "fb_k");
         assert_eq!(s.last_ram_diff_stats().fallback_count, 1);
-        assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::SupportLimit));
-        assert!(matches!(s.check_sat_assuming(&[fallback.term()]), SolveResult::Sat(_)));
+        assert_eq!(s.last_ram_diff_stats().last_fallback, Some(sat_smt::RamDiffFallback::DepthLimit));
+        assert!(matches!(s.check_sat_assuming(&[fallback]), SolveResult::Sat(_)));
         Ok(())
     }
 
@@ -1701,6 +1701,7 @@ mod tests {
         let d_priv = visible_difference(&mut s, only_private, base, Some((lo, size, lo)), "priv");
         assert_eq!(s.last_ram_diff_stats().finite_diff_fired, 1);
         assert_eq!(s.bool_value(d_priv), Some(false), "private frame write must be invisible");
+        assert!(matches!(s.check_sat_assuming(&[d_priv]), SolveResult::Unsat(_)));
 
         let with_public = s.store(only_private, public_addr, v2);
         let d_pub = visible_difference(&mut s, with_public, base, Some((lo, size, lo)), "pub");
