@@ -63,6 +63,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub mod emitter;
+pub mod preservation;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut sha = Sha256::new();

@@ -9,6 +9,7 @@ pub mod axioms;
 pub use axioms::{SiteAxiom, SiteAxiomPlan, validate_site_axiom_plan, validate_site_axiom_plans};
 mod exact;
 pub use exact::emitter;
+pub use exact::preservation;
 mod native;
 pub mod parametric;
 mod scope;
