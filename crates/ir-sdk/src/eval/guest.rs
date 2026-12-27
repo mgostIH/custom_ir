@@ -594,7 +594,7 @@ pub struct Resolver<'g, 'a, 'e> {
     /// Snapshot or analyst memory spans checked against dynamically lifted N64 code.
     pub captured_code: &'g [MemoryRegion],
     /// Optional fixed output extent `(start, len)` checked against raw decoded N64 instructions.
-    pub fixed_output: Option<(u64, usize)>,
+    fixed_output: Option<(u64, usize)>,
     /// Fatal input-mapping error captured during resolution.
     pub mapping_error: Option<String>,
     /// Cached executable bodies lifted with replay observers.
@@ -606,20 +606,24 @@ pub struct Resolver<'g, 'a, 'e> {
 impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
     /// Create a new resolver over `guest` and any analyst/captured memory spans.
     pub fn new(guest: &'g Guest<'a, 'e>, captured_code: &'g [MemoryRegion]) -> Self {
+        Self::new_with_fixed_output(guest, captured_code, None)
+    }
+
+    /// Create a new resolver that also rejects any raw decoded N64 instruction
+    /// overlapping `fixed_output` before CFG linking.
+    pub fn new_with_fixed_output(
+        guest: &'g Guest<'a, 'e>,
+        captured_code: &'g [MemoryRegion],
+        fixed_output: Option<(u64, usize)>,
+    ) -> Self {
         Self {
             guest,
             captured_code,
-            fixed_output: None,
+            fixed_output,
             mapping_error: None,
             functions: BTreeMap::new(),
             analysis: BTreeMap::new(),
         }
-    }
-
-    /// Reject any raw decoded N64 instruction overlapping `fixed_output` before CFG linking.
-    pub fn with_fixed_output(mut self, fixed_output: Option<(u64, usize)>) -> Self {
-        self.fixed_output = fixed_output;
-        self
     }
 
     /// Total number of lifted functions cached across runtime and analysis views.

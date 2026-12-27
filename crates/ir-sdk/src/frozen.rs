@@ -508,7 +508,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
                 ));
             }
         }
-        let mut resolver = Resolver::new(&guest, supplied_memory).with_fixed_output(fixed_output);
+        let mut resolver = Resolver::new_with_fixed_output(&guest, supplied_memory, fixed_output);
         let body = resolver
             .resolve(entry)
             .map_err(SdkError::analysis)?
