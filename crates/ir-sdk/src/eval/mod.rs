@@ -870,7 +870,7 @@ pub(crate) fn project_sandbox_result(
     } = ctx;
     let mut buffers = BTreeMap::new();
     for (&name, buf) in &run.state.buffers {
-        if name == FRAME_BACKING_NAME {
+        if config.stack_buffer == Some(FRAME_BACKING) && name == FRAME_BACKING_NAME {
             continue;
         }
         let Some(bytes) = run

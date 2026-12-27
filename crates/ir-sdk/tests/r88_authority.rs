@@ -358,6 +358,44 @@ fn pinned_compare_ram_only_vs_rax_and_expected_contract_checks() {
             .is_err()
     );
 
+    // Invalid nonempty SiteAxiomPlan (bad call site / missing resume) must fail during prepare().
+    let mut forged = SiteAxiomPlan::default();
+    let ax = ir_sat::receipt::Axiom::Pure(ir_sat::receipt::PureSymbol {
+        id: ir_sat::receipt::SymbolId::new(1, 2),
+        arguments: Box::new([]),
+        results: Box::new([Width::B64]),
+    });
+    let premise = ir_sat::receipt::PremiseId::declaration(&ax);
+    forged.premises.insert(premise, ax);
+    forged.sites.insert(
+        (None, ir_core::ast::BlockId(0)),
+        ir_sat::spec::SiteAxiom::Pure {
+            premise,
+            site: Address {
+                context: LONG,
+                pc: TEXT_BASE + 0x99,
+            },
+            arg_regs: Box::new([]),
+            result_regs: Box::new([X86Reg::RAX.id()]),
+            preserved: Box::new([]),
+            stack_pointer: Some(X86Reg::RSP.id()),
+            stack_adjust: 8,
+        },
+    );
+    let forged_err = match left
+        .compare_pinned(right)
+        .private_stack(X86Reg::RSP, STACK_LAYOUT)
+        .left_axioms(Arc::new(forged))
+        .prepare()
+    {
+        Ok(_) => panic!("invalid nonempty SiteAxiomPlan must fail during prepare()"),
+        Err(err) => err,
+    };
+    assert!(
+        forged_err.to_string().contains("failed authentication"),
+        "{forged_err}"
+    );
+
     // RAM-only equivalence does NOT implicitly observe rax, so it succeeds.
     let ram_only = left
         .compare_pinned(right)
@@ -389,7 +427,9 @@ fn pinned_compare_ram_only_vs_rax_and_expected_contract_checks() {
     bad_reg.registers.insert(X86Reg::RAX.id());
     assert!(ram_out.verdict().require_under(&bad_reg).is_err());
     let mut bad_place = expected.clone();
-    bad_place.subject_ids[0] = "machine:other:elf:0x0:pie=false:relro=false:ctx0:0x401000".to_owned();
+    assert!(bad_place.subject_ids[0].contains(":elf:0x0:"));
+    bad_place.subject_ids[0] = bad_place.subject_ids[0].replace(":elf:0x0:", ":elf:0x200000:");
+    assert_ne!(bad_place.subject_ids[0], expected.subject_ids[0]);
     assert!(ram_out.verdict().require_under(&bad_place).is_err());
     let mut bad_mxcsr = expected.clone();
     bad_mxcsr.assume_default_mxcsr = true;
@@ -484,40 +524,84 @@ fn eval_image_ir_validates_registers_inputs_call_sites_and_tails() {
         .is_err()
     );
 
+    // Invalid entry coordinate (noncanonical PC and invalid x86 context) rejected.
+    let noncanon_spec = GuestEvalSpec {
+        entry: Address {
+            context: LONG,
+            pc: 0x0001_0000_0000_0000,
+        },
+        ..GuestEvalSpec::default()
+    };
+    let noncanon_err = eval_image_ir(program.image(), noncanon_spec, valid_ir, BTreeMap::new())
+        .expect_err("noncanonical entry PC must be rejected");
+    assert!(noncanon_err.to_string().contains("invalid entry coordinate"), "{noncanon_err}");
+    let bad_ctx_spec = GuestEvalSpec {
+        entry: Address {
+            context: ir_core::ast::ContextId(9),
+            pc: TEXT_BASE,
+        },
+        ..GuestEvalSpec::default()
+    };
+    let bad_ctx_err = eval_image_ir(program.image(), bad_ctx_spec, valid_ir, BTreeMap::new())
+        .expect_err("invalid entry context must be rejected");
+    assert!(bad_ctx_err.to_string().contains("invalid entry coordinate"), "{bad_ctx_err}");
+
     // Missing read_input binding when actually executed must NOT return Returned with 0.
     let executed_input = "fn @need_in() -> () {
       entry:
         %a: bv32 = read_input[0, bv32]
-        write_reg[0, bv64] zext[bv64] %a
+        %b: bv64 = zext[bv64] %a
+        write_reg[0, bv64] %b
         ret
     }";
     let missing_res = eval_image_ir(program.image(), spec.clone(), executed_input, BTreeMap::new());
-    if let Ok(res) = missing_res {
-        assert_ne!(
-            res.stop,
-            EvalStop::Returned,
-            "missing executed read_input must not fabricate Returned(0)"
-        );
+    match missing_res {
+        Ok(res) => assert!(
+            matches!(res.stop, EvalStop::UnmodeledEvent { .. }),
+            "expected UnmodeledEvent for missing executed read_input, got {:?}",
+            res.stop
+        ),
+        Err(err) => assert!(
+            err.to_string().to_lowercase().contains("input"),
+            "unexpected error for missing executed read_input: {err}"
+        ),
     }
 
-    // Missing // call-site metadata rejected.
+    // Missing // call-site metadata rejected with the exact metadata diagnostic.
     let no_call_site = "fn @no_meta() -> () {
       entry:
-        call 0x401010() -> cont
+        call 0:bv32, 0x401010:bv64, cont
       cont:
         ret
     }";
-    assert!(eval_image_ir(program.image(), spec.clone(), no_call_site, BTreeMap::new()).is_err());
+    let no_meta_err = eval_image_ir(program.image(), spec.clone(), no_call_site, BTreeMap::new())
+        .expect_err("missing call-site metadata must fail");
+    assert!(
+        no_meta_err.to_string().contains("missing call-site metadata"),
+        "{no_meta_err}"
+    );
 
-    // Mismatched tail target (pointing to non-tail instruction or wrong target) rejected.
-    let bad_tail = "// call-site bb0 0x401010/ctx0
+    // Mismatched tail target against a real decoded tail jump (`jmp 0x401010`).
+    let tail_elf = build_elf(&[
+        (TEXT_BASE, "tail_caller", &[0xe9, 0x0b, 0x00, 0x00, 0x00]), // jmp 0x401010
+        (TEXT_BASE + 0x10, "callee", callee),
+    ]);
+    let tail_prog = Program::<Elf64>::from_elf_bytes(tail_elf).expect("admit tail elf");
+    let bad_tail = "// call-site bb0 0x401000/ctx0
     fn @bad_tail() -> () {
       entry:
-        call 0x401020() -> cont
+        call 0:bv32, 0x401020:bv64, cont
       cont:
         ret
     }";
-    assert!(eval_image_ir(program.image(), spec, bad_tail, BTreeMap::new()).is_err());
+    let bad_tail_err = eval_image_ir(tail_prog.image(), spec, bad_tail, BTreeMap::new())
+        .expect_err("mismatched tail target must fail");
+    assert!(
+        bad_tail_err
+            .to_string()
+            .contains("neither a machine call nor a matching tail jump"),
+        "{bad_tail_err}"
+    );
 }
 
 #[test]
@@ -606,34 +690,44 @@ fn index_build_options_matrix_rejects_incompatible_targets() {
         assume_default_mxcsr: true,
         ..IndexBuildOptions::default()
     };
-    assert!(build_index(&gba_prog, &mxcsr_opts).is_err());
-    assert!(build_index(&n64_prog, &mxcsr_opts).is_err());
+    let gba_mxcsr = build_index(&gba_prog, &mxcsr_opts).expect_err("gba mxcsr");
+    assert!(gba_mxcsr.to_string().contains("assume_default_mxcsr"), "{gba_mxcsr}");
+    let n64_mxcsr = build_index(&n64_prog, &mxcsr_opts).expect_err("n64 mxcsr");
+    assert!(n64_mxcsr.to_string().contains("assume_default_mxcsr"), "{n64_mxcsr}");
 
     // assume_aligned_loads rejected on ELF64, PE64, and GBA.
     let aligned_opts = IndexBuildOptions {
         assume_aligned_loads: true,
         ..IndexBuildOptions::default()
     };
-    assert!(build_index(&elf_prog, &aligned_opts).is_err());
-    assert!(build_index(&pe_prog, &aligned_opts).is_err());
-    assert!(build_index(&gba_prog, &aligned_opts).is_err());
+    let elf_align = build_index(&elf_prog, &aligned_opts).expect_err("elf align");
+    assert!(elf_align.to_string().contains("assume_aligned_loads"), "{elf_align}");
+    let pe_align = build_index(&pe_prog, &aligned_opts).expect_err("pe align");
+    assert!(pe_align.to_string().contains("assume_aligned_loads"), "{pe_align}");
+    let gba_align = build_index(&gba_prog, &aligned_opts).expect_err("gba align");
+    assert!(gba_align.to_string().contains("assume_aligned_loads"), "{gba_align}");
 
     // n64_immutable_rodata rejected on ELF64, PE64, and GBA.
     let rodata_opts = IndexBuildOptions {
         n64_immutable_rodata: vec![(0x402000, 0x402010)],
         ..IndexBuildOptions::default()
     };
-    assert!(build_index(&elf_prog, &rodata_opts).is_err());
-    assert!(build_index(&pe_prog, &rodata_opts).is_err());
-    assert!(build_index(&gba_prog, &rodata_opts).is_err());
+    let elf_ro = build_index(&elf_prog, &rodata_opts).expect_err("elf rodata");
+    assert!(elf_ro.to_string().contains("n64_immutable_rodata"), "{elf_ro}");
+    let pe_ro = build_index(&pe_prog, &rodata_opts).expect_err("pe rodata");
+    assert!(pe_ro.to_string().contains("n64_immutable_rodata"), "{pe_ro}");
+    let gba_ro = build_index(&gba_prog, &rodata_opts).expect_err("gba rodata");
+    assert!(gba_ro.to_string().contains("n64_immutable_rodata"), "{gba_ro}");
 
     // index_exports rejected on GBA and N64.
     let exports_opts = IndexBuildOptions {
         index_exports: true,
         ..IndexBuildOptions::default()
     };
-    assert!(build_index(&gba_prog, &exports_opts).is_err());
-    assert!(build_index(&n64_prog, &exports_opts).is_err());
+    let gba_exp = build_index(&gba_prog, &exports_opts).expect_err("gba exports");
+    assert!(gba_exp.to_string().contains("index_exports"), "{gba_exp}");
+    let n64_exp = build_index(&n64_prog, &exports_opts).expect_err("n64 exports");
+    assert!(n64_exp.to_string().contains("index_exports"), "{n64_exp}");
 
     let _ = RegId(0);
 }

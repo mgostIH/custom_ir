@@ -475,6 +475,12 @@ impl<'a, 'e> Guest<'a, 'e> {
         }
     }
 
+    /// Build the replay observation layout without allocating guest memory mappings.
+    pub fn replay_layout(&self) -> ir_core::observation::ReplayLayout {
+        let widths = token_widths(self.abi, self.lifter);
+        status::layout(self.x86(), &widths)
+    }
+
     /// Build a [`SandboxConfig`] for this guest with immutable and optional initial data mapped.
     pub fn config(
         &self,
@@ -527,8 +533,7 @@ impl<'a, 'e> Guest<'a, 'e> {
             ImageBytes::Gba { .. } => |id| arch_gba::Gba.register(id).map(|r| r.name),
             ImageBytes::N64(_) => |id| arch_mips::Vr4300.register(id).map(|r| r.name),
         });
-        let widths = token_widths(self.abi, self.lifter);
-        config.replay = Some(status::layout(self.x86(), &widths));
+        config.replay = Some(self.replay_layout());
         let mut remaining = MAX_MAPPED_BYTES;
         let (immutable, initial) = match self.image.bytes() {
             ImageBytes::Pe(image) => (

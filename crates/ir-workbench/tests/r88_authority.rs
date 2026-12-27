@@ -19,8 +19,7 @@ use ir_image::{AdmissionPolicy, AdmittedImage, ImageSource, PatchEdit, PatchSet,
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     receipt::{
-        self, Axiom, ExactMethod, MachineKind, Program as ReceiptProgram, PureSymbol, Request,
-        SymbolId,
+        self, Axiom, ExactMethod, PureSymbol, Request, SymbolId,
     },
     spec::{
         BinaryExit, Bus, Contract as SpecContract, ExactLimits, Output, SiteAxiom, SiteAxiomPlan,
@@ -236,21 +235,16 @@ fn publish_leaf_receipt(dir: &std::path::Path, raw: &[u8], leaf_pc: u64) {
 fn build_single_call_plan(raw: &[u8], caller_pc: u64) -> Arc<SiteAxiomPlan> {
     let exe = ir_image::elf::Executable::load(raw, None).expect("load elf");
     let abi = &arch_common::abi::SYSV;
-    let lift = |entry: Address| {
-        ReceiptProgram::linked(
-            MachineKind::X86SysVElf64,
-            abi,
-            &ir_image::elf::analysis_lifter(false),
-            entry.pc,
-            exe.bytes(entry.pc).expect("exec bytes"),
-            entry,
-            &[entry],
-        )
-    };
-    let root = lift(Address {
-        context: LONG,
-        pc: caller_pc,
-    })
+    let root = receipts::x86_program(
+        &exe,
+        raw,
+        Address {
+            context: LONG,
+            pc: caller_pc,
+        },
+        false,
+        receipts::DEFAULT_LIFT_BUDGET,
+    )
     .expect("lift caller");
     let (&block, call) = root
         .machine_body()

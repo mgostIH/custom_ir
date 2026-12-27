@@ -340,13 +340,15 @@ pub fn eval_image_ir(
     }
     let elf = cartridge_elf(image).map_err(SdkError::analysis)?;
     let guest = Guest::new(image, elf.as_ref()).map_err(SdkError::analysis)?;
-    let cfg = guest
-        .config(
-            spec.max_steps,
-            spec.assume_default_mxcsr,
-            spec.include_initial_data,
-        )
-        .map_err(SdkError::invalid_argument)?;
+    image
+        .target()
+        .pc(spec.entry.context, spec.entry.pc)
+        .map_err(|e| SdkError::invalid_argument(format!("invalid entry coordinate: {e}")))?;
+    if spec.assume_default_mxcsr && !guest.x86() {
+        return Err(SdkError::invalid_argument(
+            "default MXCSR applies only to x86 guests",
+        ));
+    }
     let (function, _) = inline_ir_structure(text).map_err(SdkError::invalid_argument)?;
     if !function.params.is_empty() || !function.returns.is_empty() {
         return Err(SdkError::invalid_argument(
@@ -378,15 +380,12 @@ pub fn eval_image_ir(
     let provenance = replay_provenance(text, &function, &guest, spec.entry)
         .map_err(SdkError::invalid_argument)?;
     let mut root = Lifted::new(function, provenance, 0);
-    let layout = cfg
-        .replay
-        .as_ref()
-        .ok_or_else(|| SdkError::analysis("missing image replay layout"))?;
+    let layout = guest.replay_layout();
     if guest.x86() {
         status::guard(&mut root).map_err(SdkError::analysis)?;
     }
     preserve_uses(&mut root, layout.opaque_widths()).map_err(SdkError::analysis)?;
-    ir_core::verify::verify_with_layout(&root.function, layout)
+    ir_core::verify::verify_with_layout(&root.function, &layout)
         .map_err(SdkError::invalid_argument)?;
     let body = ResolvedFunction {
         function: root.function.into(),

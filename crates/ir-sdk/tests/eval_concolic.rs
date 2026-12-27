@@ -1020,6 +1020,32 @@ fn eval_contract_stack_bytes_buffer_names_and_concolic_not_requested() {
     assert!(guest_named.buffers.contains_key("custom_out"));
     assert!(!guest_named.buffers.contains_key("rdi"));
 
+    // A caller-supplied buffer named "caller_frame_backing" must remain visible
+    // (only the synthetic batch backing buffer bound to FRAME_BACKING is hidden).
+    let colliding_name = execute_eval(
+        prog.image(),
+        GuestEvalSpec {
+            entry: Address {
+                context: ir_core::ast::ContextId(0),
+                pc: TEST_TEXT_BASE + 0x10,
+            },
+            buffers: vec![ir_sdk::eval::EvalBufferSpec {
+                reg: TEST_RDI,
+                name: "caller_frame_backing".to_owned(),
+                initial_bytes: Vec::new(),
+                size: 8,
+                uninitialized: true,
+            }],
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("caller_frame_backing named guest buffer");
+    assert!(
+        colliding_name.buffers.contains_key("caller_frame_backing"),
+        "caller-supplied buffer named caller_frame_backing must not be hidden"
+    );
+
     #[cfg(feature = "cranelift")]
     {
         let parity_named = eval_with_cranelift_parity(

@@ -108,6 +108,7 @@ pub(crate) fn next_session_owner() -> Result<u64> {
 pub struct Checkpoint {
     owner: u64,
     id: CheckpointId,
+    token: u64,
 }
 
 /// Disjoint raw executable-byte mutation span tracked by a live session.
@@ -541,6 +542,8 @@ pub struct Session<T: Target, B: LiveBackend> {
     active_revision: RevisionId,
     active_patches: PatchSet,
     checkpoint_revisions: BTreeMap<u64, (RevisionId, PatchSet)>,
+    next_checkpoint_token: u64,
+    live_checkpoints: BTreeMap<u64, u64>,
     journal: EventJournal,
     retained: usize,
     probes: BTreeMap<u64, SessionProbeKind>,
@@ -685,6 +688,8 @@ pub(crate) fn build_session<T: Target, B: LiveBackend>(
         active_revision,
         active_patches,
         checkpoint_revisions: BTreeMap::new(),
+        next_checkpoint_token: 1,
+        live_checkpoints: BTreeMap::new(),
         journal,
         retained,
         probes: BTreeMap::new(),
@@ -1956,11 +1961,32 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         }
     }
 
+    fn record_checkpoint_handle(&mut self, id: CheckpointId) -> Result<Checkpoint> {
+        let token = self.next_checkpoint_token;
+        self.next_checkpoint_token = token
+            .checked_add(1)
+            .ok_or_else(|| SdkError::analysis("checkpoint token counter exhausted"))?;
+        self.live_checkpoints.insert(id.0, token);
+        self.checkpoint_revisions
+            .insert(id.0, (self.active_revision, self.active_patches.clone()));
+        Ok(Checkpoint {
+            owner: self.owner_id,
+            id,
+            token,
+        })
+    }
+
     fn validate_checkpoint(&self, ck: &Checkpoint) -> Result<Option<[u8; 32]>> {
         if ck.owner != self.owner_id {
             return Err(SdkError::invalid_argument(
                 "checkpoint handle belongs to a different runtime session",
             ));
+        }
+        if self.live_checkpoints.get(&ck.id.0).copied() != Some(ck.token) {
+            return Err(SdkError::invalid_argument(format!(
+                "checkpoint {} handle is stale or already released",
+                ck.id.0
+            )));
         }
         self.journal
             .binding(ck.id)
@@ -2030,12 +2056,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 }
             };
             self.publish(|j| j.checkpoint(ck))?;
-            self.checkpoint_revisions
-                .insert(ck.0, (self.active_revision, self.active_patches.clone()));
-            Ok(Checkpoint {
-                owner: self.owner_id,
-                id: ck,
-            })
+            self.record_checkpoint_handle(ck)
         }
     }
 
@@ -2103,6 +2124,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 )));
             }
             self.publish(|j| j.release(ck.id))?;
+            self.live_checkpoints.remove(&ck.id.0);
             self.checkpoint_revisions.remove(&ck.id.0);
             Ok(())
         }
@@ -3126,6 +3148,8 @@ mod tests {
             active_revision: RevisionId::BASE,
             active_patches: PatchSet::empty(),
             checkpoint_revisions: BTreeMap::new(),
+            next_checkpoint_token: 1,
+            live_checkpoints: BTreeMap::new(),
             journal,
             retained: 0,
             probes: BTreeMap::new(),
@@ -3494,19 +3518,8 @@ mod tests {
         let ck_raw = CheckpointId(1);
         a.journal.checkpoint(ck_raw).expect("journal ck a");
         b.journal.checkpoint(ck_raw).expect("journal ck b");
-        a.checkpoint_revisions
-            .insert(ck_raw.0, (a.active_revision, a.active_patches.clone()));
-        b.checkpoint_revisions
-            .insert(ck_raw.0, (b.active_revision, b.active_patches.clone()));
-
-        let ck_a = Checkpoint {
-            owner: a.owner_id,
-            id: ck_raw,
-        };
-        let ck_b = Checkpoint {
-            owner: b.owner_id,
-            id: ck_raw,
-        };
+        let ck_a = a.record_checkpoint_handle(ck_raw).expect("record ck a");
+        let ck_b = b.record_checkpoint_handle(ck_raw).expect("record ck b");
 
         // Cross-session restore and release must fail on owner mismatch before touching process.
         let restore_err = b.restore(&ck_a).expect_err("foreign checkpoint restore must fail");
@@ -3522,12 +3535,22 @@ mod tests {
             "{release_err}"
         );
 
-        // Self-validation accepts ck_a while present; once released from journal it fails.
+        // Self-validation accepts ck_a while present; once released and even if
+        // the backend reuses CheckpointId(1), the old handle remains rejected.
         assert_eq!(a.validate_checkpoint(&ck_a).expect("valid ck_a"), None);
         assert_eq!(b.validate_checkpoint(&ck_b).expect("valid ck_b"), None);
         a.journal.release(ck_raw).expect("release journal ck_a");
+        a.live_checkpoints.remove(&ck_raw.0);
         a.checkpoint_revisions.remove(&ck_raw.0);
         assert!(a.validate_checkpoint(&ck_a).is_err());
+
+        a.journal.checkpoint(ck_raw).expect("re-capture reused id 1");
+        let ck_a_new = a.record_checkpoint_handle(ck_raw).expect("record reused id 1");
+        assert!(
+            a.validate_checkpoint(&ck_a).is_err(),
+            "stale handle must stay rejected after backend reuses CheckpointId(1)"
+        );
+        assert_eq!(a.validate_checkpoint(&ck_a_new).expect("new handle valid"), None);
     }
 
     #[test]
@@ -3558,8 +3581,7 @@ mod tests {
         let ck_rev1_id = CheckpointId(11);
         let ck_rev2_id = CheckpointId(12);
         s.journal.checkpoint(ck_base_id).expect("ck base");
-        s.checkpoint_revisions
-            .insert(ck_base_id.0, (RevisionId::BASE, PatchSet::empty()));
+        let ck_base = s.record_checkpoint_handle(ck_base_id).expect("record ck base");
 
         // Advance active state to rev1 and record ck_rev1.
         let r1_img = s.base_image.with_patch_set(ps1.clone()).expect("apply p1");
@@ -3589,10 +3611,6 @@ mod tests {
             .expect("segment after rev1");
 
         // Stage rev1 -> base and verify rebuilt effective digest matches base digest.
-        let ck_base = Checkpoint {
-            owner: s.owner_id,
-            id: ck_base_id,
-        };
         let (rebuilt_base, base_rev, base_patches) = s
             .stage_checkpoint_image(&ck_base, None)
             .expect("stage base")
@@ -3603,12 +3621,9 @@ mod tests {
 
         // Stage rev1 -> rev2 (revision-to-revision) rejects journal/saved revision mismatch.
         s.journal.checkpoint(ck_rev2_id).expect("ck rev2");
+        let ck_rev2 = s.record_checkpoint_handle(ck_rev2_id).expect("record ck rev2");
         s.checkpoint_revisions
             .insert(ck_rev2_id.0, (rev2.revision_id(), ps2.clone()));
-        let ck_rev2 = Checkpoint {
-            owner: s.owner_id,
-            id: ck_rev2_id,
-        };
         let mismatched = s.stage_checkpoint_image(&ck_rev2, Some(*r1_id.as_bytes()));
         assert!(mismatched.is_err(), "journal/saved revision mismatch must fail");
 
@@ -3632,12 +3647,11 @@ mod tests {
             )
             .expect("journal rev2");
         s2.journal.checkpoint(ck_rev2_id).expect("ck rev2 s2");
+        let ck_rev2_s2 = s2
+            .record_checkpoint_handle(ck_rev2_id)
+            .expect("record ck rev2 s2");
         s2.checkpoint_revisions
             .insert(ck_rev2_id.0, (rev2.revision_id(), ps2.clone()));
-        let ck_rev2_s2 = Checkpoint {
-            owner: s2.owner_id,
-            id: ck_rev2_id,
-        };
         let (rebuilt_rev2, r2_id, _) = s2
             .stage_checkpoint_image(&ck_rev2_s2, Some(*rev2.revision_id().as_bytes()))
             .expect("stage rev2")

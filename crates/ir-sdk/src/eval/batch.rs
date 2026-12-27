@@ -151,8 +151,7 @@ pub struct BatchReport {
 pub struct CallerFacts {
     entry: Address,
     body: ResolvedFunction,
-    /// Map from call-site PC to its unique caller block ID (`None` if ambiguous).
-    pub sites: BTreeMap<Pc, Option<BlockId>>,
+    sites: BTreeMap<Pc, Option<BlockId>>,
     writes: BTreeMap<Address, Option<BTreeSet<RegId>>>,
     values: ir_analysis::value::ValueAnalysis,
     frame: ir_analysis::frame::Frame,
@@ -196,16 +195,25 @@ impl CallerFacts {
         })
     }
 
-    /// Verify that `site.call_pc` uniquely identifies a direct call to `target` in this caller.
+    /// Return the unique caller block ID for `call_pc`, if unambiguous.
+    pub fn site(&self, call_pc: Pc) -> Option<BlockId> {
+        self.sites.get(&call_pc).copied().flatten()
+    }
+
+    /// Verify that `site.caller` matches this analyzed caller and `site.call_pc`
+    /// uniquely identifies a direct call to `target`.
     pub fn verify_call_site(
         &self,
         target: Address,
         site: &BatchCallSite,
     ) -> Option<BlockId> {
         use ir_analysis::extract::destination;
-        let block = self.sites.get(&site.call_pc).copied().flatten()?;
-        (destination(&self.body.function.blocks[block.0 as usize].term) == Some(target))
-            .then_some(block)
+        if Address::from(site.caller) != self.entry {
+            return None;
+        }
+        let block = self.site(site.call_pc)?;
+        let term = &self.body.function.blocks.get(block.0 as usize)?.term;
+        (destination(term) == Some(target)).then_some(block)
     }
 
     /// Re-verify arguments passed from `site` to `target`, proving leaf clobbers within `budget`.
@@ -729,4 +737,64 @@ pub fn site_inputs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_call_site_rejects_mismatched_caller_entry() {
+        let mut rom = vec![0u8; (gba_image::FOLDABLE_START - gba_image::ROM) as usize + 0x20];
+        let base = (gba_image::FOLDABLE_START - gba_image::ROM) as usize;
+        // push {r4, lr}; ldr r0, [pc, #12]; bl +6; pop {r1, r2}; bx r2; nop; bx lr
+        let code: &[u16] = &[0xb510, 0x4803, 0xf000, 0xf803, 0xbc06, 0x4710, 0x46c0, 0x4770];
+        for (i, word) in code.iter().enumerate() {
+            rom[base + i * 2..base + i * 2 + 2].copy_from_slice(&word.to_le_bytes());
+        }
+        let image = ir_image::admit(
+            ir_image::ImageSource::Gba {
+                rom: &rom,
+                symbols: None,
+            },
+            ir_image::PlacementRequest::default(),
+            ir_image::AdmissionPolicy::AllowRawCartridge,
+        )
+        .expect("admit gba");
+        let guest = Guest::new(&image, None).expect("guest");
+        let mut resolver = Resolver::new(&guest, &[]);
+        let entry = Address {
+            context: arch_common::registers::gba::THUMB,
+            pc: gba_image::FOLDABLE_START,
+        };
+        let target = Address {
+            context: arch_common::registers::gba::THUMB,
+            pc: gba_image::FOLDABLE_START + 14,
+        };
+        let facts = CallerFacts::new(&mut resolver, entry).expect("caller facts");
+        let call_pc = Pc::from(Address {
+            pc: entry.pc + 6,
+            ..entry
+        });
+        let valid_site = BatchCallSite {
+            caller: Pc::from(entry),
+            caller_name: "caller".to_owned(),
+            call_pc,
+            args: Vec::new(),
+            call_args_truncated: false,
+            caller_provenance: EvidenceProvenance {
+                declared: false,
+                proved_receipt: false,
+                linked_library: false,
+            },
+        };
+        assert!(facts.verify_call_site(target, &valid_site).is_some());
+
+        let mut wrong_caller = valid_site;
+        wrong_caller.caller = Pc::from(Address {
+            pc: entry.pc + 0x100,
+            ..entry
+        });
+        assert_eq!(facts.verify_call_site(target, &wrong_caller), None);
+    }
 }

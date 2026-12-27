@@ -1376,6 +1376,11 @@ pub fn build_pinned_comparison(
     if opts.assume_default_mxcsr && has_axioms {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
     }
+    for (side, subject, plan) in [("left", left, l_plan.as_deref()), ("right", right, r_plan)] {
+        let Some(plan) = plan else { continue };
+        authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))
+            .map_err(|err| format!("{side} SiteAxiomPlan failed authentication: {err}"))?;
+    }
     if opts.assume_default_mxcsr && !left.mxcsr {
         return Err("assume_default_mxcsr requires AxiomSubject lifted with default MXCSR".into());
     }

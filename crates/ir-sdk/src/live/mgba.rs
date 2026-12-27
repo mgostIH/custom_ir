@@ -12,7 +12,7 @@
 //!      (never written back).
 //!   2. [`GbaStateInput`]: input emulator save-state file restored after loading
 //!      save RAM. `IRPB v8` exposes no save-state export RPC.
-//!   3. In-session reversible checkpoints ([`CheckpointId`]) created via
+//!   3. In-session reversible checkpoints ([`crate::live::Checkpoint`]) created via
 //!      [`Session::checkpoint`], restored via [`Session::restore`], and released
 //!      via [`Session::release_checkpoint`].
 //! - [`adapter_command`] sets `TZ=UTC0` and (on Unix) `TZDIR=/dev/null` only for
