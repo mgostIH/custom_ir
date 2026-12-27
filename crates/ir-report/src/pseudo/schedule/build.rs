@@ -84,7 +84,7 @@ impl Refs<'_> {
     fn instruction(&self, plan: &PseudoPlan<'_>, site: Site, node: &DecompNode) -> Recovery {
         if let Some(view) = plan.accesses.get(&site) {
             let NodeKind::Statement { operands, .. } = &node.kind else { unreachable!() };
-            return Recovery::Memory(Box::new(MemoryRecipe {
+            return Recovery::Memory(Arc::new(MemoryRecipe {
                 access: view.access,
                 address: operands[0],
                 form: match plan.addresses.get(&site) {
@@ -100,7 +100,7 @@ impl Refs<'_> {
             }));
         }
         if let Some(rewrite) = plan.rewrites.get(&site) {
-            return Recovery::Rewrite(Box::new(self.rewrite(rewrite)));
+            return Recovery::Rewrite(Arc::new(self.rewrite(rewrite)));
         }
         let Site::Inst(b, i) = site else { unreachable!() };
         let inst = plan.statements[b.0 as usize][i].inst;
@@ -146,7 +146,7 @@ impl Refs<'_> {
                 };
                 (reason, true)
             };
-            return Recovery::Guard(Box::new(GuardRecipe {
+            return Recovery::Guard(Arc::new(GuardRecipe {
                 test,
                 fault: self.edge(trap),
                 success: self.edge(go),
@@ -189,7 +189,7 @@ impl Refs<'_> {
         }
         let args = &plan.call_args[n];
         let retained = plan.retained_summaries.get(n).and_then(Option::as_ref);
-        Recovery::Call(Box::new(CallRecipe {
+        Recovery::Call(Arc::new(CallRecipe {
             target: args.target,
             known: args.known,
             tail,
@@ -246,6 +246,14 @@ impl DisplayProgram {
                 refs.literals.entry(bits).or_insert(ExprId(i));
             }
         }
+        // Capture the plan's control and recovery decisions before constructing
+        // display owners. Only the original ordinal distinguishes equal edges.
+        for (n, b) in plan.body.blocks.iter().enumerate() {
+            for (ordinal, edge) in b.term.edges().enumerate() {
+                refs.edges.insert(std::ptr::from_ref(edge), EdgeId { source: block(n), ordinal });
+            }
+        }
+        let mut witness = LayoutWitness::capture(plan, |e| refs.edge(e), |op| refs.expr(op));
         let count = provenance.sites.len();
         let mut program = Self {
             nodes: Vec::with_capacity(count + plan.layout.len()),
@@ -288,11 +296,7 @@ impl DisplayProgram {
             let source = block(n);
             let first = program.recipes.len();
             let start = program.edges.len();
-            for (ordinal, edge) in b.term.edges().enumerate() {
-                let id = EdgeId { source, ordinal };
-                refs.edges.insert(std::ptr::from_ref(edge), id);
-                program.edges.push(id);
-            }
+            program.edges.extend(b.term.edges().map(|edge| refs.edge(edge)));
             for i in 0..=b.insts.len() {
                 let row = plan.statements[n].get(i);
                 let site = if row.is_some() { Site::Inst(source, i) } else { Site::Term(source) };
@@ -323,15 +327,17 @@ impl DisplayProgram {
                         }
                     }
                 }
+                let choice = if row.is_some() {
+                    refs.instruction(plan, site, &nodes[statement.0])
+                } else {
+                    refs.transfer(plan, n)
+                };
+                let recovery = witness.bind(RecipeId(program.recipes.len()), choice);
                 program.recipes.push(Recipe {
                     statement,
                     owner: program.root(),
                     disposition: row.map_or(plan.terms[n], |r| r.disposition),
-                    recovery: if row.is_some() {
-                        refs.instruction(plan, site, &nodes[statement.0])
-                    } else {
-                        refs.transfer(plan, n)
-                    },
+                    recovery,
                     result_count: row.map_or(0, |r| r.result_count),
                     verbatim: row.map_or(plan.opts.strict, |r| r.verbatim),
                     pcs,
@@ -343,7 +349,6 @@ impl DisplayProgram {
                 return_join: plan.return_joins.get(&n).copied().map(block),
             });
         }
-        let witness = LayoutWitness::capture(plan, |e| refs.edge(e), |op| refs.expr(op));
         Builder {
             program: &mut program,
             refs: &refs,

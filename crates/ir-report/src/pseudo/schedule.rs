@@ -6,7 +6,7 @@ mod build;
 #[path = "tests/schedule.rs"]
 mod tests;
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use ir_analysis::{discover::Diagnostic, frame::FrameContract};
 use ir_core::{
@@ -161,7 +161,7 @@ pub struct DisplayNode {
     pub(super) end: usize,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Field {
     pub name: Box<str>,
     pub ty: Option<Box<str>>,
@@ -177,7 +177,7 @@ pub enum AddressForm {
     Stack(i64),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryRecipe {
     pub access: Access,
     pub address: ExprId,
@@ -196,7 +196,7 @@ pub enum Denormal {
 
 /// Typed operations selected by the expression planner. Synthetic constants
 /// have their own width; original literals and SSA leaves use existing ExprIds.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rewrite {
     Multiply(ExprId, Bits),
     BorrowMask { condition: ExprId, nonzero: bool },
@@ -236,7 +236,7 @@ pub enum GuardTest {
     Fault { condition: ExprId, trap_on_true: bool },
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuardRecipe {
     pub test: GuardTest,
     pub fault: EdgeId,
@@ -246,7 +246,7 @@ pub struct GuardRecipe {
     pub resumes: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Dispatch {
     pub base: ExprId,
     pub vptr: Option<i64>,
@@ -255,14 +255,14 @@ pub struct Dispatch {
     pub inline: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Argument {
     pub register: RegId,
     pub assignment: Option<Site>,
     pub entry: Option<RegId>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReturnPush {
     pub store: Site,
     pub sp_write: Site,
@@ -270,7 +270,7 @@ pub struct ReturnPush {
     pub return_pc: u64,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallRecipe {
     pub target: Option<Address>,
     pub known: bool,
@@ -292,17 +292,19 @@ pub enum ReturnLane {
 /// Original operands/results, including FP operations and all parallel edge
 /// bindings, live once on `Recipe::statement`. An Original recipe is a direct
 /// reference to that typed operation, never a rendered string.
-#[derive(Debug, Eq, PartialEq)]
+/// Heap payloads are immutable and shared with the verifier's private plan
+/// witnesses. Changing a displayed choice cannot change its witness.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Recovery {
     Original,
     FloatingPoint(FpPolicy),
     Capture { entry: Option<RegId>, stack: Option<i64> },
-    Rewrite(Box<Rewrite>),
-    Memory(Box<MemoryRecipe>),
+    Rewrite(Arc<Rewrite>),
+    Memory(Arc<MemoryRecipe>),
     Predicate(Predicate),
-    Guard(Box<GuardRecipe>),
-    Call(Box<CallRecipe>),
-    Return(Box<[ReturnLane]>),
+    Guard(Arc<GuardRecipe>),
+    Call(Arc<CallRecipe>),
+    Return(Arc<[ReturnLane]>),
 }
 
 impl Recovery {
@@ -373,7 +375,7 @@ impl Recovery {
                 }
             }
             Self::Return(lanes) => {
-                for lane in lanes {
+                for lane in lanes.iter() {
                     if let ReturnLane::Value(id) = lane {
                         visit(*id);
                     }

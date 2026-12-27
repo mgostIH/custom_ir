@@ -35,6 +35,26 @@ fn reject(f: &DecompFunc, reason: &str) {
     assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
 }
 
+// Change only the displayed choice. All other planner evidence and L1 owners
+// stay intact, including when a second corruption targets the same site.
+fn corrupt(f: &mut DecompFunc, site: Site, change: impl FnOnce(&mut Recovery)) {
+    let i = f.display.recipe_id(site).expect("recipe").0;
+    let original = f.display.recipes[i].recovery.clone();
+    change(&mut f.display.recipes[i].recovery);
+    reject(f, "recovery");
+    f.display.recipes[i].recovery = original;
+}
+
+fn call(r: &mut Recovery) -> &mut CallRecipe {
+    let Recovery::Call(c) = r else { panic!("call") };
+    Arc::make_mut(c)
+}
+
+fn rewrite(r: &mut Recovery) -> &mut Rewrite {
+    let Recovery::Rewrite(op) = r else { panic!("rewrite") };
+    Arc::make_mut(op)
+}
+
 fn edge(source: u32, ordinal: usize) -> EdgeId {
     EdgeId { source: BlockId(source), ordinal }
 }
@@ -118,7 +138,7 @@ fn loop_tests_distinguish_backedges_and_exit_arguments() -> Test {
 
 #[test]
 fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
-    let f = fixture(
+    let mut f = fixture(
         "fn @switch(%key: bv32, %x: bv64, %y: bv64) -> bv64 {
         entry: %first: bv1 = ne %key, 1:bv32
             br_if %first, next, join(%x)
@@ -151,6 +171,12 @@ fn switch_uses_original_match_polarities_and_one_return_corridor() -> Test {
         PlanDisposition::Summarized(SummaryKind::ReturnJoin)
     );
     assert!(p.children(p.root()).any(|(_, n)| n.kind == D::ReturnJoin { entry: join, exit: join }));
+    let D::Switch { selector, context } = p.nodes()[switch.0].kind else { panic!("switch") };
+    let bad = ExprId(usize::MAX);
+    for kind in [D::Switch { selector: bad, context }, D::Switch { selector, context: Some(bad) }] {
+        f.display.nodes[switch.0].kind = kind;
+        reject(&f, "unknown switch expression");
+    }
     Ok(())
 }
 
@@ -247,7 +273,7 @@ fn resuming_guard_keeps_distinct_edges_with_equal_literal_arguments() -> Test {
 
 #[test]
 fn recipe_dag_keeps_literals_memory_dispatch_and_fp_policy() -> Test {
-    let f = fixture("fn @dispatch(%p: bv64, %lhs: bv32, %rhs: bv32) -> () {
+    let mut f = fixture("fn @dispatch(%p: bv64, %lhs: bv32, %rhs: bv32) -> () {
         entry: %a: bv64 = add %p, 8:bv64
             %v: bv64 = read_mem[bv64, le, align=1] %a
             %slot: bv64 = add %v, 24:bv64
@@ -259,8 +285,8 @@ fn recipe_dag_keeps_literals_memory_dispatch_and_fp_policy() -> Test {
             ret
     }")?;
     let p = f.display_program();
-    let Recovery::Call(call) = &p.site(Site::Term(ENTRY)).ok_or("call")?.recovery else { panic!("call") };
-    let d = call.dispatch.as_ref().ok_or("receiver dispatch")?;
+    let Recovery::Call(c) = &p.site(Site::Term(ENTRY)).ok_or("call")?.recovery else { panic!("call") };
+    let d = c.dispatch.as_ref().ok_or("receiver dispatch")?;
     assert_eq!((d.vptr, d.offset), (Some(8), 24));
     assert_eq!(f.expression(d.base).and_then(|e| e.value()), Some(ValueId(0)));
     let store = p.site(Site::Inst(BlockId(1), 1)).ok_or("store")?;
@@ -277,6 +303,14 @@ fn recipe_dag_keeps_literals_memory_dispatch_and_fp_policy() -> Test {
     assert!(
         matches!(&f.expressions()[operands[2].0].kind, crate::pseudo::ExprKind::Literal(b) if b.low_u64() == 0 && b.width().bits() == 3)
     );
+    let base = d.base;
+    corrupt(&mut f, Site::Term(ENTRY), |r| call(r).dispatch.as_mut().expect("dispatch").offset += 8);
+    for form in [AddressForm::Local(-4), AddressForm::Stack(-4), AddressForm::Field { base, offset: 8 }] {
+        corrupt(&mut f, Site::Inst(BlockId(1), 1), |r| {
+            let Recovery::Memory(m) = r else { panic!("memory") };
+            Arc::make_mut(m).form = form;
+        });
+    }
     Ok(())
 }
 
@@ -296,7 +330,11 @@ fn unsupported() -> Result<DecompFunc, Box<dyn std::error::Error>> {
         target: None,
         kind: DiagnosticKind::UnsupportedInstruction,
     });
-    let module = PreparedModule::canonical_entry(&discovery, entry)?;
+    standalone(&discovery, entry)
+}
+
+fn standalone(discovery: &Discovery, entry: Address) -> Result<DecompFunc, Box<dyn std::error::Error>> {
+    let module = PreparedModule::canonical_entry(discovery, entry)?;
     let abi = &arch_common::abi::SYSV;
     let frame = FrameContract::StrictFlatMemory;
     let bytes = [0x42; 256];
@@ -315,7 +353,7 @@ fn unsupported() -> Result<DecompFunc, Box<dyn std::error::Error>> {
             readonly_contract: ReadonlyContract::Supplied,
             placement: ir_index::ImagePlacement::Unmapped,
         },
-        discovery: &discovery,
+        discovery,
         view: IrView::Canonical,
         functions: &module,
         provenance: &module,
@@ -376,6 +414,252 @@ fn lost_context_reason_or_fallback_fails_verification() -> Test {
     reject(&f, "UnsupportedInstruction");
     f.display.diagnostics.pop();
     reject(&f, "UnsupportedInstruction");
+    Ok(())
+}
+
+#[test]
+fn predicate_operands_operator_signedness_and_ieee_unordered_bit_are_exact() -> Test {
+    let mut f = fixture(
+        "fn @cmp(%x: bv32, %y: bv32) -> bv32 {
+        entry: %ok: bv1 = eq %x, %y
+            br_if %ok, yes, no
+        yes: ret %x
+        no: ret %y
+    }",
+    )?;
+    let term = Site::Term(ENTRY);
+    for change in 0..4 {
+        corrupt(&mut f, term, |r| {
+            let Recovery::Predicate(Predicate::Integer { lhs, rhs, operator, signed, test }) = r else {
+                panic!("integer predicate")
+            };
+            assert_eq!(*operator, "==");
+            match change {
+                0 => *operator = "!=",
+                1 => std::mem::swap(lhs, rhs),
+                2 => *signed = !*signed,
+                _ => *test = !*test,
+            }
+        });
+    }
+    corrupt(&mut f, term, |r| *r = Recovery::Original);
+    let mut f = fixture(
+        "fn @fp(%a: bv32, %b: bv32) -> bv32 {
+        entry: %u: bv1, %fu: bv5 = funordered[f32, ieee] %a, %b, 0:bv3
+            %lt: bv1, %fl: bv5 = flt[f32, ieee] %a, %b, 0:bv3
+            %c: bv1 = or %lt, %u
+            br_if %c, yes, no
+        yes: ret %a
+        no: ret %b
+    }",
+    )?;
+    corrupt(&mut f, term, |r| {
+        let Recovery::Predicate(Predicate::Float { mask, .. }) = r else { panic!("IEEE predicate") };
+        assert_eq!(*mask, 0b1001);
+        *mask ^= 0b1000;
+    });
+    DecompVerifier::verify(&f)?;
+    Ok(())
+}
+
+#[test]
+fn rewrite_coefficients_operands_extensions_displacements_and_literals_are_exact() -> Test {
+    let mut f = fixture(
+        "fn @scale(%x: bv32, %y: bv32) -> (bv32, bv32, bv32, bv64) {
+        entry: %shift: bv32 = shl %x, 2:bv32
+            %sum: bv32 = add %x, %shift
+            %hi: bv32 = shl %y, 16:bv32
+            %signed: bv32 = ashr %hi, 16:bv32
+            %inner: bv32 = add %x, 5:bv32
+            %off: bv32 = add %inner, 6:bv32
+            %wide: bv64 = sext[bv64] 0xfffffff0:bv32
+            %literal: bv64 = add %wide, 3:bv64
+            ret %sum, %signed, %off, %literal
+    }",
+    )?;
+    let inst = |i| Site::Inst(ENTRY, i);
+    corrupt(&mut f, inst(1), |r| {
+        let Rewrite::Multiply(_, factor) = rewrite(r) else { panic!("multiply") };
+        assert_eq!(factor.low_u64(), 5);
+        *factor = Bits::from_u64(Width::B32, 3);
+    });
+    corrupt(&mut f, inst(1), |r| {
+        let Rewrite::Multiply(base, _) = rewrite(r) else { panic!("multiply") };
+        *base = ExprId(1);
+    });
+    corrupt(&mut f, inst(3), |r| {
+        let Rewrite::Extend { signed, .. } = rewrite(r) else { panic!("extend") };
+        *signed = !*signed;
+    });
+    corrupt(&mut f, inst(5), |r| {
+        let Rewrite::Offset { delta, .. } = rewrite(r) else { panic!("offset") };
+        *delta = Bits::from_u64(Width::B32, 12);
+    });
+    corrupt(&mut f, inst(7), |r| {
+        let Rewrite::Literal(literal) = rewrite(r) else { panic!("literal") };
+        *literal = Bits::from_u64(Width::B64, 13);
+    });
+    Ok(())
+}
+
+#[test]
+fn machine_return_lanes_and_entry_capture_cannot_be_substituted() -> Test {
+    let mut f = fixture_in_frame(
+        "fn @ret(%other: bv64) -> () {
+        entry: %arg: bv64 = read_reg[7, bv64]
+            %sp: bv64 = read_reg[4, bv64]
+            %addr: bv64 = read_mem[bv64, le, align=1] %sp
+            %pop: bv64 = add %sp, 8:bv64
+            write_reg[4, bv64] %pop
+            write_reg[0, bv64] %arg
+            indirect_jump 0:bv32, %addr
+    }",
+        PseudoOptions::default(),
+        FrameContract::AbiPrivateLocals,
+    )?;
+    corrupt(&mut f, Site::Inst(ENTRY, 0), |r| {
+        let Recovery::Capture { entry, .. } = r else { panic!("entry capture") };
+        assert_eq!(*entry, Some(RegId(7)));
+        *entry = Some(RegId(6));
+    });
+    corrupt(&mut f, Site::Inst(ENTRY, 0), |r| {
+        *r = Recovery::Capture { entry: None, stack: Some(0) };
+    });
+    corrupt(&mut f, Site::Term(ENTRY), |r| {
+        let Recovery::Return(lanes) = r else { panic!("machine return") };
+        assert!(matches!(lanes.as_ref(), [ReturnLane::Value(_)]));
+        Arc::make_mut(lanes)[0] = ReturnLane::Value(ExprId(0));
+    });
+    corrupt(&mut f, Site::Term(ENTRY), |r| *r = Recovery::Return(Arc::from([])));
+    Ok(())
+}
+
+#[test]
+fn retained_call_requires_real_sp_push_and_exact_abi_evidence() -> Test {
+    let entry = Address { pc: 0x1000, context: ContextId(0) };
+    let body = parse(
+        "fn @push() -> () {
+        entry: %sp: bv64 = read_reg[4, bv64]
+            %next: bv64 = sub %sp, 8:bv64
+            write_mem[bv64, le, align=1] %next, 0x1005:bv64
+            write_reg[4, bv64] %next
+            write_reg[7, bv64] %next
+            write_reg[16, bv64] 0x2000:bv64
+            call 0:bv32, 0x2000:bv64, done
+        done: ret
+    }",
+    )?;
+    let mut source = Provenance::new();
+    let term = Site::Term(ENTRY);
+    for site in [Site::Inst(ENTRY, 2), Site::Inst(ENTRY, 3), term] {
+        source.insert(
+            site,
+            Arc::from([SourceInst { address: entry, bytes: Box::new([0xe8, 0xfb, 0xf, 0, 0]) }]),
+        );
+    }
+    let mut discovery = Discovery::default();
+    discovery.insert_standalone(entry, body, source)?;
+    let mut f = standalone(&discovery, entry)?;
+    corrupt(&mut f, term, |r| {
+        let c = call(r);
+        let push = c.push.as_mut().expect("retained call push");
+        assert_eq!(push.sp_write, Site::Inst(ENTRY, 3));
+        std::mem::swap(&mut push.sp_write, &mut c.commits[0]);
+    });
+    corrupt(&mut f, term, |r| call(r).push.as_mut().expect("push").return_pc += 1);
+    corrupt(&mut f, term, |r| call(r).target.as_mut().expect("direct").context = ContextId(7));
+    corrupt(&mut f, term, |r| {
+        let c = call(r);
+        c.known = !c.known;
+    });
+    corrupt(&mut f, term, |r| call(r).arguments[0].entry = Some(RegId(6)));
+    corrupt(&mut f, term, |r| call(r).results = Box::new([RegId(0)]));
+    corrupt(&mut f, term, |r| call(r).stack = Some((ExprId(0), -8)));
+    DecompVerifier::verify(&f)?;
+    Ok(())
+}
+
+#[test]
+fn return_join_requires_a_complete_proved_fallthrough_corridor() -> Test {
+    let mut f = fixture_in_frame(
+        "fn @corridor(%c: bv1, %a: bv64, %b: bv64) -> bv64 {
+        entry: %sp: bv64 = read_reg[4, bv64]
+            %low: bv64 = and %sp, 7:bv64
+            %aligned: bv1 = eq %low, 0:bv64
+            br_if %c, left, right
+        left: jump join(%a)
+        right: jump join(%b)
+        join(%out: bv64): br_if %aligned, check, bad
+        bad: trap_exit[2]
+        check: br_if %aligned, exit, fault
+        fault: trap_exit[2]
+        exit: ret %out
+    }",
+        PseudoOptions::default(),
+        FrameContract::AbiPrivateLocals,
+    )?;
+    let join = BlockId(3);
+    let exit = BlockId(7);
+    assert_eq!(f.display.return_join(join), Some(exit));
+    let corridor = f
+        .display
+        .nodes
+        .iter()
+        .position(|n| n.kind == D::ReturnJoin { entry: join, exit })
+        .ok_or("return corridor")?;
+    let guards: Vec<_> = f
+        .display
+        .children(DisplayId(corridor))
+        .filter_map(|(id, n)| matches!(n.kind, D::Guard { goto_success: false, .. }).then_some(id.0))
+        .collect();
+    assert_eq!(guards.len(), 2);
+    for i in guards {
+        let D::Guard { fault, .. } = f.display.nodes[i].kind else { panic!("guard") };
+        f.display.nodes[i].kind = D::Guard { fault, goto_success: true };
+        reject(&f, "return corridor");
+        f.display.nodes[i].kind = D::Guard { fault, goto_success: false };
+    }
+    for i in [0, 5, 7] {
+        f.display.blocks[i].return_join = Some(exit);
+        reject(&f, "return join");
+        f.display.blocks[i].return_join = None;
+    }
+    DecompVerifier::verify(&f)?;
+    Ok(())
+}
+
+#[test]
+fn zoom_requires_exact_external_values_for_sites_and_both_cut_directions() -> Test {
+    let f = fixture(
+        "fn @cut(%x: bv32, %y: bv32, %c: bv1, %unused: bv32) -> bv32 {
+        entry: %rhs: bv32 = add %x, 1:bv32
+            jump visible(%rhs)
+        visible(%in: bv32): %sum: bv32 = add %in, %y
+            br_if %c, end(%x), end(%sum)
+        end(%result: bv32): ret %result
+    }",
+    )?;
+    let mut z = f.zoom([BlockId(1)])?;
+    // %x only on outgoing RHS, %y only in add, %c only on the transfer,
+    // %rhs only on the incoming cut. The destination parameter is local.
+    let rhs = f.edge(edge(0, 0)).ok_or("incoming")?.bindings[0].argument;
+    let expected = [ExprId(0), ExprId(1), ExprId(2), rhs];
+    assert_eq!(z.external_defs(), expected);
+    DecompVerifier::verify_zoom(&z)?;
+    for i in 0..expected.len() {
+        let dropped = z.external_defs.remove(i);
+        assert!(DecompVerifier::verify_zoom(&z).expect_err("missing definition").contains("external"));
+        z.external_defs.insert(i, dropped);
+    }
+    z.external_defs.insert(3, ExprId(3));
+    assert!(DecompVerifier::verify_zoom(&z).expect_err("unused input").contains("external"));
+    let mut all = f.zoom([ENTRY, BlockId(1), BlockId(2)])?;
+    DecompVerifier::verify_zoom(&all)?;
+    all.external_defs.push(rhs);
+    assert!(DecompVerifier::verify_zoom(&all).expect_err("internal definition").contains("external"));
+    let pair = f.zoom([BlockId(1), BlockId(2)])?;
+    assert_eq!(pair.external_defs(), expected);
+    DecompVerifier::verify_zoom(&pair)?;
     Ok(())
 }
 
