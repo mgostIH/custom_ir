@@ -27,7 +27,7 @@ use crate::{
     target::{N64, Target},
 };
 
-use ir_workbench::index_build::{self, BuildRequest, IndexSource};
+use ir_workbench::index_build::{self, BuildRequest, IndexSource, OriginFile};
 pub use ir_workbench::index_build::{
     ArchiveFormat, BootSpans, EmbeddedFixture, GbaLoadPolicy, IndexArtifact, IndexBuildOptions,
     IndexBuildResult, IndexDiagnostic, IndexOutput, IndexProfile, PublishedArchive, Replay,
@@ -39,8 +39,7 @@ pub mod trace;
 /// per-function profile and replay accounting. Set `output` for atomic publication.
 pub struct IndexBuildRequest<'a> {
     source: IndexSource<'a>,
-    /// Files backing the admitted image. Changing the output never replaces this list.
-    pub origin_sources: &'a [PathBuf],
+    origin_sources: &'a [OriginFile],
     pub options: IndexBuildOptions,
     pub links: Vec<(String, PathBuf)>,
     pub project: Option<PathBuf>,
@@ -49,14 +48,14 @@ pub struct IndexBuildRequest<'a> {
 
 impl<'a> IndexBuildRequest<'a> {
     pub fn new<T: Target>(program: &'a Program<T>) -> Self {
-        Self::from_source(source(program), program.source_paths())
+        Self::from_source(source(program), program.origin_files())
     }
 
     pub fn fixture(fixture: EmbeddedFixture) -> Self {
         Self::from_source(IndexSource::Fixture(fixture), &[])
     }
 
-    fn from_source(source: IndexSource<'a>, origin_sources: &'a [PathBuf]) -> Self {
+    fn from_source(source: IndexSource<'a>, origin_sources: &'a [OriginFile]) -> Self {
         Self {
             source,
             origin_sources,
@@ -233,7 +232,7 @@ pub fn build_linked_index<T: Target>(
 ) -> Result<Index> {
     Ok(execute(BuildRequest {
         source: source(program),
-        origin_sources: program.source_paths(),
+        origin_sources: program.origin_files(),
         options: opts,
         links,
         project: None,

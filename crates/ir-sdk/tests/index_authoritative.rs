@@ -86,7 +86,6 @@ fn archive_and_profile_protect_origins_and_additional_sources_together() -> Resu
     fs::write(&additional, b"preserve symbols")?;
     let program = Program::<Elf64>::open_elf(&origin)?;
     let mut request = IndexBuildRequest::new(&program);
-    request.origin_sources = std::slice::from_ref(&origin);
     let archive = scratch.path("fresh.index");
     for path in [&origin, &additional] {
         for (destination, profile) in [(path, None), (&archive, Some(path.clone()))] {
@@ -112,7 +111,6 @@ fn image_named_like_provenance_is_not_permission_to_replace_it() -> Result<()> {
     fs::write(&source, &bytes)?;
     let program = Program::<Elf64>::open_elf(&source)?;
     let mut request = IndexBuildRequest::new(&program);
-    request.origin_sources = std::slice::from_ref(&source);
     request.output = Some(IndexOutput::new(&archive));
     expect_refusal(&request, "source");
     assert_eq!(fs::read(&source)?, bytes);
@@ -903,5 +901,21 @@ fn open_elf_automatically_protects_its_source_binary() -> Result<()> {
     request.output = Some(IndexOutput::new(&source));
     expect_refusal(&request, "refusing to overwrite source");
     assert_eq!(fs::read(&source)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn renamed_source_binary_remains_protected_by_descriptor_identity() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let original = scratch.path("host.elf");
+    let renamed = scratch.path("renamed.elf");
+    let bytes = fs::read(fixture("host.elf"))?;
+    fs::write(&original, &bytes)?;
+    let program = Program::<Elf64>::open_elf(&original)?;
+    fs::rename(&original, &renamed)?;
+    let mut request = IndexBuildRequest::new(&program);
+    request.output = Some(IndexOutput::new(&renamed));
+    expect_refusal(&request, "refusing to overwrite source");
+    assert_eq!(fs::read(&renamed)?, bytes);
     Ok(())
 }

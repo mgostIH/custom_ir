@@ -107,12 +107,56 @@ pub enum IndexSource<'a> {
     Fixture(EmbeddedFixture),
 }
 
+/// Identity of an input file captured from the opened descriptor at admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginFile {
+    pub path: PathBuf,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+}
+
+impl OriginFile {
+    /// Record the canonical path and (on Unix) `(dev, ino)` from the opened handle.
+    pub fn from_metadata(path: PathBuf, meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                path,
+                file_id: Some((meta.dev(), meta.ino())),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Self { path }
+        }
+    }
+
+    /// True if `target` resolves to the same file identity (even after rename)
+    /// or aliases the recorded path.
+    pub fn matches_existing(&self, target: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some((dev, ino)) = self.file_id {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(target)
+                .is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino)
+                || std::fs::symlink_metadata(target)
+                    .is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino)
+            {
+                return true;
+            }
+        }
+        ir_core::io::paths_alias(&self.path, target)
+    }
+}
+
 /// Borrowed orchestration inputs; explicitly supplied library archives are
 /// resolved together with the checked project's declared links.
 pub struct BuildRequest<'a> {
     pub source: IndexSource<'a>,
-    /// Original binary, ROM and symbol files, independent of the selected output.
-    pub origin_sources: &'a [PathBuf],
+    /// Original binary, ROM and symbol file identities captured at admission.
+    pub origin_sources: &'a [OriginFile],
     pub options: &'a IndexBuildOptions,
     pub links: &'a [(String, PathBuf)],
     pub project: Option<&'a Path>,

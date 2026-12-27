@@ -338,6 +338,7 @@ pub(super) struct Destination<'a> {
     profile: Option<PinnedOutput>,
     premises: Option<BTreeSet<AcceptedPremise>>,
     inputs: Vec<(&'static str, &'a Path)>,
+    origins: &'a [super::OriginFile],
 }
 impl<'a> Destination<'a> {
     pub fn prepare(
@@ -354,8 +355,8 @@ impl<'a> Destination<'a> {
             request
                 .origin_sources
                 .iter()
-                .chain(&output.sources)
-                .map(|p| ("source", p.as_path())),
+                .map(|o| ("source", o.path.as_path()))
+                .chain(output.sources.iter().map(|p| ("source", p.as_path()))),
         );
         inputs.extend(output.overlay.as_deref().map(|p| ("overlay", p)));
         inputs.extend(
@@ -369,9 +370,12 @@ impl<'a> Destination<'a> {
         let archive = pins.next().expect("one archive");
         let profile = pins.next();
         let parent = archive.pinned_parent();
-        for pin in std::iter::once(&archive).chain(&profile) {
+        for (role, pin) in std::iter::once(("index", &archive))
+            .chain(profile.as_ref().map(|p| ("profile", p)))
+        {
             let output_dir = pin.pinned_parent();
             let dest = output_dir.join(pin.leaf());
+            refresh::check_origin_aliases(request.origin_sources, &dest, role)?;
             refresh::ensure_no_reserved_alias(&parent, &dest, "output")?;
             if output_dir != parent {
                 refresh::ensure_no_reserved_alias(&output_dir, &dest, "output")?;
@@ -400,6 +404,7 @@ impl<'a> Destination<'a> {
             }
             refresh::check_build_inputs(&parent, &inputs)?;
             for name in refresh::BUILD_METADATA_FILES {
+                refresh::check_origin_aliases(request.origin_sources, &parent.join(name), name)?;
                 project.protect(&parent, name.as_ref())?;
             }
             Some(refresh::read_accepted_premises(&parent)?)
@@ -412,6 +417,7 @@ impl<'a> Destination<'a> {
             profile,
             premises,
             inputs,
+            origins: request.origin_sources,
         })
     }
     pub fn default_mxcsr(&self) -> bool {
@@ -479,11 +485,13 @@ impl<'a> Destination<'a> {
                 refresh::PublishOptions {
                     presentation_revision: revision,
                     protected_inputs: &self.inputs,
+                    protected_origins: self.origins,
                     fail_before_publish: false,
                 },
             )?;
             (archive.bytes.len() as u64, elapsed)
         } else {
+            refresh::check_origin_aliases(self.origins, &target, "index")?;
             let len = self.archive.write_atomic_with_len(|out| {
                 format.write(index, out, jobs).map_err(io::Error::other)?;
                 project.verify().map_err(io::Error::other)
@@ -492,6 +500,7 @@ impl<'a> Destination<'a> {
         };
         if let Some(pin) = self.profile {
             let dest = pin.pinned_parent().join(pin.leaf());
+            refresh::check_origin_aliases(self.origins, &dest, "profile")?;
             if ir_core::io::paths_alias(&dest, &target) {
                 return Err("profile cannot overwrite committed archive".into());
             }

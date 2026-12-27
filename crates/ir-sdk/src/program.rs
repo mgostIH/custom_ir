@@ -4,7 +4,7 @@
 //! rejects empty [`PatchSet`]s so a [`Revision<T>`] always represents at least
 //! one validated byte edit against its base image.
 
-use std::{marker::PhantomData, path::{Path, PathBuf}, sync::Arc};
+use std::{marker::PhantomData, path::Path, sync::Arc};
 
 use arch_common::target::{ExecutionPc, MachineTarget};
 use ir_core::ast::ContextId;
@@ -13,6 +13,7 @@ use ir_image::{
     PlacementRequest, RevisionId, admit,
 };
 use ir_index::GuestDataAddr;
+use ir_workbench::index_build::OriginFile;
 
 const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -30,7 +31,7 @@ pub(crate) struct BaseData {
     /// Original file bytes for ELF/PE or normalized big-endian `.z64` bytes for N64.
     /// `None` for GBA cartridges (owned directly inside `ImageBytes::Gba`).
     source: Option<Arc<[u8]>>,
-    origin_paths: Vec<PathBuf>,
+    origin_files: Vec<OriginFile>,
 }
 
 impl BaseData {
@@ -38,7 +39,7 @@ impl BaseData {
         Self {
             admitted,
             source: source.map(Arc::from),
-            origin_paths: Vec::new(),
+            origin_files: Vec::new(),
         }
     }
 
@@ -116,10 +117,16 @@ impl<T: Target, K: CodeState + Clone> Clone for Code<T, K> {
 }
 
 impl<T: Target, K: CodeState> Code<T, K> {
-    /// Absolute input identities shared by all revisions, image before symbols.
+    /// Absolute input identities (including Unix `(dev, ino)` captured from the
+    /// opened descriptor) shared by all revisions, image before symbols.
     /// Byte-only admissions have no filesystem origins.
-    pub(crate) fn source_paths(&self) -> &[PathBuf] {
-        &self.base.origin_paths
+    pub(crate) fn origin_files(&self) -> &[OriginFile] {
+        &self.base.origin_files
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_paths(&self) -> Vec<&Path> {
+        self.base.origin_files.iter().map(|f| f.path.as_path()).collect()
     }
 
     /// Borrow the active [`AdmittedImage`] view (base or patched).
@@ -175,9 +182,9 @@ impl<T: Target> Code<T, Base> {
         Ok(admit_bytes(bytes)?.with_origins(vec![path]))
     }
 
-    fn with_origins(mut self, paths: Vec<PathBuf>) -> Self {
-        debug_assert!(self.source_paths().is_empty(), "cannot replace admission origins");
-        Arc::get_mut(&mut self.base).expect("fresh admission").origin_paths = paths;
+    fn with_origins(mut self, files: Vec<OriginFile>) -> Self {
+        debug_assert!(self.origin_files().is_empty(), "cannot replace admission origins");
+        Arc::get_mut(&mut self.base).expect("fresh admission").origin_files = files;
         self
     }
 
@@ -414,13 +421,26 @@ impl<K: CodeState> Code<N64, K> {
     }
 }
 
-fn read_file(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
+fn read_file(path: &Path) -> Result<(OriginFile, Vec<u8>)> {
+    use std::io::Read;
     let limit = usize::try_from(MAX_IMAGE_FILE_BYTES).unwrap_or(usize::MAX);
-    // Resolve before reading so a later chdir or symlink retarget cannot
-    // redirect the source-overwrite check to a different file.
-    let origin = path.canonicalize().map_err(|e| SdkError::io(path.display().to_string(), e))?;
-    let bytes = ir_core::io::read_file(&origin, limit)
+    // Resolve before opening so a later chdir or symlink retarget cannot
+    // redirect the recorded path, and capture inode identity from the opened
+    // descriptor so renaming the file after admission still blocks overwrites.
+    let origin_path = path.canonicalize().map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    let file = std::fs::File::open(&origin_path).map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    let meta = file.metadata().map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    let origin = OriginFile::from_metadata(origin_path.clone(), &meta);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
         .map_err(|e| SdkError::io(path.display().to_string(), e))?;
+    if bytes.len() > limit {
+        return Err(SdkError::io(
+            path.display().to_string(),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("file exceeds {limit} bytes")),
+        ));
+    }
     Ok((origin, bytes))
 }
 
@@ -457,7 +477,7 @@ mod tests {
         let host = crate_dir.join("../../tests/fixtures/link/host.elf");
         let elf = Program::<Elf64>::open_elf(&host)?;
         let host = host.canonicalize()?;
-        assert_eq!(elf.source_paths(), std::slice::from_ref(&host));
+        assert_eq!(elf.source_paths(), [host.as_path()]);
         let pc = elf.function_by_name("host_fill")?.pc();
         let before = elf.read_bytes_at(pc, ByteLen::new(1))?.bytes;
         let replacement = vec![before[0] ^ 1];
@@ -471,11 +491,11 @@ mod tests {
         let rom = pair.join("A.gba").canonicalize()?;
         let symbols = pair.join("A.elf").canonicalize()?;
         let gba = Program::<Gba>::open_gba(&rom, Some(&symbols))?;
-        assert_eq!(Program::<Gba>::open_gba(&rom, None)?.source_paths(), std::slice::from_ref(&rom));
+        assert_eq!(Program::<Gba>::open_gba(&rom, None)?.source_paths(), [rom.as_path()]);
         let from_memory = Program::<Gba>::from_gba_bytes(
             fs::read(&rom)?, Some(fs::read(&symbols)?), AdmissionPolicy::RequireMatchedCartridge,
         )?;
-        assert_eq!(gba.source_paths(), [rom, symbols]);
+        assert_eq!(gba.source_paths(), [rom.as_path(), symbols.as_path()]);
         assert!(from_memory.source_paths().is_empty());
         Ok(())
     }
@@ -495,8 +515,8 @@ mod tests {
         fs::write(&rom, &n64)?;
         let from_pe = Program::<Pe64>::open_pe(&exe)?;
         let from_rom = Program::<N64>::open_n64(&rom)?;
-        assert_eq!(from_pe.source_paths(), [exe.canonicalize()?]);
-        assert_eq!(from_rom.source_paths(), [rom.canonicalize()?]);
+        assert_eq!(from_pe.source_paths(), [exe.canonicalize()?.as_path()]);
+        assert_eq!(from_rom.source_paths(), [rom.canonicalize()?.as_path()]);
         fs::remove_dir_all(dir)?;
         assert!(Program::<Pe64>::from_pe_bytes(pe)?.source_paths().is_empty());
         assert!(Program::<N64>::from_n64_bytes(n64)?.source_paths().is_empty());

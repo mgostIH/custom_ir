@@ -1097,9 +1097,27 @@ pub(crate) fn check_build_inputs(dir: &Path, inputs: &[(&str, &Path)]) -> Result
     read_build_provenance(dir).map(|_| ())
 }
 
+pub(crate) fn check_origin_aliases(
+    origins: &[crate::index_build::OriginFile],
+    target: &Path,
+    role: &str,
+) -> Result<(), String> {
+    for origin in origins {
+        if origin.matches_existing(target) {
+            return Err(format!(
+                "refusing to overwrite source {} via {role} {}",
+                origin.path.display(),
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct PublishOptions<'a> {
     pub presentation_revision: u64,
     pub protected_inputs: &'a [(&'a str, &'a Path)],
+    pub protected_origins: &'a [crate::index_build::OriginFile],
     pub fail_before_publish: bool,
 }
 
@@ -1113,7 +1131,7 @@ pub fn stage_and_publish_archive(
     fail_before_publish: bool,
 ) -> Result<BuildProvenance, String> {
     publish_archive(dir, archive_path, new_archive_bytes, qidx_target, inputs, PublishOptions {
-        presentation_revision, protected_inputs: &[], fail_before_publish,
+        presentation_revision, protected_inputs: &[], protected_origins: &[], fail_before_publish,
     })
 }
 
@@ -1125,10 +1143,22 @@ pub(crate) fn publish_archive(
     inputs: &SemanticInputs,
     options: PublishOptions<'_>,
 ) -> Result<BuildProvenance, String> {
-    let PublishOptions { presentation_revision, protected_inputs, fail_before_publish } = options;
+    let PublishOptions {
+        presentation_revision,
+        protected_inputs,
+        protected_origins,
+        fail_before_publish,
+    } = options;
     let _lock = lock_build_exclusive(dir)?;
     // The preflight snapshot can change during discovery or lock acquisition.
     check_build_inputs(dir, protected_inputs)?;
+    check_origin_aliases(protected_origins, archive_path, "archive_path")?;
+    for name in BUILD_METADATA_FILES {
+        check_origin_aliases(protected_origins, &dir.join(name), name)?;
+    }
+    if let Some((qp, _)) = qidx_target {
+        check_origin_aliases(protected_origins, qp, "qidx_target")?;
+    }
     let current_premises = read_accepted_premises(dir)?;
     if inputs.accepted_premises != current_premises {
         return Err("accepted premises changed during build; refusing to publish stale generation".into());
@@ -1375,7 +1405,7 @@ mod tests {
         // even though the provenance still parses and validates.
         fs::hard_link(&metadata, &source).map_err(|e| e.to_string())?;
         let err = publish_archive(&dir, &archive, b"new", None, &inputs, PublishOptions {
-            presentation_revision: 2, protected_inputs: &paths, fail_before_publish: false,
+            presentation_revision: 2, protected_inputs: &paths, protected_origins: &[], fail_before_publish: false,
         }).expect_err("late input alias");
         assert!(err.contains("cannot alias workspace metadata"), "{err}");
         assert_eq!(read_build_provenance(&dir)?, Some(current.clone()));

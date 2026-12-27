@@ -316,14 +316,16 @@ pub(super) fn automatic<'a>(text: &'a str, project: Option<&Project>) -> Result<
 }
 
 pub(super) fn project_entry(name: &str, project: Option<&Project>) -> Result<ir_index::GuestCodePc, String> {
+    let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
+        .filter_map(|(&address, text)| (text == name).then_some(address));
+    if let Some(root) = matching.next() {
+        if matching.next().is_some() { return Err(format!("ambiguous project entry {name:?}")); }
+        return ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) });
+    }
     if let Some(site) = qualified_project_site(name, project)? {
         return Ok(site.code());
     }
-    let mut matching = project.into_iter().flat_map(|p| p.entries.iter())
-        .filter_map(|(&address, text)| (text == name).then_some(address));
-    let root = matching.next().ok_or_else(|| format!("no N64 project entry named {name:?}; select a mapped boot PC or a name from the matching project"))?;
-    if matching.next().is_some() { return Err(format!("ambiguous project entry {name:?}")); }
-    ir_index::GuestCodePc::resolve(&O32, ir_index::overlay::PcSelector { pc: root.pc, context: Some(root.context.0) })
+    Err(format!("no N64 project entry named {name:?}; select a mapped boot PC or a name from the matching project"))
 }
 
 fn inspect(
@@ -1845,5 +1847,27 @@ mod tests {
         }
         assert!(cli(&["--view", "clean"]).is_err());
         assert!(cli(&["--mem2reg"]).is_err());
+    }
+
+    #[test]
+    fn project_entry_prefers_exact_label_over_qualified_syntax() -> Result<(), Box<dyn Error>> {
+        let scratch = Scratch::new()?;
+        let facts = scratch.0.join("facts");
+        fs::create_dir(&facts)?;
+        let target = Address { context: MIPS, pc: 0xffff_ffff_8000_1000 };
+        let literal = Address { context: MIPS, pc: 0xffff_ffff_8000_1200 };
+        fs::write(scratch.0.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "sha1": "0".repeat(40), "isa": "mips", "abi": "o32",
+        }))?)?;
+        fs::write(facts.join("entries.jsonl"), format!(
+            "{{\"address\":[0,{}],\"name\":\"handler\"}}\n\
+             {{\"address\":[0,{}],\"name\":\"handler@0x80001000\"}}\n",
+            target.pc, literal.pc,
+        ))?;
+        let project = Project::load(&scratch.0)?;
+        assert_eq!(project_entry("handler@0x80001000", Some(&project))?.address(), literal);
+        assert!(project_entry("handler@0x80001200", Some(&project)).is_err());
+        assert_eq!(project_entry("handler@0x80001000@0x80001200", Some(&project))?.address(), literal);
+        Ok(())
     }
 }
