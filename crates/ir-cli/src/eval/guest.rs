@@ -284,5 +284,3 @@ fn presentation_symbols<'a>(
         }))
         .collect())
 }
-
-pub(super) use ir_sdk::eval::interwork_return;

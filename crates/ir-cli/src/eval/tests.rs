@@ -126,7 +126,7 @@ fn thumb_native_call_covers_both_instruction_halfwords() -> Result<(), String> {
     let entry = Address { context: arch_common::registers::gba::THUMB, pc: gba_image::HEADER_END };
     let caller = CallerFacts::new(&mut resolver, entry)?;
     let second_halfword = Pc::from(Address { pc: entry.pc + 6, ..entry });
-    let block = caller.sites[&second_halfword].expect("one native BL");
+    let block = caller.site(second_halfword).expect("one native BL");
     assert_eq!(caller.constant(block, RegId(0)), Some(42));
     Ok(())
 }
@@ -161,7 +161,7 @@ fn gba_literal_pool_argument_is_verified_from_rom() -> Result<(), String> {
         &mut cfg,
         &[0],
         &site,
-        Some((&caller, caller.sites[&site.call_pc].expect("one native BL"))),
+        Some((&caller, caller.site(site.call_pc).expect("one native BL"))),
     )?;
     assert_eq!(cfg.initial_regs[&RegId(0)].low_u64(), 0x1234_5678);
     Ok(())

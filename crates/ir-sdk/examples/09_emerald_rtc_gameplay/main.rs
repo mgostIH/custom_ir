@@ -169,16 +169,13 @@ fn snapshot_emerald_state(
         AddrSpan::new(GBA_IWRAM_BASE, GBA_IWRAM_SIZE).map_err(|e| SdkError::analysis(e.to_string()))?;
     let ewram_span =
         AddrSpan::new(GBA_EWRAM_BASE, GBA_EWRAM_HEAD).map_err(|e| SdkError::analysis(e.to_string()))?;
-    let snap = session.inspect(
-        StateQuery {
-            regs,
-            mem_spans: vec![
-                MemSpanQuery::Absolute(iwram_span),
-                MemSpanQuery::Absolute(ewram_span),
-            ],
-        },
-        false,
-    )?;
+    let snap = session.inspect(StateQuery {
+        regs,
+        mem_spans: vec![
+            MemSpanQuery::Absolute(iwram_span),
+            MemSpanQuery::Absolute(ewram_span),
+        ],
+    })?;
     let iwram = snap
         .snapshot
         .mem

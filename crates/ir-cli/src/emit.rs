@@ -41,35 +41,7 @@ pub(crate) fn without_analysis(out: &mut impl Write, prepared: &PreparedModule<'
     }
 }
 
-// Only diagnostic sites use empty source bytes on replay. A call always
-// requires separate validation against a decoded machine instruction.
-pub(crate) fn diagnostic_kind(op: &ir_core::ast::Op) -> Option<&'static str> {
-    use ir_core::ast::Op;
-    match op {
-        Op::ReadMem(_) | Op::WriteMem(_) => Some("mem"),
-        Op::ReadInput(..) => Some("input"),
-        Op::Fp(_) => Some("fp"),
-        Op::DeviceRead(..) | Op::DeviceWrite(..) => Some("device"),
-        Op::Barrier(_) => Some("barrier"),
-        Op::Trap(_) => Some("trap"),
-        Op::ReadReg(..) | Op::WriteReg(..) => Some("reg"),
-        Op::Havoc(_) => Some("havoc"),
-        Op::Observe(_) => Some("observe"),
-        Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb | Op::Select | Op::Extract { .. }
-        | Op::Concat | Op::ZExt(_) | Op::SExt(_) | Op::Trunc(_) | Op::LaneMap { .. } | Op::ByteSelect => None,
-    }
-}
-
-pub(crate) fn diagnostic_term(term: &Term) -> Option<&'static str> {
-    match term {
-        Term::TrapExit(_) => Some("trap"),
-        Term::IndirectJump { .. } => Some("indirect"),
-        Term::BranchIf { .. } => Some("branch"),
-        Term::Return(values) if !values.is_empty() => Some("return"),
-        // Empty returns may be synthetic tail continuations.
-        Term::Return(_) | Term::Jump(_) | Term::Call { .. } => None,
-    }
-}
+pub(crate) use ir_sdk::eval::{diagnostic_kind, diagnostic_term};
 
 pub(crate) fn replay_sites(out: &mut impl Write, body: &Function, provenance: &Provenance) -> std::io::Result<()> {
     for (i, block) in body.blocks.iter().enumerate() {

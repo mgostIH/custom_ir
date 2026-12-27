@@ -12,7 +12,7 @@
 //!      (never written back).
 //!   2. [`GbaStateInput`]: input emulator save-state file restored after loading
 //!      save RAM. `IRPB v8` exposes no save-state export RPC.
-//!   3. In-session reversible checkpoints ([`CheckpointId`]) created via
+//!   3. In-session reversible checkpoints ([`crate::live::Checkpoint`]) created via
 //!      [`Session::checkpoint`], restored via [`Session::restore`], and released
 //!      via [`Session::release_checkpoint`].
 //! - [`adapter_command`] sets `TZ=UTC0` and (on Unix) `TZDIR=/dev/null` only for
@@ -40,7 +40,9 @@ use ir_runtime::journal::{BranchId, Sequence};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
-use super::process::{AdapterProcess, MGBA_ADAPTER, MGBA_ADAPTER_ENV, locate_named};
+use super::process::{
+    AdapterProcess, MGBA_ADAPTER, MGBA_ADAPTER_ENV, locate_named, read_no_symlink_regular_file,
+};
 #[cfg(unix)]
 use super::session::{MAX_STEPS, admit_program_copy, build_session, is_fatal_transport_error};
 use super::{
@@ -411,7 +413,9 @@ pub fn open_mgba_process(
     cmd.arg("--max-steps").arg(config.max_steps.to_string());
     let mut proc = AdapterProcess::start_command(cmd, deadline, expected)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
-    proc.set_forward_stderr(config.forward_stderr);
+    proc.set_forward_stderr(super::process::StderrPolicy::from_forward_flag(
+        config.forward_stderr,
+    ));
     Ok((proc, config.max_steps))
 }
 
@@ -425,7 +429,8 @@ impl Session<Gba, Mgba> {
         rom_path: &Path,
         config: &MgbaLaunchConfig,
     ) -> Result<Self> {
-        Self::launch_mgba_with_id(1, program, rom_path, config)
+        let session_id = crate::live::session::next_default_session_id()?;
+        Self::launch_mgba_with_id(session_id, program, rom_path, config)
     }
 
     /// Launch a headless mGBA session assigning an explicit journal session ID.
@@ -452,13 +457,8 @@ impl Session<Gba, Mgba> {
                     "boot_frames must be <= {MAX_GBA_BOOT_FRAMES}"
                 )));
             }
-            let meta = std::fs::metadata(rom_path)
-                .map_err(|e| SdkError::io(rom_path.display().to_string(), e))?;
-            if !meta.is_file() {
-                return Err(SdkError::invalid_argument("--rom requires a regular file"));
-            }
-            let disk_bytes = ir_core::io::read_file(rom_path, gba_image::MAX_ROM_BYTES)
-                .map_err(|e| SdkError::analysis(format!("{}: {e}", rom_path.display())))?;
+            let disk_bytes =
+                read_no_symlink_regular_file(rom_path, gba_image::MAX_ROM_BYTES, "--rom")?;
             if disk_bytes.is_empty() {
                 return Err(SdkError::invalid_argument("ROM file is empty"));
             }

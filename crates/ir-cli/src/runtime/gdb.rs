@@ -16,7 +16,8 @@ use ir_protocol::{
 use ir_sdk::{
     live::{
         gdb::{
-            GdbClosePolicy, GdbExecSpan, GdbTargetSpec, bounded_gdb_timeout as sdk_bounded_timeout,
+            GdbClosePolicy, GdbExecSpan, GdbProbeAddressMode, GdbProbeSpec, GdbTargetSpec,
+            GdbVerificationPolicy, bounded_gdb_timeout as sdk_bounded_timeout,
             collect_gdb_recording, gdb_return_check,
         },
         process::{GDB_ADAPTER, GDB_ADAPTER_ENV},
@@ -522,6 +523,22 @@ pub(super) fn run_probe(
     let max_events = bounded(observe.max_events, 1024, MAX_EVENTS, "max_events")?;
     let on_close = parse_close_policy(&gdb.on_close)?;
     let adapter = locate_named(GDB_ADAPTER, GDB_ADAPTER_ENV, gdb.adapter.as_deref())?;
+    let sdk_specs: Vec<GdbProbeSpec> = specs
+        .into_iter()
+        .map(|(probe, relocatable)| GdbProbeSpec {
+            probe,
+            address_mode: if relocatable {
+                GdbProbeAddressMode::Relocatable
+            } else {
+                GdbProbeAddressMode::Fixed
+            },
+        })
+        .collect();
+    let verification = if gdb.allow_unverified {
+        GdbVerificationPolicy::AllowUnverified
+    } else {
+        GdbVerificationPolicy::VerifiedOnly
+    };
     let recording = collect_gdb_recording(
         &target.spec,
         &adapter,
@@ -530,8 +547,8 @@ pub(super) fn run_probe(
         timeout_ms,
         max_events,
         on_close,
-        gdb.allow_unverified,
-        &specs,
+        verification,
+        &sdk_specs,
     )
     .map_err(|e| e.to_string())?;
     if let Some(pinned) = pinned_trace {
@@ -575,6 +592,22 @@ pub(super) fn run_diverge(
     if specs.len() > MAX_PROBES {
         return Err(format!("probe count {} exceeds {MAX_PROBES}", specs.len()));
     }
+    let sdk_specs: Vec<GdbProbeSpec> = specs
+        .into_iter()
+        .map(|(probe, relocatable)| GdbProbeSpec {
+            probe,
+            address_mode: if relocatable {
+                GdbProbeAddressMode::Relocatable
+            } else {
+                GdbProbeAddressMode::Fixed
+            },
+        })
+        .collect();
+    let verification = if gdb.allow_unverified {
+        GdbVerificationPolicy::AllowUnverified
+    } else {
+        GdbVerificationPolicy::VerifiedOnly
+    };
     let collect = |ep: &str| {
         collect_gdb_recording(
             &target.spec,
@@ -584,8 +617,8 @@ pub(super) fn run_diverge(
             timeout_ms,
             max_events,
             on_close,
-            gdb.allow_unverified,
-            &specs,
+            verification,
+            &sdk_specs,
         )
         .map_err(|e| e.to_string())
     };
@@ -656,6 +689,11 @@ pub(super) fn run_return_check(
                 target.spec.target.profile().isa()
             )
         })?;
+    let verification = if gdb.allow_unverified {
+        GdbVerificationPolicy::AllowUnverified
+    } else {
+        GdbVerificationPolicy::VerifiedOnly
+    };
     let ret_stop = gdb_return_check(
         &target.spec,
         &adapter,
@@ -663,7 +701,7 @@ pub(super) fn run_return_check(
         gdb.runtime_base,
         timeout_ms,
         on_close,
-        gdb.allow_unverified,
+        verification,
         entry,
     )
     .map_err(|e| e.to_string())?;

@@ -7,8 +7,8 @@ use std::{
 use arch_common::{Abi, Lifted, Lifter, RegDesc};
 use ir_analysis::Pc;
 use ir_core::{
-    ast::{Bits, BlockId, RegId, Term},
-    provenance::{Address, Site as IrSite},
+    ast::{Bits, BlockId, RegId},
+    provenance::Address,
 };
 use ir_eval::sandbox::{
     BytePreview, MemoryRegion, SandboxConfig, ScratchBufferSpec, Verdict,
@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    eval_lift, eval_status as status,
+    eval_status as status,
     image_bytes::{self, Image, Options},
     inspect::executable,
 };
@@ -379,12 +379,11 @@ use caller::CallerFacts;
 use resolver::Resolver;
 pub(crate) use guest::Guest;
 pub(crate) use loader::{
-    cartridge_elf, concrete_readonly, guard_loader_bytes, unverified_instruction,
+    cartridge_elf, guard_loader_bytes, unverified_instruction,
 };
 pub(crate) use render::{write_json, write_text};
 pub(crate) use single::inline_memory_size;
 
-use guest::interwork_return;
 #[cfg(test)]
 use render::record_overlay;
 use render::{bits_text, declared_verdict, record_overlay_ops, registrations};

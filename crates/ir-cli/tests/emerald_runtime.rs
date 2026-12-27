@@ -160,7 +160,7 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     let cp_id = session.checkpoint().expect("checkpoint");
 
     let run_read_keys = |session: &mut Session<Gba, Mgba>, mask: u64| -> Vec<u8> {
-        session.restore(cp_id).expect("restore");
+        session.restore(&cp_id).expect("restore");
         session.set_keys(mask).expect("set_keys");
         let ret = session
             .run(RunUntil::Return(ReturnGoal::Abi))
@@ -170,15 +170,12 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
             "ReadKeys return with mask {mask:#x}: {ret:?}"
         );
         let insp = session
-            .inspect(
-                StateQuery {
-                    regs: Vec::new(),
-                    mem_spans: vec![MemSpanQuery::Absolute(
-                        AddrSpan::new(sym_gmain, 64).expect("gMain"),
-                    )],
-                },
-                false,
-            )
+            .inspect(StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(sym_gmain, 64).expect("gMain"),
+                )],
+            })
             .expect("inspect gMain");
         insp.snapshot.mem.read_exact(sym_gmain, 64).expect("gMain bytes")
     };
@@ -190,7 +187,7 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     assert_ne!(none_a, pressed_a, "pressing A must change gMain key state after ReadKeys");
 
     // 2. ROM write must stay refused.
-    session.restore(cp_id).expect("restore");
+    session.restore(&cp_id).expect("restore");
     let rom_err = session
         .write_memory(GBA_ROM_BASE, vec![0x00])
         .expect_err("ROM write must stay refused");
@@ -206,15 +203,12 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
         .expect("ewram write");
     assert_eq!(wm.mutation_scope, MutationScopeKind::DataOnly, "{wm:?}");
     let after_wm = session
-        .inspect(
-            StateQuery {
-                regs: Vec::new(),
-                mem_spans: vec![MemSpanQuery::Absolute(
-                    AddrSpan::new(GBA_EWRAM_BASE, 4).expect("ewram"),
-                )],
-            },
-            false,
-        )
+        .inspect(StateQuery {
+            regs: Vec::new(),
+            mem_spans: vec![MemSpanQuery::Absolute(
+                AddrSpan::new(GBA_EWRAM_BASE, 4).expect("ewram"),
+            )],
+        })
         .expect("inspect ewram");
     assert_eq!(
         after_wm.snapshot.mem.read_exact(GBA_EWRAM_BASE, 4).expect("ewram bytes"),
@@ -249,7 +243,7 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     let r0_id = parse_reg_name(MachineTarget::GBA, "r0").expect("r0");
 
     let call_seed_then_random = |session: &mut Session<Gba, Mgba>, seed_hex: &str| -> u64 {
-        session.restore(rng_cp).expect("restore rng cp");
+        session.restore(&rng_cp).expect("restore rng cp");
         // Disable REG_IME (0x04000208) so a pending VBlank/HBlank IRQ doesn't preempt the isolated call.
         session
             .write_memory(0x0400_0208, vec![0x00, 0x00])
@@ -286,7 +280,7 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
             .expect("Random return");
         assert!(matches!(rret.reason, StopReason::Returned(_)), "Random return: {rret:?}");
         let insp = session
-            .inspect(StateQuery { regs: vec![r0_id], mem_spans: Vec::new() }, false)
+            .inspect(StateQuery { regs: vec![r0_id], mem_spans: Vec::new() })
             .expect("inspect r0");
         insp.snapshot.regs.get(&r0_id).expect("r0").low_u64()
     };
@@ -319,15 +313,12 @@ fn emerald_headless_mcp_oracles_and_wram_mutation_isolation() {
     };
     // Read sRandCount after SeedRng -> Random (Random increments sRandCount by 1).
     let cnt_insp = rng_session
-        .inspect(
-            StateQuery {
-                regs: Vec::new(),
-                mem_spans: vec![MemSpanQuery::Absolute(
-                    AddrSpan::new(sym_rand_count, 4).expect("sRandCount"),
-                )],
-            },
-            false,
-        )
+        .inspect(StateQuery {
+            regs: Vec::new(),
+            mem_spans: vec![MemSpanQuery::Absolute(
+                AddrSpan::new(sym_rand_count, 4).expect("sRandCount"),
+            )],
+        })
         .expect("inspect sRandCount");
     let cnt_bytes = cnt_insp
         .snapshot

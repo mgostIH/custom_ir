@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{Result, SdkError},
     eval::{Guest, MAX_MEMORY_BYTES, MAX_MEMORY_REGIONS, MAX_REGS, cartridge_elf},
+    options::{GuestSpan, ReplayStatus},
     program::CodeState,
     target::{Register, Target, X86Target},
     view::FuncRef,
@@ -45,9 +46,9 @@ pub use host::{
 };
 pub use lift::{LiftedProgram, lift_program};
 pub use seed::{
-    MAX_INLINE_DEPTH as MAX_SEED_INLINE_DEPTH, SEED_PROVENANCE, SeedBinding, SeedBindingKind,
-    SeedInputEntry, VerifiedSeed, build_and_verify_seed, publish_seed, replay_seed_on_code,
-    replay_seed_on_subject, validate_seed, verify_seed_binding,
+    MAX_INLINE_DEPTH as MAX_SEED_INLINE_DEPTH, SEED_PROVENANCE, SeedAlignment, SeedBinding,
+    SeedBindingKind, SeedInitialData, SeedInputEntry, VerifiedSeed, build_and_verify_seed,
+    publish_seed, replay_seed_on_code, replay_seed_on_subject, validate_seed, verify_seed_binding,
 };
 
 /// Maximum number of symbolic registers accepted per exploration.
@@ -416,8 +417,8 @@ pub struct ConcolicCase {
     pub trap: Option<ConcolicTrap>,
     /// Whether this run reached the configured target goal.
     pub target_reached: bool,
-    /// True only when an independent concrete replay reproduced this case.
-    pub replay_verified: bool,
+    /// Honest outcome of independent concrete replay verification for this case.
+    pub replay_status: ReplayStatus,
 }
 
 /// Owned report produced by guest or standalone IR concolic exploration.
@@ -589,8 +590,9 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
         Ok(self)
     }
 
-    /// Symbolize writable guest RAM range `[start, start + len)`.
-    pub fn sym_ram(mut self, start: u64, len: usize) -> Result<Self> {
+    /// Symbolize writable guest RAM span `[span.start, span.start + span.len)`.
+    pub fn sym_ram(mut self, span: GuestSpan) -> Result<Self> {
+        let len = span.len.get();
         if self.spec.sym_ram.len() >= MAX_SYM_RAM_REGIONS {
             return Err(SdkError::invalid_argument(format!(
                 "at most {MAX_SYM_RAM_REGIONS} symbolic RAM regions are allowed"
@@ -601,10 +603,13 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
                 "symbolic RAM length must be 1..={MAX_SYM_RAM_REGION}"
             )));
         }
-        start
+        span.start
             .checked_add((len - 1) as u64)
             .ok_or_else(|| SdkError::invalid_argument("symbolic RAM range overflows address space"))?;
-        self.spec.sym_ram.push(SymRamSpec { start, len });
+        self.spec.sym_ram.push(SymRamSpec {
+            start: span.start,
+            len,
+        });
         Ok(self)
     }
 
@@ -725,8 +730,8 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
     }
 
     /// Map initial writable ELF/PE data as private RAM.
-    pub fn include_initial_data(mut self, enable: bool) -> Self {
-        self.spec.include_initial_data = enable;
+    pub fn include_initial_data(mut self) -> Self {
+        self.spec.include_initial_data = true;
         self
     }
 
@@ -736,9 +741,14 @@ impl<'a, T: Target, K: CodeState> ConcolicRequest<'a, T, K> {
         self
     }
 
-    /// Toggle independent concrete replay verification of the winning witness.
-    pub fn verify_winner(mut self, enable: bool) -> Self {
-        self.spec.verify_winner = enable;
+    /// Skip independent concrete replay verification of the winning witness.
+    ///
+    /// Leaving verification enabled (the default) checks that replaying the
+    /// winner on a fresh concrete host reaches the target site/trap and
+    /// records [`ReplayStatus::TargetVerified`] or [`ReplayStatus::Failed`];
+    /// calling this method records [`ReplayStatus::NotRequested`].
+    pub fn without_winner_verification(mut self) -> Self {
+        self.spec.verify_winner = false;
         self
     }
 
@@ -937,21 +947,26 @@ fn execute_concolic_inner(
         .map_err(SdkError::analysis)?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let winner_verified = if spec.verify_winner
-        && let Some(idx) = exploration.winning_run
+    let winner_replay_status = if !spec.verify_winner {
+        ReplayStatus::NotRequested
+    } else if let Some(idx) = exploration.winning_run
         && let Some(ref goal) = goal
     {
         let win = &exploration.runs[idx];
-        replay_verify_guest(
+        if replay_verify_guest(
             &program,
             &layout,
             &win.inputs,
             goal,
             winning_trap(win),
             spec.limits.max_steps,
-        )
+        ) {
+            ReplayStatus::TargetVerified
+        } else {
+            ReplayStatus::Failed
+        }
     } else {
-        false
+        ReplayStatus::NotRequested
     };
 
     let mut verified_seed = None;
@@ -985,8 +1000,12 @@ fn execute_concolic_inner(
             &seed_target,
             &win.inputs,
             spec.inline_depth,
-            false,
-            spec.include_initial_data,
+            SeedAlignment::Unaligned,
+            if spec.include_initial_data {
+                SeedInitialData::Included
+            } else {
+                SeedInitialData::Omitted
+            },
             spec.limits.max_steps,
             spec.base_digest.as_deref(),
         )
@@ -1018,7 +1037,7 @@ fn execute_concolic_inner(
         elapsed_ms,
         seed_file,
         verified_seed,
-        winner_verified,
+        winner_replay_status,
         reg_names,
     ))
 }
@@ -1261,21 +1280,26 @@ pub fn execute_concolic_ir(
         .map_err(SdkError::analysis)?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let winner_verified = if spec.verify_winner
-        && let Some(idx) = exploration.winning_run
+    let winner_replay_status = if !spec.verify_winner {
+        ReplayStatus::NotRequested
+    } else if let Some(idx) = exploration.winning_run
         && let Some(ref goal) = goal
     {
         let win = &exploration.runs[idx];
-        replay_verify_standalone(
+        if replay_verify_standalone(
             function,
             &win.inputs,
             goal,
             winning_trap(win),
             spec.limits.max_steps,
             make_host,
-        )
+        ) {
+            ReplayStatus::TargetVerified
+        } else {
+            ReplayStatus::Failed
+        }
     } else {
-        false
+        ReplayStatus::NotRequested
     };
 
     let branch_outcomes = function
@@ -1295,7 +1319,7 @@ pub fn execute_concolic_ir(
         elapsed_ms,
         None,
         None,
-        winner_verified,
+        winner_replay_status,
         BTreeMap::new(),
     ))
 }
@@ -1628,7 +1652,7 @@ fn build_report(
     elapsed_ms: f64,
     seed_file: Option<String>,
     verified_seed: Option<VerifiedSeed>,
-    winner_verified: bool,
+    winner_replay_status: ReplayStatus,
     reg_names: BTreeMap<RegId, &'static str>,
 ) -> ConcolicReport {
     let incomplete = collect_limitations(exploration, undefined_flags_reads);
@@ -1661,7 +1685,11 @@ fn build_report(
             exit: run.exit.clone(),
             trap: winning_trap(run).map(map_trap),
             target_reached: run.target_reached,
-            replay_verified: exploration.winning_run == Some(idx) && winner_verified,
+            replay_status: if exploration.winning_run == Some(idx) {
+                winner_replay_status
+            } else {
+                ReplayStatus::NotRequested
+            },
         })
         .collect();
 
@@ -1717,5 +1745,146 @@ fn build_report(
         elapsed_ms,
         solver: ConcolicSolverStats::from(exploration.solver_stats),
         reg_names,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_status_distinguishes_not_requested_verified_and_failed() {
+        let f = ir_core::text::parse(
+            "fn @trap_case(%x: bv32) -> bv32 {
+               entry:
+                 %c: bv1 = eq %x, 9:bv32
+                 br_if %c, boom, ok
+               boom:
+                 trap[7]
+                 trap_exit[7]
+               ok:
+                 ret 0:bv32
+             }",
+        )
+        .expect("parse");
+
+        // Disabled verification reports NotRequested even on a winning run.
+        let unverified = execute_concolic_ir(
+            &f,
+            StandaloneConcolicSpec {
+                target: Some(ConcolicTarget::Trap),
+                verify_winner: false,
+                ..Default::default()
+            },
+        )
+        .expect("unverified run");
+        assert_eq!(unverified.outcome, ConcolicOutcome::Reached);
+        assert_eq!(
+            unverified.winner().expect("winner").replay_status,
+            ReplayStatus::NotRequested
+        );
+
+        // Enabled verification reports TargetVerified.
+        let verified = execute_concolic_ir(
+            &f,
+            StandaloneConcolicSpec {
+                target: Some(ConcolicTarget::Trap),
+                verify_winner: true,
+                ..Default::default()
+            },
+        )
+        .expect("verified run");
+        assert_eq!(
+            verified.winner().expect("winner").replay_status,
+            ReplayStatus::TargetVerified
+        );
+
+        // Mismatched expected trap reason or site fails independent replay.
+        let inputs = Inputs {
+            params: vec![Bits::from_u64(Width::B32, 9)],
+            ..Inputs::default()
+        };
+        let wrong_reason = ir_sat::concolic::TrapHit {
+            function: None,
+            site: Site::Inst(BlockId(1), 0),
+            reason: ir_core::ast::TrapReason::Arch(8),
+        };
+        assert!(!replay_verify_standalone(
+            &f,
+            &inputs,
+            &TargetGoal::Trap,
+            Some(wrong_reason),
+            64,
+            |_| Ok(StandaloneHost {
+                ram: Ram::default(),
+                regs: BTreeMap::new(),
+            }),
+        ));
+        let wrong_site = ir_sat::concolic::TrapHit {
+            function: None,
+            site: Site::Inst(BlockId(0), 0),
+            reason: ir_core::ast::TrapReason::Arch(7),
+        };
+        assert!(!replay_verify_standalone(
+            &f,
+            &inputs,
+            &TargetGoal::Trap,
+            Some(wrong_site),
+            64,
+            |_| Ok(StandaloneHost {
+                ram: Ram::default(),
+                regs: BTreeMap::new(),
+            }),
+        ));
+
+        // build_report places Failed only on the winning run.
+        let exploration = Concolic::new(
+            &f,
+            Config {
+                parameters: [0].into_iter().collect(),
+                record_traps: true,
+                ..Config::default()
+            },
+        )
+        .expect("engine")
+        .with_target(TargetGoal::Trap)
+        .explore(
+            Inputs {
+                params: vec![Bits::from_u64(Width::B32, 0)],
+                ..Inputs::default()
+            },
+            Limits {
+                fuel: 64,
+                runs: 8,
+                indirect_targets: 4,
+            },
+            |_| Ok(StandaloneHost {
+                ram: Ram::default(),
+                regs: BTreeMap::new(),
+            }),
+        )
+        .expect("explore");
+        let win_idx = exploration.winning_run.expect("winning run");
+        assert!(exploration.runs.len() >= 2, "expected non-winning + winning runs");
+        let report = build_report(
+            None,
+            None,
+            Some("trap".to_owned()),
+            &exploration,
+            2,
+            0,
+            0.0,
+            None,
+            None,
+            ReplayStatus::Failed,
+            BTreeMap::new(),
+        );
+        for case in &report.cases {
+            if case.run_index == win_idx {
+                assert_eq!(case.replay_status, ReplayStatus::Failed);
+            } else {
+                assert_eq!(case.replay_status, ReplayStatus::NotRequested);
+            }
+        }
     }
 }

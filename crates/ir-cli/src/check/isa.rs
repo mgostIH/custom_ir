@@ -133,7 +133,12 @@ fn execute(parsed: &IsaArgs<'_>, out: &mut impl Write) -> Result<Outcome, String
             return Err("--isa-safety requires an x86-64 ELF or PE image".into());
         }
     };
-    let verdict = check_isa_safety_image(&image, entry, parsed.options, parsed.emit_ir)
+    let emit_policy = if parsed.emit_ir {
+        ir_sdk::IsaEmitPolicy::EmitIr
+    } else {
+        ir_sdk::IsaEmitPolicy::OmitIr
+    };
+    let verdict = check_isa_safety_image(&image, entry, parsed.options, emit_policy)
         .map_err(|e| e.to_string())?;
     let report = verdict.report();
     match parsed.format {

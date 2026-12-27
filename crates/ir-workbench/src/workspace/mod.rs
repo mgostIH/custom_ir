@@ -251,7 +251,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
         let (overlay, overlay_output) = if writable {
             let path = overlay.ok_or("--writable-overlay requires --overlay PATH")?;
             let identity = identity.ok_or("--writable-overlay requires a startup image or index")?;
-            let value = match Overlay::read_optional(path)? {
+            let value = match tx::read_consistent_shared(path, None, None)?.0 {
                 Some(value) => value,
                 None => identity.new_overlay()?,
             };
@@ -270,7 +270,7 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
         let generation = Self { id: GenerationId(id), capabilities, image, source, project };
         let receipts = if proof {
             let package = package.or_else(|| generation.project()?.receipt_package.as_deref());
-            package.map(|dir| Session::load(dir, generation.image().expect("proof image").borrow(),
+            package.map(|dir| Session::load_with_verified_source(dir, generation.image().expect("proof image").borrow(),
                 generation.source(), generation.project(), mxcsr)).transpose()?
         } else { None };
         Ok(use_generation(&generation, Sessions { index: index.as_mut().map(PinnedIndex), receipts, overlay, overlay_output }))

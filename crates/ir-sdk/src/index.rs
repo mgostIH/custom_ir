@@ -48,7 +48,7 @@ pub struct IndexBuildOptions {
     pub frame: FrameContract,
     /// Assume default MXCSR rounding/exception bits on x86-64 images.
     pub assume_default_mxcsr: bool,
-    /// Assume naturally aligned loads on targets that support it (GBA/N64).
+    /// Assume naturally aligned loads on targets that support it (N64 only).
     pub assume_aligned_loads: bool,
     /// Optional upper bound on discovered functions (`None` indexes all reachable roots).
     pub max_functions: Option<usize>,
@@ -219,6 +219,54 @@ pub fn build_linked_index<T: Target>(
         return Err(SdkError::invalid_argument(
             "build_linked_index requires an ELF64 or PE32+ image when linking libraries",
         ));
+    }
+    match image.bytes() {
+        ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
+            if opts.assume_aligned_loads {
+                return Err(SdkError::invalid_argument(
+                    "assume_aligned_loads is only supported on N64 index builds",
+                ));
+            }
+            if !opts.n64_immutable_rodata.is_empty() {
+                return Err(SdkError::invalid_argument(
+                    "n64_immutable_rodata is only supported on N64 index builds",
+                ));
+            }
+        }
+        ImageBytes::Gba { .. } => {
+            if opts.assume_default_mxcsr {
+                return Err(SdkError::invalid_argument(
+                    "assume_default_mxcsr is only supported on ELF64 and PE32+ index builds",
+                ));
+            }
+            if opts.assume_aligned_loads {
+                return Err(SdkError::invalid_argument(
+                    "assume_aligned_loads is not supported for GBA index builds in ir-sdk (GBA lifting remains unaligned)",
+                ));
+            }
+            if !opts.n64_immutable_rodata.is_empty() {
+                return Err(SdkError::invalid_argument(
+                    "n64_immutable_rodata is only supported on N64 index builds",
+                ));
+            }
+            if opts.index_exports {
+                return Err(SdkError::invalid_argument(
+                    "index_exports is only supported on ELF64 and PE32+ index builds",
+                ));
+            }
+        }
+        ImageBytes::N64(_) => {
+            if opts.assume_default_mxcsr {
+                return Err(SdkError::invalid_argument(
+                    "assume_default_mxcsr is only supported on ELF64 and PE32+ index builds",
+                ));
+            }
+            if opts.index_exports {
+                return Err(SdkError::invalid_argument(
+                    "index_exports is only supported on ELF64 and PE32+ index builds",
+                ));
+            }
+        }
     }
     let mxcsr = if opts.assume_default_mxcsr {
         MxcsrAssumption::DefaultControlsAtOpSites

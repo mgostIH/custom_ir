@@ -125,7 +125,7 @@ pub use comparison::{
     RelationalProofKind, RelationalVerdict, ReplayedDifference, SubjectScope,
     build_pinned_comparison, callee_saved_gprs, compare, compare_axioms, compare_pinned_sealed,
     compare_properties, compare_sealed, compare_spec_sealed, compare_spec_sealed_with_diagnostics,
-    expected_pinned_contract,
+    contract_for_prepared_pinned, expected_pinned_contract,
 };
 pub use isa::{
     IsaCheckOptions, IsaModel, IsaRefusal, IsaSafetyReport, IsaSafetyVerdict, IsaVerdict,
@@ -267,6 +267,7 @@ pub struct MachineSubject<'i> {
     aligned: bool,
     mxcsr: bool,
     canonical_inputs: bool,
+    address_guard_policy: AddressGuardPolicy,
 }
 
 pub struct IrSubject<'i> {
@@ -347,6 +348,10 @@ impl<'a, 'i> Subject<'a, 'i> {
     }
     fn aligned(self) -> bool {
         self.machine().is_some_and(|s| s.aligned)
+    }
+    fn address_guard_policy(self) -> AddressGuardPolicy {
+        self.machine()
+            .map_or(AddressGuardPolicy::NotApplicable, |s| s.address_guard_policy)
     }
 }
 impl SubjectData<'_> {

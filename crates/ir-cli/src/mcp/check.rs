@@ -145,7 +145,7 @@ fn run_isa_safety(mut arguments: Value, context: &mut ToolContext<'_, '_, '_>) -
         Ok(addr) => addr,
         Err(msg) => return Ok(Err(msg)),
     };
-    let verdict = match check_isa_safety_image(image, entry, opts, args.emit_ir) {
+    let verdict = match check_isa_safety_image(image, entry, opts, if args.emit_ir { ir_sdk::IsaEmitPolicy::EmitIr } else { ir_sdk::IsaEmitPolicy::OmitIr }) {
         Ok(v) => v,
         Err(e) => return Ok(Err(e.to_string())),
     };

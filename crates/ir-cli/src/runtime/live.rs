@@ -16,8 +16,8 @@ use ir_runtime::engines::{Comparison, find_divergence};
 use ir_sdk::{
     live::{
         linux::{
-            LinuxDiffConfig, build_elf_contract, collect_linux_recording, linux_diff_exec,
-            validate_linux_arguments,
+            DiffAddrSpace, DiffMemSpan, ElfPlacementMode, LinuxDiffConfig, StderrPolicy,
+            build_elf_contract, collect_linux_recording, linux_diff_exec, validate_linux_arguments,
         },
         session::parse_reg_name,
     },
@@ -465,13 +465,21 @@ fn collect(
     collect_linux_recording(
         image.input.path,
         &image.expected,
-        image.input.elf.pie,
+        if image.input.elf.pie {
+            ElfPlacementMode::Pie
+        } else {
+            ElfPlacementMode::Fixed
+        },
         adapter,
         specs,
         args,
         cap,
         deadline,
-        image.input.forward_stderr,
+        if image.input.forward_stderr {
+            StderrPolicy::Forward
+        } else {
+            StderrPolicy::Suppress
+        },
     )
     .map_err(|e| e.to_string())
 }
@@ -601,11 +609,15 @@ pub(crate) fn diff(
         .iter()
         .map(|s| {
             let (addr, len) = sized(s)?;
-            let (addr, module) = match parse_address(addr) {
-                Some(addr) => (addr, false),
-                None => (image.module_addr(addr, None, true)?, true),
+            let (addr, addr_space) = match parse_address(addr) {
+                Some(addr) => (addr, DiffAddrSpace::Absolute),
+                None => (image.module_addr(addr, None, true)?, DiffAddrSpace::ModuleRelative),
             };
-            Ok((addr, u64::from(len), module))
+            Ok(DiffMemSpan {
+                addr,
+                len: u64::from(len),
+                addr_space,
+            })
         })
         .collect::<Result<Vec<_>, String>>()?;
     let cfg = LinuxDiffConfig {

@@ -17,8 +17,7 @@ impl<'a> Session<'a> {
         mxcsr: bool,
     ) -> Result<Self, Refusal> {
         Ok(Self {
-            checked: ir_sdk::verify::ReceiptSession::load(dir, image, raw, project, mxcsr)?
-                .into_inner(),
+            checked: claim::receipts::Session::load(dir, image, raw, project, mxcsr)?,
         })
     }
     pub(crate) fn write_pseudo_notes(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {

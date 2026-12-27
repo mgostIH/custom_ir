@@ -1142,6 +1142,9 @@ pub fn compare_spec_sealed_with_diagnostics(
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
         let Some(plan) = plan else { continue };
+        if plan.sites.is_empty() {
+            return Err(format!("{side} SiteAxiomPlan must bind at least one call site"));
+        }
         authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))?;
         describe_plan(plan, side, &mut all_descs)?;
         bound.extend(plan.sites.values().map(|site| site.premise()));
@@ -1361,10 +1364,22 @@ pub fn build_pinned_comparison(
     if left.mxcsr != opts.assume_default_mxcsr {
         return Err("AxiomSubject default-MXCSR policy does not match PinnedComparisonOptions::assume_default_mxcsr".into());
     }
+    for (side, plan) in [("left", l_plan.as_deref()), ("right", r_plan)] {
+        if let Some(plan) = plan
+            && plan.sites.is_empty()
+        {
+            return Err(format!("{side} SiteAxiomPlan must bind at least one call site"));
+        }
+    }
     let has_axioms = l_plan.is_some() || r_plan.is_some();
     let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
     if opts.assume_default_mxcsr && has_axioms {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
+    }
+    for (side, subject, plan) in [("left", left, l_plan.as_deref()), ("right", right, r_plan)] {
+        let Some(plan) = plan else { continue };
+        authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))
+            .map_err(|err| format!("{side} SiteAxiomPlan failed authentication: {err}"))?;
     }
     if opts.assume_default_mxcsr && !left.mxcsr {
         return Err("assume_default_mxcsr requires AxiomSubject lifted with default MXCSR".into());
@@ -1667,6 +1682,29 @@ pub fn build_pinned_comparison(
     Ok(PreparedPinnedComparison { contract, limits, metadata })
 }
 
+/// Derive the exact [`ComparisonContract`] expected for an already prepared
+/// pinned-RAM or axiom-backed comparison without rebuilding or re-admitting images.
+pub fn contract_for_prepared_pinned(
+    left: &AxiomSubject,
+    right: &AxiomSubject,
+    prepared: &PreparedPinnedComparison,
+    r_plan: Option<&SiteAxiomPlan>,
+) -> ComparisonContract {
+    let mut site_axioms = BTreeSet::new();
+    for plan in [prepared.contract.site_axioms.as_deref(), r_plan].into_iter().flatten() {
+        site_axioms.extend(plan.sites.values().map(|site| site.premise()));
+    }
+    let receipt_premises = prepared.contract.proof_premises();
+    derive_spec_contract(
+        left,
+        right,
+        &prepared.contract,
+        r_plan,
+        receipt_premises,
+        site_axioms,
+    )
+}
+
 /// Compute the exact [`ComparisonContract`] expected for a pinned-RAM or
 /// axiom-backed comparison purely from its inputs (independent of any verdict).
 pub fn expected_pinned_contract(
@@ -1677,19 +1715,7 @@ pub fn expected_pinned_contract(
     opts: &PinnedComparisonOptions,
 ) -> Result<ComparisonContract, String> {
     let prepared = build_pinned_comparison(left, right, l_plan, r_plan, opts)?;
-    let mut site_axioms = BTreeSet::new();
-    for plan in [prepared.contract.site_axioms.as_deref(), r_plan].into_iter().flatten() {
-        site_axioms.extend(plan.sites.values().map(|site| site.premise()));
-    }
-    let receipt_premises = prepared.contract.proof_premises();
-    Ok(derive_spec_contract(
-        left,
-        right,
-        &prepared.contract,
-        r_plan,
-        receipt_premises,
-        site_axioms,
-    ))
+    Ok(contract_for_prepared_pinned(left, right, &prepared, r_plan))
 }
 
 /// Build and execute a sealed pinned-RAM or axiom-backed comparison between two
@@ -2085,6 +2111,9 @@ pub fn compare_axioms(
     let mut all_descs = Vec::new();
     for (side, subject, plan) in [("left", left, contract.site_axioms.as_deref()), ("right", right, r_plan.as_deref())] {
         let Some(plan) = plan else { continue };
+        if plan.sites.is_empty() {
+            return Err(format!("{side} SiteAxiomPlan must bind at least one call site"));
+        }
         authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))?;
         describe_plan(plan, side, &mut all_descs)?;
         bound.extend(plan.sites.values().map(|site| site.premise()));

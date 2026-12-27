@@ -594,13 +594,10 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
             }
             let patched_span = AddrSpan::new(PATCH_VA, 3)
                 .map_err(|e| SdkError::analysis(e.to_string()))?;
-            let after_patch = session.inspect(
-                StateQuery {
-                    regs: Vec::new(),
-                    mem_spans: vec![MemSpanQuery::Absolute(patched_span)],
-                },
-                false,
-            )?;
+            let after_patch = session.inspect(StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(patched_span)],
+            })?;
             let patched_bytes = after_patch
                 .snapshot
                 .mem
@@ -622,13 +619,10 @@ pub fn run_scenario(work_dir: &Path) -> Result<ScenarioSummary> {
                     session.effective_digest()
                 )));
             }
-            let after_revert = session.inspect(
-                StateQuery {
-                    regs: Vec::new(),
-                    mem_spans: vec![MemSpanQuery::Absolute(patched_span)],
-                },
-                false,
-            )?;
+            let after_revert = session.inspect(StateQuery {
+                regs: Vec::new(),
+                mem_spans: vec![MemSpanQuery::Absolute(patched_span)],
+            })?;
             let reverted_bytes = after_revert
                 .snapshot
                 .mem

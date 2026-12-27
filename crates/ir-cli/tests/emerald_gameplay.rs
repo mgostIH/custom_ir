@@ -327,16 +327,13 @@ fn emerald_multiframe_keys_file_replay_is_deterministic_and_alters_state() {
     assert!(!scope.savestate_bound);
 
     let insp = session
-        .inspect(
-            StateQuery {
-                regs: Vec::new(),
-                mem_spans: vec![
-                    MemSpanQuery::Absolute(AddrSpan::new(sym_gmain, 128).expect("gMain")),
-                    MemSpanQuery::Absolute(AddrSpan::new(GBA_IWRAM_BASE, GBA_IWRAM_SIZE).expect("iwram")),
-                ],
-            },
-            false,
-        )
+        .inspect(StateQuery {
+            regs: Vec::new(),
+            mem_spans: vec![
+                MemSpanQuery::Absolute(AddrSpan::new(sym_gmain, 128).expect("gMain")),
+                MemSpanQuery::Absolute(AddrSpan::new(GBA_IWRAM_BASE, GBA_IWRAM_SIZE).expect("iwram")),
+            ],
+        })
         .expect("inspect gMain and IWRAM");
     assert_eq!(
         insp.snapshot.mem.read_exact(sym_gmain, 128).expect("gMain bytes"),

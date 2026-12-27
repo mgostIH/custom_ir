@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ir_analysis::project::Project;
 use ir_core::provenance::{Address, Site};
 use ir_image::AdmittedImage;
 use ir_index::WorkspaceSession;
@@ -25,6 +24,7 @@ use ir_workbench::{
 
 use crate::{
     error::{Result, SdkError},
+    options::{CalleePolicy, MxcsrPolicy},
     program::Program,
     target::Target,
 };
@@ -42,30 +42,21 @@ impl<'a> ReceiptSession<'a> {
         Self { inner }
     }
 
-    /// Load and re-verify a v5 receipt package against an admitted image.
-    pub fn load(
-        dir: &Path,
-        image: &'a AdmittedImage,
-        raw: Option<&'a [u8]>,
-        project: Option<&'a Project>,
-        mxcsr: bool,
-    ) -> std::result::Result<Self, Refusal> {
-        claim::receipts::Session::load(dir, image, raw, project, mxcsr).map(Self::from_workbench)
-    }
-
     /// Load and re-verify a v5 receipt package against an unmodified [`Program<T>`].
     pub fn load_program<T: Target>(
         dir: &Path,
         program: &'a Program<T>,
-        mxcsr: bool,
+        policy: MxcsrPolicy,
     ) -> std::result::Result<Self, Refusal> {
-        Self::load(
+        let mxcsr = matches!(policy, MxcsrPolicy::DefaultControlsAtOpSites);
+        claim::receipts::Session::load(
             dir,
             program.image(),
             program.base.source().map(std::sync::Arc::as_ref),
             None,
             mxcsr,
         )
+        .map(Self::from_workbench)
     }
 
     /// Whether this session was admitted under the default-MXCSR premise.
@@ -116,18 +107,18 @@ impl<'a> std::ops::Deref for ReceiptSession<'a> {
 pub fn publish_package(
     dir: &Path,
     requests: &[Request],
-    force_original: bool,
+    policy: CalleePolicy,
 ) -> std::result::Result<EliminationTelemetry, Refusal> {
-    receipt::publish_with_options(dir, requests, force_original)
+    receipt::publish_with_options(dir, requests, policy == CalleePolicy::ForceOriginal)
 }
 
 /// Re-open and verify a v5 receipt package in `dir` against `requests`.
 pub fn admit_package(
     dir: &Path,
     requests: &[Request],
-    force_original: bool,
+    policy: CalleePolicy,
 ) -> std::result::Result<(Plan, EliminationTelemetry), Refusal> {
-    receipt::admit_with_options(dir, requests, force_original)
+    receipt::admit_with_options(dir, requests, policy == CalleePolicy::ForceOriginal)
 }
 
 fn directory_key(dir: &Path) -> std::io::Result<std::path::PathBuf> {

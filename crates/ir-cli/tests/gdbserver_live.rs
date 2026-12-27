@@ -456,15 +456,12 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
         .expect("parse rax");
         session.write_regs(delta).expect("write_regs rax");
         let insp = session
-            .inspect(
-                StateQuery {
-                    regs: vec![rax_id],
-                    mem_spans: vec![MemSpanQuery::Absolute(
-                        AddrSpan::new(DATA_VA, 8).expect("data span"),
-                    )],
-                },
-                false,
-            )
+            .inspect(StateQuery {
+                regs: vec![rax_id],
+                mem_spans: vec![MemSpanQuery::Absolute(
+                    AddrSpan::new(DATA_VA, 8).expect("data span"),
+                )],
+            })
             .expect("inspect rax and data");
         assert_eq!(insp.snapshot.regs.get(&rax_id).expect("rax").low_u64(), 0x123456, "{insp:?}");
         assert_eq!(insp.snapshot.mem.read_exact(DATA_VA, 8).expect("data bytes").len(), 8);
@@ -590,7 +587,7 @@ fn scenarios_05_06_07_08_09_10_registers_events_probes_and_watches() {
             .expect_err("continue_to_pc must refuse transfer probe");
         assert!(err.to_string().contains("transfer probe"), "{err}");
         let insp = session
-            .inspect(StateQuery { regs: vec![rip_id], mem_spans: Vec::new() }, false)
+            .inspect(StateQuery { regs: vec![rip_id], mem_spans: Vec::new() })
             .expect("inspect rip");
         assert_eq!(insp.snapshot.regs.get(&rip_id).expect("rip").low_u64(), CODE_VA, "{insp:?}");
         let close = session.close();
@@ -690,7 +687,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 &sha1,
                 prog.image().load_base(),
                 None,
-                false,
+                ir_sdk::live::TransitionBaseline::TrackedState,
             )
             .expect("preflight mismatch");
         assert!(
@@ -704,7 +701,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 &sha1,
                 prog.image().load_base(),
                 None,
-                true,
+                ir_sdk::live::TransitionBaseline::ObservedLive,
             )
             .expect("recover base from_observed");
         assert!(
@@ -726,7 +723,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
         let close = session.close();
         assert!(close.reaped && close.detach_ok, "{close:?}");
 
-        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision_transition(from_observed: true)
+        // Fresh session: raw write_memory matching target patch byte (0xcc) then apply_revision_transition(ObservedLive)
         // with 0 writes MUST still taint evidence_level = diverged and update active_revision!
         let (_gs2, port2) = spawn_gdbserver_launch(&bin);
         let (_prog2, mut session2) = attach_elf(&bin, port2, 1024);
@@ -738,7 +735,7 @@ fn scenarios_11_12_13_pie_auxv_diff_live_recovery_persistence_and_truncation() {
                 rev.base_digest(),
                 rev.base().image().load_base(),
                 None,
-                true,
+                ir_sdk::live::TransitionBaseline::ObservedLive,
             )
             .expect("from_observed zero writes");
         assert!(

@@ -366,6 +366,17 @@ pub(super) fn prepare<'i>(
         session.bind(image, project, &mut body, &mut control, r.mxcsr, r.aligned)?;
     }
     let owner = SubjectOwner::new(&body.prepared);
+    let is_x86 = matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));
+    let retain_guards = r.include_exceptions || r.receipts.is_some();
+    let address_guard_policy = if is_x86 {
+        if retain_guards {
+            AddressGuardPolicy::Retained
+        } else {
+            AddressGuardPolicy::AssumeCanonicalMemoryAndControlTargets
+        }
+    } else {
+        AddressGuardPolicy::NotApplicable
+    };
     Ok(MachineSubject {
         image,
         observation: r.observation(),
@@ -375,8 +386,8 @@ pub(super) fn prepare<'i>(
         premises: if r.mxcsr { vec![Premise::DefaultMxcsr] } else { vec![] },
         aligned: r.aligned,
         mxcsr: r.mxcsr,
-        canonical_inputs: matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
-            && !r.include_exceptions && r.receipts.is_none(),
+        canonical_inputs: is_x86 && !retain_guards,
+        address_guard_policy,
     })
 }
 
