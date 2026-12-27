@@ -164,8 +164,11 @@ class ScorecardTests(unittest.TestCase):
         def fake_render(binary, target, strict):
             return b'fn root() {\n  return;\n}\n'
 
+        calls = []
+
         def fake_cmd(binary, cmd_args, strict=False):
-            if cmd_args[0] == 'query':
+            calls.append((binary, cmd_args))
+            if cmd_args[0] == 'query' or cmd_args[:2] == ('index', '--query'):
                 return b'0x140470d30/ctx0\n'
             return b'fn root() {\n  return;\n}\n'
 
@@ -184,6 +187,9 @@ class ScorecardTests(unittest.TestCase):
             report = json.loads(data.read_text(encoding='utf-8'))
             table = md.read_text(encoding='utf-8')
         self.assertEqual(status, 0)
+        self.assertIn(('bin', ('index', '--query', Path('gd.index'), '--function', '0x140470d30')), calls)
+        self.assertEqual(card._side_cmd('baseline', ('index', '--query', Path('gd.index'), '--function', '0x140470d30')),
+                         ('query', Path('gd.index'), '--function', '0x140470d30'))
         self.assertIn('libcocos2d::CCAffineTransformInvert', report['fp_targets'])
         self.assertIn('strict_sha256', report['gd_stress']['GD::0x140512390(indexed)']['binary'])
         self.assertNotIn('strict_sha256', report['gd_stress']['GD::function:0x140470d30']['binary'])

@@ -595,6 +595,7 @@ impl<'a> PseudoPlan<'a> {
         }
         for n in 0..body.blocks.len() {
             if labels[n] {
+                labels[n] = false;
                 out.push(Step::Block(n, 1));
                 out.push(Step::Term(n, 2));
                 continue;
@@ -602,7 +603,7 @@ impl<'a> PseudoPlan<'a> {
             if emitted[n] {
                 continue;
             }
-            if !opts.strict && self.loop_at(out, structure, n, None, &mut emitted, &mut fallthrough) {
+            if !opts.strict && self.loop_at(out, structure, n, None, &mut emitted, &labels, &mut fallthrough) {
                 continue;
             }
             if fallthrough == Some(n) {
@@ -640,14 +641,14 @@ impl<'a> PseudoPlan<'a> {
             // directly, without a jump to the next printed label.
             if !opts.strict && !opts.verbose && let Term::Jump(edge) = &body.blocks[n].term {
                 let header = index(edge.block);
-                if header > n && emitted[..header].iter().all(|&done| done)
+                if header > n && emitted[..header].iter().enumerate().all(|(p, &done)| done && !labels[p])
                     && let Some(lp) = &structure.loops[header]
                     && structure.pred[header].iter().filter(|p| lp.latches.binary_search(p).is_err()).copied().eq([n])
-                    && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &mut fallthrough)
+                    && self.loop_at(out, structure, header, Some((n, edge)), &mut emitted, &labels, &mut fallthrough)
                 { continue; }
             }
             if !opts.strict
-                && (self.switch(out, n, &mut emitted) || self.if_at(out, n, &mut emitted, &mut fallthrough))
+                && (self.switch(out, n, &mut emitted) || self.if_at(out, n, &mut emitted, &labels, &mut fallthrough))
             {
                 continue;
             }
@@ -2227,5 +2228,56 @@ fn accounting_covers_folds_elisions_and_strict_fallback() -> Result<(), Box<dyn 
         plan.layout.pop();
         assert!(plan.verify_accounting(body).is_err());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pending_irreducible_scc_blocks_fallthrough_across_its_label() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::dossier::{Image, ReadonlyContract, Supplements};
+    use ir_analysis::{discover::{Discovery, Limits}, frame::FrameContract, view::IrView};
+    use ir_core::{memory::MemoryContract, text::parse};
+    let body = parse("fn @scc_fallthrough(%c0: bv1, %c1: bv1, %c2: bv1, %c3: bv1) -> () {
+entry:
+    br_if %c0, early, cont
+early:
+    ret
+left:
+    br_if %c2, right, exit
+right:
+    br_if %c3, left, exit
+cont:
+    br_if %c1, left, right
+exit:
+    ret
+}")?;
+    let entry = Address { pc: 0x1000, context: ContextId(0) };
+    let functions = BTreeMap::from([(entry, body)]);
+    let provenance = BTreeMap::new();
+    let frame = FrameContract::AbiPrivateLocals;
+    let abi = arch_common::abi::AAPCS;
+    let analysis = ir_analysis::analyze_with_options(&functions, &abi, 100_000, &provenance, frame)?;
+    let discovery = Discovery::default();
+    let input = Input {
+        module: "fixture", isa: "gba", abi_name: abi.name, abi: &abi,
+        image: Image { readonly_contract: ReadonlyContract::Supplied, placement: ir_index::ImagePlacement::Unmapped,
+            origin: "fixture", digest: None, mappings: &[], readonly: &[] },
+        discovery: &discovery, view: IrView::Canonical, functions: &functions, provenance: &provenance,
+        analysis: &analysis, memory: MemoryContract::Normal, frame, limits: Limits::default(),
+        supplements: Supplements::default(),
+    };
+    let text = super::render_pseudo_to_string(&input, &PseudoOptions::default(), None)?;
+    assert!(
+        text.contains("goto bb4;"),
+        "early-return branch must explicitly jump over pending SCC blocks bb2/bb3 to bb4:\n{text}"
+    );
+    let cont_pos = text.find("bb4:").ok_or("missing bb4 label")?;
+    let scc_pos = text.find("bb2:").ok_or("missing bb2 label")?;
+    assert!(scc_pos < cont_pos, "expected pending SCC bb2 before bb4:\n{text}");
+    let if_pos = text.find("if (").ok_or("missing early-return if")?;
+    assert!(
+        text[if_pos..scc_pos].contains("goto bb4;"),
+        "expected explicit jump to bb4 before pending SCC bb2:\n{text}"
+    );
     Ok(())
 }

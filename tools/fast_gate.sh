@@ -39,7 +39,8 @@ trap - INT TERM EXIT
 [ "$status" = 0 ] || exit "$status"
 cargo test --locked -p ir-sdk --lib
 cargo test --locked -p ir-sdk --test index_authoritative --test index_trace --test inspect_round90 --test pseudo_v2_w1 --test verify_w1_receipts --test learn_images --test challenge_phase --test opt_pipeline
-cargo test --locked -p ir-sat --test eval --test link --test compare
+cargo test --locked -p ir-sat --test compare
+cargo test --locked -p ir-sdk --test eval_guests --test eval_concolic --test eval_n64_exec --test eval_x64_modern --test link_authority
 cargo test --locked -p ir-runtime
 if [ "$(uname -s):$(uname -m)" = Linux:x86_64 ]; then
     cargo build --locked -p ir-linux-adapter

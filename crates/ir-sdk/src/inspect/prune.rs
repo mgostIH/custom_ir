@@ -129,6 +129,7 @@ pub(super) struct Policy {
     pub mxcsr: ir_index::MxcsrAssumption,
     pub assume_aligned_loads: bool,
     pub n64_immutable_payload: bool,
+    pub assume_canonical_addresses: bool,
 }
 
 pub(super) fn prepare(
@@ -142,6 +143,9 @@ pub(super) fn prepare(
 ) -> Result<BTreeMap<Address, FunctionProofs>, String> {
     let mut notes = BTreeMap::new();
     let mut premises = Vec::new();
+    if policy.assume_canonical_addresses {
+        premises.push("assume-canonical-memory-and-control-targets".into());
+    }
     if policy.mxcsr == ir_index::MxcsrAssumption::DefaultControlsAtOpSites {
         premises.push("assume-default-mxcsr".into());
     }
@@ -449,6 +453,45 @@ mod tests {
         assert_eq!(
             proof["premises"],
             serde_json::json!(facts.authority.premises)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_address_premise_is_recorded_on_incomplete_proof() -> Result<(), String> {
+        let mut module = fixture(
+            "fn @noop(%x: bv32) -> () { entry: ret }",
+        )?;
+        let policy = Policy {
+            assume_canonical_addresses: true,
+            ..Default::default()
+        };
+        let proofs = prepare(
+            &mut module,
+            ABI,
+            IrView::Canonical,
+            FRAME,
+            &[],
+            None,
+            policy,
+        )?;
+        let facts = &proofs[&ENTRY];
+        assert_eq!(facts.authority.completeness, ProofCompleteness::Partial);
+        assert_eq!(facts.authority.validity, ProofValidity::Conditional);
+        assert_eq!(
+            facts.authority.premises,
+            ["assume-canonical-memory-and-control-targets"]
+        );
+        let ast = decompile(&module, Some(&proofs))?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&ast.to_json().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let proof = &doc["functions"][0]["proof"];
+        assert_eq!(proof["status"], "Incomplete");
+        assert_eq!(proof["validity"], "Conditional");
+        assert_eq!(
+            proof["premises"],
+            serde_json::json!(["assume-canonical-memory-and-control-targets"])
         );
         Ok(())
     }

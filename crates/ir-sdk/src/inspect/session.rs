@@ -181,6 +181,34 @@ pub fn read_index(
     check_index(image, &index, options)?;
     Ok(index)
 }
+fn check_receipts(
+    image: &AdmittedImage,
+    receipts: &ir_workbench::claim::receipts::Session<'_>,
+    options: &Options<'_>,
+) -> Result<(), String> {
+    if image.is_patched() {
+        return Err(
+            "receipt sessions require an unmodified base image (patched revision rejected)".into(),
+        );
+    }
+    let expected = ir_workbench::claim::index_placement(receipts.image().mapping().placement());
+    let actual = ir_workbench::claim::index_placement(image.mapping().placement());
+    if receipts.image().digest() != image.digest()
+        || receipts.image().target() != image.target()
+        || expected != actual
+    {
+        return Err(
+            "receipt session image, target or placement does not match the inspected image".into(),
+        );
+    }
+    if receipts.assumes_default_mxcsr() != options.assume_default_mxcsr {
+        return Err(
+            "receipt session MXCSR assumption does not match inspection options".into(),
+        );
+    }
+    Ok(())
+}
+
 fn check_index(
     image: &AdmittedImage,
     index: &CalleeIndex,
@@ -304,8 +332,9 @@ pub fn inspect_fixture(
     if options.assume_default_mxcsr
         || options.n64_immutable_payload
         || (options.assume_aligned_loads && fixture == EmbeddedFixture::X86)
+        || options.resources.receipts.is_some()
     {
-        return Err("unsupported fixture assumption: MXCSR requires an executable, aligned loads require a GBA fixture".into());
+        return Err("unsupported fixture assumption: MXCSR and receipts require an executable, aligned loads require a GBA fixture".into());
     }
     let mut text = Vec::new();
     let label = match fixture {
@@ -553,6 +582,9 @@ fn run(
     let resources = options.resources;
     if let Some(index) = resources.index {
         check_index(image, index, options)?;
+    }
+    if let Some(receipts) = resources.receipts {
+        check_receipts(image, receipts, options)?;
     }
     let placement = ir_workbench::claim::index_placement(image.mapping().placement());
     let mxcsr = options.assume_default_mxcsr;
@@ -1278,6 +1310,7 @@ fn report_discovery(
         mxcsr,
         assume_aligned_loads: aligned,
         n64_immutable_payload: options.n64_immutable_payload,
+        assume_canonical_addresses: matches!(target.profile().isa(), arch_common::Isa::X86_64),
     });
     let mut slice_window: Option<ir_report::pseudo::PseudoWindow> = None;
     let mut slice_memory: Option<MemoryContract> = None;

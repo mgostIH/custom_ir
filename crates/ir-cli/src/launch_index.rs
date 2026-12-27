@@ -55,7 +55,7 @@ Cartridges:
 
 Profiling fixtures: index gba --fixture thumb, index n64 --fixture
 Offline profile queries: index --query INDEX --stats [--top-globals N]
-  or --who-touches ADDRESS, --global-struct SYMBOL, --callers SYMBOL
+  or --function SELECTOR, --who-touches ADDRESS, --global-struct SYMBOL, --callers SYMBOL
 "
 }
 
@@ -148,6 +148,10 @@ fn offline(args: &[OsString]) -> Result<ExitCode> {
                     top_globals: Some(parse_count("--top-globals", count)?),
                 }
             }
+            [flag, s] if flag == "--function" => QueryRequest::Function {
+                selector: text(s)?.into(),
+                verbose: false,
+            },
             [flag, s] if flag == "--callers" => QueryRequest::Callers {
                 selector: text(s)?.into(),
                 include_possible: false,
@@ -172,7 +176,7 @@ fn offline(args: &[OsString]) -> Result<ExitCode> {
                 witness_limit: None,
             },
             _ => return Err(
-                "expected --stats [--top-globals N], --callers, --global-struct or --who-touches"
+                "expected --stats [--top-globals N], --function, --callers, --global-struct or --who-touches"
                     .into(),
             ),
         };

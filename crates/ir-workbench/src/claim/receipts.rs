@@ -544,6 +544,8 @@ impl<'a> Session<'a> {
         &self.plan
     }
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
+    /// Borrow the admitted image against which this receipt session was re-lifted.
+    pub fn image(&self) -> &'a AdmittedImage { self.image }
     /// Borrow the project manifest that admitted this receipt session, if any.
     pub fn project(&self) -> Option<&'a Project> { self.project }
 

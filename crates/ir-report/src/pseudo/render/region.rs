@@ -256,7 +256,7 @@ impl<'a> PseudoPlan<'a> {
         }
     }
 
-    pub(super) fn if_at(&self, out: &mut Layout<'a>, n: usize, emitted: &mut [bool], fallthrough: &mut Option<usize>) -> bool {
+    pub(super) fn if_at(&self, out: &mut Layout<'a>, n: usize, emitted: &mut [bool], pending: &[bool], fallthrough: &mut Option<usize>) -> bool {
         let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
             return false;
         };
@@ -273,7 +273,7 @@ impl<'a> PseudoPlan<'a> {
                         || self.edge_args(next).next().is_some() || self.cfg.loops[go].is_some()
                         || !matches!(self.body.blocks[k].term, Term::Return(_) | Term::TrapExit(_))
                         || matches!(self.body.blocks[go].term, Term::Return(_) | Term::TrapExit(_))
-                        || (0..go).any(|p| !emitted[p] && p != k)
+                        || (0..go).any(|p| (!emitted[p] || pending[p]) && p != k)
                     { continue; }
                     out.push(Step::If(n, cond, inverted, 2));
                     emitted[k] = true;
@@ -295,7 +295,7 @@ impl<'a> PseudoPlan<'a> {
                 // No separately emitted edge may enter the join. Keep its label
                 // when it is needed by a parallel SSA binding or a loop.
                 let can_fall_through = !emitted[join]
-                    && claimed[..join].iter().all(|&b| b)
+                    && claimed[..join].iter().enumerate().all(|(p, &b)| b && !pending[p])
                     && self.cfg.pred[join].iter().all(|&p| p == n || claimed[p] && !emitted[p])
                     && self.cfg.loops[join].is_none()
                     && !self.body.blocks[join].params.iter().any(|p| self.live_params.contains(&p.id));
@@ -377,8 +377,9 @@ impl<'a> PseudoPlan<'a> {
         true
     }
 
+    #[allow(clippy::too_many_arguments, reason = "borrowed CFG, pending SCC labels and fallthrough cursor")]
     pub(super) fn loop_at(&self, out: &mut Layout<'a>, cfg: &Cfg, n: usize, preheader: Option<(usize, &'a Edge)>,
-        emitted: &mut [bool], fallthrough: &mut Option<usize>,
+        emitted: &mut [bool], pending: &[bool], fallthrough: &mut Option<usize>,
     ) -> bool {
         let Some(lp) = &cfg.loops[n] else { return false; };
         let [latch] = lp.latches.as_slice() else {
@@ -428,7 +429,7 @@ impl<'a> PseudoPlan<'a> {
                 out.push(Step::While(n, cond, inverted));
                 self.region_arm(out, enter, &nodes, 3, emitted);
                 out.push(Step::Close(2));
-                self.loop_exit(out, n, n, exit, emitted, fallthrough);
+                self.loop_exit(out, n, n, exit, emitted, pending, fallthrough);
                 return true;
             }
         }
@@ -476,7 +477,7 @@ impl<'a> PseudoPlan<'a> {
         } else {
             out.push(Step::DoWhile(test, cond, inverted, jump.map(|_| latch)));
         }
-        self.loop_exit(out, n, test, exit, emitted, fallthrough);
+        self.loop_exit(out, n, test, exit, emitted, pending, fallthrough);
         true
     }
 
@@ -486,10 +487,11 @@ impl<'a> PseudoPlan<'a> {
         { out.push(Step::Label(n, 1)); }
     }
 
-    fn loop_exit(&self, out: &mut Layout<'a>, header: usize, test: usize, exit: &'a Edge, emitted: &[bool], fallthrough: &mut Option<usize>) {
+    #[allow(clippy::too_many_arguments, reason = "borrowed loop bounds, pending SCC labels and fallthrough cursor")]
+    fn loop_exit(&self, out: &mut Layout<'a>, header: usize, test: usize, exit: &'a Edge, emitted: &[bool], pending: &[bool], fallthrough: &mut Option<usize>) {
         let n = index(exit.block);
         if !self.opts.verbose && self.cfg.pred[n].as_slice() == [test] && self.edge_args(exit).next().is_none()
-            && (header + 1..emitted.len()).find(|&i| !emitted[i]) == Some(n)
+            && (header + 1..emitted.len()).find(|&i| !emitted[i] || pending[i]) == Some(n)
         {
             *fallthrough = Some(n);
         } else {

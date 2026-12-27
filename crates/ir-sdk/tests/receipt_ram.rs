@@ -713,3 +713,39 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn inspect_rejects_mismatched_receipt_image_and_mxcsr() -> Result<()> {
+    use ir_sdk::inspect::{InspectionFormat, InspectionOptions, InspectionResources, inspect_image};
+    let dir = Scratch::new();
+    let a = elf(&dir.0, "a", 42, "movzbl (%rsi),%eax; nop")?;
+    let b = elf(&dir.0, "b", 43, "movzbl (%rsi),%eax; nop")?;
+    let prog_a = Image::<Elf64>::open_elf(&a.path)?;
+    let prog_b = Image::<Elf64>::open_elf(&b.path)?;
+    let receipts_a = ReceiptSession::load_program(&a.package, &prog_a, MxcsrPolicy::Checked)?;
+    let entry_a = prog_a.function_by_name("root")?.address();
+    let entry_b = prog_b.function_by_name("root")?.address();
+    let options = |mxcsr| InspectionOptions {
+        format: InspectionFormat::Pseudo,
+        assume_default_mxcsr: mxcsr,
+        resources: InspectionResources {
+            receipts: Some(receipts_a.as_session()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    inspect_image(prog_a.image(), entry_a, &options(false))?;
+    let wrong_image = inspect_image(prog_b.image(), entry_b, &options(false))
+        .expect_err("receipts from image a must be rejected on image b");
+    assert!(
+        wrong_image.contains("does not match"),
+        "unexpected error: {wrong_image}"
+    );
+    let wrong_mxcsr = inspect_image(prog_a.image(), entry_a, &options(true))
+        .expect_err("checked receipts must be rejected under assume_default_mxcsr");
+    assert!(
+        wrong_mxcsr.contains("MXCSR"),
+        "unexpected error: {wrong_mxcsr}"
+    );
+    Ok(())
+}

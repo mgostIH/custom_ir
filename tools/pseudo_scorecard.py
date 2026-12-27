@@ -184,7 +184,7 @@ def gd_stress_targets(gd_exe, gd_index=None):
             'inspect', '--pe', gd_exe, '--index', gd_index, '--entry', '0x140471660',
             '--root-only', '--format', 'pseudo', '--assume-default-mxcsr',
         )
-        suite['GD::function:0x140470d30'] = ('query', gd_index, '--function', '0x140470d30')
+        suite['GD::function:0x140470d30'] = ('index', '--query', gd_index, '--function', '0x140470d30')
     return suite
 COLUMNS = {'lines': 'Lines', 'tokens': 'Tokens', 'sbb': 'SBB', 'adc': 'ADC',
            'sign_tests': 'Sign', 'shift_masks': 'Mask', 'block_params': 'Params',
@@ -301,6 +301,14 @@ def render_cmd(binary, cmd_args, strict=False):
     return data
 
 
+def _side_cmd(side, cmd_args):
+    # Preserve the R89 baseline's retired `query` spelling while routing
+    # R90+ candidate / single-binary invocations through `index --query`.
+    if side == 'baseline' and cmd_args[:2] == ('index', '--query'):
+        return ('query', *cmd_args[2:])
+    return cmd_args
+
+
 def _score_group(binaries, suite, runner, strict_enabled=True):
     totals = {side: dict.fromkeys(COLUMNS, 0) for side in binaries}
     ext_totals = {side: dict.fromkeys(EXTENDED_COLUMNS, 0) for side in binaries}
@@ -309,12 +317,13 @@ def _score_group(binaries, suite, runner, strict_enabled=True):
     for name, target in suite.items():
         sides = {}
         for side, binary in binaries.items():
-            text = runner(binary, target, False).decode('utf-8')
+            side_target = _side_cmd(side, target)
+            text = runner(binary, side_target, False).decode('utf-8')
             counts = metrics(text)
             ext = extended_metrics(text)
             entry = {'metrics': counts, 'extended': ext}
             if strict_enabled:
-                entry['strict_sha256'] = hashlib.sha256(runner(binary, target, True)).hexdigest()
+                entry['strict_sha256'] = hashlib.sha256(runner(binary, side_target, True)).hexdigest()
             sides[side] = entry
             for k, count in counts.items():
                 totals[side][k] += count
