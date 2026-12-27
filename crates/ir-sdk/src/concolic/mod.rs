@@ -1399,13 +1399,16 @@ fn validate_mem_caps(mem: &[(u64, Vec<u8>)]) -> Result<()> {
 }
 
 fn winning_trap(run: &ir_sat::concolic::Execution) -> Option<ir_sat::concolic::TrapHit> {
-    run.trap.or_else(|| {
-        run.trap_events
-            .iter()
-            .copied()
-            .find(|t| t.reason != ir_core::ast::TrapReason::Unimplemented)
-            .or_else(|| run.trap_events.first().copied())
-    })
+    run.trap
+        .filter(|t| t.reason != ir_core::ast::TrapReason::Unimplemented)
+        .or_else(|| {
+            run.trap_events
+                .iter()
+                .copied()
+                .find(|t| t.reason != ir_core::ast::TrapReason::Unimplemented)
+        })
+        .or(run.trap)
+        .or_else(|| run.trap_events.first().copied())
 }
 
 fn replay_verify_guest(

@@ -629,6 +629,92 @@ fn non_terminating_trap_event_is_retained_and_verified_past_earlier_unimplemente
     );
     let trap = winner.trap.as_ref().expect("retained non-terminating trap");
     assert_eq!(trap.reason, ir_core::ast::TrapReason::Arch(7));
+
+    // Modeled Op::Trap followed by terminal TrapExit(Unimplemented): winning_trap
+    // must still select the modeled Arch(7) trap over terminal Unimplemented.
+    let trailing_unimpl = ir_core::text::parse(
+        "fn @trap_then_unimpl(%x: bv32) -> bv32 {
+           entry:
+             %c: bv1 = eq %x, 9:bv32
+             br_if %c, modeled_trap, done
+           modeled_trap:
+             trap[7]
+             trap_exit[unimplemented]
+           done:
+             ret 0:bv32
+         }",
+    )
+    .expect("parse trailing unimpl IR");
+    let trailing_report = execute_concolic_ir(
+        &trailing_unimpl,
+        StandaloneConcolicSpec {
+            target: Some(ConcolicTarget::Trap),
+            limits: ConcolicLimits::default(),
+            verify_winner: true,
+            ..Default::default()
+        },
+    )
+    .expect("concolic trailing unimpl");
+    assert_eq!(trailing_report.outcome, ConcolicOutcome::Reached);
+    let trailing_win = trailing_report.winner().expect("trailing winner");
+    assert!(trailing_win.replay_verified);
+    assert_eq!(
+        trailing_win.trap.as_ref().map(|t| t.reason),
+        Some(ir_core::ast::TrapReason::Arch(7))
+    );
+
+    // Public W^X entry points must reject unsorted slices before partition_point.
+    let unsorted_regions = vec![
+        ir_eval::sandbox::MemoryRegion {
+            start: 0x500000,
+            bytes: vec![0x00],
+            writable: true,
+            name: "high".into(),
+        },
+        ir_eval::sandbox::MemoryRegion {
+            start: TEST_TEXT_BASE,
+            bytes: vec![0x90],
+            writable: true,
+            name: "low".into(),
+        },
+    ];
+    assert!(
+        ir_sdk::eval::check_captured_code(&unsorted_regions, TEST_TEXT_BASE, &[0xc3], "").is_err(),
+        "check_captured_code must reject unsorted slices"
+    );
+    let elf = build_test_elf(&[(TEST_TEXT_BASE, "f", &[0xc3])]);
+    let base = Program::<Elf64>::from_elf_bytes(elf).expect("load elf");
+    assert!(
+        ir_sdk::eval::check_image_code(base.image(), &unsorted_regions).is_err(),
+        "check_image_code must reject unsorted slices"
+    );
+
+    // GBA snapshot binding must honor `$t` using the same register parser as admission.
+    let mut rom = vec![0u8; 0x200];
+    rom[0xc0..0xc2].copy_from_slice(&0x4770u16.to_le_bytes()); // Thumb: bx lr
+    let gba = Program::<Gba>::from_gba_bytes(
+        rom,
+        None,
+        ir_image::AdmissionPolicy::AllowRawCartridge,
+    )
+    .expect("load raw gba");
+    let gba_snap = ir_index::trace::Snapshot {
+        entry: 0x0800_00c0,
+        regs: BTreeMap::from([
+            ("$t".to_owned(), "0x1".to_owned()),
+            ("sp".to_owned(), "0x03007f00".to_owned()),
+            ("lr".to_owned(), "0x080000c5".to_owned()),
+        ]),
+        memory: Vec::new(),
+        note: None,
+    };
+    let gba_eval = evaluate_snapshot(gba.image(), &gba_snap, GuestEvalSpec::default())
+        .expect("gba $t=1 snapshot replay must enter Thumb mode");
+    assert_eq!(gba_eval.stop, EvalStop::Returned);
+    assert_eq!(
+        gba_eval.entry.map(|a| a.context),
+        Some(arch_common::registers::gba::THUMB)
+    );
 }
 
 #[test]
@@ -813,4 +899,30 @@ fn cranelift_parity_nested_call_depth_limit_and_uninit_scratch_buffer() {
         "two-function tail cycle must report Unsupported, got {:?}",
         pair_cycle.status
     );
+
+    // Finite indirect tail jump (`tail_fin_a` -> `tail_fin_b` -> `ret`) exercises
+    // the iterative `'tail` loop cleanly to completion.
+    let tail_fin_a: &[u8] = &[
+        0x48, 0xb8, 0x80, 0x10, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe0,
+    ];
+    let tail_fin_b: &[u8] = &[0x8d, 0x47, 0x05, 0xc3]; // lea eax, [rdi + 5]; ret
+    let fin_elf = build_test_elf(&[
+        (TEST_TEXT_BASE + 0x70, "tail_fin_a", tail_fin_a),
+        (TEST_TEXT_BASE + 0x80, "tail_fin_b", tail_fin_b),
+    ]);
+    let fin_prog = Program::<Elf64>::from_elf_bytes(fin_elf).expect("load finite tail elf");
+    let fin_tail = fin_prog
+        .function(TEST_TEXT_BASE + 0x70)
+        .expect("tail_fin_a")
+        .eval()
+        .reg_u64(rdi, 37)
+        .expect("rdi")
+        .run_with_cranelift_parity()
+        .expect("finite indirect tail parity");
+    assert!(
+        fin_tail.matched(),
+        "finite indirect tail parity failed: {:?}",
+        fin_tail.status
+    );
+    assert_eq!(fin_tail.interpreted.register(rax).map(Bits::low_u64), Some(42));
 }

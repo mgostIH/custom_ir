@@ -17,6 +17,23 @@ use super::{
     guest::{ANALYST_MEM, Guest, MAX_MAPPED_BYTES, execute_guest_eval},
 };
 
+fn validate_regions(regions: &[MemoryRegion]) -> std::result::Result<(), String> {
+    let mut prev_end: Option<u64> = None;
+    for region in regions {
+        let end = region
+            .start
+            .checked_add(region.bytes.len() as u64)
+            .ok_or("memory region range overflows address space")?;
+        if let Some(prev) = prev_end
+            && region.start < prev
+        {
+            return Err("memory regions must be sorted and non-overlapping".into());
+        }
+        prev_end = Some(end);
+    }
+    Ok(())
+}
+
 /// Verify that no writable or modified memory span overlaps executable bytes.
 pub fn check_captured_code(
     regions: &[MemoryRegion],
@@ -24,6 +41,7 @@ pub fn check_captured_code(
     code: &[u8],
     label: &str,
 ) -> std::result::Result<(), String> {
+    validate_regions(regions)?;
     let end = pc
         .checked_add(code.len() as u64)
         .ok_or("executable code range overflows")?;
@@ -85,12 +103,7 @@ pub fn check_boot_code(
     regions: &[MemoryRegion],
 ) -> std::result::Result<(), String> {
     let payload = image.kernel_range();
-    for region in regions {
-        region
-            .start
-            .checked_add(region.bytes.len() as u64)
-            .ok_or("memory region range overflows address space")?;
-    }
+    validate_regions(regions)?;
     let overlap = |start, end| {
         let first = regions.partition_point(|r| r.start.saturating_add(r.bytes.len() as u64) <= start);
         regions
@@ -192,7 +205,7 @@ pub(crate) fn resolve_captured_entry(
                 capture
                     .regs
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("t"))
+                    .find(|(k, _)| guest.register(k).is_ok_and(|reg| reg.id == t_reg))
                     .and_then(|(_, v)| Bits::parse(ir_core::ast::Width::B1, v).ok())
                     .map(|b| b.low_u64())
             });

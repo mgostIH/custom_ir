@@ -638,7 +638,8 @@ impl ParityHost {
             });
             return Err("parity memory fault".into());
         }
-        // Validate every byte's mapping and writability before mutating any byte.
+        // Validate every byte is mapped first (`UnmappedWrite` takes precedence
+        // over `ReadOnlyWrite`), then validate writability before mutating.
         for i in 0..size {
             let Some(cur) = addr.checked_add(i as u64) else {
                 self.fault = Some(EvalStop::UnmappedWrite {
@@ -648,15 +649,23 @@ impl ParityHost {
                 });
                 return Err("parity memory fault".into());
             };
-            let Some(region) = self.regions.iter().find(|r| r.contains(cur, 1).is_some()) else {
+            if !self.regions.iter().any(|r| r.contains(cur, 1).is_some()) {
                 self.fault = Some(EvalStop::UnmappedWrite {
                     addr,
                     size,
                     pc: None,
                 });
                 return Err("parity memory fault".into());
-            };
-            if !region.writable {
+            }
+        }
+        for i in 0..size {
+            let cur = addr + i as u64;
+            if self
+                .regions
+                .iter()
+                .find(|r| r.contains(cur, 1).is_some())
+                .is_some_and(|region| !region.writable)
+            {
                 self.fault = Some(EvalStop::ReadOnlyWrite {
                     addr,
                     size,

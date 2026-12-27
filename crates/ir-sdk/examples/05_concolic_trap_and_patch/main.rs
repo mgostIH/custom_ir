@@ -410,8 +410,13 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     let optional_benchmark_count = match std::env::var("CUSTOM_IR_BENCHMARKS_DIR") {
         Ok(dir) if !dir.is_empty() => {
             let bench_elf = PathBuf::from(dir).join("concolic/bin/concolic_easy.elf");
-            if bench_elf.is_file() {
-                let bench_prog = Program::<Elf64>::open_elf(&bench_elf)?;
+            if !bench_elf.is_file() {
+                return Err(SdkError::invalid_argument(format!(
+                    "CUSTOM_IR_BENCHMARKS_DIR is set but missing {}",
+                    bench_elf.display()
+                )));
+            }
+            let bench_prog = Program::<Elf64>::open_elf(&bench_elf)?;
                 let sym = ir_sdk::inspect::elf_symbol(
                     match bench_prog.image().bytes() {
                         ir_image::ImageBytes::Elf(e) => e,
@@ -451,9 +456,12 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
                     }
                 }
                 let replayed = eval_req.run()?;
-                if replayed.register(rax).map(Bits::low_u64) != Some(0x100) {
+                if !replayed.stop.is_returned()
+                    || replayed.register(rax).map(Bits::low_u64) != Some(0x100)
+                {
                     return Err(SdkError::analysis(format!(
-                        "magic_and_bounds replay rax={:?}, expected 0x100",
+                        "magic_and_bounds replay stop={:?} rax={:?}, expected Returned/0x100",
+                        replayed.stop,
                         replayed.register(rax).map(Bits::low_u64)
                     )));
                 }
@@ -476,9 +484,6 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
                     .ok_or_else(|| SdkError::analysis("magic_and_bounds missing verified seed"))?;
                 seed.verify_on(&bench_prog, 10_000)?;
                 Some(1)
-            } else {
-                None
-            }
         }
         _ => None,
     };
