@@ -56,10 +56,10 @@ pub use ir_core::{
 use ir_sat::proof::{self, Procedure};
 pub use ir_sat::{
     proof::{
-        BvVal, Byte, CheckTelemetry, CheckedSummary, Classification, Clauses, Dependencies,
-        Diagnostic, Error, EvidenceKind, Gf2PackedDecline, GhostState, Goal, Kind, Layout,
-        LinearFallback, LinearMap, Map, Origin, ReplayWitness, Scope, Slice, Snapshot, Sort, State,
-        Term, TerminationStatus, Terms, Universal, Unsigned,
+        BridgeLimit, BvVal, Byte, CheckTelemetry, CheckedSummary, Classification, Clauses,
+        Dependencies, Diagnostic, Error, EvidenceKind, Gf2PackedDecline, GhostState, Goal, Kind,
+        Layout, LinearFallback, LinearMap, Map, Origin, ReplayWitness, Scope, Slice, Snapshot,
+        Sort, State, Term, TerminationStatus, Terms, Universal, Unsigned,
     },
     receipt::MachineKind,
 };

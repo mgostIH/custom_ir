@@ -41,7 +41,7 @@ fn solver_delta_saturates_and_keeps_latest_reasons() {
     };
     let latest = SolverStats {
         gf2_packed_last_decline: Some(Gf2PackedDecline::NodeCap),
-        linear_last_fallback: Some(LinearFallback::Validation),
+        linear_last_fallback: Some(LinearFallback::Limit(BridgeLimit::Verification)),
         ..SolverStats::default()
     };
     assert_eq!(latest.delta_since(&earlier), latest);
