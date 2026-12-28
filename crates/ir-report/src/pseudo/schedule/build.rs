@@ -491,13 +491,13 @@ impl Builder<'_, '_> {
         self.begin(D::Sequence(Sequence::Root));
         for (index, &step) in plan.layout.iter().enumerate() {
             match step {
-                Step::Block(n, _) => {
+                Step::Block(n) => {
                     self.leaf(D::Label(block(n)));
                     self.instructions(n);
                 }
-                Step::Label(n, _) => self.leaf(D::Label(block(n))),
-                Step::Instructions(n, _) => self.instructions(n),
-                Step::Term(n, _) | Step::Guard(n, _) => {
+                Step::Label(n) => self.leaf(D::Label(block(n))),
+                Step::Instructions(n) => self.instructions(n),
+                Step::Term(n) | Step::Guard(n) => {
                     if let Some((_, trap, ..)) = plan.guards[n] {
                         self.guard(n, trap, matches!(step, Step::Term(..)))?;
                     } else if !plan.opts.strict && matches!(plan.body.blocks[n].term, Term::BranchIf { .. }) {
@@ -506,10 +506,10 @@ impl Builder<'_, '_> {
                         self.transfer(n, T::Explicit);
                     }
                 }
-                Step::Call(n, _) => self.transfer(n, T::Call),
-                Step::Linear { n, bind, .. } => self.transfer(n, if bind { T::Bind } else { T::Fallthrough }),
-                Step::Preheader(n, _) => self.transfer(n, T::Preheader),
-                Step::Bind(edge, _, owner) | Step::Goto(edge, _, owner) => {
+                Step::Call(n) => self.transfer(n, T::Call),
+                Step::Linear { n, bind } => self.transfer(n, if bind { T::Bind } else { T::Fallthrough }),
+                Step::Preheader(n) => self.transfer(n, T::Preheader),
+                Step::Bind(edge, owner) | Step::Goto(edge, owner) => {
                     let id = self.refs.edge(edge);
                     if let Some(Site::Term(b)) = owner {
                         self.transfer(b.0 as usize, T::Fallthrough);
@@ -526,15 +526,15 @@ impl Builder<'_, '_> {
                     self.leaf(D::Edge { id, action });
                 }
                 Step::Join(n) => self.leaf(D::Join(block(n))),
-                Step::If(n, _, inverted, _) => self.conditional(n, inverted, true)?,
-                Step::ElseIf(_) => self.otherwise(true)?,
-                Step::Else(_) => self.otherwise(false)?,
-                Step::Close(_) => self.close_region()?,
-                Step::Switch((ctx, selector), _) => self.begin(D::Switch {
+                Step::If(n, inverted) => self.conditional(n, inverted, true)?,
+                Step::ElseIf => self.otherwise(true)?,
+                Step::Else => self.otherwise(false)?,
+                Step::Close => self.close_region()?,
+                Step::Switch((ctx, selector)) => self.begin(D::Switch {
                     context: ctx.map(|c| self.refs.expr(c)),
                     selector: self.refs.expr(selector),
                 }),
-                Step::Case(n, (context, key), _) => {
+                Step::Case(n, (context, key)) => {
                     if matches!(self.current(), Some(D::Case { .. })) {
                         self.close()?;
                     }
@@ -543,21 +543,21 @@ impl Builder<'_, '_> {
                         usize::from(plan.comparisons[n].is_some_and(|p| p.equality() == Some(false)));
                     self.begin(D::Case { matched: EdgeId { source: block(n), ordinal }, context, key });
                 }
-                Step::Default(_) => {
+                Step::Default => {
                     let Some(D::Case { matched, .. }) = self.current() else {
                         return Err("default outside switch".into());
                     };
                     self.close()?;
                     self.begin(D::Default(other(matched)));
                 }
-                Step::Break(_) => self.leaf(D::Break),
-                Step::While(n, _, inverted) => {
+                Step::Break => self.leaf(D::Break),
+                Step::While(n, inverted) => {
                     self.instructions(n);
                     let enter = EdgeId { source: block(n), ordinal: usize::from(inverted) };
                     self.begin(D::Loop { header: block(n), form: LoopForm::While { enter } });
                 }
                 Step::Do | Step::Loop => {
-                    let Some(Step::Block(n, _) | Step::Label(n, _) | Step::Instructions(n, _)) =
+                    let Some(Step::Block(n) | Step::Label(n) | Step::Instructions(n)) =
                         plan.layout.get(index + 1)
                     else {
                         return Err("missing loop header".into());
@@ -565,11 +565,11 @@ impl Builder<'_, '_> {
                     let form = if matches!(step, Step::Do) { LoopForm::DoWhile } else { LoopForm::Endless };
                     self.begin(D::Loop { header: block(*n), form });
                 }
-                Step::LoopTest(_, n, _, inverted) | Step::DoWhile(n, _, inverted, _) => {
+                Step::LoopTest(n, inverted) | Step::DoWhile(n, inverted, _) => {
                     self.instructions(n);
                     let again = EdgeId { source: block(n), ordinal: usize::from(inverted) };
                     self.begin(D::LoopTest { again, capture: matches!(step, Step::LoopTest(..)) });
-                    if let Step::DoWhile(_, _, _, split) = step {
+                    if let Step::DoWhile(_, _, split) = step {
                         if let Some(jump) = split {
                             self.transfer(jump, T::SplitBackedge);
                         }
@@ -577,11 +577,11 @@ impl Builder<'_, '_> {
                         self.close()?;
                     }
                 }
-                Step::Continue(_) => {
+                Step::Continue => {
                     self.close()?;
                     self.close()?;
                 }
-                Step::Backedge(_) => self.leaf(D::Continue),
+                Step::Backedge => self.leaf(D::Continue),
             }
         }
         // Return joins are absent from layout. Walk by start ID, never by

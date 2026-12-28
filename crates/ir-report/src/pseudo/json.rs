@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use ir_core::{
     ast::Operand,
-    provenance::{Address, Site},
+    provenance::Address,
 };
 use serde_json::{Value, json};
 
@@ -112,8 +112,8 @@ fn plan_to_json(
     overlay: Option<&dyn PresentationOverlay>,
     strict: bool,
 ) -> io::Result<Value> {
-    let function = lower::prepared(plan, None)?;
-    let mut doc = arena::function(&function, None);
+    let function = lower::prepared(plan, String::new())?;
+    let mut doc = arena::function(&function, None, true);
     let overlay_fn = if strict {
         None
     } else {
@@ -177,38 +177,6 @@ fn plan_to_json(
         }
         doc["nodes"][id.0]["access"] = access;
     }
-    for n in 0..plan.body.blocks.len() {
-        let id = function.provenance().statement(Site::Term(ir_core::ast::BlockId(n as u32))).expect("accounted transfer");
-        let dispatch = plan.dispatches.get(&n).map(|d| {
-            json!({
-                "base": fmt_operand(d.base),
-                "vptr_offset": d.vptr,
-                "slot_offset": d.offset,
-                "field": d.field.as_ref().map(field_label_json),
-            })
-        });
-        let fp_predicate = if strict {
-            None
-        } else {
-            plan.fp_comparisons
-                .get(n)
-                .and_then(|c| c.as_ref())
-                .map(|fp| {
-                    json!({
-                        "operator": fp.operator(),
-                        "lhs": fmt_operand(fp.lhs),
-                        "rhs": fmt_operand(fp.rhs),
-                        "format": match fp.format {
-                            ir_core::ast::FpFormat::F32 => "f32",
-                            ir_core::ast::FpFormat::F64 => "f64",
-                        },
-                    })
-                })
-        };
-        let term = &mut doc["nodes"][id.0];
-        term["dispatch"] = json!(dispatch);
-        term["fp_predicate"] = json!(fp_predicate);
-    }
     let (proof_branches, all_receipts): (Vec<String>, Vec<Value>) = if let Some(facts) = function.facts.as_deref() {
         (
             facts.branches.iter().map(|s| note_text(s).into_owned()).collect(),
@@ -254,8 +222,8 @@ impl Envelope<'_> {
     }
 }
 
-/// Render selected functions as a single versioned JSON document derived
-/// directly from [`PseudoPlan`] (with `verify_accounting` enforced per body).
+/// Render selected functions as a single versioned JSON document from the
+/// same verified display schedule used for retained text and zooms.
 pub fn render_pseudo_json(
     out: &mut impl Write,
     input: &Input<'_>,
@@ -411,6 +379,12 @@ mod tests {
         let transfer = |f: &Value| f["nodes"].as_array().expect("arena").iter()
             .find(|n| n["kind"] == "transfer" && n["block"] == 0).expect("entry transfer")["fp_predicate"].clone();
         assert_eq!(transfer(function)["operator"], "f32.lt_or_unordered");
+        let f = super::super::decompile_report(&input, entry, &PseudoOptions::default(), None)
+            .map_err(|e| e.to_string())?;
+        let zoom = f.zoom([ir_core::ast::BlockId(0)]).map_err(|e| e.to_string())?;
+        let projected: Value = serde_json::from_str(&zoom.to_json().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(transfer(&projected["functions"][0]), transfer(function));
         assert_eq!(function["proof"]["status"], "Unattempted");
         assert_eq!(function["nodes"][0]["kind"], "function");
         assert!(!function["expressions"].as_array().expect("expressions").is_empty());

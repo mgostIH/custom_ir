@@ -18,17 +18,16 @@ impl<'a> PseudoPlan<'a> {
         &self,
         out: &mut Layout<'a>,
         nodes: &[usize],
-        depth: usize,
         emitted: &mut [bool],
     ) {
         for &n in nodes {
             emitted[n] = true;
             if !self.opts.verbose && self.body.blocks[n].params.is_empty() {
-                out.push(Step::Instructions(n, depth));
+                out.push(Step::Instructions(n));
             } else {
-                out.push(Step::Block(n, depth));
+                out.push(Step::Block(n));
             }
-            self.region_linear_term(out, n, depth + 1, true);
+            self.region_linear_term(out, n, true);
         }
     }
 
@@ -103,10 +102,10 @@ impl<'a> PseudoPlan<'a> {
         Some(nodes)
     }
 
-    pub(super) fn region_linear_term(&self, out: &mut Layout<'a>, n: usize, depth: usize, chain: bool) {
+    pub(super) fn region_linear_term(&self, out: &mut Layout<'a>, n: usize, chain: bool) {
         let edge = self.body.blocks[n].term.edges().next().expect("linear region terminator");
         let bind = chain || self.edge_args(edge).next().is_some() || self.has_visible_instructions(n);
-        out.push(Step::Linear { n, depth, bind });
+        out.push(Step::Linear { n, bind });
     }
 
     pub(super) fn has_visible_instructions(&self, n: usize) -> bool {
@@ -122,14 +121,14 @@ impl<'a> PseudoPlan<'a> {
         })
     }
 
-    fn region_branch(&self, out: &mut Layout<'a>, shape: &BranchShape, depth: usize, emitted: &mut [bool]) {
-        if self.region_switch(out, shape, depth, emitted) { return; }
-        self.region_conditional(out, shape, depth, emitted)
+    fn region_branch(&self, out: &mut Layout<'a>, shape: &BranchShape, emitted: &mut [bool]) {
+        if self.region_switch(out, shape, emitted) { return; }
+        self.region_conditional(out, shape, emitted)
     }
 
     // An enclosing diamond or natural loop may already own the ladder.
     // Follow only the non-matching arm, and only through empty test blocks.
-    fn region_switch(&self, out: &mut Layout<'a>, shape: &BranchShape, depth: usize, emitted: &mut [bool]) -> bool {
+    fn region_switch(&self, out: &mut Layout<'a>, shape: &BranchShape, emitted: &mut [bool]) -> bool {
         if !matches!(shape.yes.as_slice(), [RegionNode::Branch(_)])
             && !matches!(shape.no.as_slice(), [RegionNode::Branch(_)])
         { return false; }
@@ -156,108 +155,103 @@ impl<'a> PseudoPlan<'a> {
         };
         if arms.len() < 2 { return false; }
         let returns = self.cfg.join(shape.block).is_some_and(|k| self.return_joins.contains_key(&k));
-        out.push(Step::Switch(selector, depth));
+        out.push(Step::Switch(selector));
         for (block, key, edge, nodes) in arms {
             emitted[block] = true;
-            out.push(Step::Case(block, key, depth + 1));
-            self.region_arm(out, edge, nodes, depth + 2, emitted);
+            out.push(Step::Case(block, key));
+            self.region_arm(out, edge, nodes, emitted);
             if !returns {
-                out.push(Step::Break(depth + 2));
+                out.push(Step::Break);
             }
         }
-        out.push(Step::Default(depth + 1));
-        self.region_arm(out, test.next, fallback, depth + 2, emitted);
-        out.push(Step::Close(depth));
+        out.push(Step::Default);
+        self.region_arm(out, test.next, fallback, emitted);
+        out.push(Step::Close);
         true
     }
 
-    fn region_conditional(&self, out: &mut Layout<'a>, shape: &BranchShape, depth: usize, emitted: &mut [bool]) {
+    fn region_conditional(&self, out: &mut Layout<'a>, shape: &BranchShape, emitted: &mut [bool]) {
         let n = shape.block;
-        let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else { unreachable!() };
+        let Term::BranchIf { yes, no, .. } = &self.body.blocks[n].term else { unreachable!() };
         let y_empty = self.region_empty(yes, &shape.yes);
         let z_empty = self.region_empty(no, &shape.no);
         let (yes, no, y, z) = if y_empty { (no, yes, &shape.no, &shape.yes) }
             else { (yes, no, &shape.yes, &shape.no) };
-        out.push(Step::If(n, cond, y_empty, depth));
-        self.region_arm(out, yes, y, depth + 1, emitted);
+        out.push(Step::If(n, y_empty));
+        self.region_arm(out, yes, y, emitted);
         if !y_empty && !z_empty {
             if let [RegionNode::Branch(next)] = z.as_slice()
                 && self.edge_args(no).next().is_none() && !self.has_visible_instructions(next.block)
             {
-                out.push(Step::ElseIf(depth));
+                out.push(Step::ElseIf);
                 emitted[next.block] = true;
-                return self.region_conditional(out, next, depth, emitted);
+                return self.region_conditional(out, next, emitted);
             }
-            out.push(Step::Else(depth));
-            self.region_arm(out, no, z, depth + 1, emitted);
+            out.push(Step::Else);
+            self.region_arm(out, no, z, emitted);
         } else {
-            self.region_arm(out, no, z, depth + 1, emitted);
+            self.region_arm(out, no, z, emitted);
         }
-        out.push(Step::Close(depth));
+        out.push(Step::Close);
     }
 
-    fn region_arm(&self, out: &mut Layout<'a>, edge: &'a Edge, nodes: &[RegionNode], depth: usize, emitted: &mut [bool]) {
-        out.push(Step::Bind(edge, depth, None));
-        self.region_nodes(out, nodes, depth, emitted, None)
+    fn region_arm(&self, out: &mut Layout<'a>, edge: &'a Edge, nodes: &[RegionNode], emitted: &mut [bool]) {
+        out.push(Step::Bind(edge, None));
+        self.region_nodes(out, nodes, emitted, None)
     }
 
-    fn region_nodes(&self, out: &mut Layout<'a>, nodes: &[RegionNode], depth: usize, emitted: &mut [bool],
+    fn region_nodes(&self, out: &mut Layout<'a>, nodes: &[RegionNode], emitted: &mut [bool],
         named_header: Option<usize>,
     ) {
         let instructions = |out: &mut Layout<'a>, n| {
             if named_header == Some(n) {
-                out.push(Step::Instructions(n, depth));
-                depth
+                out.push(Step::Instructions(n));
             } else {
-                self.region_instructions(out, n, depth)
+                self.region_instructions(out, n)
             }
         };
         for node in nodes {
             match node {
                 RegionNode::Linear(n) => {
                     emitted[*n] = true;
-                    let depth = instructions(out, *n);
-                    self.region_linear_term(out, *n, depth, false);
+                    instructions(out, *n);
+                    self.region_linear_term(out, *n, false);
                 }
                 RegionNode::Branch(shape) => {
                     emitted[shape.block] = true;
-                    let depth = instructions(out, shape.block);
-                    self.region_branch(out, shape, depth, emitted);
+                    instructions(out, shape.block);
+                    self.region_branch(out, shape, emitted);
                 }
                 RegionNode::Guard(n) => {
                     emitted[*n] = true;
-                    let depth = instructions(out, *n);
+                    instructions(out, *n);
                     let (_, _, go, _) = self.guards[*n].expect("checked guard");
-                    out.push(Step::Guard(*n, depth));
-                    out.push(Step::Bind(go, depth, None));
+                    out.push(Step::Guard(*n));
+                    out.push(Step::Bind(go, None));
                 }
                 RegionNode::Escape(n, on_true) => {
                     emitted[*n] = true;
-                    let depth = instructions(out, *n);
-                    let Term::BranchIf { cond, yes, no } = &self.body.blocks[*n].term else { unreachable!() };
+                    instructions(out, *n);
+                    let Term::BranchIf { yes, no, .. } = &self.body.blocks[*n].term else { unreachable!() };
                     let (escape, go) = if *on_true { (yes, no) } else { (no, yes) };
-                    out.push(Step::If(*n, cond, !*on_true, depth));
-                    out.push(Step::Goto(escape, depth + 1, None));
-                    out.push(Step::Close(depth));
-                    out.push(Step::Bind(go, depth, None));
+                    out.push(Step::If(*n, !*on_true));
+                    out.push(Step::Goto(escape, None));
+                    out.push(Step::Close);
+                    out.push(Step::Bind(go, None));
                 }
             }
         }
     }
 
-    fn region_instructions(&self, out: &mut Layout<'a>, n: usize, depth: usize) -> usize {
+    fn region_instructions(&self, out: &mut Layout<'a>, n: usize) {
         if self.body.blocks[n].params.iter().any(|p| self.live_params.contains(&p.id)) {
-            out.push(Step::Label(n, depth));
-            out.push(Step::Instructions(n, depth + 1));
-            depth + 1
-        } else {
-            out.push(Step::Instructions(n, depth));
-            depth
+            out.push(Step::Label(n));
         }
+        out.push(Step::Instructions(n));
     }
 
     pub(super) fn if_at(&self, out: &mut Layout<'a>, n: usize, placement: &mut Placement) -> bool {
-        let Term::BranchIf { cond, yes, no } = &self.body.blocks[n].term else {
+        let Term::BranchIf { yes, no, .. } = &self.body.blocks[n].term else {
             return false;
         };
         if self.guards[n].is_some() {
@@ -275,17 +269,17 @@ impl<'a> PseudoPlan<'a> {
                         || matches!(self.body.blocks[go].term, Term::Return(_) | Term::TrapExit(_))
                         || !placement.can_follow(0..go, |p| p == k)
                     { continue; }
-                    out.push(Step::If(n, cond, inverted, 2));
+                    out.push(Step::If(n, inverted));
                     placement.occupied[k] = true;
-                    out.push(Step::Bind(early, 3, None));
-                    let depth = self.region_instructions(out, k, 3);
-                    out.push(Step::Term(k, depth));
-                    out.push(Step::Close(2));
+                    out.push(Step::Bind(early, None));
+                    self.region_instructions(out, k);
+                    out.push(Step::Term(k));
+                    out.push(Step::Close);
                     placement.fallthrough = Some(go);
                     return true;
                 }
             }
-            return self.terminal_if(out, n, cond, yes, no, &mut placement.occupied);
+            return self.terminal_if(out, n, yes, no, &mut placement.occupied);
         };
         if !self.opts.verbose && yes.block != no.block {
             let mut claimed = placement.occupied.clone();
@@ -298,7 +292,7 @@ impl<'a> PseudoPlan<'a> {
                     && self.cfg.pred[join].iter().all(|&p| p == n || claimed[p] && !placement.occupied[p])
                     && self.cfg.loops[join].is_none()
                     && !self.body.blocks[join].params.iter().any(|p| self.live_params.contains(&p.id));
-                self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, 2, &mut placement.occupied);
+                self.region_branch(out, &BranchShape { block: n, yes: y, no: z }, &mut placement.occupied);
                 if can_fall_through {
                     placement.fallthrough = Some(join);
                 } else if !self.return_joins.contains_key(&join) {
@@ -322,15 +316,15 @@ impl<'a> PseudoPlan<'a> {
         } else {
             (yes, no, y, z, false)
         };
-        out.push(Step::If(n, cond, inverted, 2));
-        out.push(Step::Bind(yes, 3, None));
-        self.chain(out, &y, 3, emitted);
+        out.push(Step::If(n, inverted));
+        out.push(Step::Bind(yes, None));
+        self.chain(out, &y, emitted);
         if !z.is_empty() || !no.args.is_empty() {
-            out.push(Step::Else(2));
-            out.push(Step::Bind(no, 3, None));
-            self.chain(out, &z, 3, emitted);
+            out.push(Step::Else);
+            out.push(Step::Bind(no, None));
+            self.chain(out, &z, emitted);
         }
-        out.push(Step::Close(2));
+        out.push(Step::Close);
         if !self.return_joins.contains_key(&join) { out.push(Step::Join(join)); }
         true
     }
@@ -339,7 +333,6 @@ impl<'a> PseudoPlan<'a> {
         &self,
         out: &mut Layout<'a>,
         n: usize,
-        cond: &'a Operand,
         yes: &'a Edge,
         no: &'a Edge,
         emitted: &mut [bool],
@@ -357,28 +350,27 @@ impl<'a> PseudoPlan<'a> {
         if !local(yes) || !local(no) {
             return false;
         }
-        out.push(Step::If(n, cond, false, 2));
+        out.push(Step::If(n, false));
         for (i, edge) in [yes, no].into_iter().enumerate() {
             if i != 0 {
-                out.push(Step::Else(2));
+                out.push(Step::Else);
             }
             let k = index(edge.block);
             emitted[k] = true;
-            out.push(Step::Bind(edge, 3, None));
-            let depth = if self.opts.verbose {
-                out.push(Step::Block(k, 3));
-                4
+            out.push(Step::Bind(edge, None));
+            if self.opts.verbose {
+                out.push(Step::Block(k));
             } else {
-                self.region_instructions(out, k, 3)
-            };
-            out.push(Step::Term(k, depth));
+                self.region_instructions(out, k);
+            }
+            out.push(Step::Term(k));
         }
-        out.push(Step::Close(2));
+        out.push(Step::Close);
         true
     }
 
     pub(super) fn loop_at(&self, out: &mut Layout<'a>, cfg: &Cfg, n: usize,
-        preheader: Option<(usize, &'a Edge)>, placement: &mut Placement,
+        preheader: Option<usize>, placement: &mut Placement,
     ) -> bool {
         let Some(lp) = &cfg.loops[n] else { return false; };
         let emitted = placement.occupied.as_mut_slice();
@@ -389,19 +381,19 @@ impl<'a> PseudoPlan<'a> {
             if lp.members.iter().any(|&i| emitted[i] || self.guards[i].is_some()) {
                 return false;
             }
-            if let Some((p, edge)) = preheader { out.push(Step::Preheader(p, edge)); }
+            if let Some(p) = preheader { out.push(Step::Preheader(p)); }
             out.push(Step::Loop);
             for i in std::iter::once(n).chain(lp.members.iter().copied().filter(|&i| i != n)) {
                 emitted[i] = true;
-                out.push(Step::Block(i, 3));
+                out.push(Step::Block(i));
                 if let Term::Jump(edge) = &self.body.blocks[i].term && index(edge.block) == n {
-                    out.push(Step::Bind(edge, 4, Some(Site::Term(BlockId(i as u32)))));
-                    out.push(Step::Backedge(4));
+                    out.push(Step::Bind(edge, Some(Site::Term(BlockId(i as u32)))));
+                    out.push(Step::Backedge);
                 } else {
-                    out.push(Step::Term(i, 4));
+                    out.push(Step::Term(i));
                 }
             }
-            out.push(Step::Close(2));
+            out.push(Step::Close);
             return true;
         };
         let latch = *latch;
@@ -423,12 +415,12 @@ impl<'a> PseudoPlan<'a> {
                 claimed[n] = true;
                 let Some(nodes) = self.region(cfg, n, index(enter.block), n, &mut claimed, 24, None) else { continue; };
                 if !complete(&claimed, emitted, exit) || !claimed[latch] || emitted[latch] { continue; }
-                if let Some((p, edge)) = preheader { out.push(Step::Preheader(p, edge)); }
+                if let Some(p) = preheader { out.push(Step::Preheader(p)); }
                 self.loop_header(out, cfg, n, latch);
                 emitted[n] = true;
-                out.push(Step::While(n, cond, inverted));
-                self.region_arm(out, enter, &nodes, 3, emitted);
-                out.push(Step::Close(2));
+                out.push(Step::While(n, inverted));
+                self.region_arm(out, enter, &nodes, emitted);
+                out.push(Step::Close);
                 self.loop_exit(out, n, n, exit, placement);
                 return true;
             }
@@ -460,22 +452,22 @@ impl<'a> PseudoPlan<'a> {
         claimed[test] = true;
         claimed[latch] = true;
         if !complete(&claimed, emitted, exit) { return false; }
-        if let Some((p, edge)) = preheader { out.push(Step::Preheader(p, edge)); }
+        if let Some(p) = preheader { out.push(Step::Preheader(p)); }
         self.loop_header(out, cfg, n, latch);
         out.push(Step::Do);
-        self.region_nodes(out, &nodes, 3, emitted, Some(n));
+        self.region_nodes(out, &nodes, emitted, Some(n));
         emitted[latch] = true;
         emitted[test] = true;
-        if test == n { out.push(Step::Instructions(n, 3)); }
-        else { self.region_instructions(out, test, 3); }
+        if test == n { out.push(Step::Instructions(n)); }
+        else { self.region_instructions(out, test); }
         if self.edge_args(back).next().is_some() {
             // Evaluate the condition with the old parameter values. Parallel
             // backedge bindings are performed only on the continuing edge.
-            out.push(Step::LoopTest(n, test, cond, inverted));
-            out.push(Step::Bind(back, 4, jump.map(|_| Site::Term(BlockId(latch as u32)))));
-            out.push(Step::Continue(n));
+            out.push(Step::LoopTest(test, inverted));
+            out.push(Step::Bind(back, jump.map(|_| Site::Term(BlockId(latch as u32)))));
+            out.push(Step::Continue);
         } else {
-            out.push(Step::DoWhile(test, cond, inverted, jump.map(|_| latch)));
+            out.push(Step::DoWhile(test, inverted, jump.map(|_| latch)));
         }
         self.loop_exit(out, n, test, exit, placement);
         true
@@ -484,7 +476,7 @@ impl<'a> PseudoPlan<'a> {
     fn loop_header(&self, out: &mut Layout<'a>, cfg: &Cfg, n: usize, latch: usize) {
         if self.opts.verbose || cfg.pred[n].iter().any(|&p| p != latch)
             || self.body.blocks[n].params.iter().any(|p| self.live_params.contains(&p.id))
-        { out.push(Step::Label(n, 1)); }
+        { out.push(Step::Label(n)); }
     }
 
     fn loop_exit(&self, out: &mut Layout<'a>, header: usize, test: usize, exit: &'a Edge, placement: &mut Placement) {
@@ -494,7 +486,7 @@ impl<'a> PseudoPlan<'a> {
         {
             placement.fallthrough = Some(n);
         } else {
-            out.push(Step::Goto(exit, 2, None))
+            out.push(Step::Goto(exit, None))
         }
     }
 
@@ -538,16 +530,16 @@ impl<'a> PseudoPlan<'a> {
             return false;
         }
         let join = self.cfg.join(n).filter(|k| !self.return_joins.contains_key(k));
-        out.push(Step::Switch(selector, 2));
+        out.push(Step::Switch(selector));
         let mut breaks = false;
         for (block, key, edge) in chain {
             emitted[block] = true;
-            out.push(Step::Case(block, key, 3));
+            out.push(Step::Case(block, key));
             breaks |= self.switch_arm(out, block, edge, join, emitted);
         }
-        out.push(Step::Default(3));
+        out.push(Step::Default);
         breaks |= self.switch_arm(out, current, fallback, join, emitted);
-        out.push(Step::Close(2));
+        out.push(Step::Close);
         if let Some(join) = join.filter(|_| breaks) {
             out.push(Step::Join(join));
         }
@@ -561,31 +553,31 @@ impl<'a> PseudoPlan<'a> {
         loop {
             let n = index(edge.block);
             if Some(n) == join {
-                out.push(Step::Bind(edge, 4, site));
-                out.push(Step::Break(4));
+                out.push(Step::Bind(edge, site));
+                out.push(Step::Break);
                 return true;
             }
             let term = &self.body.blocks[n].term;
             if n == 0 || emitted[n] || self.cfg.pred[n].as_slice() != [from] || self.opts.verbose
                 || self.cfg.loops[n].is_some() || matches!(term, Term::BranchIf { .. })
             {
-                out.push(Step::Goto(edge, 4, site));
+                out.push(Step::Goto(edge, site));
                 return false;
             }
             emitted[n] = true;
-            out.push(Step::Bind(edge, 4, site));
-            let depth = self.region_instructions(out, n, 4);
+            out.push(Step::Bind(edge, site));
+            self.region_instructions(out, n);
             site = Some(Site::Term(edge.block));
             from = n;
             match term {
                 Term::Jump(next) => edge = next,
                 Term::Call { continuation, .. } => {
-                    out.push(Step::Call(n, depth));
+                    out.push(Step::Call(n));
                     site = None;
                     edge = continuation;
                 }
                 Term::BranchIf { .. } | Term::IndirectJump { .. } | Term::Return(_) | Term::TrapExit(_) => {
-                    out.push(Step::Term(n, depth));
+                    out.push(Step::Term(n));
                     return false;
                 }
             }

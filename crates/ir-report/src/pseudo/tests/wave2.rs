@@ -81,7 +81,8 @@ fn one_analysis_four_hundred_blocks_many_zooms_and_replay() -> Test {
             summary.boundary.len()
         );
         if n == 401 {
-            assert!(z.render().contains("Call("));
+            let text = z.render();
+            assert!(text.contains("sub_3000(") && text.contains("goto bb402;"), "{text}");
         }
         if n == 404 {
             assert!(z.render().contains(":="));

@@ -30,6 +30,8 @@ use std::{collections::BTreeMap, fmt::Write as _, io::Cursor, sync::Arc};
 
 #[path = "pseudo/clean.rs"]
 mod clean;
+#[path = "pseudo/visitor.rs"]
+mod visitor;
 
 const ENTRY: Address = address(0x1000);
 const CALLEE: Address = address(0x2000);

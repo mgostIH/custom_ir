@@ -1,0 +1,446 @@
+//! One traversal for text and sparse v2 JSON. Owners are semantic occurrences,
+//! not emitted instructions: even a folded expression, a hidden trap snapshot or
+//! a shared return corridor has exactly one owner in a selection.
+use super::*;
+use crate::pseudo::schedule::{
+    DisplayId, DisplayKind as D, EdgeAction, LoopForm, Sequence, TransferStyle as T,
+};
+
+#[derive(Clone, Copy)]
+pub(in crate::pseudo) enum Event {
+    Owner(Site),
+    Label(BlockId),
+    Statement(Site),
+    Transfer(BlockId, T),
+    Edge(EdgeId, EdgeAction, bool),
+    If(EdgeId, bool),
+    Else,
+    Loop(LoopForm),
+    Test(BlockId, EdgeId, bool),
+    EndTest(BlockId),
+    Switch(Option<ExprId>, ExprId),
+    Case(EdgeId, Option<u64>, u64),
+    Default,
+    Break,
+    Continue,
+    Join(BlockId),
+    Guard(BlockId, DisplayId),
+    Close,
+}
+
+pub(in crate::pseudo) struct View<'a, S, W> {
+    pub f: &'a Arena<S, W>,
+    pub zoom: Option<&'a Projection<'a, S, W>>,
+    // Empty in the common full-view case. An open parent does not force a
+    // complete nested region to become an unstructured block list.
+    cut: Vec<bool>,
+    explicit: HashSet<BlockId>,
+    labels: HashSet<BlockId>,
+    joins: HashSet<BlockId>,
+}
+
+fn opposite(id: EdgeId) -> EdgeId {
+    EdgeId {
+        ordinal: id.ordinal ^ 1,
+        ..id
+    }
+}
+
+impl<'a, S, W> View<'a, S, W> {
+    pub fn new(f: &'a Arena<S, W>, zoom: Option<&'a Projection<'a, S, W>>) -> Self {
+        let mut view = Self {
+            f,
+            zoom,
+            cut: Vec::new(),
+            explicit: HashSet::new(),
+            labels: HashSet::new(),
+            joins: HashSet::new(),
+        };
+        let Some(omitted) = zoom.and_then(Projection::omitted) else {
+            return view;
+        };
+        let p = f.display_program();
+        view.cut.resize(p.nodes().len(), false);
+        for (i, node) in p.nodes().iter().enumerate().rev() {
+            view.cut[i] = node.kind.site().is_some_and(|s| !view.selected(block(s)))
+                || p.children(DisplayId(i)).any(|(child, _)| view.cut[child.0]);
+            if let D::ReturnJoin { entry, .. } = node.kind
+                && (view.cut[i]
+                    || f.predecessors[index(entry)]
+                        .iter()
+                        .any(|&b| !view.selected(b)))
+            {
+                view.cut[i] = true;
+                view.joins.insert(entry);
+                view.labels.insert(entry);
+            }
+        }
+        for e in &omitted.boundary {
+            if view.selected(e.edge.target) {
+                view.labels.insert(e.edge.target);
+            }
+        }
+        view.mark_open(p.root(), false);
+        for &source in &view.explicit {
+            for id in p.outgoing(source).expect("verified outgoing edges") {
+                view.labels
+                    .insert(f.edge(*id).expect("verified edge").target);
+            }
+        }
+        view
+    }
+
+    pub fn selected(&self, b: BlockId) -> bool {
+        self.zoom.is_none_or(|z| {
+            z.omitted.is_none() || z.blocks.binary_search(&self.f.blocks[index(b)]).is_ok()
+        })
+    }
+
+    pub fn return_join(&self, b: BlockId) -> Option<BlockId> {
+        if self.joins.contains(&b) {
+            None
+        } else {
+            self.f.display.return_join(b)
+        }
+    }
+
+    pub fn explicit(&self, b: BlockId) -> bool {
+        self.explicit.contains(&b)
+    }
+
+    // A cut return corridor no longer substitutes a return at every predecessor.
+    // Its definition is scheduled out of line, so even a selected entry needs a goto.
+    fn needs_goto(&self, id: EdgeId) -> bool {
+        let target = self.f.edge(id).expect("verified edge").target;
+        !self.selected(target) || self.joins.contains(&target)
+    }
+
+    fn cut(&self, id: DisplayId) -> bool {
+        !self.cut.is_empty() && self.cut[id.0]
+    }
+
+    // Only the transfers directly owned by an opened region need labels.
+    // A selected straight-line sequence still falls through inside the cut.
+    fn mark_open(&mut self, parent: DisplayId, open: bool) {
+        let p = self.f.display_program();
+        for (id, node) in p.children(parent) {
+            let opened = if matches!(
+                node.kind,
+                D::Conditional { .. }
+                    | D::Loop { .. }
+                    | D::Switch { .. }
+                    | D::Guard { .. }
+                    | D::ReturnJoin { .. }
+            ) {
+                self.cut(id)
+            } else {
+                open
+            };
+            if let Some(Site::Term(b)) = node.kind.site()
+                && self.selected(b)
+            {
+                let linear_cut = matches!(node.kind, D::Transfer { .. })
+                    && p.outgoing(b)
+                        .expect("verified edges")
+                        .iter()
+                        .any(|&id| self.needs_goto(id));
+                if opened || linear_cut {
+                    self.explicit.insert(b);
+                }
+                if open {
+                    self.labels.insert(b);
+                }
+            }
+            self.mark_open(id, opened);
+        }
+    }
+
+    pub fn visit(&self, emit: impl FnMut(Event, usize) -> io::Result<()>) -> io::Result<()> {
+        let mut walker = Walker {
+            view: self,
+            emit,
+            labeled: HashSet::new(),
+        };
+        walker.children(self.f.display.root(), 2, false, None)
+    }
+}
+
+struct Walker<'a, 'v, S, W, F> {
+    view: &'v View<'a, S, W>,
+    emit: F,
+    labeled: HashSet<BlockId>,
+}
+
+impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
+    fn label(&mut self, b: BlockId, depth: usize) -> io::Result<()> {
+        if self.view.selected(b) && (self.view.cut.is_empty() || self.labeled.insert(b)) {
+            (self.emit)(Event::Label(b), depth)?;
+        }
+        Ok(())
+    }
+
+    fn owner(&mut self, site: Site, depth: usize, hidden: bool) -> io::Result<bool> {
+        let b = block(site);
+        if !self.view.selected(b) {
+            return Ok(false);
+        }
+        if !hidden && self.view.labels.contains(&b) {
+            self.label(b, depth.saturating_sub(1))?;
+        }
+        (self.emit)(Event::Owner(site), depth)?;
+        Ok(true)
+    }
+
+    fn hidden(&mut self, parent: DisplayId, depth: usize) -> io::Result<()> {
+        for (id, node) in self.view.f.display.children(parent) {
+            if let Some(site) = node.kind.site() {
+                self.owner(site, depth, true)?;
+            }
+            self.hidden(id, depth)?;
+        }
+        Ok(())
+    }
+
+    fn children(
+        &mut self,
+        parent: DisplayId,
+        depth: usize,
+        open: bool,
+        header: Option<BlockId>,
+    ) -> io::Result<()> {
+        let f = self.view.f;
+        let p = &f.display;
+        let mut previous_cut = false;
+        let mut named = None;
+        let mut children = p.children(parent).peekable();
+        while let Some((id, node)) = children.next() {
+            let kind = node.kind;
+            if let D::Label(b) = kind {
+                let root = parent == p.root();
+                self.label(b, if root { 1 } else { depth })?;
+                named = (!root).then_some(b);
+                continue;
+            }
+            let d = depth + usize::from(named.is_some() && kind.site().map(block) == named);
+            let cut = self.view.cut(id);
+            if let Some(site) = kind.site() {
+                let selected = self.owner(site, d, false)?;
+                if let Site::Term(b) = site
+                    && self.view.explicit(b)
+                {
+                    if selected {
+                        (self.emit)(Event::Transfer(b, T::Explicit), d)?;
+                    }
+                    self.children(id, depth, true, None)?;
+                    previous_cut = true;
+                    continue;
+                }
+                if !selected {
+                    self.children(id, depth, true, None)?;
+                    previous_cut = true;
+                    continue;
+                }
+            }
+            let next_edge = children.peek().and_then(|(_, n)| {
+                if let D::Edge { id, .. } = n.kind {
+                    Some(id)
+                } else {
+                    None
+                }
+            });
+            match kind {
+                D::Label(_) => unreachable!(),
+                D::Statement(site) | D::Verbatim(site @ Site::Inst(..)) => {
+                    (self.emit)(Event::Statement(site), d)?
+                }
+                D::Verbatim(Site::Term(b)) => (self.emit)(Event::Transfer(b, T::Explicit), d)?,
+                D::Transfer { block, style } => (self.emit)(Event::Transfer(block, style), d)?,
+                D::Conditional { first, structured } => {
+                    if structured {
+                        self.conditional(id, first, d, false, next_edge)?;
+                    } else {
+                        (self.emit)(Event::Transfer(first.source, T::Explicit), d)?;
+                    }
+                }
+                D::Sequence(_) => self.children(id, depth, open, header)?,
+                D::Loop { .. } | D::Switch { .. } if cut => self.children(id, depth, true, None)?,
+                D::Loop { header, form } => {
+                    if self.view.labels.contains(&header) {
+                        self.label(header, d - 1)?;
+                    }
+                    (self.emit)(Event::Loop(form), d)?;
+                    self.children(id, d + 1, false, Some(header))?;
+                    if form != LoopForm::DoWhile {
+                        (self.emit)(Event::Close, d)?;
+                    }
+                    let test = match form {
+                        LoopForm::While { enter } => Some(enter),
+                        LoopForm::DoWhile => p.children(id).find_map(|(_, n)| {
+                            if let D::LoopTest { again, .. } = n.kind {
+                                Some(again)
+                            } else {
+                                None
+                            }
+                        }),
+                        LoopForm::Endless => None,
+                    };
+                    if let Some(again) = test {
+                        self.exit(opposite(again), next_edge, d)?;
+                    }
+                }
+                D::LoopTest { again, capture } => {
+                    let header = header.expect("loop test inside intact loop");
+                    (self.emit)(Event::Test(header, again, capture), depth)?;
+                    self.children(id, depth + 1, false, None)?;
+                    if capture {
+                        (self.emit)(Event::EndTest(header), depth)?;
+                    }
+                }
+                D::Switch { context, selector } => {
+                    if !self.view.labels.is_empty()
+                        && let Some(header) =
+                            p.children(id).find_map(|(_, n)| n.kind.site()).map(block)
+                        && self.view.labels.contains(&header)
+                    {
+                        self.label(header, d - 1)?;
+                    }
+                    (self.emit)(Event::Switch(context, selector), depth)?;
+                    self.children(id, depth + 1, false, None)?;
+                    (self.emit)(Event::Close, depth)?;
+                }
+                D::Case {
+                    matched,
+                    context,
+                    key,
+                } => {
+                    (self.emit)(Event::Case(matched, context, key), depth)?;
+                    self.children(id, depth + 1, false, None)?;
+                }
+                D::Default(_) if open => self.children(id, depth, true, None)?,
+                D::Default(_) => {
+                    (self.emit)(Event::Default, depth)?;
+                    self.children(id, depth + 1, false, None)?;
+                }
+                D::Guard {
+                    fault,
+                    goto_success,
+                } => {
+                    (self.emit)(Event::Guard(fault.source, id), d)?;
+                    self.hidden(id, d + 1)?;
+                    if goto_success {
+                        (self.emit)(Event::Edge(opposite(fault), EdgeAction::Goto, false), d)?;
+                    } else {
+                        self.exit(opposite(fault), next_edge, d)?;
+                    }
+                }
+                D::ReturnJoin { .. } if cut => self.children(id, depth, true, None)?,
+                D::ReturnJoin { .. } => self.hidden(id, depth)?,
+                D::Edge { id, action } => {
+                    // Opened owners already emitted their own transfers. A goto
+                    // across the boundary replaces a switch's bind + break.
+                    previous_cut = self.view.explicit(id.source) || self.view.needs_goto(id);
+                    if self.view.selected(id.source) && !self.view.explicit(id.source) {
+                        let action = if previous_cut {
+                            EdgeAction::Goto
+                        } else {
+                            action
+                        };
+                        let traced = matches!(
+                            f.body().function().blocks[index(id.source)].term,
+                            Term::Jump(_)
+                        );
+                        (self.emit)(Event::Edge(id, action, traced), depth)?;
+                    }
+                    continue;
+                }
+                D::Join(b) if !previous_cut && self.view.selected(b) => {
+                    (self.emit)(Event::Join(b), depth)?
+                }
+                D::Break if !open && !previous_cut => (self.emit)(Event::Break, depth)?,
+                D::Continue if !open => {
+                    (self.emit)(Event::Continue, depth + usize::from(named.is_some()))?
+                }
+                D::Break | D::Continue | D::Join(_) => {}
+            }
+            previous_cut = cut;
+        }
+        Ok(())
+    }
+
+    fn exit(&mut self, edge: EdgeId, next: Option<EdgeId>, depth: usize) -> io::Result<()> {
+        if next != Some(edge) && self.view.needs_goto(edge) {
+            (self.emit)(Event::Edge(edge, EdgeAction::Goto, false), depth)?;
+        }
+        Ok(())
+    }
+
+    fn conditional(
+        &mut self,
+        id: DisplayId,
+        first: EdgeId,
+        depth: usize,
+        chained: bool,
+        next: Option<EdgeId>,
+    ) -> io::Result<()> {
+        let f = self.view.f;
+        let p = &f.display;
+        let mut arms = p.children(id);
+        let then = arms.next().expect("then sequence");
+        let otherwise = arms.next();
+        let inverted = f.inverted(p.site(Site::Term(first.source)).expect("if").statement);
+        let (first_arm, second_arm) = if inverted {
+            (otherwise, Some(then))
+        } else {
+            (Some(then), otherwise)
+        };
+        (self.emit)(
+            Event::If(if inverted { opposite(first) } else { first }, chained),
+            depth,
+        )?;
+        if let Some((arm, _)) = first_arm {
+            self.children(arm, depth + 1, false, None)?;
+        }
+        if let Some((arm, node)) = second_arm {
+            let chain = matches!(node.kind, D::Sequence(Sequence::ElseIf(_)))
+                && p.children(arm).all(|(_, n)| {
+                    if let D::Statement(s) = n.kind {
+                        !visible(p.site(s).expect("statement").disposition) && !edited(f, s)
+                    } else if let D::Conditional { first, .. } = n.kind {
+                        !edited(f, Site::Term(first.source))
+                    } else {
+                        false
+                    }
+                });
+            if chain {
+                for (child, node) in p.children(arm) {
+                    if let Some(site) = node.kind.site() {
+                        self.owner(site, depth, false)?;
+                    }
+                    if let D::Conditional { first, .. } = node.kind {
+                        return self.conditional(child, first, depth, true, None);
+                    }
+                }
+            } else {
+                // An originally empty arm can gain a transfer across a cut or
+                // a materialized expression after an edit. Keep it exclusive.
+                let implicit = matches!(node.kind, D::Sequence(Sequence::ImplicitElse(_)));
+                if !implicit
+                    || p.children(arm).any(|(_, n)| {
+                        matches!(n.kind, D::Edge { id, .. } if self.view.needs_goto(id))
+                            || n.kind
+                                .site()
+                                .is_some_and(|s| self.view.explicit(block(s)) || edited(f, s))
+                    })
+                {
+                    (self.emit)(Event::Else, depth)?;
+                }
+                self.children(arm, depth + 1, false, None)?;
+            }
+        }
+        (self.emit)(Event::Close, depth)?;
+        if otherwise.is_none() {
+            self.exit(opposite(first), next, depth)?;
+        }
+        Ok(())
+    }
+}

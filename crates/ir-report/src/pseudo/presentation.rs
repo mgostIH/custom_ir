@@ -1,19 +1,15 @@
-//! A presentation revision never mutates the selected L1, its proofs, or its
-//! control-flow graph. Detailed projections spell out all effects and transfers,
-//! including sites hidden by the compact plan. No substitution into rendered text.
+//! Reversible ID-keyed presentation edits. The verified display schedule and
+//! its semantic owners never change during presentation.
 use super::{
-    DecompEdge, DecompFunc, EditError, ExprId, ExprKind, NodeId, NodeKind, TransferKind, Zoom,
-    render::{note_text, simple_identifier},
+    DecompFunc, EditError, ExprId, ExprKind, NodeId, NodeKind, TransferKind,
+    render::simple_identifier,
 };
 use ir_core::{
     ast::{BlockId, ValueId, Width},
     provenance::Site,
     verified::DefSite,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::{self, Write},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DisplayHint {
@@ -67,17 +63,6 @@ pub(super) struct Presentation {
     pub collapsed: BTreeSet<NodeId>,
     pub inverted: BTreeSet<NodeId>,
 }
-impl Presentation {
-    pub fn body_is_empty(&self) -> bool {
-        self.names.is_empty()
-            && self.hints.is_empty()
-            && self.comments.is_empty()
-            && self.expanded.is_empty()
-            && self.collapsed.is_empty()
-            && self.inverted.is_empty()
-    }
-}
-
 fn toggle<T: Ord + Copy>(set: &mut BTreeSet<T>, id: T) {
     if !set.remove(&id) {
         set.insert(id);
@@ -170,7 +155,9 @@ impl DecompFunc {
         *self = next;
         Refresh { invalidate, nodes }
     }
+}
 
+impl<S, W> super::ast::Arena<S, W> {
     pub fn expression_name(&self, id: ExprId) -> Option<&str> {
         self.presentation.names.get(&id).map(String::as_str)
     }
@@ -193,7 +180,9 @@ impl DecompFunc {
             self.presentation.comments.get(&id).map(String::as_str)
         }
     }
+}
 
+impl DecompFunc {
     pub fn set_node_comment(
         &mut self,
         id: NodeId,
@@ -384,201 +373,5 @@ impl DecompFunc {
             }
         }
         visible
-    }
-
-    fn write_expr(&self, out: &mut String, id: ExprId, expand: bool) -> fmt::Result {
-        let expr = &self.expressions[id.0];
-        match &expr.kind {
-            ExprKind::Literal(bits) => write!(out, "{bits}:bv{}", expr.width.bits())?,
-            ExprKind::Value {
-                id: value,
-                definition,
-            } => {
-                if expand
-                    && self.expanded(id)
-                    && let DefSite::InstResult { block, inst } = *definition
-                {
-                    let node = self
-                        .provenance
-                        .statement(Site::Inst(block, inst))
-                        .expect("verified definition");
-                    let NodeKind::Statement { operands, .. } = &self.nodes[node.0].kind else {
-                        unreachable!()
-                    };
-                    write!(out, "{:?}(", self.operation(node).expect("operation"))?;
-                    self.write_args(out, operands, false)?;
-                    out.push(')');
-                } else if let Some(name) = self.expression_name(id) {
-                    out.push_str(name);
-                } else {
-                    write!(out, "%{}", value.0)?;
-                }
-                if let Some(hint) = self.display_hint(id) {
-                    write!(out, " /* {}: {} */", hint.kind(), note_text(hint.text()))?;
-                }
-            }
-        }
-        Ok(())
-    }
-    fn write_args(&self, out: &mut String, args: &[ExprId], expand: bool) -> fmt::Result {
-        for (i, &id) in args.iter().enumerate() {
-            if i != 0 {
-                out.push_str(", ");
-            }
-            self.write_expr(out, id, expand)?;
-        }
-        Ok(())
-    }
-    fn write_edge(&self, out: &mut String, edge: &DecompEdge) -> fmt::Result {
-        write!(out, "bb{}(", edge.target.0)?;
-        for (i, binding) in edge.bindings.iter().enumerate() {
-            if i != 0 {
-                out.push_str(", ");
-            }
-            let target = self.block(edge.target).expect("verified target");
-            let NodeKind::Block { parameters, .. } = &self.nodes[target.0].kind else {
-                unreachable!()
-            };
-            self.write_expr(out, parameters[i], false)?;
-            out.push_str(" := ");
-            self.write_expr(out, binding.argument, true)?;
-        }
-        out.push(')');
-        Ok(())
-    }
-}
-
-impl Zoom<'_> {
-    pub fn render(&self) -> String {
-        let mut out = String::new();
-        if let Some(comment) = self.function.comment() {
-            writeln!(out, "// {}", note_text(comment)).expect("String write");
-        }
-        write!(out, "fn {}", self.function.name()).expect("String write");
-        self.write_body(&mut out).expect("String write");
-        out
-    }
-
-    pub(super) fn write_body(&self, out: &mut String) -> fmt::Result {
-        let f = self.function;
-        out.push('(');
-        if let NodeKind::Function { parameters, .. } = &f.nodes[f.root.0].kind {
-            f.write_args(out, parameters, false)?;
-        }
-        writeln!(
-            out,
-            ") {{ // explicit projection; proof={}",
-            f.status.label()
-        )?;
-        if let Some(facts) = f.facts.as_deref() {
-            if let Some(scope) = &facts.authority.scope {
-                writeln!(out, "  // proof scope: {}", note_text(scope))?;
-            }
-            if !facts.authority.premises.is_empty() {
-                writeln!(
-                    out,
-                    "  // proof premises: {}",
-                    note_text(&facts.authority.premises.join(", "))
-                )?;
-            }
-            for branch in &facts.branches {
-                writeln!(out, "  // {}", note_text(branch))?;
-            }
-        }
-        if let super::ProofStatus::Incomplete { reason } = f.proof_status() {
-            writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
-        }
-        for (&id, comment) in &f.presentation.comments {
-            if let NodeKind::Loop { header, .. } = f.nodes[id.0].kind {
-                writeln!(out, "  // loop bb{}: {}", header.0, note_text(comment))?;
-            } else if let NodeKind::Labels { entries } = &f.nodes[id.0].kind {
-                writeln!(out, "  // labels {entries:?}: {}", note_text(comment))?;
-            }
-        }
-        if let Some(summary) = &self.omitted {
-            writeln!(
-                out,
-                "  // omitted {} blocks, {} sites; entry_omitted={}",
-                summary.blocks, summary.sites, self.entry_omitted
-            )?;
-            for cut in &summary.boundary {
-                write!(out, "  // boundary bb{}[{}] -> ", cut.from.0, cut.ordinal)?;
-                f.write_edge(out, cut.edge)?;
-                out.push('\n');
-            }
-            for &id in &self.external_defs {
-                out.push_str("  // external ");
-                f.write_expr(out, id, false)?;
-                out.push('\n');
-            }
-        }
-        for &id in &self.blocks {
-            let node = &f.nodes[id.0];
-            let NodeKind::Block { block, parameters } = &node.kind else {
-                unreachable!()
-            };
-            if let Some(comment) = f.node_comment(id) {
-                writeln!(out, "  // {}", note_text(comment))?;
-            }
-            write!(out, "  bb{}(", block.0)?;
-            f.write_args(out, parameters, false)?;
-            out.push_str("):\n");
-            for &item in &node.children {
-                if let Some(comment) = f.node_comment(item) {
-                    writeln!(out, "    // {}", note_text(comment))?;
-                }
-                out.push_str("    ");
-                match &f.nodes[item.0].kind {
-                    NodeKind::Statement {
-                        results, operands, ..
-                    } => {
-                        if !results.is_empty() {
-                            f.write_args(out, results, false)?;
-                            out.push_str(" = ");
-                        }
-                        write!(out, "{:?}(", f.operation(item).expect("verified statement"))?;
-                        f.write_args(out, operands, true)?;
-                        out.push(')');
-                    }
-                    NodeKind::Transfer {
-                        kind,
-                        operands,
-                        edges,
-                        ..
-                    } if edges.len() == 2 => {
-                        let inverted =
-                            f.inverted(item) ^ matches!(kind, TransferKind::If { inverted: true });
-                        out.push_str(if inverted { "if (!(" } else { "if ((" });
-                        f.write_expr(out, operands[0], true)?;
-                        out.push_str(")) goto ");
-                        f.write_edge(out, &edges[usize::from(inverted)])?;
-                        out.push_str("; else goto ");
-                        f.write_edge(out, &edges[usize::from(!inverted)])?;
-                    }
-                    NodeKind::Transfer {
-                        kind,
-                        operands,
-                        edges,
-                        ..
-                    } => {
-                        if *kind != TransferKind::Jump {
-                            write!(out, "{kind:?}(")?;
-                            f.write_args(out, operands, true)?;
-                            out.push(')');
-                        }
-                        for edge in edges {
-                            out.push_str(" goto ");
-                            f.write_edge(out, edge)?;
-                        }
-                    }
-                    NodeKind::Function { .. }
-                    | NodeKind::Loop { .. }
-                    | NodeKind::Labels { .. }
-                    | NodeKind::Block { .. } => unreachable!("verified statement"),
-                }
-                out.push_str(";\n");
-            }
-        }
-        writeln!(out, "}}")
     }
 }

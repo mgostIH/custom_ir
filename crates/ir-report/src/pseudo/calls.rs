@@ -18,7 +18,7 @@ use ir_core::{
 use ir_index::{Completeness, PublishedSummary, SiteKind, SiteOrigin, display::Offset, symbol};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Write},
 };
 
@@ -886,6 +886,20 @@ fn tags(record: &ir_index::IndirectRecord, strict: bool) -> impl Iterator<Item =
     ].into_iter().filter_map(|(active, tag, condition)| active.then_some((tag, condition)))
 }
 
+#[derive(Debug)]
+pub(super) struct CallDecoration {
+    pub name: Option<String>,
+    pub strict_args: Vec<RegId>,
+    pub arguments_known: bool,
+    pub addresses: BTreeMap<RegId, String>,
+    pub groups: Vec<Option<usize>>,
+    pub inputs: Option<(usize, String)>,
+    pub post: Option<String>,
+    pub dispatch_context: bool,
+    pub before_dispatch: String,
+    pub after_dispatch: String,
+}
+
 struct CallNotes {
     strict: bool,
     started: bool,
@@ -1058,7 +1072,7 @@ impl PseudoPlan<'_> {
         }).nth(1).is_some();
     }
 
-    pub(super) fn call_legend_in(&self, out: &mut impl Write, state: &super::render::RenderState) -> io::Result<()> {
+    pub(super) fn call_legend_in(&self, out: &mut impl Write, interns: &CallInterns) -> io::Result<()> {
         let mut seen = BTreeSet::new();
         for (n, b) in self.body.blocks.iter().enumerate() {
             if !matches!(b.term, Term::Call { .. }) && !self.mechanics.tails[n] { continue; }
@@ -1085,7 +1099,6 @@ impl PseudoPlan<'_> {
                 }
             }
         }
-        let interns = &state.calls;
         if interns.compact_tags {
             let mut defs = Vec::new();
             let open_label;
@@ -1158,14 +1171,15 @@ impl PseudoPlan<'_> {
         Ok(())
     }
 
-    pub(super) fn call(&self, out: &mut impl Write, state: &super::render::RenderState, n: usize, term: &Term) -> io::Result<()> {
-        let (context, target) = match term {
-            Term::Call { context, target, .. } | Term::IndirectJump { context, target } => (context, target),
-            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!(),
+    // Keep only borrowed-image evidence and legend choices. Targets, stack
+    // effects and SSA argument assignments are formatted at the point of use.
+    pub(super) fn call_decoration(&self, interns: &CallInterns, n: usize, term: &Term) -> io::Result<CallDecoration> {
+        let context = match term {
+            Term::Call { context, .. } | Term::IndirectJump { context, .. } => context,
+            Term::Jump(_) | Term::BranchIf { .. } | Term::Return(_) | Term::TrapExit(_) => unreachable!("call or tail call"),
         };
         let block = BlockId(n as u32);
         let site = Site::Term(block);
-        self.call_stack_in(out, state, n)?;
         let source = self
             .annotations.provenance
             .and_then(|p| p.get(&site))
@@ -1195,44 +1209,9 @@ impl PseudoPlan<'_> {
             .filter(|r| r.failure().is_none() && !r.authority().is_restricted());
         let signature = call.map(|c| &c.signature);
         let live = callee.and_then(|c| self.effects.get(&c));
-        let dispatch = self.dispatches.get(&n);
         let detailed = self.opts.strict || self.opts.verbose;
+        let out = &mut Vec::new();
         let mut notes = CallNotes { strict: self.opts.strict, started: false };
-        let post_intern = state.calls.post.get(&n).copied();
-        if !self.opts.strict {
-            let args = &self.call_args[n];
-            if self.mechanics.tails[n] { write!(out, "return tail_call ")?; }
-            if post_intern.is_none() {
-                if args.outputs.len() > 1 { write!(out, "(")?; }
-                for (i, &reg) in args.outputs.iter().enumerate() {
-                    if i != 0 { write!(out, ", ")?; }
-                    write!(out, "{}", self.reg(reg))?;
-                }
-                if args.outputs.len() > 1 { write!(out, ")")?; }
-                if !args.outputs.is_empty() { write!(out, " = ")?; }
-            }
-        }
-        if let Some(direct) = direct {
-            write!(out, "{}", display_name(self.input, self.overlay, direct, !self.opts.strict))?;
-        } else if let Some(dispatch) = dispatch {
-            if dispatch.inline {
-                self.dispatch_name(out, dispatch, true)?;
-                if self.opts.strict {
-                    write!(out, " /* ")?;
-                    self.dispatch_details(out, dispatch)?;
-                    write!(out, " */")?;
-                }
-            } else {
-                self.operand_in(out, state, target, false)?;
-            }
-        } else {
-            write!(out, "indirect(")?;
-            self.operand_in(out, state, context, false)?;
-            write!(out, ", ")?;
-            self.operand_in(out, state, target, false)?;
-            write!(out, ")")?;
-        }
-        write!(out, "(")?;
         let ranges = self
             .input
             .analysis
@@ -1259,62 +1238,24 @@ impl PseudoPlan<'_> {
                 && (signature.is_some() && resident.is_some()
                     || indexed.is_some_and(|row| ObservationDecision::indexed(self.input, row, None).indexed_register_facts
                         && index_registers_known(row))));
-        if self.opts.strict {
-            let mut regs = self.input.abi.all_arg_registers().filter(|&r| live_arg(r)).peekable();
-            if !arguments_known {
-                write!(out, "?{}", if regs.peek().is_some() { "; " } else { "" })?;
+        let args = self.call_args.get(n);
+        let strict_args: Vec<_> = if self.opts.strict {
+            self.input.abi.all_arg_registers().filter(|&r| live_arg(r)).collect()
+        } else { Vec::new() };
+        let mut addresses = BTreeMap::new();
+        for reg in strict_args.iter().copied().chain(args.into_iter().flat_map(|args| args.regs.iter().map(|arg| arg.reg))) {
+            if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
+                && lo == hi && self.has_address_label(lo)
+            {
+                let mut text = Vec::new();
+                self.address(&mut text, lo)?;
+                addresses.insert(reg, String::from_utf8(text).map_err(io::Error::other)?);
             }
-            for (i, reg) in regs.enumerate() {
-                if i != 0 { write!(out, ", ")?; }
-                write!(out, "{}", self.reg(reg))?;
-                if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
-                    && lo == hi && self.has_address_label(lo)
-                {
-                    write!(out, " = ")?;
-                    self.address(out, lo)?;
-                }
-            }
-            write!(out, ");")?;
-        } else {
-            let args = &self.call_args[n];
-            let in_intern = state.calls.inputs.get(&n).copied();
-            let show_len = in_intern.map_or(args.regs.len(), |(prefix_len, _)| prefix_len);
-            for (i, &CallArg { reg, assignment, entry, .. }) in args.regs[..show_len].iter().enumerate() {
-                if i != 0 { write!(out, ", ")?; }
-                // Win64 may prepare both lanes of one slot (e.g. varargs).
-                // Keep both pieces of evidence without inventing a second slot.
-                let slot = |reg| grouped_slot(self.input.abi, &args.regs, reg);
-                let group = slot(reg);
-                let grouped = |other: usize| group.is_some() && args.regs.get(other).is_some_and(|arg| slot(arg.reg) == group);
-                let before = i != 0 && grouped(i - 1);
-                let after = grouped(i + 1);
-                if !before && after { write!(out, "{{")?; }
-                write!(out, "{}", self.reg(reg))?;
-                if let Some(i) = assignment {
-                    write!(out, " = ")?;
-                    self.operand_in(out, state, &self.body.blocks[n].insts[i].args[0], false)?;
-                } else if let Some(origin) = entry {
-                    write!(out, " = {}", self.entry_name(origin))?;
-                } else if let Some((lo, hi)) = ranges.and_then(|r| r.register(block, reg)).and_then(|v| v.unsigned())
-                    && lo == hi && self.has_address_label(lo)
-                {
-                    write!(out, " = ")?;
-                    self.address(out, lo)?;
-                }
-                if before && !after { write!(out, "}}")?; }
-            }
-            if let Some((prefix_len, idx)) = in_intern {
-                if prefix_len > 0 { write!(out, "; ")?; }
-                write!(out, "in+{}", state.calls.in_defs[idx].0)?;
-            }
-            write!(out, ")")?;
-            if let Some(idx) = post_intern {
-                write!(out, " -> post {}", state.calls.post_defs[idx].0)?;
-            }
-            write!(out, ";")?;
+        }
+        if let Some(args) = args {
             let (unknown, snapshot_unknown) = self.call_unknown_flags(n, term, index);
             let show_snapshot_unknown = snapshot_unknown && (!unknown || detailed || args.snapshot_args.is_some());
-            if state.calls.compact_tags {
+            if interns.compact_tags {
                 let mut compact = Vec::new();
                 if !args.known { compact.push("O"); }
                 if !args.assumed_preserved.is_empty() { compact.push("A"); }
@@ -1345,7 +1286,7 @@ impl PseudoPlan<'_> {
                 if proven { write!(out, "frame-verified")?; }
                 else { write!(out, "frame-ready; open dispatch target (tail transfer assumed under ABI)")?; }
             }
-            if !state.calls.compact_tags && !args.known {
+            if !interns.compact_tags && !args.known {
                 notes.field(out)?;
                 if self.short_call_notes { write!(out, "[open-call]")?; }
                 else { write!(out, "open call: arity unproved; suspected {}", self.input.abi_name)?; }
@@ -1400,7 +1341,7 @@ impl PseudoPlan<'_> {
                     }
                 }
             }
-            if !state.calls.compact_tags && !args.assumed_preserved.is_empty() {
+            if !interns.compact_tags && !args.assumed_preserved.is_empty() {
                 notes.field(out)?;
                 if self.opts.verbose {
                     write!(out, "assumed preserved:")?;
@@ -1412,35 +1353,13 @@ impl PseudoPlan<'_> {
                 }
             }
         }
-        if self.opts.strict {
-            write!(out, " /* L1: {term} */")?;
-        }
-        if let Some(dispatch) = dispatch {
-            if !dispatch.inline {
-                notes.field(out)?;
-                write!(out, "captured dispatch: ")?;
-                self.dispatch_name(out, dispatch, self.opts.strict)?;
-                if detailed {
-                    write!(out, "; ")?;
-                    self.dispatch_details(out, dispatch)?;
-                }
-                notes.end_field(out)?;
-            } else if self.opts.verbose && !self.opts.strict {
-                notes.field(out)?;
-                self.dispatch_details(out, dispatch)?;
-            }
-            if self.opts.verbose || self.opts.strict
-                || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0))
-            {
-                notes.field(out)?;
-                write!(out, "captured context=")?;
-                if self.opts.strict { self.operand(out, context, false)?; }
-                else { self.note_operand(out, context)?; }
-                write!(out, ", target=")?;
-                if self.opts.strict { self.operand(out, target, false)?; }
-                else { self.note_operand(out, target)?; }
-                notes.end_field(out)?;
-            }
+        let before_dispatch = std::mem::take(out);
+        let dispatch_context = self.opts.verbose || self.opts.strict
+            || !matches!(context, Operand::Imm(bits) if bits.low_u64() == u64::from(self.entry.context.0));
+        // Account for fields emitted by the visitor between the two pieces
+        // of static call evidence, so separators and closing delimiters agree.
+        if self.dispatches.get(&n).is_some_and(|d| !d.inline || self.opts.verbose || dispatch_context) {
+            notes.started = true;
         }
         if let Some(callee) = callee && (detailed || direct.is_none()) {
             notes.field(out)?;
@@ -1449,7 +1368,7 @@ impl PseudoPlan<'_> {
             if direct.is_none() { write!(out, " {}", display_name(self.input, self.overlay, callee, !self.opts.strict))?; }
             notes.end_field(out)?;
         }
-        if !self.opts.strict && !state.calls.compact_tags && let Some(premises) = &self.call_args[n].snapshot_args {
+        if !self.opts.strict && !interns.compact_tags && let Some(premises) = &self.call_args[n].snapshot_args {
             notes.field(out)?;
             if self.short_call_notes { write!(out, "[args]")?; }
             else { write!(out, "snapshot arguments: index ABI/memory")?; }
@@ -1578,17 +1497,26 @@ impl PseudoPlan<'_> {
             }
         }
         let (unknown, snapshot_unknown) = self.call_unknown_flags(n, term, index);
-        if !state.calls.compact_tags && unknown {
+        if !interns.compact_tags && unknown {
             notes.field(out)?;
             write!(out, "unknown effects")?;
             notes.end_field(out)?;
         }
-        if !state.calls.compact_tags && snapshot_unknown && (!unknown || detailed || self.call_args[n].snapshot_args.is_some()) {
+        if !interns.compact_tags && snapshot_unknown && (!unknown || detailed || self.call_args[n].snapshot_args.is_some()) {
             notes.field(out)?;
             write!(out, "snapshot: unknown effects")?;
             notes.end_field(out)?;
         }
-        notes.finish(out)
+        notes.finish(out)?;
+        Ok(CallDecoration {
+            name: direct.map(|addr| display_name(self.input, self.overlay, addr, !self.opts.strict).into_owned()),
+            strict_args, arguments_known, addresses, dispatch_context,
+            groups: args.into_iter().flat_map(|args| args.regs.iter().map(|arg| grouped_slot(self.input.abi, &args.regs, arg.reg))).collect(),
+            inputs: interns.inputs.get(&n).map(|&(len, i)| (len, interns.in_defs[i].0.clone())),
+            post: interns.post.get(&n).map(|&i| interns.post_defs[i].0.clone()),
+            before_dispatch: String::from_utf8(before_dispatch).map_err(io::Error::other)?,
+            after_dispatch: String::from_utf8(std::mem::take(out)).map_err(io::Error::other)?,
+        })
     }
 
     fn targets(

@@ -162,12 +162,12 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
         .collect();
     for &step in &plan.layout {
         match step {
-            Step::If(n, _, inverted, _) => kinds[n] = TransferKind::If { inverted },
-            Step::While(n, _, inverted) => kinds[n] = TransferKind::While { inverted },
-            Step::DoWhile(n, _, inverted, _) | Step::LoopTest(_, n, _, inverted) => {
+            Step::If(n, inverted) => kinds[n] = TransferKind::If { inverted },
+            Step::While(n, inverted) => kinds[n] = TransferKind::While { inverted },
+            Step::DoWhile(n, inverted, _) | Step::LoopTest(n, inverted) => {
                 kinds[n] = TransferKind::DoWhile { inverted }
             }
-            Step::Case(n, (context, key), _) => kinds[n] = TransferKind::Case { context, key },
+            Step::Case(n, (context, key)) => kinds[n] = TransferKind::Case { context, key },
             Step::Block(..)
             | Step::Label(..)
             | Step::Instructions(..)
@@ -179,16 +179,16 @@ fn transfers(plan: &PseudoPlan<'_>) -> Vec<TransferKind> {
             | Step::Bind(..)
             | Step::Goto(..)
             | Step::Join(_)
-            | Step::ElseIf(_)
-            | Step::Else(_)
-            | Step::Close(_)
+            | Step::ElseIf
+            | Step::Else
+            | Step::Close
             | Step::Switch(..)
-            | Step::Default(_)
-            | Step::Break(_)
+            | Step::Default
+            | Step::Break
             | Step::Do
             | Step::Loop
-            | Step::Backedge(_)
-            | Step::Continue(_) => {}
+            | Step::Backedge
+            | Step::Continue => {}
         }
     }
     kinds
@@ -284,15 +284,14 @@ pub fn decompile_report(
         Some(entry),
         |out, plan| {
             let prefix = String::from_utf8(std::mem::take(out)).map_err(io::Error::other)?;
-            result = Some(prepared(plan, Some(prefix))?);
+            result = Some(prepared(plan, prefix)?);
             Ok(())
         },
     )?;
     result.ok_or_else(|| io::Error::other("missing selected report body"))
 }
 
-pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: Option<String>) -> io::Result<DecompFunc> {
-    use arch_common::MachineTarget as Target;
+pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: String) -> io::Result<DecompFunc> {
     let input = plan.input;
     let entry = plan.entry;
     let owner = input
@@ -311,6 +310,77 @@ pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: Option<String>) -> io::Res
             "mismatched or frozen prepared report owner",
         ));
     }
+    report(plan, owner, prefix, None)
+}
+
+/// The text-only API also accepts detached L1 tables. They have no owner to
+/// borrow, and must never be promoted into an image or snapshot request.
+fn listing_owner<'a>(
+    plan: &'a PseudoPlan<'_>,
+) -> io::Result<std::borrow::Cow<'a, Arc<CanonicalBody>>> {
+    let input = plan.input;
+    if let Some(owner) = input.functions.owner(&plan.entry)
+        && owner.address() == plan.entry
+        && !owner.is_snapshot_bound()
+        && std::ptr::eq(plan.body, owner.function())
+        && owner.observation().memory() == input.memory
+        && input
+            .provenance
+            .owner(&plan.entry)
+            .is_some_and(|p| Arc::ptr_eq(p, owner))
+    {
+        return Ok(std::borrow::Cow::Borrowed(owner));
+    }
+    let observation =
+        ir_passes::ObservationContract::canonical(input.memory, ir_passes::HostBus::GenericBus);
+    let verified = ir_passes::VerifiedBody::new(
+        plan.body.clone(),
+        plan.annotations.provenance.cloned().unwrap_or_default(),
+        &observation,
+    )
+    .map_err(io::Error::other)?;
+    Ok(std::borrow::Cow::Owned(Arc::new(
+        CanonicalBody::standalone(plan.entry, verified),
+    )))
+}
+
+pub(super) fn listing(plan: &PseudoPlan<'_>) -> io::Result<DecompFunc> {
+    let owner = listing_owner(plan)?;
+    // Raw tables may deliberately use a nonstandard register bank with the
+    // same ABI name. Check this ephemeral listing against that exact bank.
+    let detached = matches!(owner, std::borrow::Cow::Owned(_));
+    report(
+        plan,
+        &owner,
+        String::new(),
+        detached.then_some(plan.input.abi),
+    )
+}
+
+/// Standalone L1 has a verified body and accounting, but no image target.
+/// Its layout remains private; only machine-bound functions can be retained.
+pub(super) fn standalone(
+    plan: &PseudoPlan<'_>,
+) -> io::Result<super::ast::Arena<(), super::verify::LayoutWitness>> {
+    let owner = listing_owner(plan)?;
+    arena(
+        plan,
+        &owner,
+        regions(plan)?.as_ref(),
+        String::new(),
+        |layout| ((), layout),
+    )
+}
+
+fn report(
+    plan: &PseudoPlan<'_>,
+    owner: &Arc<CanonicalBody>,
+    prefix: String,
+    detached_abi: Option<&arch_common::Abi<'_>>,
+) -> io::Result<DecompFunc> {
+    use arch_common::MachineTarget as Target;
+    let input = plan.input;
+    let entry = plan.entry;
     let target = [
         Target::X86_SYSV,
         Target::X86_WIN64,
@@ -327,7 +397,14 @@ pub(super) fn prepared(plan: &PseudoPlan<'_>, prefix: Option<String>) -> io::Res
         placement: input.image.placement,
         original: input.discovery.bodies.get(&entry).map(|body| body.id()),
     };
-    freeze(plan, owner, target, source, prefix)
+    lower_with_abi(
+        plan,
+        owner,
+        target,
+        source,
+        prefix,
+        detached_abi.unwrap_or_else(|| target.abi()),
+    )
 }
 
 pub(super) fn lower(
@@ -337,17 +414,17 @@ pub(super) fn lower(
     source: DecompSource,
     preamble: String,
 ) -> io::Result<DecompFunc> {
-    freeze(plan, owner, target, source, Some(preamble))
+    lower_with_abi(plan, owner, target, source, preamble, target.abi())
 }
 
-fn freeze(
+fn lower_with_abi(
     plan: &PseudoPlan<'_>,
     owner: &Arc<CanonicalBody>,
     target: arch_common::MachineTarget,
     source: DecompSource,
-    preamble: Option<String>,
+    preamble: String,
+    abi: &arch_common::Abi<'_>,
 ) -> io::Result<DecompFunc> {
-    let body = plan.body;
     let input = plan.input;
     let context = AnalysisContext::from_image(
         input.abi,
@@ -371,6 +448,34 @@ fn freeze(
         assume_aligned_loads: input.supplements.assume_aligned_loads,
         mxcsr: input.supplements.assume_default_mxcsr,
     };
+    let tree = regions(plan)?;
+    let function = arena(plan, owner, &tree, preamble, |layout| {
+        let witnesses = PlanWitnesses::capture(plan, &subject, layout);
+        (subject, witnesses)
+    })?;
+    DecompVerifier::verify_with_regions(&function, &tree, abi).map_err(io::Error::other)?;
+    Ok(function)
+}
+
+fn regions<'a>(plan: &'a PseudoPlan<'_>) -> io::Result<std::borrow::Cow<'a, RegionTree>> {
+    use std::borrow::Cow;
+    match plan.regions.as_ref() {
+        Some(tree) => Ok(Cow::Borrowed(tree)),
+        None => RegionTree::build(plan.body)
+            .map(Cow::Owned)
+            .map_err(io::Error::other),
+    }
+}
+
+fn arena<S, W>(
+    plan: &PseudoPlan<'_>,
+    owner: &Arc<CanonicalBody>,
+    tree: &RegionTree,
+    preamble: String,
+    bind: impl FnOnce(super::verify::LayoutWitness) -> (S, W),
+) -> io::Result<super::ast::Arena<S, W>> {
+    let input = plan.input;
+    let body = plan.body;
     let mut expressions = Expressions::new(owner);
     let root = NodeId(0);
     let mut nodes = vec![DecompNode {
@@ -386,13 +491,6 @@ fn freeze(
     // Use the analysis crate's SCC partition, including all latches, rather
     // than inferring ownership from indentation or the renderer's choice of
     // a single-latch while/do spelling. Unreachable labels remain at root.
-    let strict_tree;
-    let tree = if let Some(tree) = plan.regions.as_ref() {
-        tree
-    } else {
-        strict_tree = RegionTree::build(body).map_err(io::Error::other)?;
-        &strict_tree
-    };
     let mut regions = BTreeMap::new();
     let mut pending: Vec<_> = tree
         .root_loops
@@ -501,10 +599,6 @@ fn freeze(
         })
         .cloned()
         .collect();
-    let mut tail = Vec::new();
-    if preamble.is_some() {
-        render::function_after_name(&mut tail, plan)?;
-    }
     let facts = if plan.opts.strict {
         None
     } else {
@@ -519,8 +613,8 @@ fn freeze(
         &diagnostics,
     )
     .map_err(io::Error::other)?;
-    let witnesses = PlanWitnesses::capture(plan, &subject, layout);
-    let function = DecompFunc {
+    let (subject, witnesses) = bind(layout);
+    Ok(super::ast::Arena {
         owner: Arc::clone(owner),
         subject,
         nodes,
@@ -544,9 +638,7 @@ fn freeze(
             .iter()
             .map(|pred| pred.iter().map(|&n| BlockId(n as u32)).collect())
             .collect(),
-        preamble: preamble.unwrap_or_default(),
-        after_name: String::from_utf8(tail).map_err(io::Error::other)?,
-    };
-    DecompVerifier::verify_with_regions(&function, tree).map_err(io::Error::other)?;
-    Ok(function)
+        preamble,
+        metadata: render::Metadata::capture(plan, &expressions.ids)?,
+    })
 }

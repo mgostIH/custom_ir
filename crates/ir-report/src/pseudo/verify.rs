@@ -22,7 +22,7 @@ use super::{
 /// checks their exact site/disposition, not those underlying analyses. Never
 /// construct these witnesses from a document, an editor or a proof annotation.
 #[derive(Debug)]
-pub(super) struct PlanWitnesses {
+pub struct PlanWitnesses {
     pub(super) view: ir_analysis::view::IrView,
     pub(super) frame: ir_analysis::frame::FrameContract,
     memory: ir_core::MemoryContract,
@@ -199,7 +199,7 @@ pub struct DecompVerifier;
 impl DecompVerifier {
     pub fn verify(function: &DecompFunc) -> Result<(), String> {
         let tree = RegionTree::build(function.body().function())?;
-        Self::verify_with_regions(function, &tree)?;
+        Self::verify_with_regions(function, &tree, function.subject.target.abi())?;
         // An external audit also checks symmetric forgeries: a well-formed
         // bidirectional index is not evidence that these nodes share a PC.
         // On initial lowering the projection has just been built once.
@@ -218,6 +218,7 @@ impl DecompVerifier {
     pub(super) fn verify_with_regions(
         function: &DecompFunc,
         tree: &RegionTree,
+        abi: &arch_common::Abi<'_>,
     ) -> Result<(), String> {
         let owner = function.body();
         if owner.id() != function.subject.body_id
@@ -378,7 +379,7 @@ impl DecompVerifier {
         if !seen.into_iter().all(|v| v) || !blocks.into_iter().all(|v| v) {
             return Err("detached node or missing block".into());
         }
-        check::schedule(function, &policy.layout)
+        check::schedule(function, &policy.layout, abi)
     }
 
     /// Check the cut against the full schedule. Selection counts every site

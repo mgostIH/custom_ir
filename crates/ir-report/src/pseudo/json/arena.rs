@@ -2,6 +2,8 @@
 use super::super::{
     DecompEdge, DecompFunc, DecompSource, ExprId, ExprKind, NodeId, NodeKind, PlanDisposition,
     ProofStatus, TransferKind, Zoom,
+    render::{Event, View},
+    schedule::{Predicate, Recovery},
 };
 use ir_core::{
     ast::{Bits, Op},
@@ -132,7 +134,20 @@ fn proof(function: &DecompFunc) -> Value {
     row
 }
 
-pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
+fn operand(f: &DecompFunc, id: ExprId) -> String {
+    match &f.expressions[id.0].kind {
+        ExprKind::Value { id, .. } => format!("%{}", id.0),
+        ExprKind::Literal(bits) if bits.width().bits() <= 64 => {
+            format!("{:#x}:{}", bits.low_u64(), bits.width())
+        }
+        ExprKind::Literal(bits) => format!("{bits}:{}", bits.width()),
+    }
+}
+
+pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) -> Value {
+    let collapsed = f.collapsed_projection(zoom);
+    let zoom = collapsed.as_ref().or(zoom);
+    let view = View::new(f, zoom);
     let subject = f.subject();
     let source = match &subject.source {
         DecompSource::Frozen(key) => json!({"kind":"frozen", "snapshot_key":key.to_hex()}),
@@ -152,18 +167,26 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
         }
     };
     let mut used = BTreeSet::new();
-    let mut visible = BTreeSet::new();
-    let mut boundary = Vec::new();
-    let projection = zoom.map(|z| {
-        visible.insert(f.root());
-        for &block in &z.blocks {
-            visible.extend(f.nodes[block.0].children.iter().copied());
-            let mut cursor = Some(block);
+    // The v2 table is in semantic ID order, not drawing order. Mark each
+    // selected owner and its ancestors, including hidden snapshot owners,
+    // then serialize the rows without renumbering either arena.
+    let mut visible = vec![false; f.nodes.len()];
+    visible[f.root().0] = true;
+    view.visit(|event, _| {
+        if let Event::Owner(site) = event {
+            let mut cursor = Some(f.display.site(site).expect("owner").statement);
             while let Some(id) = cursor {
-                if !visible.insert(id) {break;}
+                if std::mem::replace(&mut visible[id.0], true) {
+                    break;
+                }
                 cursor = f.nodes[id.0].parent;
             }
         }
+        Ok(())
+    })
+    .expect("infallible ownership projection");
+    let mut boundary = Vec::new();
+    let projection = zoom.map(|z| {
         let omitted = z.omitted.as_ref().map(|summary| {
             for cut in &summary.boundary {
                 boundary.push(json!({"from":cut.from.0, "ordinal":cut.ordinal, "edge":edge(cut.edge, &mut used)}));
@@ -172,7 +195,7 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
         });
         json!({"entry_omitted":z.entry_omitted, "omitted":omitted, "external_defs":expr_ids(&z.external_defs,&mut used)})
     });
-    let selected = |id: &NodeId| zoom.is_none() || visible.contains(id);
+    let selected = |id: &NodeId| visible[id.0];
     let keep = |ids: &[NodeId]| {
         ids.iter()
             .filter(|id| selected(id))
@@ -219,7 +242,46 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
                 operands,
                 edges,
             } => {
-                json!({"kind":"transfer", "block":block.0,"transfer":transfer(*kind),"invert_display":f.inverted(id),"operands":expr_ids(operands,&mut used),"edges":edges.iter().map(|e|edge(e,&mut used)).collect::<Vec<_>>()})
+                let transfer_kind = if view.explicit(*block) && edges.len() == 2 {
+                    TransferKind::Branch
+                } else {
+                    *kind
+                };
+                let mut row = json!({"kind":"transfer", "block":block.0,"transfer":transfer(transfer_kind),"invert_display":f.inverted(id),"operands":expr_ids(operands,&mut used),"edges":edges.iter().map(|e|edge(e,&mut used)).collect::<Vec<_>>()});
+                // Full reports retain the historical nullable decoration keys.
+                // Sparse documents include only evidence actually recovered.
+                if report {
+                    row["dispatch"] = Value::Null;
+                    row["fp_predicate"] = Value::Null;
+                }
+                let recovery = &f
+                    .display
+                    .site(Site::Term(*block))
+                    .expect("transfer")
+                    .recovery;
+                if let Recovery::Call(call) = recovery
+                    && let Some(d) = &call.dispatch
+                {
+                    used.insert(d.base);
+                    row["dispatch"] = json!({
+                        "base": operand(f, d.base), "vptr_offset": d.vptr, "slot_offset": d.offset,
+                        "field":d.field.as_ref().map(|field| json!({
+                            "name":field.name, "type":field.ty, "evidence":field.evidence,
+                            "alternatives":field.alternatives,
+                        })),
+                    });
+                } else if let Recovery::Predicate(Predicate::Float {
+                    lhs, rhs, format, ..
+                }) = recovery
+                {
+                    used.extend([*lhs, *rhs]);
+                    row["fp_predicate"] = json!({
+                        "operator":f.metadata.fp_predicates[block][usize::from(f.inverted(id))],
+                        "lhs":operand(f, *lhs), "rhs":operand(f, *rhs),
+                        "format":match format { ir_core::ast::FpFormat::F32 => "f32", ir_core::ast::FpFormat::F64 => "f64" },
+                    });
+                }
+                row
             }
         };
         row["id"] = json!(id.0);
@@ -230,11 +292,10 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
         row["origins"] = json!({"sites":origins.sites.iter().copied().map(site).collect::<Vec<_>>(),"values":origins.values.iter().map(|v|v.0).collect::<Vec<_>>(),"pcs":origins.pcs.iter().copied().map(addr).collect::<Vec<_>>()});
         nodes.push(row);
     };
-    if zoom.is_some() {
-        visible.iter().copied().for_each(emit);
-    } else {
-        (0..f.nodes.len()).map(NodeId).for_each(emit);
-    }
+    (0..f.nodes.len())
+        .map(NodeId)
+        .filter(selected)
+        .for_each(emit);
     let expressions: Vec<_> = used
         .into_iter()
         .map(|id| {
@@ -278,7 +339,9 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> Value {
         .into_iter()
         .map(|pc| json!({"address":addr(pc),"nodes":keep(map.for_pc(pc))}))
         .collect();
-    let diagnostics: Vec<_> = f.diagnostics().iter().map(|d|json!({"function":addr(d.function), "source":addr(d.source), "target":d.target.map(addr), "kind":format!("{:?}",d.kind)})).collect();
+    let diagnostics: Vec<_> = f.diagnostics().iter().filter(|d| d.function != subject.entry)
+        .chain(f.display.diagnostics())
+        .map(|d|json!({"function":addr(d.function), "source":addr(d.source), "target":d.target.map(addr), "kind":format!("{:?}",d.kind)})).collect();
     let limits = subject.limits;
     let annotation = f.proof_annotation().map(|a| json!({"note":a.note,"source":format!("{:?}",a.authority.source),"scope":a.authority.scope,"validity":format!("{:?}",a.authority.validity),"completeness":format!("{:?}",a.authority.completeness),"premises":a.authority.premises,"descriptive_only":true}));
     json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":format!("{:?}",subject.readonly_contract),"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":format!("{:?}",subject.mxcsr),"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
@@ -294,7 +357,7 @@ fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
         strict: f.strict(),
         type_notice: f.type_notice.as_deref(),
     }
-    .document(vec![function(f, zoom)]);
+    .document(vec![function(f, zoom, false)]);
     serde_json::to_string_pretty(&doc).map_err(io::Error::other)
 }
 impl DecompFunc {
