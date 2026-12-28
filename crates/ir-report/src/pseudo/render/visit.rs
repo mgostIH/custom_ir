@@ -112,8 +112,30 @@ impl<'a, S, W> View<'a, S, W> {
     pub(super) fn parameter(&self, id: ExprId) -> bool {
         self.f.display.live_parameter(id)
             || self.zoom.is_some_and(|z| z.omitted.is_some())
-            || self.f.expression_name(id).is_some()
-            || self.f.display_hint(id).is_some()
+            || self.materialized.contains(&id)
+    }
+
+    pub(super) fn revive_parameter(&mut self, b: BlockId, id: ExprId, pending: &mut Vec<ExprId>) {
+        if self.parameter(id) {
+            return;
+        }
+        // Mark before following incoming arguments: loop-carried parameters
+        // can form cycles. Visit each predecessor once, but keep both ordinals.
+        self.materialized.insert(id);
+        self.labels.insert(b);
+        let lane = self
+            .parameters(b)
+            .iter()
+            .position(|&p| p == id)
+            .expect("block parameter");
+        for sources in self.f.predecessors[index(b)].chunk_by(|a, b| a == b) {
+            for &key in self.f.display.outgoing(sources[0]).expect("verified edges") {
+                let edge = self.f.edge(key).expect("verified edge");
+                if edge.target == b {
+                    pending.push(edge.bindings[lane].argument);
+                }
+            }
+        }
     }
 
     pub(super) fn args(&self, id: EdgeId) -> impl Iterator<Item = ExprId> + '_ {
@@ -240,7 +262,7 @@ struct Walker<'a, 'v, S, W, F> {
 
 impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
     fn label(&mut self, b: BlockId, depth: usize) -> io::Result<()> {
-        if self.view.selected(b) && (self.view.cut.is_empty() || self.labeled.insert(b)) {
+        if self.view.selected(b) && (self.view.labels.is_empty() || self.labeled.insert(b)) {
             (self.emit)(Event::Label(b), depth)?;
         }
         Ok(())

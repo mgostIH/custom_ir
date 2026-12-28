@@ -28,7 +28,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Write},
 };
-pub(super) use visit::{Event, View};
+pub(super) use visit::Event;
+use visit::View;
 use window::Window;
 
 fn block(site: Site) -> BlockId {
@@ -103,6 +104,31 @@ struct Text<'a, S, W> {
     window: Option<&'a Window>,
 }
 
+fn prepare<'a, S, W>(
+    f: &'a Arena<S, W>,
+    zoom: Option<&'a Projection<'a, S, W>>,
+    window: Option<&'a Window>,
+) -> Text<'a, S, W> {
+    let mut text = Text {
+        view: View::new(f, zoom),
+        f,
+        meta: &f.metadata,
+        opts: f.display.policy(),
+        window,
+    };
+    text.materialize();
+    text
+}
+
+// A revived test can open a switch even when no block of it was cut.
+// JSON needs the same final layout, without running the text emitter.
+pub(super) fn projected_view<'a, S, W>(
+    f: &'a Arena<S, W>,
+    zoom: Option<&'a Projection<'a, S, W>>,
+) -> View<'a, S, W> {
+    prepare(f, zoom, None).view
+}
+
 fn render<S, W>(
     out: &mut impl Write,
     f: &Arena<S, W>,
@@ -125,14 +151,7 @@ fn render<S, W>(
         "",
     )?;
     f.write_annotations(out)?;
-    let mut text = Text {
-        view: View::new(f, zoom),
-        f,
-        meta: &f.metadata,
-        opts: f.display.policy(),
-        window,
-    };
-    text.materialize();
+    let text = prepare(f, zoom, window);
     let mut state = State::default();
     if text.compact() && zoom.is_none_or(|z| z.omitted.is_none()) && !f.display.pcs.is_empty() {
         let entry = text.meta.entry;

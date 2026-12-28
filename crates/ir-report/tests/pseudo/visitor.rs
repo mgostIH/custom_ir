@@ -639,6 +639,48 @@ fn renamed_sbb_flag_restores_the_original_borrow_chain_not_the_mask_rewrite() {
 }
 
 #[test]
+fn restored_sbb_revives_both_inputs_of_its_dead_join_parameter() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @join_mask(%cond: bv1, %borrow: bv1, %x: bv32, %y: bv32) -> bv32 {
+        entry: br_if %cond, left, right
+        left: %rhs: bv32 = add %x, 1:bv32
+            jump join(%rhs)
+        right: jump join(%y)
+        join(%same: bv32):
+            %r: bv32, %cf: bv1, %of: bv1 = sbb %same, %same, %borrow
+            ret %r
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("select<bv32>") && !full.contains("bind bb3("),
+        "{full}"
+    );
+    f.rename_expression(ExprId(7), "carry").unwrap();
+    let text = f.render();
+    let (arms, join) = text.split_once("bb3(%5: bv32):").expect(&text);
+    let (first, second) = arms.split_once("} else {").expect(&text);
+    let (left, right) = if first.contains("if (!(%0))") {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert!(
+        left.contains("%4: bv32 = (%2 + 0x1:bv32);") && left.contains("bind bb3(%4);"),
+        "{text}"
+    );
+    assert!(right.contains("bind bb3(%3);"), "{text}");
+    assert!(
+        join.contains("%6: bv32, carry: bv1, %8: bv1 = sbb<bv32>(%5, %5, %1);"),
+        "{text}"
+    );
+    assert_eq!(text.matches("bb3(%5: bv32):").count(), 1, "{text}");
+}
+
+#[test]
 fn promoted_second_case_comparison_executes_on_the_first_miss_path() {
     let f = retained(
         &Fixture::new(
@@ -659,7 +701,20 @@ fn promoted_second_case_comparison_executes_on_the_first_miss_path() {
         full.contains("switch (") && full.contains("case 0x2:") && full.contains("break;"),
         "{full}"
     );
-    let text = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap().render();
+    let zoom = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap();
+    for (json, kind) in [
+        (f.to_json().unwrap(), "case"),
+        (zoom.to_json().unwrap(), "branch"),
+    ] {
+        let doc = document(&json);
+        let nodes = doc["functions"][0]["nodes"].as_array().unwrap();
+        for b in [1, 2] {
+            let id = f.provenance().statement(term(b)).unwrap();
+            let row = nodes.iter().find(|r| r["id"] == id.0).unwrap();
+            assert_eq!(row["transfer"]["kind"], kind, "{row}");
+        }
+    }
+    let text = zoom.render();
     assert!(
         !text.contains("switch (") && !text.contains("break;"),
         "{text}"

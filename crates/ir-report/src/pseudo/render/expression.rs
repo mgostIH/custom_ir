@@ -93,27 +93,18 @@ impl<S, W> Text<'_, S, W> {
     }
 
     // Reify hidden producers at their original site when a cut removes their
-    // consumer, or an edit needs the actual SSA name. Never inline an omitted
-    // definition, follow a phi or duplicate a folded read at an expanded use.
+    // consumer, or an edit needs the actual SSA name. A revived parameter
+    // demands its incoming bindings, never inline expansion through a phi.
     pub(super) fn materialize(&mut self) {
         let f = self.f;
         let mut pending = Vec::new();
-        let mut promoted_parameter = false;
-        for &id in f
-            .presentation
-            .names
-            .keys()
-            .chain(f.presentation.hints.keys())
-        {
-            promoted_parameter |= matches!(
-                f.expressions[id.0].kind,
-                ExprKind::Value {
-                    definition: DefSite::BlockParam(_),
-                    ..
-                }
-            ) && !f.display.live_parameter(id);
-            pending.push(id);
-        }
+        pending.extend(
+            f.presentation
+                .names
+                .keys()
+                .chain(f.presentation.hints.keys())
+                .copied(),
+        );
         for &id in &f.presentation.expanded {
             if let ExprKind::Value {
                 definition: DefSite::InstResult { block, inst },
@@ -123,13 +114,10 @@ impl<S, W> Text<'_, S, W> {
                 pending.extend_from_slice(self.inputs(Site::Inst(block, inst)));
             }
         }
-        if promoted_parameter
-            || self
-                .view
-                .zoom
-                .is_some_and(|z| z.omitted().is_some() || !z.external_defs.is_empty())
+        if let Some(zoom) = self.view.zoom
+            && (zoom.omitted().is_some() || !zoom.external_defs.is_empty())
         {
-            for &block_id in self.view.zoom.map_or(f.blocks.as_slice(), |z| z.blocks()) {
+            for &block_id in zoom.blocks() {
                 for &id in &f.nodes[block_id.0].children {
                     let node = &f.nodes[id.0];
                     let site = node.site().expect("site");
@@ -184,12 +172,16 @@ impl<S, W> Text<'_, S, W> {
             }
         }
         while let Some(id) = pending.pop() {
-            let ExprKind::Value {
-                definition: DefSite::InstResult { block, inst },
-                ..
-            } = f.expressions[id.0].kind
-            else {
+            let ExprKind::Value { definition, .. } = f.expressions[id.0].kind else {
                 continue;
+            };
+            let (block, inst) = match definition {
+                DefSite::FunctionParam => continue,
+                DefSite::BlockParam(block) => {
+                    self.view.revive_parameter(block, id, &mut pending);
+                    continue;
+                }
+                DefSite::InstResult { block, inst } => (block, inst),
             };
             if !self.view.selected(block) || self.imported(id) {
                 continue;
@@ -221,7 +213,13 @@ impl<S, W> Text<'_, S, W> {
                 self.view.materialized.extend(results);
             }
             pending.extend(operands.iter().copied().filter(|&arg| {
-                f.definition_recipe(arg).is_some_and(|r| {
+                matches!(
+                    f.expressions[arg.0].kind,
+                    ExprKind::Value {
+                        definition: DefSite::BlockParam(_),
+                        ..
+                    }
+                ) || f.definition_recipe(arg).is_some_and(|r| {
                     matches!(r.disposition, PlanDisposition::Elided(_))
                         || self.suppressed(r).contains(&arg)
                 })

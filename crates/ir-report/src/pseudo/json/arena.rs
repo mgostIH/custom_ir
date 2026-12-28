@@ -2,7 +2,7 @@
 use super::super::{
     DecompEdge, DecompFunc, DecompSource, ExprId, ExprKind, NodeId, NodeKind, PlanDisposition,
     ProofStatus, TransferKind, Zoom,
-    render::{Event, View},
+    render::{Event, projected_view},
     schedule::{Predicate, Recovery},
 };
 use ir_core::{
@@ -147,7 +147,7 @@ fn operand(f: &DecompFunc, id: ExprId) -> String {
 pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) -> Value {
     let collapsed = f.collapsed_projection(zoom);
     let zoom = collapsed.as_ref().or(zoom);
-    let view = View::new(f, zoom);
+    let view = projected_view(f, zoom);
     let subject = f.subject();
     let source = match &subject.source {
         DecompSource::Frozen(key) => json!({"kind":"frozen", "snapshot_key":key.to_hex()}),
