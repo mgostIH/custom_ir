@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a baseline custom-ir release binary from any git revision in a
-# temporary worktree using an isolated CARGO_TARGET_DIR so baseline artifacts
-# can never collide with the working tree's target/release/ cache.
+# Cargo resolves the SAT crates relative to the custom_ir checkout. Give each
+# build its own pair of sibling worktrees, including the selected revision's pin.
 #
 # Usage: tools/build_baseline.sh <git-rev> <output-binary-path>
 
@@ -16,12 +15,32 @@ REV="$1"
 OUT="$2"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASELINE_TARGET="${CARGO_BASELINE_TARGET_DIR:-/tmp/custom_ir-baseline-target}"
-WORKTREE="$(mktemp -d /tmp/custom_ir-baseline-wt.XXXXXXXX)"
-trap 'git -C "$ROOT" worktree remove --force "$WORKTREE" >/dev/null 2>&1 || rm -rf "$WORKTREE"' EXIT
+SOLVER="$ROOT/../sat_solver"
+COMMIT="$(git -C "$ROOT" rev-parse --verify --end-of-options "$REV^{commit}")"
+PAIR="$(mktemp -d "${TMPDIR:-/tmp}/custom_ir-baseline.XXXXXXXX")"
+WORKTREE="$PAIR/custom_ir"
+cleanup() {
+  local status=$?
+  if [[ -e "$PAIR/sat_solver/.git" ]]; then
+    git -C "$SOLVER" worktree remove --force "$PAIR/sat_solver" || status=1
+  fi
+  if [[ -e "$WORKTREE/.git" ]]; then
+    git -C "$ROOT" worktree remove --force "$WORKTREE" || status=1
+  fi
+  rmdir -- "$PAIR" || status=1
+  exit "$status"
+}
+trap cleanup EXIT
 
-git -C "$ROOT" worktree add --detach "$WORKTREE" "$REV" >/dev/null
+git -C "$ROOT" worktree add --detach "$WORKTREE" "$COMMIT" >/dev/null
+PIN="$(<"$WORKTREE/sat_solver.rev")"
+if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "invalid sat_solver.rev at $REV" >&2
+  exit 1
+fi
+git -C "$SOLVER" worktree add --detach "$PAIR/sat_solver" "$PIN" >/dev/null
 mkdir -p "$BASELINE_TARGET" "$(dirname "$OUT")"
-RUSTC_WRAPPER="" CARGO_TARGET_DIR="$BASELINE_TARGET" \
+RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$BASELINE_TARGET" \
   cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir
 cp "$BASELINE_TARGET/release/custom-ir" "$OUT"
 sha256sum "$OUT"
