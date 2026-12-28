@@ -681,6 +681,168 @@ fn restored_sbb_revives_both_inputs_of_its_dead_join_parameter() {
 }
 
 #[test]
+fn early_return_fallthrough_binds_the_restored_sbb_parameter() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @early_mask(%early: bv1, %x: bv32, %borrow: bv1) -> bv32 {
+        entry: br_if %early, stop, work(%x)
+        stop: ret 7:bv32
+        work(%same: bv32):
+            %r: bv32, %cf: bv1, %of: bv1 = sbb %same, %same, %borrow
+            jump done
+        done: ret %r
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("select<bv32>") && !full.contains("bind bb2("),
+        "{full}"
+    );
+    f.rename_expression(ExprId(5), "carry").unwrap();
+    let text = f.render();
+    let (early, work) = text.split_once("bind bb2(%1);").expect(&text);
+    assert!(
+        early.contains("return (0x7:bv32);") && early.trim_end().ends_with('}'),
+        "{text}"
+    );
+    assert!(work.trim_start().starts_with("bb2(%3: bv32):"), "{text}");
+    assert!(
+        work.contains("%4: bv32, carry: bv1, %6: bv1 = sbb<bv32>(%3, %3, %2);"),
+        "{text}"
+    );
+    assert_eq!(text.matches("bind bb2(").count(), 1, "{text}");
+}
+
+#[test]
+fn implicit_do_while_backedge_binds_the_restored_sbb_parameter_only_on_continue() {
+    for (latch, test) in [
+        ("br_if %again, work(%next), done", "%0"),
+        (
+            "br_if %again, done, latch\nlatch: jump work(%next)",
+            "!(%0)",
+        ),
+    ] {
+        let mut f = retained(
+            &Fixture::new(&format!(
+                "fn @loop_mask(%again: bv1, %initial: bv32, %next: bv32, %borrow: bv1) -> bv32 {{
+            entry: jump work(%initial)
+            work(%same: bv32):
+                %r: bv32, %cf: bv1, %of: bv1 = sbb %same, %same, %borrow
+                {latch}
+            done: ret %r
+        }}"
+            )),
+            false,
+        );
+        let full = f.render();
+        assert!(
+            full.contains(&format!("}} while ({test});")) && !full.contains("bind bb1("),
+            "{full}"
+        );
+        f.rename_expression(ExprId(6), "carry").unwrap();
+        let text = f.render();
+        let (entry, body) = text.split_once("do {").expect(&text);
+        assert!(
+            entry.contains("bind bb1(%1);") && entry.contains("bb1(%4: bv32):"),
+            "{text}"
+        );
+        let (compute, update) = body.split_once("if (loop_more_bb1) {").expect(&text);
+        assert!(
+            compute.contains("sbb<bv32>(%4, %4, %3);")
+                && compute.contains(&format!("loop_more_bb1: bv1 = {test};")),
+            "{text}"
+        );
+        let (back, exit) = update.split_once("} while (loop_more_bb1);").expect(&text);
+        assert_eq!(
+            back.trim_end().strip_suffix('}').expect(&text).trim(),
+            "bind bb1(%2);",
+            "{text}"
+        );
+        assert_eq!(text.matches("bind bb1(").count(), 2, "{text}");
+        assert!(exit.contains("return (%5);"), "{text}");
+    }
+}
+
+#[test]
+fn else_if_with_a_revived_incoming_binding_opens_before_the_nested_test() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @cascade_mask(%first: bv1, %second: bv1, %x: bv32, %borrow: bv1, %p: bv64) -> () {
+        entry: br_if %first, a, next(%x)
+        a: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump done
+        next(%same: bv32): br_if %second, b, c
+        b: %r: bv32, %cf: bv1, %of: bv1 = sbb %same, %same, %borrow
+            write_mem[bv32, le, align=1] %p, %r
+            jump done
+        c: write_mem[bv32, le, align=1] %p, 3:bv32
+            jump done
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("} else if (%1)") && !full.contains("bind bb2("),
+        "{full}"
+    );
+    f.rename_expression(ExprId(7), "carry").unwrap();
+    let text = f.render();
+    let (_, second) = text.split_once("} else {").expect(&text);
+    let (setup, arm) = second.split_once("if (%1)").expect(&text);
+    assert!(
+        setup.trim_start().starts_with("bind bb2(%2);") && setup.contains("bb2(%5: bv32):"),
+        "{text}"
+    );
+    assert!(arm.contains("sbb<bv32>(%5, %5, %3);"), "{text}");
+    assert_eq!(text.matches("bind bb2(").count(), 1, "{text}");
+}
+
+#[test]
+fn switch_miss_binds_a_revived_parameter_before_the_next_case_test() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @case_mask(%key: bv32, %x: bv32, %borrow: bv1, %p: bv64) -> () {
+        prologue: jump first
+        first: %one: bv1 = eq %key, 1:bv32
+            br_if %one, a, next(%x)
+        a: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump done
+        next(%same: bv32): %two: bv1 = eq %key, 2:bv32
+            br_if %two, b, c
+        b: %r: bv32, %cf: bv1, %of: bv1 = sbb %same, %same, %borrow
+            write_mem[bv32, le, align=1] %p, %r
+            jump done
+        c: write_mem[bv32, le, align=1] %p, 3:bv32
+            jump done
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("switch (") && !full.contains("bind bb3("),
+        "{full}"
+    );
+    let zoom = f.zoom((1..7).map(BlockId)).unwrap().render();
+    f.rename_expression(ExprId(8), "carry").unwrap();
+    let edited = f.render();
+    assert!(edited.contains("sbb<bv32>(%5, %5, %2);"), "{edited}");
+    for text in [zoom, edited] {
+        let (first, _) = text.split_once("bb3(%5: bv32):").expect(&text);
+        assert!(
+            first.contains("goto bb3(%1);") && !first.contains("switch ("),
+            "{text}"
+        );
+        assert_eq!(text.matches("goto bb3(%1);").count(), 1, "{text}");
+    }
+}
+
+#[test]
 fn promoted_second_case_comparison_executes_on_the_first_miss_path() {
     let f = retained(
         &Fixture::new(

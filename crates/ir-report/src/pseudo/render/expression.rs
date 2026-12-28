@@ -135,6 +135,18 @@ impl<S, W> Text<'_, S, W> {
                     } = &node.kind
                     {
                         let explicit = self.view.explicit(*block);
+                        if !explicit
+                            && zoom.omitted().is_some()
+                            && matches!(
+                                f.display.nodes()[row.owner.0].kind,
+                                DisplayKind::Case { .. }
+                            )
+                            && let Some(&param) = self.view.parameters(*block).first()
+                        {
+                            // Partial views expose every parameter, including a
+                            // binding on the miss edge to a later case test.
+                            pending.push(param);
+                        }
                         // An intact switch consumes the selector, not each
                         // predicate. Reconsider its tests only if it opens.
                         if matches!(row.recovery, Recovery::Predicate(_))
@@ -178,7 +190,10 @@ impl<S, W> Text<'_, S, W> {
             let (block, inst) = match definition {
                 DefSite::FunctionParam => continue,
                 DefSite::BlockParam(block) => {
-                    self.view.revive_parameter(block, id, &mut pending);
+                    if self.view.selected(block) && !f.display.live_parameter(id) {
+                        self.view.revive_parameter(block, id, &mut pending);
+                        self.materialize_switch(block, true, &mut pending);
+                    }
                     continue;
                 }
                 DefSite::InstResult { block, inst } => (block, inst),
@@ -224,13 +239,17 @@ impl<S, W> Text<'_, S, W> {
                         || self.suppressed(r).contains(&arg)
                 })
             }));
-            if let Some(switch) = self.view.open_test_switch(block) {
-                for (_, child) in f.display.children(switch) {
-                    if let DisplayKind::Case { matched, .. } = child.kind {
-                        let test = Site::Term(matched.source);
-                        if self.predicate(test).is_none() {
-                            pending.extend_from_slice(self.inputs(test));
-                        }
+            self.materialize_switch(block, false, &mut pending);
+        }
+    }
+
+    fn materialize_switch(&mut self, block: BlockId, incoming: bool, pending: &mut Vec<ExprId>) {
+        if let Some(switch) = self.view.open_test_switch(block, incoming) {
+            for (_, child) in self.f.display.children(switch) {
+                if let DisplayKind::Case { matched, .. } = child.kind {
+                    let test = Site::Term(matched.source);
+                    if self.predicate(test).is_none() {
+                        pending.extend_from_slice(self.inputs(test));
                     }
                 }
             }

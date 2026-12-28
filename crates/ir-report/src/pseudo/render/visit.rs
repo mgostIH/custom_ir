@@ -165,6 +165,16 @@ impl<'a, S, W> View<'a, S, W> {
         !self.selected(target) || self.joins.contains(&target) || self.exits.contains(&id)
     }
 
+    // An implicit continuation may gain a target binding without becoming
+    // a jump. A cut still takes precedence and carries the same arguments.
+    fn implicit_action(&self, edge: EdgeId) -> Option<EdgeAction> {
+        if self.needs_goto(edge) {
+            Some(EdgeAction::Goto)
+        } else {
+            self.args(edge).next().map(|_| EdgeAction::Bind)
+        }
+    }
+
     fn cut(&self, id: DisplayId) -> bool {
         !self.cut.is_empty() && self.cut[id.0]
     }
@@ -172,7 +182,7 @@ impl<'a, S, W> View<'a, S, W> {
     // Later test blocks execute only after earlier cases miss. A statement
     // between case labels has no such execution path. Open just the enclosing
     // switch and reuse the same transfers and labels as a selection cut.
-    pub(super) fn open_test_switch(&mut self, block: BlockId) -> Option<DisplayId> {
+    pub(super) fn open_test_switch(&mut self, block: BlockId, incoming: bool) -> Option<DisplayId> {
         if self.explicit(block) {
             return None;
         }
@@ -189,6 +199,19 @@ impl<'a, S, W> View<'a, S, W> {
                 .rposition(|n| n.end > owner.0 && matches!(n.kind, D::Switch { .. }))
                 .expect("case inside verified switch"),
         );
+        // The first test already has a normal incoming edge. Later tests
+        // have an implicit miss edge that cannot bind inside a case label.
+        if incoming
+            && p.children(switch).find_map(|(_, n)| {
+                if let D::Case { matched, .. } = n.kind {
+                    Some(matched.source)
+                } else {
+                    None
+                }
+            }) == Some(block)
+        {
+            return None;
+        }
         self.cut.resize(p.nodes().len(), false);
         self.cut[switch.0] = true;
         self.mark_open(switch, true, None);
@@ -299,6 +322,9 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
     ) -> io::Result<()> {
         let f = self.view.f;
         let p = &f.display;
+        if !open && let D::Sequence(Sequence::ElseIf(incoming)) = p.nodes()[parent.0].kind {
+            self.exit(incoming, None, depth)?;
+        }
         let mut previous_cut = false;
         let mut named = None;
         let mut children = p.children(parent).peekable();
@@ -391,8 +417,28 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                 }
                 D::LoopTest { again, capture } => {
                     let header = header.expect("loop test inside intact loop");
+                    // Planned captures already own an explicit edge. Otherwise
+                    // the backedge is implicit, possibly via an empty jump block.
+                    let extra = if capture {
+                        None
+                    } else {
+                        let target = f.edge(again).expect("loop test").target;
+                        let back = if target == header {
+                            again
+                        } else {
+                            EdgeId {
+                                source: target,
+                                ordinal: 0,
+                            }
+                        };
+                        self.view.implicit_action(back).map(|action| (back, action))
+                    };
+                    let capture = capture || extra.is_some();
                     (self.emit)(Event::Test(header, again, capture), depth)?;
                     self.children(id, depth + 1, false, None)?;
+                    if let Some((back, action)) = extra {
+                        (self.emit)(Event::Edge(back, action, back != again), depth + 1)?;
+                    }
                     if capture {
                         (self.emit)(Event::EndTest(header), depth)?;
                     }
@@ -469,8 +515,10 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
     }
 
     fn exit(&mut self, edge: EdgeId, next: Option<EdgeId>, depth: usize) -> io::Result<()> {
-        if next != Some(edge) && self.view.needs_goto(edge) {
-            (self.emit)(Event::Edge(edge, EdgeAction::Goto, false), depth)?;
+        if next != Some(edge)
+            && let Some(action) = self.view.implicit_action(edge)
+        {
+            (self.emit)(Event::Edge(edge, action, false), depth)?;
         }
         Ok(())
     }
@@ -502,7 +550,8 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
             self.children(arm, depth + 1, false, None)?;
         }
         if let Some((arm, node)) = second_arm {
-            let chain = matches!(node.kind, D::Sequence(Sequence::ElseIf(_)))
+            let chain = matches!(node.kind, D::Sequence(Sequence::ElseIf(incoming))
+                if self.view.implicit_action(incoming).is_none())
                 && p.children(arm).all(|(_, n)| {
                     if let D::Statement(s) = n.kind {
                         let row = p.site(s).expect("statement");
@@ -531,7 +580,7 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                 if !implicit
                     || p.children(arm).any(|(_, n)| {
                         let binding = if let D::Edge { id, .. } = n.kind {
-                            self.view.needs_goto(id) || self.view.args(id).next().is_some()
+                            self.view.implicit_action(id).is_some()
                         } else if let D::Transfer { block, .. } = n.kind {
                             self.view
                                 .args(EdgeId {
