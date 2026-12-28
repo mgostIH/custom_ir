@@ -111,6 +111,7 @@ mod prepare;
 pub mod projection;
 mod reach;
 pub mod receipts;
+pub mod script;
 pub mod publication;
 mod sinks;
 pub mod snapshot;

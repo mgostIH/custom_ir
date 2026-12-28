@@ -446,6 +446,9 @@ pub struct Program {
     provenance: Key<IrTag>,
     boundary: Option<ReturnBoundary>,
     body: Option<Arc<MachineBody>>,
+    // Live, entry-independent restrictions. The receipt mapping key also
+    // binds the entry and its extents, so it cannot be compared across calls.
+    code_restrictions: Option<Key<MapTag>>,
 }
 impl Program {
     pub fn supplied(
@@ -464,6 +467,7 @@ impl Program {
             provenance: provenance_key(&Provenance::new(), &[]),
             boundary: None,
             body: None,
+            code_restrictions: None,
         })
     }
     pub fn lift(
@@ -608,6 +612,7 @@ impl Program {
             abi: abi_key(abi, &bank),
             original,
             provenance: provenance_key(&provenance, &[]),
+            code_restrictions: None,
             boundary: Some(boundary),
             body: Some(Arc::new(MachineBody {
                 base: placement,
@@ -649,7 +654,28 @@ impl Program {
         e.key(body.mapping);
         e.seq(&normalized, |e,(start,end)| { e.address(*start); e.u64(*end); });
         body.mapping = e.finish();
+        // Keep the entire chain: a later restriction cannot erase an
+        // earlier exclusion. Never feed this identity into a wire digest.
+        let mut policy = Encoder::domain(b"live-executable-restrictions");
+        policy.option(self.code_restrictions, |e, key| e.key(key));
+        policy.seq(&normalized, |e,(start,end)| { e.address(*start); e.u64(*end); });
+        self.code_restrictions = Some(policy.finish());
         Ok(self)
+    }
+
+    /// Compare live machine mappings independently of the decoded entries.
+    /// Restrictions must agree at every normalized `restrict_code` step.
+    pub fn same_executable_policy(&self, other: &Self) -> bool {
+        let (Origin::Machine(a), Origin::Machine(b)) = (self.origin(), other.origin()) else {
+            return false;
+        };
+        let (Some(x), Some(y)) = (self.machine_body(), other.machine_body()) else {
+            return false;
+        };
+        self.machine == other.machine && a.image == b.image && a.policy == b.policy
+            && self.code_restrictions == other.code_restrictions
+            && (x.base, x.mapped_start, x.file_offset, x.mapped_len)
+                == (y.base, y.mapped_start, y.file_offset, y.mapped_len)
     }
 
     /// Select only a machine ABI known to this checker, never an ABI proposed

@@ -1,0 +1,427 @@
+//! Bounded introduction is a fresh counterexample query. Elimination is a
+//! single finite pass over ground terms, never over terms it produces.
+
+use super::{Error, Goal, Origin, check::query, memory::expect, segment::boolean};
+use ir_core::ast::BlockId;
+use sat_smt::{Kind, Solver, Term, Terms};
+use std::collections::BTreeSet;
+
+pub(super) fn validate(
+    s: &Terms,
+    roots: &[Term],
+    scope: Option<&BTreeSet<Term>>,
+) -> Result<(), Error> {
+    if roots.iter().any(|t| t.index() >= s.len()) {
+        return Err(Error::InvalidTerm);
+    }
+    for t in s.topological(roots) {
+        if matches!(
+            s.kind(t),
+            Kind::Apply(_) | Kind::Fp(_) | Kind::RomRead { .. } | Kind::RomArray { .. }
+        ) || s.fp_format(t).is_some()
+            || s.sort(t) == sat_smt::Sort::RoundingMode
+        {
+            return Err(Error::InvalidTerm);
+        }
+        if s.is_var(t) && scope.is_some_and(|vars| !vars.contains(&t)) {
+            return Err(Error::UnboundVariable(s.var_name(t).unwrap_or("?").into()));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn domain(s: &mut Solver, requested: Term, proved: Term) -> Result<(), Error> {
+    if !s.assertions().is_empty() {
+        return Err(Error::AmbientAssertions);
+    }
+    boolean(s, requested)?;
+    boolean(s, proved)?;
+    validate(s, &[requested, proved], None)?;
+    if query(s, &[requested])?.is_none() {
+        return Err(Error::EmptyDomain(Origin::Entry));
+    }
+    if requested != proved {
+        let missing = s.not(proved);
+        if query(s, &[requested, missing])?.is_some() {
+            return Err(Error::NarrowedDomain);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct Universal {
+    arena: u64,
+    label: String,
+    lo: Term,
+    // None is the full physical byte ring, including address u64::MAX.
+    hi: Option<Term>,
+    index: Term,
+    predicate: Term,
+    base: Option<Term>,
+}
+
+impl Universal {
+    /// Kernel-generated labels live under `@proof/`. Scripts can reference
+    /// these labels but cannot declare clauses in that namespace.
+    pub const FRAME_LABEL: &'static str = "@proof/frame";
+
+    /// The unique name of a callee postcondition on a downstream segment.
+    /// Each call terminates its block; a path never visits the same block
+    /// twice before reaching a cut, where the ground context is reset.
+    pub fn call_label(site: BlockId, label: &str) -> String {
+        format!("@proof/call/{}/{label}", site.0)
+    }
+
+    pub(super) fn qualify_call(&mut self, site: BlockId) {
+        self.label = Self::call_label(site, &self.label);
+    }
+
+    pub fn new(
+        s: &mut Terms,
+        label: impl Into<String>,
+        lo: Term,
+        hi: Term,
+        assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
+    ) -> Result<Self, Error> {
+        Self::with_index(
+            s,
+            label,
+            lo,
+            hi,
+            |s, width| s.declare_bv("j", width),
+            assertion,
+        )
+    }
+
+    /// For front ends with their own name allocator. A reused symbol is
+    /// rejected even if simplification erased all syntactic uses of it.
+    pub fn with_index(
+        s: &mut Terms,
+        label: impl Into<String>,
+        lo: Term,
+        hi: Term,
+        allocate: impl FnOnce(&mut Terms, u32) -> Term,
+        assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
+    ) -> Result<Self, Error> {
+        if lo.index() >= s.len() || !s.sort(lo).is_bv() {
+            return Err(Error::InvalidTerm);
+        }
+        expect(s, hi, s.sort(lo))?;
+        let arena = s.arena_id();
+        let first = s.len();
+        let index = allocate(s, s.width(lo));
+        if arena != s.arena_id()
+            || index.index() < first
+            || index.index() >= s.len()
+            || !s.is_var(index)
+            || s.sort(index) != s.sort(lo)
+        {
+            return Err(Error::IndexCapture);
+        }
+        let predicate = assertion(s, index)?;
+        if arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        boolean(s, predicate)?;
+        validate(s, &[lo, hi, predicate], None)?;
+        // A new witness inside the body cannot silently depend on j. All
+        // free symbols other than j must predate the binder.
+        if s.topological(&[predicate])
+            .into_iter()
+            .any(|v| s.is_var(v) && v != index && v.index() >= first)
+        {
+            return Err(Error::IndexCapture);
+        }
+        Ok(Self {
+            arena,
+            label: label.into(),
+            lo,
+            hi: Some(hi),
+            index,
+            predicate,
+            base: None,
+        })
+    }
+
+    pub(super) fn physical(
+        s: &mut Terms,
+        label: &str,
+        assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
+    ) -> Result<Self, Error> {
+        let zero = s.bv_zero(64);
+        let mut fact = Self::new(s, label, zero, zero, assertion)?;
+        fact.hi = None;
+        Ok(fact)
+    }
+
+    /// Treat a flat read at `address >= base` as a candidate at
+    /// `address - base`. Neither underflow nor an out-of-range index fires.
+    pub fn relative_to(mut self, s: &Terms, base: Term) -> Result<Self, Error> {
+        self.independent(s, &[base])?;
+        validate(s, &[base], None)?;
+        expect(s, base, s.sort(self.lo))?;
+        self.base = Some(base);
+        Ok(self)
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+    pub fn bounds(&self) -> (Term, Option<Term>) {
+        (self.lo, self.hi)
+    }
+    pub fn binder(&self) -> Term {
+        self.index
+    }
+    pub fn body(&self) -> Term {
+        self.predicate
+    }
+    pub fn read_base(&self) -> Option<Term> {
+        self.base
+    }
+
+    pub(super) fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
+        if self.arena != s.arena_id() || roots.iter().any(|t| t.index() >= s.len()) {
+            return Err(Error::InvalidTerm);
+        }
+        if s.topological(roots).contains(&self.index) {
+            return Err(Error::IndexCapture);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, s: &mut Terms, pairs: &[(Term, Term)]) -> Result<Self, Error> {
+        if self.arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        // The allocator may have produced a cut variable that also occurs
+        // free in a replacement. Rename *before* substitution: otherwise
+        // simplification can already have collapsed `return == j` to true.
+        // Every template, key and replacement predates this declaration.
+        let first = s.len();
+        let index = s.declare_bv("j", s.width(self.index));
+        if index.index() < first || !s.is_var(index) {
+            return Err(Error::IndexCapture);
+        }
+        let predicate = s.substitute_pairs(&[self.predicate], &[(self.index, index)])[0];
+        let mut roots = vec![self.lo, predicate];
+        roots.extend(self.hi);
+        roots.extend(self.base);
+        let mut terms = s.substitute_pairs(&roots, pairs).into_iter();
+        Ok(Self {
+            index,
+            lo: terms.next().expect("lower bound"),
+            predicate: terms.next().expect("body"),
+            hi: self.hi.and_then(|_| terms.next()),
+            base: self.base.and_then(|_| terms.next()),
+            ..self.clone()
+        })
+    }
+
+    pub(super) fn instance(&self, s: &mut Terms, t: Term) -> Result<(Term, Term), Error> {
+        if self.arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        expect(s, t, s.sort(self.index))?;
+        let guard = if let Some(hi) = self.hi {
+            let above = s.bvule(self.lo, t);
+            let below = s.bvult(t, hi);
+            s.and2(above, below)
+        } else {
+            s.tt()
+        };
+        let body = s.substitute_pairs(&[self.predicate], &[(self.index, t)])[0];
+        Ok((guard, s.implies(guard, body)))
+    }
+
+    // Alpha-rename again at the actual VC, after the whole context (including
+    // transition choices and ghost terms) has been constructed.
+    pub(super) fn introduce(&self, s: &mut Terms) -> Result<(Term, Term), Error> {
+        if self.arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        let j = s.declare_bv("j", s.width(self.index));
+        Ok((j, self.instance(s, j)?.1))
+    }
+
+    pub fn prove(&self, s: &mut Solver, requested: Term) -> Result<ProvedUniversal, Error> {
+        self.independent(s, &[requested])?;
+        domain(s, requested, requested)?;
+        let (j, holds) = self.introduce(s)?;
+        let bad = s.not(holds);
+        if let Some(model) = query(s, &[requested, bad])? {
+            return Err(super::diagnostic::Failure::new(
+                Origin::Entry,
+                0,
+                Goal::Assertion,
+                self.label.clone(),
+                Some(j),
+            )
+            .report(s, &model, &[requested, bad], &[], &[], &[]));
+        }
+        Ok(ProvedUniversal {
+            requested,
+            fact: self.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ProvedUniversal {
+    requested: Term,
+    fact: Universal,
+}
+
+impl ProvedUniversal {
+    /// The returned theorem still contains its original domain. A caller
+    /// cannot carry a fact proved under a narrow domain into a wider scope.
+    pub fn instantiate(&self, s: &mut Solver, t: Term) -> Result<Term, Error> {
+        if !s.assertions().is_empty() {
+            return Err(Error::AmbientAssertions);
+        }
+        self.fact.independent(s, &[t])?;
+        validate(s, &[t], None)?;
+        let (bounds, conditional) = self.fact.instance(s, t)?;
+        let outside = s.not(bounds);
+        if query(s, &[self.requested, outside])?.is_some() {
+            return Err(Error::OutOfBounds(self.fact.label.clone()));
+        }
+        Ok(s.implies(self.requested, conditional))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Clauses {
+    pub(super) facts: Vec<(String, Term)>,
+    pub(super) universals: Vec<Universal>,
+}
+
+impl Clauses {
+    pub fn assert(&mut self, label: impl Into<String>, assertion: Term) {
+        self.facts.push((label.into(), assertion));
+    }
+    pub fn for_all(&mut self, fact: Universal) {
+        self.universals.push(fact);
+    }
+    pub fn assertions(&self) -> &[(String, Term)] {
+        &self.facts
+    }
+    pub fn universals(&self) -> &[Universal] {
+        &self.universals
+    }
+
+    pub(super) fn validate(&self, s: &Terms, scope: Option<&BTreeSet<Term>>) -> Result<(), Error> {
+        let mut roots = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut binders = BTreeSet::new();
+        for label in self
+            .facts
+            .iter()
+            .map(|(name, _)| name)
+            .chain(self.universals.iter().map(|u| &u.label))
+        {
+            if (scope.is_some() && label.starts_with("@proof/")) || !names.insert(label) {
+                return Err(Error::DuplicateLabel(label.clone()));
+            }
+        }
+        for (_, fact) in &self.facts {
+            boolean(s, *fact)?;
+            roots.push(*fact);
+        }
+        for u in &self.universals {
+            if u.arena != s.arena_id() {
+                return Err(Error::InvalidTerm);
+            }
+            if !binders.insert(u.index) || scope.is_some_and(|vars| vars.contains(&u.index)) {
+                return Err(Error::IndexCapture);
+            }
+            roots.push(u.lo);
+            roots.extend(u.hi);
+            roots.extend(u.base);
+        }
+        validate(s, &roots, scope)?;
+        if !binders.is_empty() && s.topological(&roots).iter().any(|t| binders.contains(t)) {
+            return Err(Error::IndexCapture);
+        }
+        // A binder is local to exactly one predicate, not a witness or
+        // parameter of any other predicate in this conjunction.
+        for u in &self.universals {
+            for var in s.topological(&[u.predicate]) {
+                if s.is_var(var)
+                    && var != u.index
+                    && (binders.contains(&var) || scope.is_some_and(|vars| !vars.contains(&var)))
+                {
+                    return Err(Error::IndexCapture);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, s: &mut Terms, pairs: &[(Term, Term)]) -> Result<Self, Error> {
+        let mut out = Self::default();
+        for (name, term) in &self.facts {
+            out.assert(name, s.substitute_pairs(&[*term], pairs)[0]);
+        }
+        for u in &self.universals {
+            out.for_all(u.bind(s, pairs)?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Candidate {
+    ReadMem(Term),
+    Cursor(Term),
+    Explicit(String, Term),
+}
+
+impl Candidate {
+    pub(super) fn term(&self) -> Term {
+        match self {
+            Self::ReadMem(t) | Self::Cursor(t) | Self::Explicit(_, t) => *t,
+        }
+    }
+}
+
+/// The result is a conjunction of guarded consequences, never an assertion
+/// of range membership. No term in the result becomes a new trigger.
+pub(super) fn instances(
+    s: &mut Terms,
+    facts: &[Universal],
+    candidates: &[Candidate],
+) -> Result<Term, Error> {
+    let mut premise = s.tt();
+    for u in facts {
+        let mut seen = BTreeSet::new();
+        for candidate in candidates {
+            let mut t = candidate.term();
+            if t.index() >= s.len() || !s.sort(t).is_bv() {
+                return Err(Error::InvalidTerm);
+            }
+            if let Candidate::Explicit(name, _) = candidate
+                && name != &u.label
+            {
+                continue;
+            }
+            if s.sort(t) != s.sort(u.index) {
+                continue;
+            }
+            let mut applicable = s.tt();
+            if matches!(candidate, Candidate::ReadMem(_))
+                && let Some(base) = u.base
+            {
+                applicable = s.bvuge(t, base);
+                t = s.bvsub(t, base);
+            }
+            if seen.insert((t, applicable)) {
+                let (_, fact) = u.instance(s, t)?;
+                let guarded = s.implies(applicable, fact);
+                premise = s.and2(premise, guarded);
+            }
+        }
+    }
+    Ok(premise)
+}

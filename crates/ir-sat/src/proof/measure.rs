@@ -36,6 +36,20 @@ impl Unsigned {
         }
     }
 
+    pub(super) fn roots(self, s: &Terms) -> Result<[Term; 2], Error> {
+        self.width(s)?;
+        Ok([self.value, self.defined])
+    }
+
+    pub(super) fn bind(self, s: &mut Terms, pairs: &[(Term, Term)]) -> Result<Self, Error> {
+        let terms = s.substitute_pairs(&self.roots(s)?, pairs);
+        Ok(Self {
+            value: terms[0],
+            defined: terms[1],
+            ..self
+        })
+    }
+
     fn width(self, s: &Terms) -> Result<u32, Error> {
         if self.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
