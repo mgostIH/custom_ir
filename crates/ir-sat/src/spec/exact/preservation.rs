@@ -213,10 +213,9 @@ fn validate(binary: &Function, c: &Contract, protected: &[ByteRange]) -> Result<
         );
     }
     if let Some(program) = &c.machine {
-        // This report carries no lift premises. In particular, default MXCSR
-        // is an assumption at every SSE operation, not an entry predicate.
-        if program.lift_policy() != arch_common::X86LiftPolicy::default() {
-            return Err("preservation requires a lossless lift without canonical-address or default MXCSR assumptions".into());
+        // This report cannot discharge instruction-local lift premises.
+        if program.specialized() {
+            return Err("preservation requires a lossless lift without aligned-load, canonical-address or default MXCSR assumptions".into());
         }
         if (program.machine() == crate::receipt::MachineKind::GbaAapcs)
             != (c.binary_bus == Bus::Gba)

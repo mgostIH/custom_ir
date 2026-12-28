@@ -289,6 +289,10 @@ impl Lifter for Gba {
 }
 
 impl Lifter for GbaLifter {
+    fn specialized(&self) -> bool {
+        self.load_alignment.specializes()
+    }
+
     fn register(&self, id: RegId) -> Option<RegDesc> {
         Gba.register(id)
     }

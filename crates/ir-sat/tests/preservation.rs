@@ -1,10 +1,11 @@
 use ir_core::{
     ast::{Bits, BlockId, RegId, Width},
-    provenance::Site,
+    provenance::{Address, Site},
     text::parse,
 };
 use ir_sat::{
     footprint::{ByteRange, Commit, EffectKind},
+    receipt::{MachineKind, Program, bind_machine},
     spec::{
         Base, Bus, Byte, Contract, ExactLimits, Region, RegionKind, WordInit,
         preservation::{
@@ -353,6 +354,78 @@ fn gba_primary_rom_endpoint_is_valid_but_straddles_and_ram_mirrors_are_not() -> 
         assert!(matches!(
             check(&binary, &c, &d, ExactLimits::default()),
             Report::Refused(_)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn gba_rotating_load_requires_a_lossless_lift_for_check_and_replay() -> Result<(), String> {
+    use arch_common::{Lifter, abi::AAPCS, registers::gba};
+
+    fn lift(lifter: &impl Lifter) -> Result<Program, String> {
+        // ldr r2, [r0]; cmp r2, #1; strbeq r2, [r1]; bx lr
+        let code = [0xe590_2000u32, 0xe352_0001, 0x05c1_2000, 0xe12f_ff1e].map(u32::to_le_bytes);
+        let windows = [0, 4, 8, 12].map(|off| Address {
+            context: gba::ARM,
+            pc: 0x0800_0100 + off,
+        });
+        Program::linked(
+            MachineKind::GbaAapcs,
+            &AAPCS,
+            lifter,
+            windows[0].pc,
+            code.as_flattened(),
+            windows[0],
+            &windows,
+        )
+    }
+
+    // The aligned bus word is 0x100. A load at +1 rotates it to 1, so the
+    // original machine takes the conditional store. Neither analysis view
+    // may use a missing rotation or an alignment fault to hide this write.
+    let fixed = |v| WordInit::Fixed(Bits::from_u64(Width::B32, v));
+    let mut c = Contract {
+        binary_bus: Bus::Gba,
+        registers: [
+            (RegId(0), fixed(0x0200_0001)),
+            (RegId(1), fixed(0x0200_0004)),
+            (gba::SP, fixed(0x0300_7000)),
+            (gba::LR, fixed(0x0800_0200)),
+        ]
+        .into(),
+        regions: vec![Region::absolute(
+            0x0200_0000,
+            [0, 1, 0, 0, 0].map(Byte::fixed).into(),
+            RegionKind::Ram,
+        )?],
+        ..Default::default()
+    };
+    let limits = ExactLimits::default();
+    let d = [ByteRange::checked(0x0200_0004, 1)?];
+    let lossless = lift(&arch_gba::Gba)?;
+    bind_machine(&lossless, &mut c, limits.max_bytes)?;
+    let binary = lossless.original().function();
+    let report = check(binary, &c, &d, limits);
+    let witness = violation(&report);
+    assert_eq!(witness.first.effect.at.pc.map(|p| p.pc), Some(0x0800_0108));
+    assert_eq!(witness.first.effect.value().low_u64(), 1);
+    replay(binary, &c, &d, witness, limits.max_blocks)?;
+    assert_eq!(
+        check(binary, &c, &[ByteRange::checked(0x0200_0000, 4)?], limits).outcome(),
+        Outcome::Preserved
+    );
+
+    for program in [
+        lift(&arch_gba::assume_aligned_loads())?,
+        lift(&arch_gba::checked_assume_aligned_loads())?,
+    ] {
+        bind_machine(&program, &mut c, limits.max_bytes)?;
+        let binary = program.original().function();
+        assert!(matches!(check(binary, &c, &d, limits), Report::Refused(_)));
+        assert!(matches!(
+            replay(binary, &c, &d, witness, limits.max_blocks),
+            Err(why) if why.contains("lossless lift")
         ));
     }
     Ok(())
