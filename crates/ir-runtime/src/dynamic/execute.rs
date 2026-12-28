@@ -1,97 +1,232 @@
-//! Acquisition and retirement. The evaluator's verified, borrowing machine
-//! never outlives the owned instruction on the stack.
+//! Acquisition and retirement. A cached unit is usable only for the *exact*
+//! visible version, after permission and visibility checks, including on RET.
 
-use arch_common::{Lifted, Window, registers::x86};
+use std::collections::{BTreeMap, btree_map::Entry};
+
+use arch_common::{
+    Lifted, Lifter, Window,
+    registers::{gba, x86},
+};
 use ir_core::{
-    ast::{Access, BarrierReason, Bits, Endian, RegId},
+    ast::{Access, Bits, Endian, RegId},
     observation::ReplayLayout,
-    provenance::Address,
+    provenance::{Address, Site},
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, ObservationState, Step};
 use ir_protocol::{RuntimeError, contract};
 
 use super::{
-    DynamicExecError, DynamicMachine, DynamicStep, Execution, MemoryAccess, MemoryError, Result,
-    TARGET, check_pc,
-    memory::{StoreJournal, end},
+    Coherence, CoherenceProfile, DynamicExecError, DynamicMachine, DynamicReplay, DynamicStep,
+    Execution, MemoryAccess, MemoryError, PhysicalAddress, Result, UnknownVisibility,
+    memory::{Span, StoreJournal},
+    n64::{self, CacheJournal},
 };
 
 const MAX_INSTRUCTION_BYTES: usize = 15;
 
-/// One owned x86-64 instruction, including the lift, exits and byte provenance.
-/// Inspection is detached: there is deliberately no execute-this-unit API.
+/// The optional accelerator caches only complete decoded units. The hardware
+/// visibility model is always active, including in the reference mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FetchMode {
+    #[default]
+    Refetch,
+    Cached,
+}
+
+/// One owned instruction or ordered bundle, including the lift, exits and byte
+/// provenance. Inspection is detached: there is no execute-this-unit API.
 #[derive(Debug)]
 pub struct OwnedUnit {
     pub address: Address,
+    /// Physical coordinate of the first byte of this fetch.
+    pub physical: PhysicalAddress,
     pub lifted: Lifted,
     ordinary_return: bool,
 }
 
-impl DynamicMachine {
-    /// Resolve the current PC and lift only executable bytes from live RAM.
-    /// A valid short instruction does not require the *next* page to exist.
-    pub fn fetch(&self) -> Result<OwnedUnit> {
-        let pc = self.cursor().pc;
-        let address = Address {
-            context: x86::LONG,
-            pc,
+/// At most 15 bytes: comparing the exact coherence version is cheaper and
+/// safer than hashing or tracking every overlapping virtual start. Include
+/// length so loss of execute permission cannot masquerade as zero padding.
+#[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+struct Version {
+    bytes: [u8; MAX_INSTRUCTION_BYTES],
+    len: usize,
+}
+
+struct VisibleWindow {
+    address: Address,
+    physical: PhysicalAddress,
+    version: Version,
+    boundary: Option<DynamicExecError>,
+}
+
+impl VisibleWindow {
+    fn lift(
+        self,
+        lifter: &dyn Lifter,
+        replay: Option<DynamicReplay>,
+        profile: CoherenceProfile,
+        returns: bool,
+    ) -> Result<OwnedUnit> {
+        let address = self.address;
+        let pc = address.pc;
+        let bytes = &self.version.bytes[..self.version.len];
+        let window = Window { address, bytes };
+        let decoded = match profile {
+            CoherenceProfile::N64Coherence => n64::lift(lifter, window),
+            CoherenceProfile::X86Coherent | CoherenceProfile::GbaCoherence => lifter.lift(window),
         };
-        let ram = &self.state.ram;
-        let first = ram.resolve(pc, MemoryAccess::Execute)?;
-        let mut joined = [0; MAX_INSTRUCTION_BYTES];
-        let mut boundary = None;
-        let bytes = if let Some(full) = first.get(..MAX_INSTRUCTION_BYTES) {
-            full
-        } else {
-            joined[..first.len()].copy_from_slice(first);
-            let mut used = first.len();
-            while used < joined.len() {
-                let next_pc = end(pc, used)?;
-                // Check the next byte itself, not just the executable prefix.
-                // A failed lookahead matters only if decoding needs more bytes.
-                match end(next_pc, 1).and_then(|_| ram.resolve(next_pc, MemoryAccess::Execute)) {
-                    Ok(next) => {
-                        let count = next.len().min(joined.len() - used);
-                        joined[used..][..count].copy_from_slice(&next[..count]);
-                        used += count;
-                    }
-                    Err(error) => {
-                        boundary = Some(error);
-                        break;
-                    }
-                }
-            }
-            &joined[..used]
-        };
-        let mut lifted = self
-            .lifter
-            .lift(Window { address, bytes })
-            .map_err(|detail| DynamicExecError::Decode {
+        let mut lifted = decoded.map_err(|detail| {
+            let boundary = match self.boundary {
+                Some(DynamicExecError::Memory(error)) => Some(error),
+                Some(other) => return other,
+                None => None,
+            };
+            DynamicExecError::Decode {
                 pc,
                 detail,
                 boundary,
-            })?;
+            }
+        })?;
         let invalid = |detail| DynamicExecError::InvalidUnit { pc, detail };
         let Some(instruction) = bytes.get(..lifted.len).filter(|b| !b.is_empty()) else {
             return Err(invalid(
                 "decoder consumed outside the executable window".into(),
             ));
         };
-        if let Some(replay) = self.replay {
+        if let Some(replay) = replay {
             (replay.prepare)(&mut lifted).map_err(invalid)?;
         }
         Ok(OwnedUnit {
             address,
+            physical: self.physical,
             lifted,
-            ordinary_return: self.return_slot.is_some()
-                && self.lifter.is_ordinary_near_return(instruction),
+            ordinary_return: returns && lifter.is_ordinary_near_return(instruction),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FetchCache {
+    // PC and context matter for relative transfers even at identical physical
+    // bytes. A restore can reuse an entry only if its visible version matches.
+    units: BTreeMap<(Address, PhysicalAddress, Version), OwnedUnit>,
+    pub hits: u64,
+}
+
+impl FetchCache {
+    fn acquire(
+        &mut self,
+        window: VisibleWindow,
+        lifter: &dyn Lifter,
+        replay: Option<DynamicReplay>,
+        profile: CoherenceProfile,
+        returns: bool,
+    ) -> Result<&OwnedUnit> {
+        let key = (window.address, window.physical, window.version);
+        if self.units.len() == 256 && !self.units.contains_key(&key) {
+            self.units.pop_first();
+        }
+        Ok(match self.units.entry(key) {
+            Entry::Occupied(entry) => {
+                self.hits = self.hits.saturating_add(1);
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(window.lift(lifter, replay, profile, returns)?),
+        })
+    }
+}
+
+impl DynamicMachine {
+    fn window(&self) -> Result<VisibleWindow> {
+        let pc = self.cursor().pc;
+        let address = Address {
+            context: self.state.context(),
+            pc,
+        };
+        let mut version = Version::default();
+        let mut boundary = None;
+        let (physical, first) = self.state.fetch_byte(pc)?;
+        version.bytes[0] = first;
+        version.len = 1;
+        match self.profile() {
+            CoherenceProfile::X86Coherent => {
+                // Coherent single-agent RAM can be consumed a page fragment
+                // at a time. Stop lookahead at the first access/visibility fault.
+                while version.len < MAX_INSTRUCTION_BYTES {
+                    let Some(next) = pc.checked_add(version.len as u64) else {
+                        boundary = Some(
+                            MemoryError::InvalidSpan {
+                                start: pc,
+                                len: version.len + 1,
+                            }
+                            .into(),
+                        );
+                        break;
+                    };
+                    match self.state.coherent_prefix(next) {
+                        Ok(bytes) => {
+                            let count = bytes.len().min(MAX_INSTRUCTION_BYTES - version.len);
+                            version.bytes[version.len..][..count].copy_from_slice(&bytes[..count]);
+                            version.len += count;
+                        }
+                        Err(error) => {
+                            boundary = Some(error);
+                            break;
+                        }
+                    }
+                }
+            }
+            CoherenceProfile::GbaCoherence | CoherenceProfile::N64Coherence => {
+                // Thumb BL halves are separately executable pipeline stages.
+                let mut len = if address.context == gba::THUMB { 2 } else { 4 };
+                while version.len < len {
+                    let next = pc
+                        .checked_add(version.len as u64)
+                        .ok_or(MemoryError::InvalidSpan { start: pc, len })?;
+                    version.bytes[version.len] = self.state.fetch_byte(next)?.1;
+                    version.len += 1;
+                    if version.len == 4
+                        && let Some(delay_slot) = self.delay_slot
+                        && delay_slot(address, &version.bytes[..4]).is_some()
+                    {
+                        len = 8;
+                    }
+                }
+            }
+        }
+        Ok(VisibleWindow {
+            address,
+            physical,
+            version,
+            boundary,
         })
     }
 
-    /// Acquire a fresh unit even on fallthrough and native return. Retire it
-    /// atomically: a host error, trap or IR limit rolls back the entire unit.
+    /// Inspect the current coherent window without retiring it or changing
+    /// hardware state. A valid x86 prefix need not map its lookahead bytes.
+    pub fn fetch(&self) -> Result<OwnedUnit> {
+        self.window()?.lift(
+            self.lifter,
+            self.replay,
+            self.profile(),
+            self.return_slot.is_some(),
+        )
+    }
+
+    /// Acquire from the current view even on fallthrough and native return.
+    /// A host error, trap or IR limit rolls back the entire unit.
     pub fn step(&mut self) -> Result<DynamicStep> {
-        let unit = self.fetch()?;
+        let window = self.window()?;
+        let profile = self.profile();
+        let returns = self.return_slot.is_some();
+        let fresh;
+        let unit = if let Some(cache) = &mut self.cache {
+            cache.acquire(window, self.lifter, self.replay, profile, returns)?
+        } else {
+            fresh = window.lift(self.lifter, self.replay, profile, returns)?;
+            &fresh
+        };
         let instructions = self
             .state
             .instructions
@@ -103,6 +238,9 @@ impl DynamicMachine {
             (unit.ordinary_return && self.state.registers[&x86::RSP].low_u64() == slot)
                 .then_some(target)
         });
+        let pipeline = self
+            .state
+            .begin_fetch(unit.address, unit.lifted.len, &mut self.journal)?;
         let mut env = Env {
             pc: unit.address.pc,
             state: &mut self.state,
@@ -110,14 +248,16 @@ impl DynamicMachine {
             layout: self.replay.map(|r| r.layout),
             failure: None,
         };
-        let target = match unit.execute(&mut env, self.limits.ir_steps_per_instruction) {
-            Ok(target) => target,
-            Err(error) => {
-                self.journal.rollback(&mut self.state);
-                return Err(error);
-            }
-        };
+        let (target, sequential) =
+            match unit.execute(&mut env, self.limits.ir_steps_per_instruction) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.journal.rollback(&mut self.state);
+                    return Err(error);
+                }
+            };
         self.journal.clear();
+        self.state.retire_fetch(pipeline, sequential);
         self.state.instructions = instructions;
         self.epoch = next_epoch;
         Ok(if return_target == Some(target) {
@@ -128,32 +268,44 @@ impl DynamicMachine {
     }
 }
 
+impl Execution {
+    fn coherent_prefix(&self, address: u64) -> Result<&[u8]> {
+        Span::new(address, 1)?;
+        Ok(self.ram.resolve(address, MemoryAccess::Execute)?.1)
+    }
+}
+
 impl OwnedUnit {
-    fn execute(&self, env: &mut Env<'_>, limit: usize) -> Result<u64> {
+    fn execute(&self, env: &mut Env<'_>, limit: usize) -> Result<(u64, bool)> {
         let pc = self.address.pc;
         let invalid = |detail| DynamicExecError::InvalidUnit { pc, detail };
         let exec = Executable::bind(&self.lifted.function, env.layout).map_err(invalid)?;
         let mut machine = exec.start(&[]).map_err(invalid)?;
         for _ in 0..limit {
+            let site = machine.site();
             match machine
                 .step(env)
                 .map_err(|message| env.failure.take().unwrap_or_else(|| invalid(message)))?
             {
                 Step::Advanced(_) => {}
                 Step::Exit(Exit::IndirectJump(next)) => {
-                    check_pc(next.pc)?;
-                    if next.context != x86::LONG
-                        || env.state.registers[&x86::RIP].low_u64() != next.pc
+                    let target = env.state.target();
+                    target
+                        .pc(next.context, next.pc)
+                        .map_err(|_| RuntimeError::InvalidAddress(next.pc))?;
+                    if next.context != env.state.context()
+                        || env.state.registers[&target.bank().pc].low_u64() != next.pc
                     {
-                        return Err(invalid("inconsistent long-mode transfer and RIP".into()));
+                        return Err(invalid("inconsistent transfer, mode and PC".into()));
                     }
-                    return Ok(next.pc);
+                    // A taken branch to the very next instruction still flushes
+                    // the GBA pipeline. Destination comparison cannot tell.
+                    let sequential = matches!(site, Some(Site::Term(block)) if self.lifted.exits.is_fallthrough(block));
+                    return Ok((next.pc, sequential));
                 }
                 Step::Exit(Exit::Trap(reason)) => {
                     return Err(DynamicExecError::Trap { pc, reason });
                 }
-                // Native calls and returns are indirect IR jumps with explicit
-                // stack effects. Abstract IR continuations have no RAM address.
                 Step::Exit(Exit::Call(_) | Exit::Return(_)) => {
                     return Err(invalid(
                         "abstract control exit in a native instruction".into(),
@@ -170,17 +322,19 @@ impl OwnedUnit {
 pub(super) struct InstructionJournal {
     registers: Vec<(RegId, Option<Bits>)>,
     validity: Option<ObservationState>,
-    stores: StoreJournal,
+    pub stores: StoreJournal,
+    pub caches: CacheJournal,
 }
 
 impl InstructionJournal {
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.registers.clear();
         self.validity = None;
         self.stores.clear();
+        self.caches.clear();
     }
 
-    fn rollback(&mut self, state: &mut Execution) {
+    pub fn rollback(&mut self, state: &mut Execution) {
         for (reg, old) in self.registers.drain(..).rev() {
             if let Some(value) = old {
                 state.registers.insert(reg, value);
@@ -190,6 +344,9 @@ impl InstructionJournal {
         }
         if let Some(validity) = self.validity.take() {
             state.validity = validity;
+        }
+        if let Coherence::N64(caches) = &mut state.coherence {
+            caches.rollback(&mut self.caches);
         }
         self.stores.rollback(&mut state.ram);
     }
@@ -219,7 +376,7 @@ impl Env<'_> {
         match event {
             Event::ReadReg(reg, _) => return self.state.read(reg, self.layout).map(Some),
             Event::WriteReg(reg, value) => {
-                contract::validate_reg(TARGET, reg, value)?;
+                contract::validate_reg(self.state.target(), reg, value)?;
                 if reg == x86::RFLAGS {
                     return Err(DynamicExecError::InvalidRegister {
                         reg,
@@ -230,7 +387,9 @@ impl Env<'_> {
                 self.journal.registers.push((reg, old));
             }
             Event::ReadMem(address, access) => {
-                let bytes = self.state.ram.read(address, access_len(address, access)?)?;
+                let len = access_len(address, access)?;
+                let address = self.state.data_address(address, len)?;
+                let bytes = self.state.load(address, len, self.journal)?;
                 return Ok(Some(match access.endian {
                     Endian::Little => Bits::from_le_bytes(access.width, &bytes),
                     Endian::Big => Bits::from_be_bytes(access.width, &bytes),
@@ -238,6 +397,7 @@ impl Env<'_> {
             }
             Event::WriteMem(address, access, value) => {
                 let len = access_len(address, access)?;
+                let address = self.state.data_address(address, len)?;
                 let narrow;
                 let mut wide;
                 let bytes = if len <= 8 {
@@ -258,9 +418,7 @@ impl Env<'_> {
                     }
                     wide.as_slice()
                 };
-                self.state
-                    .ram
-                    .write(address, bytes, Some(&mut self.journal.stores))?;
+                self.state.write(address, bytes, self.journal)?;
             }
             Event::Trap(reason) => {
                 return Err(DynamicExecError::Trap {
@@ -268,11 +426,14 @@ impl Env<'_> {
                     reason,
                 });
             }
-            Event::Barrier(BarrierReason::Fence) => {} // Coherent RAM stores are already visible.
-            Event::Barrier(BarrierReason::Arch(_))
-            | Event::ReadInput(..)
-            | Event::DeviceRead(..)
-            | Event::DeviceWrite(..) => {
+            Event::Barrier(reason) => self.state.barrier(self.pc, reason, self.journal)?,
+            Event::DeviceRead(..) | Event::DeviceWrite(..) => {
+                return Err(DynamicExecError::unknown(
+                    self.pc,
+                    UnknownVisibility::UnsupportedBus,
+                ));
+            }
+            Event::ReadInput(..) => {
                 return Err(DynamicExecError::UnsupportedHostOperation {
                     pc: self.pc,
                     operation: format!("{event:?}"),

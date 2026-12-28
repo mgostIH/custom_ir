@@ -26,8 +26,8 @@ fn invalid_spans_overlaps_and_noncanonical_next_pc_are_atomic() -> Result<()> {
     let mut guest = machine(DynamicConfig::new(last))?;
     for (base, len) in [
         (0, 0),
-        (u64::MAX, 1),
-        (u64::MAX - 1, 2),
+        (u64::MAX, 2),
+        (u64::MAX - 1, 3),
         (last, 2),
         (last + 1, 1),
     ] {
