@@ -979,6 +979,92 @@ cut: ret }",
 }
 
 #[test]
+fn machine_entries_match_whole_instructions_not_flow_blocks() -> Test {
+    // NOP; CMP RAX,RDX; RET. NOP can be term-only; RET has guard blocks.
+    let body = Body::x86_bytes(SYSV, 0x1000, &[0x90, 0x48, 0x39, 0xd0, 0xc3], 0x1000, 3)?;
+    assert_eq!(body.block_at(0x1000)?, BlockId(0));
+    assert_eq!(body.unique_instruction_block(&[0x90])?, BlockId(0));
+    assert_eq!(
+        body.unique_instruction_block(&[0x48, 0x39, 0xd0])?,
+        body.block_at(0x1001)?
+    );
+    assert_eq!(
+        body.unique_instruction_block(&[0xc3])?,
+        body.block_at(0x1004)?
+    );
+    assert!(matches!(body.block_at(0x1002), Err(Error::Unsupported(m))
+        if m.contains("no matching") && m.contains("0x1002")));
+    assert!(
+        matches!(body.unique_instruction_block(&[]), Err(Error::Unsupported(m))
+        if m.contains("no matching") && m.contains("[]"))
+    );
+    assert!(
+        matches!(body.unique_instruction_block(&[0x48, 0x39]), Err(Error::Unsupported(m))
+        if m.contains("no matching") && m.contains("[48, 39]"))
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_instruction_bytes_report_pcs_in_address_order() -> Test {
+    // Start at the higher NOP and jump back to the lower one.
+    let body = Body::x86_bytes(SYSV, 0x1000, &[0x90, 0xc3, 0x90, 0xeb, 0xfb], 0x1002, 4)?;
+    let Err(Error::Unsupported(message)) = body.unique_instruction_block(&[0x90]) else {
+        panic!("two NOPs must not select a block");
+    };
+    assert!(message.contains("ambiguous"));
+    assert!(
+        message
+            .split_once("0x1000")
+            .is_some_and(|(_, rest)| rest.contains("0x1002"))
+    );
+    Ok(())
+}
+
+#[test]
+fn linked_call_lookup_uses_the_transfer_not_setup_or_resume() -> Test {
+    // Direct call to 0x1020, then CALL RAX and RET.
+    let bytes = [0xe8, 0x1b, 0, 0, 0, 0xff, 0xd0, 0xc3];
+    let body = Body::x86_bytes(SYSV, 0x1000, &bytes, 0x1000, 3)?;
+    let site = body.call_site_to(0x1020)?;
+    assert!(matches!(
+        body.function().blocks[site.0 as usize].term,
+        ast::Term::Call { .. }
+    ));
+    assert_eq!(body.unique_instruction_block(&bytes[..5])?, BlockId(0));
+    assert!(
+        matches!(body.call_site_to(0x1005), Err(Error::Unsupported(m))
+        if m.contains("no matching") && m.contains("0x1005"))
+    );
+
+    // A second direct call to 0x1020 precedes the first in traversal order.
+    let bytes = [0xe8, 0x1b, 0, 0, 0, 0xc3, 0xe8, 0x15, 0, 0, 0, 0xeb, 0xf3];
+    let body = Body::x86_bytes(SYSV, 0x1000, &bytes, 0x1006, 4)?;
+    let Err(Error::Unsupported(message)) = body.call_site_to(0x1020) else {
+        panic!("two calls must not select a site");
+    };
+    assert!(message.contains("ambiguous") && message.contains("0x1020"));
+    assert!(
+        message
+            .split_once("0x1000")
+            .is_some_and(|(_, rest)| rest.contains("0x1006"))
+    );
+    Ok(())
+}
+
+#[test]
+fn supplied_ir_has_no_machine_locations() -> Test {
+    let body = ir(0x1000, "fn @empty() -> () { entry: ret }")?;
+    assert_eq!(body.block_at(0x1000), Err(Error::AbiMismatch));
+    assert_eq!(
+        body.unique_instruction_block(&[0xc3]),
+        Err(Error::AbiMismatch)
+    );
+    assert_eq!(body.call_site_to(0x1000), Err(Error::AbiMismatch));
+    Ok(())
+}
+
+#[test]
 fn lossless_ret_abi_geometry_and_frozen_authority() -> Test {
     let win = MachineKind::X86Win64Pe32Plus;
     for (kind, frame, address, valid) in [

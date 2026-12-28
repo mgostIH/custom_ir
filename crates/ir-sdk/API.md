@@ -435,6 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Task | Entry point | Checked meaning |
 |---|---|---|
 | Select a body | `Body::lift(func, MxcsrPolicy::Checked)`, `Body::x86_bytes(kind, base, bytes, pc, budget)` | Reacquire a `Base` function or decode a contiguous byte mapping. Inspect `body.function()` for block IDs. `Body::parse`, `Body::supplied` and `Body::frozen_ir` are **IR only**, not image evidence. |
+| Locate a machine block | `body.block_at(pc)`, `body.unique_instruction_block(bytes)`, `body.call_site_to(target_pc)` | Select an entry by PC or exact first instruction bytes, or a linked call by immediate target. Use the branch PC if MIPS entry provenance contains only delay-slot bytes. Requires exactly one machine match across contexts. Returns a `BlockId`, not proof evidence. |
 | Specify memory | `plan.slice`, `reads`, `modifies`, `disjoint`, `sysv_layout` / `win64_layout` | Declare entry slices and permissions. Include the returned layout predicates in the intended domain. Stack helpers check alignment, non-wrap, home space and separation from buffers; `disjoint` separates buffer pairs. |
 | Prove a return | `plan.canonical_return_token(&mut s)`, `plan.ensure_stack_return(&mut s)` | The former is an entry predicate for lossless x86. The latter requires an intact eight-byte LE token, context, SP + 8 and representable slot/post-SP/home space, **not** alignment, access permissions or a caller continuation. |
 | State a range | `forall`, `bytes_eq`, `all_bytes`, `frame_outside`, `plan.for_all` | `[lo, hi)` is empty when `hi <= lo`. `bytes_eq` compares live RAM to an entry `slice.snapshot()`; byte guards are obligations. Frames accept `bv64` addresses including the last physical byte. `@proof/` is reserved. |
@@ -471,10 +472,13 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `08_live_patch_attestation` — mock GDB RSP patch/revert attestation and optional Linux `diff_exec` (`live` feature).
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
 - `10_dynamic_materialize` — x86-64 stream-cipher unpacker materialization into `FrozenCode<Elf64>`, conditional comparison, GBA Thumb/N64 RDRAM contexts, and self-load non-folding check.
+- `11_rle_roundtrip_proof` — x86-64 ELF copy, RLE encoder, and **inlined** roundtrip proofs with certificate rechecks and mutant replay (GCC 16 register allocation).
+- `12_industrial_crc32_proof` — CRC32C streaming, combine, and single-bit detection proofs, plus a four-lane fold observer and `ir-eval` cross-checks. Full fold/scalar equivalence remains open.
+- `13_live_dynamic_unpacker` — observe RW → RX over IRPB v9, freeze code and a read-only constant in two spans, and check conditional RAX equivalence against a static reference (Linux x86-64, `live`, `ir-linux-adapter`, and `CC`).
 
 - Note: stable `rustdoc` verifies `compile_fail` rejection; run
-  `python3 tools/check_doctest_codes.py` to verify all 26 annotated `E####`
-  error codes directly against `rustc 1.100.0`.
+  `python3 tools/check_doctest_codes.py` to verify the annotated `E####`
+  error codes in `src/lib.rs` directly against `rustc 1.100.0`.
 
 Generate full HTML API documentation with:
 
