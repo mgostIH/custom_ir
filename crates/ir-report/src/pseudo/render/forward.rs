@@ -195,7 +195,8 @@ impl<'a> PseudoPlan<'a> {
                             stores.insert(start, Slot { addr, access: *access, data, end });
                         }
                         (Op::ReadMem(access), [addr]) => {
-                            if !self.dead[n][i] && let Some(slot) = offsets.get(&site).and_then(|off| stores.get(off))
+                            if !self.dead[n][i] && !self.mechanics.observed_link_reads.contains(&site)
+                                && let Some(slot) = offsets.get(&site).and_then(|off| stores.get(off))
                                 && slot.addr == addr && slot.access == *access
                             {
                                 let data = resolve_alias(&self.aliases, slot.data);

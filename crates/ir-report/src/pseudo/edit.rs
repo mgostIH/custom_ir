@@ -317,9 +317,13 @@ impl<S, W> super::ast::Arena<S, W> {
                         }
                     }
                     NodeKind::Transfer {
-                        operands, edges, ..
+                        block, operands, edges, ..
                     } => {
                         operands.iter().copied().for_each(&mut require);
+                        // A recovered guard may consume the pointer behind
+                        // the original condition, even across a projection cut.
+                        self.display.site(Site::Term(*block)).expect("verified transfer")
+                            .recovery.visit_expressions(&mut require);
                         edges
                             .iter()
                             .flat_map(|edge| &edge.bindings)

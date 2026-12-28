@@ -2,15 +2,48 @@
 //! Zoom headers need the same inventory: raw L1 boundary operands are not
 //! necessarily mentioned by the displayed program.
 use super::*;
+use std::cell::{Cell, RefCell};
 
+/// Names hidden from a lexical `%N` scan: real operands inside compact
+/// snapshots, and renamed imports. Record identities at the operand writer,
+/// not by guessing whether an identifier denotes a value or a mnemonic.
 #[derive(Default)]
-struct Names<'a> {
-    values: HashSet<u32>,
-    definitions: HashSet<u32>,
-    edited: HashSet<&'a str>,
+pub(super) struct ExtraUses {
+    context: Cell<Context>,
+    values: RefCell<HashSet<u32>>,
 }
 
-fn scan(mut s: &str, edited: bool) -> Names<'_> {
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Context {
+    #[default]
+    Code,
+    Snapshot,
+    Note,
+}
+
+impl ExtraUses {
+    pub(super) fn during(&self, context: Context, emit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let saved = self.context.replace(context);
+        let result = emit();
+        self.context.set(saved);
+        result
+    }
+
+    pub(super) fn record(&self, value: ValueId, named: bool, imported: impl FnOnce() -> bool) {
+        let context = self.context.get();
+        if context != Context::Note && (if named { imported() } else { context == Context::Snapshot }) {
+            self.values.borrow_mut().insert(value.0);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Names {
+    values: HashSet<u32>,
+    definitions: HashSet<u32>,
+}
+
+fn scan(mut s: &str) -> Names {
     let mut names = Names::default();
     let mut pending = None;
     while let Some(&c) = s.as_bytes().first() {
@@ -44,7 +77,6 @@ fn scan(mut s: &str, edited: bool) -> Names<'_> {
                 s = &s[digits..];
             } else if c.is_ascii_alphanumeric() || c == b'_' {
                 let len = s.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
-                if edited { names.edited.insert(&s[..len]); }
                 s = &s[len..];
             } else {
                 s = &s[s.chars().next().expect("nonempty").len_utf8()..];
@@ -56,7 +88,8 @@ fn scan(mut s: &str, edited: bool) -> Names<'_> {
 
 pub(super) fn check<S, W>(text: &Text<'_, S, W>, body: &[u8]) -> io::Result<Vec<ExprId>> {
     let f = text.f;
-    let mut names = scan(std::str::from_utf8(body).map_err(io::Error::other)?, !f.presentation.names.is_empty());
+    let mut names = scan(std::str::from_utf8(body).map_err(io::Error::other)?);
+    names.values.extend(text.extra_uses.values.take());
     let NodeKind::Function { parameters, .. } = &f.nodes[f.root.0].kind else { unreachable!() };
     for &p in parameters {
         if let Some(id) = f.expressions[p.0].value() { names.definitions.insert(id.0); }
@@ -66,10 +99,7 @@ pub(super) fn check<S, W>(text: &Text<'_, S, W>, body: &[u8]) -> io::Result<Vec<
         for &id in &zoom.external_defs {
             let ExprKind::Value { id: value, definition, .. } = f.expressions[id.0].kind else { continue };
             if definition == DefSite::FunctionParam { continue; }
-            let referenced = f.expression_name(id).map_or_else(
-                || names.values.contains(&value.0), |name| names.edited.contains(name),
-            );
-            if referenced {
+            if names.values.contains(&value.0) {
                 imports.push(id);
                 names.definitions.insert(value.0);
             }
@@ -85,7 +115,7 @@ pub(super) fn check<S, W>(text: &Text<'_, S, W>, body: &[u8]) -> io::Result<Vec<
 #[test]
 fn ignores_comments_strings_and_hint_payloads_but_not_dangling_uses() {
     let names = scan(r#"%12 /* hint: %1 */: bv8 = *%9; // %9: bv64
-        "%10 \" %11"(%12); /* %13 */"#, false);
+        "%10 \" %11"(%12); /* %13 */"#);
     assert_eq!(names.values, HashSet::from([9, 12]));
     assert_eq!(names.definitions, HashSet::from([12]));
 }

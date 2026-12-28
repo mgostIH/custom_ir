@@ -116,7 +116,7 @@ fn plan_to_json(
     strict: bool,
 ) -> io::Result<Value> {
     let function = lower::prepared(plan, String::new())?;
-    let mut doc = arena::function(&function, None, true);
+    let mut doc = arena::function(&function, None, Some(plan));
     let overlay_fn = if strict {
         None
     } else {
@@ -261,7 +261,7 @@ pub fn render_pseudo_json(
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
-    write_document(out, input, opts, overlay, !opts.strict)
+    write_document(out, input, opts, overlay, None)
 }
 
 /// Indented JSON with the same projection as [`render_pseudo_json`].
@@ -271,7 +271,7 @@ pub fn render_pseudo_json_pretty(
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
-    write_document(out, input, opts, overlay, false)
+    write_document(out, input, opts, overlay, Some(false))
 }
 
 /// A single JSON line, including for strict reports.
@@ -281,7 +281,7 @@ pub fn render_pseudo_json_compact(
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
 ) -> io::Result<()> {
-    write_document(out, input, opts, overlay, true)
+    write_document(out, input, opts, overlay, Some(true))
 }
 
 fn write_document(
@@ -289,7 +289,7 @@ fn write_document(
     input: &Input<'_>,
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
-    compact: bool,
+    compact: Option<bool>,
 ) -> io::Result<()> {
     if opts.window.is_some() {
         return Err(io::Error::other("use DecompFunc::zoom for structured JSON windows"));
@@ -299,15 +299,16 @@ fn write_document(
         functions.push(plan_to_json(plan, overlay, plan.opts.strict)?);
         Ok(())
     })?;
+    let doc_strict = opts.strict || !functions.is_empty() && functions.iter().all(|f| f["strict"] == true);
     let doc = Envelope {
         target: (input.isa, input.abi_name),
         view: input.view,
         frame: input.frame,
         memory: input.memory,
-        strict: opts.strict || !functions.is_empty() && functions.iter().all(|f| f["strict"] == true),
+        strict: doc_strict,
         type_notice: input.supplements.type_notice,
     }.document(functions);
-    if compact {
+    if compact.unwrap_or(!doc_strict) {
         serde_json::to_writer(&mut *out, &doc)
     } else {
         serde_json::to_writer_pretty(&mut *out, &doc)

@@ -148,7 +148,7 @@ fn operand(f: &DecompFunc, id: ExprId) -> String {
     }
 }
 
-pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) -> Value {
+pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: Option<&super::PseudoPlan<'_>>) -> Value {
     let collapsed = f.collapsed_projection(zoom);
     let zoom = collapsed.as_ref().or(zoom);
     let view = projected_view(f, zoom);
@@ -175,6 +175,14 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
     // An annotation changes the presentation revision, not the encoding
     // of the strict arena's semantic rows.
     let sparse = !f.strict;
+    if sparse && let Some(plan) = report {
+        // Report-only argument and capability evidence need not correspond
+        // to an explicit register operation in this function.
+        registers.extend(plan.entry_params.keys().copied());
+        if let Some(sig) = plan.signature.capabilities {
+            registers.extend(sig.inputs.keys().chain(sig.outputs.keys()).copied());
+        }
+    }
     // The table is in semantic ID order, not drawing order. Mark each
     // selected owner and its ancestors, including hidden snapshot owners,
     // then serialize the rows without renumbering either arena.
@@ -289,7 +297,7 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 let mut row = json!({"kind":"transfer", "block":block.0,"transfer":transfer(transfer_kind),"invert_display":f.inverted(id),"operands":expr_ids(operands,&mut used),"edges":edges.iter().map(|e|edge(e,&mut used)).collect::<Vec<_>>()});
                 // Full reports retain the historical nullable decoration keys.
                 // Sparse documents include only evidence actually recovered.
-                if report {
+                if report.is_some() {
                     row["dispatch"] = Value::Null;
                     row["fp_predicate"] = Value::Null;
                 }
@@ -302,10 +310,10 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                     && matches!(lanes.first(), Some(ReturnLane::State(..)))
                 {
                     row["return_state"] = Value::Array(lanes.iter().filter_map(|lane| {
-                        let ReturnLane::State(reg, value) = *lane else { return None };
+                        let ReturnLane::State(reg, width, value) = *lane else { return None };
                         used.extend(value);
                         registers.insert(reg);
-                        Some(json!({"register":reg.0, "value":value.map(|id|id.0)}))
+                        Some(json!({"register":reg.0, "width_bits":width.bits(), "value":value.map(|id|id.0)}))
                     }).collect());
                 }
                 if let Recovery::Call(call) = recovery
@@ -432,7 +440,7 @@ fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
         strict: f.strict(),
         type_notice: f.type_notice.as_deref(),
     }
-    .document(vec![function(f, zoom, false)]);
+    .document(vec![function(f, zoom, None)]);
     if f.strict { serde_json::to_string_pretty(&doc) } else { serde_json::to_string(&doc) }
         .map_err(io::Error::other)
 }

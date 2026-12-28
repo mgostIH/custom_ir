@@ -31,6 +31,9 @@ pub(in crate::pseudo) enum Event {
 pub(in crate::pseudo) struct View<'a, S, W> {
     pub f: &'a Arena<S, W>,
     pub zoom: Option<&'a Projection<'a, S, W>>,
+    // A site slice can cover every block but still name an individual
+    // store on a statically untaken path.
+    site_slice: bool,
     // Layout and expression emission must agree on every newly visible definition.
     pub(super) materialized: HashSet<ExprId>,
     // Empty in the common full-view case. An open parent does not force a
@@ -50,10 +53,11 @@ fn opposite(id: EdgeId) -> EdgeId {
 }
 
 impl<'a, S, W> View<'a, S, W> {
-    pub fn new(f: &'a Arena<S, W>, zoom: Option<&'a Projection<'a, S, W>>) -> Self {
+    pub fn new(f: &'a Arena<S, W>, zoom: Option<&'a Projection<'a, S, W>>, site_slice: bool) -> Self {
         let mut view = Self {
             f,
             zoom,
+            site_slice,
             materialized: HashSet::new(),
             cut: Vec::new(),
             explicit: HashSet::new(),
@@ -557,7 +561,7 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
         let inverted = f.inverted(statement);
         // Only project a private, closed diamond. Cuts, edits and raw views
         // still expose both arms; semantic ownership remains complete.
-        if !chained && !p.policy().strict && !p.policy().verbose
+        if !chained && !self.view.site_slice && !p.policy().strict && !p.policy().verbose
             && self.view.zoom.is_none_or(|z| z.omitted.is_none()) && f.presentation_revision() == 0
             && let Some(other) = otherwise
             && matches!(other.1.kind, D::Sequence(Sequence::Else(_)))

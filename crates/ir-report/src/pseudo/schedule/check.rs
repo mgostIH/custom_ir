@@ -411,9 +411,9 @@ fn verify_recipe(
                         && matches!(term, Term::IndirectJump { .. } | Term::Return(_))
                         && lanes.iter().all(|lane| match *lane {
                             schedule::ReturnLane::Value(id) => f.expression(id).is_some(),
-                            schedule::ReturnLane::State(reg, id) => abi.all_result_registers_with_companions().any(|r| r == reg)
+                            schedule::ReturnLane::State(reg, width, id) => abi.all_result_registers_with_companions().any(|r| r == reg)
                                 && (lanes.len() > 1 || matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. }))
-                                && id.is_none_or(|id| f.expression(id).is_some()),
+                                && id.is_none_or(|id| f.expression(id).is_some_and(|e| e.width == width)),
                             schedule::ReturnLane::Register(reg, _) => abi
                                 .all_result_registers_with_companions()
                                 .any(|r| r == reg),
@@ -1029,9 +1029,7 @@ pub(super) fn selection(zoom: &Zoom<'_>) -> Result<(), String> {
                     &f.nodes[recipe.statement.0].kind
                 {
                     operands.iter().copied().for_each(&mut require);
-                    if matches!(f.nodes[recipe.statement.0].kind, NodeKind::Statement { .. }) {
-                        recipe.recovery.visit_expressions(&mut require);
-                    }
+                    recipe.recovery.visit_expressions(&mut require);
                 }
             }
         }

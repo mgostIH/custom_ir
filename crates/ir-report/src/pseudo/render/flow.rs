@@ -438,10 +438,10 @@ impl<S, W> Text<'_, S, W> {
                     write!(out, ", ")?;
                 }
                 match lane {
-                    ReturnLane::State(reg, arg) => {
+                    ReturnLane::State(reg, width, arg) => {
                         write!(out, "{}: ", self.reg(reg))?;
                         if let Some(arg) = arg { self.inferred(out, arg)?; }
-                        else { write!(out, "{}", self.reg(reg))?; }
+                        else { write!(out, "{}:{width}", self.reg(reg))?; }
                     }
                     ReturnLane::Value(arg) => {
                         self.inferred(out, arg)?;
@@ -587,11 +587,14 @@ impl<S, W> Text<'_, S, W> {
                     out,
                     " else trap_exit[{reason}]; // trap[{reason}](); snapshot: {{"
                 )?;
-                for site in prefix().filter(|&s| visible(self.recipe(s).disposition)) {
-                    write!(out, " ")?;
-                    self.expression(out, site)?;
-                    write!(out, ";")?;
-                }
+                self.extra_uses.during(ssa::Context::Snapshot, || {
+                    for site in prefix().filter(|&s| visible(self.recipe(s).disposition)) {
+                        write!(out, " ")?;
+                        self.expression(out, site)?;
+                        write!(out, ";")?;
+                    }
+                    Ok(())
+                })?;
                 write!(out, " }}")?;
                 self.guard_trace(out, state, g)?;
                 for site in prefix() {

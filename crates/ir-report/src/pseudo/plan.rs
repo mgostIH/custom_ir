@@ -1255,8 +1255,7 @@ impl<'a> PseudoPlan<'a> {
                         // commit: it must equal the proved BX target.
                         abi.is_result_register(reg) || exposed(reg)
                             || self.input.isa == "gba" && Some(reg) == fetch
-                                && b.insts.iter().rposition(|i| matches!(i.op, Op::WriteReg(r, _) if r == reg))
-                                    .is_none_or(|i| !self.dead[n][i])
+                                && !self.mechanics.implicit_return_pc.contains(&BlockId(n as u32))
                     }
                     Term::IndirectJump { .. } if self.mechanics.tails[n] => {
                         self.call_args[n].reads(self.input, reg)

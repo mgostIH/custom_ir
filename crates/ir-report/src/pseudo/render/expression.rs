@@ -348,13 +348,22 @@ impl<S, W> Text<'_, S, W> {
         ))
     }
 
+    fn operand_name(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
+        if (cfg!(debug_assertions) || self.view.zoom.is_some())
+            && let Some(value) = self.f.expressions[id.0].value()
+        {
+            self.extra_uses.record(value, self.f.expression_name(id).is_some(), || self.imported(id));
+        }
+        self.name(out, id)
+    }
+
     pub(super) fn operand(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
         let id = self.resolve(id);
         if self.imported(id) && let Some(reg) = self.imported_entry(id) {
             return write!(out, "{}", self.entry_name(reg));
         }
         if self.imported(id) || self.view.materialized.contains(&id) && self.f.expanded(id) {
-            return self.name(out, id);
+            return self.operand_name(out, id);
         }
         if let Some((bits, authority)) = self.proved(id) {
             self.literal(out, bits, true)?;
@@ -376,7 +385,7 @@ impl<S, W> Text<'_, S, W> {
                 .operation(self.recipe(site).statement)
                 .expect("instruction");
             if !op.is_total_pure() {
-                return self.name(out, id);
+                return self.operand_name(out, id);
             }
             if let Op::Const(bits) = op {
                 self.literal(out, bits, true)?;
@@ -391,7 +400,7 @@ impl<S, W> Text<'_, S, W> {
                     if i != 0 {
                         write!(out, ", ")?;
                     }
-                    self.name(out, arg)?;
+                    self.operand_name(out, arg)?;
                 }
                 write!(out, ")")?;
             }
@@ -407,7 +416,7 @@ impl<S, W> Text<'_, S, W> {
                 self.f.nodes[row.statement.0].site().expect("definition"),
             );
         }
-        self.name(out, id)
+        self.operand_name(out, id)
     }
 
     fn literal(&self, out: &mut impl Write, bits: &Bits, typed: bool) -> io::Result<()> {
@@ -1114,7 +1123,7 @@ impl<S, W> Text<'_, S, W> {
             let fmt_val = |id: ValueId| -> io::Result<String> {
                 let mut buf = Vec::new();
                 if let Some(&expr) = self.meta.stride_ids.get(&id) {
-                    self.operand(&mut buf, expr)?;
+                    self.extra_uses.during(ssa::Context::Note, || self.operand(&mut buf, expr))?;
                 } else {
                     write!(buf, "%{}", id.0)?;
                 }
@@ -1230,7 +1239,7 @@ impl<S, W> Text<'_, S, W> {
             || self.f.expanded(id)
         {
             let mut buf = Vec::new();
-            self.operand(&mut buf, id)?;
+            self.extra_uses.during(ssa::Context::Note, || self.operand(&mut buf, id))?;
             let text = std::str::from_utf8(&buf).map_err(io::Error::other)?;
             return out.write_all(text.replace("/*", "[").replace("*/", "]").as_bytes());
         }

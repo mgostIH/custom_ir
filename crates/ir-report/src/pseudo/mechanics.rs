@@ -12,6 +12,10 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub call_pushes: Vec<Option<usize>>,
     pub reads: BTreeSet<Site>,
+    /// Proving the BX token does not discharge a bus transaction.
+    pub observed_link_reads: BTreeSet<Site>,
+    /// Final PC writes independently proved equal to the return target.
+    pub implicit_return_pc: BTreeSet<BlockId>,
     /// Proved stack link tokens committed to an ABI-volatile BX carrier.
     /// Finalize only after the hidden transfer's register captures die.
     pub link_carriers: Vec<(BlockId, usize, RegId)>,
@@ -160,6 +164,8 @@ impl<'a> Mechanics<'a> {
             call_stack: vec![None; body.blocks.len()],
             call_pushes: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
+            observed_link_reads: BTreeSet::new(),
+            implicit_return_pc: BTreeSet::new(),
             link_carriers: Vec::new(),
             spilled: BTreeSet::new(),
             implicit_restores: BTreeSet::new(),
@@ -202,7 +208,8 @@ impl<'a> Mechanics<'a> {
                 // A proved interworking exit witnesses the link token, not a
                 // prototype. A POP into a volatile carrier is not a return lane.
                 if interwork && elide && abi.name == "aapcs"
-                    && input.functions.owner(&entry).is_some_and(|owner| std::ptr::eq(owner.function(), body))
+                    && let Some(owner) = input.functions.owner(&entry)
+                    && std::ptr::eq(owner.function(), body)
                     && let Term::IndirectJump { context, target } = &block.term
                     && let Some(token) = ir_passes::returns::interwork_token(context, target, |a| values.def(a).map(|d| d.inst))
                     && let Some(raw) = values.def(token).and_then(|d| {
@@ -226,7 +233,13 @@ impl<'a> Mechanics<'a> {
                                 && slot.reads.contains(&load.site)
                         }))
                 {
-                    plan.reads.insert(load.site);
+                    // The carrier commit and the read have separate observers.
+                    // An immutable-image assumption never covers stack bytes.
+                    if !host_observed && super::immutable::ordinary(owner.observation(), false) {
+                        plan.reads.insert(load.site);
+                    } else {
+                        plan.observed_link_reads.insert(load.site);
+                    }
                     for (i, inst) in block.insts.iter().enumerate() {
                         let Op::WriteReg(reg, Width::B32) = inst.op else { continue; };
                         if (Some(reg) == ret.scratch || matches!(reg.0, 2 | 3 | 12) && !abi.is_result_register(reg))
@@ -381,6 +394,9 @@ impl<'a> Mechanics<'a> {
                             })
                         {
                             dead[n][i] = true;
+                            if Some(reg) == abi.program_counter {
+                                plan.implicit_return_pc.insert(id);
+                            }
                         }
                     }
                 }
@@ -464,6 +480,7 @@ impl<'a> Mechanics<'a> {
         for web in &frame.scoped {
             let [save @ Site::Inst(block, i)] = web.writes.as_slice() else { continue; };
             if web.realigned.is_some() || web.has_entry || web.reads.is_empty()
+                || web.reads.iter().any(|site| self.observed_link_reads.contains(site))
                 || frame.slots.get(&(web.offset, web.width)).is_none_or(|slot| {
                     slot.kind != SlotKind::Local || slot.lifetime != SlotLifetime::NonEscaping
                         || slot.writes != web.writes || slot.reads != web.reads

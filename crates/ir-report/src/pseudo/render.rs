@@ -103,6 +103,7 @@ struct Text<'a, S, W> {
     meta: &'a Metadata,
     opts: Policy,
     window: Option<&'a Window>,
+    extra_uses: ssa::ExtraUses,
 }
 
 fn prepare<'a, S, W>(
@@ -111,11 +112,12 @@ fn prepare<'a, S, W>(
     window: Option<&'a Window>,
 ) -> Text<'a, S, W> {
     let mut text = Text {
-        view: View::new(f, zoom),
+        view: View::new(f, zoom, window.is_some_and(|w| w.owners.is_some())),
         f,
         meta: &f.metadata,
         opts: f.display.policy(),
         window,
+        extra_uses: ssa::ExtraUses::default(),
     };
     text.materialize();
     text

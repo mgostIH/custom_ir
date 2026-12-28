@@ -480,6 +480,54 @@ fn a_cut_return_join_is_not_an_inline_return_or_a_fallthrough() {
 }
 
 #[test]
+fn zoom_imports_the_operand_of_a_recovered_alignment_guard() {
+    let f = retained(
+        &Fixture::new(
+            "fn @align() -> () {
+            entry: %ptr: bv64 = read_input[1, bv64]
+                %masked: bv64 = and %ptr, 1:bv64
+                %bad: bv1 = ne %masked, 0:bv64
+                jump check
+            check: br_if %bad, fault, success
+            fault: trap[2]
+                trap_exit[2]
+            success: ret
+            }",
+        ),
+        false,
+    );
+    let zoom = f.zoom([BlockId(1), BlockId(2)]).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    assert!(text.contains("require_aligned(%0, 2)"), "{text}");
+    assert!(text.contains("external defs: %0: bv64") && !text.contains("%2: bv1"), "{text}");
+}
+
+#[test]
+fn zoom_declares_the_only_use_inside_an_inline_fault_snapshot() {
+    let f = retained(
+        &Fixture::new(
+            "fn @snapshot(%bad: bv1) -> () {
+            entry: %v: bv32 = read_input[1, bv32]
+                jump check
+            check: br_if %bad, fault, ok
+            fault: write_reg[0, bv32] %v
+                trap[2]
+                trap_exit[2]
+            ok: ret
+            }",
+        ),
+        false,
+    );
+    let zoom = f.zoom([BlockId(1), BlockId(2)]).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    assert!(text.contains("external defs: %1: bv32"), "{text}");
+    assert!(text.lines().any(|line| line.contains("snapshot: {") && line.contains(" = %1;")), "{text}");
+    assert_eq!(text.matches("%1").count(), 2, "{text}");
+}
+
+#[test]
 fn guard_snapshot_has_one_owner_and_only_runs_on_the_fault_path() {
     let f = retained(
         &Fixture::new(
@@ -993,6 +1041,30 @@ fn zoom_imports_the_predicate_not_the_omitted_load_behind_it() {
 }
 
 #[test]
+fn zoom_does_not_confuse_a_renamed_import_with_an_intrinsic() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @import(%ptr: bv64) -> bv32 {
+            entry: %v: bv32 = read_mem[bv32, le, align=1] %ptr
+                %c: bv1 = ult %v, 16:bv32
+                jump test
+            test: br_if %c, yes, no
+            yes: %r: bv32 = read_input[1, bv32]
+                ret %r
+            no: ret 0:bv32
+            }",
+        ),
+        false,
+    );
+    f.rename_expression(ExprId(1), "read_input").unwrap();
+    f.rename_expression(ExprId(2), "branch_bit").unwrap();
+    let text = f.zoom([1, 2, 3].map(BlockId)).unwrap().render();
+    assert!(text.contains("read_input[1, bv32]()") && text.contains("if (branch_bit)"), "{text}");
+    let imports = text.lines().find(|line| line.contains("external defs:")).expect(&text);
+    assert!(imports.contains("branch_bit: bv1") && !imports.contains("read_input"), "{text}");
+}
+
+#[test]
 fn renamed_loop_test_is_recomputed_after_the_backedge_binding() {
     let mut f = retained(
         &Fixture::new(
@@ -1080,6 +1152,41 @@ fn named_method_load_is_the_captured_dispatch_target() {
         "{text}"
     );
     assert!(!text.contains("->slot_60("), "{text}");
+}
+
+#[test]
+fn site_slice_keeps_a_seeded_store_on_a_constant_false_branch() {
+    let fixture = Fixture::new(
+        "fn @slice(%x: bv64, %p: bv64) -> () {
+        entry: %shifted: bv64 = shl %x, 1:bv64
+            %odd: bv1 = extract[0, bv1] %shifted
+            br_if %odd, yes, no
+        yes: write_mem[bv8, le, align=1] %p, 42:bv8
+            jump join
+        no: write_mem[bv8, le, align=1] %p, 7:bv8
+            jump join
+        join: ret
+        }",
+    );
+    let whole = fixture.show(false);
+    assert!(!whole.contains("0x2a:bv8") && whole.contains("0x7:bv8"), "{whole}");
+    let window = PseudoWindow::Slice {
+        direction: "backward",
+        seed: "site:bb1:0".into(),
+        seed_sites: [inst(1, 0)].into(),
+        retained_sites: [inst(1, 0)].into(),
+        retained_blocks: [0, 1, 2, 3].into(),
+        radius_blocks: None,
+        limit_blocks: None,
+        header_notes: vec![],
+    };
+    let text = fixture.render(
+        &PseudoOptions { window: Some(&window), ..Default::default() },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(text.contains("*(bv8*)(%1) = 0x2a:bv8;"), "{text}");
 }
 
 #[test]
