@@ -427,7 +427,17 @@ fn bus_extent(isa: Isa, extent: FetchExtent) -> Result<FetchExtent, SnapshotErro
         Isa::Gba => match start >> 24 {
             2 => (0x0200_0000, 0x3_ffff),
             3 => (0x0300_0000, 0x7fff),
+            5 => (0x0500_0000, 0x3ff),
+            // Each 128 KiB VRAM window maps 96 KiB followed by a repeat
+            // of its last 32 KiB. Neither the fold nor the wrap is contiguous.
+            6 if start & 0x1_ffff >= 0x1_8000 => (0x0601_0000, 0x7fff),
+            6 if last & 0x1_ffff >= 0x1_8000 => {
+                return Err(SnapshotError::InvalidPlacement("snapshot crosses GBA VRAM fold".into()));
+            }
+            6 => (0x0600_0000, 0x1_ffff),
+            7 => (0x0700_0000, 0x3ff),
             8..=13 => (0x0800_0000, 0x1ff_ffff),
+            14..=15 => (0x0e00_0000, 0xffff),
             _ if start >> 24 == last >> 24 => return Ok(extent),
             _ => return Err(SnapshotError::InvalidPlacement("snapshot crosses GBA bus regions".into())),
         },
@@ -903,6 +913,34 @@ pub fn discover_snapshot(
 mod tests {
     use super::*;
     use ir_core::ast::Op;
+
+    #[test]
+    fn sparse_gba_snapshot_rejects_mirrors_and_noncontiguous_bus_folds() -> Result<(), SnapshotError> {
+        let target = MachineTarget::GBA;
+        let code = CodeSnapshot::new(
+            PlacementBinding::new(0x0200_0000, 4, ContextId(0), target)?,
+            &[0x1e, 0xff, 0x2f, 0xe1][..],
+            SnapshotLiftPolicy::default_for(target),
+        )?;
+        let key = |starts: &[u64]| {
+            let mut regions = vec![SnapshotRegion::Executable(&code)];
+            regions.extend(starts.iter().map(|&start| SnapshotRegion::ReadOnly { start, bytes: &[1, 2] }));
+            SnapshotKey::for_regions(target, regions.into_iter())
+        };
+        for (original, alias) in [
+            (0x0500_0000, 0x0500_0400), (0x0601_0000, 0x0601_8000),
+            (0x0601_7ffe, 0x0603_fffe), (0x0600_0000, 0x0602_0000),
+            (0x0700_0000, 0x0700_0400), (0x0e00_0000, 0x0e01_0000),
+            (0x0e00_0000, 0x0f00_0000),
+        ] {
+            assert!(matches!(key(&[original, alias]), Err(SnapshotError::InvalidPlacement(_))), "{alias:#x}");
+        }
+        for start in [0x0500_03ff, 0x0601_7fff, 0x0601_ffff, 0x0603_7fff, 0x0700_03ff, 0x0eff_ffff] {
+            assert!(matches!(key(&[start]), Err(SnapshotError::InvalidPlacement(_))), "{start:#x}");
+        }
+        key(&[0x0500_03fe, 0x0600_ffff, 0x0601_7ffe, 0x0601_8002, 0x0700_03fe, 0x0e00_fffe])?;
+        Ok(())
+    }
 
     #[test]
     fn key_binds_concrete_va_context_bytes_and_policy() -> Result<(), SnapshotError> {

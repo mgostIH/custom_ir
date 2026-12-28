@@ -62,6 +62,8 @@ impl<T: Target> ObservedCode<'_, T> {
     pub fn coverage(&self) -> CoverageKind { self.capture.coverage }
     pub fn spans(&self) -> &[CapturedSpan] { &self.capture.spans }
 
+    /// Detach while retaining the observation's provenance. Live ranges may
+    /// alias physical bytes; `FrozenCode::checked_spans` rejects such captures.
     pub fn into_frozen(self) -> Result<FrozenCode<T>> {
         FrozenCode::from_capture(self.capture, self.journal.cursor())
     }
@@ -96,25 +98,32 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         }
     }
 
-    pub(super) fn scope_mappings(&mut self) -> &mut MappingJournal {
-        let at = self.cursor();
-        let journal = self.mappings.get_or_insert_with(|| MappingJournal::new(T::MACHINE, at));
-        if journal.cursor().branch != at.branch {
-            // Never project a pre-restore or pre-mutation map onto a new branch.
-            *journal = MappingJournal::new(T::MACHINE, at);
-            journal.mark_gap();
+    /// Pending events precede the mutation/restore itself, so consume both
+    /// streams at the old cursor before issuing the branch-changing RPC.
+    #[cfg(unix)]
+    pub(super) fn drain_before_branch(&mut self) -> Result<()> {
+        self.drain(None)?;
+        if self.irpb_version()? == IrpbVersion::V9 {
+            self.update_mappings()?;
         }
-        journal
+        Ok(())
     }
 
     fn update_mappings(&mut self) -> Result<&mut MappingJournal> {
         let at = self.cursor();
+        let invalid = |error| SdkError::analysis(format!("invalid mapping history: {error:?}"));
+        if self.mappings.cursor().branch != at.branch {
+            self.mappings.begin_branch(at).map_err(invalid)?;
+        }
         let batch = self.observe_v9(|machine| machine.drain_mappings()).inspect_err(|_| {
-            self.scope_mappings().mark_gap();
+            self.mappings.mark_gap();
         })?;
-        let journal = self.scope_mappings();
-        journal.append(at, batch).map_err(|error| SdkError::analysis(format!("invalid mapping history: {error:?}")))?;
-        Ok(journal)
+        let last = batch.events.last().map(|event| event.epoch);
+        self.mappings.append(at, batch).map_err(invalid)?;
+        if let Some(epoch) = last {
+            self.last_observation_epoch = self.last_observation_epoch.max(epoch);
+        }
+        Ok(&mut self.mappings)
     }
 
     /// Drain mapping observations through the current stop. The returned
@@ -148,7 +157,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         self.last_observation_epoch = capture.epoch;
         match capture.coverage {
             CoverageKind::JournalObserved => self.update_mappings()?.reconcile(&mut capture),
-            CoverageKind::StopBoundaryOnly => self.scope_mappings().mark_gap(),
+            CoverageKind::StopBoundaryOnly => self.mappings.mark_gap(),
         }
         Ok(ObservedCode { journal: self.journal(), capture, _target: PhantomData })
     }

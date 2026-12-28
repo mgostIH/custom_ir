@@ -506,7 +506,8 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
     write_versioned(&mut writer, arch, version, &Message::HelloResponse { contract: actual.clone(), capabilities, objects, attestation })?;
     let mut leases = SessionLeases { machine, ids: BTreeSet::new(), release };
     let mut pending = VecDeque::new();
-    while let Some(request) = read_expected(&mut reader, arch, version, None, |tag| (0x02..=0x11).contains(&tag))? {
+    let last_request = match version { IrpbVersion::V8 => 0x0e, IrpbVersion::V9 => 0x11 };
+    while let Some(request) = read_expected(&mut reader, arch, version, None, |tag| (0x02..=last_request).contains(&tag))? {
         let mut dispatch = |machine: &mut M, request: OptionalRequest| {
             require(capabilities, request.capability())?;
             optional(machine, request)
@@ -582,8 +583,18 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
             Message::QueryAttestation => Ok(Message::QueryAttestationResponse(leases.machine.attestation())),
             Message::V9(request) => match request {
                 V9Message::DrainMappings => leases.machine.drain_mappings().map(V9Message::DrainMappingsResponse),
-                V9Message::CoverageBitmap(window) => leases.machine.coverage_bitmap(window).map(V9Message::CoverageBitmapResponse),
-                V9Message::CodeSnapshotCapture(request) => leases.machine.capture_code(&request).map(V9Message::CodeSnapshotCaptureResponse),
+                V9Message::CoverageBitmap(window) => leases.machine.coverage_bitmap(window).and_then(|bitmap| {
+                    if bitmap.window != window {
+                        return Err(RuntimeError::Trace("adapter returned a different coverage window".into()));
+                    }
+                    Ok(V9Message::CoverageBitmapResponse(bitmap))
+                }),
+                V9Message::CodeSnapshotCapture(request) => leases.machine.capture_code(&request).and_then(|capture| {
+                    if !request.matches(&capture) {
+                        return Err(RuntimeError::Trace("adapter returned different code ranges or contexts".into()));
+                    }
+                    Ok(V9Message::CodeSnapshotCaptureResponse(capture))
+                }),
                 V9Message::DrainMappingsResponse(_) | V9Message::CoverageBitmapResponse(_) | V9Message::CodeSnapshotCaptureResponse(_) =>
                     return Err(ProtocolError::UnexpectedResponse.into()),
             }.map(Message::V9),

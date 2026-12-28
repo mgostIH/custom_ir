@@ -23,7 +23,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use ir_protocol::{ImageContract, IrpbVersion, RuntimeError, transport::{TransportMachine, protocol::IRPB_MAX_VERSION}};
+use ir_protocol::{IRPB_MAX_VERSION, ImageContract, IrpbVersion, RuntimeError, transport::TransportMachine};
 
 use crate::error::{Result, SdkError};
 

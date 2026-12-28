@@ -65,6 +65,20 @@ impl MappingJournal {
         self.mappings.clear();
     }
 
+    /// Start a fresh topology after draining the preceding branch. The
+    /// connection's event sequence, epoch and any known loss survive forks.
+    pub fn begin_branch(&mut self, at: Cursor) -> Result<(), ProtocolError> {
+        if at.session != self.cursor.session || at.branch <= self.cursor.branch || at.sequence <= self.cursor.sequence {
+            return Err(ProtocolError::InvalidValue);
+        }
+        self.cursor = at;
+        self.observed = false;
+        self.mappings.clear();
+        self.history.clear();
+        self.rows = 0;
+        Ok(())
+    }
+
     pub fn append(&mut self, at: Cursor, batch: MappingBatch) -> Result<(), ProtocolError> {
         if at.session != self.cursor.session || at.branch != self.cursor.branch || at.sequence < self.cursor.sequence {
             return Err(ProtocolError::InvalidValue);
@@ -78,7 +92,8 @@ impl MappingJournal {
             return Err(ProtocolError::InvalidValue);
         }
         let rows = batch.events.iter().fold(self.rows, |count, event| {
-            count + 1 + if let MappingChange::MappingReplaced { prior, .. } = &event.change { prior.len() } else { 0 }
+            let extra = if let MappingChange::MappingReplaced { prior, .. } = &event.change { prior.len() } else { 0 };
+            count.saturating_add(1).saturating_add(extra)
         });
         if rows > MAX_HISTORY_ROWS {
             self.mark_gap();

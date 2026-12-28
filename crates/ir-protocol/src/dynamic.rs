@@ -159,8 +159,8 @@ pub struct MappingEvent {
     pub change: MappingChange,
 }
 
-/// One ordered drain. Sequence numbers start at 1 and advance for every
-/// observation, including lost events. A discontinuity or known loss must
+/// One ordered drain. Sequence numbers start at 1 per connection, never
+/// rewind on restore, and advance even for lost events. A known loss must
 /// never be hidden by renumbering. Empty drains report the next sequence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MappingBatch {
@@ -215,8 +215,7 @@ impl CoverageBitmap {
         for hit in &self.hits {
             let pc = hit.pc;
             valid(hit.count != 0 && last.is_none_or(|before| before < pc)
-                && target.pc(ContextId(pc.context), pc.addr).is_ok()
-                && target.profile().canonicalize_data(pc.addr).ok() == Some(pc.addr))?;
+                && target.pc(ContextId(pc.context), pc.addr).is_ok())?;
             last = Some(pc);
         }
         Ok(())
@@ -248,6 +247,8 @@ pub struct CapturedSpan {
     pub bytes: Vec<u8>,
 }
 
+/// Live virtual ranges may alias the same physical bytes. The SDK rejects
+/// such aliases when detaching the observation into `FrozenCode`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodeSnapshotCapture {
     pub epoch: Epoch,

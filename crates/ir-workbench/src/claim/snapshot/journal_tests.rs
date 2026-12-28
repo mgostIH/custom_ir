@@ -116,6 +116,27 @@ fn missed_events_epoch_regression_and_scope_mismatch_cannot_claim_continuity() {
 }
 
 #[test]
+fn branch_cut_forgets_topology_but_not_stream_loss_or_epochs() {
+    let mut journal = MappingJournal::new(ARCH, AT);
+    let at = Cursor {
+        branch: AT.branch.next().expect("new branch"),
+        sequence: AT.sequence.next().expect("new cursor"),
+        ..AT
+    };
+    journal.append(AT, batch(2, vec![MappingChange::MappingAdded(map(100, 8, 41))])).expect("gap");
+    journal.begin_branch(at).expect("fork");
+    assert!(journal.events().is_empty());
+    assert!(journal.mapping_at(100).is_none());
+    assert_eq!(journal.next_sequence(), 3);
+    journal.append(at, batch(3, vec![])).expect("continued stream");
+    assert_eq!(journal.coverage(), CoverageKind::StopBoundaryOnly);
+    let mut stale = batch(3, vec![MappingChange::MappingAdded(map(100, 8, 42))]);
+    stale.events[0].epoch = Epoch(1);
+    assert!(journal.append(at, stale).is_err());
+    assert!(journal.mapping_at(100).is_none());
+}
+
+#[test]
 fn idle_vs_input_ranks_new_thumb_hits_then_increases_without_wrapping() {
     let bitmap = |first_frame, rows: &[(u64, u64)]| CoverageBitmap {
         window: CoverageWindow { first_frame, frame_count: 50 },

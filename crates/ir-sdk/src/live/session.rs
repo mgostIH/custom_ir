@@ -545,7 +545,7 @@ pub struct Session<T: Target, B: LiveBackend> {
     next_checkpoint_token: u64,
     live_checkpoints: BTreeMap<u64, u64>,
     journal: EventJournal,
-    pub(super) mappings: Option<super::MappingJournal>,
+    pub(super) mappings: super::MappingJournal,
     pub(super) last_observation_epoch: Epoch,
     retained: usize,
     probes: BTreeMap<u64, SessionProbeKind>,
@@ -692,8 +692,8 @@ pub(crate) fn build_session<T: Target, B: LiveBackend>(
         checkpoint_revisions: BTreeMap::new(),
         next_checkpoint_token: 1,
         live_checkpoints: BTreeMap::new(),
+        mappings: super::MappingJournal::new(T::MACHINE, journal.cursor()),
         journal,
-        mappings: None,
         last_observation_epoch: Epoch(0),
         retained,
         probes: BTreeMap::new(),
@@ -1496,7 +1496,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             if stop.is_some_and(|s| s.events_truncated)
                 && self.process.as_mut().is_some_and(|p| p.machine().version() == ir_protocol::IrpbVersion::V9)
             {
-                self.scope_mappings().mark_gap();
+                self.mappings.mark_gap();
             }
             Ok(first)
         }
@@ -1806,7 +1806,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
             let mut delta = StateDelta::default();
             delta.mem.push((addr, bytes));
-            self.drain(None)?;
+            self.drain_before_branch()?;
             let prev_adapter_gen = self.process_mut()?.machine().attestation().code_generation;
             let prev_journal_gen = self.journal.attestation().code_generation;
             if let Err(e) = self.process_mut()?.machine().apply(&delta) {
@@ -1909,7 +1909,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     "at most {MAX_REGS_PER_OP} registers per write_regs"
                 )));
             }
-            self.drain(None)?;
+            self.drain_before_branch()?;
             let prev_adapter_gen = self.process_mut()?.machine().attestation().code_generation;
             let prev_journal_gen = self.journal.attestation().code_generation;
             if let Err(e) = self.process_mut()?.machine().apply(&delta) {
@@ -2085,7 +2085,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         {
             let saved_journal_rev = self.validate_checkpoint(ck)?;
             let staged = self.stage_checkpoint_image(ck, saved_journal_rev)?;
-            self.drain(None)?;
+            self.drain_before_branch()?;
             if let Err(e) = self.process_mut()?.machine().restore(ck.id) {
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error restoring: {e}"));
@@ -2581,7 +2581,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     off += take;
                 }
             }
-            self.drain(None)?;
+            self.drain_before_branch()?;
             let mut observed_writes: Vec<PatchTransitionRun> = Vec::new();
             let mut saw_observed_mismatch = false;
             let mut batch_start = 0usize;
@@ -3156,8 +3156,8 @@ mod tests {
             checkpoint_revisions: BTreeMap::new(),
             next_checkpoint_token: 1,
             live_checkpoints: BTreeMap::new(),
+            mappings: crate::live::MappingJournal::new(Elf64::MACHINE, journal.cursor()),
             journal,
-            mappings: None,
             last_observation_epoch: Epoch(0),
             retained: 0,
             probes: BTreeMap::new(),
@@ -3828,6 +3828,122 @@ mod tests {
             assert!(session.close().detach_ok);
             task.join().expect("server joined");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapping_drains_isolate_forks_and_reject_stale_stop_only_captures() {
+        use std::{os::unix::net::UnixStream, thread};
+        use ir_protocol::{
+            CapturedSpan, CodeRange, CodeSnapshotCapture, CodeSnapshotRequest, CodeSpanKind,
+            CoverageKind, DirtyRegion, IrpbVersion, Mapping, MappingBatch, MappingChange,
+            MappingEvent, MappingPermissions, SharingEvidence,
+            transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, serve},
+        };
+
+        const SPAN: AddrSpan = AddrSpan { start: 0x500000, len: 1 };
+        struct Peer {
+            contract: ImageContract,
+            pending: Vec<MappingEvent>,
+            next_sequence: u64,
+        }
+        impl Peer {
+            fn dirty(&mut self) -> u64 {
+                let seq = self.next_sequence + self.pending.len() as u64;
+                self.pending.push(MappingEvent {
+                    epoch: Epoch(seq),
+                    change: MappingChange::DirtyRegion(DirtyRegion {
+                        address_space: 0, span: SPAN, backing_incarnation_id: None,
+                    }),
+                });
+                seq
+            }
+        }
+        impl ObservableMachine for Peer {
+            fn contract(&self) -> &ImageContract { &self.contract }
+            fn irpb_version(&self) -> IrpbVersion { IrpbVersion::V9 }
+            fn snapshot(&mut self, _: &StateQuery) -> Result<PartialState, RuntimeError> { panic!("unexpected snapshot") }
+            fn install(&mut self, _: ProbeSpec) -> Result<ProbeId, RuntimeError> { panic!("unexpected install") }
+            fn remove(&mut self, _: ProbeId) -> Result<(), RuntimeError> { panic!("unexpected remove") }
+            fn run(&mut self, _: RunUntil) -> Result<StopReport, RuntimeError> { panic!("unexpected run") }
+            fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> { Ok(vec![]) }
+            fn drain_mappings(&mut self) -> Result<MappingBatch, RuntimeError> {
+                let first_sequence = self.next_sequence;
+                let events = std::mem::take(&mut self.pending);
+                self.next_sequence += events.len() as u64;
+                Ok(MappingBatch { first_sequence, coverage: CoverageKind::JournalObserved, events })
+            }
+            fn capture_code(&mut self, request: &CodeSnapshotRequest) -> Result<CodeSnapshotCapture, RuntimeError> {
+                Ok(CodeSnapshotCapture {
+                    epoch: Epoch(5), coverage: CoverageKind::StopBoundaryOnly,
+                    spans: vec![CapturedSpan {
+                        mapping: Mapping {
+                            span: SPAN, backing_incarnation_id: 1, backing_offset: 0,
+                            permissions: MappingPermissions::RX, sharing_evidence: SharingEvidence::Anonymous,
+                        },
+                        kind: request.spans[0].kind, bytes: vec![0xc3],
+                    }],
+                })
+            }
+        }
+        impl ReversibleMachine for Peer {
+            fn checkpoint(&mut self) -> Result<CheckpointId, RuntimeError> {
+                // A notification queued just after saving, still on the old branch.
+                Ok(CheckpointId(self.dirty()))
+            }
+            fn restore(&mut self, _: CheckpointId) -> Result<(), RuntimeError> {
+                self.dirty();
+                Ok(())
+            }
+            fn release_checkpoint(&mut self, _: CheckpointId) -> Result<(), RuntimeError> { Ok(()) }
+        }
+        impl MutableMachine for Peer {
+            fn apply(&mut self, _: &StateDelta) -> Result<(), RuntimeError> {
+                self.dirty();
+                Ok(())
+            }
+        }
+
+        let mut session = synthetic_session();
+        let mut peer = Peer { contract: session.contract().clone(), pending: vec![], next_sequence: 1 };
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        let task = thread::spawn(move || {
+            let caps = Capabilities::from_bits(CAP_OBSERVE | CAP_MUTATE | CAP_REVERSIBLE).expect("caps");
+            serve(server.try_clone().expect("reader"), server, &mut peer, caps).expect("serve IRPB");
+        });
+        session.process = Some(AdapterProcess::from_mock_machine(
+            client, Instant::now() + Duration::from_secs(5), session.contract(),
+        ).expect("negotiate"));
+
+        // No mapping query precedes the first restore. Odd epochs belong to
+        // the branch being left; even epochs are emitted by the transition.
+        for epoch in [2, 4, 6] {
+            let old = session.cursor().branch;
+            let ck = session.checkpoint().expect("checkpoint");
+            if epoch == 2 {
+                session.restore(&ck).expect("restore");
+            } else if epoch == 4 {
+                session.write_memory(SPAN.start, vec![1]).expect("memory write");
+            } else {
+                let mut delta = StateDelta::default();
+                delta.regs.insert(RegId(0), Bits::from_u64(ir_core::ast::Width::B64, 42));
+                session.write_regs(delta).expect("register write");
+            }
+            let at = session.cursor();
+            assert_ne!(at.branch, old);
+            let journal = session.mapping_journal().expect("first mapping drain on new branch");
+            assert_eq!(journal.cursor(), at);
+            assert_eq!(journal.next_sequence(), epoch + 1);
+            assert_eq!(journal.coverage(), CoverageKind::JournalObserved);
+            assert_eq!(journal.dirty_regions().map(|(e, _)| e).collect::<Vec<_>>(), [Epoch(epoch)]);
+        }
+        let request = CodeSnapshotRequest {
+            spans: vec![CodeRange { span: SPAN, kind: CodeSpanKind::Executable { context: 0 } }],
+        };
+        let error = session.capture_code(&request).err().expect("capture predates latest mapping event");
+        assert!(error.to_string().contains("stale code capture epoch"));
+        assert!(!session.is_live());
+        task.join().expect("server joined");
     }
 
     #[cfg(unix)]

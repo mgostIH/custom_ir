@@ -181,8 +181,15 @@ pub trait ObservableMachine {
     /// The version selected for this connection. The default keeps legacy
     /// backends on v8. V9 child adapters may select `IrpbVersion::controller_offer()`.
     fn irpb_version(&self) -> crate::IrpbVersion { crate::IrpbVersion::V8 }
+    /// Drained before mutations and restores. V9 backends without a mapping
+    /// stream have no events to drain and cannot attest to any transitions.
     fn drain_mappings(&mut self) -> Result<crate::MappingBatch, RuntimeError> {
-        Err(RuntimeError::Trace("mapping journal unsupported by adapter".into()))
+        if self.irpb_version() == crate::IrpbVersion::V8 {
+            return Err(RuntimeError::Trace("mapping journal unsupported by adapter".into()));
+        }
+        Ok(crate::MappingBatch {
+            first_sequence: 1, coverage: crate::CoverageKind::StopBoundaryOnly, events: vec![],
+        })
     }
     fn coverage_bitmap(&mut self, _window: crate::CoverageWindow) -> Result<crate::CoverageBitmap, RuntimeError> {
         Err(RuntimeError::Trace("coverage bitmap unsupported by adapter".into()))

@@ -110,6 +110,83 @@ fn negotiated_version_and_response_binding_are_pinned() {
     assert!(matches!(connect(wire).coverage_bitmap(WINDOW), Err(RuntimeError::Protocol(ProtocolError::UnexpectedResponse))));
 }
 
+#[test]
+fn server_gates_v9_tags_and_frames_mismatched_results_without_closing() {
+    struct Peer(ImageContract, IrpbVersion);
+    impl ObservableMachine for Peer {
+        fn contract(&self) -> &ImageContract { &self.0 }
+        fn irpb_version(&self) -> IrpbVersion { self.1 }
+        fn snapshot(&mut self, _: &crate::StateQuery) -> Result<crate::PartialState, RuntimeError> {
+            panic!("unexpected snapshot")
+        }
+        fn install(&mut self, _: crate::ProbeSpec) -> Result<crate::ProbeId, RuntimeError> {
+            panic!("unexpected install")
+        }
+        fn remove(&mut self, _: crate::ProbeId) -> Result<(), RuntimeError> { panic!("unexpected remove") }
+        fn run(&mut self, _: crate::RunUntil) -> Result<crate::StopReport, RuntimeError> { panic!("unexpected run") }
+        fn drain_events(&mut self) -> Result<Vec<crate::RuntimeEvent>, RuntimeError> { Ok(vec![]) }
+        fn coverage_bitmap(&mut self, mut window: CoverageWindow) -> Result<CoverageBitmap, RuntimeError> {
+            window.first_frame += 1;
+            Ok(CoverageBitmap { window, hits: vec![] })
+        }
+        fn capture_code(&mut self, _: &CodeSnapshotRequest) -> Result<CodeSnapshotCapture, RuntimeError> {
+            let mut reply = capture(CoverageKind::StopBoundaryOnly);
+            reply.spans.pop();
+            Ok(reply)
+        }
+    }
+
+    let mut handshake = vec![];
+    write_message(&mut handshake, ARCH, &Message::Hello {
+        target: ARCH, sha1: contract().sha1, static_base: 0,
+    }).expect("hello");
+    for tag in 0x0f..=0x11 {
+        let mut input = handshake.clone();
+        let mut header = encode(V9Message::CoverageBitmap(WINDOW));
+        header[4] = PROTOCOL_VERSION;
+        header[5] = tag;
+        input.extend(header);
+        let mut reader = Cursor::new(input);
+        let result = super::serve_observable(&mut reader, vec![], &mut Peer(contract(), IrpbVersion::V8), super::ServerLimits::default());
+        assert!(matches!(result, Err(RuntimeError::Protocol(ProtocolError::UnknownMessage(t))) if t == tag));
+        assert_eq!(reader.position() as usize, handshake.len() + HEADER_BYTES);
+    }
+
+    let mut input = handshake;
+    input.extend(encode(V9Message::CoverageBitmap(WINDOW)));
+    input.extend(encode(V9Message::CodeSnapshotCapture(request())));
+    input.extend(encode(V9Message::DrainMappings));
+    let mut replies = vec![];
+    super::serve_observable(input.as_slice(), &mut replies, &mut Peer(contract(), IrpbVersion::V9), super::ServerLimits::default())
+        .expect("framed request errors");
+    let mut client = TransportMachine::connect_negotiated(replies.as_slice(), vec![], &contract(), IrpbVersion::V9)
+        .expect("connect");
+    assert!(matches!(client.coverage_bitmap(WINDOW), Err(RuntimeError::Trace(_))));
+    assert!(matches!(client.capture_code(&request()), Err(RuntimeError::Trace(_))));
+    let batch = client.drain_mappings().expect("next exchange remains usable");
+    assert_eq!(batch.coverage, CoverageKind::StopBoundaryOnly);
+    assert!(batch.events.is_empty());
+}
+
+#[test]
+fn coverage_accepts_full_width_mips_execution_pcs_in_both_fr_contexts() {
+    let target = MachineTarget::MIPS_O32;
+    let addr = 0x0000_0001_0000_0000;
+    let mut bitmap = CoverageBitmap {
+        window: WINDOW,
+        hits: (0..=1).map(|context| CoverageHit { pc: Coord { context, addr }, count: 1 }).collect(),
+    };
+    let mut wire = vec![];
+    write_versioned(&mut wire, target, IrpbVersion::V9, &Message::V9(V9Message::CoverageBitmapResponse(bitmap.clone())))
+        .expect("aligned full-width PCs");
+    let reply = read_versioned(&mut wire.as_slice(), target, IrpbVersion::V9).expect("decode");
+    assert!(matches!(reply, Some(Message::V9(V9Message::CoverageBitmapResponse(decoded))) if decoded == bitmap));
+    bitmap.hits[1].pc.addr += 2;
+    assert_eq!(bitmap.validate(target), Err(ProtocolError::InvalidValue));
+    bitmap.hits[1].pc = Coord { context: 2, addr };
+    assert_eq!(bitmap.validate(target), Err(ProtocolError::InvalidValue));
+}
+
 fn batch() -> MappingBatch {
     let mapping = Mapping {
         span: TEXT, backing_incarnation_id: 1, backing_offset: 0,
