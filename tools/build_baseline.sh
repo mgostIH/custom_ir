@@ -56,6 +56,7 @@ cancel_build() {
   trap '' INT TERM
   if [[ -n "${!:-}" ]]; then
     kill -TERM "$!" 2>/dev/null || :
+    kill -CONT "$!" 2>/dev/null || :
     wait -f "$!" 2>/dev/null || :
   fi
   exit "$1"
@@ -94,22 +95,35 @@ cargo = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_sessi
 def signal_group(signum):
     try:
         os.killpg(cargo.pid, signum)
-        return True
     except ProcessLookupError:
-        return False
+        pass
+
+def workers_remain():
+    # The unreaped leader itself keeps killpg(pgid, 0) true. On Linux each
+    # surviving worker subtree is now rooted at an adopted child. Reap only
+    # those children by PID and rescan for workers orphaned as they exited.
+    if sys.platform == "linux":
+        with open("/proc/thread-self/children") as children:
+            pids = map(int, children.read().split())
+        found = False
+        for pid in pids:
+            if pid != cargo.pid and os.getpgid(pid) == cargo.pid:
+                os.waitpid(pid, os.WNOHANG)
+                found = True
+        return found
+    # Without subreaper support, orphaned workers are reaped by init.
+    rows = subprocess.check_output(["ps", "-A", "-o", "pid=", "-o", "pgid="], text=True)
+    return any(int(pid) != cargo.pid and int(pgid) == cargo.pid
+               for pid, pgid in (row.split() for row in rows.splitlines()))
 
 deadline = None
+exited = False
 while True:
-    status = cargo.poll()  # A stopped leader is still running.
-    if status is not None:
-        try:
-            while os.waitpid(-cargo.pid, os.WNOHANG)[0]:
-                pass
-        except ChildProcessError:
-            pass
-        if not signal_group(0):
-            break
-    if cancelled or status is not None:
+    if not exited:
+        exited = os.waitid(os.P_PID, cargo.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    if exited and not workers_remain():
+        break
+    if cancelled or exited:
         if deadline is None:
             signal_group(signal.SIGCONT)
             signal_group(signal.SIGTERM)
@@ -119,6 +133,8 @@ while True:
             deadline = float("inf")
     time.sleep(0.025)
 
+# Release the PID only after the last possible group signal.
+status = cargo.wait()
 if cancelled:
     sys.exit(128 + cancelled)
 sys.exit(status if status >= 0 else 128 - status)
