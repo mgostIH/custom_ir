@@ -5,10 +5,11 @@ use object::{Object, ObjectSymbol};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
 };
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 
 struct WorkDir(PathBuf);
 impl Drop for WorkDir {
@@ -25,7 +26,10 @@ pub(super) struct Image {
 impl Image {
     pub fn build(mutation: Option<&str>) -> Result<Self> {
         let dir = std::env::current_exe()?.with_file_name(format!("crc32c-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&dir)?;
         let dir = WorkDir(dir);
         let bin = dir.0.join("crc32c");
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))

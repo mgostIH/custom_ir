@@ -151,7 +151,7 @@ pub fn run() -> Result<Vec<String>> {
     )?;
     projection::prove_byte()?;
     println!(
-        "OPEN: Barrett(z:bv512) = M(z) hit the solver tick limit; no full fold/scalar equivalence claim."
+        "OPEN: Barrett(z:bv512) = M(z) (separate ignored reproducer hit the 8B-tick limit); no full fold/scalar equivalence claim."
     );
     let h = algebra::block_transfer()?;
     let manual = path(&h, "Path A (manual)", false)?;

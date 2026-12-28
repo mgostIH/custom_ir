@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the Round 90+ thin-launcher smoke checks and all 10 compiled ir-sdk Rust examples.
+# Runs the Round 90+ thin-launcher smoke checks and all 13 compiled ir-sdk Rust examples.
 # Legacy CLI showcase demos (01..05, 07..09) called retired CLI subcommands removed in R90;
-# their full workflows live in the typed ir-sdk examples (01..10) and `custom-ir self-test`.
+# their full workflows live in the typed ir-sdk examples (01..13) and `custom-ir self-test`.
 # Pass --require-all (or REQUIRE_ALL=1) to turn skipped optional live/Lean checks into errors.
 set -euo pipefail
 
@@ -99,7 +99,7 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== ir-sdk Rust Examples (01..10) ==="
+echo "=== ir-sdk Rust Examples (01..13) ==="
 SDK_PASSED=0
 SDK_SKIPPED=0
 SDK_EXAMPLES=(
@@ -113,6 +113,9 @@ SDK_EXAMPLES=(
     08_live_patch_attestation
     09_emerald_rtc_gameplay
     10_dynamic_materialize
+    11_rle_roundtrip_proof
+    12_industrial_crc32_proof
+    13_live_dynamic_unpacker
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()
@@ -126,6 +129,11 @@ if command -v cargo >/dev/null 2>&1; then
         sdk_env+=(CUSTOM_IR_MGBA_ADAPTER="$MGBA_ADAPTER")
     fi
     for ex in "${SDK_EXAMPLES[@]}"; do
+        if [[ "$ex" == "13_live_dynamic_unpacker" && ! -x "$LINUX_ADAPTER" ]]; then
+            echo "  $ex SKIP (build ir-linux-adapter for live RW->RX dynamic unpacker)"
+            SDK_SKIPPED=$((SDK_SKIPPED + 1))
+            continue
+        fi
         ex_env=("${sdk_env[@]}")
         if [[ "$ex" == "08_live_patch_attestation" && "$REQUIRE_ALL" -eq 1 ]]; then
             ex_env+=(CUSTOM_IR_REQUIRE_LIVE=1)
@@ -180,6 +188,16 @@ if command -v cargo >/dev/null 2>&1; then
                 else
                     echo "  $ex OK (portable contracts only; live Emerald skipped: set POKEEMERALD_DIR, MGBA_BUILD_DIR, and ir-mgba-adapter)"
                     SDK_PASSED=$((SDK_PASSED + 1))
+                fi
+                ;;
+            13_live_dynamic_unpacker)
+                if grep -q "13_live_dynamic_unpacker OK:" "$out_file"; then
+                    echo "  $ex OK (live RW->RX capture, 2-span FrozenCode, conditional equivalence)"
+                    SDK_PASSED=$((SDK_PASSED + 1))
+                else
+                    cat "$out_file" >&2
+                    echo "error: $ex did not report expected live proof output" >&2
+                    exit 1
                 fi
                 ;;
             *)

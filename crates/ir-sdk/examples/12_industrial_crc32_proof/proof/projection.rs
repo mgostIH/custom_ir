@@ -100,10 +100,12 @@ pub(super) fn prove_byte() -> Result<()> {
 // ITE(extract(z,i)==1, M[i], 0) terms. The SDK exposes the tick limit and
 // returned reason, but no gate/CDCL/linear-work or fallback counters.
 //
-// sat-smt: distributing extract over BvXor (term.rs:2088-2099,2372-2379)
-// expands the DAG to 93,311 nodes. gf2.rs:25,31,33 caps MAX_NODES=32768,
-// MAX_ATOMS_PER_BIT=256 and MAX_TOTAL_ATOMS=1048576. The linear path
-// skips the negated equality Not(Eq) (gf2_linear.rs:847-858).
+// Observed: 93,311 equation DAG nodes and Solver(TickLimit) at 8B ticks.
+// Suspected sat-smt causes (not directly reported via public SDK counters):
+// distributing extract over BvXor (term.rs:2088-2099,2372-2379); gf2.rs caps
+// MAX_NODES=32768 distinct (Term, bit) entries, MAX_ATOMS_PER_BIT=256 and
+// MAX_TOTAL_ATOMS=1048576 (gf2.rs:25,31,33; gf2.rs:1244-1290 descends into
+// Not(Eq)); gf2_linear.rs:847-858 skips Not(Eq) during packed extraction.
 // A timeout remains an error; this test turns green only with a real proof.
 #[test]
 #[ignore = "open symbolic Barrett = M equation; 8 billion solver ticks"]
