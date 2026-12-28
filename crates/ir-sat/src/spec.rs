@@ -449,7 +449,7 @@ pub struct ObligationTrace {
     /// `unsat`, `sat` or the reason the query was inconclusive.
     pub outcome: String,
     pub micros: u128,
-    /// CDCL work ticks, gates bit-blasted, divider and multiplier refinements of the
+    /// CDCL ticks plus linear work, gates bit-blasted, divider and multiplier refinements of the
     /// `sat-smt` solver; not sampled (`counted` false) for DRAT-certified queries,
     /// whose CNF is blasted and solved separately.
     pub counted: bool,
@@ -572,7 +572,7 @@ impl EliminationTelemetry {
     pub fn record_solver_stats(&mut self, terms: &sat_smt::Terms, stats: &sat_smt::Stats) {
         self.terms_created = self.terms_created.saturating_add(terms.len() as u64);
         self.gates = self.gates.saturating_add(stats.gates);
-        self.solver_ticks = self.solver_ticks.saturating_add(stats.cdcl_ticks);
+        self.solver_ticks = self.solver_ticks.saturating_add(stats.cdcl_ticks).saturating_add(stats.linear_work);
     }
 
     pub fn merge(&mut self, other: &Self) {

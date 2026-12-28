@@ -32,7 +32,6 @@ fn check_preimage(f: &Function, expected: u32) -> Result<(), String> {
     assert!(run.execution().trap.is_none());
     let alts = run.alternatives(&Coverage::default(), 0)?;
     let stats = alts.solver_stats;
-    eprintln!("preimage {expected:#010x}: {stats:?}");
     assert_eq!((stats.queries, stats.sat, stats.linear_sat), (1, 1, 1));
     assert!(stats.linear_work > 0);
     assert_eq!((stats.cdcl_ticks, stats.gates, stats.clipped_queries), (0, 0, 0));

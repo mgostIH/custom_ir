@@ -838,7 +838,8 @@ impl Prover<'_> {
             },
             micros: started.elapsed().as_micros(),
             counted: !self.limits.drat,
-            ticks: after.cdcl_ticks.saturating_sub(before.cdcl_ticks),
+            ticks: after.cdcl_ticks.saturating_sub(before.cdcl_ticks)
+                .saturating_add(after.linear_work.saturating_sub(before.linear_work)),
             gates: after.gates.saturating_sub(before.gates),
             div_refinements: after.div_refinements.saturating_sub(before.div_refinements),
             mul_refinements: after.mul_refinements.saturating_sub(before.mul_refinements),

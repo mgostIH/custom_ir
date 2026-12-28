@@ -444,6 +444,7 @@ pub struct ConcolicSolverStats {
     #[serde(default)]
     pub linear_fallbacks: u64,
     /// Most recent reason for declining across all analyzed runs.
+    #[serde(default)]
     pub linear_last_fallback: Option<ConcolicLinearFallback>,
 }
 
