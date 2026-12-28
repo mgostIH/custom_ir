@@ -17,7 +17,8 @@ use ir_protocol::{RuntimeError, contract};
 
 use super::{
     Coherence, CoherenceProfile, DynamicExecError, DynamicMachine, DynamicReplay, DynamicStep,
-    Execution, MemoryAccess, MemoryError, PhysicalAddress, Result, UnknownVisibility,
+    Execution, MemoryAccess, MemoryError, PhysicalAddress, PhysicalExtent, Result,
+    UnknownVisibility,
     memory::{Span, StoreJournal},
     n64::{self, CacheJournal},
 };
@@ -38,10 +39,25 @@ pub enum FetchMode {
 #[derive(Debug)]
 pub struct OwnedUnit {
     pub address: Address,
-    /// Physical coordinate of the first byte of this fetch.
+    /// First byte. Use [`Self::physical_extents`] for the entire instruction.
     pub physical: PhysicalAddress,
     pub lifted: Lifted,
+    first_len: usize,
+    tail: Box<[PhysicalExtent]>,
     ordinary_return: bool,
+}
+
+impl OwnedUnit {
+    /// Physical coverage in decode order, including a delay slot but never
+    /// unused lookahead. Adjacent bytes coalesce only within one incarnation
+    /// and only when their physical offsets are consecutive.
+    pub fn physical_extents(&self) -> impl Iterator<Item = PhysicalExtent> + '_ {
+        std::iter::once(PhysicalExtent {
+            start: self.physical,
+            len: self.first_len,
+        })
+        .chain(self.tail.iter().copied())
+    }
 }
 
 /// At most 15 bytes: comparing the exact coherence version is cheaper and
@@ -53,16 +69,38 @@ struct Version {
     len: usize,
 }
 
-struct VisibleWindow {
+/// Keep the usual single-backing window inline. Fragment boundaries must be
+/// in the key even when replacing a backing leaves its visible bytes intact.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct FetchKey {
     address: Address,
-    physical: PhysicalAddress,
+    first: PhysicalExtent,
+    tail: Vec<PhysicalExtent>,
     version: Version,
-    boundary: Option<DynamicExecError>,
 }
 
-impl VisibleWindow {
+impl FetchKey {
+    fn extend(&mut self, at: PhysicalAddress, bytes: &[u8]) {
+        let last = self.tail.last_mut().unwrap_or(&mut self.first);
+        if last.start.backing_id == at.backing_id
+            && last.start.incarnation == at.incarnation
+            && last.start.offset.checked_add(last.len) == Some(at.offset)
+        {
+            last.len += bytes.len();
+        } else {
+            self.tail.push(PhysicalExtent {
+                start: at,
+                len: bytes.len(),
+            });
+        }
+        let version = &mut self.version;
+        version.bytes[version.len..][..bytes.len()].copy_from_slice(bytes);
+        version.len += bytes.len();
+    }
+
     fn lift(
-        self,
+        &self,
+        boundary: Option<DynamicExecError>,
         lifter: &dyn Lifter,
         replay: Option<DynamicReplay>,
         profile: CoherenceProfile,
@@ -77,7 +115,7 @@ impl VisibleWindow {
             CoherenceProfile::X86Coherent | CoherenceProfile::GbaCoherence => lifter.lift(window),
         };
         let mut lifted = decoded.map_err(|detail| {
-            let boundary = match self.boundary {
+            let boundary = match boundary {
                 Some(DynamicExecError::Memory(error)) => Some(error),
                 Some(other) => return other,
                 None => None,
@@ -97,9 +135,22 @@ impl VisibleWindow {
         if let Some(replay) = replay {
             (replay.prepare)(&mut lifted).map_err(invalid)?;
         }
+        let first_len = self.first.len.min(instruction.len());
+        let mut remaining = instruction.len() - first_len;
+        let tail = self
+            .tail
+            .iter()
+            .map_while(|extent| {
+                let len = remaining.min(extent.len);
+                remaining -= len;
+                (len != 0).then_some(PhysicalExtent { len, ..*extent })
+            })
+            .collect();
         Ok(OwnedUnit {
             address,
-            physical: self.physical,
+            physical: self.first.start,
+            first_len,
+            tail,
             lifted,
             ordinary_return: returns && lifter.is_ordinary_near_return(instruction),
         })
@@ -110,20 +161,19 @@ impl VisibleWindow {
 pub(super) struct FetchCache {
     // PC and context matter for relative transfers even at identical physical
     // bytes. A restore can reuse an entry only if its visible version matches.
-    units: BTreeMap<(Address, PhysicalAddress, Version), OwnedUnit>,
+    units: BTreeMap<FetchKey, OwnedUnit>,
     pub hits: u64,
 }
 
 impl FetchCache {
     fn acquire(
         &mut self,
-        window: VisibleWindow,
+        (key, boundary): (FetchKey, Option<DynamicExecError>),
         lifter: &dyn Lifter,
         replay: Option<DynamicReplay>,
         profile: CoherenceProfile,
         returns: bool,
     ) -> Result<&OwnedUnit> {
-        let key = (window.address, window.physical, window.version);
         if self.units.len() == 256 && !self.units.contains_key(&key) {
             self.units.pop_first();
         }
@@ -132,43 +182,57 @@ impl FetchCache {
                 self.hits = self.hits.saturating_add(1);
                 entry.into_mut()
             }
-            Entry::Vacant(entry) => entry.insert(window.lift(lifter, replay, profile, returns)?),
+            Entry::Vacant(entry) => {
+                let unit = entry
+                    .key()
+                    .lift(boundary, lifter, replay, profile, returns)?;
+                entry.insert(unit)
+            }
         })
     }
 }
 
 impl DynamicMachine {
-    fn window(&self) -> Result<VisibleWindow> {
+    fn window(&self) -> Result<(FetchKey, Option<DynamicExecError>)> {
         let pc = self.cursor().pc;
         let address = Address {
             context: self.state.context(),
             pc,
         };
-        let mut version = Version::default();
         let mut boundary = None;
         let (physical, first) = self.state.fetch_byte(pc)?;
-        version.bytes[0] = first;
-        version.len = 1;
+        let mut key = FetchKey {
+            address,
+            first: PhysicalExtent {
+                start: physical,
+                len: 1,
+            },
+            tail: Vec::new(),
+            version: Version {
+                len: 1,
+                ..Version::default()
+            },
+        };
+        key.version.bytes[0] = first;
         match self.profile() {
             CoherenceProfile::X86Coherent => {
                 // Coherent single-agent RAM can be consumed a page fragment
                 // at a time. Stop lookahead at the first access/visibility fault.
-                while version.len < MAX_INSTRUCTION_BYTES {
-                    let Some(next) = pc.checked_add(version.len as u64) else {
+                while key.version.len < MAX_INSTRUCTION_BYTES {
+                    let Some(next) = pc.checked_add(key.version.len as u64) else {
                         boundary = Some(
                             MemoryError::InvalidSpan {
                                 start: pc,
-                                len: version.len + 1,
+                                len: key.version.len + 1,
                             }
                             .into(),
                         );
                         break;
                     };
                     match self.state.coherent_prefix(next) {
-                        Ok(bytes) => {
-                            let count = bytes.len().min(MAX_INSTRUCTION_BYTES - version.len);
-                            version.bytes[version.len..][..count].copy_from_slice(&bytes[..count]);
-                            version.len += count;
+                        Ok((at, bytes)) => {
+                            let count = bytes.len().min(MAX_INSTRUCTION_BYTES - key.version.len);
+                            key.extend(at, &bytes[..count]);
                         }
                         Err(error) => {
                             boundary = Some(error);
@@ -180,33 +244,33 @@ impl DynamicMachine {
             CoherenceProfile::GbaCoherence | CoherenceProfile::N64Coherence => {
                 // Thumb BL halves are separately executable pipeline stages.
                 let mut len = if address.context == gba::THUMB { 2 } else { 4 };
-                while version.len < len {
+                while key.version.len < len {
                     let next = pc
-                        .checked_add(version.len as u64)
+                        .checked_add(key.version.len as u64)
                         .ok_or(MemoryError::InvalidSpan { start: pc, len })?;
-                    version.bytes[version.len] = self.state.fetch_byte(next)?.1;
-                    version.len += 1;
-                    if version.len == 4
+                    let (at, byte) = self.state.fetch_byte(next)?;
+                    key.extend(at, &[byte]);
+                    if key.version.len == 4
                         && let Some(delay_slot) = self.delay_slot
-                        && delay_slot(address, &version.bytes[..4]).is_some()
+                        && delay_slot(address, &key.version.bytes[..4]).is_some()
                     {
                         len = 8;
+                        // Reject a segment change before inspecting the slot
+                        // or admitting a mixed cached/uncached bundle.
+                        self.state.span(pc, len)?;
                     }
                 }
             }
         }
-        Ok(VisibleWindow {
-            address,
-            physical,
-            version,
-            boundary,
-        })
+        Ok((key, boundary))
     }
 
     /// Inspect the current coherent window without retiring it or changing
     /// hardware state. A valid x86 prefix need not map its lookahead bytes.
     pub fn fetch(&self) -> Result<OwnedUnit> {
-        self.window()?.lift(
+        let (key, boundary) = self.window()?;
+        key.lift(
+            boundary,
             self.lifter,
             self.replay,
             self.profile(),
@@ -224,7 +288,8 @@ impl DynamicMachine {
         let unit = if let Some(cache) = &mut self.cache {
             cache.acquire(window, self.lifter, self.replay, profile, returns)?
         } else {
-            fresh = window.lift(self.lifter, self.replay, profile, returns)?;
+            let (key, boundary) = window;
+            fresh = key.lift(boundary, self.lifter, self.replay, profile, returns)?;
             &fresh
         };
         let instructions = self
@@ -269,9 +334,9 @@ impl DynamicMachine {
 }
 
 impl Execution {
-    fn coherent_prefix(&self, address: u64) -> Result<&[u8]> {
+    fn coherent_prefix(&self, address: u64) -> Result<(PhysicalAddress, &[u8])> {
         Span::new(address, 1)?;
-        Ok(self.ram.resolve(address, MemoryAccess::Execute)?.1)
+        self.ram.resolve(address, MemoryAccess::Execute)
     }
 }
 

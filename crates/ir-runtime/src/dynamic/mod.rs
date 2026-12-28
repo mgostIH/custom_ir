@@ -26,7 +26,10 @@ mod n64;
 pub use coherence::{CoherenceProfile, DmaTiming, GbaMode, UnknownVisibility};
 pub use execute::{FetchMode, OwnedUnit};
 pub use ir_protocol::CheckpointBudget;
-pub use memory::{BackingId, Incarnation, MemoryAccess, MemoryError, Permissions, PhysicalAddress};
+pub use memory::{
+    BackingId, DynamicMapping, Incarnation, MemoryAccess, MemoryError, Permissions,
+    PhysicalAddress, PhysicalExtent,
+};
 pub use n64::CacheOp;
 
 use coherence::Coherence;
@@ -495,6 +498,12 @@ impl DynamicMachine {
         self.state
             .ram
             .permissions(self.state.span(address, 1).ok()?.start)
+    }
+
+    /// All current extents in increasing bus-address order. No memory access
+    /// or cache line fill is performed by enumeration.
+    pub fn mappings(&self) -> impl Iterator<Item = DynamicMapping> + '_ {
+        self.state.ram.mappings()
     }
 
     pub fn physical_address(&self, address: u64) -> Option<PhysicalAddress> {

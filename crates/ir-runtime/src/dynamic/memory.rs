@@ -115,6 +115,22 @@ pub struct PhysicalAddress {
     pub offset: usize,
 }
 
+/// Contiguous bytes of one physical incarnation, in increasing offset order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct PhysicalExtent {
+    pub start: PhysicalAddress,
+    pub len: usize,
+}
+
+/// One virtual extent and its current physical coordinates. Hardware mirrors
+/// share a canonical bus mapping; software aliases have separate entries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicMapping {
+    pub start: u64,
+    pub physical: PhysicalExtent,
+    pub permissions: Permissions,
+}
+
 type Key = (BackingId, Incarnation);
 
 impl PhysicalAddress {
@@ -407,6 +423,21 @@ impl Ram {
             self.backings.retain(|key, _| keys.contains(key));
         }
         Ok(())
+    }
+
+    pub fn mappings(&self) -> impl Iterator<Item = DynamicMapping> + '_ {
+        self.mappings.iter().map(|(&start, region)| DynamicMapping {
+            start,
+            physical: PhysicalExtent {
+                start: region.at(start, start),
+                len: Span {
+                    start,
+                    last: region.last,
+                }
+                .len(),
+            },
+            permissions: region.permissions,
+        })
     }
 
     pub fn permissions(&self, address: u64) -> Option<Permissions> {

@@ -1,6 +1,6 @@
 //! Dynamic x86-64, ARM7TDMI and VR4300 execution over private guest memory.
 //! [`FetchMode::Refetch`] is the default. [`FetchMode::Cached`] reuses a
-//! decoded unit only for the same PC, physical lifetime and visible bytes.
+//! decoded unit only for the same PC, ordered physical extents and visible bytes.
 //! Both modes honor target caches, permissions and publication boundaries.
 //!
 //! [`DynamicExec`] executes only through the IR interpreter. The starting
@@ -36,9 +36,9 @@ use crate::{ByteLen, Elf64, Gba, N64, Register, Target};
 
 pub use ir_runtime::dynamic::{
     BackingId, CacheOp, CheckpointBudget, CoherenceProfile, DmaTiming, DynamicCheckpoint,
-    DynamicCursor, DynamicExecError, DynamicLimits, DynamicRun, DynamicStep, DynamicStop,
-    FetchMode, GbaMode, Incarnation, MemoryAccess, MemoryError, OwnedUnit, Permissions,
-    PhysicalAddress, UnknownVisibility,
+    DynamicCursor, DynamicExecError, DynamicLimits, DynamicMapping, DynamicRun, DynamicStep,
+    DynamicStop, FetchMode, GbaMode, Incarnation, MemoryAccess, MemoryError, OwnedUnit,
+    Permissions, PhysicalAddress, PhysicalExtent, UnknownVisibility,
 };
 
 type Result<T, E = DynamicExecError> = std::result::Result<T, E>;
@@ -257,6 +257,13 @@ impl<T: Target> DynamicExec<T> {
     /// Estimated standalone checkpoint size, counting each shared page once.
     pub fn retained_bytes(&self) -> usize {
         self.0.retained_bytes()
+    }
+
+    /// Enumerate mapping metadata without reading the data or filling caches.
+    /// Hardware mirrors are listed once, at the canonical work-RAM or KSEG0
+    /// address. Each independently protected software alias is listed separately.
+    pub fn mappings(&self) -> impl Iterator<Item = DynamicMapping> + '_ {
+        self.0.mappings()
     }
 
     /// Physical byte identity independent of access permissions. The
