@@ -37,7 +37,8 @@ fn slices_reject_wraparound_gap_crossings_and_noncanonical_bases() -> Result<(),
         };
         implies(&mut s, tt, ok);
         let past = slice.read_byte(&mut s, len)?;
-        let invalid = s.not(past.guard);
+        let accepted = past.check(&mut s, |s, _| s.tt());
+        let invalid = s.not(accepted);
         implies(&mut s, tt, invalid);
     }
     let zero = s.bv_zero(32);
@@ -143,6 +144,55 @@ fn introduction_is_fresh_and_elimination_cannot_escape_the_original_domain() -> 
 }
 
 #[test]
+fn binder_cannot_escape_through_another_clause_or_a_read_base() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let zero = s.bv_zero(8);
+    let one = s.bv_u64(1, 8);
+    let u = Universal::new(&mut s, "first", zero, one, |s, j| Ok(s.eq(j, zero)))?;
+    let j = u.binder();
+    let base = s.bvadd(j, one);
+    assert!(matches!(
+        u.clone().relative_to(&s, base),
+        Err(Error::IndexCapture)
+    ));
+    let uf = s.declare_fun("not-abv", &[Sort::BitVec(8)], Sort::BitVec(8));
+    let alien = s.apply(uf, &[one]);
+    assert!(matches!(
+        u.clone().relative_to(&s, alien),
+        Err(Error::InvalidTerm)
+    ));
+    let mut clauses = Clauses::default();
+    clauses.for_all(u);
+    clauses.for_all(Universal::new(&mut s, "depends", zero, one, |s, k| {
+        Ok(s.eq(j, k))
+    })?);
+    assert_eq!(clauses.validate(&s, None), Err(Error::IndexCapture));
+    Ok(())
+}
+
+#[test]
+fn relative_read_underflow_cannot_wrap_into_the_interval() -> Result<(), Error> {
+    use logic::{Candidate, instances};
+    let mut s = Solver::new();
+    let lo = s.bv_u64(254, 8);
+    let hi = s.bv_u64(255, 8);
+    let base = s.bv_u64(2, 8);
+    let address = s.bv_zero(8);
+    let value = s.declare_bv("value", 8);
+    let fact =
+        Universal::new(&mut s, "byte", lo, hi, |s, j| Ok(s.eq(value, j)))?.relative_to(&s, base)?;
+    let reads = [Candidate::ReadMem(address)];
+    // 0 - 2 = 254 mod 256, but there is no nonwrapping relative address.
+    let known = instances(&mut s, std::slice::from_ref(&fact), &reads)?;
+    let all = s.tt();
+    implies(&mut s, all, known);
+    let known = instances(&mut s, &[fact], &[reads[0].clone(), Candidate::Cursor(lo)])?;
+    let at_cursor = s.eq(value, lo);
+    implies(&mut s, known, at_cursor);
+    Ok(())
+}
+
+#[test]
 fn functional_map_store_preserves_prefix_and_updates_successor() -> Result<(), Error> {
     let mut s = Solver::new();
     let raw = s.declare_array("P", 8, 8);
@@ -168,6 +218,20 @@ fn functional_map_store_preserves_prefix_and_updates_successor() -> Result<(), E
     let bad = s.bv_zero(16);
     assert!(matches!(p.store(&mut s, k, bad), Err(Error::InvalidTerm)));
     assert_eq!(p.select(&mut s, bad), Err(Error::InvalidTerm));
+    Ok(())
+}
+
+#[test]
+fn matrices_reject_empty_ragged_and_incompatible_dimensions() -> Result<(), Error> {
+    assert_eq!(LinearMap::new(Vec::new()), Err(Error::InvalidTerm));
+    let a = BvVal::from_u128(1, 2);
+    let b = BvVal::from_u128(1, 3);
+    assert_eq!(LinearMap::new(vec![a.clone(), b]), Err(Error::InvalidTerm));
+    let expand = LinearMap::new(vec![a])?;
+    assert_eq!(expand.then(&expand), Err(Error::InvalidTerm));
+    let mut s = Solver::new();
+    let wrong = s.bv_zero(2);
+    assert_eq!(expand.apply(&mut s, wrong), Err(Error::InvalidTerm));
     Ok(())
 }
 

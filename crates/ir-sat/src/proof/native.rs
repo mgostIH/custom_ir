@@ -32,6 +32,18 @@ pub(super) fn stack_return(
     exit: &State,
 ) -> Result<(Term, Term), Error> {
     let abi = program.stack_abi().ok_or(Error::AbiMismatch)?;
+    if abi.pointer_width != ast::Width::B64
+        || abi.call_return_stack_adjust != 8
+        || !matches!(
+            abi.return_address,
+            arch_common::ReturnAddress::Stack {
+                endian: ast::Endian::Little,
+                ..
+            }
+        )
+    {
+        return Err(Error::AbiMismatch);
+    }
     let (context, target) = exit.transfer.ok_or(Error::AbiMismatch)?;
     let sp = entry.reg(abi.stack_pointer)?;
     let mut slot = s.select(entry.ram, sp);
@@ -52,7 +64,8 @@ pub(super) fn stack_return(
     let context = s.eq(context, mode);
     let token = s.eq(target, slot);
     let popped = s.eq(exit.reg(abi.stack_pointer)?, next);
-    Ok((s.and(&[intact, context, token, popped]), slot))
+    let valid = crate::receipt::stack_range_valid(s, sp, u32::from(abi.call_stack_home));
+    Ok((s.and(&[valid, intact, context, token, popped]), slot))
 }
 
 #[derive(Clone)]
@@ -372,6 +385,9 @@ impl<'p, 'a> Native<'p, 'a> {
                 .collect::<Result<Vec<_>, _>>()?;
             arm.consequences.for_all(frame(s, ram, output.ram, &spans)?);
         }
+        for fact in &mut arm.consequences.universals {
+            fact.qualify_call(id);
+        }
         arm.live.state.registers = output.registers;
         arm.live.state.ram = output.ram;
         Ok(())
@@ -379,7 +395,7 @@ impl<'p, 'a> Native<'p, 'a> {
 }
 
 fn frame(s: &mut Terms, entry: Term, exit: Term, modifies: &[Slice]) -> Result<Universal, Error> {
-    Universal::physical(s, "preserves outside modifies", |s, byte| {
+    Universal::physical(s, Universal::FRAME_LABEL, |s, byte| {
         let allowed = Layout::covers(s, modifies, byte)?;
         Ok(symbolic::frame_at(s, entry, exit, byte, allowed))
     })

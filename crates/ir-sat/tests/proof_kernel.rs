@@ -386,7 +386,7 @@ fn original_copy_and_one_byte_mutant_distinguish_all_four_failure_classes() -> R
             .proof()
             .obligations()
             .iter()
-            .any(|o| o.label == "preserves outside modifies")
+            .any(|o| o.label == Universal::FRAME_LABEL)
     );
     for (mutant, step, limit, class) in [
         (true, false, None, Classification::RefutedCutObligation),
@@ -471,11 +471,17 @@ fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Res
         compose(&mut s, &wrong, &verified, TerminationStatus::Total).expect_err("wrong target"),
     );
     assert_eq!(d.clause, "call target and context");
-    let cycle = program(32, CALLER)?;
-    assert!(matches!(
-        compose(&mut s, &cycle, &verified, TerminationStatus::Total),
-        Err(Error::DependencyCycle(_))
-    ));
+    let conflicting_root = program(32, CALLER)?;
+    assert_eq!(
+        compose(
+            &mut s,
+            &conflicting_root,
+            &verified,
+            TerminationStatus::Total
+        )
+        .expect_err("a different root occupies the dependency's name"),
+        Error::DuplicateLabel(verified.name().into())
+    );
     child.termination = TerminationStatus::Partial;
     let partial = child.check(&mut s, 1)?;
     assert_eq!(
@@ -494,6 +500,85 @@ fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Res
             .expect_err("unproved precondition"),
     );
     assert_eq!(d.clause, "callee requires");
+    Ok(())
+}
+
+#[test]
+fn repeated_calls_have_independently_addressable_universal_bounds() -> Result<(), Error> {
+    let body = program(32, INCREMENT)?;
+    let caller = program(48, CALLER)?;
+    let mut s = Solver::new();
+    let mut child = Procedure::new(&mut s, &body)?;
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let two = s.bv_u64(2, 64);
+    let r = RegId(0);
+    let lo = child.entry().reg(r)?;
+    let hi = s.bvadd(lo, one);
+    let out = child.exit().reg(r)?;
+    child
+        .ensures
+        .for_all(Universal::new(&mut s, "step", lo, hi, |s, j| {
+            let next = s.bvadd(j, one);
+            Ok(s.eq(out, next))
+        })?);
+    let lemma = child.check(&mut s, 1)?;
+    let first = Universal::call_label(BlockId(0), "step");
+    let second = Universal::call_label(BlockId(1), "step");
+    let mut compose = |label: &str, index| {
+        let mut p = Procedure::new(&mut s, &caller)?;
+        p.requested = s.eq(p.entry().reg(r)?, zero);
+        p.call(BlockId(0), &lemma)?;
+        p.call(BlockId(1), &lemma)?;
+        let exit = p.point(&mut s, BlockId(2))?;
+        exit.instantiate(&first, zero);
+        exit.instantiate(label, index);
+        p.ensures.assert("result", s.eq(p.exit().returns()[0], two));
+        p.check(&mut s, 3)
+    };
+    compose(&second, one)?;
+    for (name, wrong) in [(&first, one), (&second, zero)] {
+        let d = diagnostic(compose(name, wrong).expect_err("wrong call's bounds"));
+        assert_eq!(d.clause, format!("{name}: lo <= index < hi"));
+        assert!(d.universals.contains(&first) && d.universals.contains(&second));
+    }
+    assert_eq!(
+        compose("step", one).expect_err("unqualified hint"),
+        Error::UnknownUniversal("step".into())
+    );
+    Ok(())
+}
+
+#[test]
+fn generated_frames_do_not_shadow_user_clauses() -> Result<(), Error> {
+    let body = program(
+        32,
+        "fn @store() -> () { entry:
+        write_mem[bv8, le, align=1] 128:bv64, 12:bv8
+        ret
+    }",
+    )?;
+    let mut s = Solver::new();
+    let mut p = Procedure::new(&mut s, &body)?;
+    let span = range(&mut s, &p, 128, 1)?;
+    p.layout.modifies.push(span);
+    let byte = s.select(p.exit().ram(), span.base());
+    let twelve = s.bv_u64(12, 8);
+    p.ensures
+        .assert("preserves outside modifies", s.eq(byte, twelve));
+    p.check(&mut s, 1)?;
+    let lo = s.bv_zero(8);
+    p.ensures.for_all(Universal::new(
+        &mut s,
+        Universal::FRAME_LABEL,
+        lo,
+        twelve,
+        |s, j| Ok(s.bvult(j, twelve)),
+    )?);
+    assert_eq!(
+        p.check(&mut s, 1).expect_err("reserved frame namespace"),
+        Error::DuplicateLabel(Universal::FRAME_LABEL.into())
+    );
     Ok(())
 }
 

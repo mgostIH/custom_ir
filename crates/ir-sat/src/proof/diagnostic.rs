@@ -2,6 +2,7 @@
 //! failed symbolic obligation into a replayed entry counterexample.
 
 use super::{Error, Goal, Origin, Universal, logic::Candidate};
+use ir_core::ast::{BlockId, TrapReason};
 use sat_smt::{Model, Term, Terms};
 use std::fmt;
 
@@ -13,6 +14,18 @@ pub enum Classification {
     InconclusiveReplay,
 }
 
+/// Concrete violation observed by the interpreter from the requested entry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayWitness {
+    pub block: BlockId,
+    pub clause: String,
+    pub index: Option<String>,
+    pub trap: Option<TrapReason>,
+    pub values: Vec<(String, String)>,
+}
+
+/// The symbolic edge, clause, model and Skolem index always describe the
+/// original failed VC. A replay may refute a different postcondition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic {
     pub classification: Classification,
@@ -25,6 +38,7 @@ pub struct Diagnostic {
     pub universals: Vec<String>,
     pub hints: Vec<String>,
     pub reason: Option<String>,
+    pub replay: Option<ReplayWitness>,
 }
 
 impl fmt::Display for Diagnostic {
@@ -48,6 +62,18 @@ impl fmt::Display for Diagnostic {
         }
         for hint in &self.hints {
             write!(f, "; {hint}")?;
+        }
+        if let Some(replay) = &self.replay {
+            write!(f, "; entry replay bb{}: {}", replay.block.0, replay.clause)?;
+            if let Some(reason) = replay.trap {
+                write!(f, " (trap {reason})")?;
+            }
+            if let Some(j) = &replay.index {
+                write!(f, "; replay j={j}")?;
+            }
+            for (name, value) in &replay.values {
+                write!(f, "; {name}={value}")?;
+            }
         }
         Ok(())
     }
@@ -208,6 +234,7 @@ impl Failure {
             universals: universals.iter().map(|u| u.label().to_owned()).collect(),
             hints,
             reason: None,
+            replay: None,
         }))
     }
 }

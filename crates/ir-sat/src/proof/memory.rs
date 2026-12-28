@@ -1,4 +1,4 @@
-//! Symbolic physical byte intervals. The last occupied byte, not the
+//! Symbolic canonical flat byte intervals. The last occupied byte, not the
 //! exclusive end, must be representable (as for `footprint::ByteRange`).
 
 use super::{Error, Universal};
@@ -22,8 +22,8 @@ pub(super) fn expect(s: &Terms, term: Term, sort: Sort) -> Result<(), Error> {
 #[must_use]
 #[derive(Clone, Copy, Debug)]
 pub struct Byte {
-    pub guard: Term,
-    pub value: Term,
+    guard: Term,
+    value: Term,
 }
 
 impl Byte {
@@ -38,6 +38,8 @@ impl Byte {
     }
 }
 
+/// An interval of canonical, unaliased flat RAM addresses. No hardware
+/// mirror folding is performed (including GBA mirrors and MIPS segments).
 #[derive(Clone, Copy, Debug)]
 pub struct Slice {
     arena: u64,
@@ -48,13 +50,14 @@ pub struct Slice {
     valid: Term,
 }
 
-/// A frozen array expression, never rebound by a machine or ghost update.
+/// A frozen flat RAM expression in the same canonical coordinates as
+/// [`Slice`], never rebound by a machine or ghost update.
 #[derive(Clone, Copy, Debug)]
 pub struct Snapshot(Slice);
 
 impl Slice {
     /// Both endpoints use the register pointer width. RAM, even on a 32-bit
-    /// target, uses absolute, zero-extended physical byte coordinates.
+    /// target, uses absolute, zero-extended flat byte coordinates.
     pub fn new(
         s: &mut Terms,
         target: MachineTarget,
@@ -144,7 +147,7 @@ impl Slice {
         })
     }
 
-    /// Membership of an absolute physical bv64 byte address.
+    /// Membership of an absolute flat bv64 byte address.
     pub fn contains(self, s: &mut Terms, address: Term) -> Result<Term, Error> {
         self.check(s)?;
         expect(s, address, Sort::BitVec(64))?;
@@ -219,8 +222,8 @@ impl Snapshot {
     }
 }
 
-/// Permissions for all physical lanes, not just the first byte of a transfer.
-/// Every declared range and separation is checked against the requested domain.
+/// Permissions for every byte in canonical flat RAM, not mirror-folded bus
+/// addresses. Every range and separation is checked against the requested domain.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub reads: Vec<Slice>,

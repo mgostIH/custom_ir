@@ -1,7 +1,8 @@
 //! One checker for a merged product or an explicitly composed phase CFG.
 //! Only the domain and the source invariant are premises. Every incoming
 //! invariant, progress condition and observation is a *goal*, including on
-//! paths with no successor cut. Fresh cuts are checked for non-vacuity.
+//! paths with no successor cut. A ground sample at a fresh cut is not
+//! evidence of reachability or satisfiability of the full universal invariant.
 
 use super::{
     Annotation, Arm, Boundary, Clauses, Cut, Diagnostic, Error, Goal, Origin, PhaseGraph, Progress,
@@ -59,6 +60,8 @@ pub enum EvidenceKind {
     Direct,
     Solver,
     Satisfiable,
+    /// SAT only for the ground cut premise and each universal at its `lo`.
+    SampledWitness,
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +430,7 @@ impl<const N: usize> PhaseGraph<N> {
             }
             let mut witness = execution.witness(s, from, &live)?;
             boolean(s, witness)?;
+            let sampled = !clauses.universals.is_empty();
             for fact in &clauses.universals {
                 fact.independent(s, &[domain, premise, witness])?;
                 let (_, sample) = fact.instance(s, fact.bounds().0)?;
@@ -549,7 +553,12 @@ impl<const N: usize> PhaseGraph<N> {
                     for (_, term) in arm.consequences.facts {
                         reach = s.and2(reach, term);
                     }
-                    next.facts.extend(arm.consequences.universals);
+                    for fact in arm.consequences.universals {
+                        if next.facts.iter().any(|u| u.label() == fact.label()) {
+                            return Err(Error::DuplicateLabel(fact.label().into()));
+                        }
+                        next.facts.push(fact);
+                    }
                     let moved = std::array::from_fn(|i| moved[i] || edge.steps[i] != 0);
                     work.push((edge.target, arm.live, reach, moved, false, next));
                 }
@@ -626,12 +635,20 @@ impl<const N: usize> PhaseGraph<N> {
             {
                 return Err(Error::EmptyDomain(from));
             }
+            let (label, evidence) = if sampled {
+                (
+                    "cut witness sampled at lower bounds",
+                    EvidenceKind::SampledWitness,
+                )
+            } else {
+                ("nonempty domain", EvidenceKind::Satisfiable)
+            };
             checked.obligations.push(Obligation {
                 from,
                 to: root,
                 goal: Goal::Coverage(root),
-                label: "nonempty domain".into(),
-                evidence: EvidenceKind::Satisfiable,
+                label: label.into(),
+                evidence,
             });
             checked
                 .obligations

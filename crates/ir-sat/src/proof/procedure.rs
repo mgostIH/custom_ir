@@ -161,9 +161,11 @@ impl<'a> Procedure<'a> {
                 .map(|(i, w)| s.declare_bv(&format!("exit.return{i}"), u32::from(w.bits())))
                 .collect();
         }
-        let mut assumptions = BTreeSet::new();
+        let mut assumptions = BTreeSet::from([
+            "ordinary flat data RAM (unaliased canonical addresses; no bus mirror folding)".into(),
+        ]);
         if program.machine_body().is_some() {
-            assumptions.insert("fixed decoded instruction fetch; ordinary flat data RAM".into());
+            assumptions.insert("fixed decoded instruction fetch".into());
             if program.specialized() {
                 assumptions.insert(format!("specialized lift: {:?}", program.lift_policy()));
             }
@@ -267,8 +269,8 @@ impl<'a> Procedure<'a> {
     }
 
     /// Add (do not assume) the relation for a near return to the entry
-    /// stack token. The actual call site must still prove that token denotes
-    /// its own linked continuation and that the ABI reservation is valid.
+    /// stack token, including a nonwrapping slot, post-RET SP and home space.
+    /// The caller must still prove that the token denotes its own continuation.
     pub fn ensure_stack_return(&mut self, s: &mut Terms) -> Result<(), Error> {
         self.arena(s)?;
         let (relation, _) = super::native::stack_return(s, self.program, &self.entry, &self.exit)?;
@@ -285,24 +287,10 @@ impl<'a> Procedure<'a> {
         if self.target() != callee.target() {
             return Err(Error::AbiMismatch);
         }
-        if let crate::receipt::Origin::Machine(parent) = self.program.origin() {
+        if self.program.machine_body().is_some() {
             let child = callee.program();
-            let caller = self.program.machine_body().ok_or(Error::AbiMismatch)?;
             let body = child.machine_body().ok_or(Error::AbiMismatch)?;
-            if !matches!(child.origin(), crate::receipt::Origin::Machine(origin)
-                if origin.image == parent.image)
-                || child.lift_policy() != self.program.lift_policy()
-                || (
-                    caller.base,
-                    caller.mapped_start,
-                    caller.file_offset,
-                    caller.mapped_len,
-                ) != (
-                    body.base,
-                    body.mapped_start,
-                    body.file_offset,
-                    body.mapped_len,
-                )
+            if !self.program.same_executable_policy(child)
                 || child.stack_abi().is_none()
                 || callee.exit().transfer.is_none()
             {
@@ -420,7 +408,19 @@ impl<'a> Procedure<'a> {
         edge_budget: usize,
         replay_steps: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, self.requested, edge_budget, Some(replay_steps))
+        self.check_requested_with_replay(s, self.requested, edge_budget, replay_steps)
+    }
+
+    /// As [`Self::check_requested`], with diagnostic replay constrained to
+    /// the independently requested domain, not the script's proposed domain.
+    pub fn check_requested_with_replay(
+        &self,
+        s: &mut Solver,
+        requested: Term,
+        edge_budget: usize,
+        replay_steps: usize,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(s, requested, edge_budget, Some(replay_steps))
     }
 
     fn run(
@@ -477,7 +477,7 @@ impl<'a> Procedure<'a> {
                 &machine,
                 edge_budget,
                 Some(&mut |s, model, diagnostic, j| {
-                    replay::attempt(self, s, model, diagnostic, j, limit)
+                    replay::attempt(self, s, model, diagnostic, requested, j, limit)
                 }),
             )?
         } else {

@@ -2,6 +2,7 @@
 //! single finite pass over ground terms, never over terms it produces.
 
 use super::{Error, Goal, Origin, check::query, memory::expect, segment::boolean};
+use ir_core::ast::BlockId;
 use sat_smt::{Kind, Solver, Term, Terms};
 use std::collections::BTreeSet;
 
@@ -61,6 +62,21 @@ pub struct Universal {
 }
 
 impl Universal {
+    /// Kernel-generated labels live under `@proof/`. Scripts can reference
+    /// these labels but cannot declare clauses in that namespace.
+    pub const FRAME_LABEL: &'static str = "@proof/frame";
+
+    /// The unique name of a callee postcondition on a downstream segment.
+    /// Each call terminates its block; a path never visits the same block
+    /// twice before reaching a cut, where the ground context is reset.
+    pub fn call_label(site: BlockId, label: &str) -> String {
+        format!("@proof/call/{}/{label}", site.0)
+    }
+
+    pub(super) fn qualify_call(&mut self, site: BlockId) {
+        self.label = Self::call_label(site, &self.label);
+    }
+
     pub fn new(
         s: &mut Terms,
         label: impl Into<String>,
@@ -139,10 +155,11 @@ impl Universal {
         Ok(fact)
     }
 
-    /// Treat a physical read at `address` as a candidate at `address - base`.
-    /// Both bounds are still checked, even on an underflowing subtraction.
+    /// Treat a flat read at `address >= base` as a candidate at
+    /// `address - base`. Neither underflow nor an out-of-range index fires.
     pub fn relative_to(mut self, s: &Terms, base: Term) -> Result<Self, Error> {
         self.independent(s, &[base])?;
+        validate(s, &[base], None)?;
         expect(s, base, s.sort(self.lo))?;
         self.base = Some(base);
         Ok(self)
@@ -178,11 +195,22 @@ impl Universal {
         if self.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
         }
-        let mut roots = vec![self.lo, self.predicate];
+        // The allocator may have produced a cut variable that also occurs
+        // free in a replacement. Rename *before* substitution: otherwise
+        // simplification can already have collapsed `return == j` to true.
+        // Every template, key and replacement predates this declaration.
+        let first = s.len();
+        let index = s.declare_bv("j", s.width(self.index));
+        if index.index() < first || !s.is_var(index) {
+            return Err(Error::IndexCapture);
+        }
+        let predicate = s.substitute_pairs(&[self.predicate], &[(self.index, index)])[0];
+        let mut roots = vec![self.lo, predicate];
         roots.extend(self.hi);
         roots.extend(self.base);
         let mut terms = s.substitute_pairs(&roots, pairs).into_iter();
         Ok(Self {
+            index,
             lo: terms.next().expect("lower bound"),
             predicate: terms.next().expect("body"),
             hi: self.hi.and_then(|_| terms.next()),
@@ -286,32 +314,45 @@ impl Clauses {
     pub(super) fn validate(&self, s: &Terms, scope: Option<&BTreeSet<Term>>) -> Result<(), Error> {
         let mut roots = Vec::new();
         let mut names = BTreeSet::new();
-        for (label, fact) in &self.facts {
-            boolean(s, *fact)?;
-            roots.push(*fact);
-            if !names.insert(label) {
+        let mut binders = BTreeSet::new();
+        for label in self
+            .facts
+            .iter()
+            .map(|(name, _)| name)
+            .chain(self.universals.iter().map(|u| &u.label))
+        {
+            if (scope.is_some() && label.starts_with("@proof/")) || !names.insert(label) {
                 return Err(Error::DuplicateLabel(label.clone()));
             }
         }
+        for (_, fact) in &self.facts {
+            boolean(s, *fact)?;
+            roots.push(*fact);
+        }
         for u in &self.universals {
-            if !names.insert(&u.label) {
-                return Err(Error::DuplicateLabel(u.label.clone()));
+            if u.arena != s.arena_id() {
+                return Err(Error::InvalidTerm);
+            }
+            if !binders.insert(u.index) || scope.is_some_and(|vars| vars.contains(&u.index)) {
+                return Err(Error::IndexCapture);
             }
             roots.push(u.lo);
             roots.extend(u.hi);
             roots.extend(u.base);
         }
         validate(s, &roots, scope)?;
+        if !binders.is_empty() && s.topological(&roots).iter().any(|t| binders.contains(t)) {
+            return Err(Error::IndexCapture);
+        }
+        // A binder is local to exactly one predicate, not a witness or
+        // parameter of any other predicate in this conjunction.
         for u in &self.universals {
-            u.independent(s, &roots)?;
-            if let Some(scope) = scope {
-                if scope.contains(&u.index) {
+            for var in s.topological(&[u.predicate]) {
+                if s.is_var(var)
+                    && var != u.index
+                    && (binders.contains(&var) || scope.is_some_and(|vars| !vars.contains(&var)))
+                {
                     return Err(Error::IndexCapture);
-                }
-                for var in s.topological(&[u.predicate]) {
-                    if s.is_var(var) && var != u.index && !scope.contains(&var) {
-                        return Err(Error::IndexCapture);
-                    }
                 }
             }
         }
@@ -368,14 +409,17 @@ pub(super) fn instances(
             if s.sort(t) != s.sort(u.index) {
                 continue;
             }
+            let mut applicable = s.tt();
             if matches!(candidate, Candidate::ReadMem(_))
                 && let Some(base) = u.base
             {
+                applicable = s.bvuge(t, base);
                 t = s.bvsub(t, base);
             }
-            if seen.insert(t) {
+            if seen.insert((t, applicable)) {
                 let (_, fact) = u.instance(s, t)?;
-                premise = s.and2(premise, fact);
+                let guarded = s.implies(applicable, fact);
+                premise = s.and2(premise, guarded);
             }
         }
     }

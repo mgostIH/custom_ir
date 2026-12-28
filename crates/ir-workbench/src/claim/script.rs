@@ -242,6 +242,7 @@ fn project(s: &Terms, summary: &CheckedSummary) -> Subject {
                 EvidenceKind::Direct => "direct",
                 EvidenceKind::Solver => "solver_unsat",
                 EvidenceKind::Satisfiable => "solver_sat",
+                EvidenceKind::SampledWitness => "sampled_cut_witness",
             }
             .into(),
         })
@@ -277,6 +278,26 @@ pub fn check(
     let summary = plan
         .check_requested(s, requested, edge_budget)
         .map_err(Error::Kernel)?;
+    Ok(seal(s, summary))
+}
+
+/// Like [`check`], but also try to reproduce a refuted VC from the original
+/// entry. `replay_steps` counts instructions and exits; exhaustion is
+/// inconclusive. Replay is diagnostic only and never authorizes sealing.
+pub fn check_with_replay(
+    s: &mut Solver,
+    requested: Term,
+    plan: &Procedure<'_>,
+    edge_budget: usize,
+    replay_steps: usize,
+) -> Result<SealedTheorem, Error> {
+    let summary = plan
+        .check_requested_with_replay(s, requested, edge_budget, replay_steps)
+        .map_err(Error::Kernel)?;
+    Ok(seal(s, summary))
+}
+
+fn seal(s: &Terms, summary: CheckedSummary) -> SealedTheorem {
     let mut subjects = BTreeMap::new();
     let mut pending = vec![&summary];
     while let Some(node) = pending.pop() {
@@ -293,10 +314,10 @@ pub fn check(
         subjects,
         dependencies: summary.dependencies().edges().clone(),
     };
-    Ok(SealedTheorem {
+    SealedTheorem {
         certificate,
         summary,
-    })
+    }
 }
 
 /// The only import path. Neither a matching digest nor a decoded DTO can
@@ -325,12 +346,12 @@ mod tests {
     use super::*;
     use arch_common::MachineTarget;
     use ir_core::{
-        ast::{ContextId, ValueId},
+        ast::{BlockId, ContextId, TrapReason, ValueId},
         provenance::Address,
     };
     use ir_sat::receipt::{MachineKind, Program};
 
-    fn identity() -> Result<Program, String> {
+    fn supplied(source: &str) -> Result<Program, String> {
         Program::supplied(
             Address {
                 context: ContextId(0),
@@ -338,13 +359,185 @@ mod tests {
             },
             MachineKind::X86SysVElf64,
             MachineTarget::X86_SYSV.abi(),
-            ir_core::text::parse("fn @id(%1:bv8) -> bv8 { entry: ret %1 }")?,
+            ir_core::text::parse(source)?,
         )
+    }
+
+    fn identity() -> Result<Program, String> {
+        supplied("fn @id(%1:bv8) -> bv8 { entry: ret %1 }")
+    }
+
+    #[test]
+    fn substituting_a_cut_parameter_cannot_capture_the_postcondition_binder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let program = supplied(
+            "fn @one() -> bv8 {
+            entry: jump cut(1:bv8)
+            cut(%0:bv8): ret %0
+        }",
+        )?;
+        let mut s = Solver::new();
+        let mut plan = Procedure::new(&mut s, &program)?;
+        let returned = plan.exit().returns()[0];
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        // Legal fresh allocation, but this variable will also be the
+        // replacement for `returned` when the cut-to-exit VC is built.
+        let post = proof::Universal::with_index(
+            &mut s,
+            "returns zero",
+            zero,
+            one,
+            |s, _| {
+                let cut = plan.cut(s, BlockId(1)).expect("cut");
+                let parameter = cut.state().value(ValueId(0)).expect("cut parameter");
+                cut.clauses.assert("received one", s.eq(parameter, one));
+                parameter
+            },
+            |s, j| Ok(s.eq(returned, j)),
+        )?;
+        plan.ensures.for_all(post);
+        let all = s.tt();
+        let Err(Error::Kernel(proof::Error::Diagnostic(d))) = check(&mut s, all, &plan, 2) else {
+            panic!("a procedure returning 1 cannot be certified as returning 0");
+        };
+        assert_eq!(d.from, proof::Origin::Cut(1));
+        assert_eq!(d.clause, "returns zero");
+        assert_eq!(d.index.as_deref(), Some("0x0"));
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_cut_evidence_is_not_full_satisfiability() -> Result<(), Box<dyn std::error::Error>> {
+        let program = supplied(
+            "fn @branch(%0:bv1) -> () {
+            entry: br_if %0, dead, done
+            dead: ret
+            done: ret
+        }",
+        )?;
+        let mut s = Solver::new();
+        let mut plan = Procedure::new(&mut s, &program)?;
+        let off = s.bv_zero(1);
+        let requested = s.eq(plan.entry().value(ValueId(0))?, off);
+        let zero = s.bv_zero(8);
+        let two = s.bv_u64(2, 8);
+        let impossible =
+            proof::Universal::new(&mut s, "only zero", zero, two, |s, j| Ok(s.eq(j, zero)))?;
+        plan.cut(&mut s, BlockId(1))?.clauses.for_all(impossible);
+        let live = check(&mut s, requested, &plan, 4)?;
+        let root = &live.certificate().subjects[&live.certificate().root];
+        assert!(
+            root.obligations
+                .iter()
+                .any(|o| o.from == "Entry" && o.evidence == "solver_sat")
+        );
+        assert!(
+            root.obligations
+                .iter()
+                .any(|o| o.from == "Cut(1)" && o.evidence == "sampled_cut_witness")
+        );
+        assert!(
+            !root
+                .obligations
+                .iter()
+                .any(|o| o.from == "Cut(1)" && o.evidence == "solver_sat")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn entry_replay_keeps_the_symbolic_failure_and_its_own_index_separate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let program = identity()?;
+        let mut s = Solver::new();
+        let mut plan = Procedure::new(&mut s, &program)?;
+        let x = plan.entry().value(ValueId(1))?;
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        let two = s.bv_u64(2, 8);
+        let requested = s.eq(x, two);
+        let cut_fact = proof::Universal::new(&mut s, "bad cut", zero, one, |s, j| Ok(s.eq(x, j)))?;
+        plan.cut(&mut s, BlockId(0))?.clauses.for_all(cut_fact);
+        let returned = plan.exit().returns()[0];
+        let post =
+            proof::Universal::new(&mut s, "bad exit", one, two, |s, j| Ok(s.eq(returned, j)))?;
+        plan.ensures.for_all(post);
+        let Err(Error::Kernel(proof::Error::Diagnostic(d))) =
+            check_with_replay(&mut s, requested, &plan, 1, 1)
+        else {
+            panic!("expected an entry-replayed postcondition violation");
+        };
+        assert_eq!(
+            d.classification,
+            proof::Classification::EntryReplayedCounterexample
+        );
+        assert_eq!(d.goal, proof::Goal::Invariant(0));
+        assert_eq!(d.clause, "bad cut");
+        assert_eq!(d.index.as_deref(), Some("0x0"));
+        assert!(d.reason.is_none());
+        let replay = d.replay.as_ref().expect("concrete replay");
+        assert_eq!(replay.clause, "bad exit");
+        assert_eq!(replay.index.as_deref(), Some("0x1"));
+        assert!(replay.values.contains(&("input.%1".into(), "0x2".into())));
+        assert!(replay.values.contains(&("return.0".into(), "0x2".into())));
+        assert!(d.to_string().contains("replay j=0x1"));
+        Ok(())
+    }
+
+    #[test]
+    fn reproduced_trap_exit_is_an_entry_counterexample() -> Result<(), Box<dyn std::error::Error>> {
+        let program = supplied(
+            "fn @traps(%0:bv1) -> () {
+            entry: br_if %0, trap, done
+            trap: trap_exit[42]
+            done: ret
+        }",
+        )?;
+        let mut s = Solver::new();
+        let mut plan = Procedure::new(&mut s, &program)?;
+        let x = plan.entry().value(ValueId(0))?;
+        let one = s.bv_u64(1, 1);
+        let trap = s.eq(x, one);
+        let safe = s.not(trap);
+        let sealed = check_with_replay(&mut s, safe, &plan, 4, 0)?;
+        assert_eq!(sealed.summary().requires(), safe);
+        let Err(Error::Kernel(proof::Error::Diagnostic(d))) =
+            check_with_replay(&mut s, trap, &plan, 4, 2)
+        else {
+            panic!("expected original trap");
+        };
+        assert_eq!(
+            d.classification,
+            proof::Classification::EntryReplayedCounterexample
+        );
+        let replay = d.replay.expect("concrete trap");
+        assert_eq!(replay.block, BlockId(1));
+        assert_eq!(replay.trap, Some(TrapReason::Arch(42)));
+        assert_eq!(replay.clause, "trap exit unreachable");
+        plan.requested = safe;
+        assert_eq!(
+            check_with_replay(&mut s, trap, &plan, 4, 2).expect_err("wrong domain"),
+            Error::Kernel(proof::Error::NarrowedDomain)
+        );
+        let empty = s.ff();
+        assert_eq!(
+            check_with_replay(&mut s, empty, &plan, 4, 2).expect_err("empty domain"),
+            Error::Kernel(proof::Error::EmptyDomain(proof::Origin::Entry))
+        );
+        Ok(())
     }
 
     #[test]
     fn machine_call_needs_a_checked_return_to_the_linked_continuation()
     -> Result<(), Box<dyn std::error::Error>> {
+        for kind in [MachineKind::X86SysVElf64, MachineKind::X86Win64Pe32Plus] {
+            check_machine_call(kind)?;
+        }
+        Ok(())
+    }
+
+    fn check_machine_call(kind: MachineKind) -> Result<(), Box<dyn std::error::Error>> {
         use arch_common::registers::x86::{LONG, RSP};
 
         let at = |pc| Address { context: LONG, pc };
@@ -353,8 +546,8 @@ mod tests {
         let lifter = arch_x86::assume_canonical_memory_and_control_targets();
         let lift = |windows: &[Address]| {
             Program::linked(
-                MachineKind::X86SysVElf64,
-                MachineTarget::X86_SYSV.abi(),
+                kind,
+                kind.target().abi(),
                 &lifter,
                 0x1000,
                 &image,
@@ -384,8 +577,36 @@ mod tests {
         let weak = sub.check(&mut s, 32)?;
         sub.ensure_stack_return(&mut s)?;
         let strong = sub.check(&mut s, 32)?;
-        let mut compose = |lemma| -> Result<_, proof::Error> {
-            let mut parent = Procedure::new(&mut s, &caller)?;
+        let clipped = caller.clone().restrict_code([(at(0x1000), 0x1006)])?;
+        let mut denied = Procedure::new(&mut s, &clipped)?;
+        assert_eq!(denied.call(site, &strong), Err(proof::Error::AbiMismatch));
+
+        // Equivalent permissions are compared after sorting and merging,
+        // not via the per-entry mapping digest.
+        let restricted = callee.clone().restrict_code([(at(0x1000), 0x1007)])?;
+        let mut child = Procedure::new(&mut s, &restricted)?;
+        child.requested = s.eq(child.entry().reg(RSP)?, slot);
+        child.layout.reads.push(Slice::new(
+            &mut s,
+            child.target(),
+            child.entry().ram(),
+            slot,
+            eight,
+        )?);
+        child.ensure_stack_return(&mut s)?;
+        let restricted = child.check(&mut s, 32)?;
+        let still_clipped = clipped.restrict_code([(at(0x1000), 0x1007)])?;
+        let mut denied = Procedure::new(&mut s, &still_clipped)?;
+        assert_eq!(
+            denied.call(site, &restricted),
+            Err(proof::Error::AbiMismatch)
+        );
+        let permitted = caller
+            .clone()
+            .restrict_code([(at(0x1006), 0x1007), (at(0x1000), 0x1006)])?;
+
+        let mut compose = |program: &Program, lemma| -> Result<_, proof::Error> {
+            let mut parent = Procedure::new(&mut s, program)?;
             parent.call(site, lemma)?;
             parent.requested = s.eq(parent.entry().reg(RSP)?, top);
             let pushed =
@@ -397,11 +618,12 @@ mod tests {
             parent.ensure_stack_return(&mut s)?;
             Ok(check(&mut s, parent.requested, &parent, 32))
         };
-        let Err(Error::Kernel(proof::Error::Diagnostic(d))) = compose(&weak)? else {
+        let Err(Error::Kernel(proof::Error::Diagnostic(d))) = compose(&caller, &weak)? else {
             panic!("a bare transfer must not justify resuming the caller");
         };
         assert_eq!(d.clause, "callee proves stack return");
-        let proof = compose(&strong)??;
+        compose(&permitted, &restricted)??;
+        let proof = compose(&caller, &strong)??;
         assert_eq!(proof.certificate().subjects.len(), 2);
         assert!(
             proof
@@ -410,6 +632,47 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("fetch"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_stack_returns_need_representable_post_sp_and_win64_home()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use arch_common::registers::x86::{LONG, RSP};
+        let at = Address {
+            context: LONG,
+            pc: 0x1000,
+        };
+        let lifter = arch_x86::assume_canonical_memory_and_control_targets();
+        for (kind, sp, valid) in [
+            (MachineKind::X86SysVElf64, u64::MAX - 7, false),
+            (MachineKind::X86SysVElf64, u64::MAX - 23, true),
+            (MachineKind::X86Win64Pe32Plus, u64::MAX - 23, false),
+            (MachineKind::X86Win64Pe32Plus, u64::MAX - 39, true),
+        ] {
+            let program = Program::lift(kind, kind.target().abi(), &lifter, at.pc, &[0xc3], at)?;
+            let mut s = Solver::new();
+            let mut plan = Procedure::new(&mut s, &program)?;
+            let slot = s.bv_u64(sp, 64);
+            let eight = s.bv_u64(8, 64);
+            plan.requested = s.eq(plan.entry().reg(RSP)?, slot);
+            plan.layout.reads.push(Slice::new(
+                &mut s,
+                plan.target(),
+                plan.entry().ram(),
+                slot,
+                eight,
+            )?);
+            plan.ensure_stack_return(&mut s)?;
+            let result = plan.check(&mut s, 32);
+            if valid {
+                result?;
+            } else {
+                assert!(
+                    matches!(result, Err(proof::Error::Diagnostic(d)) if d.clause == "stack return")
+                );
+            }
+        }
         Ok(())
     }
 
@@ -469,6 +732,18 @@ mod tests {
         assert_eq!(dto.profile, "custom-ir-theorem-cert-v1");
         let root = &dto.subjects[&dto.root];
         assert_eq!(root.abi, "sysv");
+        assert_eq!(live.summary().scope(), proof::Scope::Conditional);
+        assert_eq!(root.scope, "Conditional");
+        assert!(
+            root.environment
+                .iter()
+                .any(|a| a.contains("flat data RAM") && a.contains("unaliased"))
+        );
+        assert_eq!(
+            live.summary()
+                .require(proof::TerminationStatus::Total, proof::Scope::Closed),
+            Err(proof::Error::ConditionalDependency)
+        );
         assert!(
             root.obligations
                 .iter()
@@ -481,11 +756,32 @@ mod tests {
         );
         let checked = recheck(&bytes, &mut s, requested, &plan, 1)?;
         assert_eq!(checked.canonical_json()?, bytes);
-        dto.subjects.get_mut(&dto.root).expect("subject").entry += 1;
-        assert_eq!(
-            recheck(&dto.canonical_json()?, &mut s, requested, &plan, 1).expect_err("tampered"),
-            Error::Mismatch
-        );
+        let text = std::str::from_utf8(&bytes)?;
+        let (first, rest) = text[1..].split_once(',').ok_or("profile")?;
+        let (second, tail) = rest.split_once(',').ok_or("version")?;
+        for noncanonical in [format!("{text}\n"), format!("{{{second},{first},{tail}")] {
+            assert_eq!(serde_json::from_str::<Certificate>(&noncanonical)?, dto);
+            assert_eq!(
+                recheck(noncanonical.as_bytes(), &mut s, requested, &plan, 1)
+                    .expect_err("noncanonical encoding"),
+                Error::Mismatch
+            );
+        }
+        let mutations: [fn(&mut Subject); 4] = [
+            |record| record.entry += 1,
+            |record| record.terms[0].operation = "other".into(),
+            |record| record.environment.clear(),
+            |record| record.obligations[0].evidence = "unverified".into(),
+        ];
+        for mutate in mutations {
+            let mut tampered = dto.clone();
+            mutate(tampered.subjects.get_mut(&dto.root).expect("subject"));
+            assert_eq!(
+                recheck(&tampered.canonical_json()?, &mut s, requested, &plan, 1)
+                    .expect_err("tampered"),
+                Error::Mismatch
+            );
+        }
         dto.version = 5;
         assert_eq!(
             recheck(&dto.canonical_json()?, &mut s, requested, &plan, 1)

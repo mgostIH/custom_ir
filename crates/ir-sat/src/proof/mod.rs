@@ -28,7 +28,7 @@ mod tests;
 
 pub use check::{Checked, EvidenceKind, Execution, Obligation};
 pub use cut::{Annotation, Cut, Origin, Progress};
-pub use diagnostic::{Classification, Diagnostic};
+pub use diagnostic::{Classification, Diagnostic, ReplayWitness};
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};
 pub use measure::Unsigned;

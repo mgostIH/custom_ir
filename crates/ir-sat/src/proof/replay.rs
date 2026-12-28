@@ -2,10 +2,10 @@
 //! chooses all branches and performs every architectural operation. Cut state
 //! and candidate invariants are not an execution oracle.
 
-use super::{Classification, Diagnostic, Procedure, State, diagnostic::value};
+use super::{Classification, Diagnostic, Procedure, ReplayWitness, State, diagnostic::value};
 use crate::word;
 use ir_core::{
-    ast::{Access, Bits, Endian},
+    ast::{Access, Bits, BlockId, Endian, TrapReason},
     provenance::Site,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
@@ -26,6 +26,33 @@ fn concrete(s: &Terms, model: &Model, term: Term) -> Result<Bits, String> {
 }
 
 impl Host<'_> {
+    fn witness(
+        &self,
+        block: BlockId,
+        clause: String,
+        index: Option<Term>,
+        trap: Option<TrapReason>,
+    ) -> ReplayWitness {
+        let mut values = Vec::new();
+        for (&id, &t) in &self.plan.entry.values {
+            if let Some(v) = value(self.s, self.model, t) {
+                values.push((format!("input.%{}", id.0), v));
+            }
+        }
+        for (i, &t) in self.state.returns.iter().enumerate() {
+            if let Some(v) = value(self.s, self.model, t) {
+                values.push((format!("return.{i}"), v));
+            }
+        }
+        ReplayWitness {
+            block,
+            clause,
+            index: index.and_then(|t| value(self.s, self.model, t)),
+            trap,
+            values,
+        }
+    }
+
     fn transfer(
         &mut self,
         address: u64,
@@ -94,10 +121,11 @@ fn run(
     plan: &Procedure<'_>,
     s: &mut Terms,
     model: &Model,
+    requested: Term,
     j: Option<Term>,
     limit: usize,
-) -> Result<(String, Option<Term>), String> {
-    if model.eval_bool(s, plan.requested) != Some(true) {
+) -> Result<ReplayWitness, String> {
+    if model.eval_bool(s, requested) != Some(true) {
         return Err("model does not satisfy the requested entry domain".into());
     }
     let f = plan.program.original().function();
@@ -114,7 +142,7 @@ fn run(
         state: plan.entry.clone(),
     };
     let mut remaining = limit;
-    loop {
+    let exit_block = loop {
         let block = match machine.site() {
             Some(Site::Term(b) | Site::Inst(b, _)) => b,
             None => return Err("interpreter stopped before exit".into()),
@@ -160,7 +188,9 @@ fn run(
                     host.s.bv_u64(address.pc, 64),
                 ))
             }
-            Some(Exit::Trap(reason)) => return Err(format!("trap exit: {reason}")),
+            Some(Exit::Trap(reason)) => {
+                return Ok(host.witness(block, "trap exit unreachable".into(), None, Some(reason)));
+            }
             Some(Exit::Call(address)) => {
                 return Err(format!(
                     "entry replay requires call dispatch at {:#x}",
@@ -168,8 +198,8 @@ fn run(
                 ));
             }
         }
-        break;
-    }
+        break block;
+    };
     let pairs = plan.exit.pairs(&host.state).map_err(|e| e.to_string())?;
     let post = plan
         .ensures
@@ -177,7 +207,7 @@ fn run(
         .map_err(|e| e.to_string())?;
     for (name, term) in post.facts {
         if model.eval_bool(host.s, term) == Some(false) {
-            return Ok((name, None));
+            return Ok(host.witness(exit_block, name, None, None));
         }
     }
     for u in post.universals {
@@ -186,7 +216,7 @@ fn run(
         for index in candidate.into_iter().chain([lo]) {
             let (_, holds) = u.instance(host.s, index).map_err(|e| e.to_string())?;
             if model.eval_bool(host.s, holds) == Some(false) {
-                return Ok((u.label().to_owned(), Some(index)));
+                return Ok(host.witness(exit_block, u.label().to_owned(), Some(index), None));
             }
         }
     }
@@ -201,19 +231,14 @@ pub(super) fn attempt(
     s: &mut Solver,
     model: &Model,
     diagnostic: &mut Diagnostic,
+    requested: Term,
     j: Option<Term>,
     limit: usize,
 ) {
-    match run(plan, s, model, j, limit) {
-        Ok((clause, index)) => {
+    match run(plan, s, model, requested, j, limit) {
+        Ok(witness) => {
             diagnostic.classification = Classification::EntryReplayedCounterexample;
-            diagnostic.reason = Some(format!("original entry replay refutes {clause}"));
-            diagnostic.index = index.and_then(|t| value(s, model, t));
-            for (&id, &t) in &plan.entry.values {
-                if let Some(v) = value(s, model, t) {
-                    diagnostic.values.push((format!("input.%{}", id.0), v));
-                }
-            }
+            diagnostic.replay = Some(witness);
         }
         Err(reason) => {
             diagnostic.classification = Classification::InconclusiveReplay;

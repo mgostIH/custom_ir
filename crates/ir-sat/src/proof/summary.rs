@@ -82,6 +82,9 @@ impl Dependencies {
                 }
             }
         }
+        if edges.contains_key(root) {
+            return Err(Error::DuplicateLabel(root.into()));
+        }
         edges.insert(
             root.to_owned(),
             children.iter().map(|c| c.name().to_owned()).collect(),
@@ -146,7 +149,7 @@ impl CheckedSummary {
         &self.0.layout
     }
     /// Formula over this summary's entry and exit templates. The proof
-    /// covers every byte, including the last address in the physical ring.
+    /// covers every byte, including the last address in flat RAM.
     pub fn preserves(&self, s: &mut sat_smt::Terms, address: Term) -> Result<Term, Error> {
         if self.0.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
