@@ -535,6 +535,65 @@ fn zoom_reveals_unused_join_bindings_in_mutually_exclusive_arms() {
 }
 
 #[test]
+fn zoom_defines_a_newly_visible_binding_rhs_in_its_own_arm() {
+    let f = retained(
+        &Fixture::new(
+            "fn @bindings(%c: bv1, %p: bv64, %x: bv32) -> () {
+        prologue: jump test
+        test: br_if %c, store, compute
+        store: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump join(3:bv32)
+        compute: %rhs: bv32 = add %x, 1:bv32
+            jump join(%rhs)
+        join(%unused: bv32): ret
+    }",
+        ),
+        false,
+    );
+    assert!(!f.render().contains("bind bb4("));
+    let text = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap().render();
+    let (yes, no) = text.split_once("} else {").expect(&text);
+    assert!(yes.contains("bind bb4(0x3:bv32);"), "{text}");
+    let (before, _) = no.split_once("bind bb4(%3);").expect(&text);
+    assert!(before.contains("%3: bv32 = (%2 + 0x1:bv32);"), "{text}");
+    assert_eq!(text.matches("%3: bv32 =").count(), 1, "{text}");
+}
+
+#[test]
+fn else_if_reifies_its_comparison_inside_else_when_the_load_is_imported() {
+    let f = retained(
+        &Fixture::new(
+            "fn @cascade(%first: bv1, %p: bv64) -> () {
+        prologue: %v: bv32 = read_mem[bv32, le, align=1] %p
+            jump test
+        test: br_if %first, a, other
+        other: %c: bv1 = ult %v, 16:bv32
+            br_if %c, b, c
+        a: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump done
+        b: write_mem[bv32, le, align=1] %p, 2:bv32
+            jump done
+        c: write_mem[bv32, le, align=1] %p, 3:bv32
+            jump done
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(full.contains("} else if ("), "{full}");
+    let text = f.zoom((1..7).map(BlockId)).unwrap().render();
+    let (first, rest) = text.split_once("} else {").expect(&text);
+    assert!(
+        first.contains("%2: bv32") && first.contains("if (%0)"),
+        "{text}"
+    );
+    let (definition, _) = rest.split_once("if (%3)").expect(&text);
+    assert!(definition.contains("%3: bv1 = (u32(%2) < "), "{text}");
+    assert_eq!(text.matches("%3: bv1 =").count(), 1, "{text}");
+}
+
+#[test]
 fn zoom_imports_the_predicate_not_the_omitted_load_behind_it() {
     let f = retained(
         &Fixture::new(
@@ -591,9 +650,8 @@ fn renamed_loop_test_is_recomputed_after_the_backedge_binding() {
     assert_eq!(text, f.zoom((0..4).map(BlockId)).unwrap().render());
 }
 
-#[test]
-fn named_method_load_is_the_captured_dispatch_target() {
-    let mut f = retained(
+fn folded_dispatch() -> DecompFunc {
+    retained(
         &Fixture::new(
             "fn @dispatch(%object: bv64) -> () {
         entry: %table: bv64 = read_mem[bv64, le, align=1] %object
@@ -604,7 +662,37 @@ fn named_method_load_is_the_captured_dispatch_target() {
     }",
         ),
         false,
+    )
+}
+
+#[test]
+fn named_table_and_slot_are_not_reloaded_by_inline_dispatch() {
+    let mut f = folded_dispatch();
+    f.rename_expression(ExprId(1), "table").unwrap();
+    let text = f.render();
+    let (_, call) = text.split_once("table: bv64 = *%0;").expect(&text);
+    assert!(
+        call.contains("table") && !call.contains("->vtable"),
+        "{text}"
     );
+    assert_eq!(text.matches("*%0").count(), 1, "{text}");
+
+    f.rename_expression(ExprId(2), "slot").unwrap();
+    let text = f.render();
+    let (setup, call) = text.split_once("(*slot)(").expect(&text);
+    assert!(
+        setup.contains("slot: bv64 = (table + 0x60:bv64);"),
+        "{text}"
+    );
+    assert!(
+        !call.contains("->vtable") && !call.contains("*%0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn named_method_load_is_the_captured_dispatch_target() {
+    let mut f = folded_dispatch();
     let original = f.render();
     assert!(original.contains("%0->vtable->slot_60("), "{original}");
     f.rename_expression(ExprId(3), "method").unwrap();
@@ -656,6 +744,45 @@ fn strict_return_slice_imports_a_load_from_the_same_block() {
         !text.contains("%1: bv32 =") && !text.contains("*(bv32*)"),
         "{text}"
     );
+}
+
+#[test]
+fn non_strict_branch_slice_keeps_the_comparison_of_an_imported_load() {
+    let fixture = Fixture::new(
+        "fn @check(%p: bv64) -> bv32 {
+        entry: %v: bv32 = read_mem[bv32, le, align=1] %p
+            %c: bv1 = ult %v, 16:bv32
+            br_if %c, yes, no
+        yes: ret 1:bv32
+        no: ret 0:bv32
+    }",
+    );
+    let window = PseudoWindow::Slice {
+        direction: "backward",
+        seed: "site:bb0:term".into(),
+        seed_sites: [term(0)].into(),
+        retained_sites: [term(0)].into(),
+        retained_blocks: [0].into(),
+        radius_blocks: None,
+        limit_blocks: None,
+        header_notes: vec![],
+    };
+    let text = fixture.render(
+        &PseudoOptions {
+            window: Some(&window),
+            ..Default::default()
+        },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    let (before, _) = text.split_once("if (%2)").expect(&text);
+    assert!(
+        before.contains("external defs: %1: bv32") && !text.contains("%1: bv32 ="),
+        "{text}"
+    );
+    assert!(before.contains("%2: bv1 = (u32(%1) < "), "{text}");
+    assert_eq!(text.matches("%2: bv1 =").count(), 1, "{text}");
 }
 
 #[test]

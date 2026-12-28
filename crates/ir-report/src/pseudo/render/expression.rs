@@ -27,8 +27,12 @@ impl<S, W> Text<'_, S, W> {
             .is_some_and(|z| z.external_defs.binary_search(&id).is_ok())
     }
 
+    pub(super) fn captured(&self, id: ExprId) -> bool {
+        self.view.materialized.contains(&id) || self.imported(id)
+    }
+
     fn resolve(&self, id: ExprId) -> ExprId {
-        if self.imported(id) || self.materialized.contains(&id) {
+        if self.captured(id) {
             return id;
         }
         let resolved = self.f.display.resolve(id);
@@ -78,12 +82,20 @@ impl<S, W> Text<'_, S, W> {
     pub(super) fn materialize(&mut self) {
         let f = self.f;
         let mut pending = Vec::new();
+        let mut promoted_parameter = false;
         for &id in f
             .presentation
             .names
             .keys()
             .chain(f.presentation.hints.keys())
         {
+            promoted_parameter |= matches!(
+                f.expressions[id.0].kind,
+                ExprKind::Value {
+                    definition: DefSite::BlockParam(_),
+                    ..
+                }
+            ) && !f.display.live_parameter(id);
             pending.push(id);
         }
         for &id in &f.presentation.expanded {
@@ -95,15 +107,13 @@ impl<S, W> Text<'_, S, W> {
                 pending.extend_from_slice(self.inputs(Site::Inst(block, inst)));
             }
         }
-        if let Some(zoom) = self.view.zoom
-            && (zoom.omitted().is_some() || !zoom.external_defs.is_empty())
+        if promoted_parameter
+            || self
+                .view
+                .zoom
+                .is_some_and(|z| z.omitted().is_some() || !z.external_defs.is_empty())
         {
-            for cut in zoom.omitted().into_iter().flat_map(|s| &s.boundary) {
-                if self.view.selected(cut.from) {
-                    pending.extend(cut.edge.bindings.iter().map(|b| b.argument));
-                }
-            }
-            for &block_id in zoom.blocks() {
+            for &block_id in self.view.zoom.map_or(f.blocks.as_slice(), |z| z.blocks()) {
                 for &id in &f.nodes[block_id.0].children {
                     let node = &f.nodes[id.0];
                     let site = node.site().expect("site");
@@ -125,12 +135,25 @@ impl<S, W> Text<'_, S, W> {
                         {
                             pending.extend_from_slice(operands);
                         }
-                        if self.view.explicit(*block) {
-                            if matches!(row.recovery, Recovery::Guard(_) | Recovery::Original) {
-                                pending.extend_from_slice(operands);
-                            }
-                            for edge in edges {
-                                pending.extend(edge.bindings.iter().map(|b| b.argument));
+                        let explicit = self.view.explicit(*block);
+                        if explicit
+                            && matches!(row.recovery, Recovery::Guard(_) | Recovery::Original)
+                        {
+                            pending.extend_from_slice(operands);
+                        }
+                        // A projection can promote an internal fallthrough to a
+                        // parallel bind. Its newly live RHSs need definitions too.
+                        for edge in edges {
+                            let exposed = explicit || !self.view.selected(edge.target);
+                            for (binding, &param) in
+                                edge.bindings.iter().zip(self.view.parameters(edge.target))
+                            {
+                                if exposed
+                                    || (!f.display.live_parameter(param)
+                                        && self.view.parameter(param))
+                                {
+                                    pending.push(binding.argument);
+                                }
                             }
                         }
                     }
@@ -157,7 +180,7 @@ impl<S, W> Text<'_, S, W> {
             ) {
                 continue;
             }
-            if self.materialized.insert(id) {
+            if self.view.materialized.insert(id) {
                 let operands = self.inputs(site);
                 pending.extend(operands.iter().copied().filter(|&arg| {
                     f.definition_recipe(arg)
@@ -208,8 +231,7 @@ impl<S, W> Text<'_, S, W> {
     }
 
     pub(super) fn folded(&self, id: ExprId) -> bool {
-        !self.materialized.contains(&id)
-            && !self.imported(id)
+        !self.captured(id)
             && self
                 .f
                 .definition_recipe(id)
@@ -311,10 +333,7 @@ impl<S, W> Text<'_, S, W> {
     }
 
     pub(super) fn entry_param(&self, id: ExprId) -> Option<RegId> {
-        if self.width(id) != self.meta.pointer_width
-            || self.imported(id)
-            || self.materialized.contains(&id)
-        {
+        if self.width(id) != self.meta.pointer_width || self.captured(id) {
             return None;
         }
         let Recovery::Capture { entry, .. } = self.f.definition_recipe(id)?.recovery else {
@@ -340,10 +359,13 @@ impl<S, W> Text<'_, S, W> {
         else {
             unreachable!()
         };
-        if !visible(row.disposition) && !results.iter().any(|id| self.materialized.contains(id)) {
-            return Ok(());
-        }
-        if self
+        // Slice owners filter the original visible statements. A definition
+        // reified for a retained use (e.g. a cut predicate) belongs to that use.
+        if !visible(row.disposition) {
+            if !self.view.materialized_at(row) {
+                return Ok(());
+            }
+        } else if self
             .window
             .and_then(|w| w.owners.as_ref())
             .is_some_and(|set| !set.contains(&site))
@@ -354,7 +376,7 @@ impl<S, W> Text<'_, S, W> {
         // The schedule places a while header's hidden producers immediately
         // before the test. An edit that reveals one must not hoist it out of
         // the loop: it may read a parameter updated by the backedge.
-        if !self.materialized.is_empty()
+        if !self.view.materialized.is_empty()
             && !self.view.explicit(*block)
             && matches!(
                 self.f.display.nodes()[self.recipe(Site::Term(*block)).owner.0].kind,
@@ -796,7 +818,9 @@ impl<S, W> Text<'_, S, W> {
             if offset == 0 {
                 write!(out, ")")?;
             }
-        } else if let AddressForm::Field { base, offset } = view.form {
+        } else if let AddressForm::Field { base, offset } = view.form
+            && !self.captured(addr)
+        {
             let field = view.field.as_ref().expect("planned field spelling");
             if let Some(alts) = &field.alternatives {
                 write!(out, "*({width}*)(")?;

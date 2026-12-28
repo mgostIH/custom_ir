@@ -31,6 +31,8 @@ pub(in crate::pseudo) enum Event {
 pub(in crate::pseudo) struct View<'a, S, W> {
     pub f: &'a Arena<S, W>,
     pub zoom: Option<&'a Projection<'a, S, W>>,
+    // Layout and expression emission must agree on every newly visible definition.
+    pub(super) materialized: HashSet<ExprId>,
     // Empty in the common full-view case. An open parent does not force a
     // complete nested region to become an unstructured block list.
     cut: Vec<bool>,
@@ -52,6 +54,7 @@ impl<'a, S, W> View<'a, S, W> {
         let mut view = Self {
             f,
             zoom,
+            materialized: HashSet::new(),
             cut: Vec::new(),
             explicit: HashSet::new(),
             exits: HashSet::new(),
@@ -96,6 +99,12 @@ impl<'a, S, W> View<'a, S, W> {
         self.zoom.is_none_or(|z| {
             z.omitted.is_none() || z.blocks.binary_search(&self.f.blocks[index(b)]).is_ok()
         })
+    }
+
+    pub(super) fn materialized_at(&self, row: &Recipe) -> bool {
+        !self.materialized.is_empty()
+            && matches!(&self.f.nodes[row.statement.0].kind, NodeKind::Statement { results, .. }
+                if results.iter().any(|id| self.materialized.contains(id)))
     }
 
     pub(super) fn parameters(&self, b: BlockId) -> &[ExprId] {
@@ -451,7 +460,10 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
             let chain = matches!(node.kind, D::Sequence(Sequence::ElseIf(_)))
                 && p.children(arm).all(|(_, n)| {
                     if let D::Statement(s) = n.kind {
-                        !visible(p.site(s).expect("statement").disposition) && !edited(f, s)
+                        let row = p.site(s).expect("statement");
+                        !visible(row.disposition)
+                            && !self.view.materialized_at(row)
+                            && !edited(f, s)
                     } else if let D::Conditional { first, .. } = n.kind {
                         !edited(f, Site::Term(first.source))
                     } else {
@@ -487,9 +499,11 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                             false
                         };
                         binding
-                            || n.kind
-                                .site()
-                                .is_some_and(|s| self.view.explicit(block(s)) || edited(f, s))
+                            || n.kind.site().is_some_and(|s| {
+                                self.view.explicit(block(s))
+                                    || self.view.materialized_at(p.site(s).expect("owner"))
+                                    || edited(f, s)
+                            })
                     })
                 {
                     (self.emit)(Event::Else, depth)?;

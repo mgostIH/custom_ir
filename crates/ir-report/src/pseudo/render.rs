@@ -101,7 +101,6 @@ struct Text<'a, S, W> {
     meta: &'a Metadata,
     opts: Policy,
     window: Option<&'a Window>,
-    materialized: HashSet<ExprId>,
 }
 
 fn render<S, W>(
@@ -132,7 +131,6 @@ fn render<S, W>(
         meta: &f.metadata,
         opts: f.display.policy(),
         window,
-        materialized: HashSet::new(),
     };
     text.materialize();
     let mut state = State::default();

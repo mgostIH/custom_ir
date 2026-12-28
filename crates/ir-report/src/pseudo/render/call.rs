@@ -56,6 +56,28 @@ impl<S, W> Text<'_, S, W> {
         Ok(())
     }
 
+    // Inline dispatch elides the load chain between the callee and receiver.
+    // Follow only that chain (loads and constant displacements), stopping at
+    // the base that dispatch_name itself prints, never following phi inputs.
+    fn dispatch_capture(&self, id: ExprId, base: ExprId) -> bool {
+        if id == base {
+            return false;
+        }
+        if self.captured(id) {
+            return true;
+        }
+        let ExprKind::Value {
+            definition: DefSite::InstResult { block, inst },
+            ..
+        } = self.f.expressions[id.0].kind
+        else {
+            return false;
+        };
+        self.inputs(Site::Inst(block, inst))
+            .iter()
+            .any(|&arg| self.dispatch_capture(arg, base))
+    }
+
     pub(super) fn call(
         &self,
         out: &mut impl Write,
@@ -126,10 +148,19 @@ impl<S, W> Text<'_, S, W> {
         if let Some(name) = &meta.name {
             write!(out, "{name}")?;
         } else if let Some(dispatch) = dispatch {
-            if dispatch.inline && self.folded(target) {
-                self.dispatch_name(out, dispatch)?;
-            } else {
+            if !dispatch.inline || !self.folded(target) {
                 self.operand(out, target)?;
+            } else if (!self.view.materialized.is_empty()
+                || self.view.zoom.is_some_and(|z| !z.external_defs.is_empty()))
+                && self.dispatch_capture(target, dispatch.base)
+            {
+                // Use the ordinary load recipe, which respects captured address
+                // components. Parenthesize the dereference before applying it.
+                write!(out, "(")?;
+                self.operand(out, target)?;
+                write!(out, ")")?;
+            } else {
+                self.dispatch_name(out, dispatch)?;
             }
         } else {
             write!(out, "indirect(")?;
