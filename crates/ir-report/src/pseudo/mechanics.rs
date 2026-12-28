@@ -168,7 +168,7 @@ impl<'a> Mechanics<'a> {
         let frame = input.analysis.frames.get(&entry);
         let provenance = input.provenance.get(&entry);
         let abi = input.abi;
-        let elide = abi_elisions(input);
+        let elide = super::facts::frame_elisions(input, entry);
         let stack_pushes = elide && input.isa == "x86"
             && matches!(abi.return_address, ReturnAddress::Stack { .. })
             && abi.call_return_stack_adjust > 0
@@ -202,6 +202,7 @@ impl<'a> Mechanics<'a> {
                 // A proved interworking exit witnesses the link token, not a
                 // prototype. A POP into a volatile carrier is not a return lane.
                 if interwork && elide && !host_observed && abi.name == "aapcs"
+                    && input.functions.owner(&entry).is_some_and(|owner| std::ptr::eq(owner.function(), body))
                     && let Term::IndirectJump { context, target } = &block.term
                     && let Some(token) = ir_passes::returns::interwork_token(context, target, |a| values.def(a).map(|d| d.inst))
                     && let Some(raw) = values.def(token).and_then(|d| {

@@ -28,8 +28,10 @@ impl<S, W> Text<'_, S, W> {
                 let node = self.recipe(site).statement;
                 let block_id = f.blocks[index(b)];
                 let snapshot = matches!(self.recipe(Site::Term(b)).disposition,
-                    PlanDisposition::FoldedInto(Site::Term(source)) if !self.view.explicit(source)
-                        && matches!(self.recipe(Site::Term(source)).recovery, Recovery::Guard(_)));
+                    PlanDisposition::FoldedInto(Site::Term(source))
+                        if self.view.selected(source) && !self.view.explicit(source)
+                        && matches!(self.recipe(Site::Term(source)).disposition,
+                            PlanDisposition::InlineGuard { trap_block } if trap_block == b));
                 if !snapshot { self.comments(out, block_id, node, depth)?; }
                 if let Site::Term(b) = site
                     && let Some(window) = self.window

@@ -8,7 +8,7 @@ use ir_analysis::{
 use ir_core::provenance::Address;
 use ir_passes::ReadOnlyImage;
 use ir_report::pseudo::{
-    FunctionProofs, ProofAuthority, ProofCompleteness, ProofSource, ProofValidity,
+    FunctionProofs, ProofAuthority, ProofCompleteness, ProofRun, ProofSource, ProofValidity,
     SiteReceiptAnnotation,
 };
 use ir_sat::{
@@ -132,6 +132,35 @@ pub(super) struct Policy {
     pub assume_canonical_addresses: bool,
 }
 
+// Outcomes describe the attempted projections, not the completeness of
+// the function proof. Keep solver types and budget details on the SDK side.
+fn planner_run(scope: &mut String, outcome: prune::PlanOutcome) -> ProofRun {
+    use prune::{Interruption, PlanOutcome, SkipReason};
+    use std::fmt::Write;
+
+    match outcome {
+        PlanOutcome::Complete => ProofRun::Complete,
+        PlanOutcome::Skipped(reason) => {
+            scope.push_str(match reason {
+                SkipReason::NoCandidates => "; skipped: no candidates",
+                SkipReason::OpenControl => "; skipped: open control flow",
+                SkipReason::Unsupported => "; skipped: unsupported projection",
+                SkipReason::Loop => "; skipped: loop",
+                SkipReason::Inexact => "; skipped: inexact projection",
+            });
+            ProofRun::Skipped
+        }
+        PlanOutcome::Interrupted(reason) => {
+            match reason {
+                Interruption::Sites => scope.push_str("; interrupted: site limit"),
+                Interruption::Budget(limit) => write!(scope, "; interrupted: {limit}").expect("String"),
+                Interruption::Solver => scope.push_str("; interrupted: solver"),
+            }
+            ProofRun::Interrupted
+        }
+    }
+}
+
 pub(super) fn prepare(
     module: &mut PreparedModule<'_>,
     abi: &arch_common::Abi<'_>,
@@ -157,18 +186,28 @@ pub(super) fn prepare(
     }
     let readonly = ReadOnlyImage::new(readonly)?;
     let budget = Budget::default();
-    // plan() returns successful facts only. It does not certify coverage of
-    // unvisited sites or distinguish an interrupted search from no proof.
+    let limits = budget.per_site;
+    let frame_name = match frame {
+        FrameContract::AbiPrivateLocals => "ABI-private locals",
+        FrameContract::StrictFlatMemory => "strict flat memory",
+    };
     let scope = format!(
-        "{view:?}, {frame:?}, admitted immutable image ranges; bounded SMT: sites={}, per_site={:?}",
-        budget.sites, budget.per_site
+        "{}, {frame_name}, admitted immutable image ranges; bounded SMT: sites={}, \
+         max_blocks: {}, max_ops: {}, max_ticks: {}, max_calls: {}, max_gates: {}, max_table_cells: {}",
+        view.name(), budget.sites, limits.max_blocks, limits.max_ops, limits.max_ticks,
+        limits.max_calls, limits.max_gates, limits.max_table_cells
     );
-    let bounded = |outcome: prune::PlanOutcome| {
-        ProofAuthority::sat_smt(
-            Some(format!("{scope}; outcome={outcome:?}")),
-            ProofCompleteness::Partial,
-            premises.clone(),
-        )
+    let authority = |scope, run| ProofAuthority {
+        run: Some(run),
+        ..ProofAuthority::sat_smt(Some(scope), ProofCompleteness::Partial, premises.clone())
+    };
+    let bounded = |outcome, has_facts: bool| {
+        let mut detail = scope.clone();
+        let run = planner_run(&mut detail, outcome);
+        if !has_facts {
+            detail.push_str("; no verified branch or constant");
+        }
+        authority(detail, run)
     };
     let private = matches!(frame, FrameContract::AbiPrivateLocals).then_some(abi);
     let proof_contract = |context| prune::Contract {
@@ -195,18 +234,14 @@ pub(super) fn prepare(
         } else {
             None
         };
-        let incomplete = |reason: &str| FunctionProofs {
+        let incomplete = |authority| FunctionProofs {
             subject_entry: Some(entry),
             body_id: Some(body.id()),
-            authority: ProofAuthority::sat_smt(
-                Some(reason.into()),
-                ProofCompleteness::Partial,
-                premises.clone(),
-            ),
+            authority,
             ..Default::default()
         };
         if let Some(reason) = reason {
-            notes.insert(entry, incomplete(reason));
+            notes.insert(entry, incomplete(authority(reason.into(), ProofRun::Skipped)));
             continue;
         }
         let prepared = PreparedFunction::from_body(body.clone(), &readonly, private, false)?;
@@ -230,17 +265,14 @@ pub(super) fn prepare(
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body.id()),
-                    authority: bounded(outcome),
+                    authority: bounded(outcome, true),
                     constants,
                     branches: Vec::new(),
                     site_receipts: Vec::new(),
                 },
             );
         } else {
-            notes.insert(
-                entry,
-                incomplete(&format!("no verified branch or constant ({outcome:?}); {scope}")),
-            );
+            notes.insert(entry, incomplete(bounded(outcome, false)));
         }
     }
     if !patches.is_empty() {
@@ -269,7 +301,7 @@ pub(super) fn prepare(
                 FunctionProofs {
                     subject_entry: Some(entry),
                     body_id: Some(body_id),
-                    authority: bounded(outcome),
+                    authority: bounded(outcome, true),
                     branches,
                     constants: applied.constants,
                     site_receipts: Vec::new(),
@@ -401,6 +433,10 @@ mod tests {
         let facts = &proofs[&ENTRY];
         assert!(!facts.branches.is_empty());
         assert_eq!(facts.authority.completeness, ProofCompleteness::Partial);
+        assert_eq!(facts.authority.run, Some(ProofRun::Complete));
+        for note in &facts.branches {
+            assert!(note.contains("canonical_discovery_l1") && !note.contains("Limits {"), "{note}");
+        }
         let ast = decompile(&module, Some(&proofs))?;
         let ir_report::pseudo::ProofStatus::Incomplete { reason } = ast.proof_status() else {
             panic!("a successful site is not a whole-body proof");
@@ -413,6 +449,47 @@ mod tests {
             format!("max_ticks: {}", budget.per_site.max_ticks),
         ] {
             assert!(reason.contains(&field), "{reason}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proof_run_is_typed_even_without_a_branch_or_constant() -> Result<(), String> {
+        use std::fmt::Write;
+
+        // More independent, nonconstant return values than the projection
+        // cap force an interruption without relying on a timeout.
+        let n = Budget::default().sites + 1;
+        let mut many = format!("fn @many(%x: bv8) -> ({}) {{ entry:\n", vec!["bv8"; n].join(", "));
+        for i in 0..n {
+            writeln!(many, "%v{i}: bv8 = add %x, {i}:bv8").expect("String");
+        }
+        let values = (0..n).map(|i| format!("%v{i}")).collect::<Vec<_>>().join(", ");
+        writeln!(many, "ret {values}\n}}").expect("String");
+
+        for (src, expected, detail) in [
+            ("fn @live(%x: bv8) -> bv8 { entry: %y: bv8 = add %x, 1:bv8\nret %y }", "complete", "no verified branch or constant"),
+            ("fn @noop() -> () { entry: ret }", "skipped", "no candidates"),
+            (many.as_str(), "interrupted", "site limit"),
+        ] {
+            let mut module = fixture(src)?;
+            let proofs = prepare(&mut module, ABI, IrView::Canonical, FRAME, &[], None, Policy::default())?;
+            let facts = &proofs[&ENTRY];
+            assert!(facts.constants.is_empty() && facts.branches.is_empty());
+            let ast = decompile(&module, Some(&proofs))?;
+            let text = ast.render();
+            assert!(text.contains(&format!("SMT: run {expected}; coverage partial")), "{text}");
+            let json = ast.to_json().map_err(|e| e.to_string())?;
+            let doc: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            let proof = &doc["functions"][0]["proof"];
+            assert_eq!(proof["run"], expected, "{proof}");
+            for key in ["scope", "reason"] {
+                let note = proof[key].as_str().ok_or("missing proof detail")?;
+                assert!(note.contains(detail), "{note}");
+                for debug in ["Limits {", "outcome=", "(Complete)", "Skipped(", "Interrupted(", "StrictFlatMemory"] {
+                    assert!(!note.contains(debug), "{note}");
+                }
+            }
         }
         Ok(())
     }
@@ -521,6 +598,7 @@ mod tests {
         assert_eq!(module.bodies[&ENTRY].id(), original);
         assert_eq!(facts.body_id, Some(original));
         assert_eq!(facts.authority.completeness, ProofCompleteness::Partial);
+        assert_eq!(facts.authority.run, Some(ProofRun::Skipped));
         assert!(
             facts
                 .authority

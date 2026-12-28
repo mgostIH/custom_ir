@@ -8,7 +8,7 @@ use ir_core::{
     ast::{Access, Endian, Operand, Width},
     observation::{Addressing, CommitPoint, HostBus, IoPolicy, ObservationContract, ReadPolicy},
 };
-use ir_index::ImagePlacement;
+use ir_index::{BootMemory, ImagePlacement};
 
 pub(super) fn ordinary(policy: &ObservationContract, assumed: bool) -> bool {
     policy.memory() == MemoryContract::Normal
@@ -63,19 +63,27 @@ impl PseudoPlan<'_> {
         if assumed && image.digest.is_none_or(str::is_empty) {
             return None;
         }
-        match (image.placement, image.readonly_contract) {
-            (
-                _,
-                ReadonlyContract::Eval {
-                    initial_data: true, ..
-                },
-            ) => return None,
-            (
-                ImagePlacement::Cartridge {
-                    load_base: 0x0800_0000,
-                },
-                _,
-            ) if input.isa == "gba" => {
+        // LoadBound is the static-dispatch view; e.g. a PE eager IAT
+        // word may be a synthetic target, not a byte seen at runtime.
+        // Observer exclusion never upgrades that view to numeric evidence.
+        match image.readonly_contract {
+            ReadonlyContract::Eval {
+                initial_data: false,
+                ..
+            } => {}
+            ReadonlyContract::Supplied if !assumed => {}
+            ReadonlyContract::LoadBound
+            | ReadonlyContract::Supplied
+            | ReadonlyContract::Eval { .. } => return None,
+        }
+        match image.placement {
+            ImagePlacement::MappedBoot {
+                memory: BootMemory::Mutable,
+                ..
+            } => return None,
+            ImagePlacement::Cartridge {
+                load_base: 0x0800_0000,
+            } if input.isa == "gba" => {
                 // Exclude the header/GPIO, aliases, backup bus and EEPROM.
                 if pc < 0x0800_0100
                     || end > 0x09ff_ff00
@@ -86,12 +94,14 @@ impl PseudoPlan<'_> {
                     return None;
                 }
             }
-            (
-                ImagePlacement::Pe32Plus { .. } | ImagePlacement::Elf64 { .. },
-                ReadonlyContract::LoadBound,
-            ) if input.isa == "x86" && access.endian == Endian::Little => {}
-            _ if !assumed && !matches!(image.placement, ImagePlacement::Cartridge { .. }) => {}
-            _ => return None,
+            ImagePlacement::Pe32Plus { .. } | ImagePlacement::Elf64 { .. }
+                if input.isa == "x86" && access.endian == Endian::Little => {}
+            ImagePlacement::MappedBoot { .. } | ImagePlacement::Unmapped if !assumed => {}
+            ImagePlacement::Pe32Plus { .. }
+            | ImagePlacement::Elf64 { .. }
+            | ImagePlacement::MappedBoot { .. }
+            | ImagePlacement::Unmapped
+            | ImagePlacement::Cartridge { .. } => return None,
         }
         let mapping = image.mappings.iter().find(|m| {
             m.guest.context == self.entry.context
@@ -101,6 +111,11 @@ impl PseudoPlan<'_> {
                     .checked_add(m.len)
                     .is_some_and(|limit| end <= limit)
         })?;
+        if let ImagePlacement::Cartridge { load_base } = image.placement
+            && load_base.checked_add(mapping.file_offset) != Some(mapping.guest.pc)
+        {
+            return None;
+        }
         // read() checks natural and explicit alignment and a single immutable
         // span before interpreting *all* bytes with the L1 access endian.
         let word = self.image.read(pc, access)?;

@@ -358,6 +358,11 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: 
     `proof`, `assumptions`, `diagnostics`, `accounting_verified`, nullable `annotation`,
     `zoom` (`null` on `P`/`F`, object on `Z`), `boundary_edges` (`[]` on
     `P`/`F`, array on `Z`).
+  - `P`, `F`, `Z`: only a clean view has top-level `clean`, with `packs`
+    (rule-pack names) and `private_stack` (boolean). A transfer with recovered
+    register state rather than a proved return signature has `return_state`:
+    an array of `{register, value}` lanes, where `value` is an expression ID
+    or `null` for the register's current value.
   - `P`, `F`, `Z`: FP operations have `operator`, `format`, and `policy`
     fields. Statement `fp_bookkeeping` names expandable groups; `discharge`
     records an elided immutable read's range, decoded word and observer
@@ -374,8 +379,11 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: 
     `Conditional`, or `Disproven` (with replayable `witness` required for
     `Disproven`). Deserialized `ProofAuthority` is never accepted as
     suppression authority.
-  - Bounded `--smt-prune` records `ProofCompleteness::Partial`, the exact
-    `ir_sat::prune::PlanOutcome`, and explicit premises (including
+  - `P`, `F`, `Z`: bounded `--smt-prune` records `proof.run` as `"complete"`,
+    `"skipped"` or `"interrupted"`, even without a verified fact. Skip and
+    interruption details are in `proof.scope`. An unattempted proof omits
+    `run`; evidence without a bounded planner run uses `null`. Run outcome
+    is independent of partial coverage and explicit premises (including
     `assume-canonical-memory-and-control-targets` on x86-64).
 - **Live session evidence and admission:** `Session::observations` returns
   `Err(EvidenceError)` whenever code generation mutated, evidence diverged, or

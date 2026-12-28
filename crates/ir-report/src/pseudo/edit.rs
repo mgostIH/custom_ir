@@ -296,8 +296,13 @@ impl<S, W> super::ast::Arena<S, W> {
                         operands,
                         ..
                     } => {
-                        if !skipped(Site::Inst(*block, *index)) {
-                            operands.iter().copied().for_each(&mut require)
+                        let site = Site::Inst(*block, *index);
+                        if !skipped(site) {
+                            operands.iter().copied().for_each(&mut require);
+                            // A recovered operation can name a capture behind
+                            // an imported intermediate, e.g. rm(mxcsr).
+                            self.display.site(site).expect("verified statement")
+                                .recovery.visit_expressions(&mut require);
                         }
                     }
                     NodeKind::Transfer {

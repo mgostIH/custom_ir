@@ -38,7 +38,7 @@ trap 'rm -rf "$TMP"' EXIT
 PASSED=0
 SKIPPED=0
 
-echo "=== Thin Launcher Smoke (index, pseudo JSON v2, self-test) ==="
+echo "=== Thin Launcher Smoke (index, pseudo JSON v3, self-test) ==="
 "$BIN" --version
 "$BIN" index elf "$ROOT/tests/fixtures/link/host.elf" --index-out "$TMP/host.index.gz"
 "$BIN" pseudo "$ROOT/tests/fixtures/link/host.elf" host_fill --format json >"$TMP/host.pseudo.json"
@@ -46,8 +46,8 @@ python3 - "$TMP/host.pseudo.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["format"] == "custom-ir-pseudo-json" and doc["format_version"] == 3, doc.keys()
-assert doc["functions"], "expected functions in pseudo JSON v2"
-print("  index + pseudo JSON v2 OK: functions=", len(doc["functions"]))
+assert doc["functions"], "expected functions in pseudo JSON v3"
+print("  index + pseudo JSON v3 OK: functions=", len(doc["functions"]))
 PY
 PASSED=$((PASSED + 1))
 

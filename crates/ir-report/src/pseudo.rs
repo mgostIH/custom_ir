@@ -27,7 +27,7 @@ pub use ast::{
 };
 pub use edit::{EditError, ProofAnnotation};
 pub use presentation::{DisplayHint, Invalidation, Refresh};
-pub use proof::{BranchArm, BranchWitness, ProofStatus};
+pub use proof::{BranchArm, BranchWitness, ProofRun, ProofStatus};
 pub use lower::{decompile, decompile_report};
 pub use plan::{ElisionReason, PlanDisposition, SummaryKind};
 pub use provenance::{NodeOrigins, ProvenanceMap};
@@ -86,6 +86,8 @@ pub enum ProofValidity {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProofAuthority {
     pub source: ProofSource,
+    /// `None` for evidence without a bounded planner run, e.g. a site receipt.
+    pub run: Option<ProofRun>,
     pub scope: Option<String>,
     pub completeness: ProofCompleteness,
     pub validity: ProofValidity,
@@ -101,6 +103,7 @@ impl ProofAuthority {
         };
         Self {
             source: ProofSource::SatSmt,
+            run: None,
             scope,
             completeness,
             validity,
@@ -112,19 +115,6 @@ impl ProofAuthority {
         self.source == ProofSource::SatSmt
             && matches!(self.completeness, ProofCompleteness::Complete | ProofCompleteness::Partial)
             && matches!(self.validity, ProofValidity::Valid | ProofValidity::Conditional)
-    }
-
-    // SDK bounded pruning reports the planner's run outcome in its scope.
-    // This is descriptive only: never infer coverage or authority from text.
-    fn run_status(&self) -> Option<&'static str> {
-        let scope = self.scope.as_deref()?;
-        if self.source != ProofSource::SatSmt || !scope.contains("bounded SMT:") { return None; }
-        match scope.rsplit_once("; outcome=")?.1 {
-            "Complete" => Some("complete"),
-            s if s.starts_with("Skipped(") => Some("skipped"),
-            s if s.starts_with("Interrupted(") => Some("interrupted"),
-            _ => None,
-        }
     }
 
     pub fn suffix(&self) -> String {

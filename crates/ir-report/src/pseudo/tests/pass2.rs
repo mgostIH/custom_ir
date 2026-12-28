@@ -134,6 +134,34 @@ fn slices_extensions_and_mask_dag_preserve_effects() -> Test {
 }
 
 #[test]
+fn zero_masks_test_every_limb_of_a_wide_literal() -> Test {
+    for op in ["and", "or"] {
+        let mask = |k| {
+            format!(
+                "fn @wide(%x: bv128) -> bv128 {{
+            entry: %y: bv128 = {op} {k}:bv128, %x
+                ret %y
+        }}"
+            )
+        };
+        let zero = text(&mask("0"))?;
+        let expected = if op == "and" {
+            "return 0x0;"
+        } else {
+            "return (%0);"
+        };
+        assert!(zero.contains(expected), "{zero}");
+        let high = text(&mask("0x10000000000000000"))?;
+        let symbol = if op == "and" { " & " } else { " | " };
+        assert!(
+            high.contains(symbol) && high.contains("0x10000000000000000"),
+            "{high}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn carry_and_borrow_are_shortened_only_when_the_flags_die() -> Test {
     for op in ["adc", "sbb"] {
         let body = format!("entry: %r: bv32, %c: bv1, %o: bv1 = {op} %x, %y, %in");
@@ -281,6 +309,12 @@ fn guard_comments_stay_inside_snapshot_and_collapse_never_creates_empty_zoom() -
     assert!(
         after.find("trap_exit[2]") < after.find('}') && after.contains("trap_exit[2]"),
         "{listing}"
+    );
+    let fault = f.zoom([BlockId(1)])?.render();
+    assert_eq!(fault.matches("inside fault snapshot").count(), 1, "{fault}");
+    assert!(
+        fault.contains("trap_exit[2]") && !fault.contains("require("),
+        "{fault}"
     );
     for i in 0..3 {
         f.toggle_collapse(f.block(BlockId(i)).ok_or("block")?)?;

@@ -208,7 +208,7 @@ impl<S, W> Text<'_, S, W> {
                 && !matches!(
                     row.disposition,
                     PlanDisposition::FoldedInto(_)
-                        | PlanDisposition::Elided(ElisionReason::UnusedProducer)
+                        | PlanDisposition::Elided(ElisionReason::UnusedProducer | ElisionReason::ImmutableRead)
                 )
             {
                 continue;

@@ -7800,6 +7800,7 @@ entry:
         body_id: Some(body_id),
         authority: ProofAuthority {
             source: ProofSource::External,
+            run: None,
             scope: None,
             completeness: ProofCompleteness::Unknown,
             validity: ProofValidity::Unverified,
@@ -7843,6 +7844,7 @@ entry:
         body_id: Some(body_id),
         authority: ProofAuthority {
             source: ProofSource::SatSmt,
+            run: None,
             scope: None,
             completeness: ProofCompleteness::Complete,
             validity: ProofValidity::Conditional,

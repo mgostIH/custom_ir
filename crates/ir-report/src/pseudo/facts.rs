@@ -80,13 +80,10 @@ impl<'a> Values<'a> {
     }
 
     pub fn zero_side<'b>(&self, a: &'b Operand, b: &'b Operand) -> Option<&'b Operand> {
-        if self.small(b) == Some(0) {
-            Some(a)
-        } else if self.small(a) == Some(0) {
-            Some(b)
-        } else {
-            None
-        }
+        let zero = |arg: &Operand| self.bits(arg).is_some_and(|bits| {
+            bits.as_biguint().map_or_else(|| bits.low_u64() == 0, |wide| wide.bits() == 0)
+        });
+        if zero(b) { Some(a) } else if zero(a) { Some(b) } else { None }
     }
 
     pub fn base_offset(&self, arg: &Operand) -> Option<(&'a Operand, i64)> {
@@ -1295,6 +1292,16 @@ fn missing_resident_summary_is_not_an_external_abi_call() -> Result<(), String> 
 pub(super) fn abi_elisions(input: &Input<'_>) -> bool {
     input.frame == ir_analysis::frame::FrameContract::AbiPrivateLocals
         && input.memory == ir_core::memory::MemoryContract::Normal
+}
+
+/// Private frame storage does not make an intermediate register commit
+/// invisible. Detached text listings use the canonical exit-only contract
+/// constructed in `lower::listing_owner`.
+pub(super) fn frame_elisions(input: &Input<'_>, entry: Address) -> bool {
+    abi_elisions(input) && input.functions.owner(&entry).is_none_or(|owner| {
+        let policy = owner.observation();
+        policy.commits() == ir_core::observation::CommitPoint::Exit && policy.layout().is_none()
+    })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

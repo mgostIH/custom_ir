@@ -3,11 +3,77 @@ use ir_core::observation::{HostBus, ObservationContract};
 use ir_report::{
     dossier::ImageMapping,
     pseudo::{
-        DecompVerifier, FunctionProofs, ProofAuthority, ProofCompleteness, decompile_report,
-        render_pseudo_json_compact,
+        DecompFunc, DecompVerifier, ExprId, FunctionProofs, PlanDisposition, ProofAuthority,
+        ProofCompleteness, ProofRun, decompile_report, render_pseudo_json_compact,
     },
 };
 use serde_json::Value;
+
+fn observed(
+    source: &str,
+    abi: &Abi<'_>,
+    contract: &ObservationContract,
+    image: Image<'_>,
+    opts: &PseudoOptions<'_>,
+) -> DecompFunc {
+    let verified =
+        ir_passes::VerifiedBody::new(parse(source).unwrap(), Provenance::new(), contract).unwrap();
+    let owner = ir_analysis::body::CanonicalBody::standalone(ENTRY, verified);
+    let discovery = Discovery::single(Arc::new(owner));
+    let module = ir_analysis::view::PreparedModule::canonical_entry(&discovery, ENTRY).unwrap();
+    let frame = FrameContract::AbiPrivateLocals;
+    let analysis = module.analyze(abi, 1000, frame, image.readonly).unwrap();
+    let input = Input {
+        module: "observed",
+        isa: fixture_isa(abi),
+        abi_name: abi.name,
+        abi,
+        image,
+        discovery: &discovery,
+        view: IrView::Canonical,
+        functions: &module,
+        provenance: &module,
+        analysis: &analysis,
+        memory: contract.memory(),
+        frame,
+        limits: Limits::default(),
+        supplements: Supplements {
+            reg_names: if abi.name == "aapcs" {
+                Some(&|reg| arch_common::Lifter::register(&arch_gba::Gba, reg).map(|d| d.name))
+            } else {
+                None
+            },
+            ..Supplements::default()
+        },
+    };
+    let f = decompile_report(&input, ENTRY, opts, None).unwrap();
+    DecompVerifier::verify(&f).unwrap();
+    f
+}
+
+const NUMERIC: ReadonlyContract = ReadonlyContract::Eval {
+    relro: false,
+    initial_data: false,
+};
+
+fn pool_image(readonly_contract: ReadonlyContract) -> Image<'static> {
+    const MAPPINGS: &[ImageMapping] = &[ImageMapping {
+        guest: address(0x3000),
+        file_offset: 0,
+        len: 8,
+    }];
+    Image {
+        origin: "loader",
+        digest: Some(DIGEST),
+        placement: ir_index::ImagePlacement::Pe32Plus {
+            load_base: 0x1000,
+            loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+        },
+        readonly_contract,
+        mappings: MAPPINGS,
+        readonly: FIXTURE_READONLY,
+    }
+}
 
 #[test]
 fn unobserved_reads_need_total_aligned_loader_evidence_and_an_observer_exclusion() {
@@ -33,57 +99,17 @@ fn unobserved_reads_need_total_aligned_loader_evidence_and_an_observer_exclusion
             MemoryContract::PreciseFaults
         };
         let contract = ObservationContract::canonical(memory, bus);
-        let verified =
-            ir_passes::VerifiedBody::new(parse(source).unwrap(), Provenance::new(), &contract)
-                .unwrap();
-        let owner = ir_analysis::body::CanonicalBody::standalone(ENTRY, verified);
-        let discovery = Discovery::single(Arc::new(owner));
-        let module = ir_analysis::view::PreparedModule::canonical_entry(&discovery, ENTRY).unwrap();
-        let abi = &arch_common::abi::WIN64;
-        let frame = FrameContract::AbiPrivateLocals;
-        let analysis = module.analyze(abi, 1000, frame, FIXTURE_READONLY).unwrap();
-        let mappings = [ImageMapping {
-            guest: address(0x3000),
-            file_offset: 0,
-            len: 8,
-        }];
-        let input = Input {
-            module: "pool",
-            isa: "x86",
-            abi_name: abi.name,
-            abi,
-            image: Image {
-                origin: "loader",
-                digest: Some(DIGEST),
-                placement: ir_index::ImagePlacement::Pe32Plus {
-                    load_base: 0x1000,
-                    loader: ir_index::PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
-                },
-                readonly_contract: if bound {
-                    ReadonlyContract::LoadBound
-                } else {
-                    ReadonlyContract::Supplied
-                },
-                mappings: &mappings,
-                readonly: FIXTURE_READONLY,
-            },
-            discovery: &discovery,
-            view: IrView::Canonical,
-            functions: &module,
-            provenance: &module,
-            analysis: &analysis,
-            memory,
-            frame,
-            limits: Limits::default(),
-            supplements: Supplements::default(),
-        };
+        let image = pool_image(if bound {
+            NUMERIC
+        } else {
+            ReadonlyContract::Supplied
+        });
         let opts = PseudoOptions {
             strict,
             assume_unobserved_immutable_reads: assume,
             ..Default::default()
         };
-        let f = decompile_report(&input, ENTRY, &opts, None).unwrap();
-        DecompVerifier::verify(&f).unwrap();
+        let f = observed(source, &arch_common::abi::WIN64, &contract, image, &opts);
         let listing = f.render();
         assert_eq!(
             listing.contains("no device, trace or callback observers"),
@@ -120,6 +146,165 @@ fn unobserved_reads_need_total_aligned_loader_evidence_and_an_observer_exclusion
 }
 
 #[test]
+fn observer_exclusion_cannot_turn_dispatch_or_mutable_bytes_into_rom() {
+    let enabled = PseudoOptions {
+        assume_unobserved_immutable_reads: true,
+        ..Default::default()
+    };
+    let plain = ObservationContract::canonical(MemoryContract::Normal, HostBus::PlainRam);
+    let bus = ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus);
+    let printed = Some(PlanDisposition::Printed);
+    let iat = Image {
+        readonly: &[(0x3000, &[0x00, 0x10, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00])],
+        ..pool_image(ReadonlyContract::LoadBound)
+    };
+    for contract in [&plain, &bus] {
+        let f = observed(
+            "fn @eager_iat() -> () {
+            entry: %slot: bv64 = read_mem[bv64, le, align=8] 0x3000:bv64
+                ret
+        }",
+            &arch_common::abi::WIN64,
+            contract,
+            iat,
+            &enabled,
+        );
+        assert_eq!(
+            f.provenance().disposition(inst(0, 0)),
+            printed,
+            "{}",
+            f.render()
+        );
+    }
+    let abi = &arch_common::abi::O32;
+    let boot = |memory| {
+        observed(
+            &format!(
+                "fn @boot() -> () {{
+        entry: %word: bv32 = read_mem[bv32, be, align=4] 0x3000:{}
+            ret
+    }}",
+                abi.pointer_width
+            ),
+            abi,
+            &plain,
+            Image {
+                placement: ir_index::ImagePlacement::MappedBoot {
+                    entry: ENTRY.pc,
+                    memory,
+                },
+                ..pool_image(ReadonlyContract::Supplied)
+            },
+            &PseudoOptions::default(),
+        )
+    };
+    let mutable = boot(ir_index::BootMemory::Mutable);
+    assert_eq!(
+        mutable.provenance().disposition(inst(0, 0)),
+        printed,
+        "{}",
+        mutable.render()
+    );
+    let immutable = boot(ir_index::BootMemory::ImmutablePayload);
+    assert!(
+        immutable.render().contains("unused, total immutable"),
+        "{}",
+        immutable.render()
+    );
+
+    for (contract, expected) in [
+        (ReadonlyContract::Supplied, false),
+        (ReadonlyContract::LoadBound, false),
+        (NUMERIC, true),
+    ] {
+        let image = Image {
+            placement: ir_index::ImagePlacement::Cartridge {
+                load_base: 0x0800_0000,
+            },
+            readonly_contract: contract,
+            mappings: &[ImageMapping {
+                guest: address(0x0800_1000),
+                file_offset: 0x1000,
+                len: 4,
+            }],
+            readonly: &[(0x0800_1000, &[0xaa, 0xbb, 0xcc, 0xdd])],
+            ..pool_image(contract)
+        };
+        let f = observed(
+            "fn @cartridge() -> () {
+            entry: %word: bv32 = read_mem[bv32, le, align=4] 0x08001000:bv32
+                ret
+        }",
+            &arch_common::abi::AAPCS,
+            &bus,
+            image,
+            &enabled,
+        );
+        assert_eq!(
+            f.render().contains("unused, total immutable"),
+            expected,
+            "{}",
+            f.render()
+        );
+    }
+}
+
+#[test]
+fn projection_revives_immutable_reads_once_at_the_original_owner() {
+    let make = |source| {
+        observed(
+            source,
+            &arch_common::abi::WIN64,
+            &ObservationContract::canonical(MemoryContract::Normal, HostBus::PlainRam),
+            pool_image(NUMERIC),
+            &PseudoOptions::default(),
+        )
+    };
+    let mut f = make(
+        "fn @folded() -> bv32 {
+        entry: %word: bv32 = read_mem[bv32, le, align=4] 0x3000:bv64
+            %zero: bv32 = and 0:bv32, %word
+            ret %zero
+    }",
+    );
+    let compact = f.render();
+    assert!(
+        compact.contains("return 0;") && !compact.contains("%0: bv32 ="),
+        "{compact}"
+    );
+    let folded = ExprId(
+        f.expressions()
+            .iter()
+            .position(|e| e.value() == Some(ValueId(1)))
+            .unwrap(),
+    );
+    f.toggle_expansion(folded).unwrap();
+    DecompVerifier::verify(&f).unwrap();
+    let expanded = f.render();
+    assert_eq!(expanded.matches("%0: bv32 = ").count(), 1, "{expanded}");
+    let (definition, ret) = expanded.split_once("return and(").expect(&expanded);
+    assert!(
+        definition.contains("0x3000") && ret.contains(", %0)"),
+        "{expanded}"
+    );
+    f.toggle_expansion(folded).unwrap();
+    assert_eq!(f.render(), compact);
+
+    let edge = make(
+        "fn @edge() -> () {
+        entry: %word: bv32 = read_mem[bv32, le, align=4] 0x3000:bv64
+            jump done(%word)
+        done(%unused: bv32): ret
+    }",
+    );
+    assert!(!edge.render().contains("%0: bv32 ="));
+    let cut = edge.zoom([BlockId(0)]).unwrap().render();
+    let (definition, _) = cut.split_once("goto bb1(%0);").expect(&cut);
+    assert_eq!(definition.matches("%0: bv32 = ").count(), 1, "{cut}");
+    assert!(definition.contains("0x3000"), "{cut}");
+}
+
+#[test]
 fn thumb_link_carrier_is_not_the_function_result() {
     for carrier in [1, 3] {
         let source = format!(
@@ -144,19 +329,25 @@ fn thumb_link_carrier_is_not_the_function_result() {
                 indirect_jump %ctx, %target
         }}"
         );
-        let show = |strict| {
-            Fixture::new(&source).render_abi(
+        let arm = |source: &str, contract: &ObservationContract, strict| {
+            observed(
+                source,
+                &arch_common::abi::AAPCS,
+                contract,
+                Image {
+                    placement: ir_index::ImagePlacement::Unmapped,
+                    readonly: &[],
+                    mappings: &[],
+                    ..pool_image(ReadonlyContract::Supplied)
+                },
                 &PseudoOptions {
                     strict,
                     ..Default::default()
                 },
-                MemoryContract::Normal,
-                None,
-                None,
-                (FrameContract::AbiPrivateLocals, &arch_common::abi::AAPCS),
             )
         };
-        let listing = show(false);
+        let exit = ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus);
+        let listing = arm(&source, &exit, false).render();
         let line = listing
             .lines()
             .find(|line| line.contains("return_state"))
@@ -170,17 +361,23 @@ fn thumb_link_carrier_is_not_the_function_result() {
             !listing.contains(&format!("r{carrier} = local_")),
             "{listing}"
         );
-        assert!(show(true).contains("jump_indirect"));
+        assert!(arm(&source, &exit, true).render().contains("jump_indirect"));
+        let commits =
+            ObservationContract::observing_terminators(MemoryContract::Normal, HostBus::GenericBus);
+        let retained = arm(&source, &commits, false);
+        let text = retained.render();
+        for site in [inst(0, 8), inst(0, 9)] {
+            assert_eq!(
+                retained.provenance().disposition(site),
+                Some(PlanDisposition::Printed),
+                "{text}"
+            );
+        }
+        assert!(text.contains(&format!("r{carrier} = %3;")), "{text}");
         let via_reg = source.replace("%bit: bv1 = extract[0, bv1] %raw",
             &format!("%bx: bv32 = read_reg[{carrier}, bv32]\n                %bit: bv1 = extract[0, bv1] %bx"))
             .replace("and %raw, %mask", "and %bx, %mask");
-        let through = Fixture::new(&via_reg).render_abi(
-            &PseudoOptions::default(),
-            MemoryContract::Normal,
-            None,
-            None,
-            (FrameContract::AbiPrivateLocals, &arch_common::abi::AAPCS),
-        );
+        let through = arm(&via_reg, &exit, false).render();
         assert!(
             through.contains("return_state") && !through.contains(&format!("r{carrier} = local_")),
             "{through}"
@@ -205,6 +402,85 @@ fn literal_comments_and_rom_index_are_not_field_evidence() {
     assert!(
         listing.contains("0x3000:bv64 /* readonly: \"immutable text\" */"),
         "{listing}"
+    );
+}
+
+#[test]
+fn dedup_does_not_resurrect_a_dead_sticky_operand() {
+    let source = "fn @control(%x: bv32, %bits: bv6) -> bv1 {
+        entry: %m: bv32 = read_reg[23, bv32]
+            %sticky: bv32 = zext[bv32] %bits
+            %updated: bv32 = or %m, %sticky
+            write_reg[23, bv32] %updated
+            %a: bv32 = or %x, %m
+            %both: bv32 = or %a, %updated
+            %rc: bv1 = extract[13, bv1] %both
+            ret %rc
+    }";
+    for args in ["%a, %updated", "%updated, %a"] {
+        let text = Fixture::new(&source.replace("%a, %updated", args)).show(false);
+        assert!(text.contains("MXCSR sticky writes: 1 elided"), "{text}");
+        assert!(!text.contains("%3") && !text.contains("zext32"), "{text}");
+        assert_eq!(text.matches(" | ").count(), 1, "{text}");
+        assert!(text.contains("%0") && text.contains("mxcsr"), "{text}");
+    }
+}
+
+#[test]
+fn rounding_modes_do_not_cross_zoom_cuts() {
+    let fixture = Fixture::new(
+        "fn @split(%x: bv32) -> bv32 {
+        entry: %m: bv32 = read_reg[23, bv32]
+            %a: bv1 = extract[13, bv1] %m
+            %b: bv1 = extract[14, bv1] %m
+            %c: bv1 = xor %a, %b
+            %d: bv2 = concat %c, %b
+            %first: bv3 = concat 0:bv1, %d
+            %v: bv32, %s: bv5 = fsqrt[f32, ieee] %x, %first
+            jump next
+        next: %second: bv3 = concat 0:bv1, %d
+            %w: bv32, %t: bv5 = fsqrt[f32, ieee] %v, %second
+            ret %w
+    }",
+    );
+    fixture.with_prepared(MemoryContract::Normal, None, |input| {
+        let f = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let zoom = f.zoom([BlockId(1)]).unwrap();
+        let cut = zoom.render();
+        assert!(
+            cut.contains("%9: bv3 = rm(%1);") && cut.contains("(%7, %9);"),
+            "{cut}"
+        );
+        assert!(
+            zoom.external_defs()
+                .iter()
+                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(1))),
+            "{cut}"
+        );
+        assert_eq!(cut.matches("fsqrt[").count(), 1, "{cut}");
+    });
+}
+
+#[test]
+fn live_edge_modes_share_the_earliest_definition_even_in_reverse_use_order() {
+    let text = Fixture::new(
+        "fn @edge(%take: bv1) -> (bv3, bv3) {
+        entry: %m: bv32 = read_reg[23, bv32]
+            %a: bv1 = extract[13, bv1] %m
+            %b: bv1 = extract[14, bv1] %m
+            %c: bv1 = xor %a, %b
+            %d: bv2 = concat %c, %b
+            %first: bv3 = concat 0:bv1, %d
+            %later: bv3 = concat 0:bv1, %d
+            br_if %take, done(%later, %first), done(1:bv3, 2:bv3)
+        done(%x: bv3, %y: bv3): ret %x, %y
+    }",
+    )
+    .show(false);
+    assert_eq!(text.matches("rm(").count(), 1, "{text}");
+    assert!(
+        text.contains("%6: bv3 = rm(") && text.contains("(%6, %6)"),
+        "{text}"
     );
 }
 
@@ -261,17 +537,20 @@ fn default_controls_across_blocks_and_compact_solver_status() {
         None,
     );
     assert!(listing.contains("require_default_mxcsr()"), "{listing}");
-    let scope = "Canonical; bounded SMT: sites=16, per_site=limited; outcome=Complete";
+    let scope = "canonical; bounded SMT: sites=16, per_site=limited";
     let proofs = BTreeMap::from([(
         ENTRY,
         FunctionProofs {
             subject_entry: Some(ENTRY),
             body_id: Some(body_id),
-            authority: ProofAuthority::sat_smt(
-                Some(scope.into()),
-                ProofCompleteness::Partial,
-                vec!["default-mxcsr".into()],
-            ),
+            authority: ProofAuthority {
+                run: Some(ProofRun::Complete),
+                ..ProofAuthority::sat_smt(
+                    Some(scope.into()),
+                    ProofCompleteness::Partial,
+                    vec!["default-mxcsr".into()],
+                )
+            },
             constants: BTreeMap::new(),
             branches: vec![format!(
                 "sat-smt pruned: branch @0x1001 unreachable (UNSAT under {scope})"

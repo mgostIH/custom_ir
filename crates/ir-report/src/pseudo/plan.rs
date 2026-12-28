@@ -554,7 +554,7 @@ impl<'a> PseudoPlan<'a> {
                 listing.pop_live_edges(edge_starts);
                 if listing.elided_status.elided > 0 || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
             }
-            if abi_elisions(input) {
+            if super::facts::frame_elisions(input, entry) {
                 listing.elide_register_writes(&omitted, observations.registers);
                 listing.clean_producers(&hidden);
                 listing.plan_call_outputs(observations, &hidden, &callbacks);
@@ -585,7 +585,7 @@ impl<'a> PseudoPlan<'a> {
             listing.forward_parameters();
             listing.compress_aliases();
             listing.plan_expressions(&hidden);
-            listing.forward_status_projections();
+            listing.forward_status_projections(&hidden);
             if !listing.rewrites.is_empty() || listing.aliases.len() != old_aliases { listing.clean_producers(&hidden); }
             listing.plan_entry_params();
             listing.plan_entry_aliases(register_names);
@@ -708,11 +708,12 @@ impl<'a> PseudoPlan<'a> {
     /// completion can supply its new C bit on the success edge, never at the
     /// trap or across a resuming callback. Repeated rounding conversions
     /// must refer to the very same immutable SSA capture.
-    fn forward_status_projections(&mut self) {
+    fn forward_status_projections(&mut self, hidden: &[bool]) {
         let Some(model) = self.status_model else { return; };
         if self.sat_proofs().is_some() || self.rewrites.is_empty() { return; }
-        let mut modes = HashMap::new();
         let mut local = HashMap::new();
+        let edges = self.rewrites.values().any(|r| matches!(r, expr::Rewrite::Rounding(_)))
+            .then(|| self.push_live_edges(hidden));
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if self.dead[n][i] { continue; }
@@ -729,31 +730,30 @@ impl<'a> PseudoPlan<'a> {
                     self.aliases.insert(inst.results[0].id, c);
                 }
             }
-            // Consider consumers, not just FP instructions: a visible copy,
-            // live-out binding or return can need the very same conversion.
+            if edges.is_none() { continue; }
             let args = block.insts.iter().enumerate().filter(|(i, _)| !self.dead[n][*i])
-                .flat_map(|(_, inst)| &inst.args).chain(self.rendered[n].iter().copied());
-            for mode in args {
+                .flat_map(|(i, inst)| emitted_operands(&self.addresses, &self.rewrites, Site::Inst(BlockId(n as u32), i), inst))
+                .chain(self.rendered[n].iter().copied());
+            for arg in args {
+                let mode = resolve_alias(&self.aliases, arg);
                 if self.values.width(mode) == Width::B3
                     && let Some(Def { site: site @ Site::Inst(b, at), .. }) = self.values.def(mode)
+                    && !self.dead[index(b)][at]
                     && let Some(expr::Rewrite::Rounding(word)) = self.rewrites.get(&site)
                 {
+                    // A zoom can cut any dominating block. Share only definitions
+                    // in the same block, always choosing the earliest definition
+                    // even if the later one was consumed first.
                     let capture = resolve_alias(&self.aliases, word);
-                    let (owner, prior) = *modes.entry(capture).or_insert((index(b), mode));
-                    if prior != mode && self.cfg.dominates(owner, index(b)) && owner != index(b) {
-                        self.aliases.insert(value(mode).expect("rounding definition"), prior);
-                    } else {
-                        // A later FP instruction may use an earlier conversion.
-                        // Always choose the first definition, never first use.
-                        let first = local.entry((b, capture)).or_insert((at, mode));
-                        if first.1 != mode {
-                            let later = if at < first.0 { std::mem::replace(first, (at, mode)).1 } else { mode };
-                            self.aliases.insert(value(later).expect("rounding definition"), first.1);
-                        }
+                    let first = local.entry((b, capture)).or_insert((at, mode));
+                    if first.1 != mode {
+                        let later = if at < first.0 { std::mem::replace(first, (at, mode)).1 } else { mode };
+                        self.aliases.insert(value(later).expect("rounding definition"), first.1);
                     }
                 }
             }
         }
+        if let Some(starts) = edges { self.pop_live_edges(starts); }
         self.compress_aliases();
     }
 }
@@ -764,7 +764,7 @@ impl<'a> PseudoPlan<'a> {
     fn frame_coordinates<'b>(&self, reads: &'b super::facts::CallFlagReads) -> Option<FrameCoordinates<'a, 'b>> {
         let frame = self.input.analysis.frames.get(&self.entry)?;
         let abi = self.input.abi;
-        if !abi_elisions(self.input) || frame.slots.is_empty() || frame.contract() != self.input.frame
+        if !super::facts::frame_elisions(self.input, self.entry) || frame.slots.is_empty() || frame.contract() != self.input.frame
             || frame.stack_pointer() != Some(abi.stack_pointer) || frame.stack_pointer_width() != Some(abi.pointer_width)
         { return None; }
         Some(FrameCoordinates { frame, adrift: reads.adrift(self.entry) })
@@ -926,7 +926,7 @@ impl<'a> PseudoPlan<'a> {
         normalize::dominated_constants(self);
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
-                if !self.dead[n][i] && let Some(rewrite) = normalize::exact(&self.values, inst) {
+                if !self.dead[n][i] && let Some(rewrite) = normalize::exact(&self.values, &self.aliases, inst) {
                     self.rewrites.entry(Site::Inst(BlockId(n as u32), i)).or_insert(rewrite);
                 }
             }

@@ -73,6 +73,25 @@ impl BranchWitness {
     }
 }
 
+/// Execution of a bounded proof search, independent of coverage, validity,
+/// and whether the search proved any facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofRun {
+    Complete,
+    Skipped,
+    Interrupted,
+}
+
+impl ProofRun {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Skipped => "skipped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ProofStatus {
     #[default]

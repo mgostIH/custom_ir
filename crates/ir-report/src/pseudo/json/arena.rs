@@ -122,7 +122,7 @@ fn proof(function: &DecompFunc) -> Value {
         let authority = facts.effective_authority();
         row["validity"] = json!(schema::validity(authority.validity));
         row["completeness"] = json!(schema::completeness(authority.completeness));
-        row["run"] = json!(authority.run_status());
+        row["run"] = json!(authority.run.map(crate::pseudo::ProofRun::label));
         row["premises"] = json!(authority.premises);
         row["scope"] = json!(authority.scope);
     }

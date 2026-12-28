@@ -181,7 +181,11 @@ fn packed<'a>(
     }
 }
 
-pub(super) fn exact<'a>(v: &Values<'a>, inst: &'a Inst) -> Option<Rewrite<'a>> {
+pub(super) fn exact<'a>(
+    v: &Values<'a>,
+    aliases: &HashMap<ValueId, &'a Operand>,
+    inst: &'a Inst,
+) -> Option<Rewrite<'a>> {
     let out = inst.results.first()?.width;
     let same = |base: &'a Operand| Rewrite::Slice {
         base,
@@ -228,22 +232,35 @@ pub(super) fn exact<'a>(v: &Values<'a>, inst: &'a Inst) -> Option<Rewrite<'a>> {
             Some(Rewrite::Literal(Bits::from_u64(out, 0)))
         }
         (Op::Binary(Binary::Or), [a, b]) => {
-            if a == b {
+            // Status projection can replace an entire sticky OR with its
+            // control capture. Its original operands may already be dead.
+            let resolve = |x| resolve_alias(aliases, x);
+            let (left, right) = (resolve(a), resolve(b));
+            if left == right {
                 return Some(same(a));
             }
             if let Some(x) = v.zero_side(a, b) {
                 return Some(same(x));
             }
-            let (l, r) = binary(v, a, Binary::Or)?;
-            let (p, q) = binary(v, b, Binary::Or)?;
-            let rest = if l == p || r == p {
+            let lhs = binary(v, left, Binary::Or);
+            let rhs = binary(v, right, Binary::Or);
+            let contains = |(x, y), z| resolve(x) == z || resolve(y) == z;
+            if lhs.is_some_and(|pair| contains(pair, right)) {
+                return Some(same(a));
+            }
+            if rhs.is_some_and(|pair| contains(pair, left)) {
+                return Some(same(b));
+            }
+            let pair = lhs?;
+            let (p, q) = rhs?;
+            let rest = if contains(pair, resolve(p)) {
                 q
-            } else if l == q || r == q {
+            } else if contains(pair, resolve(q)) {
                 p
             } else {
                 return None;
             };
-            Some(if l == rest || r == rest {
+            Some(if contains(pair, resolve(rest)) {
                 same(a)
             } else {
                 Rewrite::Binary(Binary::Or, a, rest)

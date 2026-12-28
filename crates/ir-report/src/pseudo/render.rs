@@ -289,7 +289,7 @@ impl<S, W> Text<'_, S, W> {
             }
         }
         let bounded = f.facts.as_deref().filter(|_| self.compact())
-            .and_then(|p| p.authority.run_status());
+            .and_then(|p| p.authority.run).map(super::ProofRun::label);
         if let (Some(proofs), Some(run)) = (f.facts.as_deref(), bounded) {
             let authority = proofs.effective_authority();
             let coverage = match authority.completeness {
