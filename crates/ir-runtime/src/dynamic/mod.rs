@@ -233,7 +233,7 @@ impl Execution {
         let validity = if slots == 0 { 0 } else { 512 + slots * 128 };
         self.ram
             .retained_bytes()
-            .saturating_add(size_of::<Self>() + validity + self.registers.len() * 256)
+            .saturating_add(size_of::<Self>() + 1024 + self.registers.len() * 256 + validity)
     }
 }
 

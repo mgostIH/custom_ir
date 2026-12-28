@@ -235,6 +235,20 @@ fn invalidating_replay(ir_steps: usize) -> Result<DynamicMachine> {
 }
 
 #[test]
+fn checkpoint_charges_register_and_ram_roots_without_invalid_slots() -> Result<()> {
+    let mut config = DynamicConfig::new(CODE);
+    config.map(CODE, vec![0x90], Permissions::X)?;
+    config.limits.checkpoints.max_total_bytes = 1024;
+    assert!(matches!(
+        machine(config)?.checkpoint(),
+        Err(DynamicExecError::Runtime(
+            RuntimeError::CheckpointBudgetExceeded { .. }
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
 fn checkpoint_byte_limit_charges_invalid_replay_slots() -> Result<()> {
     let mut guest = invalidating_replay(4096)?;
     let initial = guest.checkpoint()?;
