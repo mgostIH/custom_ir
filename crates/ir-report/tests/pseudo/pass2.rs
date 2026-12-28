@@ -5,6 +5,7 @@ use ir_report::{
     pseudo::{
         DecompFunc, DecompVerifier, ExprId, FunctionProofs, PlanDisposition, ProofAuthority,
         ProofCompleteness, ProofRun, decompile_report, render_pseudo_json_compact,
+        render_pseudo_json_pretty, render_pseudo_json_to_string,
     },
 };
 use serde_json::Value;
@@ -127,6 +128,12 @@ fn unobserved_reads_need_total_aligned_loader_evidence_and_an_observer_exclusion
             body["assumptions"]["unobserved_immutable_reads"],
             assume && !strict
         );
+        if bus == HostBus::GenericBus && !assume && normal && bound && !strict {
+            assert!(listing.lines().any(|line| line.trim_start().starts_with("read32(0x3000:bv64")
+                && line.contains("/* le align=4 */; // unused result elided")), "{listing}");
+            assert!(body["nodes"].as_array().unwrap().iter().any(|n| n["result_elided"] == true
+                && n["operation"]["kind"] == "read_mem" && n.get("discharge").is_none()));
+        }
         let discharged: Vec<_> = body["nodes"]
             .as_array()
             .unwrap()
@@ -347,7 +354,21 @@ fn thumb_link_carrier_is_not_the_function_result() {
             )
         };
         let exit = ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus);
-        let listing = arm(&source, &exit, false).render();
+        // Even a same-block save and reload of a proved-private slot must
+        // perform the read when GenericBus can observe the transaction.
+        let retained_read = arm(&source, &exit, false);
+        let listing = retained_read.render();
+        assert_eq!(
+            retained_read.provenance().disposition(inst(0, 8)),
+            Some(PlanDisposition::Printed),
+            "{listing}"
+        );
+        let ram = ObservationContract::canonical(MemoryContract::Normal, HostBus::PlainRam);
+        let private = arm(&source, &ram, false);
+        assert!(matches!(
+            private.provenance().disposition(inst(0, 8)),
+            Some(PlanDisposition::Summarized(_))
+        ), "{}", private.render());
         let line = listing
             .lines()
             .find(|line| line.contains("return_state"))
@@ -383,6 +404,66 @@ fn thumb_link_carrier_is_not_the_function_result() {
             "{through}"
         );
     }
+}
+
+#[test]
+fn thumb_unchanged_pc_writeback_is_not_a_return_target_witness() {
+    let owner = observed(
+        "fn @bx() -> () {
+        entry: %lr: bv32 = read_reg[14, bv32]
+            %bit: bv1 = extract[0, bv1] %lr
+            %ctx: bv32 = zext[bv32] %bit
+            %mask: bv32 = select %bit, 0xfffffffe:bv32, 0xfffffffc:bv32
+            %target: bv32 = and %lr, %mask
+            write_reg[20, bv1] %bit
+            write_reg[15, bv32] 0x1234:bv32
+            %pc: bv32 = read_reg[15, bv32]
+            write_reg[15, bv32] %pc
+            indirect_jump %ctx, %target
+        }",
+        &arch_common::abi::AAPCS,
+        &ObservationContract::canonical(MemoryContract::Normal, HostBus::GenericBus),
+        Image {
+            placement: ir_index::ImagePlacement::Unmapped,
+            readonly: &[],
+            mappings: &[],
+            ..pool_image(ReadonlyContract::Supplied)
+        },
+        &PseudoOptions::default(),
+    );
+    let text = owner.render();
+    assert!(text.contains("return") && !text.contains("jump_indirect"), "{text}");
+    assert_eq!(text.matches("pc = 0x1234;").count(), 1, "{text}");
+}
+
+#[test]
+fn inherited_result_lane_retains_its_proved_width() {
+    let fixture = Fixture::new(
+        "fn @mixed(%c: bv1) -> () {
+        entry: br_if %c, left, right
+        left: write_reg[2, bv32] 1:bv32
+            jump done
+        right: write_reg[2, bv32] 2:bv32
+            jump done
+        done: %sp: bv64 = read_reg[4, bv64]
+            %ra: bv64 = read_mem[bv64, le, align=1] %sp
+            %pop: bv64 = add %sp, 8:bv64
+            write_reg[0, bv64] 9:bv64
+            write_reg[4, bv64] %pop
+            indirect_jump 0:bv32, %ra
+        }",
+    );
+    fixture.with_prepared_abi(&arch_common::abi::SYSV, MemoryContract::Normal, None, |input| {
+        let f = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let text = f.render();
+        assert!(text.contains("return_state { rax: 9, rdx: rdx:bv32 }"), "{text}");
+        let doc: Value = serde_json::from_str(&f.to_json().unwrap()).unwrap();
+        let nodes = doc["functions"][0]["nodes"].as_array().unwrap();
+        let lanes = nodes.iter().find_map(|node| node["return_state"].as_array()).unwrap();
+        assert_eq!(lanes[1]["register"], 2);
+        assert_eq!(lanes[1]["width_bits"], 32);
+        assert!(lanes[1]["value"].is_null());
+    });
 }
 
 #[test]
@@ -455,7 +536,7 @@ fn dedup_survivor_in_zoom_uses_the_imported_control_capture() {
 }
 
 #[test]
-fn rounding_modes_do_not_cross_zoom_cuts() {
+fn dominating_rounding_mode_is_imported_across_zoom_cuts() {
     let fixture = Fixture::new(
         "fn @split(%x: bv32) -> bv32 {
         entry: %m: bv32 = read_reg[23, bv32]
@@ -476,13 +557,14 @@ fn rounding_modes_do_not_cross_zoom_cuts() {
         let zoom = f.zoom([BlockId(1)]).unwrap();
         let cut = zoom.render();
         assert!(
-            cut.contains("%9: bv3 = rm(%1);") && cut.contains("(%7, %9);"),
+            cut.contains("external defs: %6: bv3, %7: bv32") && cut.contains("(%7, %6);")
+                && !cut.contains("rm(") && f.render().matches("rm(").count() == 1,
             "{cut}"
         );
         assert!(
             zoom.external_defs()
                 .iter()
-                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(1))),
+                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(6))),
             "{cut}"
         );
         assert_eq!(cut.matches("fsqrt[").count(), 1, "{cut}");
@@ -713,8 +795,20 @@ fn automatic_strict_fallback_keeps_the_run_but_not_its_facts() {
         assert!(f.strict());
         assert_eq!(f.render(), baseline.render());
         assert_eq!(f.proof_status().label(), "Incomplete");
+        let default = render_pseudo_json_to_string(input, &opts, None).unwrap();
+        let mut pretty = Vec::new();
+        render_pseudo_json_pretty(&mut pretty, input, &opts, None).unwrap();
+        assert_eq!(default.as_bytes(), pretty);
+        assert!(default.lines().count() > 1);
+        let mut compact = Vec::new();
+        render_pseudo_json_compact(&mut compact, input, &opts, None).unwrap();
+        assert_eq!(std::str::from_utf8(&compact).unwrap().lines().count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&compact).unwrap(),
+            serde_json::from_str::<Value>(&default).unwrap()
+        );
         for projection in [
-            ir_report::pseudo::render_pseudo_json_to_string(input, &opts, None).unwrap(),
+            default,
             f.to_json().unwrap(),
             f.zoom([BlockId(0)]).unwrap().to_json().unwrap(),
         ] {
@@ -740,6 +834,29 @@ fn automatic_strict_fallback_keeps_the_run_but_not_its_facts() {
 }
 
 #[test]
+fn report_registers_include_indexed_inputs_with_no_register_instruction() {
+    let fixture = Fixture::new(
+        "fn @caller() -> () {
+        entry: call 0:bv32, 0x2000:bv64, done
+        done: ret
+        }",
+    );
+    let mut callee = PublishedSummary::fixture();
+    callee.edit_identity().entry = CALLEE.into();
+    callee.edit_local().inputs = vec![2];
+    callee.edit_local().direct_inputs = vec![2];
+    callee.edit_joined().indirect_sites = Some(vec![]);
+    let index = observer_index(vec![callee]);
+    fixture.with_prepared(MemoryContract::Normal, Some(&index), |input| {
+        let doc = render_pseudo_json_to_string(input, &PseudoOptions::default(), None).unwrap();
+        let json: Value = serde_json::from_str(&doc).unwrap();
+        let f = &json["functions"][0];
+        assert!(f["params"].as_array().unwrap().iter().any(|r| r["reg_id"] == 2), "{doc}");
+        assert_eq!(f["registers"]["2"], "rdx");
+    });
+}
+
+#[test]
 fn structured_capabilities_and_consistent_big_endian_access() {
     let fixture = Fixture::new(
         "fn @access() -> (bv32, bv64) {
@@ -755,6 +872,9 @@ fn structured_capabilities_and_consistent_big_endian_access() {
         let doc: Value = serde_json::from_slice(&bytes).unwrap();
         let f = &doc["functions"][0];
         let caps = &f["capabilities"];
+        for lane in ["inputs", "outputs"].iter().flat_map(|&key| caps[key].as_array().unwrap()) {
+            assert!(f["registers"][lane["register"].to_string()].is_string(), "{lane}");
+        }
         assert!(
             caps["inputs"][0]["evidence"].is_array() && caps["inputs"][0]["tags"].is_array(),
             "{caps}"

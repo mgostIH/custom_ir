@@ -22,9 +22,19 @@ impl<S, W> Text<'_, S, W> {
     }
 
     fn imported(&self, id: ExprId) -> bool {
-        self.view
-            .zoom
-            .is_some_and(|z| z.external_defs.binary_search(&id).is_ok())
+        self.view.zoom.is_some_and(|z| z.external_defs.binary_search(&id).is_ok())
+    }
+
+    // Only immutable entry captures can be spelled through an omitted
+    // producer. Never replay a load or a read of a mutable register.
+    fn imported_entry(&self, id: ExprId) -> Option<RegId> {
+        if self.opts.strict || self.f.expression_name(id).is_some()
+            || self.f.display_hint(id).is_some() || self.f.expanded(id)
+        { return None; }
+        let Recovery::Capture { entry: Some(reg), stack: None } = self.f.definition_recipe(id)?.recovery else {
+            return None;
+        };
+        self.meta.signature.contains(&(reg, Some(self.width(id)))).then_some(reg)
     }
 
     pub(super) fn captured(&self, id: ExprId) -> bool {
@@ -36,7 +46,7 @@ impl<S, W> Text<'_, S, W> {
             return id;
         }
         let resolved = self.f.display.resolve(id);
-        if resolved != id && self.view.zoom.is_some() && !self.defined_here(resolved) {
+        if resolved != id && self.view.zoom.is_some() && !self.defined_here(resolved) && !self.imported(resolved) {
             return id;
         }
         resolved
@@ -213,7 +223,12 @@ impl<S, W> Text<'_, S, W> {
                 && !matches!(
                     row.disposition,
                     PlanDisposition::FoldedInto(_)
-                        | PlanDisposition::Elided(ElisionReason::UnusedProducer | ElisionReason::ImmutableRead)
+                        // A cut can expose the flag operands on an L1 edge
+                        // even when the complete function only commits dead
+                        // flags. Materialize the input as well as its extracts.
+                        | PlanDisposition::Elided(ElisionReason::UnusedProducer
+                            | ElisionReason::ImmutableRead | ElisionReason::DeadStatusUpdate)
+                        | PlanDisposition::Summarized(SummaryKind::Frame)
                 )
             {
                 continue;
@@ -333,10 +348,22 @@ impl<S, W> Text<'_, S, W> {
         ))
     }
 
+    fn operand_name(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
+        if (cfg!(debug_assertions) || self.view.zoom.is_some())
+            && let Some(value) = self.f.expressions[id.0].value()
+        {
+            self.extra_uses.record(value, self.f.expression_name(id).is_some(), || self.imported(id));
+        }
+        self.name(out, id)
+    }
+
     pub(super) fn operand(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
         let id = self.resolve(id);
+        if self.imported(id) && let Some(reg) = self.imported_entry(id) {
+            return write!(out, "{}", self.entry_name(reg));
+        }
         if self.imported(id) || self.view.materialized.contains(&id) && self.f.expanded(id) {
-            return self.name(out, id);
+            return self.operand_name(out, id);
         }
         if let Some((bits, authority)) = self.proved(id) {
             self.literal(out, bits, true)?;
@@ -358,7 +385,7 @@ impl<S, W> Text<'_, S, W> {
                 .operation(self.recipe(site).statement)
                 .expect("instruction");
             if !op.is_total_pure() {
-                return self.name(out, id);
+                return self.operand_name(out, id);
             }
             if let Op::Const(bits) = op {
                 self.literal(out, bits, true)?;
@@ -373,7 +400,7 @@ impl<S, W> Text<'_, S, W> {
                     if i != 0 {
                         write!(out, ", ")?;
                     }
-                    self.name(out, arg)?;
+                    self.operand_name(out, arg)?;
                 }
                 write!(out, ")")?;
             }
@@ -389,7 +416,7 @@ impl<S, W> Text<'_, S, W> {
                 self.f.nodes[row.statement.0].site().expect("definition"),
             );
         }
-        self.name(out, id)
+        self.operand_name(out, id)
     }
 
     fn literal(&self, out: &mut impl Write, bits: &Bits, typed: bool) -> io::Result<()> {
@@ -456,9 +483,10 @@ impl<S, W> Text<'_, S, W> {
     }
 
     pub(super) fn entry_param(&self, id: ExprId) -> Option<RegId> {
-        if self.width(id) != self.meta.pointer_width || self.captured(id) {
+        if self.width(id) != self.meta.pointer_width || self.view.materialized.contains(&id) {
             return None;
         }
+        if self.imported(id) { return self.imported_entry(id); }
         let Recovery::Capture { entry, .. } = self.f.definition_recipe(id)?.recovery else {
             return None;
         };
@@ -530,8 +558,17 @@ impl<S, W> Text<'_, S, W> {
             } else {
                 row.result_count
             };
+            if count == 0 && let Some(Op::ReadMem(access)) = self.f.operation(row.statement) {
+                write!(out, "read{}(", access.width.bits())?;
+                self.operand(out, self.inputs(site)[0])?;
+                write!(out, ")")?;
+                Self::access_note(out, *access)?;
+                write!(out, "; // unused result elided")?;
+                self.trace(out, state, site, true)?;
+                return writeln!(out);
+            }
             self.bindings(out, results.iter().take(count).copied())?;
-            if !results.is_empty() {
+            if count != 0 {
                 write!(out, " = ")?;
             }
             self.expression(out, site)?;
@@ -946,16 +983,20 @@ impl<S, W> Text<'_, S, W> {
         self.inferred(out, rhs)
     }
 
+    fn access_note(out: &mut impl Write, access: Access) -> io::Result<()> {
+        if access.endian == Endian::Big || access.align != 1 {
+            let order = if access.endian == Endian::Big { "be" } else { "le" };
+            write!(out, " /* {order} align={} */", access.align)?;
+        }
+        Ok(())
+    }
+
     fn memory(&self, out: &mut impl Write, site: Site, store: bool) -> io::Result<()> {
         let Recovery::Memory(view) = &self.recipe(site).recovery else {
             unreachable!("planned memory access")
         };
         let addr = view.address;
-        let Access {
-            width,
-            endian,
-            align,
-        } = view.access;
+        let width = view.access.width;
         if let AddressForm::Indexed { index, address } = view.form && !self.captured(addr) {
             write!(out, "{}{}[{address:#x} + ", if store { "store" } else { "load" }, width.bits())?;
             self.operand(out, index)?;
@@ -984,7 +1025,8 @@ impl<S, W> Text<'_, S, W> {
                 write!(out, ")")?;
             }
         } else if let AddressForm::Field { base, offset } = view.form
-            && !self.captured(addr)
+            && (!self.captured(addr) || self.imported(addr) && self.imported_entry(base).is_some()
+                && self.f.expression_name(addr).is_none() && self.f.display_hint(addr).is_none())
         {
             let field = view.field.as_ref().expect("planned field spelling");
             if let Some(alts) = &field.alternatives {
@@ -1054,13 +1096,7 @@ impl<S, W> Text<'_, S, W> {
             self.operand(out, addr)?;
             write!(out, ")")?;
         }
-        if endian == Endian::Big || align != 1 {
-            write!(
-                out,
-                " /* {} align={align} */",
-                if endian == Endian::Big { "be" } else { "le" }
-            )?;
-        }
+        Self::access_note(out, view.access)?;
         if !self.opts.strict && self.opts.verbose
             && let Some(strided) = self.meta.strides.get(&site)
         {
@@ -1087,7 +1123,7 @@ impl<S, W> Text<'_, S, W> {
             let fmt_val = |id: ValueId| -> io::Result<String> {
                 let mut buf = Vec::new();
                 if let Some(&expr) = self.meta.stride_ids.get(&id) {
-                    self.operand(&mut buf, expr)?;
+                    self.extra_uses.during(ssa::Context::Note, || self.operand(&mut buf, expr))?;
                 } else {
                     write!(buf, "%{}", id.0)?;
                 }
@@ -1203,7 +1239,7 @@ impl<S, W> Text<'_, S, W> {
             || self.f.expanded(id)
         {
             let mut buf = Vec::new();
-            self.operand(&mut buf, id)?;
+            self.extra_uses.during(ssa::Context::Note, || self.operand(&mut buf, id))?;
             let text = std::str::from_utf8(&buf).map_err(io::Error::other)?;
             return out.write_all(text.replace("/*", "[").replace("*/", "]").as_bytes());
         }

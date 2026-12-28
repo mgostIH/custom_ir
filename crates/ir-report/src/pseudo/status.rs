@@ -234,6 +234,12 @@ impl StatusRegisterModel {
             })
         };
         let raw = [(a, b), (b, a)].into_iter().find_map(|(de, gate)| is_neither(gate).then_some(de))?;
+        // Constant FP operands can leave one half of the two-source
+        // denormal expression gated off: (subnormal(x) & 1) | (0 & finite(x)).
+        let raw = if let Some((a, b)) = Self::binary_args(values, raw, Binary::Or) {
+            let (a, b) = (values.boolean(a), values.boolean(b));
+            values.zero_side(a, b).unwrap_or(raw)
+        } else { values.boolean(raw) };
         let source = Self::match_denormal_source(values, raw).unwrap_or(SseDenormal::Other(raw));
         Some(source.normalized(values))
     }

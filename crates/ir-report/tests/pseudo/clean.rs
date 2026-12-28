@@ -100,8 +100,8 @@ exit(%left: bv64, %right: bv64):
 }";
     let text = Fixture::new(source).show(false);
     assert!(text.contains("bb1(%3: bv64, %4: bv64):") && text.contains("*(bv64*)(%2) = 0x2a:bv64"), "{text}");
-    assert!(text.contains("loop_more_bb1: bv1 = %3 != %4;") && text.contains("continue bb1(%4, %3); // parallel")
-        && text.contains("} while (loop_more_bb1);") && text.contains("return (%3, %4);") && !text.contains("bb2"), "{text}");
+    assert!(text.contains("if (%3 != %4) {") && text.contains("continue bb1(%4, %3); // parallel")
+        && !text.contains("while (") && text.contains("break;") && text.contains("return (%3, %4);") && !text.contains("bb2"), "{text}");
     let effect = Fixture::new(&source.replace("latch:\n", "latch:\n    barrier[2]\n")).show(false);
     assert!(effect.contains("barrier[2]()") && !effect.contains("do {"), "{effect}");
     let varying = Fixture::new(&source.replace("%a, %ptr, %k)", "%a, %ptr, 43:bv64)")).show(false);

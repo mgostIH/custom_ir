@@ -305,7 +305,9 @@ pub struct CallRecipe {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReturnLane {
     Value(ExprId),
-    State(RegId, Option<ExprId>),
+    /// A named machine lane. An inherited value has a proved width even
+    /// when there is no expression at the return site.
+    State(RegId, Width, Option<ExprId>),
     Register(RegId, Width),
 }
 
@@ -398,7 +400,7 @@ impl Recovery {
             }
             Self::Return(lanes) => {
                 for lane in lanes.iter() {
-                    if let ReturnLane::Value(id) | ReturnLane::State(_, Some(id)) = lane {
+                    if let ReturnLane::Value(id) | ReturnLane::State(_, _, Some(id)) = lane {
                         visit(*id);
                     }
                 }

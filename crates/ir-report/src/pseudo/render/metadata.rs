@@ -524,6 +524,12 @@ impl PseudoPlan<'_> {
             )?;
         }
         if !self.opts.strict {
+            if self.input.isa == "gba" && let Some(primary) = self.input.abi.results.first()
+                && let Some(frame) = self.input.analysis.frames.get(&self.entry)
+                && frame.machine_returns.values().any(|ret| ret.scratch == Some(*primary))
+            {
+                writeln!(out, "  // At BX via {}, the saved link overwrites that register; not an ABI result.", self.reg(*primary))?;
+            }
             if self.opts.assume_unobserved_immutable_reads {
                 writeln!(out, "  // Assumes mapped loader-bound immutable reads have no device, trace or callback observers.")?;
             }

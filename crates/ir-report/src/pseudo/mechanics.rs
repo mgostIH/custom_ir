@@ -12,6 +12,10 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub call_pushes: Vec<Option<usize>>,
     pub reads: BTreeSet<Site>,
+    /// Proving the BX token does not discharge a bus transaction.
+    pub observed_link_reads: BTreeSet<Site>,
+    /// Final PC writes independently proved equal to the return target.
+    pub implicit_return_pc: BTreeSet<BlockId>,
     /// Proved stack link tokens committed to an ABI-volatile BX carrier.
     /// Finalize only after the hidden transfer's register captures die.
     pub link_carriers: Vec<(BlockId, usize, RegId)>,
@@ -160,6 +164,8 @@ impl<'a> Mechanics<'a> {
             call_stack: vec![None; body.blocks.len()],
             call_pushes: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
+            observed_link_reads: BTreeSet::new(),
+            implicit_return_pc: BTreeSet::new(),
             link_carriers: Vec::new(),
             spilled: BTreeSet::new(),
             implicit_restores: BTreeSet::new(),
@@ -201,8 +207,9 @@ impl<'a> Mechanics<'a> {
                 let interwork = input.isa == "gba" && matches!(abi.return_address, ReturnAddress::Interwork { .. });
                 // A proved interworking exit witnesses the link token, not a
                 // prototype. A POP into a volatile carrier is not a return lane.
-                if interwork && elide && !host_observed && abi.name == "aapcs"
-                    && input.functions.owner(&entry).is_some_and(|owner| std::ptr::eq(owner.function(), body))
+                if interwork && elide && abi.name == "aapcs"
+                    && let Some(owner) = input.functions.owner(&entry)
+                    && std::ptr::eq(owner.function(), body)
                     && let Term::IndirectJump { context, target } = &block.term
                     && let Some(token) = ir_passes::returns::interwork_token(context, target, |a| values.def(a).map(|d| d.inst))
                     && let Some(raw) = values.def(token).and_then(|d| {
@@ -211,6 +218,9 @@ impl<'a> Mechanics<'a> {
                         } else { Some(token) }
                     })
                     && let Some(load) = values.def(raw)
+                    && let Site::Inst(load_block, at) = load.site
+                    && load_block == id
+                    && block.insts[at + 1..].iter().all(|inst| input.memory.register_effect(&inst.op) == RegisterEffect::Preserve)
                     && let Op::ReadMem(access) = load.inst.op
                     && access.width == Width::B32 && access.endian == Endian::Little
                     && matches!(access.align, 1 | 4)
@@ -223,7 +233,13 @@ impl<'a> Mechanics<'a> {
                                 && slot.reads.contains(&load.site)
                         }))
                 {
-                    plan.reads.insert(load.site);
+                    // The carrier commit and the read have separate observers.
+                    // An immutable-image assumption never covers stack bytes.
+                    if !host_observed && super::immutable::ordinary(owner.observation(), false) {
+                        plan.reads.insert(load.site);
+                    } else {
+                        plan.observed_link_reads.insert(load.site);
+                    }
                     for (i, inst) in block.insts.iter().enumerate() {
                         let Op::WriteReg(reg, Width::B32) = inst.op else { continue; };
                         if (Some(reg) == ret.scratch || matches!(reg.0, 2 | 3 | 12) && !abi.is_result_register(reg))
@@ -255,6 +271,14 @@ impl<'a> Mechanics<'a> {
                     }
                 }
                 for reg in abi.all_result_registers_with_companions().filter(|&reg| Some(reg) != ret.scratch) {
+                    // A secondary lane inherited across a join is only an
+                    // AAPCS result with a caller witness. Its physical writes
+                    // remain governed by register liveness.
+                    let secondary = interwork && abi.results.first() != Some(&reg)
+                        && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed));
+                    if secondary && ret.scratch == abi.results.first().copied() {
+                        continue;
+                    }
                     if let Some((i, _)) = result_write(input, block, reg) {
                         let primary = if abi.is_result_companion(reg) {
                             None
@@ -263,7 +287,7 @@ impl<'a> Mechanics<'a> {
                         } else {
                             abi.fp_results.first()
                         };
-                        if !interwork && primary.is_some_and(|&primary| primary != reg)
+                        if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
                         { continue; }
@@ -291,12 +315,12 @@ impl<'a> Mechanics<'a> {
                             continue;
                         }
                         let arg = &block.insts[i].args[0];
-                        results.push(if interwork { ReturnValue::State(reg, arg) } else { ReturnValue::Expr(arg) });
+                        results.push(ReturnValue::State(reg, arg));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
                                 && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
                         }) { dead[n][i] = true; }
-                    } else if input.analysis.signatures.get(&entry).is_some_and(|s| s.outputs.contains_key(&reg))
+                    } else if !secondary && input.analysis.signatures.get(&entry).is_some_and(|s| s.outputs.contains_key(&reg))
                         && let Some(width) = inherited_result(input, entry, body, cfg, n, reg, &mut 128)
                     {
                         results.push(ReturnValue::Reg(reg, width));
@@ -307,6 +331,20 @@ impl<'a> Mechanics<'a> {
                     && !results.iter().any(|r| matches!(r, ReturnValue::Reg(reg, _) | ReturnValue::State(reg, _) if *reg == primary))
                 {
                     results.insert(0, ReturnValue::Reg(primary, abi.pointer_width));
+                }
+                // A Thumb POP into r0 overwrites every reaching r0. Show the
+                // actual saved link at the exit, never an invented return of
+                // one of the predecessor values (or the remaining scratch r1).
+                if interwork && let Some(reg) = ret.scratch
+                    && abi.results.first() == Some(&reg)
+                    && let Some((i, _)) = result_write(input, block, reg)
+                {
+                    results.insert(0, ReturnValue::State(reg, &block.insts[i].args[0]));
+                }
+                // A machine transfer proves no tuple/struct signature. Keep
+                // the traditional scalar spelling only for a single lane.
+                if !interwork && let [ReturnValue::State(_, arg)] = results.as_slice() {
+                    results[0] = ReturnValue::Expr(arg);
                 }
                 plan.returns[n] = Some(results);
                 if elide && matches!(abi.return_address, ReturnAddress::Stack { .. }) {
@@ -356,6 +394,9 @@ impl<'a> Mechanics<'a> {
                             })
                         {
                             dead[n][i] = true;
+                            if Some(reg) == abi.program_counter {
+                                plan.implicit_return_pc.insert(id);
+                            }
                         }
                     }
                 }
@@ -439,6 +480,7 @@ impl<'a> Mechanics<'a> {
         for web in &frame.scoped {
             let [save @ Site::Inst(block, i)] = web.writes.as_slice() else { continue; };
             if web.realigned.is_some() || web.has_entry || web.reads.is_empty()
+                || web.reads.iter().any(|site| self.observed_link_reads.contains(site))
                 || frame.slots.get(&(web.offset, web.width)).is_none_or(|slot| {
                     slot.kind != SlotKind::Local || slot.lifetime != SlotLifetime::NonEscaping
                         || slot.writes != web.writes || slot.reads != web.reads

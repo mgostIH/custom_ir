@@ -710,7 +710,7 @@ impl<'a> PseudoPlan<'a> {
     fn forward_status_projections(&mut self, hidden: &[bool]) {
         let Some(model) = self.status_model else { return; };
         if self.sat_proofs().is_some() || self.rewrites.is_empty() { return; }
-        let mut local = HashMap::new();
+        let mut modes = HashMap::new();
         let edges = self.rewrites.values().any(|r| matches!(r, expr::Rewrite::Rounding(_)))
             .then(|| self.push_live_edges(hidden));
         for (n, block) in self.body.blocks.iter().enumerate() {
@@ -740,14 +740,19 @@ impl<'a> PseudoPlan<'a> {
                     && !self.dead[index(b)][at]
                     && let Some(expr::Rewrite::Rounding(word)) = self.rewrites.get(&site)
                 {
-                    // A zoom can cut any dominating block. Share only definitions
-                    // in the same block, always choosing the earliest definition
-                    // even if the later one was consumed first.
+                    // The mode is a pure projection of one immutable SSA
+                    // capture. Only a dominating conversion can replace it.
                     let capture = resolve_alias(&self.aliases, word);
-                    let first = local.entry((b, capture)).or_insert((at, mode));
-                    if first.1 != mode {
-                        let later = if at < first.0 { std::mem::replace(first, (at, mode)).1 } else { mode };
-                        self.aliases.insert(value(later).expect("rounding definition"), first.1);
+                    let first = modes.entry(capture).or_insert((b, at, mode));
+                    if first.2 != mode {
+                        let later = if b == first.0 && at < first.1
+                            || b != first.0 && self.cfg.dominates(index(b), index(first.0))
+                        {
+                            std::mem::replace(first, (b, at, mode)).2
+                        } else if b == first.0 || self.cfg.dominates(index(first.0), index(b)) {
+                            mode
+                        } else { continue };
+                        self.aliases.insert(value(later).expect("rounding definition"), first.2);
                     }
                 }
             }
@@ -925,12 +930,18 @@ impl<'a> PseudoPlan<'a> {
         normalize::dominated_constants(self);
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
-                if !self.dead[n][i] && let Some(rewrite) = normalize::exact(&self.values, &self.aliases, inst) {
-                    self.rewrites.entry(Site::Inst(BlockId(n as u32), i)).or_insert(rewrite);
+                if self.dead[n][i] { continue; }
+                let site = Site::Inst(BlockId(n as u32), i);
+                if self.rewrites.contains_key(&site) { continue; }
+                if let Some(arg) = normalize::identity(&self.values, &self.aliases, inst) {
+                    self.aliases.entry(inst.results[0].id).or_insert(arg);
+                } else if let Some(rewrite) = normalize::exact(&self.values, &self.aliases, inst) {
+                    self.rewrites.insert(site, rewrite);
                 }
             }
         }
-        if !self.rewrites.is_empty() { self.clean_producers(hidden); }
+        if !self.aliases.is_empty() { self.compress_aliases(); }
+        if !self.rewrites.is_empty() || !self.aliases.is_empty() { self.clean_producers(hidden); }
         // Only discard the two flag bindings if neither is demanded by
         // instructions, projected terminators, or live parallel edge bindings.
         let mut unused = HashSet::new();
@@ -965,9 +976,10 @@ impl<'a> PseudoPlan<'a> {
                 } else if matches!(inst.op, Op::Adc | Op::Sbb) && inst.results[1..].iter().all(|b| unused.contains(&b.id)) {
                     expr::borrow_mask(&self.values, inst).or_else(|| {
                         (self.values.small(&inst.args[2]) == Some(0)).then(|| {
-                            expr::split_constant(&self.values, inst).unwrap_or_else(|| {
-                                expr::Rewrite::Binary(if inst.op == Op::Sbb { Binary::Sub } else { Binary::Add }, &inst.args[0], &inst.args[1])
-                            })
+                            let (a, b) = (&inst.args[0], &inst.args[1]);
+                            (inst.op == Op::Sbb).then(|| normalize::difference(&self.values, a, b)).flatten()
+                                .or_else(|| expr::split_constant(&self.values, inst))
+                                .unwrap_or_else(|| expr::Rewrite::Binary(if inst.op == Op::Sbb { Binary::Sub } else { Binary::Add }, a, b))
                         })
                     })
                 } else if matches!(inst.op, Op::Binary(Binary::LShr | Binary::AShr)) {
@@ -1160,7 +1172,7 @@ fn reserved_local(name: &str) -> bool {
         | "_Complex" | "_Imaginary" | "_Noreturn" | "_BitInt" | "_Decimal32" | "_Decimal64" | "_Decimal128"
         | "alignas" | "alignof" | "static_assert" | "thread_local" | "constexpr" | "nullptr" | "typeof" | "typeof_unqual")
         || name.strip_prefix("local_").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || ["bb", "bv", "loop_more_bb"].into_iter().any(|p| name.strip_prefix(p)
+        || ["bb", "bv"].into_iter().any(|p| name.strip_prefix(p)
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
 
@@ -1197,7 +1209,7 @@ impl<'a> PseudoPlan<'a> {
                 && !observed.is_some_and(|o| o.contains_key(&reg))
             { regs.insert(reg); }
         }
-        regs.extend(abi.program_counter.filter(|_| matches!(self.input.isa, "x86" | "mips")));
+        regs.extend(abi.program_counter.filter(|_| matches!(self.input.isa, "x86" | "mips" | "gba")));
         self.elide_writes(regs, omitted, observed);
     }
 
@@ -1238,8 +1250,13 @@ impl<'a> PseudoPlan<'a> {
                     Term::Call { .. } => self.call_args[n].reads(self.input, reg)
                         || volatile && !self.call_args[n].known && ir_analysis::extract::destination(&b.term).is_none()
                         || after && !self.call_kills(n, reg),
-                    Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() =>
-                        abi.is_result_register(reg) || exposed(reg),
+                    Term::IndirectJump { .. } if self.mechanics.returns[n].is_some() => {
+                        // Only mechanics can discharge the final Thumb PC
+                        // commit: it must equal the proved BX target.
+                        abi.is_result_register(reg) || exposed(reg)
+                            || self.input.isa == "gba" && Some(reg) == fetch
+                                && !self.mechanics.implicit_return_pc.contains(&BlockId(n as u32))
+                    }
                     Term::IndirectJump { .. } if self.mechanics.tails[n] => {
                         self.call_args[n].reads(self.input, reg)
                             || volatile && !self.call_args[n].known
@@ -2068,6 +2085,15 @@ impl<'a> PseudoPlan<'a> {
                         && !inst.args.iter().any(|a| value(a).is_some_and(|id| self.aliases.contains_key(&id)));
                 let result_count = if self.simple_carry(inst) || matches!(self.rewrites.get(&site), Some(expr::Rewrite::BorrowMask { .. })) {
                     1
+                } else if !self.opts.strict && !self.opts.verbose && disposition == Printed
+                    && let Op::ReadMem(access) = inst.op
+                    && !self.uses.contains_key(&inst.results[0].id)
+                    && let Some(pc) = self.values.small(&inst.args[0])
+                    && self.image.read_bytes(pc, access).is_some()
+                {
+                    // A generic bus can still observe the event even after
+                    // the image supplied every use of its value.
+                    0
                 } else { inst.results.len() };
                 Statement { inst, disposition, verbatim, result_count }
             }).collect();
@@ -2158,6 +2184,11 @@ impl<'a> PseudoPlan<'a> {
                 if !std::ptr::eq(stmt.inst, &b.insts[i]) || !valid(site, stmt.disposition)
                     || stmt.visible() != self.visible(n, i, stmt.inst) || stmt.visible() && !instructions
                 { return Err(format!("missing or invalid instruction bb{n}:{i}")); }
+                if !self.opts.strict && stmt.inst.results.iter().enumerate().any(|(lane, result)| {
+                    self.uses.contains_key(&result.id) && (self.dead[n][i] || lane >= stmt.result_count)
+                }) {
+                    return Err(format!("displayed use of a suppressed result at bb{n}:{i}"));
+                }
                 if stmt.disposition == Elided(ElisionReason::ImmutableRead)
                     && (!self.immutable_reads.contains_key(&site) || !matches!(stmt.inst.op, Op::ReadMem(_))
                         || stmt.inst.results.iter().any(|r| self.uses.contains_key(&r.id)))

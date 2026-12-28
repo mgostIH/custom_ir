@@ -11,7 +11,7 @@ fn binary<'a>(v: &Values<'a>, x: &Operand, op: Binary) -> Option<(&'a Operand, &
 }
 
 /// x xor y = x + y - 2*(x & y); ~x & y = y - (x & y) in Z/(2^n).
-fn difference<'a>(v: &Values<'a>, lhs: &Operand, rhs: &Operand) -> Option<Rewrite<'a>> {
+pub(super) fn difference<'a>(v: &Values<'a>, lhs: &Operand, rhs: &Operand) -> Option<Rewrite<'a>> {
     let (a, b) = binary(v, lhs, Binary::Xor)?;
     let (u, w) = binary(v, rhs, Binary::Add)?;
     if u != w {
@@ -29,6 +29,49 @@ fn difference<'a>(v: &Values<'a>, lhs: &Operand, rhs: &Operand) -> Option<Rewrit
         }
     }
     None
+}
+
+/// A lower bound in the original bitvector width. Limit total visits, not
+/// just depth: a self-doubling DAG must not expand exponentially.
+fn low_zeros(v: &Values<'_>, arg: &Operand, fuel: &mut u8) -> u16 {
+    if *fuel == 0 { return 0; }
+    *fuel -= 1;
+    let width = v.width(arg).bits();
+    if let Some(k) = v.small(arg) { return (k.trailing_zeros() as u16).min(width); }
+    let Some(Def { inst, lane: 0, .. }) = v.def(arg) else { return 0 };
+    match (&inst.op, inst.args.as_slice()) {
+        (Op::Binary(op @ (Binary::Shl | Binary::LShr | Binary::AShr)), [x, count]) => {
+            let Some(n) = v.small(count).filter(|&n| n < u64::from(width)) else { return 0 };
+            if *op == Binary::Shl { n as u16 } else { low_zeros(v, x, fuel).saturating_sub(n as u16) }
+        }
+        (Op::Binary(Binary::Add | Binary::Sub), [a, b]) =>
+            low_zeros(v, a, fuel).min(low_zeros(v, b, fuel)),
+        (Op::Adc | Op::Sbb, [a, b, c]) if v.small(c) == Some(0) =>
+            low_zeros(v, a, fuel).min(low_zeros(v, b, fuel)),
+        _ => 0,
+    }
+}
+
+/// Alias only leaves already present in L1. Consumers (including later
+/// masks) see the selected operand before dead-code and fold budgeting.
+pub(super) fn identity<'a>(
+    v: &Values<'a>, aliases: &HashMap<ValueId, &'a Operand>, inst: &'a Inst,
+) -> Option<&'a Operand> {
+    let get = |x| resolve_alias(aliases, x);
+    match (&inst.op, inst.args.as_slice()) {
+        (Op::Select, [c, yes, no]) => {
+            let bit = v.small(v.boolean(get(c)))?;
+            Some(get(if bit == 0 { no } else { yes }))
+        }
+        (Op::Binary(Binary::And), [a, b]) if v.width(a) == Width::B1 => {
+            let (a, b) = (get(a), get(b));
+            if v.small(a) == Some(1) { Some(b) }
+            else if v.small(b) == Some(1) { Some(a) }
+            else { None }
+        }
+        (Op::Binary(Binary::Or), [a, b]) => v.zero_side(get(a), get(b)),
+        _ => None,
+    }
 }
 
 /// Walk a contiguous interval back through exact projections. Never cross an
@@ -216,6 +259,8 @@ pub(super) fn exact<'a>(
                 signed,
             })
         }
+        (Op::Extract { lo: 0, width: Width::B1 }, [x]) if low_zeros(v, x, &mut 32) != 0 =>
+            Some(Rewrite::Literal(Bits::from_u64(out, 0))),
         (Op::Extract { lo, .. }, [x]) => slice(v, x, *lo, out.bits(), out),
         (Op::Trunc(_), [x]) => slice(v, x, 0, out.bits(), out),
         (Op::Concat, [high, low]) => {
@@ -238,9 +283,6 @@ pub(super) fn exact<'a>(
             let (left, right) = (resolve(a), resolve(b));
             if left == right {
                 return Some(same(left));
-            }
-            if let Some(x) = v.zero_side(left, right) {
-                return Some(same(x));
             }
             let lhs = binary(v, left, Binary::Or);
             let rhs = binary(v, right, Binary::Or);

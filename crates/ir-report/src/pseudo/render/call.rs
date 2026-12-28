@@ -191,7 +191,13 @@ impl<S, W> Text<'_, S, W> {
                     write!(out, " = ")?;
                     self.operand(out, self.inputs(s)[0])?;
                 } else if let Some(origin) = arg.entry {
-                    write!(out, " = {}", self.entry_name(origin))?;
+                    if self.meta.signature.iter().any(|&(reg, _)| reg == origin) {
+                        write!(out, " = {}", self.entry_name(origin))?;
+                    } else {
+                        // An open call may list candidate lanes. This is the
+                        // incoming machine state, not a witnessed parameter.
+                        write!(out, " = incoming({})", self.reg(origin))?;
+                    }
                 } else if let Some(name) = meta.addresses.get(&arg.register) {
                     write!(out, " = {name}")?;
                 }

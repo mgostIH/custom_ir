@@ -850,7 +850,7 @@ fallback:
     .pc(term(1), 0x1102)
     .show(false);
     assert!(
-        switch.contains("switch (%0)") && switch.contains("case 0x1: // bb1 @0x1101 @0x1102"),
+        switch.contains("switch (%0)") && switch.contains("case 0x1: // L1 bb1 @0x1101 @0x1102"),
         "{switch}"
     );
     assert!(!switch.contains("bb1:"), "{switch}");
@@ -2688,7 +2688,7 @@ done:
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("indirect(")).unwrap();
-    assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
+    assert!(call.contains("rdx = incoming(rdx)") && call.contains("linked-library")
         && call.contains("corroborated -> 0x2000 table"), "{text}");
 }
 
@@ -2740,7 +2740,7 @@ done:
     ]);
     let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
     let call = text.lines().find(|line| line.contains("sub_3000(")).unwrap();
-    assert!(call.contains("rdx = entry_rdx") && call.contains("linked-library")
+    assert!(call.contains("rdx = incoming(rdx)") && call.contains("linked-library")
         && call.contains("corroborated -> 0x2000 table"), "{text}");
 }
 
@@ -3157,7 +3157,7 @@ done:
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
         for verbose in [false, true] {
             let text = fixture.render(&PseudoOptions { verbose, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
-            let line = text.lines().find(|line| line.contains("indirect(") && line.contains("(rcx = entry_rcx, rbx);")).unwrap();
+            let line = text.lines().find(|line| line.contains("indirect(") && line.contains("(rcx = incoming(rcx), rbx);")).expect(&text);
             assert_eq!(line.matches("/*").count(), 1, "{text}");
             assert_eq!(line.matches("*/").count(), 1, "{text}");
             assert!(line.contains("arity unproved") && line.contains("corroborated -> 0x2000 table")
@@ -3193,7 +3193,7 @@ fn compact_direct_indexed_call_states_its_argument_premises() {
         };
         let index = CalleeIndex::from_snapshot(&snapshot, DIGEST, "x86", "win64").unwrap();
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.lines().any(|line| line.contains("indexed_target(rdx = entry_rdx);")
+        assert!(text.lines().any(|line| line.contains("indexed_target(rdx = incoming(rdx));")
             && line.contains("snapshot arguments: index ABI/memory")
             && line.contains(premise) && line.contains("linked-library")), "{text}");
     }
@@ -3916,24 +3916,24 @@ done(%last: bv64):
     ret %last
 }");
         f.with_prepared(MemoryContract::Normal, None, |input| {
-            let bound = overlay(vec![param("loop_more_bb1")]);
+            let bound = overlay(vec![param("bb1")]);
             let (text, json) = render(input, Some(&bound), false);
             let doc = function(&json);
             let note = &doc["overlay"]["local_resolutions"][0];
             assert_eq!(note["status"], "orphaned", "{text}");
             assert_eq!(note["reason"], "reserved-name");
             assert!(text.contains("orphaned (ReservedName)") && text.contains("entry_rcx: bv64"), "{text}");
-            assert!(text.contains("loop_more_bb1: bv1 = ") && text.contains("} while (loop_more_bb1);"), "{text}");
+            assert!(text.contains("loop {") && text.contains("continue bb1("), "{text}");
             assert_eq!(render(input, Some(&bound), true), render(input, None, true));
 
             let mut alias = overlay(Vec::new());
             alias.functions.get_mut(&pc_key(ENTRY.into()).to_string()).unwrap()
-                .param_names.insert("rcx".into(), Stamped::new("loop_more_bb1".into(), OverlayProvenance::Analyst));
+                .param_names.insert("rcx".into(), Stamped::new("bb1".into(), OverlayProvenance::Analyst));
             let (text, json) = render(input, Some(&alias), false);
-            assert!(text.contains("entry_rcx: bv64") && !text.contains("loop_more_bb1: bv64"), "{text}");
+            assert!(text.contains("entry_rcx: bv64") && !text.contains("bb1: bv64"), "{text}");
             assert!(function(&json)["params"][0]["alias"].is_null());
-            let distinct = overlay(vec![param("loop_more_bb1x")]);
-            assert!(render(input, Some(&distinct), false).0.contains("loop_more_bb1x: bv64"));
+            let distinct = overlay(vec![param("bb1x")]);
+            assert!(render(input, Some(&distinct), false).0.contains("bb1x: bv64"));
         });
     }
 
@@ -4483,8 +4483,8 @@ done:
         let abi = Abi { fp_args: &[RegId(25), RegId(24)], arg_banks: layout, ..ABI };
         let text = fixture.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
             (FrameContract::AbiPrivateLocals, &abi));
-        assert_eq!(text.contains("rcx = entry_rcx"), entry, "{text}");
-        assert_eq!(text.contains("r#25 = entry_r#25"), !entry, "{text}");
+        assert_eq!(text.contains("rcx = incoming(rcx)"), entry, "{text}");
+        assert_eq!(text.contains("r#25 = incoming(r#25)"), !entry, "{text}");
         assert!(text.contains("xmm0 = 0x7:bv128"), "{text}");
     }
 }
@@ -4574,8 +4574,8 @@ done(%last: bv64):
     ret %last
 }").show(false);
     assert_eq!(text.matches("bb1(%1: bv64):").count(), 1, "{text}");
-    assert!(text.contains("bind bb1(%0);") && text.contains("if (loop_more_bb1)"), "{text}");
-    assert!(text.contains("} while (loop_more_bb1);") && text.contains("return (%1);")
+    assert!(text.contains("bind bb1(%0);") && text.contains("continue bb1((%1 - 1));"), "{text}");
+    assert!(text.contains("break;") && !text.contains("while (") && text.contains("return (%1);")
         && !text.contains("goto bb1("), "{text}");
 }
 
@@ -5443,7 +5443,7 @@ done:
     ]);
     for verbose in [false, true] {
         let text = fixture.render(&PseudoOptions { verbose, ..Default::default() }, MemoryContract::Normal, None, Some(&index));
-        assert!(text.lines().any(|line| line.contains("rcx = entry_rcx, rdx = entry_rdx")
+        assert!(text.lines().any(|line| line.contains("rcx = incoming(rcx), rdx = incoming(rdx)")
             && line.contains("snapshot arguments: index ABI/memory; declared-contract; proved-receipt; linked-library")), "{text}");
     }
 }
@@ -6229,7 +6229,7 @@ entry:
     let render = |f: &Fixture| f.render_abi(&PseudoOptions::default(), MemoryContract::Normal, None, None,
         (FrameContract::AbiPrivateLocals, &abi));
     let returns_pair = |text: &str| text.lines().any(|line| {
-        line.trim_start().starts_with("return (") && line.contains(", ")
+        line.trim_start().starts_with("return_state { rax: ") && line.contains(", rdx: ")
     });
     for (src, tuple) in [("%secondary", false), ("%x", true)] {
         let text = render(&Fixture::new(&body.replace("SOURCE", src)));
@@ -6510,9 +6510,9 @@ loop(%a: bv64, %b: bv64):
 done(%left: bv64, %right: bv64):
     ret %left, %right
 }").show(false);
-    assert!(text.contains("bind bb1(%0, %1);") && text.contains("do {"), "{text}");
-    let (body, exit) = text.split_once("} while (loop_more_bb1);").unwrap();
-    assert!(body.contains("if (loop_more_bb1) {\n        continue bb1(%3, %2); // parallel"), "{text}");
+    assert!(text.contains("bind bb1(%0, %1);") && text.contains("loop {"), "{text}");
+    let (body, exit) = text.split_once("break;").unwrap();
+    assert!(body.contains("if (%2 <u %3) {\n        continue bb1(%3, %2); // parallel"), "{text}");
     assert!(exit.contains("return (%2, %3);"), "{text}");
 }
 
@@ -6846,7 +6846,8 @@ done:
             fixture
         }]);
         let text = fixture.render(&PseudoOptions::default(), MemoryContract::Normal, None, Some(&index));
-        assert!(text.contains("rdx = entry_rdx"), "{text}");
+        assert_eq!(text.contains("rdx = entry_rdx"), matches, "{text}");
+        assert_eq!(text.contains("rdx = incoming(rdx)"), !matches, "{text}");
         assert_eq!(text.contains("0x9:bv64"), !matches, "{text}");
         assert_eq!(text.contains("open call: arity unproved"), !matches, "{text}");
     }

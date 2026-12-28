@@ -148,7 +148,7 @@ fn operand(f: &DecompFunc, id: ExprId) -> String {
     }
 }
 
-pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) -> Value {
+pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: Option<&super::PseudoPlan<'_>>) -> Value {
     let collapsed = f.collapsed_projection(zoom);
     let zoom = collapsed.as_ref().or(zoom);
     let view = projected_view(f, zoom);
@@ -171,6 +171,18 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
         }
     };
     let mut used = BTreeSet::new();
+    let mut registers = BTreeSet::new();
+    // An annotation changes the presentation revision, not the encoding
+    // of the strict arena's semantic rows.
+    let sparse = !f.strict;
+    if sparse && let Some(plan) = report {
+        // Report-only argument and capability evidence need not correspond
+        // to an explicit register operation in this function.
+        registers.extend(plan.entry_params.keys().copied());
+        if let Some(sig) = plan.signature.capabilities {
+            registers.extend(sig.inputs.keys().chain(sig.outputs.keys()).copied());
+        }
+    }
     // The table is in semantic ID order, not drawing order. Mark each
     // selected owner and its ancestors, including hidden snapshot owners,
     // then serialize the rows without renumbering either arena.
@@ -238,8 +250,15 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 results,
                 operands,
             } => {
-                let mut row = json!({"kind":"statement", "block":block.0,"index":index,"operation":operation(f.operation(id).expect("statement")),"results":expr_ids(results,&mut used),"operands":expr_ids(operands,&mut used)});
+                let op = f.operation(id).expect("statement");
+                if sparse && let Op::ReadReg(reg, _) | Op::WriteReg(reg, _) = op {
+                    registers.insert(*reg);
+                }
+                let mut row = json!({"kind":"statement", "block":block.0,"index":index,"operation":operation(op),"results":expr_ids(results,&mut used),"operands":expr_ids(operands,&mut used)});
                 let recipe = f.display.site(Site::Inst(*block, *index)).expect("statement recipe");
+                if sparse && recipe.result_count == 0 && matches!(op, Op::ReadMem(_)) && !view.materialized_at(recipe) {
+                    row["result_elided"] = Value::Bool(true);
+                }
                 if let Recovery::Memory(m) = &recipe.recovery && let Some(w) = &m.discharge {
                     row["discharge"] = json!({"kind":"immutable_read", "address":w.address,
                         "mapped_start":w.mapped_start, "mapped_length":w.mapped_length,
@@ -257,7 +276,9 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                         | Rewrite::EntryStack(_) => None,
                     };
                     if let Some(group) = group {
-                        row["fp_bookkeeping"] = json!({"kind":group, "expanded":results.iter().any(|&r| f.expanded(r))});
+                        let expanded = results.iter().any(|&r| f.expanded(r));
+                        row["fp_bookkeeping"] = json!({"kind":group});
+                        if expanded || !sparse { row["fp_bookkeeping"]["expanded"] = json!(expanded); }
                     }
                 }
                 row
@@ -276,7 +297,7 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 let mut row = json!({"kind":"transfer", "block":block.0,"transfer":transfer(transfer_kind),"invert_display":f.inverted(id),"operands":expr_ids(operands,&mut used),"edges":edges.iter().map(|e|edge(e,&mut used)).collect::<Vec<_>>()});
                 // Full reports retain the historical nullable decoration keys.
                 // Sparse documents include only evidence actually recovered.
-                if report {
+                if report.is_some() {
                     row["dispatch"] = Value::Null;
                     row["fp_predicate"] = Value::Null;
                 }
@@ -289,9 +310,10 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                     && matches!(lanes.first(), Some(ReturnLane::State(..)))
                 {
                     row["return_state"] = Value::Array(lanes.iter().filter_map(|lane| {
-                        let ReturnLane::State(reg, value) = *lane else { return None };
+                        let ReturnLane::State(reg, width, value) = *lane else { return None };
                         used.extend(value);
-                        Some(json!({"register":reg.0, "value":value.map(|id|id.0)}))
+                        registers.insert(reg);
+                        Some(json!({"register":reg.0, "width_bits":width.bits(), "value":value.map(|id|id.0)}))
                     }).collect());
                 }
                 if let Recovery::Call(call) = recovery
@@ -323,9 +345,11 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
         };
         row["id"] = json!(id.0);
         row["parent"] = json!(node.parent.map(|p| p.0));
-        row["children"] = json!(keep(&node.children));
-        row["comment"] = json!(f.node_comment(id));
-        row["collapsed"] = json!(f.collapsed(id));
+        let children = keep(&node.children);
+        if !sparse || !children.is_empty() { row["children"] = json!(children); }
+        let comment = f.node_comment(id);
+        if !sparse || comment.is_some() { row["comment"] = json!(comment); }
+        if !sparse || f.collapsed(id) { row["collapsed"] = json!(f.collapsed(id)); }
         row["origins"] = json!({"sites":origins.sites.iter().copied().map(site).collect::<Vec<_>>(),"values":origins.values.iter().map(|v|v.0).collect::<Vec<_>>(),"pcs":origins.pcs.iter().copied().map(addr).collect::<Vec<_>>()});
         nodes.push(row);
     };
@@ -355,18 +379,22 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
             };
             row["id"] = json!(id.0);
             row["width_bits"] = json!(e.width.bits());
-            row["name"] = json!(f.expression_name(id));
-            row["expanded"] = json!(f.expanded(id));
-            row["hint"] = json!(
-                f.display_hint(id)
-                    .map(|h| json!({"kind":h.kind(),"text":h.text()}))
-            );
+            let name = f.expression_name(id);
+            if !sparse || name.is_some() { row["name"] = json!(name); }
+            if !sparse || f.expanded(id) { row["expanded"] = json!(f.expanded(id)); }
+            let hint = f.display_hint(id);
+            if !sparse || hint.is_some() {
+                row["hint"] = json!(hint.map(|h| json!({"kind":h.kind(),"text":h.text()})));
+            }
             row
         })
         .collect();
     let site_rows: Vec<_> = sites.into_iter().map(|s| {
         let row = &map.sites[&s];
-        json!({"site":site(s), "statement":row.statement.0, "external_owner":!selected(&row.statement), "disposition":disposition(row.disposition), "nodes":keep(&row.nodes)})
+        let mut result = json!({"site":site(s), "statement":row.statement.0, "disposition":disposition(row.disposition), "nodes":keep(&row.nodes)});
+        let external = !selected(&row.statement);
+        if !sparse || external { result["external_owner"] = json!(external); }
+        result
     }).collect();
     let value_rows: Vec<_> = values
         .into_iter()
@@ -390,10 +418,18 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
         ReadonlyContract::LoadBound => json!({"kind":"load_bound"}),
         ReadonlyContract::Eval { relro, initial_data } => json!({"kind":"eval", "relro":relro, "initial_data":initial_data}),
     };
-    json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":readonly,"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":subject.mxcsr,"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
+    let mut result = json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":readonly,"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":subject.mxcsr,"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
         "assumptions":{"unobserved_immutable_reads":f.display.policy().unobserved_immutable_reads, "aligned_loads":subject.assume_aligned_loads, "mxcsr":subject.mxcsr},
         "strict":f.strict(),"presentation_revision":f.presentation_revision(),"root":f.root.0,"nodes":nodes,"expressions":expressions,"zoom":projection,"boundary_edges":boundary,
-        "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true})
+        "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true});
+    if sparse {
+        let bank = subject.target.bank();
+        result["registers"] = Value::Object(registers.into_iter().map(|reg| {
+            let name = bank.name(reg).map_or_else(|| format!("r#{}", reg.0), str::to_owned);
+            (reg.0.to_string(), Value::String(name))
+        }).collect());
+    }
+    result
 }
 fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
     let doc = super::Envelope {
@@ -404,8 +440,9 @@ fn document(f: &DecompFunc, zoom: Option<&Zoom<'_>>) -> io::Result<String> {
         strict: f.strict(),
         type_notice: f.type_notice.as_deref(),
     }
-    .document(vec![function(f, zoom, false)]);
-    serde_json::to_string_pretty(&doc).map_err(io::Error::other)
+    .document(vec![function(f, zoom, None)]);
+    if f.strict { serde_json::to_string_pretty(&doc) } else { serde_json::to_string(&doc) }
+        .map_err(io::Error::other)
 }
 impl DecompFunc {
     pub fn to_json(&self) -> io::Result<String> {

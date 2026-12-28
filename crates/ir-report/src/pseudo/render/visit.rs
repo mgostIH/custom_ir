@@ -16,8 +16,8 @@ pub(in crate::pseudo) enum Event {
     If(EdgeId, bool),
     Else,
     Loop(LoopForm),
-    Test(BlockId, EdgeId, bool),
-    EndTest(BlockId),
+    Test(EdgeId, bool),
+    EndTest,
     Switch(Option<ExprId>, ExprId),
     Case(EdgeId, Option<u64>, u64),
     Default,
@@ -31,6 +31,9 @@ pub(in crate::pseudo) enum Event {
 pub(in crate::pseudo) struct View<'a, S, W> {
     pub f: &'a Arena<S, W>,
     pub zoom: Option<&'a Projection<'a, S, W>>,
+    // A site slice can cover every block but still name an individual
+    // store on a statically untaken path.
+    site_slice: bool,
     // Layout and expression emission must agree on every newly visible definition.
     pub(super) materialized: HashSet<ExprId>,
     // Empty in the common full-view case. An open parent does not force a
@@ -50,10 +53,11 @@ fn opposite(id: EdgeId) -> EdgeId {
 }
 
 impl<'a, S, W> View<'a, S, W> {
-    pub fn new(f: &'a Arena<S, W>, zoom: Option<&'a Projection<'a, S, W>>) -> Self {
+    pub fn new(f: &'a Arena<S, W>, zoom: Option<&'a Projection<'a, S, W>>, site_slice: bool) -> Self {
         let mut view = Self {
             f,
             zoom,
+            site_slice,
             materialized: HashSet::new(),
             cut: Vec::new(),
             explicit: HashSet::new(),
@@ -95,7 +99,7 @@ impl<'a, S, W> View<'a, S, W> {
         })
     }
 
-    pub(super) fn materialized_at(&self, row: &Recipe) -> bool {
+    pub(in crate::pseudo) fn materialized_at(&self, row: &Recipe) -> bool {
         !self.materialized.is_empty()
             && matches!(&self.f.nodes[row.statement.0].kind, NodeKind::Statement { results, .. }
                 if results.iter().any(|id| self.materialized.contains(id)))
@@ -173,6 +177,12 @@ impl<'a, S, W> View<'a, S, W> {
         } else {
             self.args(edge).next().map(|_| EdgeAction::Bind)
         }
+    }
+
+    fn implicit_backedge(&self, header: BlockId, again: EdgeId) -> Option<(EdgeId, EdgeAction)> {
+        let target = self.f.edge(again).expect("loop test").target;
+        let edge = if target == header { again } else { EdgeId { source: target, ordinal: 0 } };
+        self.implicit_action(edge).map(|action| (edge, action))
     }
 
     fn cut(&self, id: DisplayId) -> bool {
@@ -395,22 +405,25 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     if self.view.labels.contains(&header) {
                         self.label(header, d - 1)?;
                     }
-                    (self.emit)(Event::Loop(form), d)?;
+                    // A conditional parallel copy needs one explicit test,
+                    // not a second implicit test at the bottom of a do-loop.
+                    let mut spelling = form;
+                    let test = match form {
+                        LoopForm::While { enter } => Some(enter),
+                        LoopForm::DoWhile => p.children(id).find_map(|(_, n)| {
+                            let D::LoopTest { again, capture } = n.kind else { return None };
+                            if capture || self.view.implicit_backedge(header, again).is_some() {
+                                spelling = LoopForm::Endless;
+                            }
+                            Some(again)
+                        }),
+                        LoopForm::Endless => None,
+                    };
+                    (self.emit)(Event::Loop(spelling), d)?;
                     self.children(id, d + 1, false, Some(header))?;
                     if form != LoopForm::DoWhile {
                         (self.emit)(Event::Close, d)?;
                     }
-                    let test = match form {
-                        LoopForm::While { enter } => Some(enter),
-                        LoopForm::DoWhile => p.children(id).find_map(|(_, n)| {
-                            if let D::LoopTest { again, .. } = n.kind {
-                                Some(again)
-                            } else {
-                                None
-                            }
-                        }),
-                        LoopForm::Endless => None,
-                    };
                     if let Some(again) = test {
                         self.exit(opposite(again), next_edge, d)?;
                     }
@@ -419,25 +432,12 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     let header = header.expect("loop test inside intact loop");
                     // Planned captures already own an explicit edge. Otherwise
                     // the backedge is implicit, possibly via an empty jump block.
-                    let extra = if capture {
-                        None
-                    } else {
-                        let target = f.edge(again).expect("loop test").target;
-                        let back = if target == header {
-                            again
-                        } else {
-                            EdgeId {
-                                source: target,
-                                ordinal: 0,
-                            }
-                        };
-                        self.view.implicit_action(back).map(|action| (back, action))
-                    };
+                    let extra = if capture { None } else { self.view.implicit_backedge(header, again) };
                     let capture = capture || extra.is_some();
-                    (self.emit)(Event::Test(header, again, capture), depth)?;
+                    (self.emit)(Event::Test(again, capture), depth)?;
                     self.children(id, depth + 1, false, Some(header))?;
                     if let Some((back, action)) = extra {
-                        let event = if action == EdgeAction::Bind && !p.policy().verbose {
+                        let event = if action == EdgeAction::Bind {
                             Event::Continue(Some((back, back != again)))
                         } else {
                             Event::Edge(back, action, back != again)
@@ -445,7 +445,7 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                         (self.emit)(event, depth + 1)?;
                     }
                     if capture {
-                        (self.emit)(Event::EndTest(header), depth)?;
+                        (self.emit)(Event::EndTest, depth)?;
                     }
                 }
                 D::Switch { context, selector } => {
@@ -506,7 +506,8 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                         let continuation = matches!(children.peek(), Some((_, n)) if n.kind == D::Continue);
                         let back = header.is_some_and(|h| f.edge(id).is_some_and(|e| e.target == h));
                         if !open && action == EdgeAction::Bind && (continuation || back)
-                            && self.view.args(id).next().is_some() && !p.policy().verbose
+                            && self.view.args(id).next().is_some()
+                            && (!p.policy().verbose || matches!(p.nodes()[parent.0].kind, D::LoopTest { .. }))
                         {
                             if continuation { children.next(); }
                             (self.emit)(Event::Continue(Some((id, traced))), depth + usize::from(named.is_some()))?;
@@ -517,7 +518,11 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     continue;
                 }
                 D::Join(b) if !previous_cut && self.view.selected(b) => {
-                    (self.emit)(Event::Join(b), depth)?
+                    // The preceding arms already executed their parallel
+                    // bindings. Only a non-adjacent join needs a jump.
+                    if p.policy().verbose || !matches!(children.peek(), Some((_, n)) if n.kind == D::Label(b)) {
+                        (self.emit)(Event::Join(b), depth)?;
+                    }
                 }
                 D::Break if !open && !previous_cut => (self.emit)(Event::Break, depth)?,
                 D::Continue if !open => {
@@ -552,7 +557,28 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
         let mut arms = p.children(id);
         let then = arms.next().expect("then sequence");
         let otherwise = arms.next();
-        let inverted = f.inverted(p.site(Site::Term(first.source)).expect("if").statement);
+        let statement = p.site(Site::Term(first.source)).expect("if").statement;
+        let inverted = f.inverted(statement);
+        // Only project a private, closed diamond. Cuts, edits and raw views
+        // still expose both arms; semantic ownership remains complete.
+        if !chained && !self.view.site_slice && !p.policy().strict && !p.policy().verbose
+            && self.view.zoom.is_none_or(|z| z.omitted.is_none()) && f.presentation_revision() == 0
+            && let Some(other) = otherwise
+            && matches!(other.1.kind, D::Sequence(Sequence::Else(_)))
+            && let NodeKind::Transfer { operands, .. } = &f.nodes[statement.0].kind
+            && let Some(row) = operands.first().and_then(|&v| f.definition_recipe(v))
+            && let Recovery::Rewrite(rewrite) = &row.recovery
+            && let crate::pseudo::schedule::Rewrite::Literal(k) = &**rewrite
+            && k.width() == Width::B1
+            && [then.0, other.0].into_iter().all(|arm| p.children(arm).all(|(_, n)|
+                matches!(n.kind, D::Statement(_) | D::Transfer { .. } | D::Edge { .. })))
+        {
+            let (taken, dead) = if (first.ordinal == 0) == (k.low_u64() == 1) {
+                (then.0, other.0)
+            } else { (other.0, then.0) };
+            self.hidden(dead, depth)?;
+            return self.children(taken, depth, false, None);
+        }
         let (first_arm, second_arm) = if inverted {
             (otherwise, Some(then))
         } else {

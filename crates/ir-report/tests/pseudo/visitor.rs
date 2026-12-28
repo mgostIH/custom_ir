@@ -28,6 +28,43 @@ fn document(text: &str) -> Value {
 }
 
 #[test]
+fn cut_restores_an_undefined_flag_input_needed_by_an_exposed_binding() {
+    let source = Fixture::new("fn @status() -> () {
+        entry: %f: bv16 = read_input[0, bv16]
+            %af: bv1 = extract[4, bv1] %f
+            jump next(%af)
+        next(%p: bv1):
+            write_reg[19, bv1] %p
+            ret
+    }").source(inst(0, 0), 0x1010, &[0x85, 0xc0]);
+    let f = retained(&source, false);
+    assert!(!f.render().contains("read_input[0, bv16]"));
+    let cut = f.zoom([BlockId(0)]).unwrap().render();
+    assert!(cut.contains("read_input[0, bv16]()") && cut.contains("goto bb1("), "{cut}");
+}
+
+#[test]
+fn later_insertion_recovery_revives_the_original_concat_even_in_a_snapshot() {
+    let f = retained(&Fixture::new("fn @insert(%bad: bv1, %hi: bv96, %old: bv32, %v: bv32) -> () {
+        entry: %base: bv128 = concat %hi, %old
+            %top: bv96 = extract[32, bv96] %base
+            %new: bv128 = concat %top, %v
+            br_if %bad, fault, success
+        fault: write_reg[32, bv128] %new
+            trap[2]
+            trap_exit[2]
+        success: ret
+    }"), false);
+    let text = f.render();
+    assert!(text.contains("insert_low32(") && text.contains("concat<bv128>(%1, %2)"), "{text}");
+    let fault = f.zoom([BlockId(1)]).unwrap().render();
+    assert!(fault.contains("external defs: %6: bv128") && fault.contains("trap_exit[2]"), "{fault}");
+    let doc = document(&f.to_json().unwrap());
+    assert_ne!(doc["functions"][0]["provenance"]["sites"][0]["disposition"]["kind"], "elided");
+    assert_eq!(doc["functions"][0]["registers"]["32"], "xmm0");
+}
+
+#[test]
 fn ring_pop_full_zoom_and_enclosed_loop_keep_both_memory_effects() {
     let f = retained(
         &Fixture::new(
@@ -443,6 +480,84 @@ fn a_cut_return_join_is_not_an_inline_return_or_a_fallthrough() {
 }
 
 #[test]
+fn zoom_imports_the_operand_of_a_recovered_alignment_guard() {
+    let f = retained(
+        &Fixture::new(
+            "fn @align() -> () {
+            entry: %ptr: bv64 = read_input[1, bv64]
+                %masked: bv64 = and %ptr, 1:bv64
+                %bad: bv1 = ne %masked, 0:bv64
+                jump check
+            check: br_if %bad, fault, success
+            fault: trap[2]
+                trap_exit[2]
+            success: ret
+            }",
+        ),
+        false,
+    );
+    let zoom = f.zoom([BlockId(1), BlockId(2)]).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    assert!(text.contains("require_aligned(%0, 2)"), "{text}");
+    assert!(text.contains("external defs: %0: bv64") && !text.contains("%2: bv1"), "{text}");
+}
+
+#[test]
+fn zoom_declares_the_only_use_inside_an_inline_fault_snapshot() {
+    let f = retained(
+        &Fixture::new(
+            "fn @snapshot(%bad: bv1) -> () {
+            entry: %v: bv32 = read_input[1, bv32]
+                jump check
+            check: br_if %bad, fault, ok
+            fault: write_reg[0, bv32] %v
+                trap[2]
+                trap_exit[2]
+            ok: ret
+            }",
+        ),
+        false,
+    );
+    let zoom = f.zoom([BlockId(1), BlockId(2)]).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    assert!(text.contains("external defs: %1: bv32"), "{text}");
+    assert!(text.lines().any(|line| line.contains("snapshot: {") && line.contains(" = %1;")), "{text}");
+    assert_eq!(text.matches("%1").count(), 2, "{text}");
+}
+
+#[test]
+fn zoom_expands_a_fault_snapshot_to_define_a_hinted_local_before_its_commit() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @snapshot(%bad: bv1, %v: bv32) -> () {
+            entry: br_if %bad, fault, ok
+            fault: %sum: bv32 = add %v, 1:bv32
+                write_reg[0, bv32] %sum
+                trap[2]
+                trap_exit[2]
+            ok: ret
+            }",
+        ),
+        false,
+    );
+    let blocks = [BlockId(0), BlockId(1)];
+    let folded = f.zoom(blocks).unwrap().render();
+    assert!(folded.contains("snapshot: {") && !folded.contains("%2"), "{folded}");
+
+    f.set_display_hint(ExprId(2), Some(DisplayHint::Type("fault_word".into())))
+        .unwrap();
+    let zoom = f.zoom(blocks).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    let (_, fault) = text.split_once("else { // trap[2] (exits)").expect(&text);
+    let (definition, commit) = fault.split_once(" = %2 /* type: fault_word */;").expect(&text);
+    assert!(definition.contains("%2 /* type: fault_word */: bv32 = "), "{text}");
+    assert!(commit.contains("trap[2]();") && commit.contains("trap_exit[2];"), "{text}");
+}
+
+#[test]
 fn guard_snapshot_has_one_owner_and_only_runs_on_the_fault_path() {
     let f = retained(
         &Fixture::new(
@@ -743,18 +858,14 @@ fn implicit_do_while_backedge_binds_the_restored_sbb_parameter_only_on_continue(
         );
         f.rename_expression(ExprId(6), "carry").unwrap();
         let text = f.render();
-        let (entry, body) = text.split_once("do {").expect(&text);
+        let (entry, body) = text.split_once("loop {").expect(&text);
         assert!(
             entry.contains("bind bb1(%1);") && entry.contains("bb1(%4: bv32):"),
             "{text}"
         );
-        let (compute, update) = body.split_once("if (loop_more_bb1) {").expect(&text);
-        assert!(
-            compute.contains("sbb<bv32>(%4, %4, %3);")
-                && compute.contains(&format!("loop_more_bb1: bv1 = {test};")),
-            "{text}"
-        );
-        let (back, exit) = update.split_once("} while (loop_more_bb1);").expect(&text);
+        let (compute, update) = body.split_once(&format!("if ({test}) {{")).expect(&text);
+        assert!(compute.contains("sbb<bv32>(%4, %4, %3);") && !body.contains("while ("), "{text}");
+        let (back, exit) = update.split_once("break;").expect(&text);
         assert_eq!(
             back.trim_end().strip_suffix('}').expect(&text).trim(),
             "continue bb1(%2); // parallel",
@@ -960,6 +1071,30 @@ fn zoom_imports_the_predicate_not_the_omitted_load_behind_it() {
 }
 
 #[test]
+fn zoom_does_not_confuse_a_renamed_import_with_an_intrinsic() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @import(%ptr: bv64) -> bv32 {
+            entry: %v: bv32 = read_mem[bv32, le, align=1] %ptr
+                %c: bv1 = ult %v, 16:bv32
+                jump test
+            test: br_if %c, yes, no
+            yes: %r: bv32 = read_input[1, bv32]
+                ret %r
+            no: ret 0:bv32
+            }",
+        ),
+        false,
+    );
+    f.rename_expression(ExprId(1), "read_input").unwrap();
+    f.rename_expression(ExprId(2), "branch_bit").unwrap();
+    let text = f.zoom([1, 2, 3].map(BlockId)).unwrap().render();
+    assert!(text.contains("read_input[1, bv32]()") && text.contains("if (branch_bit)"), "{text}");
+    let imports = text.lines().find(|line| line.contains("external defs:")).expect(&text);
+    assert!(imports.contains("branch_bit: bv1") && !imports.contains("read_input"), "{text}");
+}
+
+#[test]
 fn renamed_loop_test_is_recomputed_after_the_backedge_binding() {
     let mut f = retained(
         &Fixture::new(
@@ -1047,6 +1182,41 @@ fn named_method_load_is_the_captured_dispatch_target() {
         "{text}"
     );
     assert!(!text.contains("->slot_60("), "{text}");
+}
+
+#[test]
+fn site_slice_keeps_a_seeded_store_on_a_constant_false_branch() {
+    let fixture = Fixture::new(
+        "fn @slice(%x: bv64, %p: bv64) -> () {
+        entry: %shifted: bv64 = shl %x, 1:bv64
+            %odd: bv1 = extract[0, bv1] %shifted
+            br_if %odd, yes, no
+        yes: write_mem[bv8, le, align=1] %p, 42:bv8
+            jump join
+        no: write_mem[bv8, le, align=1] %p, 7:bv8
+            jump join
+        join: ret
+        }",
+    );
+    let whole = fixture.show(false);
+    assert!(!whole.contains("0x2a:bv8") && whole.contains("0x7:bv8"), "{whole}");
+    let window = PseudoWindow::Slice {
+        direction: "backward",
+        seed: "site:bb1:0".into(),
+        seed_sites: [inst(1, 0)].into(),
+        retained_sites: [inst(1, 0)].into(),
+        retained_blocks: [0, 1, 2, 3].into(),
+        radius_blocks: None,
+        limit_blocks: None,
+        header_notes: vec![],
+    };
+    let text = fixture.render(
+        &PseudoOptions { window: Some(&window), ..Default::default() },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(text.contains("*(bv8*)(%1) = 0x2a:bv8;"), "{text}");
 }
 
 #[test]
