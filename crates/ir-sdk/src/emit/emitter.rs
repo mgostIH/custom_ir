@@ -1,5 +1,6 @@
 //! Bounded checks of a concrete output of a code emitter.
 
+use crate::frozen::{BindingError, PreservationEvidence, PreservationOutcome};
 pub use arch_common::MachineTarget;
 use ir_analysis::snapshot::{CodeSnapshot, PlacementBinding, SnapshotLiftPolicy};
 use ir_core::ast::Function;
@@ -70,6 +71,20 @@ impl EmittedLeaf {
     /// transplanted onto different bytes, placements or lifting policies.
     pub fn from_snapshot(snapshot: &CodeSnapshot, origin: SnapshotOrigin) -> Result<Self, String> {
         BoundLeaf::from_snapshot(snapshot, origin).map(Self)
+    }
+
+    /// Verify the same bytes and origin after preservation, without silently
+    /// moving an interior handoff to byte zero. The leaf check has its own
+    /// universal ABI domain and remains conditional on instruction fetch.
+    pub fn from_preserved(evidence: &PreservationEvidence) -> Result<Self, BindingError> {
+        if evidence.outcome() != PreservationOutcome::Preserved {
+            return Err(BindingError::NotPreserved);
+        }
+        let snapshot = evidence.snapshot();
+        if evidence.entry() != snapshot.placement().start_address() {
+            return Err(BindingError::EntryMismatch);
+        }
+        Self::from_snapshot(snapshot, evidence.origin().clone()).map_err(BindingError::Lift)
     }
 
     /// Check all valid ABI entries under the frozen fetch premise. Unsupported

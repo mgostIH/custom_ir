@@ -2,7 +2,7 @@
 use crate::{Event, Executable, Exit, MachineEnv, Step};
 use ir_core::{
     ast::*,
-    provenance::{Address, Provenance, Site, SourceInst},
+    provenance::{Address, ExitRole, Provenance, Site, SourceInst},
 };
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
@@ -366,6 +366,20 @@ impl<'a> MemorySnapshot<'a> {
         Ok(())
     }
 
+    /// The sandbox store permission for the entire span. An unmapped byte
+    /// or address overflow takes precedence over a read-only segment.
+    pub fn writable_span(&self, addr: u64, size: usize) -> Option<bool> {
+        let mut offset = 0;
+        let mut writable = true;
+        while offset < size {
+            let current = addr.checked_add(offset as u64)?;
+            let (base, _, count) = self.segment(current, size - offset)?;
+            writable &= self.mappings[&base].writable;
+            offset += count;
+        }
+        Some(writable)
+    }
+
     /// A bounded initialized prefix in the single mapped region containing `addr`.
     pub fn read_memory(&self, addr: u64, max_len: usize) -> Option<&[u8]> {
         let (start, off) = self.locate(addr)?;
@@ -475,6 +489,9 @@ pub struct SandboxState<'a> {
 #[derive(Clone, Debug)]
 pub struct SandboxResult<'a> {
     pub verdict: Verdict,
+    /// For `UnmodeledCall`, the executed terminator's role when recorded
+    /// by the lifter. A source PC alone cannot distinguish sibling exits.
+    pub unmodeled_exit_role: Option<ExitRole>,
     pub steps: usize,
     pub return_values: Vec<Bits>,
     pub state: SandboxState<'a>,
@@ -1035,6 +1052,7 @@ fn run_prepared<'a>(
         steps: 0,
         heap_used: 0,
         pc: None,
+        exit_role: None,
         fault: None,
     };
     let outcome = host.run(machine, provenance, return_to, 0, resolver);
@@ -1043,6 +1061,11 @@ fn run_prepared<'a>(
         Err(verdict) => (verdict, Vec::new()),
     };
     Ok(SandboxResult {
+        unmodeled_exit_role: if matches!(verdict, Verdict::UnmodeledCall { .. }) {
+            host.exit_role
+        } else {
+            None
+        },
         verdict,
         steps: host.steps,
         return_values,
@@ -1059,6 +1082,7 @@ struct Host<'a> {
     steps: usize,
     heap_used: usize,
     pc: Option<Address>,
+    exit_role: Option<ExitRole>,
     fault: Option<Verdict>,
     opaque_regs: BTreeMap<RegId, Opaque>,
     opaque_stack: BTreeMap<u64, OpaqueByte>,
@@ -1194,6 +1218,11 @@ impl<'config> Host<'config> {
             let step = self.step(&mut machine, site, &mut opaque, &mut edge_tokens);
             self.in_inline_root = prev_inline_root;
             let step = step?;
+            // A call has already advanced the machine to its continuation.
+            // Use the pre-step site in this frame, including on tail exits.
+            if let (Step::Exit(Exit::Call(_) | Exit::IndirectJump(_)), Site::Term(block)) = (&step, site) {
+                self.exit_role = provenance.transfer(block).map(|t| t.exit_role);
+            }
             match step {
                 Step::Advanced(_) => {}
                 Step::Exit(Exit::Return(values)) => {
@@ -1576,30 +1605,11 @@ impl<'config> Host<'config> {
     }
 
     fn check_writable(&self, addr: u64, size: usize) -> Run<()> {
-        let unmapped = || Verdict::UnmappedWrite {
-            addr,
-            size,
-            pc: self.pc,
-        };
-        let memory = &self.state.memory;
-        let mut offset = 0;
-        let mut writable = true;
-        while offset < size {
-            let current = addr.checked_add(offset as u64).ok_or_else(unmapped)?;
-            let (base, _, count) = memory
-                .segment(current, size - offset)
-                .ok_or_else(unmapped)?;
-            writable &= memory.mappings[&base].writable;
-            offset += count;
+        match self.state.memory.writable_span(addr, size) {
+            Some(true) => Ok(()),
+            Some(false) => Err(Verdict::ReadOnlyWrite { addr, size, pc: self.pc }),
+            None => Err(Verdict::UnmappedWrite { addr, size, pc: self.pc }),
         }
-        if !writable {
-            return Err(Verdict::ReadOnlyWrite {
-                addr,
-                size,
-                pc: self.pc,
-            });
-        }
-        Ok(())
     }
 
     fn store(&mut self, addr: u64, access: Access, value: &Bits) -> Run<()> {

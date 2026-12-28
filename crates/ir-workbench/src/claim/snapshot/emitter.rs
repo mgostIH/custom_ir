@@ -1,4 +1,4 @@
-//! Fetch-conditioned evidence for one bounded dynamically emitted leaf.
+//! Fetch-conditioned evidence for bounded dynamically emitted code.
 //! No image index, receipt resolver or standalone-IR proof can supply the body.
 
 use super::{AssumesFrozenFetchWindow, CodeSnapshot, SnapshotOrigin};
@@ -43,7 +43,7 @@ impl Binding {
         let placement = snapshot.placement();
         let target = placement.target();
         if target != MachineTarget::X86_SYSV {
-            return Err("emitted leaf requires the x86-64 SysV ABI".into());
+            return Err("emitted code requires the x86-64 SysV ABI".into());
         }
         if snapshot.bytes().len() > MAX_EMITTED_BYTES {
             return Err(format!(
@@ -51,7 +51,7 @@ impl Binding {
             ));
         }
         if snapshot.policy() != SnapshotLiftPolicy::default_for(target) {
-            return Err("emitted leaf requires the lossless default snapshot policy".into());
+            return Err("emitted code requires the lossless default snapshot policy".into());
         }
         if entry.context != placement.arch_context() || !placement.extent().contains_range(entry.pc, 1) {
             return Err("emitted entry outside the snapshot placement".into());

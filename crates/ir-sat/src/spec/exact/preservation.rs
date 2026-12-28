@@ -27,11 +27,33 @@ pub enum FramePreservation {
     Unknown(String),
 }
 
+/// Keep the cause of an open prefix available to snapshot callers. In
+/// particular, an unknown callee is not a failed replay or a resource limit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Incomplete {
+    UnknownCallee,
+    Execution,
+    Budget(String),
+    Replay(String),
+}
+
+impl Incomplete {
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::UnknownCallee => "unknown callee",
+            Self::Execution => {
+                "incomplete original execution: fault, unsupported effect or unresolved exit"
+            }
+            Self::Budget(why) | Self::Replay(why) => why,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TemporalExclusion {
     Proved,
     Violated(Box<Violation>),
-    Unknown(String),
+    Unknown(Incomplete),
 }
 
 /// The replayed prefix ends immediately after the first committed overlap.
@@ -64,9 +86,9 @@ pub enum Outcome<'a> {
 }
 
 impl Report {
-    pub fn unknown(reason: String) -> Self {
+    pub fn unknown(reason: Incomplete) -> Self {
         Self::Checked {
-            frame: FramePreservation::Unknown(reason.clone()),
+            frame: FramePreservation::Unknown(reason.detail().into()),
             temporal: TemporalExclusion::Unknown(reason),
         }
     }
@@ -78,7 +100,7 @@ impl Report {
         };
         match temporal {
             TemporalExclusion::Violated(witness) => Outcome::Violated(witness),
-            TemporalExclusion::Unknown(why) => Outcome::Unknown(why),
+            TemporalExclusion::Unknown(why) => Outcome::Unknown(why.detail()),
             TemporalExclusion::Proved => match frame {
                 FramePreservation::Proved => Outcome::Preserved,
                 FramePreservation::Unknown(why) => Outcome::Unknown(why),
@@ -286,12 +308,12 @@ fn model(s: &mut Solver, domain: Term, bad: Term) -> Result<Option<Model>, Strin
     }
 }
 
-fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<String> {
+fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<Incomplete> {
     let unsuccessful = s.not(summary.success);
     match model(s, domain, unsuccessful) {
         Ok(None) => None,
         Ok(Some(m)) if m.eval_bool(s, summary.clipped) == Some(true) => {
-            Some("block or state budget exhausted".into())
+            Some(Incomplete::Budget("block or state budget exhausted".into()))
         }
         Ok(Some(m))
             if summary
@@ -299,12 +321,10 @@ fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<
                 .iter()
                 .any(|&(_, _, p)| m.eval_bool(s, p) == Some(true)) =>
         {
-            Some("unknown callee".into())
+            Some(Incomplete::UnknownCallee)
         }
-        Ok(Some(_)) => Some(
-            "incomplete original execution: fault, unsupported effect or unresolved exit".into(),
-        ),
-        Err(why) => Some(why),
+        Ok(Some(_)) => Some(Incomplete::Execution),
+        Err(why) => Some(Incomplete::Budget(why)),
     }
 }
 
@@ -318,7 +338,7 @@ pub fn check(
 ) -> Report {
     match analyze(binary, c, protected, limits) {
         Ok(report) => report,
-        Err(ExactError::Budget(why)) => Report::unknown(why),
+        Err(ExactError::Budget(why)) => Report::unknown(Incomplete::Budget(why)),
         Err(ExactError::Invalid(why)) => Report::Refused(why),
     }
 }
@@ -362,7 +382,7 @@ fn analyze(
         Ok(Some(_)) => {
             return Err("protected bytes are not mapped throughout the entry domain".into());
         }
-        Err(why) => return Ok(Report::unknown(why)),
+        Err(why) => return Ok(Report::unknown(Incomplete::Budget(why))),
     }
     // The ordinary producer proof forbids writes to the return slot. That
     // proof guard must not convert an original store into a fault here. RET
@@ -380,7 +400,7 @@ fn analyze(
     // either proof, but does not invalidate already observed store prefixes.
     let incomplete = match engine.run(binary, &entry, Side::Binary, limits) {
         Ok(summary) => incomplete_reason(&mut engine.s, domain, &summary),
-        Err(ExactError::Budget(why)) => Some(why),
+        Err(ExactError::Budget(why)) => Some(Incomplete::Budget(why)),
         Err(error) => return Err(error),
     };
     let observer = engine.observer.take().expect("active observer");
@@ -393,13 +413,15 @@ fn analyze(
             None => FramePreservation::Unknown("missing frame byte in model".into()),
         },
         Ok(None) => incomplete
-            .clone()
-            .map_or(FramePreservation::Proved, FramePreservation::Unknown),
+            .as_ref()
+            .map_or(FramePreservation::Proved, |why| {
+                FramePreservation::Unknown(why.detail().into())
+            }),
         Err(why) => FramePreservation::Unknown(why),
     };
     let temporal = match model(s, domain, observer.touched) {
         Ok(None) => incomplete.map_or(TemporalExclusion::Proved, TemporalExclusion::Unknown),
-        Err(why) => TemporalExclusion::Unknown(why),
+        Err(why) => TemporalExclusion::Unknown(Incomplete::Budget(why)),
         Ok(Some(m)) => {
             let witness = || -> Result<Violation, String> {
                 let (_, choices) = observer
@@ -422,7 +444,7 @@ fn analyze(
             };
             match witness() {
                 Ok(w) => TemporalExclusion::Violated(Box::new(w)),
-                Err(why) => TemporalExclusion::Unknown(why),
+                Err(why) => TemporalExclusion::Unknown(Incomplete::Replay(why)),
             }
         }
     };
