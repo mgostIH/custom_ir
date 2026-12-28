@@ -46,26 +46,7 @@ fn seal(name: &str, s: &mut Solver, plan: &ProofPlan<'_>, domain: Term) -> Resul
 // Cut locations refer to instructions in the compiler's register allocation,
 // not to linker addresses or to the lifter's numbering of trap/flow blocks.
 fn instruction(body: &Body, bytes: &[u8]) -> Result<BlockId, Error> {
-    let code = body.program().machine_body().ok_or(Error::AbiMismatch)?;
-    let mut matching = code.provenance.iter().filter_map(|(&site, bundle)| {
-        let Site::Inst(block, 0) = site else {
-            return None;
-        };
-        let origin = code.provenance.origin(site).machine()?;
-        (origin.original_local_site == Site::Inst(BlockId(0), 0)
-            && bundle.first()?.bytes.as_ref() == bytes)
-            .then_some(block)
-    });
-    let missing = || {
-        Error::Unsupported(format!(
-            "expected one {bytes:02x?} instruction (proof uses x86-64 GCC 16 allocation)"
-        ))
-    };
-    let block = matching.next().ok_or_else(missing)?;
-    if matching.next().is_some() {
-        return Err(missing());
-    }
-    Ok(block)
+    body.unique_instruction_block(bytes)
 }
 
 struct Domain {
