@@ -1,0 +1,16 @@
+//! The mutations must reach and refute their intended proof obligations;
+//! an unsupported instruction, empty domain or solver timeout is not success.
+#![forbid(unsafe_code)]
+
+#[path = "../examples/12_industrial_crc32_proof/proof/mod.rs"]
+mod proof;
+
+#[test]
+#[ignore = "slow in debug (~296s) and requires x86-64 pclmul assembler; run with --release -- --ignored or via examples/run_all.sh"]
+fn factored_observers_stream_combine_detect_and_reject_corrupt_elfs() -> proof::Result<()> {
+    assert_eq!(
+        proof::run()?,
+        ["lane transition", "lane transition", "all bytes consumed"]
+    );
+    Ok(())
+}

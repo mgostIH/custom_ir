@@ -1,0 +1,162 @@
+//! Machine-code proofs use only verify::script. The concrete harness uses
+//! ir-eval on the same admitted bodies, not the host's CPUID or a JIT.
+mod algebra;
+mod image;
+mod projection;
+mod scripts;
+
+use image::{DATA, Image, execute};
+use ir_sdk::verify::script::*;
+use std::time::Instant;
+
+pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+
+fn vectors(fold: &Body, scalar: &Body, stream: &Body, combine: &Body) -> Result<()> {
+    let powers = algebra::ladder()?;
+    let data: Vec<u8> = (0..1000).map(|i| (i * 197 + 41) as u8).collect();
+    for input in [
+        &[][..],
+        b"123456789",
+        &data[..63],
+        &data[..64],
+        &data[..65],
+        &data[..128],
+        &data,
+    ] {
+        let n = input.len();
+        let split = n / 3;
+        let expected = algebra::checksum(0, input);
+        if input.is_empty() {
+            assert_eq!(expected, 0);
+        } else if input == b"123456789" {
+            assert_eq!(expected, 0xe306_9283);
+        }
+        let args = [0, DATA, n as u64, split as u64];
+        for body in [fold, scalar, stream] {
+            assert_eq!(execute(body, args, input)?, expected, "n={n}");
+        }
+        let a = algebra::checksum(0, &input[..split]);
+        let b = algebra::checksum(0, &input[split..]);
+        let suffix = &input[split..];
+        let args = [u64::from(a), DATA, suffix.len() as u64, 0];
+        assert_eq!(execute(fold, args, suffix)?, expected, "nonzero seed n={n}");
+        let pair = [u64::from(a), u64::from(b), suffix.len() as u64, 0];
+        assert_eq!(execute(combine, pair, &[])?, expected, "combine n={n}");
+    }
+    let (a, b) = (0x6789_abcd, 0x1357_9bdf);
+    for n in [0, 1, 1 << 32, 1 << 63, u64::MAX] {
+        let args = [u64::from(a), u64::from(b), n, 0];
+        let expected = algebra::advance(a, n, &powers) ^ b;
+        assert_eq!(execute(combine, args, &[])?, expected, "len2={n}");
+    }
+    println!(
+        "ir-eval: empty=00000000 123456789=e3069283 63/64/65/128/1000 bytes + uint64 length extremes OK"
+    );
+    Ok(())
+}
+
+fn path(h: &LinearMap, label: &str, fit: bool) -> Result<AffineMap> {
+    let start = Instant::now();
+    let m = if fit {
+        algebra::synthesize()?
+    } else {
+        algebra::manual()?
+    };
+    algebra::check_projection(&m, h)?;
+    println!(
+        "{label}: LinearMap::then algebra OK, 0 SAT gates, {:.2?}",
+        start.elapsed()
+    );
+    Ok(m)
+}
+
+fn observer(image: &Image, body: &Body) -> Result<()> {
+    let start = Instant::now();
+    let mut s = scripts::solver();
+    let (plan, domain) = scripts::folding(&mut s, image, body)?;
+    let theorem = scripts::seal(&plan, &mut s, domain)
+        .map_err(|e| format!("Factored ELF observer induction: {e}"))?;
+    let bytes = theorem.canonical_json()?;
+    let checked = plan.recheck(&mut s, domain, scripts::EDGES, &bytes)?;
+    assert_eq!(bytes, checked.canonical_json()?);
+    println!(
+        "Factored ELF observer: SealedTheorem Total/Conditional, {} obligations, canonical JSON rechecked ({} bytes), {:.2?} total",
+        theorem.summary().proof().obligations().len(),
+        bytes.len(),
+        start.elapsed()
+    );
+    Ok(())
+}
+
+fn negatives() -> Result<Vec<String>> {
+    let mut rejected = Vec::new();
+    for (name, n, clause) in [
+        ("WRONG_CONSTANT", 128, "lane transition"),
+        ("WRONG_SELECTOR", 128, "lane transition"),
+        ("WRONG_TAIL", 65, "all bytes consumed"),
+    ] {
+        let image = Image::build(Some(name))?;
+        let body = image.lift("crc32c_fold")?;
+        let mut s = scripts::solver();
+        let (plan, domain) = scripts::folding(&mut s, &image, &body)?;
+        let error = plan
+            .check(&mut s, domain, scripts::EDGES)
+            .expect_err("corrupt machine code");
+        let CheckError::Kernel(Error::Diagnostic(d)) = error else {
+            return Err(error.into());
+        };
+        assert_eq!(d.clause, clause, "{d}");
+        assert!(!d.values.is_empty());
+        // A refuted cut need not be reachable. Independently run a concrete
+        // entry witness through the interpreter, including the actual RET.
+        let input: Vec<u8> = (0..n).map(|i| (197 * i + 41) as u8).collect();
+        let expected = algebra::checksum(0, &input);
+        let actual = execute(&body, [0, DATA, n as u64, 0], &input)?;
+        assert_ne!(actual, expected);
+        println!(
+            "{name}: rejected ({clause}); ir-eval witness n={n}, got {actual:08x}, expected {expected:08x}"
+        );
+        rejected.push(d.clause.clone());
+    }
+    Ok(rejected)
+}
+
+pub fn run() -> Result<Vec<String>> {
+    let image = Image::build(None)?;
+    let fold = image.lift("crc32c_fold")?;
+    let scalar = image.lift("crc32c_scalar")?;
+    let stream = image.lift("crc32c_stream")?;
+    let combine = image.lift("crc32_combine")?;
+    vectors(&fold, &scalar, &stream, &combine)?;
+    let show = |name: &str, result: Result<SealedTheorem>| -> Result<()> {
+        let proof = result.map_err(|e| format!("{name}: {e}"))?;
+        println!(
+            "{name}: SealedTheorem {:?}/{:?}",
+            proof.summary().termination(),
+            proof.summary().scope()
+        );
+        Ok(())
+    };
+    show(
+        "crc32_combine (uint64_t len2)",
+        scripts::combine(&image, &combine),
+    )?;
+    show(
+        "streaming concatenation (crc32c_stream)",
+        scripts::streaming(&image, &stream),
+    )?;
+    show(
+        "single-bit detection (all N, all positions) (crc32c_scalar)",
+        scripts::detection(&image, &scalar),
+    )?;
+    projection::prove_byte()?;
+    println!(
+        "OPEN: Barrett(z:bv512) = M(z) hit the solver tick limit; no full fold/scalar equivalence claim."
+    );
+    let h = algebra::block_transfer()?;
+    let manual = path(&h, "Path A (manual)", false)?;
+    let fitted = path(&h, "Path B (513 samples)", true)?;
+    assert_eq!(manual, fitted);
+    observer(&image, &fold)?;
+    negatives()
+}
