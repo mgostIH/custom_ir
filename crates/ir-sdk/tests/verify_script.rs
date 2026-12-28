@@ -22,6 +22,40 @@ fn diagnostic(error: CheckError) -> Box<Diagnostic> {
     d
 }
 
+#[test]
+fn solver_delta_saturates_and_keeps_latest_reasons() {
+    let earlier = SolverStats {
+        terms: 30,
+        fresh_gates: 12,
+        cdcl_calls: 2,
+        cdcl_ticks: 100,
+        exhaustive_points: u128::MAX,
+        gf2_attempts: 9,
+        gf2_proofs: 6,
+        gf2_packed_attempts: 3,
+        gf2_packed_proofs: 1,
+        gf2_packed_work: 4,
+        gf2_packed_last_decline: Some(Gf2PackedDecline::WordCap),
+        linear_work: 10,
+        linear_last_fallback: Some(LinearFallback::Open),
+    };
+    let latest = SolverStats {
+        gf2_packed_last_decline: Some(Gf2PackedDecline::NodeCap),
+        linear_last_fallback: Some(LinearFallback::Validation),
+        ..SolverStats::default()
+    };
+    assert_eq!(latest.delta_since(&earlier), latest);
+    assert_eq!(earlier.delta_since(&latest), earlier);
+    assert_eq!(
+        earlier.delta_since(&earlier),
+        SolverStats {
+            gf2_packed_last_decline: earlier.gf2_packed_last_decline,
+            linear_last_fallback: earlier.linear_last_fallback,
+            ..SolverStats::default()
+        }
+    );
+}
+
 const COPY: &str = "fn @copy(%0:bv64) -> bv64 {
 entry: jump head(0:bv64)
 head(%1:bv64):
@@ -78,7 +112,14 @@ fn copy_theorem_and_replayed_one_byte_mutant() -> Test {
     let mut s = Solver::new();
     let body = ir(16, COPY)?;
     let (plan, domain) = copy_plan(&mut s, &body)?;
+    let before = s.stats();
+    assert_eq!(before.terms, s.len());
     let live: SealedTheorem = plan.check_with_replay(&mut s, domain, 5, 128)?;
+    let delta = s.stats().delta_since(&before);
+    let last: &CheckTelemetry = s.last_check_telemetry();
+    assert!(last.historical_terms > 0);
+    assert!(delta.fresh_gates >= last.fresh_gates);
+    assert!(delta.linear_work >= delta.gf2_packed_work);
     live.summary()
         .require(TerminationStatus::Total, Scope::Conditional)?;
     assert_eq!(live.summary().scope(), Scope::Conditional);

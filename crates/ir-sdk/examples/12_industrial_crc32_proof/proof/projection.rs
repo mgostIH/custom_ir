@@ -1,6 +1,6 @@
 //! The ELF proof checks all four lane transitions and their factored
-//! polynomial reduction. Equating that reduction to the dense projection M
-//! is an independent, open equation; see the opt-in reproducer below.
+//! polynomial reduction. Its equality to the dense projection M is checked
+//! separately on all 512-bit inputs, not assumed in the ELF proof.
 use super::{Result, algebra, scripts};
 use ir_sdk::verify::script::*;
 
@@ -91,58 +91,77 @@ pub(super) fn prove_byte() -> Result<()> {
     Ok(())
 }
 
-// cargo test --release -p ir-sdk --test proof_industrial_crc32 reproduce_barrett -- --ignored --nocapture
-//
-// Original one-edge, tt-domain VC. No RAM, guards, calls or induction. The
-// three extra formals from the projection harness are unused. Left: four
-// 128-bit lanes, three 0x00/0x11 folds, two narrowing folds and reflected
-// Barrett (constant PCLMULs expanded to XORs of shifts). Right: 512 XORed
-// ITE(extract(z,i)==1, M[i], 0) terms. The SDK exposes the tick limit and
-// returned reason, but no gate/CDCL/linear-work or fallback counters.
-//
-// Observed: 93,311 equation DAG nodes and Solver(TickLimit) at 8B ticks.
-// Suspected sat-smt causes (not directly reported via public SDK counters):
-// distributing extract over BvXor (term.rs:2088-2099,2372-2379); gf2.rs caps
-// MAX_NODES=32768 distinct (Term, bit) entries, MAX_ATOMS_PER_BIT=256 and
-// MAX_TOTAL_ATOMS=1048576 (gf2.rs:25,31,33; gf2.rs:1244-1290 descends into
-// Not(Eq)); gf2_linear.rs:847-858 skips Not(Eq) during packed extraction.
-// A timeout remains an error; this test turns green only with a real proof.
-#[test]
-#[ignore = "open symbolic Barrett = M equation; 8 billion solver ticks"]
-fn reproduce_barrett() -> Result<()> {
-    let body = Body::parse(
+fn projection_body() -> Result<Body, Error> {
+    Body::parse(
         MachineKind::X86SysVElf64,
         Address {
             context: ContextId(0),
             pc: 0x1000,
         },
         "fn @projection(%0:bv512, %1:bv512, %2:bv32, %3:bv8) -> bv512 { entry: ret %0 }",
-    )?;
-    let mut s = scripts::solver();
-    let mut plan = ProofPlan::new(&mut s, &body)?;
-    let x = plan.exit().returns()[0];
+    )
+}
+
+// One unconditional return edge, with no intermediate equalities or hypotheses.
+fn barrett_plan<'a>(s: &mut Solver, body: &'a Body, m: AffineMap) -> Result<(ProofPlan<'a>, Term)> {
+    let mut plan = ProofPlan::new(s, body)?;
+    // The body returns %0 unchanged. Name that unconstrained input directly
+    // so binding the return slot doesn't rebuild and expand the entire XOR DAG.
+    let x = plan.entry().value(ValueId(0))?;
     let z = std::array::from_fn(|i| {
         let lo = i as u32 * 128;
         s.extract(x, lo + 127, lo)
     });
-    let lhs = compact(&mut s, z);
-    let rhs = algebra::manual()?.apply(&mut s, x)?;
+    let lhs = compact(s, z);
+    let rhs = m.apply(s, x)?;
     let equation = s.eq(lhs, rhs);
     plan.ensures("Barrett = M", equation)?;
+    Ok((plan, equation))
+}
+
+pub(crate) fn prove_barrett() -> Result<()> {
+    let body = projection_body()?;
+    let mut s = scripts::solver();
+    let (plan, equation) = barrett_plan(&mut s, &body, algebra::manual()?)?;
+    let nodes = s.topological(&[equation]).len();
     let all = s.tt();
-    eprintln!(
-        "Barrett(z:bv512) = M(z): {} equation DAG nodes, {} ticks/query",
-        s.topological(&[equation]).len(),
-        scripts::TICKS
-    );
+    let before = s.stats();
     let start = std::time::Instant::now();
     let checked = plan.check(&mut s, all, 1);
-    eprintln!(
-        "elapsed {:.2?}; solver gate and fallback counters unavailable in script::Solver",
-        start.elapsed()
-    );
+    let elapsed = start.elapsed();
+    let delta = s.stats().delta_since(&before);
+    println!("Barrett(z:bv512) = M(z): {nodes} equation DAG nodes, {elapsed:?}, {delta:?}");
     checked?
         .summary()
         .require(TerminationStatus::Total, Scope::Conditional)?;
+    assert_eq!(delta.fresh_gates, 0);
+    assert_eq!(delta.cdcl_ticks, 0);
+    assert!(delta.gf2_packed_proofs > 0);
+    assert!(delta.gf2_packed_work > 0);
+    Ok(())
+}
+
+pub(crate) fn reject_bad_column() -> Result<()> {
+    let body = projection_body()?;
+    let mut s = scripts::solver();
+    let mut columns = algebra::manual_columns();
+    columns[0] = BvVal::from_u64(columns[0].low_u64() ^ 1, 32);
+    let mutant = AffineMap::new(LinearMap::new(columns)?, BvVal::zero(32))?;
+    let (plan, _) = barrett_plan(&mut s, &body, mutant)?;
+    let all = s.tt();
+    let error = plan
+        .check_with_replay(&mut s, all, 1, 1)
+        .expect_err("bit 0 of column 0 was flipped");
+    let CheckError::Kernel(Error::Diagnostic(d)) = error else {
+        return Err(error.into());
+    };
+    assert_eq!(d.clause, "Barrett = M", "{d}");
+    assert!(!d.values.is_empty());
+    assert_eq!(
+        d.classification,
+        Classification::EntryReplayedCounterexample,
+        "{d}"
+    );
+    println!("M[0] bit 0 flipped: rejected ({d})");
     Ok(())
 }

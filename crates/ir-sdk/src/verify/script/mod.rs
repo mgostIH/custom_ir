@@ -56,9 +56,10 @@ pub use ir_core::{
 use ir_sat::proof::{self, Procedure};
 pub use ir_sat::{
     proof::{
-        BvVal, Byte, CheckedSummary, Classification, Clauses, Dependencies, Diagnostic, Error,
-        EvidenceKind, GhostState, Goal, Kind, Layout, LinearMap, Map, Origin, ReplayWitness, Scope,
-        Slice, Snapshot, Sort, State, Term, TerminationStatus, Terms, Universal, Unsigned,
+        BvVal, Byte, CheckTelemetry, CheckedSummary, Classification, Clauses, Dependencies,
+        Diagnostic, Error, EvidenceKind, Gf2PackedDecline, GhostState, Goal, Kind, Layout,
+        LinearFallback, LinearMap, Map, Origin, ReplayWitness, Scope, Slice, Snapshot, Sort, State,
+        Term, TerminationStatus, Terms, Universal, Unsigned,
     },
     receipt::MachineKind,
 };
@@ -86,6 +87,55 @@ impl SealedTheorem {
     }
 }
 
+/// Cumulative solver work and latest decline reasons. Observational only:
+/// neither snapshots nor per-query telemetry contribute to theorem identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SolverStats {
+    /// Current term arena size, including terms built outside checks.
+    pub terms: usize,
+    pub fresh_gates: u64,
+    pub cdcl_calls: u64,
+    pub cdcl_ticks: u64,
+    pub exhaustive_points: u128,
+    pub gf2_attempts: u64,
+    pub gf2_proofs: u64,
+    pub gf2_packed_attempts: u64,
+    pub gf2_packed_proofs: u64,
+    /// Included in `linear_work`, not additional ticks.
+    pub gf2_packed_work: u64,
+    pub gf2_packed_last_decline: Option<Gf2PackedDecline>,
+    pub linear_work: u64,
+    pub linear_last_fallback: Option<LinearFallback>,
+}
+
+impl SolverStats {
+    /// Saturating counter differences. Reasons are the latest seen by `self`,
+    /// even if the corresponding decline predates `earlier`.
+    pub fn delta_since(&self, earlier: &Self) -> Self {
+        Self {
+            terms: self.terms.saturating_sub(earlier.terms),
+            fresh_gates: self.fresh_gates.saturating_sub(earlier.fresh_gates),
+            cdcl_calls: self.cdcl_calls.saturating_sub(earlier.cdcl_calls),
+            cdcl_ticks: self.cdcl_ticks.saturating_sub(earlier.cdcl_ticks),
+            exhaustive_points: self
+                .exhaustive_points
+                .saturating_sub(earlier.exhaustive_points),
+            gf2_attempts: self.gf2_attempts.saturating_sub(earlier.gf2_attempts),
+            gf2_proofs: self.gf2_proofs.saturating_sub(earlier.gf2_proofs),
+            gf2_packed_attempts: self
+                .gf2_packed_attempts
+                .saturating_sub(earlier.gf2_packed_attempts),
+            gf2_packed_proofs: self
+                .gf2_packed_proofs
+                .saturating_sub(earlier.gf2_packed_proofs),
+            gf2_packed_work: self.gf2_packed_work.saturating_sub(earlier.gf2_packed_work),
+            gf2_packed_last_decline: self.gf2_packed_last_decline,
+            linear_work: self.linear_work.saturating_sub(earlier.linear_work),
+            linear_last_fallback: self.linear_last_fallback,
+        }
+    }
+}
+
 /// A shared term arena with a fixed checker backend. Author through [`Terms`];
 /// no assertion stack, custom evaluator or proof callback is exposed.
 pub struct Solver {
@@ -106,6 +156,32 @@ impl Solver {
             arena: inner.arena_id(),
             inner,
         }
+    }
+
+    /// Snapshot work across all queries, including failed checks.
+    pub fn stats(&self) -> SolverStats {
+        let total = self.inner.telemetry();
+        let stats = self.inner.stats();
+        SolverStats {
+            terms: self.inner.len(),
+            fresh_gates: total.fresh_gates,
+            cdcl_calls: total.cdcl_calls,
+            cdcl_ticks: total.cdcl_ticks,
+            exhaustive_points: stats.exhaustive_points,
+            gf2_attempts: total.gf2_attempts,
+            gf2_proofs: total.gf2_proved,
+            gf2_packed_attempts: total.gf2_packed_attempts,
+            gf2_packed_proofs: total.gf2_packed_proofs,
+            gf2_packed_work: total.gf2_packed_work,
+            gf2_packed_last_decline: total.gf2_packed_last_decline,
+            linear_work: total.linear_work,
+            linear_last_fallback: stats.linear_last_fallback,
+        }
+    }
+
+    /// The last solver query only. A single proof can issue many queries.
+    pub fn last_check_telemetry(&self) -> &CheckTelemetry {
+        self.inner.last_check_telemetry()
     }
 
     /// Per-query work limit. Exhaustion is inconclusive, never proof.

@@ -23,7 +23,7 @@ fn word(value: u32) -> BvVal {
 }
 
 // A one in stream position j enters the LFSR with 512-j clocks left.
-pub(super) fn manual() -> Result<AffineMap, Error> {
+pub(super) fn manual_columns() -> Vec<BvVal> {
     let mut columns = Vec::with_capacity(512);
     let mut residue = 1;
     for _ in 0..512 {
@@ -31,7 +31,11 @@ pub(super) fn manual() -> Result<AffineMap, Error> {
         columns.push(word(residue));
     }
     columns.reverse();
-    AffineMap::new(LinearMap::new(columns)?, word(0))
+    columns
+}
+
+pub(super) fn manual() -> Result<AffineMap, Error> {
+    AffineMap::new(LinearMap::new(manual_columns())?, word(0))
 }
 
 pub(super) fn synthesize() -> Result<AffineMap, Error> {

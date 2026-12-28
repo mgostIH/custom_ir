@@ -424,13 +424,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     plan.ensures("identity", s.eq(output, input))?;
 
     let requested = s.tt();
+    let before = s.stats();
     let proof = plan.check_with_replay(&mut s, requested, 1, 16)?;
+    let work = s.stats().delta_since(&before);
+    println!("{} fresh gates, {} CDCL ticks", work.fresh_gates, work.cdcl_ticks);
     proof.summary().require(TerminationStatus::Total, Scope::Conditional)?;
     let json = proof.canonical_json()?;
     plan.recheck(&mut s, requested, 1, &json)?;
     Ok(())
 }
 ```
+
+`Solver::stats()` snapshots cumulative work. `delta_since` subtracts counters
+saturating at zero and keeps the latest decline and fallback reasons.
+`gf2_packed_work` is part of `linear_work`. `last_check_telemetry()` covers
+only the last solver query, not the whole plan. Neither affects certificates.
 
 | Task | Entry point | Checked meaning |
 |---|---|---|
@@ -473,7 +481,7 @@ Runnable examples under `crates/ir-sdk/examples/` (`cargo run --locked --offline
 - `09_emerald_rtc_gameplay` — GBA `RtcEpoch`, `KeysSource`, save/state separation, and optional headless Emerald replay (`live` feature).
 - `10_dynamic_materialize` — x86-64 stream-cipher unpacker materialization into `FrozenCode<Elf64>`, conditional comparison, GBA Thumb/N64 RDRAM contexts, and self-load non-folding check.
 - `11_rle_roundtrip_proof` — x86-64 ELF copy, RLE encoder, and **inlined** roundtrip proofs with certificate rechecks and mutant replay (GCC 16 register allocation).
-- `12_industrial_crc32_proof` — CRC32C streaming, combine, and single-bit detection proofs, plus a four-lane fold observer and `ir-eval` cross-checks. Full fold/scalar equivalence remains open.
+- `12_industrial_crc32_proof` — CRC32C streaming, combine, and single-bit detection proofs, plus a four-lane fold observer, a standalone Barrett projection proof and `ir-eval` cross-checks. Full fold/scalar equivalence remains open.
 - `13_live_dynamic_unpacker` — observe RW → RX over IRPB v9, freeze code and a read-only constant in two spans, and check conditional RAX equivalence against a static reference (Linux x86-64, `live`, `ir-linux-adapter`, and `CC`).
 
 - Note: stable `rustdoc` verifies `compile_fail` rejection; run

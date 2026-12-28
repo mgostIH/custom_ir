@@ -2,7 +2,7 @@
 //! ir-eval on the same admitted bodies, not the host's CPUID or a JIT.
 mod algebra;
 mod image;
-mod projection;
+pub(crate) mod projection;
 mod scripts;
 
 use image::{DATA, Image, execute};
@@ -150,9 +150,12 @@ pub fn run() -> Result<Vec<String>> {
         scripts::detection(&image, &scalar),
     )?;
     projection::prove_byte()?;
+    projection::prove_barrett()?;
+    println!("Barrett(z:bv512) = M(z): SealedTheorem Total/Conditional (0 SAT gates)");
     println!(
-        "OPEN: Barrett(z:bv512) = M(z) (separate ignored reproducer hit the 8B-tick limit); no full fold/scalar equivalence claim."
+        "Round 95: consume this standalone pure-term lemma in the machine-level proof; crc32c_fold == crc32c_scalar remains open."
     );
+    projection::reject_bad_column()?;
     let h = algebra::block_transfer()?;
     let manual = path(&h, "Path A (manual)", false)?;
     let fitted = path(&h, "Path B (513 samples)", true)?;

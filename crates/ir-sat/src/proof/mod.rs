@@ -35,7 +35,9 @@ pub use measure::Unsigned;
 pub use memory::{Byte, Layout, Slice, Snapshot};
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
 pub use procedure::{Point, Procedure};
-pub use sat_smt::{BvVal, Kind, Solver, Sort, Term, Terms};
+pub use sat_smt::{
+    BvVal, CheckTelemetry, Gf2PackedDecline, Kind, LinearFallback, Solver, Sort, Term, Terms,
+};
 pub use segment::{Arm, Goal};
 pub use state::{GhostState, Map, State};
 pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
