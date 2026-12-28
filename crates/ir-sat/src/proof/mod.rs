@@ -21,7 +21,7 @@ pub use measure::Unsigned;
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
 pub use segment::{Arm, Goal};
 
-pub(crate) use check::{Discharge, query};
+pub(crate) use check::{Discharge, QueryBudget, query};
 pub(crate) use phase::Product;
 pub(crate) use segment::{Frontier, Segment};
 

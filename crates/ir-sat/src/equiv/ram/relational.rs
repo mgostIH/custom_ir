@@ -10,6 +10,9 @@ use crate::proof::{self, Cut, Discharge, Goal, Product, Segment};
 
 mod align;
 mod predicates;
+mod stream;
+pub use stream::{StreamSchedule, compare_stream};
+pub(super) use stream::StreamFrontier;
 mod strides;
 
 use align::{Alignment, ScheduleCtx, align_entries};
@@ -356,14 +359,10 @@ fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
 /// Charge the same units as sat-smt. A wide operation can overshoot a
 /// solver limit, but cannot spend another schedule's reserved allowance.
 fn debit_solver(remaining: &mut RamLimits, s: &Solver) -> u64 {
-    let stats = s.stats();
-    let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
-    let used = stats.cdcl_ticks.saturating_add(stats.linear_work)
-        .saturating_add(stats.gates.saturating_mul(4))
-        .saturating_add(points);
-    remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
-    remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
-    stats.gates
+    let gates = s.stats().gates;
+    remaining.max_ticks = remaining.max_ticks.saturating_sub(proof::QueryBudget::spent(s));
+    remaining.max_gates = remaining.max_gates.saturating_sub(gates);
+    gates
 }
 
 /// A failed induction step is not a witness. Try the short completed paths
@@ -806,7 +805,7 @@ fn induct_aligned<'a>(
         // Positive quotas establish matched progress, not termination or
         // multi-iteration canonical-trace existence from entry.
         let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
-        match segment.discharge(&mut e.s, hypothesis, witness).map_err(solver_error)? {
+        match segment.discharge(&mut e.s, hypothesis, witness, proof::QueryBudget::default()).map_err(solver_error)? {
             Discharge::Empty => return Err(RamFailure::Contract.error("contract: empty paired step domain").into()),
             Discharge::Refuted(_) => return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut)),
             Discharge::Established(_) => {

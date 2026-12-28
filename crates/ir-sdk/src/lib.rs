@@ -120,21 +120,28 @@
 //! }
 //! ```
 //!
-//! 8. Calling `compare_pinned` on `Pe64` fails to compile:
+//! 8. Pinned comparisons cannot mix SysV and Win64, even on the same ISA:
 //!
-//! ```compile_fail,E0599
+//! ```compile_fail,E0308
 //! use ir_sdk::prelude::*;
-//! fn bad(a: FuncRef<'_, Pe64, Base>, b: FuncRef<'_, Pe64, Base>) {
+//! fn bad(a: FuncRef<'_, Elf64, Base>, b: FuncRef<'_, Pe64, Base>) {
 //!     let _ = a.compare_pinned(b);
 //! }
 //! ```
 //!
-//! 9. Calling `compare_pinned` with a `Patched` left `FuncRef` fails to compile:
+//! 9. Patched comparisons cannot borrow base ELF call-site authority:
 //!
 //! ```compile_fail,E0599
 //! use ir_sdk::prelude::*;
 //! fn bad(a: FuncRef<'_, Elf64, Patched>, b: FuncRef<'_, Elf64, Base>) {
-//!     let _ = a.compare_pinned(b);
+//!     let _ = a.compare_pinned(b).left_axioms(Default::default());
+//! }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Elf64, Base>, b: FuncRef<'_, Elf64, Patched>) {
+//!     let _ = a.compare_pinned(b).right_axioms(Default::default());
 //! }
 //! ```
 //!

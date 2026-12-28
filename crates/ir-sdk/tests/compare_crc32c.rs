@@ -1,6 +1,5 @@
-//! Wave 1 integration test: lifted x86 SSE4.2 `CRC32C` (`0x82f6_3b78`) compared
-//! against an independent GF(2) linear bit-map reference via `compare_ir`
-//! (the relational SMT path, not AIG or DRAT) and zero-gate `ir_sat::compare`.
+//! SSE4.2 CRC32C against an independent bit map, then arbitrary-length
+//! compiled ELF loops via the ranked RAM product and verified affine ROMs.
 
 use std::{collections::BTreeSet, time::Instant};
 
@@ -14,6 +13,9 @@ use ir_sat::{
     equiv::RamLimits,
 };
 
+#[allow(dead_code)]
+#[path = "verify_support/leaf.rs"]
+mod leaf;
 const CRC32C_POLY: u32 = 0x82f6_3b78;
 const WRONG_POLY: u32 = 0xedb8_8320;
 const REG_RAX: RegId = RegId(0);
@@ -331,6 +333,260 @@ fn crc32c_table_against_lifted_crc32b() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+mod stream {
+    use super::*;
+    use ir_sdk::{Elf64, MxcsrPolicy, Program, Register, X86Reg, compare::AxiomSubject};
+    use object::{Object, ObjectSection};
+    use std::{fmt::Write, fs, process::Command};
+
+    #[derive(Debug, Copy, Clone, PartialEq)]
+    enum Change {
+        None,
+        TableBit,
+        TailBound,
+        Advance,
+        NoCarry,
+    }
+
+    // Both functions take (p, n, seed) in SysV registers. The caller does
+    // not constrain any of them. The invalid arm also returns via a real RET.
+    fn assembly(k: usize, tables: bool, change: Change) -> Result<String, std::fmt::Error> {
+        let mut asm = String::new();
+        for name in ["scalar", "wide"] {
+            let wide = name == "wide";
+            let carry = if wide && change == Change::NoCarry {
+                ""
+            } else {
+                "jc 9f"
+            };
+            writeln!(
+                asm,
+                r#"
+                .text
+                .globl {name}
+                .type {name}, @function
+            {name}:
+                movl %edx,%eax
+                movq %rdi,%rcx
+                addq %rsi,%rcx
+                {carry}
+                movabsq $0x7fffffffffff,%r8
+                cmpq %r8,%rcx
+                ja 9f
+            "#
+            )?;
+            if wide {
+                writeln!(asm, "cmpq ${k},%rsi\n jb 2f\n1:")?;
+                if tables {
+                    // SSE2 XOR leaves status flags untouched. AL/AH and
+                    // BSWAP expose the four mixed bytes without shifts.
+                    asm.push_str("movd %eax,%xmm0\n movd (%rdi),%xmm1\n pxor %xmm1,%xmm0\n movd %xmm0,%eax\n");
+                    for i in 0..k {
+                        if i == 4 {
+                            asm.push_str("movl 4(%rdi),%eax\n");
+                        }
+                        if i % 4 == 2 {
+                            asm.push_str("bswap %eax\n");
+                        }
+                        let byte = ["al", "ah", "ah", "al"][i % 4];
+                        let bank = k - 1 - i;
+                        let xmm = if i == 0 { 0 } else { 1 };
+                        writeln!(
+                            asm,
+                            "movzbl %{byte},%ecx\n movd table{bank}(,%rcx,4),%xmm{xmm}"
+                        )?;
+                        if i != 0 {
+                            asm.push_str("pxor %xmm1,%xmm0\n");
+                        }
+                    }
+                    asm.push_str("movd %xmm0,%eax\n");
+                } else {
+                    asm.push_str("crc32q (%rdi),%rax\n");
+                }
+                let stride = if change == Change::Advance { k - 1 } else { k };
+                writeln!(
+                    asm,
+                    "leaq {stride}(%rdi),%rdi\n subq ${k},%rsi\n cmpq ${k},%rsi\n jae 1b"
+                )?;
+            }
+            let bound = usize::from(wide && change == Change::TailBound);
+            writeln!(
+                asm,
+                r#"
+            2:  cmpq ${bound},%rsi
+                jbe 3f
+                crc32b (%rdi),%eax
+                leaq 1(%rdi),%rdi
+                subq $1,%rsi
+                jmp 2b
+            9:  movl $-1,%eax
+            3:  ret
+                .size {name}, .-{name}
+            "#
+            )?;
+        }
+        if tables {
+            asm.push_str(".section .rodata\n.balign 1024\n");
+            for bank in 0..k {
+                writeln!(asm, "table{bank}:")?;
+                for b in 0..256 {
+                    let mut word = crc_step(0, b, bank as u32 + 1, CRC32C_POLY);
+                    if change == Change::TableBit && bank == 0 && b == 1 {
+                        word ^= 0x4000;
+                    }
+                    writeln!(asm, ".long {word}")?;
+                }
+            }
+        }
+        Ok(asm)
+    }
+
+    fn check(k: usize, tables: bool, change: Change) -> Result<(), Box<dyn std::error::Error>> {
+        let name = if tables {
+            format!("slice-by-{k}")
+        } else {
+            "crc32q".to_owned()
+        };
+        let dir = leaf::PrivateTempDir::new(&name);
+        let source = dir.path().join("loops.s");
+        let binary = dir.path().join("loops.elf");
+        fs::write(&source, assembly(k, tables, change)?)?;
+        let status = Command::new("cc")
+            .args([
+                "-nostdlib",
+                "-no-pie",
+                "-Wl,-e,scalar",
+                "-Wl,--build-id=none",
+            ])
+            .arg(source)
+            .arg("-o")
+            .arg(&binary)
+            .status()?;
+        assert!(status.success());
+        let image = Program::<Elf64>::open_elf(&binary)?;
+        let subject = |symbol| {
+            AxiomSubject::pinned(
+                image.image(),
+                Some(image.source_bytes()),
+                image.function_by_name(symbol).expect("ELF function").address(),
+                MxcsrPolicy::Checked,
+            )
+        };
+        let scalar = subject("scalar")?;
+        let wide = subject("wide")?;
+        let spans = image.image().numeric();
+        let ro = ir_passes::ReadOnlyImage::new(spans.spans())?;
+        if tables {
+            let file = object::File::parse(image.source_bytes())?;
+            let data = file.section_by_name(".rodata").expect("linked tables");
+            assert_eq!(data.size(), k as u64 * 1024);
+            let linked = data.data()?;
+            assert!(ro.ranges().iter().any(|&(base, bytes)| {
+                let Some(offset) = data.address().checked_sub(base) else {
+                    return false;
+                };
+                let start = offset as usize;
+                bytes.get(start..start + k * 1024) == Some(linked)
+            }));
+        }
+        let c = Contract {
+            registers: [REG_RAX, X86Reg::RSP.id()].into(),
+            sides: std::array::from_fn(|_| compare::Side {
+                image: (&ro).into(),
+                table: None,
+            }),
+            ..Contract::default()
+        };
+        let schedule = compare::StreamSchedule {
+            cursor: X86Reg::RDI.id(),
+            remaining: REG_RSI,
+            carried: c.registers.clone(),
+            width: k,
+        };
+        let start = Instant::now();
+        let (verdict, stats) = compare::compare_stream(
+            scalar.program().original().function(),
+            wide.program().original().function(),
+            &c,
+            &schedule,
+            RamLimits::default(),
+        );
+        let elapsed = start.elapsed();
+        let tables = if tables { k as u64 } else { 0 };
+        eprintln!(
+            "[{name}/{change:?}] {elapsed:?} gates={} whole={} verified={}/{}",
+            stats.gates, stats.whole_reads, stats.affine_reads, stats.affine_checks
+        );
+        if change == Change::None {
+            eprintln!("{verdict:?}");
+            assert!(
+                matches!(verdict, Verdict::Equivalent(Proof::PhasedLockstep {
+                strides: [rate, 1], equalities: 4, ..
+            }) if rate == k),
+                "{verdict:?}"
+            );
+            assert_eq!((stats.affine_checks, stats.affine_reads), (tables, tables));
+        } else {
+            let Verdict::Divergent(d) = verdict else {
+                panic!("{name}/{change:?}: {verdict:?}")
+            };
+            let w = &d.replay;
+            assert_eq!(d.first, "exit.reg0");
+            assert_eq!(d.faults, [None; 2]);
+            let p = w.registers[&schedule.cursor].low_u64();
+            let n = w.registers[&schedule.remaining].low_u64();
+            let left = w.left.registers[&REG_RAX].low_u64();
+            let right = w.right.registers[&REG_RAX].low_u64();
+            let seed = w.registers[&X86Reg::RDX.id()].low_u64() as u32;
+            eprintln!(
+                "[{name}/{change:?}] replay {} p={p:#x} n={n} seed={seed:#x} {left:#010x} != {right:#010x}",
+                d.first
+            );
+            assert_ne!(left, right);
+            let expected = if change == Change::NoCarry {
+                assert!(p.checked_add(n).is_none());
+                u32::MAX
+            } else {
+                assert!(n <= 2 * k as u64);
+                (0..n).fold(seed, |acc, i| {
+                    let b = w.memory.get(&(p + i)).copied().unwrap_or(w.default_byte);
+                    crc_step(acc, b.into(), 1, CRC32C_POLY)
+                })
+            };
+            assert_eq!(left, u64::from(expected));
+            if change == Change::TableBit {
+                assert_eq!(n, k as u64);
+                assert_eq!(left ^ right, 0x4000);
+                assert_eq!(
+                    (stats.affine_checks, stats.affine_reads),
+                    (tables, tables - 1)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_scalar_vs_bulk_and_tail_for_every_length() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for (k, tables) in [(8, false), (4, true), (8, true)] {
+            check(k, tables, Change::None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_mutants_require_original_entry_replay() -> Result<(), Box<dyn std::error::Error>> {
+        for k in [4, 8] {
+            check(k, true, Change::TableBit)?;
+        }
+        for change in [Change::TailBound, Change::Advance, Change::NoCarry] {
+            check(8, false, change)?;
+        }
+        Ok(())
+    }
 }
 
 #[test]

@@ -5,9 +5,9 @@
 //! [`ir_workbench::claim::compare_pinned_sealed`], keeping `RegionKind::Ram` for
 //! final-RAM equivalence and `RegionKind::ObservedRam` for axiom-backed traces.
 //!
-//! Receipt-backed comparisons are restricted at compile time to unmodified
-//! [`Base`] programs (never patched [`Revision`](crate::program::Revision) values),
-//! and `canonical_inputs` combined with receipts is restricted to SysV [`Elf64`].
+//! Only a [`Base`] side can bind receipts. Pinned comparisons always lift the
+//! active revision; authenticated call-site axioms require two base [`Elf64`]
+//! images. `canonical_inputs` with receipts is restricted to SysV [`Elf64`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,7 +30,7 @@ use crate::{
     error::{Result, SdkError},
     options::{ByteLen, GuestSpan, StackLayout},
     program::{Base, CodeState},
-    target::{Elf64, Register, Target, X86Reg, X86Target},
+    target::{Elf64, Register, Target, X86Target},
     view::FuncRef,
 };
 
@@ -120,16 +120,12 @@ pub struct CompareRequest<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> {
     _state: PhantomData<&'w ()>,
 }
 
-/// Typed pinned-RAM / call-site-axiom comparison builder for two unmodified
-/// x86-64 SysV [`Elf64`] [`Base`] functions.
-///
-/// Pinned RAM observation ([`Self::observe_mapped_ram`]) compares only the
-/// explicitly mapped [`.ram(...)`](Self::ram) spans and does **not** implicitly
-/// include `rax`. Pass `.register(X86Reg::RAX)` explicitly to compare return
-/// values alongside mapped RAM.
-pub struct PinnedCompareRequest<'a, 'b> {
-    left: FuncRef<'a, Elf64, Base>,
-    right: FuncRef<'b, Elf64, Base>,
+/// Pinned-RAM comparison between two functions of the same target and ABI.
+/// [`Self::observe_mapped_ram`] observes the explicit [`Self::ram`] spans;
+/// add [`Self::register`] to include the return value as well.
+pub struct PinnedCompareRequest<'a, 'b, T: Target = Elf64, K: CodeState = Base, R: CodeState = Base> {
+    left: FuncRef<'a, T, K>,
+    right: FuncRef<'b, T, R>,
     observe_mapped_ram: bool,
     registers: BTreeSet<RegId>,
     private_stack: Option<(RegId, StackLayout)>,
@@ -208,17 +204,13 @@ impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
     }
 }
 
-impl<'a> FuncRef<'a, Elf64, Base> {
-    /// Start building a pinned-RAM or call-site-axiom comparison against another
-    /// unmodified x86-64 SysV [`Elf64`] [`Base`] function.
-    ///
-    /// Note: [`PinnedCompareRequest::observe_mapped_ram`] observes only the
-    /// mapped RAM spans and does **not** implicitly include `rax`. Add
-    /// `.register(X86Reg::RAX)` explicitly to compare return values as well.
-    pub fn compare_pinned<'b>(
+impl<'a, T: Target, K: CodeState> FuncRef<'a, T, K> {
+    /// Compare the active images with a fixed ABI stack and return token.
+    /// The two entries must use the same ISA mode. Patches are not receipts.
+    pub fn compare_pinned<'b, R: CodeState>(
         self,
-        right: FuncRef<'b, Elf64, Base>,
-    ) -> PinnedCompareRequest<'a, 'b> {
+        right: FuncRef<'b, T, R>,
+    ) -> PinnedCompareRequest<'a, 'b, T, K, R> {
         PinnedCompareRequest {
             left: self,
             right,
@@ -236,11 +228,9 @@ impl<'a> FuncRef<'a, Elf64, Base> {
     }
 }
 
-impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
+impl<T: Target, K: CodeState, R: CodeState> PinnedCompareRequest<'_, '_, T, K, R> {
     /// Compare final bytes of every explicitly mapped `.ram(...)` span.
-    ///
-    /// Does **not** implicitly observe `rax`; pass `.register(X86Reg::RAX)`
-    /// explicitly when return-value equivalence is also desired.
+    /// Does **not** implicitly observe the ABI result register.
     pub fn observe_mapped_ram(mut self) -> Self {
         self.observe_mapped_ram = true;
         self
@@ -248,19 +238,28 @@ impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
 
     /// Add an explicit output register to compare on exit (usable alongside
     /// [`Self::observe_mapped_ram`]).
-    pub fn register(mut self, reg: X86Reg) -> Self {
+    pub fn register(mut self, reg: T::Reg) -> Self {
         self.registers.insert(reg.id());
         self
     }
 
-    /// Configure the private ABI stack geometry (must use [`X86Reg::RSP`]).
-    pub fn private_stack(mut self, sp: X86Reg, layout: StackLayout) -> Self {
+    /// Compare the ABI result and nonvolatile integer registers across
+    /// the two exits, not against their entry values.
+    pub fn observe_callee_saved_gprs(mut self) -> Self {
+        let abi = T::MACHINE.abi();
+        self.registers.extend(abi.results.first().copied());
+        self.registers.extend(abi.callee_saved.iter().copied().filter(|&r| T::MACHINE.bank().is_gpr(r)));
+        self
+    }
+
+    /// Configure the private stack using the target ABI's stack pointer.
+    pub fn private_stack(mut self, sp: T::Reg, layout: StackLayout) -> Self {
         self.private_stack = Some((sp.id(), layout));
         self
     }
 
     /// Pin a shared entry register to `value`.
-    pub fn init_reg(mut self, reg: X86Reg, value: u64) -> Self {
+    pub fn init_reg(mut self, reg: T::Reg, value: u64) -> Self {
         self.init_regs.push((reg.id(), value));
         self
     }
@@ -271,24 +270,6 @@ impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
     /// `RegionKind::ObservedRam` when call-site axioms are attached.
     pub fn ram(mut self, span: GuestSpan) -> Self {
         self.ram_spans.push(span);
-        self
-    }
-
-    /// Attach non-empty authenticated call-site axioms on the left side.
-    pub fn left_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
-        self.left_axioms = Some(plan);
-        self
-    }
-
-    /// Attach non-empty authenticated call-site axioms on the right side.
-    pub fn right_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
-        self.right_axioms = Some(plan);
-        self
-    }
-
-    /// Assume default MXCSR controls (`MXCSR & !0x603f == 0x1f80`) at modeled FP sites.
-    pub fn assume_default_mxcsr(mut self) -> Self {
-        self.assume_default_mxcsr = true;
         self
     }
 
@@ -320,48 +301,14 @@ impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
                 )));
             }
         }
-        let left_img = self.left.code().image();
-        let right_img = self.right.code().image();
-        if left_img.is_patched() || right_img.is_patched() {
-            return Err(SdkError::invalid_argument(
-                "pinned RAM, init_reg, and axioms require two unpatched ELF64 images",
-            ));
-        }
-        let left_raw = self
-            .left
-            .code()
-            .base
-            .source()
-            .map(|s| s.to_vec())
-            .ok_or_else(|| SdkError::invalid_argument("left ELF64 source bytes unavailable"))?;
-        let right_raw = self
-            .right
-            .code()
-            .base
-            .source()
-            .map(|s| s.to_vec())
-            .ok_or_else(|| SdkError::invalid_argument("right ELF64 source bytes unavailable"))?;
-        let left_admitted = admit_elf_for_axiom(left_img, &left_raw)?;
-        let right_admitted = admit_elf_for_axiom(right_img, &right_raw)?;
-        let left = AxiomSubject::elf_with_mxcsr(
-            left_admitted,
-            left_raw,
-            self.left.address(),
-            self.assume_default_mxcsr,
-        )
-        .map_err(SdkError::analysis)?;
-        let right = AxiomSubject::elf_with_mxcsr(
-            right_admitted,
-            right_raw,
-            self.right.address(),
-            self.assume_default_mxcsr,
-        )
-        .map_err(SdkError::analysis)?;
+        let axioms = self.left_axioms.is_some() || self.right_axioms.is_some();
+        let left = pinned_subject(self.left, self.assume_default_mxcsr, axioms)?;
+        let right = pinned_subject(self.right, self.assume_default_mxcsr, axioms)?;
         let private_stack = match self.private_stack {
             Some((sp, layout)) => {
-                if sp != arch_common::registers::x86::RSP {
+                if sp != T::MACHINE.abi().stack_pointer {
                     return Err(SdkError::invalid_argument(
-                        "pinned RAM/axioms require rsp for private_stack",
+                        "private_stack requires the target ABI stack pointer",
                     ));
                 }
                 let frame_bytes = usize::try_from(layout.frame_bytes).map_err(|_| {
@@ -416,6 +363,43 @@ impl<'a, 'b> PinnedCompareRequest<'a, 'b> {
     pub fn run(self) -> Result<CompareOutcome> {
         self.prepare()?.run()
     }
+}
+
+impl PinnedCompareRequest<'_, '_, Elf64, Base, Base> {
+    /// Attach authenticated call-site axioms on the unmodified left ELF.
+    pub fn left_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
+        self.left_axioms = Some(plan);
+        self
+    }
+
+    /// Attach authenticated call-site axioms on the unmodified right ELF.
+    pub fn right_axioms(mut self, plan: std::sync::Arc<SiteAxiomPlan>) -> Self {
+        self.right_axioms = Some(plan);
+        self
+    }
+}
+
+impl<T: X86Target, K: CodeState, R: CodeState> PinnedCompareRequest<'_, '_, T, K, R> {
+    /// Assume default MXCSR controls (`MXCSR & !0x603f == 0x1f80`) at modeled FP sites.
+    pub fn assume_default_mxcsr(mut self) -> Self {
+        self.assume_default_mxcsr = true;
+        self
+    }
+}
+
+fn pinned_subject<T: Target, K: CodeState>(
+    func: FuncRef<'_, T, K>, mxcsr: bool, axioms: bool,
+) -> Result<AxiomSubject> {
+    let image = func.code().image();
+    let raw = if image.is_patched() { None } else { func.code().base.source().map(|s| s.as_ref()) };
+    if axioms {
+        let bytes = raw.ok_or_else(|| SdkError::invalid_argument("base ELF source bytes required for axioms"))?;
+        let admitted = admit_elf_for_axiom(image, bytes)?;
+        return AxiomSubject::elf_with_mxcsr(admitted, bytes.to_vec(), func.address(), mxcsr)
+            .map_err(SdkError::analysis);
+    }
+    let policy = if mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
+    AxiomSubject::pinned(image, raw, func.address(), policy).map_err(SdkError::analysis)
 }
 
 impl<'a, 'b, 'w, T: Target, K: CodeState, R: CodeState> CompareRequest<'a, 'b, 'w, T, K, R> {

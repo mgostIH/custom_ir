@@ -376,9 +376,17 @@ impl Contract {
     fn side(&self, f: &Function, params: &[Source]) -> Result<BTreeMap<RegId, Width>, String> {
         verify(f)?;
         if let Some(program) = &self.machine {
-            let body = program.machine_body().ok_or("missing live machine body")?;
+            let body = program.machine_body();
+            if body.is_none() && f.blocks.iter().any(|b| matches!(b.term, ir_core::ast::Term::Call { .. })) {
+                return Err("supplied O32 addressing does not support calls".into());
+            }
             for (&reg, init) in &self.registers {
-                if body.registers.get(&reg) != Some(&init.width()) {
+                let width = match body {
+                    Some(body) => body.registers.get(&reg).copied(),
+                    // validate_subject admitted only a call-free O32 comparison.
+                    None => program.machine().target().bank().width(reg),
+                };
+                if width != Some(init.width()) {
                     return Err(format!("invalid machine register r{} width", reg.0));
                 }
             }
@@ -463,7 +471,21 @@ impl Contract {
 
     fn validate_subject(&self, binary: &Function) -> Result<(), String> {
         if let Some(p) = &self.machine {
-            if p.machine_body().is_none() || ir_analysis::receipt::ir_key(p.original().function()) != ir_analysis::receipt::ir_key(binary) {
+            if p.machine_body().is_none() {
+                // A patched O32 lift supplies only signed pointer semantics for
+                // an explicit exit. It cannot authorize returns or call sites.
+                let fr0 = arch_common::registers::mips::MIPS;
+                if p.machine() != crate::receipt::MachineKind::MipsO32N64
+                    || p.abi() != crate::receipt::abi_key(&arch_common::abi::O32, &[])
+                    || p.entry().context != fr0 || self.symbolic_undefined_flags
+                    || !matches!(self.binary_exit, BinaryExit::Indirect(at) if at.context == fr0)
+                    || self.binary_bus != Bus::Flat || self.spec_bus != Bus::Flat
+                    || self.calls.is_some() || self.site_axioms.is_some()
+                    || p.original().function() != binary
+                {
+                    return Err("contract is not bound to the original live machine body".into());
+                }
+            } else if ir_analysis::receipt::ir_key(p.original().function()) != ir_analysis::receipt::ir_key(binary) {
                 return Err("contract is not bound to the original live machine body".into());
             }
         } else if self.binary_exit == BinaryExit::MachineReturn {
@@ -640,6 +662,35 @@ mod tests {
         assert_eq!(Bus::Flat.physical(0x2001, half), Ok(0x2001));
         assert_eq!(Bus::Gba.physical(0x2001, half), Ok(0x2000));
         assert!(Bus::Gba.physical(0x2001, Access { align: 2, ..half }).is_err());
+    }
+
+    #[test]
+    fn supplied_o32_is_only_an_address_rule_for_the_same_call_free_indirect_body() -> Result<(), String> {
+        use crate::receipt::{MachineKind, Program};
+        use ir_core::provenance::Address;
+        let at = Address { context: arch_common::registers::mips::MIPS, pc: 0xffff_ffff_8000_1000 };
+        let program = |source| Program::supplied(at, MachineKind::MipsO32N64, &arch_common::abi::O32, ir_core::text::parse(source)?);
+        let p = program("fn @f() -> () { entry: ret }")?;
+        let f = p.original().function();
+        let mut c = Contract { machine: Some(p.clone()), binary_exit: BinaryExit::Indirect(at), ..Default::default() };
+        c.validate_binary(f)?;
+        assert_eq!(c.address_rule(), AddressRule::MipsSignExtended32);
+        c.registers.insert(arch_common::abi::O32.stack_pointer, WordInit::Full(Width::B32));
+        assert!(c.validate_binary(f).is_err());
+        c.registers.clear();
+        assert!(c.validate_binary(&ir_core::text::parse("fn @other() -> bv8 { entry: ret 1:bv8 }")?).is_err());
+        for exit in [BinaryExit::Return, BinaryExit::MachineReturn] {
+            c.binary_exit = exit;
+            assert!(c.validate_binary(f).is_err());
+        }
+        c.binary_exit = BinaryExit::Indirect(at);
+        c.site_axioms = Some(Default::default());
+        assert!(c.validate_binary(f).is_err());
+        c.site_axioms = None;
+        let call = program("fn @g() -> () { entry: call 0:bv32, 4096:bv64, next\n next: ret }")?;
+        c.machine = Some(call.clone());
+        assert!(c.validate_binary(call.original().function()).is_err());
+        Ok(())
     }
 
     #[test]

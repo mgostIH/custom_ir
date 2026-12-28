@@ -587,6 +587,8 @@ const TRAP: u64 = 3;
 struct Engine<'a> {
     s: Solver,
     roms: RomPool<'a>,
+    /// Optional second cut and shared input-byte abstraction for a ranked stream.
+    stream: Option<relational::StreamFrontier>,
     /// `Some` generalizes common read-only bytes. Only canonical contracts
     /// need an image-avoiding witness; otherwise this stays true. Never a
     /// proof premise.
@@ -660,7 +662,7 @@ impl<'a> Engine<'a> {
         };
         Ok(Self {
             relaxed: s.tt(), s, params, initial, memory, responses: Responses::default(), tags: HashMap::new(), domain, window,
-            canonical_48: false, roms: RomPool::default(), outside_image: None,
+            canonical_48: false, roms: RomPool::default(), outside_image: None, stream: None,
             deps: window.map(|(_, _, sp)| SpDeps { sp, memo: HashMap::new() }),
             sp_reg: stack.map(|stack| stack.sp),
             external: None, run_id: 0,
@@ -766,7 +768,8 @@ impl<'a> Engine<'a> {
     /// excluded only by the contract's domain); otherwise reports `what`.
     fn unreachable_or(&mut self, path: Term, failure: RamFailure, what: &str) -> Result<(), RamError> {
         if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
-        match self.s.check_sat_assuming(&[self.domain, path]) {
+        let budget = self.stream.as_ref().map(|stream| stream.budget).unwrap_or_default();
+        match budget.check(&mut self.s, &[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
             SolveResult::Sat(_) => Err(failure.error(what)),
             SolveResult::Unknown(reason) => Err(RamFailure::solver(&reason).error(format!(
@@ -873,17 +876,25 @@ impl<'a> Engine<'a> {
         let root = f;
         'path: while let Some(Cursor { mut state, block, mut depths, epoch, mut cuts_remaining, entering }) = paths.pop(&mut self.s) {
             let f = state.frame.as_ref().map_or(root,|frame|plan.expect("bound callee").function(&frame.call));
-            if state.frame.is_none() && header == Some(block) && !entering {
-                if cuts_remaining > 1 {
-                    cuts_remaining -= 1;
+            if state.frame.is_none() && !entering {
+                let frontier = if header == Some(block) {
+                    if cuts_remaining > 1 {
+                        cuts_remaining -= 1;
+                        None
+                    } else {
+                        Some(&mut summary.cut)
+                    }
                 } else {
-                    if let Some(cut) = &mut summary.cut {
+                    self.stream.as_mut().and_then(|stream| stream.frontier(block))
+                };
+                if let Some(slot) = frontier {
+                    if let Some(cut) = slot {
                         if !cut.can_join(&state) {
                             return Err("non-lockstep paths to cut".into());
                         }
                         cut.join(&mut self.s, state);
                     } else {
-                        summary.cut = Some(state);
+                        *slot = Some(state);
                     }
                     continue;
                 }
@@ -964,7 +975,10 @@ impl<'a> Engine<'a> {
                             } else {
                                 overlay
                             };
-                            let value = work.read(s, address, state.memory, *access, overlay, &mut self.roms)?;
+                            let value = match self.stream.as_ref().and_then(|stream| stream.read(s, address, *access)) {
+                                Some(word) => word,
+                                None => work.read(s, address, state.memory, *access, overlay, &mut self.roms)?,
+                            };
                             state.values.insert(inst.results[0].id, value);
                         }
                     }
