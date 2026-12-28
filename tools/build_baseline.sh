@@ -16,26 +16,34 @@ OUT="$2"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASELINE_TARGET="${CARGO_BASELINE_TARGET_DIR:-/tmp/custom_ir-baseline-target}"
 SOLVER="$ROOT/../sat_solver"
-COMMIT="$(git -C "$ROOT" rev-parse --verify --end-of-options "$REV^{commit}")"
-PAIR="$(mktemp -d "${TMPDIR:-/tmp}/custom_ir-baseline.XXXXXXXX")"
+# Both git -C and Cargo change working directories before resolving paths.
+TMPDIR="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+export TMPDIR
+PAIR="$(mktemp -d "$TMPDIR/custom_ir-baseline.XXXXXXXX")"
 WORKTREE="$PAIR/custom_ir"
 cleanup() {
   local status=$?
+  trap '' INT TERM
   if [[ -e "$PAIR/sat_solver/.git" ]]; then
     git -C "$SOLVER" worktree remove --force "$PAIR/sat_solver" || status=1
   fi
   if [[ -e "$WORKTREE/.git" ]]; then
     git -C "$ROOT" worktree remove --force "$WORKTREE" || status=1
   fi
-  rmdir -- "$PAIR" || status=1
+  rm -rf -- "$PAIR" || status=1
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+COMMIT="$(git -C "$ROOT" rev-parse --verify --end-of-options "$REV^{commit}")"
 git -C "$ROOT" worktree add --detach "$WORKTREE" "$COMMIT" >/dev/null
 PIN="$(<"$WORKTREE/sat_solver.rev")"
-if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "invalid sat_solver.rev at $REV" >&2
+if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]] ||
+   ! PIN_COMMIT="$(git -C "$SOLVER" rev-parse --verify --quiet --end-of-options "${PIN}^{commit}")" ||
+   [[ "$PIN_COMMIT" != "$PIN" ]]; then
+  echo "invalid sat_solver.rev at $REV: expected the exact solver commit ID" >&2
   exit 1
 fi
 git -C "$SOLVER" worktree add --detach "$PAIR/sat_solver" "$PIN" >/dev/null

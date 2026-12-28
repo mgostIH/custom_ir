@@ -219,6 +219,70 @@ class ScorecardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'expected one root'):
                 card.render_cmd('bin', ('pseudo', '--pe', 'test.dll', 'root'))
 
+    def test_qualified_zoom_only_runs_for_the_named_candidate(self):
+        target = 'GD::0x140512390(standalone)'
+        calls = []
+
+        def run(argv):
+            if '--zoom' in argv:
+                calls.append(argv)
+                if argv[0] != 'new' or '--index' in argv or '0x140512390' not in argv:
+                    self.fail(f'PC selector escaped its target: {argv}')
+                return b'bb2: return;\n'
+            return b'fn root() { return; }\n'
+
+        with patch.object(card.subprocess, 'check_output', run):
+            report = card.score({'baseline': 'old', 'candidate': 'new'},
+                                {'elf': ('--elf', 'test.elf', '--symbol', 'main')},
+                                card.fp_targets(Path('pe')), card.gd_stress_targets('gd.exe', 'gd.idx'),
+                                zoom=f'{target}=pc:0x140512390', json_size=True)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(c[c.index('--zoom') + 1] == 'pc:0x140512390' for c in calls))
+        self.assertIn('zoom', report['gd_stress'][target]['candidate'])
+        self.assertNotIn('zoom', report['gd_stress'][target]['baseline'])
+        other = report['functions']['elf']['candidate']
+        self.assertNotIn('zoom', other)
+        self.assertIn('json_bytes', other)
+        self.assertIn('strict_sha256', other)
+
+    def test_cli_target_zoom_overrides_suite_default(self):
+        target = 'SM64::0x80249494'
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(card.subprocess, 'check_output', return_value=b'fn root() { return; }\n'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            data = Path(temp, 'report.json')
+            status = card.main([
+                '--binary', 'one', '--non-pe-only', '--bench-dir', 'bench', '--emerald-dir', 'gba',
+                '--sm64-rom', 'test.n64', '--zoom', '--zoom', f'{target}=pc:0x80249494',
+                '--json-out', str(data),
+            ])
+            report = json.loads(data.read_text(encoding='utf-8'))
+        self.assertEqual(status, 0)
+        self.assertEqual(report['functions'][target]['binary']['zoom']['spec'], 'pc:0x80249494')
+        self.assertEqual(report['functions']['SM64::0x80254f44']['binary']['zoom']['spec'], 'bb0')
+
+    def test_invalid_zoom_targets_fail_before_rendering(self):
+        for zoom in ('missing=bb0', 'GD::function:0x140470d30=bb0', 'elf=', ['elf=bb0', 'elf=bb1']):
+            with self.subTest(zoom=zoom), patch.object(card.subprocess, 'check_output') as run:
+                with self.assertRaisesRegex(ValueError, '--zoom'):
+                    card.score({'binary': 'bin'}, {'elf': ('--elf', 'test.elf')},
+                               gd_suite=card.gd_stress_targets('gd.exe', 'gd.idx'), zoom=zoom)
+                run.assert_not_called()
+
+    def test_redundant_zext_counts_positions_not_overlapping_patterns(self):
+        prefix = 'bb1(%1: bv32, %2: bv16):\n'
+        for expr, count in [
+            ('zext64(zext32(%1))', 1),
+            ('zext64(zext32(%2))', 1),
+            ('zext64(zext32(zext16(%2)))', 2),
+            ('zext32(%1); zext32(%1)', 2),
+            ('zext64(entry_$rax:bv64)', 1),
+            ('zext64(entry_$al:bv8)', 0),
+            ('zext64(entry_$rax:bv64 + 1)', 0),
+        ]:
+            with self.subTest(expr=expr):
+                self.assertEqual(card.extended_metrics(prefix + expr)['redundant_zext'], count)
+
     def test_readability_counts_match_operands_and_skip_trivia(self):
         text = '''bb1(%1: bv32, %2: bv64):
           zext64(%1); zext64(%2); zext64(zext32(%x)); zext64(%unknown);

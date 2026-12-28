@@ -33,7 +33,7 @@ use ir_image::AdmittedImage;
 use crate::error::{Result, SdkError};
 
 use super::{
-    EvalResult, EvalStop, GuestEvalSpec,
+    EvalResult, EvalStop, GuestEvalSpec, GuestMappings,
     guest::{ANALYST_MEM, Guest, MAX_MAPPED_BYTES, MAX_MEMORY_BYTES, MAX_MEMORY_REGIONS, MAX_REGS, MAX_STEPS, Resolver, cartridge_elf},
     snapshot,
     standalone::{StandaloneIrEvalRequest, eval_ir_with_options},
@@ -121,7 +121,13 @@ pub fn eval_with_cranelift_parity(
     let elf = cartridge_elf(image).map_err(SdkError::analysis)?;
     let guest = Guest::new(image, elf.as_ref()).map_err(SdkError::analysis)?;
     let mut cfg = guest
-        .config(spec.max_steps, spec.assume_default_mxcsr, spec.include_initial_data)
+        .config(
+            spec.max_steps,
+            GuestMappings {
+                assume_default_mxcsr: spec.assume_default_mxcsr,
+                include_initial_data: spec.include_initial_data,
+            },
+        )
         .map_err(SdkError::invalid_argument)?;
 
     let mut remaining = MAX_MEMORY_BYTES;

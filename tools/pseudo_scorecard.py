@@ -209,12 +209,16 @@ def bit_patterns(tokens):
         elif token == ':' and i and i + 1 < len(tokens) and re.fullmatch(r'bv\d+', tokens[i + 1]):
             widths[tokens[i - 1]] = int(tokens[i + 1][2:])
 
+    def operand_token(i):
+        # The token metric splits entry_$reg into entry_ and $reg.
+        if i + 1 < len(tokens) and tokens[i] == 'entry_' and tokens[i + 1].startswith('$'):
+            return i + 1
+        return i
+
     def operand_width(i):
         while i < len(tokens) and tokens[i] == '(':
             i += 1
-        # The token metric splits entry_$reg into entry_ and $reg.
-        if i + 1 < len(tokens) and tokens[i] == 'entry_' and tokens[i + 1].startswith('$'):
-            i += 1
+        i = operand_token(i)
         if i >= len(tokens):
             return None
         cast = re.fullmatch(r'(?:zext|sext|trunc)(\d+)', tokens[i])
@@ -239,7 +243,8 @@ def bit_patterns(tokens):
 
     # Compare complete rm operands (including nested calls), ignoring trivia.
     seen_rm = set()
-    repeated_rm = redundant_zext = 0
+    repeated_rm = 0
+    redundant_zext = set()
     for end, start in opens.items():
         if not start:
             continue
@@ -252,13 +257,15 @@ def bit_patterns(tokens):
                 seen_rm.add(operand)
         elif re.fullmatch(r'zext\d+', op) and start + 1 < end:
             width = int(op[4:])
-            arg = tokens[start + 1]
-            # Count only provable no-op casts and a redundant inner zero
-            # extension, not every extension of an extract or narrow load.
-            if end == start + 2 or (end == start + 4 and tokens[start + 2] == ':'):
-                redundant_zext += operand_width(start + 1) == width
-            elif opens.get(end - 1) == start + 2 and re.fullmatch(r'zext\d+', arg):
-                redundant_zext += int(arg[4:]) <= width
+            arg = operand_token(start + 1)
+            # A no-op cast can also be the redundant inner cast of a wider
+            # extension. Both observations name the same operator position.
+            if end == arg + 1 or (end == arg + 3 and tokens[arg + 1] == ':'):
+                if operand_width(arg) == width:
+                    redundant_zext.add(start - 1)
+            elif opens.get(end - 1) == arg + 1 and re.fullmatch(r'zext\d+', tokens[arg]):
+                if int(tokens[arg][4:]) <= width:
+                    redundant_zext.add(arg)
 
     signs = masks = 0
     for i, op in enumerate(tokens):
@@ -281,7 +288,7 @@ def bit_patterns(tokens):
             m, right, _ = count(end + 2)
             sizes = {operand_width(start + 1), left, right} - {None}
             masks += n == m and len(sizes) == 1 and sizes.pop() - n in (8, 16, 32)
-    return signs, masks, redundant_zext, repeated_rm
+    return signs, masks, len(redundant_zext), repeated_rm
 
 
 def _measure(text):
@@ -301,8 +308,6 @@ def _measure(text):
         'while_loops': len(re.findall(r'^\s*while\s*\(', code, re.M)),
         'field_m': len(re.findall(r'\bfield_m[0-9a-fA-F]+\b', code)),
     }
-
-
     return counts, _extended(text, code, comment_bytes, redundant_zext, repeated_rm)
 
 
@@ -355,12 +360,31 @@ def _projections(binary, command, zoom, json_size):
     return result
 
 
-def _score_group(binaries, suite, zoom, json_size):
+def _zoom_selectors(zoom, *suites):
+    selectors = {}
+    if isinstance(zoom, str):
+        zoom = (zoom,)
+    for value in zoom or ():
+        name, sep, spec = value.partition('=')
+        if not sep:
+            name, spec = None, value
+        elif not any(suite and name in suite and suite[name][:2] != ('index', '--query') for suite in suites):
+            raise ValueError(f'unknown --zoom pseudo target: {name!r}')
+        if not spec:
+            raise ValueError('empty --zoom selector')
+        if name in selectors:
+            raise ValueError(f'duplicate --zoom for {name or "the suite"}')
+        selectors[name] = spec
+    return selectors
+
+
+def _score_group(binaries, suite, selectors, json_size):
     totals = {side: dict.fromkeys(COLUMNS, 0) for side in binaries}
     ext_totals = {side: dict.fromkeys(EXTENDED_COLUMNS, 0) for side in binaries}
     functions = {}
     mismatches = []
     for name, target in suite.items():
+        zoom = selectors.get(name, selectors.get(None))
         sides = {}
         for side, binary in binaries.items():
             side_target = _side_cmd(side, target)
@@ -391,7 +415,8 @@ def _score_group(binaries, suite, zoom, json_size):
 
 
 def score(binaries, targets, fp_suite=None, gd_suite=None, *, zoom=None, json_size=False):
-    base = _score_group(binaries, targets, zoom, json_size)
+    selectors = _zoom_selectors(zoom, targets, fp_suite, gd_suite)
+    base = _score_group(binaries, targets, selectors, json_size)
     report = {
         'binaries': binaries,
         'functions': base['functions'],
@@ -400,13 +425,13 @@ def score(binaries, targets, fp_suite=None, gd_suite=None, *, zoom=None, json_si
         'strict_mismatches': base['strict_mismatches'],
     }
     if fp_suite:
-        fp_res = _score_group(binaries, fp_suite, zoom, json_size)
+        fp_res = _score_group(binaries, fp_suite, selectors, json_size)
         report['fp_targets'] = fp_res['functions']
         report['fp_totals'] = fp_res['totals']
         report['fp_extended_totals'] = fp_res['extended_totals']
         report['strict_mismatches'].extend(fp_res['strict_mismatches'])
     if gd_suite:
-        gd_res = _score_group(binaries, gd_suite, zoom, json_size)
+        gd_res = _score_group(binaries, gd_suite, selectors, json_size)
         report['gd_stress'] = gd_res['functions']
         report['strict_mismatches'].extend(gd_res['strict_mismatches'])
     return report
@@ -524,8 +549,10 @@ def main(argv=None):
     parser.add_argument('--candidate')
     parser.add_argument('--non-pe-only', action='store_true')
     parser.add_argument('--include-fp', action='store_true')
-    parser.add_argument('--zoom', nargs='?', const='bb0', metavar='SPEC',
-                        help='also score candidate/binary --zoom output (default: bb0)')
+    parser.add_argument('--zoom', action='append', nargs='?', const='bb0', metavar='[TARGET=]SPEC',
+                        help='also score candidate/binary zooms; use a suite-wide spec (default: bb0) '
+                             'or repeat with exact target names to override it, e.g. '
+                             "'GD::0x140512390(standalone)=pc:0x140512390'")
     parser.add_argument('--json-size', action='store_true',
                         help='also measure candidate/binary --format json byte sizes')
     parser.add_argument('--gd-exe', type=Path)

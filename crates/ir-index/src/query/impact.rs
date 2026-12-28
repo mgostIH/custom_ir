@@ -670,16 +670,36 @@ impl Index {
         let function = |pc: Pc| identity(&self.functions[rows[&pc]]);
         let mut recommended_commands = Vec::new();
         if !edits.is_empty() && let Some(target) = self.header.target() {
+            use crate::{ElfPlacement, ImagePlacement};
             use arch_common::AbiId;
-            let input = match target.abi_id() {
-                AbiId::SysV => "elf PATCHED_IMAGE",
-                AbiId::Win64 => "pe PATCHED_IMAGE",
-                // The base project cannot authenticate the exported revision's digest.
-                AbiId::Aapcs => "gba --rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1",
-                AbiId::O32 => "n64 PATCHED_IMAGE",
+            // The launcher cannot select a base. The archive records the actual
+            // placement, not whether it was the loader's default for this file.
+            let placed = match self.header.semantic_contract.placement {
+                ImagePlacement::Elf64 { mode: ElfPlacement::PositionIndependent, load_base, .. } =>
+                    Some(("Program::<Elf64>::from_elf_bytes_at", load_base)),
+                ImagePlacement::Pe32Plus { load_base, .. } =>
+                    Some(("Program::<Pe64>::from_pe_bytes_at", load_base)),
+                ImagePlacement::Unmapped | ImagePlacement::Elf64 { mode: ElfPlacement::Fixed, .. }
+                | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => None,
             };
-            let source = if self.reuse.is_some() { " --source BASE_INDEX" } else { "" };
-            recommended_commands.push(format!("custom-ir index {input} --replay{source} --index-out NEW_INDEX"));
+            if let Some((admit, base)) = placed {
+                let replay = if self.reuse.is_some() { "Replay::From(\"BASE_INDEX\".into())" } else { "Replay::Record" };
+                recommended_commands.push(format!(
+                    "ir_sdk: let program = {admit}(patched_bytes, PlacementRequest::at({base:#x}))?; \
+                     let mut request = IndexBuildRequest::new(&program); request.options.replay = {replay}; \
+                     request.output = Some(IndexOutput::new(\"NEW_INDEX\")); request.build()?;"
+                ));
+            } else {
+                let input = match target.abi_id() {
+                    AbiId::SysV => "elf PATCHED_IMAGE",
+                    AbiId::Win64 => "pe PATCHED_IMAGE",
+                    // The base project cannot authenticate the exported revision's digest.
+                    AbiId::Aapcs => "gba --rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1",
+                    AbiId::O32 => "n64 PATCHED_IMAGE",
+                };
+                let source = if self.reuse.is_some() { " --source BASE_INDEX" } else { "" };
+                recommended_commands.push(format!("custom-ir index {input} --replay{source} --index-out NEW_INDEX"));
+            }
         }
         Ok(PatchImpact {
             scope: if observed { "base_index_plus_patched_calls" } else { "base_index" },
@@ -1181,6 +1201,33 @@ mod tests {
             index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
             let commands = index.patch_impact(&[(1, 2, false)], &[])?.recommended_commands;
             assert_eq!(commands, [format!("custom-ir index {input} --replay --index-out NEW_INDEX")]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocatable_rebuilds_keep_the_indexed_base_and_replay_policy() -> Result<(), String> {
+        use crate::{ElfPlacement, ImagePlacement, PeLoaderModel, PltGotModel, RelroModel};
+        for (target, placement, loader) in [
+            (MachineTarget::X86_SYSV, ImagePlacement::Elf64 {
+                mode: ElfPlacement::PositionIndependent, load_base: 0x4000_0000,
+                relro: RelroModel::ProtectedFullPages, pltgot: PltGotModel::BoundPltMutableResolverSlots,
+            }, "from_elf_bytes_at"),
+            (MachineTarget::X86_WIN64, ImagePlacement::Pe32Plus {
+                load_base: 0x1_8000_0000, loader: PeLoaderModel::BoundIatMutableDelayAndLoaderSlots,
+            }, "from_pe_bytes_at"),
+        ] {
+            let (isa, abi) = target.identity();
+            let mut index = Index::default();
+            index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, placement);
+            for (reuse, policy) in [(None, "Replay::Record"), (Some(Default::default()), "Replay::From(\"BASE_INDEX\"")] {
+                index.reuse = reuse;
+                let impact = index.patch_impact(&[(1, 2, false)], &[])?;
+                let [hint] = impact.recommended_commands() else { panic!("expected one rebuild recommendation") };
+                assert!(!hint.contains("custom-ir index"));
+                assert!(hint.contains(loader) && hint.contains(&format!("PlacementRequest::at({:#x})", placement.load_base())));
+                assert!(hint.contains(policy));
+            }
         }
         Ok(())
     }
