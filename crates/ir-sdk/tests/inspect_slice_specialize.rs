@@ -304,7 +304,7 @@ fn mutable_image_bytes_require_opt_in_and_disclose_the_premise()
         let text = report(elf, "opaque", &special("rdi=3", format)?)?;
         // Executable IR also folds status validity guards.
         let result = if format == Pseudo {
-            "return 0x2a:bv64"
+            "return 0x2a;"
         } else {
             "write_reg[0, bv64] 42:bv64"
         };
