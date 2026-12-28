@@ -7,7 +7,7 @@ use ir_protocol::{
 };
 
 use super::{LinuxPtraceMachine, Result, image::DsoResolution, observe::TransferSample, registers::{Registers, TF}};
-use crate::sys::{Resume, Stop};
+use crate::sys::{Resume, Stop, Syscall, SyscallStop};
 
 #[derive(Clone, Copy)]
 pub(super) struct Goal {
@@ -338,7 +338,13 @@ impl LinuxPtraceMachine {
         };
         let signal = std::mem::take(&mut self.pending_signal);
         self.memory.invalidate_maps();
-        match self.child.resume(mode, signal)? {
+        let stop = if self.memory.dynamic.is_some() {
+            self.resume_traced(mode, signal, context.syscall)?
+        } else {
+            self.child.resume(mode, signal)?
+        };
+        match stop {
+            Stop::Syscall(_) => unreachable!("syscall stops consumed inside resume_traced"),
             Stop::ExitEvent => {
                 // Verify executable mappings and bytes while the tracee is still stopped inside do_exit().
                 self.verify_exec_immutable();
@@ -348,7 +354,7 @@ impl LinuxPtraceMachine {
                     Stop::Killed(signal) => {
                         self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
                     }
-                    Stop::ExitEvent | Stop::Unsupported(_) => {
+                    Stop::ExitEvent | Stop::Unsupported(_) | Stop::Syscall(_) => {
                         eprintln!("runtime adapter: unsupported process stop; observation incomplete");
                         return Err(RuntimeError::RemoteIo);
                     }
@@ -381,6 +387,7 @@ impl LinuxPtraceMachine {
                 self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
             }
             Stop::Unsupported(event) => {
+                if let Some(maps) = &mut self.memory.dynamic { maps.gap()?; }
                 eprintln!("runtime adapter: unsupported process stop ({event:?}); observation incomplete");
                 return Err(RuntimeError::RemoteIo);
             }
@@ -393,6 +400,63 @@ impl LinuxPtraceMachine {
             }
         }
         Ok(Some(0))
+    }
+
+    fn resume_traced(&mut self, mode: Resume, signal: i32, syscall_step: bool) -> Result<Stop> {
+        let native = syscall_step && self.memory.decode(&self.child, self.regs.gp.rip).code() == Code::Syscall;
+        let maps = self.memory.dynamic.as_mut().expect("v9");
+        if signal != 0 { self.kernel_generation += 1; }
+        if mode == Resume::Step {
+            // SINGLESTEP (including rearming a displaced breakpoint) executes
+            // exactly one instruction. Only a completed syscall trap has a result.
+            let gp = &self.regs.gp;
+            let call = syscall_step.then_some(Syscall {
+                number: gp.rax as i64,
+                args: [gp.rdi, gp.rsi, gp.rdx, gp.r10, gp.r8, gp.r9],
+            });
+            let stop = self.child.resume(mode, signal)?;
+            if let Some(call) = call {
+                self.kernel_generation += 1;
+                if matches!(stop, Stop::Signal { signal: libc::SIGTRAP, code: libc::TRAP_TRACE | libc::TRAP_BRKPT })
+                    && native
+                    && (0..0x4000_0000).contains(&call.number)
+                {
+                    let result = self.child.gp()?.rax;
+                    maps.completed(&self.child, self.epoch, call, result, result >= (-4095i64) as u64)?;
+                } else if !matches!(stop, Stop::ExitEvent | Stop::Exited(_) | Stop::Killed(_)) {
+                    maps.gap()?;
+                }
+            }
+            return Ok(stop);
+        }
+        let mut delivery = signal;
+        let mut pending = None;
+        loop {
+            let stop = self.child.resume(Resume::Syscall, std::mem::take(&mut delivery))?;
+            match stop {
+                Stop::Syscall(SyscallStop::Entry(call)) => {
+                    self.kernel_generation += 1;
+                    if pending.replace(call).is_some() { maps.gap()?; }
+                }
+                Stop::Syscall(SyscallStop::Exit { result, failed }) => {
+                    if let Some(call) = pending.take() {
+                        maps.completed(&self.child, self.epoch, call, result, failed)?;
+                    } else {
+                        maps.gap()?;
+                    }
+                }
+                Stop::Syscall(SyscallStop::Unknown) => {
+                    self.kernel_generation += 1;
+                    pending = None;
+                    maps.gap()?;
+                }
+                Stop::Signal { .. } | Stop::Unsupported(_) => {
+                    if pending.is_some() { maps.gap()?; }
+                    return Ok(stop);
+                }
+                Stop::ExitEvent | Stop::Exited(_) | Stop::Killed(_) => return Ok(stop),
+            }
+        }
     }
 
     fn is_syscall_step(&self, pc: u64) -> bool {

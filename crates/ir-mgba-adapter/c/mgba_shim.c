@@ -9,11 +9,13 @@
 #include <mgba/core/core.h>
 #include <mgba/core/log.h>
 #include <mgba/core/serialize.h>
+#include <mgba/core/timing.h>
 #include <mgba/gba/core.h>
 #include <mgba/internal/arm/arm.h>
 #include <mgba/internal/arm/isa-inlines.h>
 #include <mgba/internal/arm/macros.h>
 #include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/video.h>
 #include <mgba-util/vfs.h>
 
 #include <stdarg.h>
@@ -34,9 +36,13 @@ struct MgbaShim {
 	int rom_mut_flags;
 	struct ARMMemory orig_mem;
 	bool hooks_installed;
+	bool track_wram;
+	uint64_t dirty[2];
 	struct ARMInterruptHandler orig_irqh;
 	bool irqh_installed;
 	int32_t last_event_cycles;
+	int32_t deferred_event;
+	bool yielded;
 	bool inst_retired;
 	MgbaCpuState post_inst_cpu;
 	bool has_post_inst;
@@ -127,8 +133,21 @@ static void read_le_bytes(struct mCore* core, uint32_t addr, uint32_t width, uin
 	}
 }
 
+/* Bus mirrors fold onto the same physical 4 KiB page. This is independent
+ * of the bounded watch ring: even a DMA burst of repeated values counts. */
+static void mark_store(MgbaShim* shim, uint32_t addr) {
+	if (!shim || !shim->track_wram) {
+		return;
+	}
+	switch (addr >> 24) {
+	case 2: shim->dirty[0] |= UINT64_C(1) << ((addr >> 12) & 63); break;
+	case 3: shim->dirty[1] |= UINT64_C(1) << ((addr >> 12) & 7); break;
+	}
+}
+
 static void hooked_store8(struct ARMCore* cpu, uint32_t addr, int8_t value, int* cycles) {
 	MgbaShim* shim = g_active_shim;
+	mark_store(shim, addr);
 	if (!shim || shim->watch_count == 0) {
 		if (shim) {
 			shim->orig_mem.store8(cpu, addr, value, cycles);
@@ -146,6 +165,7 @@ static void hooked_store8(struct ARMCore* cpu, uint32_t addr, int8_t value, int*
 static void hooked_store16(struct ARMCore* cpu, uint32_t addr, int16_t value, int* cycles) {
 	MgbaShim* shim = g_active_shim;
 	uint32_t aligned = addr & ~1u;
+	mark_store(shim, aligned);
 	if (!shim || shim->watch_count == 0) {
 		if (shim) {
 			shim->orig_mem.store16(cpu, addr, value, cycles);
@@ -163,6 +183,7 @@ static void hooked_store16(struct ARMCore* cpu, uint32_t addr, int16_t value, in
 static void hooked_store32(struct ARMCore* cpu, uint32_t addr, int32_t value, int* cycles) {
 	MgbaShim* shim = g_active_shim;
 	uint32_t aligned = addr & ~3u;
+	mark_store(shim, aligned);
 	if (!shim || shim->watch_count == 0) {
 		if (shim) {
 			shim->orig_mem.store32(cpu, addr, value, cycles);
@@ -177,6 +198,20 @@ static void hooked_store32(struct ARMCore* cpu, uint32_t addr, int32_t value, in
 	record_watch_event(shim, aligned, 4, true, old_b, new_b);
 }
 
+/* GBAStoreMultiple chooses the region once, after adjusting the base for
+ * direction, then masks each word into that same bank. */
+static uint32_t stm_slot(const MgbaShim* shim, uint32_t start, uint32_t i) {
+	uint32_t addr = start + i * 4u;
+	if (!shim->track_wram) {
+		return addr;
+	}
+	switch (start >> BASE_OFFSET) {
+	case GBA_REGION_EWRAM: return GBA_BASE_EWRAM | (addr & (GBA_SIZE_EWRAM - 4));
+	case GBA_REGION_IWRAM: return GBA_BASE_IWRAM | (addr & (GBA_SIZE_IWRAM - 4));
+	default: return (start & ~OFFSET_MASK) | (addr & OFFSET_MASK);
+	}
+}
+
 static uint32_t hooked_store_multiple(
 	struct ARMCore* cpu,
 	uint32_t base_addr,
@@ -185,7 +220,7 @@ static uint32_t hooked_store_multiple(
 	int* cycles
 ) {
 	MgbaShim* shim = g_active_shim;
-	if (!shim || shim->watch_count == 0) {
+	if (!shim || (!shim->track_wram && shim->watch_count == 0)) {
 		return shim ? shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles) : base_addr;
 	}
 	/* Compute effective ascending slot addresses matching ARM7TDMI LDM/STM. */
@@ -203,15 +238,24 @@ static uint32_t hooked_store_multiple(
 	case LSM_DA: start = aligned_base - count * 4u + 4u; break;
 	case LSM_DB: start = aligned_base - count * 4u; break;
 	}
+	if (shim->track_wram) {
+		mark_store(shim, start);
+		if (count > 1) {
+			mark_store(shim, stm_slot(shim, start, count - 1));
+		}
+	}
+	if (!shim->watch_count) {
+		return shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles);
+	}
 	uint8_t old_words[16][4];
 	memset(old_words, 0, sizeof(old_words));
 	for (uint32_t i = 0; i < count; ++i) {
-		read_le_bytes(shim->core, start + i * 4u, 4, old_words[i]);
+		read_le_bytes(shim->core, stm_slot(shim, start, i), 4, old_words[i]);
 	}
 	uint32_t ret = shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles);
 	for (uint32_t i = 0; i < count; ++i) {
 		uint8_t new_b[4] = { 0 };
-		uint32_t a = start + i * 4u;
+		uint32_t a = stm_slot(shim, start, i);
 		read_le_bytes(shim->core, a, 4, new_b);
 		record_watch_event(shim, a, 4, true, old_words[i], new_b);
 	}
@@ -353,6 +397,14 @@ static void hooked_process_events(struct ARMCore* cpu) {
 	snapshot_cpu_state(cpu, &before_cpu);
 	shim->orig_irqh.processEvents(cpu);
 	shim->last_event_cycles = cpu->cycles;
+	/* ARMRun repeats processEvents while due. GBAProcessEvents can return
+	 * still due after HALT or a frame-ending DMA. Yield from the post-step
+	 * loop just as ARMRunLoop does; restore the real deadline before returning. */
+	if (shim->track_wram && (shim->inst_retired || cpu->halted) && cpu->cycles >= cpu->nextEvent) {
+		shim->deferred_event = cpu->nextEvent;
+		shim->yielded = true;
+		cpu->nextEvent = INT32_MAX;
+	}
 	enum PrivilegeMode after_mode = (enum PrivilegeMode) cpu->cpsr.priv;
 	uint32_t after_pc = (uint32_t) cpu->gprs[ARM_PC];
 	if ((after_mode == MODE_IRQ && after_pc == BASE_IRQ + WORD_SIZE_ARM
@@ -794,7 +846,21 @@ uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi) {
 	shim->last_event_cycles = shim->cpu->cycles;
 	shim->suppress_swi = suppress_swi != 0;
 	g_active_shim = shim;
-	shim->core->step(shim->core);
+	if (shim->track_wram && shim->cpu->halted) {
+		/* Do not enter ARMRun's pre-instruction event loop while halted. */
+		if (shim->cpu->cycles < shim->cpu->nextEvent) {
+			shim->cpu->cycles = shim->cpu->nextEvent;
+			/* Waiting for an IRQ did not retire an instruction. */
+			shim->last_event_cycles = shim->cpu->cycles;
+		}
+		hooked_process_events(shim->cpu);
+	} else {
+		shim->core->step(shim->core);
+	}
+	if (shim->yielded) {
+		shim->cpu->nextEvent = shim->deferred_event;
+		shim->yielded = false;
+	}
 	g_active_shim = NULL;
 	shim->suppress_swi = false;
 	shim->rom_mut_flags |= check_rom_mutated_fast(shim);
@@ -807,6 +873,52 @@ int mgba_shim_post_inst_cpu(const MgbaShim* shim, MgbaCpuState* out) {
 	}
 	*out = shim->post_inst_cpu;
 	return 1;
+}
+
+void mgba_shim_track_wram(MgbaShim* shim) {
+	shim->track_wram = true;
+	install_hooks(shim);
+}
+
+void mgba_shim_take_dirty(MgbaShim* shim, uint64_t out[2]) {
+	memcpy(out, shim->dirty, sizeof(shim->dirty));
+	memset(shim->dirty, 0, sizeof(shim->dirty));
+}
+
+/* mCore::runFrame doesn't expose instruction entries. Keep the loop in C
+ * for v9, with the same IRQ classification and HALT exclusion as step().
+ * Bulk playback never queues per-probe events. The v8 path below is intact. */
+size_t mgba_shim_record_frame(MgbaShim* shim, uint32_t* pcs, size_t cap) {
+	uint32_t start = shim->core->frameCounter(shim->core);
+	uint32_t start_cycle = mTimingCurrentTime(&shim->gba->timing);
+	size_t watches = shim->watch_count;
+	shim->watch_count = 0;
+	size_t count = 0;
+	install_irq_hooks(shim);
+	/* Match _GBACoreRunFrame's unsigned elapsed-time bound, including wrap. */
+	while (shim->core->frameCounter(shim->core) == start &&
+			(uint32_t) mTimingCurrentTime(&shim->gba->timing) - start_cycle < VIDEO_TOTAL_LENGTH + VIDEO_HORIZONTAL_LENGTH) {
+		if (shim->cpu->cycles >= shim->cpu->nextEvent) {
+			g_active_shim = shim;
+			shim->orig_irqh.processEvents(shim->cpu);
+			g_active_shim = NULL;
+			continue;
+		}
+		bool halted = shim->cpu->halted != 0;
+		bool thumb = shim->cpu->executionMode == MODE_THUMB;
+		uint32_t pc = (uint32_t) shim->cpu->gprs[ARM_PC] - (thumb ? WORD_SIZE_THUMB : WORD_SIZE_ARM);
+		uint32_t flags = mgba_shim_step(shim, 0);
+		if (!halted && !(flags & MGBA_STEP_IRQ)) {
+			if (count < cap) {
+				pcs[count++] = thumb ? (pc | 1u) : (pc & ~3u);
+			} else {
+				count = cap + 1;
+			}
+		}
+	}
+	shim->watch_count = watches;
+	shim->rom_mut_flags |= check_rom_mutated_now(shim);
+	return count;
 }
 
 void mgba_shim_run_frame(MgbaShim* shim) {
@@ -937,6 +1049,8 @@ void mgba_shim_set_watches(MgbaShim* shim, const MgbaWatchSpec* specs, size_t co
 	shim->watch_count = count;
 	if (count > 0 && specs) {
 		memcpy(shim->watches, specs, count * sizeof(MgbaWatchSpec));
+	}
+	if (count || shim->track_wram) {
 		install_hooks(shim);
 	} else {
 		remove_hooks(shim);

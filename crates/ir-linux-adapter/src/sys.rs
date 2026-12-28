@@ -51,7 +51,20 @@ pub enum UnsupportedEvent {
     Other,
 }
 
+#[derive(Clone, Copy)]
+pub struct Syscall {
+    pub number: i64,
+    pub args: [u64; 6],
+}
+
+pub enum SyscallStop {
+    Entry(Syscall),
+    Exit { result: u64, failed: bool },
+    Unknown,
+}
+
 pub enum Stop {
+    Syscall(SyscallStop),
     Signal { signal: i32, code: i32 },
     ExitEvent,
     Exited(i32),
@@ -60,7 +73,7 @@ pub enum Stop {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Resume { Continue, Step }
+pub enum Resume { Continue, Step, Syscall }
 
 pub struct Tracee {
     pid: libc::pid_t,
@@ -209,8 +222,11 @@ impl Tracee {
         if !libc::WIFSTOPPED(status) || libc::WSTOPSIG(status) != libc::SIGTRAP {
             return Err(io::Error::other("could not start tracing: the child did not stop at exec as expected"));
         }
-        let options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK
+        let mut options = libc::PTRACE_O_EXITKILL | libc::PTRACE_O_TRACEFORK | libc::PTRACE_O_TRACEVFORK
             | libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC | libc::PTRACE_O_TRACEEXIT;
+        if ir_protocol::IrpbVersion::controller_offer() == ir_protocol::IrpbVersion::V9 {
+            options |= libc::PTRACE_O_TRACESYSGOOD;
+        }
         child.command(libc::PTRACE_SETOPTIONS, 0, options as u64)?;
         Ok((child, input, output))
     }
@@ -242,7 +258,11 @@ impl Tracee {
     }
 
     pub fn resume(&mut self, mode: Resume, signal: i32) -> io::Result<Stop> {
-        let op = match mode { Resume::Step => libc::PTRACE_SINGLESTEP, Resume::Continue => libc::PTRACE_CONT };
+        let op = match mode {
+            Resume::Step => libc::PTRACE_SINGLESTEP,
+            Resume::Continue => libc::PTRACE_CONT,
+            Resume::Syscall => libc::PTRACE_SYSCALL,
+        };
         self.command(op, 0, signal as u64)?;
         let status = self.wait(true)?;
         if libc::WIFEXITED(status) { return Ok(Stop::Exited(libc::WEXITSTATUS(status))); }
@@ -280,6 +300,9 @@ impl Tracee {
         if event != 0 {
             return Ok(Stop::Unsupported(UnsupportedEvent::Other));
         }
+        if libc::WSTOPSIG(status) == (libc::SIGTRAP | 0x80) {
+            return Ok(Stop::Syscall(self.syscall_stop()));
+        }
         // SAFETY: GETSIGINFO writes exactly one siginfo_t; only inspect it on success.
         unsafe {
             let mut info: libc::siginfo_t = zeroed();
@@ -287,6 +310,28 @@ impl Tracee {
                 return Ok(Stop::Unsupported(UnsupportedEvent::GroupStop(libc::WSTOPSIG(status))));
             }
             Ok(Stop::Signal { signal: libc::WSTOPSIG(status), code: info.si_code })
+        }
+    }
+
+    // Linux UAPI ptrace_syscall_info: common 24-byte header, followed by
+    // entry { nr, args[6] } or exit { rval, is_error }. Never infer phase
+    // from -ENOSYS (a perfectly valid syscall result) or a toggling flag.
+    fn syscall_stop(&self) -> SyscallStop {
+        const GET_SYSCALL_INFO: PtraceRequest = 0x420e;
+        const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+        let mut data = [0u64; 11];
+        // SAFETY: the kernel copies at most the supplied byte count into data.
+        let len = unsafe {
+            ptrace(GET_SYSCALL_INFO, self.pid, size_of_val(&data) as VoidPtr, data.as_mut_ptr().cast())
+        };
+        if (data[0] >> 32) as u32 != AUDIT_ARCH_X86_64 { return SyscallStop::Unknown; }
+        match (len, data[0] as u8) {
+            (Ok(80..), 1) if data[3] < 0x4000_0000 => SyscallStop::Entry(Syscall {
+                number: data[3] as i64,
+                args: data[4..10].try_into().expect("six syscall arguments"),
+            }),
+            (Ok(33..), 2) => SyscallStop::Exit { result: data[3], failed: data[4] as u8 != 0 },
+            _ => SyscallStop::Unknown,
         }
     }
 

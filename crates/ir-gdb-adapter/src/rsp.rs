@@ -24,6 +24,7 @@ pub struct StubFeatures {
     pub has_libraries: bool,
     pub has_libraries_svr4: bool,
     pub has_auxv: bool,
+    pub has_memory_map: bool,
     pub swbreak: bool,
     pub hwbreak: bool,
 }
@@ -359,6 +360,8 @@ impl RspClient {
                 feats.has_libraries_svr4 = true;
             } else if item == "qXfer:auxv:read+" {
                 feats.has_auxv = true;
+            } else if item == "qXfer:memory-map:read+" {
+                feats.has_memory_map = true;
             } else if item == "swbreak+" {
                 feats.swbreak = true;
             } else if item == "hwbreak+" {

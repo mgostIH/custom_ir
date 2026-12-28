@@ -26,6 +26,22 @@ function mergeSpans(spans) {
     return merged;
 }
 
+// IR trace v2 uses image-relative PCs and a separate runtime module base.
+// Win64 only supports x86 long mode (context 0). Snapshot memory stays absolute.
+function traceText(imageSha1, base, snapshot, hits, edges) {
+    const rows = [{ trace_version: 2, arch: 'x86', image_sha1: imageSha1.toLowerCase(), module_base: base.toString() }];
+    if (snapshot !== null) rows.push(snapshot);
+    for (const pc of [...hits.keys()].sort())
+        rows.push({ kind: 'hit', rva: pc, context: 0, count: hits.get(pc) });
+    for (const key of [...edges.keys()].sort()) {
+        const edge = edges.get(key);
+        rows.push({ ...edge, src_context: 0, dst_context: 0 });
+    }
+    const text = rows.map(row => JSON.stringify(row) + '\n').join('');
+    if (text.length > 16 * 1024 * 1024) throw new Error('trace byte cap exceeded');
+    return text;
+}
+
 rpc.exports = {
     start(config) {
         if (active || Process.arch !== 'x64' || Process.pointerSize !== 8)
@@ -112,13 +128,7 @@ rpc.exports = {
         const output = new File(config.output, 'w');
         active = { output, threadId: config.threadId, publish() {
             if (capped) throw new Error('trace row cap exceeded');
-            const rows = [{ trace_version: 1, image_sha1: config.imageSha1.toLowerCase(), module_base: base.toString() }];
-            if (snapshot !== null) rows.push(snapshot);
-            for (const pc of [...hits.keys()].sort()) rows.push({ kind: 'hit', rva: pc, count: hits.get(pc) });
-            for (const key of [...edges.keys()].sort()) rows.push(edges.get(key));
-            const text = rows.map(row => JSON.stringify(row) + '\n').join('');
-            if (text.length > 16 * 1024 * 1024) throw new Error('trace byte cap exceeded');
-            output.write(text);
+            output.write(traceText(config.imageSha1, base, snapshot, hits, edges));
             output.flush();
         }};
         try {

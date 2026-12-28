@@ -88,6 +88,10 @@ uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi);
  * post-instruction IRQ fired during the last `mgba_shim_step`, else 0. */
 int mgba_shim_post_inst_cpu(const MgbaShim* shim, MgbaCpuState* out);
 void mgba_shim_run_frame(MgbaShim* shim);
+void mgba_shim_track_wram(MgbaShim* shim);
+void mgba_shim_take_dirty(MgbaShim* shim, uint64_t out[2]);
+/* Packed entry addresses (bit zero = Thumb). Returns cap+1 on overflow. */
+size_t mgba_shim_record_frame(MgbaShim* shim, uint32_t* pcs, size_t cap);
 int mgba_shim_is_halted(const MgbaShim* shim);
 uint32_t mgba_shim_frame_counter(const MgbaShim* shim);
 

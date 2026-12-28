@@ -10,6 +10,8 @@ use ir_protocol::{
 use crate::sys::Tracee;
 use self::{image::Image, memory::Memory, observe::{EventQueue, Observation}, registers::Registers, run::Goal, watch::Watches};
 
+mod checkpoint;
+mod dynamic;
 mod image;
 mod memory;
 mod observe;
@@ -27,6 +29,8 @@ struct Installed {
 
 pub struct LinuxPtraceMachine {
     child: Tracee,
+    checkpoints: ir_protocol::CheckpointStore<checkpoint::Saved>,
+    kernel_generation: u64,
     image: Image,
     attestation: AttestationReport,
     regs: Registers,
@@ -56,11 +60,17 @@ impl LinuxPtraceMachine {
         let regs = Registers::load(&child)?;
         let mut observed_pcs = BTreeSet::new();
         observed_pcs.insert(regs.gp.rip);
+        let dynamic = (ir_protocol::IrpbVersion::controller_offer() == ir_protocol::IrpbVersion::V9)
+            .then(|| dynamic::Mappings::new(&child)).transpose()?;
         Ok(Self {
-            child, image, attestation, regs, memory: Memory::default(), watches: Watches::default(),
+            child, image, attestation, regs, memory: Memory::new(dynamic), watches: Watches::default(),
             probes: BTreeMap::new(), observed_pcs, next_id: 1, events: EventQueue::new(), epoch: Epoch::default(),
             return_goal: None, saved_slot: None, consumed_exec: false, pending_signal: 0, terminal: None,
             exit_verified: false, poisoned: false,
+            kernel_generation: 0,
+            checkpoints: ir_protocol::CheckpointStore::new(ir_protocol::CheckpointBudget {
+                max_checkpoints: 16, max_total_bytes: 64 << 20,
+            }),
         })
     }
 
@@ -139,6 +149,26 @@ impl LinuxPtraceMachine {
 
 impl ObservableMachine for LinuxPtraceMachine {
     fn contract(&self) -> &ImageContract { &self.image.contract }
+
+    fn irpb_version(&self) -> ir_protocol::IrpbVersion {
+        ir_protocol::IrpbVersion::controller_offer()
+    }
+
+    fn drain_mappings(&mut self) -> Result<ir_protocol::MappingBatch> {
+        let maps = self.memory.dynamic.as_mut().ok_or(RuntimeError::InvalidProbe)?;
+        if !self.poisoned && self.terminal.is_none() {
+            maps.verify(&self.child, self.epoch)?;
+        }
+        Ok(maps.drain())
+    }
+
+    fn capture_code(&mut self, request: &ir_protocol::CodeSnapshotRequest) -> Result<ir_protocol::CodeSnapshotCapture> {
+        self.stopped()?;
+        request.validate(self.image.contract.target)?;
+        self.memory.dynamic.as_mut().ok_or(RuntimeError::InvalidProbe)?.verify(&self.child, self.epoch)?;
+        self.memory.dynamic.as_ref().expect("verified v9 maps")
+            .capture(&self.child, &self.memory, self.epoch, request)
+    }
 
     fn attestation(&self) -> AttestationReport { self.attestation.clone() }
 
@@ -222,6 +252,10 @@ impl MutableMachine for LinuxPtraceMachine {
         self.memory.preflight(&self.child, delta)?;
         let staged = self.regs.stage(&self.child, delta)?;
         self.epoch.advance()?;
-        self.commit(delta, staged).map_err(|error| self.poison(error))
+        self.commit(delta, staged).map_err(|error| self.poison(error))?;
+        if let Some(maps) = &mut self.memory.dynamic {
+            maps.begin_branch(self.epoch)?;
+        }
+        Ok(())
     }
 }

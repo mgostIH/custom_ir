@@ -2,6 +2,8 @@
 //! (`CAP_OBSERVE | CAP_MUTATE | CAP_HW_WATCHPOINT | CAP_ASYNC_INTERRUPT | CAP_THREADS`).
 use std::collections::{BTreeMap, VecDeque};
 
+mod capture;
+
 use ir_protocol::{
     AccessKind, AddrSpan, AttestationReport, Bits, Capability, ContextId, Coord, Endian, Epoch,
     EventPayload, FaultKind, ImageContract, LoadedObject, MAX_QUEUED_EVENT_BYTES, MutableMachine,
@@ -60,6 +62,7 @@ struct ReturnWatch {
 
 pub struct GdbMachine {
     client: RspClient,
+    capture: capture::StopMaps,
     contract: ImageContract,
     attestation: AttestationReport,
     objects: Vec<LoadedObject>,
@@ -124,6 +127,7 @@ impl GdbMachine {
         };
         Self {
             client,
+            capture: capture::StopMaps::default(),
             contract: config.contract,
             attestation: config.attestation,
             objects: config.objects,
@@ -1049,6 +1053,14 @@ impl Drop for GdbMachine {
 }
 
 impl ObservableMachine for GdbMachine {
+    fn irpb_version(&self) -> ir_protocol::IrpbVersion {
+        ir_protocol::IrpbVersion::controller_offer()
+    }
+
+    fn capture_code(&mut self, request: &ir_protocol::CodeSnapshotRequest) -> Result<ir_protocol::CodeSnapshotCapture, RuntimeError> {
+        self.capture_at_stop(request)
+    }
+
     fn contract(&self) -> &ImageContract {
         &self.contract
     }
@@ -1213,6 +1225,7 @@ impl ObservableMachine for GdbMachine {
         if let Some(done) = self.exited {
             return Ok(done);
         }
+        self.capture.resuming();
         self.capped = false;
         let prev_dl = self.client.deadline();
         let prev_read = self.client.read_timeout();

@@ -98,6 +98,9 @@ unsafe extern "C" {
     fn mgba_shim_step(shim: *mut MgbaShim, suppress_swi: c_int) -> u32;
     fn mgba_shim_post_inst_cpu(shim: *const MgbaShim, out: *mut RawCpuState) -> c_int;
     fn mgba_shim_run_frame(shim: *mut MgbaShim);
+    fn mgba_shim_track_wram(shim: *mut MgbaShim);
+    fn mgba_shim_take_dirty(shim: *mut MgbaShim, out: *mut u64);
+    fn mgba_shim_record_frame(shim: *mut MgbaShim, pcs: *mut u32, cap: usize) -> usize;
     fn mgba_shim_is_halted(shim: *const MgbaShim) -> c_int;
     fn mgba_shim_frame_counter(shim: *const MgbaShim) -> u32;
     fn mgba_shim_state_size(shim: *const MgbaShim) -> usize;
@@ -258,6 +261,30 @@ impl MgbaCore {
         (ok != 0).then_some(out)
     }
 
+    pub fn track_wram(&mut self) {
+        // SAFETY: the unique live core owns the hooks until deinitialization.
+        unsafe { mgba_shim_track_wram(self.ptr.as_ptr()) };
+    }
+
+    pub fn take_dirty(&mut self) -> [u64; 2] {
+        let mut masks = [0; 2];
+        // SAFETY: the shim copies exactly two uint64_t masks into `masks`.
+        unsafe { mgba_shim_take_dirty(self.ptr.as_ptr(), masks.as_mut_ptr()) };
+        masks
+    }
+
+    pub fn record_frame(&mut self, entries: &mut Vec<u32>) -> bool {
+        let len = entries.len();
+        let spare = entries.spare_capacity_mut();
+        // SAFETY: the shim writes at most `spare.len()` words and retains no
+        // pointer. An overflow reports cap+1; only expose initialized words.
+        let n = unsafe { mgba_shim_record_frame(self.ptr.as_ptr(), spare.as_mut_ptr().cast(), spare.len()) };
+        if n > spare.len() { return false; }
+        // SAFETY: the C loop initialized exactly n additional u32 entries.
+        unsafe { entries.set_len(len + n) };
+        true
+    }
+
     pub fn run_frame(&mut self) {
         // SAFETY: `self.ptr` is uniquely borrowed.
         unsafe { mgba_shim_run_frame(self.ptr.as_ptr()) };
@@ -399,6 +426,9 @@ impl MgbaCore {
     pub fn step(&mut self, _suppress_swi: bool) -> u32 { 0 }
     pub fn post_inst_cpu(&self) -> Option<RawCpuState> { None }
     pub fn run_frame(&mut self) {}
+    pub fn track_wram(&mut self) { unreachable!("stub cannot open a core") }
+    pub fn take_dirty(&mut self) -> [u64; 2] { unreachable!("stub cannot open a core") }
+    pub fn record_frame(&mut self, _: &mut Vec<u32>) -> bool { unreachable!("stub cannot open a core") }
     pub fn is_halted(&self) -> bool { false }
     pub fn frame_counter(&self) -> u32 { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
@@ -409,4 +439,31 @@ impl MgbaCore {
     pub fn savedata_restore(&mut self, _data: &[u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn set_watches(&mut self, _specs: &[RawWatchSpec]) {}
     pub fn drain_watch_events(&mut self, _out: &mut [RawWatchEvent]) -> (usize, u32) { (0, 0) }
+}
+
+#[cfg(all(test, has_mgba))]
+#[test]
+fn timer_irq_waking_a_halted_core_is_not_post_instruction() -> Result<(), RuntimeError> {
+    let mut rom = [0; 0x200];
+    rom[..4].copy_from_slice(&0xeaff_fffe_u32.to_le_bytes()); // ARM b .
+    rom[0xb2] = 0x96;
+    let mut core = MgbaCore::open_buffer(&rom, None, None, true, None)?;
+    core.track_wram();
+    core.step(false);
+
+    // GBA serialized state: miscFlags.Halted at 0x31c, bit 0. Restore
+    // between deadlines, rather than at the event already due after SWI Halt.
+    let (mut state, size) = core.save_state_aligned()?;
+    state[0x31c / 8] |= (1_u64 << 32).to_le();
+    core.load_state_aligned(&state, size)?;
+    core.write_mem(0x0400_0200, &8_u16.to_le_bytes())?; // IE: timer 0
+    core.write_mem(0x0400_0208, &1_u16.to_le_bytes())?; // IME
+    core.write_mem(0x0400_0100, &0x00c0_ff00_u32.to_le_bytes())?; // enable timer + IRQ
+    let (before, _) = core.save_state_aligned()?;
+    let timing = u64::from_le(before[0x68 / 8]); // cycles, nextEvent
+    assert!(core.is_halted() && (timing as i32) < (timing >> 32) as i32);
+    assert_eq!(core.step(false), STEP_IRQ);
+    assert!(!core.is_halted());
+    assert_eq!(core.post_inst_cpu(), None);
+    Ok(())
 }

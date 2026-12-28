@@ -41,6 +41,9 @@ pub const GBA_KEY_MASK: u64 = 0x03ff;
 
 const DEFAULT_MAX_STEPS: u64 = 2_000_000;
 
+mod dynamic;
+use dynamic::Observations;
+
 #[derive(Clone, Debug)]
 pub struct KeyEvent {
     pub start_frame: u32,
@@ -308,6 +311,7 @@ struct PendingThumbBl {
 }
 
 struct GbaCheckpoint {
+    at_frame_boundary: bool,
     snapshot: Vec<u64>,
     snapshot_size: usize,
     savedata: Vec<u8>,
@@ -328,6 +332,7 @@ struct GbaRegion {
 
 pub struct MgbaMachine {
     core: MgbaCore,
+    observations: Option<Observations>,
     contract: ImageContract,
     rom_size: u32,
     attested_exec_bytes: u64,
@@ -559,11 +564,13 @@ impl MgbaMachine {
         let key_schedule = (!config.key_schedule.is_empty())
             .then(|| CompiledKeySchedule::compile(&config.key_schedule));
         let mut key_cursor = key_schedule.as_ref().map_or(0, |s| s.cursor_for(core.frame_counter()));
+        let mut observations = (ir_protocol::IrpbVersion::controller_offer() == ir_protocol::IrpbVersion::V9)
+            .then(|| Observations::new(&mut core, rom_size, state_bytes.is_some()));
         for _ in 0..config.boot_frames {
             let f = core.frame_counter();
             let keys = key_schedule.as_ref().map_or(0, |s| s.keys_at(f, &mut key_cursor));
             core.set_keys(keys);
-            core.run_frame();
+            dynamic::run_frame(&mut core, observations.as_mut());
         }
         let last_frame = core.frame_counter();
         // Leave the keys configured for the current frame active after fast-forward.
@@ -579,6 +586,7 @@ impl MgbaMachine {
         };
         Ok(Self {
             core,
+            observations,
             contract,
             rom_size,
             attested_exec_bytes,
@@ -615,7 +623,7 @@ impl MgbaMachine {
         for _ in 0..frames {
             let f = self.core.frame_counter();
             self.core.set_keys(compiled.keys_at(f, &mut cursor));
-            self.core.run_frame();
+            dynamic::run_frame(&mut self.core, self.observations.as_mut());
         }
     }
 
@@ -831,6 +839,26 @@ impl MgbaMachine {
 }
 
 impl ObservableMachine for MgbaMachine {
+    fn irpb_version(&self) -> ir_protocol::IrpbVersion {
+        ir_protocol::IrpbVersion::controller_offer()
+    }
+
+    fn drain_mappings(&mut self) -> Result<ir_protocol::MappingBatch, RuntimeError> {
+        self.check_poisoned()?;
+        let obs = self.observations.as_mut().ok_or(RuntimeError::InvalidProbe)?;
+        obs.drain(&mut self.core, self.epoch)
+    }
+
+    fn coverage_bitmap(&mut self, window: ir_protocol::CoverageWindow) -> Result<ir_protocol::CoverageBitmap, RuntimeError> {
+        self.check_poisoned()?;
+        self.observations.as_ref().ok_or(RuntimeError::InvalidProbe)?.bitmap(window)
+    }
+
+    fn capture_code(&mut self, request: &ir_protocol::CodeSnapshotRequest) -> Result<ir_protocol::CodeSnapshotCapture, RuntimeError> {
+        self.check_poisoned()?;
+        self.observations.as_ref().ok_or(RuntimeError::InvalidProbe)?.capture(self, request)
+    }
+
     fn contract(&self) -> &ImageContract {
         &self.contract
     }
@@ -1137,6 +1165,10 @@ impl ObservableMachine for MgbaMachine {
             // During `RunUntil::Return`, suppress SWI/illegal handlers so inline
             // HLE SWIs (e.g. RegisterRamReset) cannot mutate RAM before we stop.
             let step_flags = self.core.step(return_target.is_some());
+            if let Some(obs) = &mut self.observations {
+                let retired = !before_halted && step_flags & STEP_IRQ == 0;
+                obs.step(before_pc | u32::from(before_thumb), retired, self.core.frame_counter());
+            }
             steps += 1;
             self.consumed_exec_bp = None;
             // Apply scheduled frame keys immediately on frame advance so bulk and
@@ -1529,6 +1561,9 @@ impl MutableMachine for MgbaMachine {
             self.keys_overridden = true;
             self.core.set_keys(keys);
         }
+        if let Some(obs) = &mut self.observations {
+            obs.applied(&mut self.core, delta);
+        }
         // Invalidate transient step state after explicit state mutation.
         if !delta.regs.is_empty() || !delta.mem.is_empty() {
             self.pending_bl.clear();
@@ -1546,6 +1581,7 @@ impl ReversibleMachine for MgbaMachine {
         let savedata = self.core.savedata_clone()?;
         let bytes = snapshot_size.saturating_add(savedata.len());
         let cp = GbaCheckpoint {
+            at_frame_boundary: self.observations.as_ref().is_none_or(Observations::at_boundary),
             snapshot,
             snapshot_size,
             savedata,
@@ -1562,6 +1598,7 @@ impl ReversibleMachine for MgbaMachine {
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
         self.check_poisoned()?;
         let cp = self.checkpoints.get(id)?;
+        let at_frame_boundary = cp.at_frame_boundary;
         let snapshot = cp.snapshot.clone();
         let snapshot_size = cp.snapshot_size;
         let savedata = cp.savedata.clone();
@@ -1587,6 +1624,9 @@ impl ReversibleMachine for MgbaMachine {
         self.pending_bl = pending_bl;
         self.consumed_exec_bp = consumed_exec_bp;
         self.active_return_goal = active_return_goal;
+        if let Some(obs) = &mut self.observations {
+            obs.restored(&mut self.core, at_frame_boundary);
+        }
         // Re-sync watchpoints and clear any stale watch events from abandoned branch.
         self.sync_watches();
         let mut discard = [RawWatchEvent::default(); MAX_WATCH_EVENTS];

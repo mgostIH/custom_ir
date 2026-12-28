@@ -518,7 +518,8 @@ impl Session<Gba, Mgba> {
                 inputs: BTreeMap::from([(PRIMARY_INPUT_PORT, mask)]),
                 ..StateDelta::default()
             };
-            self.drain(None)?;
+            // Key changes fork the journal just like register and memory writes.
+            self.drain_before_branch()?;
             if let Err(e) = self.process_mut()?.machine().apply(&delta) {
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error setting keys: {e}"));
