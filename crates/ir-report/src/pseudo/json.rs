@@ -254,7 +254,18 @@ impl Envelope<'_> {
 
 /// Render selected functions as a single versioned JSON document from the
 /// same verified display schedule used for retained text and zooms.
+/// Compact by default; strict reports retain the original byte format.
 pub fn render_pseudo_json(
+    out: &mut impl Write,
+    input: &Input<'_>,
+    opts: &PseudoOptions,
+    overlay: Option<&dyn PresentationOverlay>,
+) -> io::Result<()> {
+    write_document(out, input, opts, overlay, !opts.strict)
+}
+
+/// Indented JSON with the same projection as [`render_pseudo_json`].
+pub fn render_pseudo_json_pretty(
     out: &mut impl Write,
     input: &Input<'_>,
     opts: &PseudoOptions,
@@ -263,7 +274,7 @@ pub fn render_pseudo_json(
     write_document(out, input, opts, overlay, false)
 }
 
-/// A single JSON line, with exactly the same fields as [`render_pseudo_json`].
+/// A single JSON line, including for strict reports.
 pub fn render_pseudo_json_compact(
     out: &mut impl Write,
     input: &Input<'_>,
@@ -436,6 +447,11 @@ mod tests {
         let mut compact = Vec::new();
         render_pseudo_json_compact(&mut compact, &input, &PseudoOptions::default(), None).map_err(|e| e.to_string())?;
         assert_eq!(compact.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert_eq!(rendered.as_bytes(), compact);
+        let mut pretty = Vec::new();
+        render_pseudo_json_pretty(&mut pretty, &input, &PseudoOptions::default(), None).map_err(|e| e.to_string())?;
+        assert!(pretty.len() > compact.len());
+        assert_eq!(serde_json::from_slice::<Value>(&pretty).map_err(|e| e.to_string())?, doc);
         assert_eq!(serde_json::from_slice::<Value>(&compact).map_err(|e| e.to_string())?, doc);
         assert_eq!(doc["format_version"], 3);
         let fp = doc["functions"][0]["nodes"].as_array().expect("arena").iter()

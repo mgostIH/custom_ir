@@ -28,6 +28,43 @@ fn document(text: &str) -> Value {
 }
 
 #[test]
+fn cut_restores_an_undefined_flag_input_needed_by_an_exposed_binding() {
+    let source = Fixture::new("fn @status() -> () {
+        entry: %f: bv16 = read_input[0, bv16]
+            %af: bv1 = extract[4, bv1] %f
+            jump next(%af)
+        next(%p: bv1):
+            write_reg[19, bv1] %p
+            ret
+    }").source(inst(0, 0), 0x1010, &[0x85, 0xc0]);
+    let f = retained(&source, false);
+    assert!(!f.render().contains("read_input[0, bv16]"));
+    let cut = f.zoom([BlockId(0)]).unwrap().render();
+    assert!(cut.contains("read_input[0, bv16]()") && cut.contains("goto bb1("), "{cut}");
+}
+
+#[test]
+fn later_insertion_recovery_revives_the_original_concat_even_in_a_snapshot() {
+    let f = retained(&Fixture::new("fn @insert(%bad: bv1, %hi: bv96, %old: bv32, %v: bv32) -> () {
+        entry: %base: bv128 = concat %hi, %old
+            %top: bv96 = extract[32, bv96] %base
+            %new: bv128 = concat %top, %v
+            br_if %bad, fault, success
+        fault: write_reg[32, bv128] %new
+            trap[2]
+            trap_exit[2]
+        success: ret
+    }"), false);
+    let text = f.render();
+    assert!(text.contains("insert_low32(") && text.contains("concat<bv128>(%1, %2)"), "{text}");
+    let fault = f.zoom([BlockId(1)]).unwrap().render();
+    assert!(fault.contains("external defs: %6: bv128") && fault.contains("trap_exit[2]"), "{fault}");
+    let doc = document(&f.to_json().unwrap());
+    assert_ne!(doc["functions"][0]["provenance"]["sites"][0]["disposition"]["kind"], "elided");
+    assert_eq!(doc["functions"][0]["registers"]["32"], "xmm0");
+}
+
+#[test]
 fn ring_pop_full_zoom_and_enclosed_loop_keep_both_memory_effects() {
     let f = retained(
         &Fixture::new(
@@ -743,18 +780,14 @@ fn implicit_do_while_backedge_binds_the_restored_sbb_parameter_only_on_continue(
         );
         f.rename_expression(ExprId(6), "carry").unwrap();
         let text = f.render();
-        let (entry, body) = text.split_once("do {").expect(&text);
+        let (entry, body) = text.split_once("loop {").expect(&text);
         assert!(
             entry.contains("bind bb1(%1);") && entry.contains("bb1(%4: bv32):"),
             "{text}"
         );
-        let (compute, update) = body.split_once("if (loop_more_bb1) {").expect(&text);
-        assert!(
-            compute.contains("sbb<bv32>(%4, %4, %3);")
-                && compute.contains(&format!("loop_more_bb1: bv1 = {test};")),
-            "{text}"
-        );
-        let (back, exit) = update.split_once("} while (loop_more_bb1);").expect(&text);
+        let (compute, update) = body.split_once(&format!("if ({test}) {{")).expect(&text);
+        assert!(compute.contains("sbb<bv32>(%4, %4, %3);") && !body.contains("while ("), "{text}");
+        let (back, exit) = update.split_once("break;").expect(&text);
         assert_eq!(
             back.trim_end().strip_suffix('}').expect(&text).trim(),
             "continue bb1(%2); // parallel",

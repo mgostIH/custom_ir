@@ -426,7 +426,9 @@ impl<'a> Match<'a, '_> {
         };
         let (lhs, rhs, test) = match (&inst.op, inst.args.as_slice()) {
             (Op::Binary(Binary::Sub), [a, b]) => (a, b, false),
-            (Op::Binary(Binary::And), [a, b]) => (a, b, true),
+            // Keep the masked SSA value as the predicate root. A single
+            // use still folds, but a shared mask is now computed only once.
+            (Op::Binary(Binary::And), _) => return None,
             _ => {
                 let (a, b, _) = self.subtraction(inst)?;
                 (a, b, false)

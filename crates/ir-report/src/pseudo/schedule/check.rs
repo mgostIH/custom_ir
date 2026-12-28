@@ -56,7 +56,7 @@ pub(in crate::pseudo) struct LayoutWitness {
     choices: Vec<(RecipeId, Recovery)>,
     projection: Arc<schedule::ExpressionProjection>,
     // All other recipes must retain the full L1 result count.
-    single_result: Vec<RecipeId>,
+    shortened: Vec<RecipeId>,
     strict: bool,
     unobserved_immutable_reads: bool,
     fp_status: Option<ir_core::ast::RegId>,
@@ -97,8 +97,8 @@ impl LayoutWitness {
         row: Option<&Statement<'_>>,
         choice: Recovery,
     ) -> Recovery {
-        if row.is_some_and(|r| r.result_count == 1 && matches!(r.inst.op, Op::Adc | Op::Sbb)) {
-            self.single_result.push(id);
+        if row.is_some_and(|r| r.result_count < r.inst.results.len()) {
+            self.shortened.push(id);
         }
         if let Some(selected) = planned(&choice) {
             self.choices.push((id, selected.clone()));
@@ -191,7 +191,7 @@ impl LayoutWitness {
             scopes: Vec::new(),
             choices: Vec::new(),
             projection,
-            single_result: Vec::new(),
+            shortened: Vec::new(),
             strict: plan.opts.strict,
             unobserved_immutable_reads: !plan.opts.strict && plan.opts.assume_unobserved_immutable_reads,
             fp_status: plan.status_model.map(|m| m.reg),
@@ -226,7 +226,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness, abi: &arch_commo
         return Err("missing display block or recipe".into());
     }
     let mut choices = witness.choices.iter().peekable();
-    let mut single_result = witness.single_result.iter().copied().peekable();
+    let mut shortened_rows = witness.shortened.iter().copied().peekable();
     let mut recipe = 0;
     let mut edge = 0;
     let mut pc = 0;
@@ -295,7 +295,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness, abi: &arch_commo
                     }
                 }
             }
-            let shortened = single_result.next_if_eq(&RecipeId(recipe)).is_some();
+            let shortened = shortened_rows.next_if_eq(&RecipeId(recipe)).is_some();
             verify_recipe(f, site, r, shortened, abi)?;
             let expected = choices.next_if(|(id, _)| id.0 == recipe).map(|(_, choice)| choice);
             if planned(&r.recovery) != expected {
@@ -304,7 +304,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness, abi: &arch_commo
             recipe += 1;
         }
     }
-    if choices.next().is_some() || single_result.next().is_some() {
+    if choices.next().is_some() || shortened_rows.next().is_some() {
         return Err("unclaimed plan recovery".into());
     }
     if edge != p.edges.len() || pc != p.pcs.len() || diagnostics.next().is_some() {
@@ -322,7 +322,7 @@ fn verify_recipe(
         NodeKind::Statement { block, index, results, operands } => {
             let op = &f.body().function().blocks[block.0 as usize].insts[*index].op;
             let correct_results = if shortened {
-                !f.strict && r.result_count == 1 && matches!(op, Op::Adc | Op::Sbb)
+                !f.strict && matches!((r.result_count, op), (1, Op::Adc | Op::Sbb) | (0, Op::ReadMem(_)))
             } else {
                 r.result_count == results.len()
             };
@@ -411,8 +411,8 @@ fn verify_recipe(
                         && matches!(term, Term::IndirectJump { .. } | Term::Return(_))
                         && lanes.iter().all(|lane| match *lane {
                             schedule::ReturnLane::Value(id) => f.expression(id).is_some(),
-                            schedule::ReturnLane::State(reg, id) => abi.results.contains(&reg)
-                                && matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. })
+                            schedule::ReturnLane::State(reg, id) => abi.all_result_registers_with_companions().any(|r| r == reg)
+                                && (lanes.len() > 1 || matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. }))
                                 && id.is_none_or(|id| f.expression(id).is_some()),
                             schedule::ReturnLane::Register(reg, _) => abi
                                 .all_result_registers_with_companions()
@@ -998,7 +998,7 @@ pub(super) fn selection(zoom: &Zoom<'_>) -> Result<(), String> {
     // predecessor cache and the supplied boundary. Function params live at
     // entry. Literal uses and destination parameters are not external defs.
     let mut external = BTreeSet::new();
-    let mut require = |id: ExprId| {
+    let mut import = |id: ExprId| {
         if let ExprKind::Value { definition, .. } = f.expressions[id.0].kind {
             let from = match definition {
                 DefSite::FunctionParam => 0,
@@ -1007,6 +1007,15 @@ pub(super) fn selection(zoom: &Zoom<'_>) -> Result<(), String> {
             if !selected[from] {
                 external.insert(id);
             }
+        }
+    };
+    let mut require = |id| {
+        import(id);
+        if let ExprKind::Value { definition: DefSite::InstResult { block, .. }, .. } = f.expressions[id.0].kind
+            && selected[block.0 as usize]
+            && f.display.resolve(id) != id
+        {
+            import(f.display.resolve(id));
         }
     };
     let mut omitted_sites = 0;
@@ -1020,6 +1029,9 @@ pub(super) fn selection(zoom: &Zoom<'_>) -> Result<(), String> {
                     &f.nodes[recipe.statement.0].kind
                 {
                     operands.iter().copied().for_each(&mut require);
+                    if matches!(f.nodes[recipe.statement.0].kind, NodeKind::Statement { .. }) {
+                        recipe.recovery.visit_expressions(&mut require);
+                    }
                 }
             }
         }

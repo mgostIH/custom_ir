@@ -5,7 +5,7 @@ use super::{plan::PseudoPlan, schedule::ImmutableRead};
 use crate::dossier::ReadonlyContract;
 use ir_core::{
     MemoryContract,
-    ast::{Access, Endian, Operand, Width},
+    ast::{Access, Endian, Operand},
     observation::{Addressing, CommitPoint, HostBus, IoPolicy, ObservationContract, ReadPolicy},
 };
 use ir_index::{BootMemory, ImagePlacement};
@@ -32,10 +32,7 @@ impl PseudoPlan<'_> {
             || self.image.is_empty()
             || input.memory != MemoryContract::Normal
             || self.values.width(address) != input.abi.pointer_width
-            || !matches!(
-                access.width,
-                Width::B8 | Width::B16 | Width::B32 | Width::B64
-            )
+            || !matches!(access.width.bits(), 8 | 16 | 32 | 64 | 128 | 256)
         {
             return None;
         }

@@ -42,14 +42,6 @@ impl<S, W> Text<'_, S, W> {
             if self.compact() && !state.statement_sites.insert(addr) {
                 continue;
             }
-            if let Some((base_pc, base_ctx, saved)) = state.pc_probe.as_mut()
-                && addr.context == *base_ctx
-                && let Some(delta) = addr.pc.checked_sub(*base_pc)
-                && delta <= 0x100_000
-            {
-                let digits = |v: u64| (64 - v.leading_zeros()).div_ceil(4).max(1) as isize;
-                *saved += digits(addr.pc) - digits(delta) - 1;
-            }
             if let Some(delta) = state.relative_pc(addr) {
                 write!(out, " @+{delta:#x}")?;
             } else {
@@ -125,7 +117,9 @@ impl<S, W> Text<'_, S, W> {
         g: &GuardRecipe,
     ) -> io::Result<()> {
         let trap = self.f.edge(g.fault).expect("guard").target;
-        write!(out, "; bb{} trap bb{}", g.fault.source.0, trap.0)?;
+        if self.opts.verbose {
+            write!(out, "; L1 bb{} trap bb{}", g.fault.source.0, trap.0)?;
+        }
         self.trace(out, state, Site::Term(g.fault.source), true)?;
         if let Some(site) = g.callback {
             self.trace_part(out, state, site, true)?;

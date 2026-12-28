@@ -4,6 +4,7 @@ mod call;
 mod expression;
 mod flow;
 mod metadata;
+mod ssa;
 mod trace;
 mod visit;
 mod window;
@@ -152,23 +153,38 @@ fn render<S, W>(
     f.write_annotations(out)?;
     let text = prepare(f, zoom, window);
     let mut state = State::default();
-    if text.compact() && zoom.is_none_or(|z| z.omitted.is_none()) && !f.display.pcs.is_empty() {
+    if text.compact() && !f.display.pcs.is_empty() {
+        // Choose coordinates once per function, not per projection. Count
+        // source instructions rather than all of one instruction's effects.
         let entry = text.meta.entry;
-        let mut probe = State {
-            pc_probe: Some((entry.pc, entry.context, 0)),
-            ..State::default()
-        };
-        text.body(&mut io::sink(), &mut probe)?;
         let cost = format!("; PCs relative to {:#x}, ctx{}", entry.pc, entry.context.0).len();
-        if probe
-            .pc_probe
-            .is_some_and(|(_, _, saved)| saved > cost as isize)
-        {
-            state.pc_base = Some((entry.pc, entry.context));
+        let digits = |v: u64| (64 - v.leading_zeros()).div_ceil(4).max(1) as isize;
+        let mut saved = 0;
+        for group in f.display.pcs.chunk_by(|a, b| a == b) {
+            let addr = group[0];
+            if addr.context == entry.context && let Some(delta) = addr.pc.checked_sub(entry.pc)
+                && delta <= 0x100_000
+            {
+                saved += digits(addr.pc) - digits(delta) - 1;
+                if saved > cost as isize {
+                    state.pc_base = Some((entry.pc, entry.context));
+                    break;
+                }
+            }
         }
     }
-    text.header(out, &mut state)?;
-    text.body(out, &mut state)?;
+    if !text.opts.strict && (cfg!(debug_assertions) || zoom.is_some()) {
+        // A cut needs its displayed dependencies before writing the header.
+        // Debug builds also check full views against the final emitted text.
+        let mut body = Vec::new();
+        text.body(&mut body, &mut state)?;
+        let imports = ssa::check(&text, &body)?;
+        text.header(out, &mut state, &imports)?;
+        out.write_all(&body)?;
+    } else {
+        text.header(out, &mut state, zoom.map_or(&[], |z| z.external_defs()))?;
+        text.body(out, &mut state)?;
+    }
     text.elided_notes(out, &mut state)?;
     writeln!(out, "}}")
 }
@@ -179,7 +195,6 @@ struct State {
     trace_sites: HashSet<Address>,
     statement_sites: HashSet<Address>,
     pc_base: Option<(u64, ContextId)>,
-    pc_probe: Option<(u64, ContextId, isize)>,
     skipped: usize,
     while_prelude: bool,
 }
@@ -214,7 +229,7 @@ impl<S, W> Text<'_, S, W> {
             |name| metadata::EntryName::Alias(Cow::Borrowed(name)),
         )
     }
-    fn header(&self, out: &mut impl Write, state: &mut State) -> io::Result<()> {
+    fn header(&self, out: &mut impl Write, state: &mut State, imports: &[ExprId]) -> io::Result<()> {
         let f = self.f;
         let meta = self.meta;
         write!(out, "fn {}(", identifier(f.name()))?;
@@ -377,6 +392,9 @@ impl<S, W> Text<'_, S, W> {
                     "  // omitted {} blocks, {} sites; entry_omitted={}",
                     summary.blocks, summary.sites, z.entry_omitted
                 )?;
+                if !self.opts.strict && summary.boundary.iter().any(|cut| !cut.edge.bindings.is_empty()) {
+                    writeln!(out, "  // Raw L1 boundary bindings; displayed edges substitute aliases and folded values.")?;
+                }
                 for cut in &summary.boundary {
                     write!(
                         out,
@@ -395,9 +413,9 @@ impl<S, W> Text<'_, S, W> {
                     writeln!(out, ")")?;
                 }
             }
-            if !z.external_defs.is_empty() {
+            if !imports.is_empty() {
                 write!(out, "  // external defs: ")?;
-                self.bindings(out, z.external_defs.iter().copied())?;
+                self.bindings(out, imports.iter().copied())?;
                 writeln!(out)?;
             }
             if self.window.is_some() && z.omitted().is_some() {

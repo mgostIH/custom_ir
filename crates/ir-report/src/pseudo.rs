@@ -34,7 +34,7 @@ pub use provenance::{NodeOrigins, ProvenanceMap};
 pub use schedule::DisplayProgram;
 pub use verify::DecompVerifier;
 
-pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_compact, render_pseudo_json_to_string};
+pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_compact, render_pseudo_json_pretty, render_pseudo_json_to_string};
 
 #[derive(Clone, Copy, Debug)]
 pub enum EffectAvailability<'a> {

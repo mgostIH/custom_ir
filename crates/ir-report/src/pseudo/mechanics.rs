@@ -201,7 +201,7 @@ impl<'a> Mechanics<'a> {
                 let interwork = input.isa == "gba" && matches!(abi.return_address, ReturnAddress::Interwork { .. });
                 // A proved interworking exit witnesses the link token, not a
                 // prototype. A POP into a volatile carrier is not a return lane.
-                if interwork && elide && !host_observed && abi.name == "aapcs"
+                if interwork && elide && abi.name == "aapcs"
                     && input.functions.owner(&entry).is_some_and(|owner| std::ptr::eq(owner.function(), body))
                     && let Term::IndirectJump { context, target } = &block.term
                     && let Some(token) = ir_passes::returns::interwork_token(context, target, |a| values.def(a).map(|d| d.inst))
@@ -211,6 +211,9 @@ impl<'a> Mechanics<'a> {
                         } else { Some(token) }
                     })
                     && let Some(load) = values.def(raw)
+                    && let Site::Inst(load_block, at) = load.site
+                    && load_block == id
+                    && block.insts[at + 1..].iter().all(|inst| input.memory.register_effect(&inst.op) == RegisterEffect::Preserve)
                     && let Op::ReadMem(access) = load.inst.op
                     && access.width == Width::B32 && access.endian == Endian::Little
                     && matches!(access.align, 1 | 4)
@@ -255,6 +258,14 @@ impl<'a> Mechanics<'a> {
                     }
                 }
                 for reg in abi.all_result_registers_with_companions().filter(|&reg| Some(reg) != ret.scratch) {
+                    // A secondary lane inherited across a join is only an
+                    // AAPCS result with a caller witness. Its physical writes
+                    // remain governed by register liveness.
+                    let secondary = interwork && abi.results.first() != Some(&reg)
+                        && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed));
+                    if secondary && ret.scratch == abi.results.first().copied() {
+                        continue;
+                    }
                     if let Some((i, _)) = result_write(input, block, reg) {
                         let primary = if abi.is_result_companion(reg) {
                             None
@@ -263,7 +274,7 @@ impl<'a> Mechanics<'a> {
                         } else {
                             abi.fp_results.first()
                         };
-                        if !interwork && primary.is_some_and(|&primary| primary != reg)
+                        if primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
                         { continue; }
@@ -291,12 +302,12 @@ impl<'a> Mechanics<'a> {
                             continue;
                         }
                         let arg = &block.insts[i].args[0];
-                        results.push(if interwork { ReturnValue::State(reg, arg) } else { ReturnValue::Expr(arg) });
+                        results.push(ReturnValue::State(reg, arg));
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
                                 && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
                         }) { dead[n][i] = true; }
-                    } else if input.analysis.signatures.get(&entry).is_some_and(|s| s.outputs.contains_key(&reg))
+                    } else if !secondary && input.analysis.signatures.get(&entry).is_some_and(|s| s.outputs.contains_key(&reg))
                         && let Some(width) = inherited_result(input, entry, body, cfg, n, reg, &mut 128)
                     {
                         results.push(ReturnValue::Reg(reg, width));
@@ -307,6 +318,20 @@ impl<'a> Mechanics<'a> {
                     && !results.iter().any(|r| matches!(r, ReturnValue::Reg(reg, _) | ReturnValue::State(reg, _) if *reg == primary))
                 {
                     results.insert(0, ReturnValue::Reg(primary, abi.pointer_width));
+                }
+                // A Thumb POP into r0 overwrites every reaching r0. Show the
+                // actual saved link at the exit, never an invented return of
+                // one of the predecessor values (or the remaining scratch r1).
+                if interwork && let Some(reg) = ret.scratch
+                    && abi.results.first() == Some(&reg)
+                    && let Some((i, _)) = result_write(input, block, reg)
+                {
+                    results.insert(0, ReturnValue::State(reg, &block.insts[i].args[0]));
+                }
+                // A machine transfer proves no tuple/struct signature. Keep
+                // the traditional scalar spelling only for a single lane.
+                if !interwork && let [ReturnValue::State(_, arg)] = results.as_slice() {
+                    results[0] = ReturnValue::Expr(arg);
                 }
                 plan.returns[n] = Some(results);
                 if elide && matches!(abi.return_address, ReturnAddress::Stack { .. }) {

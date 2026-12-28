@@ -34,6 +34,12 @@ fn difference_is_exact_modulo_every_small_width() -> Test {
         result.contains("%0 - %1") && !result.contains(" ^ "),
         "{result}"
     );
+    let borrow = source.replace("= sub %xy, %twice", ", %cf: bv1, %of: bv1 = sbb %xy, %twice, 0:bv1");
+    assert!(text(&borrow)?.contains("%0 - %1"));
+    let with_borrow = text(&borrow.replace("0:bv1", "1:bv1"))?;
+    assert!(with_borrow.contains(" ^ ") && with_borrow.contains(" - zext32("), "{with_borrow}");
+    let with_flags = borrow.replace("-> bv32", "-> (bv32, bv1)").replace("ret %d", "ret %d, %cf");
+    assert!(text(&with_flags)?.contains("sbb<bv32>"));
     let near_miss = text(&source.replace("add %a, %a", "add %a, %x"))?;
     assert!(near_miss.contains(" ^ "), "{near_miss}");
     let strict = fixture(
@@ -61,6 +67,24 @@ fn difference_is_exact_modulo_every_small_width() -> Test {
         .render()
         .as_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn even_word_offset_requires_a_zero_carry_and_a_spare_shift_bit() -> Test {
+    let source = "fn @parity(%x: bv32) -> bv1 {
+        entry: %shl: bv32 = shl %x, 16:bv32
+            %offset: bv32 = ashr %shl, 15:bv32
+            %addr: bv32, %cf: bv1, %of: bv1 = adc %offset, 0x3000:bv32, 0:bv1
+            %odd: bv1 = extract[0, bv1] %addr
+            ret %odd
+    }";
+    assert!(!text(source)?.contains("extract<0, bv1>"));
+    for nearby in [source.replace("0x3000", "0x3001"), source.replace("0:bv1", "1:bv1"),
+        source.replace("15:bv32", "16:bv32")] {
+        let listing = text(&nearby)?;
+        assert!(listing.contains("extract<0, bv1>"), "{listing}");
+    }
     Ok(())
 }
 

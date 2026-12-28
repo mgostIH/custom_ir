@@ -190,7 +190,7 @@ impl Refs<'_> {
                     .map(|lane| match *lane {
                         ReturnValue::Expr(arg) => ReturnLane::Value(self.expr(arg)),
                         ReturnValue::State(r, arg) => ReturnLane::State(r, Some(self.expr(arg))),
-                        ReturnValue::Reg(r, _) if plan.input.isa == "gba"
+                        ReturnValue::Reg(r, _) if lanes.len() > 1 || plan.input.isa == "gba"
                             && matches!(plan.input.abi.return_address, arch_common::ReturnAddress::Interwork { .. }) =>
                             ReturnLane::State(r, None),
                         ReturnValue::Reg(r, w) => ReturnLane::Register(r, w),

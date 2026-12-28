@@ -348,9 +348,18 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: 
   promoted to `ProvedOnMachine`, `ClosedEquivalence`, or static index
   authority (enforced by 3 `compile_fail` doctests).
 - **`pseudo` JSON v3 envelope (`PSEUDO_JSON_VERSION = 3`):** Shared across
-  `render_pseudo_json` (or `ir_report::pseudo::render_pseudo_json_compact`
-  for a single line, `P`), `DecompFunc::to_json` (`F`), and `Zoom::to_json`
-  (`Z`):
+  `render_pseudo_json` (`P`), `DecompFunc::to_json` (`F`), and `Zoom::to_json`
+  (`Z`). Non-strict JSON is compact by default. Strict output retains its
+  original indented, explicit-default encoding. `ir_report::pseudo` also exposes
+  `render_pseudo_json_pretty` and `render_pseudo_json_compact`.
+  - Non-strict `P`, `F`, `Z`: per-function `registers` maps decimal register IDs
+    to architectural names. Missing expression `name`/`hint` and node `comment`
+    mean `null`; missing `expanded` (including FP groups), `collapsed` and
+    provenance site `external_owner` mean `false`; missing node `children`
+    means `[]`. `result_elided: true` on a read omits only the unused result,
+    not the memory event. IDs, `origins` and provenance links are not renumbered.
+    Zoom JSON `external_defs` and `boundary_edges` describe raw dependencies;
+    text lists only imports referenced by the displayed body.
   - Always present on `P`, `F`, `Z`: top-level `format`, `format_version`,
     `isa`, `abi`, `view`, `frame`, `memory`, `strict`, `functions`, nullable
     `type_analysis_notice`; per-function `subject`, `strict`,

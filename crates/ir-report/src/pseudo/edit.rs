@@ -248,7 +248,7 @@ impl<S, W> super::ast::Arena<S, W> {
             boundary: Vec::new(),
         };
         let mut external = BTreeSet::new();
-        let mut require = |id: super::ExprId| {
+        let mut import = |id: super::ExprId| {
             if let super::ExprKind::Value { definition, .. } = self.expressions[id.0].kind {
                 let outside = match definition {
                     DefSite::FunctionParam => !selected.contains(&BlockId(0)),
@@ -260,6 +260,17 @@ impl<S, W> super::ast::Arena<S, W> {
                 if outside {
                     external.insert(id);
                 }
+            }
+        };
+        let mut require = |id| {
+            import(id);
+            // A selected, elided instruction may reuse a projection in
+            // another block. Cut parameters retain their own edge bindings.
+            if let super::ExprKind::Value { definition: DefSite::InstResult { block, .. }, .. } = self.expressions[id.0].kind
+                && selected.contains(&block)
+                && self.display.resolve(id) != id
+            {
+                import(self.display.resolve(id));
             }
         };
         let mut inspect_edges = |from: BlockId, incoming: Option<BlockId>| {

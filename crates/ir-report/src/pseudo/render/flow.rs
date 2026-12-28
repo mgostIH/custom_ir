@@ -118,28 +118,19 @@ impl<S, W> Text<'_, S, W> {
             }
             Event::Loop(LoopForm::DoWhile) => line(out, "do {"),
             Event::Loop(LoopForm::Endless) => line(out, "loop {"),
-            Event::Test(header, again, capture) => {
-                if capture {
-                    indent(out, depth)?;
-                    write!(out, "loop_more_bb{}: bv1 = ", header.0)?;
-                } else {
-                    indent(out, depth - 1)?;
-                    write!(out, "}} while (")?;
-                }
+            Event::Test(again, capture) => {
+                indent(out, if capture { depth } else { depth - 1 })?;
+                write!(out, "{}", if capture { "if (" } else { "} while (" })?;
                 self.condition(out, again)?;
-                write!(out, "{};", if capture { "" } else { ")" })?;
+                write!(out, "{}", if capture { ") {" } else { ");" })?;
                 self.trace(out, state, Site::Term(again.source), false)?;
-                writeln!(out)?;
-                if capture {
-                    indent(out, depth)?;
-                    writeln!(out, "if (loop_more_bb{}) {{", header.0)?;
-                }
-                Ok(())
+                writeln!(out)
             }
-            Event::EndTest(header) => {
+            Event::EndTest => {
                 line(out, "}")?;
+                line(out, "break;")?;
                 indent(out, depth - 1)?;
-                writeln!(out, "}} while (loop_more_bb{});", header.0)
+                writeln!(out, "}}")
             }
             Event::Switch(context, selector) => {
                 indent(out, depth)?;
@@ -156,9 +147,9 @@ impl<S, W> Text<'_, S, W> {
             Event::Case(matched, context, key) => {
                 indent(out, depth)?;
                 if let Some(ctx) = context {
-                    write!(out, "case ({ctx:#x}, {key:#x}): // bb{}", matched.source.0)?;
+                    write!(out, "case ({ctx:#x}, {key:#x}): // L1 bb{}", matched.source.0)?;
                 } else {
-                    write!(out, "case {key:#x}: // bb{}", matched.source.0)?;
+                    write!(out, "case {key:#x}: // L1 bb{}", matched.source.0)?;
                 }
                 self.trace(out, state, Site::Term(matched.source), true)?;
                 writeln!(out)
@@ -297,7 +288,11 @@ impl<S, W> Text<'_, S, W> {
         }
         indent(out, depth)?;
         if empty {
-            write!(out, "// next bb{}", edge.target.0)?;
+            if self.compact() {
+                write!(out, "// fallthrough")?;
+            } else {
+                write!(out, "// next L1 bb{}", edge.target.0)?;
+            }
         } else {
             write!(
                 out,

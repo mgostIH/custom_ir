@@ -127,6 +127,12 @@ fn unobserved_reads_need_total_aligned_loader_evidence_and_an_observer_exclusion
             body["assumptions"]["unobserved_immutable_reads"],
             assume && !strict
         );
+        if bus == HostBus::GenericBus && !assume && normal && bound && !strict {
+            assert!(listing.lines().any(|line| line.trim_start().starts_with("read32(0x3000:bv64")
+                && line.contains("/* le align=4 */; // unused result elided")), "{listing}");
+            assert!(body["nodes"].as_array().unwrap().iter().any(|n| n["result_elided"] == true
+                && n["operation"]["kind"] == "read_mem" && n.get("discharge").is_none()));
+        }
         let discharged: Vec<_> = body["nodes"]
             .as_array()
             .unwrap()
@@ -455,7 +461,7 @@ fn dedup_survivor_in_zoom_uses_the_imported_control_capture() {
 }
 
 #[test]
-fn rounding_modes_do_not_cross_zoom_cuts() {
+fn dominating_rounding_mode_is_imported_across_zoom_cuts() {
     let fixture = Fixture::new(
         "fn @split(%x: bv32) -> bv32 {
         entry: %m: bv32 = read_reg[23, bv32]
@@ -476,13 +482,14 @@ fn rounding_modes_do_not_cross_zoom_cuts() {
         let zoom = f.zoom([BlockId(1)]).unwrap();
         let cut = zoom.render();
         assert!(
-            cut.contains("%9: bv3 = rm(%1);") && cut.contains("(%7, %9);"),
+            cut.contains("external defs: %6: bv3, %7: bv32") && cut.contains("(%7, %6);")
+                && !cut.contains("rm(") && f.render().matches("rm(").count() == 1,
             "{cut}"
         );
         assert!(
             zoom.external_defs()
                 .iter()
-                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(1))),
+                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(6))),
             "{cut}"
         );
         assert_eq!(cut.matches("fsqrt[").count(), 1, "{cut}");

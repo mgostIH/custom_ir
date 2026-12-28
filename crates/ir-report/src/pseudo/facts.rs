@@ -79,6 +79,22 @@ impl<'a> Values<'a> {
             .map(Bits::low_u64)
     }
 
+    /// Strip neutral or absorbing one-bit gates. Do not equate an
+    /// arbitrary nonzero mask with all ones on wider words.
+    pub fn boolean(&self, mut arg: &'a Operand) -> &'a Operand {
+        for _ in 0..16 {
+            let Some(Def { inst, lane: 0, .. }) = self.def(arg) else { break };
+            let (Op::Binary(op @ (Binary::And | Binary::Or)), [a, b]) = (&inst.op, inst.args.as_slice()) else { break };
+            if self.width(a) != Width::B1 { break; }
+            let Some(next) = [(a, b), (b, a)].into_iter().find_map(|(k, x)| {
+                let one = self.small(k)? == 1;
+                Some(if one == (*op == Binary::And) { x } else { k })
+            }) else { break };
+            arg = next;
+        }
+        arg
+    }
+
     pub fn zero_side<'b>(&self, a: &'b Operand, b: &'b Operand) -> Option<&'b Operand> {
         let zero = |arg: &Operand| self.bits(arg).is_some_and(|bits| {
             bits.as_biguint().map_or_else(|| bits.low_u64() == 0, |wide| wide.bits() == 0)
@@ -1714,8 +1730,15 @@ pub(super) fn elide_producers<'a, A: Iterator<Item = &'a Operand>>(
     }
     for (n, b) in body.blocks.iter().enumerate() {
         for (i, inst) in b.insts.iter().enumerate() {
-            dead[n][i] |= inst.results.iter().all(|b| !live.contains(&b.id))
-                && removable(Site::Inst(BlockId(n as u32), i), inst);
+            // A later recovery can look through an earlier slice and name
+            // its original base again. Recompute producer demand, rather than
+            // accumulating stale deaths. Independent effect elisions (stores,
+            // commits and forwarded reads) stand unless a result is needed.
+            if inst.results.iter().any(|b| live.contains(&b.id)) {
+                dead[n][i] = false;
+            } else if removable(Site::Inst(BlockId(n as u32), i), inst) {
+                dead[n][i] = true;
+            }
         }
     }
     live_params
