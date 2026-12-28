@@ -810,7 +810,10 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
         if let [Ok(Some(a)), Ok(Some(b))] = cuts {
             match relational::induct_phased(functions, [a, b], contract, limits, stats) {
                 Ok(verdict) => return verdict,
-                Err(reason) => why = Some(reason),
+                Err(err) if err.failure == RamFailure::SolverInternal => {
+                    return unknown(err.failure.kind(), err.reason);
+                }
+                Err(err) => why = Some(err.reason),
             }
         } else {
             why = Some("no unique paired loop headers".into());
@@ -821,6 +824,9 @@ fn compare_paths(left: &Function, right: &Function, contract: &Contract, limits:
     match relational::complete(functions, contract, limits, why.is_some(), stats) {
         Ok(verdict) => verdict,
         Err(RamError { failure, reason }) => {
+            if failure == RamFailure::SolverInternal {
+                return unknown(failure.kind(), reason);
+            }
             if let Some(why) = why { return unknown("loop", format!("lockstep: {why}; entry: {reason}")); }
             unknown(failure.kind(), reason)
         }

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub(super) const MAX_WORK: usize = 2_000_000;
 
-/// Only exhaustion permits a report to continue without effect summaries.
+/// Reports reject `Invalid` summaries; pseudocode falls back to strict output (`pseudo.rs`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SummaryError {
     BudgetExceeded,

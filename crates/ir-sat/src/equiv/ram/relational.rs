@@ -461,6 +461,7 @@ enum Retry {
 }
 
 struct AlignFailure {
+    failure: RamFailure,
     reason: String,
     scope: FailureScope,
     retry: Retry,
@@ -468,7 +469,12 @@ struct AlignFailure {
 
 impl From<RamError> for AlignFailure {
     fn from(error: RamError) -> Self {
-        Self { scope: FailureScope::of(error.failure), reason: error.reason, retry: Retry::None }
+        Self {
+            failure: error.failure,
+            scope: FailureScope::of(error.failure),
+            reason: error.reason,
+            retry: Retry::None,
+        }
     }
 }
 
@@ -842,8 +848,12 @@ fn try_schedule(
         && budget.max_ticks > 0 && budget.max_gates > 0
     {
         let cuts = std::array::from_fn(|i| (headers[i], strides[i] + 1));
-        if let Ok(v @ Verdict::Divergent(_)) = short_replay(plan, &mut budget, cuts) {
-            result = Ok(v);
+        match short_replay(plan, &mut budget, cuts) {
+            Ok(v @ Verdict::Divergent(_)) => result = Ok(v),
+            Err(err) if err.failure == RamFailure::SolverInternal => {
+                result = Err(AlignFailure::from(err));
+            }
+            _ => {}
         }
     }
     remaining.max_ticks -= allowance.max_ticks - budget.max_ticks;
@@ -863,30 +873,31 @@ pub(crate) fn induct_phased(
     c: &Contract,
     limits: RamLimits,
     stats: &mut CompareStats,
-) -> Result<Verdict, String> {
+) -> Result<Verdict, RamError> {
     let mut plan = EnginePlan::new(fs, c, stats)?;
     let mut remaining = limits;
-    let mut first_err: Option<String> = None;
+    let mut first_err: Option<(RamFailure, String)> = None;
     let mut extra_errs = Vec::new();
     let hint = Pair::discover(fs, headers).map(|p| (p.schedule(), Some(p)));
     for (strides, pointers) in hint.into_iter().chain([[1, 1], [2, 1], [1, 2]].map(|s| (s, None))) {
         if pointers.is_some() && (remaining.max_ticks < 2 || remaining.max_gates < 2) { continue; }
         match try_schedule(&mut plan, headers, strides, pointers, &mut remaining) {
             Ok(verdict) => return Ok(verdict),
-            Err(AlignFailure { reason, scope, retry }) => {
+            Err(AlignFailure { failure, reason, scope, retry }) => {
                 if strides == [1, 1] && scope != FailureScope::State && retry != Retry::Phased {
-                    return Err(reason);
+                    return Err(RamError { failure, reason });
                 }
                 // The hint cannot spend the reserved 1:1 solver budget.
                 // A genuine internal error is never a schedule-local limit.
                 if scope == FailureScope::Internal || (scope == FailureScope::Solver && pointers.is_none()) {
-                    return Err(match first_err {
-                        Some(first) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
+                    let message = match first_err {
+                        Some((_, first)) => format!("{first} ({}:{}: {reason})", strides[0], strides[1]),
                         None => reason,
-                    });
+                    };
+                    return Err(RamError { failure, reason: message });
                 }
                 if first_err.is_none() {
-                    first_err = Some(reason);
+                    first_err = Some((failure, reason));
                 } else {
                     extra_errs.push(format!("{}:{}: {reason}", strides[0], strides[1]));
                 }
@@ -898,12 +909,13 @@ pub(crate) fn induct_phased(
             }
         }
     }
-    let base = first_err.expect("at least one schedule");
-    if extra_errs.is_empty() {
-        Err(base)
+    let (failure, base) = first_err.expect("at least one schedule");
+    let reason = if extra_errs.is_empty() {
+        base
     } else {
-        Err(format!("{base} ({})", extra_errs.join("; ")))
-    }
+        format!("{base} ({})", extra_errs.join("; "))
+    };
+    Err(RamError { failure, reason })
 }
 
 #[cfg(test)]

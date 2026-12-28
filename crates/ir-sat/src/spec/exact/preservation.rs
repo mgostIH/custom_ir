@@ -300,20 +300,24 @@ pub fn replay(
     Ok(())
 }
 
-fn model(s: &mut Solver, domain: Term, bad: Term) -> Result<Option<Model>, String> {
+fn model(s: &mut Solver, domain: Term, bad: Term) -> Result<Option<Model>, ExactError> {
     match s.check_sat_assuming(&[domain, bad]) {
         SolveResult::Unsat(_) => Ok(None),
         SolveResult::Sat(m) => Ok(Some(m)),
-        SolveResult::Unknown(reason) => Err(inconclusive(reason).into()),
+        SolveResult::Unknown(reason) => Err(inconclusive(reason)),
     }
 }
 
-fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<Incomplete> {
+fn incomplete_reason(
+    s: &mut Solver,
+    domain: Term,
+    summary: &Summary,
+) -> Result<Option<Incomplete>, ExactError> {
     let unsuccessful = s.not(summary.success);
     match model(s, domain, unsuccessful) {
-        Ok(None) => None,
+        Ok(None) => Ok(None),
         Ok(Some(m)) if m.eval_bool(s, summary.clipped) == Some(true) => {
-            Some(Incomplete::Budget("block or state budget exhausted".into()))
+            Ok(Some(Incomplete::Budget("block or state budget exhausted".into())))
         }
         Ok(Some(m))
             if summary
@@ -321,10 +325,11 @@ fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<
                 .iter()
                 .any(|&(_, _, p)| m.eval_bool(s, p) == Some(true)) =>
         {
-            Some(Incomplete::UnknownCallee)
+            Ok(Some(Incomplete::UnknownCallee))
         }
-        Ok(Some(_)) => Some(Incomplete::Execution),
-        Err(why) => Some(Incomplete::Budget(why)),
+        Ok(Some(_)) => Ok(Some(Incomplete::Execution)),
+        Err(ExactError::Budget(why)) => Ok(Some(Incomplete::Budget(why))),
+        Err(error @ ExactError::Invalid(_)) => Err(error),
     }
 }
 
@@ -382,7 +387,7 @@ fn analyze(
         Ok(Some(_)) => {
             return Err("protected bytes are not mapped throughout the entry domain".into());
         }
-        Err(why) => return Ok(Report::unknown(Incomplete::Budget(why))),
+        Err(error) => return Err(error),
     }
     // The ordinary producer proof forbids writes to the return slot. That
     // proof guard must not convert an original store into a fault here. RET
@@ -399,7 +404,7 @@ fn analyze(
     // Work exhaustion can abort the walker without a summary. It forbids
     // either proof, but does not invalidate already observed store prefixes.
     let incomplete = match engine.run(binary, &entry, Side::Binary, limits) {
-        Ok(summary) => incomplete_reason(&mut engine.s, domain, &summary),
+        Ok(summary) => incomplete_reason(&mut engine.s, domain, &summary)?,
         Err(ExactError::Budget(why)) => Some(Incomplete::Budget(why)),
         Err(error) => return Err(error),
     };
@@ -417,11 +422,13 @@ fn analyze(
             .map_or(FramePreservation::Proved, |why| {
                 FramePreservation::Unknown(why.detail().into())
             }),
-        Err(why) => FramePreservation::Unknown(why),
+        Err(ExactError::Budget(why)) => FramePreservation::Unknown(why),
+        Err(error) => return Err(error),
     };
     let temporal = match model(s, domain, observer.touched) {
         Ok(None) => incomplete.map_or(TemporalExclusion::Proved, TemporalExclusion::Unknown),
-        Err(why) => TemporalExclusion::Unknown(Incomplete::Budget(why)),
+        Err(ExactError::Budget(why)) => TemporalExclusion::Unknown(Incomplete::Budget(why)),
+        Err(error) => return Err(error),
         Ok(Some(m)) => {
             let witness = || -> Result<Violation, String> {
                 let (_, choices) = observer
