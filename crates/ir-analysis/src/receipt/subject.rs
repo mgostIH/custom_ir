@@ -420,6 +420,7 @@ pub struct MachineBody {
     pub calls: BTreeMap<BlockId, LiftedCall>,
     pub provenance: Arc<Provenance>,
     ordinary_rets: BTreeSet<Site>,
+    specialized: bool,
 }
 
 impl MachineBody {
@@ -620,6 +621,7 @@ impl Program {
                 calls,
                 provenance,
                 ordinary_rets,
+                specialized: lifter.specialized(),
             })),
         })
     }
@@ -683,6 +685,10 @@ impl Program {
     }
     pub fn lift_policy(&self) -> arch_common::X86LiftPolicy {
         self.origin.lift_policy()
+    }
+    /// Live decoder premises, independent of the serialized x86 lift policy.
+    pub fn specialized(&self) -> bool {
+        self.machine_body().is_some_and(|body| body.specialized)
     }
     pub fn machine(&self) -> MachineKind {
         self.machine

@@ -10,6 +10,7 @@ pub mod deobf;
 pub mod dep;
 pub mod dossier;
 pub mod equiv;
+pub mod footprint;
 pub mod machine;
 pub mod path;
 pub mod probe;

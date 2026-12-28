@@ -1070,6 +1070,49 @@ fn run_callee_frame(
     Ok(None)
 }
 
+/// Observe a successful original prefix, including ordinary (unmonitored) RAM.
+/// The return slot is checked at invocation boundaries, not made read-only:
+/// doing so here would hide a store that needs to be witnessed.
+pub(super) fn replay_prefix<T>(
+    binary: &Function,
+    c: &Contract,
+    case: &Case,
+    choices: &[crate::spec::ChoiceEntry],
+    mut blocks: usize,
+    mut observe: impl FnMut(u64, Site, &ir_eval::Machine<'_>) -> Result<Option<T>, String>,
+) -> Result<(T, Vec<crate::spec::ChoiceEntry>), String> {
+    if !choices.is_empty() && (!c.symbolic_undefined_flags || c.binary_bus != Bus::Flat) {
+        return Err("undefined-flag choices are disabled for this binary".into());
+    }
+    let tape = decode_unique_choices(choices)?;
+    let frozen = c.frozen(&case.registers)?;
+    let c = frozen.as_ref();
+    let mut memory = PhysicalMemory::all(c);
+    memory.reset_all(c, case);
+    let mut regs = case.registers.clone();
+    let args = c.binary_args.iter().map(|v| match v {
+        Source::Constant(v) => Ok(v.clone()),
+        Source::Register(r) => register(&regs, *r),
+        Source::Memory(w) => raw_word(c, &memory, *w, &case.registers),
+    }).collect::<Result<Vec<_>, String>>()?;
+    let mut stores = Vec::new();
+    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut regs, &mut stores, 0, &tape);
+    host.set_explicit_undef_flags(true);
+    let mut machine = Executable::new(binary)?.start(&args)?;
+    for step in 0..u64::MAX {
+        if blocks == 0 { return Err(OUT_OF_FUEL.into()); }
+        let site = machine.site().ok_or("missing original replay site")?;
+        host.set_site(site);
+        if matches!(machine.step(&mut host)?, Step::Exit(_)) { break; }
+        if let Some(value) = observe(step, site, &machine)? {
+            let used = host.recorded_choices().iter().map(|(key, value)| key.to_entry(*value)).collect();
+            return Ok((value, used));
+        }
+        blocks -= usize::from(matches!(site, Site::Term(_)));
+    }
+    Err("original prefix did not reproduce a successful overlapping effect".into())
+}
+
 /// A reachability witness must suspend at this exact original terminator.
 pub(super) fn replay_binary(
     binary: &Function,

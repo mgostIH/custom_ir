@@ -53,9 +53,7 @@ pub struct Leaf {
 
 impl Leaf {
     pub fn new(program: Program) -> Result<Self, String> {
-        if program.machine() != MachineKind::X86SysVElf64
-            || program.lift_policy() != Default::default()
-        {
+        if program.machine() != MachineKind::X86SysVElf64 || program.specialized() {
             return Err("emitted leaf requires lossless x86-64 SysV lifting".into());
         }
         let machine = program

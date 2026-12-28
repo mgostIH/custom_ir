@@ -247,7 +247,7 @@ impl Engine<'_> {
         self.spend((self.windows.len() + 8).saturating_mul(len))?;
         let s = &mut self.s;
         let none = s.ff();
-        let mut result = Transfer { valid: none, observed: none, read: None, touched: none, pending_hit: none };
+        let mut result = Transfer { physical: none, valid: none, observed: none, read: None, touched: none, pending_hit: none };
         if bus.physical(0, access).is_err() { return Ok(result); }
         let rule = self.contract.address_rule();
         let w = s.width(address);
@@ -263,6 +263,7 @@ impl Engine<'_> {
             let mask = s.bv_u64(!(len as u64 - 1), 64);
             s.bvand(cpu, mask)
         } else { cpu };
+        result.physical = p;
         let last = add(s, p, len as u64 - 1);
         let room = s.bvule(p, last);
         result.valid = s.and(&[fits, aligned, representable, room]);

@@ -63,6 +63,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub mod emitter;
+pub mod preservation;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut sha = Sha256::new();
@@ -367,6 +368,10 @@ struct MipsSnapshotLifter {
 }
 
 impl Lifter for MipsSnapshotLifter {
+    fn specialized(&self) -> bool {
+        self.aligned_loads
+    }
+
     fn register(&self, id: ir_core::ast::RegId) -> Option<arch_common::RegDesc> {
         arch_mips::Vr4300.register(id)
     }
@@ -1581,8 +1586,30 @@ pub fn compare_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ir_analysis::snapshot::{PlacementBinding, SnapshotLiftPolicy};
-    use ir_core::ast::{ContextId, Op};
+    use ir_analysis::snapshot::{PlacementBinding, SnapshotError, SnapshotLiftPolicy};
+    use ir_core::ast::{ContextId, Op, TrapReason};
+
+    #[test]
+    fn mips_specialization_tracks_the_dynamic_load_address_guard() -> Result<(), SnapshotError> {
+        let target = MachineTarget::MIPS_O32;
+        let bytes = 0x8c82_0000u32.to_be_bytes(); // lw $v0, 0($a0)
+        let placement =
+            PlacementBinding::new(0xffff_ffff_8010_0000, bytes.len(), ContextId(0), target)?;
+        for aligned in [false, true] {
+            let policy = SnapshotLiftPolicy::default_for(target).with_aligned_loads(aligned);
+            let code = CodeSnapshot::new(placement, bytes, policy)?;
+            let lifter = trusted_lifter_for(&code);
+            let unit = code.decode_at(placement.start_address(), lifter.as_ref())?;
+            let address_error = unit
+                .function
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.op, Op::Trap(TrapReason::Arch(4))));
+            assert_eq!((lifter.specialized(), address_error), (aligned, !aligned));
+        }
+        Ok(())
+    }
 
     #[test]
     fn from_snapshot_uses_trusted_policy_selected_lifter_with_x86_guards() {

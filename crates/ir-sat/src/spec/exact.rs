@@ -96,6 +96,7 @@ type Registers = BTreeMap<RegId, Term>;
 type Memory = Term;
 mod eliminate;
 pub mod emitter;
+pub mod preservation;
 mod live;
 mod physical;
 mod producer;
@@ -943,6 +944,8 @@ struct Event {
 }
 
 struct Transfer {
+    /// Physical byte base before RAM reindexing, meaningful on `valid` only.
+    physical: Term,
     pending_hit: Term,
     valid: Term,
     observed: Term,
@@ -1085,6 +1088,7 @@ struct Engine<'a> {
     pending_byte: Option<Term>,
     planning: Option<eliminate::Planner>,
     watch: Option<Watch>,
+    observer: Option<preservation::Observer<'a>>,
     /// A binary-only query: record the paths an unmodeled operation cuts, which it treats
     /// as open. A proof never succeeds on them and reads nothing more about them.
     open: bool,
@@ -1119,6 +1123,7 @@ impl<'a> Engine<'a> {
             pending_byte: None,
             planning: None,
             watch,
+            observer: None,
             open,
             undef_counter: 0,
             compare_mode: false,
@@ -1406,6 +1411,9 @@ impl<'a> Engine<'a> {
                         let watched = self.watched(owner, (block, index));
                         let transfer = self.transfer(&mut state.memory, bus, *access, address, Some(value), watched, matches!(side, Side::Binary))?;
                         state.path = self.s.and2(state.path, transfer.valid);
+                        if self.observer.is_some() && !is_false(&self.s, state.path) {
+                            self.observe_store(&state, transfer.physical, *access)?;
+                        }
                         self.touch(&mut result, owner, (block, index), state.path, &transfer);
                         if !is_false(&self.s, state.pending) {
                             result.observe_pending(&mut self.s, &state, Some(transfer.observed));
@@ -2069,6 +2077,9 @@ impl<'a> Engine<'a> {
         }
         if is_false(&self.s, state.path) {
             return Ok(());
+        }
+        if let Some(observer) = &mut self.observer {
+            observer.exit(&mut self.s, entry.memory, &state);
         }
         let mut values = Vec::new();
         for (left, right) in &self.contract.outputs {

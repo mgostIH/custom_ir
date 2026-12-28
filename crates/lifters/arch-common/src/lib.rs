@@ -210,6 +210,9 @@ pub struct X86LiftPolicy {
 /// Lifters are stateless decoders: index builds share one between threads.
 pub trait Lifter: Sync {
     fn x86_policy(&self) -> X86LiftPolicy { X86LiftPolicy::default() }
+    /// Whether this view relies on extra execution premises, even when it
+    /// checks them dynamically. Non-x86 specializations must override this.
+    fn specialized(&self) -> bool { self.x86_policy() != X86LiftPolicy::default() }
     /// Whether a single instruction's bytes encode an ordinary near return
     /// (excluding `RET imm16`, even when the immediate is zero).
     fn is_ordinary_near_return(&self, _bytes: &[u8]) -> bool { false }

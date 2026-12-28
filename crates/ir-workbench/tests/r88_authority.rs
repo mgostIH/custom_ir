@@ -233,6 +233,39 @@ fn publish_leaf_receipt(dir: &std::path::Path, raw: &[u8], leaf_pc: u64) {
     receipt::publish_with_options(dir, &[req], false).expect("publish receipt");
 }
 
+#[test]
+fn snapshot_preservation_keeps_file_backed_v5_bytes_separate() -> Result<(), String> {
+    use arch_common::MachineTarget;
+    use ir_analysis::snapshot::{CodeSnapshot, PlacementBinding, SnapshotLiftPolicy};
+    use ir_workbench::claim::snapshot::{SnapshotOrigin, preservation::{BoundSnapshot, EntryDomain, Outcome}};
+
+    let leaf = [0x8d, 0x47, 0x07, 0xc3]; // lea eax, [rdi+7]; ret
+    let elf = build_elf(&[(TEXT_BASE, "leaf_add", &leaf)]);
+    let package = || {
+        let dir = PrivateTempDir::new("v5_snapshot");
+        publish_leaf_receipt(dir.path(), &elf, TEXT_BASE);
+        let manifest = fs::read(dir.path().join("manifest.json")).expect("file-backed manifest");
+        assert!(manifest.starts_with(br#"{"format":"custom-ir-receipts-v5","encoding":1,"roots":["#));
+        let mut files = std::collections::BTreeMap::new();
+        for group in ["subjects", "claims", "proofs", "ir", "artifacts"] {
+            for item in fs::read_dir(dir.path().join(group)).expect("receipt group") {
+                let item = item.expect("receipt file");
+                files.insert((group, item.file_name()), fs::read(item.path()).expect("receipt bytes"));
+            }
+        }
+        (manifest, files)
+    };
+    let before = package();
+    let target = MachineTarget::X86_SYSV;
+    let placement = PlacementBinding::new(TEXT_BASE, leaf.len(), LONG, target).map_err(|e| e.to_string())?;
+    let snapshot = CodeSnapshot::new(placement, leaf, SnapshotLiftPolicy::default_for(target)).map_err(|e| e.to_string())?;
+    let subject = BoundSnapshot::from_snapshot(&snapshot, placement.start_address(), SnapshotOrigin::detached_bytes(&snapshot))?;
+    let evidence = subject.check(EntryDomain::default(), ExactLimits::default());
+    assert_eq!(evidence.outcome(), Outcome::Preserved);
+    assert_eq!(package(), before);
+    Ok(())
+}
+
 fn build_single_call_plan(raw: &[u8], caller_pc: u64) -> Arc<SiteAxiomPlan> {
     let exe = ir_image::elf::Executable::load(raw, None).expect("load elf");
     let abi = &arch_common::abi::SYSV;
