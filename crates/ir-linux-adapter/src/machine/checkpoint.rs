@@ -18,6 +18,7 @@ impl LinuxPtraceMachine {
     fn checkpoint_boundary(&mut self) -> Result<()> {
         self.stopped()?;
         let maps = self
+            .memory
             .dynamic
             .as_mut()
             .ok_or(RuntimeError::UnsupportedCapability(
@@ -48,7 +49,8 @@ impl LinuxPtraceMachine {
         self.saved_slot = None;
         self.watches.refresh(&self.child, &self.memory)?;
         self.epoch.advance()?;
-        self.dynamic
+        self.memory
+            .dynamic
             .as_mut()
             .expect("v9 checkpoint")
             .begin_branch(self.epoch)
@@ -76,7 +78,10 @@ impl ReversibleMachine for LinuxPtraceMachine {
         }
         let budget = self.checkpoints.budget();
         if self.checkpoints.active_count() >= budget.max_checkpoints
-            || size > budget.max_total_bytes - self.checkpoints.active_bytes()
+            || size
+                > budget
+                    .max_total_bytes
+                    .saturating_sub(self.checkpoints.active_bytes())
         {
             return Err(RuntimeError::CheckpointBudgetExceeded {
                 limit_checkpoints: budget.max_checkpoints as u64,

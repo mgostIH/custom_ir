@@ -14,8 +14,8 @@ use std::{
 };
 
 use ir_protocol::{
-    EvidenceLevel, ImageContract, MachineTarget, ObservableMachine, RegId, RunUntil, StateQuery,
-    TargetAddr, transport::TransportMachine,
+    EvidenceLevel, ImageContract, MachineTarget, ObservableMachine, ProbeMode, ProbeSpec, RegId,
+    RunUntil, StateQuery, TargetAddr, Trigger, transport::TransportMachine,
 };
 use ir_sdk::{
     live::{
@@ -25,6 +25,7 @@ use ir_sdk::{
         LINUX_ADAPTER_ENV, Linux, LinuxLaunchConfig, MGBA_ADAPTER, MGBA_ADAPTER_ENV, MappingChange,
         MappingPermissions as Perm, Mgba, MgbaLaunchConfig, RtcEpoch, Session, SharingEvidence,
         StopReason, build_elf_contract, diff_coverage, mgba::build_gba_contract,
+        parse_elf64_load_spans, parse_write_regs,
     },
     prelude::{Elf64, Gba, Program, Result},
 };
@@ -231,6 +232,200 @@ fn linux_live_entry_detach_static_text_and_restore() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn linux_breakpoint_does_not_overlay_or_restore_a_replacement_int3() -> Result<()> {
+    let Some(adapter) = adapter(LINUX_ADAPTER, LINUX_ADAPTER_ENV) else {
+        return Ok(());
+    };
+    let dir = TempDir::new("ir-d4", "breakpoint-lifetime");
+    let Some(bin) = compile(
+        &dir,
+        r#"
+.section .rodata
+path: .asciz "/proc/self/exe"
+.text
+.globl _start
+.type _start,@function
+_start:
+    mov $2, %eax
+    lea path(%rip), %rdi
+    xor %esi, %esi
+    syscall
+    mov %rax, %r8
+    mov $9, %eax
+    lea slot(%rip), %rdi
+    mov $4096, %esi
+    mov $3, %edx
+    mov $0x12, %r10d             /* same private file page, offset supplied in r9 */
+    syscall
+    movb $0xcc, (%rax)           /* guest's own INT3 */
+    mov $10, %eax
+    mov $5, %edx
+    syscall
+.size _start,.-_start
+.globl done
+.type done,@function
+done: nop
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+.size done,.-done
+.balign 4096
+.globl slot
+.type slot,@function
+slot: nop
+    ret
+.size slot,.-slot
+"#,
+    ) else {
+        return Ok(());
+    };
+    let (program, mut session) = linux(&bin, adapter, vec![])?;
+    let pc = program.function_by_name("slot")?.pc();
+    let load = parse_elf64_load_spans(program.source_bytes())?
+        .exec_spans
+        .into_iter()
+        .find(|s| (s.static_va..s.static_va + s.len).contains(&pc))
+        .expect("executable load");
+    let offset = load.file_offset + (pc - load.static_va);
+    session.write_regs(parse_write_regs(
+        MachineTarget::X86_SYSV,
+        &[("r9".into(), format!("{offset:#x}"))].into(),
+    )?)?;
+    let probe = session.install_probe(ProbeSpec {
+        trigger: Trigger::Exec(Coord {
+            context: 0,
+            addr: pc,
+        }),
+        projections: vec![],
+        mode: ProbeMode::Break,
+    })?;
+    let req = CodeSnapshotRequest {
+        spans: vec![text(pc, 2)],
+    };
+    let original = session.capture_code(&req)?.spans()[0].clone();
+    assert_eq!(original.bytes, [0x90, 0xc3], "overlay the live breakpoint");
+    session.continue_to_pc(Coord {
+        context: 0,
+        addr: program.function_by_name("done")?.pc(),
+    })?;
+    let replacement = session.capture_code(&req)?.spans()[0].clone();
+    assert_ne!(
+        original.mapping.backing_incarnation_id,
+        replacement.mapping.backing_incarnation_id
+    );
+    assert_eq!(
+        original.mapping.sharing_evidence,
+        replacement.mapping.sharing_evidence
+    );
+    assert_eq!(
+        original.mapping.backing_offset,
+        replacement.mapping.backing_offset
+    );
+    assert_eq!(replacement.bytes, [0xcc, 0xc3], "do not freeze the old NOP");
+    assert_eq!(session.evidence_level(), EvidenceLevel::Diverged);
+    session.remove_probe(probe)?;
+    assert_eq!(
+        session.capture_code(&req)?.spans()[0],
+        replacement,
+        "removal must not patch the new page"
+    );
+    Ok(())
+}
+
+#[test]
+fn linux_first_brk_growth_and_shadow_stack_lifetime() -> Result<()> {
+    let Some(adapter) = adapter(LINUX_ADAPTER, LINUX_ADAPTER_ENV) else {
+        return Ok(());
+    };
+    let dir = TempDir::new("ir-d4", "first-brk");
+    let Some(bin) = compile(
+        &dir,
+        r#"
+.text
+.globl _start
+.type _start,@function
+_start:
+    mov $39, %eax
+    syscall
+    mov %rax, %r12
+    mov $12, %eax
+    syscall
+    mov %rax, %r13
+    mov $453, %eax               /* map_shadow_stack */
+    xor %edi, %edi
+    mov $4096, %esi
+    xor %edx, %edx
+    syscall
+    mov %rax, %r14
+    test %rax, %rax
+    js done
+    mov %rax, %rdi
+    mov $11, %eax
+    syscall
+.size _start,.-_start
+.globl done
+.type done,@function
+done: nop
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+.size done,.-done
+"#,
+    ) else {
+        return Ok(());
+    };
+    let (program, mut session) = linux(&bin, adapter, vec![])?;
+    session.step_n(3)?;
+    let [pid, ..] = registers(&mut session)?;
+    // Field 47 is start_brk. Read the randomized base without a brk(0)
+    // query in the guest, and allocate only one page.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("fixture stat");
+    let base = stat
+        .rsplit_once(')')
+        .expect("comm")
+        .1
+        .split_ascii_whitespace()
+        .nth(44)
+        .expect("start_brk")
+        .parse::<u64>()
+        .expect("address")
+        .next_multiple_of(PAGE);
+    assert_ne!(base, 0);
+    let next = base + PAGE;
+    session.write_regs(parse_write_regs(
+        MachineTarget::X86_SYSV,
+        &[("rdi".into(), format!("{next:#x}"))].into(),
+    )?)?;
+    session.step_n(3)?;
+    assert_eq!(registers(&mut session)?[1], next);
+    let journal = session.mapping_journal()?;
+    assert!(!journal.has_gap());
+    assert_eq!(
+        journal.mapping_at(base).expect("heap").span,
+        AddrSpan {
+            start: base,
+            len: PAGE
+        }
+    );
+    session.continue_to_pc(Coord {
+        context: 0,
+        addr: program.function_by_name("done")?.pc(),
+    })?;
+    let shadow = registers(&mut session)?[2] as i64;
+    if shadow < 0 {
+        println!("map_shadow_stack unavailable: errno {}", -shadow);
+    } else {
+        println!("map_shadow_stack followed by munmap: gap required");
+    }
+    assert_eq!(
+        session.mapping_journal()?.has_gap(),
+        shadow > 0,
+        "map_shadow_stack: {shadow}"
+    );
+    Ok(())
+}
+
 const REMAP: &str = r#"
 .text
 .globl _start
@@ -251,17 +446,10 @@ _start:
     mov $4096, %esi
     mov $1, %edx
     syscall
-    mov $10, %eax
-    inc %rdi                       /* unaligned: must fail without a change */
-    mov $5, %edx
+    mov $11, %eax
+    inc %rdi                       /* unaligned munmap: fails without changing topology */
     syscall
     mov %rax, %r15
-    mov $329, %eax                 /* pkey_mprotect with no explicit key */
-    mov %r12, %rdi
-    mov $1, %edx
-    mov $-1, %r10d
-    syscall
-    mov %rax, %r14
     mov $11, %eax
     lea 8192(%r12), %rdi
     syscall
@@ -283,11 +471,21 @@ _start:
 .size _start,.-_start
 .globl done
 .type done,@function
-done: nop
+done:
+    mov $329, %eax                 /* pkey_mprotect with no explicit key */
+    mov %r12, %rdi
+    mov $1, %edx
+    mov $-1, %r10d
+    syscall
+    mov %rax, %r14
+.size done,.-done
+.globl protected
+.type protected,@function
+protected: nop
     mov $60, %eax
     xor %edi, %edi
     syscall
-.size done,.-done
+.size protected,.-protected
 "#;
 
 #[test]
@@ -310,22 +508,14 @@ fn linux_partial_protect_failure_unmap_remap_and_pkey() -> Result<()> {
             .reason,
         StopReason::ProbeHit(_)
     ));
-    let [start, dest, pkey, failure] = registers(&mut session)?;
+    let [start, dest, _, failure] = registers(&mut session)?;
     assert_eq!(failure as i64, -22);
-    assert!(
-        matches!(pkey as i64, 0 | -38),
-        "pkey_mprotect returned {}",
-        pkey as i64
-    );
     assert!((dest as i64) > 0, "mremap returned {}", dest as i64);
     let journal = session.mapping_journal()?;
     assert!(!journal.has_gap());
     let first = *journal.mapping_at(start).expect("first page");
     assert_eq!(first.span.len, PAGE);
-    assert_eq!(
-        first.permissions,
-        if pkey == 0 { Perm::R } else { Perm::RW }
-    );
+    assert_eq!(first.permissions, Perm::RW);
     assert!(journal.mapping_at(start + PAGE).is_none());
     let moved = journal.mapping_at(dest).expect("moved page");
     assert_eq!(moved.backing_incarnation_id, first.backing_incarnation_id);
@@ -346,11 +536,7 @@ fn linux_partial_protect_failure_unmap_remap_and_pkey() -> Result<()> {
         }
     }
     assert_eq!(removals, [start + 2 * PAGE, start + PAGE]);
-    let mut expected = vec![(start + PAGE, Perm::RW, Perm::R)];
-    if pkey == 0 {
-        expected.push((start, Perm::RW, Perm::R));
-    }
-    assert_eq!(protections, expected);
+    assert_eq!(protections, [(start + PAGE, Perm::RW, Perm::R)]);
     assert!(journal.events().iter().any(|e| matches!(&e.change,
         MappingChange::MappingReplaced { prior, mapping } if mapping.span.start == dest
             && prior.len() == 1 && prior[0].backing_incarnation_id != first.backing_incarnation_id)));
@@ -361,6 +547,106 @@ fn linux_partial_protect_failure_unmap_remap_and_pkey() -> Result<()> {
         session.capture_code(&request)?.spans()[1].bytes,
         0x11223344u32.to_le_bytes()
     );
+    session.continue_to_pc(Coord {
+        context: 0,
+        addr: program.function_by_name("protected")?.pc(),
+    })?;
+    let result = registers(&mut session)?[2] as i64;
+    let journal = session.mapping_journal()?;
+    match result {
+        0 => {
+            assert_eq!(
+                journal.mapping_at(start).expect("protected").permissions,
+                Perm::R
+            );
+            assert!(
+                matches!(journal.events().last().expect("pkey change").change,
+                MappingChange::ProtectionChanged { old: Perm::RW, new: Perm::R, span, .. } if span.start == start)
+            );
+        }
+        -38 => assert!(journal.has_gap()), // ENOSYS
+        _ => panic!("pkey_mprotect returned {result}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn linux_failed_protection_at_a_hole_cannot_be_hidden_by_reversal() -> Result<()> {
+    let Some(adapter) = adapter(LINUX_ADAPTER, LINUX_ADAPTER_ENV) else {
+        return Ok(());
+    };
+    let dir = TempDir::new("ir-d4", "partial-protect");
+    let Some(bin) = compile(
+        &dir,
+        r#"
+.text
+.globl _start
+.type _start,@function
+_start:
+    mov $9, %eax
+    xor %edi, %edi
+    mov $8192, %esi
+    mov $3, %edx
+    mov $0x22, %r10d
+    mov $-1, %r8d
+    xor %r9d, %r9d
+    syscall
+    mov %rax, %r12
+    lea 4096(%rax), %rdi
+    mov $4096, %esi
+    mov $11, %eax
+    syscall
+    mov %r12, %rdi
+    mov $8192, %esi
+    mov $1, %edx
+    mov $-1, %r10d
+    mov %r15, %rax
+.size _start,.-_start
+.globl protect
+.type protect,@function
+protect:
+    syscall
+    mov %rax, %r13
+    mov $4096, %esi
+    mov $3, %edx
+    mov $10, %eax
+    syscall
+    mov %rax, %r14
+.size protect,.-protect
+.globl done
+.type done,@function
+done: nop
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
+.size done,.-done
+"#,
+    ) else {
+        return Ok(());
+    };
+    for (number, step) in [(10, false), (329, true)] {
+        let (program, mut session) = linux(&bin, adapter.clone(), vec![])?;
+        session.write_regs(parse_write_regs(
+            MachineTarget::X86_SYSV,
+            &[("r15".into(), number.to_string())].into(),
+        )?)?;
+        let coord = |name| -> Result<_> {
+            Ok(Coord {
+                context: 0,
+                addr: program.function_by_name(name)?.pc(),
+            })
+        };
+        if step {
+            session.continue_to_pc(coord("protect")?)?;
+            assert!(!session.mapping_journal()?.has_gap());
+            session.step()?;
+        }
+        session.continue_to_pc(coord("done")?)?;
+        let [_, result, undo, _] = registers(&mut session)?;
+        assert!(result as i64 == -12 || (number == 329 && result as i64 == -38));
+        assert_eq!(undo, 0);
+        assert!(session.mapping_journal()?.has_gap());
+    }
     Ok(())
 }
 
@@ -685,9 +971,6 @@ fn mgba() -> Option<PathBuf> {
 
 // Only DMA3 writes to either destination. The ARM loop never touches WRAM.
 fn dma_rom() -> Vec<u8> {
-    let mut rom = vec![0; 0x200];
-    rom[..4].copy_from_slice(&0xea00_002eu32.to_le_bytes()); // b 0x080000c0
-    rom[0xb2] = 0x96;
     let words = [
         0xe59f_0038u32,
         0xe59f_1038,
@@ -709,7 +992,14 @@ fn dma_rom() -> Vec<u8> {
         0x8400_0001,
         0x0300_4000,
     ];
-    for (offset, words) in [(0xc0, words.as_slice()), (0x100, literals.as_slice())] {
+    arm_rom(&words, &literals)
+}
+
+fn arm_rom(words: &[u32], literals: &[u32]) -> Vec<u8> {
+    let mut rom = vec![0; 0x200];
+    rom[..4].copy_from_slice(&0xea00_002eu32.to_le_bytes()); // b 0x080000c0
+    rom[0xb2] = 0x96;
+    for (offset, words) in [(0xc0, words), (0x100, literals)] {
         for (out, word) in rom[offset..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
             out.copy_from_slice(&word.to_le_bytes());
         }
@@ -718,6 +1008,98 @@ fn dma_rom() -> Vec<u8> {
         .iter()
         .fold(0u8.wrapping_sub(0x19), |n, b| n.wrapping_sub(*b));
     rom
+}
+
+#[test]
+fn mgba_halt_without_interrupts_advances_frames_without_phantom_pcs() -> Result<()> {
+    let Some(adapter) = mgba() else { return Ok(()) };
+    let dir = TempDir::new("ir-d4", "halt");
+    let rom = dir.join("halt.gba");
+    let mut cfg = MgbaLaunchConfig {
+        adapter: Some(adapter),
+        boot_frames: 2,
+        timeout_ms: 3000,
+        ..Default::default()
+    };
+    let window = |first_frame| CoverageWindow {
+        first_frame,
+        frame_count: 1,
+    };
+    // Leave IME clear, leave IE clear, then leave both clear. A halted
+    // frame has no PC entries; the instruction after the SWI cannot retire.
+    for (reg, value) in [(0x0400_0200, 1), (0x0400_0208, 1), (0x0400_0200, 0)] {
+        let words = [
+            0xe59f_0038,
+            0xe3a0_1000 | value,
+            0xe1c0_10b0, // strh value, [reg]
+            0xef02_0000,
+            0xeaff_fffe, // BIOS Halt; b .
+        ];
+        fs::write(&rom, arm_rom(&words, &[reg])).expect("HALT ROM");
+        let program = Program::<Gba>::open_gba(&rom, None)?;
+        let mut bulk = Session::<Gba, Mgba>::launch_mgba(&program, &rom, &cfg)?;
+        let first = bulk.coverage_bitmap(window(0))?;
+        assert!(
+            first
+                .hits
+                .iter()
+                .any(|h| h.pc.addr == 0x0800_00cc && h.count == 1)
+        );
+        assert!(!first.hits.iter().any(|h| h.pc.addr == 0x0800_00d0));
+        assert!(bulk.coverage_bitmap(window(1))?.hits.is_empty());
+    }
+    let program = Program::<Gba>::open_gba(&rom, None)?;
+    cfg.boot_frames = 0;
+    let mut stepped = Session::<Gba, Mgba>::launch_mgba(&program, &rom, &cfg)?;
+    stepped.step()?;
+    stepped.set_keys(1)?;
+    stepped.step_n(8192)?;
+    assert!(
+        stepped.coverage_bitmap(window(0)).is_err(),
+        "prefix predates the fork"
+    );
+    assert!(stepped.coverage_bitmap(window(1))?.hits.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mgba_stm_wraps_within_the_initial_ewram_bank() -> Result<()> {
+    let Some(adapter) = mgba() else { return Ok(()) };
+    let dir = TempDir::new("ir-d4", "stm");
+    let rom = dir.join("stm.gba");
+    let words = [
+        0xe59f_0038, // ldr r0, [pc, #0x38]
+        0xe3a0_1011, // mov r1, #0x11
+        0xe3a0_2022, // mov r2, #0x22
+        0xe8a0_0006, // stmia r0!, {r1, r2}
+        0xeaff_fffe,
+    ];
+    fs::write(&rom, arm_rom(&words, &[0x02ff_fffc])).expect("STM ROM");
+    let program = Program::<Gba>::open_gba(&rom, None)?;
+    let cfg = MgbaLaunchConfig {
+        adapter: Some(adapter),
+        boot_frames: 1,
+        ..Default::default()
+    };
+    let mut session = Session::<Gba, Mgba>::launch_mgba(&program, &rom, &cfg)?;
+    let pages: Vec<_> = session
+        .mapping_journal()?
+        .dirty_regions()
+        .map(|(_, d)| d.span.start)
+        .collect();
+    assert_eq!(pages, [0x0200_0000, 0x0203_f000]);
+    let req = CodeSnapshotRequest {
+        spans: vec![
+            text(0x0200_0000, 4),
+            text(0x0203_fffc, 4),
+            text(0x0300_0000, 4),
+        ],
+    };
+    let bytes = session.capture_code(&req)?;
+    assert_eq!(bytes.spans()[0].bytes, 0x22u32.to_le_bytes());
+    assert_eq!(bytes.spans()[1].bytes, 0x11u32.to_le_bytes());
+    assert_eq!(bytes.spans()[2].bytes, [0; 4]);
+    Ok(())
 }
 
 #[test]

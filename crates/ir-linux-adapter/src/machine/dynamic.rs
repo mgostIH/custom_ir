@@ -16,6 +16,9 @@ use super::{
 };
 use crate::sys::Syscall;
 
+// Linux x86-64 UAPI. Shadow-stack mappings are not ordinary anonymous RAM.
+const SYS_MAP_SHADOW_STACK: i64 = 453;
+
 pub(super) struct Mappings {
     current: Vec<Mapping>,
     files: BTreeMap<FileId, u64>,
@@ -121,7 +124,7 @@ impl Mappings {
     fn seed(&mut self, vmas: &[Vma], epoch: Epoch) -> Result<()> {
         self.current.clear();
         self.files.clear();
-        self.brk = None;
+        self.brk = vmas.iter().rev().find(|m| m.is_heap()).map(|m| m.end);
         for vma in vmas {
             let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
             let mapping = self.new_mapping(vma, span)?;
@@ -254,14 +257,17 @@ impl Mappings {
         Ok(())
     }
 
-    fn remap(&mut self, args: [u64; 6], result: u64, epoch: Epoch) -> Result<()> {
-        let [start, old_len, new_len, flags, ..] = args;
-        let dest = pages(result, new_len)?;
-        // DONTUNMAP leaves a new faulting range at the old address, and
-        // old_size=0 can duplicate an existing mapping. Don't guess its identity.
-        if old_len == 0 || flags & !3 != 0 {
+    fn add_observed(&mut self, span: AddrSpan, vmas: &[Vma], epoch: Epoch) -> Result<()> {
+        let Some(vma) = vma_at(vmas, span.start) else {
             return self.gap();
-        }
+        };
+        let mapping = self.new_mapping(vma, span)?;
+        self.add(mapping, epoch)
+    }
+
+    fn remap(&mut self, args: [u64; 6], result: u64, epoch: Epoch) -> Result<()> {
+        let [start, old_len, new_len, ..] = args;
+        let dest = pages(result, new_len)?;
         let old = pages(start, old_len)?;
         if start == result && dest.len <= old.len {
             if dest.len < old.len {
@@ -278,6 +284,10 @@ impl Mappings {
         let Some(source) = self.cover(old) else {
             return self.gap();
         };
+        // Check the exclusive end as well as the first byte of an extension.
+        if source.backing_offset.checked_add(dest.len).is_none() {
+            return Err(RuntimeError::InvalidSpan(dest));
+        }
         if start != result {
             self.remove(old, epoch)?;
             self.add(
@@ -294,7 +304,10 @@ impl Mappings {
                         start: start + old.len,
                         len: dest.len - old.len,
                     },
-                    backing_offset: source.backing_offset + old.len,
+                    backing_offset: source
+                        .backing_offset
+                        .checked_add(old.len)
+                        .ok_or(RuntimeError::InvalidSpan(old))?,
                     ..source
                 },
                 epoch,
@@ -308,14 +321,29 @@ impl Mappings {
         epoch: Epoch,
         call: Syscall,
         result: u64,
+        failed: bool,
     ) -> Result<()> {
         let [addr, len, ..] = call.args;
+        if failed {
+            // A failure at a hole can leave a protected prefix. Refresh only
+            // that range before a later reversal can hide the transition.
+            if matches!(call.number, libc::SYS_mprotect | libc::SYS_pkey_mprotect) {
+                if addr.is_multiple_of(4096)
+                    && let Ok(span) = pages(addr, len)
+                {
+                    self.protect(span, &Vma::all(child)?, epoch)?;
+                }
+                self.gap()?;
+            }
+            return Ok(());
+        }
         match call.number {
             libc::SYS_mmap
             | libc::SYS_mprotect
             | libc::SYS_pkey_mprotect
             | libc::SYS_munmap
             | libc::SYS_mremap
+            | SYS_MAP_SHADOW_STACK
             | libc::SYS_brk => {}
             libc::SYS_shmat
             | libc::SYS_shmdt
@@ -326,12 +354,9 @@ impl Mappings {
         }
         let vmas = Vma::all(child)?;
         match call.number {
-            libc::SYS_mmap => {
-                let span = pages(result, len)?;
-                if let Some(vma) = vma_at(&vmas, result) {
-                    let mapping = self.new_mapping(vma, span)?;
-                    self.add(mapping, epoch)?;
-                } else {
+            libc::SYS_mmap | SYS_MAP_SHADOW_STACK => {
+                self.add_observed(pages(result, len)?, &vmas, epoch)?;
+                if call.number == SYS_MAP_SHADOW_STACK {
                     self.gap()?;
                 }
             }
@@ -339,6 +364,15 @@ impl Mappings {
                 self.protect(pages(addr, len)?, &vmas, epoch)?;
             }
             libc::SYS_munmap => self.remove(pages(addr, len)?, epoch)?,
+            libc::SYS_mremap if len == 0 || call.args[3] & !3 != 0 => {
+                // A duplicate or DONTUNMAP needs a gap, but reseeding the
+                // entire address space would orphan unrelated live INT3s.
+                if len != 0 {
+                    self.add_observed(pages(addr, len)?, &vmas, epoch)?;
+                }
+                self.add_observed(pages(result, call.args[2])?, &vmas, epoch)?;
+                self.gap()?;
+            }
             libc::SYS_mremap => self.remap(call.args, result, epoch)?,
             libc::SYS_brk => {
                 // brk returns the current break even on failure. Only account
@@ -346,7 +380,22 @@ impl Mappings {
                 let next = result
                     .checked_next_multiple_of(4096)
                     .ok_or(RuntimeError::InvalidAddress(result))?;
-                if let Some(old) = self.brk.replace(next) {
+                // Before the first allocation there may be no [heap] row and
+                // the guest need not query brk(0). Account only for the new
+                // suffix of the observed heap, excluding any merged BSS.
+                let old = self.brk.replace(next).or_else(|| {
+                    let heap = vma_at(&vmas, next.checked_sub(1)?)?;
+                    if !heap.is_heap() || heap.end != next {
+                        return None;
+                    }
+                    let n = self.current.partition_point(|m| m.span.start < next);
+                    let end = self.current[..n]
+                        .last()
+                        .and_then(|m| m.span.end())
+                        .unwrap_or(0);
+                    Some(heap.start.max(end))
+                });
+                if let Some(old) = old {
                     if old > next {
                         self.remove(
                             AddrSpan {
@@ -437,6 +486,11 @@ impl Mappings {
         self.coverage == CoverageKind::JournalObserved
     }
 
+    pub fn byte_identity(&self, pc: u64) -> Option<(u64, u64)> {
+        let m = self.cover(AddrSpan { start: pc, len: 1 })?;
+        Some((m.backing_incarnation_id, m.backing_offset))
+    }
+
     fn cover(&self, span: AddrSpan) -> Option<Mapping> {
         let at = self
             .current
@@ -494,5 +548,42 @@ impl Mappings {
             coverage: self.coverage,
             spans,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_growth_rejects_an_unrepresentable_physical_end() {
+        let start = 0x1000;
+        let original = Mapping {
+            span: AddrSpan { start, len: 4096 },
+            backing_incarnation_id: 1,
+            backing_offset: u64::MAX - 8191,
+            permissions: ir_protocol::MappingPermissions::RW,
+            sharing_evidence: SharingEvidence::Anonymous,
+        };
+        original
+            .validate(MachineTarget::X86_SYSV)
+            .expect("valid original");
+        let mut maps = Mappings {
+            current: vec![original],
+            files: BTreeMap::new(),
+            next_id: 2,
+            next_sequence: 1,
+            brk: None,
+            coverage: CoverageKind::JournalObserved,
+            events: vec![],
+            rows: 0,
+        };
+        let result = maps.remap([start, 4096, 8192, 0, 0, 0], start, Epoch(1));
+        assert!(matches!(
+            result,
+            Err(RuntimeError::InvalidSpan(AddrSpan { len: 8192, .. }))
+        ));
+        assert_eq!(maps.current, [original]);
+        assert!(maps.drain().events.is_empty());
     }
 }

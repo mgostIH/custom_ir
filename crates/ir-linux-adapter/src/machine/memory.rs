@@ -12,6 +12,7 @@ const MAX_INSTRUCTION: usize = 15;
 struct Breakpoint {
     byte: u8,
     backing: Backing,
+    identity: Option<(u64, u64)>,
     refs: usize,
     transfers: usize,
     inst_len: u64,
@@ -20,11 +21,25 @@ struct Breakpoint {
 
 #[derive(Default)]
 pub(super) struct Memory {
+    pub dynamic: Option<super::dynamic::Mappings>,
     points: BTreeMap<u64, Breakpoint>,
     maps: Option<Vec<Mapping>>,
 }
 
 impl Memory {
+    pub fn new(dynamic: Option<super::dynamic::Mappings>) -> Self {
+        Self { dynamic, ..Self::default() }
+    }
+
+    // V8 has only the procfs tuple. V9 must also own this exact physical
+    // byte: MAP_FIXED can recreate the same tuple with a fresh lifetime.
+    fn owns(&self, pc: u64, point: &Breakpoint) -> bool {
+        match &self.dynamic {
+            None => true,
+            Some(maps) => point.identity.is_some() && point.identity == maps.byte_identity(pc),
+        }
+    }
+
     pub fn invalidate_maps(&mut self) { self.maps = None; }
 
     pub fn mappings(&mut self, child: &Tracee) -> Result<&[Mapping]> {
@@ -36,10 +51,12 @@ impl Memory {
         self.read(child, start, data)
     }
 
-    pub fn armed(&self, pc: u64) -> bool { self.points.contains_key(&pc) }
+    pub fn armed(&self, pc: u64) -> bool {
+        self.points.get(&pc).is_some_and(|point| self.owns(pc, point))
+    }
 
     pub fn breakpoint_addrs(&self) -> impl Iterator<Item = u64> + '_ {
-        self.points.keys().copied()
+        self.points.iter().filter_map(|(&pc, point)| self.owns(pc, point).then_some(pc))
     }
 
     pub fn arm(
@@ -53,10 +70,14 @@ impl Memory {
     ) -> Result<()> {
         if !image.executable(pc) { return Err(RuntimeError::InvalidProbe); }
         let backing = Mapping::patch_site(self.mappings(child)?, pc).ok_or(RuntimeError::InvalidProbe)?;
+        let identity = self.dynamic.as_ref()
+            .map(|maps| maps.byte_identity(pc).ok_or(RuntimeError::InvalidProbe)).transpose()?;
         let mut byte = [0];
         if child.read(pc, &mut byte) != 1 { return Err(RuntimeError::InvalidProbe); }
         if let Some(point) = self.points.get_mut(&pc) {
-            if point.backing != backing || byte[0] != INT3 { return Err(RuntimeError::RemoteIo); }
+            if point.identity != identity || point.backing != backing || byte[0] != INT3 {
+                return Err(RuntimeError::RemoteIo);
+            }
             if let Some(len) = transfer_len {
                 if point.inst_len != len { return Err(RuntimeError::InvalidProbe); }
                 point.transfers += 1;
@@ -98,6 +119,7 @@ impl Memory {
             self.points.insert(pc, Breakpoint {
                 byte: byte[0],
                 backing,
+                identity,
                 refs: 1,
                 transfers: usize::from(transfer_len.is_some()),
                 inst_len,
@@ -111,7 +133,7 @@ impl Memory {
         let point = self.points[&pc];
         // Mappings are invalidated on every resume. Never write into a
         // replacement mapping, or overwrite a byte the guest changed.
-        if Mapping::patch_site(self.mappings(child)?, pc) != Some(point.backing) {
+        if !self.owns(pc, &point) || Mapping::patch_site(self.mappings(child)?, pc) != Some(point.backing) {
             return Err(RuntimeError::RemoteIo);
         }
         let (expected, byte) = if armed { (point.byte, INT3) } else { (INT3, point.byte) };
@@ -126,7 +148,7 @@ impl Memory {
             point.transfers -= usize::from(transfer);
             // Keep full instruction span protected until the last probe at `pc` is removed.
         } else {
-            if live { self.patch(child, pc, false)?; }
+            if live && self.armed(pc) { self.patch(child, pc, false)?; }
             self.points.remove(&pc);
         }
         Ok(())
@@ -135,7 +157,7 @@ impl Memory {
     fn read(&self, child: &Tracee, start: u64, data: &mut [u8]) -> usize {
         let n = child.read(start, data);
         for (&pc, point) in self.points.range(start..start.saturating_add(n as u64)) {
-            data[(pc - start) as usize] = point.byte;
+            if self.owns(pc, point) { data[(pc - start) as usize] = point.byte; }
         }
         n
     }
@@ -166,6 +188,7 @@ impl Memory {
         // guest has overwritten or whose private VMA has been replaced.
         let mut maps = None;
         for (&pc, point) in self.points.range(span.start..span.start + span.len) {
+            if !self.owns(pc, point) { continue; }
             let slot = &mut bytes[(pc - span.start) as usize];
             if maps.is_none() { maps = Some(Mapping::all(child)?); }
             if *slot != INT3 || Mapping::patch_site(maps.as_deref().expect("loaded maps"), pc) != Some(point.backing) {
@@ -218,7 +241,7 @@ impl Memory {
             let first = addr.saturating_sub(MAX_INSTRUCTION as u64 - 1);
             for (&pc, point) in self.points.range(first..*addr + span.len) {
                 let protected = AddrSpan { start: pc, len: point.protected_len };
-                if protected.overlaps(span) { return Err(RuntimeError::ReadOnlyMemory(protected)); }
+                if protected.overlaps(span) && self.owns(pc, point) { return Err(RuntimeError::ReadOnlyMemory(protected)); }
             }
             visit(self.mappings(child)?, span, |part, writable, private| {
                 // Refuse non-writable and MAP_SHARED mappings: live mutation

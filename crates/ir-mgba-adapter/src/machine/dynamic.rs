@@ -102,6 +102,8 @@ impl Observations {
 
     pub fn applied(&mut self, core: &mut MgbaCore, delta: &StateDelta) {
         self.seed = true;
+        // A fork cannot turn the prefix on the old branch into a full frame.
+        self.partial |= self.started;
         core.take_dirty();
         self.host_dirty = [0; 2];
         for (start, bytes) in &delta.mem {
@@ -245,6 +247,12 @@ impl Observations {
     }
 
     fn finish(&mut self, next: u32) {
+        if next == self.frame {
+            // The core exhausted its cycle budget before a video boundary.
+            self.partial = true;
+            self.entries.clear();
+            return;
+        }
         if !self.partial && self.frame.checked_add(1) == Some(next) {
             self.entries.sort_unstable();
             let hits: Vec<_> = self

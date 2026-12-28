@@ -338,7 +338,7 @@ impl LinuxPtraceMachine {
         };
         let signal = std::mem::take(&mut self.pending_signal);
         self.memory.invalidate_maps();
-        let stop = if self.dynamic.is_some() {
+        let stop = if self.memory.dynamic.is_some() {
             self.resume_traced(mode, signal, context.syscall)?
         } else {
             self.child.resume(mode, signal)?
@@ -387,7 +387,7 @@ impl LinuxPtraceMachine {
                 self.terminal = Some(StopReason::Fault(FaultKind::Signal(signal as u32)));
             }
             Stop::Unsupported(event) => {
-                if let Some(maps) = &mut self.dynamic { maps.gap()?; }
+                if let Some(maps) = &mut self.memory.dynamic { maps.gap()?; }
                 eprintln!("runtime adapter: unsupported process stop ({event:?}); observation incomplete");
                 return Err(RuntimeError::RemoteIo);
             }
@@ -403,13 +403,13 @@ impl LinuxPtraceMachine {
     }
 
     fn resume_traced(&mut self, mode: Resume, signal: i32, syscall_step: bool) -> Result<Stop> {
-        let maps = self.dynamic.as_mut().expect("v9");
+        let native = syscall_step && self.memory.decode(&self.child, self.regs.gp.rip).code() == Code::Syscall;
+        let maps = self.memory.dynamic.as_mut().expect("v9");
         if signal != 0 { self.kernel_generation += 1; }
         if mode == Resume::Step {
             // SINGLESTEP (including rearming a displaced breakpoint) executes
             // exactly one instruction. Only a completed syscall trap has a result.
             let gp = &self.regs.gp;
-            let native = syscall_step && self.memory.decode(&self.child, gp.rip).code() == Code::Syscall;
             let call = syscall_step.then_some(Syscall {
                 number: gp.rax as i64,
                 args: [gp.rdi, gp.rsi, gp.rdx, gp.r10, gp.r8, gp.r9],
@@ -422,9 +422,7 @@ impl LinuxPtraceMachine {
                     && (0..0x4000_0000).contains(&call.number)
                 {
                     let result = self.child.gp()?.rax;
-                    if result < (-4095i64) as u64 {
-                        maps.completed(&self.child, self.epoch, call, result)?;
-                    }
+                    maps.completed(&self.child, self.epoch, call, result, result >= (-4095i64) as u64)?;
                 } else if !matches!(stop, Stop::ExitEvent | Stop::Exited(_) | Stop::Killed(_)) {
                     maps.gap()?;
                 }
@@ -442,7 +440,7 @@ impl LinuxPtraceMachine {
                 }
                 Stop::Syscall(SyscallStop::Exit { result, failed }) => {
                     if let Some(call) = pending.take() {
-                        if !failed { maps.completed(&self.child, self.epoch, call, result)?; }
+                        maps.completed(&self.child, self.epoch, call, result, failed)?;
                     } else {
                         maps.gap()?;
                     }

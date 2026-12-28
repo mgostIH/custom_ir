@@ -66,7 +66,7 @@ fn iter_tags(xml: &str) -> Vec<&str> {
 pub(crate) fn memory_map(xml: &str) -> Option<Vec<(ir_protocol::AddrSpan, ir_protocol::MappingPermissions, bool)>> {
     use ir_protocol::{AddrSpan, MappingPermissions as P};
     fn number(s: &str) -> Option<u64> {
-        if let Some(hex) = s.strip_prefix("0x") { u64::from_str_radix(hex, 16).ok() }
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) { u64::from_str_radix(hex, 16).ok() }
         else { s.parse().ok() }
     }
     if xml.len() > MAX_XML_BYTES { return None; }

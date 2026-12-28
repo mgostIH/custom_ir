@@ -66,8 +66,9 @@ fn elf_loads(bytes: &[u8], placement: &Placement) -> Option<Vec<(AddrSpan, Perm)
             continue;
         }
         let start = placement.static_to_runtime(u64::from_le_bytes(ph[16..24].try_into().ok()?))?;
-        let flags = ph[4]; // PF_R = 4, PF_W = 2, PF_X = 1
-        let perm = Perm::from_bits((flags & 4) >> 2 | (flags & 2) | (flags & 1) << 2).ok()?;
+        let flags = u32::from_le_bytes(ph[4..8].try_into().ok()?); // PF_R = 4, PF_W = 2, PF_X = 1
+        let bits = (flags & 4) >> 2 | (flags & 2) | (flags & 1) << 2;
+        let perm = Perm::from_bits(bits as u8).ok()?;
         loads.push((AddrSpan::new(start, len).ok()?, perm));
     }
     Some(loads)

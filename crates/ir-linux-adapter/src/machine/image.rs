@@ -110,6 +110,10 @@ impl Mapping {
 
     pub fn file_offset(&self) -> u64 { self.backing.offset }
 
+    pub fn is_heap(&self) -> bool {
+        self.pathname.as_deref() == Some(std::path::Path::new("[heap]"))
+    }
+
     pub fn permissions(&self) -> ir_protocol::MappingPermissions {
         let bits = u8::from(self.readable) | (u8::from(self.writable) << 1) | (u8::from(self.executable) << 2);
         ir_protocol::MappingPermissions::from_bits(bits).expect("rwx bits")

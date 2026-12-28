@@ -643,6 +643,7 @@ fn edge_cases_async_notify_stream_step_transfer_onto_probe_return_bp_and_limits(
 
 struct AdvState {
     mem: BTreeMap<u64, u8>,
+    memory_map: Option<&'static str>,
     regs: Vec<u8>,
     no_ack: bool,
     refuse_z0: bool,
@@ -663,6 +664,7 @@ impl AdvState {
     fn new(regs_len: usize) -> Self {
         Self {
             mem: BTreeMap::new(),
+            memory_map: None,
             regs: vec![0u8; regs_len],
             no_ack: false,
             refuse_z0: false,
@@ -745,7 +747,14 @@ fn spawn_adv_mock(state: Arc<Mutex<AdvState>>) -> (String, thread::JoinHandle<()
                 continue;
             }
             let reply = if cmd.starts_with("qSupported") {
-                "PacketSize=50;swbreak+;hwbreak+;QStartNoAckMode+".into()
+                let map = if st.memory_map.is_some() { ";qXfer:memory-map:read+" } else { "" };
+                format!("PacketSize=50;swbreak+;hwbreak+;QStartNoAckMode+{map}")
+            } else if let Some(args) = cmd.strip_prefix("qXfer:memory-map:read::") {
+                let (off, len) = args.split_once(',').expect("memory-map range");
+                let off = usize::from_str_radix(off, 16).expect("offset");
+                let len = usize::from_str_radix(len, 16).expect("length");
+                let tail = &st.memory_map.expect("advertised map")[off..];
+                if tail.len() > len { format!("m{}", &tail[..len]) } else { format!("l{tail}") }
             } else if cmd == "QStartNoAckMode" {
                 st.no_ack = true;
                 "OK".into()
@@ -846,6 +855,47 @@ fn spawn_adv_mock(state: Arc<Mutex<AdvState>>) -> (String, thread::JoinHandle<()
         }
     });
     (addr, handle)
+}
+
+#[test]
+fn capture_uses_chunked_remote_memory_map_outside_the_static_image() {
+    use ir_protocol::{AddrSpan, CodeRange, CodeSnapshotRequest, CodeSpanKind, CoverageKind, MappingPermissions};
+    let layout = RegLayout::canonical(MachineTarget::X86_SYSV);
+    let mut state = AdvState::new(layout.packet_bytes);
+    state.memory_map = Some(r#"<memory-map>
+        <memory type="ram" start="0X8000" length="0X1000" permissions="r-x"/>
+        <memory type="rom" start="0x9000" length="4096"/>
+    </memory-map>"#);
+    state.mem.extend([(0x8010, 0xc3), (0x9000, 0x42)]);
+    let state = Arc::new(Mutex::new(state));
+    let (addr, thread) = spawn_adv_mock(Arc::clone(&state));
+    let client = RspClient::connect(&addr, Duration::from_secs(2)).expect("connect");
+    let mut machine = GdbMachine::new(client, GdbConfig {
+        contract: ImageContract {
+            target: MachineTarget::X86_SYSV,
+            sha1: ImageDigest(image_sha1(&[])),
+            placement: ir_protocol::Placement { static_base: 0, runtime_base: 0, mapping_spans: vec![] },
+        },
+        attestation: ir_protocol::AttestationReport::verified_at_stop(0),
+        objects: vec![], exec_spans: vec![], probe_spans: vec![], reverify_spans: vec![],
+        layout, max_events: 16, close_mode: CloseMode::Detach,
+    });
+    let request = CodeSnapshotRequest { spans: vec![
+        CodeRange { span: AddrSpan { start: 0x8010, len: 1 }, kind: CodeSpanKind::Executable { context: 0 } },
+        CodeRange { span: AddrSpan { start: 0x9000, len: 1 }, kind: CodeSpanKind::ReadOnly },
+    ] };
+    let capture = machine.capture_code(&request).expect("remote RX and R");
+    assert_eq!(capture.coverage, CoverageKind::StopBoundaryOnly);
+    assert_eq!(capture.spans[0].mapping.permissions, MappingPermissions::RX);
+    assert_eq!(capture.spans[0].mapping.backing_offset, 0x10);
+    assert_eq!(capture.spans[0].bytes, [0xc3]);
+    assert_eq!(capture.spans[1].bytes, [0x42]);
+    state.lock().expect("lock").memory_map = Some(
+        r#"<memory-map><memory type="ram" start="0x8000" length="0x2000"/></memory-map>"#);
+    assert!(matches!(machine.capture_code(&request), Err(RuntimeError::MissingMemorySpan(span))
+        if span == request.spans[0].span));
+    drop(machine);
+    thread.join().expect("mock stub");
 }
 
 #[test]
