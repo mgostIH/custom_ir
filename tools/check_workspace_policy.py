@@ -379,6 +379,12 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
                             exception_used = True
                         else:
                             raise ValueError(f"{location(index)}: unapproved {lint}(unsafe_code) attribute")
+        # The detached checker has no macro expander in this audit. Neither
+        # a definition nor an invocation may supply even a fragment of a
+        # module redirect: `$hash:tt` can turn `#` and `[path = ...]` in
+        # separate token trees into an attribute rustc will follow.
+        if macro_depth is not None and (token == "#" or macro == "path"):
+            raise ValueError(f"{location(i)}: ir-cert-check cannot audit module attribute tokens inside a macro")
         if token == "{" and (name := inline_module(i)):
             dirs = modules[-1][1] if modules else (inline_root,)
             paths, unconditional = redirects.pop(i, ([], False))

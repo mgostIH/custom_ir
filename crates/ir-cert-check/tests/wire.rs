@@ -57,12 +57,13 @@ fn malformed(bytes: &[u8]) {
 fn independent_little_endian_golden_matches_both_directions() {
     let c = fixture();
     assert_eq!(wire::encode(&c).expect("encode"), GOLDEN);
-    let summary = verify(&expected(&c), GOLDEN, CheckerLimits::default()).expect("golden");
+    let problem = expected(&c);
+    let summary = verify(&problem, GOLDEN, CheckerLimits::default()).expect("golden");
     assert_eq!(summary.conclusion(), &c.proofs[0].conclusion);
     let mut changed = GOLDEN.to_vec();
     changed[30] ^= 1;
     assert_eq!(
-        verify(&expected(&c), &changed, CheckerLimits::default())
+        verify(&problem, &changed, CheckerLimits::default())
             .expect_err("different numeral")
             .kind,
         ErrorKind::ExpectedMismatch

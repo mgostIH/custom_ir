@@ -35,7 +35,9 @@ fn unconditional_second_consequence_keeps_first_call_prerequisite() -> Result<()
             if at.phase == 0 {
                 arm.require_named(s, "pre_0", *at.live)?;
             }
-            arm.consequences.assert("preserved", s.eq(output, *at.live));
+            arm.consequences
+                .get_or_insert_default()
+                .assert("preserved", s.eq(output, *at.live));
             Ok(vec![arm])
         }
 

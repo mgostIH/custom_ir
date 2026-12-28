@@ -1,13 +1,14 @@
 //! Execute original bodies only. Call machines already own their continuation
 //! bindings when `step` yields Call. Neither SSA nor the host is reconstructed.
 use super::*;
-use crate::spec;
+use crate::{proof::SubjectKey, spec};
 use arch_common::call::{CallBoundary, Continuation, ReturnBoundary, ReturnStorage, TokenRule};
 use ir_core::{
     ast::{Access, Endian, Op, Operand, Term, TrapReason, Width},
     verified::DefSite,
 };
 use ir_eval::{Executable as Interpreter, Exit as Transfer, Machine, Step};
+use std::sync::OnceLock;
 
 pub(super) mod environment;
 mod paired;
@@ -35,6 +36,7 @@ pub struct OriginalBodies {
     pub(super) entry: Address,
     pub(super) programs: BTreeMap<Address, Program>,
     ids: BTreeMap<Address, Key<SubjectTag>>,
+    live_subjects: OnceLock<Arc<[SubjectKey]>>,
     pub(super) observation: Observation,
     pub(super) domain: wire::Domain,
     pub(super) premises: Precondition,
@@ -77,6 +79,7 @@ impl OriginalBodies {
             entry,
             programs: selected,
             ids,
+            live_subjects: OnceLock::new(),
             observation,
             domain,
             premises,
@@ -102,6 +105,7 @@ impl OriginalBodies {
             entry,
             programs,
             ids,
+            live_subjects: OnceLock::new(),
             observation,
             domain,
             premises,
@@ -448,7 +452,16 @@ impl OriginalBodies {
             &witness.initial,
         )?;
         let trace = env.trace.finish(reached);
+        // Bind the entire resolver, not just the root or the visited subset.
+        // Keep this live-only identity separate from v5 invocation/trace keys.
+        let subjects = self.live_subjects.get_or_init(|| {
+            std::iter::once(root)
+                .chain(self.programs.values().filter(|p| p.entry() != self.entry))
+                .map(SubjectKey::new)
+                .collect()
+        });
         Ok(ReplayedRun {
+            live_subjects: Arc::clone(subjects),
             witness,
             invocation,
             observation,
@@ -750,6 +763,7 @@ impl ConcreteObservation {
 }
 #[derive(Debug)]
 pub struct ReplayedRun {
+    live_subjects: Arc<[SubjectKey]>,
     witness: Witness,
     invocation: Key<InvocationTag>,
     observation: ConcreteObservation,
@@ -757,6 +771,11 @@ pub struct ReplayedRun {
     consumed: usize,
 }
 impl ReplayedRun {
+    /// Root first, then all other originals in address order. Unlike the
+    /// v5 witness these keys include specialization and direct-call redirects.
+    pub fn live_subjects(&self) -> &[SubjectKey] {
+        &self.live_subjects
+    }
     pub fn witness(&self) -> &Witness {
         &self.witness
     }

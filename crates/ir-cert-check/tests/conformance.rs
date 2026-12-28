@@ -60,8 +60,9 @@ fn expected<'a>(c: &'a Certificate, conclusion: &'a J) -> ExpectedProblem<'a> {
 }
 fn accept(c: &Certificate, goal: J) {
     let bytes = wire::encode(c).expect("encode fixture");
-    let checked =
-        verify(&expected(c, &goal), &bytes, CheckerLimits::default()).expect("valid derivation");
+    let problem = expected(c, &goal);
+    let checked = verify(&problem, &bytes, CheckerLimits::default()).expect("valid derivation");
+    assert!(std::ptr::eq(checked.problem(), &problem));
     assert_eq!(checked.conclusion(), &goal);
 }
 fn reject(c: &Certificate, kind: ErrorKind) -> CheckError {

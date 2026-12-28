@@ -195,20 +195,21 @@ fn problem_identity_binds_every_requested_dimension() -> Test {
     Ok(())
 }
 
+struct Specialized;
+impl Lifter for Specialized {
+    fn specialized(&self) -> bool {
+        true
+    }
+    fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
+        arch_gba::Gba.register(id)
+    }
+    fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
+        arch_gba::Gba.lift(w)
+    }
+}
+
 #[test]
 fn same_decode_different_mapping_or_effective_premise_is_not_the_same_original() -> Test {
-    struct Specialized;
-    impl Lifter for Specialized {
-        fn specialized(&self) -> bool {
-            true
-        }
-        fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
-            arch_gba::Gba.register(id)
-        }
-        fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
-            arch_gba::Gba.lift(w)
-        }
-    }
     let entry = Address {
         context: arch_common::registers::gba::THUMB,
         pc: 0x0800_0000,
@@ -775,6 +776,98 @@ fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
 }
 
 #[test]
+fn ir_steps_gate_domain_queries_and_count_each_join_visit() -> Test {
+    let program = ir(
+        0,
+        "fn @branch(%b:bv1) -> bv8 { entry: br_if %b, left, right
+         left: jump join
+         right: jump join
+         join: %v:bv8 = add 1:bv8, 2:bv8
+         ret %v }",
+    )?;
+    let mut s = Solver::new();
+    let p = Procedure::new(&mut s, &program)?;
+    for ir_steps in 0..=2 {
+        let mut attempt = AttemptBudget::new(
+            Work {
+                ir_steps,
+                ..Work::UNLIMITED
+            },
+            u64::MAX,
+        );
+        let result = p.check_with_budget(&mut s, 6, &mut attempt);
+        if ir_steps == 2 {
+            result?;
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Resource(Exhaustion::BudgetExceeded("ir_steps")))
+            ));
+        }
+        assert_eq!(attempt.spent().ir_steps, ir_steps);
+        if ir_steps == 0 {
+            assert_eq!(s.stats().checks, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_budget_counts_the_summary_and_only_reachable_lowering_entries() -> Test {
+    let program = ir(0, ID)?;
+    let mut s = Solver::new();
+    let mut summary_budget = budget();
+    Procedure::new(&mut s, &program)?.check_with_budget(&mut s, 1, &mut summary_budget)?;
+    let summary_bytes = summary_budget.peaks().retained_bytes;
+    let limit = |retained_bytes| {
+        budget().with_peaks(Peaks {
+            live_nodes: u64::MAX,
+            retained_bytes,
+        })
+    };
+    let mut large = Procedure::new(&mut s, &program)?;
+    large.assume_environment("x".repeat(8192));
+    assert!(matches!(
+        large.check_with_budget(&mut s, 1, &mut limit(summary_bytes)),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "retained_bytes"
+        )))
+    ));
+
+    let mut raw = RawExprArena::new();
+    let unused = raw.declare("unused", RawSort::bv(8)?);
+    for _ in 0..10_000 {
+        raw.declare("dead", RawSort::Bool);
+    }
+    let yes = raw.boolean(true);
+    let bindings = [(unused, BoundarySlot::Parameter(ValueId(0)))];
+    let statement = || RawStatement {
+        expressions: &raw,
+        bindings: &bindings,
+        requested: yes,
+        requires: yes,
+        ensures: &[],
+    };
+    let p = Procedure::new(&mut s, &program)?;
+    assert!(matches!(
+        statement().check(&mut s, p, 1, &mut limit(summary_bytes)),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "retained_bytes"
+        )))
+    ));
+    let mut tight = limit(summary_bytes + 512);
+    let p = Procedure::new(&mut s, &program)?;
+    let checked = statement().check(&mut s, p, 1, &mut tight)?;
+    assert_eq!(
+        checked.lowering().term(&s, unused.expr()),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(checked.lowering().term(&s, yes)?, s.tt());
+    assert_eq!(tight.spent().expression_nodes, 1);
+    Ok(())
+}
+
+#[test]
 fn exhaustion_is_not_a_counterexample_and_packed_work_is_not_charged_twice() -> Test {
     let program = ir(0, ID)?;
     let mut s = Solver::new();
@@ -993,7 +1086,7 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
     let mut o = observation(&d);
     o.registers = Box::default();
     o.returned = Box::default();
-    let build = |additional| {
+    let build = |body: &r::Program, additional| {
         let mut conjuncts = vec![
             r::Requirement::StackCongruent,
             r::Requirement::Predicate(yes.clone()),
@@ -1002,7 +1095,7 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
         conjuncts.extend(additional);
         r::OriginalBodies::new(
             entry,
-            [bx_lr.clone()],
+            [body.clone()],
             o.clone(),
             d.clone(),
             r::Precondition {
@@ -1010,15 +1103,33 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
             },
         )
     };
-    let valid = build(None)?;
+    let specialized = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &Specialized,
+        entry.pc,
+        &0x4770_u16.to_le_bytes(),
+        entry,
+    )?;
+    let valid = build(&bx_lr, None)?;
+    let restricted = build(&specialized, None)?;
+    assert_eq!(valid.subject(), restricted.subject());
+    let run = ReplayService::entry(&valid, witness(&valid), None, Default::default())?;
+    assert_eq!(run.live_subjects(), &[SubjectKey::new(&bx_lr)]);
     let pair = ReplayService::coupled(
         &valid,
-        &valid,
-        [witness(&valid), witness(&valid)],
+        &restricted,
+        [witness(&valid), witness(&restricted)],
         r::InputCoupling::Exact,
         Default::default(),
     )?;
     assert!(!pair.differs);
+    assert_eq!(pair.first.live_subjects(), run.live_subjects());
+    assert_eq!(
+        pair.second.live_subjects(),
+        &[SubjectKey::new(&specialized)]
+    );
+    assert_ne!(pair.first.live_subjects(), pair.second.live_subjects());
     assert_eq!(
         pair.first.observation().target,
         Some(Address {
@@ -1026,7 +1137,7 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
             pc: 0x0800_1000
         })
     );
-    let excluded = build(Some(r::Requirement::Predicate(no)))?;
+    let excluded = build(&bx_lr, Some(r::Requirement::Predicate(no)))?;
     assert!(matches!(
         excluded.replay(witness(&excluded), None, Default::default()),
         Err(r::Refusal::UnprovedGuard)

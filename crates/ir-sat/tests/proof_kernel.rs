@@ -434,6 +434,46 @@ exit:
 }";
 
 #[test]
+fn implicit_register_preservation_depends_on_each_call_but_not_ordinary_edges() -> Result<(), Error>
+{
+    let body = program(
+        32,
+        "fn @leaf() -> () { entry: write_reg[1,bv64] 0:bv64\n ret }",
+    )?;
+    let caller = program(48, CALLER)?;
+    let mut s = Solver::new();
+    let mut child = Procedure::new(&mut s, &body)?;
+    let r = RegId(0);
+    let zero = s.bv_zero(64);
+    child.requested = s.eq(child.entry().reg(r)?, zero);
+    let leaf = child.check(&mut s, 1)?;
+    let mut p = Procedure::new(&mut s, &caller)?;
+    p.requested = s.eq(p.entry().reg(r)?, zero);
+    p.call(BlockId(0), &leaf)?;
+    p.call(BlockId(1), &leaf)?;
+    let yes = s.tt();
+    p.point(&mut s, BlockId(2))?.clauses.assert("ordinary", yes);
+    p.ensures
+        .assert("preserved", s.eq(p.exit().returns()[0], p.entry().reg(r)?));
+    let checked = p.check(&mut s, 3)?;
+    let goals = checked.proof().obligations();
+    let prerequisites: Vec<_> = goals
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.label.as_str(),
+                "call target and context" | "callee requires"
+            )
+        })
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(prerequisites.len(), 4);
+    let post = goals.iter().find(|o| o.label == "preserved").expect("post");
+    assert_eq!(&*post.dependencies, prerequisites);
+    Ok(())
+}
+
+#[test]
 fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Result<(), Error> {
     let body = program(32, INCREMENT)?;
     let caller = program(48, CALLER)?;

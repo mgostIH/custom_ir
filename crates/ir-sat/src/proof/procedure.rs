@@ -491,14 +491,34 @@ impl<'a> Procedure<'a> {
                 }),
             )?
         } else if let Some(attempt) = attempt {
-            phases.check_exact_with_budget(
-                s,
-                requested,
-                proposed,
-                &machine,
-                edge_budget,
-                attempt,
-            )?
+            // Charge owned payload before cloning templates into the Arc.
+            // Shared original bodies and existing callee Arcs are inputs;
+            // their handles (and the copied dependency graph) are retained.
+            let bytes = size_of::<CheckedSummary>() + size_of::<Summary>()
+                - size_of::<super::Checked>()
+                + name.capacity()
+                + self.template_bytes()
+                + children.capacity() * size_of::<CheckedSummary>()
+                + strings_bytes(&assumptions)
+                + graph
+                    .edges()
+                    .iter()
+                    .map(|(name, direct)| {
+                        size_of::<(String, BTreeSet<String>)>()
+                            + name.capacity()
+                            + strings_bytes(direct)
+                    })
+                    .sum::<usize>();
+            attempt.with_retained(bytes, |attempt| {
+                phases.check_exact_with_budget(
+                    s,
+                    requested,
+                    proposed,
+                    &machine,
+                    edge_budget,
+                    attempt,
+                )
+            })?
         } else {
             phases.check_exact(s, requested, proposed, &machine, edge_budget)?
         };
@@ -520,6 +540,47 @@ impl<'a> Procedure<'a> {
             children,
             checked,
         })))
+    }
+}
+
+fn strings_bytes(strings: &BTreeSet<String>) -> usize {
+    strings.len() * size_of::<String>() + strings.iter().map(String::capacity).sum::<usize>()
+}
+
+impl Procedure<'_> {
+    fn template_bytes(&self) -> usize {
+        let extents = match self.program.origin() {
+            crate::receipt::Origin::Machine(body) => size_of_val(&*body.extents),
+            crate::receipt::Origin::SuppliedIr { .. } => 0,
+        };
+        let state_bytes = |state: &State| {
+            state.registers.len() * size_of::<(RegId, Term)>()
+                + state.values.len() * size_of::<(ast::ValueId, Term)>()
+                + size_of_val(state.returns())
+                + state.ghosts.slots().len() * size_of::<(String, Term)>()
+                + state.ghosts.slots().keys().map(String::len).sum::<usize>()
+        };
+        extents
+            + state_bytes(&self.entry)
+            + state_bytes(&self.exit)
+            + self.written.len() * size_of::<RegId>()
+            + size_of_val(self.ensures.assertions())
+            + size_of_val(self.ensures.universals())
+            + self
+                .ensures
+                .facts
+                .iter()
+                .map(|(name, _)| name.len())
+                .sum::<usize>()
+            + self
+                .ensures
+                .universals
+                .iter()
+                .map(|u| u.label().len())
+                .sum::<usize>()
+            + size_of_val(self.layout.reads.as_slice())
+            + size_of_val(self.layout.modifies.as_slice())
+            + size_of_val(self.layout.disjoint.as_slice())
     }
 }
 
@@ -630,17 +691,23 @@ impl<'a> RawStatement<'a> {
             }
             scope.extend(self.bindings.iter().map(|(d, _)| d.expr()));
         }
-        let lowering = raw.lower_bound(s, &roots, &bindings, Some(attempt))?;
-        plan.requested = lowering.term(s, self.requested)?;
-        plan.requires = lowering.term(s, self.requires)?;
-        for &(name, root) in self.ensures {
-            plan.ensures.assert(name, lowering.term(s, root)?);
-        }
-        let summary = plan.check_with_budget(s, edge_budget, attempt)?;
-        Ok(CheckedStatement {
-            statement: self,
-            lowering,
-            summary,
+        let order = raw.topological(&roots)?;
+        attempt.reserve_nodes(s.len(), order.len())?;
+        let bytes = size_of::<CheckedStatement>() - size_of::<CheckedSummary>()
+            + Lowering::storage_for(order.len());
+        attempt.with_retained(bytes, |attempt| {
+            let lowering = raw.lower_bound(s, order, &bindings)?;
+            plan.requested = lowering.term(s, self.requested)?;
+            plan.requires = lowering.term(s, self.requires)?;
+            for &(name, root) in self.ensures {
+                plan.ensures.assert(name, lowering.term(s, root)?);
+            }
+            let summary = plan.check_with_budget(s, edge_budget, attempt)?;
+            Ok(CheckedStatement {
+                statement: self,
+                lowering,
+                summary,
+            })
         })
     }
 }

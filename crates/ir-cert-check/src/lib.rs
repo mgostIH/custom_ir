@@ -29,6 +29,7 @@ pub struct Certificate {
 /// Supplied independently by the caller. In the core profile the exact raw
 /// arena and lexical environment give meaning to the conclusion's numeric IDs.
 /// Neither a detached ID nor the certificate's own root specifies the problem.
+#[derive(Debug)]
 pub struct ExpectedProblem<'a> {
     pub declarations: &'a [Declaration],
     pub expressions: &'a [Expr],
@@ -38,14 +39,18 @@ pub struct ExpectedProblem<'a> {
 
 /// Constructed only after both exact statement matching and logical checking.
 #[derive(Debug)]
-pub struct VerifiedSummary {
-    conclusion: Judgment,
+pub struct VerifiedSummary<'a> {
+    expected: &'a ExpectedProblem<'a>,
     budget: CheckerBudget,
 }
 
-impl VerifiedSummary {
+impl VerifiedSummary<'_> {
+    pub fn problem(&self) -> &ExpectedProblem<'_> {
+        self.expected
+    }
+
     pub fn conclusion(&self) -> &Judgment {
-        &self.conclusion
+        self.expected.conclusion
     }
 
     pub fn budget(&self) -> &CheckerBudget {
@@ -53,13 +58,13 @@ impl VerifiedSummary {
     }
 }
 
-pub fn verify(
-    expected: &ExpectedProblem<'_>,
+pub fn verify<'a>(
+    expected: &'a ExpectedProblem<'a>,
     certificate: &[u8],
     limits: CheckerLimits,
-) -> Result<VerifiedSummary, CheckError> {
+) -> Result<VerifiedSummary<'a>, CheckError> {
     let mut budget = CheckerBudget::new(limits);
-    let mut decoded = wire::decode(certificate, &mut budget)?;
+    let decoded = wire::decode(certificate, &mut budget)?;
     let at = ErrorLocation::new(Section::Statement);
     if decoded.declarations != expected.declarations
         || decoded.expressions != expected.expressions
@@ -85,12 +90,5 @@ pub fn verify(
         }
         return Err(error);
     }
-    let root = decoded
-        .proofs
-        .pop()
-        .ok_or_else(|| at.malformed("missing proof root"))?;
-    Ok(VerifiedSummary {
-        conclusion: root.conclusion,
-        budget,
-    })
+    Ok(VerifiedSummary { expected, budget })
 }

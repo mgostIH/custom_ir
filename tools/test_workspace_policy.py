@@ -208,6 +208,11 @@ fn has_text() -> bool {
             ('#[cfg_attr(unix, path = concat!("x", ".rs"))] mod x;', "expected a literal Rust source path"),
             ('macro_rules! m { ($p:literal) => { #[path = $p] mod x; } }', "cannot audit #[path] inside a macro"),
             ('m!(#[cfg_attr(unix, path = "lib.rs")] mod x;);', "cannot audit #[path] inside a macro"),
+            ('''macro_rules! redirect {
+                ($hash:tt) => { $hash [path = "../../ordinary/src/lib.rs"] mod linked; };
+            }
+            redirect!(#);''', "cannot audit module attribute tokens inside a macro"),
+            ('redirect!(#);', "cannot audit module attribute tokens inside a macro"),
         ):
             with self.subTest(source=source):
                 self.write(CHECKER, CHECKER_FORBID + source)

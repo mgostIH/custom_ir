@@ -86,6 +86,7 @@ pub struct AttemptBudget {
     peak_limits: Peaks,
     spent: Work,
     peaks: Peaks,
+    retained: u64,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -118,6 +119,7 @@ impl AttemptBudget {
             },
             spent: Work::default(),
             peaks: Peaks::default(),
+            retained: 0,
             cancelled: Arc::default(),
         }
     }
@@ -147,18 +149,44 @@ impl AttemptBudget {
         Ok(())
     }
 
+    pub(super) fn preflight(&self, work: Work) -> Result<(), Exhaustion> {
+        self.check(self.spent.add(work))
+    }
+
+    /// Nested results coexist: the lowering, summary and proof plan must
+    /// fit together, not just individually. Release the prefix on error too.
+    pub(super) fn with_retained<T>(
+        &mut self,
+        bytes: usize,
+        build: impl FnOnce(&mut Self) -> Result<T, super::Error>,
+    ) -> Result<T, super::Error> {
+        self.reserve(
+            Work::default(),
+            Peaks {
+                retained_bytes: bytes as u64,
+                ..Peaks::default()
+            },
+        )?;
+        let prior = self.retained;
+        self.retained = prior.saturating_add(bytes as u64);
+        let result = build(self);
+        self.retained = prior;
+        result
+    }
+
     pub fn reserve(&mut self, work: Work, live: Peaks) -> Result<(), Exhaustion> {
         let total = self.spent.add(work);
         self.check(total)?;
         if live.live_nodes > self.peak_limits.live_nodes {
             return Err(Exhaustion::BudgetExceeded("live_nodes"));
         }
-        if live.retained_bytes > self.peak_limits.retained_bytes {
+        let retained = self.retained.saturating_add(live.retained_bytes);
+        if retained > self.peak_limits.retained_bytes {
             return Err(Exhaustion::BudgetExceeded("retained_bytes"));
         }
         self.spent = total;
         self.peaks.live_nodes = self.peaks.live_nodes.max(live.live_nodes);
-        self.peaks.retained_bytes = self.peaks.retained_bytes.max(live.retained_bytes);
+        self.peaks.retained_bytes = self.peaks.retained_bytes.max(retained);
         Ok(())
     }
 

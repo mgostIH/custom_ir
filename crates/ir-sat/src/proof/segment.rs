@@ -36,8 +36,8 @@ pub struct Arm<S, const N: usize> {
     pub(super) violations: Vec<(Goal, Term, String)>,
     pub(super) universals: Vec<Universal>,
     pub(super) candidates: Vec<Candidate>,
-    // Only a kernel-checked callee can contribute consequences here.
-    pub(super) consequences: Clauses,
+    // Some denotes a checked call, even when it only preserves state.
+    pub(super) consequences: Option<Clauses>,
 }
 
 impl<S, const N: usize> Arm<S, N> {
@@ -50,7 +50,7 @@ impl<S, const N: usize> Arm<S, N> {
             violations: Vec::new(),
             universals: Vec::new(),
             candidates: Vec::new(),
-            consequences: Clauses::default(),
+            consequences: None,
         }
     }
 

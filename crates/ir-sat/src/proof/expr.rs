@@ -1,7 +1,7 @@
 //! The pre-rewrite statement DAG. There is deliberately no `from_term`:
 //! solver constructors can discard whole subexpressions, including binders.
 
-use super::{AttemptBudget, BvVal, Error, Sort, Term, Terms};
+use super::{BvVal, Error, Sort, Term, Terms};
 use std::{
     collections::HashMap,
     num::NonZeroU16,
@@ -345,44 +345,41 @@ impl RawExprArena {
     }
 
     pub fn lower(&self, s: &mut Terms, roots: &[ExprId]) -> Result<Lowering, Error> {
-        self.lower_bound(s, roots, &[], None)
+        self.lower_bound(s, self.topological(roots)?, &[])
     }
 
     pub(super) fn lower_bound(
         &self,
         s: &mut Terms,
-        roots: &[ExprId],
+        order: Vec<ExprId>,
         bindings: &[(DeclId, Term)],
-        attempt: Option<&mut AttemptBudget>,
     ) -> Result<Lowering, Error> {
-        let order = self.topological(roots)?;
-        if let Some(attempt) = attempt {
-            // Pay once per reachable raw node, including nodes erased by
-            // rewriting. No SMT declaration is allocated before reservation.
-            attempt.reserve_nodes(s.len(), order.len())?;
-        }
-        let mut terms = vec![None; self.nodes.len()];
+        let mut bound = HashMap::with_capacity(bindings.len());
         for &(decl, term) in bindings {
             if term.index() >= s.len()
                 || Sort::from(self.sort(decl.0)?) != s.sort(term)
-                || terms[decl.0.index as usize].replace(term).is_some()
+                || bound.insert(decl.0.index, term).is_some()
             {
                 return Err(Error::InvalidTerm);
             }
         }
+        let mut lowering = Lowering {
+            raw: self.id,
+            solver: s.arena_id(),
+            terms: Vec::with_capacity(order.len()),
+        };
         for id in order {
             let n = self.node(id)?;
-            let index = id.index as usize;
-            if terms[index].is_some() {
-                continue;
-            }
             let term = match &n.kind {
                 RawKind::Bool(b) => s.bool_val(*b),
                 RawKind::Bv(v) => s.bv(v.clone()),
-                RawKind::Declaration(name) | RawKind::Bound(name) => s.declare(name, n.sort.into()),
+                RawKind::Declaration(name) | RawKind::Bound(name) => bound
+                    .get(&id.index)
+                    .copied()
+                    .unwrap_or_else(|| s.declare(name, n.sort.into())),
                 RawKind::Apply(op) => {
                     let child =
-                        |i: usize| terms[n.args[i].index as usize].expect("topological child");
+                        |i: usize| lowering.lookup(n.args[i].index).expect("topological child");
                     let a = child(0);
                     match n.arity {
                         1 => op.lower(s, &[a]),
@@ -391,13 +388,9 @@ impl RawExprArena {
                     }
                 }
             };
-            terms[index] = Some(term);
+            lowering.terms.push((id.index, term));
         }
-        Ok(Lowering {
-            raw: self.id,
-            solver: s.arena_id(),
-            terms,
-        })
+        Ok(lowering)
     }
 }
 
@@ -407,19 +400,25 @@ impl RawExprArena {
 pub struct Lowering {
     raw: u32,
     solver: u64,
-    terms: Vec<Option<Term>>,
+    // Topological order is increasing raw index, with unreachable gaps.
+    terms: Vec<(u32, Term)>,
 }
 
 impl Lowering {
+    pub(super) fn storage_for(nodes: usize) -> usize {
+        nodes * size_of::<(u32, Term)>()
+    }
+
+    fn lookup(&self, index: u32) -> Option<Term> {
+        let slot = self.terms.binary_search_by_key(&index, |&(i, _)| i).ok()?;
+        Some(self.terms[slot].1)
+    }
+
     pub fn term(&self, s: &Terms, id: ExprId) -> Result<Term, Error> {
         if self.raw != id.arena || self.solver != s.arena_id() {
             return Err(Error::InvalidTerm);
         }
-        self.terms
-            .get(id.index as usize)
-            .copied()
-            .flatten()
-            .ok_or(Error::InvalidTerm)
+        self.lookup(id.index).ok_or(Error::InvalidTerm)
     }
 }
 

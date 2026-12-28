@@ -31,6 +31,12 @@ pub trait Execution<const N: usize> {
         locations: [usize; N],
     ) -> Result<Self::Live, Error>;
 
+    /// Original instructions executed on each visit; synthetic transitions
+    /// without an IR body have no instruction cost.
+    fn ir_steps(&self, _: [usize; N]) -> u64 {
+        0
+    }
+
     /// All arms, in source order. The kernel checks their identities against
     /// the graph and proves that their guards cover the incoming path.
     fn execute(
@@ -377,6 +383,18 @@ impl<const N: usize> PhaseGraph<N> {
     ) -> Result<Checked, Error> {
         let start = s.len();
         attempt.reserve_nodes(start, 0)?;
+        // Every non-exit phase is reachable and must execute at least once.
+        // Reject an impossible budget before even the domain query; charge
+        // actual visits below, including repeated paths through a join.
+        attempt.preflight(Work {
+            ir_steps: self
+                .phases
+                .iter()
+                .filter(|node| node.boundary != Boundary::Exit)
+                .map(|node| execution.ir_steps(node.locations))
+                .fold(0, u64::saturating_add),
+            ..Work::default()
+        })?;
         let result = self.run(
             s,
             requested,
@@ -398,7 +416,9 @@ impl<const N: usize> PhaseGraph<N> {
             Work::default(),
             Peaks {
                 live_nodes: s.len() as u64,
-                retained_bytes: checked.plan.retained_bytes(),
+                retained_bytes: (size_of::<Checked>()
+                    + checked.evidence.capacity() * size_of::<(Origin, UnsatCert)>()
+                    + checked.plan.storage_bytes()) as u64,
             },
         )?;
         Ok(checked)
@@ -595,6 +615,7 @@ impl<const N: usize> PhaseGraph<N> {
                 if let Some(attempt) = &mut options.attempt {
                     attempt.reserve(
                         Work {
+                            ir_steps: execution.ir_steps(node.locations),
                             cfg_edges: node.edges.len() as u64,
                             ..Work::default()
                         },
@@ -659,10 +680,9 @@ impl<const N: usize> PhaseGraph<N> {
                     for fact in &arm.universals {
                         miter.universal(s, edge.target, Goal::Assertion, reach, fact, &next)?;
                     }
-                    // Callee guarantees are only downstream of their guard,
-                    // footprint and precondition obligations above.
-                    if !arm.consequences.facts.is_empty() || !arm.consequences.universals.is_empty()
-                    {
+                    // Even an empty postcondition preserves unwritten state.
+                    // Only call arms depend on the prerequisites above.
+                    if let Some(consequences) = arm.consequences {
                         // New IDs are strictly after the inherited prefix. Reuse
                         // its Arc unchanged for an unconditional consequence.
                         if prerequisites < miter.details.len() {
@@ -676,15 +696,15 @@ impl<const N: usize> PhaseGraph<N> {
                             arena,
                             index: parents.len() - 1,
                         };
-                    }
-                    for (_, term) in arm.consequences.facts {
-                        reach = s.and2(reach, term);
-                    }
-                    for fact in arm.consequences.universals {
-                        if next.facts.iter().any(|u| u.label() == fact.label()) {
-                            return Err(Error::DuplicateLabel(fact.label().into()));
+                        for (_, term) in consequences.facts {
+                            reach = s.and2(reach, term);
                         }
-                        next.facts.push(fact);
+                        for fact in consequences.universals {
+                            if next.facts.iter().any(|u| u.label() == fact.label()) {
+                                return Err(Error::DuplicateLabel(fact.label().into()));
+                            }
+                            next.facts.push(fact);
+                        }
                     }
                     let moved = std::array::from_fn(|i| moved[i] || edge.steps[i] != 0);
                     work.push((edge.target, arm.live, reach, moved, false, next));

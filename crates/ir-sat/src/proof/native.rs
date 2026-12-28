@@ -338,7 +338,7 @@ impl<'p, 'a> Native<'p, 'a> {
                 pairs.push((from, to));
             }
         }
-        arm.consequences = c.ensures.bind(s, &pairs)?;
+        let mut consequences = c.ensures.bind(s, &pairs)?;
         if let Some(machine) = self.plan.program.machine_body() {
             let linked = machine
                 .calls
@@ -370,7 +370,7 @@ impl<'p, 'a> Native<'p, 'a> {
             // No guessed return. Even a checked callee with `ensures true`
             // is insufficient to justify resuming this caller.
             let mut established = s.tt();
-            for (_, fact) in &arm.consequences.facts {
+            for (_, fact) in &consequences.facts {
                 established = s.and2(established, *fact);
             }
             let returned = s.implies(established, relation);
@@ -383,11 +383,12 @@ impl<'p, 'a> Native<'p, 'a> {
                 .iter()
                 .map(|span| span.bind(s, self.plan.target(), ram, &pairs))
                 .collect::<Result<Vec<_>, _>>()?;
-            arm.consequences.for_all(frame(s, ram, output.ram, &spans)?);
+            consequences.for_all(frame(s, ram, output.ram, &spans)?);
         }
-        for fact in &mut arm.consequences.universals {
+        for fact in &mut consequences.universals {
             fact.qualify_call(id);
         }
+        arm.consequences = Some(consequences);
         arm.live.state.registers = output.registers;
         arm.live.state.ram = output.ram;
         Ok(())
@@ -413,6 +414,12 @@ impl Execution<1> for Native<'_, '_> {
             state: state.clone(),
             trapped: false,
         })
+    }
+
+    fn ir_steps(&self, [block]: [usize; 1]) -> u64 {
+        self.plan.program.original().function().blocks[block]
+            .insts
+            .len() as u64
     }
 
     fn execute(
