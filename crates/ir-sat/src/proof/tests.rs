@@ -82,6 +82,61 @@ fn unconditional_second_consequence_keeps_first_call_prerequisite() -> Result<()
 }
 
 #[test]
+fn query_peak_includes_array_extensionality_witnesses() {
+    let mut s = Solver::new();
+    s.set_exhaustive_limit(0);
+    s.config_mut().prop_steps = 0;
+    let a = s.declare_array("a", 16, 8);
+    let b = s.declare_array("b", 16, 8);
+    let equal = s.eq(a, b);
+    let differ = s.not(equal);
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+        live_nodes: s.len() as u64,
+        retained_bytes: u64::MAX,
+    });
+    assert!(matches!(
+        budget.query(&mut s, &[differ]),
+        Err(Exhaustion::BudgetExceeded("live_nodes"))
+    ));
+    assert!(s.stats().theory.extensionality_lemmas > 0);
+}
+
+#[test]
+fn linear_work_is_not_charged_as_cdcl_ticks() {
+    let mut s = Solver::new();
+    let x = s.declare_bv("x", 32);
+    let factor = s.bv_u64(13, 32);
+    let product = s.bvmul(x, factor);
+    let target = s.bv_u64(0xabcdef01, 32);
+    let goal = s.eq(product, target);
+    let mut budget = AttemptBudget::new(
+        Work {
+            cdcl_ticks: 0,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        budget.query(&mut s, &[goal]),
+        Ok(SolveResult::Sat(_))
+    ));
+    assert!(budget.spent().linear_work > 0);
+    assert_eq!(budget.spent().cdcl_ticks, 0);
+    let mut limited = AttemptBudget::new(
+        Work {
+            cdcl_ticks: 0,
+            linear_work: 0,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        limited.query(&mut s, &[goal]),
+        Err(Exhaustion::BudgetExceeded("linear_work"))
+    ));
+}
+
+#[test]
 fn query_limits_are_restored_even_on_unwind_and_term_overflow_is_preflighted() {
     let mut s = Solver::new();
     s.set_tick_limit(Some(300));

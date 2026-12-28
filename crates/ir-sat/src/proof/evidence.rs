@@ -6,7 +6,17 @@ use crate::receipt::{self, Key, Program, ReplayedRun, wire};
 use ir_core::{ast::BlockId, provenance::Address};
 use std::collections::BTreeSet;
 
-pub const SPINE_VERSION: u32 = 1;
+pub const SPINE_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CallKey {
+    site: BlockId,
+    source: Address,
+    resume: Address,
+    // `bind` distinguishes computed calls and checks both direct targets.
+    // The return boundary is determined by the machine target and resume.
+    direct: Option<(Address, Option<Address>)>,
+}
 
 /// The independently selected original, including live restrictions not in
 /// the wire subject (notably specialization and ordinary return sites).
@@ -17,7 +27,7 @@ pub struct SubjectKey {
     isa: receipt::MachineKind,
     abi: Key<receipt::AbiTag>,
     specialized: bool,
-    calls: Box<[(BlockId, Address, Address)]>,
+    calls: Box<[CallKey]>,
     returns: Box<[BlockId]>,
 }
 
@@ -33,7 +43,12 @@ impl SubjectKey {
             calls: machine
                 .into_iter()
                 .flat_map(|m| &m.calls)
-                .map(|(&site, call)| (site, call.source(), call.resume()))
+                .map(|(&site, call)| CallKey {
+                    site,
+                    source: call.source(),
+                    resume: call.resume(),
+                    direct: call.direct_targets(),
+                })
                 .collect(),
             returns: machine
                 .into_iter()
@@ -111,7 +126,7 @@ pub struct ProblemKey {
 }
 
 impl ProblemKey {
-    /// V1: little-endian integers, u64 sequence lengths, full 32-byte
+    /// V2: little-endian integers, u64 sequence lengths, full 32-byte
     /// component keys. Sets/maps are in key order. No process-local IDs.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         fn address(out: &mut Vec<u8>, at: Address) {
@@ -158,10 +173,18 @@ impl ProblemKey {
                 }
             }
             count(&mut out, subject.calls.len());
-            for &(block, source, resume) in &subject.calls {
-                out.extend(block.0.to_le_bytes());
-                address(&mut out, source);
-                address(&mut out, resume);
+            for call in &subject.calls {
+                out.extend(call.site.0.to_le_bytes());
+                address(&mut out, call.source);
+                address(&mut out, call.resume);
+                out.push(call.direct.is_some().into());
+                if let Some((target, original)) = call.direct {
+                    address(&mut out, target);
+                    out.push(original.is_some().into());
+                    if let Some(at) = original {
+                        address(&mut out, at);
+                    }
+                }
             }
             count(&mut out, subject.returns.len());
             for block in &subject.returns {

@@ -170,6 +170,7 @@ impl std::fmt::Display for ChoiceCrosswalkEntry {
 /// A skipped frame still advances its caller's call-site occurrence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChoiceCursor {
+    root: Option<Address>,
     path: Vec<(BlockId, u32)>,
     calls: BTreeMap<BlockId, u32>,
     visits: BTreeMap<Site, u32>,
@@ -180,10 +181,11 @@ impl ChoiceCursor {
         let mut path = self.path.clone();
         path.push((site, *n));
         *n += 1;
-        Self { path, ..Default::default() }
+        Self { root: self.root, path, ..Default::default() }
     }
     pub(crate) fn key(&mut self, contract: &Contract, binary: bool, inst: Site) -> ChoiceKey {
-        let root = contract.calls.as_ref().map(|p| p.root()).or_else(|| contract.machine.as_ref().map(|p| p.entry()))
+        let root = self.root.or_else(|| contract.calls.as_ref().map(|p| p.root()))
+            .or_else(|| contract.machine.as_ref().map(|p| p.entry()))
             .unwrap_or(Address { context: ir_core::ast::ContextId(0), pc: 0 });
         let visit = self.visits.entry(inst).or_default();
         let key = ChoiceKey { side: if binary { super::Side::Binary } else { super::Side::Spec },
@@ -649,6 +651,10 @@ impl<'a> Host<'a> {
             self.leave_call();
             Ok(caller)
         }
+    }
+
+    pub(super) fn set_choice_root(&mut self, root: Address) {
+        self.cursor.root = Some(root);
     }
 
     pub(super) fn set_explicit_undef_flags(&mut self, explicit: bool) {

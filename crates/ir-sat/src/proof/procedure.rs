@@ -576,6 +576,9 @@ impl<'a> RawStatement<'a> {
         attempt: &mut AttemptBudget,
     ) -> Result<CheckedStatement<'a>, Error> {
         plan.arena(s)?;
+        if s.over_limit() {
+            return Err(sat_smt::Reason::TermLimit.into());
+        }
         if plan.requested != s.tt()
             || plan.requires != s.tt()
             || !plan.ensures.facts.is_empty()

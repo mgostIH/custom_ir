@@ -21,6 +21,7 @@ pub(super) fn fresh_arena() -> u32 {
 pub enum RawSort {
     Bool,
     Bv(NonZeroU16),
+    /// The SMT backend supports array indices of 1 through 64 bits.
     Array {
         index: NonZeroU16,
         value: NonZeroU16,
@@ -30,6 +31,15 @@ pub enum RawSort {
 impl RawSort {
     pub fn bv(width: u16) -> Result<Self, Error> {
         Ok(Self::Bv(NonZeroU16::new(width).ok_or(Error::InvalidTerm)?))
+    }
+
+    fn supported(self) -> Result<Self, Error> {
+        if let Self::Array { index, .. } = self
+            && index.get() > 64
+        {
+            return Err(Error::Unsupported("array index wider than 64 bits".into()));
+        }
+        Ok(self)
     }
 
     fn width(self) -> Result<u16, Error> {
@@ -140,10 +150,11 @@ impl RawOp {
             (Store, [a @ Array { index, value }, Bv(i), Bv(v)]) if index == i && value == v => {
                 Ok(*a)
             }
-            (ConstArray(index), [Bv(value)]) => Ok(Array {
+            (ConstArray(index), [Bv(value)]) => Array {
                 index,
                 value: *value,
-            }),
+            }
+            .supported(),
             _ => Err(invalid),
         }
     }
@@ -244,7 +255,7 @@ impl RawExprArena {
     }
 
     pub fn sort(&self, id: ExprId) -> Result<RawSort, Error> {
-        Ok(self.node(id)?.sort)
+        self.node(id)?.sort.supported()
     }
 
     fn insert(&mut self, sort: RawSort, kind: RawKind, args: &[ExprId]) -> ExprId {
@@ -316,6 +327,9 @@ impl RawExprArena {
         while let Some(id) = stack.pop() {
             let node = self.node(id)?;
             if !std::mem::replace(&mut seen[id.index as usize], true) {
+                // Infallible declaration/binder creation can carry an unsupported
+                // sort. Reject the entire reachable DAG before any SMT allocation.
+                node.sort.supported()?;
                 stack.extend_from_slice(node.args());
             }
         }

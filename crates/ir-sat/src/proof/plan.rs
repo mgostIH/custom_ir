@@ -113,6 +113,9 @@ impl QueryPlan<ExprId> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
+        if s.over_limit() {
+            return Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit));
+        }
         let lowered = raw.lower_bound(s, &self.roots, &[], Some(budget))?;
         let roots = self
             .roots
@@ -147,6 +150,27 @@ pub struct ObligationPlan {
 }
 
 impl ObligationPlan {
+    /// Retained payload, including spare vector capacity but excluding allocator
+    /// metadata. An inherited dependency slice is stored only once.
+    pub(super) fn retained_bytes(&self) -> u64 {
+        let mut bytes = size_of::<Self>()
+            + self.contexts.storage_bytes()
+            + self.obligations.capacity() * size_of::<Obligation>()
+            + self.queries.capacity() * size_of::<QueryPlan<LiveExpr>>();
+        let mut shared = std::collections::HashSet::new();
+        for obligation in &self.obligations {
+            bytes += obligation.label.capacity();
+            let deps = &obligation.dependencies;
+            if !deps.is_empty() && (Arc::strong_count(deps) == 1 || shared.insert(deps.as_ptr())) {
+                bytes += size_of_val(&**deps);
+            }
+        }
+        for query in &self.queries {
+            bytes += size_of_val(&*query.roots) + size_of_val(&*query.obligations);
+        }
+        bytes as u64
+    }
+
     pub fn contexts(&self) -> &ContextArena {
         &self.contexts
     }

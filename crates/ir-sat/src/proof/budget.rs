@@ -195,15 +195,9 @@ impl AttemptBudget {
         }
         let remaining = self.limits.delta_since(self.spent);
         let score = self.score_limit.saturating_sub(self.spent.score());
-        let ticks = remaining.cdcl_ticks.min(score);
-        let tick_resource = if remaining.cdcl_ticks <= score {
-            "cdcl_ticks"
-        } else {
-            "score"
-        };
-        if ticks == 0 {
-            return Err(Exhaustion::BudgetExceeded(tick_resource));
-        }
+        // `tick_limit` covers linear work, gates and CDCL together. Only
+        // the score is a shared allowance; charge each dimension from its
+        // measured delta, including queries that never enter CDCL.
         // Zero in the solver configuration disables enumeration. Do not
         // silently change backend when an enabled dimension runs out.
         if remaining.exhaustive_points == 0 && s.config().exhaustive_limit != 0 {
@@ -219,7 +213,7 @@ impl AttemptBudget {
             };
             saved
                 .solver
-                .set_tick_limit(Some(ticks.min(caller_ticks.unwrap_or(u64::MAX))));
+                .set_tick_limit(Some(score.min(caller_ticks.unwrap_or(u64::MAX))));
             saved.solver.set_exhaustive_limit(
                 saved
                     .points
@@ -228,10 +222,12 @@ impl AttemptBudget {
             saved.solver.check_sat_assuming(roots)
         };
         self.charge_batch(Work::solver(s).delta_since(before))?;
+        // Theory lemmas (notably extensionality witnesses) can grow Terms.
+        self.reserve_nodes(s.len(), 0)?;
         if matches!(result, SolveResult::Unknown(Reason::TickLimit))
-            && caller_ticks.is_none_or(|limit| ticks <= limit)
+            && caller_ticks.is_none_or(|limit| score <= limit)
         {
-            return Err(Exhaustion::BudgetExceeded(tick_resource));
+            return Err(Exhaustion::BudgetExceeded("score"));
         }
         Ok(result)
     }

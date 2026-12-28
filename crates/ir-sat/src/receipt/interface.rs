@@ -29,6 +29,38 @@ pub(super) fn validate_registers(d: &wire::Domain) -> Result<(), Refusal> {
     Ok(())
 }
 
+pub(super) fn predicate_record(pred: &Predicate) -> Result<wire::RequirementRecord, Refusal> {
+    let mut arguments = Vec::with_capacity(pred.arguments().len());
+    for arg in pred.arguments() {
+        arguments.push(match arg {
+            ValueSource::Register { when: Moment::Entry, reg } => wire::ValueSourceRecord::Register {
+                when: wire::MomentRecord::Entry,
+                reg: *reg,
+            },
+            ValueSource::Bytes { when: Moment::Entry, range, endian } => wire::ValueSourceRecord::Bytes {
+                when: wire::MomentRecord::Entry,
+                range: *range,
+                endian: *endian,
+            },
+            ValueSource::Constant(bits) => wire::ValueSourceRecord::Constant {
+                width: bits.width(),
+                bytes: wire::encode_bits_le(bits),
+            },
+            ValueSource::Register { when: Moment::Exit, .. }
+            | ValueSource::Bytes { when: Moment::Exit, .. } => {
+                return Err(Refusal::Invalid("exit value in entry precondition".into()));
+            }
+            ValueSource::Parameter(_) => {
+                return Err(Refusal::Invalid("unbound parameter in domain precondition".into()));
+            }
+        });
+    }
+    Ok(wire::RequirementRecord::Predicate(wire::PredicateRecord {
+        body: *ir_key(pred.body().function()).bytes(),
+        arguments,
+    }))
+}
+
 pub(super) fn precondition_record(p: &Precondition) -> Result<wire::PreconditionRecord, Refusal> {
     if p.conjuncts.is_empty() {
         return Err(Refusal::Invalid("empty entry precondition must be encoded as None".into()));
@@ -36,41 +68,7 @@ pub(super) fn precondition_record(p: &Precondition) -> Result<wire::Precondition
     let mut conjuncts = Vec::with_capacity(p.conjuncts.len());
     for req in &p.conjuncts {
         conjuncts.push(match req {
-            Requirement::Predicate(pred) => {
-                let mut arguments = Vec::with_capacity(pred.arguments().len());
-                for arg in pred.arguments() {
-                    arguments.push(match arg {
-                        ValueSource::Register { when: Moment::Entry, reg } => {
-                            wire::ValueSourceRecord::Register {
-                                when: wire::MomentRecord::Entry,
-                                reg: *reg,
-                            }
-                        }
-                        ValueSource::Bytes { when: Moment::Entry, range, endian } => {
-                            wire::ValueSourceRecord::Bytes {
-                                when: wire::MomentRecord::Entry,
-                                range: *range,
-                                endian: *endian,
-                            }
-                        }
-                        ValueSource::Constant(bits) => wire::ValueSourceRecord::Constant {
-                            width: bits.width(),
-                            bytes: wire::encode_bits_le(bits),
-                        },
-                        ValueSource::Register { when: Moment::Exit, .. }
-                        | ValueSource::Bytes { when: Moment::Exit, .. } => {
-                            return Err(Refusal::Invalid("exit value in entry precondition".into()));
-                        }
-                        ValueSource::Parameter(_) => {
-                            return Err(Refusal::Invalid("unbound parameter in domain precondition".into()));
-                        }
-                    });
-                }
-                wire::RequirementRecord::Predicate(wire::PredicateRecord {
-                    body: *ir_key(pred.body().function()).bytes(),
-                    arguments,
-                })
-            }
+            Requirement::Predicate(pred) => predicate_record(pred)?,
             Requirement::Mapped { .. }
             | Requirement::Aligned { .. }
             | Requirement::NonWrapping(_)

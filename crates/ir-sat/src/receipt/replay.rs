@@ -295,6 +295,28 @@ impl OriginalBodies {
         }))
     }
 
+    // Bind every requested predicate by body AND arguments. ABI, mapping and
+    // parameter guards are additional live premises, not wire predicates.
+    fn check_requested_domain(&self) -> Result<(), Refusal> {
+        let Some(requested) = &self.domain.requires else { return Ok(()) };
+        let mut missing: Vec<_> = requested.conjuncts.iter().collect();
+        if missing.is_empty() {
+            return Err(Refusal::UnprovedGuard);
+        }
+        for premise in &self.premises.conjuncts {
+            let Requirement::Predicate(pred) = premise else { continue };
+            if pred.arguments().iter().any(|a| matches!(a, ValueSource::Parameter(_))) {
+                continue;
+            }
+            let bound = interface::predicate_record(pred)?;
+            missing.retain(|&req| req != &bound);
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(Refusal::UnprovedGuard)
+    }
+
     fn execute(
         &self,
         mut witness: Witness,
@@ -306,6 +328,7 @@ impl OriginalBodies {
         if self.subject() != witness.subject {
             return Err(Refusal::BodyMismatch);
         }
+        self.check_requested_domain()?;
         let root = &self.programs[&self.entry];
         let mut env = Environment::new(self, &mut witness.initial, &witness.replies)?;
         let token = Token::capture(

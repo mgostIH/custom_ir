@@ -152,6 +152,14 @@ impl LiftedCall {
         self.resume
     }
 
+    /// Linked and optional pre-redirection targets. Computed calls have no fixed target.
+    pub fn direct_targets(self) -> Option<(Address, Option<Address>)> {
+        match self.transfer {
+            Transfer::DirectCall(call) => Some((call.target, call.original_target)),
+            Transfer::ComputedCall(_) | Transfer::Jump | Transfer::Other => None,
+        }
+    }
+
     /// The caller supplies the linked block corresponding to this exact local
     /// transfer. `captured` comes from the interpreter, not a post-slot register.
     pub fn bind(

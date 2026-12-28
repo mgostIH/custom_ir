@@ -23,7 +23,7 @@ use std::{
 
 use ir_core::{
     ast::{Bits, BlockId, Function, Op, RegId, ValueId},
-    provenance::Site,
+    provenance::{Address, Site},
 };
 use ir_cranelift::{CompileOptions, MAX_FAST_REGIONS, Native};
 use ir_eval::{Executable, Exit, Step};
@@ -291,7 +291,7 @@ fn trace_original(
     cuts: &[bool],
     max_visits: usize,
     block_budget: u64,
-    tape: Option<&[(ChoiceKey, u16)]>,
+    tape: Option<&OriginalTape>,
 ) -> Result<CutTrace, String> {
     let executable = Executable::new(binary)?;
     let frozen = c.frozen(&case.registers)?;
@@ -310,8 +310,12 @@ fn trace_original(
     let machine = executable.start(&args)?;
     let mut registers = case.registers.clone();
     let mut stores = Vec::new();
-    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, tape.unwrap_or_default());
-    host.set_explicit_undef_flags(tape.is_some());
+    let flags = tape.map_or(&[][..], |t| t.flags.as_slice());
+    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, flags);
+    if let Some(tape) = tape {
+        host.set_choice_root(tape.root);
+        host.set_explicit_undef_flags(true);
+    }
     host.protected.extend(active_slot(c, case));
     host.bind_return(case)?;
     let stack = c.calls.as_ref().map(|plan| crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH));
@@ -337,7 +341,7 @@ fn trace_original(
         Err(_) => CutTraceEnd::Finished, // heuristic samples may end at a fault
         Ok(Some(exit)) => {
             if let Some(tape) = tape {
-                if host.recorded_choices().len() != tape.len() { return Err("surplus replay choices".into()); }
+                if host.recorded_choices().len() != tape.flags.len() { return Err("surplus replay choices".into()); }
                 let mut out = empty_observations(c);
                 observe(c, Side::Binary, c.binary_exit, exit, host.registers(), &memory, case, &mut out, true)
                     .map_err(|e| e.to_string())?;
@@ -728,6 +732,13 @@ fn decode_unique_choices(choices: &[crate::spec::ChoiceEntry]) -> Result<Vec<(Ch
     Ok(keyed)
 }
 
+// Supplied IR need not have a machine binding or invocation plan. Its entry
+// still names the root of every dynamic choice, including callee choices.
+struct OriginalTape {
+    root: Address,
+    flags: Vec<(ChoiceKey, u16)>,
+}
+
 impl ReplayService {
     /// Concrete validation is against the entire requested entry domain,
     /// not the reached path or an inferred invariant. Preserve the dynamic
@@ -746,9 +757,9 @@ impl ReplayService {
         let tape = Self::tape(original, requested, choices)?;
         let (actual, expected, recorded) = replay_with_undef_flags_inner(
             original.original().function(), reference, requested, case, block_budget,
-            ReplayFlags::Explicit(&tape),
+            ReplayFlags::Original(&tape),
         )?;
-        if recorded.len() != tape.len() { return Err("surplus replay choices".into()); }
+        if recorded.len() != tape.flags.len() { return Err("surplus replay choices".into()); }
         Ok(OriginalReplay { actual, expected, choices: recorded })
     }
 
@@ -784,7 +795,7 @@ impl ReplayService {
         original: &crate::receipt::Program,
         requested: &Contract,
         choices: &[crate::spec::ChoiceEntry],
-    ) -> Result<Vec<(ChoiceKey, u16)>, String> {
+    ) -> Result<OriginalTape, String> {
         // SiteAxiomPlan::is_empty covers symbolic sites and premises only.
         if requested.site_axioms.as_ref().is_some_and(|p| {
             !p.is_empty() || !p.callee_bodies.is_empty() || !p.call_resumes.is_empty()
@@ -809,7 +820,7 @@ impl ReplayService {
         if !choices.is_empty() && (!requested.symbolic_undefined_flags || requested.binary_bus != Bus::Flat) {
             return Err("undefined-flag choices are disabled for this binary".into());
         }
-        decode_unique_choices(choices)
+        Ok(OriginalTape { root: original.entry(), flags: decode_unique_choices(choices)? })
     }
 }
 
@@ -854,6 +865,7 @@ pub(super) fn replay_with_undef_flags_recorded(
 enum ReplayFlags<'a> {
     Model(&'a [(ChoiceKey, u16)]),
     Explicit(&'a [(ChoiceKey, u16)]),
+    Original(&'a OriginalTape),
     Sample,
 }
 
@@ -1412,10 +1424,11 @@ impl<'a> State<'a> {
             });
         }
         observations.stores.clear();
-        let (undef_flags, sample, explicit) = match flags {
-            ReplayFlags::Model(tape) => (tape, false, false),
-            ReplayFlags::Explicit(tape) => (tape, false, true),
-            ReplayFlags::Sample => (&[][..], true, false),
+        let (undef_flags, sample, explicit, root) = match flags {
+            ReplayFlags::Model(tape) => (tape, false, false, None),
+            ReplayFlags::Explicit(tape) => (tape, false, true, None),
+            ReplayFlags::Original(tape) => (tape.flags.as_slice(), false, true, Some(tape.root)),
+            ReplayFlags::Sample => (&[][..], true, false, None),
         };
         let mut host = Host::with_undef_flags_mode(
             c,
@@ -1428,6 +1441,7 @@ impl<'a> State<'a> {
             undef_flags,
             sample,
         );
+        if let Some(root) = root { host.set_choice_root(root); }
         host.set_explicit_undef_flags(explicit);
         host.set_allow_dead_undef(machine_side);
         if matches!(side, Side::Binary) {

@@ -112,6 +112,50 @@ fn problem_identity_binds_every_requested_dimension() -> Test {
     let mut same = key.clone();
     same.subjects[0] = SubjectKey::new(&ir(4, ID)?);
     assert_eq!(same.canonical_bytes(), bytes);
+
+    struct Redirected;
+    impl Lifter for Redirected {
+        fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
+            arch_gba::Gba.register(id)
+        }
+        fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
+            let mut lifted = arch_gba::Gba.lift(w)?;
+            let arch_common::Transfer::DirectCall(call) = &mut lifted.exits.transfer else {
+                return Err("expected ARM BL".into());
+            };
+            call.original_target = Some(at(0x0800_1000));
+            Ok(lifted)
+        }
+    }
+    let entry = at(0x0800_0000);
+    let bl = 0xeb00_0000_u32.to_le_bytes();
+    let direct = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &arch_gba::Gba,
+        entry.pc,
+        &bl,
+        entry,
+    )?;
+    let redirected = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &Redirected,
+        entry.pc,
+        &bl,
+        entry,
+    )?;
+    assert_eq!(direct.origin(), redirected.origin());
+    assert_eq!(
+        direct.original().function(),
+        redirected.original().function()
+    );
+    let mut lifted = key.clone();
+    lifted.subjects[0] = SubjectKey::new(&direct);
+    let mut thunk = lifted.clone();
+    thunk.subjects[0] = SubjectKey::new(&redirected);
+    assert_ne!(lifted.subjects[0], thunk.subjects[0]);
+    assert_ne!(lifted.canonical_bytes(), thunk.canonical_bytes());
     for mut altered in [d.clone(), d.clone(), d.clone()].into_iter().enumerate() {
         match altered.0 {
             0 => altered.1.registers[0].width = Width::B16,
@@ -267,6 +311,37 @@ fn raw_formula_survives_solver_simplification_and_multiple_invocations() -> Test
 }
 
 #[test]
+fn unsupported_array_indices_are_rejected_before_smt_construction() {
+    let mut raw = RawExprArena::new();
+    let index = NonZeroU16::new(65).expect("index");
+    let zero = raw.bv(BvVal::from_u128(0, 8));
+    assert!(matches!(
+        raw.apply(RawOp::ConstArray(index), &[zero]),
+        Err(Error::Unsupported(_))
+    ));
+    let sort = RawSort::Array {
+        index,
+        value: NonZeroU16::new(8).expect("byte"),
+    };
+    let a = raw.declare("a", sort).expr();
+    let b = raw.binder("b", sort).expr();
+    let valid = raw.declare("valid", RawSort::Bool).expr();
+    let mut s = Terms::new();
+    let before = s.len();
+    for invalid in [a, b] {
+        assert!(matches!(
+            raw.lower(&mut s, &[valid, invalid]),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(s.len(), before);
+        assert!(matches!(
+            raw.apply(RawOp::Eq, &[invalid, invalid]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
 fn array_sorts_and_shared_deep_dag_are_checked_iteratively() -> Test {
     let mut raw = RawExprArena::new();
     let zero = raw.bv(BvVal::from_u128(0, 8));
@@ -348,7 +423,17 @@ fn context_rules_reject_cycles_siblings_capture_and_direction_errors() -> Test {
     let yes = a.boolean(true);
     let witness = a.binder("w", RawSort::Bool);
     let j = a.binder("j", RawSort::Bool);
+    let k = a.binder("root", RawSort::Bool);
     let mut facts = ScopedFacts::new(&tree, &mut a);
+    facts.introduce(root, k)?;
+    let reflexive = facts.reflexive(root, k.expr())?;
+    let instance = facts.instantiate(root, reflexive, k, x)?;
+    assert_eq!(facts.judgment(root, instance)?, Judgment::TermEq(x, x));
+    let hypothesis = facts.assume(root, Judgment::TermEq(k.expr(), x))?;
+    assert_eq!(
+        facts.instantiate(child, hypothesis, k, y),
+        Err(Error::InvalidContext)
+    );
     let conditional = facts.assume(
         root,
         Judgment::CondEq {
@@ -388,6 +473,14 @@ fn context_rules_reject_cycles_siblings_capture_and_direction_errors() -> Test {
     assert_eq!(
         facts.close_witness(witness, local),
         Err(Error::IndexCapture)
+    );
+    let premise_free = facts.reflexive(child, x)?;
+    let closed = facts.close_witness(witness, premise_free)?;
+    assert_eq!(facts.judgment(left, closed)?, Judgment::TermEq(x, x));
+    let local_assumption = facts.assume(child, Judgment::TermEq(x, yes))?;
+    assert_eq!(
+        facts.close_witness(witness, local_assumption),
+        Err(Error::InvalidContext)
     );
     let independent = facts.weaken(child, eq)?;
     assert_eq!(
@@ -514,6 +607,40 @@ fn checked_raw_statement_keeps_origin_and_validates_even_erased_variables() -> T
 }
 
 #[test]
+fn over_limit_queries_and_statements_do_not_lower_terms() -> Test {
+    let program = ir(0, ID)?;
+    let mut s = Solver::new();
+    let p = Procedure::new(&mut s, &program)?;
+    let mut raw = RawExprArena::new();
+    let flag = raw.declare("flag", RawSort::Bool).expr();
+    let query = QueryPlan::capture(&raw, &[flag], &[])?;
+    let x = raw.declare("x", RawSort::bv(8)?);
+    let byte = raw.bv(BvVal::from_u128(173, 8));
+    let guard = raw.apply(RawOp::Eq, &[x.expr(), byte])?;
+    let statement = RawStatement {
+        expressions: &raw,
+        bindings: &[(x, BoundarySlot::Parameter(ValueId(0)))],
+        requested: guard,
+        requires: guard,
+        ensures: &[],
+    };
+    s.set_limit(Some(0));
+    let before = s.len();
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut budget())?,
+        sat_smt::SolveResult::Unknown(sat_smt::Reason::TermLimit)
+    ));
+    assert_eq!(s.len(), before);
+    assert!(matches!(
+        statement.check(&mut s, p, 1, &mut budget()),
+        Err(Error::Solver(sat_smt::Reason::TermLimit))
+    ));
+    assert_eq!(s.len(), before);
+    assert_eq!(s.stats().checks, 0);
+    Ok(())
+}
+
+#[test]
 fn temporary_query_roots_are_not_lost_or_left_on_the_assertion_stack() -> Test {
     let mut raw = RawExprArena::new();
     let p = raw.declare("p", RawSort::Bool).expr();
@@ -575,8 +702,8 @@ fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
     s.config_mut().linear = None;
     s.set_tick_limit(Some(1000));
     s.set_exhaustive_limit(100);
-    // Three remaining points cannot cover the four Boolean assignments,
-    // and one remaining tick cannot pay for bit-blasting the fallback.
+    // Three remaining points cannot cover the four Boolean assignments.
+    // The fallback incurs actual CDCL work beyond the one remaining tick.
     let mut ticks = AttemptBudget::new(
         Work {
             cdcl_ticks: 2,
@@ -600,7 +727,21 @@ fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
     assert_eq!(s.config().tick_limit, Some(1000));
     assert_eq!(s.config().exhaustive_limit, 100);
     assert_eq!(s.stats().exhaustive_points, 0);
-    assert_eq!(s.stats().sat_calls, 0);
+    assert!(ticks.spent().cdcl_ticks > 2);
+
+    let no = raw.boolean(false);
+    let mut zero = AttemptBudget::new(
+        Work {
+            cdcl_ticks: 0,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        QueryPlan::capture(&raw, &[no], &[])?.solve(&raw, &mut s, &mut zero)?,
+        sat_smt::SolveResult::Unsat(_)
+    ));
+    assert_eq!(zero.spent().cdcl_ticks, 0);
 
     let mut s = Solver::new();
     s.set_exhaustive_limit(100);
@@ -633,8 +774,20 @@ fn exhaustion_is_not_a_counterexample_and_packed_work_is_not_charged_twice() -> 
     let program = ir(0, ID)?;
     let mut s = Solver::new();
     let p = Procedure::new(&mut s, &program)?;
-    let ample = p.check_with_budget(&mut s, 1, &mut budget())?;
-    assert_eq!(ample.termination(), TerminationStatus::Total);
+    let mut ample = budget();
+    let summary = p.check_with_budget(&mut s, 1, &mut ample)?;
+    assert_eq!(summary.termination(), TerminationStatus::Total);
+    assert!(ample.peaks().retained_bytes > 0);
+    let mut no_plan = budget().with_peaks(Peaks {
+        live_nodes: u64::MAX,
+        retained_bytes: 0,
+    });
+    assert!(matches!(
+        p.check_with_budget(&mut s, 1, &mut no_plan),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "retained_bytes"
+        )))
+    ));
     let mut limited = AttemptBudget::new(
         Work {
             checker_work: 1,
@@ -769,11 +922,118 @@ fn replay_requires_the_original_call_root_and_a_single_bounded_dispatch_path() -
     Ok(())
 }
 
+#[test]
+fn original_replay_requires_bound_predicates_and_checks_additional_live_guards() -> Test {
+    let predicate = |source| {
+        r::Predicate::check(
+            ir(8, source)?.shared_original(),
+            Box::default(),
+            r::Moment::Entry,
+            &Default::default(),
+            &[],
+        )
+    };
+    let yes = predicate("fn @yes() -> bv1 { entry: ret 1:bv1 }")?;
+    let no = predicate("fn @no() -> bv1 { entry: ret 0:bv1 }")?;
+    let requires = |p: &r::Predicate| {
+        Some(wire::PreconditionRecord {
+            conjuncts: vec![wire::RequirementRecord::Predicate(wire::PredicateRecord {
+                body: *r::ir_key(p.body().function()).bytes(),
+                arguments: vec![],
+            })],
+        })
+    };
+    let witness = |body: &r::OriginalBodies| r::Witness {
+        subject: body.subject(),
+        initial: Default::default(),
+        replies: Box::default(),
+    };
+
+    let mut d = domain();
+    d.requires = requires(&no);
+    let unbound =
+        r::OriginalBodies::new(at(0), [ir(0, ID)?], observation(&d), d, Default::default())?;
+    assert!(matches!(
+        unbound.replay(witness(&unbound), None, Default::default()),
+        Err(r::Refusal::UnprovedGuard)
+    ));
+
+    use arch_common::registers::gba::{LR, SP, THUMB};
+    let entry = Address {
+        context: THUMB,
+        pc: 0x0800_0000,
+    };
+    let bx_lr = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &arch_gba::Gba,
+        entry.pc,
+        &0x4770_u16.to_le_bytes(),
+        entry,
+    )?;
+    let d = wire::Domain {
+        registers: [(SP, 0x0300_7f00_u32), (LR, 0x0800_1001)]
+            .into_iter()
+            .map(|(reg, value)| wire::RegisterDomain {
+                reg,
+                width: Width::B32,
+                init: wire::RegisterInit::Fixed {
+                    bytes: value.to_le_bytes().to_vec(),
+                },
+            })
+            .collect(),
+        requires: requires(&yes),
+        ..domain()
+    };
+    let mut o = observation(&d);
+    o.registers = Box::default();
+    o.returned = Box::default();
+    let build = |additional| {
+        let mut conjuncts = vec![
+            r::Requirement::StackCongruent,
+            r::Requirement::Predicate(yes.clone()),
+            r::Requirement::ValidReturnToken,
+        ];
+        conjuncts.extend(additional);
+        r::OriginalBodies::new(
+            entry,
+            [bx_lr.clone()],
+            o.clone(),
+            d.clone(),
+            r::Precondition {
+                conjuncts: conjuncts.into(),
+            },
+        )
+    };
+    let valid = build(None)?;
+    let pair = ReplayService::coupled(
+        &valid,
+        &valid,
+        [witness(&valid), witness(&valid)],
+        r::InputCoupling::Exact,
+        Default::default(),
+    )?;
+    assert!(!pair.differs);
+    assert_eq!(
+        pair.first.observation().target,
+        Some(Address {
+            context: THUMB,
+            pc: 0x0800_1000
+        })
+    );
+    let excluded = build(Some(r::Requirement::Predicate(no)))?;
+    assert!(matches!(
+        excluded.replay(witness(&excluded), None, Default::default()),
+        Err(r::Refusal::UnprovedGuard)
+    ));
+    Ok(())
+}
+
 fn choice(visit: u32, value: u16) -> spec::ChoiceEntry {
     spec::ChoiceEntry {
         binary: true,
         root_context: 0,
-        root_pc: 0,
+        root_pc: 0x1000,
         call_path: vec![],
         site_is_term: false,
         site_block: 1,
@@ -787,7 +1047,7 @@ fn choice(visit: u32, value: u16) -> spec::ChoiceEntry {
 #[test]
 fn replay_records_dynamic_choices_visits_and_rejects_incomplete_or_out_of_domain_runs() -> Test {
     let program = ir(
-        0,
+        0x1000,
         "fn @draw() -> bv16 { entry: jump head(1:bv1,0:bv16)
         head(%again:bv1,%sum:bv16): %v:bv16 = read_input[0,bv16]
         %next:bv16 = add %sum,%v
@@ -813,6 +1073,12 @@ fn replay_records_dynamic_choices_visits_and_rejects_incomplete_or_out_of_domain
     assert_eq!(replay.actual.outputs[0].low_u64(), 12);
     assert!(replay.differs());
     assert!(compare(&draws[..1]).is_err());
+    let mut wrong_root = draws.clone();
+    for draw in &mut wrong_root {
+        draw.root_pc = 0;
+    }
+    assert!(compare(&wrong_root).is_err());
+    assert!(ReplayService::cuts(&program, &contract, &case, &wrong_root, &[], 0, 4).is_err());
     assert!(compare(&[draws[0].clone(), draws[0].clone()]).is_err());
     assert!(compare(&[draws[0].clone(), draws[1].clone(), choice(2, 1)]).is_err());
     let cuts = |visits, blocks| {

@@ -137,7 +137,6 @@ impl ReplayService {
         point: Option<ReplayPoint>,
         limits: ReplayLimits,
     ) -> Result<ReplayedRun, Refusal> {
-        bodies.check_requested_domain()?;
         bodies.replay(witness, point, limits)
     }
 
@@ -257,16 +256,6 @@ impl OriginalBodies {
             Err(e) => Answer::Inconclusive(e),
         }
     }
-    // A wire predicate without its actual bound body is not an executable
-    // guard. `execute` checks every conjunct of the live precondition.
-    fn check_requested_domain(&self) -> Result<(), Refusal> {
-        if let Some(requested) = &self.domain.requires
-            && &interface::precondition_record(&self.premises)? != requested
-        {
-            return Err(Refusal::UnprovedGuard);
-        }
-        Ok(())
-    }
 
     fn execute_pair(
         &self,
@@ -276,8 +265,6 @@ impl OriginalBodies {
         coupling: InputCoupling,
         limits: ReplayLimits,
     ) -> Result<(ReplayedRun, ReplayedRun), Refusal> {
-        self.check_requested_domain()?;
-        other.check_requested_domain()?;
         let none = BTreeMap::new();
         let (point, varied) = match claim {
             ReplayClaim::Independent { point, varied, .. } if self.subject() == other.subject() => {

@@ -70,6 +70,10 @@ impl ContextArena {
         Ok(Self { id, scopes })
     }
 
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.scopes.capacity() * size_of::<Scope>()
+    }
+
     pub fn id(&self, index: usize) -> Result<ContextId, Error> {
         if index >= self.scopes.len() {
             return Err(Error::InvalidContext);
@@ -144,8 +148,8 @@ pub struct ProofNodeId {
 struct Fact {
     context: ContextId,
     judgment: Judgment,
-    // The innermost undischarged assumption on the derivation path.
-    assumption: ContextId,
+    // None is premise-free; a root hypothesis is still an assumption.
+    assumption: Option<ContextId>,
 }
 
 /// The table only admits backward proof edges. Binder scopes and proof
@@ -233,7 +237,7 @@ impl<'a> ScopedFacts<'a> {
         &mut self,
         context: ContextId,
         judgment: Judgment,
-        assumption: ContextId,
+        assumption: Option<ContextId>,
     ) -> Result<ProofNodeId, Error> {
         self.check(context, judgment)?;
         let id = self.next_id();
@@ -246,11 +250,11 @@ impl<'a> ScopedFacts<'a> {
     }
 
     pub fn assume(&mut self, at: ContextId, judgment: Judgment) -> Result<ProofNodeId, Error> {
-        self.push(at, judgment, at)
+        self.push(at, judgment, Some(at))
     }
 
     pub fn reflexive(&mut self, at: ContextId, value: ExprId) -> Result<ProofNodeId, Error> {
-        self.push(at, Judgment::TermEq(value, value), self.contexts.id(0)?)
+        self.push(at, Judgment::TermEq(value, value), None)
     }
 
     pub fn introduce(&mut self, at: ContextId, binder: BinderId) -> Result<(), Error> {
@@ -292,8 +296,10 @@ impl<'a> ScopedFacts<'a> {
             if g != actual || self.raw.node(value)?.kind != RawKind::Bool(true) {
                 return Err(Error::InvalidContext);
             }
-            if self.contexts.contains(assumption, proof.assumption) {
-                assumption = proof.assumption;
+            if let Some(scope) = proof.assumption
+                && assumption.is_none_or(|outer| self.contexts.contains(outer, scope))
+            {
+                assumption = Some(scope);
             }
             Judgment::TermEq(left, right)
         } else {
@@ -329,9 +335,8 @@ impl<'a> ScopedFacts<'a> {
             return Err(Error::IndexCapture);
         };
         // A hypothesis introduced at the arbitrary index cannot itself be generalized.
-        if !self.contexts.contains(assumption, scope)
-            || assumption == scope
-            || !self.contexts.contains(scope, at)
+        if !self.contexts.contains(scope, at)
+            || assumption.is_some_and(|a| self.contexts.contains(scope, a))
         {
             return Err(Error::InvalidContext);
         }
@@ -363,7 +368,10 @@ impl<'a> ScopedFacts<'a> {
             .parent
             .ok_or(Error::InvalidContext)?)?;
         let fact = self.get(scope, source)?;
-        if !self.contexts.contains(fact.assumption, parent) {
+        if fact
+            .assumption
+            .is_some_and(|a| !self.contexts.contains(a, parent))
+        {
             return Err(Error::InvalidContext);
         }
         self.push(parent, fact.judgment, fact.assumption)

@@ -393,7 +393,15 @@ impl<const N: usize> PhaseGraph<N> {
             expression_nodes: (s.len() - start) as u64,
             ..Work::default()
         })?;
-        result
+        let checked = result?;
+        attempt.reserve(
+            Work::default(),
+            Peaks {
+                live_nodes: s.len() as u64,
+                retained_bytes: checked.plan.retained_bytes(),
+            },
+        )?;
+        Ok(checked)
     }
 
     pub(super) fn check_detailed<'a>(
