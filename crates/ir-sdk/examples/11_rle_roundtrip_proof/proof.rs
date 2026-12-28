@@ -168,12 +168,16 @@ pub fn run() -> Result<[SealedTheorem; 3]> {
     let start = Instant::now();
     let image = Image::compile(None)?;
     println!("SysV, valid disjoint slices, canonical return token; symbolic N including zero");
+    println!(
+        "Canonical48: Slice::valid() requires each buffer to fit in one 2^47-byte canonical half"
+    );
     let body = image.body("my_memcpy")?;
     let mut s = solver();
     let (plan, domain) = copy(&mut s, &body, false)?;
     let copied = seal("my_memcpy", &mut s, &plan, domain)?;
     corrupt_copy()?;
     println!("RLE: N <= SIZE_MAX / 2, tmp capacity 2*N, output capacity N");
+    println!("  A valid 2*N scratch slice therefore implies N <= 2^46, not an added length cap");
     let mut arena = solver();
     let enc = encoder::check(&mut arena, &image)?;
     encoder::call_boundary(&mut arena, &image, &enc)?;

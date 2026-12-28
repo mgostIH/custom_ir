@@ -8,6 +8,7 @@ mod proof;
 use ir_sdk::verify::script::{Register, Scope, TerminationStatus, X86Reg};
 
 #[test]
+#[ignore = "requires GCC 16 x86-64; run with --release -- --ignored or via examples/run_all.sh"]
 fn compiled_copy_encoder_and_inline_roundtrip() -> proof::Result<()> {
     let [copy, encode, roundtrip] = proof::run()?;
     for theorem in [&copy, &encode, &roundtrip] {
