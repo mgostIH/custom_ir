@@ -2086,7 +2086,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             let saved_journal_rev = self.validate_checkpoint(ck)?;
             let staged = self.stage_checkpoint_image(ck, saved_journal_rev)?;
             self.drain_before_branch()?;
-            if let Err(e) = self.process_mut()?.machine().restore(ck.id) {
+            if let Err(e) = self.process_mut()?.machine().restore_after_drain(ck.id) {
                 if is_fatal_transport_error(&e) {
                     self.poison(format!("transport error restoring: {e}"));
                 }
@@ -2581,7 +2581,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     off += take;
                 }
             }
-            self.drain_before_branch()?;
+            self.drain(None)?;
             let mut observed_writes: Vec<PatchTransitionRun> = Vec::new();
             let mut saw_observed_mismatch = false;
             let mut batch_start = 0usize;
@@ -2724,6 +2724,11 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     rt_writes.push((rt_addr, next_bytes[off..off + take].to_vec()));
                     off += take;
                 }
+            }
+            // Preflight snapshots can enqueue notifications on the old branch.
+            // Cut once before the first write or a metadata-only publication.
+            if !rt_writes.is_empty() || self.active_revision != target_rev_id {
+                self.cut_mappings_before_branch()?;
             }
             if rt_writes.is_empty() {
                 let prev_rev = self.active_revision;
@@ -3949,14 +3954,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_rpc_checkpoint_apply_revision_and_restore_round_trip() {
+        checkpoint_revision_round_trip(ir_protocol::IrpbVersion::V8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v9_revision_and_restore_exclude_preflight_and_legacy_drain_notifications() {
+        checkpoint_revision_round_trip(ir_protocol::IrpbVersion::V9);
+    }
+
+    #[cfg(unix)]
+    fn checkpoint_revision_round_trip(version: ir_protocol::IrpbVersion) {
         use std::io::{BufReader, BufWriter};
         use std::os::unix::net::UnixStream;
         use std::sync::{Arc, Mutex};
         use std::thread;
 
-        use ir_protocol::transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, serve};
+        use ir_protocol::{
+            CoverageKind, DirtyRegion, IrpbVersion, MappingBatch, MappingChange, MappingEvent,
+            transport::{CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, Capabilities, serve},
+        };
+
+        // Distinct region tags identify the RPC that queued each notification.
+        const SNAPSHOT: u32 = 1;
+        const LEGACY_DRAIN: u32 = 2;
+        const APPLY: u32 = 3;
+        const RESTORE: u32 = 4;
 
         struct MockReversibleMachine {
+            version: IrpbVersion,
+            pending: MappingBatch,
+            drains_since_snapshot: usize,
             contract: ImageContract,
             attestation: AttestationReport,
             entry_pc: u64,
@@ -3966,10 +3994,26 @@ mod tests {
             restored: Arc<Mutex<Vec<u64>>>,
         }
 
+        impl MockReversibleMachine {
+            fn notify(&mut self, address_space: u32) {
+                if self.version == IrpbVersion::V9 {
+                    self.pending.events.push(MappingEvent {
+                        epoch: Epoch(1),
+                        change: MappingChange::DirtyRegion(DirtyRegion {
+                            address_space, span: AddrSpan { start: 0, len: 1 }, backing_incarnation_id: None,
+                        }),
+                    });
+                }
+            }
+        }
+
         impl ObservableMachine for MockReversibleMachine {
             fn contract(&self) -> &ImageContract { &self.contract }
+            fn irpb_version(&self) -> IrpbVersion { self.version }
             fn attestation(&self) -> AttestationReport { self.attestation.clone() }
             fn snapshot(&mut self, query: &StateQuery) -> std::result::Result<PartialState, RuntimeError> {
+                self.drains_since_snapshot = 0;
+                self.notify(SNAPSHOT);
                 let mut mem = ir_protocol::MemoryMap::default();
                 for q in &query.mem_spans {
                     match q {
@@ -4004,12 +4048,21 @@ mod tests {
                 })
             }
             fn drain_events(&mut self) -> std::result::Result<Vec<RuntimeEvent>, RuntimeError> {
+                self.drains_since_snapshot += 1;
+                self.notify(LEGACY_DRAIN);
                 Ok(Vec::new())
+            }
+            fn drain_mappings(&mut self) -> Result<MappingBatch, RuntimeError> {
+                let events = std::mem::take(&mut self.pending.events);
+                let first_sequence = self.pending.first_sequence;
+                self.pending.first_sequence += events.len() as u64;
+                Ok(MappingBatch { first_sequence, coverage: self.pending.coverage, events })
             }
         }
 
         impl MutableMachine for MockReversibleMachine {
             fn apply(&mut self, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
+                self.notify(APPLY);
                 for (addr, bytes) in &delta.mem {
                     for (off, &b) in bytes.iter().enumerate() {
                         self.mem.insert(*addr + off as u64, b);
@@ -4036,6 +4089,10 @@ mod tests {
                 Ok(CheckpointId(id))
             }
             fn restore(&mut self, id: CheckpointId) -> std::result::Result<(), RuntimeError> {
+                if self.version == IrpbVersion::V8 {
+                    assert_eq!(self.drains_since_snapshot, 2, "v8 SDK and transport both drain before restore");
+                }
+                self.notify(RESTORE);
                 let (mem, att) = self
                     .checkpoints
                     .get(&id.0)
@@ -4088,6 +4145,9 @@ mod tests {
         let srv_att = AttestationReport::verified_interval(64);
         let server_thread = thread::spawn(move || {
             let mut machine = MockReversibleMachine {
+                version,
+                pending: MappingBatch { first_sequence: 1, coverage: CoverageKind::JournalObserved, events: vec![] },
+                drains_since_snapshot: 0,
                 contract,
                 attestation: srv_att,
                 entry_pc,
@@ -4116,6 +4176,13 @@ mod tests {
             .append(vec![hit_event(entry_pc)], None, Completeness::Complete, None)
             .expect("verified segment");
         let base_branch = session.cursor().branch;
+        let check_branch = |session: &mut Session<Elf64, Gdb>, expected: &[u32]| {
+            let at = session.cursor();
+            let mappings = session.mapping_journal().expect("drain new branch");
+            assert_eq!(mappings.cursor(), at);
+            assert_eq!(mappings.coverage(), CoverageKind::JournalObserved);
+            assert_eq!(mappings.dirty_regions().map(|(_, d)| d.address_space).collect::<Vec<_>>(), expected);
+        };
 
         // Drive the real public `Session::apply_revision` path end-to-end.
         let mut_outcome = session.apply_revision(&revision).expect("public apply_revision");
@@ -4125,6 +4192,10 @@ mod tests {
         );
         assert_eq!(session.effective_digest(), revision.effective_digest());
         assert_ne!(session.effective_digest(), base_digest);
+        if version == IrpbVersion::V9 {
+            // The mapping query itself causes the final legacy drain.
+            check_branch(&mut session, &[APPLY, LEGACY_DRAIN]);
+        }
         let read_byte = |sess: &mut Session<Elf64, Gdb>| -> u8 {
             let snap = sess
                 .inspect(StateQuery {
@@ -4149,6 +4220,9 @@ mod tests {
         let (restored_branch, _seq) = session.restore(&ck).expect("mock restore");
         assert_ne!(restored_branch, base_branch);
         assert_eq!(*restored.lock().expect("lock"), vec![ck.id.0]);
+        if version == IrpbVersion::V9 {
+            check_branch(&mut session, &[RESTORE, LEGACY_DRAIN]);
+        }
         assert_eq!(session.active_revision(), RevisionId::BASE);
         assert!(session.active_patches().is_empty());
         assert_eq!(session.effective_digest(), base_digest);
@@ -4166,6 +4240,17 @@ mod tests {
                 .err(),
             Some(EvidenceError::CodeGenerationMutated(code_gen))
         );
+
+        if version == IrpbVersion::V9 {
+            // Matching live bytes produce a metadata-only fork after preflight.
+            session.write_memory(entry_pc, vec![repl_byte]).expect("raw patch");
+            let transition = session.apply_revision_transition(
+                revision.revision_id(), &patches, revision.base_digest(), program.image().load_base(),
+                Some(RevisionId::BASE), crate::live::TransitionBaseline::ObservedLive,
+            ).expect("adopt existing patch");
+            assert!(matches!(transition, MutationOutcome::MetadataOnly { .. }));
+            check_branch(&mut session, &[LEGACY_DRAIN]);
+        }
 
         drop(session.process.take());
         server_thread.join().expect("join mock server");

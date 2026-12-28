@@ -142,6 +142,24 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         Err(RuntimeError::DrainPageLimit)
     }
 
+    /// Restore after the session drained events and then mappings at its old
+    /// cursor. In v9 no RPC may intervene between DrainMappings and Restore.
+    /// V8 keeps its original implicit event drain.
+    pub fn restore_after_drain(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
+        self.restore_inner(id, self.version == IrpbVersion::V8)
+    }
+
+    fn restore_inner(&mut self, id: CheckpointId, sync_events: bool) -> Result<(), RuntimeError> {
+        require(self.capabilities, Capability::Reversible)?;
+        let saved = self.inventories.get(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))?.clone();
+        if sync_events {
+            self.sync_pending()?;
+        }
+        self.exchange(Message::Restore(id), 0x89, |message| matches!(message, Message::RestoreResponse).then_some(()))?;
+        self.objects = saved;
+        Ok(())
+    }
+
     fn sync_pending(&mut self) -> Result<(), RuntimeError> {
         let events = self.drain_remote()?;
         let added: usize = events.iter().map(RuntimeEvent::retained_bytes).sum();
@@ -370,12 +388,7 @@ impl<R: Read, W: Write> ReversibleMachine for TransportMachine<R, W> {
     }
 
     fn restore(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {
-        require(self.capabilities, Capability::Reversible)?;
-        let saved = self.inventories.get(&id.0).ok_or(RuntimeError::UnknownCheckpoint(id))?.clone();
-        self.sync_pending()?;
-        self.exchange(Message::Restore(id), 0x89, |message| matches!(message, Message::RestoreResponse).then_some(()))?;
-        self.objects = saved;
-        Ok(())
+        self.restore_inner(id, true)
     }
 
     fn release_checkpoint(&mut self, id: CheckpointId) -> Result<(), RuntimeError> {

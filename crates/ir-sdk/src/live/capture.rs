@@ -103,6 +103,12 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
     #[cfg(unix)]
     pub(super) fn drain_before_branch(&mut self) -> Result<()> {
         self.drain(None)?;
+        self.cut_mappings_before_branch()
+    }
+
+    /// The last RPC before a branch change, including after any preflight reads.
+    #[cfg(unix)]
+    pub(super) fn cut_mappings_before_branch(&mut self) -> Result<()> {
         if self.irpb_version()? == IrpbVersion::V9 {
             self.update_mappings()?;
         }
