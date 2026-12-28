@@ -121,14 +121,7 @@ pub fn decode_hex_bytes(text: &str, label: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn encode_hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
+pub use arch_common::hex_bytes as encode_hex_bytes;
 
 /// Strictly validate a patch name (no traversal, separators, dots prefix, or control chars).
 pub fn validate_patch_name(name: &str) -> Result<(), String> {

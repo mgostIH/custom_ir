@@ -139,7 +139,7 @@ impl CheckedApplicationProjection {
             premises: record
                 .premises()
                 .iter()
-                .map(|id| super::format::digest_hex(id.key().bytes()))
+                .map(|id| arch_common::hex_bytes(id.key().bytes()))
                 .collect(),
             guard_status: format_guard_status(guard_status).into(),
             residual_complement,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::equiv::ObservationKind as Kind;
+use arch_common::registers::x86::canonical;
 use ir_eval::{Event, MachineEnv};
 use spec::RegionKind;
 use std::ops::Range;
@@ -28,9 +29,6 @@ fn invalid(reason: &str) -> Refusal {
     Refusal::Invalid(reason.into())
 }
 
-fn canonical(a: u64) -> bool {
-    ((a << 16) as i64 >> 16) as u64 == a
-}
 pub(in crate::receipt) fn physical(rule: AddressRule, a: u64) -> Result<u64, Refusal> {
     match rule {
         AddressRule::GbaPhysical if a > u64::from(u32::MAX) => Err(Refusal::MappingMismatch),
@@ -300,18 +298,7 @@ impl<'a> Environment<'a> {
     }
     pub(super) fn check_pointer(&self, a: u64) -> Result<(), Refusal> {
         physical(self.host().address, a)?;
-        match self.bodies.programs[&self.bodies.entry].machine() {
-            MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus if !canonical(a) => {
-                Err(Refusal::AbiMismatch)
-            }
-            MachineKind::MipsO32N64 if i64::from(a as u32 as i32) as u64 != a => {
-                Err(Refusal::AbiMismatch)
-            }
-            MachineKind::X86SysVElf64
-            | MachineKind::X86Win64Pe32Plus
-            | MachineKind::GbaAapcs
-            | MachineKind::MipsO32N64 => Ok(()),
-        }
+        check_machine_pointer(self.bodies.programs[&self.bodies.entry].machine(), a)
     }
     fn kind(&self, a: u64) -> Option<RegionKind> {
         if let Some((_, kinds)) = &self.layout {

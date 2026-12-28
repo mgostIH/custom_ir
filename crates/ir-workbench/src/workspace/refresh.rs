@@ -5,6 +5,7 @@
 //! proposals) are intentionally excluded from `semantic_digest` so presentation
 //! edits always classify as [`RefreshAction::PresentationOnly`] with zero
 //! static rebuilds and zero SCC misses.
+use arch_common::hex_bytes;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -1356,15 +1357,6 @@ pub(crate) fn publish_archive(
     }
     let _ = sync_unique_parents(&items);
     Ok(prov)
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 #[cfg(test)]

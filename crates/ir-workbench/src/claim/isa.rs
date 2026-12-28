@@ -85,12 +85,21 @@ impl IsaVerdict {
     }
 }
 
+/// A decoded instruction participating in the ISA dispatch model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    Cpuid,
+    Xgetbv,
+    Feature,
+}
+
 /// One decoded dispatch or feature-guarded instruction site.
 #[derive(Clone, Debug, Serialize)]
 pub struct CoveredSite {
     #[serde(serialize_with = "serialize_pc")]
     pub pc: u64,
-    pub kind: &'static str,
+    pub kind: SiteKind,
     pub code: String,
     pub mnemonic: String,
     pub requirement: &'static str,
@@ -162,7 +171,8 @@ pub struct CpuEnvAssignment {
 pub struct IsaViolation {
     pub pc: String,
     pub block: u32,
-    pub kind: &'static str,
+    #[serde(serialize_with = "serialize_violation_kind")]
+    pub kind: ViolationKind,
     pub requirement: &'static str,
     pub replay_verified: bool,
     pub replay_scope: &'static str,
@@ -230,6 +240,10 @@ fn entry_ranges(default_mxcsr: bool) -> Vec<(RegId, AbsVal)> {
     vec![(MXCSR, controls), leaf]
 }
 
+fn serialize_violation_kind<S: serde::Serializer>(kind: &ViolationKind, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(kind.id())
+}
+
 fn format_pc(pc: u64) -> String {
     format!("{pc:#x}")
 }
@@ -245,7 +259,7 @@ fn base_report(
     unsupported_sites: Vec<UnsupportedSite>,
     default_mxcsr: bool,
 ) -> IsaSafetyReport {
-    let guarded_sites = covered_sites.iter().filter(|s| s.kind == "feature").count();
+    let guarded_sites = covered_sites.iter().filter(|s| s.kind == SiteKind::Feature).count();
     IsaSafetyReport {
         format: ISA_REPORT_FORMAT,
         verdict: IsaVerdict::Unknown,
@@ -299,7 +313,7 @@ impl NonVacuousDispatch {
         assert!(report.refusal_reason.is_none(), "NonVacuousDispatch cannot be refused");
         assert!(report.unsupported_sites.is_empty(), "NonVacuousDispatch cannot have unsupported sites");
         assert!(
-            report.covered_sites.iter().any(|s| s.kind == "feature" && s.reachable == Some(true)),
+            report.covered_sites.iter().any(|s| s.kind == SiteKind::Feature && s.reachable == Some(true)),
             "NonVacuousDispatch must record a reachable guarded site"
         );
         Self { report }
@@ -544,12 +558,12 @@ pub fn check_isa_safety_sealed(
                 continue;
             }
             InstructionClass::Cpuid => (
-                "cpuid",
+                SiteKind::Cpuid,
                 "cpuid_leaf_0_1_or_7_0",
                 "CPUID leaf 0, 1, or (7, 0) with CPUID.0:EAX >= 7",
             ),
-            InstructionClass::Xgetbv => ("xgetbv", "xgetbv_0", "ECX == 0 && OSXSAVE && XSAVE"),
-            InstructionClass::Guarded(req) => ("feature", req.id(), req.description()),
+            InstructionClass::Xgetbv => (SiteKind::Xgetbv, "xgetbv_0", "ECX == 0 && OSXSAVE && XSAVE"),
+            InstructionClass::Guarded(req) => (SiteKind::Feature, req.id(), req.description()),
         };
         let mut mnemonic = format!("{:?}", code.mnemonic());
         mnemonic.make_ascii_lowercase();
@@ -754,7 +768,7 @@ pub fn check_isa_safety_sealed(
                 violations.push(IsaViolation {
                     pc: format_pc(pc),
                     block: block_id.0,
-                    kind: kind.id(),
+                    kind,
                     requirement: kind.requirement(),
                     replay_verified: true,
                     replay_scope: out.model_scope,
@@ -777,7 +791,7 @@ pub fn check_isa_safety_sealed(
         let mut detail = format!(
             "{} replay-verified ISA-safety violation(s) under declared feature model (first: {} at {})",
             violations.len(),
-            violations[0].kind,
+            violations[0].kind.id(),
             violations[0].pc
         );
         if unknown_count > 0 {
@@ -797,7 +811,7 @@ pub fn check_isa_safety_sealed(
     let mut reachable_guarded_sites = 0usize;
     let mut vacuous_guarded_sites = 0usize;
     for site in &mut out.covered_sites {
-        if site.kind != "feature" {
+        if site.kind != SiteKind::Feature {
             continue;
         }
         let Some(&body_site) = post_guard.get(&site.pc) else {

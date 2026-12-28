@@ -263,11 +263,27 @@ pub fn preserve_uses(unit: &mut Lifted, widths: &[Width]) -> std::result::Result
     Ok(())
 }
 
+/// Status handling after attaching a machine call's resume edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallNormalization {
+    /// Keep the decoder's status representation, including custom proof guards.
+    Preserve,
+    /// Normalize x86 status after linking calls for concrete execution.
+    X86,
+}
+
+/// Opt-in assumptions and initial memory for concrete image evaluation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuestMappings {
+    pub assume_default_mxcsr: bool,
+    pub include_initial_data: bool,
+}
+
 /// Link bounded, individually lifted machine windows without cross-window register promotion.
 pub fn lift_body(
     entry: Address,
     width: Width,
-    x86: bool,
+    normalization: CallNormalization,
     mut decode: impl FnMut(Address) -> std::result::Result<Option<Lifted>, String>,
 ) -> std::result::Result<Option<ResolvedFunction>, String> {
     let mut pending = VecDeque::from([entry]);
@@ -282,7 +298,7 @@ pub fn lift_body(
             if !unit.provenance.contains_key(&IrSite::Term(resume)) {
                 return Err("lifted call has no provenance".into());
             }
-            if x86 {
+            if normalization == CallNormalization::X86 {
                 normalize_x86(&mut unit, &status::NORMALIZE)?;
             }
         }
@@ -459,6 +475,10 @@ impl<'a, 'e> Guest<'a, 'e> {
         matches!(self.image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
     }
 
+    pub(crate) fn call_normalization(&self) -> CallNormalization {
+        if self.x86() { CallNormalization::X86 } else { CallNormalization::Preserve }
+    }
+
     /// Decode one machine window with x86 status guards installed for replay.
     pub fn decode(
         &self,
@@ -509,9 +529,9 @@ impl<'a, 'e> Guest<'a, 'e> {
     pub fn config(
         &self,
         max_steps: usize,
-        assume_mxcsr: bool,
-        initial_data: bool,
+        mappings: GuestMappings,
     ) -> std::result::Result<SandboxConfig, String> {
+        let GuestMappings { assume_default_mxcsr: assume_mxcsr, include_initial_data: initial_data } = mappings;
         let (endian, link_reg, encode_return_pointer) = match self.abi.return_address {
             ReturnAddress::Stack { endian, .. } => (endian, None, None),
             ReturnAddress::Interwork { reg } => (
@@ -766,7 +786,7 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
         let resolved = lift_body(
             entry,
             self.guest.abi.pointer_width,
-            self.guest.x86(),
+            self.guest.call_normalization(),
             |at| {
                 let mut unit = guard_loader_bytes(
                     self.guest.image,
@@ -852,8 +872,10 @@ pub(crate) fn execute_guest_eval(
     let mut cfg = guest
         .config(
             spec.max_steps,
-            spec.assume_default_mxcsr,
-            spec.include_initial_data,
+            GuestMappings {
+                assume_default_mxcsr: spec.assume_default_mxcsr,
+                include_initial_data: spec.include_initial_data,
+            },
         )
         .map_err(SdkError::invalid_argument)?;
 
@@ -1041,7 +1063,7 @@ pub(crate) fn execute_guest_eval(
     }
 
     let entry = spec.entry;
-    let supplied_inline = inline_body.is_some();
+    let source = if inline_body.is_some() { BodySource::Inline } else { BodySource::Decoded };
     if let Some((_, ref inputs)) = inline_body {
         cfg.inputs = inputs.clone();
     }
@@ -1056,7 +1078,7 @@ pub(crate) fn execute_guest_eval(
             .ok_or_else(|| SdkError::target(format!("no executable body at {:#x}", entry.pc)))?
     };
 
-    let run = if supplied_inline {
+    let run = if source == BodySource::Inline {
         sandbox::evaluate_inline(&body.function, &body.provenance, entry, &cfg, &mut resolver)
     } else {
         sandbox::evaluate(&body.function, &body.provenance, entry, &cfg, &mut resolver)
@@ -1073,7 +1095,7 @@ pub(crate) fn execute_guest_eval(
             &cfg,
             reg,
             &mut resolver,
-            supplied_inline,
+            source,
         )
     });
     if let Some(error) = resolver.mapping_error {
@@ -1091,12 +1113,15 @@ pub(crate) fn execute_guest_eval(
             include_initial_data: spec.include_initial_data,
             include_memory: true,
             captured: captured.is_some(),
-            inline_ir: supplied_inline,
+            inline_ir: source == BodySource::Inline,
             smt_concretization,
             supplied_memory: supplied_memory.to_vec(),
         },
     ))
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BodySource { Decoded, Inline }
 
 fn smt_concretize(
     guest: &Guest<'_, '_>,
@@ -1105,7 +1130,7 @@ fn smt_concretize(
     cfg: &SandboxConfig,
     reg: RegDesc,
     resolver: &mut impl CalleeResolver,
-    supplied: bool,
+    source: BodySource,
 ) -> SmtConcretizeReport {
     if guest.x86() && status::may_be_undefined(&body.function, reg.id) {
         return SmtConcretizeReport {
@@ -1126,7 +1151,7 @@ fn smt_concretize(
         ..Default::default()
     };
     observation.limits.max_steps = observation.limits.max_steps.min(cfg.max_steps);
-    let symbolic = if guest.x86() && !supplied {
+    let symbolic = if guest.x86() && source == BodySource::Decoded {
         if let Err(reason) = status::check_reads(&body.function) {
             return SmtConcretizeReport {
                 reg: reg.id,
@@ -1138,7 +1163,7 @@ fn smt_concretize(
             };
         }
         let mut proof = status::ProofStatus::default();
-        let decoded = lift_body(entry, guest.abi.pointer_width, false, |at| {
+        let decoded = lift_body(entry, guest.abi.pointer_width, CallNormalization::Preserve, |at| {
             let mut unit = guard_loader_bytes(
                 guest.image,
                 at,

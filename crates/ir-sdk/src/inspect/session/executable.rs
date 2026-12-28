@@ -24,9 +24,8 @@ pub(super) fn elf_listing_decoder<'a>(
     image: &'a elf::Executable,
     lifter: &'a dyn Lifter,
     options: &Options,
-    scoped: bool,
 ) -> impl Fn(Address, Address) -> Result<Option<Lifted>, String> + 'a {
-    let scoped = scoped || options.specialize.is_some();
+    let scoped = options.indexed_listing() || options.specialize.is_some();
     move |root, at| {
         if scoped {
             admitted_elf_decode(image, root, at, lifter)
@@ -41,11 +40,11 @@ pub(super) fn elf_listing_decoder<'a>(
 
 // Specialization replays machine instructions, not analysis-only thunk redirects.
 
-pub(super) fn specialization_origin(kind: Kind, base: u64, mxcsr: bool) -> String {
+pub(super) fn specialization_origin(kind: Kind, base: u64, mxcsr: ir_index::MxcsrAssumption) -> String {
     format!(
         "x86-64 {} at base {base:#x}: eval immutable mappings only; no synthetic import bytes or thunk redirects; assumes 48-bit canonical dynamic data spans and near control targets{}",
         kind.name(),
-        if mxcsr { elf::DEFAULT_MXCSR_NOTE } else { "" }
+        mxcsr_note(mxcsr)
     )
 }
 
@@ -59,12 +58,10 @@ pub(super) fn compact_pseudo(options: &Options) -> bool {
 pub(super) fn readonly<'a>(
     image: LoadedExecutable<'a>,
     options: &Options,
-    scoped: bool,
 ) -> (Vec<(u64, &'a [u8])>, ReadonlyContract) {
     let strict_elf = matches!(image, LoadedExecutable::Elf(_)) && options.format.is_pseudo_family();
-    if options.specialize.is_some() || !scoped && (compact_pseudo(options) || strict_elf) {
-        let relro = matches!(image, LoadedExecutable::Elf(elf) if elf.eval_relro.is_some());
-        (image.numeric().into_spans(), eval_contract(options, relro))
+    if options.specialize.is_some() || !options.indexed_listing() && (compact_pseudo(options) || strict_elf) {
+        (image.numeric().into_spans(), eval_contract(options, image, None))
     } else {
         (
             image.static_dispatch().into_spans(),
@@ -81,7 +78,14 @@ pub(super) fn pe_decode_purpose(options: &Options) -> ReadonlyPurpose {
     }
 }
 
-pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract {
+pub(super) fn eval_contract(
+    options: &Options,
+    image: LoadedExecutable<'_>,
+    restricted: Option<&[(u64, &[u8])]>,
+) -> ReadonlyContract {
+    let relro = matches!(image, LoadedExecutable::Elf(elf) if restricted.map_or_else(
+        || elf.eval_relro.is_some(), |spans| elf.includes_eval_relro(spans),
+    ));
     ReadonlyContract::Eval {
         relro,
         initial_data: options
@@ -91,21 +95,15 @@ pub(super) fn eval_contract(options: &Options, relro: bool) -> ReadonlyContract 
     }
 }
 
-pub(crate) fn mxcsr(assumed: bool) -> ir_index::MxcsrAssumption {
-    if assumed {
-        ir_index::MxcsrAssumption::DefaultControlsAtOpSites
-    } else {
-        ir_index::MxcsrAssumption::Checked
+fn mxcsr_note(policy: ir_index::MxcsrAssumption) -> &'static str {
+    match policy {
+        ir_index::MxcsrAssumption::DefaultControlsAtOpSites => elf::DEFAULT_MXCSR_NOTE,
+        ir_index::MxcsrAssumption::Checked => "",
     }
 }
 
-pub(super) fn label(kind: Kind, assume_default_mxcsr: bool) -> String {
-    let mxcsr_note = if assume_default_mxcsr {
-        elf::DEFAULT_MXCSR_NOTE
-    } else {
-        ""
-    };
-    format!("x86-64 {}{mxcsr_note}", kind.name())
+pub(super) fn label(kind: Kind, policy: ir_index::MxcsrAssumption) -> String {
+    format!("x86-64 {}{}", kind.name(), mxcsr_note(policy))
 }
 
 pub(super) fn names(

@@ -85,7 +85,7 @@ pub struct ComparisonContract {
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    super::format::digest_hex(&arch_common::image_sha1(bytes))
+    arch_common::hex_bytes(&arch_common::image_sha1(bytes))
 }
 
 fn hash_spans(tag: &[u8], spans: &[(u64, &[u8])]) -> Option<String> {
@@ -149,7 +149,7 @@ fn subject_id(body: ComparisonBody<'_, '_>) -> String {
             }
         }
         ComparisonBody::Originals(plan) => {
-            format!("originals:{}", super::format::digest_hex(&plan.plan().subject_fingerprint()))
+            format!("originals:{}", arch_common::hex_bytes(&plan.plan().subject_fingerprint()))
         }
     }
 }
@@ -208,12 +208,12 @@ fn push_bits(buf: &mut Vec<u8>, bits: &ir_core::ast::Bits) {
 fn format_word_init(init: &ir_sat::spec::WordInit) -> String {
     match init {
         ir_sat::spec::WordInit::Full(w) => format!("full:{}", w.bits()),
-        ir_sat::spec::WordInit::Fixed(b) => format!("fixed:{}:{}", b.width().bits(), super::format::digest_hex(&b.to_le_bytes())),
+        ir_sat::spec::WordInit::Fixed(b) => format!("fixed:{}:{}", b.width().bits(), arch_common::hex_bytes(&b.to_le_bytes())),
         ir_sat::spec::WordInit::Range { lo, hi } => format!(
             "range:{}:{}..{}",
             lo.width().bits(),
-            super::format::digest_hex(&lo.to_le_bytes()),
-            super::format::digest_hex(&hi.to_le_bytes())
+            arch_common::hex_bytes(&lo.to_le_bytes()),
+            arch_common::hex_bytes(&hi.to_le_bytes())
         ),
     }
 }
@@ -2219,7 +2219,8 @@ impl AxiomSubject {
         if ir_image::hex_digest(arch_common::image_sha1(&raw)) != image.digest() {
             return Err("axiom image bytes differ from admitted image".into());
         }
-        let program = receipts::x86_program(elf, &raw, entry, mxcsr, 4096).map_err(|why| why.to_string())?;
+        let policy = if mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
+        let program = receipts::x86_program(elf, &raw, entry, policy, 4096).map_err(|why| why.to_string())?;
         Ok(Self { image, raw, program, mxcsr })
     }
     pub fn image_digest(&self) -> &str { self.image.digest() }
@@ -2228,7 +2229,8 @@ impl AxiomSubject {
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
     fn relift(&self, entry: Address) -> Result<Program, String> {
         let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
-        receipts::x86_program(elf, &self.raw, entry, self.mxcsr, 4096).map_err(|why| why.to_string())
+        let policy = if self.mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
+        receipts::x86_program(elf, &self.raw, entry, policy, 4096).map_err(|why| why.to_string())
     }
 }
 
@@ -2284,8 +2286,8 @@ fn describe_plan(plan: &SiteAxiomPlan, side: &str, out: &mut Vec<Value>) -> Resu
                 "targets":d.targets.iter().copied().map(coord).collect::<Vec<_>>()})),
             Axiom::External(_) => return Err("unsupported external call".into()),
         };
-        desc["symbol_id"] = json!(super::format::digest_hex(id.key().bytes()));
-        desc["premise_id"] = json!(super::format::digest_hex(premise.key().bytes()));
+        desc["symbol_id"] = json!(arch_common::hex_bytes(id.key().bytes()));
+        desc["premise_id"] = json!(arch_common::hex_bytes(premise.key().bytes()));
         desc["side"] = json!(side);
         desc["owner"] = json!(owner.map(coord));
         desc["site"] = coord(site.site());
@@ -2334,7 +2336,7 @@ pub fn compare_axioms(
             }
             let premise_ids: Vec<String> = premises
                 .iter()
-                .map(|p| super::format::digest_hex(p.key().bytes()))
+                .map(|p| arch_common::hex_bytes(p.key().bytes()))
                 .collect();
             Ok(Comparison::new(
                 CompareVerdict::Equivalent,

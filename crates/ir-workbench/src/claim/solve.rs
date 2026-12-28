@@ -334,7 +334,7 @@ fn finish(
         obs.reachability_unknown.map(|e| e.to_string()),
         &control,
     );
-    let mut row = record(&decision, &reachability, subject.machine().is_some());
+    let mut row = record(&decision, &reachability);
     if let Some(Value::Object(data)) = obs.data {
         row.as_object_mut().expect("record").extend(data);
     }
@@ -377,7 +377,6 @@ fn finish(
         reachability,
         telemetry: QueryTelemetry { steps, work: (0, 0) },
         outcome,
-        machine: subject.machine().is_some(),
         detail: line,
         record: row,
     })

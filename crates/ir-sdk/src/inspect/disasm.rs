@@ -124,15 +124,6 @@ pub fn resolve_disasm_symbol(image: &AdmittedImage, symbol: &str) -> Result<PcSe
     })
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 fn find_exec_slice(image: &AdmittedImage, addr: u64) -> Option<(u64, &[u8])> {
     match image.bytes() {
         ImageBytes::Elf(elf) => {
@@ -570,7 +561,7 @@ pub fn disassemble(image: &AdmittedImage, req: &DisasmRequest) -> Result<DisasmL
             pc: format!("{pc:#x}"),
             context: ctx,
             len,
-            bytes_hex: hex_lower(&slice[..len]),
+            bytes_hex: arch_common::hex_bytes(&slice[..len]),
             text,
             target: pc == addr,
             delay_slot: is_delay_slot,

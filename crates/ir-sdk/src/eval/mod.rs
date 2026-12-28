@@ -50,7 +50,7 @@ pub use batch::{
 };
 pub use evidence::{Eligibility, EvaluationRecord, IndexedEvaluation, evaluate_indexed};
 pub use guest::{
-    ANALYST_MEM, FRAME_BACKING, FRAME_BACKING_NAME, FRAME_BUFFER, Guest, IMMUTABLE, INITIAL,
+    ANALYST_MEM, CallNormalization, FRAME_BACKING, FRAME_BACKING_NAME, FRAME_BUFFER, Guest, GuestMappings, IMMUTABLE, INITIAL,
     INITIAL_CODE, MAX_BUFFER, MAX_BUFFERS, MAX_FUNCTIONS, MAX_INSPECTIONS, MAX_MAPPED_BYTES,
     MAX_MEMORY_BYTES, MAX_MEMORY_REGIONS, MAX_PREDECESSOR_LIFTS, MAX_REGS, MAX_SITES, MAX_STEPS,
     MAX_TOTAL_STEPS, RESERVED_EXECUTION_LIFTS, Resolver, cartridge_elf, concrete_readonly,

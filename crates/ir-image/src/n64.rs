@@ -1,4 +1,4 @@
-use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, RuntimeVa, StaticVa, TargetProfile, Window, static_to_file};
+use arch_common::{ByteSpan, FileOffset, ImagePlacement, Lifted, Loads, RuntimeVa, StaticVa, TargetProfile, Window, static_to_file};
 use arch_common::registers::mips::MIPS;
 use arch_mips::Vr4300;
 use ir_core::provenance::Address;
@@ -255,10 +255,10 @@ impl Image {
     }
 
     pub fn decode(&self, address: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
-        self.decode_with_contract(address, ceiling, false)
+        self.decode_with_contract(address, ceiling.map(StaticVa), Loads::Architectural)
     }
 
-    pub fn decode_with_contract(&self, address: Address, ceiling: Option<u64>, aligned: bool) -> Result<Option<Lifted>, String> {
+    pub fn decode_with_contract(&self, address: Address, ceiling: Option<StaticVa>, loads: Loads) -> Result<Option<Lifted>, String> {
         let Some(start) = (address.context == MIPS).then(|| self.file_offset_of(StaticVa(address.pc))).flatten() else {
             return Ok(None);
         };
@@ -271,14 +271,14 @@ impl Image {
         // Both span and offset are bounded by BOOT_LIMIT. Never supply a delay slot
         // beyond the mapped span, even if the ROM file contains further bytes.
         let start = start.get() as usize;
-        let end = self.kernel.end.min(ceiling.unwrap_or(u64::MAX));
+        let end = self.kernel.end.min(ceiling.map_or(u64::MAX, StaticVa::get));
         let remaining = end.saturating_sub(address.pc) as usize;
         if remaining < 4 {
             return Ok(None);
         }
         let bytes = &self.normalized[start..start + remaining.min(8)];
         Vr4300
-            .lift_with_load_contract(Window { address, bytes }, aligned)
+            .lift_with_load_contract(Window { address, bytes }, loads)
             .map(Some)
             .map_err(|error| format!("{:#018x}: {error}", address.pc))
     }

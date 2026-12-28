@@ -720,15 +720,7 @@ pub fn is_fatal_transport_error(err: &RuntimeError) -> bool {
     )
 }
 
-/// Format bytes as lowercase hexadecimal.
-pub fn hex_bytes(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
+pub use arch_common::hex_bytes;
 
 /// Decode a non-empty hexadecimal byte string up to [`MAX_MEM_READ_BYTES`] bytes.
 pub fn decode_hex(text: &str) -> Result<Vec<u8>> {

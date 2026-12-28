@@ -452,7 +452,7 @@ fn l3_report(
             ImageBytes::Elf(elf) => crate::inspect::admitted_elf_decode(elf, root, at, &lifter)?,
             ImageBytes::Pe(pe) => pe.decode_admitted(root, at, &lifter)?,
             ImageBytes::N64(rom) => {
-                rom.decode_with_contract(at, Some(rom.kernel_range().end), settings.aligned)?
+                rom.decode_with_contract(at, Some(arch_common::StaticVa(rom.kernel_range().end)), settings.aligned.into())?
             }
             ImageBytes::Gba { .. } => image
                 .decode(

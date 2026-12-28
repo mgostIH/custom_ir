@@ -11,7 +11,7 @@ pub mod tx;
 mod tests;
 
 pub use binding::{Binding, Identity, presentation_overlay, static_project};
-use crate::claim::{PreparationError, receipts::Session};
+use crate::claim::{PreparationError, receipts::{MxcsrAssumption, Session, VerifiedSource}};
 use ir_analysis::project::{Project, ReceiptAccess};
 use ir_image::AdmittedImage;
 use ir_index::{WorkspaceSession, overlay::Overlay};
@@ -224,13 +224,17 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
             return Err("query-only workspace cannot request image analysis, proof, live runtime or writable overlay".into());
         }
         if analysis && image.is_none() { return Err("image analysis requires a startup image".into()); }
-        let admitted = image.as_ref().map(Borrow::borrow);
-        if let Some(raw) = source.as_deref() {
-            let image = admitted.ok_or("source bytes require an admitted image")?;
-            if ir_image::hex_digest(arch_common::image_sha1(raw)) != image.digest() {
-                return Err("source bytes do not match the admitted image SHA-1".into());
-            }
-        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| "workspace generation counter exhausted")?;
+        let mut generation = Self { id: GenerationId(id), capabilities, image, source, project: None };
+        let admitted = generation.image.as_ref().map(Borrow::borrow);
+        let source = match admitted {
+            Some(image) => Some(VerifiedSource::verify(image, generation.source.as_deref())
+                .map_err(|_| "source bytes do not match the admitted image SHA-1")?),
+            None if generation.source.is_some() => return Err("source bytes require an admitted image".into()),
+            None => None,
+        };
         let header = index.as_ref().map(WorkspaceSession::header);
         let identity = admitted.map(Identity::image).or_else(|| header.map(Identity::index));
         if let (Some(image), Some(header)) = (admitted, header) {
@@ -267,14 +271,13 @@ impl<I: Borrow<AdmittedImage>> WorkspaceGeneration<I> {
         if let Some(overlay) = &overlay {
             identity.ok_or("overlay requires an active guest image or index")?.check_overlay(overlay)?;
         }
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "workspace generation counter exhausted")?;
-        let generation = Self { id: GenerationId(id), capabilities, image, source, project };
+        generation.project = project;
         let receipts = if proof {
             let package = package.or_else(|| generation.project()?.receipt_package.as_deref());
-            package.map(|dir| Session::load_with_verified_source(dir, generation.image().expect("proof image").borrow(),
-                generation.source(), generation.project(), mxcsr)).transpose()?
+            let policy = if mxcsr { MxcsrAssumption::DefaultControlsAtOpSites } else { MxcsrAssumption::Checked };
+            package.map(|dir| Session::load_with_verified_source(
+                dir, source.expect("proof image"), generation.project(), policy,
+            )).transpose()?
         } else { None };
         Ok(use_generation(&generation, Sessions { index: index.as_mut().map(PinnedIndex), receipts, overlay, overlay_output }))
     }

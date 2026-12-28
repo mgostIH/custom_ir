@@ -96,7 +96,7 @@ fn check_receipt_comparison_boundary(
         ComparisonBody, MachineMemory, MachinePreparation, prepare_machine, receipts::Session,
     };
 
-    let session = Session::load(dir, image, Some(raw), None, false)?;
+    let session = Session::load(dir, image, Some(raw), None, ir_sdk::MxcsrPolicy::Checked)?;
     let memory = MachineMemory::new(image, None)?;
     let mut request = MachinePreparation::new(&memory, gp_right);
     request.ordinary_ram = true;
@@ -422,7 +422,7 @@ fn sysv_machine_leaf_projection_and_symbolic_loop() -> Result<(), Box<dyn std::e
         ("guarded_pred", 1, true),
     ] {
         let program =
-            ir_workbench::claim::receipts::x86_program(img, &raw, symbol(name)?, false, 4096)?;
+            ir_workbench::claim::receipts::x86_program(img, &raw, symbol(name)?, ir_sdk::MxcsrPolicy::Checked, 4096)?;
         let mut init = WordInit::Full(Width::B64);
         let mut requires = None;
         if name == "guarded_pred" {

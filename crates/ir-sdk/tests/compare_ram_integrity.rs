@@ -409,7 +409,7 @@ int main(void) { return caller(1); }
         panic!("ELF")
     };
     let lift =
-        |entry| ir_workbench::claim::receipts::x86_program(image, &bytes, entry, false, 4096);
+        |entry| ir_workbench::claim::receipts::x86_program(image, &bytes, entry, ir_sdk::MxcsrPolicy::Checked, 4096);
     let program = lift(f.address())?;
     let (axioms, _) = ir_sdk::verify::proof::load_site_axioms(&axioms, &program, image, lift)?;
     let compare = || {

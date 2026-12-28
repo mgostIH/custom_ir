@@ -1833,7 +1833,7 @@ fn snapshot_entry(name: &str, bytes: Option<&[u8]>) -> StoreSnapshot {
             name: name.to_owned(),
             existed: true,
             sha1: hex_sha1(b),
-            bytes: hex_encode(b),
+            bytes: arch_common::hex_bytes(b),
         },
         None => StoreSnapshot {
             name: name.to_owned(),
@@ -1845,16 +1845,7 @@ fn snapshot_entry(name: &str, bytes: Option<&[u8]>) -> StoreSnapshot {
 }
 
 fn hex_sha1(bytes: &[u8]) -> String {
-    hex_encode(&image_sha1(bytes))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    arch_common::hex_bytes(&image_sha1(bytes))
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {

@@ -82,7 +82,7 @@ fn pie_binding_translates_all_coordinates_and_refuses_edited_mapping()
     let elf = ir_image::elf::Executable::load(&raw, None)?;
     assert_eq!(elf.base, 0x5555_5555_4000);
     let entry = coord(elf.base + owner).into();
-    let program = ir_workbench::claim::receipts::x86_program(&elf, &raw, entry, false, 64)
+    let program = ir_workbench::claim::receipts::x86_program(&elf, &raw, entry, ir_sdk::MxcsrPolicy::Checked, 64)
         .map_err(|e| e.to_string())?;
     let bind = |doc| {
         serde_json::from_value::<ProposeRequest>(doc)

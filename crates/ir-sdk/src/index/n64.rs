@@ -135,13 +135,13 @@ impl ReportRequest<'_> {
                 return Ok(None);
             };
             if let Some(rom) = rom {
-                rom.decode_with_contract(at, Some(end), opts.assume_aligned_loads)
+                rom.decode_with_contract(at, Some(arch_common::StaticVa(end)), opts.assume_aligned_loads.into())
             } else {
                 fixture::decode_with_contract(
                     fixture_bytes.as_deref().expect("fixture bytes"),
                     at,
-                    Some(end),
-                    fixture::Loads::from(opts.assume_aligned_loads),
+                    Some(arch_common::StaticVa(end)),
+                    opts.assume_aligned_loads.into(),
                 )
             }
         };

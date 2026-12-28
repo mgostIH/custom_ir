@@ -185,7 +185,7 @@ pub fn explain_bounds(
             method,
         ),
     };
-    let mut row = record_with_reach(&decision,reach.clone(),true);
+    let mut row = record_with_reach(&decision, reach.clone());
     if incomplete {
         row["incomplete"] = json!({"scope":"lifted_cfg","facts":projection});
     }

@@ -1150,8 +1150,8 @@ pub fn inspect_captures(
                 ..exact
             },
             |_, address| program.decode(address, &Gba),
-            true,
-            false,
+            super::Indirect::Resolve,
+            arch_common::Loads::Architectural,
         )?;
     } else {
         report_discovery(
@@ -1161,7 +1161,7 @@ pub fn inspect_captures(
             &discovered,
             &super::Declarations::default(),
             |_, address| program.decode(address, &Gba),
-            false,
+            arch_common::Loads::Architectural,
             &ir_passes::CANONICAL,
         )?;
     }
@@ -1196,8 +1196,8 @@ pub fn inspect_captures(
                 ..exact
             },
             |_, address| program.decode(address, &lifter),
-            true,
-            true,
+            super::Indirect::Resolve,
+            arch_common::Loads::Aligned,
         )?;
     }
     Ok(())

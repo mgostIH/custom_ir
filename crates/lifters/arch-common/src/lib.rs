@@ -17,7 +17,7 @@ pub use coord::{
     AddressSpace, ByteSpan, CodeAddress, CoordError, FileOffset, ImagePlacement, LinkVa, MappedAddress,
     RuntimeVa, Rva, StaticVa, VirtualAddress, static_to_file,
 };
-pub use fingerprint::{Sha1, image_sha1};
+pub use fingerprint::{Sha1, hex_bytes, image_sha1};
 pub use target::{
     AbiId, BinaryFormat, CodeSelectorError, DataAddressRule, DataSpanError, Isa, MachineTarget,
     PointerLayout, ProjectPolicy, TargetProfile,
@@ -205,6 +205,20 @@ pub struct X86LiftPolicy {
     pub canonical_memory: bool,
     pub canonical_control_targets: bool,
     pub default_mxcsr: bool,
+}
+
+/// Dynamic load alignment contract. Stores retain their architectural checks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Loads {
+    #[default]
+    Architectural,
+    Aligned,
+}
+
+impl From<bool> for Loads {
+    fn from(assume_aligned: bool) -> Self {
+        if assume_aligned { Self::Aligned } else { Self::Architectural }
+    }
 }
 
 /// Lifters are stateless decoders: index builds share one between threads.

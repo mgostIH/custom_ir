@@ -206,7 +206,7 @@ fn publish_leaf_receipt(dir: &std::path::Path, raw: &[u8], leaf_pc: u64) {
         pc: leaf_pc,
     };
     let leaf_prog =
-        receipts::x86_program(&exe, raw, leaf_addr, false, receipts::DEFAULT_LIFT_BUDGET)
+        receipts::x86_program(&exe, raw, leaf_addr, receipts::MxcsrAssumption::Checked, receipts::DEFAULT_LIFT_BUDGET)
             .expect("lift leaf");
     let spec = ir_core::text::parse(
         "fn @leaf_add(%edi: bv64) -> bv64 {
@@ -278,7 +278,7 @@ fn build_single_call_plan(raw: &[u8], caller_pc: u64) -> Arc<SiteAxiomPlan> {
             context: LONG,
             pc: caller_pc,
         },
-        false,
+        receipts::MxcsrAssumption::Checked,
         receipts::DEFAULT_LIFT_BUDGET,
     )
     .expect("lift caller");
@@ -378,7 +378,7 @@ fn address_guard_policy_is_recorded_across_specialized_retained_receipt_gba_and_
     // Receipt-forced lossless lifting sets Retained even when include_exceptions == false.
     let dir = PrivateTempDir::new("receipt_guard");
     publish_leaf_receipt(dir.path(), &elf, TEXT_BASE);
-    let session = receipts::Session::load(dir.path(), &image, Some(&elf), None, false)
+    let session = receipts::Session::load(dir.path(), &image, Some(&elf), None, receipts::MxcsrAssumption::Checked)
         .expect("load base receipts");
     let mut rec_prep = MachinePreparation::new(&memory, entry);
     rec_prep.ordinary_ram = true;
@@ -464,7 +464,7 @@ fn receipt_session_load_rejects_patched_images_and_mismatched_raw_bytes() {
 
     let base_img = admit_elf(&elf);
     // Valid base image passes.
-    receipts::Session::load(dir.path(), &base_img, Some(&elf), None, false)
+    receipts::Session::load(dir.path(), &base_img, Some(&elf), None, receipts::MxcsrAssumption::Checked)
         .expect("valid base receipt load");
 
     // Patched image rejected even when project is None.
@@ -473,7 +473,7 @@ fn receipt_session_load_rejects_patched_images_and_mismatched_raw_bytes() {
     ])
     .expect("patch set");
     let patched_img = base_img.with_patch_set(patch).expect("patch").into_admitted();
-    let patched_err = match receipts::Session::load(dir.path(), &patched_img, Some(&elf), None, false) {
+    let patched_err = match receipts::Session::load(dir.path(), &patched_img, Some(&elf), None, receipts::MxcsrAssumption::Checked) {
         Ok(_) => panic!("patched image must be rejected without project"),
         Err(err) => err,
     };
@@ -486,7 +486,7 @@ fn receipt_session_load_rejects_patched_images_and_mismatched_raw_bytes() {
     let mut bad_elf = elf.clone();
     let last = bad_elf.len() - 1;
     bad_elf[last] ^= 0xff;
-    let raw_err = match receipts::Session::load(dir.path(), &base_img, Some(&bad_elf), None, false) {
+    let raw_err = match receipts::Session::load(dir.path(), &base_img, Some(&bad_elf), None, receipts::MxcsrAssumption::Checked) {
         Ok(_) => panic!("modified trailing ELF byte must be rejected"),
         Err(err) => err,
     };
@@ -505,7 +505,7 @@ fn receipt_session_load_rejects_patched_images_and_mismatched_raw_bytes() {
         AdmissionPolicy::AllowRawCartridge,
     )
     .expect("admit gba");
-    let gba_err = match receipts::Session::load(dir.path(), &gba, Some(&wrong_rom), None, false) {
+    let gba_err = match receipts::Session::load(dir.path(), &gba, Some(&wrong_rom), None, receipts::MxcsrAssumption::Checked) {
         Ok(_) => panic!("mismatched raw GBA bytes must be rejected"),
         Err(err) => err,
     };

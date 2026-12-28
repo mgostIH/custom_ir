@@ -460,7 +460,7 @@ fn build<'a>(
     let traps: Vec<bool> = f.blocks.iter().enumerate().map(|(index, body)| {
         target.prefix(BlockId(index as u32), body).iter().any(traps_by_literal_mode)
     }).collect();
-    let plan = cfg::Plan::new(f, at, limits.max_blocks, &traps, target.bypass, target.first_visit, calls)?;
+    let plan = cfg::Plan::new(f, target, limits.max_blocks, &traps, calls)?;
     if !target.bypass && target.before.is_none() && (!facts.reachable(at) || target.outputs.iter().any(|arg| facts.operand(at, arg).is_none())) {
         return Err(Stop::Unsupported);
     }

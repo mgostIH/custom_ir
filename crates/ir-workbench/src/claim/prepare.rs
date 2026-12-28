@@ -282,7 +282,7 @@ pub(super) fn prepare<'i>(
                     return Err("entry outside admitted boot code".into());
                 }
                 discover_body(r, audit.as_deref_mut(), |_, at| match code_end(&code, at) {
-                    Some(end) => n64.decode_with_contract(at, Some(end), r.aligned),
+                    Some(end) => n64.decode_with_contract(at, Some(arch_common::StaticVa(end)), r.aligned.into()),
                     None => Ok(None),
                 })?
             }
@@ -363,7 +363,8 @@ pub(super) fn prepare<'i>(
         }
     }
     if let Some(session) = r.receipts {
-        session.bind(image, project, &mut body, &mut control, r.mxcsr, r.aligned)?;
+        let mxcsr = if r.mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
+        session.bind(image, project, &mut body, &mut control, mxcsr, r.aligned)?;
     }
     let owner = SubjectOwner::new(&body.prepared);
     let is_x86 = matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_));

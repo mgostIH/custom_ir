@@ -565,12 +565,7 @@ impl crate::receipt::BoundaryHost for Host<'_, '_> {
         self.calls.is_some()
     }
     fn check_pointer(&self, a: u64) -> Result<(), Refusal> {
-        use crate::receipt::MachineKind::*;
-        match self.machine {
-            Some(X86SysVElf64 | X86Win64Pe32Plus) if ((a << 16) as i64 >> 16) as u64 != a => Err(Refusal::AbiMismatch),
-            Some(MipsO32N64) if a as u32 as i32 as u64 != a => Err(Refusal::AbiMismatch),
-            _ => Ok(()),
-        }
+        self.machine.map_or(Ok(()), |machine| crate::receipt::check_machine_pointer(machine, a))
     }
     fn stack_range(&self, sp: u64, len: u64) -> Result<(), Refusal> {
         self.check_pointer(sp.checked_add(len-1).ok_or(Refusal::AbiMismatch)?)?;

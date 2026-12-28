@@ -125,12 +125,12 @@ impl Query {
         &self,
         frame: FrameContract,
         project: Option<&Project>,
-        mem2reg: bool,
+        view: super::InspectionView,
     ) -> FrameContract {
         if self.strict_flat_memory {
             FrameContract::StrictFlatMemory
         } else {
-            discovery_frame(frame, project, mem2reg)
+            discovery_frame(frame, project, view)
         }
     }
 
@@ -163,23 +163,23 @@ fn declares_mmio(project: Option<&Project>) -> bool {
     project.is_some_and(|p| p.manifest.memory.iter().any(|r| r.kind == MemoryKind::Mmio))
 }
 
-pub(crate) fn non_ram(project: Option<&Project>, console: bool) -> Option<&'static str> {
+pub(crate) fn non_ram(project: Option<&Project>, target: arch_common::MachineTarget) -> Option<&'static str> {
     if declares_mmio(project) {
         Some(
             "project declares MMIO ranges; ordinary memory operations may share device or bus state",
         )
     } else {
-        console.then_some("console address space; ordinary memory operations may access devices")
+        (target.profile().isa() == arch_common::Isa::Gba).then_some("console address space; ordinary memory operations may access devices")
     }
 }
 
 pub(crate) fn discovery_frame(
     frame: FrameContract,
     project: Option<&Project>,
-    mem2reg: bool,
+    view: super::InspectionView,
 ) -> FrameContract {
     if declares_mmio(project)
-        && !mem2reg
+        && !matches!(view, super::InspectionView::Clean { private_stack: true })
         && project.and_then(|p| p.manifest.frame_contract()).is_none()
     {
         FrameContract::StrictFlatMemory
@@ -635,8 +635,8 @@ impl Report<'_> {
         }
     }
 
-    pub(crate) fn write(&self, out: &mut impl Write, json: bool) -> Result<(), String> {
-        if json {
+    pub(crate) fn write(&self, out: &mut impl Write, format: super::InspectionFormat) -> Result<(), String> {
+        if format == super::InspectionFormat::SliceJson {
             serde_json::to_writer(&mut *out, self).map_err(|error| error.to_string())?;
             return writeln!(out).map_err(|error| error.to_string());
         }
