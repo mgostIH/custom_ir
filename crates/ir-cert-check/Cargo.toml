@@ -1,0 +1,12 @@
+[package]
+name = "ir-cert-check"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+wildcard_enum_match_arm = "deny"

@@ -19,7 +19,10 @@ unsafe_code = "forbid"
 unwrap_used = "warn"
 wildcard_enum_match_arm = "deny"
 """
-EXPLICIT_LINTS = ROOT_LINTS.replace("workspace.lints", "lints").replace('"forbid"', '"deny"')
+CHECKER_LINTS = ROOT_LINTS.replace("workspace.lints", "lints")
+EXPLICIT_LINTS = CHECKER_LINTS.replace('"forbid"', '"deny"')
+CHECKER = "crates/ir-cert-check/src/lib.rs"
+CHECKER_FORBID = "#![forbid(unsafe_code)]\n"
 INHERITED_LINTS = "[lints]\nworkspace = true\n"
 MAIN = "crates/ir-linux-adapter/src/main.rs"
 CRANELIFT = "crates/ir-cranelift/src/lib.rs"
@@ -69,6 +72,169 @@ class WorkspacePolicy(unittest.TestCase):
     def reject(self, path: str, message: str) -> None:
         with self.assertRaisesRegex(ValueError, rf"(?s)^{re.escape(path)}(?::\d+)?: .*{re.escape(message)}"):
             check_workspace(self.root)
+
+    def test_checker_requires_unconditional_crate_level_forbid(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        path = CHECKER
+        for source in ("", "#![deny(unsafe_code)]", "// #![forbid(unsafe_code)]",
+                       "#![cfg_attr(test, forbid(unsafe_code))]", "mod inner { #![forbid(unsafe_code)] }"):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.reject(path, "expected #![forbid(unsafe_code)]")
+        self.write(path, "//! Independent checker\n#![forbid(unsafe_code)]\n")
+        check_workspace(self.root)
+
+    def test_checker_manifest_is_standalone_with_matching_lints(self):
+        self.write(CHECKER, CHECKER_FORBID)
+        manifest = "crates/ir-cert-check/Cargo.toml"
+        for lints in (INHERITED_LINTS, EXPLICIT_LINTS, CHECKER_LINTS.replace('"warn"', '"allow"')):
+            with self.subTest(lints=lints):
+                self.member("ir-cert-check", lints)
+                self.reject(manifest, "must declare workspace lint levels explicitly")
+        self.workspace('[workspace.package]\nlicense = "Apache-2.0"\n' + ROOT_LINTS)
+        self.member("ir-cert-check", "license.workspace = true\n" + CHECKER_LINTS)
+        self.reject(manifest, "cannot inherit package fields")
+
+    def test_checker_fences_rust_sources_and_data_inside_the_member(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write("crates/ordinary/src/foo.rs", "fn safe() {}")
+        for directive in (
+            '#[path = "../../ordinary/src/foo.rs"] mod foo;',
+            '#[cfg_attr(unix, path = "../../ordinary/src/foo.rs")] mod foo;',
+            '#[path = "../../ordinary/src"] mod outer { mod foo; }',
+            'include!("../../ordinary/src/foo.rs");',
+            'include_str!("../../ordinary/src/foo.rs");',
+            'r#include_bytes!(r"../../ordinary/src/foo.rs",);',
+        ):
+            with self.subTest(directive=directive):
+                self.write(CHECKER, CHECKER_FORBID + directive)
+                self.reject(CHECKER, "source reference escapes ir-cert-check")
+
+        nested = "crates/ir-cert-check/src/inner.inc"
+        self.write(CHECKER, CHECKER_FORBID + 'include!("inner.inc");')
+        self.write(nested, 'include_bytes!("../../ordinary/src/foo.rs");')
+        self.reject(nested, "source reference escapes ir-cert-check")
+        self.write(nested, 'const DATA: &[u8] = include_bytes!("local.bin");')
+        (self.root / nested).with_name("local.bin").write_bytes(b"unsafe\xff")
+        self.write(CHECKER, CHECKER_FORBID + '#[path = "inner.inc"] mod inner;\n'
+                   'const TEXT: &str = include_str!("../Cargo.toml");')
+        check_workspace(self.root)
+
+    def test_checker_rejects_opaque_includes_and_symlinked_modules(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        for macro in ("include", "include_str", "include_bytes"):
+            with self.subTest(macro=macro):
+                self.write(CHECKER, CHECKER_FORBID + f"use std::{macro} as load;")
+                self.reject(CHECKER, f"requires literal {macro}! calls")
+                self.write(CHECKER, CHECKER_FORBID + f'{macro}!(concat!("a", "b"));')
+                self.reject(CHECKER, "expected a literal Rust source path")
+        self.write(CHECKER, CHECKER_FORBID + "macro_rules! load { ($m:meta) => { #[$m] mod linked; } }")
+        self.reject(CHECKER, "requires literal module attributes")
+        self.write(CHECKER, CHECKER_FORBID + "mod linked;")
+        link = "crates/ir-cert-check/src/linked.rs"
+        (self.root / link).symlink_to(self.root / "crates/ordinary/src/lib.rs")
+        self.reject(link, "symlink is not allowed")
+
+    def test_checker_rejects_includes_in_macro_definitions_and_inputs(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        wrapper = """macro_rules! read {
+            ($load:ident ! ($unused:literal), $actual:literal) => { $load!($actual) };
+        }
+"""
+        for macro in ("include", "include_str", "include_bytes"):
+            for source in (
+                wrapper + f'read!({macro}!("lib.rs"), "../../ordinary/src/lib.rs");',
+                f'macro_rules! embedded {{ () => {{ {macro}!("lib.rs") }} }}',
+                f'outer!{{ nested![r#{macro}!("lib.rs")] }}',
+            ):
+                with self.subTest(source=source):
+                    self.write(CHECKER, CHECKER_FORBID + source)
+                    self.reject(CHECKER, f"cannot audit {macro}! inside a macro")
+
+        self.write(CHECKER, CHECKER_FORBID + wrapper + 'const TEXT: &str = include_str!("lib.rs");')
+        check_workspace(self.root)
+
+    def test_checker_rejects_unicode_raw_and_qualified_macro_inputs(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        unicode_name = "\u2118\u0301"
+        wrapper = """macro_rules! NAME {
+            ($load:ident ! ($unused:literal), $actual:literal) => { $load!($actual) };
+        }
+"""
+        for name in (unicode_name, unicode_name + "return", unicode_name + "_", "r#return", "r#read"):
+            with self.subTest(name=name):
+                self.write(CHECKER, CHECKER_FORBID + wrapper.replace("NAME", name)
+                           + f'const S: &str = {name}!(include_str!("lib.rs"), "../../ordinary/src/lib.rs");')
+                self.reject(CHECKER, "cannot audit include_str! inside a macro")
+        for head in ("reader::load", "r#mod::r#macro", "mod::macro", f"reader::{unicode_name}"):
+            with self.subTest(head=head):
+                self.write(CHECKER, CHECKER_FORBID + f'{head}![#[path = "lib.rs"] mod inner];')
+                self.reject(CHECKER, "cannot audit #[path] inside a macro")
+        self.write(CHECKER, CHECKER_FORBID + f'macro_rules! {unicode_name} {{ () => {{ include_bytes!("lib.rs") }} }}')
+        self.reject(CHECKER, "cannot audit include_bytes! inside a macro")
+
+    def test_checker_allows_local_literal_includes_under_prefix_negation(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    if !(include_bytes!("lib.rs").is_empty()) {
+        return !(include_str!("lib.rs").is_empty());
+    }
+    false
+}
+""")
+        check_workspace(self.root)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    return !(include_str!("../../ordinary/src/lib.rs").is_empty());
+}
+""")
+        self.reject(CHECKER, "source reference escapes ir-cert-check")
+
+    def test_checker_allows_negated_local_include_after_break_label(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    'done: loop {
+        break 'done !(include_str!("lib.rs").is_empty());
+    }
+}
+""")
+        check_workspace(self.root)
+
+    def test_checker_rejects_macro_supplied_module_paths(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        for source, reason in (
+            ('#[cfg_attr(unix, path = concat!("x", ".rs"))] mod x;', "expected a literal Rust source path"),
+            ('macro_rules! m { ($p:literal) => { #[path = $p] mod x; } }', "cannot audit #[path] inside a macro"),
+            ('m!(#[cfg_attr(unix, path = "lib.rs")] mod x;);', "cannot audit #[path] inside a macro"),
+        ):
+            with self.subTest(source=source):
+                self.write(CHECKER, CHECKER_FORBID + source)
+                self.reject(CHECKER, reason)
+
+    def test_checker_included_inline_module_uses_the_included_file_directory(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        base = "crates/ir-cert-check/src"
+        body = f"{base}/body.inc"
+        self.write(CHECKER, CHECKER_FORBID + 'include!("body.inc");')
+        self.write(body, 'mod outer { #[path = "inner.inc"] mod inner; }')
+        inner = f"{base}/outer/inner.inc"
+        self.write(inner, "fn local() {}")
+        check_workspace(self.root)
+
+        # A harmless decoy at the stem-relative location must not mask rustc's target.
+        self.write(f"{base}/body/outer/inner.inc", "")
+        self.write("crates/ir-cert-check/ordinary/src/foo.rs", "")
+        self.write("crates/ordinary/src/foo.rs", "")
+        self.write(body, 'mod outer { #[path = "../../../ordinary/src/foo.rs"] mod inner; }')
+        self.reject(body, "source reference escapes ir-cert-check")
+
+        self.write(body, 'mod outer { #[path = "inner.inc"] mod inner; }')
+        link = self.root / inner
+        link.unlink()
+        link.symlink_to(self.root / "crates/ordinary/src/foo.rs")
+        self.reject(body, "symlink is not allowed")
 
     def test_workspace_rejects_protocol_index_dev_dependency(self):
         self.resolve.return_value = DependencyAllowlistTests._metadata({
@@ -660,6 +826,22 @@ class DependencyAllowlistTests(unittest.TestCase):
             "workspace_members": [ids[n] for n in sorted(names)],
             "resolve": {"nodes": nodes},
         }
+
+    def test_checker_rejects_all_dependency_kinds_and_sources(self):
+        checker = "ir-cert-check"
+        check_dependency_allowlist(self._metadata({checker: []}))
+        for kind in (None, "build", "dev"):
+            with self.subTest(kind=kind, source="workspace"):
+                md = self._metadata({checker: [("ir-core", kind, "cfg(unix)")]})
+                with self.assertRaisesRegex(ValueError, "ir-cert-check.*forbidden dependency on ir-core"):
+                    check_dependency_allowlist(md)
+            with self.subTest(kind=kind, source="registry"):
+                md = self._metadata({checker: []})
+                md["packages"][0]["dependencies"] = [
+                    {"name": "external", "kind": kind, "optional": kind != "dev", "target": "cfg(windows)"}
+                ]
+                with self.assertRaisesRegex(ValueError, "ir-cert-check.*forbidden dependency on external"):
+                    check_dependency_allowlist(md)
 
     def test_clean_round54_adapter_and_boundary_closures_pass(self):
         md = self._metadata({

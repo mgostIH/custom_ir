@@ -1007,6 +1007,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir-cert-check"
+version = "0.1.0"
+
+[[package]]
 name = "ir-cli"
 version = "0.1.0"
 dependencies = [

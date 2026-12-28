@@ -14,6 +14,8 @@ from pathlib import Path
 AUDITED_CRATES = {"ir-cranelift", "ir-linux-adapter", "ir-mgba-adapter"}
 CLIPPY = {"unwrap_used": "warn", "wildcard_enum_match_arm": "deny"}
 CRANELIFT = Path("crates/ir-cranelift/src/lib.rs")
+CHECKER_DIR = Path("crates/ir-cert-check")
+CHECKER_LIB = CHECKER_DIR / "src/lib.rs"
 ADAPTER_MAIN = Path("crates/ir-linux-adapter/src/main.rs")
 ADAPTER_SYS = Path("crates/ir-linux-adapter/src/sys.rs")
 MGBA_LIB = Path("crates/ir-mgba-adapter/src/lib.rs")
@@ -76,6 +78,13 @@ STRING_BODY = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
 RAW_PATH = re.compile(r'r(#{0,255})"(.*)"\1', re.DOTALL)
 PATH_ESCAPE = re.compile(r'\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|(\n[ \t\r\n]*)|(.))', re.DOTALL)
 OPEN, CLOSE = "([{", ")]}"
+RUST_PUNCTUATION = frozenset("+-*/%^!&|=<>@.,;:#$?~()[]{}")
+RUST_KEYWORDS = frozenset("""
+    as async await break const continue crate dyn else enum extern false fn for if impl in
+    let loop match mod move mut pub ref return self Self static struct super trait true type
+    unsafe use where while abstract become box do final gen macro override priv try typeof
+    unsized virtual yield
+""".split())
 
 
 def block_comment_end(source: str, pos: int) -> int:
@@ -229,6 +238,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error
     tokens = [token for token, _ in lexed]
+    checker = path.is_relative_to(CHECKER_DIR)
 
     def location(index: int) -> str:
         line = source.count("\n", 0, lexed[index][1]) + 1
@@ -239,7 +249,10 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
         try:
             if len(arg) != 1:
                 raise ValueError("expected a literal Rust source path")
-            return literal_path(arg[0]), at
+            name = literal_path(arg[0])
+            if checker and Path(name).is_absolute():
+                raise ValueError("ir-cert-check requires relative source paths")
+            return name, at
         except ValueError as error:
             raise ValueError(f"{at}: {kind}: {error}") from error
 
@@ -257,6 +270,26 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
                 return inner, tokens[bracket + 1:end], end + 1
         raise ValueError(f"{location(index)}: unterminated attribute")
 
+    def macro_bang(index: int) -> bool:
+        if index == 0 or index + 1 == len(tokens):
+            return False
+        head, start = lexed[index - 1]
+        # Enter at the bang, before the (possibly multi-token) name of a
+        # macro_rules! definition. Its body starts at the next delimiter.
+        if head.removeprefix("r#") == "macro_rules":
+            return True
+        if tokens[index + 1] not in OPEN or head in RUST_PUNCTUATION or head.startswith("'"):
+            return False
+        # Only rule out unambiguous prefix negation, e.g. `return !(...)`.
+        # Raw and qualified names and unknown Unicode fragments are opaque.
+        if head not in RUST_KEYWORDS or index >= 3 and tokens[index - 3] == tokens[index - 2] == ":":
+            return True
+        # A keyword-looking suffix may belong to a split Rust identifier.
+        if index < 2:
+            return False
+        previous, offset = lexed[index - 2]
+        return not previous.isascii() and offset + len(previous) == start
+
     def inline_module(brace: int) -> str | None:
         if brace >= 2 and tokens[brace - 2] == "mod" and tokens[brace:brace + 1] == ["{"]:
             name = tokens[brace - 1].removeprefix("r#")
@@ -265,25 +298,31 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
         return None
 
     depth = leading_end = 0
+    macro_depth: int | None = None
     run_members = set()
     modules: list[tuple[int, tuple[Path, ...]]] = []
     redirects: dict[int, tuple[list[Path], bool]] = {}
     root_dirs = (path.parent,)
     inline_root = path.parent if root_module else path.with_suffix("")
-    has_deny = exception_used = False
+    has_deny = has_forbid = exception_used = False
     unsafe_allowed = path in (CRANELIFT, ADAPTER_SYS, MGBA_FFI)
     audited = len(path.parts) >= 2 and path.parts[0] == "crates" and path.parts[1] in AUDITED_CRATES
     for i, token in enumerate(tokens):
         if token == "unsafe" and not unsafe_allowed:
             raise ValueError(f"{location(i)}: unsafe token outside an audited file")
-        if token in ("include", "r#include"):
+        macro = token.removeprefix("r#")
+        if macro == "include" or checker and macro in ("include_str", "include_bytes"):
+            if macro_depth is not None:
+                raise ValueError(f"{location(i)}: ir-cert-check cannot audit {macro}! inside a macro")
             opener = tokens[i + 2:i + 3]
             if tokens[i + 1:i + 2] == ["!"] and opener and opener[0] in OPEN:
                 close = CLOSE[OPEN.index(opener[0])]
                 end = i + (5 if tokens[i + 4:i + 5] == [","] else 4)
                 arg = tokens[i + 3:i + 4] if tokens[end:end + 1] == [close] else []
-                name, at = reference(i, arg, "include!")
-                yield path.parent / name, at, "include"
+                name, at = reference(i, arg, f"{macro}!")
+                yield path.parent / name, at, "include" if macro == "include" else "data"
+            elif checker:
+                raise ValueError(f"{location(i)}: ir-cert-check requires literal {macro}! calls")
             elif audited:
                 raise ValueError(f"{location(i)}: audited crates require literal include! calls")
         if token == "#" and i not in run_members and (attr := attribute(i)):
@@ -292,6 +331,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             if not depth and inner and i == leading_end:
                 leading_end = end
                 has_deny |= meta == ["deny", "(", "unsafe_code", ")"]
+                has_forbid |= meta == ["forbid", "(", "unsafe_code", ")"]
             if not inner:
                 while (next_attr := attribute(end)) and not next_attr[0]:
                     _, following, next_end = next_attr
@@ -307,7 +347,11 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             )
             for index, original in run:
                 for meta, conditional in meta_attributes(original):
+                    if checker and meta[0] == "$":
+                        raise ValueError(f"{location(index)}: ir-cert-check requires literal module attributes")
                     if meta[0].removeprefix("r#") == "path":
+                        if macro_depth is not None:
+                            raise ValueError(f"{location(index)}: ir-cert-check cannot audit #[path] inside a macro")
                         if audited_item:
                             raise ValueError(f"{location(index)}: #[path] cannot redirect an audited item")
                         name, at = reference(index, meta[2:] if meta[1:2] == ["="] else [], "#[path]")
@@ -341,15 +385,23 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             if not unconditional:
                 paths.extend(folder / name for folder in dirs)
             modules.append((depth, tuple(dict.fromkeys(paths))))
+        # A macro can capture a literal include's name and supply a different
+        # path. Keep the whole outermost argument tree opaque to the checker.
+        if checker and token == "!" and macro_depth is None and macro_bang(i):
+            macro_depth = depth
         if token in OPEN:
             depth += 1
         elif token in CLOSE:
             depth -= 1
+            if depth == macro_depth:
+                macro_depth = None
             if token == "}" and modules and modules[-1][0] == depth:
                 modules.pop()
 
     if path in (ADAPTER_MAIN, MGBA_LIB, MGBA_MAIN) and not has_deny:
         raise ValueError(f"{path}: expected #![deny(unsafe_code)] among leading inner attributes")
+    if path == CHECKER_LIB and not has_forbid:
+        raise ValueError(f"{path}: expected #![forbid(unsafe_code)] among leading inner attributes")
 
 
 def read_manifest(path: Path):
@@ -622,6 +674,19 @@ def check_dependency_allowlist(metadata: dict) -> None:
     pkg_by_id = {pkg["id"]: pkg for pkg in packages}
     local_names = {pkg["name"] for pkg in packages if pkg["id"] in local_ids}
 
+    # Declarations include inactive optional and target-specific edges. Also
+    # inspect the resolved graph, without filtering by kind, source or alias.
+    if "ir-cert-check" in name_to_id:
+        checker = name_to_id["ir-cert-check"]
+        declared = pkg_by_id[checker].get("dependencies", ())
+        resolved = node_by_id.get(checker, {}).get("deps", ())
+        if declared or resolved:
+            dep = declared[0]["name"] if declared else id_to_name[resolved[0]["pkg"]]
+            raise ValueError(
+                f"crates/ir-cert-check/Cargo.toml: forbidden dependency on {dep} "
+                "(checker must have zero normal, build and dev dependencies)"
+            )
+
     for crate, allowed in sorted(DIRECT_NORMAL_ALLOWLIST.items()):
         if crate not in name_to_id:
             continue
@@ -884,6 +949,7 @@ def check_workspace(root: Path) -> None:
     members = list(cargo_metadata_members(root))
     targets = {root / "target", *(member / "target" for member, _, _ in members)}
     scanned = set()
+    checker_dir = root / CHECKER_DIR
 
     def scan(path: Path, root_module: bool) -> None:
         pending = [(path, root_module)]
@@ -898,8 +964,12 @@ def check_workspace(root: Path) -> None:
                 text = stream.read()
             for reference, at, kind in check_source(source.relative_to(root), text, root_module):
                 target = source_file(root, root, reference, targets, at, directory=kind == "dir")
-                if kind != "dir":
-                    pending.append((target, kind == "mod"))
+                if source.is_relative_to(checker_dir) and not target.is_relative_to(checker_dir):
+                    raise ValueError(f"{at}: source reference escapes ir-cert-check: {reference}")
+                if kind in ("include", "mod"):
+                    # Both include! and explicit #[path] start inline modules
+                    # in the target's directory, not a directory named for its stem.
+                    pending.append((target, True))
 
     for member, cargo, cargo_targets in members:
         path = (member / "Cargo.toml").relative_to(root)
@@ -908,7 +978,19 @@ def check_workspace(root: Path) -> None:
         name = package.get("name")
         if not isinstance(name, str):
             raise ValueError(f"{path}: package.name must be a string")
-        if name in AUDITED_CRATES:
+        if name == "ir-cert-check":
+            if lints != workspace_lints:
+                raise ValueError(f"{path}: standalone checker must declare workspace lint levels explicitly")
+            if "workspace" in package or any(
+                isinstance(value, dict) and value.get("workspace") for value in package.values()
+            ):
+                raise ValueError(f"{path}: standalone checker cannot inherit package fields")
+            if not any(
+                "lib" in target["kind"] and Path(target["src_path"]) == root / CHECKER_LIB
+                for target in cargo_targets
+            ):
+                raise ValueError(f"{path}: expected checker library at {CHECKER_LIB}")
+        elif name in AUDITED_CRATES:
             if "workspace" in lints or table(lints, "rust", path) != {"unsafe_code": "deny"}:
                 raise ValueError(f'{path}: expected [lints.rust] unsafe_code = "deny" only')
             if table(lints, "clippy", path) != clippy:
