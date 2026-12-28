@@ -1,12 +1,13 @@
 use arch_common::{MachineTarget, abi::SYSV, registers::x86};
 use ir_analysis::snapshot::{CodeSnapshot, PlacementBinding, SnapshotLiftPolicy};
 use ir_core::{
-    ast::{Bits, Width},
+    ast::{Bits, RegId, Width},
     provenance::Address,
 };
 use ir_sat::{
-    footprint::{Commit, EffectKind, Operation},
-    spec::{Byte, ExactLimits, Region, RegionKind, WordInit},
+    footprint::{ByteRange, Commit, EffectKind, Operation},
+    receipt::{MachineKind, Program, bind_machine},
+    spec::{Byte, Contract, ExactLimits, Region, RegionKind, WordInit, preservation},
 };
 use ir_workbench::claim::snapshot::{
     SnapshotOrigin,
@@ -50,6 +51,99 @@ fn domain(pointer: WordInit) -> EntryDomain {
         registers: [(x86::RSP, fixed(STACK)), (SYSV.args[0], pointer)].into(),
         ..Default::default()
     }
+}
+
+#[test]
+fn specialized_comparison_cannot_prove_preservation_under_daz() -> Result<(), String> {
+    // ucomiss xmm0, xmm1; jne done; mov byte [rdi], 0x55; done: ret.
+    // The least positive subnormal compares equal to zero with DAZ enabled,
+    // but not under the specialized lift's default-MXCSR assumption.
+    let bytes = [0x0f, 0x2e, 0xc1, 0x75, 0x03, 0xc6, 0x07, 0x55, 0xc3];
+    let windows = [0, 3, 5, 8].map(|off| Address {
+        context: x86::LONG,
+        pc: BASE + off,
+    });
+    let program = Program::linked(
+        MachineKind::X86SysVElf64,
+        &SYSV,
+        &arch_x86::AnalysisView::LOSSLESS.and_default_mxcsr(),
+        BASE,
+        &bytes,
+        windows[0],
+        &windows,
+    )?;
+    let limits = ExactLimits::default();
+    let mut contract = Contract {
+        registers: domain(fixed(BASE)).registers,
+        regions: vec![Region::absolute(BASE, vec![Byte::ANY], RegionKind::Ram)?],
+        ..Default::default()
+    };
+    bind_machine(&program, &mut contract, limits.max_bytes)?;
+    for (reg, value) in [(x86::MXCSR, 0x1fc0), (RegId(32), 1), (RegId(33), 0)] {
+        let width = x86::BANK.width(reg).ok_or("missing x86 register")?;
+        contract
+            .registers
+            .insert(reg, WordInit::Fixed(Bits::from_u64(width, value)));
+    }
+    let d = [ByteRange::checked(BASE, 1)?];
+    assert!(matches!(
+        preservation::check(program.original().function(), &contract, &d, limits).outcome(),
+        Outcome::Refused(why) if why.contains("MXCSR")
+    ));
+    Ok(())
+}
+
+#[test]
+fn replay_rejects_lift_premises_even_for_identical_store_bytes() -> Result<(), String> {
+    let code = snapshot(STORE)?;
+    let subject = bind(&code, BASE)?;
+    let limits = ExactLimits::default();
+    let evidence = subject.check(domain(fixed(BASE)), limits);
+    let Outcome::Violated(witness) = evidence.outcome() else {
+        panic!("{:?}", evidence.report())
+    };
+    let entry = evidence.entry();
+    let windows = [
+        entry,
+        Address {
+            pc: BASE + 3,
+            ..entry
+        },
+    ];
+    for lifter in [
+        arch_x86::AnalysisView::LOSSLESS,
+        arch_x86::AnalysisView::LOSSLESS.and_default_mxcsr(),
+        arch_x86::assume_canonical_memory_and_control_targets(),
+    ] {
+        let program = Program::linked(
+            MachineKind::X86SysVElf64,
+            &SYSV,
+            &lifter,
+            BASE,
+            STORE,
+            entry,
+            &windows,
+        )?;
+        let mut contract = Contract {
+            registers: evidence.registers().clone(),
+            regions: evidence.regions().to_vec(),
+            ..Default::default()
+        };
+        bind_machine(&program, &mut contract, limits.max_bytes)?;
+        let replay = preservation::replay(
+            program.original().function(),
+            &contract,
+            &[evidence.fetch().bytes()],
+            witness,
+            limits.max_blocks,
+        );
+        if program.lift_policy() == arch_common::X86LiftPolicy::default() {
+            replay?;
+        } else {
+            assert!(matches!(replay, Err(why) if why.contains("lossless lift")));
+        }
+    }
+    Ok(())
 }
 
 #[test]

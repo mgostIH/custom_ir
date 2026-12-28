@@ -4,14 +4,14 @@
 //! No receipt, projected callee, or immutable overlay is used for either.
 
 use super::{
-    Choices, Engine, ExactError, Side, State, check_entry, decode_choices, inconclusive, is_false,
-    physical, solver_config,
+    Choices, Engine, ExactError, Side, State, Summary, check_entry, decode_choices, inconclusive,
+    is_false, physical, solver_config,
 };
 use crate::{
     footprint::{ByteRange, Commit, EffectSite, FirstBadStep, Footprint, OriginalEffect, symbolic},
     spec::{
-        Case, ChoiceEntry, Contract, ExactLimits, RegionKind, cpu_address, entry_requires_hold,
-        native,
+        Base, Bus, Case, ChoiceEntry, Contract, ExactLimits, RegionKind, cpu_address,
+        entry_requires_hold, native,
     },
 };
 use ir_core::{
@@ -212,10 +212,43 @@ fn validate(binary: &Function, c: &Contract, protected: &[ByteRange]) -> Result<
                 .into(),
         );
     }
+    if let Some(program) = &c.machine {
+        // This report carries no lift premises. In particular, default MXCSR
+        // is an assumption at every SSE operation, not an entry predicate.
+        if program.lift_policy() != arch_common::X86LiftPolicy::default() {
+            return Err("preservation requires a lossless lift without canonical-address or default MXCSR assumptions".into());
+        }
+        if (program.machine() == crate::receipt::MachineKind::GbaAapcs)
+            != (c.binary_bus == Bus::Gba)
+        {
+            return Err("preservation bus does not match the machine".into());
+        }
+    }
     if c.regions.iter().any(|r| r.kind == RegionKind::MmioWrite) {
         return Err("cannot infer RAM commits from a device or partial effect".into());
     }
-    c.validate_binary(binary)
+    c.validate_binary(binary)?;
+    if c.binary_bus == Bus::Gba || c.spec_bus == Bus::Gba {
+        // GbaWindow already rejects RAM mirrors. The two higher Game Pak
+        // wait-state banks alias the first 32 MiB, but RAM indices do not.
+        // Require the whole declared range, including a register-relative
+        // window's greatest endpoint, to stay below the first mirror.
+        const ROM_END: u64 = 0x0a00_0000;
+        for r in c.regions.iter().filter(|r| r.kind == RegionKind::ReadOnly) {
+            let mut span = c.bound_span(r.span)?;
+            if let Base::EntryReg(reg) = span.base {
+                let (_, high) = c.registers[&reg]
+                    .to_u64_bounds()
+                    .expect("validated base register");
+                span.base = Base::Absolute(high);
+            }
+            let start = c.resolve(&Default::default(), span)?;
+            if start >= ROM_END || span.len.get() > ROM_END - start {
+                return Err("unmodeled GBA ROM wait-state alias".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Re-execute with the explicit dynamic choice tape. Neither a later matching
@@ -251,6 +284,28 @@ fn model(s: &mut Solver, domain: Term, bad: Term) -> Result<Option<Model>, Strin
         SolveResult::Unsat(_) => Ok(None),
         SolveResult::Sat(m) => Ok(Some(m)),
         SolveResult::Unknown(reason) => Err(inconclusive(reason).into()),
+    }
+}
+
+fn incomplete_reason(s: &mut Solver, domain: Term, summary: &Summary) -> Option<String> {
+    let unsuccessful = s.not(summary.success);
+    match model(s, domain, unsuccessful) {
+        Ok(None) => None,
+        Ok(Some(m)) if m.eval_bool(s, summary.clipped) == Some(true) => {
+            Some("block or state budget exhausted".into())
+        }
+        Ok(Some(m))
+            if summary
+                .calls
+                .iter()
+                .any(|&(_, _, p)| m.eval_bool(s, p) == Some(true)) =>
+        {
+            Some("unknown callee".into())
+        }
+        Ok(Some(_)) => Some(
+            "incomplete original execution: fault, unsupported effect or unresolved exit".into(),
+        ),
+        Err(why) => Some(why),
     }
 }
 
@@ -322,30 +377,15 @@ fn analyze(
         touched: s.ff(),
         prefixes: Vec::new(),
     });
-    let summary = engine.run(binary, &entry, Side::Binary, limits)?;
+    // Work exhaustion can abort the walker without a summary. It forbids
+    // either proof, but does not invalidate already observed store prefixes.
+    let incomplete = match engine.run(binary, &entry, Side::Binary, limits) {
+        Ok(summary) => incomplete_reason(&mut engine.s, domain, &summary),
+        Err(ExactError::Budget(why)) => Some(why),
+        Err(error) => return Err(error),
+    };
     let observer = engine.observer.take().expect("active observer");
     let s = &mut engine.s;
-    let unsuccessful = s.not(summary.success);
-    // A clipped, faulting, unsupported or open path cannot supply a proof.
-    // It must not suppress a genuine counterexample already in its prefix.
-    let incomplete = match model(s, domain, unsuccessful) {
-        Ok(None) => None,
-        Ok(Some(m)) if m.eval_bool(s, summary.clipped) == Some(true) => {
-            Some("block or state budget exhausted".into())
-        }
-        Ok(Some(m))
-            if summary
-                .calls
-                .iter()
-                .any(|&(_, _, p)| m.eval_bool(s, p) == Some(true)) =>
-        {
-            Some("unknown callee".into())
-        }
-        Ok(Some(_)) => Some(
-            "incomplete original execution: fault, unsupported effect or unresolved exit".into(),
-        ),
-        Err(why) => Some(why),
-    };
     let frame = match model(s, domain, observer.frame_bad) {
         Ok(Some(m)) => match m.eval_bv(s, byte) {
             Some(address) => FramePreservation::Changed {

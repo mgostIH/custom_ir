@@ -1081,6 +1081,9 @@ pub(super) fn replay_prefix<T>(
     mut blocks: usize,
     mut observe: impl FnMut(u64, Site, &ir_eval::Machine<'_>) -> Result<Option<T>, String>,
 ) -> Result<(T, Vec<crate::spec::ChoiceEntry>), String> {
+    if !choices.is_empty() && (!c.symbolic_undefined_flags || c.binary_bus != Bus::Flat) {
+        return Err("undefined-flag choices are disabled for this binary".into());
+    }
     let tape = decode_unique_choices(choices)?;
     let frozen = c.frozen(&case.registers)?;
     let c = frozen.as_ref();

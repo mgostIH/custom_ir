@@ -6,7 +6,7 @@ use ir_core::{
 use ir_sat::{
     footprint::{ByteRange, Commit, EffectKind},
     spec::{
-        Bus, Byte, Contract, ExactLimits, Region, RegionKind, WordInit,
+        Base, Bus, Byte, Contract, ExactLimits, Region, RegionKind, WordInit,
         preservation::{
             FramePreservation, Outcome, Report, TemporalExclusion, Violation, check, replay,
         },
@@ -209,6 +209,152 @@ fn original_prefix_survives_open_suffix_with_choice_tape() -> Result<(), String>
         ExactLimits::default(),
     );
     assert_eq!(open.outcome(), Outcome::Unknown("unknown callee"));
+    Ok(())
+}
+
+#[test]
+fn replay_cannot_enable_undefined_flags_outside_the_checked_policy() -> Result<(), String> {
+    let binary = parse(
+        "fn @flags() -> () { entry:
+            %v:bv16 = read_input[0,bv16]
+            write_mem[bv16,le,align=1] 0x02000000:bv32, %v
+            ret
+        }",
+    )?;
+    let d = [ByteRange::checked(0x0200_0000, 2)?];
+    let mut c = Contract {
+        symbolic_undefined_flags: true,
+        regions: vec![ram(0x0200_0000, 2)?],
+        ..Default::default()
+    };
+    let report = check(&binary, &c, &d, ExactLimits::default());
+    let witness = violation(&report);
+    assert_eq!(witness.undef_flags.len(), 1);
+    replay(&binary, &c, &d, witness, 1)?;
+    for (enabled, bus) in [(false, Bus::Flat), (true, Bus::Gba)] {
+        c.symbolic_undefined_flags = enabled;
+        c.binary_bus = bus;
+        assert!(matches!(
+            check(&binary, &c, &d, ExactLimits::default()).outcome(),
+            Outcome::Unknown(_)
+        ));
+        assert!(replay(&binary, &c, &d, witness, 1).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn exhausted_suffix_keeps_only_replayed_prefix_counterexamples() -> Result<(), String> {
+    let binary = parse(
+        "fn @budget() -> () { entry:
+            %p:bv64 = read_reg[0,bv64]
+            write_mem[bv8,le,align=1] %p, 17:bv8
+            %wide:bv4096 = mul 2:bv4096, 3:bv4096
+            ret
+        }",
+    )?;
+    let ptr = |p| Bits::from_u64(Width::B64, p);
+    let c = Contract {
+        registers: [(RegId(0), WordInit::range(ptr(0), ptr(1))?)].into(),
+        regions: vec![ram(0, 3)?],
+        ..Default::default()
+    };
+    let d = [ByteRange::checked(1, 1)?];
+    let report = check(&binary, &c, &d, ExactLimits::default());
+    assert!(matches!(
+        &report,
+        Report::Checked { frame: FramePreservation::Unknown(why), .. }
+            if why.contains("work budget")
+    ));
+    let witness = violation(&report);
+    assert_eq!(witness.inputs.registers[&RegId(0)], ptr(1));
+    assert_eq!(witness.first.effect.at.step, 1);
+    assert_eq!(witness.first.effect.address, 1);
+    replay(&binary, &c, &d, witness, 1)?;
+
+    // The overlap term exists, but this byte is unreachable under the input
+    // bounds. An incomplete walk cannot prove exclusion even on an UNSAT hit.
+    let other = [ByteRange::checked(2, 1)?];
+    assert!(matches!(
+        check(&binary, &c, &other, ExactLimits::default()).outcome(),
+        Outcome::Unknown(why) if why.contains("work budget")
+    ));
+    Ok(())
+}
+
+#[test]
+fn gba_wait_state_aliases_cannot_supply_independent_rom_bytes() -> Result<(), String> {
+    let d = [ByteRange::checked(0x0200_0000, 1)?];
+    let rom = |start, byte| Region::absolute(start, vec![Byte::fixed(byte)], RegionKind::ReadOnly);
+    for mirror in [0x0a00_0000, 0x0c00_0000] {
+        let binary = parse(&format!(
+            "fn @aliases() -> () {{ entry:
+                %a:bv8 = read_mem[bv8,le,align=1] 0x08000000:bv32
+                %b:bv8 = read_mem[bv8,le,align=1] {mirror:#x}:bv32
+                %same:bv1 = eq %a, %b
+                br_if %same,done,write
+            write:
+                write_mem[bv8,le,align=1] 0x02000000:bv32, 99:bv8
+                jump done
+            done: ret
+            }}"
+        ))?;
+        let mut c = Contract {
+            regions: vec![ram(0x0200_0000, 1)?, rom(0x0800_0000, 1)?, rom(mirror, 2)?],
+            ..Default::default()
+        };
+        // A genuine flat-memory witness is not a possible GBA execution.
+        let flat = check(&binary, &c, &d, ExactLimits::default());
+        let witness = violation(&flat);
+        replay(&binary, &c, &d, witness, 3)?;
+        c.binary_bus = Bus::Gba;
+        assert!(matches!(
+            check(&binary, &c, &d, ExactLimits::default()).outcome(),
+            Outcome::Refused(why) if why.contains("wait-state alias")
+        ));
+        assert!(replay(&binary, &c, &d, witness, 3).is_err());
+
+        c.registers.insert(
+            RegId(0),
+            WordInit::Fixed(Bits::from_u64(Width::B32, mirror - 1)),
+        );
+        c.regions[2].span.base = Base::EntryReg(RegId(0));
+        c.regions[2].span.displacement = 1;
+        assert!(matches!(
+            check(&binary, &c, &d, ExactLimits::default()).outcome(),
+            Outcome::Refused(why) if why.contains("wait-state alias")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn gba_primary_rom_endpoint_is_valid_but_straddles_and_ram_mirrors_are_not() -> Result<(), String> {
+    let binary = parse("fn @plain() -> () { entry: ret }")?;
+    let d = [ByteRange::checked(0x0200_0000, 1)?];
+    let mut c = Contract {
+        binary_bus: Bus::Gba,
+        regions: vec![
+            ram(0x0200_0000, 1)?,
+            Region::absolute(0x09ff_ffff, vec![Byte::ANY], RegionKind::ReadOnly)?,
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        check(&binary, &c, &d, ExactLimits::default()).outcome(),
+        Outcome::Preserved
+    );
+    for region in [
+        Region::absolute(0x09ff_ffff, vec![Byte::ANY; 2], RegionKind::ReadOnly)?,
+        ram(0x0204_0000, 1)?,
+        ram(0x0300_8000, 1)?,
+    ] {
+        c.regions[1] = region;
+        assert!(matches!(
+            check(&binary, &c, &d, ExactLimits::default()),
+            Report::Refused(_)
+        ));
+    }
     Ok(())
 }
 
