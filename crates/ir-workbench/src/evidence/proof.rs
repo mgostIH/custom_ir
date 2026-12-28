@@ -1,5 +1,6 @@
 //! Admission of equation DAGs, transient byte frame proofs, and explicitly conditional site bindings.
 use crate::frames::{resolve_elf_frames, resolve_pe_frames};
+use arch_common::hex_bytes as hex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -47,15 +48,6 @@ fn parse_width(bits: u16) -> Result<Width, String> {
         64 => Ok(Width::B64),
         other => Width::try_from(other).map_err(|_| format!("invalid bit width {other}")),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(out, "{b:02x}").expect("writing hex");
-    }
-    out
 }
 
 #[derive(Deserialize)]
@@ -661,7 +653,7 @@ pub fn run_frame(request: FrameRequest) -> Result<FrameReport, String> {
                 &image,
                 &raw,
                 at,
-                false,
+                ir_index::MxcsrAssumption::Checked,
                 crate::claim::receipts::DEFAULT_LIFT_BUDGET,
             )
         };
@@ -691,7 +683,7 @@ pub fn run_frame(request: FrameRequest) -> Result<FrameReport, String> {
                 &image,
                 &raw,
                 at,
-                false,
+                ir_index::MxcsrAssumption::Checked,
                 crate::claim::receipts::DEFAULT_LIFT_BUDGET,
             )
         };

@@ -7,7 +7,7 @@ use arch_common::Abi;
 use ir_analysis::{
     AccessKind, Analysis, Direction, Node, Origin, Strength, StridedAccess, Tag, Witnesses,
     discover::{Diagnostic, DiagnosticKind},
-    effects::{self, Effects, MemoryRegion, RegionBase},
+    effects::{self, Effects, RegionBase},
     frame::{FrameContract, SlotKind, SlotLifetime},
     globals::{self, Accesses, Payload, Sites},
     layout::{FieldGroup, Layout, LayoutField, Region},
@@ -853,9 +853,9 @@ impl Report<'_> {
         function: Address,
         body: &Function,
         abi: &Abi<'_>,
-        fixture: bool,
+        label: &str,
     ) -> io::Result<()> {
-        let validator = fixture && self.name(function) == "validator";
+        let validator = label.starts_with("fixture ") && self.name(function) == "validator";
         let computed: BTreeSet<_> = if validator {
             body.blocks
                 .iter()
@@ -999,15 +999,21 @@ impl Report<'_> {
     }
 }
 
+enum AccessDirection { Read, Write }
+
 fn memory_effects(
     out: &mut impl Write,
     target: MachineTarget,
-    direction: &str,
-    regions: &BTreeSet<MemoryRegion>,
-    unknown: bool,
+    effects: &Effects,
+    direction: AccessDirection,
 ) -> io::Result<()> {
     use ir_analysis::stride::AddressArithmetic;
     use std::fmt::Write as _;
+
+    let (direction, regions, unknown) = match direction {
+        AccessDirection::Read => ("reads", &effects.memory_reads, effects.unknown_memory_read),
+        AccessDirection::Write => ("writes", &effects.memory_writes, effects.unknown_memory_write),
+    };
 
     writeln!(
         out,
@@ -1119,14 +1125,8 @@ fn show_effects(out: &mut impl Write, target: MachineTarget, e: &Effects) -> io:
             preview(e.preserved_registers.iter().copied(), ITEMS, reg)
         )?;
     }
-    memory_effects(out, target, "reads", &e.memory_reads, e.unknown_memory_read)?;
-    memory_effects(
-        out,
-        target,
-        "writes",
-        &e.memory_writes,
-        e.unknown_memory_write,
-    )?;
+    memory_effects(out, target, e, AccessDirection::Read)?;
+    memory_effects(out, target, e, AccessDirection::Write)?;
     if !e.immutable_reads.is_empty() {
         writeln!(
             out,
@@ -1236,7 +1236,6 @@ pub(super) fn show_text(
         },
         input,
         target,
-        input.view == IrView::Canonical,
     )
 }
 
@@ -1247,7 +1246,6 @@ fn show_module(
     module: Module<'_>,
     input: &Input<'_>,
     target: MachineTarget,
-    compare_saturation: bool,
 ) -> Result<(), String> {
     let analysis = input.analysis;
     let report = Report {
@@ -1277,7 +1275,7 @@ fn show_module(
                 .write_declared_dependencies(out, function, &effects[&function])
                 .map_err(io_err)?;
         }
-        if compare_saturation {
+        if input.view == IrView::Canonical {
             writeln!(out, "  {}", ir_analysis::value::compare_saturation(body)?).map_err(io_err)?;
             let packed = ir_analysis::value::optimize_with_rule_packs(
                 body.clone(),
@@ -1299,7 +1297,7 @@ fn show_module(
         report.frame(out, function).map_err(io_err)?;
         report.ranges(out, function).map_err(io_err)?;
         report
-            .slices(out, function, body, abi, label.starts_with("fixture "))
+            .slices(out, function, body, abi, label)
             .map_err(io_err)?;
     }
     writeln!(out).map_err(io_err)?;

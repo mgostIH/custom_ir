@@ -49,13 +49,6 @@ def example(name, *args, env, collect=False, package="emerald-save"):
     ).stdout
 
 
-def custom_ir(*args, env):
-    subprocess.run(
-        ["cargo", "run", "--quiet", "--release", "--locked", "-p", "ir-cli", "--bin", "custom-ir", "--", *args],
-        cwd=ROOT, env=env, check=True,
-    )
-
-
 def counterfactual(capture, original, out, env):
     result = example("solve_mgba", original, env=env, collect=True)
     print(result, end="", flush=True)
@@ -90,8 +83,8 @@ def run(args, out):
             if len(found) != 1 or found[0]["st_info"]["type"] != "STT_FUNC" or offset >= found[0]["st_size"]:
                 raise ValueError(f"ambiguous or missing function extent: {name}+{offset:#x}")
             entries[name] = found[0]["st_value"] & ~1
-    env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
-    observations = []
+    env = {**os.environ, "CARGO_NET_OFFLINE": "true", "RUSTC_WRAPPER": "",
+           "CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "4"}
     for label, frame, name, offset, steps in CASES:
         if args.case and label not in args.case:
             continue
@@ -112,10 +105,6 @@ def run(args, out):
         example("replay_mgba", trace, env=env, package="gba-replay")
         if label == "menu-keys":
             counterfactual(capture, trace, out, env)
-        if label in ("sound-init", "title-keys", "title-ppu", "palette-dma", "title-callback", "menu-keys", "menu-callback", "menu-task"):
-            observations.append(trace)
-    if observations:
-        custom_ir("inspect", "--hardware", "--checkout", args.checkout, *observations, env=env)
 
 
 def main():

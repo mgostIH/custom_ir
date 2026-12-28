@@ -71,7 +71,7 @@ fn lift_one(
     let x86 = guest.x86();
     let mut call_resume_by_pc = BTreeMap::new();
     let mut decoded_windows = Vec::new();
-    let resolved = lift_body(entry, guest.abi.pointer_width, false, |at| {
+    let resolved = lift_body(entry, guest.abi.pointer_width, crate::eval::CallNormalization::Preserve, |at| {
         if at.pc == RETURN_SENTINEL {
             return Ok(None);
         }

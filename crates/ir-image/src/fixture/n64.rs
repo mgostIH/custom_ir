@@ -12,7 +12,7 @@
 //! The table holds absolute 32-bit addresses; LW sign-extends their KSEG0
 //! representations just as the loads that restore S0 and RA do.
 use arch_common::registers::mips::MIPS;
-use arch_common::{Lifted, Window};
+use arch_common::{Lifted, Loads, StaticVa, Window};
 use arch_mips::Vr4300;
 use ir_core::provenance::Address;
 pub const CODE: u64 = 0xffff_ffff_8000_1000;
@@ -114,28 +114,14 @@ pub fn image() -> Vec<u8> {
 }
 
 /// Bound every fetch (including a delay slot) to its executable range.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Loads {
-    Architectural,
-    Aligned,
-}
-impl From<bool> for Loads {
-    fn from(aligned: bool) -> Self {
-        if aligned {
-            Self::Aligned
-        } else {
-            Self::Architectural
-        }
-    }
-}
 pub fn decode(bytes: &[u8], addr: Address, ceiling: Option<u64>) -> Result<Option<Lifted>, String> {
-    decode_with_contract(bytes, addr, ceiling, Loads::Architectural)
+    decode_with_contract(bytes, addr, ceiling.map(StaticVa), Loads::Architectural)
 }
 
 pub fn decode_with_contract(
     bytes: &[u8],
     addr: Address,
-    ceiling: Option<u64>,
+    ceiling: Option<StaticVa>,
     loads: Loads,
 ) -> Result<Option<Lifted>, String> {
     if addr.context != MIPS || !addr.pc.is_multiple_of(4) {
@@ -144,7 +130,7 @@ pub fn decode_with_contract(
     let Some(range) = TEXT.iter().find(|range| range.contains(&addr.pc)) else {
         return Ok(None);
     };
-    let end = range.end.min(ceiling.unwrap_or(u64::MAX));
+    let end = range.end.min(ceiling.map_or(u64::MAX, StaticVa::get));
     if end.saturating_sub(addr.pc) < 4 {
         return Ok(None);
     }
@@ -159,7 +145,7 @@ pub fn decode_with_contract(
                 address: addr,
                 bytes,
             },
-            loads == Loads::Aligned,
+            loads,
         )
         .map(Some)
 }

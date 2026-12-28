@@ -102,6 +102,18 @@ pub struct InspectionOptions<'a> {
     pub resources: InspectionResources<'a>,
 }
 impl Options<'_> {
+    fn mxcsr(&self) -> ir_index::MxcsrAssumption {
+        if self.assume_default_mxcsr {
+            ir_index::MxcsrAssumption::DefaultControlsAtOpSites
+        } else {
+            ir_index::MxcsrAssumption::Checked
+        }
+    }
+
+    fn indexed_listing(&self) -> bool {
+        self.resources.index.is_some() && executable::compact_pseudo(self)
+    }
+
     fn directional_or_specialized(&self) -> bool {
         self.direction_slice.is_some() || self.specialize.is_some()
     }
@@ -222,7 +234,7 @@ fn check_receipts(
         .check_binding(
             image,
             options.resources.project,
-            options.assume_default_mxcsr,
+            options.mxcsr(),
             FrameContract::AbiPrivateLocals,
         )
         .map_err(|e| e.to_string())
@@ -237,7 +249,7 @@ fn check_index(
     if matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
         identity.check_executable(
             index.contract(),
-            executable::mxcsr(options.assume_default_mxcsr),
+            options.mxcsr(),
         )?;
     } else {
         identity.check_index(index.contract())?;
@@ -443,14 +455,14 @@ pub fn inspect_fixture(
                         fixture.readonly[0].1,
                         at,
                         None,
-                        ir_image::fixture::n64::Loads::from(use_aligned),
+                        arch_common::Loads::from(use_aligned),
                     )
                 } else {
                     fixture.decode(at, lifter)
                 }
             },
-            true,
-            use_aligned,
+            Indirect::Resolve,
+            use_aligned.into(),
         )
     })?;
     String::from_utf8(text).map_err(|e| e.to_string())
@@ -574,8 +586,7 @@ impl<'a> Inspection<'a> {
             if let Some(concrete) = numeric_readonly {
                 image.readonly = concrete;
             }
-            let relro = matches!(executable, LoadedExecutable::Elf(elf) if elf.includes_eval_relro(image.readonly));
-            image.readonly_contract = executable::eval_contract(options, relro);
+            image.readonly_contract = executable::eval_contract(options, executable, Some(image.readonly));
         }
         image
     }
@@ -669,10 +680,10 @@ fn run(
     }
     let origin = match image.bytes() {
         ImageBytes::Elf(image) if options.specialize.is_some() => Some(
-            executable::specialization_origin(Kind::Elf, image.base, mxcsr),
+            executable::specialization_origin(Kind::Elf, image.base, options.mxcsr()),
         ),
         ImageBytes::Pe(image) if options.specialize.is_some() => Some(
-            executable::specialization_origin(Kind::Pe, image.base(), mxcsr),
+            executable::specialization_origin(Kind::Pe, image.base(), options.mxcsr()),
         ),
         ImageBytes::Elf(image) => Some(image.origin(mxcsr)),
         ImageBytes::Pe(image) => Some(image.origin(mxcsr)),
@@ -692,9 +703,9 @@ fn run(
                     entry.pc
                 ));
             }
-            let scoped = executable::compact_pseudo(options) && resources.index.is_some();
+            let scoped = options.indexed_listing();
             let loaded = LoadedExecutable::Elf(image);
-            let (readonly, readonly_contract) = executable::readonly(loaded, options, scoped);
+            let (readonly, readonly_contract) = executable::readonly(loaded, options);
             let mappings = super::report_mappings(admitted);
             let code = admitted.executable().ranges();
             let scopes = if scoped {
@@ -730,7 +741,7 @@ fn run(
                 out,
                 options,
                 Inspection {
-                    label: &executable::label(Kind::Elf, mxcsr),
+                    label: &executable::label(Kind::Elf, options.mxcsr()),
                     target: MachineTarget::X86_SYSV,
                     abi: guest.abi,
                     names: &names,
@@ -760,9 +771,9 @@ fn run(
                     same_function: None,
                     ast,
                 },
-                executable::elf_listing_decoder(image, &lifter, options, scoped),
-                true,
-                false,
+                executable::elf_listing_decoder(image, &lifter, options),
+                Indirect::Resolve,
+                arch_common::Loads::Architectural,
             )
         }
         ImageBytes::Pe(image) => {
@@ -772,9 +783,9 @@ fn run(
                     entry.pc
                 ));
             }
-            let scoped = executable::compact_pseudo(options) && resources.index.is_some();
+            let scoped = options.indexed_listing();
             let loaded = LoadedExecutable::Pe(image);
-            let (readonly, readonly_contract) = executable::readonly(loaded, options, scoped);
+            let (readonly, readonly_contract) = executable::readonly(loaded, options);
             let numeric = if scoped {
                 loaded.numeric_subset(resources.project)
             } else {
@@ -807,7 +818,7 @@ fn run(
                 out,
                 options,
                 Inspection {
-                    label: &executable::label(Kind::Pe, mxcsr),
+                    label: &executable::label(Kind::Pe, options.mxcsr()),
                     target: MachineTarget::X86_WIN64,
                     abi: guest.abi,
                     names: &names,
@@ -835,8 +846,8 @@ fn run(
                     ast,
                 },
                 |root, at| decoder.decode(root, at, purpose),
-                true,
-                false,
+                Indirect::Resolve,
+                arch_common::Loads::Architectural,
             )
         }
         ImageBytes::Gba { rom: bytes, .. } => {
@@ -858,8 +869,7 @@ fn run(
                 let catalog = cartridge.function_catalog();
                 let mappings = cartridge::cartridge_mappings(cartridge);
                 let code = cartridge::cartridge_code(cartridge);
-                let scoped = resources.index.is_some() && executable::compact_pseudo(options);
-                let map = cartridge::cartridge_map(cartridge, &catalog, scoped)?;
+                let map = cartridge::cartridge_map(cartridge, &catalog, options)?;
                 let fn_scopes = cartridge::cartridge_scopes(&catalog);
                 let same_function =
                     |entry: Address, target: Address| scopes_contain(&fn_scopes, entry, target);
@@ -894,8 +904,8 @@ fn run(
                         ast,
                     },
                     |root, at| map.decode_scoped(root, at, lifter),
-                    true,
-                    aligned,
+                    Indirect::Resolve,
+                    aligned.into(),
                 );
             }
             if image.is_patched() && image.identity().matched_symbols() {
@@ -963,8 +973,8 @@ fn run(
                         }
                         image.decode(pc).map_err(|e| e.to_string())
                     },
-                    true,
-                    aligned,
+                    Indirect::Resolve,
+                    aligned.into(),
                 );
             }
             let readonly = ir_image::foldable_rom(bytes);
@@ -1010,8 +1020,8 @@ fn run(
                     ast,
                 },
                 |_, at| decoder.decode(at, lifter),
-                false,
-                aligned,
+                Indirect::DirectOnly,
+                aligned.into(),
             )
         }
 
@@ -1055,21 +1065,24 @@ fn run(
                     else {
                         return Ok(None);
                     };
-                    boot.decode_with_contract(at, Some(range.end), aligned)
+                    boot.decode_with_contract(at, Some(arch_common::StaticVa(range.end)), aligned.into())
                 },
-                false,
-                aligned,
+                Indirect::DirectOnly,
+                aligned.into(),
             )
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Indirect { DirectOnly, Resolve }
+
 fn inspect_static(
     out: &mut impl Write,
     options: &Options,
     module: Inspection<'_>,
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
-    resolve_indirect: bool,
-    aligned: bool,
+    indirect: Indirect,
+    loads: arch_common::Loads,
 ) -> Result<(), String> {
     // ELF process entry is 16-byte aligned, whereas a normal call pushes
     // eight bytes first. A shared analysis of both can assume only mod 8.
@@ -1140,15 +1153,9 @@ fn inspect_static(
     }
     let mut tails_enabled = true;
     if let Some(query) = &options.direction_slice {
-        let mem2reg = matches!(
-            options.view,
-            View::Clean {
-                private_stack: true
-            }
-        );
-        frame = query.frame(frame, project, mem2reg);
+        frame = query.frame(frame, project, options.view);
         tails_enabled = slice::generic_reason(
-            slice::non_ram(project, target.profile().isa() == arch_common::Isa::Gba),
+            slice::non_ram(project, target),
             frame,
             query.memory(),
         )
@@ -1160,7 +1167,10 @@ fn inspect_static(
     let declared = &Declarations::new(project, abi, target)?;
     let indexed_roots =
         options.root_only && module.index.is_some() || options.directional_or_specialized();
-    let limits = root_limits(options.limits, roots, indexed_roots);
+    let mut limits = options.limits;
+    if indexed_roots {
+        limits.max_functions = limits.max_functions.min(roots.len());
+    }
     // Executable specialization follows all locally decodable jumps. A
     // symbol on a switch case does not make that branch a machine call.
     let starts = if options.specialize.is_some() {
@@ -1197,7 +1207,7 @@ fn inspect_static(
         }
         Ok(unit)
     };
-    let resolver = resolve_indirect
+    let resolver = (indirect == Indirect::Resolve)
         .then_some(&mut resolver as &mut dyn ir_analysis::discover::IndirectResolver);
     let mut discovered = if let Some(project) = project {
         if options.specialize.is_some() {
@@ -1257,7 +1267,7 @@ fn inspect_static(
         &discovered,
         declared,
         decode,
-        aligned,
+        loads,
         &observation,
     )
 }
@@ -1323,17 +1333,6 @@ impl SpecializationLift {
     }
 }
 
-fn root_limits(
-    mut limits: ir_analysis::discover::Limits,
-    roots: &[Address],
-    indexed_roots: bool,
-) -> ir_analysis::discover::Limits {
-    if indexed_roots {
-        limits.max_functions = limits.max_functions.min(roots.len());
-    }
-    limits
-}
-
 #[allow(clippy::too_many_arguments)]
 fn report_discovery(
     out: &mut impl Write,
@@ -1342,9 +1341,10 @@ fn report_discovery(
     discovered: &ir_analysis::discover::Discovery,
     declared: &Declarations,
     mut decode: impl FnMut(Address, Address) -> Result<Option<Lifted>, String>,
-    aligned: bool,
+    loads: arch_common::Loads,
     observation: &ir_passes::ObservationContract,
 ) -> Result<(), String> {
+    let aligned = loads == arch_common::Loads::Aligned;
     let Inspection {
         label,
         target,
@@ -1367,7 +1367,7 @@ fn report_discovery(
                 .unwrap_or_else(|| target::rule_packs(target)),
         },
     };
-    let mxcsr = executable::mxcsr(options.assume_default_mxcsr);
+    let mxcsr = options.mxcsr();
     let prune_policy = options.smt_prune.then(|| prune::Policy {
         declared: !declared.contracts.is_empty()
             || discovered
@@ -1426,15 +1426,12 @@ fn report_discovery(
                     memory: query.memory(),
                     image_contract: image.origin,
                     aligned_loads: aligned,
-                    non_ram: slice::non_ram(
-                        project,
-                        target.profile().isa() == arch_common::Isa::Gba,
-                    ),
+                    non_ram: slice::non_ram(project, target),
                 },
                 query,
             )?;
             if options.format != Format::Pseudo {
-                return report.write(out, options.format == Format::SliceJson);
+                return report.write(out, options.format);
             }
             slice_memory = Some(query.memory());
             slice_window = Some(report.pseudo_window(options.window_radius, options.window_limit));

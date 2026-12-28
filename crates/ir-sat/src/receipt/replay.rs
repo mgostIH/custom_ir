@@ -435,6 +435,18 @@ impl OriginalBodies {
     }
 }
 
+/// Original machine values must already have the canonical register form.
+/// GBA bounds are enforced by the host's physical mapping, not by the ABI.
+pub(crate) fn check_machine_pointer(machine: MachineKind, address: u64) -> Result<(), Refusal> {
+    if machine == MachineKind::GbaAapcs
+        || machine.target().profile().pointer_layout().is_canonical_address(address)
+    {
+        Ok(())
+    } else {
+        Err(Refusal::AbiMismatch)
+    }
+}
+
 /// The invocation stack is shared by full receipt replay and the check host.
 /// The step that returned Call already captured the edge's parallel arguments.
 pub(crate) trait BoundaryHost {

@@ -685,8 +685,10 @@ pub fn evaluate_indexed(
 
     let cfg = guest.config(
         opts.max_steps,
-        opts.assume_default_mxcsr,
-        opts.include_initial_data,
+        crate::eval::GuestMappings {
+            assume_default_mxcsr: opts.assume_default_mxcsr,
+            include_initial_data: opts.include_initial_data,
+        },
     )?;
     let contract = super::EvalContract {
         abi: guest.abi.name.to_owned(),
@@ -993,7 +995,7 @@ mod tests {
                 linked_library: false,
             },
         };
-        let mut cfg = guest.config(128, false, false)?;
+        let mut cfg = guest.config(128, crate::eval::GuestMappings::default())?;
         site_inputs(
             &guest,
             &mut cfg,

@@ -287,8 +287,8 @@ fn decode_u16_at(bytes: &[u8], pos: usize, enc: TextEncoding) -> Option<u16> {
     }
 }
 
-fn eq_pattern(hay: &[u8], needle: &[u8], enc: TextEncoding, ignore_case: bool) -> bool {
-    if !ignore_case {
+fn eq_pattern(hay: &[u8], needle: &[u8], enc: TextEncoding, case: CaseSensitivity) -> bool {
+    if case == CaseSensitivity::Sensitive {
         return hay == needle;
     }
     match enc {
@@ -319,8 +319,8 @@ fn eq_pattern(hay: &[u8], needle: &[u8], enc: TextEncoding, ignore_case: bool) -
     }
 }
 
-fn first_byte_matches(b: u8, n0: u8, enc: TextEncoding, ignore_case: bool) -> bool {
-    if !ignore_case {
+fn first_byte_matches(b: u8, n0: u8, enc: TextEncoding, case: CaseSensitivity) -> bool {
+    if case == CaseSensitivity::Sensitive {
         return b == n0;
     }
     match enc {
@@ -429,9 +429,8 @@ fn scan_text(
     spans: &[ImageSpan<'_>],
     pattern: &str,
     choice: EncodingChoice,
-    ignore_case: bool,
-    referenced_only: bool,
-    join: Option<&LiteralJoinIndex>,
+    case: CaseSensitivity,
+    references: Option<&LiteralJoinIndex>,
 ) -> Result<(Vec<RawLitHit>, bool)> {
     if pattern.is_empty() {
         return Ok((Vec::new(), false));
@@ -467,16 +466,14 @@ fn scan_text(
             let last = span.bytes.len() - needle.len();
             let mut pos = 0usize;
             while pos <= last {
-                if first_byte_matches(span.bytes[pos], n0, enc, ignore_case)
-                    && eq_pattern(&span.bytes[pos..pos + needle.len()], &needle, enc, ignore_case)
+                if first_byte_matches(span.bytes[pos], n0, enc, case)
+                    && eq_pattern(&span.bytes[pos..pos + needle.len()], &needle, enc, case)
                 {
                     let (lit_start, lit_end, terminated, truncated) =
                         expand_text_bounds(span, pos, needle.len(), enc);
                     let start_va = span.start.saturating_add(lit_start as u64);
                     let end_va = span.start.saturating_add(lit_end as u64);
-                    if referenced_only
-                        && join.is_some_and(|dir| !dir.has_material_reference(start_va, end_va))
-                    {
+                    if references.is_some_and(|dir| !dir.has_material_reference(start_va, end_va)) {
                         pos += 1;
                         continue;
                     }
@@ -520,8 +517,7 @@ fn scan_text(
 fn scan_bytes(
     spans: &[ImageSpan<'_>],
     needle: &[u8],
-    referenced_only: bool,
-    join: Option<&LiteralJoinIndex>,
+    references: Option<&LiteralJoinIndex>,
 ) -> Result<(Vec<RawLitHit>, bool)> {
     if needle.len() > MAX_LITERAL_BYTES {
         return Err(SdkError::invalid_argument(format!(
@@ -541,9 +537,7 @@ fn scan_bytes(
             }
             let start_va = span.start.saturating_add(pos as u64);
             let end_va = start_va.saturating_add(needle.len() as u64);
-            if referenced_only
-                && join.is_some_and(|dir| !dir.has_material_reference(start_va, end_va))
-            {
+            if references.is_some_and(|dir| !dir.has_material_reference(start_va, end_va)) {
                 continue;
             }
             if hits.len() >= MAX_SCAN_MATCHES {
@@ -681,19 +675,17 @@ fn canonical_pointer_target(image: &AdmittedImage, target: u64) -> Option<u64> {
 }
 
 struct PointerPatterns {
-    word_bits: u16,
-    big_endian: bool,
+    layout: arch_common::PointerLayout,
     canonical: Option<u64>,
     words: Vec<(u64, Option<&'static str>)>,
 }
 
 fn pointer_patterns(image: &AdmittedImage, target: u64) -> PointerPatterns {
     let abi = image.abi();
-    let (word_bits, big_endian) = pointer_word_format(abi);
+    let layout = image.target().profile().pointer_layout();
     let Some(canonical) = canonical_pointer_target(image, target) else {
         return PointerPatterns {
-            word_bits,
-            big_endian,
+            layout,
             canonical: None,
             words: Vec::new(),
         };
@@ -715,8 +707,7 @@ fn pointer_patterns(image: &AdmittedImage, target: u64) -> PointerPatterns {
         }
     }
     PointerPatterns {
-        word_bits,
-        big_endian,
+        layout,
         canonical: Some(canonical),
         words,
     }
@@ -741,17 +732,17 @@ fn scan_pointers_raw(
     spans: &[ImageSpan<'_>],
     target: u64,
     exact_aapcs_pc: Option<Pc>,
-) -> (u16, bool, Option<u64>, Vec<RawPtrHit>, bool) {
+) -> (arch_common::PointerLayout, Option<u64>, Vec<RawPtrHit>, bool) {
     let abi_name = image.abi().name;
     let PointerPatterns {
-        word_bits,
-        big_endian,
+        layout,
         canonical,
         words: wanted,
     } = pointer_patterns(image, target);
-    let step = (word_bits / 8) as usize;
-    if step == 0 || wanted.is_empty() {
-        return (word_bits, big_endian, canonical, Vec::new(), false);
+    let step = usize::from(layout.storage_bytes);
+    let big_endian = layout.is_big_endian();
+    if wanted.is_empty() {
+        return (layout, canonical, Vec::new(), false);
     }
     let mut out = Vec::new();
     let mut scan_capped = false;
@@ -805,15 +796,14 @@ fn scan_pointers_raw(
             break;
         }
     }
-    (word_bits, big_endian, canonical, out, scan_capped)
+    (layout, canonical, out, scan_capped)
 }
 
 fn materialize_pointer(
     raw: RawPtrHit,
     spans: &[ImageSpan<'_>],
     image: &AdmittedImage,
-    word_bits: u16,
-    big_endian: bool,
+    layout: arch_common::PointerLayout,
     canonical_target: u64,
     join: Option<&LiteralJoinIndex>,
 ) -> PointerMatch {
@@ -837,8 +827,8 @@ fn materialize_pointer(
     PointerMatch {
         address: raw.word_va,
         target: canonical_target,
-        word_bits,
-        big_endian,
+        word_bits: layout.storage_bits(),
+        big_endian: layout.is_big_endian(),
         encoded_word: raw.encoded_word,
         section: clean_section(span.name),
         immutable: span.immutable,
@@ -926,7 +916,7 @@ pub fn pointer_matches_for_xref(
     if canonical_pointer_target(image, target_addr) != Some(target_addr) {
         return (Vec::new(), 0, false, scope_label);
     }
-    let (word_bits, big_endian, canonical, mut raws, scan_capped) =
+    let (layout, canonical, mut raws, scan_capped) =
         scan_pointers_raw(image, &spans, target_addr, target_pc);
     let total = raws.len();
     let cap = limit.min(50);
@@ -935,7 +925,7 @@ pub fn pointer_matches_for_xref(
     let matches = match canonical {
         Some(canon) => raws
             .into_iter()
-            .map(|r| materialize_pointer(r, &spans, image, word_bits, big_endian, canon, join))
+            .map(|r| materialize_pointer(r, &spans, image, layout, canon, join))
             .collect(),
         None => Vec::new(),
     };
@@ -972,6 +962,7 @@ pub fn search_image_report(
         Some(session) => Some(session.literal_join_index().map_err(SdkError::analysis)?),
         None => None,
     };
+    let references = join.as_ref().filter(|_| req.referenced_only);
     let limit = match format {
         ReportFormat::Json => Some(req.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
         ReportFormat::Text => req.limit,
@@ -996,9 +987,8 @@ pub fn search_image_report(
                 &spans,
                 pattern,
                 *encoding,
-                *ignore_case,
-                req.referenced_only,
-                join.as_ref(),
+                if *ignore_case { CaseSensitivity::AsciiInsensitive } else { CaseSensitivity::Sensitive },
+                references,
             )?;
             let total = raws.len();
             if req.result_offset >= total {
@@ -1035,7 +1025,7 @@ pub fn search_image_report(
         SearchMode::Bytes { hex } => {
             let needle = bytes::decode_hex_bytes(hex).map_err(SdkError::invalid_argument)?;
             let (mut raws, capped) =
-                scan_bytes(&spans, &needle, req.referenced_only, join.as_ref())?;
+                scan_bytes(&spans, &needle, references)?;
             let total = raws.len();
             if req.result_offset >= total {
                 raws.clear();
@@ -1069,7 +1059,7 @@ pub fn search_image_report(
             )
         }
         SearchMode::Pointer { address } => {
-            let (word_bits, big_endian, canonical, mut raws, capped) =
+            let (layout, canonical, mut raws, capped) =
                 scan_pointers_raw(image, &spans, *address, None);
             let total = raws.len();
             if req.result_offset >= total {
@@ -1091,8 +1081,7 @@ pub fn search_image_report(
                             r,
                             &spans,
                             image,
-                            word_bits,
-                            big_endian,
+                            layout,
                             canon,
                             join.as_ref(),
                         )

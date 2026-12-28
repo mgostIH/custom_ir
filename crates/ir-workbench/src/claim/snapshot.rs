@@ -68,7 +68,7 @@ pub mod preservation;
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut sha = Sha256::new();
     sha.update(bytes);
-    super::format::digest_hex(&sha.finish())
+    arch_common::hex_bytes(&sha.finish())
 }
 
 /// Explicit conditional premise stating that instruction fetch over
@@ -381,7 +381,7 @@ impl Lifter for MipsSnapshotLifter {
     }
 
     fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
-        arch_mips::Vr4300.lift_with_load_contract(w, self.aligned_loads)
+        arch_mips::Vr4300.lift_with_load_contract(w, self.aligned_loads.into())
     }
 }
 
@@ -618,7 +618,7 @@ fn bound_premises(premise: &AssumesFrozenFetchWindow, domain: &DomainSummary) ->
     if domain.default_mxcsr {
         out.push(PremiseSummary {
             kind: "default_mxcsr",
-            id: Some(super::format::digest_hex(
+            id: Some(arch_common::hex_bytes(
                 ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
             )),
             detail: None,
@@ -639,7 +639,7 @@ fn bound_premises_json(premise: &AssumesFrozenFetchWindow, domain: &DomainSummar
     if domain.default_mxcsr {
         out.push(json!({
             "kind": "default_mxcsr",
-            "id": super::format::digest_hex(
+            "id": arch_common::hex_bytes(
                 ir_sat::receipt::PremiseId::default_mxcsr().key().bytes(),
             ),
         }));
@@ -777,7 +777,7 @@ impl FrozenDecision {
             sites,
             domain: Some(domain),
             premises,
-            observation_policy: "frozen_snapshot",
+            observation_policy: ConclusionScope::FrozenSnapshot,
             control_coverage,
             proof_method,
             local_proof,

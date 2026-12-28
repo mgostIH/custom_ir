@@ -750,7 +750,7 @@ impl crate::receipt::BoundaryHost for Host<'_> {
         let ok = match self.contract.address_rule() {
             AddressRule::Flat64 => true,
             AddressRule::GbaPhysical => u32::try_from(a).is_ok(),
-            AddressRule::X86Canonical48 => (((a << 16) as i64 >> 16) as u64) == a,
+            AddressRule::X86Canonical48 => arch_common::registers::x86::canonical(a),
             AddressRule::MipsSignExtended32 => a as i32 as i64 as u64 == a,
         };
         ok.then_some(()).ok_or(crate::receipt::Refusal::AbiMismatch)

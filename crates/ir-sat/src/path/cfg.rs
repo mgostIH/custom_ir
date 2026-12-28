@@ -29,8 +29,15 @@ pub(super) fn ends_bypass(term: &Term, block: BlockId, calls: Option<&crate::rec
 impl<'f> Plan<'f> {
     /// `traps[b]`: block `b` always traps before its terminator, so its edges are
     /// never taken.
-    pub fn new(f: &'f Function, at: BlockId, max_blocks: usize, traps: &[bool], bypass: bool, first_visit: bool, calls: Option<&crate::receipt::PathPlan>) -> Result<Self, Stop> {
-        let at = at.0 as usize;
+    pub fn new(
+        f: &'f Function,
+        target: &super::Target<'_>,
+        max_blocks: usize,
+        traps: &[bool],
+        calls: Option<&crate::receipt::PathPlan>,
+    ) -> Result<Self, Stop> {
+        let at = target.block.0 as usize;
+        let super::Target { bypass, first_visit, .. } = *target;
         let count = f.blocks.len();
         if at >= count {
             return Err(Stop::Unsupported);

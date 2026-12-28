@@ -1298,7 +1298,7 @@ impl IndexOptions {
                 matches!(flag.as_str(), "--global-struct" | "--who-touches" | "--xrefs" | "--refs-from" | "--indirect-tables")
             })
         {
-            return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, --indirect-tables, or --literals".into());
+            return Err("guest image flags require --global-struct, --who-touches, --xrefs, --refs-from, or --indirect-tables".into());
         }
         if self.queries.is_empty() {
             return session.query_with_options("--stats", None, out, project, hardware, self.query_options());

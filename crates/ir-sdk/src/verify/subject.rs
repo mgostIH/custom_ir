@@ -134,7 +134,7 @@ fn needs_live_gba(c: &ir_sat::spec::Contract) -> bool {
 impl Subject {
     pub fn load(input: Input<'_>, options: LoadOptions<'_>) -> Result<Self> {
         let aligned = options.aligned;
-        let mxcsr = matches!(options.mxcsr, MxcsrPolicy::DefaultControlsAtOpSites);
+        let mxcsr = options.mxcsr;
         let houdini = options.houdini;
         if matches!(
             &input,
@@ -171,7 +171,7 @@ impl Subject {
         {
             return Err("aligned loads require a GBA image without receipts".into());
         }
-        if mxcsr
+        if mxcsr == MxcsrPolicy::DefaultControlsAtOpSites
             && !matches!(
                 input,
                 Input::Files {

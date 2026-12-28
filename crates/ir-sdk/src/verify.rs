@@ -81,13 +81,12 @@ impl<'a> ReceiptSession<'a> {
         program: &'a Program<T>,
         policy: MxcsrPolicy,
     ) -> std::result::Result<Self, Refusal> {
-        let mxcsr = matches!(policy, MxcsrPolicy::DefaultControlsAtOpSites);
         claim::receipts::Session::load(
             dir,
             program.image(),
             program.base.source().map(std::sync::Arc::as_ref),
             None,
-            mxcsr,
+            policy,
         )
         .map(Self::from_workbench)
     }

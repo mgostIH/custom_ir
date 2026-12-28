@@ -149,7 +149,7 @@ pub(super) fn run(
                 .filter(|_| status != SiteReachability::Witnessed),
             &control,
         );
-        let mut row = record(&decision, &reach, ctx.subject.machine().is_some());
+        let mut row = record(&decision, &reach);
         row["site"] = site.into();
         row["kind"] = report.kind.as_ref().into();
         row["site_reachability"] = reach.status().as_str().into();

@@ -925,8 +925,10 @@ fn execute_concolic_inner(
     let cfg = guest
         .config(
             spec.limits.max_steps,
-            spec.assume_default_mxcsr,
-            spec.include_initial_data,
+            crate::eval::GuestMappings {
+                assume_default_mxcsr: spec.assume_default_mxcsr,
+                include_initial_data: spec.include_initial_data,
+            },
         )
         .map_err(SdkError::invalid_argument)?;
 

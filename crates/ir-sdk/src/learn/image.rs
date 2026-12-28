@@ -74,8 +74,7 @@ pub(super) fn bind_coordinates(
 pub(super) fn lift(
     image: &Image,
     c: &mut Contract,
-    mxcsr: bool,
-    initial_data: bool,
+    options: ImageOptions<'_>,
 ) -> Result<(Program, Setup), String> {
     if !c.bodies.is_empty() || c.table.is_some() && !c.handlers.is_empty() {
         return Err(
@@ -107,7 +106,11 @@ pub(super) fn lift(
     }
     let elf = eval::cartridge_elf(image)?;
     let guest = Guest::new(image, elf.as_ref())?;
-    let mut config = guest.config(10_000, mxcsr, initial_data)?;
+    let mxcsr = options.mxcsr == crate::MxcsrPolicy::DefaultControlsAtOpSites;
+    let mut config = guest.config(10_000, eval::GuestMappings {
+        assume_default_mxcsr: mxcsr,
+        include_initial_data: options.include_initial_data,
+    })?;
     if let Some(reg) = config.mxcsr_reg.filter(|_| mxcsr) {
         // The strict lift still checks the effects of a nondefault explicit binding.
         config
@@ -141,7 +144,7 @@ pub(super) fn lift(
         }
         // The declared table admits only those bytes of the boot payload, not the
         // rest of its initially writable storage.
-        if !initial_data {
+        if !options.include_initial_data {
             let end = table
                 .address
                 .checked_add(4 * table.count as u64)
@@ -299,7 +302,7 @@ pub(super) fn lift(
         let Some(body) = eval::lift_body(
             root,
             guest.abi.pointer_width,
-            setup.layout.is_some(),
+            guest.call_normalization(),
             |at| {
                 let unit = guarded_decode(image, at, || guest.decode(root, at))?;
                 if matches!(image.bytes(), ImageBytes::N64(_))

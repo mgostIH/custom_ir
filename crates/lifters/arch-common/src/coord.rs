@@ -89,6 +89,15 @@ impl<A: AddressSpace> ByteSpan<A> {
     }
 }
 
+impl ByteSpan<FileOffset> {
+    /// A file span never indexes guest memory, and must fit the host slice.
+    pub fn slice(self, file: &[u8]) -> Option<&[u8]> {
+        let start = usize::try_from(self.start.get()).ok()?;
+        let end = usize::try_from(self.end_raw()).ok()?;
+        file.get(start..end)
+    }
+}
+
 /// An instruction address in a virtual address space. Relocate an RVA or map
 /// a file offset to a virtual address before constructing it.
 ///
@@ -295,5 +304,8 @@ mod tests {
         assert_eq!(static_to_file(section, FileOffset(0x300), StaticVa(0x0fff)), None);
         assert_eq!(static_to_file(section, FileOffset(0x300), StaticVa(0x1010)), None);
         assert_eq!(static_to_file(section, FileOffset(u64::MAX), StaticVa(0x1001)), None);
+        let extent = ByteSpan::new(FileOffset(1), 2).expect("file extent");
+        assert_eq!(extent.slice(b"abc"), Some(&b"bc"[..]));
+        assert_eq!(extent.slice(b"ab"), None);
     }
 }

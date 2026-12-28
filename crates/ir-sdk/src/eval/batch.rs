@@ -345,8 +345,10 @@ pub fn evaluate_call_sites(
     let mut cfg = guest
         .config(
             opts.max_steps,
-            opts.assume_default_mxcsr,
-            opts.include_initial_data,
+            crate::eval::GuestMappings {
+                assume_default_mxcsr: opts.assume_default_mxcsr,
+                include_initial_data: opts.include_initial_data,
+            },
         )
         .map_err(SdkError::invalid_argument)?;
 

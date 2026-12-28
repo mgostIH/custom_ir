@@ -4,14 +4,7 @@ use ir_core::{ast::BlockId, provenance::Address};
 use ir_sat::receipt::{Admission, Evidence, PremiseId, Refusal};
 use serde_json::{Value, json};
 pub const DEFAULT_MXCSR: &str = "MXCSR & !0x603f == 0x1f80 at every modeled SSE operation, including callees; rounding and sticky flags remain dynamic";
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(text, "{b:02x}").expect("string");
-    }
-    text
-}
+pub use arch_common::hex_bytes as hex;
 
 pub fn refusal(reason: Option<&Refusal>, message: &str) -> Value {
     let (kind, detail) = match reason {

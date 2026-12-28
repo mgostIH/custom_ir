@@ -308,7 +308,7 @@ pub fn lift_function<T: Target, K: CodeState>(
                 {
                     return Ok(None);
                 }
-                n64.decode_with_contract(at, Some(span.end), use_aligned)
+                n64.decode_with_contract(at, Some(arch_common::StaticVa(span.end)), use_aligned.into())
             }
         },
         None,
@@ -499,7 +499,7 @@ impl LiftedFunction {
             memory: MemoryContract::Normal,
             image_contract: "already lifted canonical body",
             aligned_loads: false,
-            non_ram: super::slice::non_ram(None, self.machine == arch_common::MachineTarget::GBA),
+            non_ram: super::slice::non_ram(None, self.machine),
         }, &query).map_err(SdkError::analysis)?;
         Ok(report.compact())
     }

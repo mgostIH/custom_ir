@@ -313,7 +313,7 @@ pub(super) fn fixture(
                 ir_image::fixture::n64::decode_with_contract(
                     fixture.readonly[0].1,
                     at,
-                    code_end(&ranges, at),
+                    code_end(&ranges, at).map(arch_common::StaticVa),
                     ctx.request.options.assume_aligned_loads.into(),
                 )
             } else {
@@ -634,7 +634,7 @@ pub(super) fn n64(
             let Some(end) = code_end(code, at) else {
                 return Ok(None);
             };
-            rom.decode_with_contract(at, Some(end), opts.assume_aligned_loads)
+            rom.decode_with_contract(at, Some(arch_common::StaticVa(end)), opts.assume_aligned_loads.into())
         },
     )
 }

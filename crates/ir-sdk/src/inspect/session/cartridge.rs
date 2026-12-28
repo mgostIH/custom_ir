@@ -46,10 +46,10 @@ pub(super) fn cartridge_scopes(
 pub(crate) fn cartridge_map<'a>(
     cartridge: &ExecutableRom<'_, 'a>,
     catalog: &BTreeMap<Address, (String, u64)>,
-    scoped: bool,
+    options: &super::Options,
 ) -> Result<ExecutableMap<'a>, String> {
     let code = ExecutableMap::new(cartridge.image_bytes(), cartridge.code_windows())?;
-    Ok(if scoped {
+    Ok(if options.indexed_listing() {
         code.with_scopes(cartridge_scopes(catalog))
     } else {
         code

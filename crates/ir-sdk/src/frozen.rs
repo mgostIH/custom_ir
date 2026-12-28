@@ -154,15 +154,6 @@ fn check_fixed_output_overlap(
     Ok(())
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 /// Output placement mode selected on [`MaterializeBuilder`].
 #[derive(Clone, Copy, Debug)]
 enum OutputTarget {
@@ -374,8 +365,10 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
         let mut cfg = guest
             .config(
                 self.max_steps,
-                self.assume_default_mxcsr,
-                self.include_initial_data,
+                crate::eval::GuestMappings {
+                    assume_default_mxcsr: self.assume_default_mxcsr,
+                    include_initial_data: self.include_initial_data,
+                },
             )
             .map_err(SdkError::invalid_argument)?;
 
@@ -1206,7 +1199,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
                 pc: format!("{:#x}", cursor.pc),
                 context: cursor.context.0,
                 len: unit.len,
-                bytes_hex: hex_lower(window.bytes),
+                bytes_hex: arch_common::hex_bytes(window.bytes),
                 text,
                 target: cursor == self.address(),
                 delay_slot: isa == Isa::MipsO32 && unit.len == 8,

@@ -14,7 +14,7 @@ pub(crate) fn effective_address(b: &mut Builder, w: u32) -> Val {
 /// Check the natural alignment before issuing an integer or coprocessor memory request.
 pub(crate) fn aligned_access(b: &mut Builder, addr: Val, width: Width, store: bool) -> Access {
     let align = width.bits() / 8;
-    if align > 1 && (store || !b.aligned_loads) {
+    if align > 1 && (store || b.loads == arch_common::Loads::Architectural) {
         let low = b.bin(Binary::And, addr, lit(Width::B64, u64::from(align - 1)));
         let misaligned = b.bin(Binary::Ne, low, lit(Width::B64, 0));
         b.trap_if(misaligned, TrapReason::Arch(if store { 5 } else { 4 }));

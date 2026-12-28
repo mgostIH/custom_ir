@@ -67,25 +67,26 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(card.metrics(code)['shift_masks'], 0)
 
     def test_corpus_overrides_preserve_target_selectors(self):
-        with patch.object(card, 'render', return_value=b'return;') as render, contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(card, 'render_cmd', return_value=b'return;') as render, contextlib.redirect_stdout(io.StringIO()):
             status = card.main(['--binary', 'one', '--bench-dir', 'bench', '--pe-dir', 'pe',
                                 '--emerald-dir', 'roms/gba', '--sm64-rom', 'roms/test.n64'])
         self.assertEqual(status, 0)
-        suite = {call.args[1] for call in render.call_args_list}
+        suite = {call.args[1][1:-2] for call in render.call_args_list}
+        self.assertTrue(all(call.args[1][0] == 'pseudo' for call in render.call_args_list))
         self.assertEqual(len(suite), 9)
         self.assertIn(('--elf', Path('bench/obf_hard.elf'), '--symbol', 'op_add_mba'), suite)
         self.assertIn(('--pe', Path('pe/sqlite3.dll'), '--symbol', 'sqlite3_strnicmp'), suite)
-        self.assertIn(('--real', Path('roms/gba'), '--symbol', 'SetGpuReg_ForcedBlank'), suite)
+        self.assertIn(('--gba', Path('roms/gba'), '--symbol', 'SetGpuReg_ForcedBlank'), suite)
         self.assertIn(('--n64', Path('roms/test.n64'), '--entry', '0x80249494'), suite)
 
     def compare(self, mismatch):
-        def render(binary, target, strict):
+        def render(binary, target, strict=False):
             if strict:
-                return b'strict\n' if not mismatch or binary == 'old' or target[0] == '--elf' else b'strict'
+                return b'strict\n' if not mismatch or binary == 'old' or target[1] == '--elf' else b'strict'
             return b'goto bb1;\n' if binary == 'old' else b'return;\n'
 
-        targets = {'one': ('--elf',), 'two': ('--real',)}
-        with tempfile.TemporaryDirectory() as temp, patch.object(card, 'render', render), patch.object(card, 'targets', return_value=targets):
+        targets = {'one': ('--elf',), 'two': ('--gba',)}
+        with tempfile.TemporaryDirectory() as temp, patch.object(card, 'render_cmd', render), patch.object(card, 'targets', return_value=targets):
             md, data = Path(temp, 'result.md'), Path(temp, 'result.json')
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
@@ -116,7 +117,7 @@ class ScorecardTests(unittest.TestCase):
 
     def test_single_binary_excludes_pe(self):
         out = io.StringIO()
-        with patch.object(card, 'render', return_value=b'return;'), contextlib.redirect_stdout(out):
+        with patch.object(card, 'render_cmd', return_value=b'return;'), contextlib.redirect_stdout(out):
             self.assertEqual(card.main([
                 '--binary', 'one', '--non-pe-only',
                 '--bench-dir', 'bench', '--emerald-dir', 'gba', '--sm64-rom', 'sm64.n64',
@@ -160,9 +161,144 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(ext['display_summaries'], 2)
         self.assertGreaterEqual(ext['max_line_len'], ext['p95_line_len'])
 
+    def test_frozen_argv_is_confined_to_baseline_including_gd_and_fp(self):
+        calls = []
+
+        def run(argv):
+            calls.append(tuple(map(str, argv)))
+            return b'fn root() { return; }\n'
+
+        suite = card.targets(Path('bench'), Path('pe'), Path('gba'), Path('test.n64'))
+        with patch.object(card.subprocess, 'check_output', run):
+            report = card.score({'baseline': 'old', 'candidate': 'new'}, suite,
+                                card.fp_targets(Path('pe')), card.gd_stress_targets(Path('gd'), Path('idx')))
+        self.assertEqual(report['strict_mismatches'], [])
+        for binary, action, *args in calls:
+            if binary == 'old':
+                if action == 'query':
+                    self.assertEqual(args, ['idx', '--function', '0x140470d30'])
+                    continue
+                self.assertEqual(action, 'inspect')
+                self.assertIn('--root-only', args)
+                self.assertEqual(args[args.index('--format') + 1], 'pseudo')
+                self.assertNotIn('--strict', args)
+            elif action == 'index':
+                self.assertEqual(args, ['--query', 'idx', '--function', '0x140470d30'])
+            else:
+                self.assertEqual(action, 'pseudo')
+                self.assertIn(args[0], ('--elf', '--pe', '--gba', '--n64'))
+                self.assertFalse(set(args) & {'--real', '--root-only', '--pseudo-strict', '--format'})
+        self.assertTrue(any(c[:4] == ('old', 'inspect', '--real', 'gba') and c[-1] == '--pseudo-strict' for c in calls))
+        self.assertTrue(any(c[:4] == ('new', 'pseudo', '--gba', 'gba') and c[-1] == '--strict' for c in calls))
+        self.assertTrue(any(c[:4] == ('new', 'pseudo', '--pe', 'gd') and '--index' in c and c[-1] == '--strict' for c in calls))
+
+    def test_projections_are_extra_candidate_only_and_preserve_full_strict_bytes(self):
+        strict = b'fn root() { return; }\r\n'
+        calls = []
+
+        def run(argv):
+            calls.append(argv)
+            if argv[-2:] == ['--format', 'json']:
+                return b'{}\n' if '--zoom' in argv else b'{"a":1}\n'
+            if '--zoom' in argv:
+                return b'bb0: return;\n'
+            return strict
+
+        with patch.object(card.subprocess, 'check_output', run):
+            report = card.score({'baseline': 'old', 'candidate': 'new'},
+                                {'one': ('--elf', 'test.elf', '--entry', '1')}, zoom='bb0', json_size=True)
+        self.assertEqual(len([c for c in calls if c[0] == 'old']), 2)
+        self.assertTrue(all('--zoom' not in c and 'json' not in c for c in calls if c[0] == 'old'))
+        entry = report['functions']['one']['candidate']
+        self.assertEqual(entry['strict_sha256'], hashlib.sha256(strict).hexdigest())
+        self.assertEqual(entry['json_bytes'], 8)
+        self.assertEqual(entry['zoom']['json_bytes'], 3)
+        self.assertEqual(entry['zoom']['extended']['bytes'], len(b'bb0: return;\n'))
+        self.assertIn('| one | 8 | bb0 | 13 | 3 |', card.markdown(report))
+        with patch.object(card.subprocess, 'check_output', return_value=b'fn a() {}\nfn b() {}\n'):
+            with self.assertRaisesRegex(ValueError, 'expected one root'):
+                card.render_cmd('bin', ('pseudo', '--pe', 'test.dll', 'root'))
+
+    def test_qualified_zoom_only_runs_for_the_named_candidate(self):
+        target = 'GD::0x140512390(standalone)'
+        calls = []
+
+        def run(argv):
+            if '--zoom' in argv:
+                calls.append(argv)
+                if argv[0] != 'new' or '--index' in argv or '0x140512390' not in argv:
+                    self.fail(f'PC selector escaped its target: {argv}')
+                return b'bb2: return;\n'
+            return b'fn root() { return; }\n'
+
+        with patch.object(card.subprocess, 'check_output', run):
+            report = card.score({'baseline': 'old', 'candidate': 'new'},
+                                {'elf': ('--elf', 'test.elf', '--symbol', 'main')},
+                                card.fp_targets(Path('pe')), card.gd_stress_targets('gd.exe', 'gd.idx'),
+                                zoom=f'{target}=pc:0x140512390', json_size=True)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(c[c.index('--zoom') + 1] == 'pc:0x140512390' for c in calls))
+        self.assertIn('zoom', report['gd_stress'][target]['candidate'])
+        self.assertNotIn('zoom', report['gd_stress'][target]['baseline'])
+        other = report['functions']['elf']['candidate']
+        self.assertNotIn('zoom', other)
+        self.assertIn('json_bytes', other)
+        self.assertIn('strict_sha256', other)
+
+    def test_cli_target_zoom_overrides_suite_default(self):
+        target = 'SM64::0x80249494'
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(card.subprocess, 'check_output', return_value=b'fn root() { return; }\n'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            data = Path(temp, 'report.json')
+            status = card.main([
+                '--binary', 'one', '--non-pe-only', '--bench-dir', 'bench', '--emerald-dir', 'gba',
+                '--sm64-rom', 'test.n64', '--zoom', '--zoom', f'{target}=pc:0x80249494',
+                '--json-out', str(data),
+            ])
+            report = json.loads(data.read_text(encoding='utf-8'))
+        self.assertEqual(status, 0)
+        self.assertEqual(report['functions'][target]['binary']['zoom']['spec'], 'pc:0x80249494')
+        self.assertEqual(report['functions']['SM64::0x80254f44']['binary']['zoom']['spec'], 'bb0')
+
+    def test_invalid_zoom_targets_fail_before_rendering(self):
+        for zoom in ('missing=bb0', 'GD::function:0x140470d30=bb0', 'elf=', ['elf=bb0', 'elf=bb1']):
+            with self.subTest(zoom=zoom), patch.object(card.subprocess, 'check_output') as run:
+                with self.assertRaisesRegex(ValueError, '--zoom'):
+                    card.score({'binary': 'bin'}, {'elf': ('--elf', 'test.elf')},
+                               gd_suite=card.gd_stress_targets('gd.exe', 'gd.idx'), zoom=zoom)
+                run.assert_not_called()
+
+    def test_redundant_zext_counts_positions_not_overlapping_patterns(self):
+        prefix = 'bb1(%1: bv32, %2: bv16):\n'
+        for expr, count in [
+            ('zext32(zext32(%1))', 2),
+            ('zext32(zext32(%2))', 1),
+            ('zext64(zext32(%1))', 1),
+            ('zext64(zext32(%2))', 1),
+            ('zext64(zext32(zext16(%2)))', 2),
+            ('zext32(%1); zext32(%1)', 2),
+            ('zext64(entry_$rax:bv64)', 1),
+            ('zext64(entry_$al:bv8)', 0),
+            ('zext64(entry_$rax:bv64 + 1)', 0),
+        ]:
+            with self.subTest(expr=expr):
+                self.assertEqual(card.extended_metrics(prefix + expr)['redundant_zext'], count)
+
+    def test_readability_counts_match_operands_and_skip_trivia(self):
+        text = '''bb1(%1: bv32, %2: bv64):
+          zext64(%1); zext64(%2); zext64(zext32(%x)); zext64(%unknown);
+          %r = rm(extract<1,bv3>(%2)); rm( extract<1, bv3>(%2) ); rm(%1);
+          concat<bv64>(%1, %1); device_read[1, bv8](); device_write[2,bv8](%x);
+          trap[3]; barrier[5]; read_input[2,bv8](); observe[guard]();
+          // rm(%1); extract<0,bv1>(%1); trap[3];
+          "concat<bv2>() zext64(%2) rm(%1) barrier[1]";
+        '''
+        ext = card.extended_metrics(text)
+        self.assertEqual((ext['concat'], ext['extract'], ext['redundant_zext'],
+                          ext['repeated_rm'], ext['observable_ops']), (1, 2, 2, 1, 6))
+
     def test_fp_and_gd_stress_lanes_include_strict_hashes_for_pseudo_only(self):
-        def fake_render(binary, target, strict):
-            return b'fn root() {\n  return;\n}\n'
 
         calls = []
 
@@ -173,7 +309,6 @@ class ScorecardTests(unittest.TestCase):
             return b'fn root() {\n  return;\n}\n'
 
         with tempfile.TemporaryDirectory() as temp, \
-                patch.object(card, 'render', fake_render), \
                 patch.object(card, 'render_cmd', fake_cmd):
             data = Path(temp, 'out.json')
             md = Path(temp, 'out.md')

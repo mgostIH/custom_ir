@@ -126,9 +126,3 @@ cargo run --locked --offline -p ir-sdk --example <NAME>
   89) live in `crates/ir-sdk/src/lib.rs` and run under
   `cargo test --locked --offline -p ir-sdk --doc`.
 
-## CLI and MCP
-
-Scripted command-line usage and the slim 12-tool MCP server (`<= 16,000 B`
-compact `tools/list`, no live runtime control in MCP, `--writable-overlay` gates
-`annotate`, and `patch` requires a bound image) are documented in the
-[repository README](../../README.md).

@@ -76,7 +76,7 @@ pub fn witness_json(w: &Witness) -> Value {
             "ordinal":ordinal,"block":r.site.0.0,"inst":r.site.1,"source":r.source,
             "width":r.value.width().bits(),"value":hex(&r.value),
             "invocation":r.invocation.0.iter().map(|call|json!({
-                "caller":digest_hex(call.site.caller.bytes()),
+                "caller":arch_common::hex_bytes(call.site.caller.bytes()),
                 "site":format!("{:?}",call.site.site),"pc":ir_analysis::Pc::from(call.site.source),
                 "machine_target":ir_analysis::Pc::from(call.site.machine_target),
                 "linked_target":ir_analysis::Pc::from(call.site.linked_target),
@@ -182,11 +182,3 @@ pub fn shown_value(value: ValueId, text: &str) -> String {
     }
 }
 
-pub(super) fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(text, "{b:02x}").expect("string");
-    }
-    text
-}

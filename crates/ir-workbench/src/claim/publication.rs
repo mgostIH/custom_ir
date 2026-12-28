@@ -93,11 +93,9 @@ pub fn reacquire(
     dependencies: Option<&Path>,
 ) -> Result<Prepared, Refusal> {
     receipts::with_originals(
-        image,
-        source,
+        receipts::VerifiedSource::for_receipt(image, source)?,
         None,
-        policy == MxcsrAssumption::DefaultControlsAtOpSites,
-        true,
+        policy,
         |lift| prepare(entry, dependencies, lift),
     )
 }

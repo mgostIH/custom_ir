@@ -447,11 +447,11 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
         use ir_workbench::claim::receipts::Session;
         let open =
             |dir: &Path, policy| Session::load(dir, program.image(), Some(&raw), None, policy);
-        let closed = open(&scalar, false)?;
-        let assumed = open(&conditional, true)?;
+        let closed = open(&scalar, MxcsrPolicy::Checked)?;
+        let assumed = open(&conditional, MxcsrPolicy::DefaultControlsAtOpSites)?;
         assert_ne!(closed.plan().roots(), assumed.plan().roots());
-        open(&nested, true)?;
-        open(&sse, true)?;
+        open(&nested, MxcsrPolicy::DefaultControlsAtOpSites)?;
+        open(&sse, MxcsrPolicy::DefaultControlsAtOpSites)?;
         let verdict = caller
             .compare(caller)
             .private_stack(X86Reg::RSP, StackLayout::new(32, 16, 8))
@@ -463,7 +463,11 @@ fn elf(dir: &Path, name: &str, store: u8, load: &str) -> Result<Fixture> {
             matches!(verdict, CompareVerdict::Conditional(_)),
             "{verdict:?}"
         );
-        for (package, policy) in [(&scalar, true), (&conditional, false), (&nested, false)] {
+        for (package, policy) in [
+            (&scalar, MxcsrPolicy::DefaultControlsAtOpSites),
+            (&conditional, MxcsrPolicy::Checked),
+            (&nested, MxcsrPolicy::Checked),
+        ] {
             assert!(
                 matches!(open(package, policy), Err(receipt::Refusal::Invalid(reason)) if reason.contains("MXCSR"))
             );
@@ -499,7 +503,7 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
             Default::default(),
             Default::default(),
         )?;
-        let session = Session::load(&a.package, &image, Some(&raw), None, false)?;
+        let session = Session::load(&a.package, &image, Some(&raw), None, MxcsrPolicy::Checked)?;
         let (&entry, (_, len)) = image
             .symbols()
             .functions()
@@ -522,7 +526,7 @@ fn nested_sysv_aliased_pointers_and_mutant_replay() -> Result<()> {
             prepare_machine(&image, request),
             Err(PreparationError::Receipt(receipt::Refusal::MappingMismatch))
         ));
-        assert!(Session::load(&a.package, &image, Some(&raw), Some(&project), false).is_err());
+        assert!(Session::load(&a.package, &image, Some(&raw), Some(&project), MxcsrPolicy::Checked).is_err());
     }
     for symbol in ["root", "corrupt", "shifted"] {
         let left = Image::<Elf64>::open_elf(&a.path)?;
@@ -656,9 +660,9 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
         Default::default(),
     )?;
     use ir_workbench::claim::receipts::Session;
-    Session::load(&conditional, &admitted, Some(&raw), None, true)?;
+    Session::load(&conditional, &admitted, Some(&raw), None, MxcsrPolicy::DefaultControlsAtOpSites)?;
     assert!(
-        matches!(Session::load(&conditional, &admitted, Some(&raw), None, false),
+        matches!(Session::load(&conditional, &admitted, Some(&raw), None, MxcsrPolicy::Checked),
         Err(receipt::Refusal::Invalid(reason)) if reason.contains("MXCSR"))
     );
     let start = file_offset(&raw, 0x6000);
@@ -708,7 +712,7 @@ fn win64_home_space_rejects_sysv_for_identical_pe_bytes() -> Result<()> {
         .into_verdict();
     assert_eq!(verdict.exit_code(), 0, "{verdict:?}");
     assert!(matches!(
-        Session::load(&packages[1], &admitted, Some(&raw), None, false),
+        Session::load(&packages[1], &admitted, Some(&raw), None, MxcsrPolicy::Checked),
         Err(receipt::Refusal::ImageMismatch)
     ));
     Ok(())

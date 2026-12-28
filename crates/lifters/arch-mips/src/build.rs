@@ -33,18 +33,18 @@ pub(crate) struct Builder {
     next: u32,
     blocks: Vec<Body>,
     here: BlockId,
-    pub(crate) aligned_loads: bool,
+    pub(crate) loads: arch_common::Loads,
     pub(crate) source: Bundle,
     pub(crate) provenance: Provenance,
     fallthrough: Option<BlockId>,
 }
 impl Builder {
-    pub(crate) fn new(source: Bundle, aligned_loads: bool) -> Self {
+    pub(crate) fn new(source: Bundle, loads: arch_common::Loads) -> Self {
         let mut b = Self {
             next: 0,
             blocks: vec![],
             here: BlockId(0),
-            aligned_loads,
+            loads,
             source,
             provenance: Provenance::new(),
             fallthrough: None,

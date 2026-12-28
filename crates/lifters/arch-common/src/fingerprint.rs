@@ -1,5 +1,16 @@
 //! Image identity for inspection and trace matching, not authentication.
 
+/// Lowercase hexadecimal in byte order, including leading zeroes.
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    out
+}
+
 /// Incremental SHA-1 hasher for structural digests without buffering inputs.
 #[derive(Clone)]
 pub struct Sha1 {

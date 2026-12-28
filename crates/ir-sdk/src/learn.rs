@@ -1080,7 +1080,7 @@ pub fn from_image(
         ) {
             return Err("learning requires matched cartridge symbols".into());
         }
-        image::lift(image, &mut contract, mxcsr, options.include_initial_data)?
+        image::lift(image, &mut contract, options)?
     };
     replay(contract, program, setup)
 }

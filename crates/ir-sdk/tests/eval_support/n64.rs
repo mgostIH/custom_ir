@@ -145,7 +145,7 @@ pub(super) fn decode_with_contract(
                 address: addr,
                 bytes,
             },
-            aligned,
+            aligned.into(),
         )
         .map(Some)
 }

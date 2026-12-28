@@ -137,9 +137,10 @@ pub struct ConditionalClaim {
 pub struct WitnessClaim {
     statement: BoundStatement,
     replay: Vec<Witness>,
-    scope: &'static str,
+    scope: ConclusionScope,
 }
 pub struct Inconclusive {
+    scope: ConclusionScope,
     reasons: NonEmptyReasons,
     local: Option<ProvedOnLiftedCfg>,
 }
@@ -207,7 +208,7 @@ impl WitnessClaim {
     pub fn witnesses(&self) -> &[Witness] {
         &self.replay
     }
-    pub fn scope(&self) -> &'static str {
+    pub fn scope(&self) -> ConclusionScope {
         self.scope
     }
 }
@@ -273,6 +274,11 @@ pub(super) fn decide(
 ) -> Result<Decision, String> {
     let unknown = |reason, local| {
         Decision::Unknown(Inconclusive {
+            scope: if matches!(control, ControlAssessment::Standalone) {
+                ConclusionScope::LiftedCfg
+            } else {
+                ConclusionScope::Machine
+            },
             reasons: NonEmptyReasons(reason),
             local,
         })
@@ -284,9 +290,9 @@ pub(super) fn decide(
                 return Err("missing replay evidence".into());
             }
             let scope = if matches!(control, ControlAssessment::Standalone) {
-                "lifted_cfg"
+                ConclusionScope::LiftedCfg
             } else {
-                "original_body_replay"
+                ConclusionScope::OriginalBodyReplay
             };
             return Ok(Decision::Witnessed(WitnessClaim {
                 statement,
@@ -409,7 +415,6 @@ pub struct CheckResult {
     pub(super) reachability: ReachabilityResult,
     pub(super) telemetry: QueryTelemetry,
     pub(super) outcome: Outcome,
-    pub(super) machine: bool,
     pub(super) detail: String,
     pub(super) record: Value,
 }
@@ -418,7 +423,7 @@ impl CheckResult {
         &self.decision
     }
     pub fn conclusion(&self) -> CheckedConclusion {
-        self.decision.conclusion(&self.reachability, self.machine)
+        self.decision.conclusion(&self.reachability)
     }
     pub fn reachability(&self) -> &ReachabilityResult {
         &self.reachability
@@ -444,17 +449,12 @@ impl serde::Serialize for CheckResult {
 
 /// Build presentation data in its final scope. Universal facts are never
 /// first installed on a machine record and then removed or renamed.
-pub(super) fn record(decision: &Decision, reach: &ReachabilityResult, machine: bool) -> Value {
-    record_with_reach(decision, reach.record(), machine)
+pub(super) fn record(decision: &Decision, reach: &ReachabilityResult) -> Value {
+    record_with_reach(decision, reach.record())
 }
 
-pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool) -> Value {
-    let scope = match decision {
-        Decision::Witnessed(w) => w.scope(),
-        Decision::Lifted(_) => "lifted_cfg",
-        Decision::Machine(_) | Decision::Conditional(_) | Decision::Unknown(_) if machine => "machine",
-        Decision::Machine(_) | Decision::Conditional(_) | Decision::Unknown(_) => "lifted_cfg",
-    };
+pub(super) fn record_with_reach(decision: &Decision, reach: Value) -> Value {
+    let scope = decision.scope();
     let mut row =
         json!({"status":decision.status(),"scope":scope,"reasons":[],"lifted_cfg":null,"reachability":reach});
     if let Decision::Unknown(c) = decision {
@@ -483,7 +483,7 @@ pub(super) fn record_with_reach(decision: &Decision, reach: Value, machine: bool
                 "machine_target":ir_analysis::Pc::from(call.original_target),"linked_target":ir_analysis::Pc::from(call.linked_target)}),
             Premise::CallerRanges(_) => json!({"kind":"caller_ranges"}),
             Premise::PrivateStack => json!({"kind":"private_stack"}),
-            Premise::DefaultMxcsr => json!({"kind":"default_mxcsr","id":super::format::digest_hex(ir_sat::receipt::PremiseId::default_mxcsr().key().bytes())}),
+            Premise::DefaultMxcsr => json!({"kind":"default_mxcsr","id":arch_common::hex_bytes(ir_sat::receipt::PremiseId::default_mxcsr().key().bytes())}),
         }).collect();
     }
     row
@@ -570,7 +570,7 @@ pub struct CheckedConclusion {
     pub sites: Vec<Site>,
     pub domain: Option<DomainSummary>,
     pub premises: Vec<PremiseSummary>,
-    pub observation_policy: &'static str,
+    pub observation_policy: ConclusionScope,
     pub control_coverage: &'static str,
     pub proof_method: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,25 +580,24 @@ pub struct CheckedConclusion {
 }
 
 impl Decision {
-    pub fn conclusion(&self, reachability: &ReachabilityResult, machine: bool) -> CheckedConclusion {
+    /// Scope is fixed by the control assessment at the promotion boundary.
+    pub fn scope(&self) -> ConclusionScope {
+        match self {
+            Self::Machine(_) | Self::Conditional(_) => ConclusionScope::Machine,
+            Self::Witnessed(w) => w.scope(),
+            Self::Lifted(_) => ConclusionScope::LiftedCfg,
+            Self::Unknown(c) => c.scope,
+        }
+    }
+
+    pub fn conclusion(&self, reachability: &ReachabilityResult) -> CheckedConclusion {
         let status = match self {
             Self::Machine(_) | Self::Lifted(_) => ConclusionStatus::Proved,
             Self::Conditional(_) => ConclusionStatus::Conditional,
             Self::Witnessed(_) => ConclusionStatus::Witnessed,
             Self::Unknown(_) => ConclusionStatus::Unknown,
         };
-        let scope = match self {
-            Self::Witnessed(w) if w.scope() == "original_body_replay" => ConclusionScope::OriginalBodyReplay,
-            Self::Witnessed(_) | Self::Lifted(_) => ConclusionScope::LiftedCfg,
-            Self::Machine(_) | Self::Conditional(_) | Self::Unknown(_) if machine => ConclusionScope::Machine,
-            Self::Machine(_) | Self::Conditional(_) | Self::Unknown(_) => ConclusionScope::LiftedCfg,
-        };
-        let observation_policy = match scope {
-            ConclusionScope::Machine => "machine",
-            ConclusionScope::LiftedCfg => "lifted_cfg",
-            ConclusionScope::OriginalBodyReplay => "original_body_replay",
-            ConclusionScope::FrozenSnapshot => "frozen_snapshot",
-        };
+        let scope = self.scope();
         let control_coverage = match self {
             Self::Machine(_) => "closed",
             Self::Conditional(_) => "conditional",
@@ -626,7 +625,7 @@ impl Decision {
                     };
                     PremiseSummary {
                         kind,
-                        id: p.premise_id().map(|id| super::format::digest_hex(id.key().bytes())),
+                        id: p.premise_id().map(|id| arch_common::hex_bytes(id.key().bytes())),
                         detail,
                     }
                 })
@@ -692,7 +691,7 @@ impl Decision {
             sites,
             domain,
             premises,
-            observation_policy,
+            observation_policy: scope,
             control_coverage,
             proof_method,
             local_proof,

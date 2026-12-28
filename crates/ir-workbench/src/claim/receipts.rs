@@ -1,9 +1,10 @@
 //! Re-lift every receipt root against the same admitted image and bind the
 //! resulting plan to the exact prepared function before sealing the subject.
 use super::*;
-use arch_common::Lifted;
+use arch_common::{Lifted, coord::{ByteSpan, FileOffset, StaticVa, static_to_file}};
 use ir_core::ast::Width;
 use ir_image::{ImageMapping, elf, pe};
+pub use ir_index::MxcsrAssumption;
 use ir_sat::receipt::{self, MachineKind, Plan, Program, Refusal};
 use std::collections::BTreeSet;
 pub const DEFAULT_LIFT_BUDGET: usize = 4096;
@@ -36,12 +37,12 @@ fn file_slice<'a>(
     mappings
         .iter()
         .find_map(|mapping| {
-            let offset = entry.pc.checked_sub(mapping.guest.pc)?;
-            if entry.context != mapping.guest.context || offset.checked_add(len)? > mapping.len {
+            let section = ByteSpan::new(StaticVa(mapping.guest.pc), mapping.len).ok()?;
+            if entry.context != mapping.guest.context || entry.pc.checked_add(len)? > section.end_raw() {
                 return None;
             }
-            let begin = usize::try_from(mapping.file_offset.checked_add(offset)?).ok()?;
-            raw.get(begin..begin.checked_add(usize::try_from(len).ok()?)?)
+            let start = static_to_file(section, FileOffset(mapping.file_offset), StaticVa(entry.pc))?;
+            ByteSpan::new(start, len).ok()?.slice(raw)
         })
         .ok_or_else(|| format!("receipt extent is not file-backed executable code at {}", fmt_addr(entry)))
 }
@@ -137,7 +138,7 @@ pub fn x86_program(
     image: &elf::Executable,
     raw: &[u8],
     at: Address,
-    mxcsr: bool,
+    mxcsr: MxcsrAssumption,
     budget: usize,
 ) -> Result<Program, Refusal> {
     let len = image.extent(at)
@@ -150,7 +151,7 @@ pub fn x86_program(
     }).ok_or_else(|| Refusal::Invalid(format!("x86-64 entry {} is not inside a file-backed executable mapping", fmt_addr(at))))?;
     let map_start = mapping.guest.pc;
     let map_end = map_start.checked_add(mapping.len).ok_or(Refusal::MappingMismatch)?;
-    let lifter = elf::proof_lifter(mxcsr);
+    let lifter = elf::proof_lifter(mxcsr == MxcsrAssumption::DefaultControlsAtOpSites);
     let mut allowed = vec![(at, at.pc + len)];
     let sites = windows(at, budget, Width::B64, |addr| {
         if addr.context != at.context { return Ok(None); }
@@ -206,7 +207,7 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
     };
     let decision = decide(stmt,"guard_unsat_complement",json!({}),evidence,&control)?;
     let reach = ReachabilityResult::new(SiteReachability::Undetermined,false,None,&control);
-    let mut row = record(&decision,&reach,true);
+    let mut row = record(&decision, &reach);
     row["discharge"] = guard.discharge.as_str().into();
     if control.issue().is_some() && guard.discharge == check::GuardDischarge::Proved {
         row["lifted_cfg"]["discharge"] = guard.discharge.as_str().into();
@@ -240,11 +241,43 @@ pub fn guard_report(subject: &MachineSubject<'_>, limits: QueryLimits<'_>, block
     Ok(row)
 }
 
-pub struct Session<'a> {
+fn require_base_image(image: &AdmittedImage) -> Result<(), Refusal> {
+    if image.is_patched() {
+        return Err(Refusal::Invalid(
+            "receipt sessions require an unmodified base image (patched revision rejected)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A source is verified for exactly one admitted image. Keep the two borrows
+/// together so neither can be substituted after the full-file digest check.
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedSource<'a> {
     image: &'a AdmittedImage,
-    plan: Arc<Plan>,
-    mxcsr: bool,
     raw: Option<&'a [u8]>,
+}
+
+impl<'a> VerifiedSource<'a> {
+    pub(super) fn for_receipt(image: &'a AdmittedImage, raw: Option<&'a [u8]>) -> Result<Self, Refusal> {
+        require_base_image(image)?;
+        Self::verify(image, raw)
+    }
+
+    pub(crate) fn verify(image: &'a AdmittedImage, raw: Option<&'a [u8]>) -> Result<Self, Refusal> {
+        if let Some(bytes) = raw
+            && ir_image::hex_digest(arch_common::image_sha1(bytes)) != image.digest()
+        {
+            return Err(Refusal::ImageMismatch);
+        }
+        Ok(Self { image, raw })
+    }
+}
+
+pub struct Session<'a> {
+    source: VerifiedSource<'a>,
+    plan: Arc<Plan>,
+    mxcsr: MxcsrAssumption,
     project: Option<&'a Project>,
 }
 // A v1 reference may narrow, never enlarge, the original executable mapping.
@@ -275,7 +308,7 @@ pub fn pe_program(
     image: &pe::Executable,
     raw: &[u8],
     entry: Address,
-    mxcsr: bool,
+    mxcsr: MxcsrAssumption,
     budget: usize,
 ) -> Result<Program, Refusal> {
     let (map_start, section_bytes) = image
@@ -302,7 +335,7 @@ pub fn pe_program(
             )
         }));
     }
-    let lifter = elf::proof_lifter(mxcsr);
+    let lifter = elf::proof_lifter(mxcsr == MxcsrAssumption::DefaultControlsAtOpSites);
     let mut allowed = BTreeSet::<(Address, u64)>::new();
     let sites = windows(entry, budget, Width::B64, |at| {
         if at.context != entry.context || !(map_start..map_end).contains(&at.pc) {
@@ -428,7 +461,7 @@ fn program(
     cart: Option<&ExecutableRom<'_, '_>>,
     raw: Option<&[u8]>,
     entry: Address,
-    mxcsr: bool,
+    mxcsr: MxcsrAssumption,
     project: Option<&Project>,
 ) -> Result<Program, Refusal> {
     let raw = || raw.ok_or(Refusal::ImageMismatch);
@@ -461,26 +494,18 @@ fn program(
 }
 
 pub(super) fn with_originals<R>(
-    image: &AdmittedImage,
-    raw: Option<&[u8]>,
+    source: VerifiedSource<'_>,
     project: Option<&Project>,
-    mxcsr: bool,
-    verify_raw_sha1: bool,
+    mxcsr: MxcsrAssumption,
     apply: impl FnOnce(&mut dyn FnMut(Address) -> Result<Program, Refusal>) -> Result<R, Refusal>,
 ) -> Result<R, Refusal> {
-    if image.is_patched() {
-        return Err(Refusal::Invalid(
-            "receipt sessions require an unmodified base image (patched revision rejected)".into(),
-        ));
-    }
-    if verify_raw_sha1
-        && let Some(raw_bytes) = raw
-        && ir_image::hex_digest(arch_common::image_sha1(raw_bytes)) != image.digest()
-    {
-        return Err(Refusal::ImageMismatch);
-    }
+    let VerifiedSource { image, raw } = source;
+    // Workspace sources may also describe a patched, non-receipt generation.
+    require_base_image(image)?;
     crate::workspace::Identity::image(image).bind(project)?;
-    if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
+    if mxcsr == MxcsrAssumption::DefaultControlsAtOpSites
+        && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_))
+    {
         return Err(Refusal::Invalid("default MXCSR requires an ELF or PE image".into()));
     }
     if project.is_some_and(|p| p.manifest.frame_contract() == Some(FrameContract::StrictFlatMemory)) {
@@ -508,42 +533,26 @@ impl<'a> Session<'a> {
         image: &'a AdmittedImage,
         raw: Option<&'a [u8]>,
         project: Option<&'a Project>,
-        mxcsr: bool,
+        mxcsr: MxcsrAssumption,
     ) -> Result<Self, Refusal> {
-        Self::load_inner(dir, image, raw, project, mxcsr, true)
+        Self::load_with_verified_source(dir, VerifiedSource::for_receipt(image, raw)?, project, mxcsr)
     }
 
     pub(crate) fn load_with_verified_source(
         dir: &Path,
-        image: &'a AdmittedImage,
-        raw: Option<&'a [u8]>,
+        source: VerifiedSource<'a>,
         project: Option<&'a Project>,
-        mxcsr: bool,
+        mxcsr: MxcsrAssumption,
     ) -> Result<Self, Refusal> {
-        Self::load_inner(dir, image, raw, project, mxcsr, false)
-    }
-
-    fn load_inner(
-        dir: &Path,
-        image: &'a AdmittedImage,
-        raw: Option<&'a [u8]>,
-        project: Option<&'a Project>,
-        mxcsr: bool,
-        verify_raw_sha1: bool,
-    ) -> Result<Self, Refusal> {
-        let plan = with_originals(image, raw, project, mxcsr, verify_raw_sha1, |lift| receipt::session(dir, lift))?;
-        Ok(Self {
-            image,
-            plan: Arc::new(plan),
-            mxcsr,
-            raw,
-            project,
-        })
+        let plan = with_originals(source, project, mxcsr, |lift| receipt::session(dir, lift))?;
+        Ok(Self { source, plan: Arc::new(plan), mxcsr, project })
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
-    pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
+    pub fn assumes_default_mxcsr(&self) -> bool {
+        self.mxcsr == MxcsrAssumption::DefaultControlsAtOpSites
+    }
     /// Borrow the project manifest that admitted this receipt session, if any.
     pub fn project(&self) -> Option<&'a Project> { self.project }
 
@@ -553,16 +562,11 @@ impl<'a> Session<'a> {
         &self,
         image: &AdmittedImage,
         project: Option<&Project>,
-        mxcsr: bool,
+        mxcsr: MxcsrAssumption,
         frame: FrameContract,
     ) -> Result<(), Refusal> {
-        if image.is_patched() {
-            return Err(Refusal::Invalid(
-                "receipt sessions require an unmodified base image (patched revision rejected)"
-                    .into(),
-            ));
-        }
-        if !std::ptr::eq(image, self.image) {
+        require_base_image(image)?;
+        if !std::ptr::eq(image, self.source.image) {
             return Err(Refusal::ImageMismatch);
         }
         if frame != FrameContract::AbiPrivateLocals
@@ -651,9 +655,9 @@ impl<'a> Session<'a> {
         let numeric;
         let gba_elf;
         let gba_cart;
-        let base_spans: &[(u64, &[u8])] = match self.image.bytes() {
+        let base_spans: &[(u64, &[u8])] = match self.source.image.bytes() {
             ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
-                numeric = self.image.numeric();
+                numeric = self.source.image.numeric();
                 numeric.spans()
             }
             ImageBytes::Gba { rom, symbols: Some(symbols) } => {
@@ -669,7 +673,7 @@ impl<'a> Session<'a> {
         };
         let spans = match project {
             Some(project) => {
-                let Ok(binding) = crate::workspace::Identity::image(self.image).bind(Some(project)) else {
+                let Ok(binding) = crate::workspace::Identity::image(self.source.image).bind(Some(project)) else {
                     return Vec::new();
                 };
                 binding.readonly(base_spans).into_owned()
@@ -771,7 +775,7 @@ impl<'a> Session<'a> {
     }
 
     fn root(&self, image: &AdmittedImage, entry: Address) -> Result<Program, Refusal> {
-        if !std::ptr::eq(image, self.image) {
+        if !std::ptr::eq(image, self.source.image) {
             return Err(Refusal::ImageMismatch);
         }
         let elf;
@@ -785,7 +789,7 @@ impl<'a> Session<'a> {
         } else {
             None
         };
-        admit_program(program(image, cart.as_ref(), self.raw, entry, self.mxcsr, self.project)?, self.project)
+        admit_program(program(image, cart.as_ref(), self.source.raw, entry, self.mxcsr, self.project)?, self.project)
     }
     pub fn ram(
         &self,
@@ -799,7 +803,7 @@ impl<'a> Session<'a> {
             return Err(Refusal::UnresolvedTarget);
         }
         calls.check_call_coverage()?;
-        Ok(super::comparison::Originals::new(calls, self.mxcsr))
+        Ok(super::comparison::Originals::new(calls, self.assumes_default_mxcsr()))
     }
     pub(super) fn bind(
         &self,
@@ -807,7 +811,7 @@ impl<'a> Session<'a> {
         project: Option<&Project>,
         subject: &mut SubjectData<'_>,
         control: &mut ControlInventory,
-        mxcsr: bool,
+        mxcsr: MxcsrAssumption,
         aligned: bool,
     ) -> Result<(), Refusal> {
         // Every nested body was admitted at session load. A different project

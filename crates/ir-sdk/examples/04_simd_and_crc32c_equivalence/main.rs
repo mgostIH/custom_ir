@@ -636,7 +636,7 @@ fn verify_pclmulqdq_zero_gate() -> Result<bool> {
     Ok(true)
 }
 
-fn build_leaf_receipt_dir(elf_bytes: &[u8], mxcsr: bool) -> Result<TempDir> {
+fn build_leaf_receipt_dir(elf_bytes: &[u8], mxcsr: MxcsrPolicy) -> Result<TempDir> {
     let dir = TempDir::new("leaf_receipt")
         .map_err(|e| SdkError::io("leaf_receipt tempdir", e))?;
     let exe = ir_image::elf::Executable::load(elf_bytes, None).map_err(SdkError::analysis)?;
@@ -714,7 +714,7 @@ pub fn check_receipt_mxcsr_mismatch() -> Result<()> {
     let program = Program::<Elf64>::from_elf_bytes(elf.clone())?;
     let rsp = X86Reg::RSP;
     let rax = X86Reg::RAX;
-    let mxcsr_receipt_dir = build_leaf_receipt_dir(&elf, true)?;
+    let mxcsr_receipt_dir = build_leaf_receipt_dir(&elf, MxcsrPolicy::DefaultControlsAtOpSites)?;
     let mxcsr_session = ReceiptSession::load_program(
         &mxcsr_receipt_dir.0,
         &program,
@@ -735,7 +735,7 @@ pub fn check_receipt_mxcsr_mismatch() -> Result<()> {
         return Err(SdkError::analysis(format!("unexpected error: {err_missing_flag}")));
     }
 
-    let plain_receipt_dir = build_leaf_receipt_dir(&elf, false)?;
+    let plain_receipt_dir = build_leaf_receipt_dir(&elf, MxcsrPolicy::Checked)?;
     let plain_session = ReceiptSession::load_program(
         &plain_receipt_dir.0,
         &program,
@@ -786,7 +786,7 @@ pub fn check_workspace_receipts_flow() -> Result<()> {
         (CALLER_INLINE_PC, "caller_inline", &[0x8d, 0x47, 0x07, 0xc3]),
     ]);
     let program = Program::<Elf64>::from_elf_bytes(elf.clone())?;
-    let receipt_dir = build_leaf_receipt_dir(&elf, false)?;
+    let receipt_dir = build_leaf_receipt_dir(&elf, MxcsrPolicy::Checked)?;
     let proj_dir = TempDir::new("ws_proj").map_err(|e| SdkError::io("ws_proj tempdir", e))?;
     let dst_receipts = proj_dir.0.join("receipts");
     copy_dir_all(&receipt_dir.0, &dst_receipts)
@@ -1019,7 +1019,7 @@ pub fn run_scenario() -> Result<ScenarioSummary> {
     let phased_strides_rev = phased_strides_of(&loop_2_1, "sum_bytes 2x vs 1x")?;
 
     // 5. SysV ELF64 machine leaf projection telemetry.
-    let receipt_dir = build_leaf_receipt_dir(&elf, false)?;
+    let receipt_dir = build_leaf_receipt_dir(&elf, MxcsrPolicy::Checked)?;
     let session = ReceiptSession::load_program(&receipt_dir.0, &program, MxcsrPolicy::Checked)
         .map_err(|e| SdkError::analysis(e.to_string()))?;
     let proj_out = program

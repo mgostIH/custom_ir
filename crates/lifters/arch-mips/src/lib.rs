@@ -4,7 +4,7 @@
 //! boundaries, not a simulation of the CP0 exception vector, EPC/BD, caches or TLB.
 //! COP1 contexts assume CU1 is enabled. `MIPS` selects Status.FR=0 (O32 pairs);
 //! `MIPS_FR1` selects FR=1. A privileged status transition requires a new context.
-use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, RegDesc, Transfer, Window};
+use arch_common::{ComputedCall, DirectCall, Exits, Lifted, Lifter, Loads, RegDesc, Transfer, Window};
 use build::{Builder, Val, lit};
 use ir_core::{
     ast::*,
@@ -235,7 +235,7 @@ impl Lifter for Vr4300 {
         Some((4, format!("word {raw:#010x}")))
     }
     fn lift(&self, w: Window<'_>) -> Result<Lifted, String> {
-        self.lift_with_load_contract(w, false)
+        self.lift_with_load_contract(w, Loads::Architectural)
     }
 }
 
@@ -255,13 +255,13 @@ impl Vr4300 {
 
     /// Omit the dynamic Address Error (load) branch only under an explicit
     /// naturally-aligned-load precondition. Stores and fetches keep their traps.
-    pub fn lift_with_load_contract(&self, w: Window<'_>, aligned_loads: bool) -> Result<Lifted, String> {
+    pub fn lift_with_load_contract(&self, w: Window<'_>, loads: Loads) -> Result<Lifted, String> {
         if !matches!(w.address.context, MIPS | MIPS_FR1) {
             return Err("unknown VR4300 execution context".into());
         }
         let raw = word(w.bytes)?;
         let pc = w.address.pc;
-        let mut b = Builder::new(bundle(w.address, &w.bytes[..4]), aligned_loads);
+        let mut b = Builder::new(bundle(w.address, &w.bytes[..4]), loads);
         let (len, transfer) = if pc & 3 != 0 {
             b.trap(TrapReason::Arch(4));
             (4, Transfer::Other)

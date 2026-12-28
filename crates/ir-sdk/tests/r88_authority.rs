@@ -76,7 +76,7 @@ fn build_minimal_n64() -> Vec<u8> {
     rom
 }
 
-fn publish_leaf_receipt(dir: &std::path::Path, elf_bytes: &[u8], leaf_pc: u64, mxcsr: bool) {
+fn publish_leaf_receipt(dir: &std::path::Path, elf_bytes: &[u8], leaf_pc: u64, mxcsr: MxcsrPolicy) {
     let exe = ir_image::elf::Executable::load(elf_bytes, None).expect("load elf");
     let leaf_prog = ir_workbench::claim::receipts::x86_program(
         &exe,
@@ -101,7 +101,7 @@ fn receipt_mxcsr_policy_and_check_builder_order_independent_conflicts() {
     let elf = build_elf(&[(TEXT_BASE, "leaf_add", &[0x8d, 0x47, 0x07, 0xc3])]);
     let program = Program::<Elf64>::from_elf_bytes(elf.clone()).expect("admit elf");
     let dir = PrivateTempDir::new("mxcsr_policy");
-    publish_leaf_receipt(dir.path(), &elf, TEXT_BASE, false);
+    publish_leaf_receipt(dir.path(), &elf, TEXT_BASE, MxcsrPolicy::Checked);
 
     // Matching MxcsrPolicy loads cleanly.
     let checked = ReceiptSession::load_program(dir.path(), &program, MxcsrPolicy::Checked)
