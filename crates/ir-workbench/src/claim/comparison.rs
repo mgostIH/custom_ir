@@ -1160,8 +1160,12 @@ fn compare_spec_sealed_inner(
     if left.program.machine() == MachineKind::GbaAapcs && contract.binary_bus != ir_sat::spec::Bus::Gba {
         return Err("GBA pinned comparisons require the physical GBA bus".into());
     }
-    if left.program.machine() == MachineKind::MipsO32N64 && contract.machine.is_none() {
-        return Err("O32 pinned comparisons require a signed-pointer machine binding".into());
+    if left.program.machine() == MachineKind::MipsO32N64 {
+        if contract.machine.is_none() {
+            return Err("O32 pinned comparisons require a signed-pointer machine binding".into());
+        }
+        // Public prepared contracts can be edited or paired with another right subject.
+        check_writable_code(left, right, contract)?;
     }
     if left.mxcsr || right.mxcsr {
         let valid_mxcsr = matches!(
@@ -1492,6 +1496,28 @@ fn collect_ro_spans(image: &AdmittedImage) -> RoSpans {
         }
     }
     (ro, all_ro_ranges)
+}
+
+// Numeric immutable spans do not include N64 boot RAM. The decoded windows,
+// including bundled delay slots, must nevertheless stay fixed during execution.
+fn check_writable_code(left: &AxiomSubject, right: &AxiomSubject, contract: &SpecContract) -> Result<(), String> {
+    for (side, subject) in [("left", left), ("right", right)] {
+        let original = subject.program.machine_original();
+        let windows = original.as_ref().map_or(subject.active_windows.as_slice(), |body| body.admitted_windows());
+        for region in &contract.regions {
+            if !matches!(region.kind, ir_sat::spec::RegionKind::Ram | ir_sat::spec::RegionKind::ObservedRam) {
+                continue;
+            }
+            let start = contract.resolve(&BTreeMap::new(), region.span)?;
+            let end = start + (region.span.len.get() - 1);
+            if let Some(&(at, last)) = windows.iter().find(|&&(at, last)| start <= last && at.pc <= end) {
+                return Err(format!(
+                    "writable region {start:#x}..={end:#x} overlaps {side} decoded code {:#x}..={last:#x}", at.pc
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build a validated pinned-RAM [`SpecContract`] for two like-mode machine
@@ -1880,6 +1906,7 @@ fn build_pinned_comparison_inner(
         symbolic_undefined_flags: x86,
         ..SpecContract::default()
     };
+    check_writable_code(left, right, &contract)?;
     if !x86 {
         // Reject mirrors, unsupported bus windows and malformed O32 spans
         // before exposing a supposedly prepared contract.
@@ -2263,6 +2290,8 @@ pub struct AxiomSubject {
     digest: String,
     placement: ir_image::Placement,
     readonly: RoSpans,
+    // Patched lifts retain decoded extents separately from receipt authority.
+    active_windows: Vec<(Address, u64)>,
     // Sole authority for re-lifting axiom callees. Never retained on an
     // active-revision snapshot, even if its root bytes match the base.
     originals: Option<Box<(AdmittedImage, Vec<u8>)>>,
@@ -2300,43 +2329,57 @@ impl AxiomSubject {
             return Err("N64 executable mappings admit FR0 only".into());
         }
         let source = receipts::VerifiedSource::verify(image, raw).map_err(|e| e.to_string())?;
+        let mut active_windows = Vec::new();
         let program = if !image.is_patched() && !matches!(image.bytes(), ImageBytes::Gba { symbols: None, .. }) {
             // with_originals independently requires base-image authority.
             receipts::with_originals(source, None, policy, |lift| lift(entry)).map_err(|e| e.to_string())?
         } else {
-            let budget = receipts::DEFAULT_LIFT_BUDGET;
-            match image.bytes() {
-                ImageBytes::Gba { rom, .. } => {
-                    let sites = receipts::windows(entry, budget, Width::B32, |at| {
-                        let pc = target.pc(at.context, at.pc).map_err(|e| e.to_string())?;
-                        image.decode(pc).map_err(|e| e.to_string())
-                    })?;
-                    Program::linked(MachineKind::GbaAapcs, &AAPCS, &Gba, gba_image::ROM, rom, entry, &sites)?
+            // Loader edits are not a file-backed receipt mapping. Lift the
+            // active bytes without creating machine origins or return metadata.
+            let (kind, width) = match image.bytes() {
+                ImageBytes::Gba { .. } => (MachineKind::GbaAapcs, Width::B32),
+                ImageBytes::N64(_) => (MachineKind::MipsO32N64, Width::B64),
+                ImageBytes::Elf(_) => (MachineKind::X86SysVElf64, Width::B64),
+                ImageBytes::Pe(_) => (MachineKind::X86Win64Pe32Plus, Width::B64),
+            };
+            if matches!(image.bytes(), ImageBytes::Gba { .. } | ImageBytes::N64(_)) {
+                let decode = |at: Address| {
+                    if let ImageBytes::N64(n64) = image.bytes() {
+                        return match prepare::code_end(image.executable().ranges(), at) {
+                            Some(end) => n64.decode(at, Some(end)),
+                            None => Ok(None),
+                        };
+                    }
+                    let pc = target.pc(at.context, at.pc).map_err(|e| e.to_string())?;
+                    image.decode(pc).map_err(|e| e.to_string())
+                };
+                let sites = receipts::windows(entry, receipts::DEFAULT_LIFT_BUDGET, width, decode)?;
+                if let ImageBytes::Gba { rom, .. } = image.bytes() && !image.is_patched() {
+                    Program::linked(kind, &AAPCS, &Gba, gba_image::ROM, rom, entry, &sites)?
+                } else {
+                    let mut units = BTreeMap::new();
+                    for at in sites {
+                        let unit = decode(at)?.ok_or("missing admitted cartridge window")?;
+                        let end = at.pc.checked_add(unit.len as u64).ok_or("cartridge window wraps")?;
+                        active_windows.push((at, end - 1));
+                        units.insert(at, unit);
+                    }
+                    let body = ir_analysis::view::link_calls(entry, units, image.abi())?;
+                    Program::supplied(entry, kind, image.abi(), body)?
                 }
-                ImageBytes::N64(n64) => receipts::n64_program(
-                    n64, entry, |at| prepare::code_end(image.executable().ranges(), at), budget,
-                ).map_err(|e| e.to_string())?,
-                ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
-                    // Loader edits are not a file-backed receipt mapping. Retain
-                    // address guards and the active machine lift, but give its
-                    // IR container no receipt machine origin or return metadata.
-                    let memory = MachineMemory::new(image, None)?;
-                    let mut request = MachinePreparation::new(&memory, entry);
-                    request.include_exceptions = true;
-                    request.mxcsr = mxcsr;
-                    let active = prepare_machine(image, request).map_err(|e| e.to_string())?;
-                    let kind = if matches!(image.bytes(), ImageBytes::Elf(_)) {
-                        MachineKind::X86SysVElf64
-                    } else {
-                        MachineKind::X86Win64Pe32Plus
-                    };
-                    Program::supplied(entry, kind, image.abi(), active.body.prepared.into_function())?
-                }
+            } else {
+                let memory = MachineMemory::new(image, None)?;
+                let mut request = MachinePreparation::new(&memory, entry);
+                request.include_exceptions = true;
+                request.mxcsr = mxcsr;
+                let active = prepare_machine(image, request).map_err(|e| e.to_string())?;
+                active_windows = active.control.windows;
+                Program::supplied(entry, kind, image.abi(), active.body.prepared.into_function())?
             }
         };
         Ok(Self {
             digest: image.digest().to_owned(), placement: image.mapping().placement(),
-            readonly: collect_ro_spans(image), originals: None, program, mxcsr,
+            readonly: collect_ro_spans(image), active_windows, originals: None, program, mxcsr,
         })
     }
 

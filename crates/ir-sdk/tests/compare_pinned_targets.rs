@@ -31,6 +31,19 @@ fn patch(at: u64, old: &[u8], new: &[u8]) -> PatchSet {
     .expect("one patch")
 }
 
+fn no_machine_authority(subject: &AxiomSubject) {
+    use ir_sat::{receipt, spec};
+    let program = subject.program();
+    assert!(matches!(program.origin(), receipt::Origin::SuppliedIr { .. }));
+    assert!(program.machine_original().is_none());
+    assert!(program.boundary().is_none());
+    let mut contract = spec::Contract {
+        binary_exit: spec::BinaryExit::MachineReturn,
+        ..Default::default()
+    };
+    assert!(receipt::bind_machine(program, &mut contract, 1024).is_err());
+}
+
 fn equivalent(prepared: PreparedPinned) {
     let expected = prepared.expected_contract().clone();
     assert!(expected.site_axioms.is_empty());
@@ -161,6 +174,12 @@ fn gba_matched_arm_and_thumb_interwork_and_physical_bus() -> Test {
         let entry = base.function_by_name("store")?;
         let other = raw.function_at(entry.entry())?;
         let revised = base.apply_patch(patch(start, &[7], &[6]))?;
+        no_machine_authority(&AxiomSubject::pinned(
+            revised.image(),
+            None,
+            entry.address(),
+            MxcsrPolicy::Checked,
+        )?);
         let q = || {
             entry
                 .compare_pinned(other)
@@ -218,8 +237,8 @@ fn gba_matched_arm_and_thumb_interwork_and_physical_bus() -> Test {
     Ok(())
 }
 
-fn o32(ori: bool) -> Program<N64> {
-    let mut rom = n64::rom(n64::HEADER_PC, 0x2000);
+fn o32(header: u32, ori: bool) -> Program<N64> {
+    let mut rom = n64::rom(header, 0x2000);
     // addiu/ori v0,zero,7; sw v0,0(a0); jr ra; sw v0,12(sp) in the delay slot.
     let op = if ori { 0x3402_0007 } else { 0x2402_0007 };
     for (i, word) in [op, 0xac82_0000, 0x03e0_0008, 0xafa2_000c]
@@ -232,13 +251,54 @@ fn o32(ori: bool) -> Program<N64> {
 }
 
 #[test]
+fn o32_writable_windows_exclude_both_lifts_and_their_delay_slots() -> Test {
+    let base = o32(n64::HEADER_PC, false);
+    let relocated = o32(n64::HEADER_PC + 0x100, true);
+    let pc = n64::ENTRY + 0x100;
+    let revised = relocated.apply_patch(patch(pc + 3, &[7], &[6]))?;
+    let left = base.fr0_function(n64::ENTRY)?;
+    let right = revised.fr0_function(pc)?;
+    let pair = || left.compare_pinned(right);
+    for (span, side) in [
+        (ram(n64::ENTRY), "left"),
+        (GuestSpan::new(u64::from(n64::HEADER_PC) + 15, ByteLen(1)), "left"),
+        (ram(pc), "right"),
+        (GuestSpan::new(pc + 15, ByteLen(1)), "right"),
+    ] {
+        assert!(matches!(pair().ram(span).prepare(), Err(e)
+            if e.to_string().contains(&format!("overlaps {side} decoded code"))));
+    }
+    // Adjacent boot RAM is data, not a blanket immutable executable span.
+    pair().ram(ram(n64::ENTRY + 16)).ram(ram(pc + 16)).prepare()?;
+    // Only the delay slot overlaps the default private stack.
+    let on_stack = o32(0x802f_fff4, false);
+    let overlap = left.compare_pinned(on_stack.fr0_function(0xffff_ffff_802f_fff4)?).prepare();
+    assert!(matches!(overlap, Err(e) if e.to_string().contains("overlaps right decoded code")));
+    Ok(())
+}
+
+#[test]
 fn o32_signed_pointers_delay_slot_and_fr_mode() -> Test {
-    let base = o32(false);
-    let other = o32(true);
+    let base = o32(n64::HEADER_PC, false);
+    let other = o32(n64::HEADER_PC, true);
     let revised = base.apply_patch(patch(n64::ENTRY + 3, &[7], &[6]))?;
     let ptr = 0xffff_ffff_8020_0000;
     let left = base.fr0_function(n64::ENTRY)?;
     let right = other.fr0_function(n64::ENTRY)?;
+    no_machine_authority(&AxiomSubject::pinned(
+        revised.image(),
+        None,
+        left.address(),
+        MxcsrPolicy::Checked,
+    )?);
+    let patched_left = revised.fr0_function(n64::ENTRY)?
+        .compare_pinned(left)
+        .init_reg(MipsReg::A0, ptr)
+        .ram(ram(ptr))
+        .observe_mapped_ram()
+        .prepare()?;
+    assert!(patched_left.expected_contract().spec_constraints.contains("address_rule:MipsSignExtended32"));
+    replay(patched_left.run()?.into_verdict());
     let q = || {
         left.compare_pinned(right)
             .init_reg(MipsReg::A0, ptr)

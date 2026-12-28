@@ -4,7 +4,7 @@
 use super::*;
 use crate::proof::{
     Annotation, Arm, Boundary, Edge, Error, Execution, Origin, Phase, PhaseGraph, Progress,
-    Unsigned,
+    QueryBudget, Unsigned,
 };
 
 const ENTRY: usize = 0;
@@ -119,7 +119,7 @@ fn check(
     let [bulk, tail] = headers(fs[1])?[..] else {
         return Err("expected bulk and tail headers".into());
     };
-    let mut plan = EnginePlan::new(fs, c, stats)?;
+    let mut plan = EnginePlan::new(fs, c, stats).map_err(|why| RamFailure::Contract.error(why))?;
     let k = schedule.width;
     if !(2..=64).contains(&k)
         || schedule.cursor == schedule.remaining
@@ -128,7 +128,7 @@ fn check(
             .any(|r| plan.bank.get(r) != Some(&Width::B64))
         || schedule.carried.iter().any(|r| !plan.bank.contains_key(r))
     {
-        return Err("invalid stream register or rate".into());
+        return Err(RamFailure::Contract.error("invalid stream register or rate"));
     }
     let rate = [k, 1];
     let edge = |target, steps| Edge { target, steps };
@@ -168,7 +168,7 @@ fn check(
     };
     let proof = plan.with_engine(&mut limits, None, |e, budget| {
         let machine = adapter.lower(e, budget)?;
-        graph.check(&mut e.s, e.domain, &machine, 7)?;
+        graph.check_with_budget(&mut e.s, e.domain, &machine, 7, QueryBudget::new(budget.max_ticks))?;
         Ok(Verdict::Equivalent(Proof::PhasedLockstep {
             headers: [scalar, bulk],
             strides: rate,
@@ -202,6 +202,9 @@ impl From<RamError> for StreamFailure {
 
 impl From<Error> for StreamFailure {
     fn from(error: Error) -> Self {
+        if matches!(error, Error::Refuted { goal: Goal::Clipped, .. }) {
+            return Self::Stop(RamFailure::SegmentBudget.error(format!("ranked stream: {error:?}")));
+        }
         if matches!(error, Error::Refuted { .. }) {
             return Self::Probe(format!("ranked stream: {error:?}").into());
         }
@@ -239,6 +242,7 @@ impl StreamSchedule {
 /// address expression (including a table lookup) loses correlation, never
 /// adds it. Access checks are still performed by `Engine::segment`.
 pub(in crate::equiv::ram) struct StreamFrontier {
+    pub(in crate::equiv::ram) budget: QueryBudget,
     second: Option<usize>,
     state: Option<State>,
     bytes: HashMap<Term, Term>,
@@ -410,13 +414,31 @@ impl<'a> Adapter<'a> {
             (e.initial[&cursor], e.initial[&remaining])
         };
         let [a, b] = starts;
+        let budget = QueryBudget::new(limits.max_ticks);
+        let all = e.s.tt();
+        let start = if phase == ENTRY {
+            Live { remaining: n, predicate: all }
+        } else {
+            self.live(&mut e.s, phase, ptr, n, all)
+        };
         e.stream = Some(StreamFrontier {
+            budget,
             second: None,
             state: None,
             bytes,
         });
-        let check_rom = |pool: &RomPool<'_>| {
-            if pool.rejected_affine() {
+        let check_segment = |e: &mut Engine<'_>, clipped: Term| {
+            // A clipped path need not reach any arm. Check the entire origin
+            // before a missing frontier or coverage refutation can mask it.
+            if !is_false(&e.s, clipped)
+                && budget.query(&mut e.s, &[e.domain, start.predicate, clipped])
+                    .map_err(solver_error)?.is_some()
+            {
+                return Err(StreamFailure::Stop(RamFailure::SegmentBudget.error(
+                    format!("ranked stream: clipped execution at phase {phase}"),
+                )));
+            }
+            if e.roms.rejected_affine() {
                 return Err(StreamFailure::Probe(
                     "stream ROM failed exhaustive affine verification".into(),
                 ));
@@ -431,7 +453,7 @@ impl<'a> Adapter<'a> {
             a,
             0,
         )?;
-        check_rom(&e.roms)?;
+        check_segment(e, l.clipped)?;
         let (primary, second) = if phase == TAIL {
             (self.tail, self.bulk)
         } else {
@@ -439,7 +461,7 @@ impl<'a> Adapter<'a> {
         };
         e.stream.as_mut().expect("stream").second = Some(second);
         let mut r = e.run_one(self.fs[1], self.c, limits, Some((primary, steps[1])), b, 1)?;
-        check_rom(&e.roms)?;
+        check_segment(e, r.clipped)?;
         let second = e.stream.take().expect("stream").state;
         let (bulk, tail) = if phase == TAIL {
             (second, r.cut.take())
@@ -449,8 +471,6 @@ impl<'a> Adapter<'a> {
         let cuts = [l.cut.take(), bulk, tail];
         let s = &mut e.s;
         let clipped = s.or2(l.clipped, r.clipped);
-        let all = s.tt();
-        let start = self.live(s, phase, ptr, n, all);
         let mut arms = Vec::new();
         let delta = s.bv_u64(if phase == ENTRY { 0 } else { steps[0] as u64 }, 64);
         let next_ptr = s.bvadd(ptr, delta);
@@ -477,7 +497,7 @@ impl<'a> Adapter<'a> {
                 // Discharge unconditional data equalities separately so a
                 // linear map need not be bit-blasted alongside branch guards.
                 let different = unequal(s, lhs, rhs);
-                if solve(s, &[different])?.is_some() {
+                if budget.query(s, &[different]).map_err(solver_error)?.is_some() {
                     let same = s.not(different);
                     equal = s.and2(equal, same);
                 }
@@ -543,6 +563,7 @@ impl<'a> Adapter<'a> {
         limits: RamLimits,
     ) -> Result<Option<Verdict>, RamError> {
         let k = self.schedule.width;
+        let budget = QueryBudget::new(limits.max_ticks);
         // Zero prefixes and a final nonzero byte probe bulk/tail boundaries
         // without unrolling a failed universal obligation into a SAT miter.
         for (base, n) in [
@@ -566,7 +587,7 @@ impl<'a> Adapter<'a> {
                 let expected = s.bv_u64(u64::from(i + 1 == n), 8);
                 goals.push(s.eq(byte, expected));
             }
-            if let Some(model) = solve(s, &goals)?
+            if let Some(model) = budget.query(s, &goals).map_err(solver_error)?
                 && let verdict @ Verdict::Divergent(_) = replay(e, &model, self.fs, self.c, limits)?
             {
                 return Ok(Some(verdict));
@@ -594,6 +615,7 @@ mod tests {
             (Error::InvalidBoundary(2), RamFailure::Contract),
             (Error::MissingRank { from: 1, to: 2 }, RamFailure::Contract),
             (Error::PathBudget { phase: 1 }, RamFailure::SegmentBudget),
+            (Error::Refuted { from: Origin::Entry, goal: Goal::Clipped }, RamFailure::SegmentBudget),
             (
                 Error::Solver(sat_smt::Reason::GateLimit),
                 RamFailure::SolverBudget,
@@ -608,6 +630,30 @@ mod tests {
             };
             assert_eq!(err.failure, failure);
         }
+    }
+
+    #[test]
+    fn a_stream_solver_cannot_spend_the_same_ticks_twice() {
+        let mut s = Solver::new();
+        let x = s.declare_bv("x", 32);
+        let factor = s.bv_u64(13, 32);
+        let product = s.bvmul(x, factor);
+        let target = s.bv_u64(0xabcdef01, 32);
+        let goal = s.eq(product, target);
+        assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Sat(_)));
+        let spent = QueryBudget::spent(&s);
+        assert!(spent > 0);
+        let checks = s.stats().checks;
+        let all = s.tt();
+        let never = s.ff();
+        let done = proof::Frontier { exit: all, cut: None, clipped: never };
+        let segment = Segment::product(&mut s, all, [done; 2], never);
+        // One positive tick suffices for the trivial miter. Its witness
+        // still needs to solve the linear constraint in the same allowance.
+        let error = segment.discharge(&mut s, all, goal, QueryBudget::new(spent + 1))
+            .err().expect("the witness has only one tick left");
+        assert_eq!(solver_error(error).failure, RamFailure::SolverBudget);
+        assert_eq!(s.stats().checks, checks + 2);
     }
 
     #[test]
@@ -657,6 +703,17 @@ mod tests {
             matches!(run(&c), Verdict::Unknown { kind: "unsupported", reason }
             if reason.contains("missing entry frontier"))
         );
+        let clipped = RamLimits { max_states: 0, ..RamLimits::default() };
+        assert!(matches!(compare_stream(&scalar, &wide, &c, &schedule, clipped).0,
+            Verdict::Unknown { kind: "budget", reason } if reason.contains("clipped")));
+        c.entry_widths.insert(schedule.cursor, Width::B32);
+        assert!(matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
+            if reason.contains("disagrees with ABI width")));
+        c.entry_widths.remove(&schedule.remaining);
+        c.entry_widths.insert(schedule.cursor, Width::B64);
+        assert!(matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
+            if reason.contains("invalid stream register")));
+        c.entry_widths.insert(schedule.remaining, Width::B64);
         c.zero_extend.insert(schedule.cursor, 64);
         assert!(
             matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
@@ -670,6 +727,9 @@ mod tests {
             image: (&image).into(),
             table: None,
         });
+        let exhausted = RamLimits { max_ticks: 0, ..RamLimits::default() };
+        assert!(matches!(compare_stream(&scalar, &wide, &c, &schedule, exhausted).0,
+            Verdict::Unknown { kind: "budget", reason } if reason.contains("tick")));
         let (verdict, stats) = compare_stream(&scalar, &wide, &c, &schedule, RamLimits::default());
         assert!(matches!(verdict, Verdict::Divergent(_)), "{verdict:?}");
         assert_eq!(

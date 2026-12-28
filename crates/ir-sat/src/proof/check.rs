@@ -56,15 +56,57 @@ impl Checked {
     }
 }
 
+/// Optional lifetime allowance for a single solver. sat-smt resets its work
+/// limit at every check; cumulative statistics include all previous queries.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QueryBudget(Option<u64>);
+
+impl QueryBudget {
+    pub(crate) fn new(ticks: u64) -> Self {
+        Self(Some(ticks))
+    }
+
+    pub(crate) fn spent(s: &Solver) -> u64 {
+        let stats = s.stats();
+        stats.cdcl_ticks
+            .saturating_add(stats.linear_work)
+            .saturating_add(stats.gates.saturating_mul(4))
+            .saturating_add(u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX))
+    }
+
+    pub(crate) fn check(self, s: &mut Solver, assumptions: &[Term]) -> SolveResult {
+        if s.over_limit() {
+            return SolveResult::Unknown(Reason::TermLimit);
+        }
+        let Some(limit) = self.0 else {
+            return s.check_sat_assuming(assumptions);
+        };
+        let remaining = limit.saturating_sub(Self::spent(s));
+        if remaining == 0 {
+            return SolveResult::Unknown(Reason::TickLimit);
+        }
+        s.set_tick_limit(Some(remaining));
+        s.set_exhaustive_limit(s.config().exhaustive_limit.min(u128::from(remaining)));
+        let result = s.check_sat_assuming(assumptions);
+        // Some wide operations are charged in batches. An overshoot may
+        // neither establish a proof nor authorize a refutation/replay.
+        if !matches!(result, SolveResult::Unknown(_)) && Self::spent(s) > limit {
+            return SolveResult::Unknown(Reason::TickLimit);
+        }
+        result
+    }
+
+    pub(crate) fn query(self, s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, Reason> {
+        match self.check(s, assumptions) {
+            SolveResult::Unsat(_) => Ok(None),
+            SolveResult::Sat(model) => Ok(Some(model)),
+            SolveResult::Unknown(reason) => Err(reason),
+        }
+    }
+}
+
 pub(crate) fn query(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, Reason> {
-    if s.over_limit() {
-        return Err(Reason::TermLimit);
-    }
-    match s.check_sat_assuming(assumptions) {
-        SolveResult::Unsat(_) => Ok(None),
-        SolveResult::Sat(model) => Ok(Some(model)),
-        SolveResult::Unknown(reason) => Err(reason),
-    }
+    QueryBudget::default().query(s, assumptions)
 }
 
 pub(crate) enum Discharge {
@@ -99,12 +141,10 @@ impl Segment {
         s: &mut Solver,
         hypothesis: Term,
         witness: Term,
+        budget: QueryBudget,
     ) -> Result<Discharge, Reason> {
         let bad = self.violation(s);
-        if s.over_limit() {
-            return Err(Reason::TermLimit);
-        }
-        let cert = match s.check_sat_assuming(&[self.domain, hypothesis, bad]) {
+        let cert = match budget.check(s, &[self.domain, hypothesis, bad]) {
             SolveResult::Unsat(cert) => cert,
             SolveResult::Unknown(reason) => return Err(reason),
             SolveResult::Sat(model) => {
@@ -119,7 +159,7 @@ impl Segment {
             }
         };
         // Image avoidance (when requested) is a witness constraint only.
-        if query(s, &[self.domain, hypothesis, witness])?.is_none() {
+        if budget.query(s, &[self.domain, hypothesis, witness])?.is_none() {
             return Ok(Discharge::Empty);
         }
         Ok(Discharge::Established(cert))
@@ -137,7 +177,18 @@ impl<const N: usize> PhaseGraph<N> {
         s: &mut Solver,
         domain: Term,
         execution: &impl Execution<N>,
+        edge_budget: usize,
+    ) -> Result<Checked, Error> {
+        self.check_with_budget(s, domain, execution, edge_budget, QueryBudget::default())
+    }
+
+    pub(crate) fn check_with_budget(
+        &self,
+        s: &mut Solver,
+        domain: Term,
+        execution: &impl Execution<N>,
         mut edge_budget: usize,
+        budget: QueryBudget,
     ) -> Result<Checked, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
@@ -233,7 +284,7 @@ impl<const N: usize> PhaseGraph<N> {
                 }
                 segment.cover(s, phase, path, covered);
             }
-            match segment.discharge(s, source.predicate, all)? {
+            match segment.discharge(s, source.predicate, all, budget)? {
                 Discharge::Established(cert) => evidence.push((from, cert)),
                 Discharge::Empty => return Err(Error::EmptyDomain(from)),
                 Discharge::Refuted(goal) => return Err(Error::Refuted { from, goal }),

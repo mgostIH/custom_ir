@@ -138,6 +138,13 @@
 //! }
 //! ```
 //!
+//! ```compile_fail,E0599
+//! use ir_sdk::prelude::*;
+//! fn bad(a: FuncRef<'_, Elf64, Base>, b: FuncRef<'_, Elf64, Patched>) {
+//!     let _ = a.compare_pinned(b).right_axioms(Default::default());
+//! }
+//! ```
+//!
 //! 10. Calling pinned-only `.init_reg(...)` on ordinary `CompareRequest` fails to compile:
 //!
 //! ```compile_fail,E0599

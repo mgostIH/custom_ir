@@ -768,7 +768,8 @@ impl<'a> Engine<'a> {
     /// excluded only by the contract's domain); otherwise reports `what`.
     fn unreachable_or(&mut self, path: Term, failure: RamFailure, what: &str) -> Result<(), RamError> {
         if self.s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
-        match self.s.check_sat_assuming(&[self.domain, path]) {
+        let budget = self.stream.as_ref().map(|stream| stream.budget).unwrap_or_default();
+        match budget.check(&mut self.s, &[self.domain, path]) {
             SolveResult::Unsat(_) => Ok(()),
             SolveResult::Sat(_) => Err(failure.error(what)),
             SolveResult::Unknown(reason) => Err(RamFailure::solver(&reason).error(format!(
