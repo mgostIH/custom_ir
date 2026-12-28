@@ -226,13 +226,25 @@ impl Execution {
     ) -> Result<Option<Prefetch>> {
         let span = self.span(address.pc, len)?;
         match &mut self.coherence {
-            Coherence::Gba(_) => {
+            Coherence::Gba(pipeline) => {
+                let prior = pipeline.0;
                 let mut next = Prefetch::default();
                 for (i, slot) in next.0.iter_mut().enumerate() {
                     let Some(pc) = address.pc.checked_add(((i + 1) * len) as u64) else {
                         break;
                     };
-                    let Ok(stage) = self.prefetch_stage(pc, len) else {
+                    // Preserve an already-staged instruction by physical backing
+                    // identity across permission changes; Execute is checked at fetch.
+                    let carried = self.span(pc, len).ok().and_then(|bus| {
+                        prior.iter().flatten().copied().find(|stage| {
+                            stage.bus.start == bus.start
+                                && stage.bus.last == bus.last
+                                && stage.lanes[..len].iter().enumerate().all(|(k, (at, _))| {
+                                    self.ram.physical(bus.start + k as u64) == Some(*at)
+                                })
+                        })
+                    });
+                    let Some(stage) = carried.or_else(|| self.prefetch_stage(pc, len).ok()) else {
                         break;
                     };
                     *slot = Some(stage);

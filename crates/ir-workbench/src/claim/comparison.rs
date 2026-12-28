@@ -1160,13 +1160,12 @@ fn compare_spec_sealed_inner(
     if left.program.machine() == MachineKind::GbaAapcs && contract.binary_bus != ir_sat::spec::Bus::Gba {
         return Err("GBA pinned comparisons require the physical GBA bus".into());
     }
-    if left.program.machine() == MachineKind::MipsO32N64 {
-        if contract.machine.is_none() {
-            return Err("O32 pinned comparisons require a signed-pointer machine binding".into());
-        }
-        // Public prepared contracts can be edited or paired with another right subject.
-        check_writable_code(left, right, contract)?;
+    if left.program.machine() == MachineKind::MipsO32N64 && contract.machine.is_none() {
+        return Err("O32 pinned comparisons require a signed-pointer machine binding".into());
     }
+    // Public prepared contracts can be edited or paired with another right subject.
+    check_writable_code(left, right, contract)?;
+    check_n64_region_aliases(left.program.machine(), contract)?;
     if left.mxcsr || right.mxcsr {
         let valid_mxcsr = matches!(
             contract.registers.get(&arch_common::registers::x86::MXCSR),
@@ -1511,6 +1510,43 @@ fn n64_direct_aliases(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> 
     })
 }
 
+fn n64_spans_overlap(machine: MachineKind, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    if a_lo <= b_hi && b_lo <= a_hi {
+        return true;
+    }
+    machine == MachineKind::MipsO32N64
+        && n64_direct_aliases(a_lo, a_hi).any(|(lo, hi)| lo <= b_hi && b_lo <= hi)
+}
+
+// The exact comparison model uses Bus::Flat, so KSEG0/KSEG1 aliases of the
+// same physical bytes cannot be admitted as independent pinned regions.
+fn check_n64_region_aliases(machine: MachineKind, contract: &SpecContract) -> Result<(), String> {
+    if machine != MachineKind::MipsO32N64 {
+        return Ok(());
+    }
+    let mut resolved = Vec::with_capacity(contract.regions.len());
+    for region in &contract.regions {
+        let start = contract.resolve(&BTreeMap::new(), region.span)?;
+        let end = start + (region.span.len.get() - 1);
+        resolved.push((region.kind, start, end));
+    }
+    for (i, &(a_kind, a_lo, a_hi)) in resolved.iter().enumerate() {
+        for &(b_kind, b_lo, b_hi) in &resolved[i + 1..] {
+            if a_kind == ir_sat::spec::RegionKind::ReadOnly
+                && b_kind == ir_sat::spec::RegionKind::ReadOnly
+            {
+                continue;
+            }
+            if n64_spans_overlap(machine, a_lo, a_hi, b_lo, b_hi) {
+                return Err(format!(
+                    "N64 pinned regions {a_lo:#x}..={a_hi:#x} and {b_lo:#x}..={b_hi:#x} overlap physically"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 // Numeric immutable spans do not include N64 boot RAM. The decoded windows,
 // including bundled delay slots, must nevertheless stay fixed during execution.
 fn check_writable_code(left: &AxiomSubject, right: &AxiomSubject, contract: &SpecContract) -> Result<(), String> {
@@ -1788,10 +1824,10 @@ fn build_pinned_comparison_inner(
         if !canonical_half(base, end) {
             return Err(format!("--ram region {base:#x}:{len} crosses or lies in the noncanonical 48-bit hole"));
         }
-        if base <= stack_last && stack_base <= end {
+        if n64_spans_overlap(machine, base, end, stack_base, stack_last) {
             return Err(format!("--ram region {base:#x}:{len} overlaps private stack {stack_base:#x}..={stack_last:#x}"));
         }
-        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_end, _)| base <= p_end && p_base <= end) {
+        if !has_axioms && parsed_ram.iter().any(|&(p_base, p_end, _)| n64_spans_overlap(machine, base, end, p_base, p_end)) {
             return Err(format!("--ram region {base:#x}:{len} overlaps another --ram span"));
         }
         total_mapped_bytes = next_total;
@@ -1802,13 +1838,13 @@ fn build_pinned_comparison_inner(
         // loader bytes on either side (regardless of span size), which could hide differing bytes.
         for (side_name, ro_ranges) in [("left", l_ro_ranges), ("right", r_ro_ranges)] {
             for &(ro_base, ro_end) in ro_ranges {
-                if ro_base <= stack_last && stack_base <= ro_end {
+                if n64_spans_overlap(machine, ro_base, ro_end, stack_base, stack_last) {
                     return Err(format!(
                         "private stack {stack_base:#x}..={stack_last:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
                     ));
                 }
                 for &(r_base, r_end, _) in &parsed_ram {
-                    if ro_base <= r_end && r_base <= ro_end {
+                    if n64_spans_overlap(machine, ro_base, ro_end, r_base, r_end) {
                         return Err(format!(
                             "--ram region {r_base:#x}..={r_end:#x} overlaps {side_name} immutable span {ro_base:#x}..={ro_end:#x}"
                         ));
@@ -1925,6 +1961,7 @@ fn build_pinned_comparison_inner(
         ..SpecContract::default()
     };
     check_writable_code(left, right, &contract)?;
+    check_n64_region_aliases(machine, &contract)?;
     if !x86 {
         // Reject mirrors, unsupported bus windows and malformed O32 spans
         // before exposing a supposedly prepared contract.

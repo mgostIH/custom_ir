@@ -463,3 +463,62 @@ fn patched_digest_and_source_authority_are_not_interchangeable() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn n64_physical_alias_ram_and_edited_x86_contract_are_rejected() -> Test {
+    use ir_sat::spec::{Byte, Region, RegionKind};
+    use ir_sdk::compare::compare_prepared_pinned;
+
+    // KSEG0/KSEG1 RAM-vs-RAM aliases must be rejected during preparation and sealing.
+    let n64_img = o32(n64::HEADER_PC, false);
+    let n64_fn = n64_img.fr0_function(n64::ENTRY)?;
+    assert!(matches!(
+        n64_fn
+            .compare_pinned(n64_fn)
+            .ram(ram(0x8020_0000))
+            .ram(ram(0xa020_0000))
+            .prepare(),
+        Err(e) if e.to_string().contains("overlaps another --ram span")
+    ));
+    let n64_subject =
+        AxiomSubject::pinned(n64_img.image(), None, n64_fn.address(), MxcsrPolicy::Checked)?;
+    let mut n64_prepared =
+        build_pinned_comparison(&n64_subject, &n64_subject, None, None, &Default::default())?;
+    n64_prepared.contract.regions.push(Region::absolute(
+        0xffff_ffff_8020_0000,
+        vec![Byte::fixed(0); 4],
+        RegionKind::Ram,
+    )?);
+    n64_prepared.contract.regions.push(Region::absolute(
+        0xffff_ffff_a020_0000,
+        vec![Byte::fixed(0); 4],
+        RegionKind::Ram,
+    )?);
+    assert!(matches!(
+        compare_prepared_pinned(&n64_subject, &n64_subject, &n64_prepared, None),
+        Err(e) if e.contains("overlap physically")
+    ));
+
+    // Edited PE64 prepared contracts must still revalidate writable-code exclusion.
+    let pe_img = win64(7, false);
+    let pe_pc = pe::IMAGE_BASE + u64::from(pe::ENTRY_RVA);
+    let pe_fn = pe_img.function(pe_pc)?;
+    let pe_subject = AxiomSubject::pinned(
+        pe_img.image(),
+        Some(pe_img.source_bytes()),
+        pe_fn.address(),
+        MxcsrPolicy::Checked,
+    )?;
+    let mut pe_prepared =
+        build_pinned_comparison(&pe_subject, &pe_subject, None, None, &Default::default())?;
+    pe_prepared.contract.regions.push(Region::absolute(
+        pe_pc,
+        vec![Byte::fixed(0); 4],
+        RegionKind::Ram,
+    )?);
+    assert!(matches!(
+        compare_prepared_pinned(&pe_subject, &pe_subject, &pe_prepared, None),
+        Err(e) if e.contains("overlaps left decoded code")
+    ));
+    Ok(())
+}

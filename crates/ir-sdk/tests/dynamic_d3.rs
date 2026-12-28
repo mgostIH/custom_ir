@@ -919,6 +919,28 @@ fn gba_taken_branch_to_sequential_pc_flushes_even_when_target_was_prefetched() -
 }
 
 #[test]
+fn gba_prefetch_survives_temporary_permission_change() -> Test {
+    differential(|mode, trace| {
+        let mut g = DynamicExec::gba(ARM, GbaMode::Arm)
+            .fetch_mode(mode)
+            .map(ARM, arm(&[r0(1), r0(2), r0(3)]), P::RWX)?
+            .build()?;
+        // Step A (prefetches B and C), DMA-overwrite C, temporarily drop X on C,
+        // step B (must carry C forward), restore X on C, and assert C runs 3 (not 99).
+        trace.step(&mut g, GbaReg::R0, 1)?;
+        g.dma_write(MIRROR + 8, &arm(&[r0(99)]), DMA)?;
+        g.protect_range(ARM + 8, ByteLen::new(4), P::R)?;
+        trace.step(&mut g, GbaReg::R0, 2)?;
+        assert!(matches!(
+            trace.checked(g.step(), &g),
+            Err(DynamicExecError::Memory(MemoryError::PermissionDenied { .. }))
+        ));
+        g.protect_range(ARM + 8, ByteLen::new(4), P::RX)?;
+        trace.step(&mut g, GbaReg::R0, 3)
+    })
+}
+
+#[test]
 fn gba_cpu_store_prefetches_before_write_and_thumb_uses_halfword_stages() -> Test {
     differential(|mode, trace| {
         let mut g = DynamicExec::gba(ARM, GbaMode::Arm)
