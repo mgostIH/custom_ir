@@ -551,6 +551,89 @@ fn opaque_sp_and_a_corrupted_return_are_not_valid_handoffs() {
 }
 
 #[test]
+fn native_call_hands_off_with_its_live_return_slot() -> Test {
+    let mut loader = XOR[..9].to_vec();
+    loader.extend([0x48, 0x83, 0xec, 8, 0xff, 0xd7]); // sub rsp,8; call rdi
+    verify_loader(
+        transfer(&loader, ADD.map(|b| b ^ 0xa5), &[], 512)?,
+        loader.len(),
+    )
+}
+
+#[test]
+fn adjacent_output_requires_a_taken_edge_not_fallthrough_or_call_resume() -> Test {
+    let output = TEXT_BASE + 0x400; // first byte after the fixture's executable segment
+    let adjacent = |exit: &[u8]| -> Result<_, TransferError> {
+        let mut loader = vec![0xc7, 7]; // mov dword [rdi], ADD
+        loader.extend(ADD);
+        loader.extend([0x31, 0xc0]); // xor eax,eax; ZF=1
+        loader.extend(exit);
+        let program = Program::<Elf64>::from_elf_bytes(build_elf(&[
+            (TEXT_BASE, "helper", &[0xc3]),
+            (output - loader.len() as u64, "loader", &loader),
+        ]))?;
+        materialize(&program, program.function_by_name("loader")?)?
+            .output_span(GuestSpan::new(output, ByteLen::new(ADD.len())))
+            .reg_u64(X86Reg::RDI, output)?
+            .run_to_transfer()
+    };
+    for exit in [
+        &[0x75, 0xfe][..],            // jne self (not taken)
+        &[0x75, 0],                   // jne next: even equal destinations have distinct roles
+        &[0xe8, 0, 0xfc, 0xff, 0xff], // call helper; resume at output
+    ] {
+        let result = adjacent(exit);
+        assert!(
+            matches!(
+                result,
+                Err(TransferError::UnexpectedStop(Verdict::UnmodeledCall { target, pc: Some(site) }))
+                    if target.pc == output && site.pc == output - exit.len() as u64
+            ),
+            "{result:?}"
+        );
+    }
+    let taken = adjacent(&[0x74, 0])?; // je next (taken)
+    assert_eq!(taken.entry().pc(), output);
+    assert_eq!(taken.entry().code().bytes(), ADD);
+    Ok(())
+}
+
+#[test]
+fn read_only_and_unmapped_return_slots_cannot_become_writable_ram() {
+    // The target's first store would fault on .rodata. It must not be
+    // replayed as a successful prefix leading to the second, overlapping store.
+    let payload = [0xc6, 4, 0x24, 0x55, 0xc6, 7, 0x55, 0xc3];
+    let with_slot = |sp: u32| -> Result<_, TransferError> {
+        let mut loader = vec![0x48, 0xb8]; // movabs rax, payload
+        loader.extend(payload);
+        loader.extend([0x48, 0x89, 7, 0xbc]); // mov [rdi],rax; mov esp,sp
+        loader.extend(sp.to_le_bytes());
+        loader.extend([0xff, 0xe7]); // jmp rdi
+        let mut elf = build_elf(&[(TEXT_BASE, "loader", &loader)]);
+        elf[0x2008..0x2010].copy_from_slice(&TEXT_BASE.to_le_bytes()); // .rodata + 8
+        let program = Program::<Elf64>::from_elf_bytes(elf)?;
+        materialize(&program, program.function_by_name("loader")?)?
+            .output_span(GuestSpan::new(BASE, ByteLen::new(payload.len())))
+            .reg_u64(X86Reg::RDI, BASE)?
+            .run_to_transfer()
+    };
+    assert!(matches!(
+        with_slot(0x402008),
+        Err(TransferError::ReadOnlyReturnSlot { address: 0x402008 })
+    ));
+    assert!(matches!(
+        with_slot(0x600008),
+        Err(TransferError::InvalidReturnSlot(
+            IncompleteInitialization::Unmapped {
+                addr: 0x600008,
+                len: 8,
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
 fn producer_return_unresolved_target_partial_output_and_step_limit_are_not_transfers() {
     let cipher = ADD.map(|b| b ^ 0xa5);
     let mut loader = XOR.to_vec();

@@ -619,6 +619,8 @@ pub struct Resolver<'g, 'a, 'e> {
     pub captured_code: &'g [MemoryRegion],
     /// Optional fixed output extent `(start, len)` checked against raw decoded N64 instructions.
     fixed_output: Option<(u64, usize)>,
+    /// Retain the executed edge role for a materializer stopping at a transfer.
+    pub(crate) track_transfer_roles: bool,
     /// Fatal input-mapping error captured during resolution.
     pub mapping_error: Option<String>,
     /// Cached executable bodies lifted with replay observers.
@@ -644,6 +646,7 @@ impl<'g, 'a, 'e> Resolver<'g, 'a, 'e> {
             guest,
             captured_code,
             fixed_output,
+            track_transfer_roles: false,
             mapping_error: None,
             functions: BTreeMap::new(),
             analysis: BTreeMap::new(),
@@ -765,12 +768,21 @@ impl CalleeResolver for Resolver<'_, '_, '_> {
             self.guest.abi.pointer_width,
             self.guest.x86(),
             |at| {
-                let unit = guard_loader_bytes(
+                let mut unit = guard_loader_bytes(
                     self.guest.image,
                     at,
                     || self.guest.decode(entry, at),
                     |bundle, len| Ok(Some(unverified_instruction(bundle, len))),
                 )?;
+                // Only native jumps and calls can hand off. In particular a
+                // RET is also an IR IndirectJump, but is not a native jump.
+                // Bind before attach_call derives the separate Resume exit.
+                if self.track_transfer_roles
+                    && let Some(unit) = &mut unit
+                    && (unit.exits.is_jump() || unit.exits.call_site().is_some())
+                {
+                    unit.bind_origins(at);
+                }
                 if (!self.captured_code.is_empty() || self.fixed_output.is_some())
                     && let (ImageBytes::N64(image), Some(unit)) = (self.guest.image.bytes(), &unit)
                 {

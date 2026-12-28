@@ -24,7 +24,7 @@ use arch_common::{Isa, MachineTarget, target::ExecutionPc};
 use ir_analysis::discover::{Discovery, Limits};
 use ir_core::{
     ast::{Bits, ContextId, Function, RegId},
-    provenance::{Address, Provenance},
+    provenance::{Address, ExitRole, Provenance},
 };
 use ir_eval::sandbox::{self, CalleeResolver, MemoryRegion, ScratchBufferSpec};
 use ir_report::{
@@ -325,7 +325,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
     /// complete byte-by-byte initialization of the output span, and return an
     /// immutable [`FrozenCode<T>`] bound to [`SnapshotOriginView::SandboxEvaluated`].
     pub fn run(self) -> Result<FrozenCode<T>> {
-        self.evaluate(|out| {
+        self.evaluate(false, |out| {
             if out.run.verdict != Verdict::Returned {
                 return Err(SdkError::analysis(format!(
                     "materialization producer did not return cleanly: {:?}",
@@ -338,7 +338,11 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
 
     // Both stop policies use the same validated inputs, resolver and output
     // mappings. Consume the final state while the sandbox's borrows are live.
-    fn evaluate<R>(self, finish: impl FnOnce(Materialization<'_>) -> R) -> Result<R> {
+    fn evaluate<R>(
+        self,
+        track_transfer_roles: bool,
+        finish: impl FnOnce(Materialization<'_>) -> R,
+    ) -> Result<R> {
         let output = self.output.ok_or_else(|| {
             SdkError::invalid_argument(
                 "MaterializeBuilder requires output_span(...) or output_buffer(...)",
@@ -551,6 +555,7 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             }
         }
         let mut resolver = Resolver::new_with_fixed_output(&guest, supplied_memory, fixed_output);
+        resolver.track_transfer_roles = track_transfer_roles;
         let body = resolver
             .resolve(entry)
             .map_err(SdkError::analysis)?
@@ -625,6 +630,7 @@ pub enum TransferError {
     IncompleteOutput(IncompleteInitialization),
     OpaqueStackPointer,
     InvalidReturnSlot(IncompleteInitialization),
+    ReadOnlyReturnSlot { address: u64 },
 }
 
 impl From<SdkError> for TransferError {
@@ -641,6 +647,7 @@ impl std::fmt::Display for TransferError {
             Self::IncompleteOutput(e) => write!(f, "incomplete materialized output: {e}"),
             Self::OpaqueStackPointer => f.write_str("transfer has no concrete stack pointer"),
             Self::InvalidReturnSlot(e) => write!(f, "unavailable transfer return slot: {e}"),
+            Self::ReadOnlyReturnSlot { address } => write!(f, "read-only transfer return slot at {address:#x}"),
         }
     }
 }
@@ -653,7 +660,7 @@ impl<K: CodeState> MaterializeBuilder<'_, Elf64, K> {
     /// not a handoff. The output must be fully initialized at that very exit.
     pub fn run_to_transfer(self) -> Result<MaterializedTransfer, TransferError> {
         let scratch = matches!(self.output, Some(OutputTarget::ScratchBuffer { .. }));
-        self.evaluate(|out| {
+        self.evaluate(true, |out| {
             // The sandbox resolves external transfers before fetching at the
             // destination. Only an attributed native jump/call into our own
             // non-image window is a boundary; never accept an arbitrary
@@ -661,13 +668,9 @@ impl<K: CodeState> MaterializeBuilder<'_, Elf64, K> {
             let Verdict::UnmodeledCall { target, pc: Some(site) } = out.run.verdict else {
                 return Err(TransferError::UnexpectedStop(out.run.verdict));
             };
-            let pc = |at: Address| {
-                Elf64::MACHINE.pc(at.context, at.pc).map_err(|e| SdkError::target(e.to_string()))
-            };
             if target.context != out.placement.arch_context()
                 || !out.placement.extent().contains_range(target.pc, 1)
-                || !out.image.decode(pc(site)?).map_err(|e| SdkError::analysis(e.to_string()))?
-                    .is_some_and(|u| u.exits.is_jump() || u.exits.call_site().is_some())
+                || !matches!(out.run.unmodeled_exit_role, Some(ExitRole::Taken | ExitRole::Call))
             {
                 return Err(TransferError::UnexpectedStop(out.run.verdict));
             }
@@ -685,6 +688,9 @@ impl<K: CodeState> MaterializeBuilder<'_, Elf64, K> {
                 .ok_or(TransferError::OpaqueStackPointer)?.low_u64();
             let slot = state.read_fully_initialized_span(sp, 8)
                 .map_err(TransferError::InvalidReturnSlot)?;
+            if state.memory.writable_span(sp, 8) != Some(true) {
+                return Err(TransferError::ReadOnlyReturnSlot { address: sp });
+            }
             // An invalidated flag can still have an old carrier in the
             // sandbox register bank. Never pin that stale value at entry.
             let registers = state.registers.into_iter()
@@ -702,7 +708,8 @@ impl<K: CodeState> MaterializeBuilder<'_, Elf64, K> {
             Ok(MaterializedTransfer {
                 code,
                 site,
-                entry: pc(target)?,
+                entry: Elf64::MACHINE.pc(target.context, target.pc)
+                    .map_err(|e| SdkError::target(e.to_string()))?,
                 domain: EntryDomain { registers, regions: vec![slot], requires: None },
             })
         })?
