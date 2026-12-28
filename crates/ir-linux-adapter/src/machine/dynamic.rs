@@ -87,7 +87,7 @@ impl Mappings {
         Ok(id)
     }
 
-    fn new_mapping(&mut self, vma: &Vma, span: AddrSpan) -> Result<Mapping> {
+    fn new_mapping_in(&mut self, known: &[Mapping], vma: &Vma, span: AddrSpan) -> Result<Mapping> {
         let mut incarnation = None;
         let (sharing_evidence, backing_offset) = if let Some(key) = vma.file_id() {
             // Names (including memfd names and the " (deleted)" suffix) are
@@ -103,8 +103,7 @@ impl Mappings {
                 SharingEvidence::PrivateFile { backing_id: id }
             } else {
                 let shared = SharingEvidence::SharedBacking { backing_id: id };
-                incarnation = self
-                    .current
+                incarnation = known
                     .iter()
                     .find(|m| m.sharing_evidence == shared)
                     .map(|m| m.backing_incarnation_id);
@@ -139,13 +138,21 @@ impl Mappings {
         Ok(mapping)
     }
 
+    fn new_mapping(&mut self, vma: &Vma, span: AddrSpan) -> Result<Mapping> {
+        let current = std::mem::take(&mut self.current);
+        let result = self.new_mapping_in(&current, vma, span);
+        self.current = current;
+        result
+    }
+
     fn seed(&mut self, vmas: &[Vma], epoch: Epoch) -> Result<()> {
         // Keep exact surviving rows (and their file IDs) before adding any
-        // new aliases. Untraced/unknown syscall gaps clear `current` first,
-        // and traced replacements already replaced the old lifetime at exit.
+        // new aliases, then resolve new `SharedBacking` rows solely against
+        // surviving + newly built rows (never removed rows).
         let mut built = Vec::with_capacity(vmas.len());
+        let mut missing = Vec::new();
         let mut old_idx = 0;
-        for vma in vmas {
+        for (i, vma) in vmas.iter().enumerate() {
             let mut matched = None;
             while old_idx < self.current.len() {
                 let m = self.current[old_idx];
@@ -165,9 +172,18 @@ impl Mappings {
             if let Some(mapping) = matched {
                 built.push(mapping);
             } else {
-                let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
-                built.push(self.new_mapping(vma, span)?);
+                missing.push(i);
             }
+        }
+        let had_retained = !built.is_empty();
+        for i in missing {
+            let vma = &vmas[i];
+            let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
+            let mapping = self.new_mapping_in(&built, vma, span)?;
+            built.push(mapping);
+        }
+        if had_retained && built.len() > 1 {
+            built.sort_unstable_by_key(|m| m.span.start);
         }
         self.brk = vmas.iter().rev().find(|m| m.is_heap()).map(|m| m.end);
         self.current = built;
@@ -221,6 +237,7 @@ impl Mappings {
     pub fn untraced_gap(&mut self) -> Result<()> {
         self.current.clear();
         self.files.clear();
+        self.brk = None;
         self.gap()
     }
 
@@ -656,5 +673,26 @@ mod tests {
         assert_eq!(maps.byte_identity(dest.start), None);
         assert!(maps.current.is_empty());
         assert!(maps.files.is_empty());
+        assert_eq!(maps.brk, None);
+
+        // Two MAP_SHARED aliases seeded together share one fresh incarnation
+        // and never match a removed row left in `current` before `seed`.
+        let shared_a = Vma::parse(b"5000-6000 r--s 00000000 00:01 42").expect("shared a");
+        let shared_b = Vma::parse(b"7000-8000 rw-s 00000000 00:01 42").expect("shared b");
+        maps.seed(&[shared_a, shared_b], Epoch(2)).expect("seed shared");
+        assert_eq!(maps.current.len(), 2);
+        assert_eq!(
+            maps.current[0].backing_incarnation_id,
+            maps.current[1].backing_incarnation_id
+        );
+        assert_eq!(
+            maps.current[0].sharing_evidence,
+            maps.current[1].sharing_evidence
+        );
+        let prior_id = maps.current[0].backing_incarnation_id;
+        let shared_c = Vma::parse(b"9000-a000 r--s 00000000 00:01 42").expect("shared c");
+        maps.seed(&[shared_c], Epoch(3)).expect("replace shared");
+        assert_eq!(maps.current.len(), 1);
+        assert_ne!(maps.current[0].backing_incarnation_id, prior_id);
     }
 }
