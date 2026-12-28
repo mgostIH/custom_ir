@@ -278,7 +278,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
         # macro_rules! definition. Its body starts at the next delimiter.
         if head.removeprefix("r#") == "macro_rules":
             return True
-        if tokens[index + 1] not in OPEN or head in RUST_PUNCTUATION:
+        if tokens[index + 1] not in OPEN or head in RUST_PUNCTUATION or head.startswith("'"):
             return False
         # Only rule out unambiguous prefix negation, e.g. `return !(...)`.
         # Raw and qualified names and unknown Unicode fragments are opaque.

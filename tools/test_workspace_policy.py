@@ -191,6 +191,17 @@ fn has_text() -> bool {
 """)
         self.reject(CHECKER, "source reference escapes ir-cert-check")
 
+    def test_checker_allows_negated_local_include_after_break_label(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    'done: loop {
+        break 'done !(include_str!("lib.rs").is_empty());
+    }
+}
+""")
+        check_workspace(self.root)
+
     def test_checker_rejects_macro_supplied_module_paths(self):
         self.member("ir-cert-check", CHECKER_LINTS)
         for source, reason in (
