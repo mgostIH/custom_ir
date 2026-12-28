@@ -183,7 +183,7 @@ impl Metadata {
             }
             if let Some(lanes) = plan.mechanics.returns.get(n).and_then(Option::as_ref) {
                 for lane in lanes {
-                    if let crate::pseudo::mechanics::ReturnValue::Reg(r, _) = lane {
+                    if let crate::pseudo::mechanics::ReturnValue::Reg(r, _) | crate::pseudo::mechanics::ReturnValue::State(r, _) = lane {
                         register(*r);
                     }
                 }
@@ -191,6 +191,7 @@ impl Metadata {
             if let Some((
                 Guard::ControlState {
                     capture,
+                    origin,
                     mask,
                     expected,
                     model,
@@ -200,10 +201,10 @@ impl Metadata {
             )) = plan.guards[n]
             {
                 let base = resolve_alias(&plan.aliases, capture);
-                let current = plan
-                    .values
-                    .def(base)
-                    .is_some_and(|d| matches!(d.inst.op, Op::ReadReg(..)))
+                let current = crate::pseudo::facts::current_control(
+                    plan.input, plan.body, &plan.cfg, &plan.values, model,
+                    origin, (n, block.insts.len()), mask,
+                ) || plan.values.def(base).is_some_and(|d| matches!(d.inst.op, Op::ReadReg(..)))
                     && plan.register_current(base, Site::Term(b));
                 control.insert(
                     b,
@@ -523,6 +524,16 @@ impl PseudoPlan<'_> {
             )?;
         }
         if !self.opts.strict {
+            if self.opts.assume_unobserved_immutable_reads {
+                writeln!(out, "  // Assumes mapped loader-bound immutable reads have no device, trace or callback observers.")?;
+            }
+            let discharged = self.immutable_reads.keys().filter(|&&site| {
+                let Site::Inst(b, i) = site else { return false; };
+                self.dead[index(b)][i]
+            }).count();
+            if discharged != 0 {
+                writeln!(out, "  // {discharged} unused, total immutable read(s) elided.")?;
+            }
             self.render_capabilities(out)?;
             self.compact_notes(out, elided)?;
         }
@@ -692,8 +703,7 @@ impl PseudoPlan<'_> {
             );
             let fields: Vec<_> = inferred.fields().collect();
             let has_conflict = !strong_conflicts.is_empty()
-                || !mixed_conflicts.is_empty()
-                || !weak_conflicts.is_empty()
+                || self.opts.verbose && (!mixed_conflicts.is_empty() || !weak_conflicts.is_empty())
                 || !observed_conflicts.is_empty();
             if fields.is_empty() && !has_code && !has_conflict {
                 return None;
@@ -708,10 +718,10 @@ impl PseudoPlan<'_> {
             if !strong_conflicts.is_empty() {
                 parts.push(format!("strong_conflict:{}", strong_conflicts.join("|")));
             }
-            if !mixed_conflicts.is_empty() {
+            if self.opts.verbose && !mixed_conflicts.is_empty() {
                 parts.push(format!("mixed_evidence:{}", mixed_conflicts.join("|")));
             }
-            if !weak_conflicts.is_empty() {
+            if self.opts.verbose && !weak_conflicts.is_empty() {
                 parts.push(format!("weak_conflict:{}", weak_conflicts.join("|")));
             }
             if !observed_conflicts.is_empty() {
@@ -759,7 +769,7 @@ impl PseudoPlan<'_> {
         if !lines.is_empty() {
             writeln!(
                 out,
-                "  // capabilities (observed, not must-analysis or nominal types; open ... remainder): {}",
+                "  // capabilities (observed, open): {}",
                 lines.join("; "),
             )?;
         }
@@ -794,36 +804,9 @@ impl PseudoPlan<'_> {
                 pred(rewrite)
             })
         };
-        let rounding = live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::Rounding(_)));
-        let sse_status = live_rewrite(&|rewrite| {
-            matches!(
-                rewrite,
-                expr::Rewrite::SseStatus(_) | expr::Rewrite::SseComplete(_)
-            )
-        });
-        let sse_de = live_rewrite(&|rewrite| {
-            matches!(
-                rewrite,
-                expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(crate::pseudo::status::SseComplete { status: s, .. })
-                    if !matches!(s.denormal, crate::pseudo::status::SseDenormal::None)
-            )
-        });
-        let sse_complete =
-            live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::SseComplete(_)));
-        let denormal_f32 = live_rewrite(&|rewrite| {
-            matches!(
-                rewrite,
-                expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(crate::pseudo::status::SseComplete { status: s, .. })
-                    if matches!(s.denormal, crate::pseudo::status::SseDenormal::One(FpFormat::F32, _) | crate::pseudo::status::SseDenormal::Two(FpFormat::F32, _, _))
-            )
-        });
-        let denormal_f64 = live_rewrite(&|rewrite| {
-            matches!(
-                rewrite,
-                expr::Rewrite::SseStatus(s) | expr::Rewrite::SseComplete(crate::pseudo::status::SseComplete { status: s, .. })
-                    if matches!(s.denormal, crate::pseudo::status::SseDenormal::One(FpFormat::F64, _) | crate::pseudo::status::SseDenormal::Two(FpFormat::F64, _, _))
-            )
-        });
+        let fp_bookkeeping = !self.opts.verbose && live_rewrite(&|rewrite| matches!(rewrite,
+            expr::Rewrite::Rounding(_) | expr::Rewrite::SseStatus(_) |
+            expr::Rewrite::SseComplete(_) | expr::Rewrite::FpStatus(_)));
         let insert_low8 =
             live_rewrite(&|rewrite| matches!(rewrite, expr::Rewrite::InsertLow { bits: 8, .. }));
         let insert_low32 =
@@ -878,22 +861,15 @@ impl PseudoPlan<'_> {
             elided.then_some("ABI-dead flags elided (assumes ABI-conforming callers)."),
             open_abi_call.then_some("The standard ABI does not pass arithmetic flags as arguments to suspected open calls."),
             status_note.as_deref(),
-            self.rewrites.values().any(|r| matches!(r, expr::Rewrite::FpStatus(_))).then_some(
+            (self.opts.verbose && self.rewrites.values().any(|r| matches!(r, expr::Rewrite::FpStatus(_)))).then_some(
                 "fp_complete($fcsr): replace Cause[17:12] with zext6(flags); only if !trap, OR flags into [6:2] and set C[23] if supplied. Other bits unchanged."),
-            sse_status.then_some(if sse_de {
-                "sse_status(f[, de=d]):bv6 = concat(f[0..3], d & (f[4:3]==0), f[4]); default de=0."
-            } else {
-                "sse_status(f):bv6 = concat(f[0..3], 0:bv1, f[4])."
-            }),
-            sse_complete.then_some("sse_complete(m, f[, de=d]):bv32 = m | zext32(sse_status(f[, de=d]))."),
-            denormal_f32.then_some("denormal_f32(a[, b]): subnormal source(s) without NaN operand."),
-            denormal_f64.then_some("denormal_f64(a[, b]): subnormal source(s) without NaN operand."),
             insert_low8.then_some("insert_low8(x:bv64, v:bv8):bv64 = concat(x[63:8], v)."),
             insert_low32.then_some("insert_low32(x:bv128, v:bv32):bv128 = concat(x[127:32], v)."),
             retained_push.then_some("push_returnN.le(ret): *(bvN*)(sp - N/8) = ret; sp -= N/8 (retained before transfer)."),
             retained_commit.then_some("commit { ... }: ordered pre-call register writes retained before transfer."),
             self.folded_call_reads.then_some("Redundant call-result captures use the unchanged register in their continuation."),
-            rounding.then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
+            (self.opts.verbose && live_rewrite(&|r| matches!(r, expr::Rewrite::Rounding(_)))).then_some("rm(x):bv3 = concat(0:bv1, x[13] ^ x[14], x[14]); x[14:13] 00/01/10/11 -> 000/010/011/001."),
+            fp_bookkeeping.then_some("FP bookkeeping: expand for raw operations."),
         ];
         let mut notes = notes.into_iter().flatten();
         if let Some(first) = notes.next() {
@@ -1040,6 +1016,8 @@ impl PseudoPlan<'_> {
                             .operands()
                             .filter_map(|arg| folded(resolve_alias(&self.aliases, arg))),
                     );
+                } else if let Some(MemoryAddress::Indexed(base, _)) = self.addresses.get(&site) {
+                    sites.extend(folded(resolve_alias(&self.aliases, base)));
                 } else if let Some(MemoryAddress::Field(base, _)) = self.addresses.get(&site)
                     && let Some(source) = folded(base)
                     && matches!(

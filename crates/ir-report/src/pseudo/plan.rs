@@ -2,6 +2,8 @@
 //! operands and transfers; this layer selects views and their layout.
 #[path = "_expr.rs"]
 pub(super) mod expr;
+#[path = "normalize.rs"]
+mod normalize;
 #[path = "render/region.rs"]
 mod region;
 #[path = "render/forward.rs"]
@@ -95,6 +97,7 @@ impl FrameCoordinates<'_, '_> {
 #[derive(Clone, Copy)]
 pub(super) enum MemoryAddress<'a> {
     Field(&'a Operand, i64),
+    Indexed(&'a Operand, u64),
     Local(i64),
     Stack(i64),
 }
@@ -108,7 +111,7 @@ pub(super) fn emitted_operands<'a>(
         (None, inst.args.len())
     } else {
         match addresses.get(&site) {
-            Some(MemoryAddress::Field(base, _)) => (Some(*base), 1),
+            Some(MemoryAddress::Field(base, _) | MemoryAddress::Indexed(base, _)) => (Some(*base), 1),
             Some(MemoryAddress::Local(_) | MemoryAddress::Stack(_)) => (None, 1),
             None => (None, 0),
         }
@@ -178,6 +181,7 @@ pub(super) struct AccessView<'a> {
 pub(super) struct Annotations<'a> {
     pub provenance: Option<&'a Provenance>,
     pub proofs: Option<&'a super::FunctionProofs>,
+    pub fallback_run: Option<&'a super::ProofAuthority>,
     pub trace: Option<super::TracePresentation<'a>>,
 }
 
@@ -256,6 +260,7 @@ pub(super) struct PseudoPlan<'a> {
     pub(super) folded_call_reads: bool,
     pub(super) signature: Signature<'a>,
     pub(super) accesses: HashMap<Site, AccessView<'a>>,
+    pub(super) immutable_reads: HashMap<Site, super::schedule::ImmutableRead>,
     pub(super) layout: Layout<'a>,
     pub(super) repeated: HashSet<usize>,
     pub(super) elided_flags: bool,
@@ -411,10 +416,8 @@ impl<'a> PseudoPlan<'a> {
             guards,
             annotations: Annotations {
                 provenance: input.provenance.get(&entry),
-                proofs: opts.proofs.and_then(|table| table.get(&entry)).filter(|proofs| {
-                    !opts.strict && proofs.subject_entry == Some(entry) && proofs.body_id.is_some()
-                        && proofs.body_id == input.functions.body_id(&entry)
-                }),
+                proofs: opts.proofs_for(input, entry),
+                fallback_run: None,
                 trace: input.supplements.trace,
             },
             effects,
@@ -438,6 +441,7 @@ impl<'a> PseudoPlan<'a> {
             folded_call_reads: false,
             signature: Signature::default(),
             accesses: HashMap::new(),
+            immutable_reads: HashMap::new(),
             layout: Vec::new(),
             regions: (!opts.strict).then(|| ir_analysis::region::RegionTree::build(body)).transpose()?,
             repeated,
@@ -455,6 +459,11 @@ impl<'a> PseudoPlan<'a> {
             for (i, inst) in b.insts.iter().enumerate() {
                 if let Op::ReadMem(access) | Op::WriteMem(access) = inst.op {
                     let site = Site::Inst(BlockId(n as u32), i);
+                    if matches!(inst.op, Op::ReadMem(_)) && !observations.reads.retains_state(entry)
+                        && let Some(witness) = listing.immutable_read(&inst.args[0], access)
+                    {
+                        listing.immutable_reads.insert(site, witness);
+                    }
                     listing.accesses.insert(site, AccessView {
                         access,
                         address: &inst.args[0],
@@ -515,6 +524,17 @@ impl<'a> PseudoPlan<'a> {
             }
             listing.plan_calls();
             listing.clean_producers(&hidden);
+            if !listing.mechanics.link_carriers.is_empty() {
+                for &(b, i, reg) in &listing.mechanics.link_carriers {
+                    let n = index(b);
+                    if !body.blocks[n].insts.iter().enumerate().skip(i + 1)
+                        .any(|(j, inst)| !listing.dead[n][j] && matches!(inst.op, Op::ReadReg(r, _) if r == reg))
+                    {
+                        listing.dead[n][i] = true;
+                    }
+                }
+                listing.clean_producers(&hidden);
+            }
             if StatusRegisterModel::fp(input).is_some() && abi_elisions(input) {
                 let controls: Vec<_> = listing.guards.iter().map(|g| match g {
                     Some((Guard::ControlState { capture: control, .. }, ..)) => Some(*control),
@@ -533,7 +553,7 @@ impl<'a> PseudoPlan<'a> {
                 listing.pop_live_edges(edge_starts);
                 if listing.elided_status.elided > 0 || !listing.aliases.is_empty() { listing.clean_producers(&hidden); }
             }
-            if abi_elisions(input) {
+            if super::facts::frame_elisions(input, entry) {
                 listing.elide_register_writes(&omitted, observations.registers);
                 listing.clean_producers(&hidden);
                 listing.plan_call_outputs(observations, &hidden, &callbacks);
@@ -564,7 +584,7 @@ impl<'a> PseudoPlan<'a> {
             listing.forward_parameters();
             listing.compress_aliases();
             listing.plan_expressions(&hidden);
-            listing.forward_status_projections();
+            listing.forward_status_projections(&hidden);
             if !listing.rewrites.is_empty() || listing.aliases.len() != old_aliases { listing.clean_producers(&hidden); }
             listing.plan_entry_params();
             listing.plan_entry_aliases(register_names);
@@ -687,10 +707,12 @@ impl<'a> PseudoPlan<'a> {
     /// completion can supply its new C bit on the success edge, never at the
     /// trap or across a resuming callback. Repeated rounding conversions
     /// must refer to the very same immutable SSA capture.
-    fn forward_status_projections(&mut self) {
+    fn forward_status_projections(&mut self, hidden: &[bool]) {
         let Some(model) = self.status_model else { return; };
         if self.sat_proofs().is_some() || self.rewrites.is_empty() { return; }
-        let mut modes = HashMap::new();
+        let mut local = HashMap::new();
+        let edges = self.rewrites.values().any(|r| matches!(r, expr::Rewrite::Rounding(_)))
+            .then(|| self.push_live_edges(hidden));
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if self.dead[n][i] { continue; }
@@ -706,18 +728,31 @@ impl<'a> PseudoPlan<'a> {
                 {
                     self.aliases.insert(inst.results[0].id, c);
                 }
-                if let Op::Fp(_) = inst.op && let Some(mode) = inst.args.last()
-                    && let Some(Def { site: site @ Site::Inst(b, _), .. }) = self.values.def(mode)
+            }
+            if edges.is_none() { continue; }
+            let args = block.insts.iter().enumerate().filter(|(i, _)| !self.dead[n][*i])
+                .flat_map(|(i, inst)| emitted_operands(&self.addresses, &self.rewrites, Site::Inst(BlockId(n as u32), i), inst))
+                .chain(self.rendered[n].iter().copied());
+            for arg in args {
+                let mode = resolve_alias(&self.aliases, arg);
+                if self.values.width(mode) == Width::B3
+                    && let Some(Def { site: site @ Site::Inst(b, at), .. }) = self.values.def(mode)
+                    && !self.dead[index(b)][at]
                     && let Some(expr::Rewrite::Rounding(word)) = self.rewrites.get(&site)
                 {
+                    // A zoom can cut any dominating block. Share only definitions
+                    // in the same block, always choosing the earliest definition
+                    // even if the later one was consumed first.
                     let capture = resolve_alias(&self.aliases, word);
-                    let (owner, prior) = *modes.entry(capture).or_insert((index(b), mode));
-                    if prior != mode && self.cfg.dominates(owner, index(b)) && owner != index(b) {
-                        self.aliases.insert(value(mode).expect("rounding definition"), prior);
+                    let first = local.entry((b, capture)).or_insert((at, mode));
+                    if first.1 != mode {
+                        let later = if at < first.0 { std::mem::replace(first, (at, mode)).1 } else { mode };
+                        self.aliases.insert(value(later).expect("rounding definition"), first.1);
                     }
                 }
             }
         }
+        if let Some(starts) = edges { self.pop_live_edges(starts); }
         self.compress_aliases();
     }
 }
@@ -728,7 +763,7 @@ impl<'a> PseudoPlan<'a> {
     fn frame_coordinates<'b>(&self, reads: &'b super::facts::CallFlagReads) -> Option<FrameCoordinates<'a, 'b>> {
         let frame = self.input.analysis.frames.get(&self.entry)?;
         let abi = self.input.abi;
-        if !abi_elisions(self.input) || frame.slots.is_empty() || frame.contract() != self.input.frame
+        if !super::facts::frame_elisions(self.input, self.entry) || frame.slots.is_empty() || frame.contract() != self.input.frame
             || frame.stack_pointer() != Some(abi.stack_pointer) || frame.stack_pointer_width() != Some(abi.pointer_width)
         { return None; }
         Some(FrameCoordinates { frame, adrift: reads.adrift(self.entry) })
@@ -800,7 +835,19 @@ impl<'a> PseudoPlan<'a> {
                     && self.affine_stack(inst).is_none()
                 { continue; }
                 let (Op::ReadMem(access) | Op::WriteMem(access)) = inst.op else { continue; };
-                if let Some(field) = self.field(base, offset, access) {
+                let field = self.field(base, offset, access);
+                if field.as_ref().is_none_or(FieldLabel::inferred) && offset != 0
+                    && self.values.width(base).bits() <= 64
+                {
+                    let absolute = Bits::from_u64(self.values.width(base), offset as u64).low_u64();
+                    if self.image.ranges().iter().any(|&(start, bytes)| {
+                        absolute.checked_sub(start).is_some_and(|off| off < bytes.len() as u64)
+                    }) {
+                        self.addresses.insert(site, MemoryAddress::Indexed(base, absolute));
+                        continue;
+                    }
+                }
+                if let Some(field) = field.filter(|f| offset != 0 || !f.inferred()) {
                     self.accesses.get_mut(&site).expect("memory site").field = Some(field);
                     self.addresses.insert(site, MemoryAddress::Field(base, offset));
                 }
@@ -836,7 +883,8 @@ impl<'a> PseudoPlan<'a> {
                 .is_some_and(|b| b.iter().any(ir_index::display::x86_undefined_flags));
         self.live_params = elide_producers(self.body, &self.values, &mut self.dead, &self.rendered, &self.aliases,
             |site, inst| emitted_operands(&self.addresses, &self.rewrites, site, inst), |def| {
-                self.mechanics.reads.contains(&def.site) || matches!(def.inst.op, Op::ReadReg(..))
+                self.mechanics.reads.contains(&def.site) || self.immutable_reads.contains_key(&def.site)
+                    || matches!(def.inst.op, Op::ReadReg(..))
             }, undef, |reg, width| super::facts::flag(self.input, reg, width) != 0);
         for (n, arg) in self.mechanics.call_stack.iter().enumerate() {
             if !hidden[n] && arg.is_some() { self.rendered[n].pop(); }
@@ -872,12 +920,23 @@ impl<'a> PseudoPlan<'a> {
     }
 
     fn plan_expressions(&mut self, hidden: &[bool]) {
+        // Normalize the value DAG before computing flag demand and fold
+        // budgets. A dead mask can be the only consumer of an overflow lane.
+        normalize::dominated_constants(self);
+        for (n, block) in self.body.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !self.dead[n][i] && let Some(rewrite) = normalize::exact(&self.values, &self.aliases, inst) {
+                    self.rewrites.entry(Site::Inst(BlockId(n as u32), i)).or_insert(rewrite);
+                }
+            }
+        }
+        if !self.rewrites.is_empty() { self.clean_producers(hidden); }
         // Only discard the two flag bindings if neither is demanded by
         // instructions, projected terminators, or live parallel edge bindings.
         let mut unused = HashSet::new();
         for (n, b) in self.body.blocks.iter().enumerate() {
             for (i, inst) in b.insts.iter().enumerate() {
-                if !self.dead[n][i] && inst.op == Op::Sbb && inst.args[0] == inst.args[1] {
+                if !self.dead[n][i] && matches!(inst.op, Op::Adc | Op::Sbb) {
                     unused.extend(inst.results[1..].iter().map(|b| b.id));
                 }
             }
@@ -885,7 +944,9 @@ impl<'a> PseudoPlan<'a> {
         if !unused.is_empty() {
             let starts = self.push_live_edges(hidden);
             for (n, b) in self.body.blocks.iter().enumerate() {
-                let args = b.insts.iter().zip(&self.dead[n]).filter(|(_, dead)| !**dead).flat_map(|(i, _)| &i.args);
+                let args = b.insts.iter().enumerate().filter(|(i, _)| !self.dead[n][*i]).flat_map(|(i, inst)| {
+                    emitted_operands(&self.addresses, &self.rewrites, Site::Inst(BlockId(n as u32), i), inst)
+                });
                 for arg in args.chain(self.rendered[n].iter().copied()) {
                     if let Some(id) = value(resolve_alias(&self.aliases, arg)) { unused.remove(&id); }
                 }
@@ -895,12 +956,20 @@ impl<'a> PseudoPlan<'a> {
         for (n, block) in self.body.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if self.dead[n][i] { continue; }
+                let site = Site::Inst(BlockId(n as u32), i);
+                if self.rewrites.contains_key(&site) { continue; }
                 let rewrite = if matches!(inst.op, Op::Binary(Binary::Add | Binary::Sub)) {
                     self.affine_stack(inst).map(expr::Rewrite::EntryStack)
                         .or_else(|| expr::shift_add(&self.values, inst))
                         .or_else(|| expr::split_constant(&self.values, inst))
-                } else if inst.op == Op::Sbb && inst.results[1..].iter().all(|b| unused.contains(&b.id)) {
-                    expr::borrow_mask(&self.values, inst)
+                } else if matches!(inst.op, Op::Adc | Op::Sbb) && inst.results[1..].iter().all(|b| unused.contains(&b.id)) {
+                    expr::borrow_mask(&self.values, inst).or_else(|| {
+                        (self.values.small(&inst.args[2]) == Some(0)).then(|| {
+                            expr::split_constant(&self.values, inst).unwrap_or_else(|| {
+                                expr::Rewrite::Binary(if inst.op == Op::Sbb { Binary::Sub } else { Binary::Add }, &inst.args[0], &inst.args[1])
+                            })
+                        })
+                    })
                 } else if matches!(inst.op, Op::Binary(Binary::LShr | Binary::AShr)) {
                     expr::shift_mask(&self.values, inst)
                 } else if matches!(inst.op, Op::Extract { width: Width::B1, .. } | Op::Binary(Binary::Or) | Op::Unary(Unary::Not)) {
@@ -1465,7 +1534,6 @@ impl<'a> PseudoPlan<'a> {
 
     pub(super) fn simple_carry(&self, inst: &Inst) -> bool {
         !self.opts.strict && matches!(inst.op, Op::Adc | Op::Sbb)
-            && self.values.small(&inst.args[2]) == Some(0)
             && inst.results[1..].iter().all(|b| !self.uses.contains_key(&b.id))
     }
 
@@ -1755,6 +1823,7 @@ impl<'a> PseudoPlan<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElisionReason {
     DominatedControlGuard, DominatedAlignmentGuard, FrameAlignment, DeadStatusUpdate, DeadRegister, UnusedProducer,
+    ImmutableRead,
 }
 
 pub(super) struct RetainedPush {
@@ -1978,6 +2047,7 @@ impl<'a> PseudoPlan<'a> {
                         Op::WriteReg(reg, _) if self.mechanics.spilled.contains(&reg) || reg == self.input.abi.stack_pointer =>
                             Summarized(SummaryKind::Frame),
                         Op::WriteReg(..) => Elided(ElisionReason::DeadRegister),
+                        Op::ReadMem(_) if self.immutable_reads.contains_key(&site) => Elided(ElisionReason::ImmutableRead),
                         Op::WriteMem(_) | Op::ReadMem(_) => Summarized(SummaryKind::Frame),
                         Op::ReadInput(..) => Elided(ElisionReason::DeadStatusUpdate),
                         Op::ReadReg(..) | Op::Const(_) | Op::Unary(_) | Op::Binary(_) | Op::Adc | Op::Sbb
@@ -2088,6 +2158,10 @@ impl<'a> PseudoPlan<'a> {
                 if !std::ptr::eq(stmt.inst, &b.insts[i]) || !valid(site, stmt.disposition)
                     || stmt.visible() != self.visible(n, i, stmt.inst) || stmt.visible() && !instructions
                 { return Err(format!("missing or invalid instruction bb{n}:{i}")); }
+                if stmt.disposition == Elided(ElisionReason::ImmutableRead)
+                    && (!self.immutable_reads.contains_key(&site) || !matches!(stmt.inst.op, Op::ReadMem(_))
+                        || stmt.inst.results.iter().any(|r| self.uses.contains_key(&r.id)))
+                { return Err(format!("invalid immutable read discharge at bb{n}:{i}")); }
                 if matches!(stmt.disposition, Summarized(SummaryKind::RetainedState)) {
                     let owned = matches!(b.term, Term::Call { .. })
                         && self.call_args[n].observation.retains_state()

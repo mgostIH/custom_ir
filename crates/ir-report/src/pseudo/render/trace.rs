@@ -197,18 +197,18 @@ impl<S, W> Text<'_, S, W> {
             } else if repeated == 0 {
                 writeln!(
                     out,
-                    "  // {count} alignment guards proved ({bytes} B, {abi} frame); --verbose for sites."
+                    "  // {count} alignment guards proved ({bytes} B, {abi} frame)."
                 )?;
             } else if repeated == count {
                 writeln!(
                     out,
-                    "  // {count} alignment guards proved ({bytes} B, by earlier guard); --verbose for sites."
+                    "  // {count} alignment guards proved ({bytes} B, by earlier guard)."
                 )?;
             } else {
                 let frame = count - repeated;
                 writeln!(
                     out,
-                    "  // {count} alignment guards proved ({bytes} B: {frame} {abi} frame, {repeated} by earlier guard); --verbose for sites."
+                    "  // {count} alignment guards proved ({bytes} B: {frame} {abi} frame, {repeated} by earlier guard)."
                 )?;
             }
         }

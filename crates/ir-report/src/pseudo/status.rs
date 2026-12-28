@@ -148,6 +148,7 @@ pub(super) struct FpUpdate<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum SseDenormal<'a> {
     None,
+    Always,
     One(FpFormat, &'a Operand),
     Two(FpFormat, &'a Operand, &'a Operand),
     Other(&'a Operand),
@@ -163,6 +164,36 @@ pub(super) struct SseStatus<'a> {
 pub(super) struct SseComplete<'a> {
     pub base: &'a Operand,
     pub status: SseStatus<'a>,
+}
+
+impl SseDenormal<'_> {
+    pub(super) fn normalized(self, values: &Values<'_>) -> Self {
+        let classify = |f: FpFormat, x: &Operand| {
+            let mag = values.small(x)? & !f.sign_mask();
+            Some((mag > f.exp_mask(), mag != 0 && mag <= f.frac_mask()))
+        };
+        match self {
+            Self::One(f, x) => match classify(f, x) {
+                Some((_, true)) => Self::Always,
+                Some(_) => Self::None,
+                None => self,
+            },
+            Self::Two(f, x, y) => match (classify(f, x), classify(f, y)) {
+                (Some((true, _)), _) | (_, Some((true, _))) => Self::None,
+                (Some((_, a)), Some((_, b))) => if a || b { Self::Always } else { Self::None },
+                (Some((_, false)), _) => Self::One(f, y),
+                (_, Some((_, false))) => Self::One(f, x),
+                // A constant subnormal does not suppress the other input's NaN test.
+                _ => self,
+            },
+            Self::Other(x) => match values.small(x) {
+                Some(0) => Self::None,
+                Some(1) => Self::Always,
+                _ => self,
+            },
+            Self::None | Self::Always => self,
+        }
+    }
 }
 
 impl StatusRegisterModel {
@@ -203,7 +234,8 @@ impl StatusRegisterModel {
             })
         };
         let raw = [(a, b), (b, a)].into_iter().find_map(|(de, gate)| is_neither(gate).then_some(de))?;
-        Some(Self::match_denormal_source(values, raw).unwrap_or(SseDenormal::Other(raw)))
+        let source = Self::match_denormal_source(values, raw).unwrap_or(SseDenormal::Other(raw));
+        Some(source.normalized(values))
     }
 
     fn match_denormal_source<'a>(values: &Values<'a>, arg: &'a Operand) -> Option<SseDenormal<'a>> {

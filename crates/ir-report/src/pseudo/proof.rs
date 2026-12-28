@@ -73,6 +73,25 @@ impl BranchWitness {
     }
 }
 
+/// Execution of a bounded proof search, independent of coverage, validity,
+/// and whether the search proved any facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofRun {
+    Complete,
+    Skipped,
+    Interrupted,
+}
+
+impl ProofRun {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Skipped => "skipped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ProofStatus {
     #[default]
@@ -138,6 +157,13 @@ impl ProofStatus {
             Self::Conditional { .. } => "Conditional",
             Self::Disproven(_) => "Disproven",
         }
+    }
+
+    pub(super) fn for_report(facts: Option<&FunctionProofs>, fallback_run: Option<&ProofAuthority>) -> Self {
+        if fallback_run.is_some() {
+            return Self::Incomplete { reason: "strict fallback; no proof substitutions applied".into() };
+        }
+        Self::from_facts(facts)
     }
 
     pub(super) fn from_facts(facts: Option<&FunctionProofs>) -> Self {

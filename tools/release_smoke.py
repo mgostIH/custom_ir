@@ -314,7 +314,7 @@ def check_proof_workflows(
     }
 
 
-def check_pseudo_json_v2(cli: Path, elf: Path, cwd: Path, env: dict[str, str], manifest: dict) -> dict:
+def check_pseudo_json_v3(cli: Path, elf: Path, cwd: Path, env: dict[str, str], manifest: dict) -> dict:
     proc = subprocess.run(
         [str(cli), 'pseudo', str(elf), 'smoke_fn', '--format', 'json'],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=30, check=False,
@@ -322,7 +322,7 @@ def check_pseudo_json_v2(cli: Path, elf: Path, cwd: Path, env: dict[str, str], m
     if proc.returncode != 0:
         raise ValueError(f'pseudo --format json failed ({proc.returncode}): {proc.stderr or proc.stdout}')
     doc = json.loads(proc.stdout)
-    expected_ver = manifest.get('format_versions', {}).get('pseudo_json', {}).get('version', 2)
+    expected_ver = manifest.get('format_versions', {}).get('pseudo_json', {}).get('version', 3)
     if doc.get('format') != 'custom-ir-pseudo-json' or doc.get('format_version') != expected_ver:
         raise ValueError(f'unexpected pseudo JSON header: {doc.get("format")!r} v{doc.get("format_version")!r}')
     if not doc.get('functions'):
@@ -624,7 +624,7 @@ def smoke(
         cli = root / 'bin' / 'custom-ir'
         ver_line = check_cli_and_fixtures(cli, empty_cwd, env, manifest)
         elf = build_smoke_elf(build_dir, env)
-        pseudo_res = check_pseudo_json_v2(cli, elf, empty_cwd, env, manifest)
+        pseudo_res = check_pseudo_json_v3(cli, elf, empty_cwd, env, manifest)
         proof_res = check_proof_workflows(cli, build_dir, empty_cwd, env, lean_bin=lean_bin)
         linux_res = check_linux_adapter(cli, elf, empty_cwd, env)
         gdb_res = check_gdb_adapter(cli, elf, empty_cwd, env)

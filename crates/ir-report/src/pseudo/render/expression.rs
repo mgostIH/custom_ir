@@ -111,6 +111,11 @@ impl<S, W> Text<'_, S, W> {
                 ..
             } = f.expressions[id.0].kind
             {
+                // Expansion belongs to the selected SSA producer, even when
+                // all its uses normally share another rounding conversion.
+                if f.display.resolve(id) != id {
+                    pending.push(id);
+                }
                 pending.extend_from_slice(self.inputs(Site::Inst(block, inst)));
             }
         }
@@ -208,7 +213,7 @@ impl<S, W> Text<'_, S, W> {
                 && !matches!(
                     row.disposition,
                     PlanDisposition::FoldedInto(_)
-                        | PlanDisposition::Elided(ElisionReason::UnusedProducer)
+                        | PlanDisposition::Elided(ElisionReason::UnusedProducer | ElisionReason::ImmutableRead)
                 )
             {
                 continue;
@@ -235,7 +240,10 @@ impl<S, W> Text<'_, S, W> {
                         ..
                     }
                 ) || f.definition_recipe(arg).is_some_and(|r| {
-                    matches!(r.disposition, PlanDisposition::Elided(_))
+                    // A fold is valid at its planned use only. A revived use
+                    // may be across a register write from that capture.
+                    matches!(r.disposition, PlanDisposition::FoldedInto(owner) if owner != site)
+                        || matches!(r.disposition, PlanDisposition::Elided(_))
                         || self.suppressed(r).contains(&arg)
                 })
             }));
@@ -327,7 +335,7 @@ impl<S, W> Text<'_, S, W> {
 
     pub(super) fn operand(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
         let id = self.resolve(id);
-        if self.imported(id) {
+        if self.imported(id) || self.view.materialized.contains(&id) && self.f.expanded(id) {
             return self.name(out, id);
         }
         if let Some((bits, authority)) = self.proved(id) {
@@ -349,6 +357,9 @@ impl<S, W> Text<'_, S, W> {
                 .f
                 .operation(self.recipe(site).statement)
                 .expect("instruction");
+            if !op.is_total_pure() {
+                return self.name(out, id);
+            }
             if let Op::Const(bits) = op {
                 self.literal(out, bits, true)?;
             } else {
@@ -385,6 +396,9 @@ impl<S, W> Text<'_, S, W> {
         if bits.width().bits() <= 64 {
             let addr = bits.low_u64();
             if let Some(label) = self.meta.addresses.get(&addr) {
+                if typed && !self.opts.strict && let Some((literal, comment)) = label.split_once(" /*") {
+                    return write!(out, "{literal}:{} /*{comment}", bits.width());
+                }
                 write!(out, "{label}")?;
             } else {
                 write!(out, "{addr:#x}")?;
@@ -396,6 +410,49 @@ impl<S, W> Text<'_, S, W> {
             write!(out, ":{}", bits.width())?;
         }
         Ok(())
+    }
+
+    // A literal loses its suffix only when the operator or the other
+    // operand determines its width. Keep edited/proved values intact.
+    fn immediate(&self, id: ExprId) -> Option<&Bits> {
+        let id = self.resolve(id);
+        if self.captured(id) || self.f.expanded(id) || self.proved(id).is_some()
+            || self.f.display_hint(id).is_some() || self.f.expression_name(id).is_some()
+        { return None; }
+        if self.folded(id) {
+            let row = self.f.definition_recipe(id)?;
+            if let Recovery::Rewrite(r) = &row.recovery && let Rewrite::Literal(bits) = r.as_ref() {
+                return Some(bits);
+            }
+        } else if self.f.expressions[id.0].value().is_some() {
+            return None;
+        }
+        self.bits(id)
+    }
+
+    pub(super) fn inferred(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
+        if self.compact() && let Some(bits) = self.immediate(id) {
+            if bits.width().bits() <= 64 && bits.low_u64() < 10 && !self.meta.addresses.contains_key(&bits.low_u64()) {
+                return write!(out, "{}", bits.low_u64());
+            }
+            return self.literal(out, bits, false);
+        }
+        self.operand(out, id)
+    }
+
+    pub(super) fn fp_operand(&self, out: &mut impl Write, id: ExprId, format: FpFormat) -> io::Result<()> {
+        if self.compact() && let Some(bits) = self.immediate(id) && bits.width() == format.width() {
+            let raw = bits.low_u64();
+            if raw & format.exp_mask() == format.exp_mask() {
+                // Infinities and signaling/quiet NaN payloads are not decimal numbers.
+                return write!(out, "bits_{}({raw:#x})", fp_format_text(format));
+            }
+            return match format {
+                FpFormat::F32 => write!(out, "{:?}f", f32::from_bits(raw as u32)),
+                FpFormat::F64 => write!(out, "{:?}", f64::from_bits(raw)),
+            };
+        }
+        self.operand(out, id)
     }
 
     pub(super) fn entry_param(&self, id: ExprId) -> Option<RegId> {
@@ -494,17 +551,46 @@ impl<S, W> Text<'_, S, W> {
         };
         let op = self.f.operation(row.statement).expect("instruction");
         let restored = self.restore_results(row);
-        if !restored && let Recovery::Rewrite(rewrite) = &row.recovery {
+        if !restored && let Recovery::Rewrite(rewrite) = &row.recovery
+            && !results.iter().any(|&r| self.f.expanded(r))
+        {
             return match **rewrite {
+                Rewrite::Slice { base, lo, take, signed } => {
+                    let n = self.width(results[0]).bits();
+                    if n > take { write!(out, "{}ext{n}(", if signed { 's' } else { 'z' })?; }
+                    if take < self.width(base).bits() {
+                        if lo == 0 { write!(out, "trunc{take}(")?; }
+                        else { write!(out, "extract<{lo}, bv{take}>(")?; }
+                        self.operand(out, base)?;
+                        write!(out, ")")?;
+                    } else { self.operand(out, base)?; }
+                    if n > take { write!(out, ")")?; }
+                    Ok(())
+                }
+                Rewrite::Binary(op, a, b) => self.binary(out, op, a, b),
+                Rewrite::Broadcast(x) => {
+                    write!(out, "broadcast<{}, {}>(", self.width(x), self.width(results[0]))?;
+                    self.inferred(out, x)?;
+                    write!(out, ")")
+                }
+                Rewrite::EqMask(a, b, lane) => {
+                    write!(out, "packed_eq_mask<bv{lane}>(")?;
+                    self.operand(out, a)?;
+                    write!(out, ", ")?;
+                    self.operand(out, b)?;
+                    write!(out, ")")
+                }
+                Rewrite::HighBits(x, lane) => {
+                    write!(out, "pack_high_bits<bv{lane}>(")?;
+                    self.operand(out, x)?;
+                    write!(out, ")")
+                }
                 Rewrite::Multiply(base, ref factor) => {
-                    let width = factor.width();
                     write!(out, "(")?;
                     self.operand(out, base)?;
-                    if let Some(wide) = factor.as_biguint() {
-                        write!(out, " * 0x{wide:x}:{width})")
-                    } else {
-                        write!(out, " * {:#x}:{width})", factor.low_u64())
-                    }
+                    write!(out, " * ")?;
+                    self.literal(out, factor, !self.compact())?;
+                    write!(out, ")")
                 }
                 Rewrite::BorrowMask { condition, nonzero } => {
                     let width = self.width(results[0]);
@@ -514,13 +600,13 @@ impl<S, W> Text<'_, S, W> {
                         write!(out, " != 0")?;
                     }
                     write!(out, ", ")?;
-                    self.literal(out, &Bits::low_ones(width, width.bits()), true)?;
-                    write!(out, ", 0x0:{width})")
+                    self.literal(out, &Bits::low_ones(width, width.bits()), false)?;
+                    write!(out, ", 0)")
                 }
                 Rewrite::SignedZero(x, op) => {
-                    write!(out, "(s{}(", self.width(x).bits())?;
+                    write!(out, "(")?;
                     self.operand(out, x)?;
-                    write!(out, ") {op} 0)")
+                    write!(out, " {op}s 0)")
                 }
                 Rewrite::Extend { base, bits, signed } => {
                     let sign = if signed { 's' } else { 'z' };
@@ -534,14 +620,15 @@ impl<S, W> Text<'_, S, W> {
                     ref delta,
                 } => {
                     write!(out, "(")?;
-                    self.literal(out, delta, true)?;
-                    write!(out, " + ")?;
-                    if sext {
-                        write!(out, "sext{}(", delta.width().bits())?;
-                    }
+                    if sext { write!(out, "sext{}(", delta.width().bits())?; }
                     self.operand(out, base)?;
-                    if sext {
-                        write!(out, ")")?;
+                    if sext { write!(out, ")")?; }
+                    if let Some(magnitude) = negative_addend(delta) {
+                        write!(out, " - ")?;
+                        self.literal(out, &magnitude, !self.compact())?;
+                    } else if delta.low_u64() != 0 {
+                        write!(out, " + ")?;
+                        self.literal(out, delta, !self.compact())?;
                     }
                     write!(out, ")")
                 }
@@ -585,6 +672,7 @@ impl<S, W> Text<'_, S, W> {
                     self.operand(out, flags)?;
                     match denormal {
                         Denormal::None => {}
+                        Denormal::Always => write!(out, ", de=1")?,
                         Denormal::Other(raw) => {
                             write!(out, ", de=")?;
                             self.operand(out, raw)?;
@@ -662,17 +750,29 @@ impl<S, W> Text<'_, S, W> {
             }
             (Op::Binary(op), [a, b]) => return self.binary(out, *op, *a, *b),
             (Op::Unary(op), [_]) => write!(out, "{}<{}>", op.name(), self.width(results[0]))?,
-            (Op::Adc | Op::Sbb, [a, b, _]) if !restored && row.result_count == 1 => {
-                return self.binary(
-                    out,
-                    if *op == Op::Adc {
-                        Binary::Add
-                    } else {
-                        Binary::Sub
-                    },
-                    *a,
-                    *b,
-                );
+            (Op::Adc | Op::Sbb, [a, b, carry]) if !restored && row.result_count == 1 => {
+                let add = *op == Op::Adc;
+                let bin = if add { Binary::Add } else { Binary::Sub };
+                if self.bits(*carry).is_some_and(|k| k.low_u64() == 0) {
+                    return self.binary(out, bin, *a, *b);
+                }
+                let bits = self.width(*a).bits();
+                write!(out, "(")?;
+                self.binary(out, bin, *a, *b)?;
+                write!(out, " {} ", if add { "+" } else { "-" })?;
+                if bits > 1 { write!(out, "zext{bits}(")?; }
+                self.operand(out, *carry)?;
+                if bits > 1 { write!(out, ")")?; }
+                return write!(out, ")");
+            }
+            (Op::Adc | Op::Sbb | Op::Select, _) if self.compact() => {
+                let name = if *op == Op::Adc { "adc" } else if *op == Op::Sbb { "sbb" } else { "select" };
+                write!(out, "{name}<{}>(", self.width(results[0]))?;
+                for (n, &arg) in args.iter().enumerate() {
+                    if n != 0 { write!(out, ", ")?; }
+                    self.inferred(out, arg)?;
+                }
+                return write!(out, ")");
             }
             (Op::Adc, _) => write!(out, "adc<{}>", self.width(results[0]))?,
             (Op::Sbb, _) => write!(out, "sbb<{}>", self.width(results[0]))?,
@@ -684,7 +784,20 @@ impl<S, W> Text<'_, S, W> {
             (Op::Trunc(w), _) => write!(out, "trunc{}", w.bits())?,
             (Op::LaneMap { lane, op }, _) => write!(out, "lane_map<{lane}, {}>", op.name())?,
             (Op::ByteSelect, _) => write!(out, "byte_select<{}>", self.width(results[0]))?,
-            (Op::Fp(fp), _) if !self.opts.strict => format_fp_op(out, *fp, self.meta)?,
+            (Op::Fp(fp), _) if !self.opts.strict => {
+                format_fp_op(out, *fp, self.meta)?;
+                if self.compact() && !matches!(fp.kind, FpKind::FromInt { .. })
+                    && !results.iter().any(|&r| self.f.expanded(r))
+                {
+                    write!(out, "(")?;
+                    for (i, &id) in args.iter().enumerate() {
+                        if i != 0 { write!(out, ", ")?; }
+                        if i + 1 == args.len() { self.inferred(out, id)?; }
+                        else { self.fp_operand(out, id, fp.format)?; }
+                    }
+                    return write!(out, ")");
+                }
+            }
             (Op::Fp(_) | Op::Observe(_), _) => {
                 let op = Inst {
                     op: op.clone(),
@@ -717,7 +830,7 @@ impl<S, W> Text<'_, S, W> {
             Binary::ULt | Binary::SLt => "<",
             Binary::ULe | Binary::SLe => "<=",
             Binary::Shl if !self.opts.strict => "<<",
-            Binary::LShr if !self.opts.strict => ">>",
+            Binary::LShr if !self.opts.strict => ">>u",
             Binary::AShr if !self.opts.strict => ">>s",
             Binary::UDiv
             | Binary::SDiv
@@ -729,41 +842,30 @@ impl<S, W> Text<'_, S, W> {
             | Binary::Rol
             | Binary::Ror => {
                 return write!(out, "{}<{}>(", op.name(), self.width(a))
-                    .and_then(|()| self.operand(out, a))
+                    .and_then(|()| self.inferred(out, a))
                     .and_then(|()| write!(out, ", "))
-                    .and_then(|()| self.operand(out, b))
+                    .and_then(|()| self.inferred(out, b))
                     .and_then(|()| write!(out, ")"));
             }
         };
         let width = self.width(a);
         if op == Binary::Add && !self.opts.strict {
             for (base, addend) in [(a, b), (b, a)] {
-                let addend = self.resolve(addend);
-                if let Some(bits) = self.bits(addend)
+                if let Some(bits) = self.immediate(addend)
                     && let Some(magnitude) = negative_addend(bits)
                 {
                     write!(out, "(")?;
                     self.operand(out, base)?;
-                    if let Some(wide) = magnitude.as_biguint() {
-                        return write!(out, " - 0x{wide:x}:{width})");
-                    }
-                    // A typed entry pointer fixes the modular width of a
-                    // displacement. Do not elide the type on an arbitrary SSA sum.
-                    if matches!(width, Width::B32 | Width::B64)
-                        && magnitude.low_u64() <= u16::MAX.into()
-                        && self.entry_param(base).is_some()
-                    {
-                        return write!(out, " - {:#x})", magnitude.low_u64());
-                    }
-                    return write!(out, " - {:#x}:{width})", magnitude.low_u64());
+                    write!(out, " - ")?;
+                    self.literal(out, &magnitude, !self.compact())?;
+                    return write!(out, ")");
                 }
             }
         }
         if op.is_comparison() {
-            if !self.opts.strict && matches!(op, Binary::Eq | Binary::Ne) && width == self.width(b)
-            {
+            if !self.opts.strict {
                 write!(out, "(")?;
-                self.equality(out, a, operator, b)?;
+                self.comparison(out, a, operator, b, matches!(op, Binary::SLt | Binary::SLe))?;
                 write!(out, ")")?;
                 self.enum_comment(out, a, b)?;
                 return Ok(());
@@ -784,10 +886,13 @@ impl<S, W> Text<'_, S, W> {
         if self.opts.strict || self.width(b) != width {
             write!(out, "{width}")?;
         }
+        let swap = !self.opts.strict && matches!(op, Binary::Add | Binary::Mul | Binary::And | Binary::Or | Binary::Xor)
+            && self.immediate(a).is_some() && self.immediate(b).is_none();
+        let (a, b) = if swap { (b, a) } else { (a, b) };
         write!(out, "(")?;
         self.operand(out, a)?;
         write!(out, " {operator} ")?;
-        self.operand(out, b)?;
+        if self.width(b) == width { self.inferred(out, b)?; } else { self.operand(out, b)?; }
         write!(out, ")")?;
         if matches!(op, Binary::And | Binary::Or | Binary::Xor) {
             self.enum_comment(out, a, b)?;
@@ -829,32 +934,16 @@ impl<S, W> Text<'_, S, W> {
         Ok(())
     }
 
-    pub(super) fn equality(
-        &self,
-        out: &mut impl Write,
-        lhs: ExprId,
-        op: &str,
-        rhs: ExprId,
+    pub(super) fn comparison(
+        &self, out: &mut impl Write, lhs: ExprId, op: &str, rhs: ExprId, signed: bool,
     ) -> io::Result<()> {
-        for (i, (arg, other)) in [(lhs, rhs), (rhs, lhs)].into_iter().enumerate() {
-            if i != 0 {
-                write!(out, " {op} ")?;
-            }
-            if self
-                .bits(arg)
-                .is_some_and(|b| b.width().bits() <= 64 && b.low_u64() == 0)
-                && self.bits(other).is_none()
-                && !self.meta.addresses.contains_key(&0)
-                && self.proved(arg).is_none()
-                && self.f.expression_name(arg).is_none()
-                && self.f.display_hint(arg).is_none()
-            {
-                write!(out, "0")?;
-            } else {
-                self.operand(out, arg)?;
-            }
-        }
-        Ok(())
+        let (lhs, rhs, op) = if self.immediate(lhs).is_some() && self.immediate(rhs).is_none() {
+            (rhs, lhs, match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => op })
+        } else { (lhs, rhs, op) };
+        let suffix = if matches!(op, "==" | "!=" | "&") { "" } else if signed { "s" } else { "u" };
+        self.operand(out, lhs)?;
+        write!(out, " {op}{suffix} ")?;
+        self.inferred(out, rhs)
     }
 
     fn memory(&self, out: &mut impl Write, site: Site, store: bool) -> io::Result<()> {
@@ -867,7 +956,11 @@ impl<S, W> Text<'_, S, W> {
             endian,
             align,
         } = view.access;
-        if let AddressForm::Local(offset) = view.form {
+        if let AddressForm::Indexed { index, address } = view.form && !self.captured(addr) {
+            write!(out, "{}{}[{address:#x} + ", if store { "store" } else { "load" }, width.bits())?;
+            self.operand(out, index)?;
+            write!(out, "]")?;
+        } else if let AddressForm::Local(offset) = view.form {
             if store {
                 write!(out, "{width} ")?;
             }
@@ -968,7 +1061,7 @@ impl<S, W> Text<'_, S, W> {
                 if endian == Endian::Big { "be" } else { "le" }
             )?;
         }
-        if !self.opts.strict
+        if !self.opts.strict && self.opts.verbose
             && let Some(strided) = self.meta.strides.get(&site)
         {
             use ir_analysis::stride::{AddressArithmetic, IndexKind};

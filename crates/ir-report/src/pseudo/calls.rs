@@ -36,13 +36,26 @@ pub(super) fn display_name<'a>(
     entry: Address,
     collapse_mips_placeholder: bool,
 ) -> Cow<'a, str> {
+    let raw = function_name(input, overlay, entry, collapse_mips_placeholder);
+    match super::render::identifier(&raw) {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(quoted) => Cow::Owned(quoted),
+    }
+}
+
+pub(super) fn function_name<'a>(
+    input: &'a Input<'_>,
+    overlay: Option<&'a dyn PresentationOverlay>,
+    entry: Address,
+    collapse_mips_placeholder: bool,
+) -> Cow<'a, str> {
     if let Some(name) = overlay.and_then(|o| o.function_name(entry)).or_else(|| {
         input
             .supplements
             .project
             .and_then(|p| p.function_name(entry))
     }) {
-        return super::render::identifier(name);
+        return Cow::Borrowed(name);
     }
     let symbol = input
         .supplements
@@ -63,8 +76,8 @@ pub(super) fn display_name<'a>(
         });
     match symbol {
         Some(name) => symbol::qualified(name).map_or_else(
-            || super::render::identifier(name.split_once('!').map_or(name, |(_, symbol)| symbol)),
-            |parts| Cow::Owned(super::render::identifier(&parts.join("::")).into_owned()),
+            || Cow::Borrowed(name.split_once('!').map_or(name, |(_, symbol)| symbol)),
+            |parts| Cow::Owned(parts.join("::")),
         ),
         None => Cow::Owned(format!("sub_{:x}", entry.pc)),
     }
@@ -719,7 +732,7 @@ impl<'a> PseudoPlan<'a> {
                 .chain(self.call_args[n].extra_reads.iter().copied())
                 .chain(self.mechanics.returns[n].iter().flatten().filter_map(|r| match r {
                     super::mechanics::ReturnValue::Reg(r, _) => Some(*r),
-                    _ => None,
+                    super::mechanics::ReturnValue::Expr(_) | super::mechanics::ReturnValue::State(..) => None,
                 }))
         }).chain(observations.registers.into_iter().flat_map(|regs| regs.keys().copied()))
             .chain(self.call_args.iter().enumerate().filter(|_| snapshots).flat_map(|(n, call)| {

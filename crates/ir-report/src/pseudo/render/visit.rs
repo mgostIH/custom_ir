@@ -1,4 +1,4 @@
-//! One traversal for text and sparse v2 JSON. Owners are semantic occurrences,
+//! One traversal for text and sparse JSON. Owners are semantic occurrences,
 //! not emitted instructions: even a folded expression, a hidden trap snapshot or
 //! a shared return corridor has exactly one owner in a selection.
 use super::*;
@@ -22,7 +22,7 @@ pub(in crate::pseudo) enum Event {
     Case(EdgeId, Option<u64>, u64),
     Default,
     Break,
-    Continue,
+    Continue(Option<(EdgeId, bool)>),
     Join(BlockId),
     Guard(BlockId, DisplayId),
     Close,
@@ -435,9 +435,14 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     };
                     let capture = capture || extra.is_some();
                     (self.emit)(Event::Test(header, again, capture), depth)?;
-                    self.children(id, depth + 1, false, None)?;
+                    self.children(id, depth + 1, false, Some(header))?;
                     if let Some((back, action)) = extra {
-                        (self.emit)(Event::Edge(back, action, back != again), depth + 1)?;
+                        let event = if action == EdgeAction::Bind && !p.policy().verbose {
+                            Event::Continue(Some((back, back != again)))
+                        } else {
+                            Event::Edge(back, action, back != again)
+                        };
+                        (self.emit)(event, depth + 1)?;
                     }
                     if capture {
                         (self.emit)(Event::EndTest(header), depth)?;
@@ -472,8 +477,10 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     fault,
                     goto_success,
                 } => {
-                    (self.emit)(Event::Guard(fault.source, id), d)?;
+                    // Snapshot owners belong to the guard, never its success
+                    // continuation. Their comments are emitted inside guard().
                     self.hidden(id, d + 1)?;
+                    (self.emit)(Event::Guard(fault.source, id), d)?;
                     if goto_success {
                         (self.emit)(Event::Edge(opposite(fault), EdgeAction::Goto, false), d)?;
                     } else {
@@ -496,7 +503,16 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                             f.body().function().blocks[index(id.source)].term,
                             Term::Jump(_)
                         );
-                        (self.emit)(Event::Edge(id, action, traced), depth)?;
+                        let continuation = matches!(children.peek(), Some((_, n)) if n.kind == D::Continue);
+                        let back = header.is_some_and(|h| f.edge(id).is_some_and(|e| e.target == h));
+                        if !open && action == EdgeAction::Bind && (continuation || back)
+                            && self.view.args(id).next().is_some() && !p.policy().verbose
+                        {
+                            if continuation { children.next(); }
+                            (self.emit)(Event::Continue(Some((id, traced))), depth + usize::from(named.is_some()))?;
+                        } else {
+                            (self.emit)(Event::Edge(id, action, traced), depth)?;
+                        }
                     }
                     continue;
                 }
@@ -505,7 +521,7 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                 }
                 D::Break if !open && !previous_cut => (self.emit)(Event::Break, depth)?,
                 D::Continue if !open => {
-                    (self.emit)(Event::Continue, depth + usize::from(named.is_some()))?
+                    (self.emit)(Event::Continue(None), depth + usize::from(named.is_some()))?
                 }
                 D::Break | D::Continue | D::Join(_) => {}
             }

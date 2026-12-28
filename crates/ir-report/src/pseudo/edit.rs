@@ -156,7 +156,9 @@ impl DecompFunc {
         if let Some(z) = zoom {
             visible.retain(|b| z.blocks.binary_search(&self.blocks[b.0 as usize]).is_ok());
         }
-        Some(self.project(&visible, None))
+        // An empty selection isn't a valid Zoom. If collapse would hide
+        // the entire selection, retain the requested view and its cuts.
+        (!visible.is_empty()).then(|| self.project(&visible, None))
     }
 
     /// Project a block set without editing the tree or re-running recovery.
@@ -294,8 +296,13 @@ impl<S, W> super::ast::Arena<S, W> {
                         operands,
                         ..
                     } => {
-                        if !skipped(Site::Inst(*block, *index)) {
-                            operands.iter().copied().for_each(&mut require)
+                        let site = Site::Inst(*block, *index);
+                        if !skipped(site) {
+                            operands.iter().copied().for_each(&mut require);
+                            // A recovered operation can name a capture behind
+                            // an imported intermediate, e.g. rm(mxcsr).
+                            self.display.site(site).expect("verified statement")
+                                .recovery.visit_expressions(&mut require);
                         }
                     }
                     NodeKind::Transfer {

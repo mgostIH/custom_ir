@@ -521,6 +521,20 @@ fn standalone(discovery: &Discovery, entry: Address) -> Result<DecompFunc, Box<d
 }
 
 #[test]
+fn discovery_diagnostics_need_not_be_a_prefix_of_the_schedule_for_text() -> Test {
+    let mut f = unsupported()?;
+    // Exercise both discovery and synthesized diagnostics at the same PC.
+    // The full verifier separately checks the canonical order at admission.
+    DecompVerifier::verify(&f)?;
+    f.display.diagnostics.swap(0, 1);
+    let text = f.render();
+    for mode in [2, 7] {
+        assert_eq!(text.matches(&format!("UnsupportedInstruction at 0x1010/ctx{mode}")).count(), 1, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_diagnostics_outlive_image_and_keep_same_pc_distinct_contexts() -> Test {
     fn owned<T: 'static + Send + Sync>() {}
     owned::<DisplayProgram>();

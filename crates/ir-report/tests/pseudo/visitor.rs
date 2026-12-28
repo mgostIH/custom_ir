@@ -23,7 +23,7 @@ fn retained(f: &Fixture, strict: bool) -> DecompFunc {
 
 fn document(text: &str) -> Value {
     let doc: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(doc["format_version"], 2);
+    assert_eq!(doc["format_version"], 3);
     doc
 }
 
@@ -555,7 +555,7 @@ fn zoom_defines_a_newly_visible_binding_rhs_in_its_own_arm() {
     let (yes, no) = text.split_once("} else {").expect(&text);
     assert!(yes.contains("bind bb4(0x3:bv32);"), "{text}");
     let (before, _) = no.split_once("bind bb4(%3);").expect(&text);
-    assert!(before.contains("%3: bv32 = (%2 + 0x1:bv32);"), "{text}");
+    assert!(before.contains("%3: bv32 = (%2 + 1);"), "{text}");
     assert_eq!(text.matches("%3: bv32 =").count(), 1, "{text}");
 }
 
@@ -591,7 +591,7 @@ fn promoted_carry_binding_restores_all_adc_lanes_and_captures_the_sum_once() {
         let text = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap().render();
         let (arm, _) = text.split_once("bind bb4(%4);").expect(&text);
         assert!(
-            arm.contains("%3: bv32, %4: bv1, %5: bv1 = adc<bv32>(%1, 0x1:bv32, 0x0:bv1);"),
+            arm.contains("%3: bv32, %4: bv1, %5: bv1 = adc<bv32>(%1, 1, 0);"),
             "{text}"
         );
         assert_eq!(text.matches("adc<").count(), 1, "{text}");
@@ -625,7 +625,7 @@ fn renamed_sbb_flag_restores_the_original_borrow_chain_not_the_mask_rewrite() {
     f.rename_expression(ExprId(6), "carry").unwrap();
     let text = f.render();
     assert!(
-        text.contains("%2: bv32, %3: bv1, %4: bv1 = sbb<bv32>(0x0:bv32, %0, 0x0:bv1);"),
+        text.contains("%2: bv32, %3: bv1, %4: bv1 = sbb<bv32>(0, %0, 0);"),
         "{text}"
     );
     assert!(
@@ -669,7 +669,7 @@ fn restored_sbb_revives_both_inputs_of_its_dead_join_parameter() {
         (first, second)
     };
     assert!(
-        left.contains("%4: bv32 = (%2 + 0x1:bv32);") && left.contains("bind bb3(%4);"),
+        left.contains("%4: bv32 = (%2 + 1);") && left.contains("bind bb3(%4);"),
         "{text}"
     );
     assert!(right.contains("bind bb3(%3);"), "{text}");
@@ -757,10 +757,10 @@ fn implicit_do_while_backedge_binds_the_restored_sbb_parameter_only_on_continue(
         let (back, exit) = update.split_once("} while (loop_more_bb1);").expect(&text);
         assert_eq!(
             back.trim_end().strip_suffix('}').expect(&text).trim(),
-            "bind bb1(%2);",
+            "continue bb1(%2); // parallel",
             "{text}"
         );
-        assert_eq!(text.matches("bind bb1(").count(), 2, "{text}");
+        assert_eq!(text.matches("bind bb1(").count(), 1, "{text}");
         assert!(exit.contains("return (%5);"), "{text}");
     }
 }
@@ -887,7 +887,7 @@ fn promoted_second_case_comparison_executes_on_the_first_miss_path() {
         "{text}"
     );
     let (setup, branch) = second.split_once("if (%2)").expect(&text);
-    assert!(setup.contains("%2: bv1 = (%0 == 0x2:bv32);"), "{text}");
+    assert!(setup.contains("%2: bv1 = (%0 == 2);"), "{text}");
     assert_eq!(text.matches("%2: bv1 =").count(), 1, "{text}");
     let (matched, miss) = branch.split_once("} else {").expect(&text);
     assert!(
@@ -930,7 +930,7 @@ fn else_if_reifies_its_comparison_inside_else_when_the_load_is_imported() {
         "{text}"
     );
     let (definition, _) = rest.split_once("if (%3)").expect(&text);
-    assert!(definition.contains("%3: bv1 = (u32(%2) < "), "{text}");
+    assert!(definition.contains("%3: bv1 = (%2 <u 0x10)"), "{text}");
     assert_eq!(text.matches("%3: bv1 =").count(), 1, "{text}");
 }
 
@@ -950,13 +950,13 @@ fn zoom_imports_the_predicate_not_the_omitted_load_behind_it() {
         false,
     );
     let full = f.render();
-    assert!(full.contains(" < "), "{full}");
+    assert!(full.contains(" <u "), "{full}");
     let text = f.zoom([1, 2, 3].map(BlockId)).unwrap().render();
     assert!(
         text.contains("external defs: %2: bv1") && text.contains("if (%2)"),
         "{text}"
     );
-    assert!(!text.contains("%1") && !text.contains(" < "), "{text}");
+    assert!(!text.contains("%1") && !text.contains(" <u "), "{text}");
 }
 
 #[test]
@@ -1022,7 +1022,7 @@ fn named_table_and_slot_are_not_reloaded_by_inline_dispatch() {
     let text = f.render();
     let (setup, call) = text.split_once("(*slot)(").expect(&text);
     assert!(
-        setup.contains("slot: bv64 = (table + 0x60:bv64);"),
+        setup.contains("slot: bv64 = (table + 0x60);"),
         "{text}"
     );
     assert!(
@@ -1122,7 +1122,7 @@ fn non_strict_branch_slice_keeps_the_comparison_of_an_imported_load() {
         before.contains("external defs: %1: bv32") && !text.contains("%1: bv32 ="),
         "{text}"
     );
-    assert!(before.contains("%2: bv1 = (u32(%1) < "), "{text}");
+    assert!(before.contains("%2: bv1 = (%1 <u 0x10)"), "{text}");
     assert_eq!(text.matches("%2: bv1 =").count(), 1, "{text}");
 }
 

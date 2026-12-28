@@ -15,7 +15,7 @@ no: ret 0:bv1
         let fixture = Fixture::new(&source);
         let text = fixture.show(false);
         let mask = u64::MAX >> (64 - dest);
-        assert!(text.contains(&format!("select<bv{dest}>(%0 != 0, {mask:#x}:bv{dest}, 0x0:bv{dest})"))
+        assert!(text.contains(&format!("select<bv{dest}>(%0 != 0, {mask:#x}, 0)"))
             && !text.contains("sbb<"), "{text}");
         assert_eq!(fixture.show(true).matches(" = sbb ").count(), 2);
         for y in [0, 1, 1 << (width - 1), (1 << (width - 1)) - 1, u64::MAX >> (64 - width)] {
@@ -45,7 +45,7 @@ fn signed_zero_requires_matching_sign_bit_and_zero_test() {
             let condition = format!("%both: bv1 = or %s, %z\n%cond: bv1 = {expr}").replace("SIGN", &(width - 1).to_string());
             let fixture = integer_cmp(width, &condition, &calc);
             let text = fixture.show(false);
-            assert!(text.contains(&format!("s{width}(%0) {op} 0")) && !text.contains("extract<"), "{text}");
+            assert!(text.contains(&format!("%0 {op}s 0")) && !text.contains("extract<"), "{text}");
             for x in [0, 1, sign - 1, sign, max] {
                 let expected = match op { "<=" => x == 0 || x >= sign, ">=" => x < sign, ">" => x > 0 && x < sign, _ => x >= sign };
                 assert_eq!(execute(&fixture.functions[&ENTRY], width, x, 0), expected);
@@ -54,7 +54,7 @@ fn signed_zero_requires_matching_sign_bit_and_zero_test() {
         for bad in [calc.replace(", %0", ", %1"), calc.replace("0:bv", "1:bv"),
                     calc.replace(&format!("[{},", width - 1), "[0,")] {
             let text = integer_cmp(width, "%cond: bv1 = or %z, %s", &bad).show(false);
-            assert!(text.contains(" | ") && !text.contains(" <= 0"), "{text}");
+            assert!(text.contains(" | ") && !text.contains(" <=s 0"), "{text}");
         }
     }
 }
@@ -100,12 +100,12 @@ exit(%left: bv64, %right: bv64):
 }";
     let text = Fixture::new(source).show(false);
     assert!(text.contains("bb1(%3: bv64, %4: bv64):") && text.contains("*(bv64*)(%2) = 0x2a:bv64"), "{text}");
-    assert!(text.contains("loop_more_bb1: bv1 = %3 != %4;") && text.contains("bind bb1(%4, %3);")
+    assert!(text.contains("loop_more_bb1: bv1 = %3 != %4;") && text.contains("continue bb1(%4, %3); // parallel")
         && text.contains("} while (loop_more_bb1);") && text.contains("return (%3, %4);") && !text.contains("bb2"), "{text}");
     let effect = Fixture::new(&source.replace("latch:\n", "latch:\n    barrier[2]\n")).show(false);
     assert!(effect.contains("barrier[2]()") && !effect.contains("do {"), "{effect}");
     let varying = Fixture::new(&source.replace("%a, %ptr, %k)", "%a, %ptr, 43:bv64)")).show(false);
-    assert!(varying.contains("%6: bv64") && varying.contains("bind bb1(%4, %3, 0x2b:bv64)"), "{varying}");
+    assert!(varying.contains("%6: bv64") && varying.contains("continue bb1(%4, %3, 0x2b:bv64)"), "{varying}");
 }
 
 #[test]
@@ -130,7 +130,7 @@ head(%i: bv64):
     br_if %c, head(%next), exit
 exit: ret %i
 }").show(false);
-    assert!(text.contains("bb1(%1: bv64)") && text.contains("%1 + 0x1:bv64"), "{text}");
+    assert!(text.contains("bb1(%1: bv64)") && text.contains("%1 + 1"), "{text}");
 }
 
 #[test]
@@ -319,7 +319,7 @@ math(%x: bv32):
 }";
     let text = Fixture::new(source).show(false);
     let (store, fp) = text.split_once("fsqrt[f32, ieee]").unwrap();
-    assert!(store.contains("bv32 local_0 = %0;") && fp.contains("(%0, 0x0:bv3)")
+    assert!(store.contains("bv32 local_0 = %0;") && fp.contains("(%0, 0)")
         && !text.contains("%3") && !text.contains("%4"), "{text}");
 }
 
@@ -350,7 +350,7 @@ entry:
     %out: bv64 = add %s, 1:bv64
     ret %out
 }").show(false);
-    assert!(text.contains("sext64((zext32(%0) + 0x80000000:bv32)) + 0x1:bv64"), "{text}");
+    assert!(text.contains("sext64((zext32(%0) + 0x80000000)) + 1"), "{text}");
     let x = 0x8000_0000u32;
     assert_eq!(i64::from(x.wrapping_add(0x8000_0000) as i32) + 1, 1);
     assert_eq!((i64::from(x as i32) + i64::from(i32::MIN) + 1) as u64, 0xffff_ffff_0000_0001);
@@ -457,7 +457,7 @@ entry:
     ret %addr
 }";
     let text = Fixture::new(source).show(false);
-    assert!(text.contains("sext64((%0 - 0x7fcd0000:bv32)) - 0x29d0:bv64") && !text.contains("8032d630"), "{text}");
+    assert!(text.contains("sext64((%0 - 0x7fcd0000)) - 0x29d0") && !text.contains("8032d630"), "{text}");
     let x = i32::MIN;
     let exact = i64::from(x.wrapping_sub(0x7fcd0000)) - 0x29d0;
     assert_ne!(exact, i64::from(x) - 0x7fcd0000 - 0x29d0);
@@ -465,18 +465,18 @@ entry:
     assert_ne!(i64::from(y) - 0x29d0, i64::from(y.wrapping_sub(0x29d0)));
     let bounded = source.replace("%x: bv32", "%n: bv8").replace("entry:", "entry:\n    %x: bv32 = zext[bv32] %n");
     let text = Fixture::new(&bounded).show(false);
-    assert!(text.contains("0xffffffff8032d630:bv64 + sext64(zext32(%0))"), "{text}");
+    assert!(text.contains("sext64(zext32(%0)) - 0x7fcd29d0"), "{text}");
     let text = Fixture::new(&bounded.replace("0x80330000", "0x7fffffff")).show(false);
-    assert!(text.contains("0x7fffffff:bv32") && text.contains(" - 0x29d0:bv64"), "{text}");
+    assert!(text.contains("0x7fffffff") && text.contains(" - 0x29d0"), "{text}");
     let text = Fixture::new(&source.replace("sext[bv64] %word", "sext[bv64] 0x80330000:bv32")).show(false);
-    assert!(text.contains("return (0xffffffff8032d630:bv64)"), "{text}");
+    assert!(text.contains("return 0xffffffff8032d630;"), "{text}");
     let text = Fixture::new("fn @ring(%n: bv8) -> bv8 {
 entry:
     %a: bv8 = sub %n, 255:bv8
     %b: bv8 = add 2:bv8, %a
     ret %b
 }").show(false);
-    assert!(text.contains("0x3:bv8 + %0"), "{text}");
+    assert!(text.contains("%0 + 0x3"), "{text}");
 }
 
 #[test]

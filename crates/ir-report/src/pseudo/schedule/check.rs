@@ -58,6 +58,7 @@ pub(in crate::pseudo) struct LayoutWitness {
     // All other recipes must retain the full L1 result count.
     single_result: Vec<RecipeId>,
     strict: bool,
+    unobserved_immutable_reads: bool,
     fp_status: Option<ir_core::ast::RegId>,
     effects_error: Option<Box<str>>,
     completeness: ProofCompleteness,
@@ -70,7 +71,8 @@ fn planned(choice: &Recovery) -> Option<&Recovery> {
     match choice {
         Recovery::Original | Recovery::FloatingPoint(_) => None,
         Recovery::Memory(m)
-            if m.form == schedule::AddressForm::Original && m.field.is_none() && m.array_note.is_none() =>
+            if m.form == schedule::AddressForm::Original && m.field.is_none() && m.array_note.is_none()
+                && m.discharge.is_none() =>
         {
             None
         }
@@ -191,6 +193,7 @@ impl LayoutWitness {
             projection,
             single_result: Vec::new(),
             strict: plan.opts.strict,
+            unobserved_immutable_reads: !plan.opts.strict && plan.opts.assume_unobserved_immutable_reads,
             fp_status: plan.status_model.map(|m| m.reg),
             effects_error: plan.effects_error.map(Into::into),
             completeness: plan
@@ -209,6 +212,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness, abi: &arch_commo
         || policy.frame != f.witnesses.frame
         || policy.mxcsr != f.subject.mxcsr
         || policy.aligned_loads != f.subject.assume_aligned_loads
+        || policy.unobserved_immutable_reads != witness.unobserved_immutable_reads
         || policy.fp_status != witness.fp_status
         || p.effects_error != witness.effects_error
         || policy.proof_completeness != witness.completeness
@@ -366,6 +370,28 @@ fn verify_recipe(
                 }
                 P::Summarized(SummaryKind::ReturnJoin | SummaryKind::StructuredTransfer)
                 | P::InlineGuard { .. } => false,
+                P::Elided(crate::pseudo::ElisionReason::ImmutableRead) => {
+                    let Recovery::Memory(m) = &r.recovery else { return Err("immutable read without memory recipe".into()); };
+                    let Some(w) = &m.discharge else { return Err("missing immutable read witness".into()); };
+                    let policy = f.body().observation();
+                    let bytes = u64::from(m.access.width.bits() / 8);
+                    let literal = match &f.expressions[m.address.0].kind {
+                        ExprKind::Literal(k) => Some(k),
+                        ExprKind::Value { definition: DefSite::InstResult { block, inst }, .. } => {
+                            if let Op::Const(k) = &f.body().function().blocks[block.0 as usize].insts[*inst].op {
+                                Some(k)
+                            } else { None }
+                        }
+                        _ => None,
+                    };
+                    !f.strict && matches!(op, Op::ReadMem(_))
+                        && literal.is_some_and(|k| k.width() == abi.pointer_width && k.low_u64() == w.address)
+                        && w.word.width() == m.access.width
+                        && w.address.is_multiple_of(bytes) && w.address.is_multiple_of(u64::from(m.access.align))
+                        && w.address.checked_sub(w.mapped_start).and_then(|d| d.checked_add(bytes)).is_some_and(|end| end <= w.mapped_length)
+                        && (!w.assumed || f.display.policy().unobserved_immutable_reads)
+                        && crate::pseudo::immutable::ordinary(policy, w.assumed)
+                }
                 P::Elided(_) => !matches!(op, Op::WriteMem(_) | Op::ReadMem(_)),
                 P::Printed | P::PreservedFallback | P::FoldedInto(_) => true,
             };
@@ -385,6 +411,9 @@ fn verify_recipe(
                         && matches!(term, Term::IndirectJump { .. } | Term::Return(_))
                         && lanes.iter().all(|lane| match *lane {
                             schedule::ReturnLane::Value(id) => f.expression(id).is_some(),
+                            schedule::ReturnLane::State(reg, id) => abi.results.contains(&reg)
+                                && matches!(abi.return_address, arch_common::ReturnAddress::Interwork { .. })
+                                && id.is_none_or(|id| f.expression(id).is_some()),
                             schedule::ReturnLane::Register(reg, _) => abi
                                 .all_result_registers_with_companions()
                                 .any(|r| r == reg),

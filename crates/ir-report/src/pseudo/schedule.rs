@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use ir_analysis::{discover::Diagnostic, frame::FrameContract};
 use ir_core::{
     MemoryContract,
-    ast::{Access, Bits, BlockId, FpFormat, FpPolicy, RegId, TrapReason, Width},
+    ast::{Access, Binary, Bits, BlockId, FpFormat, FpPolicy, RegId, TrapReason, Width},
     provenance::{Address, Site},
 };
 
@@ -173,8 +173,20 @@ pub struct Field {
 pub enum AddressForm {
     Original,
     Field { base: ExprId, offset: i64 },
+    Indexed { index: ExprId, address: u64 },
     Local(i64),
     Stack(i64),
+}
+
+/// An admitted, mapped, aligned, total immutable access. `assumed` marks
+/// the explicit observer exclusion rather than a plain-memory host bus.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImmutableRead {
+    pub address: u64,
+    pub word: Bits,
+    pub mapped_start: u64,
+    pub mapped_length: u64,
+    pub assumed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,11 +196,13 @@ pub struct MemoryRecipe {
     pub form: AddressForm,
     pub field: Option<Field>,
     pub array_note: Option<Box<str>>,
+    pub discharge: Option<ImmutableRead>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Denormal {
     None,
+    Always,
     One(FpFormat, ExprId),
     Two(FpFormat, ExprId, ExprId),
     Other(ExprId),
@@ -198,6 +212,11 @@ pub enum Denormal {
 /// have their own width; original literals and SSA leaves use existing ExprIds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rewrite {
+    Slice { base: ExprId, lo: u16, take: u16, signed: bool },
+    Binary(Binary, ExprId, ExprId),
+    Broadcast(ExprId),
+    EqMask(ExprId, ExprId, u16),
+    HighBits(ExprId, u16),
     Multiply(ExprId, Bits),
     BorrowMask { condition: ExprId, nonzero: bool },
     SignedZero(ExprId, &'static str),
@@ -286,6 +305,7 @@ pub struct CallRecipe {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReturnLane {
     Value(ExprId),
+    State(RegId, Option<ExprId>),
     Register(RegId, Width),
 }
 
@@ -315,19 +335,21 @@ impl Recovery {
             Self::Original | Self::Capture { .. } | Self::FloatingPoint(_) => {}
             Self::Memory(m) => {
                 visit(m.address);
-                if let AddressForm::Field { base, .. } = m.form {
+                if let AddressForm::Field { base, .. } | AddressForm::Indexed { index: base, .. } = m.form {
                     visit(base);
                 }
             }
             Self::Rewrite(r) => match **r {
-                Rewrite::Multiply(base, _)
+                Rewrite::Slice { base, .. } | Rewrite::Broadcast(base) | Rewrite::HighBits(base, _)
+                | Rewrite::Multiply(base, _)
                 | Rewrite::SignedZero(base, _)
                 | Rewrite::Extend { base, .. }
                 | Rewrite::Offset { base, .. }
                 | Rewrite::BorrowMask { condition: base, .. }
                 | Rewrite::Rounding(base) => visit(base),
                 Rewrite::Literal(_) | Rewrite::EntryStack(_) => {}
-                Rewrite::InsertLow { base, value, .. } => {
+                Rewrite::Binary(_, base, value) | Rewrite::EqMask(base, value, _)
+                | Rewrite::InsertLow { base, value, .. } => {
                     visit(base);
                     visit(value);
                 }
@@ -345,7 +367,7 @@ impl Recovery {
                     }
                     visit(flags);
                     match denormal {
-                        Denormal::None => {}
+                        Denormal::None | Denormal::Always => {}
                         Denormal::One(_, a) | Denormal::Other(a) => visit(a),
                         Denormal::Two(_, a, b) => {
                             visit(a);
@@ -376,7 +398,7 @@ impl Recovery {
             }
             Self::Return(lanes) => {
                 for lane in lanes.iter() {
-                    if let ReturnLane::Value(id) = lane {
+                    if let ReturnLane::Value(id) | ReturnLane::State(_, Some(id)) = lane {
                         visit(*id);
                     }
                 }
@@ -404,6 +426,7 @@ pub struct Policy {
     pub memory: MemoryContract,
     pub frame: FrameContract,
     pub aligned_loads: bool,
+    pub unobserved_immutable_reads: bool,
     pub mxcsr: ir_index::MxcsrAssumption,
     pub fp_status: Option<RegId>,
     pub proof_completeness: ProofCompleteness,

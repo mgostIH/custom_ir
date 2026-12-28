@@ -3,6 +3,11 @@ use super::super::facts::{Def, Values};
 use ir_core::ast::*;
 
 pub(in crate::pseudo) enum Rewrite<'a> {
+    Slice { base: &'a Operand, lo: u16, take: u16, signed: bool },
+    Binary(Binary, &'a Operand, &'a Operand),
+    Broadcast(&'a Operand),
+    EqMask(&'a Operand, &'a Operand, u16),
+    HighBits(&'a Operand, u16),
     Multiply(&'a Operand, Bits),
     BorrowMask { condition: &'a Operand, nonzero: bool },
     SignedZero(&'a Operand, &'static str),
@@ -20,19 +25,21 @@ pub(in crate::pseudo) enum Rewrite<'a> {
 impl<'a> Rewrite<'a> {
     pub(in crate::pseudo) fn operands(&self) -> impl Iterator<Item = &'a Operand> + use<'a> {
         let operands = match self {
-            Self::Multiply(base, _) | Self::Rounding(base) | Self::SignedZero(base, _)
+            Self::Binary(_, x, y) | Self::EqMask(x, y, _) => [Some(*x), Some(*y), None, None],
+            Self::Slice { base, .. } | Self::Broadcast(base) | Self::HighBits(base, _)
+            | Self::Multiply(base, _) | Self::Rounding(base) | Self::SignedZero(base, _)
             | Self::Extend { base, .. } | Self::Offset { base, .. }
             | Self::BorrowMask { condition: base, .. } => [Some(*base), None, None, None],
             Self::EntryStack(_) | Self::Literal(_) => [None; 4],
             Self::InsertLow { base, value, .. } => [Some(*base), Some(*value), None, None],
             Self::FpStatus(u) => [Some(u.base), Some(u.flags), Some(u.trap), u.condition],
             Self::SseStatus(s) => match s.denormal {
-                SseDenormal::None => [Some(s.flags), None, None, None],
+                SseDenormal::None | SseDenormal::Always => [Some(s.flags), None, None, None],
                 SseDenormal::One(_, a) | SseDenormal::Other(a) => [Some(s.flags), Some(a), None, None],
                 SseDenormal::Two(_, a, b) => [Some(s.flags), Some(a), Some(b), None],
             },
             Self::SseComplete(c) => match c.status.denormal {
-                SseDenormal::None => [Some(c.base), Some(c.status.flags), None, None],
+                SseDenormal::None | SseDenormal::Always => [Some(c.base), Some(c.status.flags), None, None],
                 SseDenormal::One(_, a) | SseDenormal::Other(a) => [Some(c.base), Some(c.status.flags), Some(a), None],
                 SseDenormal::Two(_, a, b) => [Some(c.base), Some(c.status.flags), Some(a), Some(b)],
             },
@@ -149,7 +156,12 @@ pub(super) fn split_constant<'a>(values: &Values<'a>, root: &Inst) -> Option<Rew
         if max + i128::from(k) >= 1i128 << (bits - 1) { return None; }
         return Some(Rewrite::Offset { base, sext: true, delta: delta(k) });
     }
-    let (base, k) = values.base_offset(inner)?;
+    let (mut base, mut k) = values.base_offset(inner)?;
+    for _ in 0..30 {
+        let Some((next, offset)) = values.base_offset(base) else { break; };
+        k = k.wrapping_add(offset);
+        base = next;
+    }
     Some(Rewrite::Offset { base, sext: false, delta: delta(k) })
 }
 
