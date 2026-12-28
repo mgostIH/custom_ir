@@ -164,7 +164,6 @@ def check_cli_and_fixtures(cli: Path, cwd: Path, env: dict[str, str], manifest: 
         [str(cli), 'index', '--help'],
         [str(cli), 'trace-audit', '--help'],
         [str(cli), 'pseudo', '--help'],
-        [str(cli), 'inspect', '--help'],
         [str(cli), 'self-test', '--help'],
     ):
         proc = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)

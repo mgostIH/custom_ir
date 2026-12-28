@@ -102,26 +102,32 @@ def signal_group(signum):
 def group_members(pgid):
     # A worker can leave the group after forking a helper that stays in it.
     if sys.platform != "linux":
-        rows = subprocess.check_output(["ps", "-A", "-o", "pid=,pgid=,stat="], text=True)
+        rows = subprocess.check_output(["ps", "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="], text=True)
         return [int(pid) for pid, group, state in map(str.split, rows.splitlines())
                 if int(group) == pgid and int(pid) != pgid and not state.startswith("Z")]
-    members = []
-    for path in Path("/proc").glob("[0-9]*/stat"):
-        pid = int(path.parent.name)
-        if pid == pgid:  # Keep the leader unreaped.
-            continue
-        try:
-            text = path.read_text(encoding="latin-1")
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-        after = text[text.rfind(")") + 2:].split()
-        state, ppid, pgrp = after[0], int(after[1]), int(after[2])
-        if state == "Z":
-            if ppid == os.getpid():
-                os.waitpid(pid, os.WNOHANG)
-        elif pgrp == pgid:
-            members.append(pid)
-    return members
+    while True:
+        members = []
+        reaped = False
+        for path in Path("/proc").glob("[0-9]*/stat"):
+            pid = int(path.parent.name)
+            if pid == pgid:  # Keep the leader unreaped.
+                continue
+            try:
+                text = path.read_text(encoding="latin-1")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            after = text[text.rfind(")") + 2:].split()
+            state, ppid, pgrp, num_threads = after[0], int(after[1]), int(after[2]), int(after[17])
+            if state == "Z" and num_threads <= 1:
+                if ppid == os.getpid():
+                    try:
+                        reaped = os.waitpid(pid, os.WNOHANG)[0] != 0 or reaped
+                    except ChildProcessError:
+                        pass
+            elif pgrp == pgid:
+                members.append(pid)
+        if members or not reaped:
+            return members
 
 deadline = None
 exited = False
