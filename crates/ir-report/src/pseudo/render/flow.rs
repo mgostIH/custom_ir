@@ -579,8 +579,11 @@ impl<S, W> Text<'_, S, W> {
                 && self.inputs(Site::Inst(trap, i)).is_empty()
                 && prefix().all(|s| {
                     let r = self.recipe(s);
-                    !visible(r.disposition)
-                        || matches!(self.f.operation(r.statement), Some(Op::WriteReg(..)))
+                    // The compact form emits only commits, never definitions
+                    // revived by an edit or projection on the fault path.
+                    !self.view.materialized_at(r)
+                        && (!visible(r.disposition)
+                            || matches!(self.f.operation(r.statement), Some(Op::WriteReg(..))))
                 })
             {
                 write!(

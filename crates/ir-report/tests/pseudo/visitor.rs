@@ -528,6 +528,36 @@ fn zoom_declares_the_only_use_inside_an_inline_fault_snapshot() {
 }
 
 #[test]
+fn zoom_expands_a_fault_snapshot_to_define_a_hinted_local_before_its_commit() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @snapshot(%bad: bv1, %v: bv32) -> () {
+            entry: br_if %bad, fault, ok
+            fault: %sum: bv32 = add %v, 1:bv32
+                write_reg[0, bv32] %sum
+                trap[2]
+                trap_exit[2]
+            ok: ret
+            }",
+        ),
+        false,
+    );
+    let blocks = [BlockId(0), BlockId(1)];
+    let folded = f.zoom(blocks).unwrap().render();
+    assert!(folded.contains("snapshot: {") && !folded.contains("%2"), "{folded}");
+
+    f.set_display_hint(ExprId(2), Some(DisplayHint::Type("fault_word".into())))
+        .unwrap();
+    let zoom = f.zoom(blocks).unwrap();
+    DecompVerifier::verify_zoom(&zoom).unwrap();
+    let text = zoom.render();
+    let (_, fault) = text.split_once("else { // trap[2] (exits)").expect(&text);
+    let (definition, commit) = fault.split_once(" = %2 /* type: fault_word */;").expect(&text);
+    assert!(definition.contains("%2 /* type: fault_word */: bv32 = "), "{text}");
+    assert!(commit.contains("trap[2]();") && commit.contains("trap_exit[2];"), "{text}");
+}
+
+#[test]
 fn guard_snapshot_has_one_owner_and_only_runs_on_the_fault_path() {
     let f = retained(
         &Fixture::new(
