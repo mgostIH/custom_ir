@@ -130,6 +130,8 @@ impl<const N: usize> PhaseGraph<N> {
     /// Compile and check entry, then each cut in graph order. `edge_budget`
     /// bounds the total number of executed arms, including reconverging paths.
     /// Exhaustion rejects the entire plan, never just the last pending branch.
+    /// The solver must have no active assertions: all shared premises belong
+    /// in `domain`, both for refutation and for the non-vacuity witness.
     pub fn check(
         &self,
         s: &mut Solver,
@@ -137,6 +139,9 @@ impl<const N: usize> PhaseGraph<N> {
         execution: &impl Execution<N>,
         mut edge_budget: usize,
     ) -> Result<Checked, Error> {
+        if !s.assertions().is_empty() {
+            return Err(Error::AmbientAssertions);
+        }
         boolean(s, domain)?;
         let mut evidence = Vec::new();
         let cuts =

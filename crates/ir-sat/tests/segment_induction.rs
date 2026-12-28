@@ -627,6 +627,7 @@ fn carries_at_64_and_128_bits_are_not_decreases() -> Result<(), Error> {
 enum Store {
     Masked,
     Restored(u32),
+    ConditionalRestore(Term),
     OutOfFrame,
     BadSlice,
     FalseSlice(u64),
@@ -659,10 +660,12 @@ impl Execution<1> for Store {
             endian: Endian::Big,
             align: 1,
         };
-        let (start, wrap) = if let Self::Restored(width) = *self {
-            (s.bv_ones(width), s.tt())
-        } else {
-            (last, s.ff())
+        let (start, wrap) = match *self {
+            Self::Restored(width) => (s.bv_ones(width), s.tt()),
+            Self::ConditionalRestore(commit) => (last, commit),
+            Self::Masked | Self::OutOfFrame | Self::BadSlice | Self::FalseSlice(_) => {
+                (last, s.ff())
+            }
         };
         let lanes = Footprint::new(access, Commit::Masked(Box::new([s.tt(), wrap])))
             .map_err(Error::Footprint)?;
@@ -700,6 +703,37 @@ fn store_plan() -> Result<PhaseGraph<1>, Error> {
         ],
         Progress::Ranked,
     )
+}
+
+#[test]
+fn ambient_assertions_cannot_hide_a_feasible_violation() -> Result<(), Error> {
+    let plan = store_plan()?;
+    let mut s = Solver::new();
+    let all = s.tt();
+    let p = s.declare_bool("commit_protected_byte");
+    let not_p = s.not(p);
+    let store = Store::ConditionalRestore(p);
+
+    s.push();
+    s.assert(not_p);
+    assert_eq!(
+        plan.check(&mut s, all, &store, 1)
+            .expect_err("hidden premise"),
+        Error::AmbientAssertions
+    );
+    assert_eq!(s.assertions(), &[not_p]);
+    s.pop(1);
+
+    assert_eq!(
+        plan.check(&mut s, all, &store, 1)
+            .expect_err("p is feasible"),
+        Error::Refuted {
+            from: Origin::Entry,
+            goal: Goal::Exclusion,
+        }
+    );
+    plan.check(&mut s, not_p, &store, 1)?;
+    Ok(())
 }
 
 #[test]

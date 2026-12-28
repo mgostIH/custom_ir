@@ -44,6 +44,7 @@ pub enum Error {
     RankWidth,
     InvalidTerm,
     Footprint(String),
+    AmbientAssertions,
     EmptyDomain(Origin),
     Refuted { from: Origin, goal: Goal },
     Solver(sat_smt::Reason),
