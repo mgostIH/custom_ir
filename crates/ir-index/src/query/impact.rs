@@ -671,22 +671,15 @@ impl Index {
         let mut recommended_commands = Vec::new();
         if !edits.is_empty() && let Some(target) = self.header.target() {
             use arch_common::AbiId;
-            let (inspect, compare) = match target.abi_id() {
-                AbiId::SysV => ("--elf PATCHED_IMAGE", Some("--elf IMAGE")),
-                AbiId::Win64 => ("--pe PATCHED_IMAGE", Some("--pe IMAGE")),
-                // Raw cartridges have no ELF. The base project cannot
-                // authenticate the exported revision's different digest.
-                AbiId::Aapcs => ("--rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1", None),
-                AbiId::O32 => ("--n64 PATCHED_IMAGE", None),
+            let input = match target.abi_id() {
+                AbiId::SysV => "elf PATCHED_IMAGE",
+                AbiId::Win64 => "pe PATCHED_IMAGE",
+                // The base project cannot authenticate the exported revision's digest.
+                AbiId::Aapcs => "gba --rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1",
+                AbiId::O32 => "n64 PATCHED_IMAGE",
             };
-            let placement = self.header.semantic_contract.placement;
-            let base = if matches!(placement, crate::ImagePlacement::Elf64 { mode: crate::ElfPlacement::PositionIndependent, .. }
-                | crate::ImagePlacement::Pe32Plus { .. }) { format!(" --base {:#x}", placement.load_base()) } else { String::new() };
-            if let Some(image) = compare {
-                recommended_commands.push(format!("custom-ir compare --base-vs-patch --patch FILE {image}{base} --entry ADDR"));
-            }
-            let reuse = if self.reuse.is_some() { "--reuse-index BASE_INDEX" } else { "--index-reusable" };
-            recommended_commands.push(format!("custom-ir inspect {inspect}{base} --index-all {reuse} --index-out NEW_INDEX"));
+            let source = if self.reuse.is_some() { " --source BASE_INDEX" } else { "" };
+            recommended_commands.push(format!("custom-ir index {input} --replay{source} --index-out NEW_INDEX"));
         }
         Ok(PatchImpact {
             scope: if observed { "base_index_plus_patched_calls" } else { "base_index" },
@@ -1177,22 +1170,17 @@ mod tests {
 
     #[test]
     fn recommended_commands_select_a_valid_input_for_each_abi() -> Result<(), String> {
-        for (target, inspect, compare) in [
-            (MachineTarget::X86_SYSV, "--elf PATCHED_IMAGE", Some("--elf IMAGE")),
-            (MachineTarget::X86_WIN64, "--pe PATCHED_IMAGE", Some("--pe IMAGE")),
-            (MachineTarget::GBA, "--rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1", None),
-            (MachineTarget::MIPS_O32, "--n64 PATCHED_IMAGE", None),
+        for (target, input) in [
+            (MachineTarget::X86_SYSV, "elf PATCHED_IMAGE"),
+            (MachineTarget::X86_WIN64, "pe PATCHED_IMAGE"),
+            (MachineTarget::GBA, "gba --rom PATCHED_IMAGE --project PROJECT_FOR_PATCHED_ROM_SHA1"),
+            (MachineTarget::MIPS_O32, "n64 PATCHED_IMAGE"),
         ] {
             let (isa, abi) = target.identity();
             let mut index = Index::default();
             index.header.semantic_contract = crate::SemanticContract::new(&"a".repeat(40), isa, abi, Default::default());
             let commands = index.patch_impact(&[(1, 2, false)], &[])?.recommended_commands;
-            let mut expected = Vec::new();
-            if let Some(image) = compare {
-                expected.push(format!("custom-ir compare --base-vs-patch --patch FILE {image} --entry ADDR"));
-            }
-            expected.push(format!("custom-ir inspect {inspect} --index-all --index-reusable --index-out NEW_INDEX"));
-            assert_eq!(commands, expected);
+            assert_eq!(commands, [format!("custom-ir index {input} --replay --index-out NEW_INDEX")]);
         }
         Ok(())
     }

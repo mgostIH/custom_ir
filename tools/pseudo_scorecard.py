@@ -27,7 +27,7 @@ def targets(bench_dir, pe_dir, emerald_dir, sm64_rom):
         **{f'{image}::{symbol}': ('--elf', bench_dir / f'{image}.elf', '--symbol', symbol)
            for image, symbol in [('obf_medium', 'decode_rolling_string'), ('obf_hard', 'op_add_mba'),
                                  ('c_sys_easy', 'step_global_fsm'), ('abi_hard', 'caller_mixed_abis')]},
-        'SetGpuReg_ForcedBlank': ('--real', emerald_dir, '--symbol', 'SetGpuReg_ForcedBlank'),
+        'SetGpuReg_ForcedBlank': ('--gba', emerald_dir, '--symbol', 'SetGpuReg_ForcedBlank'),
         **{f'SM64::{pc}': ('--n64', sm64_rom, '--entry', pc) for pc in ('0x80249494', '0x80254f44')},
     }
     if pe_dir is not None:
@@ -54,7 +54,14 @@ EXTENDED_COLUMNS = {
     'sticky_concat6': 'Cct6',
     'retained_call_pushes': 'RetPush',
     'display_summaries': 'Summ',
+    'concat': 'Concat',
+    'extract': 'Extract',
+    'redundant_zext': 'ZExt−',
+    'repeated_rm': 'RepRM',
+    'observable_ops': 'Obs',
 }
+# Explicit pseudo event spellings, not a claim about optimized-away effects.
+OBSERVABLE = re.compile(r'\b(read_input|device_read|device_write|observe|barrier|trap|trap_exit|havoc)\s*(?=[<\[(])')
 NON_CALL_OPS = (
     r'(?:(?:zext|sext|trunc)\d+\('
     r'|(?:select|extract|concat|read_reg|havoc|lane_map|byte_select|'
@@ -121,8 +128,7 @@ def _strip_comments_and_strings(text):
     return TRIVIA.sub(strip, text), comment_bytes
 
 
-def extended_metrics(text):
-    code, comment_bytes = _strip_comments_and_strings(text)
+def _extended(text, code, comment_bytes, redundant_zext, repeated_rm):
     line_lengths = sorted(len(line.encode('utf-8')) for line in text.splitlines())
     if line_lengths:
         p95_index = max(0, min(len(line_lengths) - 1, (95 * len(line_lengths) + 99) // 100 - 1))
@@ -149,6 +155,11 @@ def extended_metrics(text):
         'sticky_concat6': len(STICKY_CONCAT6.findall(code)),
         'retained_call_pushes': _count_retained_pushes(code),
         'display_summaries': len(DISPLAY_SUMMARY.findall(code)),
+        'concat': len(re.findall(r'\bconcat\s*(?=<|\()', code)),
+        'extract': len(re.findall(r'\bextract\s*(?=<|\()', code)),
+        'redundant_zext': redundant_zext,
+        'repeated_rm': repeated_rm,
+        'observable_ops': sum(1 for _ in OBSERVABLE.finditer(code)),
     }
 
 
@@ -165,27 +176,19 @@ def fp_targets(pe_dir):
 
 
 def gd_stress_targets(gd_exe, gd_index=None):
-    suite = {
-        'GD::0x140512390(standalone)': (
-            'inspect', '--pe', gd_exe, '--entry', '0x140512390',
-            '--root-only', '--max-functions', '1', '--format', 'pseudo', '--assume-default-mxcsr',
-        ),
-        'GD::0x140471660(standalone)': (
-            'inspect', '--pe', gd_exe, '--entry', '0x140471660',
-            '--root-only', '--max-functions', '1', '--format', 'pseudo', '--assume-default-mxcsr',
-        ),
-    }
+    pcs = ('0x140512390', '0x140471660')
+    suite = {f'GD::{pc}(standalone)': (
+        'pseudo', '--pe', gd_exe, '--entry', pc, '--max-functions', '1', '--assume-default-mxcsr',
+    ) for pc in pcs}
     if gd_index is not None:
-        suite['GD::0x140512390(indexed)'] = (
-            'inspect', '--pe', gd_exe, '--index', gd_index, '--entry', '0x140512390',
-            '--root-only', '--format', 'pseudo', '--assume-default-mxcsr',
-        )
-        suite['GD::0x140471660(indexed)'] = (
-            'inspect', '--pe', gd_exe, '--index', gd_index, '--entry', '0x140471660',
-            '--root-only', '--format', 'pseudo', '--assume-default-mxcsr',
-        )
+        for pc in pcs:
+            suite[f'GD::{pc}(indexed)'] = (
+                'pseudo', '--pe', gd_exe, '--index', gd_index, '--entry', pc, '--assume-default-mxcsr',
+            )
         suite['GD::function:0x140470d30'] = ('index', '--query', gd_index, '--function', '0x140470d30')
     return suite
+
+
 COLUMNS = {'lines': 'Lines', 'tokens': 'Tokens', 'sbb': 'SBB', 'adc': 'ADC',
            'sign_tests': 'Sign', 'shift_masks': 'Mask', 'block_params': 'Params',
            'gotos': 'Goto', 'do_loops': 'Do', 'while_loops': 'While', 'field_m': 'Field−'}
@@ -234,6 +237,29 @@ def bit_patterns(tokens):
             return int(tokens[i], 0), operand_width(i), i + 3
         return int(tokens[i], 0), None, i + 1
 
+    # Compare complete rm operands (including nested calls), ignoring trivia.
+    seen_rm = set()
+    repeated_rm = redundant_zext = 0
+    for end, start in opens.items():
+        if not start:
+            continue
+        op = tokens[start - 1]
+        if op == 'rm':
+            operand = tuple(tokens[start + 1:end])
+            if operand in seen_rm:
+                repeated_rm += 1
+            else:
+                seen_rm.add(operand)
+        elif re.fullmatch(r'zext\d+', op) and start + 1 < end:
+            width = int(op[4:])
+            arg = tokens[start + 1]
+            # Count only provable no-op casts and a redundant inner zero
+            # extension, not every extension of an extract or narrow load.
+            if end == start + 2 or (end == start + 4 and tokens[start + 2] == ':'):
+                redundant_zext += operand_width(start + 1) == width
+            elif opens.get(end - 1) == start + 2 and re.fullmatch(r'zext\d+', arg):
+                redundant_zext += int(arg[4:]) <= width
+
     signs = masks = 0
     for i, op in enumerate(tokens):
         if op == 'extract' and tokens[i + 3:i + 7] == [',', 'bv1', '>', '(']:
@@ -255,18 +281,14 @@ def bit_patterns(tokens):
             m, right, _ = count(end + 2)
             sizes = {operand_width(start + 1), left, right} - {None}
             masks += n == m and len(sizes) == 1 and sizes.pop() - n in (8, 16, 32)
-    return signs, masks
+    return signs, masks, redundant_zext, repeated_rm
 
 
-def metrics(text):
-    def strip(match):
-        item = match[0]
-        return 'STRING' if item.startswith('"') else ' ' + '\n' * item.count('\n')
-
-    code = TRIVIA.sub(strip, text)
+def _measure(text):
+    code, comment_bytes = _strip_comments_and_strings(text)
     tokens = TOKEN.findall(code)
-    signs, masks = bit_patterns(tokens)
-    return {
+    signs, masks, redundant_zext, repeated_rm = bit_patterns(tokens)
+    counts = {
         'lines': sum(bool(line.strip()) for line in code.splitlines()),
         'tokens': len(tokens),
         'sbb': len(re.findall(r'\bsbb\s*(?=<|\()', code)),
@@ -281,35 +303,59 @@ def metrics(text):
     }
 
 
-def render(binary, target, strict):
-    cmd = [binary, 'inspect', *target, '--root-only', '--max-functions', '8', '--format', 'pseudo']
-    if strict:
-        cmd.append('--pseudo-strict')
-    data = subprocess.check_output(cmd)
-    if len(re.findall(rb'^fn ', data, re.M)) != 1:
-        raise ValueError(f'{binary}: expected one root for {target[-1]}')
-    return data
+    return counts, _extended(text, code, comment_bytes, redundant_zext, repeated_rm)
+
+
+def metrics(text):
+    return _measure(text)[0]
+
+
+def extended_metrics(text):
+    return _measure(text)[1]
+
+
+def _side_cmd(side, target):
+    # Only the frozen R89 binary speaks the old launcher dialect. GD has
+    # explicit budgets/index selection; ordinary targets use an eight-body cap.
+    if target[:2] == ('index', '--query'):
+        return ('query', *target[2:]) if side == 'baseline' else target
+    if target[0] == 'pseudo':
+        args = target[1:]
+    else:
+        args = (*target, '--max-functions', '8')
+    if side != 'baseline':
+        return ('pseudo', *args)
+    if args[0] == '--gba':
+        args = ('--real', *args[1:])
+    return ('inspect', *args, '--root-only', '--format', 'pseudo')
 
 
 def render_cmd(binary, cmd_args, strict=False):
-    cmd = [binary, *(str(arg) for arg in cmd_args)]
+    cmd = [binary, *map(str, cmd_args)]
     if strict:
-        cmd.append('--pseudo-strict')
+        cmd.append('--pseudo-strict' if cmd_args[0] == 'inspect' else '--strict')
     data = subprocess.check_output(cmd)
-    if cmd_args[0] == 'inspect' and len(re.findall(rb'^fn ', data, re.M)) != 1:
+    if cmd_args[0] in ('inspect', 'pseudo') and len(re.findall(rb'^fn ', data, re.M)) != 1:
         raise ValueError(f'{binary}: expected one root for {cmd_args}')
     return data
 
 
-def _side_cmd(side, cmd_args):
-    # Preserve the R89 baseline's retired `query` spelling while routing
-    # R90+ candidate / single-binary invocations through `index --query`.
-    if side == 'baseline' and cmd_args[:2] == ('index', '--query'):
-        return ('query', *cmd_args[2:])
-    return cmd_args
+def _projections(binary, command, zoom, json_size):
+    # Neither projection replaces the complete unmodified strict-byte check.
+    result = {}
+    if json_size:
+        result['json_bytes'] = len(subprocess.check_output([binary, *command, '--format', 'json']))
+    if zoom:
+        args = [binary, *command, '--zoom', zoom]
+        data = subprocess.check_output(args)
+        counts, extended = _measure(data.decode('utf-8'))
+        result['zoom'] = {'spec': zoom, 'metrics': counts, 'extended': extended}
+        if json_size:
+            result['zoom']['json_bytes'] = len(subprocess.check_output([*args, '--format', 'json']))
+    return result
 
 
-def _score_group(binaries, suite, runner, strict_enabled=True):
+def _score_group(binaries, suite, zoom, json_size):
     totals = {side: dict.fromkeys(COLUMNS, 0) for side in binaries}
     ext_totals = {side: dict.fromkeys(EXTENDED_COLUMNS, 0) for side in binaries}
     functions = {}
@@ -318,12 +364,13 @@ def _score_group(binaries, suite, runner, strict_enabled=True):
         sides = {}
         for side, binary in binaries.items():
             side_target = _side_cmd(side, target)
-            text = runner(binary, side_target, False).decode('utf-8')
-            counts = metrics(text)
-            ext = extended_metrics(text)
+            text = render_cmd(binary, side_target).decode('utf-8')
+            counts, ext = _measure(text)
             entry = {'metrics': counts, 'extended': ext}
-            if strict_enabled:
-                entry['strict_sha256'] = hashlib.sha256(runner(binary, side_target, True)).hexdigest()
+            if side_target[0] in ('pseudo', 'inspect'):
+                entry['strict_sha256'] = hashlib.sha256(render_cmd(binary, side_target, True)).hexdigest()
+            if side_target[0] == 'pseudo' and (zoom or json_size):
+                entry.update(_projections(binary, side_target, zoom, json_size))
             sides[side] = entry
             for k, count in counts.items():
                 totals[side][k] += count
@@ -333,7 +380,7 @@ def _score_group(binaries, suite, runner, strict_enabled=True):
                 else:
                     ext_totals[side][k] += count
         functions[name] = sides
-        if strict_enabled and len({s['strict_sha256'] for s in sides.values()}) > 1:
+        if len({s['strict_sha256'] for s in sides.values() if 'strict_sha256' in s}) > 1:
             mismatches.append(name)
     return {
         'functions': functions,
@@ -343,8 +390,8 @@ def _score_group(binaries, suite, runner, strict_enabled=True):
     }
 
 
-def score(binaries, targets, fp_suite=None, gd_suite=None):
-    base = _score_group(binaries, targets, render, strict_enabled=True)
+def score(binaries, targets, fp_suite=None, gd_suite=None, *, zoom=None, json_size=False):
+    base = _score_group(binaries, targets, zoom, json_size)
     report = {
         'binaries': binaries,
         'functions': base['functions'],
@@ -353,21 +400,15 @@ def score(binaries, targets, fp_suite=None, gd_suite=None):
         'strict_mismatches': base['strict_mismatches'],
     }
     if fp_suite:
-        fp_res = _score_group(binaries, fp_suite, render, strict_enabled=True)
+        fp_res = _score_group(binaries, fp_suite, zoom, json_size)
         report['fp_targets'] = fp_res['functions']
         report['fp_totals'] = fp_res['totals']
         report['fp_extended_totals'] = fp_res['extended_totals']
         report['strict_mismatches'].extend(fp_res['strict_mismatches'])
     if gd_suite:
-        gd_functions = {}
-        gd_mismatches = []
-        for name, cmd_args in gd_suite.items():
-            is_pseudo = cmd_args[0] == 'inspect'
-            res = _score_group(binaries, {name: cmd_args}, render_cmd, strict_enabled=is_pseudo)
-            gd_functions[name] = res['functions'][name]
-            gd_mismatches.extend(res['strict_mismatches'])
-        report['gd_stress'] = gd_functions
-        report['strict_mismatches'].extend(gd_mismatches)
+        gd_res = _score_group(binaries, gd_suite, zoom, json_size)
+        report['gd_stress'] = gd_res['functions']
+        report['strict_mismatches'].extend(gd_res['strict_mismatches'])
     return report
 
 
@@ -458,6 +499,20 @@ def markdown(report):
             mismatches,
             include_strict=True,
         ))
+    current = 'binary' if 'binary' in sides else 'candidate'
+    projections = []
+    for group in ('functions', 'fp_targets', 'gd_stress'):
+        for name, row in report.get(group, {}).items():
+            entry = row[current]
+            if 'json_bytes' not in entry and 'zoom' not in entry:
+                continue
+            zoom = entry.get('zoom', {})
+            projections.append(f"| {name} | {entry.get('json_bytes', '-')} | {zoom.get('spec', '-')} | "
+                               f"{zoom.get('extended', {}).get('bytes', '-')} | {zoom.get('json_bytes', '-')} |")
+    if projections:
+        out.extend([f'### Projections ({current} only)', '',
+                    '| Function | JSON B | Zoom | Zoom B | Zoom JSON B |',
+                    '| --- | ---: | --- | ---: | ---: |', *projections, ''])
     return '\n'.join(out)
 
 
@@ -469,6 +524,10 @@ def main(argv=None):
     parser.add_argument('--candidate')
     parser.add_argument('--non-pe-only', action='store_true')
     parser.add_argument('--include-fp', action='store_true')
+    parser.add_argument('--zoom', nargs='?', const='bb0', metavar='SPEC',
+                        help='also score candidate/binary --zoom output (default: bb0)')
+    parser.add_argument('--json-size', action='store_true',
+                        help='also measure candidate/binary --format json byte sizes')
     parser.add_argument('--gd-exe', type=Path)
     parser.add_argument('--gd-index', type=Path)
     parser.add_argument('--bench-dir', type=Path, default=ELF)
@@ -497,7 +556,8 @@ def main(argv=None):
     if args.gd_index and not args.gd_exe:
         parser.error('--gd-index requires --gd-exe')
     try:
-        report = score(binaries, suite, fp_suite=fp_suite, gd_suite=gd_suite)
+        report = score(binaries, suite, fp_suite=fp_suite, gd_suite=gd_suite,
+                       zoom=args.zoom, json_size=args.json_size)
         if args.json_out:
             args.json_out.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
         table = markdown(report)

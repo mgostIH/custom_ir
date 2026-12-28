@@ -401,14 +401,10 @@ impl MgbaCore {
     pub fn run_frame(&mut self) {}
     pub fn is_halted(&self) -> bool { false }
     pub fn frame_counter(&self) -> u32 { 0 }
-    #[allow(dead_code)]
-    pub fn state_size(&self) -> usize { 0 }
     pub fn save_state_aligned(&mut self) -> Result<(Vec<u64>, usize), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn save_state_named(&mut self, _max_bytes: usize) -> Result<Vec<u8>, RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn load_state_aligned(&mut self, _data: &[u64], _size: usize) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn rom_mutated_flags(&self) -> i32 { 0 }
-    #[allow(dead_code)]
-    pub fn rom_mutated(&self) -> bool { false }
     pub fn savedata_clone(&mut self) -> Result<Vec<u8>, RuntimeError> { Ok(Vec::new()) }
     pub fn savedata_restore(&mut self, _data: &[u8]) -> Result<(), RuntimeError> { Err(RuntimeError::RemoteIo) }
     pub fn set_watches(&mut self, _specs: &[RawWatchSpec]) {}

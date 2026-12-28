@@ -43,9 +43,9 @@ only when observing the load that actually feeds this transfer. The GDB and
 Lua pre-transfer probes never assert this. A displayed writer alone does not
 prove immutable table contents. Missing evidence is not a discrepancy.
 Untyped call constants are compared only at equal bases.
-For an unplaced index, use `trace-audit --base HEX` or index-only MCP startup
-`--trace FILE --trace-base HEX`. CLI `query` and `why` take `--trace-base`
-too. For snapshot replay, an unplaced PIE uses the captured runtime base.
+For an unplaced index, supply the static base to
+`ir_sdk::index::trace::load_trace(index, path, Some(base))`.
+For snapshot replay, an unplaced PIE uses the captured runtime base.
 
 Edge kinds: `indirect_call`, `indirect_jump`, `direct_call`. `vptr_rva`, snapshot
 `note`, and observation `site_rva` are optional. `rva` fields are relative to the
@@ -56,7 +56,7 @@ first cartridge window base, `0x08000000`; the mGBA adapter omits mirrors and
 non-ROM edges. N64 boot payload uses absolute coordinates with base zero.
 
 Snapshot memory addresses and register values are **not relocated**. Replay
-PIE/PE with `--base` equal to the recorded runtime base. Supply the actual
+PIE/PE at the recorded runtime base. Supply the actual
 entry stack pointer and return slot or architectural link register; the
 sandbox stops at that return boundary. No synthetic stack, scratch buffers,
 allocator, or extra writable initial image regions are mapped. Captured memory
@@ -72,12 +72,12 @@ snapshot, and 4 MiB total decoded snapshot memory. Counts must be positive.
 ## Comparing captures, checking nominations and inspecting live fields
 
 ```sh
-custom-ir trace-diff --include a.ndjson b.json --exclude control.ndjson --min-hits 2 --index "$INDEX" --format json
-custom-ir why --indirect-site --index "$INDEX" --site "$SITE_PC" --trace a.ndjson --verify
-custom-ir query "$INDEX" --layout "$SELECTOR" --trace a.ndjson --snapshot memory.ndjson
+custom-ir trace-audit "$INDEX" a.ndjson --format json
 ```
 
-`trace-diff` uses v2 captures with the same digest. The optional v2 `arch`
+For programmatic checks use `ir_sdk::index::trace`: `load_trace` binds a
+capture to an index, `trace_audit` audits it, and `explain` reports a single
+site. `trace_diff` takes a `TraceDiffRequest` with v2 captures of the same digest. The optional v2 `arch`
 header (`x86`, `gba`, `mips`) must match the index. Without an index, all
 headers must agree, including on omission: untyped captures retain the
 wire context and report no inferred architecture. Module coordinates use
@@ -85,7 +85,7 @@ RVAs without an index, static addresses with one. Raw addresses are compared
 literally, so ASLR and allocator differences can change the result.
 
 Each included capture contributes its hit count per key. A key survives
-if the sum reaches `--min-hits` (default 1) and **no** exclusion contains
+if the sum reaches `min_hits` and **no** exclusion contains
 it. `block_pcs` are explicit hit PCs, not inferred CFG boundaries.
 `indirect_edges` key on source, destination, contexts and kind. `call_samples`
 are a separate channel keyed on site and destination with their contexts:
@@ -99,19 +99,18 @@ module and external pointers distinct. A truncated capture is flagged;
 absence never proves non-execution. Comparisons reject more than 64 captures,
 64 MiB total input, 262,144 accumulated per-capture keys, 4 million index
 join steps, 65,536 result units (including nested facts), or 4 MiB output.
-The key budget includes transfers discarded from the output. MCP also
-rejects results over its configured response cap instead of returning a
-partial document. Main-image observations cannot bind function facts in
+The key budget includes transfers discarded from the output.
+Main-image observations cannot bind function facts in
 synthetic linked-library windows.
 
 With an index, matched functions include `static.field_deps`: local read
-and write coordinates, sites, effect, amount and `may_wrap` as in
-`query --field-deps`. `field_deps_truncated` and `field_payload_incomplete`
+and write coordinates, sites, effect, amount and `may_wrap`.
+`field_deps_truncated` and `field_payload_incomplete`
 qualify this static inventory. It does not imply the writes ran. `call_sites`
 counts a folded machine call once and includes `unsourced_call_sites` whose
 blocks lack a unique instruction PC.
 
-`--verify` checks each nomination against the selected site's recorded
+Site verification checks each nomination against the selected site's recorded
 derivation. `CorroboratedWithPremise` reports membership under the listed
 static conditions, including any required entry; it does not close a site.
 `BlockedBy` distinguishes recorded flow losses from missing attribution or
@@ -123,7 +122,7 @@ corroborate a nomination. Separate samples aren't paired by order; a receiver pr
 doesn't attest to the load or its offset. Changing the static contract
 requires a new index, not a trace.
 
-`--layout` keeps `observed-runtime` data separate from static fields. Hits
+The layout query keeps `observed-runtime` data separate from static fields. Hits
 are recorded access-PC counts; ranges count observed intersections, not
 inferred accesses to every byte. Receivers, table matches and captured input
 registers only nominate candidate instances. Probes without `vptr_offset`
@@ -135,15 +134,10 @@ supplement also marks the layout truncated. Fixed guest RAM addresses stay
 absolute. `pc_only_ranges` and `unbound_vptr_samples` are not field
 intersections. Strided fields with no witnessed element index explicitly
 withhold the projection instead of displaying the first element.
-Embedded snapshots work directly. A separate `--snapshot` is another v2
+Embedded snapshots work directly. A separate snapshot supplement is another v2
 capture from the same run (matching SHA-1, architecture and runtime base,
 unique snapshot IDs); its snapshots supply layout data only, never
-execution coverage for `query_touches`. Use the same
-`--trace` and `--snapshot` at **MCP startup** for `query_layout` and
-`explain_why` (`kind: "indirect_site", verify: true`). `trace_diff` takes
-`include` and optional `exclude` arrays of inline JSON documents or escaped
-NDJSON strings, optional `min_hits` and `format`, never paths. The MCP
-request cap applies to the whole request.
+execution coverage for access queries.
 
 ## Linux ELF (GDB and perf)
 
@@ -161,8 +155,6 @@ invocation's native `rax` at the matching return stack pointer.
 python3 tools/trace/linux_trace.py --image "$IMAGE" --output run.ndjson \
   --site "$SITE_RVA" --entry "$ENTRY_RVA" --memory rdi:256 --observe rdi -- "$ARG"
 custom-ir trace-audit "$INDEX" run.ndjson
-custom-ir query "$INDEX" --indirect-sites --trace run.ndjson
-custom-ir eval --elf "$IMAGE" --base "$RUNTIME_BASE" --snapshot run.ndjson --snapshot-id entry --format json
 ```
 
 Add `--call-samples` for pre-call SysV integer arguments, `--mem-ranges`
@@ -170,22 +162,20 @@ for CALL return-address stack writes, and `--vptr-samples` for readable
 receiver words (select a valid `--receiver` for the site).
 `--vptr-offset N` reads the word at `receiver + N` and attests to that
 displacement; omit for generic observational probes. Use
-`custom-ir why --indirect-site --index "$INDEX" --site "$SITE_PC" --trace run.ndjson`
-to compare observations against the recorded derivation.
+`ir_sdk::eval::evaluate_snapshot` to replay a captured entry snapshot.
+For a separate native experiment with an exported witness seed:
 
 ```sh
-custom-ir check --elf "$IMAGE" --entry "$ENTRY" --reach "$BLOCK" --emit-seed seed.json
-custom-ir eval --elf "$IMAGE" --seed seed.json --format json
 python3 tools/trace/linux_trace.py --image "$IMAGE" --seed seed.json --output seeded.ndjson --call-samples
 ```
 
-`eval` replays the concrete checked prefix. In GDB `--seed` instead sets
+In GDB `--seed` sets
 the witnessed SysV integer argument registers once at the matching entry
 (implicit `--entry`, adjusted for load bias). It does not replace the live
 stack, install solver RAM or translate pointer arguments. Use scalar inputs;
 native execution is a new experiment, not evidence of replay until observed.
 
-Omit `--base` for fixed-address ELF. For hardware branch stacks, when supported
+For hardware branch stacks, when supported
 and permitted by the kernel:
 
 ```sh
@@ -262,21 +252,12 @@ module tracing or guess indirect sites from names.
 ## Check a hypothesis independently
 
 ```sh
-custom-ir overlay import-trace --index "$INDEX" --trace run.ndjson --overlay overlay.json
+custom-ir trace-audit "$INDEX" run.ndjson --format json
 ```
-`--base` controls trace RVA normalization; `--overlay-base` binds the overlay
-to a static placement. With `--index` or a guest image the two bases are
-inferred separately. SHA-only imports require an explicit `--overlay-base`,
-which must match any existing placement. For PIE, use the same value as
-`--base`. For GBA use `--base 08000000 --overlay-base 0`.
 
-
-Read `observed-hypothesis` entries from `overlay.json`. Resolve the recorded PC
-to the corresponding L1 check terminator for that image and entry (use
-`check --emit-ir` and the pseudo addresses). Submit the claim explicitly, e.g.
-`check --elf "$IMAGE" --entry "$ENTRY" --assert 'bb4:rax>=1 && rax<=8'`.
-Only that check's independently established proof supports promotion. `check`
-does not consume overlay hypotheses as assumptions or automatically promote
-an imported row.
+Bind observations with `ir_sdk::index::trace::import_jsonl` or `import_file`.
+Resolve an observed PC to the corresponding terminator for that image and entry,
+then submit a separate claim through the SDK. Neither import nor audit turns
+an observed value into a proof premise.
 
 Adapter tests: `python3 -Bm unittest tools.trace.test_adapters`.
