@@ -2,7 +2,7 @@
 //! race-free input validation for live runtime sessions.
 //!
 //! All live backends (`ir-linux-adapter`, `ir-gdb-adapter`, `ir-mgba-adapter`)
-//! communicate over a Unix socket pair carrying framed `IRPB v8` messages so
+//! communicate over a Unix socket pair carrying framed `IRPB` messages so
 //! safe Rust can enforce real read and write deadlines across the handshake and
 //! every subsequent operation.
 
@@ -23,7 +23,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use ir_protocol::{ImageContract, RuntimeError, transport::TransportMachine};
+use ir_protocol::{ImageContract, IrpbVersion, RuntimeError, transport::{TransportMachine, protocol::IRPB_MAX_VERSION}};
 
 use crate::error::{Result, SdkError};
 
@@ -498,7 +498,7 @@ impl Write for DeadlineIo {
     }
 }
 
-/// Framed `IRPB v8` transport client bound to [`DeadlineIo`].
+/// Negotiated IRPB transport client bound to [`DeadlineIo`].
 #[cfg(unix)]
 pub type AdapterMachine = TransportMachine<BufReader<DeadlineIo>, BufWriter<DeadlineIo>>;
 
@@ -532,7 +532,7 @@ impl AdapterProcess {
         Self::start_command(cmd, deadline, expected)
     }
 
-    /// Spawn `cmd` with socket-pair stdio and complete the `IRPB v8` handshake
+    /// Spawn `cmd` with socket-pair stdio and complete the IRPB handshake
     /// against `expected` before `deadline`.
     pub fn start_command(
         mut cmd: Command,
@@ -552,7 +552,7 @@ impl AdapterProcess {
             deadline,
         });
         let writer = BufWriter::new(DeadlineIo { stream, deadline });
-        let child = cmd.stdin(stdin).stdout(stdout).stderr(stderr_stdio).spawn()?;
+        let child = cmd.env(IRPB_MAX_VERSION, "9").stdin(stdin).stdout(stdout).stderr(stderr_stdio).spawn()?;
         let stderr = Some(spawn_stderr_drain(err_read));
         // Release parent's `peer` stdio handles immediately so an early child exit
         // delivers EOF to `TransportMachine::connect` instead of waiting until timeout.
@@ -563,7 +563,7 @@ impl AdapterProcess {
             stderr,
             forward_stderr: true,
         };
-        match TransportMachine::connect(reader, writer, expected) {
+        match TransportMachine::connect_negotiated(reader, writer, expected, IrpbVersion::V9) {
             Ok(machine) => {
                 if let Some(cap) = process.stderr.as_ref() {
                     cap.mark_connected();
@@ -582,7 +582,7 @@ impl AdapterProcess {
         }
     }
 
-    /// Wrap an already connected in-process mock `IRPB v8` transport for unit tests.
+    /// Wrap an already connected in-process mock IRPB transport for unit tests.
     #[cfg(test)]
     pub(crate) fn from_mock_machine(
         stream: UnixStream,
@@ -594,7 +594,7 @@ impl AdapterProcess {
             deadline,
         });
         let writer = BufWriter::new(DeadlineIo { stream, deadline });
-        let machine = TransportMachine::connect(reader, writer, expected)?;
+        let machine = TransportMachine::connect_negotiated(reader, writer, expected, IrpbVersion::V9)?;
         Ok(Self {
             child: None,
             machine: Some(machine),
@@ -632,7 +632,7 @@ impl AdapterProcess {
         self.forward_stderr = policy == StderrPolicy::Forward;
     }
 
-    /// Borrow the connected `IRPB v8` transport machine.
+    /// Borrow the connected IRPB transport machine.
     pub fn machine(&mut self) -> &mut AdapterMachine {
         self.machine.as_mut().expect("connected adapter")
     }

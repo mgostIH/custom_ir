@@ -379,6 +379,65 @@ impl SnapshotLiftPolicy {
     }
 }
 
+/// A borrowed member of a sparse snapshot. Read-only here describes the
+/// captured mapping, not a constant-folding premise. Discovery and proof
+/// remain bounded to a single selected executable window.
+#[derive(Clone, Copy, Debug)]
+pub enum SnapshotRegion<'a> {
+    Executable(&'a CodeSnapshot),
+    ReadOnly { start: u64, bytes: &'a [u8] },
+}
+
+impl SnapshotRegion<'_> {
+    fn extent(self, target: MachineTarget) -> Result<FetchExtent, SnapshotError> {
+        let extent = match self {
+            Self::Executable(code) => {
+                if code.placement().target() != target {
+                    return Err(SnapshotError::InvalidPlacement("inconsistent snapshot target".into()));
+                }
+                code.placement().extent()
+            }
+            Self::ReadOnly { start, bytes } => FetchExtent::new(start, bytes.len())?,
+        };
+        let start = extent.start();
+        let len = extent.len();
+        if extent.end_checked().is_none() {
+            return Err(SnapshotError::AddressOverflow { start, len });
+        }
+        if target.profile().canonicalize_data_span(start, len as u64).ok() != Some(start) {
+            return Err(SnapshotError::InvalidPlacement(format!("non-canonical snapshot range at {start:#x}")));
+        }
+        Ok(extent)
+    }
+}
+
+/// Collapse hardware mirrors before testing for overlap. A region crossing
+/// a mirror boundary cannot be represented as one contiguous physical extent.
+fn bus_extent(isa: Isa, extent: FetchExtent) -> Result<FetchExtent, SnapshotError> {
+    let start = extent.start();
+    let last = extent.last_inclusive();
+    let (base, mask) = match isa {
+        Isa::X86_64 => return Ok(extent),
+        Isa::MipsO32 => {
+            const KSEG0: u64 = 0xffff_ffff_8000_0000;
+            const KSEG2: u64 = 0xffff_ffff_c000_0000;
+            if start >= KSEG2 || last < KSEG0 { return Ok(extent); }
+            (KSEG0, 0x1fff_ffff)
+        }
+        Isa::Gba => match start >> 24 {
+            2 => (0x0200_0000, 0x3_ffff),
+            3 => (0x0300_0000, 0x7fff),
+            8..=13 => (0x0800_0000, 0x1ff_ffff),
+            _ if start >> 24 == last >> 24 => return Ok(extent),
+            _ => return Err(SnapshotError::InvalidPlacement("snapshot crosses GBA bus regions".into())),
+        },
+    };
+    if start & !mask != last & !mask {
+        return Err(SnapshotError::InvalidPlacement("snapshot crosses a physical mirror boundary".into()));
+    }
+    FetchExtent::new(base | (start & mask), extent.len())
+}
+
 /// Deterministic SHA-256 content key for a [`CodeSnapshot`].
 ///
 /// Commits to the exact code bytes, target/ABI, concrete placement (`base`,
@@ -389,6 +448,50 @@ impl SnapshotLiftPolicy {
 pub struct SnapshotKey([u8; 32]);
 
 impl SnapshotKey {
+    /// Check a sorted sparse capture and bind every executable and data byte.
+    /// Session-local lifetimes and coverage are provenance, not content keys.
+    /// This separate domain does not change any single-window v1 digest.
+    pub fn for_regions<'a>(
+        target: MachineTarget,
+        regions: impl ExactSizeIterator<Item = SnapshotRegion<'a>>,
+    ) -> Result<Self, SnapshotError> {
+        let mut e = Encoder::domain(b"custom-ir-sparse-snapshot-v1\0");
+        e.len(regions.len());
+        let mut executable = false;
+        let mut end = 0;
+        let mut bus = Vec::new();
+        for region in regions {
+            let extent = region.extent(target)?;
+            if extent.start() < end {
+                return Err(SnapshotError::InvalidPlacement("unsorted or overlapping snapshot regions".into()));
+            }
+            end = extent.end_checked().ok_or(SnapshotError::AddressOverflow {
+                start: extent.start(), len: extent.len(),
+            })?;
+            if target.profile().isa() != Isa::X86_64 {
+                bus.push(bus_extent(target.profile().isa(), extent)?);
+            }
+            match region {
+                SnapshotRegion::Executable(code) => {
+                    executable = true;
+                    e.tag(0);
+                    e.bytes(code.key().as_bytes());
+                }
+                SnapshotRegion::ReadOnly { start, bytes } => {
+                    e.tag(1);
+                    e.u64(start);
+                    e.bytes(bytes);
+                }
+            }
+        }
+        if !executable { return Err(SnapshotError::EmptySpan); }
+        bus.sort_unstable();
+        if bus.windows(2).any(|pair| pair[0].last_inclusive() >= pair[1].start()) {
+            return Err(SnapshotError::InvalidPlacement("snapshot regions alias physical bytes".into()));
+        }
+        Ok(Self(e.digest()))
+    }
+
     fn compute(placement: PlacementBinding, bytes: &[u8], policy: SnapshotLiftPolicy) -> Self {
         let mut e = Encoder::domain(b"custom-ir-code-snapshot-v1\0");
         e.u32(policy.policy_version);

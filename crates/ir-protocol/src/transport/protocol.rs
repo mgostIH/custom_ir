@@ -1,5 +1,8 @@
 //! # IRPB v8 wire format
 //!
+//! IRPB v9 is a separately negotiated superset; see [`IrpbVersion`] and
+//! [`V9Message`]. The default codec and unversioned APIs are strictly v8.
+//!
 //! One ordered request/response at a time, with `Hello` first. All numbers are
 //! fixed-width little-endian, signed numbers use two's complement, and there
 //! is no alignment padding. Header offsets: `0..4` ASCII `IRPB`, `4` version
@@ -126,6 +129,39 @@ pub use codec::{native_register, wire_register};
 
 pub const MAGIC: [u8; 4] = *b"IRPB";
 pub const VERSION: u8 = 8;
+pub const PROTOCOL_VERSION: u8 = VERSION;
+pub const PROTOCOL_VERSION_V9: u8 = 9;
+/// Client offer for child-process transports. Absent or unknown means v8.
+pub const IRPB_MAX_VERSION: &str = "IRPB_MAX_VERSION";
+
+/// V8 Hello has no extension slot. Offer the maximum version when opening
+/// the channel (for child adapters, via `IRPB_MAX_VERSION`), then send an
+/// unchanged v8 Hello. The HelloResponse header selects the common version.
+/// Both directions pin it for every subsequent frame. Never probe a legacy
+/// peer with an unknown frame or retry an execution request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum IrpbVersion {
+    #[default]
+    V8 = VERSION,
+    V9 = PROTOCOL_VERSION_V9,
+}
+
+impl IrpbVersion {
+    pub fn controller_offer() -> Self {
+        match std::env::var(IRPB_MAX_VERSION).as_deref() {
+            Ok("9") => Self::V9,
+            _ => Self::V8,
+        }
+    }
+
+    pub const fn negotiate(self, peer: Self) -> Self {
+        match (self, peer) {
+            (Self::V9, Self::V9) => Self::V9,
+            (Self::V8, _) | (_, Self::V8) => Self::V8,
+        }
+    }
+}
 pub const HEADER_BYTES: usize = 12;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REGS_PER_MAP: usize = 128;
@@ -190,6 +226,7 @@ pub enum Message {
     InterruptResponse(StopReport),
     QueryAttestation,
     QueryAttestationResponse(AttestationReport),
+    V9(V9Message),
     Error(RuntimeError),
 }
 
@@ -236,6 +273,9 @@ macro_rules! union {
 }
 
 const fn invalid(_: u8) -> ProtocolError { ProtocolError::InvalidValue }
+
+mod v9;
+pub use v9::V9Message;
 
 structure!(Coord { context, addr });
 structure!(Epoch, u64);
@@ -519,7 +559,11 @@ impl Wire for Message {
             0x0e => Ok(Self::QueryAttestation),
             0x8e => Ok(Self::QueryAttestationResponse(Wire::get(input)?)),
             0xff => Ok(Self::Error(Wire::get(input)?)),
-            _ => Err(ProtocolError::UnknownMessage(tag)),
+            _ => {
+                let message = V9Message::get_tag(tag, input)?;
+                message.validate(input.arch)?;
+                Ok(Self::V9(message))
+            }
         }
     }
     fn put(&self, out: &mut Encoder) -> Result<()> {
@@ -564,6 +608,7 @@ impl Wire for Message {
             }
             Self::QueryAttestation => 0x0eu8.put(out),
             Self::QueryAttestationResponse(attestation) => { 0x8eu8.put(out)?; attestation.put(out) }
+            Self::V9(message) => { message.validate(out.arch)?; message.put(out) }
             Self::Error(error) => { 0xffu8.put(out)?; error.put(out) }
         }
     }
@@ -811,10 +856,23 @@ impl Wire for RuntimeError {
 }
 
 pub fn write_message(out: &mut impl Write, arch: MachineTarget, message: &Message) -> std::result::Result<(), RuntimeError> {
-    write_encoded(out, arch, |encoder| message.put(encoder))
+    write_versioned(out, arch, IrpbVersion::V8, message)
 }
 
-pub(super) fn write_snapshot(out: &mut impl Write, arch: MachineTarget, query: &StateQuery) -> std::result::Result<(), RuntimeError> {
+pub fn write_versioned(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, message: &Message) -> std::result::Result<(), RuntimeError> {
+    if version == IrpbVersion::V8 && matches!(message, Message::V9(_)) {
+        return Err(ProtocolError::WrongVersion(PROTOCOL_VERSION_V9).into());
+    }
+    write_encoded(out, arch, version, |encoder| message.put(encoder))
+}
+
+pub(super) fn write_capture(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, request: &crate::CodeSnapshotRequest) -> std::result::Result<(), RuntimeError> {
+    if version != IrpbVersion::V9 { return Err(ProtocolError::WrongVersion(PROTOCOL_VERSION_V9).into()); }
+    request.validate(arch)?;
+    write_encoded(out, arch, version, |encoder| { 0x11u8.put(encoder)?; request.put(encoder) })
+}
+
+pub(super) fn write_snapshot(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, query: &StateQuery) -> std::result::Result<(), RuntimeError> {
     // Ask for the roots explicitly: peers may return only the named registers.
     // The client must be able to resolve every relative span from the response.
     let mut regs = std::borrow::Cow::Borrowed(&query.regs);
@@ -825,28 +883,28 @@ pub(super) fn write_snapshot(out: &mut impl Write, arch: MachineTarget, query: &
             regs.to_mut().push(*reg);
         }
     }
-    write_encoded(out, arch, |encoder| {
+    write_encoded(out, arch, version, |encoder| {
         0x02u8.put(encoder)?;
         regs.put(encoder)?;
         query.mem_spans.put(encoder)
     })
 }
 
-pub(super) fn write_apply(out: &mut impl Write, arch: MachineTarget, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
-    write_encoded(out, arch, |encoder| { 0x07u8.put(encoder)?; delta.put(encoder) })
+pub(super) fn write_apply(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, delta: &StateDelta) -> std::result::Result<(), RuntimeError> {
+    write_encoded(out, arch, version, |encoder| { 0x07u8.put(encoder)?; delta.put(encoder) })
 }
 
-fn write_encoded(out: &mut impl Write, arch: MachineTarget, encode: impl FnOnce(&mut Encoder) -> Result<()>) -> std::result::Result<(), RuntimeError> {
+fn write_encoded(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, encode: impl FnOnce(&mut Encoder) -> Result<()>) -> std::result::Result<(), RuntimeError> {
     let mut encoder = Encoder::new(arch);
     encode(&mut encoder)?;
-    write_frame(out, &encoder.bytes)
+    write_frame(out, version, &encoder.bytes)
 }
 
-fn write_frame(out: &mut impl Write, bytes: &[u8]) -> std::result::Result<(), RuntimeError> {
+fn write_frame(out: &mut impl Write, version: IrpbVersion, bytes: &[u8]) -> std::result::Result<(), RuntimeError> {
     let (&tag, payload) = bytes.split_first().expect("message tag");
     let mut header = [0; HEADER_BYTES];
     header[..4].copy_from_slice(&MAGIC);
-    header[4] = VERSION;
+    header[4] = version as u8;
     header[5] = tag;
     header[8..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     out.write_all(&header)?;
@@ -857,7 +915,7 @@ fn write_frame(out: &mut impl Write, bytes: &[u8]) -> std::result::Result<(), Ru
 
 /// Serialize directly from the server queue. No observation is removed until
 /// the page has been encoded and completely written.
-pub(super) fn write_event_page(out: &mut impl Write, arch: MachineTarget, events: &VecDeque<RuntimeEvent>) -> std::result::Result<usize, RuntimeError> {
+pub(super) fn write_event_page(out: &mut impl Write, arch: MachineTarget, version: IrpbVersion, events: &VecDeque<RuntimeEvent>) -> std::result::Result<usize, RuntimeError> {
     let mut encoder = Encoder::new(arch);
     encoder.raw(&[0x86, 0, 0, 0, 0, 0])?;
     let mut count = 0;
@@ -878,22 +936,35 @@ pub(super) fn write_event_page(out: &mut impl Write, arch: MachineTarget, events
     }
     encoder.bytes[1] = u8::from(count < events.len());
     encoder.bytes[2..6].copy_from_slice(&(count as u32).to_le_bytes());
-    write_frame(out, &encoder.bytes)?;
+    write_frame(out, version, &encoder.bytes)?;
     Ok(count)
 }
 
 /// Decode a frame without a session placement. Use `read_for_contract` to
 /// additionally verify architectural PC values against canonical coordinates.
 pub fn read_message(input: &mut impl Read, arch: MachineTarget) -> std::result::Result<Option<Message>, RuntimeError> {
-    read_expected(input, arch, None, |_| true)
+    read_versioned(input, arch, IrpbVersion::V8)
+}
+
+pub fn read_versioned(input: &mut impl Read, arch: MachineTarget, version: IrpbVersion) -> std::result::Result<Option<Message>, RuntimeError> {
+    read_expected(input, arch, version, None, |_| true)
 }
 
 /// Decode using the negotiated image placement. Returns `None` only at clean EOF.
 pub fn read_for_contract(input: &mut impl Read, contract: &ImageContract) -> std::result::Result<Option<Message>, RuntimeError> {
-    read_expected(input, contract.target, Some(&contract.placement), |_| true)
+    read_expected(input, contract.target, IrpbVersion::V8, Some(&contract.placement), |_| true)
 }
 
-pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
+pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, version: IrpbVersion, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<Message>, RuntimeError> {
+    Ok(read_frame(input, arch, placement, |v| v == version, allowed)?.map(|(_, message)| message))
+}
+
+pub(super) fn read_hello_response(input: &mut impl Read, arch: MachineTarget, offer: IrpbVersion) -> std::result::Result<(IrpbVersion, Message), RuntimeError> {
+    read_frame(input, arch, None, |v| offer.negotiate(v) == v, |tag| matches!(tag, 0x81 | 0xff))?
+        .ok_or(ProtocolError::Closed.into())
+}
+
+fn read_frame(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, accepts: impl FnOnce(IrpbVersion) -> bool, allowed: impl FnOnce(u8) -> bool) -> std::result::Result<Option<(IrpbVersion, Message)>, RuntimeError> {
     let mut header = [0; HEADER_BYTES];
     loop {
         match input.read(&mut header[..1]) {
@@ -908,10 +979,17 @@ pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, placemen
     }
     exact(input, &mut header[1..])?;
     if header[..4] != MAGIC { return Err(ProtocolError::WrongMagic.into()); }
-    if header[4] != VERSION { return Err(ProtocolError::WrongVersion(header[4]).into()); }
+    let version = match header[4] {
+        VERSION => IrpbVersion::V8,
+        PROTOCOL_VERSION_V9 => IrpbVersion::V9,
+        other => return Err(ProtocolError::WrongVersion(other).into()),
+    };
+    if !accepts(version) { return Err(ProtocolError::WrongVersion(header[4]).into()); }
     let flags = u16::from_le_bytes([header[6], header[7]]);
     if flags != 0 { return Err(ProtocolError::InvalidFlags(flags).into()); }
-    if !Message::known_tag(header[5]) { return Err(ProtocolError::UnknownMessage(header[5]).into()); }
+    if !Message::known_tag(header[5]) && !(version == IrpbVersion::V9 && V9Message::known_tag(header[5])) {
+        return Err(ProtocolError::UnknownMessage(header[5]).into());
+    }
     if !allowed(header[5]) { return Err(ProtocolError::UnexpectedResponse.into()); }
     let len = u32::from_le_bytes(header[8..].try_into().expect("fixed length"));
     if len as usize > MAX_FRAME_BYTES { return Err(ProtocolError::Oversized(u64::from(len)).into()); }
@@ -920,5 +998,5 @@ pub(super) fn read_expected(input: &mut impl Read, arch: MachineTarget, placemen
     let mut decoder = Decoder::new(&payload, arch, placement);
     let message = Message::get_tag(header[5], &mut decoder)?;
     if !decoder.bytes.is_empty() { return Err(ProtocolError::TrailingBytes.into()); }
-    Ok(Some(message))
+    Ok(Some((version, message)))
 }

@@ -17,6 +17,7 @@
 //! - Optional `gba-replay` helpers verify captured mGBA traces and solve
 //!   Emerald button branches via `gba-replay` and `emerald-save`.
 
+pub mod capture;
 pub mod gdb;
 pub mod linux;
 pub mod mgba;
@@ -26,6 +27,13 @@ pub mod session;
 
 pub use ir_protocol::{Coord, StopReason};
 pub use ir_runtime::engines::DifferentialReport;
+
+pub use capture::{
+    AddrSpan, CapturedSpan, CodeRange, CodeSnapshotRequest, CodeSpanKind, CoverageBitmap,
+    CoverageDelta, CoverageHit, CoverageKind, CoverageWindow, DirtyRegion, Epoch, IrpbVersion,
+    Mapping, MappingBatch, MappingChange, MappingEvent, MappingJournal, MappingPermissions,
+    ObservedCode, PriorMapping, SharingEvidence, diff_coverage,
+};
 
 pub use gdb::{
     DEFAULT_GDB_TIMEOUT_MS, GDB_INTERRUPT_CUSHION_MS, GdbAttachConfig, GdbClosePolicy,

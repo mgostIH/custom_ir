@@ -178,6 +178,18 @@ impl Recording {
 
 pub trait ObservableMachine {
     fn contract(&self) -> &ImageContract;
+    /// The version selected for this connection. The default keeps legacy
+    /// backends on v8. V9 child adapters may select `IrpbVersion::controller_offer()`.
+    fn irpb_version(&self) -> crate::IrpbVersion { crate::IrpbVersion::V8 }
+    fn drain_mappings(&mut self) -> Result<crate::MappingBatch, RuntimeError> {
+        Err(RuntimeError::Trace("mapping journal unsupported by adapter".into()))
+    }
+    fn coverage_bitmap(&mut self, _window: crate::CoverageWindow) -> Result<crate::CoverageBitmap, RuntimeError> {
+        Err(RuntimeError::Trace("coverage bitmap unsupported by adapter".into()))
+    }
+    fn capture_code(&mut self, _request: &crate::CodeSnapshotRequest) -> Result<crate::CodeSnapshotCapture, RuntimeError> {
+        Err(RuntimeError::Trace("code capture unsupported by adapter".into()))
+    }
     fn attestation(&self) -> AttestationReport { AttestationReport::default() }
     fn loaded_objects(&self) -> &[LoadedObject] { &[] }
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError>;

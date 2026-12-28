@@ -8,7 +8,8 @@ use crate::check_epoch;
 
 pub mod protocol;
 pub use protocol::{CAP_ASYNC_INTERRUPT, CAP_HW_WATCHPOINT, CAP_MUTATE, CAP_OBSERVE, CAP_REVERSIBLE, CAP_THREADS, Capabilities};
-use protocol::{Message, read_expected, write_message};
+pub use protocol::{IrpbVersion, V9Message};
+use protocol::{Message, read_expected, write_message, write_versioned};
 
 pub struct TransportMachine<R, W> {
     reader: R,
@@ -20,16 +21,23 @@ pub struct TransportMachine<R, W> {
     pending: VecDeque<RuntimeEvent>,
     pending_bytes: usize,
     capabilities: Capabilities,
+    version: IrpbVersion,
     closed: bool,
 }
 
 impl<R: Read, W: Write> TransportMachine<R, W> {
     /// Require the expected image identity and static coordinate convention.
     /// The peer is authoritative for the actual runtime placement.
-    pub fn connect(mut reader: R, mut writer: W, expected: &ImageContract) -> Result<Self, RuntimeError> {
+    pub fn connect(reader: R, writer: W, expected: &ImageContract) -> Result<Self, RuntimeError> {
+        Self::connect_negotiated(reader, writer, expected, IrpbVersion::V8)
+    }
+
+    /// The offer is communicated at channel setup; see [`IrpbVersion`].
+    /// An unmodified v8 server always receives the original v8 Hello.
+    pub fn connect_negotiated(mut reader: R, mut writer: W, expected: &ImageContract, offer: IrpbVersion) -> Result<Self, RuntimeError> {
         let arch = expected.target;
         write_message(&mut writer, arch, &Message::Hello { target: arch, sha1: expected.sha1, static_base: expected.placement.static_base })?;
-        let response = required(&mut reader, arch, None, |tag| matches!(tag, 0x81 | 0xff))?;
+        let (version, response) = protocol::read_hello_response(&mut reader, arch, offer)?;
         if let Message::Error(error) = response { return Err(error); }
         let Message::HelloResponse { contract, capabilities, objects, attestation } = response else {
             return Err(ProtocolError::UnexpectedResponse.into());
@@ -40,10 +48,11 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         attestation.validate()?;
         require(capabilities, Capability::Observe)?;
         Ok(Self { reader, writer, contract, attestation, objects: Arc::new(objects), inventories: BTreeMap::new(),
-            pending: VecDeque::new(), pending_bytes: 0, capabilities, closed: false })
+            pending: VecDeque::new(), pending_bytes: 0, capabilities, version, closed: false })
     }
 
     pub fn capabilities(&self) -> Capabilities { self.capabilities }
+    pub fn version(&self) -> IrpbVersion { self.version }
 
     pub fn refresh_attestation(&mut self) -> Result<AttestationReport, RuntimeError> {
         let res = self.exchange(Message::QueryAttestation, 0x8e, |message| {
@@ -149,7 +158,7 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
     }
 
     fn exchange<T>(&mut self, request: Message, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
-        self.send(|writer, arch| write_message(writer, arch, &request), tag, response)
+        self.send(|writer, arch, version| write_versioned(writer, arch, version, &request), tag, response)
     }
 
     fn sync_attestation_after_dispatch(&mut self, ok: bool, op: &str) -> Result<(), RuntimeError> {
@@ -182,21 +191,21 @@ impl<R: Read, W: Write> TransportMachine<R, W> {
         }
     }
 
-    fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+    fn send<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget, IrpbVersion) -> Result<(), RuntimeError>, tag: u8, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         let mut sent = false;
         self.send_tracked(request, tag, &mut sent, response)
     }
 
-    fn send_tracked<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget) -> Result<(), RuntimeError>, tag: u8, sent: &mut bool, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
+    fn send_tracked<T>(&mut self, request: impl FnOnce(&mut W, MachineTarget, IrpbVersion) -> Result<(), RuntimeError>, tag: u8, sent: &mut bool, response: impl FnOnce(Message) -> Option<T>) -> Result<T, RuntimeError> {
         if self.closed { return Err(ProtocolError::Closed.into()); }
-        if let Err(error) = request(&mut self.writer, self.contract.target) {
+        if let Err(error) = request(&mut self.writer, self.contract.target, self.version) {
             // Encoding happens before any write. Only an I/O failure makes the
             // stream unusable for the next (independent) request.
             if matches!(error, RuntimeError::Io(_)) { self.closed = true; }
             return Err(error);
         }
         *sent = true;
-        match required(&mut self.reader, self.contract.target, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
+        match required(&mut self.reader, self.contract.target, self.version, Some(&self.contract.placement), |actual| actual == tag || actual == 0xff) {
             Ok(Message::Error(error)) => Err(error),
             Ok(message) => response(message).ok_or_else(|| { self.closed = true; ProtocolError::UnexpectedResponse.into() }),
             Err(error) => { self.closed = true; Err(error) }
@@ -216,12 +225,35 @@ fn require(caps: Capabilities, capability: Capability) -> Result<(), RuntimeErro
     if caps.supports(capability) { Ok(()) } else { Err(RuntimeError::UnsupportedCapability(capability)) }
 }
 
-fn required(input: &mut impl Read, arch: MachineTarget, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
-    read_expected(input, arch, placement, allowed)?.ok_or(ProtocolError::Closed.into())
+fn required(input: &mut impl Read, arch: MachineTarget, version: IrpbVersion, placement: Option<&Placement>, allowed: impl FnOnce(u8) -> bool) -> Result<Message, RuntimeError> {
+    read_expected(input, arch, version, placement, allowed)?.ok_or(ProtocolError::Closed.into())
 }
 
 impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
     fn contract(&self) -> &ImageContract { &self.contract }
+
+    fn irpb_version(&self) -> IrpbVersion { self.version }
+
+    fn drain_mappings(&mut self) -> Result<crate::MappingBatch, RuntimeError> {
+        self.exchange(Message::V9(V9Message::DrainMappings), 0x8f, |reply| {
+            let Message::V9(V9Message::DrainMappingsResponse(batch)) = reply else { return None };
+            Some(batch)
+        })
+    }
+
+    fn coverage_bitmap(&mut self, window: crate::CoverageWindow) -> Result<crate::CoverageBitmap, RuntimeError> {
+        self.exchange(Message::V9(V9Message::CoverageBitmap(window)), 0x90, |reply| {
+            let Message::V9(V9Message::CoverageBitmapResponse(bitmap)) = reply else { return None };
+            (bitmap.window == window).then_some(bitmap)
+        })
+    }
+
+    fn capture_code(&mut self, request: &crate::CodeSnapshotRequest) -> Result<crate::CodeSnapshotCapture, RuntimeError> {
+        self.send(|writer, arch, version| protocol::write_capture(writer, arch, version, request), 0x91, |reply| {
+            let Message::V9(V9Message::CodeSnapshotCaptureResponse(capture)) = reply else { return None };
+            request.matches(&capture).then_some(capture)
+        })
+    }
 
     fn attestation(&self) -> AttestationReport { self.attestation.clone() }
 
@@ -229,7 +261,7 @@ impl<R: Read, W: Write> ObservableMachine for TransportMachine<R, W> {
 
     fn snapshot(&mut self, query: &StateQuery) -> Result<PartialState, RuntimeError> {
         query.validate()?;
-        self.send(|writer, arch| protocol::write_snapshot(writer, arch, query), 0x82, |message| {
+        self.send(|writer, arch, version| protocol::write_snapshot(writer, arch, version, query), 0x82, |message| {
             let Message::SnapshotResponse(state) = message else { return None; };
             query.validate_result(&state).ok()?;
             Some(state)
@@ -305,7 +337,7 @@ impl<R: Read, W: Write> MutableMachine for TransportMachine<R, W> {
         require(self.capabilities, Capability::Mutate)?;
         crate::contract::validate_regs(self.contract.target, &delta.regs)?;
         let mut sent = false;
-        let result = self.send_tracked(|writer, arch| protocol::write_apply(writer, arch, delta), 0x87, &mut sent, |message| matches!(message, Message::ApplyResponse).then_some(()));
+        let result = self.send_tracked(|writer, arch, version| protocol::write_apply(writer, arch, version, delta), 0x87, &mut sent, |message| matches!(message, Message::ApplyResponse).then_some(()));
         if result.is_err() && (sent || self.closed) && self.closed {
             // Ambiguous transmission or lost reply: never keep cached verified status.
             self.attestation.evidence_level = crate::EvidenceLevel::Diverged;
@@ -451,7 +483,7 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
 ) -> Result<(), RuntimeError> {
     let actual = machine.contract();
     let actual_arch = actual.target;
-    let Message::Hello { target: arch, sha1, static_base } = required(&mut reader, actual_arch, None, |tag| tag == 0x01)? else {
+    let Message::Hello { target: arch, sha1, static_base } = required(&mut reader, actual_arch, IrpbVersion::V8, None, |tag| tag == 0x01)? else {
         return Err(ProtocolError::UnexpectedResponse.into());
     };
     let expected = ImageContract { target: arch, sha1, placement: Placement { static_base, runtime_base: 0, mapping_spans: vec![] } };
@@ -470,10 +502,11 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
         write_message(&mut writer, arch, &Message::Error(error))?;
         return Ok(());
     }
-    write_message(&mut writer, arch, &Message::HelloResponse { contract: actual.clone(), capabilities, objects, attestation })?;
+    let version = machine.irpb_version();
+    write_versioned(&mut writer, arch, version, &Message::HelloResponse { contract: actual.clone(), capabilities, objects, attestation })?;
     let mut leases = SessionLeases { machine, ids: BTreeSet::new(), release };
     let mut pending = VecDeque::new();
-    while let Some(request) = read_expected(&mut reader, arch, None, |tag| (0x02..=0x0e).contains(&tag))? {
+    while let Some(request) = read_expected(&mut reader, arch, version, None, |tag| (0x02..=0x11).contains(&tag))? {
         let mut dispatch = |machine: &mut M, request: OptionalRequest| {
             require(capabilities, request.capability())?;
             optional(machine, request)
@@ -497,7 +530,7 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                     })
                 } else { Ok(()) };
                 if let Err(error) = ready { Err(error) } else {
-                    match protocol::write_event_page(&mut writer, arch, &pending) {
+                    match protocol::write_event_page(&mut writer, arch, version, &pending) {
                         Ok(count) => { pending.drain(..count); continue; }
                         Err(error @ RuntimeError::Io(_)) => return Err(error),
                         // Discard the rest of the tainted batch so the next drain cannot read its suffix.
@@ -547,14 +580,21 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
                 .and_then(|()| leases.machine.interrupt())
                 .map(Message::InterruptResponse),
             Message::QueryAttestation => Ok(Message::QueryAttestationResponse(leases.machine.attestation())),
+            Message::V9(request) => match request {
+                V9Message::DrainMappings => leases.machine.drain_mappings().map(V9Message::DrainMappingsResponse),
+                V9Message::CoverageBitmap(window) => leases.machine.coverage_bitmap(window).map(V9Message::CoverageBitmapResponse),
+                V9Message::CodeSnapshotCapture(request) => leases.machine.capture_code(&request).map(V9Message::CodeSnapshotCaptureResponse),
+                V9Message::DrainMappingsResponse(_) | V9Message::CoverageBitmapResponse(_) | V9Message::CodeSnapshotCaptureResponse(_) =>
+                    return Err(ProtocolError::UnexpectedResponse.into()),
+            }.map(Message::V9),
             Message::Hello { .. } | Message::HelloResponse { .. } | Message::SnapshotResponse(_) | Message::InstallResponse(_) | Message::RemoveResponse | Message::RunResponse(_) | Message::DrainEventsResponse { .. } | Message::ApplyResponse | Message::CheckpointResponse(_) | Message::RestoreResponse | Message::ReleaseCheckpointResponse | Message::ListThreadsResponse(_) | Message::SelectThreadResponse | Message::InterruptResponse(_) | Message::QueryAttestationResponse(_) | Message::Error(_) => return Err(ProtocolError::UnexpectedResponse.into()),
         };
         let reply = response.unwrap_or_else(Message::Error);
-        if let Err(error) = write_message(&mut writer, arch, &reply) {
+        if let Err(error) = write_versioned(&mut writer, arch, version, &reply) {
             if let RuntimeError::Protocol(ProtocolError::Oversized(len)) = error {
-                write_message(&mut writer, arch, &Message::Error(RuntimeError::FrameTooLarge(len)))?;
+                write_versioned(&mut writer, arch, version, &Message::Error(RuntimeError::FrameTooLarge(len)))?;
             } else if let RuntimeError::Protocol(_) = error {
-                write_message(&mut writer, arch, &Message::Error(error))?;
+                write_versioned(&mut writer, arch, version, &Message::Error(error))?;
             } else { return Err(error); }
         }
     }
@@ -563,3 +603,5 @@ fn serve_inner<R: Read, W: Write, M: ObservableMachine>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v9_tests;

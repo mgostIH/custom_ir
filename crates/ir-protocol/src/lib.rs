@@ -9,6 +9,7 @@
 
 pub mod checkpoint;
 pub mod contract;
+pub mod dynamic;
 pub mod error;
 pub mod event;
 pub mod machine;
@@ -30,6 +31,8 @@ pub mod registers {
 
 pub use checkpoint::{CheckpointBudget, CheckpointStore};
 pub use contract::*;
+pub use dynamic::*;
+pub use transport::protocol::{IrpbVersion, PROTOCOL_VERSION, PROTOCOL_VERSION_V9};
 pub use error::*;
 pub use event::*;
 pub use machine::*;

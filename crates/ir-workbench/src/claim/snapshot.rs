@@ -63,6 +63,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub mod emitter;
+pub mod journal;
+#[cfg(test)]
+mod journal_tests;
 pub mod preservation;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -137,6 +140,43 @@ impl AssumesFrozenFetchWindow {
     }
 }
 
+/// Adapter-reported observation at one stop, never a proof of publication.
+/// The sparse content key and the selected fetch window are bound separately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureProvenance {
+    pub cursor: ir_runtime::journal::Cursor,
+    pub epoch: ir_protocol::Epoch,
+    pub coverage: ir_protocol::CoverageKind,
+    pub mapping: ir_protocol::Mapping,
+    pub bundle_key: SnapshotKey,
+    pub window_key: SnapshotKey,
+}
+
+impl Serialize for CaptureProvenance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use ir_protocol::{CoverageKind, SharingEvidence};
+        let sharing = match self.mapping.sharing_evidence {
+            SharingEvidence::Unknown => json!({"kind": "unknown"}),
+            SharingEvidence::Anonymous => json!({"kind": "anonymous"}),
+            SharingEvidence::PrivateFile { backing_id } => json!({"kind": "private_file", "backing_id": backing_id}),
+            SharingEvidence::SharedBacking { backing_id } => json!({"kind": "shared_backing", "backing_id": backing_id}),
+        };
+        json!({
+            "session": self.cursor.session.get(), "branch": self.cursor.branch.get(),
+            "sequence": self.cursor.sequence.get(), "epoch": self.epoch.0,
+            "coverage": match self.coverage {
+                CoverageKind::JournalObserved => "journal_observed",
+                CoverageKind::StopBoundaryOnly => "stop_boundary_only",
+            },
+            "base": self.mapping.span.start, "len": self.mapping.span.len,
+            "backing_incarnation_id": self.mapping.backing_incarnation_id,
+            "backing_offset": self.mapping.backing_offset,
+            "permissions": self.mapping.permissions.bits(), "sharing_evidence": sharing,
+            "bundle_key": self.bundle_key.to_hex(), "window_key": self.window_key.to_hex(),
+        }).serialize(serializer)
+    }
+}
+
 /// Read-only view of a sealed [`SnapshotOrigin`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotOriginView<'a> {
@@ -148,6 +188,7 @@ pub enum SnapshotOriginView<'a> {
     },
     DetachedBytes {
         digest: &'a str,
+        capture: Option<&'a CaptureProvenance>,
     },
 }
 
@@ -162,6 +203,8 @@ enum SnapshotOriginKind {
     },
     DetachedBytes {
         digest: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        capture: Option<Box<CaptureProvenance>>,
     },
 }
 
@@ -193,7 +236,33 @@ impl SnapshotOrigin {
     pub fn detached_bytes(snapshot: &CodeSnapshot) -> Self {
         Self(SnapshotOriginKind::DetachedBytes {
             digest: sha256_hex(snapshot.bytes()),
+            capture: None,
         })
+    }
+
+    /// Record a live adapter's report on detached bytes. Like all detached
+    /// origins this is conditional, not an authentication capability.
+    pub fn from_observation(snapshot: &CodeSnapshot, capture: CaptureProvenance) -> Result<Self, String> {
+        let place = snapshot.placement();
+        if capture.window_key != snapshot.key()
+            || capture.mapping.validate(place.target()).is_err()
+            || capture.mapping.span.start != place.base()
+            || capture.mapping.span.len != place.len() as u64
+            || !capture.mapping.permissions.executable()
+        {
+            return Err("capture does not describe this executable snapshot".into());
+        }
+        Ok(Self(SnapshotOriginKind::DetachedBytes {
+            digest: sha256_hex(snapshot.bytes()),
+            capture: Some(Box::new(capture)),
+        }))
+    }
+
+    pub fn capture(&self) -> Option<&CaptureProvenance> {
+        match &self.0 {
+            SnapshotOriginKind::DetachedBytes { capture, .. } => capture.as_deref(),
+            SnapshotOriginKind::SandboxEvaluated { .. } => None,
+        }
     }
 
     /// Trusted-materializer boundary constructor recording a
@@ -268,8 +337,11 @@ impl SnapshotOrigin {
                 producer_entry: *producer_entry,
                 stop_reason: stop_reason.clone(),
             }),
-            SnapshotOriginKind::DetachedBytes { digest } => Self(SnapshotOriginKind::DetachedBytes {
+            SnapshotOriginKind::DetachedBytes { digest, capture } => Self(SnapshotOriginKind::DetachedBytes {
                 digest: digest.clone(),
+                capture: capture.as_deref().map(|record| Box::new(CaptureProvenance {
+                    window_key: relifted.key(), ..*record
+                })),
             }),
         })
     }
@@ -287,8 +359,8 @@ impl SnapshotOrigin {
                 producer_entry: *producer_entry,
                 stop_reason,
             },
-            SnapshotOriginKind::DetachedBytes { digest } => {
-                SnapshotOriginView::DetachedBytes { digest }
+            SnapshotOriginKind::DetachedBytes { digest, capture } => {
+                SnapshotOriginView::DetachedBytes { digest, capture: capture.as_deref() }
             }
         }
     }
@@ -303,7 +375,10 @@ impl SnapshotOrigin {
 
     fn verify_against(&self, snapshot: &CodeSnapshot) -> Result<(), String> {
         match &self.0 {
-            SnapshotOriginKind::DetachedBytes { digest } => {
+            SnapshotOriginKind::DetachedBytes { digest, capture } => {
+                if capture.as_ref().is_some_and(|record| record.window_key != snapshot.key()) {
+                    return Err("capture origin window key mismatch".into());
+                }
                 let actual = sha256_hex(snapshot.bytes());
                 if *digest != actual {
                     return Err(format!(

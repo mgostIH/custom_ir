@@ -545,6 +545,8 @@ pub struct Session<T: Target, B: LiveBackend> {
     next_checkpoint_token: u64,
     live_checkpoints: BTreeMap<u64, u64>,
     journal: EventJournal,
+    pub(super) mappings: Option<super::MappingJournal>,
+    pub(super) last_observation_epoch: Epoch,
     retained: usize,
     probes: BTreeMap<u64, SessionProbeKind>,
     active_thread: Option<String>,
@@ -691,6 +693,8 @@ pub(crate) fn build_session<T: Target, B: LiveBackend>(
         next_checkpoint_token: 1,
         live_checkpoints: BTreeMap::new(),
         journal,
+        mappings: None,
+        last_observation_epoch: Epoch(0),
         retained,
         probes: BTreeMap::new(),
         active_thread: initial_thread,
@@ -1063,7 +1067,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         B::NAME
     }
 
-    /// Borrow the negotiated `IRPB v8` image contract.
+    /// Borrow the negotiated IRPB image contract.
     pub fn contract(&self) -> &ImageContract {
         self.journal.contract()
     }
@@ -1478,6 +1482,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 .expect("drained process")
                 .machine()
                 .loaded_objects();
+            let last = stop.map(|s| s.epoch).or_else(|| events.last().map(|event| event.epoch));
             self.journal
                 .append(events, stop, completeness, Some(inventory))
                 .map_err(|e| {
@@ -1485,6 +1490,14 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                     self.terminate(format!("invalid event batch: {e}"));
                     SdkError::analysis(e.to_string())
                 })?;
+            if let Some(epoch) = last {
+                self.last_observation_epoch = self.last_observation_epoch.max(epoch);
+            }
+            if stop.is_some_and(|s| s.events_truncated)
+                && self.process.as_mut().is_some_and(|p| p.machine().version() == ir_protocol::IrpbVersion::V9)
+            {
+                self.scope_mappings().mark_gap();
+            }
             Ok(first)
         }
     }
@@ -1745,6 +1758,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
             self.retain(retained, None)?;
             self.sync_thread(false)?;
             let snapshot_id = self.publish(|j| j.capture(query, snap.clone()))?;
+            self.last_observation_epoch = self.last_observation_epoch.max(snap.epoch);
             if B::NAME == Gdb::NAME {
                 self.snapshot_threads
                     .insert(snapshot_id.get(), (self.active_thread.clone(), self.thread_epoch));
@@ -3143,6 +3157,8 @@ mod tests {
             next_checkpoint_token: 1,
             live_checkpoints: BTreeMap::new(),
             journal,
+            mappings: None,
+            last_observation_epoch: Epoch(0),
             retained: 0,
             probes: BTreeMap::new(),
             active_thread: None,
@@ -3670,6 +3686,148 @@ mod tests {
             .err(),
             Some(EvidenceError::CodeGenerationMutated(CodeGeneration(1)))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_code_negotiates_and_detaches_without_promoting_live_authority() {
+        use std::{os::unix::net::UnixStream, thread};
+        use ir_protocol::{
+            CapturedSpan, CodeRange, CodeSnapshotCapture, CodeSnapshotRequest, CodeSpanKind,
+            CoverageBitmap, CoverageHit, CoverageKind, CoverageWindow, IrpbVersion, Mapping,
+            MappingBatch, MappingChange, MappingEvent, MappingPermissions, SharingEvidence,
+            transport::{ServerLimits, serve_observable},
+        };
+
+        const TEXT: Mapping = Mapping {
+            span: AddrSpan { start: 0x500000, len: 2 },
+            backing_incarnation_id: 128,
+            backing_offset: 64,
+            permissions: MappingPermissions::RX,
+            sharing_evidence: SharingEvidence::Anonymous,
+        };
+        const DATA: Mapping = Mapping {
+            span: AddrSpan { start: 0x510000, len: 3 },
+            backing_incarnation_id: 129,
+            backing_offset: 0,
+            permissions: MappingPermissions::R,
+            sharing_evidence: SharingEvidence::SharedBacking { backing_id: 75 },
+        };
+        const WINDOW: CoverageWindow = CoverageWindow { first_frame: 70, frame_count: 40 };
+
+        struct Peer {
+            contract: ImageContract,
+            version: IrpbVersion,
+            coverage: CoverageKind,
+            drained: bool,
+        }
+
+        impl ObservableMachine for Peer {
+            fn contract(&self) -> &ImageContract { &self.contract }
+            fn irpb_version(&self) -> IrpbVersion { self.version }
+            fn snapshot(&mut self, _: &StateQuery) -> Result<PartialState, RuntimeError> {
+                Err(RuntimeError::InvalidProbe)
+            }
+            fn install(&mut self, _: ProbeSpec) -> Result<ProbeId, RuntimeError> {
+                Err(RuntimeError::InvalidProbe)
+            }
+            fn remove(&mut self, id: ProbeId) -> Result<(), RuntimeError> {
+                Err(RuntimeError::UnknownProbe(id))
+            }
+            fn run(&mut self, _: RunUntil) -> Result<StopReport, RuntimeError> {
+                Err(RuntimeError::InvalidProbe)
+            }
+            fn drain_events(&mut self) -> Result<Vec<RuntimeEvent>, RuntimeError> {
+                Ok(vec![])
+            }
+            fn drain_mappings(&mut self) -> Result<MappingBatch, RuntimeError> {
+                assert_eq!(self.coverage, CoverageKind::JournalObserved);
+                if self.drained {
+                    // Event 3 was missed. No subsequent capture can repair the gap.
+                    return Ok(MappingBatch { first_sequence: 4, coverage: self.coverage, events: vec![] });
+                }
+                self.drained = true;
+                Ok(MappingBatch {
+                    first_sequence: 1, coverage: self.coverage,
+                    events: [TEXT, DATA].into_iter().map(|mapping| MappingEvent {
+                        epoch: Epoch(10), change: MappingChange::MappingAdded(mapping),
+                    }).collect(),
+                })
+            }
+            fn coverage_bitmap(&mut self, window: CoverageWindow) -> Result<CoverageBitmap, RuntimeError> {
+                assert_eq!(window, WINDOW);
+                Ok(CoverageBitmap { window, hits: vec![CoverageHit {
+                    pc: Coord { context: 0, addr: TEXT.span.start }, count: 125,
+                }] })
+            }
+            fn capture_code(&mut self, request: &CodeSnapshotRequest) -> Result<CodeSnapshotCapture, RuntimeError> {
+                assert_eq!(request.spans[0].span, TEXT.span);
+                Ok(CodeSnapshotCapture {
+                    epoch: Epoch(11), coverage: self.coverage,
+                    spans: vec![
+                        CapturedSpan { mapping: TEXT, kind: request.spans[0].kind, bytes: vec![0x90, 0xc3] },
+                        CapturedSpan { mapping: DATA, kind: request.spans[1].kind, bytes: vec![1, 2, 3] },
+                    ],
+                })
+            }
+        }
+
+        let request = CodeSnapshotRequest { spans: vec![
+            CodeRange { span: TEXT.span, kind: CodeSpanKind::Executable { context: 0 } },
+            CodeRange { span: DATA.span, kind: CodeSpanKind::ReadOnly },
+        ] };
+        for (version, coverage) in [
+            (IrpbVersion::V8, CoverageKind::StopBoundaryOnly),
+            (IrpbVersion::V9, CoverageKind::StopBoundaryOnly),
+            (IrpbVersion::V9, CoverageKind::JournalObserved),
+        ] {
+            let mut session = synthetic_session();
+            let mut peer = Peer { contract: session.contract().clone(), version, coverage, drained: false };
+            let (client, server) = UnixStream::pair().expect("socket pair");
+            let task = thread::spawn(move || {
+                serve_observable(server.try_clone().expect("server reader"), server, &mut peer, ServerLimits::default())
+                    .expect("serve IRPB");
+            });
+            session.process = Some(AdapterProcess::from_mock_machine(
+                client, Instant::now() + Duration::from_secs(5), session.contract(),
+            ).expect("negotiate"));
+            assert_eq!(session.irpb_version().expect("connected"), version);
+            if version == IrpbVersion::V8 {
+                let error = session.capture_code(&request).err().expect("unsupported");
+                assert!(error.to_string().contains("unsupported by IRPB v8"));
+                assert!(session.coverage_bitmap(WINDOW).is_err());
+                assert!(session.mapping_journal().is_err());
+                assert!(session.is_live());
+            } else {
+                let at = session.cursor();
+                let observed = session.capture_code(&request).expect("capture");
+                assert_eq!(observed.cursor(), at);
+                assert_eq!(observed.epoch(), Epoch(11));
+                assert_eq!(observed.coverage(), coverage);
+                assert_eq!(observed.spans()[0].mapping, TEXT);
+                assert_eq!(observed.spans()[1].mapping, DATA);
+                let detached = observed.into_frozen().expect("detach");
+                let record = detached.origin().capture().expect("retained capture");
+                assert_eq!(record.cursor, at);
+                assert_eq!(record.coverage, coverage);
+                assert_eq!(record.mapping, TEXT);
+                assert_eq!(record.bundle_key, detached.key());
+                assert_eq!(record.window_key, detached.snapshot().key());
+                assert_eq!(detached.spans()[1].mapping, Some(DATA));
+                assert_eq!(&*detached.spans()[1].bytes, &[1, 2, 3]);
+                let lift = detached.entry_function().expect("entry").lift().expect("lift observed code");
+                assert_eq!(lift.origin().capture(), Some(record));
+                assert!(lift.snapshot().readonly_spans().is_empty());
+                assert_eq!(session.coverage_bitmap(WINDOW).expect("window").hits[0].count, 125);
+                let later = session.capture_code(&request).expect("recapture after lost mapping");
+                assert_eq!(later.coverage(), CoverageKind::StopBoundaryOnly);
+                let later = later.into_frozen().expect("detach downgraded");
+                assert_eq!(later.origin().capture().expect("capture").coverage, CoverageKind::StopBoundaryOnly);
+                assert_eq!(later.key(), detached.key(), "observation counters do not belong in content keys");
+            }
+            assert!(session.close().detach_ok);
+            task.join().expect("server joined");
+        }
     }
 
     #[cfg(unix)]

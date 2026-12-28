@@ -18,10 +18,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
+    sync::Arc,
 };
 
 use arch_common::{Isa, MachineTarget, target::ExecutionPc};
 use ir_analysis::discover::{Discovery, Limits};
+use ir_analysis::snapshot::SnapshotRegion;
 use ir_core::{
     ast::{Bits, ContextId, Function, RegId},
     provenance::{Address, ExitRole, Provenance},
@@ -60,13 +62,14 @@ pub use ir_analysis::snapshot::{
     SnapshotError, SnapshotKey, SnapshotLiftPolicy,
 };
 pub use ir_eval::sandbox::{IncompleteInitialization, Verdict};
+pub use ir_protocol::{CodeSpanKind, Mapping, MappingPermissions, SharingEvidence};
 pub use ir_sat::spec::{Byte, ExactLimits, Region, RegionKind, WordInit};
 pub use ir_workbench::claim::snapshot::preservation::{
     BindingError, FirstBadStep, FramePreservation, Incomplete, Outcome as PreservationOutcome,
     PreservationEvidence, Publication, Report as PreservationReport, TemporalExclusion, Violation,
 };
 pub use ir_workbench::claim::snapshot::{
-    AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
+    AssumesFrozenFetchWindow, CaptureProvenance, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
     FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence, FrozenInconclusive,
     FrozenLocalProof, FrozenStatement, FrozenSubject, FrozenSubjectOptions, FrozenWitnessClaim,
     SnapshotOrigin, SnapshotOriginView, trusted_lifter_for,
@@ -606,11 +609,7 @@ impl Materialization<'_> {
             &snapshot, self.image.digest(), self.producer, stop,
         )
         .map_err(SdkError::analysis)?;
-        Ok(FrozenCode {
-            snapshot,
-            origin,
-            _target: PhantomData,
-        })
+        Ok(FrozenCode::single(snapshot, origin))
     }
 }
 
@@ -739,7 +738,10 @@ impl MaterializedTransfer {
     }
 
     pub fn entry(&self) -> FrozenFuncRef<'_, Elf64> {
-        FrozenFuncRef { code: &self.code, entry: self.entry }
+        FrozenFuncRef {
+            code: &self.code, entry: self.entry,
+            snapshot: self.code.snapshot(), origin: self.code.origin(),
+        }
     }
 
     /// Check a proposed target against the observed destination and all
@@ -795,18 +797,171 @@ impl<'a, K: CodeState> MaterializeBuilder<'a, N64, K> {
     }
 }
 
+/// One detached region. The constructor checks these descriptors together;
+/// mapping metadata never confers static-image or constant-folding authority.
+#[derive(Clone, Debug)]
+pub struct FrozenSpan {
+    pub start: u64,
+    pub kind: CodeSpanKind,
+    pub permissions: MappingPermissions,
+    pub bytes: Arc<[u8]>,
+    pub mapping: Option<Mapping>,
+}
+
+impl FrozenSpan {
+    pub fn text(start: u64, context: u32, bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            start, kind: CodeSpanKind::Executable { context }, bytes: bytes.into(),
+            permissions: MappingPermissions::RX, mapping: None,
+        }
+    }
+
+    pub fn rodata(start: u64, bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            start, kind: CodeSpanKind::ReadOnly, bytes: bytes.into(),
+            permissions: MappingPermissions::R, mapping: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FrozenSpans {
+    Single(FrozenSpan),
+    Sparse(Arc<SparseSnapshot>),
+}
+
+#[derive(Debug)]
+struct SparseSnapshot {
+    spans: Vec<FrozenSpan>,
+    // Each additional executable has its own existing single-window proof
+    // boundary. A jump across a hole must not silently extend that premise.
+    additional: Vec<(CodeSnapshot, SnapshotOrigin)>,
+}
+
 /// Immutable sibling handle to a frozen dynamic code snapshot.
 ///
 /// Intentionally does **not** implement [`CodeState`] and exposes no
 /// `.image()`, `.as_admitted_image()`, or `Into<Program<T>>` conversion.
+///
+/// ```compile_fail,E0277
+/// use ir_sdk::{Elf64, FrozenCode};
+/// fn image(code: FrozenCode<Elf64>) -> ir_image::AdmittedImage { code.into() }
+/// ```
+/// ```compile_fail,E0277
+/// use ir_sdk::{Elf64, FrozenCode};
+/// fn proof(code: FrozenCode<Elf64>) -> ir_workbench::claim::ProvedOnMachine { code.into() }
+/// ```
 #[derive(Clone, Debug)]
 pub struct FrozenCode<T: Target> {
     snapshot: CodeSnapshot,
     origin: SnapshotOrigin,
+    spans: FrozenSpans,
+    key: SnapshotKey,
     _target: PhantomData<T>,
 }
 
 impl<T: Target> FrozenCode<T> {
+    fn single(snapshot: CodeSnapshot, origin: SnapshotOrigin) -> Self {
+        let place = snapshot.placement();
+        let span = FrozenSpan::text(place.base(), place.arch_context().0, snapshot.shared_bytes());
+        Self {
+            key: snapshot.key(), snapshot, origin, spans: FrozenSpans::Single(span), _target: PhantomData,
+        }
+    }
+
+    /// Check sorted runtime ranges together. All executable regions use
+    /// `T::MACHINE` and its lossless policy. Data is retained for inspection,
+    /// never introduced into the trusted immutable-data view. The first
+    /// executable is the default entry; `function_at` selects any executable.
+    pub fn from_spans(spans: Vec<FrozenSpan>) -> Result<Self> {
+        Self::checked_spans(spans, None)
+    }
+
+    #[cfg(feature = "live")]
+    pub(crate) fn from_capture(
+        capture: ir_protocol::CodeSnapshotCapture,
+        cursor: ir_runtime::journal::Cursor,
+    ) -> Result<Self> {
+        let spans = capture.spans.into_iter().map(|span| FrozenSpan {
+            start: span.mapping.span.start,
+            kind: span.kind,
+            permissions: span.mapping.permissions,
+            mapping: Some(span.mapping),
+            bytes: span.bytes.into(),
+        }).collect();
+        Self::checked_spans(spans, Some((cursor, capture.epoch, capture.coverage)))
+    }
+
+    fn checked_spans(
+        spans: Vec<FrozenSpan>,
+        observation: Option<(ir_runtime::journal::Cursor, ir_protocol::Epoch, ir_protocol::CoverageKind)>,
+    ) -> Result<Self> {
+        if spans.len() > ir_protocol::MAX_CODE_SPANS {
+            return Err(SdkError::invalid_argument("too many frozen spans"));
+        }
+        let mut physical = Vec::new();
+        let mut windows = Vec::new();
+        let mut remaining = ir_protocol::MAX_SNAPSHOT_BYTES;
+        for span in &spans {
+            let len = span.bytes.len() as u64;
+            remaining = remaining.checked_sub(len)
+                .ok_or_else(|| SdkError::invalid_argument("frozen spans exceed capture byte limit"))?;
+            if !span.kind.accepts(span.permissions) {
+                return Err(SdkError::invalid_argument("wrong permissions for frozen span"));
+            }
+            if let Some(mapping) = span.mapping {
+                if mapping.validate(T::MACHINE).is_err() || mapping.span.start != span.start
+                    || mapping.span.len != len || mapping.permissions != span.permissions
+                {
+                    return Err(SdkError::invalid_argument("inconsistent frozen backing or permissions"));
+                }
+                physical.push((mapping.backing_incarnation_id, mapping.backing_offset, mapping.backing_offset + len));
+            }
+            if let CodeSpanKind::Executable { context } = span.kind {
+                let placement = PlacementBinding::new(span.start, span.bytes.len(), ContextId(context), T::MACHINE)
+                    .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+                let snapshot = CodeSnapshot::new(
+                    placement, Arc::clone(&span.bytes), SnapshotLiftPolicy::default_for(T::MACHINE),
+                ).map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+                windows.push((snapshot, span.mapping));
+            }
+        }
+        physical.sort_unstable();
+        if physical.windows(2).any(|p| p[0].0 == p[1].0 && p[0].2 > p[1].1) {
+            return Err(SdkError::invalid_argument("frozen spans alias the same physical bytes"));
+        }
+        let mut text = windows.iter();
+        let key = SnapshotKey::for_regions(T::MACHINE, spans.iter().map(|span| match span.kind {
+            CodeSpanKind::Executable { .. } => SnapshotRegion::Executable(&text.next().expect("one window per executable").0),
+            CodeSpanKind::ReadOnly => SnapshotRegion::ReadOnly { start: span.start, bytes: &span.bytes },
+        })).map_err(|e| SdkError::invalid_argument(e.to_string()))?;
+        let mut windows = windows.into_iter().map(|(snapshot, mapping)| {
+            let origin = if let Some((cursor, epoch, coverage)) = observation {
+                SnapshotOrigin::from_observation(&snapshot, CaptureProvenance {
+                    cursor, epoch, coverage, bundle_key: key, window_key: snapshot.key(),
+                    mapping: mapping.ok_or_else(|| SdkError::analysis("capture missing physical provenance"))?,
+                }).map_err(SdkError::analysis)?
+            } else {
+                SnapshotOrigin::detached_bytes(&snapshot)
+            };
+            Ok((snapshot, origin))
+        });
+        let (snapshot, origin) = windows.next().expect("checked executable region")?;
+        let additional = windows.collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            snapshot, origin, key, _target: PhantomData,
+            spans: FrozenSpans::Sparse(Arc::new(SparseSnapshot { spans, additional })),
+        })
+    }
+
+    /// Every retained region, including read-only bytes and backing metadata.
+    pub fn spans(&self) -> &[FrozenSpan] {
+        match &self.spans {
+            FrozenSpans::Single(span) => std::slice::from_ref(span),
+            FrozenSpans::Sparse(bundle) => &bundle.spans,
+        }
+    }
+
     /// Wrap caller-supplied detached bytes placed at `base` using the target's
     /// default execution context and lossless lift policy.
     ///
@@ -842,21 +997,18 @@ impl<T: Target> FrozenCode<T> {
         let snapshot = CodeSnapshot::new(placement, bytes, policy)
             .map_err(|e| SdkError::invalid_argument(e.to_string()))?;
         let origin = SnapshotOrigin::detached_bytes(&snapshot);
-        Ok(Self {
-            snapshot,
-            origin,
-            _target: PhantomData,
-        })
+        Ok(Self::single(snapshot, origin))
     }
 
-    /// Borrow the underlying immutable [`CodeSnapshot`].
+    /// Borrow the first executable [`CodeSnapshot`].
     pub const fn snapshot(&self) -> &CodeSnapshot {
         &self.snapshot
     }
 
-    /// Deterministic SHA-256 content key (zero session-local epoch counters).
+    /// Content key for the complete bundle, without session-local counters.
+    /// Each selected fetch window retains its own original `snapshot().key()`.
     pub const fn key(&self) -> SnapshotKey {
-        self.snapshot.key()
+        self.key
     }
 
     /// Concrete virtual placement binding.
@@ -880,7 +1032,17 @@ impl<T: Target> FrozenCode<T> {
         let checked = T::MACHINE
             .pc(addr.context, addr.pc)
             .map_err(|e| SdkError::target(e.to_string()))?;
-        let placement = self.snapshot.placement();
+        let (snapshot, origin) = match &self.spans {
+            FrozenSpans::Sparse(bundle) if addr.pc > self.placement().extent().last_inclusive() => {
+                let index = bundle.additional.partition_point(|(s, _)| s.placement().base() <= addr.pc);
+                let Some((snapshot, origin)) = index.checked_sub(1).and_then(|i| bundle.additional.get(i)) else {
+                    return Err(SdkError::target("entry outside executable spans"));
+                };
+                (snapshot, origin)
+            }
+            FrozenSpans::Single(_) | FrozenSpans::Sparse(_) => (&self.snapshot, &self.origin),
+        };
+        let placement = snapshot.placement();
         if checked.address().context != placement.arch_context() {
             return Err(SdkError::target(format!(
                 "context {} does not match snapshot context {}",
@@ -898,6 +1060,8 @@ impl<T: Target> FrozenCode<T> {
         }
         Ok(FrozenFuncRef {
             code: self,
+            snapshot,
+            origin,
             entry: checked,
         })
     }
@@ -1038,6 +1202,8 @@ impl FrozenCode<N64> {
 /// Borrowed handle to a function entry within a [`FrozenCode<T>`].
 pub struct FrozenFuncRef<'a, T: Target> {
     code: &'a FrozenCode<T>,
+    snapshot: &'a CodeSnapshot,
+    origin: &'a SnapshotOrigin,
     entry: ExecutionPc,
 }
 
@@ -1053,7 +1219,7 @@ impl<T: Target> std::fmt::Debug for FrozenFuncRef<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrozenFuncRef")
             .field("target", &T::MACHINE.identity())
-            .field("key", &self.code.key())
+            .field("key", &self.snapshot.key())
             .field("entry", &self.entry.address())
             .finish()
     }
@@ -1123,7 +1289,7 @@ impl PreservationBuilder<'_> {
         if backing.absolute_base() != Ok(guest) {
             return Err(BindingError::AmbiguousAlias);
         }
-        let fetch = self.func.code().placement().extent();
+        let fetch = self.func.snapshot.placement().extent();
         if backing.kind == RegionKind::ReadOnly
             && guest <= fetch.last_inclusive()
             && guest + (backing.span.len.get() - 1) >= fetch.start()
@@ -1140,9 +1306,8 @@ impl PreservationBuilder<'_> {
     }
 
     pub fn run(self) -> Result<PreservationEvidence, BindingError> {
-        let code = self.func.code();
         let subject = BoundSnapshot::from_snapshot(
-            code.snapshot(), self.func.address(), code.origin().clone(), self.publication,
+            self.func.snapshot, self.func.address(), self.func.origin.clone(), self.publication,
         )?;
         Ok(subject.check(self.domain, self.limits))
     }
@@ -1153,6 +1318,11 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
     pub const fn code(&self) -> &'a FrozenCode<T> {
         self.code
     }
+
+    /// The selected fetch window and its provenance, not necessarily the
+    /// bundle's first executable.
+    pub const fn snapshot(&self) -> &'a CodeSnapshot { self.snapshot }
+    pub const fn origin(&self) -> &'a SnapshotOrigin { self.origin }
 
     /// Validated execution PC including architectural context.
     pub const fn entry(&self) -> ExecutionPc {
@@ -1174,7 +1344,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
     /// Never zero-pads past the span end and fails closed on truncated
     /// instructions.
     pub fn disasm(&self) -> Result<DisasmListing> {
-        let snap = self.code.snapshot();
+        let snap = self.snapshot;
         let placement = snap.placement();
         let extent = placement.extent();
         let lifter = trusted_lifter_for(snap);
@@ -1235,7 +1405,7 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
 
     /// Lift this frozen function with explicit discovery limits.
     pub fn lift_with_limits(&self, limits: Limits) -> Result<FrozenLift> {
-        let snap = self.code.snapshot();
+        let snap = self.snapshot;
         let lifter = trusted_lifter_for(snap);
         let discovered =
             ir_analysis::snapshot::discover_snapshot(snap, self.address(), limits, lifter.as_ref())
@@ -1243,13 +1413,13 @@ impl<'a, T: Target> FrozenFuncRef<'a, T> {
         Ok(FrozenLift {
             discovered,
             limits,
-            origin: self.code.origin().clone(),
+            origin: self.origin.clone(),
         })
     }
 
     /// Start building conditional property checks over this frozen function.
     pub fn check(&self) -> FrozenCheckBuilder<'a, T> {
-        let policy = self.code.snapshot().policy();
+        let policy = self.snapshot.policy();
         FrozenCheckBuilder {
             func: *self,
             queries: Vec::new(),
@@ -1634,7 +1804,7 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
             .collect::<std::result::Result<Vec<_>, String>>()
             .map_err(SdkError::invalid_argument)?;
 
-        let base_snap = self.func.code().snapshot();
+        let base_snap = self.func.snapshot;
         let opts = FrozenSubjectOptions {
             ordinary_ram: self.ordinary_ram,
             private_stack: self.private_stack,
@@ -1650,10 +1820,7 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
             let term_snap =
                 CodeSnapshot::new(base_snap.placement(), base_snap.shared_bytes(), term_policy)
                     .map_err(|e| SdkError::analysis(e.to_string()))?;
-            let origin = self
-                .func
-                .code()
-                .origin()
+            let origin = self.func.origin
                 .for_policy_re_lift(base_snap, &term_snap)
                 .map_err(SdkError::analysis)?;
             FrozenSubject::from_snapshot(&term_snap, self.func.address(), origin, opts)
@@ -1662,7 +1829,7 @@ impl<'a, T: Target> FrozenCheckBuilder<'a, T> {
             FrozenSubject::from_snapshot(
                 base_snap,
                 self.func.address(),
-                self.func.code().origin().clone(),
+                self.func.origin.clone(),
                 opts,
             )
             .map_err(SdkError::analysis)?
@@ -1779,26 +1946,26 @@ impl<'a, 'b, T: Target> FrozenCompareBuilder<'a, 'b, T> {
         let left_opts = FrozenSubjectOptions {
             ordinary_ram: true,
             private_stack: self.private_stack.is_some(),
-            aligned_loads: self.left.code().snapshot().policy().aligned_loads,
-            default_mxcsr: self.left.code().snapshot().policy().default_mxcsr,
+            aligned_loads: self.left.snapshot.policy().aligned_loads,
+            default_mxcsr: self.left.snapshot.policy().default_mxcsr,
         };
         let right_opts = FrozenSubjectOptions {
             ordinary_ram: true,
             private_stack: self.private_stack.is_some(),
-            aligned_loads: self.right.code().snapshot().policy().aligned_loads,
-            default_mxcsr: self.right.code().snapshot().policy().default_mxcsr,
+            aligned_loads: self.right.snapshot.policy().aligned_loads,
+            default_mxcsr: self.right.snapshot.policy().default_mxcsr,
         };
         let left_subj = FrozenSubject::from_snapshot(
-            self.left.code().snapshot(),
+            self.left.snapshot,
             self.left.address(),
-            self.left.code().origin().clone(),
+            self.left.origin.clone(),
             left_opts,
         )
         .map_err(SdkError::analysis)?;
         let right_subj = FrozenSubject::from_snapshot(
-            self.right.code().snapshot(),
+            self.right.snapshot,
             self.right.address(),
-            self.right.code().origin().clone(),
+            self.right.origin.clone(),
             right_opts,
         )
         .map_err(SdkError::analysis)?;
@@ -1887,11 +2054,11 @@ impl<'a, 'b, T: Target, K: CodeState> FrozenProgramCompareBuilder<'a, 'b, T, K> 
             max_blocks,
             ..self.limits
         };
-        let left_policy = self.left.code().snapshot().policy();
+        let left_policy = self.left.snapshot.policy();
         let left_subj = FrozenSubject::from_snapshot(
-            self.left.code().snapshot(),
+            self.left.snapshot,
             self.left.address(),
-            self.left.code().origin().clone(),
+            self.left.origin.clone(),
             FrozenSubjectOptions {
                 ordinary_ram: true,
                 private_stack: self.private_stack.is_some(),

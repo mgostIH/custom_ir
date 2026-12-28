@@ -31,7 +31,7 @@ pub use crate::{
         FrozenCheckResult, FrozenCode, FrozenCompareBuilder, FrozenCompareVerdict,
         FrozenConditionalClaim, FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence,
         FrozenFuncRef, FrozenInconclusive, FrozenLift, FrozenLocalProof,
-        FrozenProgramCompareBuilder, FrozenStatement, FrozenSubject, FrozenSubjectOptions,
+        FrozenProgramCompareBuilder, FrozenSpan, FrozenStatement, FrozenSubject, FrozenSubjectOptions,
         FrozenWitnessClaim, IncompleteInitialization, MaterializeBuilder, PlacementBinding,
         SNAPSHOT_LIFT_POLICY_VERSION, SnapshotDiscovery, SnapshotError, SnapshotKey,
         SnapshotLiftPolicy, SnapshotOrigin, SnapshotOriginView, materialize,
@@ -85,7 +85,7 @@ pub use crate::live::{
     GdbProbeSpec, GdbTargetSpec, GdbVerificationPolicy, KeysSource, Linux, LinuxDiffConfig,
     LinuxDiffOutcome, LinuxLaunchConfig, LiveBackend, LiveDiffEntry, LiveDiffKind, LiveDiffReport,
     Mgba, MgbaLaunchConfig, MgbaReplayScope, MutationOutcome, MutationScopeKind,
-    RawCodeMutationSpan, RtcEpoch, SelectionRequest, Session, SessionEvent, SnapshotOutcome,
+    ObservedCode, RawCodeMutationSpan, RtcEpoch, SelectionRequest, Session, SessionEvent, SnapshotOutcome,
     StderrPolicy, StopOutcome, TransitionBaseline, UntrustedProposal, WriteMemoryOutcome,
     WriteRegsOutcome,
 };
