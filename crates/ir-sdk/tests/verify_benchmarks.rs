@@ -841,9 +841,8 @@ fn verify_hard_pclmul_pmaddubsw_and_patch_callee_saved() -> Test {
         matches!(check(program.function_by_name("pclmul_fold_bug_sel")?)?.verdict(),CompareVerdict::Divergent(d) if d.first()=="exit.reg32"&&d.replay().is_some())
     );
     assert_eq!(check(f)?.verdict().exit_code(), 0);
-    let vector = |byte| {
-        ir_core::ast::Bits::from_le_bytes(ir_core::ast::Width::new(128).expect("128"), &[byte; 16])
-    };
+    let width = ir_core::ast::Width::new(128).expect("128");
+    let vector = |byte| ir_core::ast::Bits::from_le_bytes(width, &[byte; 16]);
     for (name, rhs, expected) in [
         ("pmaddubsw_legacy", 0x7f, 0x7fff7fff7fff7fff_u64),
         ("vpmaddubsw_avx2", 0x80, 0x8000800080008000),
@@ -862,11 +861,9 @@ fn verify_hard_pclmul_pmaddubsw_and_patch_callee_saved() -> Test {
         }
         let result = req.run()?;
         assert!(result.stop.is_returned());
+        let expected = ir_core::ast::Bits::from_le_bytes(width, [expected.to_le_bytes(); 2].as_flattened());
         for reg in outputs {
-            assert_eq!(
-                result.register(reg).ok_or("vector")?.to_string(),
-                format!("0x{expected:016x}{expected:016x}:bv128")
-            );
+            assert_eq!(result.register(reg).ok_or("vector")?, &expected);
         }
     }
     let fn_addr = elf_sym_addr(&elf_bytes, "patch_target_fn");

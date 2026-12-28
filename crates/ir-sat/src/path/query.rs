@@ -49,7 +49,7 @@ pub(crate) struct Queries<'a> {
 pub(crate) struct QueryBudget<'a> {
     calls: usize,
     max_calls: usize,
-    /// Work for the whole family: CDCL ticks plus four per bit-blasted gate.
+    /// Work for the whole family, including checks that fall back from linear solving.
     max_ticks: u64,
     shared: Option<&'a SolverBudget>,
     /// ROM table bytes the family's encodings left (`None` before the first).
@@ -132,11 +132,13 @@ impl<'a> QueryBudget<'a> {
         self.table_bytes_left = Some(left);
     }
 
-    /// Work so far: CDCL ticks, four per gate, and one per exhaustively evaluated point.
+    /// Work so far: CDCL ticks, linear work, four per gate and one per exhaustive point.
     fn used(solver: &Solver) -> u64 {
         let stats = solver.stats();
         let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
-        stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(TICKS_PER_GATE)).saturating_add(points)
+        stats.cdcl_ticks.saturating_add(stats.linear_work)
+            .saturating_add(stats.gates.saturating_mul(TICKS_PER_GATE))
+            .saturating_add(points)
     }
 
     pub(crate) fn solve(&mut self, solver: &mut Solver, assumptions: &[Term]) -> Result<Answer, String> {
@@ -255,10 +257,12 @@ mod tests {
             assert!(spent > 0);
             assert!(matches!(QueryBudget::finish(result, spent, spent - 1)?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
         }
-        // Exercise an actual gate-encoding overrun in the locked backend too.
-        let mut query = Queries::new(pigeons(sat_smt::Config::default()), 1, 200);
+        // Fund the linear pass measured above, then force a real gate-encoding overrun.
+        let ticks = unsat.stats().linear_work + 200;
+        let mut query = Queries::new(pigeons(sat_smt::Config::default()), 1, ticks);
         assert!(matches!(query.solve(&[])?, Answer::Unknown(Unknown::Budget(Budget::Ticks))));
-        assert!(QueryBudget::used(&query.solver) > 200);
+        assert!(query.solver.stats().gates > 0);
+        assert!(QueryBudget::used(&query.solver) > ticks);
         Ok(())
     }
 

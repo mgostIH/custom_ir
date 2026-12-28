@@ -321,10 +321,10 @@ fn gates(path: &std::path::Path, symbol: &str, hit: u64, expected: Option<u64>) 
         let win = report.winner().ok_or("no winner")?;
         assert_eq!(win.replay_status, ir_sdk::ReplayStatus::TargetVerified);
         if trap {
-            assert_eq!(
-                win.trap.as_ref().and_then(|t| t.pc).map(|p| p.pc),
-                Some(0x401020)
-            );
+            // parse_packet tail-calls decode_payload, which owns the cold UD2.
+            let owner = if symbol == "parse_packet" { "decode_payload" } else { symbol };
+            let cold = p.function_by_name(&format!("{owner}.cold"))?.address();
+            assert_eq!(win.trap.as_ref().and_then(|t| t.pc), Some(cold));
             if symbol == "magic_and_bounds" {
                 assert_eq!(win.inputs.registers[&X86Reg::RDX.id()].low_u64(), 0x2a);
             }
