@@ -76,10 +76,11 @@ impl<S, W> Text<'_, S, W> {
                 indent(out, depth)?;
                 write!(out, "bb{}", b.0)?;
                 let mut params = self
+                    .view
                     .parameters(b)
                     .iter()
                     .copied()
-                    .filter(|&p| self.parameter(p))
+                    .filter(|&p| self.view.parameter(p))
                     .peekable();
                 if params.peek().is_some() {
                     write!(out, "(")?;
@@ -104,10 +105,18 @@ impl<S, W> Text<'_, S, W> {
             }
             Event::Else => line(out, "} else {"),
             Event::Loop(LoopForm::While { enter }) => {
-                indent(out, depth)?;
-                write!(out, "while (")?;
-                self.condition(out, enter)?;
-                write!(out, ") {{")?;
+                if std::mem::take(&mut state.while_prelude) {
+                    indent(out, depth + 1)?;
+                    self.condition(out, enter)?;
+                    writeln!(out)?;
+                    indent(out, depth)?;
+                    write!(out, "}}) {{")?;
+                } else {
+                    indent(out, depth)?;
+                    write!(out, "while (")?;
+                    self.condition(out, enter)?;
+                    write!(out, ") {{")?;
+                }
                 self.trace(out, state, Site::Term(enter.source), false)?;
                 writeln!(out)
             }
@@ -176,7 +185,7 @@ impl<S, W> Text<'_, S, W> {
     fn condition(&self, out: &mut impl Write, first: EdgeId) -> io::Result<()> {
         let site = Site::Term(first.source);
         let invert = first.ordinal == 1;
-        let Recovery::Predicate(predicate) = self.recipe(site).recovery else {
+        let Some(predicate) = self.predicate(site) else {
             if invert {
                 write!(out, "!(")?;
             }
@@ -236,23 +245,8 @@ impl<S, W> Text<'_, S, W> {
         Ok(())
     }
 
-    fn parameter(&self, id: ExprId) -> bool {
-        self.f.display.live_parameter(id)
-            || self.view.zoom.is_some_and(|z| z.omitted.is_some())
-            || self.f.expression_name(id).is_some()
-            || self.f.display_hint(id).is_some()
-    }
-
-    fn args(&self, id: EdgeId) -> impl Iterator<Item = ExprId> + '_ {
-        let edge = self.f.edge(id).expect("verified edge");
-        edge.bindings
-            .iter()
-            .zip(self.parameters(edge.target))
-            .filter_map(|(bind, &p)| self.parameter(p).then_some(bind.argument))
-    }
-
     fn edge_operands(&self, out: &mut impl Write, id: EdgeId) -> io::Result<()> {
-        let mut args = self.args(id).peekable();
+        let mut args = self.view.args(id).peekable();
         if args.peek().is_none() {
             return Ok(());
         }
@@ -290,7 +284,7 @@ impl<S, W> Text<'_, S, W> {
             self.trace_part(out, state, Site::Term(exit), started)?;
             return writeln!(out);
         }
-        let empty = action == EdgeAction::Bind && self.args(id).next().is_none();
+        let empty = action == EdgeAction::Bind && self.view.args(id).next().is_none();
         if empty && !self.opts.verbose {
             if !traced
                 || matches!(
@@ -361,7 +355,7 @@ impl<S, W> Text<'_, S, W> {
         self.condition(out, first)?;
         let direct_target = |id| {
             let target = self.f.edge(id).expect("branch edge").target;
-            (self.view.return_join(target).is_none() && self.args(id).next().is_none())
+            (self.view.return_join(target).is_none() && self.view.args(id).next().is_none())
                 .then_some(target)
         };
         if self.compact()

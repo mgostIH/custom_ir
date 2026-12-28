@@ -6,7 +6,11 @@ use std::{
     io::{self, Write},
 };
 
-use ir_core::{ast::BlockId, provenance::Address, verified::DefSite};
+use ir_core::{
+    ast::BlockId,
+    provenance::{Address, Site},
+    verified::DefSite,
+};
 
 use super::{
     BoundaryEdge, DecompFunc, DecompSubject, NodeKind, OmittedRegion, ProofAuthority,
@@ -152,7 +156,7 @@ impl DecompFunc {
         if let Some(z) = zoom {
             visible.retain(|b| z.blocks.binary_search(&self.blocks[b.0 as usize]).is_ok());
         }
-        Some(self.project(&visible))
+        Some(self.project(&visible, None))
     }
 
     /// Project a block set without editing the tree or re-running recovery.
@@ -169,7 +173,7 @@ impl DecompFunc {
         if last.0 as usize >= total {
             return Err(EditError::UnknownBlock(last));
         }
-        Ok(self.project(&selected))
+        Ok(self.project(&selected, None))
     }
 
     /// Reverse machine lookup uses the full context and includes folded uses.
@@ -215,12 +219,26 @@ impl DecompFunc {
             }
             wave = next;
         }
-        Ok(self.project(&selected))
+        Ok(self.project(&selected, None))
     }
 }
 
 impl<S, W> super::ast::Arena<S, W> {
-    pub(super) fn project(&self, selected: &BTreeSet<BlockId>) -> super::ast::Projection<'_, S, W> {
+    pub(super) fn project(
+        &self,
+        selected: &BTreeSet<BlockId>,
+        slice: Option<&BTreeSet<Site>>,
+    ) -> super::ast::Projection<'_, S, W> {
+        // A slice removes individual printed definitions even when every
+        // block is selected. Folded producers still belong to their use.
+        let skipped = |site| {
+            slice.is_some_and(|owners| {
+                !owners.contains(&site)
+                    && super::render::visible(
+                        self.display.site(site).expect("verified site").disposition,
+                    )
+            })
+        };
         let mut blocks = Vec::with_capacity(selected.len());
         let mut omitted = OmittedRegion {
             blocks: self.blocks.len() - selected.len(),
@@ -232,8 +250,9 @@ impl<S, W> super::ast::Arena<S, W> {
             if let super::ExprKind::Value { definition, .. } = self.expressions[id.0].kind {
                 let outside = match definition {
                     DefSite::FunctionParam => !selected.contains(&BlockId(0)),
-                    DefSite::BlockParam(b) | DefSite::InstResult { block: b, .. } => {
-                        !selected.contains(&b)
+                    DefSite::BlockParam(b) => !selected.contains(&b),
+                    DefSite::InstResult { block, inst } => {
+                        !selected.contains(&block) || skipped(Site::Inst(block, inst))
                     }
                 };
                 if outside {
@@ -264,13 +283,20 @@ impl<S, W> super::ast::Arena<S, W> {
             blocks.push(id);
             let children = &self.nodes[id.0].children;
             omitted.sites -= children.len();
-            if omitted.blocks == 0 {
+            if omitted.blocks == 0 && slice.is_none() {
                 continue;
             }
             for child in children {
                 match &self.nodes[child.0].kind {
-                    NodeKind::Statement { operands, .. } => {
-                        operands.iter().copied().for_each(&mut require)
+                    NodeKind::Statement {
+                        block,
+                        index,
+                        operands,
+                        ..
+                    } => {
+                        if !skipped(Site::Inst(*block, *index)) {
+                            operands.iter().copied().for_each(&mut require)
+                        }
                     }
                     NodeKind::Transfer {
                         operands, edges, ..

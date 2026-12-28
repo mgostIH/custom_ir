@@ -346,15 +346,9 @@ fn listing_owner<'a>(
 
 pub(super) fn listing(plan: &PseudoPlan<'_>) -> io::Result<DecompFunc> {
     let owner = listing_owner(plan)?;
-    // Raw tables may deliberately use a nonstandard register bank with the
-    // same ABI name. Check this ephemeral listing against that exact bank.
-    let detached = matches!(owner, std::borrow::Cow::Owned(_));
-    report(
-        plan,
-        &owner,
-        String::new(),
-        detached.then_some(plan.input.abi),
-    )
+    // Table ownership says nothing about the register bank used to plan a
+    // text listing. Only retained reports require the canonical target ABI.
+    report(plan, &owner, String::new(), Some(plan.input.abi))
 }
 
 /// Standalone L1 has a verified body and accounting, but no image target.
@@ -376,7 +370,7 @@ fn report(
     plan: &PseudoPlan<'_>,
     owner: &Arc<CanonicalBody>,
     prefix: String,
-    detached_abi: Option<&arch_common::Abi<'_>>,
+    listing_abi: Option<&arch_common::Abi<'_>>,
 ) -> io::Result<DecompFunc> {
     use arch_common::MachineTarget as Target;
     let input = plan.input;
@@ -403,7 +397,7 @@ fn report(
         target,
         source,
         prefix,
-        detached_abi.unwrap_or_else(|| target.abi()),
+        listing_abi.unwrap_or_else(|| target.abi()),
     )
 }
 

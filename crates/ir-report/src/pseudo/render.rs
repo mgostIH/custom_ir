@@ -37,7 +37,7 @@ fn block(site: Site) -> BlockId {
     }
 }
 
-fn visible(disposition: PlanDisposition) -> bool {
+pub(super) fn visible(disposition: PlanDisposition) -> bool {
     matches!(
         disposition,
         PlanDisposition::Printed
@@ -78,7 +78,7 @@ pub(super) fn function(out: &mut impl Write, plan: &PseudoPlan<'_>) -> io::Resul
 }
 
 fn listing<S, W>(out: &mut impl Write, f: &Arena<S, W>, window: Option<&Window>) -> io::Result<()> {
-    let zoom = window.map(|w| f.project(&w.selection));
+    let zoom = window.map(|w| f.project(&w.selection, w.owners.as_ref()));
     render(out, f, zoom.as_ref(), window)
 }
 
@@ -165,6 +165,7 @@ struct State {
     pc_base: Option<(u64, ContextId)>,
     pc_probe: Option<(u64, ContextId, isize)>,
     skipped: usize,
+    while_prelude: bool,
 }
 
 impl State {
@@ -287,8 +288,22 @@ impl<S, W> Text<'_, S, W> {
                 writeln!(out, "  // {}{}", note_text(note), note_text(&suffix))?;
             }
         }
-        if let super::ProofStatus::Incomplete { reason } = f.proof_status() {
-            writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
+        use super::{BranchArm, ProofStatus};
+        match f.proof_status() {
+            ProofStatus::Incomplete { reason } => {
+                writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
+            }
+            ProofStatus::Disproven(witness) => {
+                let arm = match witness.arm() {
+                    BranchArm::Then => "then",
+                    BranchArm::Else => "else",
+                };
+                writeln!(
+                    out,
+                    "  // proof Disproven: replay reached the entry {arm} arm"
+                )?;
+            }
+            ProofStatus::Unattempted | ProofStatus::Proved | ProofStatus::Conditional { .. } => {}
         }
         for &id in f.presentation.comments.keys() {
             if let Some(comment) = f.node_comment(id) {
@@ -313,37 +328,37 @@ impl<S, W> Text<'_, S, W> {
         if let Some(w) = self.window {
             out.write_all(&w.notes)?;
         }
-        if let Some(z) = self.view.zoom
-            && let Some(summary) = z.omitted()
-        {
-            writeln!(
-                out,
-                "  // omitted {} blocks, {} sites; entry_omitted={}",
-                summary.blocks, summary.sites, z.entry_omitted
-            )?;
-            for cut in &summary.boundary {
-                write!(
+        if let Some(z) = self.view.zoom {
+            if let Some(summary) = z.omitted() {
+                writeln!(
                     out,
-                    "  // boundary bb{}[{}] -> bb{}(",
-                    cut.from.0, cut.ordinal, cut.edge.target.0
+                    "  // omitted {} blocks, {} sites; entry_omitted={}",
+                    summary.blocks, summary.sites, z.entry_omitted
                 )?;
-                let params = self.parameters(cut.edge.target);
-                for (i, bind) in cut.edge.bindings.iter().enumerate() {
-                    if i != 0 {
-                        write!(out, ", ")?;
+                for cut in &summary.boundary {
+                    write!(
+                        out,
+                        "  // boundary bb{}[{}] -> bb{}(",
+                        cut.from.0, cut.ordinal, cut.edge.target.0
+                    )?;
+                    let params = self.view.parameters(cut.edge.target);
+                    for (i, bind) in cut.edge.bindings.iter().enumerate() {
+                        if i != 0 {
+                            write!(out, ", ")?;
+                        }
+                        self.name(out, params[i])?;
+                        write!(out, " := ")?;
+                        self.name(out, bind.argument)?;
                     }
-                    self.name(out, params[i])?;
-                    write!(out, " := ")?;
-                    self.name(out, bind.argument)?;
+                    writeln!(out, ")")?;
                 }
-                writeln!(out, ")")?;
             }
             if !z.external_defs.is_empty() {
                 write!(out, "  // external defs: ")?;
                 self.bindings(out, z.external_defs.iter().copied())?;
                 writeln!(out)?;
             }
-            if self.window.is_some() {
+            if self.window.is_some() && z.omitted().is_some() {
                 for &id in &z.blocks {
                     let NodeKind::Block { block: b, .. } = f.nodes[id.0].kind else {
                         unreachable!()

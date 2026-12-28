@@ -126,7 +126,7 @@ impl<S, W> Text<'_, S, W> {
         if let Some(name) = &meta.name {
             write!(out, "{name}")?;
         } else if let Some(dispatch) = dispatch {
-            if dispatch.inline {
+            if dispatch.inline && self.folded(target) {
                 self.dispatch_name(out, dispatch)?;
             } else {
                 self.operand(out, target)?;

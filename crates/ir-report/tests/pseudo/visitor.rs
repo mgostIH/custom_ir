@@ -474,6 +474,248 @@ fn guard_snapshot_has_one_owner_and_only_runs_on_the_fault_path() {
 }
 
 #[test]
+fn intact_diamond_exits_skip_the_sibling_of_an_opened_branch() {
+    let f = retained(
+        &Fixture::new(
+            "fn @nested(%outer: bv1, %inner: bv1, %p: bv64) -> () {
+        entry: br_if %outer, diamond, b
+        diamond: br_if %inner, left, right
+        left: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump join
+        right: write_mem[bv32, le, align=1] %p, 2:bv32
+            jump join
+        b: write_mem[bv32, le, align=1] %p, 3:bv32
+            jump c
+        c: write_mem[bv32, le, align=1] %p, 4:bv32
+            jump join
+        join: ret
+    }",
+        ),
+        false,
+    );
+    let text = f.zoom([0, 1, 2, 3, 4, 6].map(BlockId)).unwrap().render();
+    let (_, inner) = text.split_once("if (%1) {").expect(&text);
+    let (arms, sibling) = inner.split_once("bb4:").expect(&text);
+    let (left, right) = arms.split_once("} else {").expect(&text);
+    for (arm, value) in [(left, 1), (right, 2)] {
+        let (_, exit) = arm.split_once(&format!("= 0x{value}:bv32;")).expect(&text);
+        assert!(exit.trim_start().starts_with("goto bb6;"), "{text}");
+    }
+    assert!(
+        sibling.contains("= 0x3:bv32;") && sibling.contains("goto bb5;"),
+        "{text}"
+    );
+    assert!(
+        sibling.contains("bb6:") && !sibling.contains("= 0x4:bv32;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn zoom_reveals_unused_join_bindings_in_mutually_exclusive_arms() {
+    let f = retained(
+        &Fixture::new(
+            "fn @bindings(%c: bv1, %p: bv64) -> () {
+        prologue: jump test
+        test: br_if %c, store, join(2:bv32)
+        store: write_mem[bv32, le, align=1] %p, 1:bv32
+            jump join(3:bv32)
+        join(%unused: bv32): ret
+    }",
+        ),
+        false,
+    );
+    assert!(!f.render().contains("bind bb3("));
+    let text = f.zoom([1, 2, 3].map(BlockId)).unwrap().render();
+    let (yes, no) = text.split_once("} else {").expect(&text);
+    assert!(yes.contains("bind bb3(0x3:bv32);"), "{text}");
+    assert!(no.trim_start().starts_with("bind bb3(0x2:bv32);"), "{text}");
+    assert_eq!(text.matches("bind bb3(").count(), 2, "{text}");
+    assert!(no.contains("bb3(%2: bv32):"), "{text}");
+}
+
+#[test]
+fn zoom_imports_the_predicate_not_the_omitted_load_behind_it() {
+    let f = retained(
+        &Fixture::new(
+            "fn @import(%ptr: bv64) -> bv32 {
+        entry: %v: bv32 = read_mem[bv32, le, align=1] %ptr
+            %c: bv1 = ult %v, 16:bv32
+            jump test
+        test: br_if %c, yes, no
+        yes: ret 1:bv32
+        no: ret 0:bv32
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(full.contains(" < "), "{full}");
+    let text = f.zoom([1, 2, 3].map(BlockId)).unwrap().render();
+    assert!(
+        text.contains("external defs: %2: bv1") && text.contains("if (%2)"),
+        "{text}"
+    );
+    assert!(!text.contains("%1") && !text.contains(" < "), "{text}");
+}
+
+#[test]
+fn renamed_loop_test_is_recomputed_after_the_backedge_binding() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @once() -> () {
+        entry: jump head(0:bv1)
+        head(%i: bv1): %test: bv1 = not %i
+            br_if %test, body, done
+        body: jump head(1:bv1)
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let original = f.render();
+    assert!(
+        original.contains("while (") && !original.contains("while ({"),
+        "{original}"
+    );
+    f.rename_expression(ExprId(1), "test").unwrap();
+    let text = f.render();
+    let (before, evaluation) = text.split_once("while ({").expect(&text);
+    let (evaluation, body) = evaluation.split_once("}) {").expect(&text);
+    assert!(!before.contains("test: bv1 ="), "{text}");
+    assert!(
+        evaluation.contains("test: bv1 = not<bv1>(%0);") && evaluation.trim_end().ends_with("test"),
+        "{text}"
+    );
+    assert!(body.contains("bind bb1(0x1:bv1);"), "{text}");
+    assert_eq!(text, f.zoom((0..4).map(BlockId)).unwrap().render());
+}
+
+#[test]
+fn named_method_load_is_the_captured_dispatch_target() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @dispatch(%object: bv64) -> () {
+        entry: %table: bv64 = read_mem[bv64, le, align=1] %object
+            %slot: bv64 = add %table, 0x60:bv64
+            %method: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %method, done
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let original = f.render();
+    assert!(original.contains("%0->vtable->slot_60("), "{original}");
+    f.rename_expression(ExprId(3), "method").unwrap();
+    let text = f.render();
+    let (capture, call) = text.split_once("method: bv64 = ").expect(&text);
+    assert!(!capture.contains("method("), "{text}");
+    assert!(
+        call.lines()
+            .skip(1)
+            .any(|line| line.trim_start().starts_with("method(")),
+        "{text}"
+    );
+    assert!(!text.contains("->slot_60("), "{text}");
+}
+
+#[test]
+fn strict_return_slice_imports_a_load_from_the_same_block() {
+    let fixture = Fixture::new(
+        "fn @read(%p: bv64) -> bv32 {
+        entry: %v: bv32 = read_mem[bv32, le, align=1] %p
+            ret %v
+    }",
+    );
+    let window = PseudoWindow::Slice {
+        direction: "backward",
+        seed: "site:bb0:term".into(),
+        seed_sites: [term(0)].into(),
+        retained_sites: [term(0)].into(),
+        retained_blocks: [0].into(),
+        radius_blocks: None,
+        limit_blocks: None,
+        header_notes: vec![],
+    };
+    let text = fixture.render(
+        &PseudoOptions {
+            strict: true,
+            window: Some(&window),
+            ..Default::default()
+        },
+        MemoryContract::Normal,
+        None,
+        None,
+    );
+    assert!(
+        text.contains("external defs: %1: bv32") && text.contains("return (%1);"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("%1: bv32 =") && !text.contains("*(bv32*)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn prepared_text_uses_the_supplied_win64_argument_bank_but_retained_reports_do_not() {
+    let fixture = Fixture::new(
+        "fn @capture() -> bv64 {
+        entry: %arg: bv64 = read_reg[7, bv64]
+            ret %arg
+    }",
+    );
+    let abi = Abi {
+        args: &[RegId(7)],
+        ..ABI
+    };
+    let opts = PseudoOptions::default();
+    let raw = fixture.render_abi(
+        &opts,
+        MemoryContract::Normal,
+        None,
+        None,
+        (FrameContract::AbiPrivateLocals, &abi),
+    );
+    let (_, prepared) = fixture.with_prepared_abi(&abi, MemoryContract::Normal, None, |input| {
+        let text = render_pseudo_to_string(input, &opts, None).unwrap();
+        let err = decompile_report(input, ENTRY, &opts, None).unwrap_err();
+        assert!(err.to_string().contains("invalid recovery recipe"), "{err}");
+        text
+    });
+    assert!(prepared.contains("return (entry_rdi);"), "{prepared}");
+    assert_eq!(prepared, raw);
+}
+
+#[test]
+fn replayed_disproof_survives_a_zoom_that_omits_the_entry() {
+    use ir_core::ast::{Bits, Width};
+    use ir_report::pseudo::BranchArm;
+    let mut f = retained(
+        &Fixture::new(
+            "fn @branch(%c: bv1) -> () {
+        entry: br_if %c, yes, no
+        yes: ret
+        no: ret
+    }",
+        ),
+        false,
+    );
+    f.disprove_entry_exclusion(BranchArm::Else, vec![Bits::from_u64(Width::B1, 0)])
+        .unwrap();
+    let zoom = f.zoom([BlockId(1)]).unwrap();
+    for text in [f.render(), zoom.render()] {
+        assert!(
+            text.contains("Disproven: replay reached the entry else arm"),
+            "{text}"
+        );
+    }
+    let doc = document(&zoom.to_json().unwrap());
+    assert_eq!(doc["functions"][0]["proof"]["status"], "Disproven");
+}
+
+#[test]
 fn strict_infix_and_memory_keep_the_original_listing_bytes() {
     let fixture = Fixture::new(
         "fn @read(%p: bv64, %n: bv32) -> bv32 {

@@ -3,18 +3,10 @@
 use super::*;
 use crate::pseudo::{
     ElisionReason,
-    schedule::{AddressForm, Denormal, Rewrite},
+    schedule::{AddressForm, Denormal, DisplayKind, LoopForm, Predicate, Rewrite},
 };
 
 impl<S, W> Text<'_, S, W> {
-    pub(super) fn parameters(&self, b: BlockId) -> &[ExprId] {
-        let NodeKind::Block { parameters, .. } = &self.f.nodes[self.f.blocks[index(b)].0].kind
-        else {
-            unreachable!()
-        };
-        parameters
-    }
-
     pub(super) fn inputs(&self, site: Site) -> &[ExprId] {
         match &self.f.nodes[self.recipe(site).statement.0].kind {
             NodeKind::Statement { operands, .. } | NodeKind::Transfer { operands, .. } => operands,
@@ -40,16 +32,16 @@ impl<S, W> Text<'_, S, W> {
             return id;
         }
         let resolved = self.f.display.resolve(id);
-        if resolved != id
-            && self.view.zoom.is_some_and(|z| z.omitted.is_some())
-            && !self.defined_here(resolved)
-        {
+        if resolved != id && self.view.zoom.is_some() && !self.defined_here(resolved) {
             return id;
         }
         resolved
     }
 
     fn defined_here(&self, id: ExprId) -> bool {
+        if self.imported(id) {
+            return false;
+        }
         match self.f.expressions[id.0].kind {
             ExprKind::Literal(_) => true,
             ExprKind::Value {
@@ -61,6 +53,23 @@ impl<S, W> Text<'_, S, W> {
                 ..
             } => self.view.selected(b),
         }
+    }
+
+    // A recovered comparison can refer to values behind the imported i1
+    // that are not themselves imports. Never reconstruct across that cut.
+    pub(super) fn predicate(&self, site: Site) -> Option<Predicate> {
+        let Recovery::Predicate(predicate) = self.recipe(site).recovery else {
+            return None;
+        };
+        let (Predicate::Integer { lhs, rhs, .. } | Predicate::Float { lhs, rhs, .. }) = predicate;
+        if self.view.zoom.is_some()
+            && (!self.defined_here(self.inputs(site)[0])
+                || !self.defined_here(lhs)
+                || !self.defined_here(rhs))
+        {
+            return None;
+        }
+        Some(predicate)
     }
 
     // Reify hidden producers at their original site when a cut removes their
@@ -87,9 +96,9 @@ impl<S, W> Text<'_, S, W> {
             }
         }
         if let Some(zoom) = self.view.zoom
-            && let Some(summary) = zoom.omitted()
+            && (zoom.omitted().is_some() || !zoom.external_defs.is_empty())
         {
-            for cut in &summary.boundary {
+            for cut in zoom.omitted().into_iter().flat_map(|s| &s.boundary) {
                 if self.view.selected(cut.from) {
                     pending.extend(cut.edge.bindings.iter().map(|b| b.argument));
                 }
@@ -110,13 +119,19 @@ impl<S, W> Text<'_, S, W> {
                         edges,
                         ..
                     } = &node.kind
-                        && self.view.explicit(*block)
                     {
-                        if matches!(row.recovery, Recovery::Guard(_) | Recovery::Original) {
+                        if matches!(row.recovery, Recovery::Predicate(_))
+                            && self.predicate(site).is_none()
+                        {
                             pending.extend_from_slice(operands);
                         }
-                        for edge in edges {
-                            pending.extend(edge.bindings.iter().map(|b| b.argument));
+                        if self.view.explicit(*block) {
+                            if matches!(row.recovery, Recovery::Guard(_) | Recovery::Original) {
+                                pending.extend_from_slice(operands);
+                            }
+                            for edge in edges {
+                                pending.extend(edge.bindings.iter().map(|b| b.argument));
+                            }
                         }
                     }
                 }
@@ -130,7 +145,7 @@ impl<S, W> Text<'_, S, W> {
             else {
                 continue;
             };
-            if !self.view.selected(block) {
+            if !self.view.selected(block) || self.imported(id) {
                 continue;
             }
             let site = Site::Inst(block, inst);
@@ -192,7 +207,7 @@ impl<S, W> Text<'_, S, W> {
         self.f.expressions[id.0].width
     }
 
-    fn folded(&self, id: ExprId) -> bool {
+    pub(super) fn folded(&self, id: ExprId) -> bool {
         !self.materialized.contains(&id)
             && !self.imported(id)
             && self
@@ -336,7 +351,25 @@ impl<S, W> Text<'_, S, W> {
             state.skipped += 1;
             return Ok(());
         }
-        indent(out, depth)?;
+        // The schedule places a while header's hidden producers immediately
+        // before the test. An edit that reveals one must not hoist it out of
+        // the loop: it may read a parameter updated by the backedge.
+        if !self.materialized.is_empty()
+            && !self.view.explicit(*block)
+            && matches!(
+                self.f.display.nodes()[self.recipe(Site::Term(*block)).owner.0].kind,
+                DisplayKind::Loop {
+                    form: LoopForm::While { .. },
+                    ..
+                }
+            )
+            && !state.while_prelude
+        {
+            indent(out, depth)?;
+            writeln!(out, "while ({{")?;
+            state.while_prelude = true;
+        }
+        indent(out, depth + usize::from(state.while_prelude))?;
         // DisplayKind::Verbatim describes the policy, not mnemonic spelling:
         // strict memory operations and strict+infix binary ops use recipes.
         if row.verbatim && !edited(self.f, site) {

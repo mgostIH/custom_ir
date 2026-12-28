@@ -35,6 +35,7 @@ pub(in crate::pseudo) struct View<'a, S, W> {
     // complete nested region to become an unstructured block list.
     cut: Vec<bool>,
     explicit: HashSet<BlockId>,
+    exits: HashSet<EdgeId>,
     labels: HashSet<BlockId>,
     joins: HashSet<BlockId>,
 }
@@ -53,6 +54,7 @@ impl<'a, S, W> View<'a, S, W> {
             zoom,
             cut: Vec::new(),
             explicit: HashSet::new(),
+            exits: HashSet::new(),
             labels: HashSet::new(),
             joins: HashSet::new(),
         };
@@ -80,7 +82,7 @@ impl<'a, S, W> View<'a, S, W> {
                 view.labels.insert(e.edge.target);
             }
         }
-        view.mark_open(p.root(), false);
+        view.mark_open(p.root(), false, None);
         for &source in &view.explicit {
             for id in p.outgoing(source).expect("verified outgoing edges") {
                 view.labels
@@ -94,6 +96,29 @@ impl<'a, S, W> View<'a, S, W> {
         self.zoom.is_none_or(|z| {
             z.omitted.is_none() || z.blocks.binary_search(&self.f.blocks[index(b)]).is_ok()
         })
+    }
+
+    pub(super) fn parameters(&self, b: BlockId) -> &[ExprId] {
+        let NodeKind::Block { parameters, .. } = &self.f.nodes[self.f.blocks[index(b)].0].kind
+        else {
+            unreachable!()
+        };
+        parameters
+    }
+
+    pub(super) fn parameter(&self, id: ExprId) -> bool {
+        self.f.display.live_parameter(id)
+            || self.zoom.is_some_and(|z| z.omitted.is_some())
+            || self.f.expression_name(id).is_some()
+            || self.f.display_hint(id).is_some()
+    }
+
+    pub(super) fn args(&self, id: EdgeId) -> impl Iterator<Item = ExprId> + '_ {
+        let edge = self.f.edge(id).expect("verified edge");
+        edge.bindings
+            .iter()
+            .zip(self.parameters(edge.target))
+            .filter_map(|(bind, &p)| self.parameter(p).then_some(bind.argument))
     }
 
     pub fn return_join(&self, b: BlockId) -> Option<BlockId> {
@@ -112,16 +137,16 @@ impl<'a, S, W> View<'a, S, W> {
     // Its definition is scheduled out of line, so even a selected entry needs a goto.
     fn needs_goto(&self, id: EdgeId) -> bool {
         let target = self.f.edge(id).expect("verified edge").target;
-        !self.selected(target) || self.joins.contains(&target)
+        !self.selected(target) || self.joins.contains(&target) || self.exits.contains(&id)
     }
 
     fn cut(&self, id: DisplayId) -> bool {
         !self.cut.is_empty() && self.cut[id.0]
     }
 
-    // Only the transfers directly owned by an opened region need labels.
-    // A selected straight-line sequence still falls through inside the cut.
-    fn mark_open(&mut self, parent: DisplayId, open: bool) {
+    // Inside an opened arm, preserve the first complete subtree but not its
+    // old fallthrough contract: the next emitted block may be a sibling arm.
+    fn mark_open(&mut self, parent: DisplayId, open: bool, enclosure: Option<DisplayId>) {
         let p = self.f.display_program();
         for (id, node) in p.children(parent) {
             let opened = if matches!(
@@ -136,22 +161,32 @@ impl<'a, S, W> View<'a, S, W> {
             } else {
                 open
             };
+            let enclosure = if open && !opened { Some(id) } else { enclosure };
             if let Some(Site::Term(b)) = node.kind.site()
                 && self.selected(b)
             {
+                let outgoing = p.outgoing(b).expect("verified edges");
+                if let Some(root) = enclosure {
+                    let inside = root.0..p.nodes()[root.0].end;
+                    for &edge in outgoing {
+                        let target = self.f.edge(edge).expect("verified edge").target;
+                        let owner = p.site(Site::Term(target)).expect("verified target").owner;
+                        if !inside.contains(&owner.0) {
+                            self.exits.insert(edge);
+                            self.labels.insert(target);
+                        }
+                    }
+                }
                 let linear_cut = matches!(node.kind, D::Transfer { .. })
-                    && p.outgoing(b)
-                        .expect("verified edges")
-                        .iter()
-                        .any(|&id| self.needs_goto(id));
+                    && outgoing.iter().any(|&id| self.needs_goto(id));
                 if opened || linear_cut {
                     self.explicit.insert(b);
                 }
-                if open {
+                if open || !self.parameters(b).is_empty() {
                     self.labels.insert(b);
                 }
             }
-            self.mark_open(id, opened);
+            self.mark_open(id, opened, enclosure);
         }
     }
 
@@ -254,7 +289,19 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                     (self.emit)(Event::Statement(site), d)?
                 }
                 D::Verbatim(Site::Term(b)) => (self.emit)(Event::Transfer(b, T::Explicit), d)?,
-                D::Transfer { block, style } => (self.emit)(Event::Transfer(block, style), d)?,
+                D::Transfer { block, mut style } => {
+                    let edge = EdgeId {
+                        source: block,
+                        ordinal: 0,
+                    };
+                    if style == T::Fallthrough
+                        && next_edge != Some(edge)
+                        && self.view.args(edge).next().is_some()
+                    {
+                        style = T::Bind;
+                    }
+                    (self.emit)(Event::Transfer(block, style), d)?;
+                }
                 D::Conditional { first, structured } => {
                     if structured {
                         self.conditional(id, first, d, false, next_edge)?;
@@ -426,7 +473,20 @@ impl<S, W, F: FnMut(Event, usize) -> io::Result<()>> Walker<'_, '_, S, W, F> {
                 let implicit = matches!(node.kind, D::Sequence(Sequence::ImplicitElse(_)));
                 if !implicit
                     || p.children(arm).any(|(_, n)| {
-                        matches!(n.kind, D::Edge { id, .. } if self.view.needs_goto(id))
+                        let binding = if let D::Edge { id, .. } = n.kind {
+                            self.view.needs_goto(id) || self.view.args(id).next().is_some()
+                        } else if let D::Transfer { block, .. } = n.kind {
+                            self.view
+                                .args(EdgeId {
+                                    source: block,
+                                    ordinal: 0,
+                                })
+                                .next()
+                                .is_some()
+                        } else {
+                            false
+                        };
+                        binding
                             || n.kind
                                 .site()
                                 .is_some_and(|s| self.view.explicit(block(s)) || edited(f, s))
