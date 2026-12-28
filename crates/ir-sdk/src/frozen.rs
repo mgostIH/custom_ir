@@ -26,7 +26,7 @@ use ir_core::{
     ast::{Bits, ContextId, Function, RegId},
     provenance::{Address, Provenance},
 };
-use ir_eval::sandbox::{self, CalleeResolver, MemoryRegion, ScratchBufferSpec, Verdict};
+use ir_eval::sandbox::{self, CalleeResolver, MemoryRegion, ScratchBufferSpec};
 use ir_report::{
     dossier::{Image as DossierImage, ReadonlyContract},
     pseudo::{DecompFunc, DecompRequest},
@@ -36,7 +36,10 @@ use ir_sat::{
     equiv::{PrivateStack, RamLimits},
     path::{Limits as PathLimits, SolverBudget},
 };
-use ir_workbench::claim;
+use ir_workbench::claim::{
+    self,
+    snapshot::preservation::{BoundSnapshot, EntryDomain, check_transfer},
+};
 
 use crate::{
     compare::CompareObserve,
@@ -48,7 +51,7 @@ use crate::{
     inspect::{CfgBlockSummary, CfgSummary, DisasmInst, DisasmListing, IrListing, PseudoInput, PseudoListing},
     options::{ByteLen, GuestSpan, PseudoStyle, StackLayout},
     program::{Code, CodeState},
-    target::{Gba, N64, Register, Target, X86Target},
+    target::{Elf64, Gba, N64, Register, Target, X86Reg, X86Target},
     view::FuncRef,
 };
 
@@ -56,7 +59,12 @@ pub use ir_analysis::snapshot::{
     CodeSnapshot, FetchExtent, PlacementBinding, SNAPSHOT_LIFT_POLICY_VERSION, SnapshotDiscovery,
     SnapshotError, SnapshotKey, SnapshotLiftPolicy,
 };
-pub use ir_eval::sandbox::IncompleteInitialization;
+pub use ir_eval::sandbox::{IncompleteInitialization, Verdict};
+pub use ir_sat::spec::{Byte, ExactLimits, Region, RegionKind, WordInit};
+pub use ir_workbench::claim::snapshot::preservation::{
+    BindingError, FirstBadStep, FramePreservation, Incomplete, Outcome as PreservationOutcome,
+    PreservationEvidence, Publication, Report as PreservationReport, TemporalExclusion, Violation,
+};
 pub use ir_workbench::claim::snapshot::{
     AssumesFrozenFetchWindow, FrozenCheckResult, FrozenCompareVerdict, FrozenConditionalClaim,
     FrozenConditionalEquivalence, FrozenDecision, FrozenDivergence, FrozenInconclusive,
@@ -317,6 +325,20 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
     /// complete byte-by-byte initialization of the output span, and return an
     /// immutable [`FrozenCode<T>`] bound to [`SnapshotOriginView::SandboxEvaluated`].
     pub fn run(self) -> Result<FrozenCode<T>> {
+        self.evaluate(|out| {
+            if out.run.verdict != Verdict::Returned {
+                return Err(SdkError::analysis(format!(
+                    "materialization producer did not return cleanly: {:?}",
+                    out.run.verdict
+                )));
+            }
+            out.freeze("returned").map_err(|e| SdkError::analysis(e.to_string()))
+        })?
+    }
+
+    // Both stop policies use the same validated inputs, resolver and output
+    // mappings. Consume the final state while the sandbox's borrows are live.
+    fn evaluate<R>(self, finish: impl FnOnce(Materialization<'_>) -> R) -> Result<R> {
         let output = self.output.ok_or_else(|| {
             SdkError::invalid_argument(
                 "MaterializeBuilder requires output_span(...) or output_buffer(...)",
@@ -545,12 +567,6 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
         if let Some(error) = resolver.mapping_error.take() {
             return Err(SdkError::invalid_argument(error));
         }
-        if run.verdict != Verdict::Returned {
-            return Err(SdkError::analysis(format!(
-                "materialization producer did not return cleanly: {:?}",
-                run.verdict
-            )));
-        }
         let out_addr = match out_name {
             Some(name) => {
                 run.state
@@ -561,26 +577,184 @@ impl<'a, T: Target, K: CodeState> MaterializeBuilder<'a, T, K> {
             }
             None => uninit_spans[0].0,
         };
-        let bytes = run
-            .state
-            .read_fully_initialized_span(out_addr, expected_len)
-            .map_err(|e| SdkError::analysis(format!("incomplete materialized output: {e}")))?;
-        let placement =
-            PlacementBinding::new(out_addr, bytes.len(), self.output_context, T::MACHINE)
-                .map_err(|e| SdkError::analysis(e.to_string()))?;
-        let snapshot = CodeSnapshot::new(placement, bytes, self.policy)
+        let placement = PlacementBinding::new(out_addr, expected_len, self.output_context, T::MACHINE)
+            .map_err(|e| SdkError::analysis(e.to_string()))?;
+        Ok(finish(Materialization {
+            image,
+            producer: entry,
+            placement,
+            policy: self.policy,
+            run,
+        }))
+    }
+}
+
+struct Materialization<'a> {
+    image: &'a ir_image::AdmittedImage,
+    producer: Address,
+    placement: PlacementBinding,
+    policy: SnapshotLiftPolicy,
+    run: sandbox::SandboxResult<'a>,
+}
+
+impl Materialization<'_> {
+    fn freeze<T: Target>(&self, stop: &str) -> Result<FrozenCode<T>, TransferError> {
+        let bytes = self.run.state
+            .read_fully_initialized_span(self.placement.base(), self.placement.len())
+            .map_err(TransferError::IncompleteOutput)?;
+        let snapshot = CodeSnapshot::new(self.placement, bytes, self.policy)
             .map_err(|e| SdkError::analysis(e.to_string()))?;
         let origin = SnapshotOrigin::from_trusted_sandbox_evaluation(
-            &snapshot,
-            image.digest().to_owned(),
-            entry,
-            "returned",
+            &snapshot, self.image.digest(), self.producer, stop,
         )
         .map_err(SdkError::analysis)?;
         Ok(FrozenCode {
             snapshot,
             origin,
             _target: PhantomData,
+        })
+    }
+}
+
+/// A normal return, a limit and an unresolved call outside the output are
+/// different failed handoffs. Retain the sandbox verdict, including its PC.
+#[derive(Debug)]
+pub enum TransferError {
+    Setup(SdkError),
+    UnexpectedStop(Verdict),
+    IncompleteOutput(IncompleteInitialization),
+    OpaqueStackPointer,
+    InvalidReturnSlot(IncompleteInitialization),
+}
+
+impl From<SdkError> for TransferError {
+    fn from(error: SdkError) -> Self {
+        Self::Setup(error)
+    }
+}
+
+impl std::fmt::Display for TransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Setup(e) => e.fmt(f),
+            Self::UnexpectedStop(stop) => write!(f, "no transfer into the output: {stop:?}"),
+            Self::IncompleteOutput(e) => write!(f, "incomplete materialized output: {e}"),
+            Self::OpaqueStackPointer => f.write_str("transfer has no concrete stack pointer"),
+            Self::InvalidReturnSlot(e) => write!(f, "unavailable transfer return slot: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TransferError {}
+
+impl<K: CodeState> MaterializeBuilder<'_, Elf64, K> {
+    /// Stop on the producer's actual jump or call into the output, **before**
+    /// executing any emitted instruction. Unlike [`Self::run`], a return is
+    /// not a handoff. The output must be fully initialized at that very exit.
+    pub fn run_to_transfer(self) -> Result<MaterializedTransfer, TransferError> {
+        let scratch = matches!(self.output, Some(OutputTarget::ScratchBuffer { .. }));
+        self.evaluate(|out| {
+            // The sandbox resolves external transfers before fetching at the
+            // destination. Only an attributed native jump/call into our own
+            // non-image window is a boundary; never accept an arbitrary
+            // unmodeled callee, a corrupted RET or a synthetic fallthrough.
+            let Verdict::UnmodeledCall { target, pc: Some(site) } = out.run.verdict else {
+                return Err(TransferError::UnexpectedStop(out.run.verdict));
+            };
+            let pc = |at: Address| {
+                Elf64::MACHINE.pc(at.context, at.pc).map_err(|e| SdkError::target(e.to_string()))
+            };
+            if target.context != out.placement.arch_context()
+                || !out.placement.extent().contains_range(target.pc, 1)
+                || !out.image.decode(pc(site)?).map_err(|e| SdkError::analysis(e.to_string()))?
+                    .is_some_and(|u| u.exits.is_jump() || u.exits.call_site().is_some())
+            {
+                return Err(TransferError::UnexpectedStop(out.run.verdict));
+            }
+            // Fixed spans were checked before execution. Scratch addresses
+            // are known only after the sandbox has laid out its buffers.
+            if scratch {
+                check_fixed_output_overlap(
+                    out.image, out.producer, out.placement.base(), out.placement.len(),
+                )
+                .map_err(SdkError::invalid_argument)?;
+            }
+            let code = out.freeze("transfer")?;
+            let state = out.run.state;
+            let sp = state.registers.get(&X86Reg::RSP.id())
+                .ok_or(TransferError::OpaqueStackPointer)?.low_u64();
+            let slot = state.read_fully_initialized_span(sp, 8)
+                .map_err(TransferError::InvalidReturnSlot)?;
+            // An invalidated flag can still have an old carrier in the
+            // sandbox register bank. Never pin that stale value at entry.
+            let registers = state.registers.into_iter()
+                .filter(|(id, _)| {
+                    X86Reg::from_id(*id).is_some()
+                        && ir_workbench::eval_status::X86_LAYOUT.slot(*id)
+                            .is_none_or(|slot| state.observations.valid(slot))
+                })
+                .map(|(id, value)| (id, WordInit::Fixed(value)))
+                .collect();
+            let slot = Region::absolute(
+                sp, slot.into_iter().map(Byte::fixed).collect(), RegionKind::Ram,
+            )
+            .map_err(SdkError::analysis)?;
+            Ok(MaterializedTransfer {
+                code,
+                site,
+                entry: pc(target)?,
+                domain: EntryDomain { registers, regions: vec![slot], requires: None },
+            })
+        })?
+    }
+}
+
+/// One sandbox handoff. Only the producer prefix was run; this is neither a
+/// general theorem about the producer nor evidence of instruction publication.
+///
+/// ```compile_fail,E0277
+/// use ir_sdk::frozen::MaterializedTransfer;
+/// fn image(t: MaterializedTransfer) -> ir_image::AdmittedImage { t.into() }
+/// ```
+/// ```compile_fail,E0277
+/// use ir_sdk::frozen::MaterializedTransfer;
+/// fn prove(t: MaterializedTransfer) -> ir_workbench::claim::ProvedOnMachine { t.into() }
+/// ```
+/// ```compile_fail,E0277
+/// use ir_sdk::frozen::MaterializedTransfer;
+/// let _: MaterializedTransfer = serde_json::from_str("{}").unwrap();
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct MaterializedTransfer {
+    code: FrozenCode<Elf64>,
+    site: Address,
+    entry: ExecutionPc,
+    domain: EntryDomain,
+}
+
+impl MaterializedTransfer {
+    pub fn site(&self) -> Address {
+        self.site
+    }
+
+    pub fn entry(&self) -> FrozenFuncRef<'_, Elf64> {
+        FrozenFuncRef { code: &self.code, entry: self.entry }
+    }
+
+    /// Check a proposed target against the observed destination and all
+    /// emitted bytes. Keep the *producer's* origin, concrete registers and
+    /// return slot, not the proposed snapshot's provenance. Any additional
+    /// memory supplied by the caller remains an explicit input premise.
+    pub fn bind(
+        &self,
+        snapshot: &CodeSnapshot,
+        entry: Address,
+    ) -> Result<PreservationBuilder<'_>, BindingError> {
+        check_transfer(self.code.snapshot(), self.entry.address(), snapshot, entry)?;
+        Ok(PreservationBuilder {
+            domain: self.domain.clone(),
+            ..self.entry().preservation()
         })
     }
 }
@@ -882,6 +1056,95 @@ impl<T: Target> std::fmt::Debug for FrozenFuncRef<'_, T> {
             .field("key", &self.code.key())
             .field("entry", &self.entry.address())
             .finish()
+    }
+}
+
+/// Bounded preservation of a mutable fetch window. No cache invalidation,
+/// caller invariant or static machine authority is inferred.
+///
+/// ```compile_fail,E0277
+/// use ir_sdk::frozen::PreservationEvidence;
+/// fn promote(e: PreservationEvidence) -> ir_workbench::claim::ProvedOnMachine { e.into() }
+/// ```
+/// ```compile_fail,E0277
+/// use ir_sdk::frozen::PreservationEvidence;
+/// fn promote(e: PreservationEvidence) -> ir_image::AdmittedImage { e.into() }
+/// ```
+/// ```compile_fail,E0599
+/// use ir_sdk::{FrozenFuncRef, N64};
+/// fn stale_icache(f: FrozenFuncRef<'_, N64>) { let _ = f.preservation(); }
+/// ```
+#[must_use]
+pub struct PreservationBuilder<'a> {
+    func: FrozenFuncRef<'a, Elf64>,
+    publication: Publication,
+    domain: EntryDomain,
+    limits: ExactLimits,
+}
+
+impl<'a> FrozenFuncRef<'a, Elf64> {
+    /// Check a frozen entry independently of any producer. For a particular
+    /// observed handoff use [`MaterializedTransfer::bind`] instead.
+    pub fn preservation(&self) -> PreservationBuilder<'a> {
+        PreservationBuilder {
+            func: *self,
+            publication: Publication::Undeclared,
+            domain: EntryDomain::default(),
+            limits: ExactLimits::default(),
+        }
+    }
+}
+
+impl PreservationBuilder<'_> {
+    /// Assume serialized publication, coherent instruction fetch, flat
+    /// identity-mapped data aliases and no concurrent writers.
+    pub fn assume_coherent_fetch(mut self) -> Self {
+        self.publication = Publication::CoherentIdentity;
+        self
+    }
+
+    /// Fixed or symbolic input in the SysV architectural register bank.
+    pub fn register(mut self, reg: X86Reg, init: WordInit) -> Result<Self, BindingError> {
+        init.validate().map_err(BindingError::InvalidInput)?;
+        if reg.width() != Some(init.width()) || self.domain.registers.contains_key(&reg.id()) {
+            return Err(BindingError::InvalidInput(format!("wrong width or duplicate {reg:?}")));
+        }
+        self.domain.registers.insert(reg.id(), init);
+        Ok(self)
+    }
+
+    /// Map an absolute physical region at a guest VA. Compatible writable
+    /// aliases share the original RAM array, including aliases into code.
+    /// Non-identity translations and device effects are not modeled.
+    pub fn mapping(mut self, guest: u64, backing: Region) -> Result<Self, BindingError> {
+        if backing.kind == RegionKind::MmioWrite {
+            return Err(BindingError::PartialEffect);
+        }
+        if backing.absolute_base() != Ok(guest) {
+            return Err(BindingError::AmbiguousAlias);
+        }
+        let fetch = self.func.code().placement().extent();
+        if backing.kind == RegionKind::ReadOnly
+            && guest <= fetch.last_inclusive()
+            && guest + (backing.span.len.get() - 1) >= fetch.start()
+        {
+            return Err(BindingError::AmbiguousAlias);
+        }
+        self.domain.regions.push(backing);
+        Ok(self)
+    }
+
+    pub fn limits(mut self, limits: ExactLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn run(self) -> Result<PreservationEvidence, BindingError> {
+        let code = self.func.code();
+        let subject = BoundSnapshot::from_snapshot(
+            code.snapshot(), self.func.address(), code.origin().clone(), self.publication,
+        )?;
+        Ok(subject.check(self.domain, self.limits))
     }
 }
 

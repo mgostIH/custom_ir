@@ -13,7 +13,7 @@ use ir_workbench::claim::snapshot::{
     SnapshotOrigin,
     emitter::{BoundLeaf, EmitterCheck, EmitterOutcome},
     preservation::{
-        BoundSnapshot, EntryDomain, FramePreservation, Outcome, Report, TemporalExclusion,
+        BoundSnapshot, EntryDomain, FramePreservation, Outcome, Publication, Report, TemporalExclusion,
     },
 };
 
@@ -37,7 +37,9 @@ fn bind(code: &CodeSnapshot, pc: u64) -> Result<BoundSnapshot, String> {
             pc,
         },
         SnapshotOrigin::detached_bytes(code),
+        Publication::CoherentIdentity,
     )
+    .map_err(|e| e.to_string())
 }
 
 fn word(v: u64) -> Bits {
@@ -212,7 +214,8 @@ fn interior_store_is_replayed_at_the_original_pc_not_faulted_or_folded() -> Resu
         BoundSnapshot::from_snapshot(
             &other,
             other.placement().start_address(),
-            SnapshotOrigin::detached_bytes(&code)
+            SnapshotOrigin::detached_bytes(&code),
+            Publication::CoherentIdentity,
         )
         .is_err()
     );
