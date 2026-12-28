@@ -683,11 +683,18 @@ impl Index {
                 | ImagePlacement::Cartridge { .. } | ImagePlacement::MappedBoot { .. } => None,
             };
             if let Some((admit, base)) = placed {
-                let replay = if self.reuse.is_some() { "Replay::From(\"BASE_INDEX\".into())" } else { "Replay::Record" };
+                let (replay, note) = if self.reuse.is_some() {
+                    ("Replay::From(\"BASE_INDEX\".into())",
+                     " // SCC replay requires the same executable identity. A CLI-built BASE_INDEX falls back to cold analysis in a separate SDK executable.")
+                } else {
+                    ("Replay::Record", "")
+                };
                 recommended_commands.push(format!(
-                    "ir_sdk: let program = {admit}(patched_bytes, PlacementRequest::at({base:#x}))?; \
+                    "ir_sdk: let source = std::path::PathBuf::from(\"PATCHED_IMAGE\"); \
+                     let program = {admit}(std::fs::read(&source)?, PlacementRequest::at({base:#x}))?; \
                      let mut request = IndexBuildRequest::new(&program); request.options.replay = {replay}; \
-                     request.output = Some(IndexOutput::new(\"NEW_INDEX\")); request.build()?;"
+                     let mut output = IndexOutput::new(\"NEW_INDEX\"); output.sources.push(source); \
+                     request.output = Some(output); request.build()?;{note}"
                 ));
             } else {
                 let input = match target.abi_id() {
@@ -1226,7 +1233,10 @@ mod tests {
                 let [hint] = impact.recommended_commands() else { panic!("expected one rebuild recommendation") };
                 assert!(!hint.contains("custom-ir index"));
                 assert!(hint.contains(loader) && hint.contains(&format!("PlacementRequest::at({:#x})", placement.load_base())));
+                assert!(hint.contains("std::fs::read(&source)") && hint.contains("output.sources.push(source)"));
                 assert!(hint.contains(policy));
+                assert_eq!(hint.contains("same executable identity"), index.reuse.is_some());
+                assert_eq!(hint.contains("cold analysis"), index.reuse.is_some());
             }
         }
         Ok(())

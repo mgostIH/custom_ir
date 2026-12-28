@@ -13,6 +13,7 @@ fi
 
 REV="$1"
 OUT="$2"
+unset CDPATH
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASELINE_TARGET="${CARGO_BASELINE_TARGET_DIR:-/tmp/custom_ir-baseline-target}"
 SOLVER="$ROOT/../sat_solver"
@@ -33,9 +34,18 @@ cleanup() {
   rm -rf -- "$PAIR" || status=1
   exit "$status"
 }
+cargo_pid=
+cancel() {
+  trap '' INT TERM
+  if [[ -n "$cargo_pid" ]]; then
+    kill -s "$1" -- "-$cargo_pid" 2>/dev/null || :
+    wait "$cargo_pid" 2>/dev/null || :
+  fi
+  exit "$2"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'cancel INT 130' INT
+trap 'cancel TERM 143' TERM
 
 COMMIT="$(git -C "$ROOT" rev-parse --verify --end-of-options "$REV^{commit}")"
 git -C "$ROOT" worktree add --detach "$WORKTREE" "$COMMIT" >/dev/null
@@ -48,7 +58,14 @@ if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]] ||
 fi
 git -C "$SOLVER" worktree add --detach "$PAIR/sat_solver" "$PIN" >/dev/null
 mkdir -p "$BASELINE_TARGET" "$(dirname "$OUT")"
+# Give Cargo and its build workers a separate process group. Bash can
+# interrupt wait to forward cancellation before removing either checkout.
+set -m
 RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$BASELINE_TARGET" \
-  cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir
+  cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir &
+cargo_pid=$!
+wait "$cargo_pid"
+cargo_pid=
+set +m
 cp "$BASELINE_TARGET/release/custom-ir" "$OUT"
 sha256sum "$OUT"

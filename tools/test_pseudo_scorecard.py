@@ -272,6 +272,8 @@ class ScorecardTests(unittest.TestCase):
     def test_redundant_zext_counts_positions_not_overlapping_patterns(self):
         prefix = 'bb1(%1: bv32, %2: bv16):\n'
         for expr, count in [
+            ('zext32(zext32(%1))', 2),
+            ('zext32(zext32(%2))', 1),
             ('zext64(zext32(%1))', 1),
             ('zext64(zext32(%2))', 1),
             ('zext64(zext32(zext16(%2)))', 2),

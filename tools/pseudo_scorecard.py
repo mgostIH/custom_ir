@@ -264,7 +264,10 @@ def bit_patterns(tokens):
                 if operand_width(arg) == width:
                     redundant_zext.add(start - 1)
             elif opens.get(end - 1) == arg + 1 and re.fullmatch(r'zext\d+', tokens[arg]):
-                if int(tokens[arg][4:]) <= width:
+                inner_width = int(tokens[arg][4:])
+                if inner_width == width:
+                    redundant_zext.add(start - 1)
+                elif inner_width < width:
                     redundant_zext.add(arg)
 
     signs = masks = 0
