@@ -34,18 +34,9 @@ cleanup() {
   rm -rf -- "$PAIR" || status=1
   exit "$status"
 }
-cargo_pid=
-cancel() {
-  trap '' INT TERM
-  if [[ -n "$cargo_pid" ]]; then
-    kill -s "$1" -- "-$cargo_pid" 2>/dev/null || :
-    wait "$cargo_pid" 2>/dev/null || :
-  fi
-  exit "$2"
-}
 trap cleanup EXIT
-trap 'cancel INT 130' INT
-trap 'cancel TERM 143' TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 COMMIT="$(git -C "$ROOT" rev-parse --verify --end-of-options "$REV^{commit}")"
 git -C "$ROOT" worktree add --detach "$WORKTREE" "$COMMIT" >/dev/null
@@ -58,14 +49,83 @@ if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]] ||
 fi
 git -C "$SOLVER" worktree add --detach "$PAIR/sat_solver" "$PIN" >/dev/null
 mkdir -p "$BASELINE_TARGET" "$(dirname "$OUT")"
-# Give Cargo and its build workers a separate process group. Bash can
-# interrupt wait to forward cancellation before removing either checkout.
-set -m
+
+# The supervisor is our only background job. Bash sets $! as part of launching
+# it, so a trap cannot miss the job between launch and a PID assignment.
+cancel_build() {
+  trap '' INT TERM
+  if [[ -n "${!:-}" ]]; then
+    kill -TERM "$!" 2>/dev/null || :
+    wait -f "$!" 2>/dev/null || :
+  fi
+  exit "$1"
+}
+trap 'cancel_build 130' INT
+trap 'cancel_build 143' TERM
 RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$BASELINE_TARGET" \
-  cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir &
-cargo_pid=$!
-wait "$cargo_pid"
-cargo_pid=
-set +m
+  python3 - cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir <<'PY' &
+import os
+import signal
+import subprocess
+import sys
+import time
+
+# Adopt orphaned workers on Linux: an unreaped zombie keeps its group alive
+# even after SIGKILL, and container PID 1 may never reap it.
+if sys.platform == "linux":
+    import ctypes
+    PR_SET_CHILD_SUBREAPER = 36
+    if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+        sys.exit("cannot supervise orphaned Cargo workers")
+
+cancelled = 0
+
+def cancel(signum, frame):
+    global cancelled
+    cancelled = cancelled or signum
+
+signal.signal(signal.SIGINT, cancel)
+signal.signal(signal.SIGTERM, cancel)
+if cancelled:
+    sys.exit(128 + cancelled)
+# A signal during Popen is latched until the new session's PGID is known.
+cargo = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=True)
+
+def signal_group(signum):
+    try:
+        os.killpg(cargo.pid, signum)
+        return True
+    except ProcessLookupError:
+        return False
+
+deadline = None
+while True:
+    status = cargo.poll()  # A stopped leader is still running.
+    if status is not None:
+        try:
+            while os.waitpid(-cargo.pid, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+        if not signal_group(0):
+            break
+    if cancelled or status is not None:
+        if deadline is None:
+            signal_group(signal.SIGCONT)
+            signal_group(signal.SIGTERM)
+            deadline = time.monotonic() + 1
+        elif time.monotonic() >= deadline:
+            signal_group(signal.SIGKILL)
+            deadline = float("inf")
+    time.sleep(0.025)
+
+if cancelled:
+    sys.exit(128 + cancelled)
+sys.exit(status if status >= 0 else 128 - status)
+PY
+wait -f "$!"
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 cp "$BASELINE_TARGET/release/custom-ir" "$OUT"
 sha256sum "$OUT"
