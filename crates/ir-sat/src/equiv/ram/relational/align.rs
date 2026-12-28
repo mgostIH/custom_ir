@@ -67,6 +67,10 @@ pub(super) struct ScheduleCtx<'a> {
     pub(super) sampled: bool,
 }
 
+fn tail_quota(stride: usize, pointer: bool) -> Option<usize> {
+    stride.checked_sub(usize::from(pointer)).filter(|&n| n >= 1)
+}
+
 impl<'a> ScheduleCtx<'a> {
     /// The peer has already exited: another cut here is a failed alignment,
     /// never a successor of the paired loop. Keep it as a proof obligation
@@ -76,7 +80,8 @@ impl<'a> ScheduleCtx<'a> {
     ) -> Result<(), RamError> {
         // A unilateral tail has one finite quota. It may never replenish
         // that quota by returning to the paired cut.
-        let count = self.strides[side] - usize::from(self.pointers.is_some());
+        let count = tail_quota(self.strides[side], self.pointers.is_some())
+            .ok_or("scalar tail requires a positive header quota")?;
         let cut = Some((self.headers[side], count));
         let mut tail = e.run_one(self.fs[side], self.contract, self.limits, cut, Some(start), side)?;
         if let Some(unmatched) = tail.cut.take() {
@@ -200,4 +205,18 @@ pub(super) fn align_entries<'a>(
         return Err(last_align_err.unwrap_or_else(|| "entry segments did not align".into()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tail_quota;
+
+    #[test]
+    fn a_scalar_tail_cannot_wrap_or_resume_with_zero_quota() {
+        assert_eq!(tail_quota(0, true), None);
+        assert_eq!(tail_quota(1, true), None);
+        assert_eq!(tail_quota(0, false), None);
+        assert_eq!(tail_quota(2, true), Some(1));
+        assert_eq!(tail_quota(2, false), Some(2));
+    }
 }

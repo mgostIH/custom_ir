@@ -95,7 +95,9 @@ fn check_cycles(
     let mut color = vec![0u8; n];
     let mut stack = Vec::new();
     for root in 0..n {
-        if color[root] != 0 || is_cut(root) {
+        // Only incoming edges are cut. A cut's own successors still need
+        // bounds checks, even when every vertex is a cut.
+        if color[root] != 0 {
             continue;
         }
         stack.push((root, 0));
@@ -166,8 +168,11 @@ impl<const N: usize> Product<N> {
             // Dead IR blocks do not belong to the executable product.
             check_cycles(
                 n,
-                |i| i == header || ranks[i] == n,
+                |i| i == header,
                 |i, arm| {
+                    if ranks[i] == n {
+                        return None;
+                    }
                     f.blocks[i]
                         .term
                         .edges()
@@ -193,5 +198,26 @@ impl<const N: usize> Product<N> {
 
     pub(crate) fn resume<S>(&self, cut: &Cut<S, N>) -> [(usize, usize); N] {
         std::array::from_fn(|i| (cut.locations[i], self.strides[i]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_checks_outgoing_header_targets() -> Result<(), String> {
+        let mut f =
+            ir_core::text::parse("fn @loop() -> () { entry: jump head\n head: jump head }")?;
+        let edge = f.blocks[1].term.edges_mut().next().expect("header jump");
+        edge.block = ir_core::ast::BlockId(2);
+        assert!(matches!(
+            Product::new([&f], [1], [1]),
+            Err(Error::InvalidTarget {
+                phase: 1,
+                target: 2
+            })
+        ));
+        Ok(())
     }
 }

@@ -39,10 +39,18 @@ pub trait Execution<const N: usize> {
 /// bind the actual graph, semantics, domain, observations and dependencies.
 #[derive(Debug)]
 pub struct Checked {
+    progress: Progress,
     evidence: Vec<(Origin, UnsatCert)>,
 }
 
 impl Checked {
+    /// [`Progress::Matched`] establishes partial correctness only. Matched
+    /// steps may repeat forever. [`Progress::Ranked`] also establishes
+    /// termination, hence total correctness for the checked semantics.
+    pub fn progress(&self) -> Progress {
+        self.progress
+    }
+
     pub fn evidence(&self) -> &[(Origin, UnsatCert)] {
         &self.evidence
     }
@@ -226,6 +234,9 @@ impl<const N: usize> PhaseGraph<N> {
                 Discharge::Refuted(goal) => return Err(Error::Refuted { from, goal }),
             }
         }
-        Ok(Checked { evidence })
+        Ok(Checked {
+            progress: self.progress,
+            evidence,
+        })
     }
 }

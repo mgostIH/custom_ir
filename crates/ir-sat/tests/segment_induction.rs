@@ -35,6 +35,32 @@ fn check<const N: usize>(
 }
 
 #[test]
+fn malformed_phase_graphs_fail_before_execution() {
+    assert_eq!(
+        PhaseGraph::<1>::new(vec![], Progress::Ranked).expect_err("no entry"),
+        Error::EmptyGraph
+    );
+    let cut = phase([0], Boundary::Cut, vec![edge(1, [1])]);
+    assert_eq!(
+        PhaseGraph::new(vec![cut], Progress::Matched).expect_err("invalid successor"),
+        Error::InvalidTarget {
+            phase: 0,
+            target: 1
+        }
+    );
+    for node in [
+        phase([0], Boundary::Flow, vec![]),
+        phase([0], Boundary::Cut, vec![]),
+        phase([0], Boundary::Exit, vec![edge(0, [1])]),
+    ] {
+        assert_eq!(
+            PhaseGraph::new(vec![node], Progress::Ranked).expect_err("invalid boundary"),
+            Error::InvalidBoundary(0)
+        );
+    }
+}
+
+#[test]
 fn a_single_side_cycle_has_a_closed_witness() {
     let graph = PhaseGraph::new(
         vec![
@@ -149,7 +175,8 @@ fn mutual_and_alternating_stutter_cannot_replenish_credit() -> Result<(), Error>
     );
     // Only the matched 4:1 transition can reset the finite stutter budget.
     let steps = [[1, 0], [0, 1], [4, 1]];
-    stutters(&steps, &[2, 1, 0], Progress::Matched)?;
+    let checked = stutters(&steps, &[2, 1, 0], Progress::Matched)?;
+    assert_eq!(checked.progress(), Progress::Matched);
     assert_eq!(
         stutters(&steps, &[2, 1, 0], Progress::Ranked).expect_err("not terminating"),
         Error::Refuted {
@@ -180,7 +207,9 @@ enum Schedule {
     Correct,
     NoShort,
     NoTail,
+    ExtraArm,
     GuardGap,
+    CutGuardGap,
     WrongRate,
     Clipped,
     BadBulk,
@@ -268,11 +297,18 @@ impl Execution<2> for Schedule {
                 if *self != Self::NoTail {
                     out.push(Arm::new(1, edge(4, [K, 1]), s.not(more), next));
                 }
+                if *self == Self::ExtraArm {
+                    out.push(Arm::new(2, edge(4, [K, 1]), s.ff(), next));
+                }
                 out
             }
             4 => {
                 let done = s.eq(n, zero);
-                let more = s.not(done);
+                let more = if *self == Self::CutGuardGap {
+                    s.bvugt(n, one)
+                } else {
+                    s.not(done)
+                };
                 let next = [s.bvsub(n, one), s.bvadd(left, one), s.bvadd(right, one)];
                 let mut tail = Arm::new(0, edge(4, BOTH), more, next);
                 if *self == Self::Clipped {
@@ -313,6 +349,7 @@ impl Execution<2> for Schedule {
 fn short_or_prologue_bulk_tail_covers_every_length() -> Result<(), Error> {
     let plan = sequential()?;
     let proof = check(&plan, &Schedule::Correct, 8)?;
+    assert_eq!(proof.progress(), Progress::Ranked);
     assert_eq!(
         proof
             .evidence()
@@ -339,6 +376,17 @@ fn missing_edges_guard_gaps_wrong_stride_and_clipping_fail_closed() -> Result<()
     for (mutation, expected) in [
         (Schedule::NoShort, Error::MissingEdge { phase: 0, arm: 1 }),
         (Schedule::NoTail, Error::MissingEdge { phase: 3, arm: 1 }),
+        (
+            Schedule::ExtraArm,
+            Error::UnexpectedEdge { phase: 3, arm: 2 },
+        ),
+        (
+            Schedule::CutGuardGap,
+            Error::Refuted {
+                from: Origin::Cut(4),
+                goal: Goal::Coverage(4),
+            },
+        ),
         (
             Schedule::GuardGap,
             Error::Refuted {
@@ -433,7 +481,9 @@ impl Execution<1> for Nested {
         let end = s.eq(inner, zero);
         let next = [
             if *self == Self::IncreaseOuter {
-                s.bvadd(outer, one)
+                // Raise the outer rank without wrapping to zero and
+                // independently violating the inner cut's invariant.
+                s.bv_ones(8)
             } else {
                 outer
             },
@@ -486,7 +536,11 @@ fn nested_rank_orders_inner_steps_and_outer_resets() -> Result<(), Error> {
         Progress::Ranked,
     )?;
     check(&plan, &Nested::Correct, 4)?;
-    for (mutation, to) in [(Nested::StallInner, 1), (Nested::StallOuter, 0)] {
+    for (mutation, to) in [
+        (Nested::StallInner, 1),
+        (Nested::StallOuter, 0),
+        (Nested::IncreaseOuter, 1),
+    ] {
         assert_eq!(
             check(&plan, &mutation, 4).expect_err("non-decreasing loop"),
             Error::Refuted {
@@ -495,13 +549,6 @@ fn nested_rank_orders_inner_steps_and_outer_resets() -> Result<(), Error> {
             }
         );
     }
-    assert!(matches!(
-        check(&plan, &Nested::IncreaseOuter, 4),
-        Err(Error::Refuted {
-            from: Origin::Cut(1),
-            ..
-        })
-    ));
     Ok(())
 }
 
@@ -579,9 +626,10 @@ fn carries_at_64_and_128_bits_are_not_decreases() -> Result<(), Error> {
 #[derive(PartialEq)]
 enum Store {
     Masked,
-    Restored,
+    Restored(u32),
     OutOfFrame,
     BadSlice,
+    FalseSlice(u64),
 }
 
 impl Execution<1> for Store {
@@ -611,16 +659,20 @@ impl Execution<1> for Store {
             endian: Endian::Big,
             align: 1,
         };
-        let wrap = if *self == Self::Restored {
-            s.tt()
+        let (start, wrap) = if let Self::Restored(width) = *self {
+            (s.bv_ones(width), s.tt())
         } else {
-            s.ff()
+            (last, s.ff())
         };
         let lanes = Footprint::new(access, Commit::Masked(Box::new([s.tt(), wrap])))
             .map_err(Error::Footprint)?;
         // The second byte wraps to zero. The exit image restores it even
         // when it committed, so only exclusion can catch the temporal hit.
-        arm.exclude(s, last, &lanes, &[low])?;
+        arm.exclude(s, start, &lanes, &[low])?;
+        if let Self::FalseSlice(n) = *self {
+            let bound = s.bv_u64(n, 8);
+            arm.for_all(s, bound, |s, _| Ok(s.ff()))?;
+        }
         let length = s.declare_bv("length", 8);
         arm.for_all(s, length, |s, i| {
             let index = s.zext(i, 56);
@@ -640,18 +692,41 @@ impl Execution<1> for Store {
     }
 }
 
-#[test]
-fn physical_frame_temporal_exclusion_and_symbolic_slice_are_distinct_goals() -> Result<(), Error> {
-    let plan = PhaseGraph::new(
+fn store_plan() -> Result<PhaseGraph<1>, Error> {
+    PhaseGraph::new(
         vec![
             phase([0], Boundary::Flow, vec![edge(1, [1])]),
             phase([1], Boundary::Exit, vec![]),
         ],
         Progress::Ranked,
-    )?;
+    )
+}
+
+#[test]
+fn for_all_is_vacuous_only_when_the_bound_is_zero() -> Result<(), Error> {
+    let plan = store_plan()?;
+    check(&plan, &Store::FalseSlice(0), 1)?;
+    assert_eq!(
+        check(&plan, &Store::FalseSlice(1), 1).expect_err("index zero violates the assertion"),
+        Error::Refuted {
+            from: Origin::Entry,
+            goal: Goal::Assertion
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn physical_frame_temporal_exclusion_and_symbolic_slice_are_distinct_goals() -> Result<(), Error> {
+    let plan = store_plan()?;
     check(&plan, &Store::Masked, 1)?;
+    assert!(matches!(
+        check(&plan, &Store::Restored(16), 1),
+        Err(Error::Footprint(_))
+    ));
     for (case, goal) in [
-        (Store::Restored, Goal::Exclusion),
+        (Store::Restored(32), Goal::Exclusion),
+        (Store::Restored(64), Goal::Exclusion),
         (Store::OutOfFrame, Goal::Frame),
         (Store::BadSlice, Goal::Assertion),
     ] {
