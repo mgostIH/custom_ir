@@ -183,15 +183,16 @@ fn entries(
                 return None;
             }
             let at = origin.window_address;
-            // A delay slot can own the terminator instead of the branch.
+            // A delay slot can own the terminator. Linking drops pure sites,
+            // so the first retained branch effect need not have IR index zero.
             let first = bundle
                 .first()
                 .filter(|inst| inst.address == at)
                 .or_else(|| {
                     provenance
-                        .get(&Site::Inst(block, 0))?
-                        .first()
-                        .filter(|inst| inst.address == at)
+                        .range(Site::Inst(block, 0)..=Site::Inst(block, usize::MAX))
+                        .filter_map(|(_, bundle)| bundle.first())
+                        .find(|inst| inst.address == at)
                 });
             matches(at, first.map(|inst| inst.bytes.as_ref())).then_some((at, block))
         })
@@ -259,6 +260,51 @@ mod tests {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mips_link_write_preserves_branch_bytes_after_a_pure_comparison() -> Result<(), Error> {
+        // BLTZAL $zero falls through. With SYSCALL in the slot, only the
+        // $ra write retains the branch bytes; with NOP the term does too.
+        let branch = 0x0410_0003u32;
+        let syscall = 0x0000_000cu32;
+        let single = mips_window(branch, syscall)?;
+        let entry = single.program().entry();
+        let branch = branch.to_be_bytes();
+        assert_eq!(single.unique_instruction_block(&branch)?, BlockId(0));
+
+        let next = Address {
+            pc: entry.pc + 8,
+            ..entry
+        };
+        let bytes = [branch, [0; 4], branch, syscall.to_be_bytes()];
+        let program = Program::linked(
+            MachineKind::MipsO32N64,
+            &arch_common::abi::O32,
+            &arch_mips::Vr4300,
+            entry.pc,
+            bytes.as_flattened(),
+            entry,
+            &[entry, next],
+        )
+        .map_err(Error::Unsupported)?;
+        let body = Body {
+            program,
+            frozen: None,
+        };
+        let Err(Error::Unsupported(message)) = body.unique_instruction_block(&branch) else {
+            panic!("both BLTZAL windows must match");
+        };
+        assert!(message.contains("ambiguous"));
+        assert!(message.contains(&format!("{:#x}", entry.pc)));
+        assert!(message.contains(&format!("{:#x}", next.pc)));
+        for slot in [[0; 4], syscall.to_be_bytes()] {
+            assert!(matches!(
+                body.unique_instruction_block(&slot),
+                Err(Error::Unsupported(_))
+            ));
         }
         Ok(())
     }
