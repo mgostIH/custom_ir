@@ -115,26 +115,6 @@ impl Point<'_> {
         }
         for key in reads {
             self.inner.read_mem(key);
-            // The kernel matches widths exactly. Preserve the extra local
-            // cursor for narrower offsets into physical bv64 RAM.
-            for fact in self.inner.clauses.universals() {
-                let (Some(base), (_, Some(hi))) = (fact.read_base(), fact.bounds()) else {
-                    continue;
-                };
-                let width = s.width(base);
-                if width >= 64 {
-                    continue;
-                }
-                let start = s.zext(base, 64 - width);
-                let above = s.bvuge(key, start);
-                let delta = s.bvsub(key, start);
-                let index = s.extract(delta, width - 1, 0);
-                let widened = s.zext(index, 64 - width);
-                let fits = s.eq(widened, delta);
-                let valid = s.and2(above, fits);
-                // The exclusive upper bound can never fire this fact.
-                cursors.insert(s.ite(valid, index, hi));
-            }
         }
         for term in cursors {
             self.cursor(term);

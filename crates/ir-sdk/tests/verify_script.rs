@@ -754,6 +754,56 @@ cut: ret }",
 }
 
 #[test]
+fn downstream_gba_read_uses_the_full_physical_delta_for_a_bv32_cut() -> Test {
+    let body = Body::parse(
+        MachineKind::GbaAapcs,
+        Address {
+            context: ContextId(0),
+            pc: 0x0800_0000,
+        },
+        "fn @probe(%0:bv64) -> () { entry:
+ write_mem[bv8, le, align=1] 4097:bv32, 23:bv8
+ jump cut
+cut: jump resume
+resume: ret }",
+    )?;
+    let mut s = Solver::new();
+    let mut plan = ProofPlan::new(&mut s, &body)?;
+    let address = plan.entry().value(ValueId(0))?;
+    let base = s.bv_u64(4096, 32);
+    let lo = s.bv_u64(1, 32);
+    let hi = s.bv_u64(2, 32);
+    let len = s.bv_u64(3, 32);
+    let value = s.bv_u64(23, 8);
+    let span = plan.slice(&mut s, base, len)?;
+    plan.modifies(span);
+    let mut cut = plan.cut(&mut s, BlockId(1))?;
+    let ram = cut.state().ram();
+    cut.for_all(all_bytes(&mut s, "written", ram, span, lo, hi, value)?)?;
+
+    let mut resume = plan.point(&mut s, BlockId(2))?;
+    let read = s.select(resume.state().ram(), address);
+    resume.auto_instantiate(&mut s, &[read])?;
+    // Only the hint uses the full address. An unchecked truncation would
+    // prove the same low-byte goal for both 4097 and 2^32 + 4097.
+    let low = s.extract(address, 31, 0);
+    let physical = s.zext(low, 32);
+    let byte = s.select(plan.exit().ram(), physical);
+    plan.ensures("low byte", s.eq(byte, value))?;
+    let hit = s.bv_u64(4097, 64);
+    let domain = s.eq(address, hit);
+    plan.check(&mut s, domain, 3)?;
+    for miss in [(1u64 << 32) + 4097, 4095, 4096, 4098] {
+        let key = s.bv_u64(miss, 64);
+        let domain = s.eq(address, key);
+        let d = diagnostic(plan.check(&mut s, domain, 3).expect_err("invalid offset"));
+        assert_eq!(d.from, Origin::Cut(1));
+        assert_eq!(d.clause, "low byte");
+    }
+    Ok(())
+}
+
+#[test]
 fn scanned_store_chains_dispatch_both_absolute_and_relative_cut_facts() -> Test {
     let body = ir(
         26,
