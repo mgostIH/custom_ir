@@ -1,9 +1,12 @@
-//! Paired acyclic segments over the RAM executor. Cut states are not terminal
-//! states: a proof covers every path to either an exit or the next paired cut.
+//! RAM adapter for `crate::proof`. The executor owns the live machine state,
+//! response tape and observations. The kernel checks the factored product,
+//! segment coverage, preservation and non-vacuity. Candidate discovery and
+//! replay are not proof rules.
 use std::collections::HashSet;
 
 use super::*;
 use crate::compare::{CompareStats, Contract, Divergence, Observe, ProjectionPart, Proof, SEGMENT_WORK, Verdict, first_difference};
+use crate::proof::{self, Cut, Discharge, Goal, Product, Segment};
 
 mod align;
 mod predicates;
@@ -164,13 +167,15 @@ fn admit_domain(e: &mut Engine<'_>, c: &Contract) -> Result<(), RamError> {
     Ok(())
 }
 
-pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, RamError> {
-    if s.over_limit() { return Err(RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET)); }
-    match s.check_sat_assuming(assumptions) {
-        SolveResult::Unsat(_) => Ok(None),
-        SolveResult::Sat(m) => Ok(Some(m)),
-        SolveResult::Unknown(reason) => Err(RamFailure::solver(&reason).error(format!("solver inconclusive: {reason}"))),
+fn solver_error(reason: sat_smt::Reason) -> RamError {
+    if reason == sat_smt::Reason::TermLimit {
+        return RamFailure::SolverBudget.error(SOLVER_TERM_BUDGET);
     }
+    RamFailure::solver(&reason).error(format!("solver inconclusive: {reason}"))
+}
+
+pub(crate) fn solve(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model>, RamError> {
+    proof::query(s, assumptions).map_err(solver_error)
 }
 
 impl<'a> Engine<'a> {
@@ -242,20 +247,19 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    fn violation(&mut self, [l, r]: &[Summary; 2], c: &Contract, diff: fn(&mut Terms, Term, Term) -> Term) -> Term {
+    fn obligations(
+        &mut self, domain: Term, sides: &[Summary; 2], c: &Contract, diff: fn(&mut Terms, Term, Term) -> Term,
+    ) -> Segment {
         let s = &mut self.s;
+        let [l, r] = sides;
         let different = engine_difference(s, l, r, self.window, diff);
-        let both = s.and2(l.covered, r.covered);
-        let mut bad = vec![s.and2(both, different), l.clipped, r.clipped];
-        for side in [l, r] {
-            let cut = side.cut.as_ref().map_or_else(|| s.ff(), |x| x.path);
-            let covered = s.or2(side.covered, cut);
-            bad.push(s.not(covered));
-        }
-        bad.push(s.xor(l.covered, r.covered));
+        let frontiers = sides.each_ref().map(|side| proof::Frontier {
+            exit: side.covered, clipped: side.clipped, cut: side.cut.as_ref().map(|x| x.path),
+        });
+        let mut segment = Segment::product(s, domain, frontiers, different);
         if let (Some(a), Some(b)) = (&l.cut, &r.cut) {
             // Even when requests are hidden, the next response ordinal must align.
-            if a.events.len() != b.events.len() { bad.push(a.path); }
+            if a.events.len() != b.events.len() { segment.reject(Goal::Alignment, a.path); }
             for (i, (x, y)) in a.events.iter().zip(&b.events).enumerate() {
                 let event = if c.observe == Observe::Return {
                     unequal(s, x.notification, y.notification)
@@ -265,10 +269,14 @@ impl<'a> Engine<'a> {
                     let ram = visible_difference(s, x.ram, y.ram, self.window, &format!("cut_ram{i}"));
                     s.or(&[tag, args, ram])
                 };
-                bad.push(s.and2(a.path, event));
+                segment.reject(Goal::Alignment, s.and2(a.path, event));
             }
         }
-        s.or(&bad)
+        segment
+    }
+
+    fn entry_model(&mut self, sides: &[Summary; 2], c: &Contract) -> Result<Option<Model>, RamError> {
+        self.obligations(self.domain, sides, c, unequal).entry_model(&mut self.s).map_err(solver_error)
     }
 }
 
@@ -300,8 +308,8 @@ pub(crate) fn complete(
         let bodies = std::array::from_fn(|i| expanded[i].as_ref().unwrap_or(fs[i]));
         let sides = e.pair(bodies, c, limits, None, [None, None])?;
         let [l, r] = &sides;
-        let bad = e.violation(&sides, c, unequal);
-        let Some(mut model) = solve(&mut e.s, &[e.domain, bad])? else {
+        let segment = e.obligations(e.domain, &sides, c, unequal);
+        let Some(mut model) = segment.entry_model(&mut e.s).map_err(solver_error)? else {
             e.require_domain(&[l.covered, r.covered])?;
             let proof = if expanded.iter().any(Option::is_some) {
                 Proof::Specialized { residual_blocks: expanded.each_ref().map(|f| f.as_ref().map(|f| f.blocks.len())) }
@@ -311,6 +319,7 @@ pub(crate) fn complete(
         if [l.covered, r.covered].iter().any(|&t| model.eval_bool(&e.s, t) != Some(true)) {
             // A clipped path is not a counterexample. Look for an actual mismatch on
             // the paths both sides finished, never infer equivalence from this query.
+            let bad = segment.violation(&mut e.s);
             model = solve(&mut e.s, &[e.domain, bad, l.covered, r.covered])?
                 .ok_or_else(|| RamFailure::SegmentBudget.error("block or state budget exhausted"))?;
         }
@@ -415,13 +424,14 @@ fn fresh(s: &mut Terms, seed: &State, side: usize, memory: Term) -> State {
     State { path: s.tt(), registers, values, memory, sp_branched: false, events: Vec::new(), frame: None, draws: 0 }
 }
 
+type PairedCut = Cut<[State; 2], 2>;
+
 struct StepCache {
     projections: ProjectionTelemetry,
-    domain: Term,
-    bad: Term,
+    segment: Segment,
     again: Term,
-    pre: [State; 2],
-    post: Option<[State; 2]>,
+    pre: PairedCut,
+    post: Option<PairedCut>,
 }
 
 /// How far a failed execution invalidates alternatives. Work for a segment,
@@ -495,13 +505,13 @@ impl AlignFailure {
 
 fn induct_schedule<'a>(e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>) -> Result<Verdict, AlignFailure> {
     let ScheduleCtx { fs, headers, contract: c, limits, .. } = *ctx;
+    let product = Product::new(fs, headers, ctx.strides)
+        .map_err(|why| RamFailure::Unsupported.error(format!("invalid cut product: {why:?}")))?;
     if ctx.pointers.is_some() { generalize_reads(e, fs, c); }
-    let cuts = [(headers[0], 1), (headers[1], 1)];
-    let mut entry = e.pair(fs, c, limits, Some(cuts), [None, None])?;
+    let mut entry = e.pair(fs, c, limits, Some(product.entry()), [None, None])?;
     let alignments = if let Some(pair) = ctx.pointers {
         align::advance_entry(e, ctx, &mut entry, pair.scalar.side, true, None)?;
-        let bad = e.violation(&entry, c, unequal);
-        if let Some(model) = solve(&mut e.s, &[e.domain, bad])? {
+        if let Some(model) = e.entry_model(&entry, c)? {
             // A completed short exit (e.g. a missing one-byte tail) is
             // already an entry countermodel. Do not solve it a second time.
             if entry.iter().all(|side| model.eval_bool(&e.s, side.covered) == Some(true))
@@ -519,7 +529,7 @@ fn induct_schedule<'a>(e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>) -> Result<Verd
     for Alignment { domain, entry, projections } in alignments {
         e.domain = domain;
         e.responses.reset_cut();
-        match induct_aligned(e, ctx, domain, entry) {
+        match induct_aligned(e, ctx, &product, domain, entry) {
             Ok(proof) => {
                 e.projections.merge(&projections, ProjectionPart::Decisions);
                 return Ok(Verdict::Equivalent(proof));
@@ -558,14 +568,14 @@ fn refine(s: &Terms, facts: &mut Vec<Pred>, failures: Vec<Term>, model: &Model) 
 
 /// Build both strides and any scalar tail as one speculative execution.
 fn step_segments<'a>(
-    e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>, paths: [Term; 2], pre: &[State; 2], retry: Retry,
+    e: &mut Engine<'a>, ctx: &ScheduleCtx<'a>, product: &Product<2>, paths: [Term; 2], cut: &PairedCut, retry: Retry,
 ) -> Result<[Summary; 2], AlignFailure> {
-    let ScheduleCtx { fs, headers, strides, contract, limits, pointers, .. } = *ctx;
-    let cuts = [(headers[0], strides[0]), (headers[1], strides[1])];
-    let mut step = e.pair(fs, contract, limits, Some(cuts), pre.clone().map(Some))
+    let ScheduleCtx { fs, strides, contract, limits, pointers, .. } = *ctx;
+    let pre = &cut.live;
+    let mut step = e.pair(fs, contract, limits, Some(product.resume(cut)), pre.clone().map(Some))
         .map_err(|why| AlignFailure::step(why, retry))?;
     if strides == [1, 1] { return Ok(step); }
-    let two = if strides[0] == 2 { 0 } else { 1 };
+    let two = usize::from(strides[0] == 1);
     let one = 1 - two;
     if let Some(base_cut) = step[two].cut.clone()
         && !is_false(&e.s, step[one].covered)
@@ -606,6 +616,7 @@ fn step_segments<'a>(
 fn induct_aligned<'a>(
     e: &mut Engine<'a>,
     ctx: &ScheduleCtx<'a>,
+    product: &Product<2>,
     base_domain: Term,
     aligned: [Summary; 2],
 ) -> Result<Proof, AlignFailure> {
@@ -746,20 +757,20 @@ fn induct_aligned<'a>(
             if !uncoupled {
                 pair_runs += 1;
             }
-            let pre_coupled = [apply_subst(&pre[0], &mut parent), apply_subst(&pre[1], &mut parent)];
+            let pre_coupled = product.cut([apply_subst(&pre[0], &mut parent), apply_subst(&pre[1], &mut parent)]);
             // Reset domain and cut responses before each step build so earlier
             // dropped equalities cannot constrain a wider later step domain.
             e.domain = base_domain;
             e.outside_image = entry_outside;
             e.responses.reset_cut();
             let retry = if uncoupled { Retry::Phased } else { weak_cut };
-            let (step, projections) = e.stage_projections(|e| step_segments(e, ctx, [a.path, b.path], &pre_coupled, retry));
+            let (step, projections) = e.stage_projections(|e| step_segments(e, ctx, product, [a.path, b.path], &pre_coupled, retry));
             let step = step?;
             let step_domain = e.s.and2(e.domain, a.path);
             let step_domain = e.s.and2(step_domain, b.path);
-            let mut bad = e.violation(&step, c, if pointers.is_some() { selected_difference } else { unequal });
+            let mut segment = e.obligations(step_domain, &step, c, if pointers.is_some() { selected_difference } else { unequal });
             let mut again = e.s.ff();
-            let post_cuts = if let [Some(l), Some(r)] = step.each_ref().map(|x| x.cut.as_ref()) {
+            let post_cuts = if let [Some(l), Some(r)] = step.map(|x| x.cut) {
                 again = e.s.and2(l.path, r.path);
                 let changed = if coupled {
                     visible_difference(&mut e.s, l.memory, r.memory, hide, "next_ram")
@@ -768,37 +779,37 @@ fn induct_aligned<'a>(
                     let right = visible_difference(&mut e.s, b.memory, r.memory, None, "next_right");
                     e.s.or2(left, right)
                 };
-                let lost = e.s.and2(again, changed);
-                bad = e.s.or2(bad, lost);
-                Some([l.clone(), r.clone()])
+                segment.reject(Goal::Frame, e.s.and2(again, changed));
+                Some(product.cut([l, r]))
             } else {
                 None
             };
             prev_subst = Some(subst);
-            cached = Some(StepCache { projections, domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts });
+            cached = Some(StepCache { projections, segment, again, pre: pre_coupled, post: post_cuts });
         }
-        let StepCache { projections, domain: step_domain, bad, again, pre: pre_coupled, post: post_cuts } =
+        let StepCache { projections, segment, again, pre: pre_coupled, post: post_cuts } =
             cached.as_ref().expect("step built");
         let before = facts.len();
-        let fail_terms = post_cuts.as_ref().map_or_else(Vec::new, |post| failure_terms(&mut e.s, &mut facts, post));
+        let fail_terms = post_cuts.as_ref().map_or_else(Vec::new, |post| failure_terms(&mut e.s, &mut facts, &post.live));
         // A missing post slot may invalidate a substitution used for this step.
         if facts.len() != before { continue; }
         let hyp_terms: Vec<Term> = residual.iter()
-            .filter_map(|p| p.holds(&mut e.s, pre_coupled))
+            .filter_map(|p| p.holds(&mut e.s, &pre_coupled.live))
             .collect();
         let hypothesis = e.s.and(&hyp_terms);
-        let fails = e.s.or(&fail_terms);
-        let Some(model) = solve(&mut e.s, &[*step_domain, hypothesis, *again, fails])? else {
-            // The entry segment may satisfy its premises while the single abstract step
-            // (or the retained cut invariant together with it) admits no execution.
-            // Note: lockstep and phased lockstep induction verify single-step
-            // satisfiability only, not termination or multi-iteration canonical-trace
-            // existence from entry.
-            if solve(&mut e.s, &[*step_domain, hypothesis, *bad])?.is_none() {
-                let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
-                if solve(&mut e.s, &[*step_domain, hypothesis, witness])?.is_none() {
-                    return Err(RamFailure::Contract.error("contract: empty paired step domain").into());
-                }
+        if let Some(model) = segment.preservation(&mut e.s, hypothesis, *again, &fail_terms).map_err(solver_error)? {
+            if !refine(&e.s, &mut facts, fail_terms, &model) {
+                return Err("induction refinement stalled".into());
+            }
+            continue;
+        }
+        // Positive quotas establish matched progress, not termination or
+        // multi-iteration canonical-trace existence from entry.
+        let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
+        match segment.discharge(&mut e.s, hypothesis, witness).map_err(solver_error)? {
+            Discharge::Empty => return Err(RamFailure::Contract.error("contract: empty paired step domain").into()),
+            Discharge::Refuted(_) => return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut)),
+            Discharge::Established(_) => {
                 let proof = if strides == [1, 1] {
                     Proof::Lockstep { headers, equalities: facts.len() }
                 } else {
@@ -807,10 +818,6 @@ fn induct_aligned<'a>(
                 e.projections.merge(projections, ProjectionPart::Decisions);
                 return Ok(proof);
             }
-            return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut));
-        };
-        if !refine(&e.s, &mut facts, fail_terms, &model) {
-            return Err("induction refinement stalled".into());
         }
     }
     Err("induction refinement budget exhausted".into())
