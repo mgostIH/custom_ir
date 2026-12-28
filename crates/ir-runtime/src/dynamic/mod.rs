@@ -187,7 +187,7 @@ pub struct DynamicCursor {
     pub instructions: u64,
 }
 
-/// Outcome of retiring exactly one guest instruction.
+/// Outcome of retiring one instruction or ordered bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DynamicStep {
     Advanced,
@@ -205,7 +205,7 @@ pub enum DynamicStop {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DynamicRun {
     pub cursor: DynamicCursor,
-    /// Instructions retired during this invocation, not the branch total.
+    /// Retirement units completed during this invocation, not the branch total.
     pub steps: u64,
     pub stop: DynamicStop,
 }
@@ -284,7 +284,9 @@ impl Execution {
     ) -> Result<()> {
         let span = self.span(start, bytes.len())?;
         self.coherence.check_remap(span)?;
-        self.ram.map(span, bytes, permissions, replace)
+        self.ram.map(span, bytes, permissions, replace)?;
+        self.coherence.remapped(span);
+        Ok(())
     }
 
     fn change(
@@ -300,7 +302,11 @@ impl Execution {
         if permissions.is_none() {
             self.coherence.check_remap(span)?;
         }
-        self.ram.change(span, permissions)
+        self.ram.change(span, permissions)?;
+        if permissions.is_none() {
+            self.coherence.remapped(span);
+        }
+        Ok(())
     }
 
     fn x86_only(&self, address: u64) -> Result<()> {
@@ -506,6 +512,12 @@ impl DynamicMachine {
         self.state.ram.mappings()
     }
 
+    /// Host storage, not a guest access. See [`Self::mappings`] for the
+    /// corresponding permissions and mapping order.
+    pub fn mapped_storage(&self) -> impl Iterator<Item = (PhysicalAddress, &[u8])> {
+        self.state.ram.mapped_storage()
+    }
+
     pub fn physical_address(&self, address: u64) -> Option<PhysicalAddress> {
         self.state
             .ram
@@ -648,7 +660,8 @@ impl DynamicMachine {
         self.mutate(|s, _| s.set_pc(pc))
     }
 
-    /// Stop at a matching return or after `budget` complete instructions.
+    /// Stop at a matching return or after `budget` retirement units.
+    /// A VR4300 branch and its delay slot count as one unit.
     /// A zero budget doesn't fetch, and an exhausted run is resumable.
     pub fn run(&mut self, budget: u64) -> Result<DynamicRun> {
         for retired in 0..budget {

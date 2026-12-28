@@ -46,7 +46,8 @@ impl Permissions {
     }
 }
 
-/// Mapping and access failures retain the first inaccessible guest address.
+/// Mapping and access failures use the first inaccessible bus address after
+/// translation of hardware aliases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryError {
     InvalidSpan {
@@ -437,6 +438,24 @@ impl Ram {
                 .len(),
             },
             permissions: region.permissions,
+        })
+    }
+
+    /// Page fragments in mapping order. Do not expose unmapped backing holes.
+    pub fn mapped_storage(&self) -> impl Iterator<Item = (PhysicalAddress, &[u8])> {
+        self.mappings().flat_map(move |mapping| {
+            let mut extent = mapping.physical;
+            std::iter::from_fn(move || {
+                if extent.len == 0 {
+                    return None;
+                }
+                let at = extent.start;
+                let page = self.bytes(at);
+                let len = page.len().min(extent.len);
+                extent.start.offset += len;
+                extent.len -= len;
+                Some((at, &page[..len]))
+            })
         })
     }
 

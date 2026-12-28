@@ -70,6 +70,7 @@ struct MemoryView {
 
 #[derive(Debug, Eq, PartialEq)]
 struct NextFetch {
+    slot_fault: Option<MemoryError>,
     extents: Vec<PhysicalExtent>,
     instructions: BTreeMap<Address, Box<[u8]>>,
 }
@@ -81,6 +82,7 @@ struct Observation {
     epoch: u64,
     registers: BTreeMap<RegId, Observed<Bits>>,
     memory: Vec<MemoryView>,
+    storage: BTreeMap<PhysicalExtent, Vec<u8>>,
     next: Observed<NextFetch>,
 }
 
@@ -118,11 +120,23 @@ impl Trace {
                 }
             })
             .collect();
+        // PermissionDenied and unpublished data are observable, but neither
+        // proves what was stored (or rolled back) in the underlying RAM.
+        let mut storage = BTreeMap::new();
+        for (start, bytes) in g.mapped_storage() {
+            storage
+                .entry(PhysicalExtent {
+                    start,
+                    len: bytes.len(),
+                })
+                .or_insert_with(|| bytes.to_vec());
+        }
         // Inspect through the fetch view, not RAM: stale prefetch/I-cache bytes
         // and a delay slot can differ despite identical data observations.
         let next = g
             .fetch()
             .map(|unit| NextFetch {
+                slot_fault: unit.slot_fault,
                 extents: unit.physical_extents().collect(),
                 instructions: unit
                     .lifted
@@ -139,6 +153,7 @@ impl Trace {
             epoch: g.epoch(),
             registers,
             memory,
+            storage,
             next,
         });
     }
@@ -335,6 +350,37 @@ fn byte_identical_replacement_of_only_the_instruction_tail_misses() -> Test {
 }
 
 #[test]
+fn x86_changed_replaced_and_inaccessible_lookahead_still_hits() -> Test {
+    differential(|mode, trace| {
+        let mut g = DynamicExec::x86_64(RX)
+            .fetch_mode(mode)
+            .map(RX, [0xb8, 42], P::RX)?
+            .map(RX + 2, [0, 0, 0, 0x90, 0x90], P::RWX)?
+            .build()?;
+        trace.step(&mut g, X86Reg::RAX, 42)?;
+        let suffix = RX + 5;
+        let hit = u64::from(mode == FetchMode::Cached);
+        g.patch(suffix, &[0xcc])?;
+        trace.at(&mut g, RX, X86Reg::RAX, 42)?;
+        assert_eq!(g.cache_hits(), hit);
+        g.replace(suffix, [0xcc], P::RWX)?;
+        trace.at(&mut g, RX, X86Reg::RAX, 42)?;
+        assert_eq!(g.cache_hits(), 2 * hit);
+        g.protect(suffix, P::W)?;
+        trace.at(&mut g, RX, X86Reg::RAX, 42)?;
+        assert_eq!(g.cache_hits(), 3 * hit);
+        g.unmap(suffix)?;
+        trace.at(&mut g, RX, X86Reg::RAX, 42)?;
+        assert_eq!(g.cache_hits(), 4 * hit);
+        // The last consumed byte, unlike the lookahead, participates.
+        g.patch(suffix - 1, &[1])?;
+        trace.at(&mut g, RX, X86Reg::RAX, 0x0100_002a)?;
+        assert_eq!(g.cache_hits(), 4 * hit);
+        Ok(())
+    })
+}
+
+#[test]
 fn entry_owned_cells_and_duplicate_registers_are_rejected() -> Test {
     fn rejected<T>(binding: Test<T>, expected: impl Register) -> Test<String> {
         match binding {
@@ -449,6 +495,44 @@ fn dual_arena_shares_storage_including_late_rep_rollback() -> Test {
         g.restore(&saved)?;
         trace.at(&mut g, RX, X86Reg::RAX, 7)?;
         g.release_checkpoint(&saved)
+    })
+}
+
+#[test]
+fn oracle_retains_guest_stores_when_only_a_write_only_alias_survives() -> Test {
+    differential(|mode, trace| {
+        let mut g = DynamicExec::x86_64(RX)
+            .fetch_mode(mode)
+            .reg_u64(X86Reg::RDI, OTHER)?
+            .reg_u64(X86Reg::RAX, 0x4433_2211)?
+            .map(RX, [0x89, 7], P::X)? // mov [rdi],eax
+            .map(RW, vec![0xaa; 8192], P::RW)?
+            .build()?;
+        g.alias(RW + 4094, OTHER, ByteLen::new(4), P::W)?;
+        g.unmap(RW)?;
+        trace.step(&mut g, X86Reg::RAX, 0x4433_2211)?;
+        let observed = trace.0.last().expect("store observation");
+        for (address, expected) in [(OTHER, [0x11, 0x22]), (OTHER + 2, [0x33, 0x44])] {
+            let at = g.physical_address(address).expect("mapped write-only lane");
+            assert_eq!(
+                observed.storage[&PhysicalExtent { start: at, len: 2 }],
+                expected
+            );
+        }
+        assert!(matches!(
+            trace.checked(g.read_bytes_at(OTHER, ByteLen::new(4)), &g),
+            Err(DynamicExecError::Memory(MemoryError::PermissionDenied {
+                address: OTHER,
+                access: MemoryAccess::Read,
+                permissions: P::W
+            }))
+        ));
+        g.protect(OTHER, P::R)?;
+        assert_eq!(
+            g.read_bytes_at(OTHER, ByteLen::new(4))?.as_ref(),
+            [0x11, 0x22, 0x33, 0x44]
+        );
+        Ok(())
     })
 }
 
@@ -778,6 +862,48 @@ fn gba_dma_preserves_both_younger_stages_but_not_bytes_ahead() -> Test {
 }
 
 #[test]
+fn gba_remapping_one_lane_invalidates_its_whole_stage_but_not_its_neighbor() -> Test {
+    differential(|mode, trace| {
+        let mut g = DynamicExec::gba(ARM, GbaMode::Arm)
+            .fetch_mode(mode)
+            .map(ARM, arm(&[r0(0), r0(1), r0(3)]), P::RWX)?
+            .build()?;
+        trace.step(&mut g, GbaReg::R0, 0)?;
+        g.dma_write(MIRROR + 4, &arm(&[r0(2), r0(33)]), DMA)?;
+        let staged = g.checkpoint()?;
+        for replace in [true, false] {
+            if replace {
+                g.replace(MIRROR + 5, [0x10], P::RX)?;
+            } else {
+                g.unmap_range(ARM + 5, ByteLen::new(1))?;
+                g.map(MIRROR + 5, [0x10], P::RX)?;
+            }
+            // The replacement changes Rd. Mixing a staged immediate with the
+            // live destination would execute MOV r1,#1, which never existed.
+            trace.step(&mut g, GbaReg::R1, 2)?;
+            trace.step(&mut g, GbaReg::R0, 3)?;
+            g.restore(&staged)?;
+        }
+        trace.step(&mut g, GbaReg::R0, 1)?;
+        g.release_checkpoint(&staged)
+    })
+}
+
+#[test]
+fn gba_incomplete_thumb_prefetch_cannot_retain_a_stale_first_byte() -> Test {
+    differential(|mode, trace| {
+        let mut g = DynamicExec::gba(ARM, GbaMode::Thumb)
+            .fetch_mode(mode)
+            .map(ARM, [1, 0x20, 2], P::RWX)?
+            .build()?;
+        trace.step(&mut g, GbaReg::R0, 1)?;
+        g.patch(MIRROR + 2, &[4])?;
+        g.map(ARM + 3, [0x21], P::RX)?;
+        trace.step(&mut g, GbaReg::R1, 4)
+    })
+}
+
+#[test]
 fn gba_taken_branch_to_sequential_pc_flushes_even_when_target_was_prefetched() -> Test {
     differential(|mode, trace| {
         let mut g = DynamicExec::gba(ARM, GbaMode::Arm)
@@ -891,10 +1017,43 @@ fn n64_cross_segment_branch_is_unknown_before_any_slot_fetch_or_cache_insert() -
                 trace.checked(g.fetch(), &g),
                 UnknownVisibility::UnsupportedBus,
             );
+            g.replace(branch, mips(&[0x5400_0001]), P::RX)?; // even an annulled BNEL
+            unknown(
+                trace.checked(g.step(), &g),
+                UnknownVisibility::UnsupportedBus,
+            );
+            assert_eq!(g.cache_hits(), 0);
             g.replace(branch, mips(&[v0(11)]), P::RX)?;
             trace.step(&mut g, MipsReg::V0, 11)?; // scalar needs only the cached word
         }
         Ok(())
+    })
+}
+
+#[test]
+fn n64_hit_cache_ops_use_the_resident_tag_not_the_addressed_lane() -> Test {
+    differential(|mode, trace| {
+        let ops = K1 + 0x100;
+        let mut g = DynamicExec::n64(K0 + 4)
+            .fetch_mode(mode)
+            .reg_u64(MipsReg::T0, K0)?
+            .map(K0 + 4, mips(&[v0(1)]), P::RWX)?
+            .map(ops, mips(&[cache(0x19), cache(0x10)]), P::RX)?
+            .build()?;
+        assert_eq!(g.physical_address(K0), None);
+        trace.step(&mut g, MipsReg::V0, 1)?;
+        g.patch(K0 + 4, &mips(&[v0(2)]))?;
+        // A different tag at the same D index must not write back or evict.
+        g.cache_op(K0 + 0x2000, CacheOp::WritebackInvalidateData)?;
+        trace.at(&mut g, K1 + 4, MipsReg::V0, 1)?;
+        g.cache_op(K0, CacheOp::WritebackData)?;
+        trace.at(&mut g, K1 + 4, MipsReg::V0, 2)?;
+        trace.at(&mut g, K0 + 4, MipsReg::V0, 1)?;
+        g.patch(K0 + 4, &mips(&[v0(3)]))?;
+        trace.at(&mut g, ops, MipsReg::V0, 1)?; // guest writeback to line + 0
+        trace.at(&mut g, K1 + 4, MipsReg::V0, 3)?;
+        trace.at(&mut g, ops + 4, MipsReg::V0, 3)?; // guest I invalidate
+        trace.at(&mut g, K0 + 4, MipsReg::V0, 3)
     })
 }
 
@@ -1016,6 +1175,109 @@ fn n64_guest_store_sync_and_cache_are_distinct_ordered_effects() -> Test {
         trace.at(&mut g, K0, MipsReg::V0, 1)?;
         trace.at(&mut g, ops + 12, MipsReg::V0, 1)?;
         trace.at(&mut g, K0, MipsReg::V0, 9)
+    })
+}
+
+#[test]
+fn n64_annulled_likely_slots_need_neither_mapping_nor_execute_permission() -> Test {
+    differential(|mode, trace| {
+        let branch = K0 + 28;
+        let slot = branch + 4;
+        for mapped in [0, 2, 4] {
+            let mut g = DynamicExec::n64(branch)
+                .fetch_mode(mode)
+                .map(branch, mips(&[0x5400_0002]), P::RX)? // bnel zero,zero,+2
+                .build()?;
+            let expected = if mapped == 4 {
+                g.map(slot, mips(&[v0(77)]), P::R)?;
+                MemoryError::PermissionDenied {
+                    address: slot,
+                    access: MemoryAccess::Execute,
+                    permissions: P::R,
+                }
+            } else {
+                if mapped != 0 {
+                    g.map(slot, [0x24, 2], P::RX)?;
+                }
+                MemoryError::Unmapped {
+                    address: slot + mapped,
+                    access: MemoryAccess::Execute,
+                }
+            };
+            let unit = g.fetch()?;
+            assert_eq!(unit.slot_fault, Some(expected));
+            assert_eq!(
+                unit.physical_extents().collect::<Vec<_>>(),
+                [PhysicalExtent {
+                    start: unit.physical,
+                    len: 4
+                }]
+            );
+            assert!(
+                unit.lifted
+                    .provenance
+                    .values()
+                    .flat_map(|bundle| bundle.iter())
+                    .all(|source| source.address.pc == branch
+                        && source.bytes.as_ref() == 0x5400_0002u32.to_be_bytes())
+            );
+            let run = trace.run(&mut g, 1)?;
+            assert_eq!(
+                (run.stop, run.steps, run.cursor.pc),
+                (DynamicStop::StepLimit, 1, branch + 8)
+            );
+            // No slot-line allocation or partial decoded entry may survive.
+            g.set_pc(branch)?;
+            trace.step(&mut g, MipsReg::PC, branch + 8)?;
+            assert_eq!(g.cache_hits(), 0);
+            g.cache_op(branch, CacheOp::InvalidateInstruction)?;
+            g.replace(branch, mips(&[0x5000_0002]), P::RX)?; // beql zero,zero,+2
+            g.set_pc(branch)?;
+            let before = (g.cursor(), g.epoch(), g.retained_bytes());
+            assert!(
+                matches!(trace.run(&mut g, 1), Err(DynamicExecError::Memory(error)) if error == expected)
+            );
+            assert_eq!((g.cursor(), g.epoch(), g.retained_bytes()), before);
+            if mapped != 0 {
+                g.unmap(slot)?;
+            }
+            g.map(slot, mips(&[v0(77)]), P::RX)?;
+            trace.step(&mut g, MipsReg::V0, 77)?;
+            assert_eq!(g.cursor().pc, branch + 12);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn n64_likely_slot_fault_tracks_live_predicate_after_a_warm_bundle() -> Test {
+    differential(|mode, trace| {
+        let branch = K0 + 28;
+        let ops = K1 + 0x100;
+        let mut g = DynamicExec::n64(branch)
+            .fetch_mode(mode)
+            .reg_u64(MipsReg::T0, 0)?
+            .reg_u64(MipsReg::V0, 0)?
+            .map(branch, mips(&[0x5500_0002]), P::RX)? // bnel t0,zero,+2
+            .map(branch + 4, mips(&[v0(88)]), P::RX)?
+            .map(ops, mips(&[0x2408_0001]), P::RX)? // addiu t0,zero,1
+            .build()?;
+        trace.step(&mut g, MipsReg::V0, 0)?;
+        g.protect(branch + 4, P::R)?;
+        trace.at(&mut g, branch, MipsReg::PC, branch + 8)?;
+        trace.at(&mut g, ops, MipsReg::T0, 1)?;
+        g.set_pc(branch)?;
+        assert!(matches!(trace.checked(g.step(), &g),
+            Err(DynamicExecError::Memory(MemoryError::PermissionDenied {
+                address, access: MemoryAccess::Execute, permissions: P::R
+            })) if address == branch + 4));
+        assert_eq!(g.cursor().pc, branch);
+        assert_eq!(g.register(MipsReg::V0)?.low_u64(), 0);
+        g.protect(branch + 4, P::RX)?;
+        trace.step(&mut g, MipsReg::V0, 88)?;
+        assert_eq!(g.cursor().pc, branch + 12);
+        assert_eq!(g.cache_hits(), u64::from(mode == FetchMode::Cached));
+        Ok(())
     })
 }
 

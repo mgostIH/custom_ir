@@ -1,7 +1,7 @@
 //! Acquisition and retirement. A cached unit is usable only for the *exact*
 //! visible version, after permission and visibility checks, including on RET.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
 use arch_common::{
     Lifted, Lifter, Window,
@@ -42,6 +42,10 @@ pub struct OwnedUnit {
     /// First byte. Use [`Self::physical_extents`] for the entire instruction.
     pub physical: PhysicalAddress,
     pub lifted: Lifted,
+    /// An inaccessible VR4300 likely slot faults only on the executing path.
+    /// In that case the lift guards an instruction address error, and only
+    /// the branch word has physical coverage.
+    pub slot_fault: Option<MemoryError>,
     first_len: usize,
     tail: Box<[PhysicalExtent]>,
     ordinary_return: bool,
@@ -63,7 +67,7 @@ impl OwnedUnit {
 /// At most 15 bytes: comparing the exact coherence version is cheaper and
 /// safer than hashing or tracking every overlapping virtual start. Include
 /// length so loss of execute permission cannot masquerade as zero padding.
-#[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Default)]
 struct Version {
     bytes: [u8; MAX_INSTRUCTION_BYTES],
     len: usize,
@@ -71,7 +75,6 @@ struct Version {
 
 /// Keep the usual single-backing window inline. Fragment boundaries must be
 /// in the key even when replacing a backing leaves its visible bytes intact.
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct FetchKey {
     address: Address,
     first: PhysicalExtent,
@@ -98,6 +101,19 @@ impl FetchKey {
         version.len += bytes.len();
     }
 
+    fn extents(&self, mut len: usize) -> impl Iterator<Item = PhysicalExtent> + '_ {
+        std::iter::once(self.first)
+            .chain(self.tail.iter().copied())
+            .map_while(move |extent| {
+                let take = len.min(extent.len);
+                len -= take;
+                (take != 0).then_some(PhysicalExtent {
+                    len: take,
+                    ..extent
+                })
+            })
+    }
+
     fn lift(
         &self,
         boundary: Option<DynamicExecError>,
@@ -110,7 +126,14 @@ impl FetchKey {
         let pc = address.pc;
         let bytes = &self.version.bytes[..self.version.len];
         let window = Window { address, bytes };
+        let slot_fault = match (profile, &boundary) {
+            (CoherenceProfile::N64Coherence, Some(DynamicExecError::Memory(error))) => Some(*error),
+            _ => None,
+        };
         let decoded = match profile {
+            CoherenceProfile::N64Coherence if slot_fault.is_some() => {
+                n64::lift_slot_fault(lifter, window)
+            }
             CoherenceProfile::N64Coherence => n64::lift(lifter, window),
             CoherenceProfile::X86Coherent | CoherenceProfile::GbaCoherence => lifter.lift(window),
         };
@@ -135,33 +158,43 @@ impl FetchKey {
         if let Some(replay) = replay {
             (replay.prepare)(&mut lifted).map_err(invalid)?;
         }
-        let first_len = self.first.len.min(instruction.len());
-        let mut remaining = instruction.len() - first_len;
-        let tail = self
-            .tail
-            .iter()
-            .map_while(|extent| {
-                let len = remaining.min(extent.len);
-                remaining -= len;
-                (len != 0).then_some(PhysicalExtent { len, ..*extent })
-            })
-            .collect();
+        let mut extents = self.extents(instruction.len());
+        let first = extents.next().expect("nonempty instruction");
         Ok(OwnedUnit {
             address,
-            physical: self.first.start,
-            first_len,
-            tail,
+            physical: first.start,
+            first_len: first.len,
+            tail: extents.collect(),
             lifted,
+            slot_fault,
             ordinary_return: returns && lifter.is_ordinary_near_return(instruction),
         })
     }
 }
 
+/// Candidate lengths come from prior decodes, never from the current amount
+/// of readable lookahead. Both the bytes and physical extents must match up
+/// to the same consumed length, including a split final extent.
+struct CachedUnit {
+    bytes: [u8; MAX_INSTRUCTION_BYTES],
+    unit: OwnedUnit,
+}
+
+impl CachedUnit {
+    fn matches(&self, key: &FetchKey) -> bool {
+        let len = self.unit.lifted.len;
+        key.version.len >= len
+            && self.bytes[..len] == key.version.bytes[..len]
+            && self.unit.physical_extents().eq(key.extents(len))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FetchCache {
-    // PC and context matter for relative transfers even at identical physical
-    // bytes. A restore can reuse an entry only if its visible version matches.
-    units: BTreeMap<FetchKey, OwnedUnit>,
+    // Index versions by PC, context and physical start. Distinct consumed
+    // prefixes at a start can be reused after a restore or a coherence change.
+    units: BTreeMap<(Address, PhysicalAddress), Vec<CachedUnit>>,
+    count: usize,
     pub hits: u64,
 }
 
@@ -174,21 +207,31 @@ impl FetchCache {
         profile: CoherenceProfile,
         returns: bool,
     ) -> Result<&OwnedUnit> {
-        if self.units.len() == 256 && !self.units.contains_key(&key) {
-            self.units.pop_first();
+        let start = (key.address, key.first.start);
+        if let Some(index) = self
+            .units
+            .get(&start)
+            .and_then(|versions| versions.iter().position(|v| v.matches(&key)))
+        {
+            self.hits = self.hits.saturating_add(1);
+            return Ok(&self.units[&start][index].unit);
         }
-        Ok(match self.units.entry(key) {
-            Entry::Occupied(entry) => {
-                self.hits = self.hits.saturating_add(1);
-                entry.into_mut()
-            }
-            Entry::Vacant(entry) => {
-                let unit = entry
-                    .key()
-                    .lift(boundary, lifter, replay, profile, returns)?;
-                entry.insert(unit)
-            }
-        })
+
+        let unit = key.lift(boundary, lifter, replay, profile, returns)?;
+        let mut bytes = [0; MAX_INSTRUCTION_BYTES];
+        let len = unit.lifted.len;
+        bytes[..len].copy_from_slice(&key.version.bytes[..len]);
+        if self.count == 256 {
+            let (_, evicted) = self.units.pop_first().expect("full cache");
+            self.count -= evicted.len();
+        }
+        let versions = self
+            .units
+            .entry(start)
+            .or_insert_with(|| Vec::with_capacity(1));
+        versions.push(CachedUnit { bytes, unit });
+        self.count += 1;
+        Ok(&versions.last().expect("just inserted").unit)
     }
 }
 
@@ -244,16 +287,27 @@ impl DynamicMachine {
             CoherenceProfile::GbaCoherence | CoherenceProfile::N64Coherence => {
                 // Thumb BL halves are separately executable pipeline stages.
                 let mut len = if address.context == gba::THUMB { 2 } else { 4 };
+                let mut likely = false;
                 while key.version.len < len {
                     let next = pc
                         .checked_add(key.version.len as u64)
                         .ok_or(MemoryError::InvalidSpan { start: pc, len })?;
-                    let (at, byte) = self.state.fetch_byte(next)?;
+                    let (at, byte) = match self.state.fetch_byte(next) {
+                        Ok(lane) => lane,
+                        Err(error @ DynamicExecError::Memory(_)) if likely => {
+                            // The lifter guards this fault with the pre-slot
+                            // predicate. Do not retain any partial slot.
+                            boundary = Some(error);
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     key.extend(at, &[byte]);
                     if key.version.len == 4
                         && let Some(delay_slot) = self.delay_slot
-                        && delay_slot(address, &key.version.bytes[..4]).is_some()
+                        && let Some(annullable) = delay_slot(address, &key.version.bytes[..4])
                     {
+                        likely = annullable;
                         len = 8;
                         // Reject a segment change before inspecting the slot
                         // or admitting a mixed cached/uncached bundle.
@@ -285,7 +339,10 @@ impl DynamicMachine {
         let profile = self.profile();
         let returns = self.return_slot.is_some();
         let fresh;
-        let unit = if let Some(cache) = &mut self.cache {
+        // A guarded slot fault is an access result, not a decoded bundle.
+        let unit = if let Some(cache) = &mut self.cache
+            && !(profile == CoherenceProfile::N64Coherence && window.1.is_some())
+        {
             cache.acquire(window, self.lifter, self.replay, profile, returns)?
         } else {
             let (key, boundary) = window;
@@ -311,6 +368,7 @@ impl DynamicMachine {
             state: &mut self.state,
             journal: &mut self.journal,
             layout: self.replay.map(|r| r.layout),
+            slot_fault: unit.slot_fault,
             failure: None,
         };
         let (target, sequential) =
@@ -422,6 +480,7 @@ struct Env<'a> {
     state: &'a mut Execution,
     layout: Option<&'a ReplayLayout>,
     journal: &'a mut InstructionJournal,
+    slot_fault: Option<MemoryError>,
     failure: Option<DynamicExecError>,
 }
 
@@ -486,6 +545,9 @@ impl Env<'_> {
                 self.state.write(address, bytes, self.journal)?;
             }
             Event::Trap(reason) => {
+                if let Some(error) = self.slot_fault {
+                    return Err(error.into());
+                }
                 return Err(DynamicExecError::Trap {
                     pc: self.pc,
                     reason,

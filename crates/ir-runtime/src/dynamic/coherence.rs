@@ -98,9 +98,18 @@ fn cached(address: u64) -> bool {
     address & 0x2000_0000 == 0
 }
 
-/// At an instruction boundary only the two younger stages survive. Store
-/// individual physical lanes so split mappings and partial DMA are precise.
-pub(super) type Prefetch = [Option<(PhysicalAddress, u8)>; 8];
+/// A stage is filled or discarded as a whole, even across split mappings.
+/// The bus span identifies remaps through any mirror; DMA preserves the
+/// physical coordinates and therefore leaves the staged bytes intact.
+#[derive(Clone, Copy)]
+struct Stage {
+    bus: Span,
+    lanes: [(PhysicalAddress, u8); 4],
+}
+
+/// Only the two younger stages survive an instruction boundary.
+#[derive(Clone, Default)]
+pub(super) struct Prefetch([Option<Stage>; 2]);
 
 #[derive(Clone, Default)]
 pub(super) enum Coherence {
@@ -134,9 +143,23 @@ impl Coherence {
         Ok(())
     }
 
+    /// Called only after a successful change of physical mappings.
+    pub fn remapped(&mut self, span: Span) {
+        if let Self::Gba(pipeline) = self {
+            for stage in &mut pipeline.0 {
+                if stage
+                    .as_ref()
+                    .is_some_and(|s| s.bus.start <= span.last && span.start <= s.bus.last)
+                {
+                    *stage = None;
+                }
+            }
+        }
+    }
+
     pub fn flush_pipeline(&mut self) {
         if let Self::Gba(pipeline) = self {
-            **pipeline = [None; 8];
+            **pipeline = Prefetch::default();
         }
     }
 }
@@ -172,14 +195,25 @@ impl Execution {
         let value = match &self.coherence {
             Coherence::X86 => bytes[0],
             Coherence::Gba(pipeline) => pipeline
+                .0
                 .iter()
                 .flatten()
+                .flat_map(|stage| &stage.lanes[..stage.bus.len()])
                 .find(|(p, _)| *p == at)
                 .map_or(bytes[0], |(_, b)| *b),
             Coherence::N64(caches) if cached(address) => caches.instruction(bus, at, bytes[0])?,
             Coherence::N64(_) => bytes[0],
         };
         Ok((at, value))
+    }
+
+    fn prefetch_stage(&self, pc: u64, len: usize) -> Result<Stage> {
+        let bus = self.span(pc, len)?;
+        let mut lanes = [self.fetch_byte(pc)?; 4];
+        for (i, lane) in lanes[..len].iter_mut().enumerate().skip(1) {
+            *lane = self.fetch_byte(bus.start + i as u64)?;
+        }
+        Ok(Stage { bus, lanes })
     }
 
     /// Fill before guest stores. A failed lookahead cannot fault the current
@@ -193,13 +227,15 @@ impl Execution {
         let span = self.span(address.pc, len)?;
         match &mut self.coherence {
             Coherence::Gba(_) => {
-                let mut next = [None; 8];
-                for (i, slot) in next.iter_mut().take(2 * len).enumerate() {
-                    let Some(pc) = address.pc.checked_add((len + i) as u64) else {
+                let mut next = Prefetch::default();
+                for (i, slot) in next.0.iter_mut().enumerate() {
+                    let Some(pc) = address.pc.checked_add(((i + 1) * len) as u64) else {
                         break;
                     };
-                    let Ok(lane) = self.fetch_byte(pc) else { break };
-                    *slot = Some(lane);
+                    let Ok(stage) = self.prefetch_stage(pc, len) else {
+                        break;
+                    };
+                    *slot = Some(stage);
                 }
                 return Ok(Some(next));
             }
@@ -213,7 +249,11 @@ impl Execution {
 
     pub(super) fn retire_fetch(&mut self, next: Option<Prefetch>, sequential: bool) {
         if let (Coherence::Gba(pipeline), Some(next)) = (&mut self.coherence, next) {
-            **pipeline = if sequential { next } else { [None; 8] };
+            **pipeline = if sequential {
+                next
+            } else {
+                Prefetch::default()
+            };
         }
     }
 
@@ -286,7 +326,8 @@ impl Execution {
         if let Coherence::N64(caches) = &mut self.coherence
             && cached(address)
         {
-            return caches.maintain(bus, op, &mut self.ram, &mut log.stores, &mut log.caches);
+            caches.maintain(bus, op, &mut self.ram, &mut log.stores, &mut log.caches);
+            return Ok(());
         }
         Err(DynamicExecError::unknown(
             address,

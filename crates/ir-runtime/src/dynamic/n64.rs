@@ -7,13 +7,12 @@ use std::collections::BTreeMap;
 
 use arch_common::{Lifted, Lifter, Window};
 use ir_core::{
-    ast::{BarrierReason, BlockId, Op, RegId},
+    ast::{BarrierReason, BlockId, Op, RegId, Term, TrapReason},
     provenance::{Address, Bundle, Site, SourceInst},
 };
 
 use super::{
-    DynamicExecError, Execution, MemoryAccess, MemoryError, PhysicalAddress, Result,
-    UnknownVisibility,
+    DynamicExecError, Execution, MemoryAccess, PhysicalAddress, Result, UnknownVisibility,
     memory::{Ram, Span, StoreJournal},
 };
 
@@ -113,6 +112,49 @@ pub(super) fn lift(lifter: &dyn Lifter, window: Window<'_>) -> Result<Lifted, St
         return Err("CACHE has no ordered barrier site".into());
     }
     Ok(lifted)
+}
+
+/// Lower an inaccessible likely slot as a conditional instruction address
+/// error. The lifter owns the predicate, pre-slot link and annulled exit.
+/// BREAK supplies the trapping control shape only: no slot bytes, synthetic
+/// provenance or breakpoint effects belong to the result.
+pub(super) fn lift_slot_fault(lifter: &dyn Lifter, window: Window<'_>) -> Result<Lifted, String> {
+    let mut template = [0; 8];
+    template[..4].copy_from_slice(&window.bytes[..4]);
+    template[4..].copy_from_slice(&0x0du32.to_be_bytes());
+    let mut lifted = lifter.lift(Window {
+        address: window.address,
+        bytes: &template,
+    })?;
+    let fault = TrapReason::Arch(4); // VR4300 AdEL: instruction fetch
+    let mut found = false;
+    for block in &mut lifted.function.blocks {
+        for inst in &mut block.insts {
+            if matches!(inst.op, Op::Trap(_)) {
+                inst.op = Op::Trap(fault);
+                found = true;
+            }
+        }
+        if matches!(block.term, Term::TrapExit(_)) {
+            block.term = Term::TrapExit(fault);
+        }
+    }
+    if !found {
+        return Err("missing VR4300 delay-slot fault path".into());
+    }
+    let source: Bundle = vec![SourceInst {
+        address: window.address,
+        bytes: window.bytes[..4].into(),
+    }]
+    .into();
+    let provenance = lifted
+        .provenance
+        .keys()
+        .map(|&site| (site, source.clone()))
+        .collect();
+    Ok(Lifted::new(lifted.function, provenance, 4)
+        .with_exits(lifted.exits)
+        .with_traps(|_| false))
 }
 
 #[derive(Clone)]
@@ -343,10 +385,9 @@ impl Caches {
         ram: &mut Ram,
         stores: &mut StoreJournal,
         undo: &mut CacheJournal,
-    ) -> Result<()> {
-        if ram.physical(bus).is_none() {
-            return Err(MemoryError::MappingGap(bus).into());
-        }
+    ) {
+        // Hit operations compare index and tag, not the addressed byte's
+        // mapping. A miss does not access RAM or allocate a line.
         match op {
             CacheOp::InvalidateInstruction => {
                 self.instruction.invalidate(bus, &mut undo.instruction)
@@ -363,6 +404,5 @@ impl Caches {
                 }
             }
         }
-        Ok(())
     }
 }
