@@ -1,7 +1,7 @@
 //! The pre-rewrite statement DAG. There is deliberately no `from_term`:
 //! solver constructors can discard whole subexpressions, including binders.
 
-use super::{BvVal, Error, Sort, Term, Terms};
+use super::{AttemptBudget, BvVal, Error, Sort, Term, Terms};
 use std::{
     collections::HashMap,
     num::NonZeroU16,
@@ -288,7 +288,10 @@ impl RawExprArena {
     }
 
     pub fn bv(&mut self, value: BvVal) -> ExprId {
-        let width = NonZeroU16::new(value.width() as u16).expect("BvVal width");
+        let width = u16::try_from(value.width())
+            .ok()
+            .and_then(NonZeroU16::new)
+            .expect("BvVal width");
         self.insert(RawSort::Bv(width), RawKind::Bv(value), &[])
     }
 
@@ -328,7 +331,7 @@ impl RawExprArena {
     }
 
     pub fn lower(&self, s: &mut Terms, roots: &[ExprId]) -> Result<Lowering, Error> {
-        self.lower_bound(s, roots, &[])
+        self.lower_bound(s, roots, &[], None)
     }
 
     pub(super) fn lower_bound(
@@ -336,7 +339,14 @@ impl RawExprArena {
         s: &mut Terms,
         roots: &[ExprId],
         bindings: &[(DeclId, Term)],
+        attempt: Option<&mut AttemptBudget>,
     ) -> Result<Lowering, Error> {
+        let order = self.topological(roots)?;
+        if let Some(attempt) = attempt {
+            // Pay once per reachable raw node, including nodes erased by
+            // rewriting. No SMT declaration is allocated before reservation.
+            attempt.reserve_nodes(s.len(), order.len())?;
+        }
         let mut terms = vec![None; self.nodes.len()];
         for &(decl, term) in bindings {
             if term.index() >= s.len()
@@ -346,7 +356,7 @@ impl RawExprArena {
                 return Err(Error::InvalidTerm);
             }
         }
-        for id in self.topological(roots)? {
+        for id in order {
             let n = self.node(id)?;
             let index = id.index as usize;
             if terms[index].is_some() {
@@ -431,6 +441,9 @@ impl CheckedSubstitution {
         binder: BinderId,
         body: ExprId,
     ) -> Result<(BinderId, ExprId), Error> {
+        if self.arena != raw.id || body.arena != raw.id {
+            return Err(Error::InvalidTerm);
+        }
         let old = raw.node(binder.0)?;
         let RawKind::Bound(name) = &old.kind else {
             return Err(Error::IndexCapture);
@@ -489,4 +502,32 @@ impl CheckedSubstitution {
             .map(|id| result[id.index as usize].expect("root"))
             .collect())
     }
+}
+
+#[test]
+fn rejected_width_and_foreign_substitution_leave_the_arena_unchanged() -> Result<(), Error> {
+    let mut raw = RawExprArena::new();
+    let wide = raw.bv(BvVal::zero(u16::MAX.into()));
+    let bit = raw.bv(BvVal::from_bool(true));
+    let binder = raw.binder("i", RawSort::Bool);
+    let mut other = RawExprArena::new();
+    let foreign = other.boolean(true);
+    let size = raw.nodes.len();
+    assert_eq!(raw.sort(wide)?, RawSort::bv(u16::MAX)?);
+    assert_eq!(
+        raw.apply(RawOp::Concat, &[wide, bit]),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(raw.apply(RawOp::Zext(2), &[wide]), Err(Error::InvalidTerm));
+    for (substitution, body) in [
+        (CheckedSubstitution::new(&other, &[])?, binder.expr()),
+        (CheckedSubstitution::new(&raw, &[])?, foreign),
+    ] {
+        assert_eq!(
+            substitution.apply_under(&mut raw, binder, body),
+            Err(Error::InvalidTerm)
+        );
+    }
+    assert_eq!(raw.nodes.len(), size);
+    Ok(())
 }

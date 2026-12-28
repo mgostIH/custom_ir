@@ -11,6 +11,100 @@ fn implies(s: &mut Solver, domain: Term, claim: Term) {
 }
 
 #[test]
+fn unconditional_second_consequence_keeps_first_call_prerequisite() -> Result<(), Error> {
+    struct Calls;
+    impl Execution<1> for Calls {
+        type Live = Term;
+
+        fn start(&self, s: &mut Terms, _: Origin, _: [usize; 1]) -> Result<Term, Error> {
+            Ok(s.tt())
+        }
+
+        fn execute(
+            &self,
+            s: &mut Terms,
+            at: Cut<&Term, 1>,
+            _: Term,
+        ) -> Result<Vec<Arm<Term, 1>>, Error> {
+            let output = s.declare_bool("result");
+            let edge = Edge {
+                target: at.phase + 1,
+                steps: [1],
+            };
+            let mut arm = Arm::new(0, edge, s.tt(), output);
+            if at.phase == 0 {
+                arm.require_named(s, "pre_0", *at.live)?;
+            }
+            arm.consequences.assert("preserved", s.eq(output, *at.live));
+            Ok(vec![arm])
+        }
+
+        fn annotation(&self, _: &mut Terms, at: Cut<&Term, 1>) -> Result<Annotation, Error> {
+            Ok(Annotation::assertion(*at.live))
+        }
+    }
+
+    let flow = |i| Phase {
+        locations: [i],
+        boundary: Boundary::Flow,
+        edges: vec![Edge {
+            target: i + 1,
+            steps: [1],
+        }],
+    };
+    let exit = Phase {
+        locations: [2],
+        boundary: Boundary::Exit,
+        edges: vec![],
+    };
+    let graph = PhaseGraph::new(vec![flow(0), flow(1), exit], Progress::Ranked)?;
+    let mut s = Solver::new();
+    let all = s.tt();
+    let mut limited = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks::default());
+    assert!(matches!(
+        graph.check_exact_with_budget(&mut s, all, all, &Calls, 2, &mut limited),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert_eq!(s.stats().checks, 0);
+    let proof = graph.check_exact(&mut s, all, all, &Calls, 2)?;
+    let pre = proof
+        .obligations()
+        .iter()
+        .find(|o| o.label == "pre_0")
+        .expect("first call");
+    let post = proof
+        .obligations()
+        .iter()
+        .find(|o| o.goal == Goal::Exit(2))
+        .expect("exit");
+    assert_eq!(&*post.dependencies, &[pre.id]);
+    Ok(())
+}
+
+#[test]
+fn query_limits_are_restored_even_on_unwind_and_term_overflow_is_preflighted() {
+    let mut s = Solver::new();
+    s.set_tick_limit(Some(300));
+    s.set_exhaustive_limit(100);
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, 70);
+    let word = s.bv_zero(8);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = budget.query(&mut s, &[word]); // solver rejects a non-Boolean assumption
+    }));
+    assert!(unwind.is_err());
+    assert_eq!(s.config().tick_limit, Some(300));
+    assert_eq!(s.config().exhaustive_limit, 100);
+    let checks = s.stats().checks;
+    s.set_limit(Some(0));
+    let all = s.tt();
+    assert!(matches!(
+        budget.query(&mut s, &[all]),
+        Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit))
+    ));
+    assert_eq!(s.stats().checks, checks);
+}
+
+#[test]
 fn slices_reject_wraparound_gap_crossings_and_noncanonical_bases() -> Result<(), Error> {
     let mut s = Solver::new();
     let ram = s.declare_array("ram", 64, 8);

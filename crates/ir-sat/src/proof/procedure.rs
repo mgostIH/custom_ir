@@ -627,7 +627,7 @@ impl<'a> RawStatement<'a> {
             }
             scope.extend(self.bindings.iter().map(|(d, _)| d.expr()));
         }
-        let lowering = raw.lower_bound(s, &roots, &bindings)?;
+        let lowering = raw.lower_bound(s, &roots, &bindings, Some(attempt))?;
         plan.requested = lowering.term(s, self.requested)?;
         plan.requires = lowering.term(s, self.requires)?;
         for &(name, root) in self.ensures {

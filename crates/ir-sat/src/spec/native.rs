@@ -732,6 +732,9 @@ impl ReplayService {
     /// Concrete validation is against the entire requested entry domain,
     /// not the reached path or an inferred invariant. Preserve the dynamic
     /// choice order produced by the host rather than the input map order.
+    /// As for [`Self::cuts`], lifted programs require their exact machine
+    /// binding; only supplied IR may omit it. Calls use the original resolver,
+    /// never a site-axiom plan. Each side has `block_budget` across all frames.
     pub fn compare(
         original: &crate::receipt::Program,
         reference: &Function,
@@ -741,9 +744,9 @@ impl ReplayService {
         block_budget: u64,
     ) -> Result<OriginalReplay, String> {
         let tape = Self::tape(original, requested, choices)?;
-        let (actual, expected, recorded) = replay_with_callees_inner(
+        let (actual, expected, recorded) = replay_with_undef_flags_inner(
             original.original().function(), reference, requested, case, block_budget,
-            &tape, &[], None, false, true,
+            ReplayFlags::Explicit(&tape),
         )?;
         if recorded.len() != tape.len() { return Err("surplus replay choices".into()); }
         Ok(OriginalReplay { actual, expected, choices: recorded })
@@ -782,13 +785,26 @@ impl ReplayService {
         requested: &Contract,
         choices: &[crate::spec::ChoiceEntry],
     ) -> Result<Vec<(ChoiceKey, u16)>, String> {
-        if let Some(bound) = &requested.machine
-            && crate::proof::SubjectKey::new(bound) != crate::proof::SubjectKey::new(original)
-        {
-            return Err("original machine binding mismatch".into());
+        // SiteAxiomPlan::is_empty covers symbolic sites and premises only.
+        if requested.site_axioms.as_ref().is_some_and(|p| {
+            !p.is_empty() || !p.callee_bodies.is_empty() || !p.call_resumes.is_empty()
+        }) {
+            return Err("original replay does not accept site axioms".into());
         }
-        if requested.calls.as_ref().is_some_and(|p| p.root() != original.entry()) {
-            return Err("original call root mismatch".into());
+        if original.machine_body().is_some() && requested.machine.is_none() {
+            return Err("missing original machine binding".into());
+        }
+        if requested.machine.is_some() || requested.calls.is_some() {
+            let subject = crate::proof::SubjectKey::new(original);
+            if requested.machine.as_ref().is_some_and(|p| crate::proof::SubjectKey::new(p) != subject) {
+                return Err("original machine binding mismatch".into());
+            }
+            if let Some(plan) = &requested.calls
+                && (plan.root() != original.entry() || plan.bodies.programs().get(&original.entry())
+                    .is_none_or(|root| crate::proof::SubjectKey::new(root) != subject))
+            {
+                return Err("original call root mismatch".into());
+            }
         }
         if !choices.is_empty() && (!requested.symbolic_undefined_flags || requested.binary_bus != Bus::Flat) {
             return Err("undefined-flag choices are disabled for this binary".into());
@@ -884,6 +900,8 @@ fn replay_with_undef_flags_inner(
 /// `site_axioms.callee_bodies` (concrete-only callee replay; zero SMT trust).
 /// The choice tape is always explicit: any executed `read_input[0, bv16]` site
 /// absent from `choices` fails closed.
+/// The caller authenticates the site plan; replay checks targets and resumes.
+/// `block_budget` is per side and includes every nested callee block.
 pub fn replay_with_axioms_and_choices(
     binary: &Function,
     spec: &Function,
@@ -946,7 +964,7 @@ fn replay_with_callees_inner(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     let mut recorded = Vec::new();
-    let mut left_remaining = block_budget.saturating_mul(16).max(block_budget);
+    let mut left_remaining = block_budget;
     let left_dead = host::dead_undef_flag_sites(left);
     let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
     state
@@ -971,7 +989,7 @@ fn replay_with_callees_inner(
     let right_exit = if compare_mode { c.binary_exit } else { BinaryExit::Return };
     let right_undef = if compare_mode { right_undef_flags } else { &[] };
     let right_dead = compare_mode.then(|| host::dead_undef_flag_sites(right));
-    let mut right_remaining = block_budget.saturating_mul(16).max(block_budget);
+    let mut right_remaining = block_budget;
     state
         .run_with_undef_flags_mode_explicit(case, Side::Spec, right_bus, right_exit, 0, ReplayFlags::Model(right_undef), compare_mode, &mut expected, |args, host| {
             if compare_mode {
@@ -2053,10 +2071,11 @@ mod tests {
         let k1 = cur_b.key(&c_nested, true, Site::Inst(BlockId(0), 1));
         // (1) Missing tape fails closed.
         assert!(replay_with_axioms_and_choices(&caller, &spec, &c_nested, &case, 32, &[]).is_err());
-        // (2) Nested call with distinct repeated choices succeeds.
-        let (out, _) = replay_with_axioms_and_choices(
-            &caller, &spec, &c_nested, &case, 32, &[k0.to_entry(3), k1.to_entry(7)],
-        )?;
+        // (2) Both calls and both continuations count, plus the leaf block.
+        let choices = [k0.to_entry(3), k1.to_entry(7)];
+        assert!(replay_with_axioms_and_choices(&caller, &spec, &c_nested, &case, 4, &choices)
+            .expect_err("nested replay needs five blocks").contains(OUT_OF_FUEL));
+        let (out, _) = replay_with_axioms_and_choices(&caller, &spec, &c_nested, &case, 5, &choices)?;
         assert_eq!(out.outputs[0].low_u64(), 0x10a);
         // (3) Mismatched resume target fails closed.
         let mut bad_plan = plan;

@@ -1,7 +1,7 @@
 //! Whole-attempt accounting. Reservations are made before construction;
 //! solver batches are charged even when the query fails or overshoots.
 
-use sat_smt::{SolveResult, Solver};
+use sat_smt::{Reason, SolveResult, Solver};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -89,6 +89,19 @@ pub struct AttemptBudget {
     cancelled: Arc<AtomicBool>,
 }
 
+struct QueryLimits<'a> {
+    solver: &'a mut Solver,
+    ticks: Option<u64>,
+    points: u128,
+}
+
+impl Drop for QueryLimits<'_> {
+    fn drop(&mut self) {
+        self.solver.set_tick_limit(self.ticks);
+        self.solver.set_exhaustive_limit(self.points);
+    }
+}
+
 impl AttemptBudget {
     pub fn new(limits: Work, score_limit: u64) -> Self {
         Self {
@@ -149,6 +162,19 @@ impl AttemptBudget {
         self.check(self.spent)
     }
 
+    pub(super) fn reserve_nodes(&mut self, live: usize, count: usize) -> Result<(), Exhaustion> {
+        self.reserve(
+            Work {
+                expression_nodes: count as u64,
+                ..Work::default()
+            },
+            Peaks {
+                live_nodes: live as u64,
+                ..Peaks::default()
+            },
+        )
+    }
+
     pub(super) fn query(
         &mut self,
         s: &mut Solver,
@@ -164,16 +190,49 @@ impl AttemptBudget {
                 ..Peaks::default()
             },
         )?;
+        if s.over_limit() {
+            return Ok(SolveResult::Unknown(Reason::TermLimit));
+        }
+        let remaining = self.limits.delta_since(self.spent);
+        let score = self.score_limit.saturating_sub(self.spent.score());
+        let ticks = remaining.cdcl_ticks.min(score);
+        let tick_resource = if remaining.cdcl_ticks <= score {
+            "cdcl_ticks"
+        } else {
+            "score"
+        };
+        if ticks == 0 {
+            return Err(Exhaustion::BudgetExceeded(tick_resource));
+        }
+        // Zero in the solver configuration disables enumeration. Do not
+        // silently change backend when an enabled dimension runs out.
+        if remaining.exhaustive_points == 0 && s.config().exhaustive_limit != 0 {
+            return Err(Exhaustion::BudgetExceeded("exhaustive_points"));
+        }
         let before = Work::solver(s);
-        let ticks = s.config().tick_limit;
-        let points = s.config().exhaustive_limit;
-        let remaining = self.score_limit.saturating_sub(self.spent.score());
-        s.set_tick_limit(Some(remaining.min(ticks.unwrap_or(u64::MAX))));
-        s.set_exhaustive_limit(points.min(remaining.into()));
-        let result = s.check_sat_assuming(roots);
-        s.set_tick_limit(ticks);
-        s.set_exhaustive_limit(points);
+        let caller_ticks = s.config().tick_limit;
+        let result = {
+            let saved = QueryLimits {
+                ticks: caller_ticks,
+                points: s.config().exhaustive_limit,
+                solver: s,
+            };
+            saved
+                .solver
+                .set_tick_limit(Some(ticks.min(caller_ticks.unwrap_or(u64::MAX))));
+            saved.solver.set_exhaustive_limit(
+                saved
+                    .points
+                    .min(remaining.exhaustive_points.min(score).into()),
+            );
+            saved.solver.check_sat_assuming(roots)
+        };
         self.charge_batch(Work::solver(s).delta_since(before))?;
+        if matches!(result, SolveResult::Unknown(Reason::TickLimit))
+            && caller_ticks.is_none_or(|limit| ticks <= limit)
+        {
+            return Err(Exhaustion::BudgetExceeded(tick_resource));
+        }
         Ok(result)
     }
 }

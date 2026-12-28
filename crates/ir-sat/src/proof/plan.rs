@@ -113,7 +113,7 @@ impl QueryPlan<ExprId> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
-        let lowered = raw.lower(s, &self.roots)?;
+        let lowered = raw.lower_bound(s, &self.roots, &[], Some(budget))?;
         let roots = self
             .roots
             .iter()

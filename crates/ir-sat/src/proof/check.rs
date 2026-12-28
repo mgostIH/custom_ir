@@ -376,6 +376,7 @@ impl<const N: usize> PhaseGraph<N> {
         attempt: &mut AttemptBudget,
     ) -> Result<Checked, Error> {
         let start = s.len();
+        attempt.reserve_nodes(start, 0)?;
         let result = self.run(
             s,
             requested,
@@ -654,9 +655,14 @@ impl<const N: usize> PhaseGraph<N> {
                     // footprint and precondition obligations above.
                     if !arm.consequences.facts.is_empty() || !arm.consequences.universals.is_empty()
                     {
-                        next.dependencies = (prerequisites..miter.details.len())
-                            .map(|i| ObligationId(arena, first_goal + i))
-                            .collect();
+                        // New IDs are strictly after the inherited prefix. Reuse
+                        // its Arc unchanged for an unconditional consequence.
+                        if prerequisites < miter.details.len() {
+                            let added = (prerequisites..miter.details.len())
+                                .map(|i| ObligationId(arena, first_goal + i));
+                            next.dependencies =
+                                ground.dependencies.iter().copied().chain(added).collect();
+                        }
                         parents.push(Some(next.context.index));
                         next.context = ContextId {
                             arena,

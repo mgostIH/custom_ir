@@ -189,6 +189,29 @@ fn same_decode_different_mapping_or_effective_premise_is_not_the_same_original()
     assert_eq!(a.original().function(), b.original().function());
     let subject = SubjectKey::new(&a);
     assert_ne!(subject, SubjectKey::new(&b));
+    let case = spec::Case {
+        registers: Default::default(),
+        memory: vec![],
+    };
+    for (machine, reason) in [
+        (None, "missing original machine binding"),
+        (Some(b), "original machine binding mismatch"),
+    ] {
+        let contract = spec::Contract {
+            machine,
+            ..Default::default()
+        };
+        assert_eq!(
+            ReplayService::compare(&a, a.original().function(), &contract, &case, &[], 1)
+                .expect_err("unbound original"),
+            reason
+        );
+        assert_eq!(
+            ReplayService::cuts(&a, &contract, &case, &[], &[], 0, 1)
+                .expect_err("unbound original"),
+            reason
+        );
+    }
     assert_ne!(
         subject,
         SubjectKey::new(&a.restrict_code([(entry, entry.pc + 2)])?)
@@ -457,6 +480,23 @@ fn checked_raw_statement_keeps_origin_and_validates_even_erased_variables() -> T
         ensures: &ensures,
     };
     let p = Procedure::new(&mut s, &program)?;
+    let before = s.len();
+    let mut short = AttemptBudget::new(
+        Work {
+            expression_nodes: 3,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        statement(tautology).check(&mut s, p, 1, &mut short),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "expression_nodes"
+        )))
+    ));
+    assert_eq!(s.len(), before);
+    assert_eq!(s.stats().checks, 0);
+    let p = Procedure::new(&mut s, &program)?;
     let checked = statement(tautology).check(&mut s, p, 1, &mut budget())?;
     let root = checked.statement().requested;
     assert_eq!(a.node(root)?.kind, RawKind::Apply(RawOp::Eq));
@@ -482,10 +522,34 @@ fn temporary_query_roots_are_not_lost_or_left_on_the_assertion_stack() -> Test {
     assert_eq!(query.roots(), [p, neg]);
     assert_eq!(query.assumptions(), [neg]);
     let mut s = Solver::new();
+    let before = s.len();
+    let mut short = AttemptBudget::new(
+        Work {
+            expression_nodes: 1,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
     assert!(matches!(
-        query.solve(&raw, &mut s, &mut budget())?,
+        query.solve(&raw, &mut s, &mut short),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "expression_nodes"
+        )))
+    ));
+    assert_eq!(s.len(), before);
+    assert_eq!(s.stats().checks, 0);
+    let mut enough = AttemptBudget::new(
+        Work {
+            expression_nodes: 2,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut enough)?,
         sat_smt::SolveResult::Unsat(_)
     ));
+    assert_eq!(enough.spent().expression_nodes, 2);
     assert!(matches!(
         QueryPlan::capture(&raw, &[p], &[])?.solve(&raw, &mut s, &mut budget())?,
         sat_smt::SolveResult::Sat(_)
@@ -496,6 +560,71 @@ fn temporary_query_roots_are_not_lost_or_left_on_the_assertion_stack() -> Test {
         query.solve(&raw, &mut s, &mut budget()),
         Err(Error::AmbientAssertions)
     ));
+    Ok(())
+}
+
+#[test]
+fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
+    let mut raw = RawExprArena::new();
+    let a = raw.declare("a", RawSort::Bool).expr();
+    let b = raw.declare("b", RawSort::Bool).expr();
+    let root = raw.apply(RawOp::Or, &[a, b])?;
+    let query = QueryPlan::capture(&raw, &[root], &[])?;
+    let mut s = Solver::new();
+    s.config_mut().prop_steps = 0;
+    s.config_mut().linear = None;
+    s.set_tick_limit(Some(1000));
+    s.set_exhaustive_limit(100);
+    // Three remaining points cannot cover the four Boolean assignments,
+    // and one remaining tick cannot pay for bit-blasting the fallback.
+    let mut ticks = AttemptBudget::new(
+        Work {
+            cdcl_ticks: 2,
+            exhaustive_points: 4,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert_eq!(
+        ticks.charge_batch(Work {
+            cdcl_ticks: 1,
+            exhaustive_points: 1,
+            ..Work::default()
+        }),
+        Ok(())
+    );
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut ticks),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("cdcl_ticks")))
+    ));
+    assert_eq!(s.config().tick_limit, Some(1000));
+    assert_eq!(s.config().exhaustive_limit, 100);
+    assert_eq!(s.stats().exhaustive_points, 0);
+    assert_eq!(s.stats().sat_calls, 0);
+
+    let mut s = Solver::new();
+    s.set_exhaustive_limit(100);
+    let mut points = AttemptBudget::new(
+        Work {
+            exhaustive_points: 4,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut points)?,
+        sat_smt::SolveResult::Sat(_)
+    ));
+    assert_eq!(points.spent().exhaustive_points, 4);
+    let checks = s.stats().checks;
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut points),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "exhaustive_points"
+        )))
+    ));
+    assert_eq!(s.stats().checks, checks);
+    assert_eq!(s.config().exhaustive_limit, 100);
     Ok(())
 }
 
@@ -556,6 +685,87 @@ fn exhaustion_is_not_a_counterexample_and_packed_work_is_not_charged_twice() -> 
         p.check_with_budget(&mut s, 1, &mut peak),
         Err(Error::Resource(Exhaustion::Cancelled))
     ));
+    Ok(())
+}
+
+#[test]
+fn replay_requires_the_original_call_root_and_a_single_bounded_dispatch_path() -> Test {
+    let root = ir(
+        0,
+        "fn @root() -> () { entry: call 0:bv32, 4:bv64, next\n next: ret }",
+    )?;
+    let child = ir(
+        4,
+        "fn @child() -> () { entry: write_reg[0,bv8] 1:bv8\n ret }",
+    )?;
+    let reference = parse("fn @one() -> bv8 { entry: ret 1:bv8 }")?;
+    let mut contract = spec::Contract {
+        registers: [(RegId(0), spec::WordInit::Full(Width::B8))].into(),
+        symbolic_undefined_flags: true,
+        outputs: vec![(spec::Output::Register(RegId(0)), spec::Output::Return(0))],
+        ..Default::default()
+    };
+    let requests = [r::Request::verification(
+        child.clone(),
+        reference.clone(),
+        contract.clone(),
+        r::ExactMethod::ExactSmtUnsat,
+    )?];
+    let dir = std::env::temp_dir().join(format!("ir-sat-spine-calls-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let admitted = r::publish(&dir, &requests).and_then(|_| r::admit(&dir, &requests));
+    std::fs::remove_dir_all(&dir)?;
+    contract.calls = Some(admitted?.calls(&root, &contract)?.into());
+    let case = spec::Case {
+        registers: [(RegId(0), Bits::from_u64(Width::B8, 0))].into(),
+        memory: vec![],
+    };
+    let compare = |p: &r::Program, c: &spec::Contract, blocks| {
+        ReplayService::compare(p, &reference, c, &case, &[], blocks)
+    };
+    assert!(!compare(&root, &contract, 3)?.differs());
+    assert!(
+        compare(&root, &contract, 2)
+            .expect_err("call and continuation")
+            .contains("block budget")
+    );
+    assert_eq!(
+        ReplayService::cuts(&root, &contract, &case, &[], &[BlockId(1)], 1, 3)?.len(),
+        1
+    );
+    for other in [
+        ir(0, "fn @root() -> () { entry: ret }")?,
+        r::Program::supplied(
+            at(0),
+            r::MachineKind::GbaAapcs,
+            &arch_common::abi::AAPCS,
+            root.original().function().clone(),
+        )?,
+    ] {
+        assert_eq!(
+            compare(&other, &contract, 3).expect_err("substituted root"),
+            "original call root mismatch"
+        );
+        assert_eq!(
+            ReplayService::cuts(&other, &contract, &case, &[], &[], 0, 3)
+                .expect_err("substituted root"),
+            "original call root mismatch"
+        );
+    }
+    let mut plan = spec::SiteAxiomPlan::default();
+    plan.callee_bodies
+        .insert(at(4), child.original().function().clone().into());
+    contract.site_axioms = Some(plan.into());
+    assert!(
+        compare(&root, &contract, 3)
+            .expect_err("unbound plan")
+            .contains("site axioms")
+    );
+    assert!(
+        ReplayService::cuts(&root, &contract, &case, &[], &[], 0, 3)
+            .expect_err("unbound plan")
+            .contains("site axioms")
+    );
     Ok(())
 }
 

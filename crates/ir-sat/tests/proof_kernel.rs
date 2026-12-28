@@ -480,7 +480,13 @@ fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Res
     assert_eq!(pre.len(), 2);
     assert!(pre[0].dependencies.is_empty());
     assert!(pre[1].dependencies.contains(&pre[0].id));
+    assert!(post.dependencies.contains(&pre[0].id));
     assert!(post.dependencies.contains(&pre[1].id));
+    assert!(
+        post.dependencies
+            .windows(2)
+            .all(|pair| pair[0].index() < pair[1].index())
+    );
     for goal in plan.obligations() {
         for &id in goal.dependencies.iter() {
             assert!(id.index() < goal.id.index());
