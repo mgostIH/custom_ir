@@ -1498,19 +1498,37 @@ fn collect_ro_spans(image: &AdmittedImage) -> RoSpans {
     (ro, all_ro_ranges)
 }
 
+// Project each direct-mapped portion into the other segment at the same
+// physical offset. Clip before masking: a span can straddle a segment boundary.
+fn n64_direct_aliases(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
+    const KSEG0: u64 = 0xffff_ffff_8000_0000;
+    const KSEG1: u64 = 0xffff_ffff_a000_0000;
+    const PHYSICAL: u64 = 0x1fff_ffff;
+    [(KSEG0, KSEG1), (KSEG1, KSEG0)].into_iter().filter_map(move |(from, to)| {
+        let lo = start.max(from);
+        let hi = end.min(from | PHYSICAL);
+        (lo <= hi).then_some((to | (lo & PHYSICAL), to | (hi & PHYSICAL)))
+    })
+}
+
 // Numeric immutable spans do not include N64 boot RAM. The decoded windows,
 // including bundled delay slots, must nevertheless stay fixed during execution.
 fn check_writable_code(left: &AxiomSubject, right: &AxiomSubject, contract: &SpecContract) -> Result<(), String> {
     for (side, subject) in [("left", left), ("right", right)] {
         let original = subject.program.machine_original();
         let windows = original.as_ref().map_or(subject.active_windows.as_slice(), |body| body.admitted_windows());
+        let overlap = |(lo, hi)| windows.iter().find(|&&(at, last)| lo <= last && at.pc <= hi);
         for region in &contract.regions {
-            if !matches!(region.kind, ir_sat::spec::RegionKind::Ram | ir_sat::spec::RegionKind::ObservedRam) {
+            if region.kind == ir_sat::spec::RegionKind::ReadOnly {
                 continue;
             }
             let start = contract.resolve(&BTreeMap::new(), region.span)?;
             let end = start + (region.span.len.get() - 1);
-            if let Some(&(at, last)) = windows.iter().find(|&&(at, last)| start <= last && at.pc <= end) {
+            let hit = overlap((start, end)).or_else(|| match subject.program.machine() {
+                MachineKind::MipsO32N64 => n64_direct_aliases(start, end).find_map(overlap),
+                MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus | MachineKind::GbaAapcs => None,
+            });
+            if let Some(&(at, last)) = hit {
                 return Err(format!(
                     "writable region {start:#x}..={end:#x} overlaps {side} decoded code {:#x}..={last:#x}", at.pc
                 ));

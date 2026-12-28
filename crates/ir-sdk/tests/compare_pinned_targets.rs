@@ -262,18 +262,48 @@ fn o32_writable_windows_exclude_both_lifts_and_their_delay_slots() -> Test {
     for (span, side) in [
         (ram(n64::ENTRY), "left"),
         (GuestSpan::new(u64::from(n64::HEADER_PC) + 15, ByteLen(1)), "left"),
+        (ram(0xa000_420c), "left"),
         (ram(pc), "right"),
         (GuestSpan::new(pc + 15, ByteLen(1)), "right"),
+        (ram(0xffff_ffff_a000_430c), "right"),
     ] {
         assert!(matches!(pair().ram(span).prepare(), Err(e)
             if e.to_string().contains(&format!("overlaps {side} decoded code"))));
     }
     // Adjacent boot RAM is data, not a blanket immutable executable span.
     pair().ram(ram(n64::ENTRY + 16)).ram(ram(pc + 16)).prepare()?;
-    // Only the delay slot overlaps the default private stack.
-    let on_stack = o32(0x802f_fff4, false);
-    let overlap = left.compare_pinned(on_stack.fr0_function(0xffff_ffff_802f_fff4)?).prepare();
+    pair().ram(ram(0xa000_4210)).prepare()?;
+    // Only the delay slot overlaps the default private stack, directly or via KSEG1.
+    for header in [0x802f_fff4, 0xa02f_fff4] {
+        let on_stack = o32(header, false);
+        let entry = on_stack.fr0_function(0xffff_ffff_0000_0000 | u64::from(header))?;
+        let overlap = left.compare_pinned(entry).prepare();
+        assert!(matches!(overlap, Err(e) if e.to_string().contains("overlaps right decoded code")));
+    }
+    // The final four writable bytes are in KSEG1 at physical offset zero.
+    let low = o32(0x8000_0000, false);
+    let entry = low.fr0_function(0xffff_ffff_8000_0000)?;
+    let overlap = left.compare_pinned(entry).ram(ram(0x9fff_fffc)).prepare();
     assert!(matches!(overlap, Err(e) if e.to_string().contains("overlaps right decoded code")));
+    Ok(())
+}
+
+#[test]
+fn o32_prepared_mmio_cannot_shadow_decoded_code() -> Test {
+    use ir_sat::spec::{Byte, Region, RegionKind};
+    use ir_sdk::compare::compare_prepared_pinned;
+
+    let image = o32(n64::HEADER_PC, false);
+    let entry = image.fr0_function(n64::ENTRY)?;
+    let subject = AxiomSubject::pinned(image.image(), None, entry.address(), MxcsrPolicy::Checked)?;
+    let mut prepared = build_pinned_comparison(&subject, &subject, None, None, &Default::default())?;
+    prepared.contract.regions.push(Region::absolute(
+        n64::ENTRY + 12,
+        vec![Byte::fixed(0); 4],
+        RegionKind::MmioWrite,
+    )?);
+    assert!(matches!(compare_prepared_pinned(&subject, &subject, &prepared, None),
+        Err(e) if e.contains("overlaps left decoded code")));
     Ok(())
 }
 
