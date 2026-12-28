@@ -156,7 +156,13 @@ impl FetchKey {
             ));
         };
         if let Some(replay) = replay {
+            let decoded_len = lifted.len;
             (replay.prepare)(&mut lifted).map_err(invalid)?;
+            if lifted.len != decoded_len {
+                return Err(invalid(
+                    "replay preparation changed the decoded length".into(),
+                ));
+            }
         }
         let mut extents = self.extents(instruction.len());
         let first = extents.next().expect("nonempty instruction");

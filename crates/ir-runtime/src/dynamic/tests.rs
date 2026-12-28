@@ -204,6 +204,32 @@ fn intra_instruction_limit_cannot_publish_half_a_repeat() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn replay_cannot_change_the_decoded_length() -> Result<()> {
+    static LAYOUT: LazyLock<ReplayLayout> =
+        LazyLock::new(|| ReplayLayout::new([], []).expect("empty layout"));
+    let replay = DynamicReplay {
+        layout: &LAYOUT,
+        prepare: |unit| {
+            unit.len = usize::MAX;
+            Ok(())
+        },
+    };
+    for mode in [FetchMode::Cached, FetchMode::Refetch] {
+        let mut config = DynamicConfig::new(CODE);
+        config.fetch_mode = mode;
+        config.map(CODE, vec![0x90], Permissions::X)?;
+        let mut guest = DynamicMachine::new(config, &arch_x86::X86, Some(replay))?;
+        let before = guest.cursor();
+        assert!(matches!(
+            guest.step(),
+            Err(DynamicExecError::InvalidUnit { pc: CODE, .. })
+        ));
+        assert_eq!(guest.cursor(), before);
+    }
+    Ok(())
+}
+
 // Invalidate a bound flag first, then enough independent slots that their
 // payload alone exceeds the checkpoint budget, without growing guest RAM.
 fn invalidating_replay(ir_steps: usize) -> Result<DynamicMachine> {
