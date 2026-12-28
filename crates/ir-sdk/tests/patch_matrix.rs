@@ -264,7 +264,7 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
     assert_eq!(file_sha1(&gba_rom_p), gba_rom_sha);
     assert_eq!(file_sha1(&gba_elf_p), gba_elf_sha);
 
-    // --- 4. N64 (MIPS O32 big-endian; compare cleanly refuses) ---
+    // --- 4. N64 (MIPS O32 big-endian) ---
     let mut n64_bytes = vec![0u8; 0x2000];
     n64_bytes[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]); // .z64 big-endian header
     n64_bytes[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
@@ -322,10 +322,13 @@ fn synthetic_four_format_patch_matrix_elf_pe_gba_n64() {
         .compare(patched.fr0_function(entry).expect("revision"))
         .observe_callee_saved_gprs()
         .run();
-    assert!(result.is_err_and(|e| {
-        e.to_string()
-            .contains("--check-callee-saved is not supported for ABI \"o32\"")
-    }));
+    let CompareVerdict::Divergent(diff) = result.expect("O32 comparison").into_verdict() else {
+        panic!("expected an O32 counterexample");
+    };
+    let replay = diff.replay().expect("replayed O32 patch");
+    let v0 = ir_core::ast::RegId(2);
+    assert_eq!(replay.left.registers[&v0].low_u64(), 1);
+    assert_eq!(replay.right.registers[&v0].low_u64(), 2);
     assert_eq!(file_sha1(&n64_p), n64_orig_sha);
 }
 

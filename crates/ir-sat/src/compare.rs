@@ -9,7 +9,7 @@ use ir_passes::ReadOnlyImage;
 use sat_smt::{Kind, RomId, RomTable, Solver, Term, Terms};
 
 use crate::equiv::{PrivateStack, RamCounterexample, RamExit, RamLimits, relational};
-pub use relational::register_widths;
+pub use relational::{StreamSchedule, compare_stream, register_widths};
 
 /// Keep retry scope and the public unknown kind independent of the diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,6 +390,12 @@ pub(crate) struct RomPool<'a> {
 }
 
 impl<'a> RomPool<'a> {
+    /// The ranked stream adapter can stop before sending a non-affine
+    /// lookup through a large mixed ROM/bitvector miter. Never a proof.
+    pub(crate) fn rejected_affine(&self) -> bool {
+        self.affine.values().any(Option::is_none)
+    }
+
     fn intern(&mut self, s: &mut Terms, layer: Layer, from: u64, bytes: &'a [u8]) -> Result<RomId, RamError> {
         const EXHAUSTED: &str = "retained ROM byte budget exhausted";
         if bytes.len() > MAX_ROM_BYTES { return Err(RamFailure::RetainedRom.error(EXHAUSTED)); }

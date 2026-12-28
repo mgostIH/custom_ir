@@ -2,7 +2,7 @@ use super::*;
 use ir_sat::{
     compare::{self, Contract, Observe, Verdict},
     equiv::{RamExit, RamLimits},
-    receipt::{Axiom, Program, RamPlan},
+    receipt::{Axiom, MachineKind, Program, RamPlan},
     spec::{
         Contract as SpecContract, ExactLimits, SiteAxiomPlan,
         axioms::{AxiomVerdict, compare_with_axioms},
@@ -1156,8 +1156,12 @@ fn compare_spec_sealed_inner(
     auth_left: Option<&AuthenticatedPlan>,
     auth_right: Option<&AuthenticatedPlan>,
 ) -> Result<SpecSealedOutcome, String> {
-    if left.mxcsr != right.mxcsr {
-        return Err("left and right AxiomSubject MXCSR policies must match".into());
+    left.check_peer(right, contract.site_axioms.is_some() || r_plan.is_some())?;
+    if left.program.machine() == MachineKind::GbaAapcs && contract.binary_bus != ir_sat::spec::Bus::Gba {
+        return Err("GBA pinned comparisons require the physical GBA bus".into());
+    }
+    if left.program.machine() == MachineKind::MipsO32N64 && contract.machine.is_none() {
+        return Err("O32 pinned comparisons require a signed-pointer machine binding".into());
     }
     if left.mxcsr || right.mxcsr {
         let valid_mxcsr = matches!(
@@ -1321,15 +1325,18 @@ fn compare_spec_sealed_inner(
     }
 }
 
-/// Callee-saved general-purpose register IDs (`r.0 < 16`) for `sysv`, `win64`, or `aapcs`.
+/// Nonvolatile integer cells, excluding SIMD, system and thread-pointer cells.
 pub fn callee_saved_gprs(abi: &arch_common::Abi<'_>) -> Result<Vec<RegId>, String> {
-    match abi.name {
-        "sysv" | "win64" | "aapcs" => Ok(abi.callee_saved.iter().copied().filter(|r| r.0 < 16).collect()),
-        other => Err(format!("--check-callee-saved is not supported for ABI {other:?}")),
-    }
+    let bank = match abi.name {
+        "sysv" | "win64" => &arch_common::registers::x86::BANK,
+        "aapcs" => &arch_common::registers::gba::BANK,
+        "o32" => &arch_common::registers::mips::BANK,
+        other => return Err(format!("--check-callee-saved is not supported for ABI {other:?}")),
+    };
+    Ok(abi.callee_saved.iter().copied().filter(|&r| bank.is_gpr(r)).collect())
 }
 
-/// Explicit private-stack layout for pinned-RAM / axiom-backed x86-64 ELF64 comparisons.
+/// Explicit private-stack layout for pinned-RAM / axiom-backed comparisons.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnedStackSpec {
     pub frame_bytes: usize,
@@ -1337,7 +1344,7 @@ pub struct PinnedStackSpec {
     pub residue: u64,
 }
 
-/// Inputs for building a pinned-RAM or call-site-axiom x86-64 ELF64 comparison contract.
+/// Inputs for building a pinned-RAM or call-site-axiom comparison contract.
 #[derive(Clone, Debug, Default)]
 pub struct PinnedComparisonOptions {
     pub observe_ram: bool,
@@ -1363,6 +1370,8 @@ pub struct PinnedComparisonMetadata {
     pub stack_size: usize,
     pub sp_entry: u64,
     pub token: u64,
+    pub exit: Address,
+    pub link_register: Option<&'static str>,
     pub assume_default_mxcsr: bool,
     pub premises: Vec<String>,
     pub limits: ExactLimits,
@@ -1376,7 +1385,7 @@ impl PinnedComparisonMetadata {
             .iter()
             .map(|&(base, len)| json!({"base": format!("{base:#x}"), "bytes": len}))
             .collect();
-        json!({
+        let mut description = json!({
             "scope": "machine_pinned_ram",
             "observe": self.observe_mode,
             "observed_registers": self.observed_register_names,
@@ -1400,7 +1409,17 @@ impl PinnedComparisonMetadata {
                 "blocks": self.limits.max_blocks,
                 "bytes": self.limits.max_bytes,
             },
-        })
+        });
+        if let Some(reg) = self.link_register {
+            description.as_object_mut().expect("contract object").remove("return_slot");
+            description["private_stack"].as_object_mut().expect("stack object").remove("entry_rsp");
+            description["private_stack"]["entry_sp"] = json!(format!("{:#x}", self.sp_entry));
+            description["return_link"] = json!({
+                "reg": reg, "value": format!("{:#x}", self.token),
+                "exit_context": self.exit.context.0, "exit_pc": format!("{:#x}", self.exit.pc),
+            });
+        }
+        description
     }
 }
 
@@ -1417,8 +1436,8 @@ struct SubjectAuthKey {
 impl SubjectAuthKey {
     fn of(subject: &AxiomSubject) -> Self {
         Self {
-            sha1: subject.image.digest().to_owned(),
-            placement: subject.image.mapping().placement(),
+            sha1: subject.image_digest().to_owned(),
+            placement: subject.image_placement(),
             entry: subject.program.entry(),
             machine: subject.program.machine(),
             boundary: subject.program.boundary(),
@@ -1475,8 +1494,8 @@ fn collect_ro_spans(image: &AdmittedImage) -> RoSpans {
     (ro, all_ro_ranges)
 }
 
-/// Build a validated pinned-RAM or axiom-backed [`SpecContract`] for two unpatched
-/// x86-64 SysV ELF64 [`AxiomSubject`]s.
+/// Build a validated pinned-RAM [`SpecContract`] for two like-mode machine
+/// subjects. Call-site axioms require authenticated unmodified SysV ELF images.
 ///
 /// Uses `RegionKind::Ram` for final-RAM equivalence (rejecting overlapping spans
 /// and immutable-span shadowing) and `RegionKind::ObservedRam` when call-site
@@ -1515,9 +1534,8 @@ fn build_pinned_comparison_inner(
     use ir_core::ast::{Bits, Endian};
     use ir_sat::spec::{BinaryExit, Bus, Byte, MemoryWord, Output, Region, RegionKind, WordInit};
 
-    if left.mxcsr != right.mxcsr {
-        return Err("left and right AxiomSubject MXCSR policies must match".into());
-    }
+    let has_axioms = l_plan.is_some() || r_plan.is_some();
+    left.check_peer(right, has_axioms)?;
     if left.mxcsr != opts.assume_default_mxcsr {
         return Err("AxiomSubject default-MXCSR policy does not match PinnedComparisonOptions::assume_default_mxcsr".into());
     }
@@ -1528,7 +1546,6 @@ fn build_pinned_comparison_inner(
             return Err(format!("{side} SiteAxiomPlan must bind at least one call site"));
         }
     }
-    let has_axioms = l_plan.is_some() || r_plan.is_some();
     let mode_label = if has_axioms { "--axioms" } else { "--ram/--init-reg" };
     if opts.assume_default_mxcsr && has_axioms {
         return Err("x86 lift policies require an ELF/PE behavioral comparison without axioms".into());
@@ -1539,9 +1556,6 @@ fn build_pinned_comparison_inner(
         let Some(plan) = plan else { continue };
         authenticate_plan(subject.program(), plan, |entry| subject.relift(entry))
             .map_err(|err| format!("{side} SiteAxiomPlan failed authentication: {err}"))?;
-    }
-    if opts.assume_default_mxcsr && !left.mxcsr {
-        return Err("assume_default_mxcsr requires AxiomSubject lifted with default MXCSR".into());
     }
     if has_axioms && opts.observe_ram {
         return Err("call-site axioms support --observe return only; --ram spans already compare ordered writes in this mode".into());
@@ -1557,13 +1571,16 @@ fn build_pinned_comparison_inner(
         ..default_limits
     };
 
-    let abi = &arch_common::abi::SYSV;
-    let lifter = &arch_x86::X86 as &dyn arch_common::Lifter;
+    let machine = left.program.machine();
+    let target = machine.target();
+    let abi = target.abi();
+    let bank = target.bank();
+    let x86 = matches!(machine, MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus);
+    let context = left.program.entry().context;
     let mut registers = BTreeMap::new();
-    for r in abi.args.iter().chain(abi.results).chain(abi.callee_saved) {
-        if let Some(desc) = lifter.register(*r) {
-            registers.insert(*r, WordInit::Full(desc.width));
-        }
+    for &r in abi.args.iter().chain(abi.results).chain(abi.callee_saved).chain(&opts.observed_registers) {
+        let desc = bank.register(r).ok_or_else(|| format!("unknown physical register {}", r.0))?;
+        registers.insert(r, WordInit::Full(desc.width));
     }
     // Seed any other architectural register read by the unsimplified lifted IR
     // (such as r10/r11, xmm*, ymm*h, flags) as a shared unconstrained entry value so
@@ -1572,9 +1589,9 @@ fn build_pinned_comparison_inner(
         for block in &func.blocks {
             for inst in &block.insts {
                 if let Op::ReadReg(r, _) = inst.op
-                    && r != arch_common::registers::x86::RIP
+                    && Some(r) != abi.program_counter
                     && !registers.contains_key(&r)
-                    && let Some(desc) = lifter.register(r)
+                    && let Some(desc) = bank.register(r)
                 {
                     registers.insert(r, WordInit::Full(desc.width));
                 }
@@ -1596,18 +1613,33 @@ fn build_pinned_comparison_inner(
         }
     }
 
-    // Align stack_base to 8 mod 16 so `frame_bytes` bytes lie strictly below `sp_entry`
-    // while keeping SysV `sp_entry % 16 == 8` and reserving the 8-byte return slot separately.
-    let stack_base = 0x7000_0008_u64;
+    // The private frame lies below entry SP. A return slot, if any, comes
+    // before the caller-provided Win64/O32 argument home area above it.
+    let congruence = abi.entry_stack_congruence();
+    let modulus = u64::from(congruence.modulus);
+    let residue = u64::from(congruence.residue);
+    let slot = usize::from(abi.call_return_stack_adjust);
+    let home = usize::from(abi.call_stack_home);
+    let (stack_base, exit_pc): (u64, u64) = match machine {
+        MachineKind::X86SysVElf64 | MachineKind::X86Win64Pe32Plus => (0x7000_0008, 0x0040_9000),
+        MachineKind::GbaAapcs => (0x0300_0000, 0x0300_7f80),
+        MachineKind::MipsO32N64 => (0xffff_ffff_8030_0000, 0xffff_ffff_8000_1000),
+    };
+    let (link, token) = match abi.return_address {
+        arch_common::ReturnAddress::Stack { .. } => (None, exit_pc),
+        arch_common::ReturnAddress::Interwork { reg } => (Some(reg), exit_pc | u64::from(context == THUMB)),
+        arch_common::ReturnAddress::Link { reg, .. } => (Some(reg), exit_pc),
+        arch_common::ReturnAddress::None => return Err("ABI has no return convention".into()),
+    };
+    let exit = Address { context, pc: exit_pc };
     let (raw_stack_size, align_check) = if let Some(spec) = opts.private_stack {
         if !spec.alignment.is_power_of_two() || spec.residue >= spec.alignment {
             return Err("--private-stack requires a power-of-two alignment and a smaller residue, for example rsp:256:16:8".into());
         }
-        if (spec.alignment < 16 && (8 % spec.alignment) != spec.residue)
-            || (spec.alignment >= 16 && (spec.residue & 15) != 8)
-        {
+        let common = modulus.min(spec.alignment);
+        if residue % common != spec.residue % common {
             return Err(format!(
-                "{mode_label}: --private-stack alignment and residue are incompatible with SysV entry rsp % 16 = 8; use ALIGN:RESIDUE 16:8"
+                "{mode_label}: --private-stack incompatible with {} entry SP % {modulus} = {residue}", abi.name
             ));
         }
         (spec.frame_bytes, Some((spec.alignment, spec.residue)))
@@ -1618,14 +1650,14 @@ fn build_pinned_comparison_inner(
         return Err(format!("{mode_label} stack size must be at least 16 bytes"));
     }
     let frame_bytes = raw_stack_size
-        .checked_next_multiple_of(16)
+        .checked_next_multiple_of(usize::from(congruence.modulus))
         .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
     let stack_size = frame_bytes
-        .checked_add(8)
+        .checked_add(slot + home)
         .ok_or_else(|| format!("{mode_label} --private-stack size overflows"))?;
     if stack_size > limits.max_bytes {
         return Err(format!(
-            "{mode_label} stack size {stack_size} (frame {frame_bytes} + 8 return slot) exceeds mapped byte limit {}",
+            "{mode_label} stack size {stack_size} (frame {frame_bytes} + {slot} return slot + {home} home) exceeds mapped byte limit {}",
             limits.max_bytes
         ));
     }
@@ -1639,25 +1671,35 @@ fn build_pinned_comparison_inner(
         && (sp_entry % align) != residue
     {
         return Err(format!(
-            "{mode_label}: entry rsp {sp_entry:#x} is incompatible with --private-stack {align}:{residue}; use ALIGN:RESIDUE 16:8"
+            "{mode_label}: entry SP {sp_entry:#x} is incompatible with --private-stack {align}:{residue}"
         ));
     }
 
-    let token = 0x0000_0000_0040_9000_u64;
-    registers.insert(arch_common::registers::x86::RSP, WordInit::Fixed(Bits::from_u64(Width::B64, sp_entry)));
+    let fixed = |value| WordInit::Fixed(Bits::from_u64(abi.pointer_width, value));
+    registers.insert(abi.stack_pointer, fixed(sp_entry));
+    if let Some(reg) = link {
+        registers.insert(reg, fixed(token));
+    }
+    if machine == MachineKind::GbaAapcs {
+        registers.insert(arch_common::registers::gba::T, WordInit::Fixed(Bits::from_u64(Width::B1, context.0.into())));
+    }
+    if machine == MachineKind::MipsO32N64 {
+        registers.insert(RegId(0), fixed(0));
+    }
 
     let mut init_reg_records = Vec::with_capacity(opts.init_regs.len());
     let mut seen_init_regs = BTreeSet::new();
     let mut saw_mxcsr = false;
     for &(reg, val) in &opts.init_regs {
-        let name = lifter.register(reg).ok_or_else(|| format!("unknown register width for reg{}", reg.0))?.name;
-        if reg == arch_common::registers::x86::RSP {
-            return Err(format!("--init-reg cannot override rsp under {mode_label} (return token is bound to entry rsp)"));
-        }
+        let desc = bank.register(reg).ok_or_else(|| format!("unknown register width for reg{}", reg.0))?;
+        let name = desc.name;
         if !seen_init_regs.insert(reg) {
             return Err(format!("duplicate --init-reg for {name}"));
         }
-        let w = lifter.register(reg).ok_or_else(|| format!("unknown register width for {name}"))?.width;
+        if matches!(registers.get(&reg), Some(WordInit::Fixed(_))) || Some(reg) == abi.program_counter {
+            return Err(format!("--init-reg cannot override {name} under {mode_label}"));
+        }
+        let w = desc.width;
         if w.bits() > 64 {
             return Err(format!("--init-reg {name} width {w} exceeds 64 bits"));
         }
@@ -1665,7 +1707,7 @@ fn build_pinned_comparison_inner(
         if val > max {
             return Err(format!("--init-reg {name} value {val:#x} exceeds {w} bits"));
         }
-        if reg == arch_common::registers::x86::MXCSR {
+        if x86 && reg == arch_common::registers::x86::MXCSR {
             if opts.assume_default_mxcsr && (val & !0x603f) != 0x1f80 {
                 return Err(format!(
                     "--init-reg mxcsr:{val:#x} conflicts with --assume-default-mxcsr (expected MXCSR & !0x603f == 0x1f80)"
@@ -1682,8 +1724,8 @@ fn build_pinned_comparison_inner(
         );
     }
 
-    let (l_ro, l_ro_ranges) = collect_ro_spans(&left.image);
-    let (r_ro, r_ro_ranges) = collect_ro_spans(&right.image);
+    let (l_ro, l_ro_ranges) = &left.readonly;
+    let (r_ro, r_ro_ranges) = &right.readonly;
     let mut total_mapped_bytes = stack_size;
     let mut parsed_ram: Vec<(u64, u64, usize)> = Vec::with_capacity(opts.ram_spans.len());
     let stack_last = stack_end - 1;
@@ -1695,6 +1737,7 @@ fn build_pinned_comparison_inner(
             .checked_add(len)
             .filter(|&sum| sum <= limits.max_bytes)
             .ok_or_else(|| format!("{mode_label} mapped bytes exceed limit {}", limits.max_bytes))?;
+        let base = GuestDataAddr::span(abi, base, len as u64)?.get();
         let end = base
             .checked_add(len as u64 - 1)
             .ok_or_else(|| format!("--ram region {base:#x}:{len} wraps"))?;
@@ -1713,7 +1756,7 @@ fn build_pinned_comparison_inner(
     if !has_axioms {
         // Never allow user-supplied mutable RAM (or the synthetic stack) to shadow immutable
         // loader bytes on either side (regardless of span size), which could hide differing bytes.
-        for (side_name, ro_ranges) in [("left", &l_ro_ranges), ("right", &r_ro_ranges)] {
+        for (side_name, ro_ranges) in [("left", l_ro_ranges), ("right", r_ro_ranges)] {
             for &(ro_base, ro_end) in ro_ranges {
                 if ro_base <= stack_last && stack_base <= ro_end {
                     return Err(format!(
@@ -1735,7 +1778,9 @@ fn build_pinned_comparison_inner(
     }
 
     let mut stack_bytes = vec![Byte::ANY; stack_size];
-    stack_bytes[stack_size - 8..].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    if slot != 0 {
+        stack_bytes[frame_bytes..frame_bytes + slot].copy_from_slice(&token.to_le_bytes().map(Byte::fixed));
+    }
     let mut regions = vec![Region::absolute(stack_base, stack_bytes, RegionKind::Ram)?];
     let ram_kind = if has_axioms { RegionKind::ObservedRam } else { RegionKind::Ram };
     for &(base, _, len) in &parsed_ram {
@@ -1746,7 +1791,7 @@ fn build_pinned_comparison_inner(
     let auto_ro_budget = MAX_AUTO_RO_BYTES.min(limits.max_bytes.saturating_sub(total_mapped_bytes));
     let mut auto_ro_used = 0usize;
     let r_ro_map: BTreeMap<u64, &[u8]> = r_ro.iter().map(|(b, v)| (*b, v.as_slice())).collect();
-    for (base, bytes) in l_ro {
+    for &(base, ref bytes) in l_ro {
         if bytes.is_empty() || r_ro_map.get(&base).copied() != Some(bytes.as_slice()) {
             continue;
         }
@@ -1761,7 +1806,7 @@ fn build_pinned_comparison_inner(
         });
         if !overlaps {
             auto_ro_used += bytes.len();
-            regions.push(Region::absolute(base, bytes.into_iter().map(Byte::fixed).collect(), RegionKind::ReadOnly)?);
+            regions.push(Region::absolute(base, bytes.iter().copied().map(Byte::fixed).collect(), RegionKind::ReadOnly)?);
         }
     }
 
@@ -1771,7 +1816,7 @@ fn build_pinned_comparison_inner(
     }
     let observed_register_names: Vec<String> = obs_regs
         .iter()
-        .map(|&r| lifter.register(r).map_or_else(|| format!("r{}", r.0), |d| d.name.to_owned()))
+        .map(|&r| bank.register(r).map_or_else(|| format!("r{}", r.0), |d| d.name.to_owned()))
         .collect();
     let mut outputs: Vec<(Output, Output)> = obs_regs
         .into_iter()
@@ -1783,7 +1828,8 @@ fn build_pinned_comparison_inner(
             while off < len {
                 let rem = len - off;
                 let (w, step) = if rem >= 8 { (Width::B64, 8) } else { (Width::B8, 1) };
-                let word = MemoryWord::absolute(base + off as u64, w, Endian::Little)?;
+                let endian = if machine == MachineKind::MipsO32N64 { Endian::Big } else { Endian::Little };
+                let word = MemoryWord::absolute(base + off as u64, w, endian)?;
                 outputs.push((Output::Memory(word), Output::Memory(word)));
                 off += step;
             }
@@ -1791,9 +1837,14 @@ fn build_pinned_comparison_inner(
     }
 
     let observe_mode = if opts.observe_ram { "ram" } else { "return" };
+    let link_register = link.and_then(|r| bank.name(r));
+    let sp_name = bank.name(abi.stack_pointer).expect("ABI stack pointer");
     let mut premises = vec![
-        format!("private_stack: {stack_base:#x}..={stack_last:#x} (frame={frame_bytes}B below entry rsp={sp_entry:#x})"),
-        format!("return_slot: [{sp_entry:#x}]={token:#x} (required exit ctx=0 pc={token:#x})"),
+        format!("private_stack: {stack_base:#x}..={stack_last:#x} (frame={frame_bytes}B below entry {sp_name}={sp_entry:#x})"),
+        match link_register {
+            Some(name) => format!("return_link: {name}={token:#x} (required exit ctx={} pc={exit_pc:#x})", context.0),
+            None => format!("return_slot: [{sp_entry:#x}]={token:#x} (required exit ctx=0 pc={token:#x})"),
+        },
     ];
     if opts.assume_default_mxcsr {
         premises.push("assume_default_mxcsr".to_owned());
@@ -1821,27 +1872,32 @@ fn build_pinned_comparison_inner(
         registers,
         regions,
         outputs,
-        binary_exit: BinaryExit::Indirect(Address {
-            context: arch_common::registers::x86::LONG,
-            pc: token,
-        }),
-        binary_bus: Bus::Flat,
-        spec_bus: Bus::Flat,
+        binary_exit: BinaryExit::Indirect(exit),
+        machine: (machine == MachineKind::MipsO32N64).then(|| left.program.clone()),
+        binary_bus: if machine == MachineKind::GbaAapcs { Bus::Gba } else { Bus::Flat },
+        spec_bus: if machine == MachineKind::GbaAapcs { Bus::Gba } else { Bus::Flat },
         site_axioms: l_plan,
-        symbolic_undefined_flags: true,
+        symbolic_undefined_flags: x86,
         ..SpecContract::default()
     };
+    if !x86 {
+        // Reject mirrors, unsupported bus windows and malformed O32 spans
+        // before exposing a supposedly prepared contract.
+        contract.validate(left.program.original().function(), right.program.original().function())?;
+    }
     let metadata = PinnedComparisonMetadata {
         observe_mode,
         observed_register_names,
         init_reg_records,
-        ram_spans: opts.ram_spans.clone(),
+        ram_spans: parsed_ram.iter().map(|&(base, _, len)| (base, len)).collect(),
         stack_base,
         stack_last,
         frame_bytes,
         stack_size,
         sp_entry,
         token,
+        exit,
+        link_register,
         assume_default_mxcsr: opts.assume_default_mxcsr,
         premises,
         limits,
@@ -1906,8 +1962,7 @@ pub fn compare_prepared_pinned(
     )
 }
 
-/// Build and execute a sealed pinned-RAM or axiom-backed comparison between two
-/// unpatched x86-64 SysV ELF64 [`AxiomSubject`]s.
+/// Build and execute a sealed pinned-RAM or axiom-backed comparison.
 pub fn compare_pinned_sealed(
     left: &AxiomSubject,
     right: &AxiomSubject,
@@ -2198,15 +2253,19 @@ fn compare_measured_with_policy<'a>(
     Ok((verdict, stats))
 }
 
-/// Only a fresh lift from an admitted ELF can carry machine scope. Supplied
+/// Only a fresh lift from an admitted image can carry machine scope. Supplied
 /// IR may use the SAT comparator directly, never this machine proof boundary.
 /// ```compile_fail
 /// use ir_workbench::claim::AxiomSubject;
 /// fn forge(p: ir_sat::receipt::Program) -> AxiomSubject { p.into() }
 /// ```
 pub struct AxiomSubject {
-    image: AdmittedImage,
-    raw: Vec<u8>,
+    digest: String,
+    placement: ir_image::Placement,
+    readonly: RoSpans,
+    // Sole authority for re-lifting axiom callees. Never retained on an
+    // active-revision snapshot, even if its root bytes match the base.
+    originals: Option<Box<(AdmittedImage, Vec<u8>)>>,
     program: Program,
     mxcsr: bool,
 }
@@ -2215,22 +2274,93 @@ impl AxiomSubject {
         Self::elf_with_mxcsr(image, raw, entry, false)
     }
     pub fn elf_with_mxcsr(image: AdmittedImage, raw: Vec<u8>, entry: Address, mxcsr: bool) -> Result<Self, String> {
-        let ImageBytes::Elf(elf) = image.bytes() else { return Err("expected ELF image".into()) };
-        if ir_image::hex_digest(arch_common::image_sha1(&raw)) != image.digest() {
-            return Err("axiom image bytes differ from admitted image".into());
-        }
+        if !matches!(image.bytes(), ImageBytes::Elf(_)) { return Err("expected ELF image".into()); }
+        if image.is_patched() { return Err("axioms require an unmodified ELF image".into()); }
         let policy = if mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
-        let program = receipts::x86_program(elf, &raw, entry, policy, 4096).map_err(|why| why.to_string())?;
-        Ok(Self { image, raw, program, mxcsr })
+        let mut subject = Self::pinned(&image, Some(&raw), entry, policy)?;
+        subject.originals = Some(Box::new((image, raw)));
+        Ok(subject)
     }
-    pub fn image_digest(&self) -> &str { self.image.digest() }
-    pub fn image_placement(&self) -> ir_image::Placement { self.image.mapping().placement() }
+
+    /// Lift this exact active image for pinned comparison, without granting
+    /// receipt or call-site authority. Only base images accept a source file.
+    pub fn pinned(
+        image: &AdmittedImage, raw: Option<&[u8]>, entry: Address, policy: ir_index::MxcsrAssumption,
+    ) -> Result<Self, String> {
+        let mxcsr = policy == ir_index::MxcsrAssumption::DefaultControlsAtOpSites;
+        let target = image.target();
+        target.pc(entry.context, entry.pc).map_err(|e| e.to_string())?;
+        if mxcsr && !matches!(image.bytes(), ImageBytes::Elf(_) | ImageBytes::Pe(_)) {
+            return Err("default MXCSR requires an ELF or PE image".into());
+        }
+        if image.is_patched() && raw.is_some() {
+            return Err("patched subjects cannot claim base image bytes".into());
+        }
+        if matches!(image.bytes(), ImageBytes::N64(_)) && entry.context != arch_common::registers::mips::MIPS {
+            return Err("N64 executable mappings admit FR0 only".into());
+        }
+        let source = receipts::VerifiedSource::verify(image, raw).map_err(|e| e.to_string())?;
+        let program = if !image.is_patched() && !matches!(image.bytes(), ImageBytes::Gba { symbols: None, .. }) {
+            // with_originals independently requires base-image authority.
+            receipts::with_originals(source, None, policy, |lift| lift(entry)).map_err(|e| e.to_string())?
+        } else {
+            let budget = receipts::DEFAULT_LIFT_BUDGET;
+            match image.bytes() {
+                ImageBytes::Gba { rom, .. } => {
+                    let sites = receipts::windows(entry, budget, Width::B32, |at| {
+                        let pc = target.pc(at.context, at.pc).map_err(|e| e.to_string())?;
+                        image.decode(pc).map_err(|e| e.to_string())
+                    })?;
+                    Program::linked(MachineKind::GbaAapcs, &AAPCS, &Gba, gba_image::ROM, rom, entry, &sites)?
+                }
+                ImageBytes::N64(n64) => receipts::n64_program(
+                    n64, entry, |at| prepare::code_end(image.executable().ranges(), at), budget,
+                ).map_err(|e| e.to_string())?,
+                ImageBytes::Elf(_) | ImageBytes::Pe(_) => {
+                    // Loader edits are not a file-backed receipt mapping. Retain
+                    // address guards and the active machine lift, but give its
+                    // IR container no receipt machine origin or return metadata.
+                    let memory = MachineMemory::new(image, None)?;
+                    let mut request = MachinePreparation::new(&memory, entry);
+                    request.include_exceptions = true;
+                    request.mxcsr = mxcsr;
+                    let active = prepare_machine(image, request).map_err(|e| e.to_string())?;
+                    let kind = if matches!(image.bytes(), ImageBytes::Elf(_)) {
+                        MachineKind::X86SysVElf64
+                    } else {
+                        MachineKind::X86Win64Pe32Plus
+                    };
+                    Program::supplied(entry, kind, image.abi(), active.body.prepared.into_function())?
+                }
+            }
+        };
+        Ok(Self {
+            digest: image.digest().to_owned(), placement: image.mapping().placement(),
+            readonly: collect_ro_spans(image), originals: None, program, mxcsr,
+        })
+    }
+
+    fn check_peer(&self, right: &Self, axioms: bool) -> Result<(), String> {
+        if self.program.machine() != right.program.machine() || self.program.entry().context != right.program.entry().context {
+            return Err("pinned comparison requires the same target, ABI and execution mode".into());
+        }
+        if self.mxcsr != right.mxcsr {
+            return Err("left and right AxiomSubject MXCSR policies must match".into());
+        }
+        if axioms && (self.originals.is_none() || right.originals.is_none()) {
+            return Err("call-site axioms require two authenticated base ELF images".into());
+        }
+        Ok(())
+    }
+    pub fn image_digest(&self) -> &str { &self.digest }
+    pub fn image_placement(&self) -> ir_image::Placement { self.placement }
     pub fn program(&self) -> &Program { &self.program }
     pub fn assumes_default_mxcsr(&self) -> bool { self.mxcsr }
     fn relift(&self, entry: Address) -> Result<Program, String> {
-        let ImageBytes::Elf(elf) = self.image.bytes() else { return Err("expected ELF image".into()) };
+        let (image, raw) = self.originals.as_deref().ok_or("missing authenticated ELF source")?;
+        let ImageBytes::Elf(elf) = image.bytes() else { return Err("expected ELF image".into()) };
         let policy = if self.mxcsr { ir_index::MxcsrAssumption::DefaultControlsAtOpSites } else { ir_index::MxcsrAssumption::Checked };
-        receipts::x86_program(elf, &self.raw, entry, policy, 4096).map_err(|why| why.to_string())
+        receipts::x86_program(elf, raw, entry, policy, receipts::DEFAULT_LIFT_BUDGET).map_err(|why| why.to_string())
     }
 }
 
@@ -2303,9 +2433,7 @@ pub fn compare_axioms(
     r_plan: Option<Arc<SiteAxiomPlan>>,
     limits: ExactLimits,
 ) -> Result<Comparison, String> {
-    if left.mxcsr != right.mxcsr {
-        return Err("left and right AxiomSubject MXCSR policies must match".into());
-    }
+    left.check_peer(right, true)?;
     if left.mxcsr || right.mxcsr {
         return Err("call-site axioms do not support default-MXCSR lifting".into());
     }

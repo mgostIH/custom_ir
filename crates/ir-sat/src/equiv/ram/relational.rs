@@ -10,6 +10,9 @@ use crate::proof::{self, Cut, Discharge, Goal, Product, Segment};
 
 mod align;
 mod predicates;
+mod stream;
+pub use stream::{StreamSchedule, compare_stream};
+pub(super) use stream::StreamFrontier;
 mod strides;
 
 use align::{Alignment, ScheduleCtx, align_entries};
