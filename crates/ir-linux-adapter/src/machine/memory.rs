@@ -157,6 +157,25 @@ impl Memory {
         Ok(bytes)
     }
 
+    pub fn code_bytes(&self, child: &Tracee, span: AddrSpan) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; span.len as usize];
+        if child.read(span.start, &mut bytes) != bytes.len() {
+            return Err(RuntimeError::MissingMemorySpan(span));
+        }
+        // Never substitute saved instruction bytes for a breakpoint the
+        // guest has overwritten or whose private VMA has been replaced.
+        let mut maps = None;
+        for (&pc, point) in self.points.range(span.start..span.start + span.len) {
+            let slot = &mut bytes[(pc - span.start) as usize];
+            if maps.is_none() { maps = Some(Mapping::all(child)?); }
+            if *slot != INT3 || Mapping::patch_site(maps.as_deref().expect("loaded maps"), pc) != Some(point.backing) {
+                return Err(RuntimeError::MissingMemorySpan(span));
+            }
+            *slot = point.byte;
+        }
+        Ok(bytes)
+    }
+
     pub fn decode(&self, child: &Tracee, pc: u64) -> Instruction {
         let mut bytes = [0; MAX_INSTRUCTION];
         let n = self.read(child, pc, &mut bytes);

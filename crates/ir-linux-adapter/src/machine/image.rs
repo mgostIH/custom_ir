@@ -9,7 +9,7 @@ use super::{Result, Tracee, memory::Memory};
 const MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ELF_HEADER_BYTES: usize = 64 * 1024;
 
-type FileId = ((u32, u32), u64);
+pub(super) type FileId = ((u32, u32), u64);
 type ObjectKey = (FileId, u64);
 
 fn dev_major_minor(dev: u64) -> (u32, u32) {
@@ -102,6 +102,17 @@ impl Mapping {
             pathname,
             deleted,
         })
+    }
+
+    pub fn file_id(&self) -> Option<FileId> {
+        (self.backing.inode != 0).then_some((self.backing.device, self.backing.inode))
+    }
+
+    pub fn file_offset(&self) -> u64 { self.backing.offset }
+
+    pub fn permissions(&self) -> ir_protocol::MappingPermissions {
+        let bits = u8::from(self.readable) | (u8::from(self.writable) << 1) | (u8::from(self.executable) << 2);
+        ir_protocol::MappingPermissions::from_bits(bits).expect("rwx bits")
     }
 
     fn at(&self, pc: u64) -> Option<Backing> {

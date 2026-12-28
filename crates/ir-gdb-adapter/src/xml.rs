@@ -60,6 +60,44 @@ fn iter_tags(xml: &str) -> Vec<&str> {
     tags
 }
 
+/// GDB memory maps give a storage type, not necessarily execution rights.
+/// Honor explicit permissions when supplied; otherwise the caller must
+/// intersect the declared code spans with the stub's storage boundaries.
+pub(crate) fn memory_map(xml: &str) -> Option<Vec<(ir_protocol::AddrSpan, ir_protocol::MappingPermissions, bool)>> {
+    use ir_protocol::{AddrSpan, MappingPermissions as P};
+    fn number(s: &str) -> Option<u64> {
+        if let Some(hex) = s.strip_prefix("0x") { u64::from_str_radix(hex, 16).ok() }
+        else { s.parse().ok() }
+    }
+    if xml.len() > MAX_XML_BYTES { return None; }
+    let mut regions = Vec::new();
+    for tag in iter_tags(xml) {
+        if tag.split_ascii_whitespace().next() != Some("memory") { continue; }
+        let start = number(find_attr(tag, "start")?)?;
+        let span = AddrSpan::new(start, number(find_attr(tag, "length")?)?).ok()?;
+        let explicit = find_attr(tag, "permissions");
+        let permissions = match explicit {
+            Some("r" | "r--") => P::R,
+            Some("rx" | "r-x") => P::RX,
+            Some("rw" | "rw-") => P::RW,
+            Some("rwx") => P::RWX,
+            Some("x" | "--x") => P::X,
+            Some("---") => P::NONE,
+            Some(_) => return None,
+            None => match find_attr(tag, "type")? {
+                "rom" | "flash" => P::R,
+                "ram" => P::RW,
+                _ => return None,
+            },
+        };
+        regions.push((span, permissions, explicit.is_some()));
+        if regions.len() > ir_protocol::MAX_CODE_SPANS { return None; }
+    }
+    regions.sort_unstable_by_key(|r| r.0.start);
+    if regions.is_empty() || regions.windows(2).any(|p| p[0].0.overlaps(p[1].0)) { return None; }
+    Some(regions)
+}
+
 enum RawNode {
     Include(String),
     Reg {
@@ -285,6 +323,24 @@ pub fn parse_libraries_svr4_xml(xml: &str) -> Result<Vec<XmlLibrary>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_map_distinguishes_storage_from_explicit_permissions() {
+        use ir_protocol::MappingPermissions as P;
+        let regions = memory_map(r#"<memory-map>
+            <memory type="ram" start="0x8000" length="4096" permissions="r-x"/>
+            <memory type="flash" start="0x4000" length="0x2000">
+                <property name="blocksize">0x400</property>
+            </memory>
+        </memory-map>"#).expect("memory-map");
+        assert_eq!((regions[0].0.start, regions[0].1, regions[0].2), (0x4000, P::R, false));
+        assert_eq!((regions[1].0.len, regions[1].1, regions[1].2), (4096, P::RX, true));
+        assert!(memory_map(r#"<memory-map>
+            <memory type="rom" start="0x1000" length="8"/>
+            <memory type="ram" start="0x1004" length="8"/>
+        </memory-map>"#).is_none());
+        assert!(memory_map(r#"<memory type="rom" start="0xffffffffffffffff" length="8"/>"#).is_none());
+    }
 
     #[test]
     fn parses_target_and_libraries_xml() {

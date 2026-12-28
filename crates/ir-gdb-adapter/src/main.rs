@@ -1,4 +1,4 @@
-//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB v8 on stdio.
+//! Standalone `ir-gdb-adapter` binary bridging GDB RSP over TCP to IRPB on stdio.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -344,6 +344,9 @@ fn run() -> Result<(), String> {
             close_mode,
         },
     );
+    if ir_protocol::IrpbVersion::controller_offer() == ir_protocol::IrpbVersion::V9 {
+        machine.bind_elf_permissions(&image_bytes);
+    }
     let caps = Capabilities::from_bits(
         CAP_OBSERVE | CAP_MUTATE | CAP_HW_WATCHPOINT | CAP_ASYNC_INTERRUPT | CAP_THREADS,
     )

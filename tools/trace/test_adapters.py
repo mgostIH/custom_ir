@@ -16,6 +16,20 @@ from tools.trace import linux_trace, mgba_to_ir_trace
 FIXTURE = Path(__file__).resolve().parents[2] / 'crates/lifters/arch-gba/tests/fixtures/mgba-trace-v1.txt'
 
 
+class Win64TraceTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node') or shutil.which('bun'), 'requires Node or Bun')
+    def test_frida_contexts_and_relative_coordinates(self):
+        runtime = shutil.which('node') or shutil.which('bun')
+        script = Path(__file__).with_name('test_win64_frida.js')
+        text = subprocess.check_output([runtime, script, '--emit'], text=True, timeout=5)
+        header, snapshot, first, second, edge = map(json.loads, text.splitlines())
+        self.assertEqual((header['trace_version'], header['arch']), (2, 'x86'))
+        self.assertEqual((edge['src_rva'], edge['src_context']), (first['rva'], first['context']))
+        self.assertEqual((edge['dst_rva'], edge['dst_context']), (second['rva'], second['context']))
+        self.assertEqual(int(header['module_base'], 16) + int(snapshot['entry_rva'], 16), 0x140000010)
+        self.assertEqual(snapshot['memory'][0]['addr'], '0x1000')
+
+
 class LinuxTraceTests(unittest.TestCase):
     def test_pie_perf_import_uses_objdump_not_perf_prediction_flags(self):
         sites = linux_trace.instructions('  10:\tnotrack call *%rax\n  14:\tcall 2a <target>\n'
