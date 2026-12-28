@@ -184,6 +184,9 @@ pub struct DynamicRun {
 }
 
 /// Opaque, machine-local handle. Restoring it does not consume it.
+/// Dropping the handle does not reclaim the snapshot: explicitly call
+/// [`DynamicMachine::release_checkpoint`] before discarding it.
+#[must_use = "release the checkpoint explicitly before dropping its handle"]
 #[derive(Debug)]
 pub struct DynamicCheckpoint {
     owner: Arc<()>,
@@ -224,11 +227,13 @@ impl Execution {
     }
 
     fn retained_bytes(&self) -> usize {
-        // Bounded x86 bank: charge tree nodes and wide values, plus room for
-        // the six validity slots, independently of shared RAM allocations.
+        // Replay layouts can have more than the SDK's six flag slots. Charge
+        // sparse tree nodes and the root as in the static runtime's estimator.
+        let slots = self.validity.invalid_slots().len();
+        let validity = if slots == 0 { 0 } else { 512 + slots * 128 };
         self.ram
             .retained_bytes()
-            .saturating_add(size_of::<Self>() + 1024 + self.registers.len() * 256)
+            .saturating_add(size_of::<Self>() + validity + self.registers.len() * 256)
     }
 }
 
@@ -433,6 +438,8 @@ impl DynamicMachine {
         })
     }
 
+    /// Save execution state until [`Self::release_checkpoint`] is called.
+    #[must_use = "retain the handle to release the checkpoint explicitly"]
     pub fn checkpoint(&mut self) -> Result<DynamicCheckpoint> {
         let id = self
             .checkpoints

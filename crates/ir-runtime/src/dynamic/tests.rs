@@ -1,4 +1,9 @@
 use super::*;
+use ir_core::{
+    ast::{Inst, ObservationOp, Op},
+    observation::{StatusBinding, StatusSlot},
+};
+use std::sync::LazyLock;
 
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
@@ -31,7 +36,21 @@ fn invalid_spans_overlaps_and_noncanonical_next_pc_are_atomic() -> Result<()> {
             Err(DynamicExecError::Memory(MemoryError::InvalidSpan { .. }))
         ));
     }
-    guest.map(last, vec![0x90], Permissions::X)?;
+    guest.map(last, vec![0xb8], Permissions::RWX)?; // truncated mov eax,imm32
+    assert!(matches!(
+        guest.fetch(),
+        Err(DynamicExecError::Decode {
+            boundary: Some(MemoryError::InvalidSpan { start, len: 1 }),
+            ..
+        }) if start == last + 1
+    ));
+    for patch in [&[][..], &[0x90, 0x90]] {
+        assert!(matches!(
+            guest.patch(last, patch),
+            Err(DynamicExecError::Memory(MemoryError::InvalidSpan { .. }))
+        ));
+    }
+    guest.patch(last, &[0x90])?;
     guest.map(DATA, vec![1, 2], Permissions::RW)?;
     for (base, len) in [(DATA - 1, 2), (DATA, 1), (DATA + 1, 2), (DATA - 1, 4)] {
         assert!(matches!(
@@ -40,7 +59,7 @@ fn invalid_spans_overlaps_and_noncanonical_next_pc_are_atomic() -> Result<()> {
         ));
     }
     assert!(matches!(
-        guest.read(DATA, usize::MAX),
+        guest.read(u64::MAX - 1, usize::MAX),
         Err(DynamicExecError::Memory(MemoryError::InvalidSpan { .. }))
     ));
     assert_eq!(guest.read(DATA, 2)?.as_ref(), [1, 2]);
@@ -146,6 +165,29 @@ fn repeated_stores_are_visible_inside_the_unit_and_undone_on_a_late_fault() -> R
 }
 
 #[test]
+fn late_rep_stosb_fault_restores_write_only_memory() -> Result<()> {
+    let mut config = DynamicConfig::new(CODE);
+    config.map(CODE, vec![0xf3, 0xaa], Permissions::RX)?; // rep stosb
+    config.map(DATA, vec![1, 2, 3], Permissions::W)?;
+    config.register(x86::DF, Bits::from_u64(Width::B1, 0))?;
+    config.register(RDI, word(DATA))?;
+    config.register(RAX, word(0x5a))?;
+    config.register(RCX, word(4))?;
+    let mut guest = machine(config)?;
+    assert!(matches!(
+        guest.step(),
+        Err(DynamicExecError::Memory(MemoryError::Unmapped {
+            address, access: MemoryAccess::Write
+        })) if address == DATA + 3
+    ));
+    assert_eq!(guest.register(RDI)?, word(DATA));
+    assert_eq!(guest.register(RCX)?, word(4));
+    guest.protect(DATA, Permissions::R)?;
+    assert_eq!(guest.read(DATA, 3)?.as_ref(), [1, 2, 3]);
+    Ok(())
+}
+
+#[test]
 fn intra_instruction_limit_cannot_publish_half_a_repeat() -> Result<()> {
     let mut guest = repeat(4, 40)?;
     let before = guest.state.registers.clone();
@@ -159,6 +201,66 @@ fn intra_instruction_limit_cannot_publish_half_a_repeat() -> Result<()> {
     assert_eq!(guest.state.registers, before);
     assert_eq!(guest.epoch(), Epoch(0));
     assert_eq!(guest.read(DATA, 5)?.as_ref(), [7, 1, 2, 3, 4]);
+    Ok(())
+}
+
+// Invalidate a bound flag first, then enough independent slots that their
+// payload alone exceeds the checkpoint budget, without growing guest RAM.
+fn invalidating_replay(ir_steps: usize) -> Result<DynamicMachine> {
+    static LAYOUT: LazyLock<ReplayLayout> = LazyLock::new(|| {
+        let carriers = std::iter::once(x86::CF).chain((0x1000..0x1800).map(RegId));
+        let bindings = carriers.enumerate().map(|(index, reg)| {
+            StatusBinding::new(StatusSlot::new(index).expect("bounded slot"), reg)
+        });
+        ReplayLayout::new(bindings, []).expect("distinct carriers")
+    });
+    let replay = DynamicReplay {
+        layout: &LAYOUT,
+        prepare: |unit| {
+            let invalidations = LAYOUT.status().iter().map(|binding| Inst {
+                results: vec![],
+                op: Op::Observe(ObservationOp::Invalidate(binding.slot())),
+                args: vec![],
+            });
+            unit.function.blocks[0].insts.splice(..0, invalidations);
+            Ok(())
+        },
+    };
+    let mut config = DynamicConfig::new(CODE);
+    config.limits.ir_steps_per_instruction = ir_steps;
+    config.limits.checkpoints.max_total_bytes = 4096;
+    config.register(x86::CF, Bits::from_u64(Width::B1, 1))?;
+    config.map(CODE, vec![0x90], Permissions::X)?;
+    DynamicMachine::new(config, &arch_x86::X86, Some(replay))
+}
+
+#[test]
+fn checkpoint_byte_limit_charges_invalid_replay_slots() -> Result<()> {
+    let mut guest = invalidating_replay(4096)?;
+    let initial = guest.checkpoint()?;
+    guest.release_checkpoint(&initial)?;
+    guest.step()?;
+    assert!(matches!(
+        guest.register(x86::CF),
+        Err(DynamicExecError::InvalidRegister { .. })
+    ));
+    assert!(matches!(
+        guest.checkpoint(),
+        Err(DynamicExecError::Runtime(RuntimeError::CheckpointBudgetExceeded {
+            requested_bytes, limit_bytes, active_checkpoints: 0, ..
+        })) if requested_bytes > limit_bytes
+    ));
+    Ok(())
+}
+
+#[test]
+fn intra_instruction_limit_restores_bound_flag_validity() -> Result<()> {
+    let mut guest = invalidating_replay(1)?;
+    assert!(matches!(
+        guest.step(),
+        Err(DynamicExecError::IrStepLimit { pc: CODE, limit: 1 })
+    ));
+    assert_eq!(guest.register(x86::CF)?, Bits::from_u64(Width::B1, 1));
     Ok(())
 }
 

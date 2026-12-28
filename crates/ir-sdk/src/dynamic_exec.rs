@@ -19,10 +19,15 @@
 //! # Ok::<(), DynamicExecError>(())
 //! ```
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::LazyLock};
 
-use ir_core::ast::Bits;
+use arch_common::Lifted;
+use ir_core::{
+    ast::Bits,
+    observation::{ExecutionPolicy, ObservationContract, ReadPolicy},
+};
 use ir_runtime::dynamic::{DynamicConfig, DynamicMachine, DynamicReplay};
+use ir_workbench::eval_status as status;
 
 use crate::{ByteLen, Register, X86Reg};
 
@@ -33,6 +38,36 @@ pub use ir_runtime::dynamic::{
 
 type Result<T, E = DynamicExecError> = std::result::Result<T, E>;
 
+fn prepare_dynamic_x86(unit: &mut Lifted) -> Result<(), String> {
+    // Preserve the instruction-local commit and bus policies, but never seed
+    // entry reads from a path the guest may skip (e.g. zero-count REP).
+    static BRANCHING: LazyLock<ObservationContract> = LazyLock::new(|| {
+        let base = &*status::NORMALIZE;
+        ObservationContract::replay_terminators(
+            ExecutionPolicy::new(
+                base.memory(),
+                ReadPolicy::Fallible,
+                base.addressing(),
+                base.io(),
+                base.host_bus(),
+            ),
+            status::X86_LAYOUT.clone(),
+        )
+        .expect("fallible instruction-local x86 replay")
+    });
+
+    status::guard(unit)?;
+    if unit.exits.call_site().is_none() {
+        let policy = if unit.function.blocks.len() == 1 {
+            &status::NORMALIZE // Fold straight-line zero idioms before entry reads become fallible.
+        } else {
+            &BRANCHING
+        };
+        status::normalize_x86(unit, policy)?;
+    }
+    Ok(())
+}
+
 /// Validated input bindings for a single dynamic session. No implicit stack,
 /// zero register contents, entry image, or fallback instruction source.
 #[must_use]
@@ -40,6 +75,7 @@ pub struct DynamicExecBuilder(DynamicConfig);
 
 impl DynamicExecBuilder {
     /// Map initialized bytes. Mappings may be adjacent but must not overlap.
+    /// Empty, overflowing and noncanonical spans are rejected.
     pub fn map(
         mut self,
         start: u64,
@@ -87,8 +123,8 @@ impl DynamicExecBuilder {
     /// Entry mapping and execute permission are checked on the first fetch.
     pub fn build(self) -> Result<DynamicExec> {
         let replay = DynamicReplay {
-            prepare: crate::eval::prepare_x86,
-            layout: &ir_workbench::eval_status::X86_LAYOUT,
+            prepare: prepare_dynamic_x86,
+            layout: &status::X86_LAYOUT,
         };
         DynamicMachine::new(self.0, &arch_x86::X86, Some(replay)).map(DynamicExec)
     }
@@ -142,6 +178,7 @@ impl DynamicExec {
     }
 
     /// Add a disjoint, initialized mapping between instructions.
+    /// Empty, overflowing and noncanonical spans are rejected.
     pub fn map(
         &mut self,
         start: u64,
@@ -162,6 +199,7 @@ impl DynamicExec {
     }
 
     /// Atomically patch writable guest bytes. The next fetch sees the patch.
+    /// Empty, overflowing and noncanonical spans are rejected.
     pub fn patch(&mut self, start: u64, bytes: &[u8]) -> Result<()> {
         self.0.patch(start, bytes)
     }
@@ -189,6 +227,8 @@ impl DynamicExec {
     }
 
     /// Save registers and flag validity, RAM, mappings and execution cursor.
+    /// Call [`Self::release_checkpoint`] to free the retained snapshot.
+    #[must_use = "retain the handle to release the checkpoint explicitly"]
     pub fn checkpoint(&mut self) -> Result<DynamicCheckpoint> {
         self.0.checkpoint()
     }

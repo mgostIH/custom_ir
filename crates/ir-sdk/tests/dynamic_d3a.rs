@@ -164,6 +164,20 @@ fn rfc8439_block_vector_runs_through_generated_arithmetic_return() -> Test {
 }
 
 #[test]
+fn zero_count_repne_scasb_skips_unbound_inputs_and_xor_needs_no_old_value() -> Test {
+    let mut guest = DynamicExec::x86_64(CODE)
+        .reg_u64(X86Reg::RCX, 0)?
+        .map(CODE, [0xf2, 0xae, 0x31, 0xc0], Permissions::RX)? // repne scasb; xor eax,eax
+        .build()?;
+    assert_eq!(guest.step()?, DynamicStep::Advanced);
+    assert_eq!(guest.cursor().pc, CODE + 2);
+    assert_eq!(guest.register(X86Reg::RCX)?.low_u64(), 0);
+    guest.step()?;
+    assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), 0);
+    Ok(())
+}
+
+#[test]
 fn self_patch_changes_the_immediately_following_instruction() -> Test {
     let mut guest = with_stack(CODE)?
         .map(
@@ -188,7 +202,7 @@ fn self_patch_changes_the_immediately_following_instruction() -> Test {
 fn overlapping_guest_stores_redecode_both_original_and_interior_starts() -> Test {
     for (entry, expected, next) in [
         (CODE, 0x442ab011, CODE + 5),
-        (CODE + 2, 0x4433222a, CODE + 4),
+        (CODE + 2, 0x4455552a, CODE + 4),
     ] {
         let mut guest = DynamicExec::x86_64(CODE)
             .reg_u64(X86Reg::RDI, CODE)?
@@ -196,7 +210,7 @@ fn overlapping_guest_stores_redecode_both_original_and_interior_starts() -> Test
             .map(
                 CODE,
                 [
-                    0xb8, 0x11, 0x22, 0x33, 0x44, // mov eax,0x44332211
+                    0xb8, 0x11, 0xb4, 0x55, 0x44, // mov eax,0x4455b411; +2: mov ah,0x55
                     0x66, 0xc7, 0x47, 2, 0xb0, 7, // mov word [rdi+2],0x07b0
                     0xc6, 0x47, 3, 42, // mov byte [rdi+3],42
                     0xff, 0xe6, // jmp rsi
@@ -205,7 +219,11 @@ fn overlapping_guest_stores_redecode_both_original_and_interior_starts() -> Test
             )?
             .build()?;
         guest.step()?;
-        assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), 0x44332211);
+        assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), 0x4455b411);
+        guest.set_pc(CODE + 2)?;
+        guest.step()?;
+        assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), 0x44555511);
+        guest.set_pc(CODE + 5)?;
         assert_eq!(guest.run(3)?.cursor.pc, entry);
         guest.step()?;
         assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), expected);
@@ -213,7 +231,7 @@ fn overlapping_guest_stores_redecode_both_original_and_interior_starts() -> Test
             guest.cursor(),
             DynamicCursor {
                 pc: next,
-                instructions: 5
+                instructions: 6
             }
         );
     }
@@ -316,14 +334,33 @@ fn suspended_native_caller_resumes_from_live_stack_and_live_code() -> Test {
             instructions: 2
         }
     );
-    // Alter the native return slot: RET must not use a remembered continuation.
-    guest.patch(STACK - 8, &(CODE + 11).to_le_bytes())?;
-    assert_eq!(guest.run(3)?.stop, DynamicStop::Returned);
+    // The target matches, but the nested RET consumes a different stack slot.
+    guest.patch(STACK - 8, &RETURN.to_le_bytes())?;
+    guest.step()?; // lea
+    assert_eq!(guest.step()?, DynamicStep::Advanced);
+    assert_eq!(guest.cursor().pc, RETURN);
+    assert_eq!(guest.register(X86Reg::RSP)?.low_u64(), STACK);
     assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), OUT + 7);
     guest.restore(&suspended)?;
     assert_eq!(guest.run(4)?.stop, DynamicStop::Returned);
     assert_eq!(guest.register(X86Reg::RAX)?.low_u64(), OUT + 8);
     guest.release_checkpoint(&suspended)
+}
+
+#[test]
+fn ret_imm16_is_not_an_ordinary_return_even_at_the_initial_slot() -> Test {
+    for discard in [0, 16] {
+        let mut guest = with_stack(CODE)?
+            .map(CODE, [0xc2, discard, 0], Permissions::RX)?
+            .build()?;
+        assert_eq!(guest.step()?, DynamicStep::Advanced);
+        assert_eq!(guest.cursor().pc, RETURN);
+        assert_eq!(
+            guest.register(X86Reg::RSP)?.low_u64(),
+            STACK + 8 + u64::from(discard)
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -46,7 +46,10 @@ impl DynamicMachine {
             joined[..first.len()].copy_from_slice(first);
             let mut used = first.len();
             while used < joined.len() {
-                match ram.resolve(end(pc, used)?, MemoryAccess::Execute) {
+                let next_pc = end(pc, used)?;
+                // Check the next byte itself, not just the executable prefix.
+                // A failed lookahead matters only if decoding needs more bytes.
+                match end(next_pc, 1).and_then(|_| ram.resolve(next_pc, MemoryAccess::Execute)) {
                     Ok(next) => {
                         let count = next.len().min(joined.len() - used);
                         joined[used..][..count].copy_from_slice(&next[..count]);
