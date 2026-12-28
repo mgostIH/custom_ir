@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R92.md`](rounds/R92.md) — Round 92 completion report, visual review polish, `D3a`/`D3b`, and `k:1` CRC32C proofs.
 - [`docs/rounds/R91.md`](rounds/R91.md) — Round 91 completion report, certification evidence, and `sat_solver` `fa1e61ef` integration.
 - [`docs/rounds/R90.md`](rounds/R90.md) — Round 90 completion report, certification evidence, and post-R90 debt roadmap.
 - [`docs/rounds/R90-contracts.md`](rounds/R90-contracts.md) — frozen Round 90 shared contracts and arm ownership.
