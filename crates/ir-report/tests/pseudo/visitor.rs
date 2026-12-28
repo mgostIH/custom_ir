@@ -295,6 +295,96 @@ fn enclosing_switch_uses_one_transfer_per_cut_and_keeps_parallel_bindings() {
 }
 
 #[test]
+fn fp_predicate_stays_with_edge_zero_across_planner_and_user_inversions() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @optional(%x: bv32, %y: bv32, %p: bv64) -> () {
+        entry: %lt: bv1, %flags: bv5 = flt[f32, ieee] %x, %y, 0:bv3
+            br_if %lt, done, store
+        store: write_mem[bv32, le, align=1] %p, %x
+            jump done
+        done: ret
+    }",
+        ),
+        false,
+    );
+    let branch = f.provenance().statement(term(0)).unwrap();
+    // The empty true arm makes the planner lead with edge 1. Inverting
+    // again must restore the ordered comparison, including its NaN behavior.
+    for (inverted, op, target) in [(false, "f32.ge_or_unordered", 1), (true, "f32.lt", 2)] {
+        if inverted {
+            f.invert_conditional(branch).unwrap();
+        }
+        let text = f.render();
+        assert!(text.contains(&format!("if ({op}(%0, %1)) {{")), "{text}");
+        let cut = f.zoom([BlockId(0)]).unwrap();
+        let text = cut.render();
+        assert!(
+            text.contains(&format!("if ({op}(%0, %1)) goto bb{target};")),
+            "{text}"
+        );
+        for (full, json) in [
+            (true, f.to_json().unwrap()),
+            (false, cut.to_json().unwrap()),
+        ] {
+            let doc = document(&json);
+            let row = doc["functions"][0]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == branch.0)
+                .unwrap();
+            if full {
+                assert_eq!(row["transfer"], json!({"kind":"if","inverted":true}));
+            }
+            assert_eq!(row["invert_display"], inverted);
+            assert_eq!(row["edges"][0]["target"], 2);
+            assert_eq!(row["edges"][1]["target"], 1);
+            assert_eq!(row["fp_predicate"]["operator"], "f32.lt");
+        }
+    }
+}
+
+#[test]
+fn bound_call_continuation_does_not_repeat_call_or_folded_input_pcs() {
+    let fixture = Fixture::new(
+        "fn @conditional_call(%object: bv64, %other: bv64, %c: bv1) -> () {
+        entry: br_if %c, invoke, done(%other)
+        invoke: %table: bv64 = read_mem[bv64, le, align=1] %object
+            %slot: bv64 = add %table, 0x60:bv64
+            %method: bv64 = read_mem[bv64, le, align=1] %slot
+            call 0:bv32, %method, done(%object)
+        done(%p: bv64): write_mem[bv64, le, align=1] %p, 0:bv64
+            ret
+    }",
+    )
+    .pc(inst(1, 0), 0x1110)
+    .pc(inst(1, 2), 0x1120)
+    .pc(term(1), 0x1130);
+    for verbose in [false, true] {
+        let text = fixture.render(
+            &PseudoOptions {
+                verbose,
+                ..Default::default()
+            },
+            MemoryContract::Normal,
+            None,
+            None,
+        );
+        assert!(
+            text.lines().any(|line| line.trim() == "bind bb2(%0);"),
+            "{text}"
+        );
+        for pc in ["@0x1110", "@0x1120", "@0x1130"] {
+            assert_eq!(text.matches(pc).count(), 1, "{text}");
+        }
+        if !verbose {
+            assert!(text.contains("// @0x1110 @0x1120 @0x1130"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn a_new_exit_in_an_implicit_else_stays_exclusive_after_inversion() {
     let mut f = retained(
         &Fixture::new(

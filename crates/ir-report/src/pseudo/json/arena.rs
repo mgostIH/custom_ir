@@ -275,8 +275,10 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 }) = recovery
                 {
                     used.extend([*lhs, *rhs]);
+                    // v2 predicates describe edges[0]; planner and user inversions
+                    // affect display order only, never the canonical edge array.
                     row["fp_predicate"] = json!({
-                        "operator":f.metadata.fp_predicates[block][usize::from(f.inverted(id))],
+                        "operator":f.metadata.fp_predicates[block][0],
                         "lhs":operand(f, *lhs), "rhs":operand(f, *rhs),
                         "format":match format { ir_core::ast::FpFormat::F32 => "f32", ir_core::ast::FpFormat::F64 => "f64" },
                     });

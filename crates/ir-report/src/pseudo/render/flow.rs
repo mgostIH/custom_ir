@@ -359,14 +359,16 @@ impl<S, W> Text<'_, S, W> {
         indent(out, depth)?;
         write!(out, "if (")?;
         self.condition(out, first)?;
-        if self.compact() && self.args(first).next().is_none() && self.args(second).next().is_none()
+        let direct_target = |id| {
+            let target = self.f.edge(id).expect("branch edge").target;
+            (self.view.return_join(target).is_none() && self.args(id).next().is_none())
+                .then_some(target)
+        };
+        if self.compact()
+            && let Some(yes) = direct_target(first)
+            && let Some(no) = direct_target(second)
         {
-            write!(
-                out,
-                ") goto bb{}; else goto bb{};",
-                self.f.edge(first).expect("first").target.0,
-                self.f.edge(second).expect("second").target.0
-            )?;
+            write!(out, ") goto bb{}; else goto bb{};", yes.0, no.0)?;
             self.trace(out, state, site, false)?;
             return writeln!(out);
         }
@@ -436,7 +438,7 @@ impl<S, W> Text<'_, S, W> {
             if explicit && !inline {
                 self.edge(out, state, edge, EdgeAction::Goto, depth, false)?;
             } else if style == T::Bind {
-                self.edge(out, state, edge, EdgeAction::Bind, depth, true)?;
+                self.edge(out, state, edge, EdgeAction::Bind, depth, false)?;
             }
             return Ok(());
         }
