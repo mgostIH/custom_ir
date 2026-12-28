@@ -135,6 +135,59 @@ class WorkspacePolicy(unittest.TestCase):
         (self.root / link).symlink_to(self.root / "crates/ordinary/src/lib.rs")
         self.reject(link, "symlink is not allowed")
 
+    def test_checker_rejects_includes_in_macro_definitions_and_inputs(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        wrapper = """macro_rules! read {
+            ($load:ident ! ($unused:literal), $actual:literal) => { $load!($actual) };
+        }
+"""
+        for macro in ("include", "include_str", "include_bytes"):
+            for source in (
+                wrapper + f'read!({macro}!("lib.rs"), "../../ordinary/src/lib.rs");',
+                f'macro_rules! embedded {{ () => {{ {macro}!("lib.rs") }} }}',
+                f'outer!{{ nested![r#{macro}!("lib.rs")] }}',
+            ):
+                with self.subTest(source=source):
+                    self.write(CHECKER, CHECKER_FORBID + source)
+                    self.reject(CHECKER, f"cannot audit {macro}! inside a macro")
+
+        self.write(CHECKER, CHECKER_FORBID + wrapper + 'const TEXT: &str = include_str!("lib.rs");')
+        check_workspace(self.root)
+
+    def test_checker_rejects_macro_supplied_module_paths(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        for source, reason in (
+            ('#[cfg_attr(unix, path = concat!("x", ".rs"))] mod x;', "expected a literal Rust source path"),
+            ('macro_rules! m { ($p:literal) => { #[path = $p] mod x; } }', "cannot audit #[path] inside a macro"),
+            ('m!(#[cfg_attr(unix, path = "lib.rs")] mod x;);', "cannot audit #[path] inside a macro"),
+        ):
+            with self.subTest(source=source):
+                self.write(CHECKER, CHECKER_FORBID + source)
+                self.reject(CHECKER, reason)
+
+    def test_checker_included_inline_module_uses_the_included_file_directory(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        base = "crates/ir-cert-check/src"
+        body = f"{base}/body.inc"
+        self.write(CHECKER, CHECKER_FORBID + 'include!("body.inc");')
+        self.write(body, 'mod outer { #[path = "inner.inc"] mod inner; }')
+        inner = f"{base}/outer/inner.inc"
+        self.write(inner, "fn local() {}")
+        check_workspace(self.root)
+
+        # A harmless decoy at the stem-relative location must not mask rustc's target.
+        self.write(f"{base}/body/outer/inner.inc", "")
+        self.write("crates/ir-cert-check/ordinary/src/foo.rs", "")
+        self.write("crates/ordinary/src/foo.rs", "")
+        self.write(body, 'mod outer { #[path = "../../../ordinary/src/foo.rs"] mod inner; }')
+        self.reject(body, "source reference escapes ir-cert-check")
+
+        self.write(body, 'mod outer { #[path = "inner.inc"] mod inner; }')
+        link = self.root / inner
+        link.unlink()
+        link.symlink_to(self.root / "crates/ordinary/src/foo.rs")
+        self.reject(body, "symlink is not allowed")
+
     def test_workspace_rejects_protocol_index_dev_dependency(self):
         self.resolve.return_value = DependencyAllowlistTests._metadata({
             "ir-protocol": [("ir-index", "dev", None)],

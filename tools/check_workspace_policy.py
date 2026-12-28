@@ -271,6 +271,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
         return None
 
     depth = leading_end = 0
+    macro_depth: int | None = None
     run_members = set()
     modules: list[tuple[int, tuple[Path, ...]]] = []
     redirects: dict[int, tuple[list[Path], bool]] = {}
@@ -284,6 +285,8 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             raise ValueError(f"{location(i)}: unsafe token outside an audited file")
         macro = token.removeprefix("r#")
         if macro == "include" or checker and macro in ("include_str", "include_bytes"):
+            if macro_depth is not None:
+                raise ValueError(f"{location(i)}: ir-cert-check cannot audit {macro}! inside a macro")
             opener = tokens[i + 2:i + 3]
             if tokens[i + 1:i + 2] == ["!"] and opener and opener[0] in OPEN:
                 close = CLOSE[OPEN.index(opener[0])]
@@ -320,6 +323,8 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
                     if checker and meta[0] == "$":
                         raise ValueError(f"{location(index)}: ir-cert-check requires literal module attributes")
                     if meta[0].removeprefix("r#") == "path":
+                        if macro_depth is not None:
+                            raise ValueError(f"{location(index)}: ir-cert-check cannot audit #[path] inside a macro")
                         if audited_item:
                             raise ValueError(f"{location(index)}: #[path] cannot redirect an audited item")
                         name, at = reference(index, meta[2:] if meta[1:2] == ["="] else [], "#[path]")
@@ -354,9 +359,19 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
                 paths.extend(folder / name for folder in dirs)
             modules.append((depth, tuple(dict.fromkeys(paths))))
         if token in OPEN:
+            # An outer macro can capture the identifier of an apparently
+            # literal include and invoke it with a different path. Track the
+            # outermost invocation or named macro_rules! body through nesting.
+            if checker and macro_depth is None and (
+                i >= 2 and tokens[i - 1] == "!" and tokens[i - 2].removeprefix("r#").isidentifier()
+                or i >= 3 and tokens[i - 2] == "!" and tokens[i - 3].removeprefix("r#") == "macro_rules"
+            ):
+                macro_depth = depth
             depth += 1
         elif token in CLOSE:
             depth -= 1
+            if depth == macro_depth:
+                macro_depth = None
             if token == "}" and modules and modules[-1][0] == depth:
                 modules.pop()
 
@@ -929,7 +944,9 @@ def check_workspace(root: Path) -> None:
                 if source.is_relative_to(checker_dir) and not target.is_relative_to(checker_dir):
                     raise ValueError(f"{at}: source reference escapes ir-cert-check: {reference}")
                 if kind in ("include", "mod"):
-                    pending.append((target, kind == "mod"))
+                    # Both include! and explicit #[path] start inline modules
+                    # in the target's directory, not a directory named for its stem.
+                    pending.append((target, True))
 
     for member, cargo, cargo_targets in members:
         path = (member / "Cargo.toml").relative_to(root)
