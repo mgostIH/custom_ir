@@ -531,6 +531,61 @@ fn live_edge_modes_share_the_earliest_definition_even_in_reverse_use_order() {
 }
 
 #[test]
+fn expanded_edge_mode_uses_the_mxcsr_capture_before_an_intervening_write() {
+    let fixture = Fixture::new(
+        "fn @edge(%take: bv1) -> (bv3, bv3) {
+        entry: %m: bv32 = read_reg[23, bv32]
+            %a: bv1 = extract[13, bv1] %m
+            %b: bv1 = extract[14, bv1] %m
+            %c: bv1 = xor %a, %b
+            %d: bv2 = concat %c, %b
+            %first: bv3 = concat 0:bv1, %d
+            write_reg[23, bv32] 0x3f80:bv32
+            %a2: bv1 = extract[13, bv1] %m
+            %b2: bv1 = extract[14, bv1] %m
+            %c2: bv1 = xor %a2, %b2
+            %d2: bv2 = concat %c2, %b2
+            %later: bv3 = concat 0:bv1, %d2
+            br_if %take, done(%later, %first), done(1:bv3, 2:bv3)
+        done(%x: bv3, %y: bv3): ret %x, %y
+    }",
+    );
+    fixture.with_prepared(MemoryContract::Normal, None, |input| {
+        let mut f = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let text = f.render();
+        assert!(
+            text.contains("%6: bv3 = rm(mxcsr);") && text.contains("(%6, %6)"),
+            "{text}"
+        );
+        let later = ExprId(
+            f.expressions()
+                .iter()
+                .position(|e| e.value() == Some(ValueId(11)))
+                .unwrap(),
+        );
+        f.toggle_expansion(later).unwrap();
+        for expanded in [f.render(), f.zoom([BlockId(0)]).unwrap().render()] {
+            let (before, after) = expanded.split_once("mxcsr = 0x3f80;").expect(&expanded);
+            assert!(
+                before.contains("%1: bv32 = read_reg<bv32>(mxcsr);")
+                    && before.contains("%6: bv3 = rm(%1);"),
+                "{expanded}"
+            );
+            assert!(
+                !after.contains("mxcsr")
+                    && after.contains("extract<13, bv1>(%1)")
+                    && after.contains("extract<14, bv1>(%1)")
+                    && after.contains("(%11, %6)"),
+                "{expanded}"
+            );
+        }
+        DecompVerifier::verify(&f).unwrap();
+        f.toggle_expansion(later).unwrap();
+        assert_eq!(f.render(), text);
+    });
+}
+
+#[test]
 fn same_block_rounding_capture_is_shared_and_reversible() {
     let fixture = Fixture::new(
         "fn @fma() -> (bv3, bv3) {

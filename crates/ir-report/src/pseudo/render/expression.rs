@@ -240,7 +240,10 @@ impl<S, W> Text<'_, S, W> {
                         ..
                     }
                 ) || f.definition_recipe(arg).is_some_and(|r| {
-                    matches!(r.disposition, PlanDisposition::Elided(_))
+                    // A fold is valid at its planned use only. A revived use
+                    // may be across a register write from that capture.
+                    matches!(r.disposition, PlanDisposition::FoldedInto(owner) if owner != site)
+                        || matches!(r.disposition, PlanDisposition::Elided(_))
                         || self.suppressed(r).contains(&arg)
                 })
             }));
