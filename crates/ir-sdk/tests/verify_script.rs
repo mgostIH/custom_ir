@@ -324,6 +324,83 @@ fn store_split_covers_both_untouched_sides_and_rejects_bad_sorts() -> Test {
 }
 
 #[test]
+fn split_store_proves_the_new_map_dependent_interval() -> Test {
+    let body = ir(24, "fn @grow() -> () { entry: ret }")?;
+    for (change_lo, label) in [(false, "grow: j > key"), (true, "grow: lo <= key < hi")] {
+        let mut s = Solver::new();
+        let mut plan = ProofPlan::new(&mut s, &body)?;
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        let two = s.bv_u64(2, 8);
+        plan.ghost_map(&mut s, "P", 8, one)?;
+        let mut p = plan.point(&mut s, BlockId(0))?;
+        let map = p.state().ghosts().map(&s, "P")?;
+        let count = map.select(&mut s, zero)?;
+        // P[0] changes from 1 to 2. Either j=1 becomes a new obligation,
+        // or the lower bound advances past the key.
+        let lo = if change_lo { s.bvsub(count, one) } else { zero };
+        let post = forall(&mut s, "grow", lo, count, |s, j| {
+            let at = map.select(s, j)?;
+            Ok(s.eq(at, two))
+        })?
+        .relative_to(&s, count)?;
+        p.split_store(&mut s, 0, "P", zero, two, post)?;
+        let all = s.tt();
+        let d = diagnostic(plan.check(&mut s, all, 1).expect_err("post-store interval"));
+        assert_eq!(d.clause, label);
+        if !change_lo {
+            assert_eq!(d.index.as_deref(), Some("0x1"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_store_rejects_cut_aliases_and_capture_without_poisoning_retry() -> Test {
+    let body = ir(25, "fn @update() -> () { entry: jump apply\napply: ret }")?;
+    let mut s = Solver::new();
+    let zero = s.bv_zero(8);
+    let one = s.bv_u64(1, 8);
+    let block = BlockId(1);
+    let mut plan = ProofPlan::new(&mut s, &body)?;
+    plan.ghost_map(&mut s, "P", 8, zero)?;
+    let mut cut = plan.cut(&mut s, block)?;
+    let map = cut.state().ghosts().map(&s, "P")?;
+    let post = offsets(&mut s, "cut", map, one)?;
+    assert!(matches!(
+        cut.split_store(&mut s, 0, "P", zero, zero, post.clone()),
+        Err(Error::InvalidCut(1))
+    ));
+    let mut alias = plan.point(&mut s, block)?;
+    assert!(matches!(
+        alias.split_store(&mut s, 0, "P", zero, zero, post),
+        Err(Error::InvalidCut(1))
+    ));
+
+    let mut plan = ProofPlan::new(&mut s, &body)?;
+    plan.ghost_map(&mut s, "P", 8, zero)?;
+    let mut p = plan.point(&mut s, block)?;
+    let map = p.state().ghosts().map(&s, "P")?;
+    let post = forall(&mut s, "write", zero, one, |s, j| {
+        let at = map.select(s, j)?;
+        Ok(s.eq(at, one))
+    })?;
+    let captured = s.bvadd(post.binder(), one);
+    assert!(matches!(
+        p.split_store(&mut s, 0, "P", zero, captured, post.clone()),
+        Err(Error::IndexCapture)
+    ));
+    p.split_store(&mut s, 0, "P", zero, one, post)?;
+    assert!(matches!(plan.cut(&mut s, block), Err(Error::InvalidCut(1))));
+    let map = plan.exit().ghosts().map(&s, "P")?;
+    let written = map.select(&mut s, zero)?;
+    plan.ensures("retried update", s.eq(written, one))?;
+    let all = s.tt();
+    plan.check(&mut s, all, 2)?;
+    Ok(())
+}
+
+#[test]
 fn affine_projection_is_only_a_candidate_until_checked_on_the_original() -> Test {
     let v = |n| BvVal::from_u64(n, 2);
     let swap = LinearMap::new(vec![v(2), v(1)])?;
@@ -344,6 +421,13 @@ fn affine_projection_is_only_a_candidate_until_checked_on_the_original() -> Test
     let mut plan = ProofPlan::new(&mut s, &body)?;
     let x = plan.entry().value(ValueId(0))?;
     let y = plan.exit().returns()[0];
+    let wide = s.declare_bv("wrong width", 3);
+    let before = s.len();
+    assert_eq!(
+        fitted.apply_with_init(&mut s, wide, &BvVal::from_u64(5, 3)),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(s.len(), before, "invalid initialization allocated terms");
     let seeded = fitted.apply_with_init(&mut s, x, &v(1))?;
     let projected = manual.linear().apply(&mut s, x)?;
     let xorout = s.bv(v(3));
@@ -378,6 +462,54 @@ fn multiword_fit_keeps_low_bit_first_columns_and_high_output_rows() -> Test {
     let fitted = solve_gf2_linear(&samples)?;
     assert_eq!(fitted.constant().low_u64(), constant);
     assert_eq!(fitted.linear().columns(), columns);
+    Ok(())
+}
+
+#[test]
+fn dense_512_to_32_fit_recovers_all_columns_and_offset() -> Test {
+    let word = |x: u32| BvVal::from_u64(u64::from(x), 32);
+    let columns: Vec<_> = (0..512u32)
+        .map(|i| (i + 17).wrapping_mul(0x9e37_79b9).rotate_left(i % 32))
+        .collect();
+    let offset = 0xa5bc_6677;
+    let full = columns.iter().fold(offset, |acc, &column| acc ^ column);
+    let mut samples = Vec::with_capacity(513);
+    samples.push((BvVal::ones(512), word(full)));
+    for (i, &column) in columns.iter().enumerate() {
+        let mut input = [u64::MAX; 8];
+        input[i / 64] ^= 1 << (i % 64);
+        samples.push((BvVal::from_limbs(512, &input), word(full ^ column)));
+    }
+    let fitted = solve_gf2_linear(&samples)?;
+    assert_eq!(fitted.constant(), &word(offset));
+    assert!(
+        fitted
+            .linear()
+            .columns()
+            .iter()
+            .map(BvVal::low_u64)
+            .eq(columns.into_iter().map(u64::from))
+    );
+    Ok(())
+}
+
+#[test]
+fn packed_fit_keeps_free_columns_zero_and_detects_conflicting_high_bits() -> Test {
+    let zero = BvVal::zero(3);
+    let one = BvVal::from_u64(1, 3);
+    let high = BvVal::from_limbs(65, &[5, 1]);
+    let samples = [(zero.clone(), high.clone()), (one, BvVal::zero(65))];
+    let fitted = solve_gf2_linear(&samples)?;
+    assert_eq!(fitted.constant(), &high);
+    assert_eq!(
+        fitted.linear().columns(),
+        &[high.clone(), BvVal::zero(65), BvVal::zero(65)]
+    );
+    let conflict = [(zero.clone(), high), (zero, BvVal::from_u64(5, 65))];
+    assert!(matches!(
+        solve_gf2_linear(&conflict),
+        Err(Error::Unsupported(_))
+    ));
     Ok(())
 }
 
@@ -484,19 +616,26 @@ exit:
         let plus = s.bvadd(j, one);
         Ok(s.eq(result, plus))
     })?)?;
-    let total = sub.check(&mut s, all, 1)?;
+    let total = sub.check_with_replay(&mut s, all, 1, 16)?;
+    let rechecked = sub.recheck(&mut s, all, 1, &total.canonical_json()?)?;
     let partial = sub.partial().check(&mut s, all, 1)?;
+    let mut other = Solver::new();
+    let mut foreign = ProofPlan::new(&mut other, &parent)?;
+    assert!(matches!(
+        foreign.call_summary(BlockId(0), &total),
+        Err(Error::InvalidTerm)
+    ));
     assert_eq!(
         partial
             .summary()
             .require(TerminationStatus::Total, Scope::Conditional),
         Err(Error::PartialDependency)
     );
-    let mut compose = |summary: &CheckedSummary, index| -> Result<_, Error> {
+    let mut compose = |proof: &SealedTheorem, index| -> Result<_, Error> {
         let mut plan = ProofPlan::new(&mut s, &parent)?;
         let requested = s.eq(plan.entry().reg(rax)?, zero);
-        plan.call_summary(BlockId(0), summary)?
-            .call_summary(BlockId(1), summary)?;
+        plan.call_summary(BlockId(0), proof)?
+            .call_summary(BlockId(1), proof)?;
         plan.point(&mut s, BlockId(2))?
             .instantiate(Universal::call_label(BlockId(0), "step"), zero)
             .instantiate(Universal::call_label(BlockId(1), "step"), index);
@@ -504,12 +643,12 @@ exit:
         plan.ensures("twice", twice)?;
         Ok(plan.check(&mut s, requested, 3))
     };
-    let twice = compose(total.summary(), one)??;
+    let twice = compose(&total, one)??;
     assert_eq!(twice.summary().children().len(), 1);
-    let d = diagnostic(compose(total.summary(), zero)?.expect_err("second lower bound"));
+    let d = diagnostic(compose(&rechecked, zero)?.expect_err("second lower bound"));
     assert_eq!(d.clause, "@proof/call/1/step: lo <= index < hi");
     assert_eq!(
-        compose(partial.summary(), one)?.expect_err("partial child"),
+        compose(&partial, one)?.expect_err("partial child"),
         CheckError::Kernel(Error::PartialDependency)
     );
     Ok(())
@@ -572,7 +711,7 @@ fn both_memory_permissions_and_extensional_last_byte_are_checked() -> Test {
     plan.for_all(unchanged)?;
     let d = diagnostic(plan.check(&mut s, all, 1).expect_err("last byte changed"));
     assert_eq!(d.clause, "nothing changed");
-    assert_eq!(d.index.as_deref(), Some("0x00ffffffffffffffff"));
+    assert_eq!(d.index.as_deref(), Some("0xffffffffffffffff"));
     Ok(())
 }
 
@@ -610,6 +749,181 @@ cut: ret }",
         let domain = s.eq(offset, miss);
         let d = diagnostic(plan.check(&mut s, domain, 2).expect_err("invalid trigger"));
         assert_eq!(d.clause, "chosen byte");
+    }
+    Ok(())
+}
+
+#[test]
+fn scanned_store_chains_dispatch_both_absolute_and_relative_cut_facts() -> Test {
+    let body = ir(
+        26,
+        "fn @keys(%0:bv64) -> () { entry:
+ write_mem[bv8, le, align=1] 4097:bv64, 23:bv8
+ write_mem[bv8, le, align=1] 4098:bv64, 41:bv8
+ jump cut
+cut: jump resume
+resume: ret }",
+    )?;
+    for hint_block in [BlockId(1), BlockId(2)] {
+        for scan_store in [false, true] {
+            let mut s = Solver::new();
+            let mut plan = ProofPlan::new(&mut s, &body)?;
+            let unknown = plan.entry().value(ValueId(0))?;
+            let base = s.bv_u64(4096, 64);
+            let one = s.bv_u64(1, 64);
+            let two = s.bv_u64(2, 64);
+            let three = s.bv_u64(3, 64);
+            let first = s.bvadd(base, one);
+            let second = s.bvadd(base, two);
+            let end = s.bvadd(base, three);
+            let a = s.bv_u64(23, 8);
+            let b = s.bv_u64(41, 8);
+            let span = plan.slice(&mut s, base, three)?;
+            plan.modifies(span);
+            let mut cut = plan.cut(&mut s, BlockId(1))?;
+            let ram = cut.state().ram();
+            cut.for_all(all_bytes(&mut s, "relative", ram, span, one, two, a)?)?;
+            cut.for_all(forall(&mut s, "absolute", second, end, |s, j| {
+                let read = s.select(ram, j);
+                Ok(s.eq(read, b))
+            })?)?;
+
+            let mut hints = plan.point(&mut s, hint_block)?;
+            let ram = hints.state().ram();
+            let overlay = s.store(ram, unknown, b);
+            let key = if scan_store {
+                s.store(overlay, first, a)
+            } else {
+                s.select(overlay, first)
+            };
+            let absolute = s.select(ram, second);
+            hints.auto_instantiate(&mut s, &[key, absolute])?;
+            let left = s.select(plan.exit().ram(), first);
+            let right = s.select(plan.exit().ram(), second);
+            plan.ensures("relative byte", s.eq(left, a))?
+                .ensures("absolute byte", s.eq(right, b))?;
+            let all = s.tt();
+            plan.check(&mut s, all, 3)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn callee_frame_justifies_last_byte_by_native_load_or_scanned_read() -> Test {
+    let child = ir(
+        64,
+        "fn @set() -> () { entry:
+ write_mem[bv8, le, align=1] 4097:bv64, 23:bv8
+ ret }",
+    )?;
+    let mut s = Solver::new();
+    let all = s.tt();
+    let one = s.bv_u64(1, 64);
+    let two = s.bv_u64(2, 64);
+    let base = s.bv_u64(4096, 64);
+    let addr = s.bvadd(base, one);
+    let top = s.bv_ones(64);
+    let value = s.bv_u64(23, 8);
+    let mut sub = ProofPlan::new(&mut s, &child)?;
+    let span = sub.slice(&mut s, base, two)?;
+    let last = sub.slice(&mut s, top, one)?;
+    // The automatic frame permits clobbering the last byte.
+    sub.modifies(span).modifies(last);
+    let before = sub.entry().ram();
+    let after = sub.exit().ram();
+    sub.for_all(frame_outside(&mut s, "strict", before, after, &[span])?)?
+        .for_all(all_bytes(&mut s, "written", after, span, one, two, value)?)?;
+    let proof = sub.check(&mut s, all, 1)?;
+
+    for native in [true, false] {
+        let caller = if native {
+            ir(
+                80,
+                "fn @load() -> bv8 { entry: call 0:bv32, 64:bv64, resume
+resume:
+ %0:bv8 = read_mem[bv8, le, align=1] 18446744073709551615:bv64
+ ret %0 }",
+            )?
+        } else {
+            ir(
+                80,
+                "fn @hint() -> () { entry: call 0:bv32, 64:bv64, resume
+resume: ret }",
+            )?
+        };
+        let mut plan = ProofPlan::new(&mut s, &caller)?;
+        let span = plan.slice(&mut s, base, two)?;
+        let last = plan.slice(&mut s, top, one)?;
+        plan.modifies(span)
+            .modifies(last)
+            .reads(last)
+            .call_summary(BlockId(0), &proof)?;
+        let mut resume = plan.point(&mut s, BlockId(1))?;
+        let ram = resume.state().ram();
+        let written = s.select(ram, addr);
+        resume.assert("relative call fact", s.eq(written, value))?;
+        if native {
+            resume.auto_instantiate(&mut s, &[])?;
+        } else {
+            let read = s.select(ram, top);
+            resume.auto_instantiate(&mut s, &[read])?;
+        }
+        let original = s.select(plan.entry().ram(), top);
+        let result = if native {
+            plan.exit().returns()[0]
+        } else {
+            s.select(plan.exit().ram(), top)
+        };
+        plan.ensures("last byte", s.eq(result, original))?;
+        plan.check(&mut s, all, 2)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn layouts_reject_nonentry_buffers_before_mutating_the_plan() -> Test {
+    for kind in [SYSV, MachineKind::X86Win64Pe32Plus] {
+        let body = Body::parse(
+            kind,
+            Address {
+                context: ContextId(0),
+                pc: 96,
+            },
+            "fn @store() -> () { entry:
+ write_mem[bv8, le, align=1] 128:bv64, 7:bv8
+ jump cut
+cut: ret }",
+        )?;
+        let mut s = Solver::new();
+        let mut plan = ProofPlan::new(&mut s, &body)?;
+        let base = s.bv_u64(128, 64);
+        let other = s.bv_u64(256, 64);
+        let one = s.bv_u64(1, 64);
+        let buf = plan.slice(&mut s, base, one)?;
+        let next = plan.slice(&mut s, other, one)?;
+        let cut = plan.cut(&mut s, BlockId(1))?.state().ram();
+        for ram in [cut, plan.exit().ram()] {
+            let wrong = buf.at(&s, ram)?;
+            assert_eq!(plan.disjoint(&mut s, &[wrong]), Err(Error::InvalidTerm));
+            assert_eq!(
+                plan.disjoint(&mut s, &[buf, next, wrong]),
+                Err(Error::InvalidTerm)
+            );
+            let layout = if kind == SYSV {
+                plan.sysv_layout(&mut s, 16, &[buf, wrong])
+            } else {
+                plan.win64_layout(&mut s, 16, &[buf, wrong])
+            };
+            assert_eq!(layout, Err(Error::InvalidTerm));
+        }
+        let layout = plan.layout();
+        assert!(
+            layout.reads.is_empty() && layout.modifies.is_empty() && layout.disjoint.is_empty()
+        );
+        plan.modifies(buf);
+        let all = s.tt();
+        plan.check(&mut s, all, 2)?;
     }
     Ok(())
 }
@@ -660,6 +974,7 @@ fn lossless_ret_abi_geometry_and_frozen_authority() -> Test {
     assert!(body.program().machine_body().is_none());
     let mut s = Solver::new();
     let mut plan = ProofPlan::new(&mut s, &body)?;
+    assert_eq!(plan.canonical_return_token(&mut s), Err(Error::AbiMismatch));
     assert!(matches!(
         plan.ensure_stack_return(&mut s),
         Err(Error::AbiMismatch)

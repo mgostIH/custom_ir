@@ -11,6 +11,13 @@
 //! use ir_sdk::verify::script::{Certificate, SealedTheorem};
 //! fn forge(dto: Certificate) -> SealedTheorem { dto.into() }
 //! ```
+//! A raw kernel summary does not carry SDK checker or body provenance.
+//! ```compile_fail,E0308
+//! use ir_sdk::verify::script::{BlockId, CheckedSummary, ProofPlan};
+//! fn bind(plan: &mut ProofPlan<'_>, raw: &CheckedSummary) {
+//!     let _ = plan.call_summary(BlockId(0), raw);
+//! }
+//! ```
 //! The checked termination status is read-only, even on an owned summary.
 //! ```compile_fail,E0615
 //! use ir_sdk::verify::script::{CheckedSummary, TerminationStatus};
@@ -56,10 +63,28 @@ pub use ir_sat::{
     receipt::MachineKind,
 };
 use ir_workbench::claim::script as issuer;
-pub use issuer::{
-    Certificate, Error as CheckError, SealedTheorem, THEOREM_CERT_PROFILE, THEOREM_CERT_VERSION,
-};
+pub use issuer::{Certificate, Error as CheckError, THEOREM_CERT_PROFILE, THEOREM_CERT_VERSION};
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
+
+/// Call evidence issued only by an SDK plan with the SDK's checker backend.
+/// The summary and the serialized certificate are inspectable, not constructors.
+#[derive(Debug)]
+pub struct SealedTheorem(issuer::SealedTheorem);
+
+impl SealedTheorem {
+    pub fn summary(&self) -> &CheckedSummary {
+        self.0.summary()
+    }
+
+    pub fn certificate(&self) -> &Certificate {
+        self.0.certificate()
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>, CheckError> {
+        self.0.canonical_json()
+    }
+}
 
 /// A shared term arena with a fixed checker backend. Author through [`Terms`];
 /// no assertion stack, custom evaluator or proof callback is exposed.
@@ -141,6 +166,15 @@ pub fn forall(
 /// separately from the script's proposed requirements and access layout.
 pub struct ProofPlan<'a> {
     procedure: Procedure<'a>,
+    roles: BTreeMap<BlockId, PointRole>,
+}
+
+// A successful split pins the block to flow: its proof obligations must
+// never become premises, even through a later handle to the same block.
+enum PointRole {
+    Flow,
+    Split,
+    Cut,
 }
 
 impl<'a> ProofPlan<'a> {
@@ -149,7 +183,10 @@ impl<'a> ProofPlan<'a> {
         if let Some(key) = body.frozen {
             procedure.assume_environment(format!("frozen fetch window {key} (supplied IR only)"));
         }
-        Ok(Self { procedure })
+        Ok(Self {
+            procedure,
+            roles: BTreeMap::new(),
+        })
     }
 
     pub fn entry(&self) -> &State {
@@ -206,23 +243,40 @@ impl<'a> ProofPlan<'a> {
 
     /// Block-entry invariant and lexicographic measure; cuts must cover all cycles.
     pub fn cut(&mut self, s: &mut Terms, block: BlockId) -> Result<Point<'_>, Error> {
-        Ok(Point(self.procedure.cut(s, block)?))
+        let entry_ram = self.entry().ram();
+        let role = self.roles.entry(block).or_insert(PointRole::Flow);
+        if matches!(role, PointRole::Split) {
+            return Err(Error::InvalidCut(block.0 as usize));
+        }
+        let inner = self.procedure.cut(s, block)?;
+        *role = PointRole::Cut;
+        Ok(Point {
+            inner,
+            block,
+            role,
+            entry_ram,
+        })
     }
 
     /// Annotate a block without introducing an induction boundary. At a flow
     /// point, assertions are obligations, not hypotheses for subsequent steps.
     pub fn point(&mut self, s: &mut Terms, block: BlockId) -> Result<Point<'_>, Error> {
-        Ok(Point(self.procedure.point(s, block)?))
+        Ok(Point {
+            entry_ram: self.entry().ram(),
+            inner: self.procedure.point(s, block)?,
+            block,
+            role: self.roles.entry(block).or_insert(PointRole::Flow),
+        })
     }
 
-    /// Bind one real call terminator in this arena. Downstream hints name its
-    /// postconditions with [`Universal::call_label`], even for repeated calls.
+    /// Bind one real call to an SDK theorem from this arena. Downstream hints
+    /// name its postconditions with [`Universal::call_label`], even for repeated calls.
     pub fn call_summary(
         &mut self,
         site: BlockId,
-        summary: &CheckedSummary,
+        theorem: &SealedTheorem,
     ) -> Result<&mut Self, Error> {
-        self.procedure.call(site, summary)?;
+        self.procedure.call(site, theorem.summary())?;
         Ok(self)
     }
 
@@ -260,7 +314,7 @@ impl<'a> ProofPlan<'a> {
         requested: Term,
         edge_budget: usize,
     ) -> Result<SealedTheorem, CheckError> {
-        issuer::check(s.checker()?, requested, &self.procedure, edge_budget)
+        issuer::check(s.checker()?, requested, &self.procedure, edge_budget).map(SealedTheorem)
     }
 
     /// Also try the interpreter from the requested entry on failure. Display
@@ -279,6 +333,7 @@ impl<'a> ProofPlan<'a> {
             edge_budget,
             replay_steps,
         )
+        .map(SealedTheorem)
     }
 
     /// Reprove this live script and compare the entire canonical record.
@@ -290,15 +345,21 @@ impl<'a> ProofPlan<'a> {
         bytes: &[u8],
     ) -> Result<SealedTheorem, CheckError> {
         issuer::recheck(bytes, s.checker()?, requested, &self.procedure, edge_budget)
+            .map(SealedTheorem)
     }
 }
 
 /// Mutable annotations on a single block-entry template.
-pub struct Point<'a>(&'a mut proof::Point);
+pub struct Point<'a> {
+    inner: &'a mut proof::Point,
+    block: BlockId,
+    role: &'a mut PointRole,
+    entry_ram: Term,
+}
 
 impl Point<'_> {
     pub fn state(&self) -> &State {
-        self.0.state()
+        self.inner.state()
     }
 
     pub fn assert(
@@ -308,19 +369,19 @@ impl Point<'_> {
     ) -> Result<&mut Self, Error> {
         let label = label.into();
         label_ok(&label)?;
-        self.0.clauses.assert(label, predicate);
+        self.inner.clauses.assert(label, predicate);
         Ok(self)
     }
 
     pub fn for_all(&mut self, fact: Universal) -> Result<&mut Self, Error> {
         label_ok(fact.label())?;
-        self.0.clauses.for_all(fact);
+        self.inner.clauses.for_all(fact);
         Ok(self)
     }
 
     /// Append most-significant-first natural-number rank components at a cut.
     pub fn decreases(&mut self, components: impl IntoIterator<Item = Unsigned>) -> &mut Self {
-        self.0.rank.extend(components);
+        self.inner.rank.extend(components);
         self
     }
 
@@ -332,20 +393,20 @@ impl Point<'_> {
         name: impl Into<String>,
         value: Term,
     ) -> Result<&mut Self, Error> {
-        self.0.update(ordinal, name, value)?;
+        self.inner.update(ordinal, name, value)?;
         Ok(self)
     }
 
     /// Try a ground index under both range guards, like a native loop cursor.
     pub fn cursor(&mut self, index: Term) -> &mut Self {
-        self.0.cursor(index);
+        self.inner.cursor(index);
         self
     }
 
     /// Unlike a cursor hint, this demands a proof of both bounds for the
     /// named source fact on every outgoing edge.
     pub fn instantiate(&mut self, label: impl Into<String>, index: Term) -> &mut Self {
-        self.0.instantiate(label, index);
+        self.inner.instantiate(label, index);
         self
     }
 }

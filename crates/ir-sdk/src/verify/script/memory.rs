@@ -1,6 +1,6 @@
 use super::{
-    BvVal, Error, Layout, MachineTarget, ProofPlan, Slice, Snapshot, Sort, Term, Terms, Universal,
-    expect, forall,
+    Error, Layout, MachineTarget, ProofPlan, Slice, Snapshot, Sort, Term, Terms, Universal, ast,
+    expect, forall, label_ok,
 };
 
 /// `mem[dst + j] == src[j]` for `0 <= j < len`. Both reads carry their
@@ -42,7 +42,7 @@ pub fn all_bytes(
 }
 
 /// Explicit extensional preservation, possibly stricter than the automatic
-/// kernel frame. A 65-bit exclusive end includes physical address `u64::MAX`.
+/// kernel frame. Physical `bv64` read hints cover even `u64::MAX`.
 pub fn frame_outside(
     s: &mut Terms,
     label: impl Into<String>,
@@ -56,10 +56,9 @@ pub fn frame_outside(
     };
     expect(s, before, ram)?;
     expect(s, after, ram)?;
-    let zero = s.bv_zero(65);
-    let end = s.bv(BvVal::from_u128(1 << 64, 65));
-    forall(s, label, zero, end, |s, j| {
-        let address = s.extract(j, 63, 0);
+    let label = label.into();
+    label_ok(&label)?;
+    Universal::physical(s, &label, |s, address| {
         let old = s.select(before, address);
         let new = s.select(after, address);
         let mut preserved = s.eq(old, new);
@@ -92,12 +91,23 @@ impl ProofPlan<'_> {
         self
     }
 
+    fn validate_entry_spans(&self, s: &Terms, spans: &[Slice]) -> Result<(), Error> {
+        let ram = self.entry().ram();
+        for &span in spans {
+            if span.ram() != ram {
+                return Err(Error::InvalidTerm);
+            }
+            span.at(s, ram)?;
+        }
+        Ok(())
+    }
+
     /// Require validity and all unordered pairs to be disjoint. Return the
     /// exact predicate for use in the caller's domain; grant no permissions.
     pub fn disjoint(&mut self, s: &mut Terms, spans: &[Slice]) -> Result<Term, Error> {
+        self.validate_entry_spans(s, spans)?;
         let mut valid = s.tt();
         for (i, &a) in spans.iter().enumerate() {
-            a.at(s, self.entry().ram())?;
             valid = s.and2(valid, a.valid());
             for &b in &spans[..i] {
                 let separate = a.disjoint(s, b)?;
@@ -148,6 +158,7 @@ impl ProofPlan<'_> {
         if self.target() != target {
             return Err(Error::AbiMismatch);
         }
+        self.validate_entry_spans(s, buffers)?;
         let abi = target.abi();
         let home = u64::from(abi.call_stack_home);
         let reserved = frame_bytes
@@ -197,6 +208,9 @@ impl ProofPlan<'_> {
             .program()
             .stack_abi()
             .ok_or(Error::AbiMismatch)?;
+        if abi.pointer_width != ast::Width::B64 {
+            return Err(Error::AbiMismatch);
+        }
         let sp = self.entry().reg(abi.stack_pointer)?;
         let eight = s.bv_u64(8, 64);
         let slot = self.slice(s, sp, eight)?;

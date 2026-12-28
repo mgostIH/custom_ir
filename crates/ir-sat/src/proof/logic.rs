@@ -144,7 +144,7 @@ impl Universal {
         })
     }
 
-    pub(super) fn physical(
+    pub fn physical(
         s: &mut Terms,
         label: &str,
         assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
@@ -181,7 +181,7 @@ impl Universal {
         self.base
     }
 
-    pub(super) fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
+    pub fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
         if self.arena != s.arena_id() || roots.iter().any(|t| t.index() >= s.len()) {
             return Err(Error::InvalidTerm);
         }
@@ -376,6 +376,12 @@ pub(super) enum Candidate {
     ReadMem(Term),
     Cursor(Term),
     Explicit(String, Term),
+}
+
+impl super::Point {
+    pub fn read_mem(&mut self, address: Term) {
+        self.candidates.push(Candidate::ReadMem(address));
+    }
 }
 
 impl Candidate {

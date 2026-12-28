@@ -1,4 +1,5 @@
-use super::{BvVal, Error, LinearMap, Sort, Term, Terms, expect, proof};
+use super::{BvVal, Error, LinearMap, Sort, Term, Terms, expect};
+use ir_sat::gf2_linear::{Gf2Options, Gf2System, Gf2Vector};
 
 /// The exact term `M(x) xor c`. The offset is not a column of `M`; compose
 /// linear stages with [`LinearMap::then`] before applying the final XOR.
@@ -31,6 +32,9 @@ impl AffineMap {
 
     /// `M(input xor init) xor c`, with the two constants at their own widths.
     pub fn apply_with_init(&self, s: &mut Terms, input: Term, init: &BvVal) -> Result<Term, Error> {
+        if init.width() as usize != self.linear.columns().len() {
+            return Err(Error::InvalidTerm);
+        }
         expect(s, input, Sort::BitVec(init.width()))?;
         let init = s.bv(init.clone());
         let seeded = s.bvxor(input, init);
@@ -42,62 +46,50 @@ impl AffineMap {
 /// Even a full set of basis samples is not a proof about a program. Put the
 /// resulting [`AffineMap::apply`] equality in an invariant or postcondition.
 ///
-/// Uses isolated sat-smt queries with its default GF(2) linear bridge. Each
-/// equation XORs the unknown columns at the set input bits and the offset.
-/// Underdetermined inputs may admit many answers; no model means no candidate.
+/// Reduce all output bits together in a packed sat-smt GF(2) system. Free
+/// coefficients are set to zero. A resource limit or inconsistent sample
+/// returns an error; no SMT terms, solver callbacks or SAT fallback are used.
 pub fn solve_gf2_linear(samples: &[(BvVal, BvVal)]) -> Result<AffineMap, Error> {
     let (x, y) = samples.first().ok_or(Error::InvalidTerm)?;
     let (inputs, outputs) = (x.width(), y.width());
-    if samples
-        .iter()
-        .any(|(x, y)| x.width() != inputs || y.width() != outputs)
-    {
-        return Err(Error::InvalidTerm);
+    let offset = inputs as usize;
+    // [x | 1 | y]: pad the coefficient block to a word boundary so each
+    // reduced RHS is already a low-bit-first BvVal column.
+    let coefficients = (offset + 1).div_ceil(64);
+    let output_start = coefficients * 64;
+    let cols = output_start + outputs as usize;
+    let limits = Gf2Options::default();
+    if samples.len() > limits.max_rows || cols > limits.max_cols {
+        return Err(Error::Unsupported(
+            "GF(2) sample matrix exceeds solver limits".into(),
+        ));
     }
-    let mut fitted = Vec::with_capacity(inputs as usize + 1);
-    let mut lo = 0;
-    while lo < outputs {
-        let mut s = proof::Solver::new();
-        // Output rows are independent. Batch them within the bridge's matrix
-        // limits even for a multi-lane (e.g. 512 -> 32) state projection.
-        let limits = s.config().linear.expect("default linear bridge").gf2;
-        let rows = limits.max_rows / samples.len();
-        let cols = limits.max_cols / (inputs as usize + 1);
-        let width = rows.min(cols).max(1).min((outputs - lo) as usize) as u32;
-        let mut columns = Vec::with_capacity(inputs as usize + 1);
-        for _ in 0..inputs {
-            columns.push(s.declare_bv("column", width));
+    let mut system = Gf2System::new(cols);
+    for (x, y) in samples {
+        if x.width() != inputs || y.width() != outputs {
+            return Err(Error::InvalidTerm);
         }
-        let offset = s.declare_bv("offset", width);
-        let mut equations = Vec::with_capacity(samples.len());
-        for (x, y) in samples {
-            let mut sum = offset;
-            for (i, &word) in x.limbs().iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let column = i * 64 + bits.trailing_zeros() as usize;
-                    sum = s.bvxor(sum, columns[column]);
-                    bits &= bits - 1;
-                }
-            }
-            let target = s.bv(y.extract(lo + width - 1, lo));
-            equations.push(s.eq(sum, target));
-        }
-        let result = s.check_sat_assuming(&equations);
-        let model = result
-            .model()
-            .ok_or_else(|| Error::Unsupported(format!("no affine GF(2) candidate: {result:?}")))?;
-        let mut eval = model.evaluator(&s);
-        for (i, term) in columns.into_iter().chain([offset]).enumerate() {
-            let value = eval.eval_bv(term).ok_or(Error::InvalidTerm)?;
-            if lo == 0 {
-                fitted.push(value);
-            } else {
-                fitted[i] = value.concat(&fitted[i]);
-            }
-        }
-        lo += width;
+        let mut words = Vec::with_capacity(cols.div_ceil(64));
+        words.extend_from_slice(x.limbs());
+        words.resize(coefficients, 0);
+        words[offset / 64] |= 1 << (offset % 64);
+        words.extend_from_slice(y.limbs());
+        system.add_row(Gf2Vector::from_words(cols, words), false);
     }
-    let constant = fitted.pop().expect("at least one output bit");
-    AffineMap::new(LinearMap::new(fitted)?, constant)
+    let factor = system
+        .solve(limits)
+        .map_err(|limit| Error::Unsupported(format!("GF(2) reduction: {:?}", limit.reason)))?;
+    // A pivot in the augmented block means some XOR of samples has zero
+    // coefficients but nonzero output, i.e. at least one inconsistent bit.
+    if factor.pivots().iter().any(|p| p.column >= output_start) {
+        return Err(Error::Unsupported(
+            "inconsistent affine GF(2) samples".into(),
+        ));
+    }
+    let column = |i| match factor.pivot_row(i) {
+        Some(row) => BvVal::from_limbs(outputs, &factor.pivots()[row].rhs.words()[coefficients..]),
+        None => BvVal::zero(outputs),
+    };
+    let linear = LinearMap::new((0..offset).map(column).collect())?;
+    AffineMap::new(linear, column(offset))
 }
