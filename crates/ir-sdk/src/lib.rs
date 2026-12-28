@@ -258,6 +258,7 @@ pub mod challenge;
 pub mod check;
 pub mod compare;
 pub mod concolic;
+pub mod dynamic_exec;
 pub mod emit;
 pub mod error;
 pub mod eval;
@@ -422,6 +423,10 @@ pub use concolic::{
     ConcolicTrap, GuestConcolicSpec, SearchLimitation, SeedAlignment, SeedBinding, SeedBindingKind,
     SeedInitialData, StandaloneConcolicSpec, VerifiedSeed, collect_limitations, execute_concolic,
     execute_concolic_ir, replay_seed_on_code, verify_seed_binding,
+};
+pub use dynamic_exec::{
+    DynamicCheckpoint, DynamicCursor, DynamicExec, DynamicExecBuilder, DynamicExecError,
+    DynamicLimits, DynamicRun, DynamicStep, DynamicStop,
 };
 pub use error::{Result, SdkError};
 #[cfg(feature = "cranelift")]
