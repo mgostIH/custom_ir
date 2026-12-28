@@ -46,7 +46,7 @@ impl RamFailure {
         RamError { failure: self, reason: reason.into() }
     }
 
-    fn kind(self) -> &'static str {
+    pub(crate) fn kind(self) -> &'static str {
         match self {
             Self::OpenControl => "open_cfg",
             Self::Replay => "replay",

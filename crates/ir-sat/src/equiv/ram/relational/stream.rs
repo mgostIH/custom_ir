@@ -52,7 +52,7 @@ pub fn compare_stream(
         }
         Ok(verdict) => verdict,
         Err(err) => Verdict::Unknown {
-            kind: "stream",
+            kind: err.failure.kind(),
             reason: err.reason,
         },
     };
@@ -166,11 +166,9 @@ fn check(
         bulk,
         tail,
     };
-    let proof: Result<Verdict, RamError> = plan.with_engine(&mut limits, None, |e, budget| {
+    let proof = plan.with_engine(&mut limits, None, |e, budget| {
         let machine = adapter.lower(e, budget)?;
-        graph
-            .check(&mut e.s, e.domain, &machine, 7)
-            .map_err(kernel_error)?;
+        graph.check(&mut e.s, e.domain, &machine, 7)?;
         Ok(Verdict::Equivalent(Proof::PhasedLockstep {
             headers: [scalar, bulk],
             strides: rate,
@@ -178,13 +176,36 @@ fn check(
         }))
     });
     match proof {
-        Err(err) if err.failure == RamFailure::Unsupported => {
+        Err(StreamFailure::Probe(err)) => {
             // No cut terms, abstract bytes or hypotheses enter this engine.
             plan.with_engine(&mut limits, None, |e, budget| {
                 adapter.boundary_replay(e, budget)?.ok_or(err)
             })
         }
-        other => other,
+        Err(StreamFailure::Stop(err)) => Err(err),
+        Ok(verdict) => Ok(verdict),
+    }
+}
+
+// Probe permission is independent of the public diagnostic kind. In particular,
+// an unsupported lowering or malformed proof is not evidence of a mismatch.
+enum StreamFailure {
+    Stop(RamError),
+    Probe(RamError),
+}
+
+impl From<RamError> for StreamFailure {
+    fn from(error: RamError) -> Self {
+        Self::Stop(error)
+    }
+}
+
+impl From<Error> for StreamFailure {
+    fn from(error: Error) -> Self {
+        if matches!(error, Error::Refuted { .. }) {
+            return Self::Probe(format!("ranked stream: {error:?}").into());
+        }
+        Self::Stop(kernel_error(error))
     }
 }
 
@@ -192,7 +213,12 @@ fn kernel_error(error: Error) -> RamError {
     if let Error::Solver(reason) = error {
         return solver_error(reason);
     }
-    format!("ranked stream: {error:?}").into()
+    let failure = if matches!(error, Error::PathBudget { .. }) {
+        RamFailure::SegmentBudget
+    } else {
+        RamFailure::Contract
+    };
+    failure.error(format!("ranked stream: {error:?}"))
 }
 
 impl StreamSchedule {
@@ -336,11 +362,15 @@ impl<'a> Adapter<'a> {
         }
     }
 
-    fn lower(&self, e: &mut Engine<'a>, limits: RamLimits) -> Result<Machine, RamError> {
+    fn lower(&self, e: &mut Engine<'a>, limits: RamLimits) -> Result<Machine, StreamFailure> {
         let entry = self.run(e, limits, ENTRY, None)?;
         // Every SSA use live at a header is dominated by a definition on
         // each entry path to that header. Only their widths are reused.
-        let seed = |i: usize| entry.cuts[i].as_ref().ok_or("missing entry frontier");
+        let seed = |i: usize| {
+            entry.cuts[i]
+                .as_ref()
+                .ok_or_else(|| RamError::from("missing entry frontier"))
+        };
         let bulk = self.run(e, limits, BULK, Some([seed(0)?, seed(1)?]))?;
         let tail = self.run(e, limits, TAIL, Some([seed(0)?, seed(2)?]))?;
         Ok(Machine([entry.step, bulk.step, tail.step]))
@@ -352,7 +382,7 @@ impl<'a> Adapter<'a> {
         limits: RamLimits,
         phase: usize,
         seed: Option<[&State; 2]>,
-    ) -> Result<Lowered, RamError> {
+    ) -> Result<Lowered, StreamFailure> {
         let mut starts = [None, None];
         let mut bytes = HashMap::new();
         let k = self.schedule.width;
@@ -385,6 +415,14 @@ impl<'a> Adapter<'a> {
             state: None,
             bytes,
         });
+        let check_rom = |pool: &RomPool<'_>| {
+            if pool.rejected_affine() {
+                return Err(StreamFailure::Probe(
+                    "stream ROM failed exhaustive affine verification".into(),
+                ));
+            }
+            Ok(())
+        };
         let mut l = e.run_one(
             self.fs[0],
             self.c,
@@ -393,6 +431,7 @@ impl<'a> Adapter<'a> {
             a,
             0,
         )?;
+        check_rom(&e.roms)?;
         let (primary, second) = if phase == TAIL {
             (self.tail, self.bulk)
         } else {
@@ -400,15 +439,13 @@ impl<'a> Adapter<'a> {
         };
         e.stream.as_mut().expect("stream").second = Some(second);
         let mut r = e.run_one(self.fs[1], self.c, limits, Some((primary, steps[1])), b, 1)?;
+        check_rom(&e.roms)?;
         let second = e.stream.take().expect("stream").state;
         let (bulk, tail) = if phase == TAIL {
             (second, r.cut.take())
         } else {
             (r.cut.take(), second)
         };
-        if e.roms.rejected_affine() {
-            return Err("stream ROM failed exhaustive affine verification".into());
-        }
         let cuts = [l.cut.take(), bulk, tail];
         let s = &mut e.s;
         let clipped = s.or2(l.clipped, r.clipped);
@@ -463,6 +500,9 @@ impl<'a> Adapter<'a> {
         }
         if phase != BULK {
             let guard = s.and2(l.covered, r.covered);
+            // Read-only segments keep visible_difference exact under negation:
+            // identical RAM needs no existential byte witness.
+            debug_assert_eq!(l.memory, r.memory);
             let different = engine_difference(s, &l, &r, None, unequal);
             let live = Live {
                 remaining: n,
@@ -539,4 +579,103 @@ impl<'a> Adapter<'a> {
 struct Lowered {
     step: Step,
     cuts: [Option<State>; 3],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_refutations_keep_their_failure_and_never_request_replay() {
+        for (error, failure) in [
+            (Error::AmbientAssertions, RamFailure::Contract),
+            (Error::EmptyDomain(Origin::Entry), RamFailure::Contract),
+            (Error::UncutCycle(vec![1, 1]), RamFailure::Contract),
+            (Error::InvalidBoundary(2), RamFailure::Contract),
+            (Error::MissingRank { from: 1, to: 2 }, RamFailure::Contract),
+            (Error::PathBudget { phase: 1 }, RamFailure::SegmentBudget),
+            (
+                Error::Solver(sat_smt::Reason::GateLimit),
+                RamFailure::SolverBudget,
+            ),
+            (
+                Error::Solver(sat_smt::Reason::Internal("diagnostic".into())),
+                RamFailure::SolverInternal,
+            ),
+        ] {
+            let StreamFailure::Stop(err) = StreamFailure::from(error) else {
+                panic!("non-refutation scheduled a boundary probe");
+            };
+            assert_eq!(err.failure, failure);
+        }
+    }
+
+    #[test]
+    fn missing_frontier_cannot_be_overridden_by_a_divergent_boundary() -> Result<(), String> {
+        // Both exit immediately with different results. A boundary probe
+        // would succeed, but there is no inductive step to refute.
+        let read = "entry:
+              %p:bv64 = read_reg[0,bv64]
+              %i:bv64 = and %p, 255:bv64
+              %a:bv64 = add %i, 4096:bv64
+              %x:bv8 = read_mem[bv8, le, align=1] %a";
+        let scalar = ir_core::text::parse(&format!(
+            "fn @scalar() -> bv8 {{
+            {read}
+            br_if 0:bv1, head, exit
+            head: jump head
+            exit: ret %x
+        }}"
+        ))?;
+        let wide = ir_core::text::parse(&format!(
+            "fn @wide() -> bv8 {{
+            {read}
+            %y:bv8 = add %x, 1:bv8
+            br_if 0:bv1, bulk, exit
+            bulk: br_if 0:bv1, bulk, tail
+            tail: jump tail
+            exit: ret %y
+        }}"
+        ))?;
+        let schedule = StreamSchedule {
+            cursor: RegId(0),
+            remaining: RegId(1),
+            carried: BTreeSet::new(),
+            width: 2,
+        };
+        let mut bytes = [0; 256];
+        bytes[247] = 1;
+        let ranges = [(4096, bytes.as_slice())];
+        let image = ir_passes::ReadOnlyImage::new(&ranges)?;
+        let mut c = Contract {
+            entry_widths: [(RegId(0), Width::B64), (RegId(1), Width::B64)].into(),
+            ..Contract::default()
+        };
+        let run =
+            |c: &Contract| compare_stream(&scalar, &wide, c, &schedule, RamLimits::default()).0;
+        assert!(
+            matches!(run(&c), Verdict::Unknown { kind: "unsupported", reason }
+            if reason.contains("missing entry frontier"))
+        );
+        c.zero_extend.insert(schedule.cursor, 64);
+        assert!(
+            matches!(run(&c), Verdict::Unknown { kind: "contract", reason }
+            if reason.contains("zero-extension"))
+        );
+
+        // A rejected scalar ROM, unlike a missing cut, permits a real
+        // replay. Don't symbolically lower the second load in that case.
+        c.zero_extend.clear();
+        c.sides = std::array::from_fn(|_| Side {
+            image: (&image).into(),
+            table: None,
+        });
+        let (verdict, stats) = compare_stream(&scalar, &wide, &c, &schedule, RamLimits::default());
+        assert!(matches!(verdict, Verdict::Divergent(_)), "{verdict:?}");
+        assert_eq!(
+            (stats.affine_checks, stats.affine_reads, stats.whole_reads),
+            (1, 0, 1)
+        );
+        Ok(())
+    }
 }
