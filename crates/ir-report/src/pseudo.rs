@@ -209,7 +209,7 @@ pub struct FunctionProofs {
     pub site_receipts: Vec<SiteReceiptAnnotation>,
 }
 
-/// Optional flat basic-block window or slice projection applied after building
+/// Optional structured block window or slice projection applied after building
 /// and accounting the full [`PseudoPlan`]. Window omissions are never semantic elisions.
 #[derive(Clone, Debug)]
 pub enum PseudoWindow {
@@ -743,13 +743,7 @@ pub fn render_pseudo(
     // Buffer output until rendering succeeds so errors (such as an `--around-pc`
     // address folded out of L1) never leak partial header comments to stdout.
     let mut buf = Vec::new();
-    render_pseudo_inner(&mut buf, input, opts, overlay, None, |out, plan| {
-        if let Some(window) = opts.window.filter(|_| opts.window_root.is_none_or(|r| r == plan.entry)) {
-            render::window(out, plan, window)
-        } else {
-            render::function(out, plan)
-        }
-    })?;
+    render_pseudo_inner(&mut buf, input, opts, overlay, None, render::function)?;
     out.write_all(&buf)
 }
 

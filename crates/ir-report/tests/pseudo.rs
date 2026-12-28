@@ -30,6 +30,8 @@ use std::{collections::BTreeMap, fmt::Write as _, io::Cursor, sync::Arc};
 
 #[path = "pseudo/clean.rs"]
 mod clean;
+#[path = "pseudo/visitor.rs"]
+mod visitor;
 
 const ENTRY: Address = address(0x1000);
 const CALLEE: Address = address(0x2000);
@@ -212,7 +214,12 @@ impl Fixture {
     fn with_prepared<T>(&self, memory: MemoryContract, index: Option<&CalleeIndex>, render: impl FnOnce(&Input<'_>) -> T)
         -> (ir_analysis::body::BodyId, T)
     {
-        let abi = &arch_common::abi::WIN64;
+        self.with_prepared_abi(&arch_common::abi::WIN64, memory, index, render)
+    }
+
+    fn with_prepared_abi<T>(&self, abi: &Abi<'_>, memory: MemoryContract, index: Option<&CalleeIndex>, render: impl FnOnce(&Input<'_>) -> T)
+        -> (ir_analysis::body::BodyId, T)
+    {
         let frame = FrameContract::AbiPrivateLocals;
         let module = ir_analysis::view::PreparedModule::single(
             ENTRY,

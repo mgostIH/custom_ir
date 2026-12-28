@@ -197,16 +197,20 @@ impl DecompNode {
 /// Immutable semantic arenas with a checked presentation layer. The only
 /// retained L1 allocation is the selected canonical owner; the discovery,
 /// analysis graph, and image do not have to outlive this value.
+pub type DecompFunc = Arena<DecompSubject, PlanWitnesses>;
+
+// Standalone L1 has no machine identity. Keep its temporary rendering arena
+// unbound at the type level; it cannot escape as a DecompFunc or Zoom.
 #[derive(Debug)]
-pub struct DecompFunc {
-    pub(super) subject: DecompSubject,
+pub struct Arena<S, W> {
+    pub(super) subject: S,
     pub(super) owner: Arc<CanonicalBody>,
     pub(super) nodes: Vec<DecompNode>,
     pub(super) expressions: Vec<DecompExpr>,
     pub(super) root: NodeId,
     pub(super) provenance: ProvenanceMap,
     pub(super) display: DisplayProgram,
-    pub(super) witnesses: PlanWitnesses,
+    pub(super) witnesses: W,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) type_notice: Option<Box<str>>,
     pub(super) strict: bool,
@@ -217,16 +221,18 @@ pub struct DecompFunc {
     pub(super) facts: Option<Box<super::FunctionProofs>>,
     pub(super) blocks: Vec<NodeId>,
     pub(super) predecessors: Vec<Vec<BlockId>>,
-    // Immutable fragments from the original renderer, split at the editable
-    // function header. No text parsing, substitution, or plan rebuild on edit.
+    // Report-wide contracts and diagnostics, never the displayed body.
     pub(super) preamble: String,
-    pub(super) after_name: String,
+    pub(super) metadata: super::render::Metadata,
 }
 
 impl DecompFunc {
     pub fn subject(&self) -> &DecompSubject {
         &self.subject
     }
+}
+
+impl<S, W> Arena<S, W> {
     pub fn body(&self) -> &CanonicalBody {
         &self.owner
     }
@@ -356,9 +362,11 @@ pub struct OmittedRegion<'a> {
 }
 
 /// A read-only projection, not a new function with discarded effects.
+pub type Zoom<'a> = Projection<'a, DecompSubject, PlanWitnesses>;
+
 #[derive(Debug)]
-pub struct Zoom<'a> {
-    pub(super) function: &'a DecompFunc,
+pub struct Projection<'a, S, W> {
+    pub(super) function: &'a Arena<S, W>,
     pub(super) blocks: Vec<NodeId>,
     pub(super) entry_omitted: bool,
     /// Values needed by visible instructions or cut-edge parallel assignments
@@ -367,8 +375,8 @@ pub struct Zoom<'a> {
     pub(super) omitted: Option<OmittedRegion<'a>>,
 }
 
-impl<'a> Zoom<'a> {
-    pub fn function(&self) -> &'a DecompFunc {
+impl<'a, S, W> Projection<'a, S, W> {
+    pub fn function(&self) -> &'a Arena<S, W> {
         self.function
     }
     pub fn blocks(&self) -> &[NodeId] {

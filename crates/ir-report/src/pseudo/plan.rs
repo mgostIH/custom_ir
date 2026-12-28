@@ -129,27 +129,27 @@ pub(super) struct Dispatch<'body, 'label> {
 type Layout<'a> = Vec<Step<'a>>;
 #[derive(Clone, Copy)]
 pub(super) enum Step<'a> {
-    Block(usize, usize), Label(usize, usize), Instructions(usize, usize),
-    Term(usize, usize), Guard(usize, usize), Call(usize, usize),
-    Linear { n: usize, depth: usize, bind: bool },
-    Preheader(usize, &'a Edge),
-    Bind(&'a Edge, usize, Option<Site>), Goto(&'a Edge, usize, Option<Site>), Join(usize),
-    If(usize, &'a Operand, bool, usize), ElseIf(usize), Else(usize), Close(usize),
-    Switch((Option<&'a Operand>, &'a Operand), usize),
-    Case(usize, (Option<u64>, u64), usize), Default(usize), Break(usize),
-    While(usize, &'a Operand, bool), Do, DoWhile(usize, &'a Operand, bool, Option<usize>),
-    LoopTest(usize, usize, &'a Operand, bool), Continue(usize),
-    Loop, Backedge(usize),
+    Block(usize), Label(usize), Instructions(usize),
+    Term(usize), Guard(usize), Call(usize),
+    Linear { n: usize, bind: bool },
+    Preheader(usize),
+    Bind(&'a Edge, Option<Site>), Goto(&'a Edge, Option<Site>), Join(usize),
+    If(usize, bool), ElseIf, Else, Close,
+    Switch((Option<&'a Operand>, &'a Operand)),
+    Case(usize, (Option<u64>, u64)), Default, Break,
+    While(usize, bool), Do, DoWhile(usize, bool, Option<usize>),
+    LoopTest(usize, bool), Continue,
+    Loop, Backedge,
 }
 
 impl Step<'_> {
     /// A switch-arm jump, preheader or split backedge can be represented
     /// solely by a binding, a fallthrough or a loop test.
     fn structured_jump(self) -> Option<usize> {
-        if let Self::Linear { n, .. } | Self::Preheader(n, _) | Self::DoWhile(_, _, _, Some(n)) = self {
+        if let Self::Linear { n, .. } | Self::Preheader(n) | Self::DoWhile(_, _, Some(n)) = self {
             return Some(n);
         }
-        if let Self::Bind(_, _, Some(Site::Term(b))) | Self::Goto(_, _, Some(Site::Term(b))) = self {
+        if let Self::Bind(_, Some(Site::Term(b))) | Self::Goto(_, Some(Site::Term(b))) = self {
             return Some(index(b));
         }
         None
@@ -618,8 +618,8 @@ impl<'a> PseudoPlan<'a> {
         let mut placement = Placement::new(hidden, self.regions.as_ref());
         for n in 0..body.blocks.len() {
             if std::mem::take(&mut placement.pending[n]) {
-                out.push(Step::Block(n, 1));
-                out.push(Step::Term(n, 2));
+                out.push(Step::Block(n));
+                out.push(Step::Term(n));
                 continue;
             }
             if placement.occupied[n] {
@@ -629,9 +629,9 @@ impl<'a> PseudoPlan<'a> {
                 continue;
             }
             if placement.fallthrough.take() == Some(n) {
-                out.push(Step::Instructions(n, 2));
+                out.push(Step::Instructions(n));
             } else {
-                out.push(Step::Block(n, 1));
+                out.push(Step::Block(n));
             }
             let emitted = &mut placement.occupied;
             emitted[n] = true;
@@ -640,8 +640,8 @@ impl<'a> PseudoPlan<'a> {
                 while let Some((_, _, go, _)) = self.guards[n] {
                     let next = index(go.block);
                     if emitted[next] || cfg.pred[next].as_slice() != [n] || !go.args.is_empty() { break; }
-                    out.push(Step::Guard(n, 2));
-                    out.push(Step::Instructions(next, 2));
+                    out.push(Step::Guard(n));
+                    out.push(Step::Instructions(next));
                     emitted[next] = true;
                     n = next;
                 }
@@ -653,8 +653,8 @@ impl<'a> PseudoPlan<'a> {
                         || self.edge_args(edge).next().is_some() || structure.loops[next].is_some()
                         || self.guards[next].is_some()
                     { break; }
-                    self.region_linear_term(out, n, 2, false);
-                    out.push(Step::Instructions(next, 2));
+                    self.region_linear_term(out, n, false);
+                    out.push(Step::Instructions(next));
                     emitted[next] = true;
                     n = next;
                 }
@@ -666,7 +666,7 @@ impl<'a> PseudoPlan<'a> {
                 if header > n && placement.can_follow(0..header, |_| false)
                     && let Some(lp) = &structure.loops[header]
                     && structure.pred[header].iter().filter(|p| lp.latches.binary_search(p).is_err()).copied().eq([n])
-                    && self.loop_at(out, structure, header, Some((n, edge)), &mut placement)
+                    && self.loop_at(out, structure, header, Some(n), &mut placement)
                 { continue; }
             }
             if !opts.strict
@@ -674,7 +674,7 @@ impl<'a> PseudoPlan<'a> {
             {
                 continue;
             }
-            out.push(Step::Term(n, 2));
+            out.push(Step::Term(n));
         }
         steps
     }
@@ -2031,18 +2031,18 @@ impl<'a> PseudoPlan<'a> {
         for step in &self.layout {
             if let Some(n) = step.structured_jump() { claim(n, false, true)?; }
             match *step {
-                Step::Block(n, _) | Step::Instructions(n, _) => claim(n, true, false)?,
-                Step::Term(n, _) | Step::Guard(n, _) => {
+                Step::Block(n) | Step::Instructions(n) => claim(n, true, false)?,
+                Step::Term(n) | Step::Guard(n) => {
                     claim(n, false, true)?;
                     if self.guards[n].is_some() { emitted_guards[n] = true; }
                 }
-                Step::Call(n, _)
+                Step::Call(n)
                 | Step::If(n, ..) | Step::Case(n, ..) | Step::While(n, ..) | Step::DoWhile(n, ..)
-                | Step::LoopTest(_, n, ..) => claim(n, false, true)?,
+                | Step::LoopTest(n, ..) => claim(n, false, true)?,
                 Step::Linear { .. } | Step::Preheader(..) |
-                Step::Bind(..) | Step::Goto(..) | Step::Join(_) | Step::Switch(..) | Step::Default(_)
-                | Step::Break(_) | Step::Close(_) | Step::Else(_) | Step::ElseIf(_) | Step::Label(..)
-                | Step::Do | Step::Continue(_) | Step::Loop | Step::Backedge(_) => {}
+                Step::Bind(..) | Step::Goto(..) | Step::Join(_) | Step::Switch(..) | Step::Default
+                | Step::Break | Step::Close | Step::Else | Step::ElseIf | Step::Label(..)
+                | Step::Do | Step::Continue | Step::Loop | Step::Backedge => {}
             }
         }
         for (&start, &end) in &self.return_joins {
@@ -2241,10 +2241,10 @@ fn accounting_covers_folds_elisions_and_strict_fallback() -> Result<(), Box<dyn 
         super::render::function(&mut first, &plan)?;
         super::render::function(&mut second, &plan)?;
         assert_eq!(first, second);
-        plan.layout.push(Step::Term(0, 2));
+        plan.layout.push(Step::Term(0));
         assert!(plan.verify_accounting(body).is_err());
         plan.layout.pop();
-        plan.layout.push(Step::Term(1, 2));
+        plan.layout.push(Step::Term(1));
         assert!(plan.verify_accounting(body).is_err());
         plan.layout.pop();
         plan.layout.pop();

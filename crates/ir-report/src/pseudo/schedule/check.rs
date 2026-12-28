@@ -124,21 +124,21 @@ impl LayoutWitness {
         };
         for &step in &plan.layout {
             let event = match step {
-                Step::Label(n, _) => Mark::Label(b(n)),
-                Step::Block(n, _) | Step::Instructions(n, _) => {
+                Step::Label(n) => Mark::Label(b(n)),
+                Step::Block(n) | Step::Instructions(n) => {
                     if matches!(step, Step::Block(..)) {
                         order.push(Mark::Label(b(n)));
                     }
                     run(&mut order, n);
                     continue;
                 }
-                Step::Term(n, _) if plan.guards[n].is_some() => Mark::Guard(b(n), true),
-                Step::Term(n, _) => Mark::Term(b(n), T::Explicit),
-                Step::Guard(n, _) => Mark::Guard(b(n), false),
-                Step::Call(n, _) => Mark::Term(b(n), T::Call),
-                Step::Linear { n, bind, .. } => Mark::Term(b(n), if bind { T::Bind } else { T::Fallthrough }),
-                Step::Preheader(n, _) => Mark::Term(b(n), T::Preheader),
-                Step::Bind(e, _, site) | Step::Goto(e, _, site) => {
+                Step::Term(n) if plan.guards[n].is_some() => Mark::Guard(b(n), true),
+                Step::Term(n) => Mark::Term(b(n), T::Explicit),
+                Step::Guard(n) => Mark::Guard(b(n), false),
+                Step::Call(n) => Mark::Term(b(n), T::Call),
+                Step::Linear { n, bind } => Mark::Term(b(n), if bind { T::Bind } else { T::Fallthrough }),
+                Step::Preheader(n) => Mark::Term(b(n), T::Preheader),
+                Step::Bind(e, site) | Step::Goto(e, site) => {
                     if let Some(Site::Term(block)) = site {
                         order.push(Mark::Term(block, T::Fallthrough));
                     }
@@ -148,34 +148,34 @@ impl LayoutWitness {
                     )
                 }
                 Step::Join(n) => Mark::Join(b(n)),
-                Step::If(n, _, inverted, _) => {
+                Step::If(n, inverted) => {
                     run(&mut order, n);
                     Mark::Conditional(branch(n, inverted))
                 }
-                Step::ElseIf(_) => Mark::Else(true),
-                Step::Else(_) => Mark::Else(false),
-                Step::Close(_) | Step::Continue(_) => Mark::Close,
-                Step::Switch((ctx, selector), _) => Mark::Switch(ctx.map(&expr), expr(selector)),
-                Step::Case(n, (context, key), _) => {
+                Step::ElseIf => Mark::Else(true),
+                Step::Else => Mark::Else(false),
+                Step::Close | Step::Continue => Mark::Close,
+                Step::Switch((ctx, selector)) => Mark::Switch(ctx.map(&expr), expr(selector)),
+                Step::Case(n, (context, key)) => {
                     run(&mut order, n);
                     Mark::Case(b(n), context, key)
                 }
-                Step::Default(_) => Mark::Default,
-                Step::Break(_) => Mark::Break,
-                Step::While(n, _, inverted) => {
+                Step::Default => Mark::Default,
+                Step::Break => Mark::Break,
+                Step::While(n, inverted) => {
                     run(&mut order, n);
                     Mark::While(branch(n, inverted))
                 }
                 Step::Loop | Step::Do => Mark::Loop(matches!(step, Step::Do)),
-                Step::LoopTest(_, n, _, inverted) => Mark::Test(branch(n, inverted), true),
-                Step::DoWhile(n, _, inverted, jump) => {
+                Step::LoopTest(n, inverted) => Mark::Test(branch(n, inverted), true),
+                Step::DoWhile(n, inverted, jump) => {
                     order.push(Mark::Test(branch(n, inverted), false));
                     if let Some(j) = jump {
                         order.push(Mark::Term(b(j), T::SplitBackedge));
                     }
                     Mark::Close
                 }
-                Step::Backedge(_) => Mark::Continue,
+                Step::Backedge => Mark::Continue,
             };
             order.push(event);
         }
@@ -200,7 +200,7 @@ impl LayoutWitness {
     }
 }
 
-pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), String> {
+pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness, abi: &arch_common::Abi<'_>) -> Result<(), String> {
     let p = f.display_program();
     let policy = p.policy();
     if f.strict != witness.strict
@@ -292,7 +292,7 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), St
                 }
             }
             let shortened = single_result.next_if_eq(&RecipeId(recipe)).is_some();
-            verify_recipe(f, site, r, shortened)?;
+            verify_recipe(f, site, r, shortened, abi)?;
             let expected = choices.next_if(|(id, _)| id.0 == recipe).map(|(_, choice)| choice);
             if planned(&r.recovery) != expected {
                 return Err(format!("wrong recovery payload at {site:?}"));
@@ -310,7 +310,9 @@ pub(super) fn schedule(f: &DecompFunc, witness: &LayoutWitness) -> Result<(), St
     tree(f, witness)
 }
 
-fn verify_recipe(f: &DecompFunc, site: Site, r: &schedule::Recipe, shortened: bool) -> Result<(), String> {
+fn verify_recipe(
+    f: &DecompFunc, site: Site, r: &schedule::Recipe, shortened: bool, abi: &arch_common::Abi<'_>,
+) -> Result<(), String> {
     use PlanDisposition as P;
     let valid = match &f.nodes[r.statement.0].kind {
         NodeKind::Statement { block, index, results, operands } => {
@@ -324,7 +326,6 @@ fn verify_recipe(f: &DecompFunc, site: Site, r: &schedule::Recipe, shortened: bo
                 Recovery::Original => !matches!(op, Op::ReadMem(_) | Op::WriteMem(_) | Op::Fp(_)),
                 Recovery::FloatingPoint(policy) => matches!(op, Op::Fp(inst) if inst.policy == *policy),
                 Recovery::Capture { entry, stack } => {
-                    let abi = f.subject.target.abi();
                     !f.strict
                         && (entry.is_some() || stack.is_some())
                         && entry.is_none_or(|reg| abi.is_arg_register(reg))
@@ -378,16 +379,13 @@ fn verify_recipe(f: &DecompFunc, site: Site, r: &schedule::Recipe, shortened: bo
                     !f.strict && matches!(term, Term::BranchIf { .. }) && *kind != TransferKind::Guard
                 }
                 Recovery::Guard(g) => *kind == TransferKind::Guard && guard(f, *block, operands, g),
-                Recovery::Call(call) => !f.strict && call_recipe(f, *block, call),
+                Recovery::Call(call) => !f.strict && call_recipe(f, *block, call, abi),
                 Recovery::Return(lanes) => {
                     !f.strict
                         && matches!(term, Term::IndirectJump { .. } | Term::Return(_))
                         && lanes.iter().all(|lane| match *lane {
                             schedule::ReturnLane::Value(id) => f.expression(id).is_some(),
-                            schedule::ReturnLane::Register(reg, _) => f
-                                .subject
-                                .target
-                                .abi()
+                            schedule::ReturnLane::Register(reg, _) => abi
                                 .all_result_registers_with_companions()
                                 .any(|r| r == reg),
                         })
@@ -468,7 +466,7 @@ fn guard(f: &DecompFunc, block: BlockId, operands: &[ExprId], g: &schedule::Guar
         && g.callback == callback.map(|i| Site::Inst(fault.target, i))
 }
 
-fn call_recipe(f: &DecompFunc, block: BlockId, call: &schedule::CallRecipe) -> bool {
+fn call_recipe(f: &DecompFunc, block: BlockId, call: &schedule::CallRecipe, abi: &arch_common::Abi<'_>) -> bool {
     let original = &f.body().function().blocks[block.0 as usize];
     if !(matches!(original.term, Term::Call { .. }) && !call.tail
         || matches!(original.term, Term::IndirectJump { .. }) && call.tail)
@@ -476,7 +474,6 @@ fn call_recipe(f: &DecompFunc, block: BlockId, call: &schedule::CallRecipe) -> b
     {
         return false;
     }
-    let abi = f.subject.target.abi();
     let inst = |site| match site {
         Site::Inst(b, i) if b == block => original.insts.get(i),
         Site::Inst(..) | Site::Term(_) => None,
