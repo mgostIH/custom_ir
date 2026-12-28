@@ -132,6 +132,9 @@ impl Body {
 
     /// Find the unique machine entry whose first original instruction has
     /// exactly `bytes`. Later instructions in a bundle are not entry points.
+    /// On MIPS, a splitting or trapping delay slot can leave only slot bytes
+    /// in the entry block. Such a window matches neither the branch nor the
+    /// slot by bytes; use [`Self::block_at`] with the branch PC instead.
     pub fn unique_instruction_block(&self, bytes: &[u8]) -> Result<BlockId, Error> {
         let code = self.program.machine_body().ok_or(Error::AbiMismatch)?;
         unique_block(
@@ -142,7 +145,8 @@ impl Body {
 
     /// Find the unique linked call block with immediate target `target_pc`.
     /// This selects the call terminator, not its setup or synthetic resume.
-    /// Computed targets are not inferred.
+    /// The linked IR operand decides the match, not the opcode: MIPS
+    /// `jalr $ra, $zero` has immediate target zero. SSA targets are not inferred.
     pub fn call_site_to(&self, target_pc: u64) -> Result<BlockId, Error> {
         let code = self.program.machine_body().ok_or(Error::AbiMismatch)?;
         let sites = code.calls.iter().filter_map(|(&block, call)| {
@@ -219,6 +223,53 @@ mod tests {
     use super::*;
     use arch_common::registers::gba::{ARM, THUMB};
 
+    fn mips_window(branch: u32, slot: u32) -> Result<Body, Error> {
+        let entry = Address {
+            context: arch_common::registers::mips::MIPS,
+            pc: 0xffff_ffff_8000_1000,
+        };
+        let program = Program::lift(
+            MachineKind::MipsO32N64,
+            &arch_common::abi::O32,
+            &arch_mips::Vr4300,
+            entry.pc,
+            &(u64::from(branch) << 32 | u64::from(slot)).to_be_bytes(),
+            entry,
+        )
+        .map_err(Error::Unsupported)?;
+        Ok(Body {
+            program,
+            frozen: None,
+        })
+    }
+
+    #[test]
+    fn mips_slot_bytes_never_identify_the_branch() -> Result<(), Error> {
+        // J, BGEZ $zero, JR $zero, with a trapping SYSCALL or a guarded LW.
+        for branch in [0x0800_0404, 0x0401_0003, 0x0000_0008] {
+            for slot in [0x0000_000c, 0x8c82_0000] {
+                let body = mips_window(branch, slot)?;
+                let pc = body.program().entry().pc;
+                assert_eq!(body.block_at(pc)?, BlockId(0));
+                assert!(matches!(body.block_at(pc + 4), Err(Error::Unsupported(_))));
+                for word in [branch, slot] {
+                    assert!(matches!(
+                        body.unique_instruction_block(&word.to_be_bytes()),
+                        Err(Error::Unsupported(_))
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mips_jalr_zero_has_a_linked_immediate_target() -> Result<(), Error> {
+        let body = mips_window(0x0000_f809, 0)?;
+        assert_eq!(body.call_site_to(0)?, BlockId(0));
+        Ok(())
+    }
+
     #[test]
     fn thumb_call_suffix_and_derived_resume_are_not_entries() -> Result<(), Error> {
         let entry = Address {
@@ -281,8 +332,11 @@ mod tests {
             panic!("PC alone must not select an execution mode");
         };
         assert!(message.contains("ambiguous"));
-        assert!(message.contains("0x8000004/ctx0"));
-        assert!(message.contains("0x8000004/ctx1"));
+        assert!(
+            message
+                .split_once("0x8000004/ctx0")
+                .is_some_and(|(_, rest)| rest.contains("0x8000004/ctx1"))
+        );
         assert_eq!(body.unique_instruction_block(&[0xfc, 0xe7])?, BlockId(0));
         Ok(())
     }

@@ -995,6 +995,10 @@ fn machine_entries_match_whole_instructions_not_flow_blocks() -> Test {
     assert!(matches!(body.block_at(0x1002), Err(Error::Unsupported(m))
         if m.contains("no matching") && m.contains("0x1002")));
     assert!(
+        matches!(body.unique_instruction_block(&[]), Err(Error::Unsupported(m))
+        if m.contains("no matching") && m.contains("[]"))
+    );
+    assert!(
         matches!(body.unique_instruction_block(&[0x48, 0x39]), Err(Error::Unsupported(m))
         if m.contains("no matching") && m.contains("[48, 39]"))
     );

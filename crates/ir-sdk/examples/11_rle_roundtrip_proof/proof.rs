@@ -46,7 +46,12 @@ fn seal(name: &str, s: &mut Solver, plan: &ProofPlan<'_>, domain: Term) -> Resul
 // Cut locations refer to instructions in the compiler's register allocation,
 // not to linker addresses or to the lifter's numbering of trap/flow blocks.
 fn instruction(body: &Body, bytes: &[u8]) -> Result<BlockId, Error> {
-    body.unique_instruction_block(bytes)
+    body.unique_instruction_block(bytes).map_err(|mut error| {
+        if let Error::Unsupported(message) = &mut error {
+            message.push_str(" (proof uses x86-64 GCC 16 allocation)");
+        }
+        error
+    })
 }
 
 struct Domain {
