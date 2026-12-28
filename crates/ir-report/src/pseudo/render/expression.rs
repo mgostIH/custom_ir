@@ -66,14 +66,30 @@ impl<S, W> Text<'_, S, W> {
             return None;
         };
         let (Predicate::Integer { lhs, rhs, .. } | Predicate::Float { lhs, rhs, .. }) = predicate;
-        if self.view.zoom.is_some()
-            && (!self.defined_here(self.inputs(site)[0])
-                || !self.defined_here(lhs)
-                || !self.defined_here(rhs))
+        if self.view.materialized.contains(&self.inputs(site)[0])
+            || (self.view.zoom.is_some()
+                && (!self.defined_here(self.inputs(site)[0])
+                    || !self.defined_here(lhs)
+                    || !self.defined_here(rhs)))
         {
             return None;
         }
         Some(predicate)
+    }
+
+    fn suppressed(&self, row: &Recipe) -> &[ExprId] {
+        let NodeKind::Statement { results, .. } = &self.f.nodes[row.statement.0].kind else {
+            unreachable!("instruction")
+        };
+        &results[row.result_count..]
+    }
+
+    fn restore_results(&self, row: &Recipe) -> bool {
+        !self.view.materialized.is_empty()
+            && self
+                .suppressed(row)
+                .iter()
+                .any(|id| self.view.materialized.contains(id))
     }
 
     // Reify hidden producers at their original site when a cut removes their
@@ -130,12 +146,19 @@ impl<S, W> Text<'_, S, W> {
                         ..
                     } = &node.kind
                     {
+                        let explicit = self.view.explicit(*block);
+                        // An intact switch consumes the selector, not each
+                        // predicate. Reconsider its tests only if it opens.
                         if matches!(row.recovery, Recovery::Predicate(_))
+                            && (explicit
+                                || !matches!(
+                                    f.display.nodes()[row.owner.0].kind,
+                                    DisplayKind::Case { .. }
+                                ))
                             && self.predicate(site).is_none()
                         {
                             pending.extend_from_slice(operands);
                         }
-                        let explicit = self.view.explicit(*block);
                         if explicit
                             && matches!(row.recovery, Recovery::Guard(_) | Recovery::Original)
                         {
@@ -173,19 +196,45 @@ impl<S, W> Text<'_, S, W> {
             }
             let site = Site::Inst(block, inst);
             let row = self.recipe(site);
-            if !matches!(
-                row.disposition,
-                PlanDisposition::FoldedInto(_)
-                    | PlanDisposition::Elided(ElisionReason::UnusedProducer)
-            ) {
+            let restore = self.suppressed(row).contains(&id);
+            if !restore
+                && !matches!(
+                    row.disposition,
+                    PlanDisposition::FoldedInto(_)
+                        | PlanDisposition::Elided(ElisionReason::UnusedProducer)
+                )
+            {
                 continue;
             }
-            if self.view.materialized.insert(id) {
-                let operands = self.inputs(site);
-                pending.extend(operands.iter().copied().filter(|&arg| {
-                    f.definition_recipe(arg)
-                        .is_some_and(|r| matches!(r.disposition, PlanDisposition::Elided(_)))
-                }));
+            let NodeKind::Statement {
+                results, operands, ..
+            } = &f.nodes[row.statement.0].kind
+            else {
+                unreachable!("instruction")
+            };
+            if !self.view.materialized.insert(id) {
+                continue;
+            }
+            if restore {
+                // A shortened recipe describes only lane zero. Once another
+                // lane is demanded, capture the whole op and stop folding its sum.
+                self.view.materialized.extend(results);
+            }
+            pending.extend(operands.iter().copied().filter(|&arg| {
+                f.definition_recipe(arg).is_some_and(|r| {
+                    matches!(r.disposition, PlanDisposition::Elided(_))
+                        || self.suppressed(r).contains(&arg)
+                })
+            }));
+            if let Some(switch) = self.view.open_test_switch(block) {
+                for (_, child) in f.display.children(switch) {
+                    if let DisplayKind::Case { matched, .. } = child.kind {
+                        let test = Site::Term(matched.source);
+                        if self.predicate(test).is_none() {
+                            pending.extend_from_slice(self.inputs(test));
+                        }
+                    }
+                }
             }
         }
     }
@@ -402,7 +451,12 @@ impl<S, W> Text<'_, S, W> {
                 display_inst(inst, Some(&|r| self.meta.regs.get(&r).copied()))
             )?;
         } else {
-            self.bindings(out, results.iter().take(row.result_count).copied())?;
+            let count = if self.restore_results(row) {
+                results.len()
+            } else {
+                row.result_count
+            };
+            self.bindings(out, results.iter().take(count).copied())?;
             if !results.is_empty() {
                 write!(out, " = ")?;
             }
@@ -422,7 +476,8 @@ impl<S, W> Text<'_, S, W> {
             unreachable!()
         };
         let op = self.f.operation(row.statement).expect("instruction");
-        if let Recovery::Rewrite(rewrite) = &row.recovery {
+        let restored = self.restore_results(row);
+        if !restored && let Recovery::Rewrite(rewrite) = &row.recovery {
             return match **rewrite {
                 Rewrite::Multiply(base, ref factor) => {
                     let width = factor.width();
@@ -590,7 +645,7 @@ impl<S, W> Text<'_, S, W> {
             }
             (Op::Binary(op), [a, b]) => return self.binary(out, *op, *a, *b),
             (Op::Unary(op), [_]) => write!(out, "{}<{}>", op.name(), self.width(results[0]))?,
-            (Op::Adc | Op::Sbb, [a, b, _]) if row.result_count == 1 => {
+            (Op::Adc | Op::Sbb, [a, b, _]) if !restored && row.result_count == 1 => {
                 return self.binary(
                     out,
                     if *op == Op::Adc {

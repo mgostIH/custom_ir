@@ -86,12 +86,6 @@ impl<'a, S, W> View<'a, S, W> {
             }
         }
         view.mark_open(p.root(), false, None);
-        for &source in &view.explicit {
-            for id in p.outgoing(source).expect("verified outgoing edges") {
-                view.labels
-                    .insert(f.edge(*id).expect("verified edge").target);
-            }
-        }
         view
     }
 
@@ -153,6 +147,32 @@ impl<'a, S, W> View<'a, S, W> {
         !self.cut.is_empty() && self.cut[id.0]
     }
 
+    // Later test blocks execute only after earlier cases miss. A statement
+    // between case labels has no such execution path. Open just the enclosing
+    // switch and reuse the same transfers and labels as a selection cut.
+    pub(super) fn open_test_switch(&mut self, block: BlockId) -> Option<DisplayId> {
+        if self.explicit(block) {
+            return None;
+        }
+        let p = self.f.display_program();
+        let owner = p.site(Site::Term(block)).expect("verified test").owner;
+        if !matches!(p.nodes()[owner.0].kind, D::Case { .. }) {
+            return None;
+        }
+        // Display nodes are in preorder. This scan runs once per opened
+        // switch: mark_open makes all its case tests explicit together.
+        let switch = DisplayId(
+            p.nodes()[..owner.0]
+                .iter()
+                .rposition(|n| n.end > owner.0 && matches!(n.kind, D::Switch { .. }))
+                .expect("case inside verified switch"),
+        );
+        self.cut.resize(p.nodes().len(), false);
+        self.cut[switch.0] = true;
+        self.mark_open(switch, true, None);
+        Some(switch)
+    }
+
     // Inside an opened arm, preserve the first complete subtree but not its
     // old fallthrough contract: the next emitted block may be a sibling arm.
     fn mark_open(&mut self, parent: DisplayId, open: bool, enclosure: Option<DisplayId>) {
@@ -188,8 +208,11 @@ impl<'a, S, W> View<'a, S, W> {
                 }
                 let linear_cut = matches!(node.kind, D::Transfer { .. })
                     && outgoing.iter().any(|&id| self.needs_goto(id));
-                if opened || linear_cut {
-                    self.explicit.insert(b);
+                if (opened || linear_cut) && self.explicit.insert(b) {
+                    for &edge in outgoing {
+                        self.labels
+                            .insert(self.f.edge(edge).expect("verified edge").target);
+                    }
                 }
                 if open || !self.parameters(b).is_empty() {
                     self.labels.insert(b);

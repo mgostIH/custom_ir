@@ -560,6 +560,130 @@ fn zoom_defines_a_newly_visible_binding_rhs_in_its_own_arm() {
 }
 
 #[test]
+fn promoted_carry_binding_restores_all_adc_lanes_and_captures_the_sum_once() {
+    // Exercise a dead producer, a folded sum, and a sum already printed at
+    // its original site. All three plans originally suppress the carry.
+    for stores in [
+        "",
+        "write_mem[bv32, le, align=1] %p, %sum",
+        "write_mem[bv32, le, align=1] %p, %sum\nwrite_mem[bv32, le, align=1] %p, %sum",
+    ] {
+        let f = retained(
+            &Fixture::new(&format!(
+                "fn @carry(%cond: bv1, %x: bv32, %p: bv64) -> () {{
+            prologue: jump test
+            test: br_if %cond, compute, other
+            compute: %sum: bv32, %carry: bv1, %overflow: bv1 = adc %x, 1:bv32, 0:bv1
+                {stores}
+                jump join(%carry)
+            other: write_mem[bv32, le, align=1] %p, 0:bv32
+                jump join(0:bv1)
+            join(%unused: bv1): ret
+        }}"
+            )),
+            false,
+        );
+        let full = f.render();
+        assert!(
+            !full.contains("adc<") && !full.contains("bind bb4("),
+            "{full}"
+        );
+        let text = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap().render();
+        let (arm, _) = text.split_once("bind bb4(%4);").expect(&text);
+        assert!(
+            arm.contains("%3: bv32, %4: bv1, %5: bv1 = adc<bv32>(%1, 0x1:bv32, 0x0:bv1);"),
+            "{text}"
+        );
+        assert_eq!(text.matches("adc<").count(), 1, "{text}");
+        assert!(!text.contains("%1 + 0x1:bv32"), "{text}");
+        assert_eq!(
+            arm.matches(" = %3;").count(),
+            stores.lines().count(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn renamed_sbb_flag_restores_the_original_borrow_chain_not_the_mask_rewrite() {
+    let mut f = retained(
+        &Fixture::new(
+            "fn @mask(%y: bv32, %x: bv32) -> bv32 {
+        entry:
+            %d: bv32, %borrow: bv1, %overflow: bv1 = sbb 0:bv32, %y, 0:bv1
+            %r: bv32, %cf: bv1, %of: bv1 = sbb %x, %x, %borrow
+            ret %r
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("select<bv32>") && !full.contains("sbb<"),
+        "{full}"
+    );
+    f.rename_expression(ExprId(6), "carry").unwrap();
+    let text = f.render();
+    assert!(
+        text.contains("%2: bv32, %3: bv1, %4: bv1 = sbb<bv32>(0x0:bv32, %0, 0x0:bv1);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("%5: bv32, carry: bv1, %7: bv1 = sbb<bv32>(%1, %1, %3);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return (%5);") && !text.contains("select<"),
+        "{text}"
+    );
+}
+
+#[test]
+fn promoted_second_case_comparison_executes_on_the_first_miss_path() {
+    let f = retained(
+        &Fixture::new(
+            "fn @case_result(%key: bv32) -> () {
+        prologue: jump first
+        first: %one: bv1 = eq %key, 1:bv32
+            br_if %one, join(0:bv1), second
+        second: %two: bv1 = eq %key, 2:bv32
+            br_if %two, join(%two), fallback
+        fallback: jump join(1:bv1)
+        join(%unused: bv1): ret
+    }",
+        ),
+        false,
+    );
+    let full = f.render();
+    assert!(
+        full.contains("switch (") && full.contains("case 0x2:") && full.contains("break;"),
+        "{full}"
+    );
+    let text = f.zoom([1, 2, 3, 4].map(BlockId)).unwrap().render();
+    assert!(
+        !text.contains("switch (") && !text.contains("break;"),
+        "{text}"
+    );
+    let (first, second) = text.split_once("bb2:").expect(&text);
+    assert!(
+        first.contains("goto bb4(0x0:bv1);") && first.contains("goto bb2;"),
+        "{text}"
+    );
+    let (setup, branch) = second.split_once("if (%2)").expect(&text);
+    assert!(setup.contains("%2: bv1 = (%0 == 0x2:bv32);"), "{text}");
+    assert_eq!(text.matches("%2: bv1 =").count(), 1, "{text}");
+    let (matched, miss) = branch.split_once("} else {").expect(&text);
+    assert!(
+        matched.contains("goto bb4(%2);") && miss.contains("goto bb3;"),
+        "{text}"
+    );
+    assert!(
+        miss.contains("goto bb4(0x1:bv1);") && miss.contains("bb4(%3: bv1):"),
+        "{text}"
+    );
+}
+
+#[test]
 fn else_if_reifies_its_comparison_inside_else_when_the_load_is_imported() {
     let f = retained(
         &Fixture::new(
