@@ -527,13 +527,15 @@ pub fn elf_start(image: &elf::Executable, at: Address) -> bool {
                 && (image.constructors.contains(&at.pc) || image.unwind.contains_key(&at.pc))))
 }
 
+pub(crate) const UNVERIFIED_LOADER_BYTES: &str = "instruction overlaps unverified loader bytes";
+
 /// Guard instruction decoding so unverified loader bytes cannot be lifted.
 pub fn admitted_decode(
     overlaps: impl Fn(usize) -> bool,
     decode: impl FnOnce() -> std::result::Result<Option<Lifted>, String>,
 ) -> std::result::Result<Option<Lifted>, String> {
     ir_image::guard_instruction(overlaps, decode, |_| {
-        Err("instruction overlaps unverified loader bytes".into())
+        Err(UNVERIFIED_LOADER_BYTES.into())
     })
 }
 

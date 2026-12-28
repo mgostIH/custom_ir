@@ -226,7 +226,17 @@ fn unique(scope: &Scope<'_, '_>, site: Site, value: &Operand) -> Result<(Option<
         if p.solver.terms().bool_value(p.capped) != Some(false) {
             return Ok((None, Interrupted(Interruption::Budget(path::Budget::TableBytes))));
         }
-        return Ok((None, Skipped(SkipReason::Inexact)));
+        // Audit-only continuation checks explicitly disclose `private_stack`;
+        // only pure abstract-SP dependence may proceed, never any other loss.
+        let private_stack_only = !scope.continuation_ranges.is_empty()
+            && scope.has_private_frame()
+            && !p.losses.is_empty()
+            && p.losses
+                .iter()
+                .all(|(_, loss)| matches!(loss.cause, path::Cause::StackPointer));
+        if !private_stack_only {
+            return Ok((None, Skipped(SkipReason::Inexact)));
+        }
     }
     let word = p.outputs[0];
     let mut q = Queries::from_budget(p.solver, p.query_budget);

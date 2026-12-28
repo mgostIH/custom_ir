@@ -293,6 +293,8 @@ impl<'a, 'i> Scope<'a, 'i> {
 
     pub(crate) fn identity(&self) -> SubjectIdentity<'i> { SubjectIdentity::new(self.prepared) }
 
+    pub(crate) fn has_private_frame(&self) -> bool { self.prepared.frame().is_some() }
+
     /// Keep a private frame but decline ordinary-RAM value modeling outside it.
     /// The two-run dependence contract is independent of single-run projection.
     pub fn without_ram_values(mut self) -> Self {

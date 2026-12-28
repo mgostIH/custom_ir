@@ -1492,6 +1492,16 @@ fn report_discovery(
                         )?;
                         let mut closed = true;
                         for d in &leaf.graph.diagnostics {
+                            // Unverified loader bytes decline this optional callee
+                            // leaf so the caller keeps `call` and traps concretely.
+                            if matches!(
+                                &d.kind,
+                                ir_analysis::discover::DiagnosticKind::DecodeFailed(msg)
+                                    if msg == super::bytes::UNVERIFIED_LOADER_BYTES
+                            ) {
+                                closed = false;
+                                continue;
+                            }
                             if let Some(error) = crate::eval::discovery_error(d) {
                                 return Err(error);
                             }
