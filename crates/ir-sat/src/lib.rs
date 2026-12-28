@@ -14,6 +14,7 @@ pub mod footprint;
 pub mod machine;
 pub mod path;
 pub mod probe;
+pub mod proof;
 pub mod prune;
 pub mod receipt;
 pub mod resolve;

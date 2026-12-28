@@ -74,7 +74,9 @@ impl<'a> ScheduleCtx<'a> {
     pub(super) fn finish_tail(
         &self, e: &mut Engine<'a>, dst: &mut Summary, start: State, side: usize,
     ) -> Result<(), RamError> {
-        let count = if self.pointers.is_some() { 1 } else { 2 };
+        // A unilateral tail has one finite quota. It may never replenish
+        // that quota by returning to the paired cut.
+        let count = self.strides[side] - usize::from(self.pointers.is_some());
         let cut = Some((self.headers[side], count));
         let mut tail = e.run_one(self.fs[side], self.contract, self.limits, cut, Some(start), side)?;
         if let Some(unmatched) = tail.cut.take() {
@@ -153,8 +155,7 @@ pub(super) fn align_entries<'a>(
 ) -> Result<Vec<Alignment>, RamError> {
     // `induct_aligned` checks non-vacuity on the selected alignment.
     let pre_align_domain = e.domain;
-    let bad = e.violation(&entry, ctx.contract, unequal);
-    let direct_ok = solve(&mut e.s, &[pre_align_domain, bad])?.is_none();
+    let direct_ok = e.entry_model(&entry, ctx.contract)?.is_none();
     if ctx.strides == [1, 1] {
         return if direct_ok {
             Ok(vec![Alignment::direct(pre_align_domain, entry)])
@@ -162,7 +163,7 @@ pub(super) fn align_entries<'a>(
             Err("entry segments did not align".into())
         };
     }
-    let two = if ctx.strides[0] == 2 { 0 } else { 1 };
+    let two = usize::from(ctx.strides[0] == 1);
     let one = 1 - two;
     let has_one_exit = !is_false(&e.s, entry[one].covered);
     let mut out = Vec::new();
@@ -171,10 +172,7 @@ pub(super) fn align_entries<'a>(
         e.domain = pre_align_domain;
         let mut aligned = entry.clone();
         let (advanced, projections) = e.stage_projections(|e| advance_entry(e, ctx, &mut aligned, two, has_one_exit, guard));
-        let checked = advanced.and_then(|()| {
-            let bad = e.violation(&aligned, ctx.contract, unequal);
-            solve(&mut e.s, &[e.domain, bad])
-        });
+        let checked = advanced.and_then(|()| e.entry_model(&aligned, ctx.contract));
         match checked {
             Ok(None) => out.push(Alignment { domain: e.domain, entry: aligned, projections }),
             Ok(Some(_)) => {}
