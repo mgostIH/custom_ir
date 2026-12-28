@@ -66,6 +66,7 @@ trap 'cancel_build 143' TERM
 RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$BASELINE_TARGET" \
   python3 - cargo build --manifest-path "$WORKTREE/Cargo.toml" --release --locked --offline -p ir-cli --bin custom-ir <<'PY' &
 import os
+from pathlib import Path
 import signal
 import subprocess
 import sys
@@ -98,32 +99,38 @@ def signal_group(signum):
     except ProcessLookupError:
         pass
 
-def workers_remain():
-    # The unreaped leader itself keeps killpg(pgid, 0) true. On Linux each
-    # surviving worker subtree is now rooted at an adopted child. Reap only
-    # those children by PID and rescan for workers orphaned as they exited.
-    if sys.platform == "linux":
-        with open("/proc/thread-self/children") as children:
-            pids = map(int, children.read().split())
-        found = False
-        for pid in pids:
-            if pid != cargo.pid and os.getpgid(pid) == cargo.pid:
+def group_members(pgid):
+    # A worker can leave the group after forking a helper that stays in it.
+    if sys.platform != "linux":
+        rows = subprocess.check_output(["ps", "-A", "-o", "pid=,pgid=,stat="], text=True)
+        return [int(pid) for pid, group, state in map(str.split, rows.splitlines())
+                if int(group) == pgid and int(pid) != pgid and not state.startswith("Z")]
+    members = []
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        pid = int(path.parent.name)
+        if pid == pgid:  # Keep the leader unreaped.
+            continue
+        try:
+            text = path.read_text(encoding="latin-1")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        after = text[text.rfind(")") + 2:].split()
+        state, ppid, pgrp = after[0], int(after[1]), int(after[2])
+        if state == "Z":
+            if ppid == os.getpid():
                 os.waitpid(pid, os.WNOHANG)
-                found = True
-        return found
-    # Without subreaper support, orphaned workers are reaped by init.
-    rows = subprocess.check_output(["ps", "-A", "-o", "pid=", "-o", "pgid="], text=True)
-    return any(int(pid) != cargo.pid and int(pgid) == cargo.pid
-               for pid, pgid in (row.split() for row in rows.splitlines()))
+        elif pgrp == pgid:
+            members.append(pid)
+    return members
 
 deadline = None
 exited = False
 while True:
     if not exited:
         exited = os.waitid(os.P_PID, cargo.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
-    if exited and not workers_remain():
+    if exited and not group_members(cargo.pid):
         break
-    if cancelled or exited:
+    if cancelled:
         if deadline is None:
             signal_group(signal.SIGCONT)
             signal_group(signal.SIGTERM)
