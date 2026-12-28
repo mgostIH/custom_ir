@@ -89,6 +89,11 @@ pub struct AttemptBudget {
     cancelled: Arc<AtomicBool>,
 }
 
+// sat-smt refreshes the arena limit from Config only when a check starts.
+pub(super) fn terms_over_limit(s: &Solver) -> bool {
+    s.over_limit() || s.len() as u64 > s.config().term_limit
+}
+
 struct QueryLimits<'a> {
     solver: &'a mut Solver,
     ticks: Option<u64>,
@@ -190,7 +195,7 @@ impl AttemptBudget {
                 ..Peaks::default()
             },
         )?;
-        if s.over_limit() {
+        if terms_over_limit(s) {
             return Ok(SolveResult::Unknown(Reason::TermLimit));
         }
         let remaining = self.limits.delta_since(self.spent);

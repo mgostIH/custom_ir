@@ -112,7 +112,7 @@ impl QueryBudget {
     }
 
     pub(crate) fn check(self, s: &mut Solver, assumptions: &[Term]) -> SolveResult {
-        if s.over_limit() {
+        if super::budget::terms_over_limit(s) {
             return SolveResult::Unknown(Reason::TermLimit);
         }
         let Some(limit) = self.0 else {
@@ -540,7 +540,7 @@ impl<const N: usize> PhaseGraph<N> {
             };
             let mut work = vec![(root, live, all, [false; N], true, ground)];
             while let Some((phase, live, path, moved, first, ground)) = work.pop() {
-                if s.over_limit() {
+                if super::budget::terms_over_limit(s) {
                     return Err(Error::Solver(Reason::TermLimit));
                 }
                 let node = &self.phases[phase];

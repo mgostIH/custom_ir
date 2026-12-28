@@ -113,7 +113,7 @@ impl QueryPlan<ExprId> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
-        if s.over_limit() {
+        if super::budget::terms_over_limit(s) {
             return Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit));
         }
         let lowered = raw.lower_bound(s, &self.roots, &[], Some(budget))?;

@@ -137,7 +137,7 @@ fn linear_work_is_not_charged_as_cdcl_ticks() {
 }
 
 #[test]
-fn query_limits_are_restored_even_on_unwind_and_term_overflow_is_preflighted() {
+fn query_limits_are_restored_even_on_unwind() {
     let mut s = Solver::new();
     s.set_tick_limit(Some(300));
     s.set_exhaustive_limit(100);
@@ -149,14 +149,29 @@ fn query_limits_are_restored_even_on_unwind_and_term_overflow_is_preflighted() {
     assert!(unwind.is_err());
     assert_eq!(s.config().tick_limit, Some(300));
     assert_eq!(s.config().exhaustive_limit, 100);
-    let checks = s.stats().checks;
-    s.set_limit(Some(0));
+}
+
+#[test]
+fn both_query_budgets_preflight_configured_and_cached_term_limits() {
+    let mut s = Solver::new();
     let all = s.tt();
-    assert!(matches!(
-        budget.query(&mut s, &[all]),
-        Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit))
-    ));
-    assert_eq!(s.stats().checks, checks);
+    let check = |s: &mut Solver| {
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+        assert!(matches!(
+            QueryBudget::default().check(s, &[all]),
+            SolveResult::Unknown(sat_smt::Reason::TermLimit)
+        ));
+        assert!(matches!(
+            budget.query(s, &[all]),
+            Ok(SolveResult::Unknown(sat_smt::Reason::TermLimit))
+        ));
+        assert_eq!(s.stats().checks, 0);
+    };
+    s.config_mut().term_limit = 0;
+    check(&mut s);
+    s.config_mut().term_limit = u64::MAX;
+    s.set_limit(Some(0));
+    check(&mut s);
 }
 
 #[test]

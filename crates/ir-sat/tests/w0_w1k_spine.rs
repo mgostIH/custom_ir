@@ -609,34 +609,39 @@ fn checked_raw_statement_keeps_origin_and_validates_even_erased_variables() -> T
 #[test]
 fn over_limit_queries_and_statements_do_not_lower_terms() -> Test {
     let program = ir(0, ID)?;
-    let mut s = Solver::new();
-    let p = Procedure::new(&mut s, &program)?;
     let mut raw = RawExprArena::new();
     let flag = raw.declare("flag", RawSort::Bool).expr();
     let query = QueryPlan::capture(&raw, &[flag], &[])?;
     let x = raw.declare("x", RawSort::bv(8)?);
     let byte = raw.bv(BvVal::from_u128(173, 8));
     let guard = raw.apply(RawOp::Eq, &[x.expr(), byte])?;
-    let statement = RawStatement {
-        expressions: &raw,
-        bindings: &[(x, BoundarySlot::Parameter(ValueId(0)))],
-        requested: guard,
-        requires: guard,
-        ensures: &[],
-    };
-    s.set_limit(Some(0));
-    let before = s.len();
-    assert!(matches!(
-        query.solve(&raw, &mut s, &mut budget())?,
-        sat_smt::SolveResult::Unknown(sat_smt::Reason::TermLimit)
-    ));
-    assert_eq!(s.len(), before);
-    assert!(matches!(
-        statement.check(&mut s, p, 1, &mut budget()),
-        Err(Error::Solver(sat_smt::Reason::TermLimit))
-    ));
-    assert_eq!(s.len(), before);
-    assert_eq!(s.stats().checks, 0);
+    for limit in [
+        |s: &mut Solver| s.set_limit(Some(0)),
+        |s: &mut Solver| s.config_mut().term_limit = 0,
+    ] {
+        let mut s = Solver::new();
+        let p = Procedure::new(&mut s, &program)?;
+        let statement = RawStatement {
+            expressions: &raw,
+            bindings: &[(x, BoundarySlot::Parameter(ValueId(0)))],
+            requested: guard,
+            requires: guard,
+            ensures: &[],
+        };
+        limit(&mut s);
+        let before = s.len();
+        assert!(matches!(
+            query.solve(&raw, &mut s, &mut budget())?,
+            sat_smt::SolveResult::Unknown(sat_smt::Reason::TermLimit)
+        ));
+        assert_eq!(s.len(), before);
+        assert!(matches!(
+            statement.check(&mut s, p, 1, &mut budget()),
+            Err(Error::Solver(sat_smt::Reason::TermLimit))
+        ));
+        assert_eq!(s.len(), before);
+        assert_eq!(s.stats().checks, 0);
+    }
     Ok(())
 }
 
