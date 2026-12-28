@@ -440,3 +440,30 @@ impl MgbaCore {
     pub fn set_watches(&mut self, _specs: &[RawWatchSpec]) {}
     pub fn drain_watch_events(&mut self, _out: &mut [RawWatchEvent]) -> (usize, u32) { (0, 0) }
 }
+
+#[cfg(all(test, has_mgba))]
+#[test]
+fn timer_irq_waking_a_halted_core_is_not_post_instruction() -> Result<(), RuntimeError> {
+    let mut rom = [0; 0x200];
+    rom[..4].copy_from_slice(&0xeaff_fffe_u32.to_le_bytes()); // ARM b .
+    rom[0xb2] = 0x96;
+    let mut core = MgbaCore::open_buffer(&rom, None, None, true, None)?;
+    core.track_wram();
+    core.step(false);
+
+    // GBA serialized state: miscFlags.Halted at 0x31c, bit 0. Restore
+    // between deadlines, rather than at the event already due after SWI Halt.
+    let (mut state, size) = core.save_state_aligned()?;
+    state[0x31c / 8] |= (1_u64 << 32).to_le();
+    core.load_state_aligned(&state, size)?;
+    core.write_mem(0x0400_0200, &8_u16.to_le_bytes())?; // IE: timer 0
+    core.write_mem(0x0400_0208, &1_u16.to_le_bytes())?; // IME
+    core.write_mem(0x0400_0100, &0x00c0_ff00_u32.to_le_bytes())?; // enable timer + IRQ
+    let (before, _) = core.save_state_aligned()?;
+    let timing = u64::from_le(before[0x68 / 8]); // cycles, nextEvent
+    assert!(core.is_halted() && (timing as i32) < (timing >> 32) as i32);
+    assert_eq!(core.step(false), STEP_IRQ);
+    assert!(!core.is_halted());
+    assert_eq!(core.post_inst_cpu(), None);
+    Ok(())
+}

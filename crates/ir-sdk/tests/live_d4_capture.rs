@@ -233,6 +233,84 @@ fn linux_live_entry_detach_static_text_and_restore() -> Result<()> {
 }
 
 #[test]
+fn linux_breakpoint_survives_an_unrelated_stack_growth_reseed() -> Result<()> {
+    let Some(adapter) = adapter(LINUX_ADAPTER, LINUX_ADAPTER_ENV) else {
+        return Ok(());
+    };
+    let dir = TempDir::new("ir-d4", "breakpoint-reseed");
+    let Some(bin) = compile(
+        &dir,
+        r#"
+.text
+.globl _start
+.type _start,@function
+_start:
+    mov $10, %eax
+    lea slot(%rip), %rdi
+    mov $4096, %esi
+    mov $7, %edx                /* RWX: only the probe prevents a write */
+    syscall
+    sub $0x40000, %rsp
+.size _start,.-_start
+.globl grow
+.type grow,@function
+grow:
+    movb $0, (%rsp)             /* automatic stack growth, no mmap syscall */
+    jmp slot
+.size grow,.-grow
+.balign 4096
+.globl slot
+.type slot,@function
+slot: nop
+    ret
+.size slot,.-slot
+"#,
+    ) else {
+        return Ok(());
+    };
+    let (program, mut session) = linux(&bin, adapter, vec![])?;
+    session.continue_to_pc(Coord {
+        context: 0,
+        addr: program.function_by_name("grow")?.pc(),
+    })?;
+    let pc = program.function_by_name("slot")?.pc();
+    let probe = session.install_probe(ProbeSpec {
+        trigger: Trigger::Exec(Coord {
+            context: 0,
+            addr: pc,
+        }),
+        projections: vec![],
+        mode: ProbeMode::Break,
+    })?;
+    let req = CodeSnapshotRequest {
+        spans: vec![text(pc, 2)],
+    };
+    let before = session.capture_code(&req)?.spans()[0].clone();
+    assert_eq!(before.bytes, [0x90, 0xc3]);
+    assert!(before.mapping.permissions.writable());
+    assert!(!session.mapping_journal()?.has_gap());
+    session.step()?;
+    assert!(session.mapping_journal()?.has_gap());
+    let after = session.capture_code(&req)?;
+    assert_eq!(after.coverage(), CoverageKind::StopBoundaryOnly);
+    assert_eq!(
+        after.spans()[0],
+        before,
+        "probe must still overlay the trap"
+    );
+    assert!(session.write_memory(pc, vec![0xc3]).is_err());
+    session.remove_probe(probe)?;
+    assert_eq!(
+        session.capture_code(&req)?.spans()[0],
+        before,
+        "restore the NOP"
+    );
+    session.write_memory(pc, vec![0xc3])?;
+    assert_eq!(session.capture_code(&req)?.spans()[0].bytes, [0xc3, 0xc3]);
+    Ok(())
+}
+
+#[test]
 fn linux_breakpoint_does_not_overlay_or_restore_a_replacement_int3() -> Result<()> {
     let Some(adapter) = adapter(LINUX_ADAPTER, LINUX_ADAPTER_ENV) else {
         return Ok(());

@@ -42,6 +42,24 @@ fn vma_at(maps: &[Vma], address: u64) -> Option<&Vma> {
         .filter(|v| v.start <= address)
 }
 
+fn agrees(files: &BTreeMap<FileId, u64>, m: &Mapping, vma: &Vma) -> bool {
+    if m.permissions != vma.permissions() {
+        return false;
+    }
+    match m.sharing_evidence {
+        SharingEvidence::SharedBacking { backing_id }
+        | SharingEvidence::PrivateFile { backing_id } => {
+            vma.private == matches!(m.sharing_evidence, SharingEvidence::PrivateFile { .. })
+                && vma.file_id().and_then(|id| files.get(&id)) == Some(&backing_id)
+                && vma.file_offset().checked_add(m.span.start - vma.start) == Some(m.backing_offset)
+        }
+        SharingEvidence::Anonymous | SharingEvidence::Unknown => {
+            vma.file_id().is_none()
+                && vma.private == (m.sharing_evidence == SharingEvidence::Anonymous)
+        }
+    }
+}
+
 fn single_thread(child: &Tracee) -> Result<bool> {
     let mut tasks = fs::read_dir(child.proc("task"))?;
     Ok(tasks.next().transpose()?.is_some() && tasks.next().transpose()?.is_none())
@@ -122,13 +140,30 @@ impl Mappings {
     }
 
     fn seed(&mut self, vmas: &[Vma], epoch: Epoch) -> Result<()> {
-        self.current.clear();
-        self.files.clear();
         self.brk = vmas.iter().rev().find(|m| m.is_heap()).map(|m| m.end);
+        // Keep exact surviving rows (and their file IDs) before adding any
+        // new aliases. Traced replacements, including identical MAP_FIXED
+        // rows, already replaced the old lifetime in `current` at syscall exit.
+        self.current.retain(|m| {
+            vma_at(vmas, m.span.start).is_some_and(|vma| {
+                m.span.start == vma.start
+                    && m.span.end() == Some(vma.end)
+                    && agrees(&self.files, m, vma)
+            })
+        });
+        let retained = self.current.len();
+        let mut next = 0;
         for vma in vmas {
+            if next < retained && self.current[next].span.start == vma.start {
+                next += 1;
+                continue;
+            }
             let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
             let mapping = self.new_mapping(vma, span)?;
             self.current.push(mapping);
+        }
+        if retained != 0 && retained != self.current.len() {
+            self.current.sort_unstable_by_key(|m| m.span.start);
         }
         self.begin_branch(epoch)
     }
@@ -432,28 +467,8 @@ impl Mappings {
             let mut start = vma.start;
             while start < vma.end {
                 let Some(m) = row else { return false };
-                if m.span.start != start || m.permissions != vma.permissions() {
+                if m.span.start != start || !agrees(&self.files, &m, vma) {
                     return false;
-                }
-                match m.sharing_evidence {
-                    SharingEvidence::SharedBacking { backing_id }
-                    | SharingEvidence::PrivateFile { backing_id } => {
-                        if vma.private
-                            != matches!(m.sharing_evidence, SharingEvidence::PrivateFile { .. })
-                            || vma.file_id().and_then(|id| self.files.get(&id)) != Some(&backing_id)
-                            || vma.file_offset().checked_add(start - vma.start)
-                                != Some(m.backing_offset)
-                        {
-                            return false;
-                        }
-                    }
-                    SharingEvidence::Anonymous | SharingEvidence::Unknown => {
-                        if vma.file_id().is_some()
-                            || vma.private != (m.sharing_evidence == SharingEvidence::Anonymous)
-                        {
-                            return false;
-                        }
-                    }
                 }
                 let end = m.span.start + m.span.len;
                 start = end.min(vma.end);

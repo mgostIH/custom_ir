@@ -850,6 +850,8 @@ uint32_t mgba_shim_step(MgbaShim* shim, int suppress_swi) {
 		/* Do not enter ARMRun's pre-instruction event loop while halted. */
 		if (shim->cpu->cycles < shim->cpu->nextEvent) {
 			shim->cpu->cycles = shim->cpu->nextEvent;
+			/* Waiting for an IRQ did not retire an instruction. */
+			shim->last_event_cycles = shim->cpu->cycles;
 		}
 		hooked_process_events(shim->cpu);
 	} else {
