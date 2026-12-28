@@ -78,6 +78,13 @@ STRING_BODY = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
 RAW_PATH = re.compile(r'r(#{0,255})"(.*)"\1', re.DOTALL)
 PATH_ESCAPE = re.compile(r'\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|(\n[ \t\r\n]*)|(.))', re.DOTALL)
 OPEN, CLOSE = "([{", ")]}"
+RUST_PUNCTUATION = frozenset("+-*/%^!&|=<>@.,;:#$?~()[]{}")
+RUST_KEYWORDS = frozenset("""
+    as async await break const continue crate dyn else enum extern false fn for if impl in
+    let loop match mod move mut pub ref return self Self static struct super trait true type
+    unsafe use where while abstract become box do final gen macro override priv try typeof
+    unsized virtual yield
+""".split())
 
 
 def block_comment_end(source: str, pos: int) -> int:
@@ -263,6 +270,26 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
                 return inner, tokens[bracket + 1:end], end + 1
         raise ValueError(f"{location(index)}: unterminated attribute")
 
+    def macro_bang(index: int) -> bool:
+        if index == 0 or index + 1 == len(tokens):
+            return False
+        head, start = lexed[index - 1]
+        # Enter at the bang, before the (possibly multi-token) name of a
+        # macro_rules! definition. Its body starts at the next delimiter.
+        if head.removeprefix("r#") == "macro_rules":
+            return True
+        if tokens[index + 1] not in OPEN or head in RUST_PUNCTUATION:
+            return False
+        # Only rule out unambiguous prefix negation, e.g. `return !(...)`.
+        # Raw and qualified names and unknown Unicode fragments are opaque.
+        if head not in RUST_KEYWORDS or index >= 3 and tokens[index - 3] == tokens[index - 2] == ":":
+            return True
+        # A keyword-looking suffix may belong to a split Rust identifier.
+        if index < 2:
+            return False
+        previous, offset = lexed[index - 2]
+        return not previous.isascii() and offset + len(previous) == start
+
     def inline_module(brace: int) -> str | None:
         if brace >= 2 and tokens[brace - 2] == "mod" and tokens[brace:brace + 1] == ["{"]:
             name = tokens[brace - 1].removeprefix("r#")
@@ -358,15 +385,11 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
             if not unconditional:
                 paths.extend(folder / name for folder in dirs)
             modules.append((depth, tuple(dict.fromkeys(paths))))
+        # A macro can capture a literal include's name and supply a different
+        # path. Keep the whole outermost argument tree opaque to the checker.
+        if checker and token == "!" and macro_depth is None and macro_bang(i):
+            macro_depth = depth
         if token in OPEN:
-            # An outer macro can capture the identifier of an apparently
-            # literal include and invoke it with a different path. Track the
-            # outermost invocation or named macro_rules! body through nesting.
-            if checker and macro_depth is None and (
-                i >= 2 and tokens[i - 1] == "!" and tokens[i - 2].removeprefix("r#").isidentifier()
-                or i >= 3 and tokens[i - 2] == "!" and tokens[i - 3].removeprefix("r#") == "macro_rules"
-            ):
-                macro_depth = depth
             depth += 1
         elif token in CLOSE:
             depth -= 1

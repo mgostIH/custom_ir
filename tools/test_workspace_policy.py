@@ -154,6 +154,43 @@ class WorkspacePolicy(unittest.TestCase):
         self.write(CHECKER, CHECKER_FORBID + wrapper + 'const TEXT: &str = include_str!("lib.rs");')
         check_workspace(self.root)
 
+    def test_checker_rejects_unicode_raw_and_qualified_macro_inputs(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        unicode_name = "\u2118\u0301"
+        wrapper = """macro_rules! NAME {
+            ($load:ident ! ($unused:literal), $actual:literal) => { $load!($actual) };
+        }
+"""
+        for name in (unicode_name, unicode_name + "return", unicode_name + "_", "r#return", "r#read"):
+            with self.subTest(name=name):
+                self.write(CHECKER, CHECKER_FORBID + wrapper.replace("NAME", name)
+                           + f'const S: &str = {name}!(include_str!("lib.rs"), "../../ordinary/src/lib.rs");')
+                self.reject(CHECKER, "cannot audit include_str! inside a macro")
+        for head in ("reader::load", "r#mod::r#macro", "mod::macro", f"reader::{unicode_name}"):
+            with self.subTest(head=head):
+                self.write(CHECKER, CHECKER_FORBID + f'{head}![#[path = "lib.rs"] mod inner];')
+                self.reject(CHECKER, "cannot audit #[path] inside a macro")
+        self.write(CHECKER, CHECKER_FORBID + f'macro_rules! {unicode_name} {{ () => {{ include_bytes!("lib.rs") }} }}')
+        self.reject(CHECKER, "cannot audit include_bytes! inside a macro")
+
+    def test_checker_allows_local_literal_includes_under_prefix_negation(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    if !(include_bytes!("lib.rs").is_empty()) {
+        return !(include_str!("lib.rs").is_empty());
+    }
+    false
+}
+""")
+        check_workspace(self.root)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn has_text() -> bool {
+    return !(include_str!("../../ordinary/src/lib.rs").is_empty());
+}
+""")
+        self.reject(CHECKER, "source reference escapes ir-cert-check")
+
     def test_checker_rejects_macro_supplied_module_paths(self):
         self.member("ir-cert-check", CHECKER_LINTS)
         for source, reason in (
