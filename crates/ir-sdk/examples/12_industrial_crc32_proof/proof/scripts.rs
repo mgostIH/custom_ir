@@ -22,7 +22,11 @@ fn stack(s: &mut Terms, plan: &mut ProofPlan<'_>, buffers: &[Slice]) -> Result<T
     Ok(s.and2(layout, ret))
 }
 
-fn start<'a>(s: &mut Terms, body: &'a Body) -> Result<(ProofPlan<'a>, Term)> {
+fn start<'a>(
+    s: &mut Terms,
+    body: &'a Body,
+    result_label: &str,
+) -> Result<(ProofPlan<'a>, Term)> {
     let mut plan = ProofPlan::new(s, body)?;
     let base = plan.entry().reg(X86Reg::RSI.id())?;
     let n = plan.entry().reg(X86Reg::RDX.id())?;
@@ -39,7 +43,7 @@ fn start<'a>(s: &mut Terms, body: &'a Body) -> Result<(ProofPlan<'a>, Term)> {
     let result = s.zext(expected, 32);
     let actual = plan.exit().reg(X86Reg::RAX.id())?;
     plan.ensures("all bytes consumed", s.eq(consumed, n))?
-        .ensures("complemented CRC32C", s.eq(actual, result))?;
+        .ensures(result_label, s.eq(actual, result))?;
     Ok((plan, domain))
 }
 
@@ -159,7 +163,7 @@ pub(super) fn folding<'a>(
     image: &Image,
     body: &'a Body,
 ) -> Result<(ProofPlan<'a>, Term)> {
-    let (mut plan, domain) = start(s, body)?;
+    let (mut plan, domain) = start(s, body, "complemented observer state")?;
     let empty = s.bv_zero(512);
     plan.ghost(s, "lanes", empty)?;
     let block = |label| image.block(body, label);
@@ -194,7 +198,7 @@ pub(super) fn seal(plan: &ProofPlan<'_>, s: &mut Solver, domain: Term) -> Result
 // a separate three-bit lane: never multiply a possibly large N by eight.
 pub(super) fn detection(image: &Image, body: &Body) -> Result<SealedTheorem> {
     let mut s = solver();
-    let (mut plan, domain) = start(&mut s, body)?;
+    let (mut plan, domain) = start(&mut s, body, "complemented CRC32C")?;
     let position = plan.entry().reg(X86Reg::R9.id())?;
     let lane = s.extract(plan.entry().reg(X86Reg::R10.id())?, 2, 0);
     let lane = s.zext(lane, 5);
@@ -230,7 +234,7 @@ pub(super) fn detection(image: &Image, body: &Body) -> Result<SealedTheorem> {
 // Simultaneously derive the external-checksum formula T^|B| CRC(A) xor CRC(B).
 pub(super) fn streaming(image: &Image, body: &Body) -> Result<SealedTheorem> {
     let mut s = solver();
-    let (mut plan, layout) = start(&mut s, body)?;
+    let (mut plan, layout) = start(&mut s, body, "complemented CRC32C")?;
     let split = plan.entry().reg(X86Reg::RCX.id())?;
     let n = plan.entry().reg(X86Reg::RDX.id())?;
     let valid = s.bvule(split, n);

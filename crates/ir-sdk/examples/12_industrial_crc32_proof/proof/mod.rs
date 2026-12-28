@@ -142,11 +142,11 @@ pub fn run() -> Result<Vec<String>> {
         scripts::combine(&image, &combine),
     )?;
     show(
-        "streaming concatenation",
+        "streaming concatenation (crc32c_stream)",
         scripts::streaming(&image, &stream),
     )?;
     show(
-        "single-bit detection (all N, all positions)",
+        "single-bit detection (all N, all positions) (crc32c_scalar)",
         scripts::detection(&image, &scalar),
     )?;
     projection::prove_byte()?;

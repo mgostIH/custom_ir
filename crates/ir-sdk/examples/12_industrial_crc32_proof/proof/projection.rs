@@ -99,6 +99,11 @@ pub(super) fn prove_byte() -> Result<()> {
 // Barrett (constant PCLMULs expanded to XORs of shifts). Right: 512 XORed
 // ITE(extract(z,i)==1, M[i], 0) terms. The SDK exposes the tick limit and
 // returned reason, but no gate/CDCL/linear-work or fallback counters.
+//
+// sat-smt: distributing extract over BvXor (term.rs:2088-2099,2372-2379)
+// expands the DAG to 93,311 nodes. gf2.rs:25,31,33 caps MAX_NODES=32768,
+// MAX_ATOMS_PER_BIT=256 and MAX_TOTAL_ATOMS=1048576. The linear path
+// skips the negated equality Not(Eq) (gf2_linear.rs:847-858).
 // A timeout remains an error; this test turns green only with a real proof.
 #[test]
 #[ignore = "open symbolic Barrett = M equation; 8 billion solver ticks"]
