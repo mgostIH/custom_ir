@@ -5,14 +5,17 @@
 //! evidence of reachability or satisfiability of the full universal invariant.
 
 use super::{
-    Annotation, Arm, Boundary, Clauses, Cut, Diagnostic, Error, Goal, Origin, PhaseGraph, Progress,
-    Segment, Universal,
+    AggregationRule, Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId,
+    Cut, Diagnostic, Error, Goal, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin,
+    Peaks, PhaseGraph, Progress, QueryPlan, Segment, Universal, Work,
     diagnostic::Failure,
+    expr::fresh_arena,
     logic::{self, Candidate, instances},
     measure,
     segment::boolean,
 };
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
+use std::sync::Arc;
 
 /// Trusted lowering of a graph to machine transitions. `start(Cut(..))`
 /// supplies arbitrary live words/arrays, not a sample from the entry path.
@@ -64,22 +67,13 @@ pub enum EvidenceKind {
     SampledWitness,
 }
 
-#[derive(Clone, Debug)]
-pub struct Obligation {
-    pub from: Origin,
-    pub to: usize,
-    pub goal: Goal,
-    pub label: String,
-    pub evidence: EvidenceKind,
-}
-
 /// Evidence for the symbolic queries only. A theorem issuer must additionally
 /// bind the actual graph, semantics, domain, observations and dependencies.
 #[derive(Debug)]
 pub struct Checked {
     progress: Progress,
     evidence: Vec<(Origin, UnsatCert)>,
-    obligations: Vec<Obligation>,
+    plan: ObligationPlan,
 }
 
 impl Checked {
@@ -95,7 +89,11 @@ impl Checked {
     }
 
     pub fn obligations(&self) -> &[Obligation] {
-        &self.obligations
+        self.plan.obligations()
+    }
+
+    pub fn plan(&self) -> &ObligationPlan {
+        &self.plan
     }
 }
 
@@ -110,12 +108,7 @@ impl QueryBudget {
     }
 
     pub(crate) fn spent(s: &Solver) -> u64 {
-        let stats = s.stats();
-        stats
-            .cdcl_ticks
-            .saturating_add(stats.linear_work)
-            .saturating_add(stats.gates.saturating_mul(4))
-            .saturating_add(u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX))
+        Work::solver(s).score()
     }
 
     pub(crate) fn check(self, s: &mut Solver, assumptions: &[Term]) -> SolveResult {
@@ -192,7 +185,17 @@ impl Segment {
         budget: QueryBudget,
     ) -> Result<Discharge, Reason> {
         let bad = self.violation(s);
-        let cert = match budget.check(s, &[self.domain, hypothesis, bad]) {
+        self.discharge_roots(s, &[self.domain, hypothesis, bad], witness, budget)
+    }
+
+    fn discharge_roots(
+        &self,
+        s: &mut Solver,
+        roots: &[Term; 3],
+        witness: Term,
+        budget: QueryBudget,
+    ) -> Result<Discharge, Reason> {
+        let cert = match budget.check(s, roots) {
             SolveResult::Unsat(cert) => cert,
             SolveResult::Unknown(reason) => return Err(reason),
             SolveResult::Sat(model) => {
@@ -207,20 +210,19 @@ impl Segment {
             }
         };
         // Image avoidance (when requested) is a witness constraint only.
-        if budget
-            .query(s, &[self.domain, hypothesis, witness])?
-            .is_none()
-        {
+        if budget.query(s, &[roots[0], roots[1], witness])?.is_none() {
             return Ok(Discharge::Empty);
         }
         Ok(Discharge::Established(cert))
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Ground {
     facts: Vec<Universal>,
     candidates: Vec<Candidate>,
+    context: ContextId,
+    dependencies: Arc<[ObligationId]>,
 }
 
 struct Detail {
@@ -232,7 +234,7 @@ struct Detail {
 struct Miter {
     from: Origin,
     segment: Segment,
-    details: Option<Vec<Detail>>,
+    details: Vec<Detail>,
 }
 
 impl Miter {
@@ -246,18 +248,16 @@ impl Miter {
         ground: &Ground,
     ) {
         self.segment.reject(goal, bad);
-        if let Some(details) = &mut self.details {
-            let label = if label.is_empty() {
-                format!("{goal:?}")
-            } else {
-                label
-            };
-            details.push(Detail {
-                failure: Failure::new(self.from, to, goal, label, None),
-                ground: ground.clone(),
-                direct: s.bool_value(bad) == Some(false),
-            });
-        }
+        let label = if label.is_empty() {
+            format!("{goal:?}")
+        } else {
+            label
+        };
+        self.details.push(Detail {
+            failure: Failure::new(self.from, to, goal, label, None),
+            ground: ground.clone(),
+            direct: s.bool_value(bad) == Some(false),
+        });
     }
 
     fn universal(
@@ -282,7 +282,7 @@ impl Miter {
         let not = s.not(holds);
         let bad = s.and(&[path, premise, not]);
         self.reject(s, to, goal, fact.label().into(), bad, ground);
-        if let Some(detail) = self.details.as_mut().and_then(|d| d.last_mut()) {
+        if let Some(detail) = self.details.last_mut() {
             detail.failure.index = Some(j);
             detail.ground.candidates.extend(candidates);
         }
@@ -294,8 +294,27 @@ pub(super) type Replay<'a> = dyn FnMut(&mut Solver, &Model, &mut Diagnostic, Opt
 
 struct Options<'a> {
     budget: QueryBudget,
+    attempt: Option<&'a mut AttemptBudget>,
     exact: Option<Term>,
     replay: Option<&'a mut Replay<'a>>,
+}
+
+impl Options<'_> {
+    fn check(&mut self, s: &mut Solver, roots: &[Term]) -> Result<SolveResult, Error> {
+        if let Some(attempt) = &mut self.attempt {
+            Ok(attempt.query(s, roots)?)
+        } else {
+            Ok(self.budget.check(s, roots))
+        }
+    }
+
+    fn query(&mut self, s: &mut Solver, roots: &[Term]) -> Result<Option<Model>, Error> {
+        match self.check(s, roots)? {
+            SolveResult::Unsat(_) => Ok(None),
+            SolveResult::Sat(m) => Ok(Some(m)),
+            SolveResult::Unknown(r) => Err(Error::Solver(r)),
+        }
+    }
 }
 
 impl<const N: usize> PhaseGraph<N> {
@@ -326,6 +345,7 @@ impl<const N: usize> PhaseGraph<N> {
             edge_budget,
             Options {
                 budget,
+                attempt: None,
                 exact: None,
                 replay: None,
             },
@@ -345,6 +365,36 @@ impl<const N: usize> PhaseGraph<N> {
         self.check_detailed(s, requested, proposed, execution, edge_budget, None)
     }
 
+    /// One cumulative allowance, including domain checks and failed queries.
+    pub fn check_exact_with_budget(
+        &self,
+        s: &mut Solver,
+        requested: Term,
+        proposed: Term,
+        execution: &impl Execution<N>,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<Checked, Error> {
+        let start = s.len();
+        let result = self.run(
+            s,
+            requested,
+            execution,
+            edge_budget,
+            Options {
+                budget: QueryBudget::default(),
+                attempt: Some(attempt),
+                exact: Some(proposed),
+                replay: None,
+            },
+        );
+        attempt.charge_batch(Work {
+            expression_nodes: (s.len() - start) as u64,
+            ..Work::default()
+        })?;
+        result
+    }
+
     pub(super) fn check_detailed<'a>(
         &self,
         s: &mut Solver,
@@ -361,6 +411,7 @@ impl<const N: usize> PhaseGraph<N> {
             edge_budget,
             Options {
                 budget: QueryBudget::default(),
+                attempt: None,
                 exact: Some(proposed),
                 replay,
             },
@@ -379,15 +430,39 @@ impl<const N: usize> PhaseGraph<N> {
             return Err(Error::AmbientAssertions);
         }
         boolean(s, domain)?;
-        let mut checked = Checked {
-            progress: self.progress,
-            evidence: Vec::new(),
-            obligations: Vec::new(),
-        };
+        let arena = fresh_arena();
+        let root_context = ContextId { arena, index: 0 };
+        let mut parents = vec![None];
+        let mut evidence = Vec::new();
+        let mut obligations = Vec::new();
+        let mut queries = Vec::new();
         let exact = options.exact.is_some();
         if let Some(proposed) = options.exact {
-            logic::domain(s, domain, proposed)?;
-            checked.obligations.push(Obligation {
+            let id = ObligationId(arena, 0);
+            logic::domain(s, domain, proposed, |s, roots| {
+                let rule = if roots.len() == 1 {
+                    AggregationRule::Witness
+                } else {
+                    AggregationRule::RejectAny
+                };
+                queries.push(QueryPlan::live(
+                    s,
+                    roots,
+                    rule,
+                    if roots.len() == 1 {
+                        Box::default()
+                    } else {
+                        Box::new([id])
+                    },
+                ));
+                options.query(s, roots)
+            })?;
+            let missing = s.not(proposed);
+            obligations.push(Obligation {
+                id,
+                context: root_context,
+                assertion: LiveExpr::new(s, missing),
+                dependencies: Arc::default(),
                 from: Origin::Entry,
                 to: 0,
                 goal: Goal::Coverage(0),
@@ -436,14 +511,23 @@ impl<const N: usize> PhaseGraph<N> {
                 let (_, sample) = fact.instance(s, fact.bounds().0)?;
                 witness = s.and2(witness, sample);
             }
+            let context = ContextId {
+                arena,
+                index: parents.len(),
+            };
+            parents.push(Some(root_context.index));
             let ground = Ground {
                 facts: clauses.universals,
                 candidates: Vec::new(),
+                context,
+                dependencies: Arc::default(),
             };
+            let witness_id = ObligationId(arena, obligations.len());
+            let first_goal = obligations.len() + 1;
             let mut miter = Miter {
                 from,
                 segment: Segment::new(domain),
-                details: exact.then(Vec::new),
+                details: Vec::new(),
             };
             let mut work = vec![(root, live, all, [false; N], true, ground)];
             while let Some((phase, live, path, moved, first, ground)) = work.pop() {
@@ -499,6 +583,18 @@ impl<const N: usize> PhaseGraph<N> {
                 edge_budget = edge_budget
                     .checked_sub(node.edges.len())
                     .ok_or(Error::PathBudget { phase })?;
+                if let Some(attempt) = &mut options.attempt {
+                    attempt.reserve(
+                        Work {
+                            cfg_edges: node.edges.len() as u64,
+                            ..Work::default()
+                        },
+                        Peaks {
+                            live_nodes: s.len() as u64,
+                            ..Peaks::default()
+                        },
+                    )?;
+                }
                 let mut arms = execution.execute(s, at, path)?.into_iter();
                 let mut covered = s.ff();
                 for (ordinal, edge) in node.edges.iter().enumerate() {
@@ -516,6 +612,12 @@ impl<const N: usize> PhaseGraph<N> {
                     covered = s.or2(covered, arm.guard);
                     let reach = s.and2(path, arm.guard);
                     let mut next = ground.clone();
+                    next.context = ContextId {
+                        arena,
+                        index: parents.len(),
+                    };
+                    parents.push(Some(ground.context.index));
+                    let prerequisites = miter.details.len();
                     let known = instances(s, &next.facts, &arm.candidates)?;
                     let mut reach = s.and2(reach, known);
                     for candidate in &arm.candidates {
@@ -550,6 +652,17 @@ impl<const N: usize> PhaseGraph<N> {
                     }
                     // Callee guarantees are only downstream of their guard,
                     // footprint and precondition obligations above.
+                    if !arm.consequences.facts.is_empty() || !arm.consequences.universals.is_empty()
+                    {
+                        next.dependencies = (prerequisites..miter.details.len())
+                            .map(|i| ObligationId(arena, first_goal + i))
+                            .collect();
+                        parents.push(Some(next.context.index));
+                        next.context = ContextId {
+                            arena,
+                            index: parents.len() - 1,
+                        };
+                    }
                     for (_, term) in arm.consequences.facts {
                         reach = s.and2(reach, term);
                     }
@@ -572,70 +685,93 @@ impl<const N: usize> PhaseGraph<N> {
                 let bad = s.and2(path, missing);
                 miter.reject(s, phase, Goal::Coverage(phase), String::new(), bad, &ground);
             }
-            let budget = options.budget;
-            let Some(details) = miter.details else {
-                match miter.segment.discharge(s, premise, witness, budget)? {
-                    Discharge::Established(cert) => checked.evidence.push((from, cert)),
+            let details = miter.details;
+            let bad = miter.segment.violation(s);
+            if exact {
+                logic::validate(s, &[domain, premise, bad, witness], None)?;
+            }
+            let roots = [domain, premise, bad];
+            queries.push(QueryPlan::live(
+                s,
+                &roots,
+                AggregationRule::RejectAny,
+                (0..details.len())
+                    .map(|i| ObligationId(arena, first_goal + i))
+                    .collect(),
+            ));
+            let cert = if !exact {
+                match miter
+                    .segment
+                    .discharge_roots(s, &roots, witness, options.budget)?
+                {
+                    Discharge::Established(cert) => cert,
                     Discharge::Empty => return Err(Error::EmptyDomain(from)),
                     Discharge::Refuted(goal) => return Err(Error::Refuted { from, goal }),
                 }
-                continue;
-            };
-            let bad = miter.segment.violation(s);
-            logic::validate(s, &[domain, premise, bad, witness], None)?;
-            let cert = match budget.check(s, &[domain, premise, bad]) {
-                SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
-                SolveResult::Unsat(cert) => cert,
-                SolveResult::Sat(mut model) => {
-                    let mut eval = model.evaluator(s);
-                    let mut i = miter
-                        .segment
-                        .violations
-                        .iter()
-                        .position(|&t| eval.eval_bool(t) == Some(true))
-                        .ok_or_else(|| {
-                            Error::Solver(Reason::Internal("missing violated clause".into()))
-                        })?;
-                    // A downstream consequence can fail under a different
-                    // valuation than its prerequisite. Locate the first
-                    // refutable VC, not merely the first true in one model.
-                    // This costs no extra queries on successful proofs.
-                    let mut lo = 0;
-                    while lo < i {
-                        let mid = lo + (i - lo).div_ceil(2);
-                        let earlier = s.or(&miter.segment.violations[lo..mid]);
-                        if let Some(prior) = budget.query(s, &[domain, premise, earlier])? {
-                            model = prior;
-                            i = mid - 1;
-                        } else {
-                            lo = mid;
+            } else {
+                match options.check(s, &roots)? {
+                    SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
+                    SolveResult::Unsat(cert) => cert,
+                    SolveResult::Sat(mut model) => {
+                        let mut eval = model.evaluator(s);
+                        let mut i = miter
+                            .segment
+                            .violations
+                            .iter()
+                            .position(|&t| eval.eval_bool(t) == Some(true))
+                            .ok_or_else(|| {
+                                Error::Solver(Reason::Internal("missing violated clause".into()))
+                            })?;
+                        // A downstream consequence can fail under a different
+                        // valuation than its prerequisite. Locate the first
+                        // refutable VC, not merely the first true in one model.
+                        // This costs no extra queries on successful proofs.
+                        let mut lo = 0;
+                        while lo < i {
+                            let mid = lo + (i - lo).div_ceil(2);
+                            let earlier = s.or(&miter.segment.violations[lo..mid]);
+                            if let Some(prior) = options.query(s, &[domain, premise, earlier])? {
+                                model = prior;
+                                i = mid - 1;
+                            } else {
+                                lo = mid;
+                            }
                         }
+                        let Detail {
+                            failure, ground, ..
+                        } = &details[i];
+                        let mut error = failure.report(
+                            s,
+                            &model,
+                            &[domain, premise, miter.segment.violations[i]],
+                            &observed,
+                            &ground.facts,
+                            &ground.candidates,
+                        );
+                        if let Error::Diagnostic(diagnostic) = &mut error
+                            && let Some(replay) = &mut options.replay
+                        {
+                            replay(s, &model, diagnostic, failure.index);
+                        }
+                        return Err(error);
                     }
-                    let Detail {
-                        failure, ground, ..
-                    } = &details[i];
-                    let mut error = failure.report(
-                        s,
-                        &model,
-                        &[domain, premise, miter.segment.violations[i]],
-                        &observed,
-                        &ground.facts,
-                        &ground.candidates,
-                    );
-                    if let Error::Diagnostic(diagnostic) = &mut error
-                        && let Some(replay) = &mut options.replay
-                    {
-                        replay(s, &model, diagnostic, failure.index);
-                    }
-                    return Err(error);
                 }
             };
-            if !(from == Origin::Entry && witness == all)
-                && budget.query(s, &[domain, premise, witness])?.is_none()
-            {
-                return Err(Error::EmptyDomain(from));
+            if exact && from == Origin::Entry && witness == all {
+                queries[0].obligations = Box::new([witness_id]);
+            } else {
+                let roots = [domain, premise, witness];
+                queries.push(QueryPlan::live(
+                    s,
+                    &roots,
+                    AggregationRule::Witness,
+                    Box::new([witness_id]),
+                ));
+                if exact && options.query(s, &roots)?.is_none() {
+                    return Err(Error::EmptyDomain(from));
+                }
             }
-            let (label, evidence) = if sampled {
+            let (label, witness_kind) = if sampled {
                 (
                     "cut witness sampled at lower bounds",
                     EvidenceKind::SampledWitness,
@@ -643,28 +779,43 @@ impl<const N: usize> PhaseGraph<N> {
             } else {
                 ("nonempty domain", EvidenceKind::Satisfiable)
             };
-            checked.obligations.push(Obligation {
+            obligations.push(Obligation {
+                id: witness_id,
+                context,
+                assertion: LiveExpr::new(s, witness),
+                dependencies: Arc::default(),
                 from,
                 to: root,
                 goal: Goal::Coverage(root),
                 label: label.into(),
-                evidence,
+                evidence: witness_kind,
             });
-            checked
-                .obligations
-                .extend(details.into_iter().map(|d| Obligation {
-                    from,
-                    to: d.failure.to,
-                    goal: d.failure.goal,
-                    label: d.failure.clause,
-                    evidence: if d.direct {
-                        EvidenceKind::Direct
-                    } else {
-                        EvidenceKind::Solver
-                    },
-                }));
-            checked.evidence.push((from, cert));
+            obligations.extend(details.into_iter().enumerate().map(|(i, d)| Obligation {
+                id: ObligationId(arena, first_goal + i),
+                context: d.ground.context,
+                assertion: LiveExpr::new(s, miter.segment.violations[i]),
+                dependencies: d.ground.dependencies,
+                from,
+                to: d.failure.to,
+                goal: d.failure.goal,
+                label: d.failure.clause,
+                evidence: if d.direct {
+                    EvidenceKind::Direct
+                } else {
+                    EvidenceKind::Solver
+                },
+            }));
+            evidence.push((from, cert));
         }
-        Ok(checked)
+        let contexts = ContextArena::freeze(arena, &parents)?;
+        Ok(Checked {
+            progress: self.progress,
+            evidence,
+            plan: ObligationPlan {
+                contexts,
+                obligations,
+                queries,
+            },
+        })
     }
 }

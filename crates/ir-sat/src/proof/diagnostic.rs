@@ -100,6 +100,9 @@ impl fmt::Display for Error {
             Self::Footprint(reason) => write!(f, "footprint: {reason}"),
             Self::AbiMismatch
             | Self::InvalidTerm
+            | Self::InvalidContext
+            | Self::InvalidTransition
+            | Self::Resource(_)
             | Self::InvalidCut(_)
             | Self::InvalidTarget { .. }
             | Self::InvalidBoundary(_)

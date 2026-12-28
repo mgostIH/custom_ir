@@ -1,0 +1,247 @@
+//! Versioned semantic keys. Component digests use the receipt v5 semantic
+//! encoders, never presentation names, solver indices or telemetry.
+
+use super::CheckedSummary;
+use crate::receipt::{self, Key, Program, ReplayedRun, wire};
+use ir_core::{ast::BlockId, provenance::Address};
+use std::collections::BTreeSet;
+
+pub const SPINE_VERSION: u32 = 1;
+
+/// The independently selected original, including live restrictions not in
+/// the wire subject (notably specialization and ordinary return sites).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubjectKey {
+    original: Key<receipt::IrTag>,
+    origin: receipt::Origin,
+    isa: receipt::MachineKind,
+    abi: Key<receipt::AbiTag>,
+    specialized: bool,
+    calls: Box<[(BlockId, Address, Address)]>,
+    returns: Box<[BlockId]>,
+}
+
+impl SubjectKey {
+    pub fn new(program: &Program) -> Self {
+        let machine = program.machine_body();
+        Self {
+            original: receipt::ir_key(program.original().function()),
+            origin: program.origin().clone(),
+            isa: program.machine(),
+            abi: program.abi(),
+            specialized: program.specialized(),
+            calls: machine
+                .into_iter()
+                .flat_map(|m| &m.calls)
+                .map(|(&site, call)| (site, call.source(), call.resume()))
+                .collect(),
+            returns: machine
+                .into_iter()
+                .flat_map(|m| m.ordinary_rets())
+                .filter_map(|s| match s {
+                    ir_core::provenance::Site::Term(b) => Some(*b),
+                    ir_core::provenance::Site::Inst(..) => None,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn entry(&self) -> Address {
+        self.origin.entry()
+    }
+}
+
+/// The domain key includes logical spans (not just physical bytes), fixed
+/// bits, input widths, return target and the requested precondition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractKey {
+    pub domain: Key<receipt::MapTag>,
+    pub relation: Box<[u8]>,
+}
+
+impl ContractKey {
+    pub fn new(domain: &wire::Domain, relation: Box<[u8]>) -> Self {
+        Self {
+            domain: domain.key(),
+            relation,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnvironmentKey {
+    pub host: Key<receipt::SemanticsTag>,
+    pub premises: BTreeSet<Key<receipt::EnvironmentTag>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservationKey {
+    pub projection: Key<receipt::ObservationTag>,
+    pub predicate: Box<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminationRequirement {
+    Partial,
+    Total,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UndefinedChoices {
+    Reject,
+    Independent,
+    SharedStream,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SemanticsProfile {
+    pub versions: receipt::SemanticsVersion,
+    pub choices: UndefinedChoices,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProblemKey {
+    /// Ordered roots followed by their original call/control bindings.
+    pub subjects: Box<[SubjectKey]>,
+    pub input_relation: ContractKey,
+    pub environment: EnvironmentKey,
+    pub observation: ObservationKey,
+    pub termination: TerminationRequirement,
+    pub semantics: SemanticsProfile,
+}
+
+impl ProblemKey {
+    /// V1: little-endian integers, u64 sequence lengths, full 32-byte
+    /// component keys. Sets/maps are in key order. No process-local IDs.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        fn address(out: &mut Vec<u8>, at: Address) {
+            out.extend(at.context.0.to_le_bytes());
+            out.extend(at.pc.to_le_bytes());
+        }
+        fn count(out: &mut Vec<u8>, n: usize) {
+            out.extend((n as u64).to_le_bytes());
+        }
+        let mut out = b"ir-sat/problem\0".to_vec();
+        out.extend(SPINE_VERSION.to_le_bytes());
+        count(&mut out, self.subjects.len());
+        for subject in &self.subjects {
+            out.extend(subject.original.bytes());
+            address(&mut out, subject.entry());
+            out.push(match subject.isa {
+                receipt::MachineKind::X86SysVElf64 => 0,
+                receipt::MachineKind::X86Win64Pe32Plus => 1,
+                receipt::MachineKind::GbaAapcs => 2,
+                receipt::MachineKind::MipsO32N64 => 3,
+            });
+            out.extend(subject.abi.bytes());
+            out.push(subject.specialized.into());
+            match &subject.origin {
+                receipt::Origin::SuppliedIr { source, .. } => {
+                    out.push(0);
+                    out.extend(source.bytes());
+                }
+                receipt::Origin::Machine(m) => {
+                    out.extend([
+                        1,
+                        m.policy.canonical_memory.into(),
+                        m.policy.canonical_control_targets.into(),
+                        m.policy.default_mxcsr.into(),
+                    ]);
+                    out.extend(m.image.bytes());
+                    out.extend(m.mapping.bytes());
+                    out.extend(m.bytes.bytes());
+                    count(&mut out, m.extents.len());
+                    for extent in &m.extents {
+                        address(&mut out, extent.start);
+                        out.extend(extent.bytes.get().to_le_bytes());
+                    }
+                }
+            }
+            count(&mut out, subject.calls.len());
+            for &(block, source, resume) in &subject.calls {
+                out.extend(block.0.to_le_bytes());
+                address(&mut out, source);
+                address(&mut out, resume);
+            }
+            count(&mut out, subject.returns.len());
+            for block in &subject.returns {
+                out.extend(block.0.to_le_bytes());
+            }
+        }
+        out.extend(self.input_relation.domain.bytes());
+        count(&mut out, self.input_relation.relation.len());
+        out.extend_from_slice(&self.input_relation.relation);
+        out.extend(self.environment.host.bytes());
+        count(&mut out, self.environment.premises.len());
+        for premise in &self.environment.premises {
+            out.extend(premise.bytes());
+        }
+        out.extend(self.observation.projection.bytes());
+        count(&mut out, self.observation.predicate.len());
+        out.extend_from_slice(&self.observation.predicate);
+        out.push(match self.termination {
+            TerminationRequirement::Partial => 0,
+            TerminationRequirement::Total => 1,
+        });
+        let v = self.semantics.versions;
+        for version in [
+            v.lifter,
+            v.linker,
+            v.canonicalizer,
+            v.interpreter,
+            v.memory,
+            v.receipt,
+        ] {
+            out.extend(version.to_le_bytes());
+        }
+        out.push(match self.semantics.choices {
+            UndefinedChoices::Reject => 0,
+            UndefinedChoices::Independent => 1,
+            UndefinedChoices::SharedStream => 2,
+        });
+        out
+    }
+}
+
+/// Categories, not an ordering or a capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceGrade {
+    Candidate,
+    ConcreteReplay,
+    LiveChecked,
+    PortableVc,
+    PortableIrTheorem,
+    MachineBoundIrTheorem,
+    FormallyChecked,
+}
+
+/// Scope and assumptions are borrowed from the actual artifact, never
+/// supplied alongside a self-asserted grade. No portable issuer lives here.
+/// ```compile_fail
+/// use ir_sat::proof::{CheckedSummary, EvidenceGrade};
+/// let _: CheckedSummary = EvidenceGrade::LiveChecked.into();
+/// ```
+/// ```compile_fail
+/// use ir_sat::proof::CheckedSummary;
+/// fn forge(answer: sat_smt::UnsatCert) -> CheckedSummary { answer.into() }
+/// ```
+/// ```compile_fail
+/// use ir_sat::proof::{CheckedSummary, ProblemKey};
+/// fn forge(plan: ProblemKey) -> CheckedSummary { plan.into() }
+/// ```
+#[derive(Debug)]
+pub enum ScopedEvidence<'a> {
+    Candidate(&'a ProblemKey),
+    ConcreteReplay(&'a ReplayedRun),
+    LiveChecked(&'a CheckedSummary),
+}
+
+impl ScopedEvidence<'_> {
+    pub fn grade(&self) -> EvidenceGrade {
+        match self {
+            Self::Candidate(_) => EvidenceGrade::Candidate,
+            Self::ConcreteReplay(_) => EvidenceGrade::ConcreteReplay,
+            Self::LiveChecked(_) => EvidenceGrade::LiveChecked,
+        }
+    }
+}

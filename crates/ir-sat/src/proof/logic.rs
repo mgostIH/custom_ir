@@ -30,7 +30,12 @@ pub(super) fn validate(
     Ok(())
 }
 
-pub(super) fn domain(s: &mut Solver, requested: Term, proved: Term) -> Result<(), Error> {
+pub(super) fn domain(
+    s: &mut Solver,
+    requested: Term,
+    proved: Term,
+    mut query: impl FnMut(&mut Solver, &[Term]) -> Result<Option<sat_smt::Model>, Error>,
+) -> Result<(), Error> {
     if !s.assertions().is_empty() {
         return Err(Error::AmbientAssertions);
     }
@@ -247,7 +252,7 @@ impl Universal {
 
     pub fn prove(&self, s: &mut Solver, requested: Term) -> Result<ProvedUniversal, Error> {
         self.independent(s, &[requested])?;
-        domain(s, requested, requested)?;
+        domain(s, requested, requested, |s, roots| Ok(query(s, roots)?))?;
         let (j, holds) = self.introduce(s)?;
         let bad = s.not(holds);
         if let Some(model) = query(s, &[requested, bad])? {

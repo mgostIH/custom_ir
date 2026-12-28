@@ -350,6 +350,25 @@ fn short_or_prologue_bulk_tail_covers_every_length() -> Result<(), Error> {
     let plan = sequential()?;
     let proof = check(&plan, &Schedule::Correct, 8)?;
     assert_eq!(proof.progress(), Progress::Ranked);
+    let records = proof.plan();
+    let mut members = records
+        .queries()
+        .iter()
+        .filter(|query| query.aggregation == ir_sat::proof::AggregationRule::RejectAny)
+        .flat_map(|query| query.obligations.iter().copied());
+    for obligation in records.obligations().iter().filter(|o| {
+        !matches!(
+            o.evidence,
+            ir_sat::proof::EvidenceKind::Satisfiable | ir_sat::proof::EvidenceKind::SampledWitness
+        )
+    }) {
+        assert_eq!(
+            members.next(),
+            Some(obligation.id),
+            "missing or reordered violation"
+        );
+    }
+    assert_eq!(members.next(), None);
     assert_eq!(
         proof
             .evidence()

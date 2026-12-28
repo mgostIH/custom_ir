@@ -3,8 +3,8 @@
 //! initiation and preservation.
 
 use super::{
-    CheckedSummary, Clauses, Dependencies, Error, Layout, Scope, State, TerminationStatus,
-    Unsigned,
+    AttemptBudget, CheckedSummary, Clauses, DeclId, Dependencies, Error, ExprId, Layout, Lowering,
+    RawExprArena, RawKind, RawSort, Scope, State, TerminationStatus, Unsigned,
     logic::{self, Candidate},
     native::Native,
     replay,
@@ -386,7 +386,16 @@ impl<'a> Procedure<'a> {
     }
 
     pub fn check(&self, s: &mut Solver, edge_budget: usize) -> Result<CheckedSummary, Error> {
-        self.run(s, self.requested, edge_budget, None)
+        self.run(s, self.requested, edge_budget, None, None)
+    }
+
+    pub fn check_with_budget(
+        &self,
+        s: &mut Solver,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(s, self.requested, edge_budget, None, Some(attempt))
     }
 
     /// Keep a caller-owned domain separate from the proposed script. Both
@@ -397,7 +406,7 @@ impl<'a> Procedure<'a> {
         requested: Term,
         edge_budget: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, requested, edge_budget, None)
+        self.run(s, requested, edge_budget, None, None)
     }
 
     /// Retry a failed obligation's model from the original entry with the
@@ -420,7 +429,7 @@ impl<'a> Procedure<'a> {
         edge_budget: usize,
         replay_steps: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, requested, edge_budget, Some(replay_steps))
+        self.run(s, requested, edge_budget, Some(replay_steps), None)
     }
 
     fn run(
@@ -429,6 +438,7 @@ impl<'a> Procedure<'a> {
         requested: Term,
         edge_budget: usize,
         replay_steps: Option<usize>,
+        attempt: Option<&mut AttemptBudget>,
     ) -> Result<CheckedSummary, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
@@ -480,6 +490,15 @@ impl<'a> Procedure<'a> {
                     replay::attempt(self, s, model, diagnostic, requested, j, limit)
                 }),
             )?
+        } else if let Some(attempt) = attempt {
+            phases.check_exact_with_budget(
+                s,
+                requested,
+                proposed,
+                &machine,
+                edge_budget,
+                attempt,
+            )?
         } else {
             phases.check_exact(s, requested, proposed, &machine, edge_budget)?
         };
@@ -501,5 +520,124 @@ impl<'a> Procedure<'a> {
             children,
             checked,
         })))
+    }
+}
+
+/// Only genuine boundary locations can bind a declaration. In particular,
+/// callers cannot bind a new machine input to a ghost or arbitrary SMT term.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundarySlot {
+    Parameter(ast::ValueId),
+    EntryRegister(RegId),
+    ExitRegister(RegId),
+    EntryRam,
+    ExitRam,
+    Return(usize),
+}
+
+#[derive(Debug)]
+pub struct RawStatement<'a> {
+    pub expressions: &'a RawExprArena,
+    pub bindings: &'a [(DeclId, BoundarySlot)],
+    pub requested: ExprId,
+    pub requires: ExprId,
+    pub ensures: &'a [(&'a str, ExprId)],
+}
+
+/// Statement and lowering are retained separately. The live checker does
+/// not attest an independent proof of the solver's simplifications.
+#[derive(Debug)]
+pub struct CheckedStatement<'a> {
+    statement: RawStatement<'a>,
+    lowering: Lowering,
+    summary: CheckedSummary,
+}
+
+impl CheckedStatement<'_> {
+    pub fn statement(&self) -> &RawStatement<'_> {
+        &self.statement
+    }
+    pub fn lowering(&self) -> &Lowering {
+        &self.lowering
+    }
+    pub fn summary(&self) -> &CheckedSummary {
+        &self.summary
+    }
+}
+
+impl<'a> RawStatement<'a> {
+    /// Supply the complete external statement before any solver rewriting.
+    /// Existing cuts, layouts and calls remain live proof annotations.
+    pub fn check(
+        self,
+        s: &mut Solver,
+        mut plan: Procedure<'_>,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedStatement<'a>, Error> {
+        plan.arena(s)?;
+        if plan.requested != s.tt()
+            || plan.requires != s.tt()
+            || !plan.ensures.facts.is_empty()
+            || !plan.ensures.universals.is_empty()
+        {
+            return Err(Error::InvalidTerm);
+        }
+        let raw = self.expressions;
+        let mut bindings = Vec::with_capacity(self.bindings.len());
+        let mut scope = BTreeSet::new();
+        for &(decl, slot) in self.bindings {
+            let term = match slot {
+                BoundarySlot::Parameter(id) => plan.entry.value(id)?,
+                BoundarySlot::EntryRegister(r) => plan.entry.reg(r)?,
+                BoundarySlot::EntryRam => plan.entry.ram(),
+                BoundarySlot::ExitRegister(r) => plan.exit.reg(r)?,
+                BoundarySlot::ExitRam => plan.exit.ram(),
+                BoundarySlot::Return(i) => *plan.exit.returns().get(i).ok_or(Error::InvalidTerm)?,
+            };
+            if matches!(
+                slot,
+                BoundarySlot::Parameter(_)
+                    | BoundarySlot::EntryRegister(_)
+                    | BoundarySlot::EntryRam
+            ) {
+                scope.insert(decl.expr());
+            }
+            bindings.push((decl, term));
+        }
+        let mut roots = vec![self.requested, self.requires];
+        roots.extend(self.ensures.iter().map(|&(_, root)| root));
+        for &root in &roots {
+            if raw.sort(root)? != RawSort::Bool {
+                return Err(Error::InvalidTerm);
+            }
+        }
+        for group in [&roots[..2], &roots[2..]] {
+            for id in raw.topological(group)? {
+                match &raw.node(id)?.kind {
+                    RawKind::Bound(_) => return Err(Error::IndexCapture),
+                    RawKind::Declaration(name) if !scope.contains(&id) => {
+                        return Err(Error::UnboundVariable(name.clone()));
+                    }
+                    RawKind::Bool(_)
+                    | RawKind::Bv(_)
+                    | RawKind::Declaration(_)
+                    | RawKind::Apply(_) => {}
+                }
+            }
+            scope.extend(self.bindings.iter().map(|(d, _)| d.expr()));
+        }
+        let lowering = raw.lower_bound(s, &roots, &bindings)?;
+        plan.requested = lowering.term(s, self.requested)?;
+        plan.requires = lowering.term(s, self.requires)?;
+        for &(name, root) in self.ensures {
+            plan.ensures.assert(name, lowering.term(s, root)?);
+        }
+        let summary = plan.check_with_budget(s, edge_budget, attempt)?;
+        Ok(CheckedStatement {
+            statement: self,
+            lowering,
+            summary,
+        })
     }
 }

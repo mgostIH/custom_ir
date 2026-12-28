@@ -27,6 +27,7 @@ use ir_core::{
 };
 use ir_cranelift::{CompileOptions, MAX_FAST_REGIONS, Native};
 use ir_eval::{Executable, Exit, Step};
+use crate::proof::{OriginalReplay, ReplayService};
 
 use self::{
     cases::Cases,
@@ -280,6 +281,18 @@ pub(super) fn cut_trace(
     max_visits: usize,
     block_budget: u64,
 ) -> Result<CutTrace, String> {
+    trace_original(binary, c, case, cuts, max_visits, block_budget, None)
+}
+
+fn trace_original(
+    binary: &Function,
+    c: &Contract,
+    case: &Case,
+    cuts: &[bool],
+    max_visits: usize,
+    block_budget: u64,
+    tape: Option<&[(ChoiceKey, u16)]>,
+) -> Result<CutTrace, String> {
     let executable = Executable::new(binary)?;
     let frozen = c.frozen(&case.registers)?;
     let c = frozen.as_ref();
@@ -294,62 +307,43 @@ pub(super) fn cut_trace(
             Source::Memory(word) => raw_word(c, &memory, *word, &case.registers),
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let mut machine = executable.start(&args)?;
+    let machine = executable.start(&args)?;
     let mut registers = case.registers.clone();
     let mut stores = Vec::new();
-    let mut host = Host::new(c, c.binary_bus, &memory, &mut registers, &mut stores, 0);
+    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, tape.unwrap_or_default());
+    host.set_explicit_undef_flags(tape.is_some());
+    host.protected.extend(active_slot(c, case));
+    host.bind_return(case)?;
+    let stack = c.calls.as_ref().map(|plan| crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH));
     let mut visits = Vec::new();
-    if cuts.first() == Some(&true) {
-        if max_visits == 0 {
-            return Ok(CutTrace {
-                visits,
-                end: CutTraceEnd::VisitLimit,
-            });
-        }
-        let params = binary.blocks[0]
-            .params
-            .iter()
+    let result = drive(machine, &mut host, stack, block_budget, |machine, host| {
+        let Some(Site::Term(block) | Site::Inst(block, _)) = machine.site() else {
+            return Err("missing original block entry".into());
+        };
+        let header = block.0 as usize;
+        if cuts.get(header) != Some(&true) { return Ok(true); }
+        if visits.len() == max_visits { return Ok(false); }
+        let params = binary.blocks[header].params.iter()
             .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
             .collect::<Result<_, _>>()?;
-        visits.push(CutState {
-            header: 0,
-            state: case.clone(),
-            params,
-        });
-    }
-    let end = 'trace: {
-        for _ in 0..block_budget {
-            loop {
-                let terminator = matches!(machine.site(), Some(Site::Term(_)));
-                match machine.step(&mut host) {
-                    Ok(Step::Exit(_)) | Err(_) => break 'trace CutTraceEnd::Finished,
-                    Ok(_) => {}
-                }
-                if !terminator {
-                    continue;
-                }
-                if let Some(Site::Inst(next, _) | Site::Term(next)) = machine.site()
-                    && cuts.get(next.0 as usize) == Some(&true)
-                {
-                    if visits.len() >= max_visits {
-                        break 'trace CutTraceEnd::VisitLimit;
-                    }
-                    let header = next.0 as usize;
-                    let params = binary.blocks[header]
-                        .params
-                        .iter()
-                        .map(|p| machine.value(p.id).cloned().ok_or("unbound cut parameter"))
-                        .collect::<Result<_, _>>()?;
-                    let state = Case {
-                        registers: host.registers().clone(),
-                        memory: memory.all_bytes(c),
-                    };
-                    visits.push(CutState { header, state, params });
-                }
-                break;
+        let state = Case { registers: host.registers().clone(), memory: memory.all_bytes(c) };
+        visits.push(CutState { header, state, params });
+        Ok(true)
+    });
+    let end = match result {
+        Ok(None) => CutTraceEnd::VisitLimit,
+        Err(StepReplayError::OutOfFuel) => CutTraceEnd::BlockLimit,
+        Err(error) if tape.is_some() => return Err(error.to_string()),
+        Err(_) => CutTraceEnd::Finished, // heuristic samples may end at a fault
+        Ok(Some(exit)) => {
+            if let Some(tape) = tape {
+                if host.recorded_choices().len() != tape.len() { return Err("surplus replay choices".into()); }
+                let mut out = empty_observations(c);
+                observe(c, Side::Binary, c.binary_exit, exit, host.registers(), &memory, case, &mut out, true)
+                    .map_err(|e| e.to_string())?;
             }
+            CutTraceEnd::Finished
         }
-        CutTraceEnd::BlockLimit
     };
     Ok(CutTrace { visits, end })
 }
@@ -734,6 +728,75 @@ fn decode_unique_choices(choices: &[crate::spec::ChoiceEntry]) -> Result<Vec<(Ch
     Ok(keyed)
 }
 
+impl ReplayService {
+    /// Concrete validation is against the entire requested entry domain,
+    /// not the reached path or an inferred invariant. Preserve the dynamic
+    /// choice order produced by the host rather than the input map order.
+    pub fn compare(
+        original: &crate::receipt::Program,
+        reference: &Function,
+        requested: &Contract,
+        case: &Case,
+        choices: &[crate::spec::ChoiceEntry],
+        block_budget: u64,
+    ) -> Result<OriginalReplay, String> {
+        let tape = Self::tape(original, requested, choices)?;
+        let (actual, expected, recorded) = replay_with_callees_inner(
+            original.original().function(), reference, requested, case, block_budget,
+            &tape, &[], None, false, true,
+        )?;
+        if recorded.len() != tape.len() { return Err("surplus replay choices".into()); }
+        Ok(OriginalReplay { actual, expected, choices: recorded })
+    }
+
+    /// Visits from one original entry, including initial and repeated cuts.
+    /// Unlike heuristic sampling, never return a clipped or faulted trace.
+    pub fn cuts(
+        original: &crate::receipt::Program,
+        requested: &Contract,
+        case: &Case,
+        choices: &[crate::spec::ChoiceEntry],
+        cuts: &[BlockId],
+        max_visits: usize,
+        block_budget: u64,
+    ) -> Result<Vec<CutState>, String> {
+        let binary = original.original().function();
+        let tape = Self::tape(original, requested, choices)?;
+        requested.validate_binary(binary)?;
+        requested.validate_case(case)?;
+        if !entry_requires_hold(requested, case)? { return Err("case violates entry preconditions".into()); }
+        let mut selected = vec![false; binary.blocks.len()];
+        for &cut in cuts {
+            *selected.get_mut(cut.0 as usize).ok_or("invalid original cut")? = true;
+        }
+        let trace = trace_original(binary, requested, case, &selected, max_visits, block_budget, Some(&tape))?;
+        match trace.end {
+            CutTraceEnd::Finished => Ok(trace.visits),
+            CutTraceEnd::VisitLimit => Err("cut visit limit exhausted".into()),
+            CutTraceEnd::BlockLimit => Err(OUT_OF_FUEL.into()),
+        }
+    }
+
+    fn tape(
+        original: &crate::receipt::Program,
+        requested: &Contract,
+        choices: &[crate::spec::ChoiceEntry],
+    ) -> Result<Vec<(ChoiceKey, u16)>, String> {
+        if let Some(bound) = &requested.machine
+            && crate::proof::SubjectKey::new(bound) != crate::proof::SubjectKey::new(original)
+        {
+            return Err("original machine binding mismatch".into());
+        }
+        if requested.calls.as_ref().is_some_and(|p| p.root() != original.entry()) {
+            return Err("original call root mismatch".into());
+        }
+        if !choices.is_empty() && (!requested.symbolic_undefined_flags || requested.binary_bus != Bus::Flat) {
+            return Err("undefined-flag choices are disabled for this binary".into());
+        }
+        decode_unique_choices(choices)
+    }
+}
+
 pub fn replay_with_choices(
     binary: &Function,
     spec: &Function,
@@ -798,41 +861,17 @@ fn replay_with_undef_flags_inner(
     let mut actual = empty_observations(c);
     let mut expected = empty_observations(c);
     let mut recorded = Vec::new();
-    if let Some(plan) = &c.calls {
-        // Replay with the complete bank and RAM, not the receipt observation:
-        // SP and postcondition inputs may be absent from that projection.
-        state.run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
-            host.set_dead_undef_sites(host::dead_undef_flag_sites(binary));
-            let mut stack = crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH);
-            let mut machine = Executable::new(binary)?.start(args)?;
-            let mut remaining = block_budget;
-            loop {
-                let site = machine.site().ok_or("missing replay site")?;
-                if matches!(site, Site::Term(_)) {
-                    remaining = remaining.checked_sub(1).ok_or(StepReplayError::OutOfFuel)?;
-                }
-                host.set_site(site);
-                if let Step::Exit(exit) = machine.step(host).map_err(host.replay_failure)? {
-                    if host.advance(&mut stack, &mut machine, site, &exit)?.is_some() { continue; }
-                    host.check_return(Some(site), &machine, &exit)?;
-                    recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
-                    return Ok(exit);
-                }
-            }
-        }).map_err(|error| ReplayError::at("original-body replay", error))?;
-    } else {
-        let binary_dead = host::dead_undef_flag_sites(binary);
-        let binary = Executable::new(binary).map_err(|error| format!("binary: {error}"))?;
-        state
-            .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0,
-                flags, true, &mut actual, |args, host| {
-                host.set_dead_undef_sites(binary_dead);
-                let exit = interpret(&binary, args, host, block_budget)?;
-                recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
-                Ok(exit)
-            })
-            .map_err(|error| ReplayError::at("binary replay", error))?;
-    }
+    // Use the full register bank and RAM even if the terminal projection
+    // omits the stack pointer or a precondition input.
+    let stage = if c.calls.is_some() { "original-body replay" } else { "binary replay" };
+    state.run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
+        host.set_dead_undef_sites(host::dead_undef_flag_sites(binary));
+        let stack = c.calls.as_ref().map(|plan| crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH));
+        let machine = Executable::new(binary)?.start(args)?;
+        let exit = drive(machine, host, stack, block_budget, |_, _| Ok(true))?.expect("uninterrupted replay");
+        recorded = host.recorded_choices().iter().map(|(k, v)| k.to_entry(*v)).collect();
+        Ok(exit)
+    }).map_err(|error| ReplayError::at(stage, error))?;
     state
         .run(case, Side::Spec, 0, &mut expected, |args, host| {
             interpret(&spec, args, host, block_budget)
@@ -1194,23 +1233,33 @@ fn interpret(
     host: &mut Host<'_>,
     block_budget: u64,
 ) -> Result<Exit, StepReplayError> {
-    let mut machine = program.start(args)?;
-    for _ in 0..block_budget {
+    Ok(drive(program.start(args)?, host, None, block_budget, |_, _| Ok(true))?.expect("uninterrupted replay"))
+}
+
+/// One driver for original entries, returning callees, cut traces and the
+/// reference. The visitor sees root block entries only; it cannot edit state.
+fn drive<'a>(
+    mut machine: ir_eval::Machine<'a>,
+    host: &mut Host<'_>,
+    mut stack: Option<crate::receipt::InvocationStack<'a>>,
+    mut blocks: u64,
+    mut visit: impl FnMut(&ir_eval::Machine<'_>, &Host<'_>) -> Result<bool, String>,
+) -> Result<Option<Exit>, StepReplayError> {
+    loop {
+        if !stack.as_ref().is_some_and(|s| s.nested()) && !visit(&machine, host)? { return Ok(None); }
+        blocks = blocks.checked_sub(1).ok_or(StepReplayError::OutOfFuel)?;
         loop {
-            let site = machine.site();
-            if let Some(site) = site { host.set_site(site); }
-            let terminator = matches!(site, Some(Site::Term(_)));
+            let site = machine.site().ok_or("missing replay site")?;
+            host.set_site(site);
             if let Step::Exit(exit) = machine.step(host).map_err(host.replay_failure)? {
-                host.check_return(site, &machine, &exit)?;
-                return Ok(exit);
+                if let Some(stack) = &mut stack
+                    && host.advance(stack, &mut machine, site, &exit)?.is_some() { break; }
+                host.check_return(Some(site), &machine, &exit)?;
+                return Ok(Some(exit));
             }
-            // Every executed terminator starts a new block, including self-loops.
-            if terminator {
-                break;
-            }
+            if matches!(site, Site::Term(_)) { break; }
         }
     }
-    Err(StepReplayError::OutOfFuel)
 }
 
 /// Number of fast memory windows to enable. The fast-path guard checks bounds,

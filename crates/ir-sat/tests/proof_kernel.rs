@@ -466,6 +466,37 @@ fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Res
         Err(Error::ConditionalDependency)
     );
     assert!(result.dependencies().edges()[result.name()].contains(verified.name()));
+    let plan = result.proof().plan();
+    let pre: Vec<_> = plan
+        .obligations()
+        .iter()
+        .filter(|o| o.label == "callee requires")
+        .collect();
+    let post = plan
+        .obligations()
+        .iter()
+        .find(|o| o.label == "two increments")
+        .expect("post");
+    assert_eq!(pre.len(), 2);
+    assert!(pre[0].dependencies.is_empty());
+    assert!(pre[1].dependencies.contains(&pre[0].id));
+    assert!(post.dependencies.contains(&pre[1].id));
+    for goal in plan.obligations() {
+        for &id in goal.dependencies.iter() {
+            assert!(id.index() < goal.id.index());
+            assert!(
+                plan.contexts()
+                    .contains(plan.get(id).expect("earlier VC").context, goal.context)
+            );
+        }
+    }
+    let no_call = program(48, "fn @caller() -> bv64 { entry: ret 0:bv64 }")?;
+    let mut proposal = ir_sat::proof::TransitionDescription::original(&caller);
+    proposal.edges[0].block = &no_call.original().function().blocks[0];
+    assert!(matches!(
+        ir_sat::proof::TransitionEvidence::check(&result, &proposal),
+        Err(Error::InvalidTransition)
+    ));
     let wrong = program(49, &CALLER.replace("32:bv64", "33:bv64"))?;
     let d = diagnostic(
         compose(&mut s, &wrong, &verified, TerminationStatus::Total).expect_err("wrong target"),
@@ -498,6 +529,15 @@ fn sequential_calls_preserve_scope_termination_target_and_preconditions() -> Res
     let d = diagnostic(
         compose(&mut s, &caller, &constrained, TerminationStatus::Partial)
             .expect_err("unproved precondition"),
+    );
+    assert_eq!(d.clause, "callee requires");
+    // This postcondition repeats the prerequisite. Importing it before
+    // proving the call admissible would make the first guard vacuous.
+    child.ensures.assert("entry was one", child.requested);
+    let circular = child.check(&mut s, 1)?;
+    let d = diagnostic(
+        compose(&mut s, &caller, &circular, TerminationStatus::Partial)
+            .expect_err("postcondition cannot establish its own prerequisite"),
     );
     assert_eq!(d.clause, "callee requires");
     Ok(())

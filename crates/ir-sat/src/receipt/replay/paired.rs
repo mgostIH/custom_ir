@@ -1,4 +1,5 @@
 use super::*;
+use crate::proof::{CoupledReplay, ReplayService};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputCoupling {
@@ -120,6 +121,43 @@ fn observable_difference(
                 || !same_ram(&x.memory, &y.memory, default)
         })
 }
+impl ReplayedRun {
+    /// The exact dynamic prefix, excluding any shared-stream suffix.
+    pub fn consumed_replies(&self) -> &[RecordedReply] {
+        &self.witness.replies[..self.consumed]
+    }
+}
+
+impl ReplayService {
+    /// `point` selects a particular visit in an original invocation, never
+    /// an independently supplied cut state.
+    pub fn entry(
+        bodies: &OriginalBodies,
+        witness: Witness,
+        point: Option<ReplayPoint>,
+        limits: ReplayLimits,
+    ) -> Result<ReplayedRun, Refusal> {
+        bodies.check_requested_domain()?;
+        bodies.replay(witness, point, limits)
+    }
+
+    /// Equal observations are also a useful experiment, not evidence for a
+    /// universal equivalence. Both runs must actually finish.
+    pub fn coupled(
+        left: &OriginalBodies,
+        right: &OriginalBodies,
+        witnesses: [Witness; 2],
+        coupling: InputCoupling,
+        limits: ReplayLimits,
+    ) -> Result<CoupledReplay, Refusal> {
+        let claim = ReplayClaim::Equivalent(right.subject());
+        let (first, second) = left.execute_pair(right, witnesses, &claim, coupling, limits)?;
+        let differs = observable_difference(first.observation(), second.observation(),
+            &left.observation.host, first.witness.initial.default_byte);
+        Ok(CoupledReplay { first, second, differs })
+    }
+}
+
 impl OriginalBodies {
     // Only *fixed* overlay bytes can differ between implementations without
     // varying an input. An immutable region can still have free entry bits.
@@ -219,14 +257,27 @@ impl OriginalBodies {
             Err(e) => Answer::Inconclusive(e),
         }
     }
-    fn pair(
+    // A wire predicate without its actual bound body is not an executable
+    // guard. `execute` checks every conjunct of the live precondition.
+    fn check_requested_domain(&self) -> Result<(), Refusal> {
+        if let Some(requested) = &self.domain.requires
+            && &interface::precondition_record(&self.premises)? != requested
+        {
+            return Err(Refusal::UnprovedGuard);
+        }
+        Ok(())
+    }
+
+    fn execute_pair(
         &self,
         other: &Self,
         witnesses: [Witness; 2],
         claim: &ReplayClaim,
         coupling: InputCoupling,
         limits: ReplayLimits,
-    ) -> Result<ReplayedCounterexample, Refusal> {
+    ) -> Result<(ReplayedRun, ReplayedRun), Refusal> {
+        self.check_requested_domain()?;
+        other.check_requested_domain()?;
         let none = BTreeMap::new();
         let (point, varied) = match claim {
             ReplayClaim::Independent { point, varied, .. } if self.subject() == other.subject() => {
@@ -263,6 +314,18 @@ impl OriginalBodies {
         {
             return Err(Refusal::HostMismatch);
         }
+        Ok((first, second))
+    }
+
+    fn pair(
+        &self,
+        other: &Self,
+        witnesses: [Witness; 2],
+        claim: &ReplayClaim,
+        coupling: InputCoupling,
+        limits: ReplayLimits,
+    ) -> Result<ReplayedCounterexample, Refusal> {
+        let (first, second) = self.execute_pair(other, witnesses, claim, coupling, limits)?;
         let (l, r) = (&first.observation, &second.observation);
         let violation = match claim {
             ReplayClaim::Independent { probe, .. } if l.point.is_some() && r.point.is_some() => {

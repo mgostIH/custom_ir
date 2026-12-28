@@ -1,0 +1,754 @@
+//! Conformance fixtures for the pre-rewrite statement, scope and replay boundaries.
+use arch_common::{Lifter, MachineTarget};
+use ir_core::{
+    ast::{Bits, BlockId, ContextId as Mode, RegId, ValueId, Width},
+    provenance::{Address, Site},
+    text::parse,
+};
+use ir_sat::{
+    proof::*,
+    receipt::{self as r, wire},
+    spec,
+};
+use std::{num::NonZeroU16, sync::atomic::Ordering};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn at(pc: u64) -> Address {
+    Address {
+        context: Mode(0),
+        pc,
+    }
+}
+fn ir(pc: u64, source: &str) -> Result<r::Program, String> {
+    r::Program::supplied(
+        at(pc),
+        r::MachineKind::X86SysVElf64,
+        MachineTarget::X86_SYSV.abi(),
+        parse(source)?,
+    )
+}
+fn domain() -> wire::Domain {
+    wire::Domain {
+        registers: vec![wire::RegisterDomain {
+            reg: RegId(0),
+            width: Width::B8,
+            init: wire::RegisterInit::Full,
+        }],
+        regions: vec![],
+        gba: false,
+        target: None,
+        requires: None,
+    }
+}
+fn observation(d: &wire::Domain) -> r::Observation {
+    r::Observation {
+        registers: Box::new([RegId(0)]),
+        returned: Box::new([Width::B8]),
+        words: Box::default(),
+        exits: r::ExitObservation::AllFinite,
+        host: r::HostContract {
+            address: r::AddressRule::Flat64,
+            immutable_write: r::ImmutableWrite::FaultWholeAccess,
+            fault: r::FaultPolicy::ObservableFirstAccess,
+            stack: r::StackPolicy::Flat,
+            events: r::EventPolicy::OrderedHost,
+            memory: r::MemoryObservation::PublicAtEventsAndFinal,
+            mapping: d.key(),
+            policy_version: r::VERSION.memory,
+        },
+    }
+}
+fn budget() -> AttemptBudget {
+    AttemptBudget::new(Work::UNLIMITED, u64::MAX)
+}
+
+const ID: &str = "fn @id(%x:bv8) -> bv8 { entry: ret %x }";
+
+#[test]
+fn problem_identity_binds_every_requested_dimension() -> Test {
+    let mut d = domain();
+    d.regions.push(wire::Region {
+        span: r::ByteSpan::absolute(10, 1)?,
+        kind: wire::RegionKind::ReadOnly,
+        bytes: vec![(3, 0)],
+    });
+    let mut o = observation(&d);
+    let key = ProblemKey {
+        subjects: Box::new([SubjectKey::new(&ir(4, ID)?)]),
+        input_relation: ContractKey::new(&d, Box::default()),
+        environment: EnvironmentKey {
+            host: o.host.id(),
+            premises: Default::default(),
+        },
+        observation: ObservationKey {
+            projection: o.id(),
+            predicate: Box::default(),
+        },
+        termination: TerminationRequirement::Total,
+        semantics: SemanticsProfile {
+            versions: r::VERSION,
+            choices: UndefinedChoices::Reject,
+        },
+    };
+    assert_eq!(
+        ScopedEvidence::Candidate(&key).grade(),
+        EvidenceGrade::Candidate
+    );
+    let bytes = key.canonical_bytes();
+    let changed = |k: ProblemKey| {
+        assert_ne!(k, key);
+        assert_ne!(k.canonical_bytes(), bytes);
+    };
+    for body in [
+        ir(4, "fn @id(%x:bv8) -> bv8 { entry: ret 1:bv8 }")?,
+        ir(8, ID)?,
+    ] {
+        changed(ProblemKey {
+            subjects: Box::new([SubjectKey::new(&body)]),
+            ..key.clone()
+        });
+    }
+    let mut same = key.clone();
+    same.subjects[0] = SubjectKey::new(&ir(4, ID)?);
+    assert_eq!(same.canonical_bytes(), bytes);
+    for mut altered in [d.clone(), d.clone(), d.clone()].into_iter().enumerate() {
+        match altered.0 {
+            0 => altered.1.registers[0].width = Width::B16,
+            1 => altered.1.regions[0].span = r::ByteSpan::absolute(11, 1)?,
+            _ => altered.1.regions[0].bytes[0].0 = 5,
+        }
+        changed(ProblemKey {
+            input_relation: ContractKey::new(&altered.1, Box::default()),
+            ..key.clone()
+        });
+    }
+    o.registers = Box::default();
+    changed(ProblemKey {
+        observation: ObservationKey {
+            projection: o.id(),
+            predicate: Box::default(),
+        },
+        ..key.clone()
+    });
+    changed(ProblemKey {
+        termination: TerminationRequirement::Partial,
+        ..key.clone()
+    });
+    changed(ProblemKey {
+        semantics: SemanticsProfile {
+            choices: UndefinedChoices::Independent,
+            ..key.semantics
+        },
+        ..key.clone()
+    });
+    let mut env = key.environment.clone();
+    env.premises.insert(r::default_mxcsr_key());
+    changed(ProblemKey {
+        environment: env,
+        ..key.clone()
+    });
+    Ok(())
+}
+
+#[test]
+fn same_decode_different_mapping_or_effective_premise_is_not_the_same_original() -> Test {
+    struct Specialized;
+    impl Lifter for Specialized {
+        fn specialized(&self) -> bool {
+            true
+        }
+        fn register(&self, id: RegId) -> Option<arch_common::RegDesc> {
+            arch_gba::Gba.register(id)
+        }
+        fn lift(&self, w: arch_common::Window<'_>) -> Result<arch_common::Lifted, String> {
+            arch_gba::Gba.lift(w)
+        }
+    }
+    let entry = Address {
+        context: arch_common::registers::gba::THUMB,
+        pc: 0x0800_0000,
+    };
+    let code = 0x4770_u16.to_le_bytes();
+    let a = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &arch_gba::Gba,
+        entry.pc,
+        &code,
+        entry,
+    )?;
+    let b = r::Program::lift(
+        r::MachineKind::GbaAapcs,
+        &arch_common::abi::AAPCS,
+        &Specialized,
+        entry.pc,
+        &code,
+        entry,
+    )?;
+    assert_eq!(a.original().function(), b.original().function());
+    let subject = SubjectKey::new(&a);
+    assert_ne!(subject, SubjectKey::new(&b));
+    assert_ne!(
+        subject,
+        SubjectKey::new(&a.restrict_code([(entry, entry.pc + 2)])?)
+    );
+    Ok(())
+}
+
+#[test]
+fn raw_formula_survives_solver_simplification_and_multiple_invocations() -> Test {
+    let mut raw = RawExprArena::new();
+    let byte = RawSort::bv(8)?;
+    let x = raw.declare("x", byte);
+    let y = raw.declare("x", byte);
+    let zero = raw.bv(BvVal::from_u128(0, 8));
+    let sum = raw.apply(RawOp::Add, &[x.expr(), zero])?;
+    assert_eq!(sum, raw.apply(RawOp::Add, &[x.expr(), zero])?);
+    let eq = raw.apply(RawOp::Eq, &[sum, x.expr()])?;
+    let other = raw.apply(RawOp::Eq, &[x.expr(), y.expr()])?;
+    let mut s = Solver::new();
+    let map = raw.lower(&mut s, &[eq, other])?;
+    assert_eq!(s.bool_value(map.term(&s, eq)?), Some(true));
+    assert_eq!(s.bool_value(map.term(&s, other)?), None);
+    assert_eq!(raw.node(eq)?.args(), [sum, x.expr()]);
+    assert_eq!(raw.node(sum)?.kind, RawKind::Apply(RawOp::Add));
+    assert_ne!(map.term(&s, x.expr())?, map.term(&s, y.expr())?);
+    let again = raw.lower(&mut s, &[eq])?;
+    assert_ne!(map.term(&s, x.expr())?, again.term(&s, x.expr())?);
+    assert_eq!(map.term(&Terms::new(), eq), Err(Error::InvalidTerm));
+    let alien = RawExprArena::new().declare("x", byte);
+    assert_eq!(
+        raw.apply(RawOp::Eq, &[x.expr(), alien.expr()]),
+        Err(Error::InvalidTerm)
+    );
+    let bit = raw.declare("p", RawSort::bv(1)?);
+    assert_eq!(
+        raw.apply(RawOp::Not, &[bit.expr()]),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.apply(RawOp::Ite, &[bit.expr(), sum, zero]),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.apply(RawOp::Extract { hi: 8, lo: 0 }, &[sum]),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(
+        raw.apply(RawOp::Zext(u16::MAX), &[sum]),
+        Err(Error::InvalidTerm)
+    );
+    assert_eq!(RawSort::bv(0), Err(Error::InvalidTerm));
+    Ok(())
+}
+
+#[test]
+fn array_sorts_and_shared_deep_dag_are_checked_iteratively() -> Test {
+    let mut raw = RawExprArena::new();
+    let zero = raw.bv(BvVal::from_u128(0, 8));
+    let one = raw.bv(BvVal::from_u128(1, 8));
+    let index = raw.bv(BvVal::from_u128(17, 64));
+    let array = raw.apply(
+        RawOp::ConstArray(NonZeroU16::new(64).expect("width")),
+        &[zero],
+    )?;
+    assert_eq!(
+        raw.apply(RawOp::Store, &[array, one, one]),
+        Err(Error::InvalidTerm)
+    );
+    let stored = raw.apply(RawOp::Store, &[array, index, one])?;
+    let read = raw.apply(RawOp::Select, &[stored, index])?;
+    let equal = raw.apply(RawOp::Eq, &[read, one])?;
+    let input = raw.declare("p", RawSort::Bool);
+    let mut root = input.expr();
+    for _ in 0..50_000 {
+        root = raw.apply(RawOp::And, &[root, root])?;
+    }
+    let substitution = CheckedSubstitution::new(&raw, &[(input, equal)])?;
+    let output = substitution.apply(&mut raw, &[root])?[0];
+    let mut s = Terms::new();
+    let lower = raw.lower(&mut s, &[output])?;
+    assert_eq!(s.bool_value(lower.term(&s, output)?), Some(true));
+    assert_eq!(raw.topological(&[root])?.len(), 50_001);
+    Ok(())
+}
+
+#[test]
+fn substitutions_are_simultaneous_and_rename_before_inserting_a_free_index() -> Test {
+    let mut a = RawExprArena::new();
+    let w = RawSort::bv(8)?;
+    let x = a.declare("j", w);
+    let y = a.declare("j", w);
+    let j = a.binder("j", w);
+    let diff = a.apply(RawOp::Sub, &[x.expr(), y.expr()])?;
+    let swap = CheckedSubstitution::new(&a, &[(x, y.expr()), (y, x.expr())])?;
+    let result = swap.apply(&mut a, &[diff])?[0];
+    assert_eq!(a.node(result)?.args(), [y.expr(), x.expr()]);
+    assert!(CheckedSubstitution::new(&a, &[(x, y.expr()), (x, x.expr())]).is_err());
+    let predicate = a.apply(RawOp::Eq, &[x.expr(), j.expr()])?;
+    let replace = CheckedSubstitution::new(&a, &[(x, j.expr())])?;
+    let (fresh, body) = replace.apply_under(&mut a, j, predicate)?;
+    assert_ne!(fresh, j);
+    assert_eq!(a.node(body)?.args(), [j.expr(), fresh.expr()]);
+    assert!(matches!(
+        QueryPlan::capture(&a, &[body], &[]),
+        Err(Error::IndexCapture)
+    ));
+    assert_eq!(
+        CheckedSubstitution::instantiate(&mut a, fresh, body, fresh.expr()),
+        Err(Error::IndexCapture)
+    );
+    Ok(())
+}
+
+#[test]
+fn context_rules_reject_cycles_siblings_capture_and_direction_errors() -> Test {
+    for parents in [
+        vec![None, Some(2), Some(1)],
+        vec![None, Some(1)],
+        vec![None, Some(2)],
+        vec![None, None],
+    ] {
+        assert!(matches!(
+            ContextArena::new(&parents),
+            Err(Error::InvalidContext)
+        ));
+    }
+    let tree = ContextArena::new(&[None, Some(0), Some(0), Some(1)])?;
+    let (root, left, right, child) = (tree.id(0)?, tree.id(1)?, tree.id(2)?, tree.id(3)?);
+    assert!(!tree.contains(root, ContextArena::new(&[None])?.id(0)?));
+    let mut a = RawExprArena::new();
+    let x = a.declare("x", RawSort::Bool).expr();
+    let y = a.declare("y", RawSort::Bool).expr();
+    let g = a.declare("g", RawSort::Bool).expr();
+    let yes = a.boolean(true);
+    let witness = a.binder("w", RawSort::Bool);
+    let j = a.binder("j", RawSort::Bool);
+    let mut facts = ScopedFacts::new(&tree, &mut a);
+    let conditional = facts.assume(
+        root,
+        Judgment::CondEq {
+            guard: g,
+            left: x,
+            right: y,
+        },
+    )?;
+    assert_eq!(
+        facts.derive(left, conditional, Use::Forward, None),
+        Err(Error::InvalidContext)
+    );
+    let guard = facts.assume(left, Judgment::TermEq(g, yes))?;
+    let eq = facts.derive(left, conditional, Use::Forward, Some(guard))?;
+    assert_eq!(facts.judgment(child, eq)?, Judgment::TermEq(x, y));
+    assert_eq!(facts.weaken(right, eq), Err(Error::InvalidContext));
+    assert_eq!(
+        facts.derive(right, conditional, Use::Forward, Some(guard)),
+        Err(Error::InvalidContext)
+    );
+    let projection = facts.assume(root, Judgment::ProjExt(x, y))?;
+    let reduction = facts.assume(root, Judgment::SatPreserving(x, y))?;
+    assert_eq!(
+        facts.derive(root, projection, Use::Reverse, None),
+        Err(Error::InvalidContext)
+    );
+    assert_eq!(
+        facts.derive(root, reduction, Use::UnderNegation, None),
+        Err(Error::InvalidContext)
+    );
+    assert_eq!(
+        facts.derive(root, facts.next_id(), Use::Forward, None),
+        Err(Error::InvalidContext)
+    );
+    facts.open_witness(child, witness)?;
+    let local = facts.reflexive(child, witness.expr())?;
+    assert_eq!(
+        facts.close_witness(witness, local),
+        Err(Error::IndexCapture)
+    );
+    let independent = facts.weaken(child, eq)?;
+    assert_eq!(
+        facts
+            .close_witness(witness, independent)
+            .and_then(|id| facts.judgment(left, id))?,
+        Judgment::TermEq(x, y)
+    );
+    facts.introduce(right, j)?;
+    let arbitrary = facts.reflexive(right, j.expr())?;
+    let instance = facts.instantiate(right, arbitrary, j, x)?;
+    assert_eq!(facts.judgment(right, instance)?, Judgment::TermEq(x, x));
+    assert_eq!(facts.introduce(left, j), Err(Error::IndexCapture));
+    Ok(())
+}
+
+#[test]
+fn original_transition_inventory_cannot_be_edited_by_a_proposal() -> Test {
+    let program = ir(
+        0,
+        "fn @branch(%b:bv1) -> () { entry: br_if %b, bad, ok\nbad: trap_exit[9]\nok: ret }",
+    )?;
+    let mut s = Solver::new();
+    let mut p = Procedure::new(&mut s, &program)?;
+    let zero = s.bv_zero(1);
+    p.requested = s.eq(p.entry().value(ValueId(0))?, zero);
+    p.ghost(&mut s, "logical", zero)?;
+    let summary = p.check(&mut s, 4)?;
+    let mut proposal = TransitionDescription::original(&program);
+    let evidence = TransitionEvidence::check(&summary, &proposal)?;
+    assert_eq!(evidence.derivation().address(), at(0));
+    let omitted = proposal.edges.remove(1);
+    assert!(matches!(
+        TransitionEvidence::check(&summary, &proposal),
+        Err(Error::InvalidTransition)
+    ));
+    proposal.edges.insert(1, omitted);
+    let guard = proposal.edges[1].guard;
+    proposal.edges[1].guard = proposal.edges[0].guard;
+    assert!(matches!(
+        TransitionEvidence::check(&summary, &proposal),
+        Err(Error::InvalidTransition)
+    ));
+    proposal.edges[1].guard = guard;
+    let transformed = ir(
+        0,
+        "fn @branch(%b:bv1) -> () { entry: write_reg[0,bv64] 0:bv64\n ret }",
+    )?;
+    let changed = TransitionDescription::original(&transformed);
+    assert!(matches!(
+        TransitionEvidence::check(&summary, &changed),
+        Err(Error::InvalidTransition)
+    ));
+    for source in [BlockId(1), BlockId(2)] {
+        let mut edited = TransitionDescription::original(&program);
+        edited
+            .edges
+            .iter_mut()
+            .find(|e| e.source == source)
+            .expect("reachable")
+            .block = changed.edges[0].block;
+        assert!(matches!(
+            TransitionEvidence::check(&summary, &edited),
+            Err(Error::InvalidTransition)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_raw_statement_keeps_origin_and_validates_even_erased_variables() -> Test {
+    let program = ir(0, ID)?;
+    let mut s = Solver::new();
+    let mut a = RawExprArena::new();
+    let input = a.declare("x", RawSort::bv(8)?);
+    let output = a.declare("x", RawSort::bv(8)?);
+    let tautology = a.apply(RawOp::Eq, &[input.expr(), input.expr()])?;
+    let result = a.apply(RawOp::Eq, &[input.expr(), output.expr()])?;
+    let escaped = a.apply(RawOp::Eq, &[output.expr(), output.expr()])?;
+    let bindings = [
+        (input, BoundarySlot::Parameter(ValueId(0))),
+        (output, BoundarySlot::Return(0)),
+    ];
+    let ensures = [("returned input", result)];
+    let statement = |requested| RawStatement {
+        expressions: &a,
+        bindings: &bindings,
+        requested,
+        requires: tautology,
+        ensures: &ensures,
+    };
+    let p = Procedure::new(&mut s, &program)?;
+    let checked = statement(tautology).check(&mut s, p, 1, &mut budget())?;
+    let root = checked.statement().requested;
+    assert_eq!(a.node(root)?.kind, RawKind::Apply(RawOp::Eq));
+    assert_eq!(s.bool_value(checked.lowering().term(&s, root)?), Some(true));
+    assert_eq!(
+        ScopedEvidence::LiveChecked(checked.summary()).grade(),
+        EvidenceGrade::LiveChecked
+    );
+    let p = Procedure::new(&mut s, &program)?;
+    assert!(matches!(
+        statement(escaped).check(&mut s, p, 1, &mut budget()),
+        Err(Error::UnboundVariable(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn temporary_query_roots_are_not_lost_or_left_on_the_assertion_stack() -> Test {
+    let mut raw = RawExprArena::new();
+    let p = raw.declare("p", RawSort::Bool).expr();
+    let neg = raw.apply(RawOp::Not, &[p])?;
+    let query = QueryPlan::capture(&raw, &[p], &[neg])?;
+    assert_eq!(query.roots(), [p, neg]);
+    assert_eq!(query.assumptions(), [neg]);
+    let mut s = Solver::new();
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut budget())?,
+        sat_smt::SolveResult::Unsat(_)
+    ));
+    assert!(matches!(
+        QueryPlan::capture(&raw, &[p], &[])?.solve(&raw, &mut s, &mut budget())?,
+        sat_smt::SolveResult::Sat(_)
+    ));
+    let no = s.ff();
+    s.assert(no);
+    assert!(matches!(
+        query.solve(&raw, &mut s, &mut budget()),
+        Err(Error::AmbientAssertions)
+    ));
+    Ok(())
+}
+
+#[test]
+fn exhaustion_is_not_a_counterexample_and_packed_work_is_not_charged_twice() -> Test {
+    let program = ir(0, ID)?;
+    let mut s = Solver::new();
+    let p = Procedure::new(&mut s, &program)?;
+    let ample = p.check_with_budget(&mut s, 1, &mut budget())?;
+    assert_eq!(ample.termination(), TerminationStatus::Total);
+    let mut limited = AttemptBudget::new(
+        Work {
+            checker_work: 1,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        p.check_with_budget(&mut s, 1, &mut limited),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    assert_eq!(limited.spent().checker_work, 1);
+    let mut score = AttemptBudget::new(Work::UNLIMITED, 11);
+    assert_eq!(
+        score.charge_batch(Work {
+            linear_work: 7,
+            gf2_packed_work: 6,
+            sat_gates: 1,
+            ..Work::default()
+        }),
+        Ok(())
+    );
+    assert_eq!(score.spent().score(), 11);
+    assert_eq!(
+        score.charge_batch(Work {
+            cdcl_ticks: 2,
+            ..Work::default()
+        }),
+        Err(Exhaustion::BudgetExceeded("score"))
+    );
+    assert_eq!(score.spent().score(), 13);
+    let mut peak = budget().with_peaks(Peaks {
+        live_nodes: 10,
+        retained_bytes: 20,
+    });
+    assert_eq!(
+        peak.reserve(
+            Work::default(),
+            Peaks {
+                live_nodes: 9,
+                retained_bytes: 21
+            }
+        ),
+        Err(Exhaustion::BudgetExceeded("retained_bytes"))
+    );
+    peak.cancellation().store(true, Ordering::Relaxed);
+    assert!(matches!(
+        p.check_with_budget(&mut s, 1, &mut peak),
+        Err(Error::Resource(Exhaustion::Cancelled))
+    ));
+    Ok(())
+}
+
+fn choice(visit: u32, value: u16) -> spec::ChoiceEntry {
+    spec::ChoiceEntry {
+        binary: true,
+        root_context: 0,
+        root_pc: 0,
+        call_path: vec![],
+        site_is_term: false,
+        site_block: 1,
+        site_index: 0,
+        visit,
+        width: 16,
+        value,
+    }
+}
+
+#[test]
+fn replay_records_dynamic_choices_visits_and_rejects_incomplete_or_out_of_domain_runs() -> Test {
+    let program = ir(
+        0,
+        "fn @draw() -> bv16 { entry: jump head(1:bv1,0:bv16)
+        head(%again:bv1,%sum:bv16): %v:bv16 = read_input[0,bv16]
+        %next:bv16 = add %sum,%v
+        br_if %again,head(0:bv1,%next),done
+        done: ret %next }",
+    )?;
+    let reference = parse("fn @ref() -> bv16 { entry: ret 11:bv16 }")?;
+    let mut contract = spec::Contract {
+        symbolic_undefined_flags: true,
+        outputs: vec![(spec::Output::Return(0), spec::Output::Return(0))],
+        ..Default::default()
+    };
+    let case = spec::Case {
+        registers: Default::default(),
+        memory: vec![],
+    };
+    let draws = [choice(0, 7), choice(1, 5)];
+    let compare = |tape: &[spec::ChoiceEntry]| {
+        ReplayService::compare(&program, &reference, &contract, &case, tape, 4)
+    };
+    let replay = compare(&[draws[1].clone(), draws[0].clone()])?;
+    assert_eq!(replay.choices, draws);
+    assert_eq!(replay.actual.outputs[0].low_u64(), 12);
+    assert!(replay.differs());
+    assert!(compare(&draws[..1]).is_err());
+    assert!(compare(&[draws[0].clone(), draws[0].clone()]).is_err());
+    assert!(compare(&[draws[0].clone(), draws[1].clone(), choice(2, 1)]).is_err());
+    let cuts = |visits, blocks| {
+        ReplayService::cuts(
+            &program,
+            &contract,
+            &case,
+            &draws,
+            &[BlockId(1)],
+            visits,
+            blocks,
+        )
+    };
+    let visits = cuts(2, 4)?;
+    assert_eq!(
+        visits
+            .iter()
+            .map(|v| v.params[1].low_u64())
+            .collect::<Vec<_>>(),
+        [0, 7]
+    );
+    assert!(cuts(1, 4).is_err());
+    assert!(cuts(2, 3).is_err());
+    contract.registers.insert(
+        RegId(0),
+        spec::WordInit::Fixed(Bits::from_u64(Width::B8, 1)),
+    );
+    assert!(ReplayService::compare(&program, &reference, &contract, &case, &draws, 4).is_err());
+    let live = spec::Case {
+        registers: [(RegId(0), Bits::from_u64(Width::B8, 1))].into(),
+        memory: vec![],
+    };
+    let false_predicate = r::Predicate::check(
+        ir(8, "fn @never() -> bv1 { entry: ret 0:bv1 }")?.shared_original(),
+        Box::default(),
+        r::Moment::Entry,
+        &Default::default(),
+        &[],
+    )?;
+    contract.requires = Some(r::Precondition {
+        conjuncts: Box::new([r::Requirement::Predicate(false_predicate)]),
+    });
+    assert!(
+        ReplayService::compare(&program, &reference, &contract, &live, &draws, 4)
+            .expect_err("guard")
+            .contains("preconditions")
+    );
+    assert!(
+        ReplayService::cuts(&program, &contract, &live, &draws, &[], 0, 4)
+            .expect_err("guard")
+            .contains("preconditions")
+    );
+    Ok(())
+}
+
+#[test]
+fn paired_replay_runs_the_original_callee_and_couples_real_host_draws() -> Test {
+    let build = |increment| -> Result<_, r::Refusal> {
+        let root = ir(
+            0,
+            "fn @root() -> bv8 { entry: call 0:bv32, 4:bv64, next
+            next: %r:bv8 = read_reg[0,bv8]\n ret %r }",
+        )?;
+        let callee = ir(
+            4,
+            &format!(
+                "fn @child() -> () {{ entry: %v:bv8 = read_input[3,bv8]
+            %y:bv8 = add %v, {increment}:bv8\n write_reg[0,bv8] %y\n ret }}"
+            ),
+        )?;
+        let d = domain();
+        r::OriginalBodies::new(
+            at(0),
+            [root, callee],
+            observation(&d),
+            d,
+            Default::default(),
+        )
+    };
+    let left = build(1)?;
+    let right = build(2)?;
+    let witness = |body: &r::OriginalBodies, draw| -> Result<_, r::Refusal> {
+        let call = r::CallOccurrence {
+            site: *body.invocation(at(0), BlockId(0), at(4))?.site(),
+            occurrence: 0,
+        };
+        let key = r::EventKey {
+            invocation: r::InvocationPath(Box::new([call])),
+            site: Site::Inst(BlockId(0), 0),
+            ordinal: 0,
+        };
+        Ok(r::Witness {
+            subject: body.subject(),
+            initial: Default::default(),
+            replies: Box::new([r::RecordedReply {
+                key,
+                reply: r::Reply::Input {
+                    source: 3,
+                    value: Bits::from_u64(Width::B8, draw),
+                },
+            }]),
+        })
+    };
+    let point = r::ReplayPoint {
+        owner: at(4),
+        site: Site::Inst(BlockId(0), 1),
+        phase: r::Phase::After,
+        occurrence: 0,
+    };
+    let prefix = ReplayService::entry(&left, witness(&left, 9)?, Some(point), Default::default())?;
+    assert_eq!(
+        prefix.observation().value(r::Probe::Result(0)),
+        Some(Bits::from_u64(Width::B8, 10))
+    );
+    assert_eq!(
+        ScopedEvidence::ConcreteReplay(&prefix).grade(),
+        EvidenceGrade::ConcreteReplay
+    );
+    assert_eq!(prefix.observation().exit, None);
+    let pair = |b, draw| {
+        ReplayService::coupled(
+            &left,
+            b,
+            [
+                witness(&left, 9).expect("left"),
+                witness(b, draw).expect("right"),
+            ],
+            r::InputCoupling::Exact,
+            Default::default(),
+        )
+    };
+    let result = pair(&right, 9)?;
+    assert!(result.differs);
+    assert_eq!(result.first.observation().returned[0].low_u64(), 10);
+    assert_eq!(result.second.observation().returned[0].low_u64(), 11);
+    assert_eq!(result.first.consumed_replies()[0].key.ordinal, 0);
+    assert!(!pair(&left, 9)?.differs);
+    assert!(matches!(pair(&right, 10), Err(r::Refusal::HostMismatch)));
+    assert!(matches!(
+        ReplayService::entry(
+            &left,
+            witness(&left, 9)?,
+            None,
+            r::ReplayLimits { steps: 1, depth: 0 }
+        ),
+        Err(r::Refusal::Budget(_))
+    ));
+    Ok(())
+}

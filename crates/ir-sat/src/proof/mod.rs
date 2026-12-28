@@ -9,15 +9,20 @@
 //! Evidence here is about those formulas, not authority to replace a machine
 //! invocation, mint a receipt, or turn a cut countermodel into a replay.
 
+mod budget;
 mod check;
+mod context;
 mod cut;
 mod diagnostic;
+mod evidence;
+mod expr;
 mod linear;
 mod logic;
 mod measure;
 mod memory;
 mod native;
 mod phase;
+mod plan;
 mod procedure;
 mod replay;
 mod segment;
@@ -25,22 +30,37 @@ mod state;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod transition;
 
-pub use check::{Checked, EvidenceKind, Execution, Obligation};
+pub use budget::{AttemptBudget, Exhaustion, Peaks, ProofProductionFailure, Work};
+pub use check::{Checked, EvidenceKind, Execution};
+pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, Use};
 pub use cut::{Annotation, Cut, Origin, Progress};
 pub use diagnostic::{Classification, Diagnostic, ReplayWitness};
+pub use evidence::{
+    ContractKey, EnvironmentKey, EvidenceGrade, ObservationKey, ProblemKey, SPINE_VERSION,
+    ScopedEvidence, SemanticsProfile, SubjectKey, TerminationRequirement, UndefinedChoices,
+};
+pub use expr::{
+    BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena, RawKind, RawNode, RawOp,
+    RawSort,
+};
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};
 pub use measure::Unsigned;
 pub use memory::{Byte, Layout, Slice, Snapshot};
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
-pub use procedure::{Point, Procedure};
+pub use plan::{AggregationRule, LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan};
+pub use procedure::{BoundarySlot, CheckedStatement, Point, Procedure, RawStatement};
+pub use replay::{CoupledReplay, OriginalReplay, ReplayService};
+pub use sat_smt::linear_bridge::BridgeLimit;
 pub use sat_smt::{
     BvVal, CheckTelemetry, Gf2PackedDecline, Kind, LinearFallback, Solver, Sort, Term, Terms,
 };
 pub use segment::{Arm, Goal};
 pub use state::{GhostState, Map, State};
 pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
+pub use transition::{OriginalEdge, TransitionDescription, TransitionEvidence};
 
 pub(crate) use check::{Discharge, QueryBudget, query};
 pub(crate) use phase::Product;
@@ -64,6 +84,9 @@ pub enum Error {
     RankArity,
     RankWidth,
     InvalidTerm,
+    InvalidContext,
+    InvalidTransition,
+    Resource(Exhaustion),
     Footprint(String),
     AmbientAssertions,
     EmptyDomain(Origin),
@@ -83,6 +106,12 @@ pub enum Error {
     Diagnostic(Box<Diagnostic>),
     Refuted { from: Origin, goal: Goal },
     Solver(sat_smt::Reason),
+}
+
+impl From<Exhaustion> for Error {
+    fn from(reason: Exhaustion) -> Self {
+        Self::Resource(reason)
+    }
 }
 
 impl From<sat_smt::Reason> for Error {

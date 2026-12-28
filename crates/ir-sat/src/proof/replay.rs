@@ -11,6 +11,31 @@ use ir_core::{
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
 use sat_smt::{Model, Solver, Term, Terms};
 
+/// Shared original-body replay entry points. `compare` and `cuts` use the
+/// native contract host; `entry` and `coupled` use the receipt invocation
+/// stack and host. Neither accepts replacement summaries or symbolic states.
+pub struct ReplayService;
+
+#[derive(Debug)]
+pub struct OriginalReplay {
+    pub actual: crate::spec::Observations,
+    pub expected: crate::spec::Observations,
+    pub choices: Vec<crate::spec::ChoiceEntry>,
+}
+
+impl OriginalReplay {
+    pub fn differs(&self) -> bool {
+        self.actual != self.expected
+    }
+}
+
+#[derive(Debug)]
+pub struct CoupledReplay {
+    pub first: crate::receipt::ReplayedRun,
+    pub second: crate::receipt::ReplayedRun,
+    pub differs: bool,
+}
+
 struct Host<'a> {
     plan: &'a Procedure<'a>,
     s: &'a mut Terms,

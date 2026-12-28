@@ -1,0 +1,492 @@
+//! The pre-rewrite statement DAG. There is deliberately no `from_term`:
+//! solver constructors can discard whole subexpressions, including binders.
+
+use super::{BvVal, Error, Sort, Term, Terms};
+use std::{
+    collections::HashMap,
+    num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+pub(super) fn fresh_arena() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("semantic arena identity space exhausted")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RawSort {
+    Bool,
+    Bv(NonZeroU16),
+    Array {
+        index: NonZeroU16,
+        value: NonZeroU16,
+    },
+}
+
+impl RawSort {
+    pub fn bv(width: u16) -> Result<Self, Error> {
+        Ok(Self::Bv(NonZeroU16::new(width).ok_or(Error::InvalidTerm)?))
+    }
+
+    fn width(self) -> Result<u16, Error> {
+        if let Self::Bv(w) = self {
+            Ok(w.get())
+        } else {
+            Err(Error::InvalidTerm)
+        }
+    }
+}
+
+impl From<RawSort> for Sort {
+    fn from(sort: RawSort) -> Self {
+        match sort {
+            RawSort::Bool => Self::Bool,
+            RawSort::Bv(w) => Self::BitVec(w.get().into()),
+            RawSort::Array { index, value } => Self::Array {
+                index: index.get().into(),
+                value: value.get().into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExprId {
+    arena: u32,
+    index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeclId(ExprId);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BinderId(ExprId);
+
+impl DeclId {
+    pub fn expr(self) -> ExprId {
+        self.0
+    }
+}
+impl BinderId {
+    pub fn expr(self) -> ExprId {
+        self.0
+    }
+}
+
+/// The core used by the proof rules and by `word::lower` for pure IR.
+/// Comparisons produce Bool, never the machine encoding bv1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RawOp {
+    Not,
+    And,
+    Or,
+    Xor,
+    Implies,
+    Eq,
+    Ite,
+    BvNot,
+    BvNeg,
+    BvAnd,
+    BvOr,
+    BvXor,
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    SDiv,
+    URem,
+    SRem,
+    Shl,
+    LShr,
+    AShr,
+    Rol,
+    Ror,
+    Ult,
+    Ule,
+    Slt,
+    Sle,
+    Concat,
+    Extract { hi: u16, lo: u16 },
+    Zext(u16),
+    Sext(u16),
+    Select,
+    Store,
+    ConstArray(NonZeroU16),
+}
+
+impl RawOp {
+    fn result(self, args: &[RawSort]) -> Result<RawSort, Error> {
+        use RawOp::*;
+        use RawSort::{Array, Bool, Bv};
+        let invalid = Error::InvalidTerm;
+        match (self, args) {
+            (Not, [Bool]) | (And | Or | Xor | Implies, [Bool, Bool]) => Ok(Bool),
+            (Eq, [a, b]) if a == b => Ok(Bool),
+            (Ite, [Bool, a, b]) if a == b => Ok(*a),
+            (BvNot | BvNeg, [a @ Bv(_)]) => Ok(*a),
+            (
+                BvAnd | BvOr | BvXor | Add | Sub | Mul | UDiv | SDiv | URem | SRem | Shl | LShr
+                | AShr | Rol | Ror,
+                [a @ Bv(_), b],
+            ) if a == b => Ok(*a),
+            (Ult | Ule | Slt | Sle, [a @ Bv(_), b]) if a == b => Ok(Bool),
+            (Concat, [a, b]) => RawSort::bv(a.width()?.checked_add(b.width()?).ok_or(invalid)?),
+            (Extract { hi, lo }, [a]) if lo <= hi && hi < a.width()? => RawSort::bv(hi - lo + 1),
+            (Zext(n) | Sext(n), [a]) => RawSort::bv(a.width()?.checked_add(n).ok_or(invalid)?),
+            (Select, [Array { index, value }, Bv(i)]) if index == i => Ok(Bv(*value)),
+            (Store, [a @ Array { index, value }, Bv(i), Bv(v)]) if index == i && value == v => {
+                Ok(*a)
+            }
+            (ConstArray(index), [Bv(value)]) => Ok(Array {
+                index,
+                value: *value,
+            }),
+            _ => Err(invalid),
+        }
+    }
+
+    fn lower(self, s: &mut Terms, a: &[Term]) -> Term {
+        use RawOp::*;
+        match self {
+            Not => s.not(a[0]),
+            And => s.and2(a[0], a[1]),
+            Or => s.or2(a[0], a[1]),
+            Xor => s.xor(a[0], a[1]),
+            Implies => s.implies(a[0], a[1]),
+            Eq => s.eq(a[0], a[1]),
+            Ite => s.ite(a[0], a[1], a[2]),
+            BvNot => s.bvnot(a[0]),
+            BvNeg => s.bvneg(a[0]),
+            BvAnd => s.bvand(a[0], a[1]),
+            BvOr => s.bvor(a[0], a[1]),
+            BvXor => s.bvxor(a[0], a[1]),
+            Add => s.bvadd(a[0], a[1]),
+            Sub => s.bvsub(a[0], a[1]),
+            Mul => s.bvmul(a[0], a[1]),
+            UDiv => s.bvudiv(a[0], a[1]),
+            SDiv => s.bvsdiv(a[0], a[1]),
+            URem => s.bvurem(a[0], a[1]),
+            SRem => s.bvsrem(a[0], a[1]),
+            Shl => s.bvshl(a[0], a[1]),
+            LShr => s.bvlshr(a[0], a[1]),
+            AShr => s.bvashr(a[0], a[1]),
+            Rol => s.bvrol(a[0], a[1]),
+            Ror => s.bvror(a[0], a[1]),
+            Ult => s.bvult(a[0], a[1]),
+            Ule => s.bvule(a[0], a[1]),
+            Slt => s.bvslt(a[0], a[1]),
+            Sle => s.bvsle(a[0], a[1]),
+            Concat => s.concat(a[0], a[1]),
+            Extract { hi, lo } => s.extract(a[0], hi.into(), lo.into()),
+            Zext(n) => s.zext(a[0], n.into()),
+            Sext(n) => s.sext(a[0], n.into()),
+            Select => s.select(a[0], a[1]),
+            Store => s.store(a[0], a[1], a[2]),
+            ConstArray(index) => s.const_array(index.get().into(), a[0]),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Hash)]
+pub enum RawKind {
+    Bool(bool),
+    Bv(BvVal),
+    Declaration(String),
+    Bound(String),
+    Apply(RawOp),
+}
+
+#[derive(Debug, Eq, PartialEq, Hash)]
+pub struct RawNode {
+    pub sort: RawSort,
+    pub kind: RawKind,
+    // All operations have arity at most three. No allocation per operand list.
+    args: [ExprId; 3],
+    arity: u8,
+}
+
+impl RawNode {
+    pub fn args(&self) -> &[ExprId] {
+        &self.args[..self.arity as usize]
+    }
+}
+
+#[derive(Debug)]
+pub struct RawExprArena {
+    id: u32,
+    nodes: Vec<Arc<RawNode>>,
+    intern: HashMap<Arc<RawNode>, ExprId>,
+}
+
+impl Default for RawExprArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RawExprArena {
+    pub fn new() -> Self {
+        Self {
+            id: fresh_arena(),
+            nodes: Vec::new(),
+            intern: HashMap::new(),
+        }
+    }
+
+    pub fn node(&self, id: ExprId) -> Result<&RawNode, Error> {
+        if id.arena != self.id {
+            return Err(Error::InvalidTerm);
+        }
+        Ok(&self.nodes[id.index as usize])
+    }
+
+    pub fn sort(&self, id: ExprId) -> Result<RawSort, Error> {
+        Ok(self.node(id)?.sort)
+    }
+
+    fn insert(&mut self, sort: RawSort, kind: RawKind, args: &[ExprId]) -> ExprId {
+        let fresh = matches!(kind, RawKind::Declaration(_) | RawKind::Bound(_));
+        let mut node = RawNode {
+            sort,
+            kind,
+            args: [ExprId { arena: 0, index: 0 }; 3],
+            arity: args.len() as u8,
+        };
+        node.args[..args.len()].copy_from_slice(args);
+        if !fresh && let Some(&id) = self.intern.get(&node) {
+            return id;
+        }
+        let id = ExprId {
+            arena: self.id,
+            index: self
+                .nodes
+                .len()
+                .try_into()
+                .expect("raw expression space exhausted"),
+        };
+        let node = Arc::new(node);
+        if !fresh {
+            self.intern.insert(Arc::clone(&node), id);
+        }
+        self.nodes.push(node);
+        id
+    }
+
+    pub fn declare(&mut self, name: impl Into<String>, sort: RawSort) -> DeclId {
+        DeclId(self.insert(sort, RawKind::Declaration(name.into()), &[]))
+    }
+
+    pub fn binder(&mut self, name: impl Into<String>, sort: RawSort) -> BinderId {
+        BinderId(self.insert(sort, RawKind::Bound(name.into()), &[]))
+    }
+
+    pub fn boolean(&mut self, value: bool) -> ExprId {
+        self.insert(RawSort::Bool, RawKind::Bool(value), &[])
+    }
+
+    pub fn bv(&mut self, value: BvVal) -> ExprId {
+        let width = NonZeroU16::new(value.width() as u16).expect("BvVal width");
+        self.insert(RawSort::Bv(width), RawKind::Bv(value), &[])
+    }
+
+    pub fn apply(&mut self, op: RawOp, args: &[ExprId]) -> Result<ExprId, Error> {
+        if args.len() > 3 {
+            return Err(Error::InvalidTerm);
+        }
+        let mut sorts = [RawSort::Bool; 3];
+        for (sort, &id) in sorts.iter_mut().zip(args) {
+            *sort = self.sort(id)?;
+        }
+        let sort = op.result(&sorts[..args.len()])?;
+        Ok(self.insert(sort, RawKind::Apply(op), args))
+    }
+
+    /// Dense, child-first IDs allow an iterative mark followed by a linear
+    /// sweep. Shared children are visited once even in a diamond chain.
+    pub fn topological(&self, roots: &[ExprId]) -> Result<Vec<ExprId>, Error> {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = roots.to_vec();
+        let mut order = Vec::new();
+        while let Some(id) = stack.pop() {
+            let node = self.node(id)?;
+            if !std::mem::replace(&mut seen[id.index as usize], true) {
+                stack.extend_from_slice(node.args());
+            }
+        }
+        for (index, marked) in seen.into_iter().enumerate() {
+            if marked {
+                order.push(ExprId {
+                    arena: self.id,
+                    index: index as u32,
+                });
+            }
+        }
+        Ok(order)
+    }
+
+    pub fn lower(&self, s: &mut Terms, roots: &[ExprId]) -> Result<Lowering, Error> {
+        self.lower_bound(s, roots, &[])
+    }
+
+    pub(super) fn lower_bound(
+        &self,
+        s: &mut Terms,
+        roots: &[ExprId],
+        bindings: &[(DeclId, Term)],
+    ) -> Result<Lowering, Error> {
+        let mut terms = vec![None; self.nodes.len()];
+        for &(decl, term) in bindings {
+            if term.index() >= s.len()
+                || Sort::from(self.sort(decl.0)?) != s.sort(term)
+                || terms[decl.0.index as usize].replace(term).is_some()
+            {
+                return Err(Error::InvalidTerm);
+            }
+        }
+        for id in self.topological(roots)? {
+            let n = self.node(id)?;
+            let index = id.index as usize;
+            if terms[index].is_some() {
+                continue;
+            }
+            let term = match &n.kind {
+                RawKind::Bool(b) => s.bool_val(*b),
+                RawKind::Bv(v) => s.bv(v.clone()),
+                RawKind::Declaration(name) | RawKind::Bound(name) => s.declare(name, n.sort.into()),
+                RawKind::Apply(op) => {
+                    let child =
+                        |i: usize| terms[n.args[i].index as usize].expect("topological child");
+                    let a = child(0);
+                    match n.arity {
+                        1 => op.lower(s, &[a]),
+                        2 => op.lower(s, &[a, child(1)]),
+                        _ => op.lower(s, &[a, child(1), child(2)]),
+                    }
+                }
+            };
+            terms[index] = Some(term);
+        }
+        Ok(Lowering {
+            raw: self.id,
+            solver: s.arena_id(),
+            terms,
+        })
+    }
+}
+
+/// A single invocation. Two lowerings deliberately get independent fresh
+/// declarations. The map is a construction record, not a proof of rewriting.
+#[derive(Debug)]
+pub struct Lowering {
+    raw: u32,
+    solver: u64,
+    terms: Vec<Option<Term>>,
+}
+
+impl Lowering {
+    pub fn term(&self, s: &Terms, id: ExprId) -> Result<Term, Error> {
+        if self.raw != id.arena || self.solver != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        self.terms
+            .get(id.index as usize)
+            .copied()
+            .flatten()
+            .ok_or(Error::InvalidTerm)
+    }
+}
+
+#[derive(Debug)]
+pub struct CheckedSubstitution {
+    arena: u32,
+    pairs: HashMap<ExprId, ExprId>,
+}
+
+impl CheckedSubstitution {
+    pub fn new(raw: &RawExprArena, pairs: &[(DeclId, ExprId)]) -> Result<Self, Error> {
+        let mut map = HashMap::with_capacity(pairs.len());
+        for &(decl, value) in pairs {
+            if raw.sort(decl.0)? != raw.sort(value)? || map.insert(decl.0, value).is_some() {
+                return Err(Error::InvalidTerm);
+            }
+        }
+        Ok(Self {
+            arena: raw.id,
+            pairs: map,
+        })
+    }
+
+    pub fn apply(&self, raw: &mut RawExprArena, roots: &[ExprId]) -> Result<Vec<ExprId>, Error> {
+        self.rebuild(raw, roots, None)
+    }
+
+    /// Alpha-rename the clause's binder *in the template only*. Replacement
+    /// expressions are opaque: a free occurrence of the old index stays free.
+    pub fn apply_under(
+        &self,
+        raw: &mut RawExprArena,
+        binder: BinderId,
+        body: ExprId,
+    ) -> Result<(BinderId, ExprId), Error> {
+        let old = raw.node(binder.0)?;
+        let RawKind::Bound(name) = &old.kind else {
+            return Err(Error::IndexCapture);
+        };
+        let fresh = raw.binder(name.clone(), old.sort);
+        let body = self.rebuild(raw, &[body], Some((binder.0, fresh.0)))?[0];
+        Ok((fresh, body))
+    }
+
+    pub fn instantiate(
+        raw: &mut RawExprArena,
+        binder: BinderId,
+        body: ExprId,
+        value: ExprId,
+    ) -> Result<ExprId, Error> {
+        if raw.sort(binder.0)? != raw.sort(value)? || raw.topological(&[value])?.contains(&binder.0)
+        {
+            return Err(Error::IndexCapture);
+        }
+        Ok(Self::new(raw, &[])?.rebuild(raw, &[body], Some((binder.0, value)))?[0])
+    }
+
+    fn rebuild(
+        &self,
+        raw: &mut RawExprArena,
+        roots: &[ExprId],
+        bound: Option<(ExprId, ExprId)>,
+    ) -> Result<Vec<ExprId>, Error> {
+        if self.arena != raw.id {
+            return Err(Error::InvalidTerm);
+        }
+        let mut result = vec![None; raw.nodes.len()];
+        for id in raw.topological(roots)? {
+            let node = raw.node(id)?;
+            let new = if let Some((_, replacement)) = bound.filter(|(key, _)| *key == id) {
+                replacement
+            } else if let Some(&replacement) = self.pairs.get(&id) {
+                replacement
+            } else if let RawKind::Apply(op) = node.kind {
+                let mut args = node.args;
+                for a in &mut args[..node.arity as usize] {
+                    *a = result[a.index as usize].expect("topological child");
+                }
+                if args == node.args {
+                    id
+                } else {
+                    raw.apply(op, &args[..node.arity as usize])?
+                }
+            } else {
+                id
+            };
+            result[id.index as usize] = Some(new);
+        }
+        Ok(roots
+            .iter()
+            .map(|id| result[id.index as usize].expect("root"))
+            .collect())
+    }
+}
