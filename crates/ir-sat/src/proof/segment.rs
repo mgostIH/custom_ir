@@ -2,7 +2,7 @@
 //! failed assertions contribute counterexamples; none become assumptions.
 //! Keep differences in positive polarity (some use a fresh byte witness).
 
-use super::{Edge, Error};
+use super::{Clauses, Edge, Error, Universal, logic::Candidate};
 use crate::footprint::{ByteRange, Footprint, symbolic};
 use sat_smt::{Sort, Term, Terms};
 
@@ -33,7 +33,11 @@ pub struct Arm<S, const N: usize> {
     pub(super) edge: Edge<N>,
     pub(super) guard: Term,
     pub(super) live: S,
-    pub(super) violations: Vec<(Goal, Term)>,
+    pub(super) violations: Vec<(Goal, Term, String)>,
+    pub(super) universals: Vec<Universal>,
+    pub(super) candidates: Vec<Candidate>,
+    // Only a kernel-checked callee can contribute consequences here.
+    pub(super) consequences: Clauses,
 }
 
 impl<S, const N: usize> Arm<S, N> {
@@ -44,20 +48,49 @@ impl<S, const N: usize> Arm<S, N> {
             guard,
             live,
             violations: Vec::new(),
+            universals: Vec::new(),
+            candidates: Vec::new(),
+            consequences: Clauses::default(),
         }
     }
 
     /// The executor reached a bound on these paths. They must be infeasible.
     pub fn clipped(&mut self, s: &Terms, path: Term) -> Result<(), Error> {
         boolean(s, path)?;
-        self.violations.push((Goal::Clipped, path));
+        self.violations.push((Goal::Clipped, path, String::new()));
         Ok(())
     }
 
     pub fn require(&mut self, s: &mut Terms, assertion: Term) -> Result<(), Error> {
         boolean(s, assertion)?;
-        self.violations.push((Goal::Assertion, s.not(assertion)));
+        self.violations
+            .push((Goal::Assertion, s.not(assertion), String::new()));
         Ok(())
+    }
+
+    pub fn require_named(
+        &mut self,
+        s: &mut Terms,
+        name: impl Into<String>,
+        assertion: Term,
+    ) -> Result<(), Error> {
+        boolean(s, assertion)?;
+        self.violations
+            .push((Goal::Assertion, s.not(assertion), name.into()));
+        Ok(())
+    }
+
+    pub fn instantiate(&mut self, label: impl Into<String>, term: Term) {
+        self.candidates
+            .push(Candidate::Explicit(label.into(), term));
+    }
+
+    pub fn read_mem(&mut self, address: Term) {
+        self.candidates.push(Candidate::ReadMem(address));
+    }
+
+    pub fn cursor(&mut self, term: Term) {
+        self.candidates.push(Candidate::Cursor(term));
     }
 
     /// Check all unsigned indices below `bound` by looking for one fresh
@@ -71,12 +104,20 @@ impl<S, const N: usize> Arm<S, N> {
         if bound.index() >= s.len() || !s.sort(bound).is_bv() {
             return Err(Error::InvalidTerm);
         }
-        let index = s.declare_bv("segment_index", s.width(bound));
-        let inside = s.bvult(index, bound);
-        let holds = assertion(s, index)?;
-        boolean(s, holds)?;
-        let required = s.implies(inside, holds);
-        self.require(s, required)
+        let lo = s.bv_zero(s.width(bound));
+        self.for_all_range(s, lo, bound, assertion)
+    }
+
+    pub fn for_all_range(
+        &mut self,
+        s: &mut Terms,
+        lo: Term,
+        hi: Term,
+        assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
+    ) -> Result<(), Error> {
+        self.universals
+            .push(Universal::new(s, "bounded assertion", lo, hi, assertion)?);
+        Ok(())
     }
 
     /// Final-state frame outside the permitted physical write set. Both
@@ -102,7 +143,8 @@ impl<S, const N: usize> Arm<S, N> {
             let byte = s.declare_bv("segment_frame", 64);
             let may_write = symbolic::contains(s, byte, permitted);
             let framed = symbolic::frame_at(s, entry, exit, byte, may_write);
-            self.violations.push((Goal::Frame, s.not(framed)));
+            self.violations
+                .push((Goal::Frame, s.not(framed), String::new()));
         }
         Ok(())
     }
@@ -124,7 +166,7 @@ impl<S, const N: usize> Arm<S, N> {
         }
         let hit =
             symbolic::modular_overlap(s, start, effect, protected).map_err(Error::Footprint)?;
-        self.violations.push((Goal::Exclusion, hit));
+        self.violations.push((Goal::Exclusion, hit, String::new()));
         Ok(())
     }
 }

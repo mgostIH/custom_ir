@@ -11,15 +11,34 @@
 
 mod check;
 mod cut;
+mod diagnostic;
+mod linear;
+mod logic;
 mod measure;
+mod memory;
+mod native;
 mod phase;
+mod procedure;
+mod replay;
 mod segment;
+mod state;
+mod summary;
+#[cfg(test)]
+mod tests;
 
-pub use check::{Checked, Execution};
+pub use check::{Checked, EvidenceKind, Execution, Obligation};
 pub use cut::{Annotation, Cut, Origin, Progress};
+pub use diagnostic::{Classification, Diagnostic};
+pub use linear::LinearMap;
+pub use logic::{Clauses, ProvedUniversal, Universal};
 pub use measure::Unsigned;
+pub use memory::{Byte, Layout, Slice, Snapshot};
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
+pub use procedure::{Point, Procedure};
+pub use sat_smt::{BvVal, Kind, Solver, Sort, Term, Terms};
 pub use segment::{Arm, Goal};
+pub use state::{GhostState, Map, State};
+pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
 
 pub(crate) use check::{Discharge, QueryBudget, query};
 pub(crate) use phase::Product;
@@ -46,6 +65,20 @@ pub enum Error {
     Footprint(String),
     AmbientAssertions,
     EmptyDomain(Origin),
+    NarrowedDomain,
+    IndexCapture,
+    UnboundVariable(String),
+    UnknownUniversal(String),
+    OutOfBounds(String),
+    DuplicateLabel(String),
+    InvalidGhost(String),
+    AbiMismatch,
+    DependencyCycle(Vec<String>),
+    MissingDependency(String),
+    PartialDependency,
+    ConditionalDependency,
+    Unsupported(String),
+    Diagnostic(Box<Diagnostic>),
     Refuted { from: Origin, goal: Goal },
     Solver(sat_smt::Reason),
 }

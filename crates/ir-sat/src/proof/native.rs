@@ -1,0 +1,561 @@
+//! The trusted adapter: one real IR block per step. Cut declarations and
+//! ghost updates never participate in machine operand or guard resolution.
+
+use super::{
+    Annotation, Arm, Boundary, CheckedSummary, Clauses, Cut, Edge, Error, Execution, Layout,
+    Origin, Phase, PhaseGraph, Procedure, Progress, Slice, State, TerminationStatus, Universal,
+    logic::Candidate,
+};
+use crate::{
+    footprint::{Commit, Footprint, symbolic},
+    word,
+};
+use ir_core::ast::{self, BlockId, Op, Operand, Term as Exit};
+use sat_smt::{Term, Terms};
+
+pub(super) struct Native<'p, 'a> {
+    plan: &'p Procedure<'a>,
+    phases: Vec<usize>,
+    exit: usize,
+}
+
+fn edge(target: usize) -> Edge<1> {
+    Edge { target, steps: [1] }
+}
+
+/// Relate a decoded near return to the original little-endian stack slot.
+/// This is a formula, not a rewrite or a license to follow a continuation.
+pub(super) fn stack_return(
+    s: &mut Terms,
+    program: &crate::receipt::Program,
+    entry: &State,
+    exit: &State,
+) -> Result<(Term, Term), Error> {
+    let abi = program.stack_abi().ok_or(Error::AbiMismatch)?;
+    let (context, target) = exit.transfer.ok_or(Error::AbiMismatch)?;
+    let sp = entry.reg(abi.stack_pointer)?;
+    let mut slot = s.select(entry.ram, sp);
+    let after = s.select(exit.ram, sp);
+    let mut intact = s.eq(slot, after);
+    for offset in 1..8 {
+        let n = s.bv_u64(offset, 64);
+        let at = s.bvadd(sp, n);
+        let byte = s.select(entry.ram, at);
+        slot = s.concat(byte, slot);
+        let after = s.select(exit.ram, at);
+        let equal = s.eq(byte, after);
+        intact = s.and2(intact, equal);
+    }
+    let adjust = s.bv_u64(u64::from(abi.call_return_stack_adjust), 64);
+    let next = s.bvadd(sp, adjust);
+    let mode = s.bv_u64(u64::from(program.entry().context.0), 32);
+    let context = s.eq(context, mode);
+    let token = s.eq(target, slot);
+    let popped = s.eq(exit.reg(abi.stack_pointer)?, next);
+    Ok((s.and(&[intact, context, token, popped]), slot))
+}
+
+#[derive(Clone)]
+pub(super) struct Live {
+    state: State,
+    trapped: bool,
+}
+
+fn operand(s: &mut Terms, state: &State, arg: &Operand) -> Result<Term, Error> {
+    match arg {
+        Operand::Imm(bits) => Ok(word::constant(s, bits)),
+        Operand::Value(id) => state.value(*id),
+    }
+}
+
+fn enter(
+    s: &mut Terms,
+    f: &ast::Function,
+    state: &mut State,
+    next: &ast::Edge,
+) -> Result<(), Error> {
+    let args = next
+        .args
+        .iter()
+        .map(|arg| operand(s, state, arg))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (param, term) in f.blocks[next.block.0 as usize].params.iter().zip(args) {
+        state.values.insert(param.id, term);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Step {
+    checks: Vec<(String, Term)>,
+    reads: Vec<Term>,
+}
+
+impl<'p, 'a> Native<'p, 'a> {
+    pub fn new(plan: &'p Procedure<'a>) -> Result<(Self, PhaseGraph<1>), Error> {
+        let original = plan.program.original();
+        let f = original.function();
+        let mut blocks = original.reverse_postorder().to_vec();
+        blocks.sort_unstable();
+        let mut phases = vec![usize::MAX; f.blocks.len()];
+        for (i, b) in blocks.iter().enumerate() {
+            phases[b.0 as usize] = i;
+        }
+        if plan
+            .points
+            .keys()
+            .chain(plan.calls.keys())
+            .any(|b| phases[b.0 as usize] == usize::MAX)
+        {
+            return Err(Error::Unsupported(
+                "proof annotation outside reachable CFG".into(),
+            ));
+        }
+        let exit = blocks.len();
+        let mut nodes = Vec::new();
+        let mut has_exit = false;
+        for id in blocks {
+            let index = id.0 as usize;
+            let term = &f.blocks[index].term;
+            let mut edges = term
+                .edges()
+                .map(|e| edge(phases[e.block.0 as usize]))
+                .collect::<Vec<_>>();
+            if edges.is_empty() {
+                edges.push(edge(exit));
+                has_exit = true;
+            }
+            let cut = plan.points.get(&id).is_some_and(|p| p.cut);
+            let boundary = if cut { Boundary::Cut } else { Boundary::Flow };
+            nodes.push(Phase {
+                locations: [index],
+                boundary,
+                edges,
+            });
+        }
+        if has_exit {
+            nodes.push(Phase {
+                locations: [f.blocks.len()],
+                boundary: Boundary::Exit,
+                edges: Vec::new(),
+            });
+        }
+        let progress = match plan.termination {
+            TerminationStatus::Total => Progress::Ranked,
+            TerminationStatus::Partial => Progress::Matched,
+        };
+        Ok((
+            Self { plan, phases, exit },
+            PhaseGraph::new(nodes, progress)?,
+        ))
+    }
+
+    fn transfer(
+        &self,
+        s: &mut Terms,
+        state: &mut State,
+        step: &mut Step,
+        access: ast::Access,
+        address: Term,
+        store: Option<Term>,
+    ) -> Result<Option<Term>, Error> {
+        let span = s.bv_u64(u64::from(access.width.bits() / 8), s.width(address));
+        let bytes = Slice::new(s, self.plan.target(), state.ram, address, span)?;
+        let aligned = s.aligned(address, u64::from(access.align));
+        step.checks.push((
+            "canonical, aligned, non-wrapping transfer".into(),
+            s.and2(bytes.valid(), aligned),
+        ));
+        let footprint =
+            Footprint::new(access, Commit::Uniform(s.tt())).map_err(Error::Footprint)?;
+        let mut loaded = None;
+        for lane in footprint.lanes() {
+            let offset = s.bv_u64(lane.offset, s.width(address));
+            let at = s.bvadd(address, offset);
+            let physical = s.zext(at, 64 - s.width(at));
+            if let Some(value) = store {
+                let allowed = Layout::covers(s, &self.plan.layout.modifies, physical)?;
+                step.checks
+                    .push((format!("modifies byte +{}", lane.offset), allowed));
+                let byte = s.extract(value, lane.shift + 7, lane.shift);
+                state.ram = s.store(state.ram, physical, byte);
+            } else {
+                let allowed = Layout::covers(s, &self.plan.layout.reads, physical)?;
+                step.checks
+                    .push((format!("reads byte +{}", lane.offset), allowed));
+                step.reads.push(at);
+                if at != physical {
+                    step.reads.push(physical);
+                }
+                let byte = s.select(state.ram, physical);
+                loaded = Some(match loaded {
+                    None => byte,
+                    Some(prior) => match access.endian {
+                        ast::Endian::Little => s.concat(byte, prior),
+                        ast::Endian::Big => s.concat(prior, byte),
+                    },
+                });
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn instructions(
+        &self,
+        s: &mut Terms,
+        state: &mut State,
+        block: &ast::Block,
+    ) -> Result<Step, Error> {
+        let mut step = Step::default();
+        for i in &block.insts {
+            let args = i
+                .args
+                .iter()
+                .map(|a| operand(s, state, a))
+                .collect::<Result<Vec<_>, _>>()?;
+            let results = match &i.op {
+                Op::ReadReg(id, _) => vec![state.reg(*id)?],
+                Op::WriteReg(id, _) => {
+                    state.registers.insert(*id, args[0]);
+                    Vec::new()
+                }
+                Op::ReadMem(access) | Op::WriteMem(access) => self
+                    .transfer(s, state, &mut step, *access, args[0], args.get(1).copied())?
+                    .into_iter()
+                    .collect(),
+                Op::Trap(_) => {
+                    step.checks.push(("trap unreachable".into(), s.ff()));
+                    Vec::new()
+                }
+                Op::Fp(_)
+                | Op::Havoc(_)
+                | Op::Observe(_)
+                | Op::Barrier(_)
+                | Op::ReadInput(..)
+                | Op::DeviceRead(..)
+                | Op::DeviceWrite(..) => {
+                    return Err(Error::Unsupported(format!(
+                        "unsupported original operation: {:?}",
+                        i.op
+                    )));
+                }
+                op @ (Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::Adc
+                | Op::Sbb
+                | Op::Select
+                | Op::Extract { .. }
+                | Op::Concat
+                | Op::ZExt(_)
+                | Op::SExt(_)
+                | Op::Trunc(_)
+                | Op::LaneMap { .. }
+                | Op::ByteSelect) => word::lower(s, op, &args).map_err(Error::Unsupported)?,
+            };
+            state
+                .values
+                .extend(i.results.iter().map(|p| p.id).zip(results));
+        }
+        Ok(step)
+    }
+
+    fn call(
+        &self,
+        s: &mut Terms,
+        arm: &mut Arm<Live, 1>,
+        id: BlockId,
+        callee: &CheckedSummary,
+        (context, target): (Term, Term),
+    ) -> Result<(), Error> {
+        let c = &callee.0;
+        let address = callee.address();
+        let ctx = s.bv_u64(u64::from(address.context.0), 32);
+        let pc = s.bv_u64(address.pc, 64);
+        let ctx_ok = s.eq(context, ctx);
+        let target = s.zext(target, 64 - s.width(target));
+        let pc_ok = s.eq(target, pc);
+        let bound = s.and2(ctx_ok, pc_ok);
+        arm.require_named(s, "call target and context", bound)?;
+        let input = &arm.live.state;
+        let mut pairs = vec![(c.entry.ram, input.ram)];
+        for (&reg, &term) in &c.entry.registers {
+            pairs.push((term, input.reg(reg)?));
+        }
+        let requires = s.substitute_pairs(&[c.requires], &pairs)[0];
+        let ram = input.ram;
+        let mut output = input.fresh(s, "call", &c.written, c.memory);
+        output.ghosts = c.exit.ghosts.fresh(s, "call");
+        if c.exit.transfer.is_some() {
+            output.transfer = Some((
+                s.declare_bv("call.context", 32),
+                s.declare_bv("call.target", 64),
+            ));
+        }
+        for &v in &c.exit.returns {
+            output.returns.push(s.declare("call.return", s.sort(v)));
+        }
+        arm.require_named(s, "callee requires", requires)?;
+        for (label, ranges, permitted) in [
+            ("callee reads", &c.layout.reads, &self.plan.layout.reads),
+            (
+                "callee modifies",
+                &c.layout.modifies,
+                &self.plan.layout.modifies,
+            ),
+        ] {
+            let spans = ranges
+                .iter()
+                .map(|span| span.bind(s, self.plan.target(), ram, &pairs))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !spans.is_empty() {
+                arm.universals
+                    .push(Universal::physical(s, label, |s, byte| {
+                        let hit = Layout::covers(s, &spans, byte)?;
+                        let allowed = Layout::covers(s, permitted, byte)?;
+                        Ok(s.implies(hit, allowed))
+                    })?);
+            }
+        }
+        // Unwritten bank entries alias their inputs. Substitute only fresh
+        // output slots, never an expression such as a ghost initializer.
+        let inputs = c.entry.variables(s);
+        for (from, to) in c.exit.pairs(&output)? {
+            if !inputs.contains(&from) {
+                pairs.push((from, to));
+            }
+        }
+        arm.consequences = c.ensures.bind(s, &pairs)?;
+        if let Some(machine) = self.plan.program.machine_body() {
+            let linked = machine
+                .calls
+                .get(&id)
+                .ok_or(Error::AbiMismatch)?
+                .bind(
+                    self.plan.program.entry(),
+                    self.plan.program.original().function(),
+                    id,
+                    address,
+                )
+                .map_err(|_| Error::AbiMismatch)?;
+            let resume = linked.continuation.resume;
+            if linked.machine_target != address || resume.context != address.context {
+                return Err(Error::AbiMismatch);
+            }
+            let input = &arm.live.state;
+            let sp = input.reg(machine.sp)?;
+            let modulus = s.bv_u64(u64::from(machine.stack.modulus), 64);
+            let residue = s.bv_u64(u64::from(machine.stack.residue), 64);
+            let rem = s.bvurem(sp, modulus);
+            let aligned = s.eq(rem, residue);
+            let valid = crate::receipt::stack_range_valid(s, sp, u32::from(machine.home));
+            let (relation, slot) = stack_return(s, &c.program, input, &output)?;
+            let pc = s.bv_u64(resume.pc, 64);
+            let token = s.eq(slot, pc);
+            let stack = s.and(&[valid, aligned, token]);
+            arm.require_named(s, "ABI stack and linked continuation token", stack)?;
+            // No guessed return. Even a checked callee with `ensures true`
+            // is insufficient to justify resuming this caller.
+            let mut established = s.tt();
+            for (_, fact) in &arm.consequences.facts {
+                established = s.and2(established, *fact);
+            }
+            let returned = s.implies(established, relation);
+            arm.require_named(s, "callee proves stack return", returned)?;
+        }
+        if c.memory {
+            let spans = c
+                .layout
+                .modifies
+                .iter()
+                .map(|span| span.bind(s, self.plan.target(), ram, &pairs))
+                .collect::<Result<Vec<_>, _>>()?;
+            arm.consequences.for_all(frame(s, ram, output.ram, &spans)?);
+        }
+        arm.live.state.registers = output.registers;
+        arm.live.state.ram = output.ram;
+        Ok(())
+    }
+}
+
+fn frame(s: &mut Terms, entry: Term, exit: Term, modifies: &[Slice]) -> Result<Universal, Error> {
+    Universal::physical(s, "preserves outside modifies", |s, byte| {
+        let allowed = Layout::covers(s, modifies, byte)?;
+        Ok(symbolic::frame_at(s, entry, exit, byte, allowed))
+    })
+}
+
+impl Execution<1> for Native<'_, '_> {
+    type Live = Live;
+
+    fn start(&self, _: &mut Terms, from: Origin, [block]: [usize; 1]) -> Result<Live, Error> {
+        let state = match from {
+            Origin::Entry => &self.plan.entry,
+            Origin::Cut(_) => &self.plan.points[&BlockId(block as u32)].state,
+        };
+        Ok(Live {
+            state: state.clone(),
+            trapped: false,
+        })
+    }
+
+    fn execute(
+        &self,
+        s: &mut Terms,
+        at: Cut<&Live, 1>,
+        _: Term,
+    ) -> Result<Vec<Arm<Live, 1>>, Error> {
+        let f = self.plan.program.original().function();
+        let id = BlockId(at.locations[0] as u32);
+        let block = &f.blocks[at.locations[0]];
+        let before = &at.live.state;
+        let mut live = at.live.clone();
+        let step = self.instructions(s, &mut live.state, block)?;
+        let mut arms = match &block.term {
+            Exit::Jump(next) => {
+                enter(s, f, &mut live.state, next)?;
+                vec![Arm::new(
+                    0,
+                    edge(self.phases[next.block.0 as usize]),
+                    s.tt(),
+                    live,
+                )]
+            }
+            Exit::BranchIf { cond, yes, no } => {
+                let cond = operand(s, &live.state, cond)?;
+                let guard = word::is_set(s, cond);
+                let mut other = live.clone();
+                enter(s, f, &mut live.state, yes)?;
+                enter(s, f, &mut other.state, no)?;
+                vec![
+                    Arm::new(0, edge(self.phases[yes.block.0 as usize]), guard, live),
+                    Arm::new(
+                        1,
+                        edge(self.phases[no.block.0 as usize]),
+                        s.not(guard),
+                        other,
+                    ),
+                ]
+            }
+            Exit::Call {
+                context,
+                target,
+                continuation,
+            } => {
+                let callee = self
+                    .plan
+                    .calls
+                    .get(&id)
+                    .ok_or_else(|| Error::MissingDependency(format!("call in bb{}", id.0)))?;
+                let ctx = operand(s, &live.state, context)?;
+                let pc = operand(s, &live.state, target)?;
+                enter(s, f, &mut live.state, continuation)?;
+                let mut arm = Arm::new(
+                    0,
+                    edge(self.phases[continuation.block.0 as usize]),
+                    s.tt(),
+                    live,
+                );
+                self.call(s, &mut arm, id, callee, (ctx, pc))?;
+                vec![arm]
+            }
+            Exit::Return(values) => {
+                live.state.returns = values
+                    .iter()
+                    .map(|v| operand(s, &live.state, v))
+                    .collect::<Result<_, _>>()?;
+                vec![Arm::new(0, edge(self.exit), s.tt(), live)]
+            }
+            Exit::IndirectJump { context, target } => {
+                let target = operand(s, &live.state, target)?;
+                let target = s.zext(target, 64 - s.width(target));
+                live.state.transfer = Some((operand(s, &live.state, context)?, target));
+                vec![Arm::new(0, edge(self.exit), s.tt(), live)]
+            }
+            Exit::TrapExit(_) => {
+                live.trapped = true;
+                let mut arm = Arm::new(0, edge(self.exit), s.tt(), live);
+                let no = s.ff();
+                arm.require_named(s, "trap exit unreachable", no)?;
+                vec![arm]
+            }
+        };
+        for arm in &mut arms {
+            for (name, term) in &step.checks {
+                arm.require_named(s, name, *term)?;
+            }
+            for &address in &step.reads {
+                arm.read_mem(address);
+            }
+            for param in &block.params {
+                arm.cursor(before.value(param.id)?);
+            }
+            if let Some(p) = self.plan.points.get(&id) {
+                let pairs = p.state.pairs(before)?;
+                for hint in &p.candidates {
+                    let term = s.substitute_pairs(&[hint.term()], &pairs)[0];
+                    match hint {
+                        Candidate::Cursor(_) => arm.cursor(term),
+                        Candidate::Explicit(name, _) => arm.instantiate(name, term),
+                        Candidate::ReadMem(_) => arm.read_mem(term),
+                    }
+                }
+                if !p.cut {
+                    let obligations = p.clauses.bind(s, &pairs)?;
+                    for (name, term) in obligations.facts {
+                        arm.require_named(s, name, term)?;
+                    }
+                    arm.universals.extend(obligations.universals);
+                }
+                p.apply(s, before, arm.ordinal, &mut arm.live.state)?;
+            }
+        }
+        Ok(arms)
+    }
+
+    fn annotation(&self, s: &mut Terms, at: Cut<&Live, 1>) -> Result<Annotation, Error> {
+        let mut annotation = Annotation::assertion(s.tt());
+        if at.phase != self.exit {
+            let p = &self.plan.points[&BlockId(at.locations[0] as u32)];
+            let pairs = p.state.pairs(&at.live.state)?;
+            for &r in &p.rank {
+                annotation.rank.push(r.bind(s, &pairs)?);
+            }
+        }
+        Ok(annotation)
+    }
+
+    fn clauses(&self, s: &mut Terms, at: Cut<&Live, 1>) -> Result<Clauses, Error> {
+        if at.live.trapped {
+            return Ok(Clauses::default());
+        }
+        let (template, clauses) = if at.phase == self.exit {
+            (&self.plan.exit, &self.plan.ensures)
+        } else {
+            let point = &self.plan.points[&BlockId(at.locations[0] as u32)];
+            (&point.state, &point.clauses)
+        };
+        let mut out = clauses.bind(s, &template.pairs(&at.live.state)?)?;
+        let ram = at.live.state.ram;
+        if self.plan.entry.ram != ram {
+            out.for_all(frame(
+                s,
+                self.plan.entry.ram,
+                ram,
+                &self.plan.layout.modifies,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn observe(&self, live: &Live) -> Vec<(String, Term)> {
+        let mut terms = Vec::new();
+        for (&id, &t) in &live.state.values {
+            terms.push((format!("%{}", id.0), t));
+        }
+        for (name, &t) in live.state.ghosts.slots() {
+            terms.push((format!("ghost.{name}"), t));
+        }
+        terms
+    }
+}
