@@ -379,12 +379,14 @@ fn tactic_budget_reports_the_start_even_if_the_backend_overruns() -> Result<(), 
         done: ret %square
     }";
     subject(ir, |scope, trace| {
-        let budget = SolverBudget::new(32, 4);
+        // Allow linear preprocessing to decline the nonlinear square before bit blasting.
+        let ticks = 8_192;
+        let budget = SolverBudget::new(32, ticks);
         let square = Operand::Value(scope.function().blocks[1].insts[0].results[0].id);
         let verdict = check::assert(&scope.with_solver_budget(&budget), BlockId(1), &square, Cmp::Ne, Rhs::constant(169))?;
         assert!(matches!(verdict, Verdict::Unknown(_)));
         let steps = trace.take();
-        assert_eq!(steps[0].budget, (32, 4));
+        assert_eq!(steps[0].budget, (32, ticks));
         assert_eq!(steps[0].cost, budget.work());
         assert!(steps[0].cost.1 > steps[0].budget.1, "expected term-boundary overrun: {steps:?}");
         assert!(!steps[0].contributed);

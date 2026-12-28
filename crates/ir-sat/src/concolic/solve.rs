@@ -24,24 +24,48 @@ pub struct SolverStats {
     pub sat: u64,
     pub unsat: u64,
     pub unknown: u64,
+    /// Total charged work, including CDCL, linear solving, gates and exhaustive points.
     pub ticks: u64,
     pub gates: u64,
     pub conflicts: u64,
     pub decisions: u64,
     pub clipped_queries: u64,
+    pub cdcl_ticks: u64,
+    /// Deterministic algebraic work, including attempts that fell back to CDCL.
+    /// The operation counters below are diagnostics, not additional charges.
+    pub linear_work: u64,
+    pub linear_rounds: u64,
+    pub linear_row_ops: u64,
+    pub linear_col_ops: u64,
+    pub linear_fill_in: u64,
+    pub linear_limb_work: u64,
+    pub linear_exchanges: u64,
+    pub linear_basis_builds: u64,
+    pub linear_basis_reuses: u64,
+    pub linear_eliminated_words: u64,
+    pub linear_eliminated_bits: u64,
+    pub linear_unsat: u64,
+    pub linear_sat: u64,
+    pub linear_fallbacks: u64,
+    pub linear_last_fallback: Option<sat_smt::LinearFallback>,
 }
 
 impl SolverStats {
     pub fn merge(&mut self, other: Self) {
-        self.queries = self.queries.saturating_add(other.queries);
-        self.sat = self.sat.saturating_add(other.sat);
-        self.unsat = self.unsat.saturating_add(other.unsat);
-        self.unknown = self.unknown.saturating_add(other.unknown);
-        self.ticks = self.ticks.saturating_add(other.ticks);
-        self.gates = self.gates.saturating_add(other.gates);
-        self.conflicts = self.conflicts.saturating_add(other.conflicts);
-        self.decisions = self.decisions.saturating_add(other.decisions);
-        self.clipped_queries = self.clipped_queries.saturating_add(other.clipped_queries);
+        macro_rules! add {
+            ($($field:ident),* $(,)?) => {
+                $(self.$field = self.$field.saturating_add(other.$field);)*
+            };
+        }
+        add!(
+            queries, sat, unsat, unknown, ticks, clipped_queries,
+            gates, conflicts, decisions, cdcl_ticks, linear_work, linear_rounds,
+            linear_row_ops, linear_col_ops, linear_fill_in, linear_limb_work,
+            linear_exchanges, linear_basis_builds, linear_basis_reuses,
+            linear_eliminated_words, linear_eliminated_bits, linear_unsat,
+            linear_sat, linear_fallbacks,
+        );
+        self.linear_last_fallback = other.linear_last_fallback.or(self.linear_last_fallback);
     }
 }
 
@@ -208,15 +232,6 @@ impl Drop for FamilyScope<'_> {
     }
 }
 
-fn solver_work(solver: &Solver) -> u64 {
-    let stats = solver.stats();
-    let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
-    stats
-        .cdcl_ticks
-        .saturating_add(stats.gates.saturating_mul(TICKS_PER_GATE))
-        .saturating_add(points)
-}
-
 enum QueryOutcome {
     Sat(sat_smt::Model),
     Unsat,
@@ -227,11 +242,9 @@ fn run_query(
     solver: &mut Solver,
     assumptions: &[Term],
     max_ticks: u64,
-    start_work: u64,
     stats: &mut SolverStats,
 ) -> Result<QueryOutcome, String> {
-    let used = solver_work(solver).saturating_sub(start_work);
-    let remaining = max_ticks.saturating_sub(used);
+    let remaining = max_ticks.saturating_sub(stats.ticks);
     if remaining < TICKS_PER_GATE {
         stats.unknown += 1;
         stats.clipped_queries += 1;
@@ -242,9 +255,15 @@ fn run_query(
     // Cap exhaustive domain evaluation to the remaining tick budget so small-tick
     // queries cannot scan an entire bv8/bv16 domain before reporting TickLimit.
     solver.set_exhaustive_limit(u128::from(remaining).min(DEFAULT_EXHAUSTIVE_LIMIT));
-    let before = solver_work(solver);
     let res = solver.check_sat_assuming(assumptions);
-    let spent = solver_work(solver).saturating_sub(before);
+    // Charge the check even on fallback or clipping. Linear work is disjoint from CDCL.
+    let check = solver.last_check_telemetry();
+    let spent = check
+        .cdcl_ticks
+        .saturating_add(check.linear_work)
+        .saturating_add(check.fresh_gates.saturating_mul(TICKS_PER_GATE))
+        .saturating_add(check.exhaustive_points);
+    stats.ticks = stats.ticks.saturating_add(spent);
     if spent > remaining {
         stats.unknown += 1;
         stats.clipped_queries += 1;
@@ -294,7 +313,6 @@ pub(super) fn alternatives(
     }
     let mut dropped = false;
     let mut solver = analysis.solver.borrow_mut();
-    let start_work = solver_work(&solver);
     let start_stats = solver.stats().clone();
     let max_ticks = analysis.limits.max_ticks;
 
@@ -342,7 +360,7 @@ pub(super) fn alternatives(
             assumptions.extend_from_slice(&analysis.path[common_prefix..flip.prefix]);
             let negated = scope.solver.terms_mut().not(analysis.path[flip.prefix]);
             assumptions.push(negated);
-            match run_query(scope.solver, &assumptions, max_ticks, start_work, &mut stats)? {
+            match run_query(scope.solver, &assumptions, max_ticks, &mut stats)? {
                 QueryOutcome::Sat(model) => {
                     found.insert((flip.function, opposite));
                     let mut eval = model.evaluator(scope.solver.terms());
@@ -397,13 +415,7 @@ pub(super) fn alternatives(
             scope.solver.begin_family();
             let mut extra_assumptions = Vec::new();
             loop {
-                match run_query(
-                    scope.solver,
-                    &extra_assumptions,
-                    max_ticks,
-                    start_work,
-                    &mut stats,
-                )? {
+                match run_query(scope.solver, &extra_assumptions, max_ticks, &mut stats)? {
                     QueryOutcome::Sat(model) => {
                         if indirect_emitted == indirect_limit {
                             result.indirect_complete = false;
@@ -467,10 +479,22 @@ pub(super) fn alternatives(
         result.indirect_complete = false;
     }
     let end_stats = solver.stats();
-    stats.ticks = solver_work(&solver).saturating_sub(start_work);
-    stats.gates = end_stats.gates.saturating_sub(start_stats.gates);
-    stats.conflicts = end_stats.conflicts.saturating_sub(start_stats.conflicts);
-    stats.decisions = end_stats.decisions.saturating_sub(start_stats.decisions);
+    macro_rules! deltas {
+        ($($field:ident),* $(,)?) => {
+            $(stats.$field = end_stats.$field.saturating_sub(start_stats.$field);)*
+        };
+    }
+    deltas!(
+        gates, conflicts, decisions, cdcl_ticks, linear_work, linear_rounds,
+        linear_row_ops, linear_col_ops, linear_fill_in, linear_limb_work,
+        linear_exchanges, linear_basis_builds, linear_basis_reuses,
+        linear_eliminated_words, linear_eliminated_bits, linear_unsat,
+        linear_sat, linear_fallbacks,
+    );
+    // The solver retains its last decline across checks and repeated alternatives() calls.
+    if stats.linear_fallbacks != 0 {
+        stats.linear_last_fallback = end_stats.linear_last_fallback;
+    }
     result.solver_stats = stats;
     Ok(dropped)
 }

@@ -348,7 +348,10 @@ fn generalize_reads(e: &mut Engine<'_>, fs: [&Function; 2], c: &Contract) {
 /// solver limit, but cannot spend another schedule's reserved allowance.
 fn debit_solver(remaining: &mut RamLimits, s: &Solver) -> u64 {
     let stats = s.stats();
-    let used = stats.cdcl_ticks.saturating_add(stats.gates.saturating_mul(4));
+    let points = u64::try_from(stats.exhaustive_points).unwrap_or(u64::MAX);
+    let used = stats.cdcl_ticks.saturating_add(stats.linear_work)
+        .saturating_add(stats.gates.saturating_mul(4))
+        .saturating_add(points);
     remaining.max_ticks = remaining.max_ticks.saturating_sub(used);
     remaining.max_gates = remaining.max_gates.saturating_sub(stats.gates);
     stats.gates
@@ -849,11 +852,11 @@ fn try_schedule(
 }
 
 /// Try the schedule suggested by the loop increments before the generic
-/// lockstep and phased search. `sat-smt` enforces `max_ticks`
-/// (`cdcl_ticks + 4 * gates`) per `check_sat` call and `max_gates` over each
-/// solver's lifetime. Debit cumulative ticks and gates up to the schedule's
-/// allowance, returning unused budget to later schedules. Ticks are not a
-/// hard aggregate cap across queries within one schedule.
+/// lockstep and phased search. `sat-smt` enforces `max_ticks` per `check_sat`
+/// call and `max_gates` over each solver's lifetime. Debit cumulative CDCL
+/// ticks, linear work, four per gate and one per exhaustive point up to the
+/// schedule's allowance, returning unused budget to later schedules. Ticks
+/// are not a hard aggregate cap across queries within one schedule.
 pub(crate) fn induct_phased(
     fs: [&Function; 2],
     headers: [usize; 2],
@@ -906,6 +909,43 @@ pub(crate) fn induct_phased(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debit_solver_charges_linear_work_before_the_next_schedule() {
+        let mut s = Solver::new();
+        let x = s.declare_bv("x", 32);
+        let factor = s.bv_u64(13, 32);
+        let product = s.bvmul(x, factor);
+        let target = s.bv_u64(0xabcdef01, 32);
+        let goal = s.eq(product, target);
+        assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Sat(_)));
+        let stats = s.stats();
+        assert!(stats.linear_work > 0);
+        assert_eq!((stats.cdcl_ticks, stats.gates), (0, 0));
+
+        let mut remaining = RamLimits { max_ticks: stats.linear_work + 1, ..RamLimits::default() };
+        assert_eq!(debit_solver(&mut remaining, &s), 0);
+        assert_eq!(remaining.max_ticks, 1);
+    }
+
+    #[test]
+    fn debit_solver_charges_exhaustive_points_before_the_next_schedule() {
+        let mut s = Solver::new();
+        let x = s.declare_bv("x", 8);
+        let square = s.bvmul(x, x);
+        let three = s.bv_u64(3, 8);
+        let goal = s.eq(square, three);
+        // No square is 3 modulo 4. The nonlinear query exhausts the small domain.
+        assert!(matches!(s.check_sat_assuming(&[goal]), SolveResult::Unsat(_)));
+        let stats = s.stats();
+        let points = u64::try_from(stats.exhaustive_points).expect("8-bit domain");
+        assert!(points > 0);
+        assert_eq!((stats.cdcl_ticks, stats.gates), (0, 0));
+
+        let mut remaining = RamLimits { max_ticks: stats.linear_work + points + 1, ..RamLimits::default() };
+        assert_eq!(debit_solver(&mut remaining, &s), 0);
+        assert_eq!(remaining.max_ticks, 1);
+    }
 
     #[test]
     fn speculative_retry_depends_on_typed_failure_not_diagnostic_text() {

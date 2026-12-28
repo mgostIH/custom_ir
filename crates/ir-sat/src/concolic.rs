@@ -24,6 +24,7 @@ mod shadow;
 mod solve;
 mod target;
 
+pub use sat_smt::LinearFallback;
 pub use solve::SolverStats;
 pub use target::TargetGoal;
 
@@ -31,7 +32,7 @@ use shadow::Shadow;
 use solve::Analysis;
 use target::DistanceMap;
 
-/// Default deterministic work budget per `alternatives()` call (CDCL ticks + 4 per gate).
+/// Default budget per `alternatives()` call: CDCL ticks, linear work, 4 per gate and 1 per exhaustive point.
 pub const DEFAULT_MAX_TICKS: u64 = 200_000_000;
 /// Default gate-allocation cap per analyzed run.
 pub const DEFAULT_MAX_GATES: usize = 500_000;

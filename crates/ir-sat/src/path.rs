@@ -35,7 +35,7 @@ pub struct Limits {
     /// Bit-blasted gates for the whole query family.
     pub max_gates: usize,
     pub max_calls: usize,
-    /// Deterministic SAT work for the whole query family (CDCL ticks, plus four per gate).
+    /// Family work: CDCL ticks, linear work, four per gate and one per exhaustive point.
     pub max_ticks: u64,
     /// Immutable image bytes a projection may expose to its ROM-table loads.
     pub max_table_cells: usize,

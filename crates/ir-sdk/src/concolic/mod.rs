@@ -361,6 +361,22 @@ pub struct ConcolicFailure {
     pub error: String,
 }
 
+/// Why the algebraic solver last declined to decide a concolic query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcolicLinearFallback {
+    /// The algebraic fragment left open constraints.
+    Open,
+    /// An internal algebraic limit, distinct from the caller's tick budget.
+    Limit,
+    /// The caller's tick budget was exhausted.
+    TickLimit,
+    /// The solver was cancelled.
+    Cancelled,
+    /// The algebraic result did not pass validation.
+    Validation,
+}
+
 /// Aggregate deterministic solver statistics across an exploration run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ConcolicSolverStats {
@@ -374,7 +390,7 @@ pub struct ConcolicSolverStats {
     pub unknown: u64,
     /// Queries clipped by tick or gate limits.
     pub clipped_queries: u64,
-    /// Deterministic CDCL ticks charged.
+    /// Total work charged: CDCL ticks, linear work, 4 per gate and 1 per exhaustive point.
     pub ticks: u64,
     /// SAT gates allocated.
     pub gates: u64,
@@ -382,10 +398,60 @@ pub struct ConcolicSolverStats {
     pub conflicts: u64,
     /// SAT decisions made.
     pub decisions: u64,
+    /// CDCL ticks included in `ticks`.
+    #[serde(default)]
+    pub cdcl_ticks: u64,
+    /// Algebraic work included in `ticks`, even when the solver fell back.
+    #[serde(default)]
+    pub linear_work: u64,
+    /// Algebraic solver rounds, including rejected attempts.
+    #[serde(default)]
+    pub linear_rounds: u64,
+    /// Row operations (diagnostic only, not charged separately).
+    #[serde(default)]
+    pub linear_row_ops: u64,
+    /// Column operations.
+    #[serde(default)]
+    pub linear_col_ops: u64,
+    /// Matrix fill-in during elimination.
+    #[serde(default)]
+    pub linear_fill_in: u64,
+    /// Modular arithmetic limb work.
+    #[serde(default)]
+    pub linear_limb_work: u64,
+    /// Consequences exchanged between the modular and GF(2) solvers.
+    #[serde(default)]
+    pub linear_exchanges: u64,
+    /// Algebraic bases built.
+    #[serde(default)]
+    pub linear_basis_builds: u64,
+    /// Algebraic bases reused.
+    #[serde(default)]
+    pub linear_basis_reuses: u64,
+    /// Words eliminated algebraically.
+    #[serde(default)]
+    pub linear_eliminated_words: u64,
+    /// Bits eliminated algebraically.
+    #[serde(default)]
+    pub linear_eliminated_bits: u64,
+    /// Queries refuted algebraically.
+    #[serde(default)]
+    pub linear_unsat: u64,
+    /// Queries with an algebraic model.
+    #[serde(default)]
+    pub linear_sat: u64,
+    /// Algebraic attempts that declined to decide a query.
+    #[serde(default)]
+    pub linear_fallbacks: u64,
+    /// Most recent reason for declining across all analyzed runs.
+    #[serde(default)]
+    pub linear_last_fallback: Option<ConcolicLinearFallback>,
 }
 
 impl From<ir_sat::concolic::SolverStats> for ConcolicSolverStats {
     fn from(s: ir_sat::concolic::SolverStats) -> Self {
+        use ir_sat::concolic::LinearFallback;
+
         Self {
             queries: s.queries,
             sat: s.sat,
@@ -396,6 +462,28 @@ impl From<ir_sat::concolic::SolverStats> for ConcolicSolverStats {
             gates: s.gates,
             conflicts: s.conflicts,
             decisions: s.decisions,
+            cdcl_ticks: s.cdcl_ticks,
+            linear_work: s.linear_work,
+            linear_rounds: s.linear_rounds,
+            linear_row_ops: s.linear_row_ops,
+            linear_col_ops: s.linear_col_ops,
+            linear_fill_in: s.linear_fill_in,
+            linear_limb_work: s.linear_limb_work,
+            linear_exchanges: s.linear_exchanges,
+            linear_basis_builds: s.linear_basis_builds,
+            linear_basis_reuses: s.linear_basis_reuses,
+            linear_eliminated_words: s.linear_eliminated_words,
+            linear_eliminated_bits: s.linear_eliminated_bits,
+            linear_unsat: s.linear_unsat,
+            linear_sat: s.linear_sat,
+            linear_fallbacks: s.linear_fallbacks,
+            linear_last_fallback: s.linear_last_fallback.map(|reason| match reason {
+                LinearFallback::Open => ConcolicLinearFallback::Open,
+                LinearFallback::Limit(_) => ConcolicLinearFallback::Limit,
+                LinearFallback::TickLimit => ConcolicLinearFallback::TickLimit,
+                LinearFallback::Cancelled => ConcolicLinearFallback::Cancelled,
+                LinearFallback::Validation => ConcolicLinearFallback::Validation,
+            }),
         }
     }
 }
