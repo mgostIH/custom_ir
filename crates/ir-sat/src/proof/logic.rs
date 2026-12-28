@@ -144,7 +144,7 @@ impl Universal {
         })
     }
 
-    pub(super) fn physical(
+    pub fn physical(
         s: &mut Terms,
         label: &str,
         assertion: impl FnOnce(&mut Terms, Term) -> Result<Term, Error>,
@@ -181,7 +181,7 @@ impl Universal {
         self.base
     }
 
-    pub(super) fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
+    pub fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
         if self.arena != s.arena_id() || roots.iter().any(|t| t.index() >= s.len()) {
             return Err(Error::InvalidTerm);
         }
@@ -378,6 +378,12 @@ pub(super) enum Candidate {
     Explicit(String, Term),
 }
 
+impl super::Point {
+    pub fn read_mem(&mut self, address: Term) {
+        self.candidates.push(Candidate::ReadMem(address));
+    }
+}
+
 impl Candidate {
     pub(super) fn term(&self) -> Term {
         match self {
@@ -397,7 +403,7 @@ pub(super) fn instances(
     for u in facts {
         let mut seen = BTreeSet::new();
         for candidate in candidates {
-            let mut t = candidate.term();
+            let t = candidate.term();
             if t.index() >= s.len() || !s.sort(t).is_bv() {
                 return Err(Error::InvalidTerm);
             }
@@ -406,16 +412,25 @@ pub(super) fn instances(
             {
                 continue;
             }
-            if s.sort(t) != s.sort(u.index) {
-                continue;
-            }
-            let mut applicable = s.tt();
-            if matches!(candidate, Candidate::ReadMem(_))
-                && let Some(base) = u.base
-            {
-                applicable = s.bvuge(t, base);
-                t = s.bvsub(t, base);
-            }
+            let (t, applicable) = match (candidate, u.base, u.hi) {
+                (Candidate::ReadMem(_), Some(base), Some(hi))
+                    if s.width(t) == 64 && s.width(base) < 64 =>
+                {
+                    // Physical RAM keys are bv64 even on narrower targets.
+                    // Bound the full delta before extracting the index; instance
+                    // still checks both bounds of the source interval.
+                    let width = s.width(base);
+                    let start = s.zext(base, 64 - width);
+                    let end = s.zext(hi, 64 - width);
+                    let delta = s.bvsub(t, start);
+                    let above = s.bvuge(t, start);
+                    let below = s.bvult(delta, end);
+                    (s.extract(delta, width - 1, 0), s.and2(above, below))
+                }
+                _ if s.sort(t) != s.sort(u.index) => continue,
+                (Candidate::ReadMem(_), Some(base), _) => (s.bvsub(t, base), s.bvuge(t, base)),
+                _ => (t, s.tt()),
+            };
             if seen.insert((t, applicable)) {
                 let (_, fact) = u.instance(s, t)?;
                 let guarded = s.implies(applicable, fact);

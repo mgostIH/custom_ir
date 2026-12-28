@@ -31,5 +31,6 @@ pub use aig::{Aig, Encoded, Lit, Model, Word};
 pub use blast::blast;
 pub use contract::{AccessPoint, Certificate, InconclusiveReason, Precision, ProjectionRequest};
 pub use receipt::{AbstractCountermodel, ReplayedCounterexample, ReplayedRun};
+pub use sat_smt::gf2_linear;
 pub use theorem::TheoremFailure;
 pub use solver::{Cdcl, SatSolver};

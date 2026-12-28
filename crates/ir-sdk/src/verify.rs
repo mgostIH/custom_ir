@@ -37,6 +37,7 @@ pub mod evidence;
 mod load;
 mod publication;
 pub mod scaffold;
+pub mod script;
 mod subject;
 #[cfg(test)]
 mod tests;

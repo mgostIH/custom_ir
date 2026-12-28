@@ -402,6 +402,54 @@ fn materialize_and_compare(elf: &Path, dst: u64, src: u64, cipher: &[u8], seed: 
   Headless mGBA launches enforce Linux `x86` / `x86_64` / `aarch64` race-free
   no-symlink regular-file admission on ROM, save, state, and keys inputs.
 
+### 5.1 Original-IR Proof Scripts (`ir_sdk::verify::script`)
+
+Build a [`verify::script::ProofPlan`] in one solver arena. The plan contains
+terms, not callbacks. `check` and `check_with_replay` require a **separate
+requested entry domain**: it must be satisfiable and imply every `requires`
+and layout condition. Only a successful check yields a
+[`verify::script::SealedTheorem`].
+
+```rust
+use ir_sdk::verify::script::*;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let entry = Address { context: ContextId(0), pc: 0x1000 };
+    let body = Body::parse(MachineKind::X86SysVElf64, entry,
+        "fn @id(%0:bv8) -> bv8 { entry: ret %0 }")?;
+    let mut s = Solver::new();
+    let mut plan = ProofPlan::new(&mut s, &body)?;
+    let input = plan.entry().value(ValueId(0))?;
+    let output = plan.exit().returns()[0];
+    plan.ensures("identity", s.eq(output, input))?;
+
+    let requested = s.tt();
+    let proof = plan.check_with_replay(&mut s, requested, 1, 16)?;
+    proof.summary().require(TerminationStatus::Total, Scope::Conditional)?;
+    let json = proof.canonical_json()?;
+    plan.recheck(&mut s, requested, 1, &json)?;
+    Ok(())
+}
+```
+
+| Task | Entry point | Checked meaning |
+|---|---|---|
+| Select a body | `Body::lift(func, MxcsrPolicy::Checked)`, `Body::x86_bytes(kind, base, bytes, pc, budget)` | Reacquire a `Base` function or decode a contiguous byte mapping. Inspect `body.function()` for block IDs. `Body::parse`, `Body::supplied` and `Body::frozen_ir` are **IR only**, not image evidence. |
+| Specify memory | `plan.slice`, `reads`, `modifies`, `disjoint`, `sysv_layout` / `win64_layout` | Declare entry slices and permissions. Include the returned layout predicates in the intended domain. Stack helpers check alignment, non-wrap, home space and separation from buffers; `disjoint` separates buffer pairs. |
+| Prove a return | `plan.canonical_return_token(&mut s)`, `plan.ensure_stack_return(&mut s)` | The former is an entry predicate for lossless x86. The latter requires an intact eight-byte LE token, context, SP + 8 and representable slot/post-SP/home space, **not** alignment, access permissions or a caller continuation. |
+| State a range | `forall`, `bytes_eq`, `all_bytes`, `frame_outside`, `plan.for_all` | `[lo, hi)` is empty when `hi <= lo`. `bytes_eq` compares live RAM to an entry `slice.snapshot()`; byte guards are obligations. Frames accept `bv64` addresses including the last physical byte. `@proof/` is reserved. |
+| Prove a loop | `plan.cut`, `point.assert`, `point.for_all`, `point.decreases` | Use `Unsigned::word` and `plus` / `times` / `minus` for non-wrapping lexicographic ranks. `plan.point` annotates a block without cutting. `ghost` / `ghost_map` initializers depend on entry; `point.update` assignments read the same pre-edge state. |
+| Guide induction | `point.split_store`, `point.auto_instantiate`, `point.instantiate` | Split a ghost write at a **flow** block into a post-store key bound and `<`, `==`, `>` cases. That block cannot become a cut. Scanned RAM keys, like actual reads, trigger guarded instances at absolute addresses or offsets from each fact's `relative_to` base. |
+| Compose | `plan.call_summary(site, &proof)`, `Universal::call_label(site, label)` | Bind an SDK-issued `SealedTheorem` in the same arena, not a raw `CheckedSummary`. Downstream hints use `@proof/call/{block}/{label}`. `partial()` cannot discharge a total caller. Flat RAM is a `Conditional` premise; inspect `summary().assumptions()`. |
+| Project GF(2) state | `LinearMap::new`, `then`, `apply`, `AffineMap::apply_with_init` | Columns are low bit first. For `M(x xor init) xor c`, keep both XORs outside `M`. `solve_gf2_linear(&[(x, y), ...])` fits an **untrusted** `(M, c)` with sat-smt's packed `Gf2System`, without SAT fallback. Prove its equality on symbolic inputs, not samples. |
+
+`check_with_replay` adds an interpreter step limit to the CFG edge budget.
+Display `CheckError::Kernel(Error::Diagnostic(d))` for the failed edge, clause,
+values, index and available hints. Only `EntryReplayedCounterexample` reports
+a concrete entry violation. `Certificate` JSON is a comparison record, never
+a proof token; `recheck` reruns the live plan and requires canonical bytes.
+See `crates/ir-sdk/tests/verify_script.rs` for copy and two-loop proofs.
+
 ## 6. Capability Matrix and Examples
 
 | Target | `eval` | `concolic` | `check` | `compare` | `compare_pinned` | `isa_safety` | `lean` | `live` |
