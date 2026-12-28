@@ -129,8 +129,8 @@ if command -v cargo >/dev/null 2>&1; then
         sdk_env+=(CUSTOM_IR_MGBA_ADAPTER="$MGBA_ADAPTER")
     fi
     for ex in "${SDK_EXAMPLES[@]}"; do
-        if [[ "$ex" == "13_live_dynamic_unpacker" && ! -x "$LINUX_ADAPTER" ]]; then
-            echo "  $ex SKIP (build ir-linux-adapter for live RW->RX dynamic unpacker)"
+        if [[ "$ex" == "13_live_dynamic_unpacker" ]] && { [[ ! -x "$LINUX_ADAPTER" ]] || ! command -v "${CC:-cc}" >/dev/null 2>&1; }; then
+            echo "  $ex SKIP (requires ir-linux-adapter and compiler for live RW->RX dynamic unpacker)"
             SDK_SKIPPED=$((SDK_SKIPPED + 1))
             continue
         fi

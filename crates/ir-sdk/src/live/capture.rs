@@ -156,13 +156,16 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
         request.validate(T::MACHINE).map_err(|e| SdkError::invalid_argument(format!("invalid code capture: {e:?}")))?;
         self.drain(None)?;
         let mut capture = self.observe_v9(|machine| machine.capture_code(request))?;
+        if capture.coverage == CoverageKind::JournalObserved {
+            self.update_mappings()?;
+        }
         if capture.epoch < self.last_observation_epoch {
             self.poison("stale code capture epoch".into());
             return Err(SdkError::analysis("stale code capture epoch"));
         }
         self.last_observation_epoch = capture.epoch;
         match capture.coverage {
-            CoverageKind::JournalObserved => self.update_mappings()?.reconcile(&mut capture),
+            CoverageKind::JournalObserved => self.mappings.reconcile(&mut capture),
             CoverageKind::StopBoundaryOnly => self.mappings.mark_gap(),
         }
         Ok(ObservedCode { journal: self.journal(), capture, _target: PhantomData })

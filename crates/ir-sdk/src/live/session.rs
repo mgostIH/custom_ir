@@ -2206,6 +2206,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                 }
             };
             let att = self.process_mut()?.machine().attestation();
+            self.last_observation_epoch = self.last_observation_epoch.max(report.epoch);
             self.sync_thread(false)?;
             self.publish(|j| j.record_attestation(&att))?;
             let merged = self.journal.attestation();
@@ -2367,6 +2368,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                         )));
                     }
                 };
+                self.last_observation_epoch = self.last_observation_epoch.max(snap.epoch);
                 let live: Vec<u8> = match snap.mem.segments().find_map(|(s, seg)| {
                     let off = usize::try_from(rt_start.checked_sub(s)?).ok()?;
                     seg.bytes.get(off..off + base_bytes.len()).map(<[u8]>::to_vec)
@@ -2622,6 +2624,7 @@ impl<T: Target, B: LiveBackend> Session<T, B> {
                         )));
                     }
                 };
+                self.last_observation_epoch = self.last_observation_epoch.max(snap.epoch);
                 for &(rt_addr, static_addr, ref expected_cur, ref target_bytes, _) in chunk {
                     let mut obs_run = Vec::with_capacity(expected_cur.len());
                     for (off, &exp_byte) in expected_cur.iter().enumerate() {

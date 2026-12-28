@@ -66,7 +66,7 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    fn parse(line: &[u8]) -> Option<Self> {
+    pub(super) fn parse(line: &[u8]) -> Option<Self> {
         let (addr, rest) = next_field(line)?;
         let (perms, rest) = next_field(rest)?;
         let (offset_bytes, rest) = next_field(rest)?;
@@ -91,9 +91,14 @@ impl Mapping {
                 }
             }
         };
+        let start = u64::from_str_radix(start, 16).ok()?;
+        let end = u64::from_str_radix(end, 16).ok()?;
+        if start >= end {
+            return None;
+        }
         Some(Self {
-            start: u64::from_str_radix(start, 16).ok()?,
-            end: u64::from_str_radix(end, 16).ok()?,
+            start,
+            end,
             readable: *perms.first()? == b'r',
             writable: *perms.get(1)? == b'w',
             executable: *perms.get(2)? == b'x',

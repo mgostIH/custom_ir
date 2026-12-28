@@ -140,37 +140,49 @@ impl Mappings {
     }
 
     fn seed(&mut self, vmas: &[Vma], epoch: Epoch) -> Result<()> {
-        self.brk = vmas.iter().rev().find(|m| m.is_heap()).map(|m| m.end);
         // Keep exact surviving rows (and their file IDs) before adding any
-        // new aliases. Traced replacements, including identical MAP_FIXED
-        // rows, already replaced the old lifetime in `current` at syscall exit.
-        self.current.retain(|m| {
-            vma_at(vmas, m.span.start).is_some_and(|vma| {
-                m.span.start == vma.start
-                    && m.span.end() == Some(vma.end)
-                    && agrees(&self.files, m, vma)
-            })
-        });
-        let retained = self.current.len();
-        let mut next = 0;
+        // new aliases. Untraced/unknown syscall gaps clear `current` first,
+        // and traced replacements already replaced the old lifetime at exit.
+        let mut built = Vec::with_capacity(vmas.len());
+        let mut old_idx = 0;
         for vma in vmas {
-            if next < retained && self.current[next].span.start == vma.start {
-                next += 1;
-                continue;
+            let mut matched = None;
+            while old_idx < self.current.len() {
+                let m = self.current[old_idx];
+                if m.span.start < vma.start {
+                    old_idx += 1;
+                    continue;
+                }
+                if m.span.start == vma.start
+                    && m.span.end() == Some(vma.end)
+                    && agrees(&self.files, &m, vma)
+                {
+                    matched = Some(m);
+                    old_idx += 1;
+                }
+                break;
             }
-            let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
-            let mapping = self.new_mapping(vma, span)?;
-            self.current.push(mapping);
+            if let Some(mapping) = matched {
+                built.push(mapping);
+            } else {
+                let span = AddrSpan::new(vma.start, vma.end - vma.start)?;
+                built.push(self.new_mapping(vma, span)?);
+            }
         }
-        if retained != 0 && retained != self.current.len() {
-            self.current.sort_unstable_by_key(|m| m.span.start);
-        }
+        self.brk = vmas.iter().rev().find(|m| m.is_heap()).map(|m| m.end);
+        self.current = built;
         self.begin_branch(epoch)
     }
 
     pub fn begin_branch(&mut self, epoch: Epoch) -> Result<()> {
+        if self.current.len() > MAX_MAPPING_EVENTS {
+            return self.gap();
+        }
         for i in 0..self.current.len() {
             self.emit(epoch, MappingChange::MappingAdded(self.current[i]))?;
+            if self.coverage == CoverageKind::StopBoundaryOnly && self.rows == 0 {
+                break;
+            }
         }
         Ok(())
     }
@@ -202,6 +214,14 @@ impl Mappings {
             .checked_add(1)
             .ok_or(RuntimeError::IdExhausted)?;
         Ok(())
+    }
+
+    /// Drop cached lifetime ownership before recording a gap after an
+    /// untraced or partially observed syscall that could replace mappings.
+    pub fn untraced_gap(&mut self) -> Result<()> {
+        self.current.clear();
+        self.files.clear();
+        self.gap()
     }
 
     pub fn drain(&mut self) -> MappingBatch {
@@ -300,7 +320,7 @@ impl Mappings {
         self.add(mapping, epoch)
     }
 
-    fn remap(&mut self, args: [u64; 6], result: u64, epoch: Epoch) -> Result<()> {
+    fn remap(&mut self, args: [u64; 6], result: u64, vmas: &[Vma], epoch: Epoch) -> Result<()> {
         let [start, old_len, new_len, ..] = args;
         let dest = pages(result, new_len)?;
         let old = pages(start, old_len)?;
@@ -317,6 +337,9 @@ impl Mappings {
             return Ok(());
         }
         let Some(source) = self.cover(old) else {
+            if start != result {
+                self.add_observed(dest, vmas, epoch)?;
+            }
             return self.gap();
         };
         // Check the exclusive end as well as the first byte of an extension.
@@ -384,7 +407,7 @@ impl Mappings {
             | libc::SYS_shmdt
             | libc::SYS_clone
             | libc::SYS_clone3
-            | libc::SYS_remap_file_pages => return self.gap(),
+            | libc::SYS_remap_file_pages => return self.untraced_gap(),
             _ => return Ok(()),
         }
         let vmas = Vma::all(child)?;
@@ -408,7 +431,7 @@ impl Mappings {
                 self.add_observed(pages(result, call.args[2])?, &vmas, epoch)?;
                 self.gap()?;
             }
-            libc::SYS_mremap => self.remap(call.args, result, epoch)?,
+            libc::SYS_mremap => self.remap(call.args, result, &vmas, epoch)?,
             libc::SYS_brk => {
                 // brk returns the current break even on failure. Only account
                 // for whole pages between observed values, never the request.
@@ -593,12 +616,45 @@ mod tests {
             events: vec![],
             rows: 0,
         };
-        let result = maps.remap([start, 4096, 8192, 0, 0, 0], start, Epoch(1));
+        let result = maps.remap([start, 4096, 8192, 0, 0, 0], start, &[], Epoch(1));
         assert!(matches!(
             result,
             Err(RuntimeError::InvalidSpan(AddrSpan { len: 8192, .. }))
         ));
         assert_eq!(maps.current, [original]);
         assert!(maps.drain().events.is_empty());
+    }
+
+    #[test]
+    fn untraced_gap_and_uncovered_remap_drop_stale_incarnations() {
+        let dest = AddrSpan { start: 0x3000, len: 4096 };
+        let existing = Mapping {
+            span: dest,
+            backing_incarnation_id: 1,
+            backing_offset: 0,
+            permissions: ir_protocol::MappingPermissions::RX,
+            sharing_evidence: SharingEvidence::Anonymous,
+        };
+        let mut maps = Mappings {
+            current: vec![existing],
+            files: BTreeMap::new(),
+            next_id: 2,
+            next_sequence: 1,
+            brk: None,
+            coverage: CoverageKind::JournalObserved,
+            events: vec![],
+            rows: 0,
+        };
+        let vma = Vma::parse(b"3000-4000 r-xp 00000000 00:00 0").expect("parse vma");
+        maps.remap([0x1000, 8192, 4096, 3, dest.start, 0], dest.start, &[vma], Epoch(1))
+            .expect("uncovered remap");
+        assert_eq!(maps.coverage, CoverageKind::StopBoundaryOnly);
+        let replaced = maps.byte_identity(dest.start).expect("fresh dest id");
+        assert_ne!(replaced.0, existing.backing_incarnation_id);
+
+        maps.untraced_gap().expect("untraced gap");
+        assert_eq!(maps.byte_identity(dest.start), None);
+        assert!(maps.current.is_empty());
+        assert!(maps.files.is_empty());
     }
 }

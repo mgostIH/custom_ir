@@ -424,7 +424,7 @@ impl LinuxPtraceMachine {
                     let result = self.child.gp()?.rax;
                     maps.completed(&self.child, self.epoch, call, result, result >= (-4095i64) as u64)?;
                 } else if !matches!(stop, Stop::ExitEvent | Stop::Exited(_) | Stop::Killed(_)) {
-                    maps.gap()?;
+                    maps.untraced_gap()?;
                 }
             }
             return Ok(stop);
@@ -436,22 +436,22 @@ impl LinuxPtraceMachine {
             match stop {
                 Stop::Syscall(SyscallStop::Entry(call)) => {
                     self.kernel_generation += 1;
-                    if pending.replace(call).is_some() { maps.gap()?; }
+                    if pending.replace(call).is_some() { maps.untraced_gap()?; }
                 }
                 Stop::Syscall(SyscallStop::Exit { result, failed }) => {
                     if let Some(call) = pending.take() {
                         maps.completed(&self.child, self.epoch, call, result, failed)?;
                     } else {
-                        maps.gap()?;
+                        maps.untraced_gap()?;
                     }
                 }
                 Stop::Syscall(SyscallStop::Unknown) => {
                     self.kernel_generation += 1;
                     pending = None;
-                    maps.gap()?;
+                    maps.untraced_gap()?;
                 }
                 Stop::Signal { .. } | Stop::Unsupported(_) => {
-                    if pending.is_some() { maps.gap()?; }
+                    if pending.is_some() { maps.untraced_gap()?; }
                     return Ok(stop);
                 }
                 Stop::ExitEvent | Stop::Exited(_) | Stop::Killed(_) => return Ok(stop),

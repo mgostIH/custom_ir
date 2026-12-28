@@ -255,9 +255,10 @@ static uint32_t hooked_store_multiple(
 	uint32_t ret = shim->orig_mem.storeMultiple(cpu, base_addr, mask, dir, cycles);
 	for (uint32_t i = 0; i < count; ++i) {
 		uint8_t new_b[4] = { 0 };
-		uint32_t a = stm_slot(shim, start, i);
-		read_le_bytes(shim->core, a, 4, new_b);
-		record_watch_event(shim, a, 4, true, old_words[i], new_b);
+		uint32_t eff = start + i * 4u;
+		uint32_t phys = stm_slot(shim, start, i);
+		read_le_bytes(shim->core, phys, 4, new_b);
+		record_watch_event(shim, eff, 4, true, old_words[i], new_b);
 	}
 	return ret;
 }
