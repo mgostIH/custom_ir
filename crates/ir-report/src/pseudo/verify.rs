@@ -25,6 +25,8 @@ use super::{
 pub struct PlanWitnesses {
     pub(super) view: ir_analysis::view::IrView,
     pub(super) frame: ir_analysis::frame::FrameContract,
+    /// Descriptive only: no constants, branches or receipts can be applied.
+    pub(super) fallback_run: Option<Box<super::ProofAuthority>>,
     memory: ir_core::MemoryContract,
     context: ir_analysis::body::AnalysisContext,
     target: arch_common::MachineTarget,
@@ -50,6 +52,7 @@ impl PlanWitnesses {
         let mut result = Self {
             view: input.view,
             frame: input.frame,
+            fallback_run: plan.annotations.fallback_run.map(|a| Box::new(a.clone())),
             memory: input.memory,
             context: subject.context,
             target: subject.target,
@@ -260,7 +263,9 @@ impl DecompVerifier {
             if !witness.replay(function) {
                 return Err("counterexample does not replay".into());
             }
-        } else if function.status != super::ProofStatus::from_facts(function.facts.as_deref()) {
+        } else if function.status != super::ProofStatus::for_report(
+            function.facts.as_deref(), policy.fallback_run.as_deref(),
+        ) {
             return Err("unwitnessed proof status".into());
         }
         let mut values = HashSet::with_capacity(owner.verified().binding_count());

@@ -14,7 +14,6 @@ use super::{
     PresentationOverlay, ProofCompleteness, ProofSource, ProofValidity,
     PseudoOptions, SiteReceiptAnnotation, lower, render_pseudo_inner,
     plan::{AccessView, FieldLabel, MemoryAddress, PseudoPlan},
-    render::note_text,
 };
 use crate::dossier::Input;
 
@@ -108,7 +107,6 @@ fn receipt_annotation_json(ann: &SiteReceiptAnnotation) -> Value {
         "reads": ann.reads,
         "writes": ann.writes,
         "original_used": ann.original_used,
-        "summary": ann.format_summary(),
     })
 }
 
@@ -203,13 +201,10 @@ fn plan_to_json(
         }
         doc["nodes"][id.0]["access"] = access;
     }
-    let (proof_branches, all_receipts): (Vec<String>, Vec<Value>) = if let Some(facts) = function.facts.as_deref() {
-        (
-            facts.branches.iter().map(|s| note_text(s).into_owned()).collect(),
-            facts.site_receipts.iter().map(receipt_annotation_json).collect(),
-        )
+    let (proof_branches, all_receipts): (&[String], Vec<Value>) = if let Some(facts) = function.facts.as_deref() {
+        (&facts.branches, facts.site_receipts.iter().map(receipt_annotation_json).collect())
     } else {
-        (Vec::new(), Vec::new())
+        (&[], Vec::new())
     };
     doc["overlay"] = json!(overlay_fn);
     doc["params"] = Value::Array(params);
@@ -339,6 +334,7 @@ mod tests {
         )?;
         let frame = ir_analysis::frame::FrameContract::StrictFlatMemory;
         let abi = &arch_common::abi::SYSV;
+        let names = std::collections::BTreeMap::from([(entry, "a \"quoted\" function\t*/".to_owned())]);
         let mut input = Input {
             module: "test", isa: "x86", abi_name: abi.name, abi,
             image: Image {
@@ -350,13 +346,13 @@ mod tests {
             functions: &single, provenance: &single,
             analysis: &single.analyze(abi, 1000, frame, &[])?,
             frame, memory: MemoryContract::Normal, limits: Limits::default(),
-            supplements: Supplements { type_notice: Some("partial types"), ..Default::default() },
+            supplements: Supplements { names: Some(&names), type_notice: Some("partial types"), ..Default::default() },
         };
         let proofs = std::collections::BTreeMap::from([(entry, FunctionProofs {
             subject_entry: Some(entry),
             body_id: Some(single.bodies[&entry].id()),
             authority: ProofAuthority::sat_smt(None, ProofCompleteness::Partial, vec![]),
-            branches: vec!["bounded result".into()],
+            branches: vec!["bounded\nresult */".into()],
             ..Default::default()
         })]);
         for strict in [false, true] {
@@ -365,6 +361,11 @@ mod tests {
             let ast = decompile_report(&input, entry, &opts, None)?;
             let report_body = report["functions"].take();
             assert_eq!(report_body[0]["proof_branches"].as_array().ok_or("branches")?.is_empty(), strict);
+            assert_eq!(report_body[0]["nodes"][0]["name"], names[&entry]);
+            assert!(ast.render().contains(r#"fn "a \"quoted\" function\\t* /"("#));
+            if !strict {
+                assert_eq!(report_body[0]["proof_branches"][0], "bounded\nresult */");
+            }
             assert_eq!(report["strict"], strict);
             assert_eq!(report["type_analysis_notice"], "partial types");
             for projection in [ast.to_json()?, ast.zoom([BlockId(0)])?.to_json()?] {
@@ -373,6 +374,7 @@ mod tests {
                 assert_eq!(doc, report);
                 assert_eq!(doc["format_version"], PSEUDO_JSON_VERSION);
                 assert_eq!(body[0]["proof"], report_body[0]["proof"]);
+                assert_eq!(body[0]["nodes"][0]["name"], names[&entry]);
                 assert_eq!(body[0]["proof"]["status"], if strict { "Unattempted" } else { "Incomplete" });
             }
         }

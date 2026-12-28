@@ -427,6 +427,34 @@ fn dedup_does_not_resurrect_a_dead_sticky_operand() {
 }
 
 #[test]
+fn dedup_survivor_in_zoom_uses_the_imported_control_capture() {
+    let fixture = Fixture::new(
+        "fn @control(%bits: bv6) -> bv1 {
+        entry: %m: bv32 = read_reg[23, bv32]
+            jump next
+        next: %sticky: bv32 = zext[bv32] %bits
+            %u: bv32 = or %m, %sticky
+            write_reg[23, bv32] %u
+            %both: bv32 = or %u, %m
+            %rc: bv1 = extract[13, bv1] %both
+            ret %rc
+    }",
+    );
+    fixture.with_prepared(MemoryContract::Normal, None, |input| {
+        let f = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let zoom = f.zoom([BlockId(1)]).unwrap();
+        let cut = zoom.render();
+        assert!(cut.contains("(%1)") && !cut.contains("%3"), "{cut}");
+        assert!(
+            zoom.external_defs()
+                .iter()
+                .any(|id| f.expression(*id).unwrap().value() == Some(ValueId(1))),
+            "{cut}"
+        );
+    });
+}
+
+#[test]
 fn rounding_modes_do_not_cross_zoom_cuts() {
     let fixture = Fixture::new(
         "fn @split(%x: bv32) -> bv32 {
@@ -463,7 +491,7 @@ fn rounding_modes_do_not_cross_zoom_cuts() {
 
 #[test]
 fn live_edge_modes_share_the_earliest_definition_even_in_reverse_use_order() {
-    let text = Fixture::new(
+    let fixture = Fixture::new(
         "fn @edge(%take: bv1) -> (bv3, bv3) {
         entry: %m: bv32 = read_reg[23, bv32]
             %a: bv1 = extract[13, bv1] %m
@@ -475,13 +503,31 @@ fn live_edge_modes_share_the_earliest_definition_even_in_reverse_use_order() {
             br_if %take, done(%later, %first), done(1:bv3, 2:bv3)
         done(%x: bv3, %y: bv3): ret %x, %y
     }",
-    )
-    .show(false);
-    assert_eq!(text.matches("rm(").count(), 1, "{text}");
-    assert!(
-        text.contains("%6: bv3 = rm(") && text.contains("(%6, %6)"),
-        "{text}"
     );
+    fixture.with_prepared(MemoryContract::Normal, None, |input| {
+        let mut f = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let text = f.render();
+        assert_eq!(text.matches("rm(").count(), 1, "{text}");
+        assert!(
+            text.contains("%6: bv3 = rm(") && text.contains("(%6, %6)"),
+            "{text}"
+        );
+        let later = ExprId(
+            f.expressions()
+                .iter()
+                .position(|e| e.value() == Some(ValueId(7)))
+                .unwrap(),
+        );
+        f.toggle_expansion(later).unwrap();
+        let expanded = f.render();
+        assert!(
+            expanded.contains("%7: bv3 = concat") && expanded.contains("(%7, %6)"),
+            "{expanded}"
+        );
+        DecompVerifier::verify(&f).unwrap();
+        f.toggle_expansion(later).unwrap();
+        assert_eq!(f.render(), text);
+    });
 }
 
 #[test]
@@ -577,6 +623,65 @@ fn default_controls_across_blocks_and_compact_solver_status() {
     ] {
         assert!(!listing.contains(old), "{listing}");
     }
+}
+
+#[test]
+fn automatic_strict_fallback_keeps_the_run_but_not_its_facts() {
+    let fixture = Fixture::new(
+        "fn @open() -> () {
+        entry: trap[unimplemented]
+            trap_exit[unimplemented]
+    }",
+    );
+    fixture.with_prepared(MemoryContract::Normal, None, |input| {
+        let baseline = decompile_report(input, ENTRY, &PseudoOptions::default(), None).unwrap();
+        let scope = "skipped: open control flow";
+        let mut proofs = BTreeMap::from([(
+            ENTRY,
+            FunctionProofs {
+                subject_entry: Some(ENTRY),
+                body_id: input.functions.body_id(&ENTRY),
+                authority: ProofAuthority {
+                    run: Some(ProofRun::Skipped),
+                    ..ProofAuthority::sat_smt(Some(scope.into()), ProofCompleteness::Partial, vec![])
+                },
+                branches: vec!["must not be applied".into()],
+                ..Default::default()
+            },
+        )]);
+        let opts = PseudoOptions {
+            proofs: Some(&proofs),
+            ..Default::default()
+        };
+        let f = decompile_report(input, ENTRY, &opts, None).unwrap();
+        DecompVerifier::verify(&f).unwrap();
+        assert!(f.strict());
+        assert_eq!(f.render(), baseline.render());
+        assert_eq!(f.proof_status().label(), "Incomplete");
+        for projection in [
+            ir_report::pseudo::render_pseudo_json_to_string(input, &opts, None).unwrap(),
+            f.to_json().unwrap(),
+            f.zoom([BlockId(0)]).unwrap().to_json().unwrap(),
+        ] {
+            let doc: Value = serde_json::from_str(&projection).unwrap();
+            let proof = &doc["functions"][0]["proof"];
+            assert_eq!(proof["status"], "Incomplete");
+            assert_eq!(proof["run"], "skipped");
+            assert_eq!(proof["scope"], scope);
+            assert!(!projection.contains("must not be applied"));
+        }
+        let explicit = PseudoOptions { strict: true, ..opts };
+        assert_eq!(
+            decompile_report(input, ENTRY, &explicit, None).unwrap().proof_status().label(),
+            "Unattempted"
+        );
+        proofs.get_mut(&ENTRY).unwrap().body_id = None;
+        let stale = PseudoOptions { proofs: Some(&proofs), ..Default::default() };
+        assert_eq!(
+            decompile_report(input, ENTRY, &stale, None).unwrap().proof_status().label(),
+            "Unattempted"
+        );
+    });
 }
 
 #[test]

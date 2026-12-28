@@ -181,6 +181,7 @@ pub(super) struct AccessView<'a> {
 pub(super) struct Annotations<'a> {
     pub provenance: Option<&'a Provenance>,
     pub proofs: Option<&'a super::FunctionProofs>,
+    pub fallback_run: Option<&'a super::ProofAuthority>,
     pub trace: Option<super::TracePresentation<'a>>,
 }
 
@@ -415,10 +416,8 @@ impl<'a> PseudoPlan<'a> {
             guards,
             annotations: Annotations {
                 provenance: input.provenance.get(&entry),
-                proofs: opts.proofs.and_then(|table| table.get(&entry)).filter(|proofs| {
-                    !opts.strict && proofs.subject_entry == Some(entry) && proofs.body_id.is_some()
-                        && proofs.body_id == input.functions.body_id(&entry)
-                }),
+                proofs: opts.proofs_for(input, entry),
+                fallback_run: None,
                 trace: input.supplements.trace,
             },
             effects,

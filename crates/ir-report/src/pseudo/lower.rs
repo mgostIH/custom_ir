@@ -476,7 +476,7 @@ fn arena<S, W>(
         parent: None,
         children: Vec::new(),
         kind: NodeKind::Function {
-            name: calls::display_name(input, plan.overlay, plan.entry, !plan.opts.strict)
+            name: calls::function_name(input, plan.overlay, plan.entry, !plan.opts.strict)
                 .into_owned(),
             comment: None,
             parameters: expressions.bindings(&body.params),
@@ -623,7 +623,7 @@ fn arena<S, W>(
         proof: None,
         revision: 0,
         presentation: Default::default(),
-        status: super::ProofStatus::from_facts(facts),
+        status: super::ProofStatus::for_report(facts, plan.annotations.fallback_run),
         facts: facts.map(|facts| Box::new(facts.clone())),
         blocks,
         predecessors: plan

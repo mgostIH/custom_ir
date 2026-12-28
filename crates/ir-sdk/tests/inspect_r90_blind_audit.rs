@@ -124,10 +124,12 @@ fn blind_audit_overlay_and_n64_fixture_and_zoom_disclosures() -> Test {
     )?;
     let zoomed = ast.zoom([BlockId(0)])?.render();
     assert!(
-        zoomed.contains("// proof scope:")
-            && zoomed.contains("assume-canonical-memory-and-control-targets")
-            && zoomed.contains("// proof incomplete:"),
-        "zoomed text must retain pruning scope, canonical premise, and incomplete disclosure:\n{zoomed}"
+        zoomed.lines().any(|line| {
+            line.contains("// SMT: run ")
+                && line.contains("; coverage partial")
+                && line.contains("assume-canonical-memory-and-control-targets")
+        }),
+        "zoomed text must retain the SMT run, partial coverage and canonical premise:\n{zoomed}"
     );
     Ok(())
 }

@@ -159,6 +159,13 @@ impl ProofStatus {
         }
     }
 
+    pub(super) fn for_report(facts: Option<&FunctionProofs>, fallback_run: Option<&ProofAuthority>) -> Self {
+        if fallback_run.is_some() {
+            return Self::Incomplete { reason: "strict fallback; no proof substitutions applied".into() };
+        }
+        Self::from_facts(facts)
+    }
+
     pub(super) fn from_facts(facts: Option<&FunctionProofs>) -> Self {
         let Some(facts) = facts else {
             return Self::Unattempted;

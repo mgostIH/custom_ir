@@ -118,8 +118,8 @@ fn proof(function: &DecompFunc) -> Value {
     let mut row = json!({"status":status.label()});
     // Coverage and validity are independent: bounded pruning is incomplete
     // even when a particular fact was verified under explicit premises.
-    if let Some(facts) = function.facts.as_deref() {
-        let authority = facts.effective_authority();
+    let active = function.facts.as_deref().map(|facts| facts.effective_authority());
+    if let Some(authority) = active.as_deref().or(function.witnesses.fallback_run.as_deref()) {
         row["validity"] = json!(schema::validity(authority.validity));
         row["completeness"] = json!(schema::completeness(authority.completeness));
         row["run"] = json!(authority.run.map(crate::pseudo::ProofRun::label));

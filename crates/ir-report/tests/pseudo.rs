@@ -7898,6 +7898,15 @@ fn structured_call_renders_site_receipt_and_capability_conflicts() {
     assert!(text.contains("scope=\"structured call\""), "{text}");
     assert!(text.contains("premises=[\"a=b\"]"), "{text}");
     assert!(text.contains("original_used=false"), "{text}");
+    f.with_prepared(MemoryContract::Normal, None, |input| {
+        let opts = PseudoOptions { proofs: Some(&proofs), ..Default::default() };
+        let json = ir_report::pseudo::render_pseudo_json_to_string(input, &opts, None).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let receipt = &doc["functions"][0]["site_receipt_annotations"][0];
+        assert_eq!(receipt["scope"], "structured call");
+        assert_eq!(receipt["premises"][0], "a=b");
+        assert!(receipt.get("summary").is_none());
+    });
     let (_, strict) = f.render_with_body_id(&PseudoOptions { strict: true, proofs: Some(&proofs), ..Default::default() }, MemoryContract::Normal, None, None);
     assert!(!strict.contains("receipt@0x2000"), "{strict}");
     // Site receipts remain visible with matching body_id even when function-wide

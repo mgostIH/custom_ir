@@ -259,6 +259,16 @@ pub struct PseudoOptions<'a> {
     pub window_root: Option<Address>,
 }
 
+impl<'a> PseudoOptions<'a> {
+    fn proofs_for(&self, input: &Input<'_>, entry: Address) -> Option<&'a FunctionProofs> {
+        if self.strict { return None; }
+        self.proofs?.get(&entry).filter(|p| {
+            p.subject_entry == Some(entry) && p.body_id.is_some()
+                && p.body_id == input.functions.body_id(&entry)
+        })
+    }
+}
+
 impl Default for PseudoOptions<'_> {
     fn default() -> Self {
         Self {
@@ -776,6 +786,7 @@ fn render_pseudo_inner<W: Write>(
     if let Some(notice) = input.supplements.type_notice {
         writeln!(out, "// Notice: {}", render::note_text(notice))?;
     }
+    let requested = opts;
     let fallback;
     let opts = if let EffectRun::Unavailable(error) = &effect_run {
         writeln!(out, "{}; retaining L1 effects verbatim.", effects_diagnostic(error))?;
@@ -899,6 +910,13 @@ fn render_pseudo_inner<W: Write>(
                     reads: &flag_reads,
                 },
             ).map_err(io::Error::other)?;
+            if function_options.strict {
+                // A fallback removes all rewrite authority, not the record of
+                // an attempted bounded run. Explicit strict ignores both.
+                plan.annotations.fallback_run = requested.proofs_for(input, entry)
+                    .map(|p| &p.authority)
+                    .filter(|a| a.run.is_some() && a.is_verified_sat());
+            }
             if let EffectRun::Unavailable(error) = &effect_run {
                 plan.effects_error = Some(error);
             }

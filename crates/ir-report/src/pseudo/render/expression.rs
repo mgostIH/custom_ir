@@ -111,6 +111,11 @@ impl<S, W> Text<'_, S, W> {
                 ..
             } = f.expressions[id.0].kind
             {
+                // Expansion belongs to the selected SSA producer, even when
+                // all its uses normally share another rounding conversion.
+                if f.display.resolve(id) != id {
+                    pending.push(id);
+                }
                 pending.extend_from_slice(self.inputs(Site::Inst(block, inst)));
             }
         }
@@ -327,7 +332,7 @@ impl<S, W> Text<'_, S, W> {
 
     pub(super) fn operand(&self, out: &mut impl Write, id: ExprId) -> io::Result<()> {
         let id = self.resolve(id);
-        if self.imported(id) {
+        if self.imported(id) || self.view.materialized.contains(&id) && self.f.expanded(id) {
             return self.name(out, id);
         }
         if let Some((bits, authority)) = self.proved(id) {

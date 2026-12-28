@@ -237,33 +237,34 @@ pub(super) fn exact<'a>(
             let resolve = |x| resolve_alias(aliases, x);
             let (left, right) = (resolve(a), resolve(b));
             if left == right {
-                return Some(same(a));
+                return Some(same(left));
             }
-            if let Some(x) = v.zero_side(a, b) {
+            if let Some(x) = v.zero_side(left, right) {
                 return Some(same(x));
             }
             let lhs = binary(v, left, Binary::Or);
             let rhs = binary(v, right, Binary::Or);
             let contains = |(x, y), z| resolve(x) == z || resolve(y) == z;
             if lhs.is_some_and(|pair| contains(pair, right)) {
-                return Some(same(a));
+                return Some(same(left));
             }
             if rhs.is_some_and(|pair| contains(pair, left)) {
-                return Some(same(b));
+                return Some(same(right));
             }
             let pair = lhs?;
             let (p, q) = rhs?;
-            let rest = if contains(pair, resolve(p)) {
+            let (p, q) = (resolve(p), resolve(q));
+            let rest = if contains(pair, p) {
                 q
-            } else if contains(pair, resolve(q)) {
+            } else if contains(pair, q) {
                 p
             } else {
                 return None;
             };
-            Some(if contains(pair, resolve(rest)) {
-                same(a)
+            Some(if contains(pair, rest) {
+                same(left)
             } else {
-                Rewrite::Binary(Binary::Or, a, rest)
+                Rewrite::Binary(Binary::Or, left, rest)
             })
         }
         _ => None,

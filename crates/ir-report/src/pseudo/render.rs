@@ -217,7 +217,7 @@ impl<S, W> Text<'_, S, W> {
     fn header(&self, out: &mut impl Write, state: &mut State) -> io::Result<()> {
         let f = self.f;
         let meta = self.meta;
-        write!(out, "fn {}(", f.name())?;
+        write!(out, "fn {}(", identifier(f.name()))?;
         let NodeKind::Function { parameters, .. } = &f.nodes[f.root.0].kind else {
             unreachable!()
         };
@@ -331,7 +331,7 @@ impl<S, W> Text<'_, S, W> {
         use super::{BranchArm, ProofStatus};
         match f.proof_status() {
             ProofStatus::Incomplete { reason } => {
-                if bounded.is_none() {
+                if !f.strict && bounded.is_none() {
                     writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
                 }
             }
