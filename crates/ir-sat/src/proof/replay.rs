@@ -5,7 +5,7 @@
 use super::{Classification, Diagnostic, Procedure, ReplayWitness, State, diagnostic::value};
 use crate::word;
 use ir_core::{
-    ast::{Access, Bits, BlockId, Endian, TrapReason},
+    ast::{Access, Bits, BlockId, Endian, Term as Terminator, TrapReason},
     provenance::Site,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
@@ -16,6 +16,7 @@ struct Host<'a> {
     s: &'a mut Terms,
     model: &'a Model,
     state: State,
+    notification: Option<TrapReason>,
 }
 
 fn concrete(s: &Terms, model: &Model, term: Term) -> Result<Bits, String> {
@@ -108,7 +109,10 @@ impl MachineEnv for Host<'_> {
             }
             Event::ReadMem(address, access) => self.transfer(address, access, None),
             Event::WriteMem(address, access, bits) => self.transfer(address, access, Some(bits)),
-            Event::Trap(reason) => Err(format!("guest trap: {reason}")),
+            Event::Trap(reason) => {
+                self.notification = Some(reason);
+                Ok(None)
+            }
             Event::ReadInput(..)
             | Event::DeviceRead(..)
             | Event::DeviceWrite(..)
@@ -140,6 +144,7 @@ fn run(
         s,
         model,
         state: plan.entry.clone(),
+        notification: None,
     };
     let mut remaining = limit;
     let exit_block = loop {
@@ -167,7 +172,21 @@ fn run(
             match machine
                 .step_with_branch(&mut host, |branch| ordinal = usize::from(!branch.taken))?
             {
-                Step::Advanced(Site::Inst(..)) => continue,
+                Step::Advanced(Site::Inst(..)) => {
+                    let Some(reason) = host.notification.take() else {
+                        continue;
+                    };
+                    // Op::Trap is a notification, not a terminator. Prefer
+                    // the actual paired exit if we can execute it; otherwise
+                    // this event alone refutes the no-trap obligation.
+                    if remaining != 0
+                        && machine.site() == Some(Site::Term(block))
+                        && f.blocks[block.0 as usize].term == Terminator::TrapExit(reason)
+                    {
+                        continue;
+                    }
+                    return Ok(host.witness(block, "trap unreachable".into(), None, Some(reason)));
+                }
                 Step::Advanced(Site::Term(_)) => break None,
                 Step::Exit(exit) => break Some(exit),
             }

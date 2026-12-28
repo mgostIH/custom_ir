@@ -529,6 +529,70 @@ mod tests {
     }
 
     #[test]
+    fn lifted_ud2_replays_the_notification_and_its_paired_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entry = Address {
+            context: arch_common::registers::x86::LONG,
+            pc: 0x1000,
+        };
+        let program = Program::lift(
+            MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            &arch_x86::X86,
+            entry.pc,
+            &[0x0f, 0x0b],
+            entry,
+        )?;
+        let mut s = Solver::new();
+        let plan = Procedure::new(&mut s, &program)?;
+        let all = s.tt();
+        for (steps, clause) in [(1, "trap unreachable"), (2, "trap exit unreachable")] {
+            let Err(Error::Kernel(proof::Error::Diagnostic(d))) =
+                check_with_replay(&mut s, all, &plan, 1, steps)
+            else {
+                panic!("expected a replayed invalid-opcode exception");
+            };
+            assert_eq!(
+                d.classification,
+                proof::Classification::EntryReplayedCounterexample
+            );
+            let replay = d.replay.expect("concrete UD2 trap");
+            assert_eq!(replay.block, BlockId(0));
+            assert_eq!(replay.trap, Some(arch_x86::UD));
+            assert_eq!(replay.clause, clause);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trap_notification_alone_refutes_the_no_trap_obligation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for successor in ["ret", "jump entry"] {
+            let program = supplied(&format!(
+                "fn @notify() -> () {{ entry: trap[37]\n{successor}\n}}"
+            ))?;
+            let mut s = Solver::new();
+            let mut plan = Procedure::new(&mut s, &program)?;
+            plan.termination = proof::TerminationStatus::Partial;
+            plan.cut(&mut s, BlockId(0))?;
+            let all = s.tt();
+            let Err(Error::Kernel(proof::Error::Diagnostic(d))) =
+                check_with_replay(&mut s, all, &plan, 1, 4)
+            else {
+                panic!("expected a concrete no-trap violation before {successor}");
+            };
+            assert_eq!(
+                d.classification,
+                proof::Classification::EntryReplayedCounterexample
+            );
+            let replay = d.replay.expect("concrete notification");
+            assert_eq!(replay.trap, Some(TrapReason::Arch(37)));
+            assert_eq!(replay.clause, "trap unreachable");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn machine_call_needs_a_checked_return_to_the_linked_continuation()
     -> Result<(), Box<dyn std::error::Error>> {
         for kind in [MachineKind::X86SysVElf64, MachineKind::X86Win64Pe32Plus] {
