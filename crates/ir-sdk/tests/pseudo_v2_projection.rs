@@ -128,7 +128,7 @@ fn report_decorations_are_distinct_from_nullable_and_core_projection_fields() ->
             assert_eq!(node.get("access").is_some(), load);
             if load {
                 reads += 1;
-                assert_eq!(node["access"]["endian"], "le");
+                assert_eq!(node["access"]["endian"], "Little");
                 assert_eq!(node["access"]["width_bits"], 32);
                 assert_eq!(node["operation"]["endian"], "Little");
             }

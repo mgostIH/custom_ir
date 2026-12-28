@@ -1,6 +1,7 @@
 //! Versioned structured AST. The borrowed report adds plan-only decorations
 //! to the same arena projection used for retained functions and zooms.
 mod arena;
+mod schema;
 use std::io::{self, Write};
 
 use ir_core::{
@@ -17,7 +18,7 @@ use super::{
 };
 use crate::dossier::Input;
 
-pub const PSEUDO_JSON_VERSION: u32 = 2;
+pub const PSEUDO_JSON_VERSION: u32 = 3;
 
 fn fmt_addr(addr: Address) -> String {
     format!("{:#x}/ctx{}", addr.pc, addr.context.0)
@@ -56,15 +57,19 @@ fn access_view_json(view: &AccessView<'_>) -> Value {
             "index": format!("%{}", s.index.0),
             "index_kind": index_kind,
             "count_bound": s.count_bound.map(|(lo, hi)| json!([lo, hi])),
-            "arithmetic": format!("{:?}", s.arithmetic),
+            "arithmetic": s.arithmetic,
+            "symbolic_bound": s.symbolic_bound.map(|b| {
+                use ir_analysis::value::Relation::*;
+                let relation = match b.relation {
+                    Ult => "<u", Ule => "<=u", Slt => "<s", Sle => "<=s", Eq => "==", Ne => "!=",
+                };
+                json!({"relation":relation, "rhs":b.rhs.0})
+            }),
         })
     });
     json!({
         "width_bits": view.access.width.bits(),
-        "endian": match view.access.endian {
-            ir_core::ast::Endian::Little => "le",
-            ir_core::ast::Endian::Big => "be",
-        },
+        "endian": view.access.endian,
         "align": view.access.align,
         "address": fmt_operand(view.address),
         "field": view.field.as_ref().map(field_label_json),
@@ -137,8 +142,29 @@ fn plan_to_json(
         })
     };
     let capabilities = plan.signature.capabilities.map(|sig| {
+        let node = |n: &ir_analysis::Node| {
+            let mut row = json!({"node":n.0});
+            if let Some(info) = plan.input.analysis.types.get(n.0) {
+                row["tags"] = json!(info.tags.iter().collect::<Vec<_>>());
+                row["evidence"] = json!(info.evidence.keys().collect::<Vec<_>>());
+                row["fields"] = Value::Array(info.fields().map(|(field, targets)| {
+                    json!({"offset":field.offset, "width_bits":field.width.bits(),
+                        "access":field.access, "endian":if field.big_endian {"Big"} else {"Little"},
+                        "targets":targets})
+                }).collect());
+            }
+            row
+        };
+        let reg = |(r, n): (&ir_core::ast::RegId, &ir_analysis::Node)| {
+            let mut row = node(n);
+            row["register"] = json!(r.0);
+            row
+        };
         json!({
-            "rendered": format!("{sig:?}"),
+            "inputs": sig.inputs.iter().map(reg).collect::<Vec<_>>(),
+            "outputs": sig.outputs.iter().map(reg).collect::<Vec<_>>(),
+            "params": sig.params.iter().map(node).collect::<Vec<_>>(),
+            "returns": sig.returns.iter().map(node).collect::<Vec<_>>(),
             "open": plan.signature.open,
         })
     });
@@ -211,12 +237,21 @@ impl Envelope<'_> {
             "format_version": PSEUDO_JSON_VERSION,
             "isa": self.target.0,
             "abi": self.target.1,
-            "view": format!("{:?}", self.view),
-            "frame": format!("{:?}", self.frame),
-            "memory": format!("{:?}", self.memory),
+            "view": self.view.name(),
+            "frame": match self.frame {
+                ir_analysis::frame::FrameContract::AbiPrivateLocals => "AbiPrivateLocals",
+                ir_analysis::frame::FrameContract::StrictFlatMemory => "StrictFlatMemory",
+            },
+            "memory": match self.memory {
+                ir_core::MemoryContract::Normal => "Normal",
+                ir_core::MemoryContract::PreciseFaults => "PreciseFaults",
+            },
             "strict": self.strict,
             "type_analysis_notice": self.type_notice,
         });
+        if let ir_analysis::view::IrView::Clean { packs, private_stack } = self.view {
+            doc["clean"] = json!({"packs":packs.names().collect::<Vec<_>>(), "private_stack":private_stack});
+        }
         doc["functions"] = Value::Array(functions);
         doc
     }
@@ -229,6 +264,26 @@ pub fn render_pseudo_json(
     input: &Input<'_>,
     opts: &PseudoOptions,
     overlay: Option<&dyn PresentationOverlay>,
+) -> io::Result<()> {
+    write_document(out, input, opts, overlay, false)
+}
+
+/// A single JSON line, with exactly the same fields as [`render_pseudo_json`].
+pub fn render_pseudo_json_compact(
+    out: &mut impl Write,
+    input: &Input<'_>,
+    opts: &PseudoOptions,
+    overlay: Option<&dyn PresentationOverlay>,
+) -> io::Result<()> {
+    write_document(out, input, opts, overlay, true)
+}
+
+fn write_document(
+    out: &mut impl Write,
+    input: &Input<'_>,
+    opts: &PseudoOptions,
+    overlay: Option<&dyn PresentationOverlay>,
+    compact: bool,
 ) -> io::Result<()> {
     if opts.window.is_some() {
         return Err(io::Error::other("use DecompFunc::zoom for structured JSON windows"));
@@ -246,7 +301,11 @@ pub fn render_pseudo_json(
         strict: opts.strict || !functions.is_empty() && functions.iter().all(|f| f["strict"] == true),
         type_notice: input.supplements.type_notice,
     }.document(functions);
-    serde_json::to_writer_pretty(&mut *out, &doc).map_err(io::Error::other)?;
+    if compact {
+        serde_json::to_writer(&mut *out, &doc)
+    } else {
+        serde_json::to_writer_pretty(&mut *out, &doc)
+    }.map_err(io::Error::other)?;
     writeln!(out)
 }
 
@@ -372,6 +431,16 @@ mod tests {
         let rendered = render_pseudo_json_to_string(&input, &PseudoOptions::default(), None).map_err(|e| e.to_string())?;
         let doc: Value = serde_json::from_str(&rendered).map_err(|e| e.to_string())?;
         assert_eq!(doc["format"], "custom-ir-pseudo-json");
+        let mut compact = Vec::new();
+        render_pseudo_json_compact(&mut compact, &input, &PseudoOptions::default(), None).map_err(|e| e.to_string())?;
+        assert_eq!(compact.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert_eq!(serde_json::from_slice::<Value>(&compact).map_err(|e| e.to_string())?, doc);
+        assert_eq!(doc["format_version"], 3);
+        let fp = doc["functions"][0]["nodes"].as_array().expect("arena").iter()
+            .map(|n| &n["operation"]).find(|op| op["kind"] == "fp").expect("FP comparison");
+        assert_eq!(fp["format"], "f32");
+        assert!(fp["policy"]["daz"].is_boolean() && fp["operator"].is_string());
+        assert!(!rendered.contains("FpInst {") && !rendered.contains("Signature {"));
         assert_eq!(doc["format_version"], PSEUDO_JSON_VERSION);
         assert_eq!(doc.get("type_analysis_notice"), Some(&Value::Null));
         assert_eq!(doc["functions"][0]["accounting_verified"], true);

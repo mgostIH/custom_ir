@@ -45,7 +45,7 @@ echo "=== Thin Launcher Smoke (index, pseudo JSON v2, self-test) ==="
 python3 - "$TMP/host.pseudo.json" <<'PY'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
-assert doc["format"] == "custom-ir-pseudo-json" and doc["format_version"] == 2, doc.keys()
+assert doc["format"] == "custom-ir-pseudo-json" and doc["format_version"] == 3, doc.keys()
 assert doc["functions"], "expected functions in pseudo JSON v2"
 print("  index + pseudo JSON v2 OK: functions=", len(doc["functions"]))
 PY

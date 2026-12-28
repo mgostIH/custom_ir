@@ -138,14 +138,13 @@ fn render<S, W>(
     out.write_all(f.preamble.as_bytes())?;
     // The report preamble already included discovery diagnostics (including
     // peers). Only the schedule knows about unmodeled, unsourced L1 traps.
-    let emitted = f
-        .diagnostics()
-        .iter()
-        .filter(|d| d.function == f.body().address())
-        .count();
+    let unsourced = f.display.diagnostics().iter().filter(|d| {
+        d.kind == ir_analysis::discover::DiagnosticKind::UnsupportedInstruction
+            && d.target.is_none() && !f.diagnostics().contains(d)
+    });
     super::write_diagnostics(
         out,
-        f.display.diagnostics().iter().skip(emitted),
+        unsourced,
         true,
         false,
         "",
@@ -289,7 +288,31 @@ impl<S, W> Text<'_, S, W> {
                 writeln!(out, "  // {tag}: {}", fp_policy_text(policy))?;
             }
         }
-        if let Some(proofs) = f.facts.as_deref() {
+        let bounded = f.facts.as_deref().filter(|_| self.compact())
+            .and_then(|p| p.authority.run_status());
+        if let (Some(proofs), Some(run)) = (f.facts.as_deref(), bounded) {
+            let authority = proofs.effective_authority();
+            let coverage = match authority.completeness {
+                super::ProofCompleteness::Complete => "complete",
+                super::ProofCompleteness::Partial => "partial",
+                super::ProofCompleteness::Unknown => "unknown",
+            };
+            write!(out, "  // SMT: run {run}; coverage {coverage}")?;
+            match authority.validity {
+                super::ProofValidity::Conditional => write!(out, "; conditional: {}", note_text(&authority.premises.join(", ")))?,
+                super::ProofValidity::Unverified => write!(out, "; unverified")?,
+                super::ProofValidity::Valid => {}
+            }
+            let n = proofs.branches.len();
+            writeln!(out, "; {n} {} pruned", if n == 1 { "branch" } else { "branches" })?;
+            for note in &proofs.branches {
+                if let Some((site, _)) = note.split_once(" (UNSAT under ") {
+                    writeln!(out, "  // {} (UNSAT)", note_text(site))?;
+                } else {
+                    writeln!(out, "  // {}", note_text(note))?;
+                }
+            }
+        } else if let Some(proofs) = f.facts.as_deref() {
             if let Some(scope) = &proofs.authority.scope {
                 writeln!(out, "  // proof scope: {}", note_text(scope))?;
             }
@@ -308,7 +331,9 @@ impl<S, W> Text<'_, S, W> {
         use super::{BranchArm, ProofStatus};
         match f.proof_status() {
             ProofStatus::Incomplete { reason } => {
-                writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
+                if bounded.is_none() {
+                    writeln!(out, "  // proof incomplete: {}", note_text(reason))?;
+                }
             }
             ProofStatus::Disproven(witness) => {
                 let arm = match witness.arm() {

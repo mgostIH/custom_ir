@@ -1,9 +1,10 @@
 //! Sparse projections keep the same node and expression IDs as the full AST.
+use super::schema;
 use super::super::{
     DecompEdge, DecompFunc, DecompSource, ExprId, ExprKind, NodeId, NodeKind, PlanDisposition,
     ProofStatus, TransferKind, Zoom,
     render::{Event, projected_view},
-    schedule::{Predicate, Recovery},
+    schedule::{Predicate, Recovery, ReturnLane, Rewrite},
 };
 use ir_core::{
     ast::{Bits, Op},
@@ -38,9 +39,9 @@ fn disposition(d: PlanDisposition) -> Value {
             json!({"kind":"inline_guard", "trap_block":trap_block.0})
         }
         PlanDisposition::Summarized(kind) => {
-            json!({"kind":"summarized", "summary":format!("{kind:?}")})
+            json!({"kind":"summarized", "summary":schema::summary(kind)})
         }
-        PlanDisposition::Elided(reason) => json!({"kind":"elided", "reason":format!("{reason:?}")}),
+        PlanDisposition::Elided(reason) => json!({"kind":"elided", "reason":schema::elision(reason)}),
     }
 }
 fn bits(b: &Bits) -> Value {
@@ -81,8 +82,8 @@ fn transfer(kind: TransferKind) -> Value {
 fn operation(op: &Op) -> Value {
     match op {
         Op::Const(value) => json!({"kind":"const", "literal": bits(value)}),
-        Op::Unary(op) => json!({"kind":"unary", "operator":format!("{op:?}")}),
-        Op::Binary(op) => json!({"kind":"binary", "operator":format!("{op:?}")}),
+        Op::Unary(op) => json!({"kind":"unary", "operator":op.name()}),
+        Op::Binary(op) => json!({"kind":"binary", "operator":op.name()}),
         Op::Adc => json!({"kind":"adc"}),
         Op::Sbb => json!({"kind":"sbb"}),
         Op::Select => json!({"kind":"select"}),
@@ -92,15 +93,15 @@ fn operation(op: &Op) -> Value {
         Op::SExt(w) => json!({"kind":"sext", "width_bits":w.bits()}),
         Op::Trunc(w) => json!({"kind":"trunc", "width_bits":w.bits()}),
         Op::LaneMap { lane, op } => {
-            json!({"kind":"lane_map", "lane_bits":lane.bits(),"operator":format!("{op:?}")})
+            json!({"kind":"lane_map", "lane_bits":lane.bits(),"operator":op.name()})
         }
         Op::ByteSelect => json!({"kind":"byte_select"}),
-        Op::Fp(op) => json!({"kind":"fp", "operator":format!("{op:?}")}),
+        Op::Fp(op) => schema::floating_point(*op),
         Op::ReadReg(r, w) | Op::WriteReg(r, w) => {
             json!({"kind":if matches!(op,Op::ReadReg(..)) {"read_reg"} else {"write_reg"},"register":r.0,"width_bits":w.bits()})
         }
         Op::ReadMem(a) | Op::WriteMem(a) => {
-            json!({"kind":if matches!(op,Op::ReadMem(_)) {"read_mem"} else {"write_mem"},"width_bits":a.width.bits(),"align":a.align,"endian":format!("{:?}",a.endian)})
+            json!({"kind":if matches!(op,Op::ReadMem(_)) {"read_mem"} else {"write_mem"},"width_bits":a.width.bits(),"align":a.align,"endian":a.endian})
         }
         Op::ReadInput(n, w) => json!({"kind":"read_input", "port":n,"width_bits":w.bits()}),
         Op::Havoc(w) => json!({"kind":"havoc", "width_bits":w.bits()}),
@@ -109,7 +110,7 @@ fn operation(op: &Op) -> Value {
         }
         Op::Trap(reason) => json!({"kind":"trap", "reason":reason.to_string()}),
         Op::Barrier(reason) => json!({"kind":"barrier", "reason":reason.to_string()}),
-        Op::Observe(op) => json!({"kind":"observe", "operator":format!("{op:?}")}),
+        Op::Observe(op) => schema::observe(*op),
     }
 }
 fn proof(function: &DecompFunc) -> Value {
@@ -119,15 +120,18 @@ fn proof(function: &DecompFunc) -> Value {
     // even when a particular fact was verified under explicit premises.
     if let Some(facts) = function.facts.as_deref() {
         let authority = facts.effective_authority();
-        row["validity"] = json!(format!("{:?}", authority.validity));
-        row["completeness"] = json!(format!("{:?}", authority.completeness));
+        row["validity"] = json!(schema::validity(authority.validity));
+        row["completeness"] = json!(schema::completeness(authority.completeness));
+        row["run"] = json!(authority.run_status());
         row["premises"] = json!(authority.premises);
         row["scope"] = json!(authority.scope);
     }
     match status {
         ProofStatus::Incomplete { reason } => row["reason"] = json!(reason),
         ProofStatus::Disproven(w) => {
-            row["witness"] = json!({"entry_arm":format!("{:?}",w.arm()),"arguments":w.arguments().iter().map(bits).collect::<Vec<_>>()})
+            use crate::pseudo::BranchArm;
+            let arm = match w.arm() { BranchArm::Then => "Then", BranchArm::Else => "Else" };
+            row["witness"] = json!({"entry_arm":arm,"arguments":w.arguments().iter().map(bits).collect::<Vec<_>>()})
         }
         ProofStatus::Unattempted | ProofStatus::Proved | ProofStatus::Conditional { .. } => {}
     }
@@ -156,18 +160,18 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
             placement,
             discipline,
         } => {
-            json!({"kind":"image", "digest":digest, "placement":format!("{placement:?}"), "discipline":format!("{discipline:?}")})
+            json!({"kind":"image", "digest":digest, "placement":placement, "discipline":schema::discipline(*discipline)})
         }
         DecompSource::Report {
             digest: hash,
             placement,
             original,
         } => {
-            json!({"kind":"report", "digest":hash, "placement":format!("{placement:?}"),"original_body_id":original.map(|b|digest(b.digest()))})
+            json!({"kind":"report", "digest":hash, "placement":placement,"original_body_id":original.map(|b|digest(b.digest()))})
         }
     };
     let mut used = BTreeSet::new();
-    // The v2 table is in semantic ID order, not drawing order. Mark each
+    // The table is in semantic ID order, not drawing order. Mark each
     // selected owner and its ancestors, including hidden snapshot owners,
     // then serialize the rows without renumbering either arena.
     let mut visible = vec![false; f.nodes.len()];
@@ -234,7 +238,29 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 results,
                 operands,
             } => {
-                json!({"kind":"statement", "block":block.0,"index":index,"operation":operation(f.operation(id).expect("statement")),"results":expr_ids(results,&mut used),"operands":expr_ids(operands,&mut used)})
+                let mut row = json!({"kind":"statement", "block":block.0,"index":index,"operation":operation(f.operation(id).expect("statement")),"results":expr_ids(results,&mut used),"operands":expr_ids(operands,&mut used)});
+                let recipe = f.display.site(Site::Inst(*block, *index)).expect("statement recipe");
+                if let Recovery::Memory(m) = &recipe.recovery && let Some(w) = &m.discharge {
+                    row["discharge"] = json!({"kind":"immutable_read", "address":w.address,
+                        "mapped_start":w.mapped_start, "mapped_length":w.mapped_length,
+                        "word":bits(&w.word), "observer_authority":if w.assumed {"assumption"} else {"plain_ram"}});
+                }
+                if let Recovery::Rewrite(rewrite) = &recipe.recovery {
+                    let group = match **rewrite {
+                        Rewrite::FpStatus { .. } => Some("fp_complete"),
+                        Rewrite::SseStatus { base, .. } => Some(if base.is_some() { "sse_complete" } else { "sse_status" }),
+                        Rewrite::Rounding(_) => Some("rounding_mode"),
+                        Rewrite::Slice { .. } | Rewrite::Binary(..) | Rewrite::Broadcast(_)
+                        | Rewrite::EqMask(..) | Rewrite::HighBits(..) | Rewrite::Multiply(..)
+                        | Rewrite::BorrowMask { .. } | Rewrite::SignedZero(..) | Rewrite::Extend { .. }
+                        | Rewrite::Offset { .. } | Rewrite::Literal(_) | Rewrite::InsertLow { .. }
+                        | Rewrite::EntryStack(_) => None,
+                    };
+                    if let Some(group) = group {
+                        row["fp_bookkeeping"] = json!({"kind":group, "expanded":results.iter().any(|&r| f.expanded(r))});
+                    }
+                }
+                row
             }
             NodeKind::Transfer {
                 block,
@@ -259,6 +285,15 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                     .site(Site::Term(*block))
                     .expect("transfer")
                     .recovery;
+                if let Recovery::Return(lanes) = recovery
+                    && matches!(lanes.first(), Some(ReturnLane::State(..)))
+                {
+                    row["return_state"] = Value::Array(lanes.iter().filter_map(|lane| {
+                        let ReturnLane::State(reg, value) = *lane else { return None };
+                        used.extend(value);
+                        Some(json!({"register":reg.0, "value":value.map(|id|id.0)}))
+                    }).collect());
+                }
                 if let Recovery::Call(call) = recovery
                     && let Some(d) = &call.dispatch
                 {
@@ -275,7 +310,7 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
                 }) = recovery
                 {
                     used.extend([*lhs, *rhs]);
-                    // v2 predicates describe edges[0]; planner and user inversions
+                    // Predicates describe edges[0]; planner and user inversions
                     // affect display order only, never the canonical edge array.
                     row["fp_predicate"] = json!({
                         "operator":f.metadata.fp_predicates[block][0],
@@ -343,10 +378,20 @@ pub(super) fn function(f: &DecompFunc, zoom: Option<&Zoom<'_>>, report: bool) ->
         .collect();
     let diagnostics: Vec<_> = f.diagnostics().iter().filter(|d| d.function != subject.entry)
         .chain(f.display.diagnostics())
-        .map(|d|json!({"function":addr(d.function), "source":addr(d.source), "target":d.target.map(addr), "kind":format!("{:?}",d.kind)})).collect();
+        .map(|d| {
+            let (kind, detail) = schema::diagnostic(&d.kind);
+            json!({"function":addr(d.function), "source":addr(d.source), "target":d.target.map(addr), "kind":kind, "detail":detail})
+        }).collect();
     let limits = subject.limits;
-    let annotation = f.proof_annotation().map(|a| json!({"note":a.note,"source":format!("{:?}",a.authority.source),"scope":a.authority.scope,"validity":format!("{:?}",a.authority.validity),"completeness":format!("{:?}",a.authority.completeness),"premises":a.authority.premises,"descriptive_only":true}));
-    json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":format!("{:?}",subject.readonly_contract),"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":format!("{:?}",subject.mxcsr),"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
+    let annotation = f.proof_annotation().map(|a| json!({"note":a.note,"source":schema::source(a.authority.source),"scope":a.authority.scope,"validity":schema::validity(a.authority.validity),"completeness":schema::completeness(a.authority.completeness),"premises":a.authority.premises,"descriptive_only":true}));
+    use crate::dossier::ReadonlyContract;
+    let readonly = match subject.readonly_contract {
+        ReadonlyContract::Supplied => json!({"kind":"supplied"}),
+        ReadonlyContract::LoadBound => json!({"kind":"load_bound"}),
+        ReadonlyContract::Eval { relro, initial_data } => json!({"kind":"eval", "relro":relro, "initial_data":initial_data}),
+    };
+    json!({"subject":{"entry":addr(subject.entry), "body_id":digest(subject.body_id.digest()), "context":digest(subject.context.digest()), "source":source,"target":subject.target.identity(),"readonly_contract":readonly,"assume_aligned_loads":subject.assume_aligned_loads,"mxcsr":subject.mxcsr,"limits":{"functions":limits.max_functions,"blocks":limits.max_blocks_per_function,"indirect_targets":limits.max_indirect_targets}},
+        "assumptions":{"unobserved_immutable_reads":f.display.policy().unobserved_immutable_reads, "aligned_loads":subject.assume_aligned_loads, "mxcsr":subject.mxcsr},
         "strict":f.strict(),"presentation_revision":f.presentation_revision(),"root":f.root.0,"nodes":nodes,"expressions":expressions,"zoom":projection,"boundary_edges":boundary,
         "provenance":{"sites":site_rows,"values":value_rows,"pcs":pc_rows},"proof":proof(f),"annotation":annotation,"diagnostics":diagnostics,"accounting_verified":true})
 }

@@ -15,6 +15,7 @@ use ir_core::{
 use super::*;
 use crate::dossier::{Image, Supplements};
 
+mod pass2;
 mod wave2;
 mod wave3;
 thread_local! {

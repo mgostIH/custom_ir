@@ -47,12 +47,18 @@ impl Refs<'_> {
             flags: id(status.flags),
             denormal: match status.denormal {
                 SseDenormal::None => Denormal::None,
+                SseDenormal::Always => Denormal::Always,
                 SseDenormal::Other(a) => Denormal::Other(id(a)),
                 SseDenormal::One(f, a) => Denormal::One(f, id(a)),
                 SseDenormal::Two(f, a, b) => Denormal::Two(f, id(a), id(b)),
             },
         };
         match rewrite {
+            R::Slice { base, lo, take, signed } => Rewrite::Slice { base: id(base), lo: *lo, take: *take, signed: *signed },
+            R::Binary(op, a, b) => Rewrite::Binary(*op, id(a), id(b)),
+            R::Broadcast(a) => Rewrite::Broadcast(id(a)),
+            R::EqMask(a, b, lane) => Rewrite::EqMask(id(a), id(b), *lane),
+            R::HighBits(a, lane) => Rewrite::HighBits(id(a), *lane),
             R::Multiply(a, k) => Rewrite::Multiply(id(a), k.clone()),
             R::BorrowMask { condition, nonzero } => {
                 Rewrite::BorrowMask { condition: id(condition), nonzero: *nonzero }
@@ -89,6 +95,7 @@ impl Refs<'_> {
                 address: operands[0],
                 form: match plan.addresses.get(&site) {
                     None => AddressForm::Original,
+                    Some(MemoryAddress::Indexed(index, address)) => AddressForm::Indexed { index: self.expr(index), address: *address },
                     Some(MemoryAddress::Local(o)) => AddressForm::Local(*o),
                     Some(MemoryAddress::Stack(o)) => AddressForm::Stack(*o),
                     Some(MemoryAddress::Field(base, offset)) => {
@@ -97,6 +104,10 @@ impl Refs<'_> {
                 },
                 field: view.field.as_ref().map(field),
                 array_note: view.array_note.as_deref().map(Into::into),
+                discharge: plan.immutable_reads.get(&site).filter(|_| {
+                    let Site::Inst(b, i) = site else { unreachable!() };
+                    plan.statements[b.0 as usize][i].disposition == PlanDisposition::Elided(crate::pseudo::ElisionReason::ImmutableRead)
+                }).cloned(),
             }));
         }
         if let Some(rewrite) = plan.rewrites.get(&site) {
@@ -178,6 +189,10 @@ impl Refs<'_> {
                     .iter()
                     .map(|lane| match *lane {
                         ReturnValue::Expr(arg) => ReturnLane::Value(self.expr(arg)),
+                        ReturnValue::State(r, arg) => ReturnLane::State(r, Some(self.expr(arg))),
+                        ReturnValue::Reg(r, _) if plan.input.isa == "gba"
+                            && matches!(plan.input.abi.return_address, arch_common::ReturnAddress::Interwork { .. }) =>
+                            ReturnLane::State(r, None),
                         ReturnValue::Reg(r, w) => ReturnLane::Register(r, w),
                     })
                     .collect(),
@@ -281,6 +296,7 @@ impl DisplayProgram {
                 memory: plan.input.memory,
                 frame: plan.input.frame,
                 aligned_loads: plan.input.supplements.assume_aligned_loads,
+                unobserved_immutable_reads: !plan.opts.strict && plan.opts.assume_unobserved_immutable_reads,
                 mxcsr: plan.input.supplements.assume_default_mxcsr,
                 fp_status: plan.status_model.map(|m| m.reg),
                 proof_completeness: plan

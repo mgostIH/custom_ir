@@ -27,16 +27,10 @@ impl<S, W> Text<'_, S, W> {
                 let b = block(site);
                 let node = self.recipe(site).statement;
                 let block_id = f.blocks[index(b)];
-                if f.nodes[block_id.0].children.first() == Some(&node)
-                    && let Some(comment) = f.node_comment(block_id)
-                {
-                    indent(out, depth)?;
-                    writeln!(out, "// {}", note_text(comment))?;
-                }
-                if let Some(comment) = f.node_comment(node) {
-                    indent(out, depth)?;
-                    writeln!(out, "// {}", note_text(comment))?;
-                }
+                let snapshot = matches!(self.recipe(Site::Term(b)).disposition,
+                    PlanDisposition::FoldedInto(Site::Term(source)) if !self.view.explicit(source)
+                        && matches!(self.recipe(Site::Term(source)).recovery, Recovery::Guard(_)));
+                if !snapshot { self.comments(out, block_id, node, depth)?; }
                 if let Site::Term(b) = site
                     && let Some(window) = self.window
                 {
@@ -149,16 +143,13 @@ impl<S, W> Text<'_, S, W> {
                 indent(out, depth)?;
                 write!(out, "switch (")?;
                 if let Some(ctx) = context {
-                    write!(out, "(u{}(", self.width(ctx).bits())?;
+                    write!(out, "(")?;
                     self.operand(out, ctx)?;
-                    write!(out, "), ")?;
+                    write!(out, ", ")?;
                 }
-                write!(out, "u{}(", self.width(selector).bits())?;
                 self.operand(out, selector)?;
-                if context.is_some() {
-                    write!(out, ")")?;
-                }
-                writeln!(out, ")) {{")
+                if context.is_some() { write!(out, ")")?; }
+                writeln!(out, ") {{")
             }
             Event::Case(matched, context, key) => {
                 indent(out, depth)?;
@@ -173,7 +164,15 @@ impl<S, W> Text<'_, S, W> {
             Event::Default => line(out, "default:"),
             Event::Close => line(out, "}"),
             Event::Break => line(out, "break;"),
-            Event::Continue => line(out, "continue;"),
+            Event::Continue(None) => line(out, "continue;"),
+            Event::Continue(Some((edge, traced))) => {
+                indent(out, depth)?;
+                write!(out, "continue bb{}", f.edge(edge).expect("backedge").target.0)?;
+                self.edge_operands(out, edge)?;
+                write!(out, "; // parallel")?;
+                if traced { self.trace(out, state, Site::Term(edge.source), true)?; }
+                writeln!(out)
+            }
             Event::Join(b) => {
                 indent(out, depth)?;
                 writeln!(out, "goto bb{};", b.0)
@@ -216,29 +215,20 @@ impl<S, W> Text<'_, S, W> {
                 } else {
                     operator
                 };
-                if !test && matches!(op, "==" | "!=") && self.width(lhs) == self.width(rhs) {
-                    return self.equality(out, lhs, op, rhs);
-                }
-                let sign = if signed { 's' } else { 'u' };
-                let width = self.width(lhs).bits();
                 if test {
                     write!(out, "(")?;
-                }
-                write!(out, "{sign}{width}(")?;
-                self.operand(out, lhs)?;
-                write!(out, ") {} {sign}{width}(", if test { "&" } else { op })?;
-                self.operand(out, rhs)?;
-                write!(out, ")")?;
-                if test {
+                    self.comparison(out, lhs, "&", rhs, false)?;
                     write!(out, ") {op} 0")?;
+                } else {
+                    self.comparison(out, lhs, op, rhs, signed)?;
                 }
             }
-            Predicate::Float { lhs, rhs, .. } => {
+            Predicate::Float { lhs, rhs, format, .. } => {
                 let op = self.meta.fp_predicates[&first.source][usize::from(invert)];
                 write!(out, "{op}(")?;
-                self.operand(out, lhs)?;
+                self.fp_operand(out, lhs, format)?;
                 write!(out, ", ")?;
-                self.operand(out, rhs)?;
+                self.fp_operand(out, rhs, format)?;
                 write!(out, ")")?;
             }
         }
@@ -438,20 +428,26 @@ impl<S, W> Text<'_, S, W> {
         }
         indent(out, depth)?;
         if let Recovery::Return(lanes) = &row.recovery {
-            write!(out, "return")?;
-            if !lanes.is_empty() {
-                write!(out, " ")?;
-            }
-            if lanes.len() > 1 {
-                write!(out, "(")?;
+            let named = matches!(lanes.first(), Some(ReturnLane::State(..)));
+            if named {
+                write!(out, "return_state {{ ")?;
+            } else {
+                write!(out, "return")?;
+                if !lanes.is_empty() { write!(out, " ")?; }
+                if lanes.len() > 1 { write!(out, "(")?; }
             }
             for (i, &lane) in lanes.iter().enumerate() {
                 if i != 0 {
                     write!(out, ", ")?;
                 }
                 match lane {
+                    ReturnLane::State(reg, arg) => {
+                        write!(out, "{}: ", self.reg(reg))?;
+                        if let Some(arg) = arg { self.inferred(out, arg)?; }
+                        else { write!(out, "{}", self.reg(reg))?; }
+                    }
                     ReturnLane::Value(arg) => {
-                        self.operand(out, arg)?;
+                        self.inferred(out, arg)?;
                         if lanes.len() == 1 {
                             self.return_enum(out, arg)?;
                         }
@@ -462,9 +458,8 @@ impl<S, W> Text<'_, S, W> {
                     ReturnLane::Register(reg, width) => write!(out, "{}:{width}", self.reg(reg))?,
                 }
             }
-            if lanes.len() > 1 {
-                write!(out, ")")?;
-            }
+            if named { write!(out, " }}")?; }
+            else if lanes.len() > 1 { write!(out, ")")?; }
         } else {
             let args = self.inputs(site);
             match term {
@@ -474,7 +469,13 @@ impl<S, W> Text<'_, S, W> {
                 }
                 Term::Return(_) => {
                     write!(out, "return")?;
-                    if !args.is_empty() {
+                    if let [arg] = args && self.compact() && !self.captured(*arg)
+                        && self.f.definition_recipe(*arg).is_some_and(|r| matches!(&r.recovery,
+                            Recovery::Rewrite(rewrite) if matches!(**rewrite, crate::pseudo::schedule::Rewrite::Literal(_))))
+                    {
+                        write!(out, " ")?;
+                        self.inferred(out, *arg)?;
+                    } else if !args.is_empty() {
                         write!(out, " ")?;
                         self.operands(out, args)?;
                     }
@@ -491,6 +492,20 @@ impl<S, W> Text<'_, S, W> {
         write!(out, ";")?;
         self.trace(out, state, site, false)?;
         writeln!(out)
+    }
+
+    fn comments(&self, out: &mut impl Write, block: crate::pseudo::NodeId, node: crate::pseudo::NodeId, depth: usize) -> io::Result<()> {
+        if self.f.nodes[block.0].children.first() == Some(&node)
+            && let Some(comment) = self.f.node_comment(block)
+        {
+            indent(out, depth)?;
+            writeln!(out, "// {}", note_text(comment))?;
+        }
+        if let Some(comment) = self.f.node_comment(node) {
+            indent(out, depth)?;
+            writeln!(out, "// {}", note_text(comment))?;
+        }
+        Ok(())
     }
 
     fn guard(
@@ -552,12 +567,17 @@ impl<S, W> Text<'_, S, W> {
                 write!(out, ")")?;
             }
         }
+        let p = &self.f.display;
+        let snapshot = p.children(id).next().expect("snapshot").0;
+        let sites = || p.children(snapshot).filter_map(|(_, n)| n.kind.site());
+        let target = self.f.edge(g.fault).expect("fault edge").target;
+        let block_id = self.f.blocks[index(target)];
+        let commented = self.f.node_comment(block_id).is_some()
+            || sites().any(|s| self.f.node_comment(self.recipe(s).statement).is_some());
         if let Some(Site::Inst(trap, i)) = g.callback {
-            let p = &self.f.display;
-            let snapshot = p.children(id).next().expect("snapshot").0;
-            let sites = || p.children(snapshot).filter_map(|(_, n)| n.kind.site());
             let prefix = || sites().take(i);
             if i != 0
+                && !commented
                 && !g.resumes
                 && self.inputs(Site::Inst(trap, i)).is_empty()
                 && prefix().all(|s| {
@@ -586,6 +606,7 @@ impl<S, W> Text<'_, S, W> {
             self.guard_trace(out, state, g)?;
             writeln!(out)?;
             for site in sites() {
+                self.comments(out, block_id, self.recipe(site).statement, depth + 1)?;
                 match site {
                     Site::Inst(..) => self.instruction(out, state, site, depth + 1)?,
                     Site::Term(b) if !g.resumes => {
@@ -594,6 +615,15 @@ impl<S, W> Text<'_, S, W> {
                     Site::Term(_) => {}
                 }
             }
+            indent(out, depth)?;
+            return writeln!(out, "}}");
+        }
+        if commented {
+            write!(out, " else {{ // trap[{reason}] ({mode})")?;
+            self.guard_trace(out, state, g)?;
+            writeln!(out)?;
+            self.comments(out, block_id, self.recipe(Site::Term(target)).statement, depth + 1)?;
+            self.transfer(out, state, target, T::GuardExit, depth + 1)?;
             indent(out, depth)?;
             return writeln!(out, "}}");
         }

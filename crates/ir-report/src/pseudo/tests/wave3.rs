@@ -26,8 +26,9 @@ fn four_latches_keep_five_distinct_backedges_and_their_effects() -> Test {
     DecompVerifier::verify(&f)?;
     let text = f.render();
     assert_eq!(text.matches("loop {").count(), 1, "{text}");
-    assert_eq!(text.matches("continue;").count(), 2, "{text}");
-    assert_eq!(text.matches("bind bb1(").count(), 3, "{text}");
+    assert_eq!(text.matches("continue bb1(").count(), 2, "{text}");
+    assert_eq!(text.matches("bind bb1(").count(), 1, "{text}");
+    assert_eq!(text.lines().filter(|line| line.contains("continue bb1(") && line.contains("parallel")).count(), 2, "{text}");
     for port in 1..=4 {
         assert_eq!(
             text.matches(&format!("device_write[{port},")).count(),

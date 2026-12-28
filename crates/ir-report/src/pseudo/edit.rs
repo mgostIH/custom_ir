@@ -156,7 +156,9 @@ impl DecompFunc {
         if let Some(z) = zoom {
             visible.retain(|b| z.blocks.binary_search(&self.blocks[b.0 as usize]).is_ok());
         }
-        Some(self.project(&visible, None))
+        // An empty selection isn't a valid Zoom. If collapse would hide
+        // the entire selection, retain the requested view and its cuts.
+        (!visible.is_empty()).then(|| self.project(&visible, None))
     }
 
     /// Project a block set without editing the tree or re-running recovery.

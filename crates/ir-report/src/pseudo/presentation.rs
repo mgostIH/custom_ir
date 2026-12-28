@@ -315,7 +315,10 @@ impl DecompFunc {
             return Err(EditError::InvalidExpression);
         };
         let instruction = &self.body().function().blocks[block.0 as usize].insts[*inst];
-        if !instruction.op.is_total_pure() || instruction.results.len() != 1 {
+        // FP expansion changes literal/flag spelling at the producer only.
+        if !matches!(instruction.op, ir_core::ast::Op::Fp(_))
+            && (!instruction.op.is_total_pure() || instruction.results.len() != 1)
+        {
             return Err(EditError::InvalidExpression);
         }
         toggle(&mut self.presentation.expanded, id);

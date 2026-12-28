@@ -5,6 +5,7 @@ mod cfg;
 mod display_types;
 mod edit;
 mod facts;
+mod immutable;
 mod json;
 mod lower;
 mod mechanics;
@@ -33,7 +34,7 @@ pub use provenance::{NodeOrigins, ProvenanceMap};
 pub use schedule::DisplayProgram;
 pub use verify::DecompVerifier;
 
-pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_to_string};
+pub use json::{PSEUDO_JSON_VERSION, render_pseudo_json, render_pseudo_json_compact, render_pseudo_json_to_string};
 
 #[derive(Clone, Copy, Debug)]
 pub enum EffectAvailability<'a> {
@@ -111,6 +112,19 @@ impl ProofAuthority {
         self.source == ProofSource::SatSmt
             && matches!(self.completeness, ProofCompleteness::Complete | ProofCompleteness::Partial)
             && matches!(self.validity, ProofValidity::Valid | ProofValidity::Conditional)
+    }
+
+    // SDK bounded pruning reports the planner's run outcome in its scope.
+    // This is descriptive only: never infer coverage or authority from text.
+    fn run_status(&self) -> Option<&'static str> {
+        let scope = self.scope.as_deref()?;
+        if self.source != ProofSource::SatSmt || !scope.contains("bounded SMT:") { return None; }
+        match scope.rsplit_once("; outcome=")?.1 {
+            "Complete" => Some("complete"),
+            s if s.starts_with("Skipped(") => Some("skipped"),
+            s if s.starts_with("Interrupted(") => Some("interrupted"),
+            _ => None,
+        }
     }
 
     pub fn suffix(&self) -> String {
@@ -245,6 +259,10 @@ pub struct PseudoOptions<'a> {
     /// Spell binary expressions in infix notation even when retaining L1 effects.
     pub infix: bool,
     pub verbose: bool,
+    /// Admitted loader-bound immutable data has no device, trace, or host
+    /// observers. Does not imply mapping, alignment or total access. Ignored
+    /// by strict rendering, including local fallback.
+    pub assume_unobserved_immutable_reads: bool,
     pub max_inline_callees: usize,
     pub proofs: Option<&'a BTreeMap<Address, FunctionProofs>>,
     pub window: Option<&'a PseudoWindow>,
@@ -257,6 +275,7 @@ impl Default for PseudoOptions<'_> {
             strict: false,
             infix: false,
             verbose: false,
+            assume_unobserved_immutable_reads: false,
             max_inline_callees: 8,
             proofs: None,
             window: None,
@@ -723,7 +742,7 @@ pub fn write_diagnostics<'a>(
             parts.push(format!("{} readonly-bytes-unavailable site(s)", counts.readonly_missing));
         }
         let scope = if root_only { "root-only; " } else { "" };
-        writeln!(out, "// {prefix}Discovery ({owner}): {scope}{} (--verbose for individual sites).", parts.join("; "))?;
+        writeln!(out, "// {prefix}Discovery ({owner}): {scope}{}.", parts.join("; "))?;
     }
     for diagnostic in deferred {
         write!(out, "// {prefix}{:?} at {} (function {}", diagnostic.kind,
@@ -776,16 +795,16 @@ fn render_pseudo_inner<W: Write>(
         opts
     };
     if !opts.strict {
-        let returns = if input.abi.open_call_flags.is_empty() { "Proved returns" } else { "ABI-dead flags, proved returns" };
-        write!(out, "// {returns} and terminating trap register snapshots may be elided.")?;
         if facts::abi_elisions(input) {
-            let state = if facts::open_call_flag_elisions(input) { "dead arithmetic flags, synthetic PC," } else { "synthetic PC" };
-            write!(out, " Open, external, and partially unmodeled callees are assumed ABI-conforming: they do not inspect {state} or private callee-saved spills. Assumes aligned mapped private stack and return slots, callee-owned home space, no hidden stack arguments or aliases; a call may implicitly push its return address before entry.")?;
+            let flags = if facts::open_call_flag_elisions(input) { ", dead flags" } else { "" };
+            writeln!(out, "// Assumes ABI calls (private spills, synthetic PC{flags}); aligned mapped private stack, return slots and home space; no hidden stack arguments or aliases.")?;
         }
-        let flags = if facts::x86_flag_input_elisions(input) {
-            " Dead x86 undefined-flag inputs (read_input[0, bv16]) may be elided under the x86 lifter convention."
-        } else { "" };
-        writeln!(out, "{flags} Call argument assignments set registers before transfer; outputs are continuation-live may-writes. --pseudo-strict keeps all L1 effects verbatim; --verbose for contracts and callees.")?;
+        if facts::x86_flag_input_elisions(input) {
+            writeln!(out, "// x86: dead undefined-flag inputs may be elided.")?;
+        }
+        if opts.verbose {
+            writeln!(out, "// Call assignments precede transfer; results are continuation-live may-writes. Calls may push a return address. Proved returns and terminating trap snapshots may be elided.")?;
+        }
         if facts::abi_elisions(input) && input.supplements.index.is_some_and(|index| index.matches_canonical_register_contract(input)) {
             writeln!(out, "// Indexed register preservation and definite overwrites, when used, rest on the matched canonical snapshot and normal-memory ABI frame contract.")?;
         }
@@ -796,7 +815,7 @@ fn render_pseudo_inner<W: Write>(
         input.supplements.write_declared_contracts(&mut notes, "Contract: ")?;
         input.write_mxcsr_guards(&mut notes)?;
     } else if !input.supplements.declared_contracts.is_empty() {
-        writeln!(notes, "Live body assumptions: {} declared contract(s); --verbose for details",
+        writeln!(notes, "Live body assumptions: {} declared contract(s)",
             input.supplements.declared_contracts.len())?;
     }
     indexed::write_contracts(&mut notes, input, opts.verbose, !opts.strict)?;
@@ -862,7 +881,7 @@ fn render_pseudo_inner<W: Write>(
                     })
                 {
                     if !detailed {
-                        writeln!(notes, "linked-library premise: snapshot facts depend on the linked libraries the process loads; --verbose for contracts")?;
+                        writeln!(notes, "linked-library premise: snapshot facts depend on the linked libraries the process loads")?;
                     } else {
                         indexed::write_linked_premise(&mut notes, index)?;
                     }
@@ -1079,7 +1098,9 @@ fn phase58_4_capabilities_stride_and_site_receipts() -> Result<(), Box<dyn std::
         limits: Limits::default(),
         supplements: Supplements::default(),
     };
-    let text = render_pseudo_to_string(&input, &PseudoOptions { proofs: Some(&proofs), ..Default::default() }, None)?;
+    let compact = render_pseudo_to_string(&input, &PseudoOptions::default(), None)?;
+    assert!(!compact.contains("byte-stride:"), "{compact}");
+    let text = render_pseudo_to_string(&input, &PseudoOptions { verbose: true, proofs: Some(&proofs), ..Default::default() }, None)?;
     assert!(text.contains("byte-stride: sext_bv32(low_bv32(base)+0x10+4*%1)+0x8; index_bound=[0x0..=0x7]; index <u %1"), "{text}");
     assert!(text.contains("be align=4"), "{text}");
     let strict = render_pseudo_to_string(&input, &PseudoOptions { strict: true, proofs: Some(&proofs), ..Default::default() }, None)?;

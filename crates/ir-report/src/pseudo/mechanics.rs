@@ -12,6 +12,9 @@ pub(super) struct Mechanics<'a> {
     pub call_stack: Vec<Option<(&'a Operand, i64)>>,
     pub call_pushes: Vec<Option<usize>>,
     pub reads: BTreeSet<Site>,
+    /// Proved stack link tokens committed to an ABI-volatile BX carrier.
+    /// Finalize only after the hidden transfer's register captures die.
+    pub link_carriers: Vec<(BlockId, usize, RegId)>,
     pub spilled: BTreeSet<RegId>,
     pub implicit_restores: BTreeSet<RegId>,
     pub tails: Vec<bool>,
@@ -20,12 +23,13 @@ pub(super) struct Mechanics<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum ReturnValue<'a> {
     Expr(&'a Operand),
+    State(RegId, &'a Operand),
     Reg(RegId, Width),
 }
 
 impl<'a> ReturnValue<'a> {
     pub fn operand(self) -> Option<&'a Operand> {
-        match self { Self::Expr(arg) => Some(arg), Self::Reg(..) => None }
+        match self { Self::Expr(arg) | Self::State(_, arg) => Some(arg), Self::Reg(..) => None }
     }
 }
 
@@ -156,6 +160,7 @@ impl<'a> Mechanics<'a> {
             call_stack: vec![None; body.blocks.len()],
             call_pushes: vec![None; body.blocks.len()],
             reads: BTreeSet::new(),
+            link_carriers: Vec::new(),
             spilled: BTreeSet::new(),
             implicit_restores: BTreeSet::new(),
             tails,
@@ -193,6 +198,45 @@ impl<'a> Mechanics<'a> {
             let returning = frame.and_then(|f| f.machine_returns.get(&id));
             if let Some(ret) = returning {
                 let mut results = Vec::new();
+                let interwork = input.isa == "gba" && matches!(abi.return_address, ReturnAddress::Interwork { .. });
+                // A proved interworking exit witnesses the link token, not a
+                // prototype. A POP into a volatile carrier is not a return lane.
+                if interwork && elide && !host_observed && abi.name == "aapcs"
+                    && let Term::IndirectJump { context, target } = &block.term
+                    && let Some(token) = ir_passes::returns::interwork_token(context, target, |a| values.def(a).map(|d| d.inst))
+                    && let Some(raw) = values.def(token).and_then(|d| {
+                        if let Op::ReadReg(r, Width::B32) = d.inst.op {
+                            super::facts::reaching(input, body, cfg, d.site, r, Width::B32)
+                        } else { Some(token) }
+                    })
+                    && let Some(load) = values.def(raw)
+                    && let Op::ReadMem(access) = load.inst.op
+                    && access.width == Width::B32 && access.endian == Endian::Little
+                    && matches!(access.align, 1 | 4)
+                    && frame.is_some_and(|f| f.contract() == input.frame
+                        && f.stack_pointer() == Some(abi.stack_pointer)
+                        && f.slots.values().any(|slot| {
+                            slot.width == access.width && slot.kind == SlotKind::Local
+                                && slot.lifetime == SlotLifetime::NonEscaping && slot.offset <= -4
+                                && abi.entry_stack_congruence().aligned_at(slot.offset, 4)
+                                && slot.reads.contains(&load.site)
+                        }))
+                {
+                    plan.reads.insert(load.site);
+                    for (i, inst) in block.insts.iter().enumerate() {
+                        let Op::WriteReg(reg, Width::B32) = inst.op else { continue; };
+                        if (Some(reg) == ret.scratch || matches!(reg.0, 2 | 3 | 12) && !abi.is_result_register(reg))
+                            && !abi.callee_saved.contains(&reg)
+                            && inst.args[0] == *raw && !observed.is_some_and(|regs| regs.contains_key(&reg))
+                            && block.insts[i + 1..].iter().all(|other| {
+                                !matches!(other.op, Op::WriteReg(r, _) if r == reg)
+                                    && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
+                            })
+                        {
+                            plan.link_carriers.push((id, i, reg));
+                        }
+                    }
+                }
                 // Declining to promote a consumed lane never deletes its
                 // architectural write.
                 let mut primary_slice = BTreeSet::new();
@@ -218,7 +262,7 @@ impl<'a> Mechanics<'a> {
                         } else {
                             abi.fp_results.first()
                         };
-                        if primary.is_some_and(|&primary| primary != reg)
+                        if !interwork && primary.is_some_and(|&primary| primary != reg)
                             && value(&block.insts[i].args[0]).is_some_and(|id| primary_slice.contains(&id))
                             && !observed.is_some_and(|regs| regs.get(&reg) == Some(&Demand::Witnessed))
                         { continue; }
@@ -245,7 +289,8 @@ impl<'a> Mechanics<'a> {
                             }
                             continue;
                         }
-                        results.push(ReturnValue::Expr(&block.insts[i].args[0]));
+                        let arg = &block.insts[i].args[0];
+                        results.push(if interwork { ReturnValue::State(reg, arg) } else { ReturnValue::Expr(arg) });
                         if elide && block.insts[i + 1..].iter().all(|other| {
                             !matches!(other.op, Op::ReadReg(r, _) if r == reg)
                                 && input.memory.register_effect(&other.op) == RegisterEffect::Preserve
@@ -255,6 +300,12 @@ impl<'a> Mechanics<'a> {
                     {
                         results.push(ReturnValue::Reg(reg, width));
                     }
+                }
+                if interwork && let Some(&primary) = abi.results.first()
+                    && ret.scratch != Some(primary) && !results.is_empty()
+                    && !results.iter().any(|r| matches!(r, ReturnValue::Reg(reg, _) | ReturnValue::State(reg, _) if *reg == primary))
+                {
+                    results.insert(0, ReturnValue::Reg(primary, abi.pointer_width));
                 }
                 plan.returns[n] = Some(results);
                 if elide && matches!(abi.return_address, ReturnAddress::Stack { .. }) {

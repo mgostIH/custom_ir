@@ -719,7 +719,7 @@ impl<'a> PseudoPlan<'a> {
                 .chain(self.call_args[n].extra_reads.iter().copied())
                 .chain(self.mechanics.returns[n].iter().flatten().filter_map(|r| match r {
                     super::mechanics::ReturnValue::Reg(r, _) => Some(*r),
-                    _ => None,
+                    super::mechanics::ReturnValue::Expr(_) | super::mechanics::ReturnValue::State(..) => None,
                 }))
         }).chain(observations.registers.into_iter().flat_map(|regs| regs.keys().copied()))
             .chain(self.call_args.iter().enumerate().filter(|_| snapshots).flat_map(|(n, call)| {
