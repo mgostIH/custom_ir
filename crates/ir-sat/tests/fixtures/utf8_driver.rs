@@ -18,12 +18,13 @@ use ir_sat::{
         FinishError, FrozenDfa, LearningBudget, PaddingPolicy, SignatureClassifier, SignatureTable,
         StateId, WordArena, strict_utf8_dfa,
     },
-    proof::{AttemptBudget, BvVal, Solver, Work},
+    proof::{AttemptBudget, BvVal, Exhaustion, Peaks, Solver, Work},
     receipt::{MachineKind, Program},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    mem::size_of_val,
     path::{Path, PathBuf},
 };
 
@@ -205,6 +206,7 @@ fn check_undefined_flags(program: &Program) {
 struct Host<'a> {
     ram: Ram,
     elf: &'a elf::Executable,
+    scratch_load: Option<[u8; 16]>,
 }
 
 impl<'a> Host<'a> {
@@ -226,7 +228,11 @@ impl<'a> Host<'a> {
         }
         ram.regs
             .insert(feature::ENV_CPUID_1_ECX, Bits::from_u64(Width::B32, SSSE3));
-        Self { ram, elf }
+        Self {
+            ram,
+            elf,
+            scratch_load: None,
+        }
     }
 
     fn reg(&self, id: RegId) -> u64 {
@@ -264,6 +270,13 @@ impl MachineEnv for Host<'_> {
                     addr >= DATA || (addr >= SP - 256 && addr + len as u64 <= SP + 8),
                     "unmapped read {addr:#x}"
                 );
+                if addr < SP && len == 16 {
+                    self.scratch_load = Some(
+                        self.ram.bytes[addr as usize..][..16]
+                            .try_into()
+                            .expect("stack vector"),
+                    );
+                }
             }
             Event::WriteMem(addr, a, _) => {
                 assert!(addr >= SP - 256 && addr + u64::from(a.width.bits() / 8) <= SP)
@@ -635,6 +648,173 @@ fn scalar_signatures(image: &Image, program: &Program, dfa: &FrozenDfa, arena: &
     }
 }
 
+fn empty_ranges(image: &Image, scalar: &Program) {
+    let readonly: &[(u64, &[u8])] = &[(DATA, &[1, 2, 3, 4])];
+    let one_byte = PaddingPolicy::CallerProvided {
+        readable_after_end: 1,
+        treatment: ExtraByteTreatment::Arbitrary,
+    };
+    for cursor in [SP + 3, DATA + 2] {
+        let recover = |limit, padding, budget: &mut AttemptBudget| {
+            let memory = ContinuationMemory {
+                cursor,
+                stack_pointer: SP,
+                return_slot: SP,
+                return_pc: RET,
+                readonly,
+                padding,
+            };
+            ContinuationInterface::recover(
+                scalar,
+                image.address("scalar_cut"),
+                memory,
+                limit,
+                budget,
+            )
+        };
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, 10_000_000);
+        let cut =
+            recover(0, PaddingPolicy::NoExtraReads, &mut budget).expect("empty range is disjoint");
+        let mut s = Solver::new();
+        let mut compiler = FinishCompiler::new(cut, &mut s, &mut budget).expect("empty compiler");
+        compiler.compile(0).expect("no suffix load");
+        for (limit, padding) in [(0, one_byte), (1, PaddingPolicy::NoExtraReads)] {
+            assert_eq!(
+                recover(limit, padding, &mut budget).expect_err("real overlap"),
+                FinishError::InvalidLayout
+            );
+        }
+    }
+}
+
+fn finish_budgets(image: &Image, program: &Program) {
+    let view = LoadedExecutable::Elf(&image.elf).numeric();
+    let cut = |budget: &mut AttemptBudget| {
+        interface(
+            program,
+            image,
+            view.spans(),
+            PaddingPolicy::OwnedZeroedScratch { bytes: 16 },
+            budget,
+        )
+        .expect("original cut")
+    };
+    let mut baseline = AttemptBudget::new(Work::UNLIMITED, 10_000_000);
+    let mut s = Solver::new();
+    let mut compiler =
+        FinishCompiler::new(cut(&mut baseline), &mut s, &mut baseline).expect("compiler");
+    let finish = compiler.compile(1).expect("baseline template");
+    let obligations = size_of_val(finish.guards())
+        + size_of_val(finish.access_checks())
+        + size_of_val(finish.terminal_checks());
+    let retained = baseline.peaks().retained_bytes;
+    assert!(retained >= obligations as u64);
+    let nodes = baseline.spent().expression_nodes;
+
+    // Leave room for the symbolic template but no new specialization nodes.
+    // Reusing the interned constant and its descendants cannot erase the debt.
+    let mut budget = AttemptBudget::new(
+        Work {
+            expression_nodes: nodes,
+            ..Work::UNLIMITED
+        },
+        10_000_000,
+    );
+    let mut s = Solver::new();
+    let mut compiler =
+        FinishCompiler::new(cut(&mut budget), &mut s, &mut budget).expect("compiler");
+    compiler.compile(1).expect("exact node cap for template");
+    let before = compiler.solver().len();
+    for _ in 0..2 {
+        assert_eq!(
+            compiler
+                .specialize(&[0x43])
+                .expect_err("exhausted specialization"),
+            FinishError::Exhausted(Exhaustion::BudgetExceeded("expression_nodes"))
+        );
+    }
+    let delta = compiler.solver().len() - before;
+    assert!(delta > 0);
+    assert_eq!(budget.spent().expression_nodes, nodes + delta as u64);
+
+    // Empty cache, a cap too small for the actual obligations, and enough
+    // storage for just one template. Cache hits take no additional space.
+    for cap in [0, retained - 1, retained] {
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, 10_000_000).with_peaks(Peaks {
+            live_nodes: u64::MAX,
+            retained_bytes: cap,
+        });
+        let mut s = Solver::new();
+        let mut compiler =
+            FinishCompiler::new(cut(&mut budget), &mut s, &mut budget).expect("compiler");
+        let full = cap == retained;
+        if full {
+            let first = compiler.compile(1).expect("fits once").result();
+            assert_eq!(compiler.compile(1).expect("cache hit").result(), first);
+        }
+        assert_eq!(
+            compiler
+                .compile(if full { 0 } else { 1 })
+                .expect_err("retained cache exceeds cap"),
+            FinishError::Exhausted(Exhaustion::BudgetExceeded("retained_bytes"))
+        );
+        assert_eq!(compiler.templates().len(), usize::from(full));
+    }
+}
+
+fn scratch_layout(dir: &Path, image: &Image, code: &Executable<'_>) {
+    // Check what the real tail load observes, not just the final acceptance
+    // bit. Host stack bytes start nonzero; every unused lane must be cleared.
+    let word = b"0123456789abcdefABCDEFGHIJKLMNOP";
+    for n in 0..16 {
+        let mut host = Host::new(&image.elf, &word[..16 + n]);
+        let exit = code
+            .start(&[])
+            .expect("start")
+            .run(&mut host, FUEL)
+            .expect("original tail");
+        assert!(host.check_return(exit));
+        let mut expected = [0; 16];
+        expected[..n].copy_from_slice(&word[16..16 + n]);
+        assert_eq!(host.scratch_load, Some(expected));
+    }
+
+    // An initialized *different* scratch layout is legal. The low lane
+    // crossing 0x80 flips which word the lifted continuation must accept.
+    let image = Image::load(&dir.join("transformed"));
+    let program = image.lift("utf8_ssse3", &X86, false);
+    let code = Executable::new(program.original().function()).expect("transformed L0");
+    let view = LoadedExecutable::Elf(&image.elf).numeric();
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, 10_000_000);
+    let mut s = Solver::new();
+    let cut = interface(
+        &program,
+        &image,
+        view.spans(),
+        PaddingPolicy::OwnedZeroedScratch { bytes: 16 },
+        &mut budget,
+    )
+    .expect("transformed cut");
+    let mut compiler = FinishCompiler::new(cut, &mut s, &mut budget).expect("compiler");
+    let outcomes = [0x41, 0xc1].map(|b| {
+        let continuation = compiler.specialize(&[b]).expect("initialized private data");
+        continuation.result(compiler.solver()).expect("same arena")
+    });
+    let slots = compiler.input_slots().clone();
+    let bindings: Vec<_> = slots
+        .values()
+        .map(|&slot| {
+            let width = s.width(slot);
+            (slot, s.bv_zero(width))
+        })
+        .collect();
+    let results = s.substitute_pairs(&outcomes, &bindings);
+    for ((b, expected), term) in [(0x41, false), (0xc1, true)].into_iter().zip(results) {
+        assert_eq!(execute(&code, &image.elf, &[b]), expected);
+        assert_eq!(s.bool_value(term), Some(expected));
+    }
+}
+
 fn padding_cases(dir: &Path) {
     let arbitrary = PaddingPolicy::CallerProvided {
         readable_after_end: 15,
@@ -743,5 +923,8 @@ fn main() {
     scalar_signatures(&image, &scalar, &dfa, &arena);
     differential(&image.elf, &scalar_code, &vector_code, &dfa);
     signatures(&image, &vector, &dfa, &arena);
+    empty_ranges(&image, &scalar);
+    finish_budgets(&image, &vector);
+    scratch_layout(&dir, &image, &vector_code);
     padding_cases(&dir);
 }

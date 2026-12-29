@@ -114,10 +114,13 @@ impl ContinuationMemory<'_> {
         let scratch_end =
             end(self.stack_pointer, self.padding.scratch().into()).ok_or(invalid.clone())?;
         let stack_end = end(self.return_slot, 8).ok_or(invalid.clone())?;
+        // Half-open intersection is empty even for a cursor *inside* the
+        // other object when neither a suffix nor caller padding is present.
+        let overlaps_input = |start: u64, stop: u64| self.cursor.max(start) < input_end.min(stop);
         if self.return_slot % 16 != 8
             || scratch_end > self.return_slot
             || !x86::canonical(self.return_pc)
-            || (self.cursor < stack_end && self.stack_pointer < input_end)
+            || overlaps_input(self.stack_pointer, stack_end)
         {
             return Err(invalid);
         }
@@ -125,7 +128,7 @@ impl ContinuationMemory<'_> {
         for &(start, span) in self.readonly {
             let stop = end(start, span.len() as u64).ok_or(invalid.clone())?;
             if start < previous_end
-                || (start < input_end && self.cursor < stop)
+                || overlaps_input(start, stop)
                 || (start < stack_end && self.stack_pointer < stop)
             {
                 return Err(invalid);

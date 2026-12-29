@@ -87,6 +87,12 @@ int utf8_ssse3(const uint8_t *p, size_t n) {
 #else
             _Alignas(16) uint8_t tail[16] = {0};
             for (size_t i = 0; i < n; ++i) tail[i] = p[i];
+#ifdef TRANSFORM_TAIL
+            /* Test-only alternative: materialize an encoded byte in the
+             * private object before the machine reads the whole block. */
+            tail[0] ^= 0x80;
+            __asm__ volatile ("" : "+m"(tail));
+#endif
             x = _mm_load_si128((const __m128i *)tail);
 #endif
         }

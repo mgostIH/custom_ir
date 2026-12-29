@@ -1,10 +1,92 @@
 #![forbid(unsafe_code)]
 
 use ir_sat::proof::{
-    AttemptBudget, BvVal, CheckedSubstitution, Direction, Error, LemmaStatement, RawExprArena,
-    RawOp, Solver, Work,
+    AttemptBudget, BvVal, CheckedSubstitution, Direction, Error, Exhaustion, LemmaStatement, Peaks,
+    RawExprArena, RawOp, Solver, Work,
     vector::{CheckedVectorLemmaLibrary, VectorEquation::*},
 };
+
+#[test]
+fn raw_construction_rejects_spent_or_cancelled_attempts_first() {
+    let cancelled = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+    cancelled
+        .cancellation()
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    for (mut budget, reason) in [
+        (cancelled, Exhaustion::Cancelled),
+        (
+            AttemptBudget::new(Work::UNLIMITED, 0),
+            Exhaustion::BudgetExceeded("score"),
+        ),
+        (
+            AttemptBudget::new(
+                Work {
+                    expression_nodes: 0,
+                    ..Work::UNLIMITED
+                },
+                u64::MAX,
+            ),
+            Exhaustion::BudgetExceeded("expression_nodes"),
+        ),
+        (
+            AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+                live_nodes: u64::MAX,
+                retained_bytes: 0,
+            }),
+            Exhaustion::BudgetExceeded("retained_bytes"),
+        ),
+    ] {
+        let mut raw = RawExprArena::new();
+        let mut solver = Solver::new();
+        let before = solver.len();
+        let mut library = CheckedVectorLemmaLibrary::new(&mut raw, &mut solver, &mut budget);
+        // The invalid equation would report InvalidTerm after declaring
+        // xmm0 if statement construction ran before the budget check.
+        for equation in [History { distance: 4 }, NonzeroMask] {
+            assert_eq!(
+                library.prove(equation).expect_err("spent attempt"),
+                Error::Resource(reason)
+            );
+        }
+        assert!(library.into_lemmas().is_empty());
+        assert_eq!(budget.spent(), Work::default());
+        assert_eq!(solver.len(), before);
+    }
+}
+
+#[test]
+fn failed_proofs_keep_raw_construction_charges() -> Result<(), Error> {
+    let equation = History { distance: 2 };
+    let mut reference = RawExprArena::new();
+    let statement = equation.statement(&mut reference)?;
+    let raw_nodes = reference
+        .topological(&[statement.lhs, statement.rhs])?
+        .len() as u64;
+
+    // Stop immediately after the declarations, then after a complete raw
+    // statement but before its SMT lowering. Neither attempt proves a lemma.
+    for cap in [statement.parameters.len() as u64, raw_nodes] {
+        let mut raw = RawExprArena::new();
+        let mut solver = Solver::new();
+        let mut budget = AttemptBudget::new(
+            Work {
+                expression_nodes: cap,
+                ..Work::UNLIMITED
+            },
+            u64::MAX,
+        );
+        let mut library = CheckedVectorLemmaLibrary::new(&mut raw, &mut solver, &mut budget);
+        for _ in 0..2 {
+            assert_eq!(
+                library.prove(equation).expect_err("no room for lowering"),
+                Error::Resource(Exhaustion::BudgetExceeded("expression_nodes"))
+            );
+        }
+        assert!(library.into_lemmas().is_empty());
+        assert_eq!(budget.spent().expression_nodes, cap);
+    }
+    Ok(())
+}
 
 fn reject(raw: &RawExprArena, statement: LemmaStatement) {
     assert!(matches!(

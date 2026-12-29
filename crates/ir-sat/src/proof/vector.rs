@@ -2,8 +2,8 @@
 //! byte. Constructors produce *statements*, never axioms. The library stores
 //! only kernel-checked, premise-free equations in one solver/statement arena.
 use super::{
-    AttemptBudget, BvVal, CheckedTermLemma, Error, Exhaustion, ExprId, LemmaStatement,
-    RawExprArena, RawOp, RawSort, Solver, Term, TypedParameter,
+    AttemptBudget, BvVal, CheckedTermLemma, Error, Exhaustion, ExprId, LemmaStatement, Peaks,
+    RawExprArena, RawOp, RawSort, Solver, Term, TypedParameter, Work,
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -70,7 +70,27 @@ impl<'a> CheckedVectorLemmaLibrary<'a> {
         Ok(match self.lemmas.entry(equation) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(slot) => {
-                let statement = equation.statement(self.raw)?;
+                super::lemma::clean(self.solver)?;
+                // Every proof needs a parameter, a query and a retained
+                // lemma. Reject a spent attempt before touching raw syntax.
+                self.budget.preflight(Work {
+                    expression_nodes: 1,
+                    checker_work: 1,
+                    ..Work::default()
+                })?;
+                self.budget.reserve(
+                    Work::default(),
+                    Peaks {
+                        live_nodes: self.solver.len() as u64,
+                        retained_bytes: (size_of::<CheckedTermLemma>()
+                            + size_of::<TypedParameter>())
+                            as u64,
+                    },
+                )?;
+                let statement = equation.build(&mut StatementBuilder {
+                    raw: self.raw,
+                    budget: Some(self.budget),
+                })?;
                 let lemma = statement.prove_with_budget(self.raw, self.solver, &[], self.budget)?;
                 slot.insert(lemma)
             }
@@ -82,7 +102,44 @@ impl<'a> CheckedVectorLemmaLibrary<'a> {
     }
 }
 
-fn extract(raw: &mut RawExprArena, x: ExprId, lo: u16, width: u16) -> Result<ExprId, Error> {
+// Charge each raw constructor request before insertion (including intern
+// hits). This is separate from the kernel's subsequent SMT lowering. Neither
+// a rejected statement nor a failed proof rolls back raw declarations.
+struct StatementBuilder<'a> {
+    raw: &'a mut RawExprArena,
+    budget: Option<&'a mut AttemptBudget>,
+}
+
+impl StatementBuilder<'_> {
+    fn next(&mut self) -> Result<&mut RawExprArena, Error> {
+        if let Some(budget) = &mut self.budget {
+            budget.reserve_nodes(0, 1)?;
+        }
+        Ok(self.raw)
+    }
+
+    fn parameter(&mut self, name: &str, sort: RawSort) -> Result<TypedParameter, Error> {
+        Ok(TypedParameter {
+            declaration: self.next()?.declare(name, sort),
+            sort,
+        })
+    }
+
+    fn bv(&mut self, value: BvVal) -> Result<ExprId, Error> {
+        Ok(self.next()?.bv(value))
+    }
+
+    fn apply(&mut self, op: RawOp, args: &[ExprId]) -> Result<ExprId, Error> {
+        self.next()?.apply(op, args)
+    }
+}
+
+fn extract(
+    raw: &mut StatementBuilder<'_>,
+    x: ExprId,
+    lo: u16,
+    width: u16,
+) -> Result<ExprId, Error> {
     raw.apply(
         RawOp::Extract {
             hi: lo + width - 1,
@@ -92,14 +149,14 @@ fn extract(raw: &mut RawExprArena, x: ExprId, lo: u16, width: u16) -> Result<Exp
     )
 }
 
-fn byte(raw: &mut RawExprArena, x: ExprId, lane: u16) -> Result<ExprId, Error> {
+fn byte(raw: &mut StatementBuilder<'_>, x: ExprId, lane: u16) -> Result<ExprId, Error> {
     extract(raw, x, 8 * lane, 8)
 }
 
 fn pack(
-    raw: &mut RawExprArena,
+    raw: &mut StatementBuilder<'_>,
     count: u16,
-    mut part: impl FnMut(&mut RawExprArena, u16) -> Result<ExprId, Error>,
+    mut part: impl FnMut(&mut StatementBuilder<'_>, u16) -> Result<ExprId, Error>,
 ) -> Result<ExprId, Error> {
     let mut out = part(raw, 0)?;
     for i in 1..count {
@@ -109,30 +166,34 @@ fn pack(
     Ok(out)
 }
 
-fn flag(raw: &mut RawExprArena, test: ExprId, width: u32) -> Result<ExprId, Error> {
-    let ones = raw.bv(BvVal::from_u64(0xff, width));
-    let zero = raw.bv(BvVal::zero(width));
+fn flag(raw: &mut StatementBuilder<'_>, test: ExprId, width: u32) -> Result<ExprId, Error> {
+    let ones = raw.bv(BvVal::from_u64(0xff, width))?;
+    let zero = raw.bv(BvVal::zero(width))?;
     raw.apply(RawOp::Ite, &[test, ones, zero])
 }
 
 fn shuffle(
-    raw: &mut RawExprArena,
+    raw: &mut StatementBuilder<'_>,
     control: ExprId,
     table: [u8; 16],
 ) -> Result<(ExprId, ExprId), Error> {
     // arch-x86 masks controls before ByteSelect. Model its exact index*8
     // semantics, including zero on an over-wide logical shift. Only one
     // lane needs this proof; the reduced circuit has four 2:1 mux levels.
-    let source = raw.bv(BvVal::from_le_bytes(&table, 128));
-    let mask = raw.bv(BvVal::from_u64(0x8f, 8));
+    let source = raw.bv(BvVal::from_le_bytes(&table, 128))?;
+    let mask = raw.bv(BvVal::from_u64(0x8f, 8))?;
     let index = raw.apply(RawOp::BvAnd, &[control, mask])?;
     let index = raw.apply(RawOp::Zext(120), &[index])?;
-    let three = raw.bv(BvVal::from_u64(3, 128));
+    let three = raw.bv(BvVal::from_u64(3, 128))?;
     let offset = raw.apply(RawOp::Shl, &[index, three])?;
     let shifted = raw.apply(RawOp::LShr, &[source, offset])?;
     let lhs = extract(raw, shifted, 0, 8)?;
-    let mut mux = table.map(|n| raw.bv(BvVal::from_u64(n.into(), 8)));
-    let one = raw.bv(BvVal::from_bool(true));
+    let zero = raw.bv(BvVal::zero(8))?;
+    let mut mux = [zero; 16];
+    for (entry, n) in mux.iter_mut().zip(table) {
+        *entry = raw.bv(BvVal::from_u64(n.into(), 8))?;
+    }
+    let one = raw.bv(BvVal::from_bool(true))?;
     for bit in 0..4 {
         let select = extract(raw, control, bit, 1)?;
         let select = raw.apply(RawOp::Eq, &[select, one])?;
@@ -142,43 +203,49 @@ fn shuffle(
     }
     let msb = extract(raw, control, 7, 1)?;
     let clear = raw.apply(RawOp::Eq, &[msb, one])?;
-    let zero = raw.bv(BvVal::zero(8));
     Ok((lhs, raw.apply(RawOp::Ite, &[clear, zero, mux[0]])?))
 }
 
-fn align(raw: &mut RawExprArena, high: ExprId, low: ExprId, bytes: u8) -> Result<ExprId, Error> {
+fn align(
+    raw: &mut StatementBuilder<'_>,
+    high: ExprId,
+    low: ExprId,
+    bytes: u8,
+) -> Result<ExprId, Error> {
     let pair = raw.apply(RawOp::Concat, &[high, low])?;
-    let count = raw.bv(BvVal::from_u64(u64::from(bytes) * 8, 256));
+    let count = raw.bv(BvVal::from_u64(u64::from(bytes) * 8, 256))?;
     let shifted = raw.apply(RawOp::LShr, &[pair, count])?;
     extract(raw, shifted, 0, 128)
 }
 
-fn saturated(raw: &mut RawExprArena, x: ExprId, y: ExprId) -> Result<ExprId, Error> {
+fn saturated(raw: &mut StatementBuilder<'_>, x: ExprId, y: ExprId) -> Result<ExprId, Error> {
     // SBB(x,y,0): the ninth result bit is borrow, not signed overflow.
     let x = raw.apply(RawOp::Zext(1), &[x])?;
     let y = raw.apply(RawOp::Zext(1), &[y])?;
     let diff = raw.apply(RawOp::Sub, &[x, y])?;
     let borrow = extract(raw, diff, 8, 1)?;
     let value = extract(raw, diff, 0, 8)?;
-    let one = raw.bv(BvVal::from_bool(true));
+    let one = raw.bv(BvVal::from_bool(true))?;
     let borrow = raw.apply(RawOp::Eq, &[borrow, one])?;
-    let zero = raw.bv(BvVal::zero(8));
+    let zero = raw.bv(BvVal::zero(8))?;
     raw.apply(RawOp::Ite, &[borrow, zero, value])
 }
 
 impl VectorEquation {
     pub fn statement(self, raw: &mut RawExprArena) -> Result<LemmaStatement, Error> {
+        self.build(&mut StatementBuilder { raw, budget: None })
+    }
+
+    fn build(self, raw: &mut StatementBuilder<'_>) -> Result<LemmaStatement, Error> {
         let sort = RawSort::bv(128)?;
-        let first = TypedParameter {
-            declaration: raw.declare("xmm0", sort),
-            sort,
-        };
+        let first = raw.parameter("xmm0", sort)?;
         let x = first.declaration.expr();
         let mut parameters = vec![first];
-        let mut second = |raw: &mut RawExprArena| {
-            let declaration = raw.declare("xmm1", sort);
-            parameters.push(TypedParameter { declaration, sort });
-            declaration.expr()
+        let mut second = |raw: &mut StatementBuilder<'_>| {
+            let param = raw.parameter("xmm1", sort)?;
+            let expr = param.declaration.expr();
+            parameters.push(param);
+            Ok::<_, Error>(expr)
         };
         let (lhs, rhs) = match self {
             Self::Pshufb { table, lane } => {
@@ -186,12 +253,12 @@ impl VectorEquation {
                 shuffle(raw, control, table)?
             }
             Self::HighNibbles => {
-                let four = raw.bv(BvVal::from_u64(4, 16));
+                let four = raw.bv(BvVal::from_u64(4, 16))?;
                 let shifted = pack(raw, 8, |raw, i| {
                     let word = extract(raw, x, 16 * i, 16)?;
                     raw.apply(RawOp::LShr, &[word, four])
                 })?;
-                let mask = raw.bv(BvVal::from_le_bytes(&[0x0f; 16], 128));
+                let mask = raw.bv(BvVal::from_le_bytes(&[0x0f; 16], 128))?;
                 let lhs = raw.apply(RawOp::BvAnd, &[shifted, mask])?;
                 let rhs = pack(raw, 16, |raw, i| {
                     let high = extract(raw, x, 8 * i + 4, 4)?;
@@ -200,12 +267,12 @@ impl VectorEquation {
                 (lhs, rhs)
             }
             Self::Palignr { bytes } => {
-                let y = second(raw);
+                let y = second(raw)?;
                 let lhs = align(raw, x, y, bytes)?;
                 let rhs = pack(raw, 16, |raw, i| match i + u16::from(bytes) {
                     n @ 0..16 => byte(raw, y, n),
                     n @ 16..32 => byte(raw, x, n - 16),
-                    _ => Ok(raw.bv(BvVal::zero(8))),
+                    _ => raw.bv(BvVal::zero(8)),
                 })?;
                 (lhs, rhs)
             }
@@ -213,7 +280,7 @@ impl VectorEquation {
                 if !(1..=3).contains(&distance) {
                     return Err(Error::InvalidTerm);
                 }
-                let previous = second(raw);
+                let previous = second(raw)?;
                 let lhs = align(raw, x, previous, 16 - distance)?;
                 let tail = extract(raw, previous, 104, 24)?;
                 let compact = raw.apply(RawOp::Concat, &[x, tail])?;
@@ -221,7 +288,7 @@ impl VectorEquation {
                 (lhs, rhs)
             }
             Self::Psubusb => {
-                let y = second(raw);
+                let y = second(raw)?;
                 let lhs = pack(raw, 16, |raw, i| {
                     let a = byte(raw, x, i)?;
                     let b = byte(raw, y, i)?;
@@ -232,14 +299,14 @@ impl VectorEquation {
                     let b = byte(raw, y, i)?;
                     let below = raw.apply(RawOp::Ult, &[a, b])?;
                     let diff = raw.apply(RawOp::Sub, &[a, b])?;
-                    let zero = raw.bv(BvVal::zero(8));
+                    let zero = raw.bv(BvVal::zero(8))?;
                     raw.apply(RawOp::Ite, &[below, zero, diff])
                 })?;
                 (lhs, rhs)
             }
             Self::Above { threshold } => {
-                let threshold = raw.bv(BvVal::from_u64(threshold.into(), 8));
-                let zero = raw.bv(BvVal::zero(8));
+                let threshold = raw.bv(BvVal::from_u64(threshold.into(), 8))?;
+                let zero = raw.bv(BvVal::zero(8))?;
                 let lhs = pack(raw, 16, |raw, i| {
                     let b = byte(raw, x, i)?;
                     let difference = saturated(raw, b, threshold)?;
@@ -256,7 +323,7 @@ impl VectorEquation {
             }
             Self::Pmovmskb | Self::NonzeroMask => {
                 let convert = self == Self::NonzeroMask;
-                let zero = raw.bv(BvVal::zero(8));
+                let zero = raw.bv(BvVal::zero(8))?;
                 let input = if convert {
                     pack(raw, 16, |raw, i| {
                         let b = byte(raw, x, i)?;
@@ -272,7 +339,7 @@ impl VectorEquation {
                 } else {
                     signs
                 };
-                let high = raw.bv(BvVal::from_u64(0x80, 8));
+                let high = raw.bv(BvVal::from_u64(0x80, 8))?;
                 let rhs = pack(raw, 16, |raw, i| {
                     let b = byte(raw, x, i)?;
                     let set = if convert {

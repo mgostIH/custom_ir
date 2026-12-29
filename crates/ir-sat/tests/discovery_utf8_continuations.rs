@@ -38,6 +38,7 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
     let source = fixtures.join("strict_utf8.c");
     for (name, flags) in [
         ("exact", &[][..]),
+        ("transformed", &["-DTRANSFORM_TAIL"][..]),
         ("padded", &["-DCALLER_PADDED"][..]),
         ("unmasked", &["-DCALLER_PADDED", "-DOMIT_TAIL_MASK"][..]),
     ] {

@@ -41,6 +41,17 @@ pub struct CompiledFinish {
 }
 
 impl CompiledFinish {
+    fn retained_bytes(&self) -> u64 {
+        // Count allocated capacity, not just the occupied part of each
+        // buffer. The map stores the key and template inline.
+        (size_of::<(usize, Self)>()
+            + self.suffix_slots.capacity() * size_of::<Term>()
+            + self.guards.capacity() * size_of::<(BlockId, Term)>()
+            + self.access_checks.capacity() * size_of::<GuardedCheck>()
+            + self.terminal_checks.capacity() * size_of::<GuardedCheck>()
+            + self.arbitrary.capacity() * size_of::<Term>()) as u64
+    }
+
     pub fn suffix_slots(&self) -> &[Term] {
         &self.suffix_slots
     }
@@ -116,21 +127,25 @@ pub struct FinishCompiler<'a, 's> {
     interface: ContinuationInterface<'a>,
     input_slots: BTreeMap<RegId, Term>,
     templates: BTreeMap<usize, CompiledFinish>,
+    retained_bytes: u64,
     pub(super) s: &'s mut Solver,
     pub(super) budget: &'s mut AttemptBudget,
 }
 
 pub(super) fn charge(s: &Solver, budget: &mut AttemptBudget, before: usize) -> Result<()> {
+    // Interning cannot be rolled back. Even a failed batch must consume
+    // its delta, or a retry can reuse the same nodes for free.
+    budget.charge_batch(Work {
+        expression_nodes: (s.len() - before) as u64,
+        ..Work::default()
+    })?;
     if s.over_limit() || s.len() as u64 > s.config().term_limit {
         return Err(FinishError::Exhausted(Exhaustion::BudgetExceeded(
             "term_limit",
         )));
     }
     budget.reserve(
-        Work {
-            expression_nodes: (s.len() - before) as u64,
-            ..Work::default()
-        },
+        Work::default(),
         Peaks {
             live_nodes: s.len() as u64,
             ..Peaks::default()
@@ -164,6 +179,7 @@ impl<'a, 's> FinishCompiler<'a, 's> {
             interface,
             input_slots,
             templates: BTreeMap::new(),
+            retained_bytes: 0,
             s,
             budget,
         })
@@ -199,7 +215,14 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                     checker_work: length as u64 + 1,
                     ..Work::default()
                 },
-                Peaks::default(),
+                Peaks {
+                    retained_bytes: self.retained_bytes.saturating_add(size_of::<(
+                        usize,
+                        CompiledFinish,
+                    )>()
+                        as u64),
+                    ..Peaks::default()
+                },
             )?;
             let suffix_slots = (0..length)
                 .map(|i| self.s.declare_bv(&format!("suffix_{length}_{i}"), 8))
@@ -233,7 +256,17 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                 extra: BTreeMap::new(),
                 pending: BTreeMap::new(),
             };
-            slot.insert(builder.run(entry)?);
+            let finish = builder.run(entry)?;
+            let retained_bytes = self.retained_bytes.saturating_add(finish.retained_bytes());
+            self.budget.reserve(
+                Work::default(),
+                Peaks {
+                    retained_bytes,
+                    ..Peaks::default()
+                },
+            )?;
+            slot.insert(finish);
+            self.retained_bytes = retained_bytes;
         }
         Ok(&self.templates[&length])
     }
@@ -393,56 +426,61 @@ impl Builder<'_, '_> {
 
     fn run(mut self, entry: Frame) -> Result<CompiledFinish> {
         self.enqueue(0, self.cut.cut, entry)?;
-        let f = self.cut.program.original().function();
-        while let Some(((layer, rank, id), mut frame)) = self.pending.pop_first() {
-            let block = &f.blocks[id.0 as usize];
-            self.budget.reserve(
-                Work {
-                    ir_steps: block.insts.len() as u64 + 1,
-                    ..Work::default()
-                },
-                Peaks::default(),
-            )?;
-            self.finish.guards.push((id, frame.path));
+        while let Some(((layer, rank, id), frame)) = self.pending.pop_first() {
             let before = self.s.len();
-            for (index, inst) in block.insts.iter().enumerate() {
-                self.instruction(&mut frame, inst, Site::Inst(id, index))?;
-            }
-            let site = Site::Term(id);
-            match &block.term {
-                ast::Term::Jump(edge) => self.edge(layer, rank, edge, frame)?,
-                ast::Term::BranchIf { cond, yes, no } => {
-                    let flag = frame.operand(self.s, cond)?;
-                    let cond = word::is_set(self.s, flag);
-                    if let Some(taken) = self.s.bool_value(cond) {
-                        self.edge(layer, rank, if taken { yes } else { no }, frame)?;
-                    } else {
-                        let mut other = frame.clone();
-                        let neg = self.s.not(cond);
-                        other.path = self.s.and2(other.path, neg);
-                        frame.path = self.s.and2(frame.path, cond);
-                        self.edge(layer, rank, no, other)?;
-                        self.edge(layer, rank, yes, frame)?;
-                    }
-                }
-                ast::Term::IndirectJump { context, target } => {
-                    let context = frame.operand(self.s, context)?;
-                    let target = frame.operand(self.s, target)?;
-                    self.terminal(&frame, site, context, target)?;
-                }
-                ast::Term::TrapExit(_) => self.finish.terminal_checks.push(GuardedCheck {
-                    site,
-                    guard: frame.path,
-                    condition: self.s.ff(),
-                }),
-                ast::Term::Call { .. } | ast::Term::Return(_) => {
-                    return Err(FinishError::Unsupported(site));
-                }
-            }
+            let step = self.step(layer, rank, id, frame);
             charge(self.s, self.budget, before)?;
+            step?;
         }
         self.certify()?;
         Ok(self.finish)
+    }
+
+    fn step(&mut self, layer: usize, rank: usize, id: BlockId, mut frame: Frame) -> Result<()> {
+        let block = &self.cut.program.original().function().blocks[id.0 as usize];
+        self.budget.reserve(
+            Work {
+                ir_steps: block.insts.len() as u64 + 1,
+                ..Work::default()
+            },
+            Peaks::default(),
+        )?;
+        self.finish.guards.push((id, frame.path));
+        for (index, inst) in block.insts.iter().enumerate() {
+            self.instruction(&mut frame, inst, Site::Inst(id, index))?;
+        }
+        let site = Site::Term(id);
+        match &block.term {
+            ast::Term::Jump(edge) => self.edge(layer, rank, edge, frame)?,
+            ast::Term::BranchIf { cond, yes, no } => {
+                let flag = frame.operand(self.s, cond)?;
+                let cond = word::is_set(self.s, flag);
+                if let Some(taken) = self.s.bool_value(cond) {
+                    self.edge(layer, rank, if taken { yes } else { no }, frame)?;
+                } else {
+                    let mut other = frame.clone();
+                    let neg = self.s.not(cond);
+                    other.path = self.s.and2(other.path, neg);
+                    frame.path = self.s.and2(frame.path, cond);
+                    self.edge(layer, rank, no, other)?;
+                    self.edge(layer, rank, yes, frame)?;
+                }
+            }
+            ast::Term::IndirectJump { context, target } => {
+                let context = frame.operand(self.s, context)?;
+                let target = frame.operand(self.s, target)?;
+                self.terminal(&frame, site, context, target)?;
+            }
+            ast::Term::TrapExit(_) => self.finish.terminal_checks.push(GuardedCheck {
+                site,
+                guard: frame.path,
+                condition: self.s.ff(),
+            }),
+            ast::Term::Call { .. } | ast::Term::Return(_) => {
+                return Err(FinishError::Unsupported(site));
+            }
+        }
+        Ok(())
     }
 
     fn instruction(&mut self, frame: &mut Frame, inst: &ast::Inst, site: Site) -> Result<()> {
@@ -539,7 +577,6 @@ impl Builder<'_, '_> {
         }
         let scratch =
             addr >= m.stack_pointer && stop <= m.stack_pointer + u64::from(m.padding.scratch());
-        let mut valid = self.s.tt();
         let mut loaded = None;
         if let Some(value) = store {
             if !scratch {
@@ -557,15 +594,6 @@ impl Builder<'_, '_> {
                     .scratch
                     .get(&at)
                     .ok_or(FinishError::InvalidAccess(site))?;
-                let offset = (at - m.stack_pointer) as usize;
-                let expected = self
-                    .finish
-                    .suffix_slots
-                    .get(offset)
-                    .copied()
-                    .unwrap_or_else(|| self.s.bv_zero(8));
-                let exact = self.s.eq(byte, expected);
-                valid = self.s.and2(valid, exact);
                 loaded = Some(loaded.map_or(byte, |low| self.s.concat(byte, low)));
             }
         } else if addr == m.return_slot && bytes == 8 {
@@ -612,7 +640,9 @@ impl Builder<'_, '_> {
         self.finish.access_checks.push(GuardedCheck {
             site,
             guard: frame.path,
-            condition: valid,
+            // Bounds, alignment and definite initialization were checked
+            // above. The byte layout belongs to the machine, not the ABI.
+            condition: self.s.tt(),
         });
         Ok(loaded)
     }
