@@ -154,7 +154,7 @@ fn exact_domain_and_stricter_entry_witness_are_distinct() -> Result<(), Error> {
 fn query_peak_includes_array_extensionality_witnesses() {
     let mut s = Solver::new();
     s.set_exhaustive_limit(0);
-    s.config_mut().prop_steps = 0;
+    s.update_config(|cfg| cfg.prop_steps = 0);
     let a = s.declare_array("a", 16, 8);
     let b = s.declare_array("b", 16, 8);
     let equal = s.eq(a, b);
@@ -299,9 +299,9 @@ fn both_query_budgets_preflight_configured_and_cached_term_limits() {
         ));
         assert_eq!(s.stats().checks, 0);
     };
-    s.config_mut().term_limit = 0;
+    s.set_term_limit(Some(0));
     check(&mut s);
-    s.config_mut().term_limit = u64::MAX;
+    s.set_term_limit(None);
     s.set_limit(Some(0));
     check(&mut s);
 }

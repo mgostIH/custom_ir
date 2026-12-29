@@ -118,7 +118,7 @@ fn a_populated_family_does_not_supply_an_eager_proof() -> Result<(), String> {
     use sat_smt::{SolveResult, UnsatCert};
     let (mut s, claim) = carry_claim(true);
     s.set_exhaustive_limit(0);
-    s.config_mut().prop_steps = 0;
+    s.update_config(|cfg| cfg.prop_steps = 0);
     let (a, b) = (s.declare_bv("a", 8), s.declare_bv("b", 8));
     let guard = s.bvult(a, b);
     s.assert(guard);

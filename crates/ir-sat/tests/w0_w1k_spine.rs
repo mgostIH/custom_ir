@@ -624,7 +624,7 @@ fn over_limit_queries_and_statements_do_not_lower_terms() -> Test {
     let guard = raw.apply(RawOp::Eq, &[x.expr(), byte])?;
     for limit in [
         |s: &mut Solver| s.set_limit(Some(0)),
-        |s: &mut Solver| s.config_mut().term_limit = 0,
+        |s: &mut Solver| s.set_term_limit(Some(0)),
     ] {
         let mut s = Solver::new();
         let p = Procedure::new(&mut s, &program)?;
@@ -712,8 +712,10 @@ fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
     let root = raw.apply(RawOp::Or, &[a, b])?;
     let query = QueryPlan::capture(&raw, &[root], &[])?;
     let mut s = Solver::new();
-    s.config_mut().prop_steps = 0;
-    s.config_mut().linear = None;
+    s.update_config(|cfg| {
+        cfg.prop_steps = 0;
+        cfg.linear = None;
+    });
     s.set_tick_limit(Some(1000));
     s.set_exhaustive_limit(100);
     // Three remaining points cannot cover the four Boolean assignments.
