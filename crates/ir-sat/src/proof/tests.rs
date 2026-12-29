@@ -366,6 +366,8 @@ fn span_containment_uses_full_flat_coordinates_and_no_exclusive_end() -> Result<
         (x86, 16, 8, 21, 4, false),
         (x86, 16, 0, 16, 1, false),
         (x86, 16, 0, 16, 0, true),
+        (x86, 16, 8, 24, 0, true),
+        (x86, last, 1, 0, 0, false),
         (x86, 16, 1, 16, 2, false),
         (x86, last - 7, 8, last - 3, 4, true),
         (x86, last - 7, 8, last - 2, 4, false),
@@ -409,6 +411,78 @@ fn adjacent_or_overlapping_slices_need_exact_permission_checks() -> Result<(), E
             let lane = s.bv_u64(128 + offset, 64);
             let exact = Layout::covers(&mut s, &spans, lane)?;
             assert_eq!(s.bool_value(exact), Some(Some(offset) != hole));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_flat32_permissions_ground_entry_table_selects_erased_by_span_checks() -> Result<(), Error> {
+    use crate::receipt::{MachineKind, Program};
+    use ir_core::{ast::ContextId, provenance::Address};
+
+    let body = Program::supplied(
+        Address { context: ContextId(0), pc: 32 },
+        MachineKind::GbaAapcs,
+        MachineTarget::GBA.abi(),
+        ir_core::text::parse(
+            "fn @load() -> bv32 { entry:
+             %0:bv32 = read_mem[bv32, le, align=4] 128:bv32
+             ret %0 }",
+        )
+        .map_err(Error::Unsupported)?,
+    )
+    .map_err(Error::Unsupported)?;
+    let mut s = Solver::new();
+    let mut p = Procedure::new(&mut s, &body)?;
+    let ram = p.entry().ram();
+    let one = s.bv_u64(1, 32);
+    let mut seed = s.tt();
+    // Only the permission bases select the table. The physical transfer
+    // itself reads 128..131, not 4096..4099.
+    for i in 0..4 {
+        let index = s.bv_u64(4096 + i, 64);
+        let byte = s.select(ram, index);
+        let base = s.zext(byte, 24);
+        p.layout.reads.push(Slice::new(&mut s, p.target(), ram, base, one)?);
+        let expected = s.bv_u64(128 + i, 8);
+        let equal = s.eq(byte, expected);
+        seed = s.and2(seed, equal);
+    }
+    let seed = InhabitationSeed::new(&s, LiveExpr::new(&s, seed))?;
+    let yes = LiveExpr::boolean(&mut s, true);
+    let table = s.bv_u64(4096, 32);
+    let start = s.bv_u64(128, 32);
+    let lo = s.bv_zero(32);
+    let hi = s.bv_u64(4, 32);
+    for gap in [false, true] {
+        let fact = Universal::new(&mut s, "table", lo, hi, |s, i| {
+            let at = s.bvadd(table, i);
+            let physical = s.zext(at, 32);
+            let byte = s.select(ram, physical);
+            let base = s.zext(byte, 24);
+            let expected = s.bvadd(start, i);
+            let equal = s.eq(base, expected);
+            if gap {
+                let two = s.bv_u64(2, 32);
+                let skipped = s.eq(i, two);
+                Ok(s.or2(skipped, equal))
+            } else {
+                Ok(equal)
+            }
+        })?
+        .relative_to(&s, table)?;
+        let plan = ContractPlan::new(
+            EntryContract::new(&s, yes)?.for_all(fact),
+            EntryContract::new(&s, yes)?,
+            seed,
+        );
+        let result = p.check_contract(&mut s, &plan, 1);
+        if gap {
+            // The seed still covers byte two; it is not a proof premise.
+            assert!(matches!(result, Err(Error::Diagnostic(d)) if d.clause == "reads byte +2"));
+        } else {
+            result?;
         }
     }
     Ok(())

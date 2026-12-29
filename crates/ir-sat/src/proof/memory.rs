@@ -147,18 +147,18 @@ impl Slice {
         })
     }
 
-    fn offset_len(self, s: &mut Terms, address: Term) -> Result<(Term, Term), Error> {
+    fn coordinates(self, s: &mut Terms, address: Term) -> Result<(Term, Term, Term), Error> {
         self.check(s)?;
         expect(s, address, Sort::BitVec(64))?;
         let extra = 64 - s.width(self.base);
         let base = s.zext(self.base, extra);
         let len = s.zext(self.len, extra);
-        Ok((s.bvsub(address, base), len))
+        Ok((base, s.bvsub(address, base), len))
     }
 
     /// Membership of an absolute flat bv64 byte address.
     pub fn contains(self, s: &mut Terms, address: Term) -> Result<Term, Error> {
-        let (offset, len) = self.offset_len(s, address)?;
+        let (_, offset, len) = self.coordinates(s, address)?;
         let inside = s.bvult(offset, len);
         Ok(s.and2(self.valid, inside))
     }
@@ -167,11 +167,14 @@ impl Slice {
     /// Bound the offset, not the exclusive end (which can be 2^64).
     pub fn contains_span(self, s: &mut Terms, address: Term, bytes: Term) -> Result<Term, Error> {
         expect(s, bytes, Sort::BitVec(64))?;
-        let (offset, len) = self.offset_len(s, address)?;
+        let (base, offset, len) = self.coordinates(s, address)?;
+        // An empty span can start one past the last byte, but not at a
+        // wrapped representation of that position when it would be 2^64.
+        let above = s.bvuge(address, base);
         let fits = s.bvule(bytes, len);
         let last_start = s.bvsub(len, bytes);
         let inside = s.bvule(offset, last_start);
-        Ok(s.and(&[self.valid, fits, inside]))
+        Ok(s.and(&[self.valid, above, fits, inside]))
     }
 
     pub fn disjoint(self, s: &mut Terms, other: Self) -> Result<Term, Error> {
@@ -314,6 +317,15 @@ impl Permission {
             &layout.modifies
         } else {
             &layout.reads
+        }
+    }
+
+    /// A too-short slice folds out of the fast check, but its selects can
+    /// still supply the entry instances needed by exact lane coverage.
+    pub fn trigger_roots(self, layout: &Layout, roots: &mut Vec<Term>) {
+        roots.push(self.address);
+        for span in self.spans(layout) {
+            roots.extend([span.valid, span.base, span.len]);
         }
     }
 

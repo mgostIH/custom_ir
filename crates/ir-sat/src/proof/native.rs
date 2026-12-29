@@ -606,15 +606,23 @@ impl Execution<1> for Native<'_, '_> {
                 }
             }
             if !self.entry_facts.is_empty() {
-                for (_, bad, _) in &arm.violations {
-                    logic::selected_indices(s, &[*bad], &mut arm.candidates);
+                let mut roots = Vec::with_capacity(arm.violations.len());
+                for (_, bad, check) in &arm.violations {
+                    roots.push(*bad);
+                    if let Check::Permission(permission) = check {
+                        permission.trigger_roots(&self.plan.layout, &mut roots);
+                    }
                 }
                 if arm.edge.target == self.exit && !arm.live.trapped {
                     let pairs = self.plan.exit.pairs(&arm.live.state)?;
                     for (_, term) in self.plan.ensures.assertions() {
-                        let bound = s.substitute_pairs(&[*term], &pairs);
-                        logic::selected_indices(s, &bound, &mut arm.candidates);
+                        roots.extend(s.substitute_pairs(&[*term], &pairs));
                     }
+                }
+                // Visit shared selects once, before reach is frozen for all
+                // arm goals (including universals and exact permission retries).
+                if !roots.is_empty() {
+                    logic::selected_indices(s, &roots, &mut arm.candidates);
                 }
             }
         }
