@@ -157,6 +157,31 @@ fn step(expr: u32, scale: Bits) -> ModStep {
 }
 
 #[test]
+fn boolean_affine_roots_need_no_bit_vector_width() {
+    let c = equal(
+        affine(2, 0, 1, vec![bit(0, 0)]),
+        &[Sort::Bool],
+        vec![
+            var(Sort::Bool, 0),
+            boolean(Op::Not, &[0]),
+            boolean(Op::Not, &[1]),
+        ],
+    );
+    let limits = CheckerLimits {
+        max_width: 0,
+        ..CheckerLimits::default()
+    };
+    let bytes = wire::encode(&c).expect("Boolean proof");
+    let problem = expected(&c);
+    assert_eq!(
+        verify(&problem, &bytes, limits)
+            .expect("!!p = p")
+            .conclusion(),
+        problem.conclusion
+    );
+}
+
+#[test]
 fn coincident_selector_requires_the_same_branch_coefficients() {
     let b = bv(3);
     let nodes = vec![
@@ -175,6 +200,19 @@ fn coincident_selector_requires_the_same_branch_coefficients() {
     accept(&c);
     let mut nonlinear = c.clone();
     nonlinear.expressions[5].args[0] = E(1);
+    let Rule::Affine(p) = &mut nonlinear.proofs[0].rule else {
+        panic!()
+    };
+    // Visit y, x, then the shared guard. Only the nonlinear ITE atoms are missing.
+    p.shared_atoms = vec![
+        bit(1, 2),
+        bit(0, 2),
+        bit(2, 0),
+        bit(1, 1),
+        bit(0, 1),
+        bit(1, 0),
+        bit(0, 0),
+    ];
     reject(&nonlinear, ErrorKind::InvalidRule);
     let mut missing = c.clone();
     let Rule::Affine(p) = &mut missing.proofs[0].rule else {
@@ -494,6 +532,64 @@ fn nonunit_131_bit_obstruction_needs_the_exact_valuation() {
             }
         }
         reject(&mutant, ErrorKind::InvalidRule);
+    }
+}
+
+#[test]
+fn canceled_low_slice_only_requires_a_matrix_width_source_step() {
+    // (lo5(x) + y) - lo5(x) = y + 1 gives 0 = 1, no surviving columns.
+    let b = bv(5);
+    for source in [7, 5] {
+        let nodes = vec![
+            var(bv(source), 0),
+            var(b, 1),
+            expr(b, Op::Extract { high: 4, low: 0 }, &[0]),
+            expr(b, Op::Add, &[2, 1]),
+            expr(b, Op::Sub, &[3, 2]),
+            number(bits(5, 1)),
+            expr(b, Op::Add, &[1, 5]),
+            boolean(Op::Eq, &[4, 6]),
+        ];
+        let row = ModRow {
+            origin: input(7, 0),
+            steps: vec![
+                step(6, ones(5)),
+                step(5, ones(5)),
+                step(4, bits(5, 1)),
+                step(3, bits(5, 1)),
+                step(2, bits(5, 0)),
+                step(1, bits(5, 0)),
+            ],
+            coefficients: vec![],
+            rhs: bits(5, 1),
+        };
+        let system = ModSystem {
+            round: 1,
+            width: w(5),
+            columns: vec![],
+            rows: vec![row],
+        };
+        let mut c = cert(
+            &[bv(source), b],
+            nodes,
+            Judgment::Refutation { formula: E(7) },
+            Rule::Algebraic(Algebraic {
+                exchanges: vec![],
+                contradiction: Contradiction::Modular {
+                    system,
+                    lambda: vec![bits(5, 1)],
+                    valuation: 5,
+                },
+            }),
+        );
+        if source == 5 {
+            reject(&c, ErrorKind::InvalidRule);
+            let Contradiction::Modular { system, .. } = &mut linear(&mut c).contradiction else {
+                panic!()
+            };
+            system.rows[0].steps.push(step(0, bits(5, 0)));
+        }
+        accept(&c);
     }
 }
 

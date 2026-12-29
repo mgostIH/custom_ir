@@ -43,7 +43,7 @@ impl Reader<'_> {
         };
         let demanded_roots = self.list(
             2,
-            2 * usize::from(budget.limits.max_width),
+            2.max(2 * usize::from(budget.limits.max_width)),
             budget,
             Self::bit,
         )?;

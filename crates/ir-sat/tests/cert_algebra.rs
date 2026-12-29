@@ -651,6 +651,20 @@ fn only_coincident_ite_coefficients_allow_the_affine_selector() {
     }
     forged.left = args[0];
     forged.right = args[1];
+    let ite = node(&actual, forged.demanded_roots[0].expr);
+    assert_eq!(ite.op, OriginOp::Builtin(Kind::Ite));
+    let x = ite.args[2];
+    let y = node(&actual, ite.args[1])
+        .args
+        .iter()
+        .copied()
+        .find(|&id| matches!(node(&actual, id).op, OriginOp::Variable(_)))
+        .expect("y branch");
+    // Then y_i, else x_i; the guard reuses x_4. Omit only the ITE atoms.
+    forged.shared_atoms = (0..5)
+        .rev()
+        .flat_map(|bit| [y, x].map(|expr| AtomOrigin { expr, bit }))
+        .collect();
     checker.check(&actual, &Refutation::AffineEquality(forged), 2);
 }
 
@@ -826,28 +840,87 @@ fn doubled_and_shifted_carry_require_the_syntactic_pair_not_a_cached_low_product
             panic!()
         };
         let mut wrong = p.clone();
-        let row = &mut Arc::make_mut(&mut wrong.extraction).rows[0];
+        let system = Arc::make_mut(&mut wrong.extraction);
+        let bv = |v| BvVal::from_u64(v, 5);
+        let step = |expr, k| ModStep {
+            expr,
+            scale: bv(k),
+            carry_sum: None,
+        };
         if mode == 2 {
-            assert!(row.steps.iter().all(|step| step.carry_sum.is_none()));
-            let step = row
-                .steps
-                .iter_mut()
-                .find(|step| node(&q, step.expr).op == OriginOp::Builtin(Kind::BvAdd))
-                .expect("sum");
-            let xor = node(&q, step.expr)
+            // Pretend the distributed low product was a literal slice of
+            // x=3*u. Under that rewrite both pins have the same row [3,1].
+            let sum = node(&q, q.assumptions()[0]).args[0];
+            let xor = node(&q, sum)
                 .args
                 .iter()
                 .map(|&id| node(&q, id))
                 .find(|n| n.op == OriginOp::Builtin(Kind::BvXor))
                 .expect("xor");
-            step.carry_sum = Some([xor.args[0], xor.args[1]]);
+            let (x, y) = if node(&q, xor.args[0]).op == OriginOp::Builtin(Kind::BvMul) {
+                (xor.args[0], xor.args[1])
+            } else {
+                (xor.args[1], xor.args[0])
+            };
+            let u = node(&q, x)
+                .args
+                .iter()
+                .copied()
+                .find(|&id| matches!(node(&q, id).op, OriginOp::Variable(_)))
+                .expect("u factor");
+            system.columns = [u, y]
+                .map(|expr| ModAtom {
+                    expr,
+                    source_width: 5,
+                    matrix_width: 5,
+                    resize: ResizeRule::Exact,
+                })
+                .into();
+            for row in &mut system.rows {
+                assert!(row.steps.iter().all(|step| step.carry_sum.is_none()));
+                let RowOrigin::Input { expr, .. } = row.origin else {
+                    panic!()
+                };
+                let eq = node(&q, expr);
+                assert_eq!(eq.args[0], sum);
+                row.steps = Box::new([
+                    ModStep {
+                        carry_sum: Some([x, y]),
+                        ..step(sum, 1)
+                    },
+                    step(x, 1),
+                    step(u, 3),
+                    step(y, 1),
+                    step(eq.args[1], 31),
+                ]);
+                row.coefficients = Box::new([bv(3), bv(1)]);
+            }
+            wrong.lambda = Box::new([bv(1), bv(31)]);
+            wrong.valuation = 5;
         } else {
+            // Claim x+x instead of x+y. The first pin alone then derives
+            // 2*x = 5, a contradiction modulo 2.
+            let row = &mut system.rows[0];
             let pair = row
                 .steps
                 .iter_mut()
                 .find_map(|s| s.carry_sum.as_mut())
                 .expect("carry");
-            pair[1] = pair[0];
+            let [x, y] = *pair;
+            pair[1] = x;
+            row.steps = row.steps.iter().filter(|s| s.expr != y).cloned().collect();
+            row.steps
+                .iter_mut()
+                .find(|s| s.expr == x)
+                .expect("x step")
+                .scale = bv(2);
+            row.coefficients = system
+                .columns
+                .iter()
+                .map(|c| bv(if c.expr == x { 2 } else { 0 }))
+                .collect();
+            wrong.lambda = Box::new([bv(1), bv(0)]);
+            wrong.valuation = 1;
         }
         checker.check(&q, &Refutation::Modular(wrong), 2);
     }
@@ -881,6 +954,57 @@ fn mod_gf_mod_chain_rejects_future_same_round_missing_and_unproved_imports() {
         panic!()
     };
     assert_eq!(last.extraction.round, 3);
+
+    // Copy an input-only modular export, appending a real terminal row
+    // with multiplier zero. No dependency names the round-two GF import.
+    let mut extended = p.clone();
+    let mut exchanges = extended.exchanges.to_vec();
+    let mut export = exchanges
+        .iter()
+        .find(|e| {
+            matches!(&e.derivation,
+        ExchangeDerivation::Modular { source, .. } if source.round == 1)
+        })
+        .expect("first-round export")
+        .clone();
+    export.id = ExchangeId(exchanges.len());
+    export.proof = ProofNodeId(export.id.0 as u64 + 1);
+    let ExchangeDerivation::Modular { source, lambda } = &mut export.derivation else {
+        panic!()
+    };
+    assert_eq!(source.columns, last.extraction.columns);
+    let unused = last
+        .extraction
+        .rows
+        .iter()
+        .find(|row| {
+            matches!(row.origin,
+        RowOrigin::Exchange { id, .. } if exchanges[id.0].round() == 2)
+        })
+        .expect("round-two GF import");
+    let source = Arc::make_mut(source);
+    let mut rows = source.rows.to_vec();
+    rows.push(unused.clone());
+    source.rows = rows.into();
+    let mut weights = lambda.to_vec();
+    weights.push(BvVal::zero(source.width));
+    *lambda = weights.into();
+    source.round = 3;
+    exchanges.push(export);
+    extended.exchanges = exchanges.into();
+    let LinearContradiction::Modular(end) = &mut extended.contradiction else {
+        panic!()
+    };
+    Arc::make_mut(&mut end.extraction).round = 4;
+    checker.check(&q, &Refutation::Mixed(extended.clone()), 0);
+    let ExchangeDerivation::Modular { source, .. } =
+        &mut extended.exchanges.last_mut().expect("copy").derivation
+    else {
+        panic!()
+    };
+    Arc::make_mut(source).round = 2;
+    checker.check(&q, &Refutation::Mixed(extended), 2);
+
     let i = p
         .exchanges
         .iter()

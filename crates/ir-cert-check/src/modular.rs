@@ -325,11 +325,13 @@ impl<'a> Replay<'a> {
             }
             Op::ZeroExtend(_) => self.add(args[0], &scale, false, budget)?,
             // Low extraction is reduction modulo 2^n, subject to the same
-            // annihilation check. A producer may leave a wide slice opaque.
+            // annihilation check. A canceled opaque slice has no column;
+            // only a matrix-width source mandates descent at zero weight.
             Op::Extract { low: 0, .. }
                 if fits
                     && (child(0).sort == Sort::Bv(self.system.width)
-                        || self.cells[step.expr.0 as usize].column.is_none()) =>
+                        || (!scale.is_zero()
+                            && self.cells[step.expr.0 as usize].column.is_none())) =>
             {
                 self.add(args[0], &scale, false, budget)?
             }
