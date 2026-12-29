@@ -4,6 +4,8 @@
 //! Tags are bytes. All other integers are minimal unsigned LEB128 (at most u32).
 //! Strings are length-prefixed UTF-8. Bit vectors are exactly ceil(width/8)
 //! little-endian bytes. The last proof, not an arbitrary earlier step, is root.
+mod algebra;
+
 use std::num::NonZeroU16;
 
 use crate::error::{ErrorLocation, Result, Section};
@@ -412,6 +414,8 @@ impl<'a> Reader<'a> {
             20 => RefuteFalse,
             21 => Contradiction(self.proof()?),
             22 => Refute(self.proof()?, self.proof()?),
+            23 => Affine(self.affine(budget)?),
+            24 => Algebraic(self.algebraic(budget)?),
             _ => return Err(at.malformed("unknown proof rule")),
         };
         Ok(ProofNode { conclusion, rule })
@@ -698,6 +702,14 @@ impl Writer {
             RefuteFalse => self.0.push(20),
             Contradiction(x) => self.fields(21, &[x.0]),
             Refute(x, y) => self.fields(22, &[x.0, y.0]),
+            Affine(proof) => {
+                self.0.push(23);
+                self.affine(proof)?;
+            }
+            Algebraic(proof) => {
+                self.0.push(24);
+                self.algebraic(proof)?;
+            }
         }
         Ok(())
     }

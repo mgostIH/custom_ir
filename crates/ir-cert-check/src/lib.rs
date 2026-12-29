@@ -2,10 +2,14 @@
 //! semantics, or a solver's normalization follows from acceptance.
 #![forbid(unsafe_code)]
 
+mod bitvec;
 pub mod budget;
 pub mod context;
 pub mod error;
+pub mod exchange;
+pub mod gf2;
 pub mod judgment;
+pub mod modular;
 pub mod syntax;
 pub mod wire;
 
