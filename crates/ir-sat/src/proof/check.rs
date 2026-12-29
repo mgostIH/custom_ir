@@ -634,6 +634,7 @@ impl<const N: usize> PhaseGraph<N> {
                     DomainQuery::CoversRequested => QueryPurpose::RejectAny(Box::new([coverage])),
                 };
                 queries.push(QueryPlan::live(s, roots, purpose));
+                s.reset_engine();
                 options.query(s, roots)
             })?;
             let missing = s.not(proposed);
@@ -892,6 +893,7 @@ impl<const N: usize> PhaseGraph<N> {
             }
             // First try all fast slots. Only a spurious span refutation can
             // require a second pass, over the final mixed miter in full.
+            s.reset_engine();
             let (roots, cert) = loop {
                 let bad = miter.segment.violation(s);
                 if exact {
@@ -954,6 +956,7 @@ impl<const N: usize> PhaseGraph<N> {
                     &roots,
                     QueryPurpose::Witness { kind, obligation },
                 ));
+                s.reset_engine();
                 if options.query(s, &roots)?.is_none() {
                     return Err(Error::EmptyDomain(from));
                 }
