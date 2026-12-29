@@ -185,6 +185,7 @@ fn exact_limits_succeed_and_every_tighter_limit_exhausts_not_refutes() {
         max_width: 9,
         max_work: checked.budget().work(),
         max_allocated_bytes: checked.budget().allocated_bytes(),
+        ..CheckerLimits::default()
     };
     assert_eq!(
         verify(&expected, GOLDEN, exact)

@@ -8,6 +8,7 @@ pub mod concolic;
 pub mod contract;
 pub mod deobf;
 pub mod dep;
+pub mod discovery;
 pub mod dossier;
 pub mod equiv;
 pub mod footprint;

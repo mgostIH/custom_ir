@@ -592,6 +592,152 @@ fn earlier_contradiction_and_closed_counterexample_are_distinct() {
 }
 
 #[test]
+fn nary_and_or_arity_soundness_budget_and_wire_roundtrip() {
+    // P0: Congruence must reject mismatched arity: And(true, true) != And(true, true, false).
+    let cong_bad = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),          // 0: true
+            bool_expr(Op::Bool(false), &[]),         // 1: false
+            bool_expr(Op::And, &[0, 0]),             // 2: And(true, true)
+            bool_expr(Op::And, &[0, 0, 1]),          // 3: And(true, true, false)
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![
+            step(eq(0, 0, 0), R::Refl),
+            step(eq(0, 2, 3), R::Congruence(vec![P(0), P(0)])),
+        ],
+    };
+    reject(&cong_bad, ErrorKind::InvalidRule);
+
+    // P0: Instantiate must reject mismatched arity: And(true, true) = true /= And(true, true, false) = true.
+    let inst_bad = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),          // 0: true
+            bool_expr(Op::Bool(false), &[]),         // 1: false
+            bool_expr(Op::And, &[0, 0]),             // 2: And(true, true)
+            bool_expr(Op::And, &[0, 0, 1]),          // 3: And(true, true, false)
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![
+            step(eq(0, 0, 0), R::Refl),
+            step(eq(0, 2, 0), R::AndIntro(P(0), P(0))),
+            step(
+                eq(0, 3, 0),
+                R::Instantiate {
+                    proof: P(1),
+                    bindings: vec![],
+                },
+            ),
+        ],
+    };
+    reject(&inst_bad, ErrorKind::InvalidRule);
+
+    // P1: Sort scratch buffer in TypedDag::check must be charged against max_allocated_bytes.
+    let mut tiny_alloc = CheckerBudget::new(CheckerLimits {
+        max_allocated_bytes: 4,
+        ..CheckerLimits::default()
+    });
+    let err = ir_cert_check::TypedDag::check(
+        &[],
+        &[
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::And, &[0, 1, 2]),
+        ],
+        &mut tiny_alloc,
+    )
+    .err()
+    .expect("sort scratch must hit allocation limit");
+    assert_eq!(err.kind, ErrorKind::BudgetExceeded);
+
+    // P1: Repeated n-ary instantiation charges every operand edge against max_work.
+    let mut inst_work = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::And, &[0; 16]),
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![step(eq(0, 1, 1), R::Refl)],
+    };
+    for _ in 0..20 {
+        inst_work.proofs.push(step(
+            eq(0, 1, 1),
+            R::Instantiate {
+                proof: P(0),
+                bindings: vec![],
+            },
+        ));
+    }
+    let mut tight_work = CheckerBudget::new(CheckerLimits {
+        max_work: 200,
+        ..CheckerLimits::default()
+    });
+    assert_eq!(
+        JudgmentChecker::check(&inst_work, &mut tight_work)
+            .expect_err("n-ary instantiate edge work must exhaust max_work")
+            .kind,
+        ErrorKind::BudgetExceeded
+    );
+
+    // P2: Binary And(0, 0) repeating the sole prior expression must round-trip.
+    let repeat_bin = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::And, &[0, 0]),
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![step(eq(0, 1, 1), R::Refl)],
+    };
+    accept(&repeat_bin, eq(0, 1, 1));
+
+    // P2: 4-input And Congruence must round-trip through wire.rs.
+    let cong4 = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::And, &[0, 0, 0, 0]),
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![
+            step(eq(0, 0, 0), R::Refl),
+            step(eq(0, 1, 1), R::Congruence(vec![P(0), P(0), P(0), P(0)])),
+        ],
+    };
+    accept(&cong4, eq(0, 1, 1));
+
+    // P2: Invalid fixed arity (`Not(true, true, true, true)`) must return Malformed, not BudgetExceeded.
+    let bad_not = Certificate {
+        declarations: vec![],
+        expressions: vec![
+            bool_expr(Op::Bool(true), &[]),
+            bool_expr(Op::Not, &[0, 0, 0, 0]),
+        ],
+        contexts: vec![Scope::Root],
+        proofs: vec![step(eq(0, 0, 0), R::Refl)],
+    };
+    let mut b = CheckerBudget::new(CheckerLimits::default());
+    assert_eq!(
+        JudgmentChecker::check(&bad_not, &mut b)
+            .expect_err("fixed-arity Not(4) must be Malformed")
+            .kind,
+        ErrorKind::Malformed
+    );
+    let bad_not_bytes = wire::encode(&bad_not).expect("encode bad_not");
+    let mut wb = CheckerBudget::new(CheckerLimits::default());
+    assert_eq!(
+        wire::decode(&bad_not_bytes, &mut wb)
+            .expect_err("wire decode Not(4) must be Malformed")
+            .kind,
+        ErrorKind::Malformed
+    );
+}
+
+#[test]
 fn deep_raw_arena_and_context_chain_do_not_use_the_call_stack() {
     let mut c = Certificate {
         declarations: vec![],

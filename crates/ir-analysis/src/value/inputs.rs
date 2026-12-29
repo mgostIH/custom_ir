@@ -76,6 +76,15 @@ pub fn analyze(f: &Function) -> Result<ValueAnalysis, String> {
     super::driver::analyze_bound(verified.function(), verified.cfg(), Assumptions::default())
 }
 
+/// Analyze abstract values on an intermediate structurally verified CFG
+/// (including layout-bound `RequireConcrete` observers).
+pub(crate) fn analyze_structural(f: &Function) -> Result<ValueAnalysis, String> {
+    let mut units = 0usize;
+    ir_core::verify::with_structural_cfg(f, &mut units, |_, _| Ok(()), |cfg, _| {
+        super::driver::analyze_bound(f, cfg, Assumptions::default())
+    })?
+}
+
 pub fn analyze_owned(body: &ir_core::verified::OwnedVerifiedFunction) -> Result<ValueAnalysis, String> {
     analyze_owned_typed(body).map_err(Into::into)
 }

@@ -1289,6 +1289,16 @@ pub fn inductions(f: &Function, values: &ValueAnalysis) -> Result<Vec<Induction>
     Ok(Recovery::new(f, values, None, None).into_inductions())
 }
 
+/// Recover loop inductions on an intermediate structurally verified CFG
+/// (including layout-bound `RequireConcrete` observers).
+pub(crate) fn inductions_structural(f: &Function, values: &ValueAnalysis) -> Result<Vec<Induction>, String> {
+    ir_core::verify::check_structure(f)?;
+    if f.blocks.iter().all(|block| block.params.is_empty()) {
+        return Ok(Vec::new());
+    }
+    Ok(Recovery::new(f, values, None, None).into_inductions())
+}
+
 /// `preserved` decides which calls a register read may be traced across.
 pub(crate) fn recover_verified(
     f: &Function,

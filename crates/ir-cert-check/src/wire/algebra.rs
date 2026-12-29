@@ -4,7 +4,10 @@
 use std::num::NonZeroU16;
 
 use super::{Reader, Writer};
+use crate::array::ArrayRule;
+use crate::circuit::BooleanRefutation;
 use crate::error::{ErrorLocation, Result, Section};
+use crate::lrat::{LratProof, LratStep, RatHint};
 use crate::exchange::{
     Algebraic, Contradiction, Derivation, Destination, ProvenExchange, RowOrigin, WordFact, import,
 };
@@ -275,6 +278,156 @@ impl Reader<'_> {
         }
     }
 
+    fn signed_lit(&mut self) -> Result<i32> {
+        let raw = self.take(4)?;
+        let lit = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if lit == 0 || lit == i32::MIN {
+            return Err(self.at().malformed("zero or overflowing DIMACS literal"));
+        }
+        Ok(lit)
+    }
+
+    pub(super) fn boolean_refutation(
+        &mut self,
+        budget: &mut CheckerBudget,
+    ) -> Result<BooleanRefutation> {
+        let num_vars = self.uint()?;
+        if num_vars > budget.limits.max_lrat_vars {
+            return Err(self.at().exceeded("LRAT variable limit"));
+        }
+        let step_count = self.count(2)?;
+        if step_count > budget.limits.max_lrat_steps {
+            return Err(self.at().exceeded("LRAT step limit"));
+        }
+        let mut steps = budget.reserve(step_count, self.at())?;
+        for _ in 0..step_count {
+            let tag = self.byte()?;
+            let step = match tag {
+                0 => {
+                    let id_len = self.count(1)?;
+                    if id_len > budget.limits.max_cnf_clauses {
+                        return Err(self.at().exceeded("deletion list limit"));
+                    }
+                    let mut ids = budget.reserve(id_len, self.at())?;
+                    for _ in 0..id_len {
+                        ids.push(self.uint()?);
+                    }
+                    LratStep::Delete { ids }
+                }
+                1 => {
+                    let id = self.uint()?;
+                    let clause_len = self.count(4)?;
+                    if clause_len > budget.limits.max_work {
+                        return Err(self.at().exceeded("LRAT clause exceeds work limit"));
+                    }
+                    let mut clause = budget.reserve(clause_len, self.at())?;
+                    for _ in 0..clause_len {
+                        clause.push(self.signed_lit()?);
+                    }
+                    let hint_len = self.count(1)?;
+                    if hint_len > budget.limits.max_lrat_hints {
+                        return Err(self.at().exceeded("LRAT hint limit"));
+                    }
+                    let mut hints = budget.reserve(hint_len, self.at())?;
+                    for _ in 0..hint_len {
+                        hints.push(self.uint()?);
+                    }
+                    LratStep::AddRup { id, clause, hints }
+                }
+                2 => {
+                    let id = self.uint()?;
+                    let pivot = self.signed_lit()?;
+                    let clause_len = self.count(4)?;
+                    if clause_len > budget.limits.max_work {
+                        return Err(self.at().exceeded("LRAT clause exceeds work limit"));
+                    }
+                    let mut clause = budget.reserve(clause_len, self.at())?;
+                    for _ in 0..clause_len {
+                        clause.push(self.signed_lit()?);
+                    }
+                    let rup_len = self.count(1)?;
+                    if rup_len > budget.limits.max_lrat_hints {
+                        return Err(self.at().exceeded("LRAT hint limit"));
+                    }
+                    let mut rup_hints = budget.reserve(rup_len, self.at())?;
+                    for _ in 0..rup_len {
+                        rup_hints.push(self.uint()?);
+                    }
+                    let rat_len = self.count(2)?;
+                    let max_rat_wire = budget
+                        .limits
+                        .max_cnf_clauses
+                        .saturating_add(budget.limits.max_lrat_steps);
+                    if rat_len > max_rat_wire {
+                        return Err(self.at().exceeded("RAT block count limit"));
+                    }
+                    let mut rat_hints = budget.reserve(rat_len, self.at())?;
+                    for _ in 0..rat_len {
+                        let clause_id = self.uint()?;
+                        let h_len = self.count(1)?;
+                        if h_len > budget.limits.max_lrat_hints {
+                            return Err(self.at().exceeded("LRAT hint limit"));
+                        }
+                        let mut hints = budget.reserve(h_len, self.at())?;
+                        for _ in 0..h_len {
+                            hints.push(self.uint()?);
+                        }
+                        rat_hints.push(RatHint { clause_id, hints });
+                    }
+                    LratStep::AddRat {
+                        id,
+                        clause,
+                        pivot,
+                        rup_hints,
+                        rat_hints,
+                    }
+                }
+                _ => return Err(self.at().malformed("unknown LRAT step tag")),
+            };
+            steps.push(step);
+        }
+        Ok(BooleanRefutation {
+            lrat: LratProof { num_vars, steps },
+        })
+    }
+
+    pub(super) fn array_rule(&mut self, budget: &mut CheckerBudget) -> Result<ArrayRule> {
+        let at = self.at();
+        Ok(match self.byte()? {
+            0 => ArrayRule::ReadOverWriteUncond,
+            1 => ArrayRule::ConstArray,
+            2 => ArrayRule::ArrayIte,
+            3 => ArrayRule::ReadConsistency,
+            4 => ArrayRule::EqInstantiation,
+            5 => ArrayRule::Extensionality {
+                left: self.expr()?,
+                right: self.expr()?,
+                fresh: self.decl()?,
+            },
+            6 => {
+                let replacements = self.list(2, self.bounds.expressions, budget, |r| {
+                    Ok((r.expr()?, r.decl()?))
+                })?;
+                if !replacements.is_sorted_by(|a, b| a.0.0 < b.0.0) {
+                    return Err(at.malformed("unordered or duplicate abstraction expression ID"));
+                }
+                let retained_len = self.count(1)?;
+                if retained_len > budget.limits.max_work {
+                    return Err(at.exceeded("retained lemma list limit"));
+                }
+                let mut retained = budget.reserve(retained_len, at)?;
+                for _ in 0..retained_len {
+                    retained.push(self.proof()?);
+                }
+                ArrayRule::OneSidedAbstraction {
+                    replacements,
+                    retained,
+                }
+            }
+            _ => return Err(at.malformed("unknown array rule")),
+        })
+    }
+
     pub(super) fn algebraic(&mut self, budget: &mut CheckerBudget) -> Result<Algebraic> {
         let n = self.count(11)?;
         if n > budget.limits.max_proofs {
@@ -459,6 +612,91 @@ impl Writer {
             self.scalar(s.width, &r.rhs)?;
         }
         self.scalars(s.width, lambda)
+    }
+
+    pub(super) fn boolean_refutation(&mut self, proof: &BooleanRefutation) -> Result<()> {
+        self.uint(proof.lrat.num_vars);
+        self.count(proof.lrat.steps.len())?;
+        for step in &proof.lrat.steps {
+            match step {
+                LratStep::Delete { ids } => {
+                    self.0.push(0);
+                    self.count(ids.len())?;
+                    for &id in ids {
+                        self.uint(id);
+                    }
+                }
+                LratStep::AddRup { id, clause, hints } => {
+                    self.0.push(1);
+                    self.uint(*id);
+                    self.count(clause.len())?;
+                    for &lit in clause {
+                        self.0.extend_from_slice(&lit.to_le_bytes());
+                    }
+                    self.count(hints.len())?;
+                    for &hid in hints {
+                        self.uint(hid);
+                    }
+                }
+                LratStep::AddRat {
+                    id,
+                    clause,
+                    pivot,
+                    rup_hints,
+                    rat_hints,
+                } => {
+                    self.0.push(2);
+                    self.uint(*id);
+                    self.0.extend_from_slice(&pivot.to_le_bytes());
+                    self.count(clause.len())?;
+                    for &lit in clause {
+                        self.0.extend_from_slice(&lit.to_le_bytes());
+                    }
+                    self.count(rup_hints.len())?;
+                    for &hid in rup_hints {
+                        self.uint(hid);
+                    }
+                    self.count(rat_hints.len())?;
+                    for rh in rat_hints {
+                        self.uint(rh.clause_id);
+                        self.count(rh.hints.len())?;
+                        for &hid in &rh.hints {
+                            self.uint(hid);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn array_rule(&mut self, rule: &ArrayRule) -> Result<()> {
+        match rule {
+            ArrayRule::ReadOverWriteUncond => self.0.push(0),
+            ArrayRule::ConstArray => self.0.push(1),
+            ArrayRule::ArrayIte => self.0.push(2),
+            ArrayRule::ReadConsistency => self.0.push(3),
+            ArrayRule::EqInstantiation => self.0.push(4),
+            ArrayRule::Extensionality { left, right, fresh } => {
+                self.fields(5, &[left.0, right.0, fresh.0]);
+            }
+            ArrayRule::OneSidedAbstraction {
+                replacements,
+                retained,
+            } => {
+                self.0.push(6);
+                self.count(replacements.len())?;
+                for (expr, decl) in replacements {
+                    self.uint(expr.0);
+                    self.uint(decl.0);
+                }
+                self.count(retained.len())?;
+                for pid in retained {
+                    self.uint(pid.0);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn algebraic(&mut self, p: &Algebraic) -> Result<()> {

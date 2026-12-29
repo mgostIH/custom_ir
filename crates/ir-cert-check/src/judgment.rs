@@ -91,6 +91,8 @@ pub enum Rule {
     Refute(ProofId, ProofId),
     Affine(crate::gf2::AffineEquality),
     Algebraic(crate::exchange::Algebraic),
+    Array(crate::array::ArrayRule),
+    BooleanRefutation(crate::circuit::BooleanRefutation),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -196,6 +198,7 @@ impl<'a> JudgmentChecker<'a> {
                     self.dag.decl(fresh, self.at)?.ownership,
                     Ownership::Auxiliary | Ownership::Witness
                 ) || target.op != Op::And
+                    || target.args.len() != 2
                     || target.args[0] != from
                 {
                     return Err(self.at.invalid("expected fresh definitional extension"));
@@ -403,9 +406,10 @@ impl<'a> JudgmentChecker<'a> {
                 if let Op::Bits(bits) = &a.op {
                     budget.charge(bits.little_endian().len(), self.at)?;
                 }
-                if a.op != b.op || a.args.len() != proofs.len() {
+                if a.op != b.op || a.args.len() != b.args.len() || a.args.len() != proofs.len() {
                     return Ok(false);
                 }
+                budget.charge(a.args.len(), self.at)?;
                 for ((&x, &y), &p) in a.args.iter().zip(&b.args).zip(proofs) {
                     if self.equality(p, ctx)? != [x, y] {
                         return Ok(false);
@@ -416,6 +420,7 @@ impl<'a> JudgmentChecker<'a> {
             (&TermEq { ctx, lhs, rhs }, &AndIntro(p, q)) => {
                 let both = self.expr(lhs)?;
                 both.op == Op::And
+                    && both.args.len() == 2
                     && self.expr(rhs)?.op == Op::Bool(true)
                     && self.proves(p, ctx, both.args[0])?
                     && self.proves(q, ctx, both.args[1])?
@@ -424,6 +429,7 @@ impl<'a> JudgmentChecker<'a> {
                 let [a, b] = self.equality(p, ctx)?;
                 let both = self.expr(a)?;
                 both.op == Op::And
+                    && both.args.len() == 2
                     && self.expr(b)?.op == Op::Bool(true)
                     && (establishes(&self.dag, both.args[0], lhs, rhs, self.at)?
                         || establishes(&self.dag, both.args[1], lhs, rhs, self.at)?)
@@ -509,6 +515,7 @@ impl<'a> JudgmentChecker<'a> {
                 // Conjunct projection preserves every old symbol, and therefore
                 // any explicitly requested subset. The reverse is not a rule.
                 let source = self.expr(from)?;
+                budget.charge(source.args.len(), self.at)?;
                 source.op == Op::And && source.args.contains(&to)
             }
             (&SatPreserving { from, to }, &Reduce(p)) => match *self.proof(p)? {
@@ -543,6 +550,13 @@ impl<'a> JudgmentChecker<'a> {
             }
             (&Refutation { formula }, Algebraic(proof)) => {
                 crate::exchange::check(&self.dag, formula, proof, budget, self.at)?;
+                true
+            }
+            (out, Array(array_rule)) => {
+                crate::array::check(&self.dag, self.prior, out, array_rule, budget, self.at)?
+            }
+            (&Refutation { formula }, BooleanRefutation(proof)) => {
+                crate::circuit::check_refutation(&self.dag, formula, proof, budget, self.at)?;
                 true
             }
             (&Refutation { formula }, RefuteFalse) => self.expr(formula)?.op == Op::Bool(false),

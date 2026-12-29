@@ -136,7 +136,10 @@ impl Expr {
             (Var(id), []) => declarations
                 .get(id.0 as usize)
                 .is_some_and(|d| d.sort == out),
-            (Not, [Sort::Bool]) | (And | Or | Xor | Implies, [Sort::Bool, Sort::Bool]) => {
+            (Not, [Sort::Bool]) | (Xor | Implies, [Sort::Bool, Sort::Bool]) => {
+                out == Sort::Bool
+            }
+            (And | Or, args) if args.len() >= 2 && args.iter().all(|s| *s == Sort::Bool) => {
                 out == Sort::Bool
             }
             (Eq, [a, b]) => a == b && out == Sort::Bool,
@@ -198,17 +201,23 @@ impl<'a> TypedDag<'a> {
         for (i, node) in nodes.iter().enumerate() {
             let at = ErrorLocation::record(Section::Expressions, i);
             node.sort.check_width(budget.limits.max_width, at)?;
-            let mut sorts = [Sort::Bool; 3];
-            if node.args.len() > sorts.len() {
+            if matches!(node.op, Op::And | Op::Or) {
+                if node.args.len() > budget.limits.max_work {
+                    return Err(at.exceeded("expression arity limit"));
+                }
+            } else if node.args.len() > 3 {
                 return Err(at.malformed("expression arity"));
             }
-            for (sort, child) in sorts.iter_mut().zip(&node.args) {
-                *sort = nodes[..i]
-                    .get(child.0 as usize)
-                    .ok_or_else(|| at.malformed("forward expression reference"))?
-                    .sort;
+            let mut sorts = budget.reserve(node.args.len(), at)?;
+            for child in &node.args {
+                sorts.push(
+                    nodes[..i]
+                        .get(child.0 as usize)
+                        .ok_or_else(|| at.malformed("forward expression reference"))?
+                        .sort,
+                );
             }
-            if !node.well_sorted(&sorts[..node.args.len()], declarations) {
+            if !node.well_sorted(&sorts, declarations) {
                 return Err(at.malformed("ill-sorted expression or invalid arity"));
             }
             let pure = if let Op::Var(d) = node.op {
@@ -258,6 +267,7 @@ impl<'a> TypedDag<'a> {
                 if e.op == Op::Var(id) {
                     return Err(at.invalid("definition is cyclic or symbol is not fresh"));
                 }
+                budget.charge(e.args.len(), at)?;
                 for child in &e.args {
                     live[child.0 as usize] = true;
                 }
@@ -316,9 +326,10 @@ impl<'a> TypedDag<'a> {
             if let Op::Bits(bits) = &old.op {
                 budget.charge(bits.little_endian().len(), at)?;
             }
-            if old.sort != new.sort || old.op != new.op {
+            if old.sort != new.sort || old.op != new.op || old.args.len() != new.args.len() {
                 return Err(at.invalid("substitution changed unbound syntax"));
             }
+            budget.charge(old.args.len(), at)?;
             for (&a, &b) in old.args.iter().zip(&new.args) {
                 bind(&mut images, a, b)?;
             }

@@ -296,7 +296,18 @@ impl<'a> Reader<'a> {
             36 => ConstArray,
             _ => return Err(at.malformed("unknown operator")),
         };
-        let args = self.list(1, 3, budget, Self::expr)?;
+        let n = self.count(1)?;
+        if matches!(op, And | Or) {
+            if n > budget.limits.max_work {
+                return Err(at.exceeded("expression arity limit"));
+            }
+        } else if n > 3 {
+            return Err(at.malformed("expression arity"));
+        }
+        let mut args = budget.reserve(n, at)?;
+        for _ in 0..n {
+            args.push(self.expr()?);
+        }
         Ok(Expr { sort, op, args })
     }
 
@@ -387,7 +398,17 @@ impl<'a> Reader<'a> {
             2 => Refl,
             3 => Sym(self.proof()?),
             4 => Trans(self.proof()?, self.proof()?),
-            5 => Congruence(self.list(1, 3, budget, Self::proof)?),
+            5 => {
+                let n = self.count(1)?;
+                if n > budget.limits.max_work {
+                    return Err(at.exceeded("congruence premise limit"));
+                }
+                let mut premises = budget.reserve(n, at)?;
+                for _ in 0..n {
+                    premises.push(self.proof()?);
+                }
+                Congruence(premises)
+            }
             6 => AndIntro(self.proof()?, self.proof()?),
             7 => AndElim(self.proof()?),
             8 => ImpIntro(self.proof()?),
@@ -416,6 +437,8 @@ impl<'a> Reader<'a> {
             22 => Refute(self.proof()?, self.proof()?),
             23 => Affine(self.affine(budget)?),
             24 => Algebraic(self.algebraic(budget)?),
+            25 => Array(self.array_rule(budget)?),
+            26 => BooleanRefutation(self.boolean_refutation(budget)?),
             _ => return Err(at.malformed("unknown proof rule")),
         };
         Ok(ProofNode { conclusion, rule })
@@ -709,6 +732,14 @@ impl Writer {
             Algebraic(proof) => {
                 self.0.push(24);
                 self.algebraic(proof)?;
+            }
+            Array(rule) => {
+                self.0.push(25);
+                self.array_rule(rule)?;
+            }
+            BooleanRefutation(proof) => {
+                self.0.push(26);
+                self.boolean_refutation(proof)?;
             }
         }
         Ok(())

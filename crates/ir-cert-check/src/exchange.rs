@@ -143,6 +143,7 @@ pub(crate) fn assertions(
     live[formula.0 as usize] = true;
     for (i, expr) in dag.nodes.iter().enumerate().rev() {
         if live[i] && expr.op == Op::And {
+            budget.charge(expr.args.len(), at)?;
             for id in &expr.args {
                 live[id.0 as usize] = true;
             }

@@ -11,6 +11,7 @@
 //! fn detach(s: PartialState) -> ReplaySeed { s.into() }
 //! ```
 pub mod challenge;
+pub mod discovery;
 pub mod learn;
 pub mod proof;
 

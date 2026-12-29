@@ -11,6 +11,12 @@ pub struct CheckerLimits {
     pub max_width: u16,
     pub max_work: usize,
     pub max_allocated_bytes: usize,
+    pub max_cnf_clauses: usize,
+    pub max_circuit_vars: u32,
+    pub max_lrat_vars: u32,
+    pub max_lrat_steps: usize,
+    pub max_lrat_hints: usize,
+    pub max_rat_occurrences: usize,
 }
 
 impl Default for CheckerLimits {
@@ -24,6 +30,12 @@ impl Default for CheckerLimits {
             max_width: u16::MAX,
             max_work: 64 << 20,
             max_allocated_bytes: 128 << 20,
+            max_cnf_clauses: 2_000_000,
+            max_circuit_vars: 1_000_000,
+            max_lrat_vars: 1_000_000,
+            max_lrat_steps: 2_000_000,
+            max_lrat_hints: 16_000_000,
+            max_rat_occurrences: 8_000_000,
         }
     }
 }
@@ -70,6 +82,15 @@ impl CheckerBudget {
             return Err(at.exceeded("allocation limit"));
         }
         self.charge(count, at)?;
+        self.allocated += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn account_bytes(&mut self, bytes: usize, at: ErrorLocation) -> Result<()> {
+        if bytes > self.limits.max_allocated_bytes - self.allocated {
+            return Err(at.exceeded("allocation limit"));
+        }
+        self.charge(bytes, at)?;
         self.allocated += bytes;
         Ok(())
     }

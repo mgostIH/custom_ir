@@ -44,6 +44,7 @@ pub mod solve;
 pub mod stride;
 pub mod specialization;
 pub mod timing;
+pub mod transition;
 pub mod value;
 pub mod view;
 pub use body::{AnalysisContext, AnalysisKey, BodyOrigin, LiftedBody, AnalyzedBody, AnalyzedModule, BodyError, BodyId, BodyView, CanonicalBody, CanonicalMap};

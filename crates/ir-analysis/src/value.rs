@@ -16,6 +16,7 @@ mod tests;
 pub use analysis::ValueAnalysis;
 pub use driver::ValueError;
 pub(crate) use analysis::stored_value;
+pub(crate) use inputs::analyze_structural;
 pub use inputs::{analyze, analyze_owned, analyze_call_registers, analyze_with_entry_stack_alignment, analyze_with_plain_ram_cell, PlainRamCell};
 #[cfg(test)]
 pub(crate) use inputs::analyze_verified_with_image;
