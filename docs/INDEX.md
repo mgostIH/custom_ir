@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R95H.md`](rounds/R95H.md) — Round 95H pre-R96 type-level and invariant hardening (`sat_solver` `c634ca84`, `custom_ir` `89cc1d33`), and upgraded review funnel telemetry.
 - [`docs/rounds/R95.md`](rounds/R95.md) — Round 95 completion report, thin semantic spine, solver proof-origin (`sat_solver` `ee2f587a`), and standalone `ir-cert-check`.
 - [`docs/rounds/R94.md`](rounds/R94.md) — Round 94 completion report, bounded packed GF(2) classifier (`sat_solver` `36870fe1`), `Barrett = M` closure, `Solver::stats()`, and monolith splits.
 - [`docs/rounds/R93.md`](rounds/R93.md) — Round 93 completion report, native proof kernel, `verify::script`, dynamic `D4`/IRPB v9, and crown-jewel proofs.
