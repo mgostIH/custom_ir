@@ -1,0 +1,731 @@
+//! Local, universally quantified phase sequents. The environment is an
+//! assertion, not a sampled state: all incoming edges must instantiate it.
+//! Multiple predecessors share the one outgoing derivation. All phases take
+//! one real machine step, so matched (partial) progress has no stutter edges.
+use crate::call::{Invocation, Summary};
+use crate::error::{ErrorLocation, Result};
+use crate::machine::{Block, InstructionDerivation, Operand, Original, Source, Terminator};
+use crate::monitor::{Consumption, Point, Reference};
+use crate::theorem_v2::{Evidence, Kernel};
+use crate::{DeclId, ExprId, Judgment, Op, Ownership, Section, Sort};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Ranked,
+    Matched,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cell {
+    pub address: u64,
+    pub read: bool,
+    pub write: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Environment {
+    pub regs: Vec<ExprId>,
+    pub memory: Vec<ExprId>,
+    pub ghosts: Vec<ExprId>,
+    pub ssa: Vec<(u32, ExprId)>,
+    pub monitor: Option<Point>,
+}
+
+/// The half-open interval is checked in full, in order, never sampled at
+/// selected triggers. The list is the pointwise expansion of the assertion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Universal {
+    pub base: u64,
+    pub bound: u32,
+    pub values: Vec<ExprId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Procedure {
+    pub original: Original,
+    pub progress: Progress,
+    pub registers: Vec<u16>,
+    pub cells: Vec<Cell>,
+    pub entry: Environment,
+    pub domain: Option<ExprId>,
+    pub imports: u32,
+    pub exports: Vec<u32>,
+    pub post_regs: Vec<(u16, ExprId)>,
+    pub post_memory: Vec<Universal>,
+    pub post_return: Vec<ExprId>,
+    pub reference: Option<Reference>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rank {
+    pub major: u32,
+    pub measure: ExprId,
+    pub minor: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Conclusion {
+    Unreachable(Evidence),
+    Next {
+        phase: u32,
+        bindings: Vec<(DeclId, ExprId)>,
+        invariant: Option<(ExprId, Evidence)>,
+        /// A strict unsigned decrease, or direct lexicographic descent.
+        descent: Option<Evidence>,
+    },
+    Exit(Vec<Evidence>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArmDerivation {
+    pub ordinal: u16,
+    pub guard: Option<ExprId>,
+    pub target: Option<u32>,
+    pub arguments: Vec<ExprId>,
+    pub ghosts: Vec<(u32, ExprId)>,
+    pub consume: Vec<Consumption>,
+    pub call: Option<Invocation>,
+    pub conclusion: Conclusion,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockDerivation {
+    pub block: u32,
+    pub entry_env: Environment,
+    pub invariant: Option<ExprId>,
+    pub rank: Option<Rank>,
+    pub instructions: Vec<InstructionDerivation>,
+    pub outgoing: Vec<ArmDerivation>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Induction {
+    pub seed: Vec<(DeclId, ExprId)>,
+    pub cuts: Vec<u32>,
+    pub phases: Vec<BlockDerivation>,
+    /// A closed, fully checked functional post-state for callable procedures.
+    pub summary: Option<Summary>,
+}
+
+impl Environment {
+    fn slots(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.regs
+            .iter()
+            .chain(&self.memory)
+            .chain(&self.ghosts)
+            .copied()
+            .chain(self.ssa.iter().map(|x| x.1))
+            .chain(self.monitor.map(|p| p.state))
+    }
+    fn copy(&self, k: &mut Kernel<'_>) -> Result<Self> {
+        fn copy<T: Copy>(v: &[T], k: &mut Kernel<'_>) -> Result<Vec<T>> {
+            let mut out = k.budget.reserve(v.len(), k.at)?;
+            out.extend_from_slice(v);
+            Ok(out)
+        }
+        Ok(Self {
+            regs: copy(&self.regs, k)?,
+            memory: copy(&self.memory, k)?,
+            ghosts: copy(&self.ghosts, k)?,
+            ssa: copy(&self.ssa, k)?,
+            monitor: self.monitor,
+        })
+    }
+    fn shape(&self, k: &mut Kernel<'_>, p: &Procedure) -> Result<()> {
+        k.budget.charge(
+            self.regs.len() + self.memory.len() + self.ghosts.len() + self.ssa.len() + 1,
+            k.at,
+        )?;
+        if self.regs.len() != p.registers.len()
+            || self.memory.len() != p.cells.len()
+            || self.ghosts.len() != p.entry.ghosts.len()
+            || !self.ssa.is_sorted_by(|a, b| a.0 < b.0)
+            || self.monitor.is_some() != p.reference.is_some()
+        {
+            return Err(k.at.invalid("phase environment shape"));
+        }
+        for (x, y) in self
+            .regs
+            .iter()
+            .chain(&self.ghosts)
+            .zip(p.entry.regs.iter().chain(&p.entry.ghosts))
+        {
+            if k.width(*x)? != k.width(*y)? {
+                return Err(k.at.invalid("state width"));
+            }
+        }
+        for &x in &self.memory {
+            if k.width(x)? != 8 {
+                return Err(k.at.invalid("non-byte memory"));
+            }
+        }
+        for &(_, x) in &self.ssa {
+            k.width(x)?;
+        }
+        Ok(())
+    }
+}
+
+impl Kernel<'_> {
+    /// Mutable declarations are phase-universal variables. Compare the image
+    /// as-is; recursively substituting inside it would capture the source.
+    fn slot(&self, x: ExprId, map: &[(DeclId, ExprId)]) -> Result<ExprId> {
+        if let Op::Var(d) = self.expr(x)?.op
+            && let Ok(i) = map.binary_search_by_key(&d, |v| v.0)
+        {
+            return Ok(map[i].1);
+        }
+        self.fixed(x)?;
+        Ok(x)
+    }
+    pub(crate) fn instance(
+        &mut self,
+        root: ExprId,
+        image: ExprId,
+        map: &[(DeclId, ExprId)],
+    ) -> Result<()> {
+        self.budget.charge(1, self.at)?;
+        if map.is_empty() && root == image {
+            return self.fixed(root);
+        }
+        if self.expr(root)?.args.is_empty() {
+            self.budget.charge(32, self.at)?;
+            return if self.slot(root, map)? == image {
+                Ok(())
+            } else {
+                Err(self.at.invalid("wrong parameter image"))
+            };
+        }
+        let mut pending = Vec::new();
+        self.budget.push(&mut pending, (root, image), self.at)?;
+        let mut seen = self
+            .budget
+            .filled(self.core.expressions.len(), None, self.at)?;
+        while let Some((a, b)) = pending.pop() {
+            self.budget.charge(32, self.at)?;
+            let (x, y) = (self.expr(a)?, self.expr(b)?);
+            if let Some(old) = seen[a.0 as usize].replace(b) {
+                if old != b {
+                    return Err(self.at.invalid("inconsistent shared image"));
+                }
+            } else if x.args.is_empty() {
+                if self.slot(a, map)? != b {
+                    return Err(self.at.invalid("wrong substitution"));
+                }
+            } else {
+                if x.op != y.op || x.args.len() != y.args.len() || x.sort != y.sort {
+                    return Err(self.at.invalid("changed invariant"));
+                }
+                for (&c, &d) in x.args.iter().zip(&y.args) {
+                    self.budget.push(&mut pending, (c, d), self.at)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn preserve(
+        &mut self,
+        actual: &Environment,
+        target: &Environment,
+        map: &[(DeclId, ExprId)],
+    ) -> Result<()> {
+        self.budget.charge(map.len(), self.at)?;
+        if !map.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(self.at.invalid("duplicate substitution"));
+        }
+        for &(d, image) in map {
+            let decl = self
+                .core
+                .declarations
+                .get(d.0 as usize)
+                .ok_or_else(|| self.at.invalid("unknown parameter"))?;
+            if decl.ownership != Ownership::Mutable || decl.sort != self.expr(image)?.sort {
+                return Err(self.at.invalid("invalid parameter image"));
+            }
+        }
+        if actual.monitor.map(|x| x.cursor) != target.monitor.map(|x| x.cursor) {
+            return Err(self.at.invalid("monitor cursor changed"));
+        }
+        let left = actual
+            .regs
+            .iter()
+            .chain(&actual.memory)
+            .chain(&actual.ghosts)
+            .copied()
+            .chain(actual.monitor.map(|m| m.state));
+        let right = target
+            .regs
+            .iter()
+            .chain(&target.memory)
+            .chain(&target.ghosts)
+            .copied()
+            .chain(target.monitor.map(|m| m.state));
+        for (x, y) in left.zip(right) {
+            self.budget.charge(32, self.at)?;
+            if !self.same(x, self.slot(y, map)?)? {
+                return Err(self.at.invalid("successor state mismatch"));
+            }
+        }
+        for &(id, y) in &target.ssa {
+            self.budget.charge(64, self.at)?;
+            if !self.same(
+                self.operand(actual, Operand::Value(id))?,
+                self.slot(y, map)?,
+            )? {
+                return Err(self.at.invalid("successor SSA binding"));
+            }
+        }
+        Ok(())
+    }
+    fn descend(
+        &mut self,
+        source: Option<Rank>,
+        target: Option<Rank>,
+        map: &[(DeclId, ExprId)],
+        evidence: Option<Evidence>,
+        facts: &[ExprId],
+    ) -> Result<()> {
+        if source.is_none() && target.is_none() && evidence.is_none() {
+            return Ok(());
+        }
+        let (Some(a), Some(b), Some(proof)) = (source, target, evidence) else {
+            return Err(self.at.invalid("missing rank descent"));
+        };
+        let lower = self.slot(b.measure, map)?;
+        if self.width(a.measure)? != self.width(lower)? {
+            return Err(self.at.invalid("incompatible ranks"));
+        }
+        if proof == Evidence::Direct {
+            if b.major < a.major
+                || (a.major == b.major
+                    && ((self.same(lower, a.measure)? && b.minor < a.minor)
+                        || (self.literal(lower)? < self.literal(a.measure)?)))
+            {
+                return Ok(());
+            }
+        } else if a.major == b.major
+            && let Evidence::Core(id) = proof
+        {
+            let prop = match *self.proof(id)? {
+                Judgment::TermEq { lhs, .. } => lhs,
+                Judgment::Refutation { formula } => self.negated(formula, facts)?,
+                Judgment::CondEq { .. }
+                | Judgment::Implies { .. }
+                | Judgment::DefExt { .. }
+                | Judgment::ProjExt { .. }
+                | Judgment::SatPreserving { .. } => {
+                    return Err(self.at.invalid("wrong rank judgment"));
+                }
+            };
+            let expr = self.expr(prop)?;
+            if expr.op == Op::Ult && expr.args == [lower, a.measure] {
+                return self.establish(prop, proof, facts);
+            }
+        }
+        Err(self.at.invalid("rank did not strictly descend"))
+    }
+}
+
+fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
+    let blocks = &p.original.blocks;
+    if blocks.is_empty() || d.phases.is_empty() || d.phases[0].block != 0 {
+        return Err(k.at.invalid("missing entry"));
+    }
+    let mut cut = k.budget.filled(blocks.len(), false, k.at)?;
+    for &id in &d.cuts {
+        let flag = cut
+            .get_mut(id as usize)
+            .ok_or_else(|| k.at.invalid("unknown cut"))?;
+        if std::mem::replace(flag, true) {
+            return Err(k.at.invalid("duplicate cut"));
+        }
+    }
+    // Kahn on the original CFG, deleting only incoming cut edges. A
+    // producer cannot turn an omitted back edge into a termination proof.
+    let mut incoming = k.budget.filled(blocks.len(), 0usize, k.at)?;
+    for b in blocks {
+        for edge in b.term.edges() {
+            let i = edge.block as usize;
+            if i >= blocks.len() {
+                return Err(k.at.invalid("original target"));
+            }
+            if !cut[i] {
+                incoming[i] += 1;
+            }
+        }
+    }
+    let mut pending = k.budget.reserve(blocks.len(), k.at)?;
+    for (i, &count) in incoming.iter().enumerate() {
+        if count == 0 {
+            pending.push(i);
+        }
+    }
+    let mut visited = 0;
+    while let Some(i) = pending.pop() {
+        visited += 1;
+        for edge in blocks[i].term.edges() {
+            let j = edge.block as usize;
+            if !cut[j] {
+                incoming[j] -= 1;
+                if incoming[j] == 0 {
+                    pending.push(j);
+                }
+            }
+        }
+    }
+    if visited != blocks.len() {
+        return Err(k.at.invalid("uncut original cycle"));
+    }
+    let mut reached = k.budget.filled(d.phases.len(), false, k.at)?;
+    k.budget.push(&mut pending, 0, k.at)?;
+    while let Some(i) = pending.pop() {
+        let flag = reached
+            .get_mut(i)
+            .ok_or_else(|| k.at.invalid("unknown phase"))?;
+        if std::mem::replace(flag, true) {
+            continue;
+        }
+        let phase = &d.phases[i];
+        if phase.block as usize >= blocks.len() || phase.outgoing.len() > 2 {
+            return Err(k.at.invalid("phase shape"));
+        }
+        for arm in &phase.outgoing {
+            if let Conclusion::Next { phase, .. } = arm.conclusion {
+                k.budget.push(&mut pending, phase as usize, k.at)?;
+            }
+        }
+    }
+    if reached.contains(&false) {
+        return Err(k.at.invalid("disconnected phase"));
+    }
+    Ok(())
+}
+
+fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
+    let e = &p.entry;
+    e.shape(k, p)?;
+    if !p.registers.is_sorted_by(|a, b| a < b)
+        || !p.cells.is_sorted_by(|a, b| a.address < b.address)
+        || p.imports as usize > e.ghosts.len()
+        || e.ssa.len() != p.original.parameters.len()
+        || !p.original.blocks[0].params.is_empty()
+        || p.post_return.len() != p.original.returns.len()
+    {
+        return Err(k.at.invalid("entry layout or signature"));
+    }
+    for b in &p.original.parameters {
+        k.budget.charge(32, k.at)?;
+        if k.width(k.operand(e, Operand::Value(b.id))?)? != b.width {
+            return Err(k.at.invalid("entry parameter width"));
+        }
+    }
+    for x in e
+        .slots()
+        .chain(p.post_regs.iter().map(|x| x.1))
+        .chain(p.post_return.iter().copied())
+    {
+        k.input(x)?;
+    }
+    k.budget.charge(p.post_memory.len(), k.at)?;
+    for u in &p.post_memory {
+        k.budget.charge(u.values.len(), k.at)?;
+        if u.values.len() != u.bound as usize || u.base.checked_add(u64::from(u.bound)).is_none() {
+            return Err(k.at.invalid("universal bound"));
+        }
+        for &x in &u.values {
+            k.input(x)?;
+            if k.width(x)? != 8 {
+                return Err(k.at.invalid("universal value width"));
+            }
+        }
+    }
+    if p.exports
+        .iter()
+        .any(|&i| i < p.imports || i as usize >= e.ghosts.len())
+    {
+        return Err(k.at.invalid("invalid ghost export definition"));
+    }
+    if let Some(domain) = p.domain {
+        k.input(domain)?;
+        if k.expr(domain)?.sort != Sort::Bool || k.evaluate(domain, &d.seed)? != 1 {
+            return Err(k.at.invalid("uninhabited entry contract"));
+        }
+    } else if !d.seed.is_empty() {
+        return Err(k.at.invalid("spurious domain seed"));
+    }
+    crate::monitor::initial(k, p)?;
+    if d.phases[0].entry_env != *e || d.phases[0].invariant.is_some() {
+        return Err(k.at.invalid("entry initiation"));
+    }
+    Ok(())
+}
+
+fn exit(
+    k: &mut Kernel<'_>,
+    p: &Procedure,
+    d: &Induction,
+    env: &Environment,
+    block: &Block,
+    proofs: &[Evidence],
+    facts: &[ExprId],
+) -> Result<()> {
+    let mut proofs = proofs.iter().copied();
+    let mut next = || {
+        proofs.next().ok_or_else(|| {
+            ErrorLocation::new(Section::Statement).invalid("missing terminal obligation")
+        })
+    };
+    match &block.term {
+        Terminator::Return(values)
+            if p.original.abi.is_none() && values.len() == p.post_return.len() =>
+        {
+            for ((&operand, &x), &w) in values.iter().zip(&p.post_return).zip(&p.original.returns) {
+                let a = k.operand(env, operand)?;
+                if k.width(a)? != w {
+                    return Err(k.at.invalid("return width"));
+                }
+                k.equal(a, x, next()?, facts)?;
+            }
+        }
+        Terminator::Transfer { context, target } if p.original.returns.is_empty() => {
+            crate::call::returned(k, p, env, *context, *target)?
+        }
+        Terminator::Jump(_)
+        | Terminator::Branch { .. }
+        | Terminator::Return(_)
+        | Terminator::Transfer { .. }
+        | Terminator::Call { .. }
+        | Terminator::Trap(_) => return Err(k.at.invalid("trap or nonterminal exit")),
+    }
+    for &(r, x) in &p.post_regs {
+        k.budget.charge(16, k.at)?;
+        k.equal(env.regs[k.reg(p, r)?], x, next()?, facts)?;
+    }
+    k.budget.charge(p.post_memory.len(), k.at)?;
+    for u in &p.post_memory {
+        for (i, &x) in u.values.iter().enumerate() {
+            k.budget.charge(32, k.at)?;
+            k.equal(env.memory[k.cell(p, u.base + i as u64)?], x, next()?, facts)?;
+        }
+    }
+    for (i, cell) in p.cells.iter().enumerate() {
+        if !cell.write && !k.same(env.memory[i], p.entry.memory[i])? {
+            return Err(k.at.invalid("memory frame"));
+        }
+    }
+    if p.reference.is_some() {
+        crate::monitor::terminal(k, p, env, next()?, facts)?;
+    }
+    if proofs.next().is_some() {
+        return Err(k.at.invalid("extra terminal proof"));
+    }
+    if let Some(summary) = &d.summary {
+        crate::call::seal(k, p, env, summary)?;
+    }
+    Ok(())
+}
+
+fn updates(
+    k: &mut Kernel<'_>,
+    p: &Procedure,
+    b: &Block,
+    phase: &BlockDerivation,
+    arm: &ArmDerivation,
+    env: &mut Environment,
+) -> Result<()> {
+    let before = &phase.entry_env;
+    let mut actual = arm.ghosts.iter();
+    let mut previous = None;
+    for rule in &b.updates {
+        k.budget.charge(32, k.at)?;
+        if rule.ordinal as usize >= phase.outgoing.len() {
+            return Err(k.at.invalid("unknown ghost edge"));
+        }
+        if rule.ordinal != arm.ordinal {
+            continue;
+        }
+        let i = rule.slot as usize;
+        if rule.slot < p.imports || i >= env.ghosts.len() || previous.is_some_and(|old| old >= i) {
+            return Err(k.at.invalid("nonlocal or duplicate ghost write"));
+        }
+        previous = Some(i);
+        let value = match rule.from {
+            Source::Ssa(v) => k.operand(before, Operand::Value(v))?,
+            Source::Register(r) => before.regs[k.reg(p, r)?],
+            Source::Ghost(j) => *before
+                .ghosts
+                .get(j as usize)
+                .ok_or_else(|| k.at.invalid("unknown ghost"))?,
+            Source::Literal(x) => k.operand(before, Operand::Immediate(x))?,
+        };
+        if actual.next() != Some(&(rule.slot, value))
+            || k.width(value)? != k.width(before.ghosts[i])?
+        {
+            return Err(k.at.invalid("incorrect ghost delta"));
+        }
+        env.ghosts[i] = value;
+    }
+    if actual.next().is_some() {
+        return Err(k.at.invalid("undeclared ghost update"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check(
+    k: &mut Kernel<'_>,
+    subjects: &[Procedure],
+    proofs: &[Induction],
+    index: usize,
+) -> Result<()> {
+    let (p, d) = (&subjects[index], &proofs[index]);
+    graph(k, p, d)?;
+    entry(k, p, d)?;
+    for block in &p.original.blocks {
+        if let Terminator::Call { site, .. } = &block.term {
+            site.check(k, p, index, &block.updates)?;
+        }
+    }
+    let mut exits = 0;
+    for phase in &d.phases {
+        phase.entry_env.shape(k, p)?;
+        if (p.progress == Progress::Ranked) != phase.rank.is_some() {
+            return Err(k.at.invalid("rank definedness"));
+        }
+        if let Some(r) = phase.rank {
+            k.width(r.measure)?;
+        }
+        if let Some(inv) = phase.invariant
+            && k.expr(inv)?.sort != Sort::Bool
+        {
+            return Err(k.at.invalid("invariant sort"));
+        }
+    }
+    for (phase_index, phase) in d.phases.iter().enumerate() {
+        k.at = ErrorLocation::record(Section::Statement, phase_index);
+        let block = &p.original.blocks[phase.block as usize];
+        if phase.outgoing.len() != block.term.edges().count().max(1) {
+            return Err(k.at.invalid("missing original edge"));
+        }
+        let mut after = phase.entry_env.copy(k)?;
+        k.execute(p, &mut after, block, &phase.instructions)?;
+        for (i, arm) in phase.outgoing.iter().enumerate() {
+            let edge = block.term.edges().nth(i);
+            if i != arm.ordinal as usize || arm.target != edge.map(|e| e.block) {
+                return Err(k.at.invalid("wrong edge ordinal or target"));
+            }
+            let mut env = after.copy(k)?;
+            let mut facts = k.budget.reserve(3, k.at)?;
+            facts.extend(p.domain);
+            facts.extend(phase.invariant);
+            let mut blocked = false;
+            if let Terminator::Branch { condition, .. } = block.term {
+                let cond = k.operand(&env, condition)?;
+                if k.width(cond)? != 1 {
+                    return Err(k.at.invalid("branch width"));
+                }
+                if let Some(guard) = arm.guard {
+                    let g = k.expr(guard)?;
+                    if g.op != Op::Eq
+                        || g.args[0] != cond
+                        || k.number(g.args[1], 1)? != u64::from(i == 0)
+                    {
+                        return Err(k.at.invalid("wrong arm guard"));
+                    }
+                    facts.push(guard);
+                } else {
+                    blocked = (k.number(cond, 1)? != 0) != (i == 0);
+                }
+            } else if arm.guard.is_some() {
+                return Err(k.at.invalid("invented guard"));
+            }
+            if let Some(e) = edge {
+                let params = &p.original.blocks[e.block as usize].params;
+                if e.args.len() != params.len() || e.args.len() != arm.arguments.len() {
+                    return Err(k.at.invalid("argument arity"));
+                }
+                for ((&arg, &x), &b) in e.args.iter().zip(&arm.arguments).zip(params) {
+                    k.budget.charge(32, k.at)?;
+                    if k.operand(&after, arg)? != x {
+                        return Err(k.at.invalid("successor argument order"));
+                    }
+                    k.bind(&mut env, b, x)?;
+                }
+            } else if !arm.arguments.is_empty() {
+                return Err(k.at.invalid("terminal edge arguments"));
+            }
+            if let Conclusion::Unreachable(proof) = arm.conclusion {
+                if !arm.consume.is_empty() || arm.call.is_some() || !arm.ghosts.is_empty() {
+                    return Err(k.at.invalid("effects on excluded edge"));
+                }
+                if proof == Evidence::Direct && blocked {
+                    continue;
+                }
+                if let Evidence::Core(id) = proof
+                    && let Judgment::Refutation { formula } = *k.proof(id)?
+                    && (facts.contains(&formula)
+                        || (k.expr(formula)?.op == Op::And && k.expr(formula)?.args == facts))
+                {
+                    continue;
+                }
+                return Err(k.at.invalid("unproved failure obligation"));
+            }
+            if blocked {
+                return Err(k.at.invalid("false enabled edge"));
+            }
+            updates(k, p, block, phase, arm, &mut env)?;
+            crate::monitor::advance(k, p, &mut env, &arm.consume)?;
+            if let Terminator::Call { .. } = block.term {
+                let application = arm
+                    .call
+                    .as_ref()
+                    .ok_or_else(|| k.at.invalid("missing call"))?;
+                crate::call::apply(
+                    k,
+                    &subjects[..index],
+                    &proofs[..index],
+                    p,
+                    &block.term,
+                    phase_index,
+                    application,
+                    &after,
+                    &mut env,
+                    &facts,
+                )?;
+            } else if arm.call.is_some() {
+                return Err(k.at.invalid("spurious invocation"));
+            }
+            match &arm.conclusion {
+                Conclusion::Next {
+                    phase: to,
+                    bindings,
+                    invariant,
+                    descent,
+                } => {
+                    let target = &d.phases[*to as usize];
+                    if Some(target.block) != arm.target {
+                        return Err(k.at.invalid("wrong successor phase"));
+                    }
+                    k.preserve(&env, &target.entry_env, bindings)?;
+                    match (target.invariant, *invariant) {
+                        (None, None) => (),
+                        (Some(template), Some((image, proof))) => {
+                            k.instance(template, image, bindings)?;
+                            k.establish(image, proof, &facts)?;
+                        }
+                        _ => return Err(k.at.invalid("missing preservation obligation")),
+                    }
+                    k.descend(phase.rank, target.rank, bindings, *descent, &facts)?;
+                }
+                Conclusion::Exit(evidence) => {
+                    exit(k, p, d, &env, block, evidence, &facts)?;
+                    exits += 1;
+                }
+                Conclusion::Unreachable(_) => return Err(k.at.invalid("inconsistent failure")),
+            }
+        }
+    }
+    if exits == 0 && (p.progress == Progress::Ranked || d.summary.is_some()) {
+        return Err(k.at.invalid("no checked exit"));
+    }
+    Ok(())
+}

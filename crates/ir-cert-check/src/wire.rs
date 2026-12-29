@@ -5,6 +5,7 @@
 //! Strings are length-prefixed UTF-8. Bit vectors are exactly ceil(width/8)
 //! little-endian bytes. The last proof, not an arbitrary earlier step, is root.
 mod algebra;
+pub mod theorem_v2;
 
 use std::num::NonZeroU16;
 
