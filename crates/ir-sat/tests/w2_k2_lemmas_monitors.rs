@@ -734,6 +734,74 @@ fn folded_32_bit_lane_with_two_address_slots_respects_the_live_cap() -> Test {
 }
 
 #[test]
+fn shared_concat_step_cannot_expand_past_the_live_cap() -> Test {
+    let mut f = Fixture::new()?;
+    let raw = &mut f.raw;
+    let mut input = f.monitor.reference.input();
+    input.length = bv(raw, 1, 64);
+    let initial = bv(raw, 0, 128);
+    let state = raw.declare("state128", RawSort::bv(128)?);
+    let byte = raw.declare("byte", RawSort::bv(8)?);
+    let mut repeated = state.expr();
+    for _ in 0..5 {
+        repeated = raw.apply(RawOp::Concat, &[repeated, repeated])?;
+    }
+    let limbs = std::array::from_fn::<_, 64, _>(|i| i as u64 + 1);
+    let literal = raw.bv(BvVal::from_limbs(4096, &limbs));
+    let equal = raw.apply(RawOp::Eq, &[repeated, literal])?;
+    let one = bv(raw, 1, 128);
+    let step = raw.apply(RawOp::Ite, &[equal, one, state.expr()])?;
+    let observe = raw.apply(RawOp::Extract { hi: 63, lo: 0 }, &[state.expr()])?;
+
+    // Confirm the discrepancy between the shared syntax and the ordinary
+    // solver template. The state variable occurs in 32 distinct equalities.
+    let mut normal = Solver::new();
+    let root = raw.lower(&mut normal, &[step])?.term(&normal, step)?;
+    let equations = normal
+        .topological(&[root])
+        .into_iter()
+        .filter(|&t| normal.kind(t) == Kind::Eq)
+        .count();
+    assert_eq!(equations, 32);
+    assert!(raw.topological(&[step])?.len() < equations);
+
+    f.monitor.reference = StreamSpec::new(raw, input, initial, state, byte, step, observe)?;
+    f.monitor.points[0].state = initial;
+    f.monitor.points[0].consume = Some(Consume::new([f.bytes[0]])?);
+    let body = program(1, "fn @zero() -> bv64 { entry: ret 0:bv64 }")?;
+    let run = |observation, live_nodes| -> Result<_, Error> {
+        let mut s = Solver::new();
+        s.set_term_limit(Some(100_000));
+        let p = plan(&mut s, &body)?;
+        let mut attempt = budget(Work::UNLIMITED).with_peaks(Peaks {
+            live_nodes,
+            retained_bytes: u64::MAX,
+        });
+        let mut monitor = f.monitor.clone();
+        monitor.observation = observation;
+        let result = monitor.check_with_budget(raw, &mut s, p, 1, &mut attempt);
+        assert_eq!(s.config().term_limit, 100_000);
+        assert!(!s.over_limit());
+        Ok((result, s.len() as u64, attempt.peaks(), attempt.spent()))
+    };
+    // Full native proof: a repeated state cannot equal these distinct limbs.
+    run(ObservationPolicy::Return, u64::MAX)?.0?;
+    // Stop immediately after the fold to isolate the live capacity it needs.
+    let stop = ObservationPolicy::Register(RegId(0));
+    let (baseline, folded, _, _) = run(stop, u64::MAX)?;
+    assert!(matches!(baseline, Err(Error::AbiMismatch)));
+    let cap = folded - 2; // exclude the cursor update and the final step node
+    let (result, live, peaks, spent) = run(stop, cap)?;
+    assert!(matches!(
+        result,
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert_eq!(spent.checker_work, 1, "lane must pass admission");
+    assert!(live <= cap && peaks.live_nodes <= cap);
+    Ok(())
+}
+
+#[test]
 fn monitor_construction_and_native_queries_share_the_attempt() -> Test {
     let f = Fixture::new()?;
     let body = program(1, SUM)?;
