@@ -7,7 +7,7 @@ use ir_core::{
 use ir_cranelift::{FastAlignment, FastMemoryEnv, FastRegion, MAX_FAST_REGIONS};
 use ir_eval::{Event, MachineEnv};
 
-use super::StepReplayError;
+use super::{ReplayFlags, StepReplayError};
 use crate::spec::{Bus, Case, Contract, MemoryWord, RegionKind, Store, contract::MemoryError};
 
 /// Stable dynamic choice identity used to isolate nested callee undefined-flag
@@ -489,6 +489,22 @@ pub(super) fn raw_word(
     memory.read_word(contract, contract.resolve(entry, word.span)?, word.width()?, word.endian).map_err(Into::into)
 }
 
+struct ChoiceFrame<'a> {
+    cursor: ChoiceCursor,
+    flags: ReplayFlags<'a>,
+    dead_undef_sites: std::collections::BTreeSet<Site>,
+}
+
+impl ChoiceFrame<'_> {
+    fn missing_choice(&self, site: Site) -> Option<u16> {
+        match self.flags {
+            ReplayFlags::Explicit(_) | ReplayFlags::Original(_) => None,
+            ReplayFlags::Model(_) => self.dead_undef_sites.contains(&site).then_some(0),
+            ReplayFlags::Sample => Some(0),
+        }
+    }
+}
+
 pub(super) struct Host<'a> {
     contract: &'a Contract,
     bus: Bus,
@@ -497,14 +513,10 @@ pub(super) struct Host<'a> {
     stores: &'a mut Vec<Store>,
     windows: [FastRegion<'a>; MAX_FAST_REGIONS],
     window_count: usize,
-    undef_flags: BTreeMap<ChoiceKey, u16>,
-    default_undef_flags: bool,
-    explicit_undef_flags: bool,
-    allow_dead_undef: bool,
-    dead_undef_sites: std::collections::BTreeSet<Site>,
-    call_stack: Vec<(ChoiceCursor, bool, std::collections::BTreeSet<Site>)>,
+    undef_flags: BTreeMap<&'a ChoiceKey, u16>,
+    frame: ChoiceFrame<'a>,
+    call_stack: Vec<ChoiceFrame<'a>>,
     side: super::Side,
-    cursor: ChoiceCursor,
     path: Vec<crate::receipt::CallOccurrence>,
     active_site: Site,
     choices: Vec<(ChoiceKey, u16)>,
@@ -524,7 +536,7 @@ impl<'a> Host<'a> {
         stores: &'a mut Vec<Store>,
         fast_count: usize,
     ) -> Self {
-        Self::with_undef_flags(contract, bus, memory, registers, stores, fast_count, &[])
+        Self::with_undef_flags(contract, bus, memory, registers, stores, fast_count, ReplayFlags::Model(&[]))
     }
 
     pub(super) fn with_undef_flags(
@@ -534,9 +546,9 @@ impl<'a> Host<'a> {
         registers: &'a mut BTreeMap<RegId, Bits>,
         stores: &'a mut Vec<Store>,
         fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
+        flags: ReplayFlags<'a>,
     ) -> Self {
-        Self::with_undef_flags_mode(contract, super::Side::Binary, bus, memory, registers, stores, fast_count, undef_flags, false)
+        Self::with_undef_flags_mode(contract, super::Side::Binary, bus, memory, registers, stores, fast_count, flags)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,8 +560,7 @@ impl<'a> Host<'a> {
         registers: &'a mut BTreeMap<RegId, Bits>,
         stores: &'a mut Vec<Store>,
         fast_count: usize,
-        undef_flags: &[(ChoiceKey, u16)],
-        default_undef_flags: bool,
+        flags: ReplayFlags<'a>,
     ) -> Self {
         let alignment = match bus {
             Bus::Flat => FastAlignment::AccessAlign,
@@ -577,7 +588,12 @@ impl<'a> Host<'a> {
                 window_count += 1;
             }
         }
-        let undef_flags = undef_flags.iter().cloned().collect();
+        let (tape, root) = match flags {
+            ReplayFlags::Model(tape) | ReplayFlags::Explicit(tape) => (tape, None),
+            ReplayFlags::Original(tape) => (tape.flags.as_slice(), Some(tape.root)),
+            ReplayFlags::Sample => (&[][..], None),
+        };
+        let undef_flags = tape.iter().map(|(key, value)| (key, *value)).collect();
         Self {
             contract,
             bus,
@@ -587,13 +603,13 @@ impl<'a> Host<'a> {
             windows,
             window_count,
             undef_flags,
-            default_undef_flags,
-            explicit_undef_flags: false,
-            allow_dead_undef: side == super::Side::Binary,
-            dead_undef_sites: std::collections::BTreeSet::new(),
+            frame: ChoiceFrame {
+                cursor: ChoiceCursor { root, ..Default::default() },
+                flags,
+                dead_undef_sites: Default::default(),
+            },
             call_stack: Vec::new(),
             side,
-            cursor: ChoiceCursor::default(),
             path: Vec::new(),
             active_site: Site::Inst(BlockId(0), 0),
             choices: Vec::new(),
@@ -609,19 +625,25 @@ impl<'a> Host<'a> {
         self.active_site = site;
     }
 
-    pub(super) fn set_dead_undef_sites(&mut self, sites: std::collections::BTreeSet<Site>) {
-        self.dead_undef_sites = sites;
+    /// Only machine-side model replay can omit a provably unused flag.
+    pub(super) fn set_dead_undef_sites(&mut self, function: &ir_core::ast::Function) {
+        if self.contract.symbolic_undefined_flags && matches!(self.frame.flags, ReplayFlags::Model(_)) {
+            self.frame.dead_undef_sites = dead_undef_flag_sites(function);
+        }
     }
 
-    pub(super) fn enter_call(&mut self, site: BlockId, allow_default: bool) {
-        let child = self.cursor.child(site);
-        let saved = std::mem::replace(&mut self.cursor, child);
-        let saved_dead = std::mem::take(&mut self.dead_undef_sites);
-        self.call_stack.push((saved, std::mem::replace(&mut self.default_undef_flags, allow_default), saved_dead));
+    pub(super) fn enter_call(&mut self, site: BlockId, callee: &ir_core::ast::Function) {
+        let child = ChoiceFrame {
+            cursor: self.frame.cursor.child(site),
+            flags: self.frame.flags,
+            dead_undef_sites: Default::default(),
+        };
+        self.call_stack.push(std::mem::replace(&mut self.frame, child));
+        self.set_dead_undef_sites(callee);
     }
 
     pub(super) fn leave_call(&mut self) {
-        (self.cursor, self.default_undef_flags, self.dead_undef_sites) = self.call_stack.pop().expect("active choice scope");
+        self.frame = self.call_stack.pop().expect("active choice scope");
     }
 
     /// Drive the same authenticated invocation stack as receipt replay, even
@@ -643,26 +665,12 @@ impl<'a> Host<'a> {
         }
         if entering {
             let Site::Term(block) = site else { return Err("not a call site".into()) };
-            let callee_dead = dead_undef_flag_sites(plan.bodies.programs()[&target].original().function());
-            self.enter_call(block, self.default_undef_flags);
-            self.dead_undef_sites = callee_dead;
+            self.enter_call(block, plan.bodies.programs()[&target].original().function());
             Ok(Some(site))
         } else {
             self.leave_call();
             Ok(caller)
         }
-    }
-
-    pub(super) fn set_choice_root(&mut self, root: Address) {
-        self.cursor.root = Some(root);
-    }
-
-    pub(super) fn set_explicit_undef_flags(&mut self, explicit: bool) {
-        self.explicit_undef_flags = explicit;
-    }
-
-    pub(super) fn set_allow_dead_undef(&mut self, allow: bool) {
-        self.allow_dead_undef = allow;
     }
 
     pub(super) fn recorded_choices(&self) -> &[(ChoiceKey, u16)] {
@@ -801,16 +809,9 @@ impl MachineEnv for Host<'_> {
                 Ok(None)
             }
             Event::ReadInput(0, Width::B16) => {
-                let key = self.cursor.key(self.contract, self.side == super::Side::Binary, self.active_site);
-                // Only an unmodeled, hidden internal choice OR a provably dead
-                // undefined-flag read (zero uses, never under an explicit witness
-                // tape) may default to zero. Record the actual dynamic key.
-                let allow_dead_default = !self.explicit_undef_flags
-                    && self.contract.symbolic_undefined_flags
-                    && self.allow_dead_undef
-                    && self.dead_undef_sites.contains(&self.active_site);
+                let key = self.frame.cursor.key(self.contract, self.side == super::Side::Binary, self.active_site);
                 let val = self.undef_flags.remove(&key)
-                    .or_else(|| (self.default_undef_flags || allow_dead_default).then_some(0))
+                    .or_else(|| self.frame.missing_choice(self.active_site))
                     .ok_or_else(|| {
                         self.replay_failure = |_| StepReplayError::UndefinedFlags;
                         "unconfigured input 0"
@@ -834,7 +835,7 @@ impl MachineEnv for Host<'_> {
 /// Collect `Op::ReadInput(0, Width::B16)` instruction sites whose result value
 /// has zero uses anywhere in `func`. Such reads are provably dead and cannot
 /// affect any observable behavior.
-pub(super) fn dead_undef_flag_sites(func: &ir_core::ast::Function) -> std::collections::BTreeSet<Site> {
+fn dead_undef_flag_sites(func: &ir_core::ast::Function) -> std::collections::BTreeSet<Site> {
     use ir_core::ast::{Op, Operand};
     let mut used = std::collections::BTreeSet::new();
     for block in &func.blocks {

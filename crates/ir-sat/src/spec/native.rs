@@ -150,7 +150,7 @@ pub(super) fn step(
     let mut stores = Vec::new();
     let mut end = None;
     {
-        let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, undef_flags);
+        let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, ReplayFlags::Model(undef_flags));
         host.protected.extend(active_slot(c, entry));
         host.bind_return(entry)?;
         let mut stack = c.calls.as_ref().map(|p| crate::receipt::InvocationStack::new(&p.bodies, crate::receipt::wire::MAX_DEPTH));
@@ -310,12 +310,8 @@ fn trace_original(
     let machine = executable.start(&args)?;
     let mut registers = case.registers.clone();
     let mut stores = Vec::new();
-    let flags = tape.map_or(&[][..], |t| t.flags.as_slice());
+    let flags = tape.map_or(ReplayFlags::Model(&[]), ReplayFlags::Original);
     let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut registers, &mut stores, 0, flags);
-    if let Some(tape) = tape {
-        host.set_choice_root(tape.root);
-        host.set_explicit_undef_flags(true);
-    }
     host.protected.extend(active_slot(c, case));
     host.bind_return(case)?;
     let stack = c.calls.as_ref().map(|plan| crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH));
@@ -862,6 +858,7 @@ pub(super) fn replay_with_undef_flags_recorded(
     replay_with_undef_flags_inner(binary, spec, c, case, block_budget, ReplayFlags::Model(undef_flags))
 }
 
+#[derive(Clone, Copy)]
 enum ReplayFlags<'a> {
     Model(&'a [(ChoiceKey, u16)]),
     Explicit(&'a [(ChoiceKey, u16)]),
@@ -893,7 +890,7 @@ fn replay_with_undef_flags_inner(
     // omits the stack pointer or a precondition input.
     let stage = if c.calls.is_some() { "original-body replay" } else { "binary replay" };
     state.run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
-        host.set_dead_undef_sites(host::dead_undef_flag_sites(binary));
+        host.set_dead_undef_sites(binary);
         let stack = c.calls.as_ref().map(|plan| crate::receipt::InvocationStack::new(&plan.bodies, crate::receipt::wire::MAX_DEPTH));
         let machine = Executable::new(binary)?.start(args)?;
         let exit = drive(machine, host, stack, block_budget, |_, _| Ok(true))?.expect("uninterrupted replay");
@@ -923,7 +920,7 @@ pub fn replay_with_axioms_and_choices(
     choices: &[crate::spec::ChoiceEntry],
 ) -> Result<(Observations, Observations), String> {
     let keyed = decode_unique_choices(choices)?;
-    let (actual, expected, _) = replay_with_callees_inner(binary, spec, c, case, block_budget, &keyed, &[], None, false, true)?;
+    let (actual, expected, _) = replay_with_callees_inner(binary, spec, c, case, block_budget, ReplayFlags::Explicit(&keyed), &[], None, false)?;
     Ok((actual, expected))
 }
 
@@ -944,7 +941,7 @@ pub(super) fn replay_with_callees(
     right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
-    replay_with_callees_inner(left, right, c, case, block_budget, left_undef_flags, right_undef_flags, right_plan, compare_mode, false)
+    replay_with_callees_inner(left, right, c, case, block_budget, ReplayFlags::Model(left_undef_flags), right_undef_flags, right_plan, compare_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -954,15 +951,13 @@ fn replay_with_callees_inner(
     c: &Contract,
     case: &Case,
     block_budget: u64,
-    left_undef_flags: &[(ChoiceKey, u16)],
+    flags: ReplayFlags<'_>,
     right_undef_flags: &[(ChoiceKey, u16)],
     right_plan: Option<&super::SiteAxiomPlan>,
     compare_mode: bool,
-    explicit_choices: bool,
 ) -> Result<(Observations, Observations, Vec<crate::spec::ChoiceEntry>), String> {
     let left_plan = c.site_axioms.as_deref();
     if !compare_mode && left_plan.is_none_or(|p| p.callee_bodies.is_empty()) {
-        let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
         return replay_with_undef_flags_inner(left, right, c, case, block_budget, flags).map_err(Into::into);
     }
     c.validate(left, right)?;
@@ -977,16 +972,13 @@ fn replay_with_callees_inner(
     let mut expected = empty_observations(c);
     let mut recorded = Vec::new();
     let mut left_remaining = block_budget;
-    let left_dead = host::dead_undef_flag_sites(left);
-    let flags = if explicit_choices { ReplayFlags::Explicit(left_undef_flags) } else { ReplayFlags::Model(left_undef_flags) };
     state
         .run_with_undef_flags_mode_explicit(case, Side::Binary, c.binary_bus, c.binary_exit, 0, flags, true, &mut actual, |args, host| {
-            host.set_dead_undef_sites(left_dead);
+            host.set_dead_undef_sites(left);
             let res = run_callee_frame(
                 None,
                 left,
                 left_plan,
-                false,
                 args,
                 host,
                 &mut left_remaining,
@@ -1000,19 +992,15 @@ fn replay_with_callees_inner(
     let right_bus = if compare_mode { c.binary_bus } else { c.spec_bus };
     let right_exit = if compare_mode { c.binary_exit } else { BinaryExit::Return };
     let right_undef = if compare_mode { right_undef_flags } else { &[] };
-    let right_dead = compare_mode.then(|| host::dead_undef_flag_sites(right));
     let mut right_remaining = block_budget;
     state
         .run_with_undef_flags_mode_explicit(case, Side::Spec, right_bus, right_exit, 0, ReplayFlags::Model(right_undef), compare_mode, &mut expected, |args, host| {
             if compare_mode {
-                if let Some(dead) = right_dead {
-                    host.set_dead_undef_sites(dead);
-                }
+                host.set_dead_undef_sites(right);
                 let res = run_callee_frame(
                     None,
                     right,
                     right_plan,
-                    false,
                     args,
                     host,
                     &mut right_remaining,
@@ -1029,12 +1017,10 @@ fn replay_with_callees_inner(
     Ok((actual, expected, recorded))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_callee_frame(
     owner: Option<ir_core::provenance::Address>,
     function: &Function,
     plan: Option<&super::SiteAxiomPlan>,
-    allow_callee_undef_default: bool,
     args: &[Bits],
     host: &mut Host<'_>,
     remaining: &mut u64,
@@ -1081,14 +1067,12 @@ fn run_callee_frame(
                         Some(Site::Term(b)) => b,
                         _ => return Err(format!("missing call-site block for {target:#x?}")),
                     };
-                    host.enter_call(call_block, allow_callee_undef_default);
-                    host.set_dead_undef_sites(host::dead_undef_flag_sites(callee_fn));
+                    host.enter_call(call_block, callee_fn);
                     if let Some((_, sp, _)) = &sp_before { host.protected.push(sp.low_u64()); }
                     let callee_res = run_callee_frame(
                         Some(target),
                         callee_fn,
                         plan,
-                        allow_callee_undef_default,
                         &[],
                         host,
                         remaining,
@@ -1165,8 +1149,7 @@ pub(super) fn replay_prefix<T>(
         Source::Memory(w) => raw_word(c, &memory, *w, &case.registers),
     }).collect::<Result<Vec<_>, String>>()?;
     let mut stores = Vec::new();
-    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut regs, &mut stores, 0, &tape);
-    host.set_explicit_undef_flags(true);
+    let mut host = Host::with_undef_flags(c, c.binary_bus, &memory, &mut regs, &mut stores, 0, ReplayFlags::Explicit(&tape));
     let mut machine = Executable::new(binary)?.start(&args)?;
     for step in 0..u64::MAX {
         if blocks == 0 { return Err(OUT_OF_FUEL.into()); }
@@ -1424,12 +1407,6 @@ impl<'a> State<'a> {
             });
         }
         observations.stores.clear();
-        let (undef_flags, sample, explicit, root) = match flags {
-            ReplayFlags::Model(tape) => (tape, false, false, None),
-            ReplayFlags::Explicit(tape) => (tape, false, true, None),
-            ReplayFlags::Original(tape) => (tape.flags.as_slice(), false, true, Some(tape.root)),
-            ReplayFlags::Sample => (&[][..], true, false, None),
-        };
         let mut host = Host::with_undef_flags_mode(
             c,
             side,
@@ -1438,12 +1415,8 @@ impl<'a> State<'a> {
             &mut self.registers,
             &mut observations.stores,
             fast_count,
-            undef_flags,
-            sample,
+            flags,
         );
-        if let Some(root) = root { host.set_choice_root(root); }
-        host.set_explicit_undef_flags(explicit);
-        host.set_allow_dead_undef(machine_side);
         if matches!(side, Side::Binary) {
             host.protected.extend(active_slot(c, case));
             host.bind_return(case)?;
@@ -1837,7 +1810,8 @@ mod tests {
         use ir_core::ast::Width;
         use ir_eval::{Event, MachineEnv};
 
-        let c = Contract::default();
+        let c = Contract { symbolic_undefined_flags: true, ..Default::default() };
+        let callee = parse("fn @callee() -> () { entry: %dead:bv16 = read_input[0,bv16]\n ret }")?;
         let mem = PhysicalMemory::all(&c);
         let mut regs = BTreeMap::new();
         let mut stores = Vec::new();
@@ -1847,6 +1821,7 @@ mod tests {
         let caller = cursor.key(&c, true, inst);
         // Model assignments need not be in execution order.
         {
+            let tape = [(caller, 0xbbbb), (nested, 0xaaaa)];
             let mut modeled_host = Host::with_undef_flags_mode(
                 &c,
                 Side::Binary,
@@ -1855,14 +1830,17 @@ mod tests {
                 &mut regs,
                 &mut stores,
                 0,
-                &[(caller, 0xbbbb), (nested, 0xaaaa)],
-                false,
+                ReplayFlags::Model(&tape),
             );
-            modeled_host.enter_call(BlockId(5), false);
+            modeled_host.enter_call(BlockId(5), &callee);
             assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m0")?.low_u64(), 0xaaaa);
             modeled_host.leave_call();
             assert_eq!(modeled_host.event(Event::ReadInput(0, Width::B16))?.ok_or("m1")?.low_u64(), 0xbbbb);
         }
+        let tape = [
+            (cursor.key(&c, false, Site::Inst(BlockId(0), 1)), 0x1111),
+            (cursor.key(&c, false, Site::Inst(BlockId(0), 2)), 0x2222),
+        ];
         let mut host = Host::with_undef_flags_mode(
             &c,
             Side::Spec,
@@ -1871,19 +1849,19 @@ mod tests {
             &mut regs,
             &mut stores,
             0,
-            &[(cursor.key(&c, false, Site::Inst(BlockId(0), 1)), 0x1111),
-                (cursor.key(&c, false, Site::Inst(BlockId(0), 2)), 0x2222)],
-            false,
+            ReplayFlags::Model(&tape),
         );
         host.set_site(Site::Inst(BlockId(0), 1));
         let first = host.event(Event::ReadInput(0, Width::B16))?.ok_or("first")?;
         assert_eq!(first.low_u64(), 0x1111);
         // Hidden callee choices do not consume either caller assignment.
-        host.enter_call(BlockId(3), true);
+        host.enter_call(BlockId(3), &callee);
+        host.set_site(inst);
         let nested0 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested0")?;
         assert_eq!(nested0.low_u64(), 0);
         host.leave_call();
-        host.enter_call(BlockId(3), true);
+        host.enter_call(BlockId(3), &callee);
+        host.set_site(inst);
         let nested1 = host.event(Event::ReadInput(0, Width::B16))?.ok_or("nested1")?;
         assert_eq!(nested1.low_u64(), 0);
         host.leave_call();
@@ -1899,6 +1877,42 @@ mod tests {
         assert_ne!(recorded[1].0, recorded[2].0, "repeated calls to same block must not collide");
         assert_eq!(recorded[3].0.inst, Site::Inst(BlockId(0), 2));
         assert!(recorded[3].0.call_path.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_choices_obey_the_frame_mode_across_calls() -> Result<(), String> {
+        use ir_core::ast::Width;
+        use ir_eval::{Event, MachineEnv};
+
+        let c = Contract { symbolic_undefined_flags: true, ..Default::default() };
+        let memory = PhysicalMemory::all(&c);
+        let callee = parse("fn @f() -> () { entry: %dead:bv16 = read_input[0,bv16]\n ret }")?;
+        let original = OriginalTape {
+            root: Address { context: ir_core::ast::ContextId(0), pc: 0x1000 },
+            flags: Vec::new(),
+        };
+        for (flags, child_defaults, parent_defaults) in [
+            (ReplayFlags::Model(&[]), true, false),
+            (ReplayFlags::Sample, true, true),
+            (ReplayFlags::Explicit(&[]), false, false),
+            (ReplayFlags::Original(&original), false, false),
+        ] {
+            let mut regs = BTreeMap::new();
+            let mut stores = Vec::new();
+            let mut host = Host::with_undef_flags(&c, Bus::Flat, &memory, &mut regs, &mut stores, 0, flags);
+            host.enter_call(BlockId(7), &callee);
+            let read = |host: &mut Host<'_>| host.event(Event::ReadInput(0, Width::B16));
+            let expected = |defaults| if defaults {
+                Ok(Some(Bits::from_u64(Width::B16, 0)))
+            } else {
+                Err("unconfigured input 0".to_string())
+            };
+            assert_eq!(read(&mut host), expected(child_defaults));
+            host.leave_call();
+            // The same local site in the parent was not proved dead.
+            assert_eq!(read(&mut host), expected(parent_defaults));
+        }
         Ok(())
     }
 
@@ -2000,6 +2014,7 @@ mod tests {
         c_dead.site_axioms = Some(std::sync::Arc::new(callee_plan.clone()));
         let (out_dead, _, _) = replay_with_callees(&caller, &spec, &c_dead, &case_callee, 16, &[], &[], None, false)?;
         assert_eq!(out_dead.outputs[0].low_u64(), 0x10);
+        assert!(replay_with_axioms_and_choices(&caller, &spec, &c_dead, &case_callee, 16, &[]).is_err());
         let mut c_live = c_callee;
         callee_plan.callee_bodies.insert(callee_addr, std::sync::Arc::new(live_callee));
         c_live.site_axioms = Some(std::sync::Arc::new(callee_plan));
