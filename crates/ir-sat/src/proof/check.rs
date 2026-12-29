@@ -5,12 +5,12 @@
 //! evidence of reachability or satisfiability of the full universal invariant.
 
 use super::{
-    AggregationRule, Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId,
-    Cut, Diagnostic, Error, Goal, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin,
-    Peaks, PhaseGraph, Progress, QueryPlan, Segment, Universal, Work,
+    Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId, Cut, Diagnostic,
+    Error, Goal, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks, PhaseGraph,
+    Progress, QueryPlan, QueryPurpose, Segment, Universal, WitnessKind, Work,
     diagnostic::Failure,
     expr::fresh_arena,
-    logic::{self, Candidate, instances},
+    logic::{self, Candidate, DomainQuery, instances},
     measure,
     segment::boolean,
 };
@@ -73,6 +73,41 @@ pub enum EvidenceKind {
     SampledWitness,
 }
 
+fn record_witness(
+    obligations: &mut Vec<Obligation>,
+    context: ContextId,
+    from: Origin,
+    assertion: LiveExpr,
+    kind: WitnessKind,
+) -> ObligationId {
+    let (label, evidence) = match kind {
+        WitnessKind::Entry | WitnessKind::GroundCut => {
+            ("nonempty domain", EvidenceKind::Satisfiable)
+        }
+        WitnessKind::SampledCut => (
+            "cut witness sampled at lower bounds",
+            EvidenceKind::SampledWitness,
+        ),
+    };
+    let to = match from {
+        Origin::Entry => 0,
+        Origin::Cut(i) => i,
+    };
+    let id = ObligationId(context.arena, obligations.len());
+    obligations.push(Obligation {
+        id,
+        context,
+        from,
+        to,
+        goal: Goal::Coverage(to),
+        label: label.into(),
+        evidence,
+        assertion,
+        dependencies: Arc::default(),
+    });
+    id
+}
+
 /// Evidence for the symbolic queries only. A theorem issuer must additionally
 /// bind the actual graph, semantics, domain, observations and dependencies.
 #[derive(Debug)]
@@ -128,9 +163,7 @@ impl QueryBudget {
         if remaining == 0 {
             return SolveResult::Unknown(Reason::TickLimit);
         }
-        s.set_tick_limit(Some(remaining));
-        s.set_exhaustive_limit(s.config().exhaustive_limit.min(u128::from(remaining)));
-        let result = s.check_sat_assuming(assumptions);
+        let result = super::budget::check_limited(s, assumptions, remaining, remaining);
         // Some wide operations are charged in batches. An overshoot may
         // neither establish a proof nor authorize a refutation/replay.
         if !matches!(result, SolveResult::Unknown(_)) && Self::spent(s) > limit {
@@ -157,8 +190,8 @@ pub(crate) fn query(s: &mut Solver, assumptions: &[Term]) -> Result<Option<Model
 }
 
 pub(crate) enum Discharge {
-    Established(UnsatCert),
-    Refuted(Goal),
+    Established,
+    Refuted,
     Empty,
 }
 
@@ -191,35 +224,26 @@ impl Segment {
         budget: QueryBudget,
     ) -> Result<Discharge, Reason> {
         let bad = self.violation(s);
-        self.discharge_roots(s, &[self.domain, hypothesis, bad], witness, budget)
-    }
-
-    fn discharge_roots(
-        &self,
-        s: &mut Solver,
-        roots: &[Term; 3],
-        witness: Term,
-        budget: QueryBudget,
-    ) -> Result<Discharge, Reason> {
-        let cert = match budget.check(s, roots) {
-            SolveResult::Unsat(cert) => cert,
-            SolveResult::Unknown(reason) => return Err(reason),
-            SolveResult::Sat(model) => {
-                let mut eval = model.evaluator(s);
-                let goal = self
-                    .violations
-                    .iter()
-                    .zip(&self.goals)
-                    .find_map(|(&term, &goal)| (eval.eval_bool(term) == Some(true)).then_some(goal))
-                    .unwrap_or(Goal::Assertion);
-                return Ok(Discharge::Refuted(goal));
-            }
-        };
+        if budget.query(s, &[self.domain, hypothesis, bad])?.is_some() {
+            return Ok(Discharge::Refuted);
+        }
         // Image avoidance (when requested) is a witness constraint only.
-        if budget.query(s, &[roots[0], roots[1], witness])?.is_none() {
+        if budget
+            .query(s, &[self.domain, hypothesis, witness])?
+            .is_none()
+        {
             return Ok(Discharge::Empty);
         }
-        Ok(Discharge::Established(cert))
+        Ok(Discharge::Established)
+    }
+
+    fn refuted_goal(&self, s: &Terms, model: &Model) -> Goal {
+        let mut eval = model.evaluator(s);
+        self.violations
+            .iter()
+            .zip(&self.goals)
+            .find_map(|(&term, &goal)| (eval.eval_bool(term) == Some(true)).then_some(goal))
+            .unwrap_or(Goal::Assertion)
     }
 }
 
@@ -298,19 +322,43 @@ impl Miter {
 
 pub(super) type Replay<'a> = dyn FnMut(&mut Solver, &Model, &mut Diagnostic, Option<Term>) + 'a;
 
-struct Options<'a> {
-    budget: QueryBudget,
-    attempt: Option<&'a mut AttemptBudget>,
-    exact: Option<Term>,
-    replay: Option<&'a mut Replay<'a>>,
+pub(super) enum Accounting<'a> {
+    SolverLifetime(QueryBudget),
+    Attempt(&'a mut AttemptBudget),
 }
 
-impl Options<'_> {
+impl Default for Accounting<'_> {
+    fn default() -> Self {
+        Self::SolverLifetime(QueryBudget::default())
+    }
+}
+
+impl Accounting<'_> {
+    pub(super) fn with_retained<T>(
+        self,
+        bytes: impl FnOnce() -> usize,
+        check: impl FnOnce(Accounting<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match self {
+            Self::SolverLifetime(_) => check(self),
+            Self::Attempt(attempt) => {
+                attempt.with_retained(bytes(), |attempt| check(Accounting::Attempt(attempt)))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Options<'a, 'r> {
+    pub(super) accounting: Accounting<'a>,
+    pub(super) replay: Option<&'r mut Replay<'r>>,
+}
+
+impl Options<'_, '_> {
     fn check(&mut self, s: &mut Solver, roots: &[Term]) -> Result<SolveResult, Error> {
-        if let Some(attempt) = &mut self.attempt {
-            Ok(attempt.query(s, roots)?)
-        } else {
-            Ok(self.budget.check(s, roots))
+        match &mut self.accounting {
+            Accounting::SolverLifetime(budget) => Ok(budget.check(s, roots)),
+            Accounting::Attempt(attempt) => Ok(attempt.query(s, roots)?),
         }
     }
 
@@ -347,12 +395,11 @@ impl<const N: usize> PhaseGraph<N> {
         self.run(
             s,
             domain,
+            None,
             execution,
             edge_budget,
             Options {
-                budget,
-                attempt: None,
-                exact: None,
+                accounting: Accounting::SolverLifetime(budget),
                 replay: None,
             },
         )
@@ -368,7 +415,14 @@ impl<const N: usize> PhaseGraph<N> {
         execution: &impl Execution<N>,
         edge_budget: usize,
     ) -> Result<Checked, Error> {
-        self.check_detailed(s, requested, proposed, execution, edge_budget, None)
+        self.check_detailed(
+            s,
+            requested,
+            proposed,
+            execution,
+            edge_budget,
+            Options::default(),
+        )
     }
 
     /// One cumulative allowance, including domain checks and failed queries.
@@ -381,6 +435,42 @@ impl<const N: usize> PhaseGraph<N> {
         edge_budget: usize,
         attempt: &mut AttemptBudget,
     ) -> Result<Checked, Error> {
+        self.check_detailed(
+            s,
+            requested,
+            proposed,
+            execution,
+            edge_budget,
+            Options {
+                accounting: Accounting::Attempt(attempt),
+                replay: None,
+            },
+        )
+    }
+
+    pub(super) fn check_detailed(
+        &self,
+        s: &mut Solver,
+        requested: Term,
+        proposed: Term,
+        execution: &impl Execution<N>,
+        edge_budget: usize,
+        options: Options<'_, '_>,
+    ) -> Result<Checked, Error> {
+        let Options {
+            accounting: Accounting::Attempt(attempt),
+            replay,
+        } = options
+        else {
+            return self.run(
+                s,
+                requested,
+                Some(proposed),
+                execution,
+                edge_budget,
+                options,
+            );
+        };
         let start = s.len();
         attempt.reserve_nodes(start, 0)?;
         // Every non-exit phase is reachable and must execute at least once.
@@ -398,13 +488,12 @@ impl<const N: usize> PhaseGraph<N> {
         let result = self.run(
             s,
             requested,
+            Some(proposed),
             execution,
             edge_budget,
             Options {
-                budget: QueryBudget::default(),
-                attempt: Some(attempt),
-                exact: Some(proposed),
-                replay: None,
+                accounting: Accounting::Attempt(attempt),
+                replay,
             },
         );
         attempt.charge_batch(Work {
@@ -424,36 +513,14 @@ impl<const N: usize> PhaseGraph<N> {
         Ok(checked)
     }
 
-    pub(super) fn check_detailed<'a>(
-        &self,
-        s: &mut Solver,
-        requested: Term,
-        proposed: Term,
-        execution: &impl Execution<N>,
-        edge_budget: usize,
-        replay: Option<&'a mut Replay<'a>>,
-    ) -> Result<Checked, Error> {
-        self.run(
-            s,
-            requested,
-            execution,
-            edge_budget,
-            Options {
-                budget: QueryBudget::default(),
-                attempt: None,
-                exact: Some(proposed),
-                replay,
-            },
-        )
-    }
-
     fn run(
         &self,
         s: &mut Solver,
         domain: Term,
+        proposed: Option<Term>,
         execution: &impl Execution<N>,
         mut edge_budget: usize,
-        mut options: Options<'_>,
+        mut options: Options<'_, '_>,
     ) -> Result<Checked, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
@@ -465,30 +532,13 @@ impl<const N: usize> PhaseGraph<N> {
         let mut evidence = Vec::new();
         let mut obligations = Vec::new();
         let mut queries = Vec::new();
-        let exact = options.exact.is_some();
-        if let Some(proposed) = options.exact {
-            let id = ObligationId(arena, 0);
-            logic::domain(s, domain, proposed, |s, roots| {
-                let rule = if roots.len() == 1 {
-                    AggregationRule::Witness
-                } else {
-                    AggregationRule::RejectAny
-                };
-                queries.push(QueryPlan::live(
-                    s,
-                    roots,
-                    rule,
-                    if roots.len() == 1 {
-                        Box::default()
-                    } else {
-                        Box::new([id])
-                    },
-                ));
-                options.query(s, roots)
-            })?;
+        let exact = proposed.is_some();
+        if let Some(proposed) = proposed {
+            boolean(s, proposed)?;
             let missing = s.not(proposed);
+            let coverage = ObligationId(arena, obligations.len());
             obligations.push(Obligation {
-                id,
+                id: coverage,
                 context: root_context,
                 assertion: LiveExpr::new(s, missing),
                 dependencies: Arc::default(),
@@ -502,6 +552,24 @@ impl<const N: usize> PhaseGraph<N> {
                     EvidenceKind::Solver
                 },
             });
+            let entry_witness = record_witness(
+                &mut obligations,
+                root_context,
+                Origin::Entry,
+                LiveExpr::new(s, domain),
+                WitnessKind::Entry,
+            );
+            logic::domain(s, domain, proposed, |s, query, roots| {
+                let purpose = match query {
+                    DomainQuery::Inhabited => QueryPurpose::Witness {
+                        kind: WitnessKind::Entry,
+                        obligation: entry_witness,
+                    },
+                    DomainQuery::CoversRequested => QueryPurpose::RejectAny(Box::new([coverage])),
+                };
+                queries.push(QueryPlan::live(s, roots, purpose));
+                options.query(s, roots)
+            })?;
         }
         let cuts =
             self.phases.iter().enumerate().filter_map(|(i, phase)| {
@@ -534,7 +602,11 @@ impl<const N: usize> PhaseGraph<N> {
             }
             let mut witness = execution.witness(s, from, &live)?;
             boolean(s, witness)?;
-            let sampled = !clauses.universals.is_empty();
+            let kind = match from {
+                Origin::Entry => WitnessKind::Entry,
+                Origin::Cut(_) if clauses.universals.is_empty() => WitnessKind::GroundCut,
+                Origin::Cut(_) => WitnessKind::SampledCut,
+            };
             for fact in &clauses.universals {
                 fact.independent(s, &[domain, premise, witness])?;
                 let (_, sample) = fact.instance(s, fact.bounds().0)?;
@@ -551,8 +623,19 @@ impl<const N: usize> PhaseGraph<N> {
                 context,
                 dependencies: Arc::default(),
             };
-            let witness_id = ObligationId(arena, obligations.len());
-            let first_goal = obligations.len() + 1;
+            // The domain query already discharged the unrestricted entry.
+            // A stricter entry constraint needs its own obligation and query.
+            let witness_id =
+                (!(exact && kind == WitnessKind::Entry && witness == all)).then(|| {
+                    record_witness(
+                        &mut obligations,
+                        context,
+                        from,
+                        LiveExpr::new(s, witness),
+                        kind,
+                    )
+                });
+            let first_goal = obligations.len();
             let mut miter = Miter {
                 from,
                 segment: Segment::new(domain),
@@ -612,7 +695,7 @@ impl<const N: usize> PhaseGraph<N> {
                 edge_budget = edge_budget
                     .checked_sub(node.edges.len())
                     .ok_or(Error::PathBudget { phase })?;
-                if let Some(attempt) = &mut options.attempt {
+                if let Accounting::Attempt(attempt) = &mut options.accounting {
                     attempt.reserve(
                         Work {
                             ir_steps: execution.ir_steps(node.locations),
@@ -728,102 +811,74 @@ impl<const N: usize> PhaseGraph<N> {
             queries.push(QueryPlan::live(
                 s,
                 &roots,
-                AggregationRule::RejectAny,
-                (0..details.len())
-                    .map(|i| ObligationId(arena, first_goal + i))
-                    .collect(),
+                QueryPurpose::RejectAny(
+                    (0..details.len())
+                        .map(|i| ObligationId(arena, first_goal + i))
+                        .collect(),
+                ),
             ));
-            let cert = if !exact {
-                match miter
-                    .segment
-                    .discharge_roots(s, &roots, witness, options.budget)?
-                {
-                    Discharge::Established(cert) => cert,
-                    Discharge::Empty => return Err(Error::EmptyDomain(from)),
-                    Discharge::Refuted(goal) => return Err(Error::Refuted { from, goal }),
+            let cert = match options.check(s, &roots)? {
+                SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
+                SolveResult::Unsat(cert) => cert,
+                SolveResult::Sat(model) if !exact => {
+                    let goal = miter.segment.refuted_goal(s, &model);
+                    return Err(Error::Refuted { from, goal });
                 }
-            } else {
-                match options.check(s, &roots)? {
-                    SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
-                    SolveResult::Unsat(cert) => cert,
-                    SolveResult::Sat(mut model) => {
-                        let mut eval = model.evaluator(s);
-                        let mut i = miter
-                            .segment
-                            .violations
-                            .iter()
-                            .position(|&t| eval.eval_bool(t) == Some(true))
-                            .ok_or_else(|| {
-                                Error::Solver(Reason::Internal("missing violated clause".into()))
-                            })?;
-                        // A downstream consequence can fail under a different
-                        // valuation than its prerequisite. Locate the first
-                        // refutable VC, not merely the first true in one model.
-                        // This costs no extra queries on successful proofs.
-                        let mut lo = 0;
-                        while lo < i {
-                            let mid = lo + (i - lo).div_ceil(2);
-                            let earlier = s.or(&miter.segment.violations[lo..mid]);
-                            if let Some(prior) = options.query(s, &[domain, premise, earlier])? {
-                                model = prior;
-                                i = mid - 1;
-                            } else {
-                                lo = mid;
-                            }
+                SolveResult::Sat(mut model) => {
+                    let mut eval = model.evaluator(s);
+                    let mut i = miter
+                        .segment
+                        .violations
+                        .iter()
+                        .position(|&t| eval.eval_bool(t) == Some(true))
+                        .ok_or_else(|| {
+                            Error::Solver(Reason::Internal("missing violated clause".into()))
+                        })?;
+                    // A downstream consequence can fail under a different
+                    // valuation than its prerequisite. Locate the first
+                    // refutable VC, not merely the first true in one model.
+                    // This costs no extra queries on successful proofs.
+                    let mut lo = 0;
+                    while lo < i {
+                        let mid = lo + (i - lo).div_ceil(2);
+                        let earlier = s.or(&miter.segment.violations[lo..mid]);
+                        if let Some(prior) = options.query(s, &[domain, premise, earlier])? {
+                            model = prior;
+                            i = mid - 1;
+                        } else {
+                            lo = mid;
                         }
-                        let Detail {
-                            failure, ground, ..
-                        } = &details[i];
-                        let mut error = failure.report(
-                            s,
-                            &model,
-                            &[domain, premise, miter.segment.violations[i]],
-                            &observed,
-                            &ground.facts,
-                            &ground.candidates,
-                        );
-                        if let Error::Diagnostic(diagnostic) = &mut error
-                            && let Some(replay) = &mut options.replay
-                        {
-                            replay(s, &model, diagnostic, failure.index);
-                        }
-                        return Err(error);
                     }
+                    let Detail {
+                        failure, ground, ..
+                    } = &details[i];
+                    let mut error = failure.report(
+                        s,
+                        &model,
+                        &[domain, premise, miter.segment.violations[i]],
+                        &observed,
+                        &ground.facts,
+                        &ground.candidates,
+                    );
+                    if let Error::Diagnostic(diagnostic) = &mut error
+                        && let Some(replay) = &mut options.replay
+                    {
+                        replay(s, &model, diagnostic, failure.index);
+                    }
+                    return Err(error);
                 }
             };
-            if exact && from == Origin::Entry && witness == all {
-                queries[0].obligations = Box::new([witness_id]);
-            } else {
+            if let Some(obligation) = witness_id {
                 let roots = [domain, premise, witness];
                 queries.push(QueryPlan::live(
                     s,
                     &roots,
-                    AggregationRule::Witness,
-                    Box::new([witness_id]),
+                    QueryPurpose::Witness { kind, obligation },
                 ));
-                if exact && options.query(s, &roots)?.is_none() {
+                if options.query(s, &roots)?.is_none() {
                     return Err(Error::EmptyDomain(from));
                 }
             }
-            let (label, witness_kind) = if sampled {
-                (
-                    "cut witness sampled at lower bounds",
-                    EvidenceKind::SampledWitness,
-                )
-            } else {
-                ("nonempty domain", EvidenceKind::Satisfiable)
-            };
-            obligations.push(Obligation {
-                id: witness_id,
-                context,
-                assertion: LiveExpr::new(s, witness),
-                dependencies: Arc::default(),
-                from,
-                to: root,
-                goal: Goal::Coverage(root),
-                label: label.into(),
-                evidence: witness_kind,
-            });
             obligations.extend(details.into_iter().enumerate().map(|(i, d)| Obligation {
                 id: ObligationId(arena, first_goal + i),
                 context: d.ground.context,

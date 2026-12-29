@@ -3,7 +3,7 @@ use ir_sat::{
     footprint::{ByteRange, Commit, Footprint},
     proof::{
         Annotation, Arm, Boundary, Checked, Cut, Edge, Error, Execution, Goal, Origin, Phase,
-        PhaseGraph, Progress, Unsigned,
+        PhaseGraph, Progress, QueryPurpose, Unsigned, WitnessKind,
     },
 };
 use sat_smt::{MAX_WIDTH, Reason, Solver, Term, Terms};
@@ -354,8 +354,8 @@ fn short_or_prologue_bulk_tail_covers_every_length() -> Result<(), Error> {
     let mut members = records
         .queries()
         .iter()
-        .filter(|query| query.aggregation == ir_sat::proof::AggregationRule::RejectAny)
-        .flat_map(|query| query.obligations.iter().copied());
+        .filter(|query| matches!(query.purpose(), QueryPurpose::RejectAny(_)))
+        .flat_map(|query| query.obligations().iter().copied());
     for obligation in records.obligations().iter().filter(|o| {
         !matches!(
             o.evidence,
@@ -369,6 +369,21 @@ fn short_or_prologue_bulk_tail_covers_every_length() -> Result<(), Error> {
         );
     }
     assert_eq!(members.next(), None);
+    let witnesses = records
+        .queries()
+        .iter()
+        .filter_map(|query| match query.purpose() {
+            QueryPurpose::Witness { kind, obligation } => {
+                Some((*kind, records.get(*obligation).expect("witness").from))
+            }
+            QueryPurpose::Conjunction | QueryPurpose::RejectAny(_) => None,
+        });
+    assert!(witnesses.eq([
+        (WitnessKind::Entry, Origin::Entry),
+        (WitnessKind::GroundCut, Origin::Cut(2)),
+        (WitnessKind::GroundCut, Origin::Cut(3)),
+        (WitnessKind::GroundCut, Origin::Cut(4)),
+    ]));
     assert_eq!(
         proof
             .evidence()

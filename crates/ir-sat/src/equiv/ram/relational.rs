@@ -807,8 +807,8 @@ fn induct_aligned<'a>(
         let witness = e.outside_image.filter(|_| e.canonical_48).unwrap_or_else(|| e.s.tt());
         match segment.discharge(&mut e.s, hypothesis, witness, proof::QueryBudget::default()).map_err(solver_error)? {
             Discharge::Empty => return Err(RamFailure::Contract.error("contract: empty paired step domain").into()),
-            Discharge::Refuted(_) => return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut)),
-            Discharge::Established(_) => {
+            Discharge::Refuted => return Err(AlignFailure::step("paired cut, memory or exit relation not inductive".into(), weak_cut)),
+            Discharge::Established => {
                 let proof = if strides == [1, 1] {
                     Proof::Lockstep { headers, equalities: facts.len() }
                 } else {

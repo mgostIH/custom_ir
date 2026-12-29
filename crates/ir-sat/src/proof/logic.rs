@@ -30,11 +30,16 @@ pub(super) fn validate(
     Ok(())
 }
 
+pub(super) enum DomainQuery {
+    Inhabited,
+    CoversRequested,
+}
+
 pub(super) fn domain(
     s: &mut Solver,
     requested: Term,
     proved: Term,
-    mut query: impl FnMut(&mut Solver, &[Term]) -> Result<Option<sat_smt::Model>, Error>,
+    mut query: impl FnMut(&mut Solver, DomainQuery, &[Term]) -> Result<Option<sat_smt::Model>, Error>,
 ) -> Result<(), Error> {
     if !s.assertions().is_empty() {
         return Err(Error::AmbientAssertions);
@@ -42,12 +47,12 @@ pub(super) fn domain(
     boolean(s, requested)?;
     boolean(s, proved)?;
     validate(s, &[requested, proved], None)?;
-    if query(s, &[requested])?.is_none() {
+    if query(s, DomainQuery::Inhabited, &[requested])?.is_none() {
         return Err(Error::EmptyDomain(Origin::Entry));
     }
     if requested != proved {
         let missing = s.not(proved);
-        if query(s, &[requested, missing])?.is_some() {
+        if query(s, DomainQuery::CoversRequested, &[requested, missing])?.is_some() {
             return Err(Error::NarrowedDomain);
         }
     }
@@ -252,7 +257,7 @@ impl Universal {
 
     pub fn prove(&self, s: &mut Solver, requested: Term) -> Result<ProvedUniversal, Error> {
         self.independent(s, &[requested])?;
-        domain(s, requested, requested, |s, roots| Ok(query(s, roots)?))?;
+        domain(s, requested, requested, |s, _, roots| Ok(query(s, roots)?))?;
         let (j, holds) = self.introduce(s)?;
         let bad = s.not(holds);
         if let Some(model) = query(s, &[requested, bad])? {

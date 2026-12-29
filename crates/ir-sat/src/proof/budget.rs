@@ -108,6 +108,28 @@ impl Drop for QueryLimits<'_> {
     }
 }
 
+/// Per-query allowances may tighten, but never replace, the caller's limits.
+/// Drop restores both settings even when the solver unwinds.
+pub(super) fn check_limited(
+    s: &mut Solver,
+    roots: &[sat_smt::Term],
+    ticks: u64,
+    points: u64,
+) -> SolveResult {
+    let saved = QueryLimits {
+        ticks: s.config().tick_limit,
+        points: s.config().exhaustive_limit,
+        solver: s,
+    };
+    saved
+        .solver
+        .set_tick_limit(Some(ticks.min(saved.ticks.unwrap_or(u64::MAX))));
+    saved
+        .solver
+        .set_exhaustive_limit(saved.points.min(points.into()));
+    saved.solver.check_sat_assuming(roots)
+}
+
 impl AttemptBudget {
     pub fn new(limits: Work, score_limit: u64) -> Self {
         Self {
@@ -237,28 +259,12 @@ impl AttemptBudget {
             return Err(Exhaustion::BudgetExceeded("exhaustive_points"));
         }
         let before = Work::solver(s);
-        let caller_ticks = s.config().tick_limit;
-        let result = {
-            let saved = QueryLimits {
-                ticks: caller_ticks,
-                points: s.config().exhaustive_limit,
-                solver: s,
-            };
-            saved
-                .solver
-                .set_tick_limit(Some(score.min(caller_ticks.unwrap_or(u64::MAX))));
-            saved.solver.set_exhaustive_limit(
-                saved
-                    .points
-                    .min(remaining.exhaustive_points.min(score).into()),
-            );
-            saved.solver.check_sat_assuming(roots)
-        };
+        let result = check_limited(s, roots, score, remaining.exhaustive_points.min(score));
         self.charge_batch(Work::solver(s).delta_since(before))?;
         // Theory lemmas (notably extensionality witnesses) can grow Terms.
         self.reserve_nodes(s.len(), 0)?;
         if matches!(result, SolveResult::Unknown(Reason::TickLimit))
-            && caller_ticks.is_none_or(|limit| score <= limit)
+            && s.config().tick_limit.is_none_or(|limit| score <= limit)
         {
             return Err(Exhaustion::BudgetExceeded("score"));
         }

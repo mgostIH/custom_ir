@@ -7,8 +7,9 @@ use ir_core::{
 };
 use ir_sat::{
     proof::{
-        CheckedSummary, Classification, Dependencies, Diagnostic, Error, Goal, Origin, Procedure,
-        Scope, Slice, Solver, TerminationStatus, Universal, Unsigned,
+        CheckedSummary, Classification, Dependencies, Diagnostic, Error, EvidenceKind, Goal,
+        Origin, Procedure, QueryPurpose, Scope, Slice, Solver, TerminationStatus, Universal,
+        Unsigned, WitnessKind,
     },
     receipt::{MachineKind, Program},
 };
@@ -103,7 +104,14 @@ fn triggered(trigger: Trigger, offset: u64) -> Result<CheckedSummary, Error> {
 #[test]
 fn actual_reads_cursors_and_explicit_instantiation_require_both_bounds() -> Result<(), Error> {
     for trigger in [Trigger::Read, Trigger::Cursor, Trigger::Explicit] {
-        triggered(trigger, 1)?;
+        let checked = triggered(trigger, 1)?;
+        let plan = checked.proof().plan();
+        assert!(plan.queries().iter().any(|q| matches!(
+            q.purpose(),
+            QueryPurpose::Witness { kind: WitnessKind::SampledCut, obligation }
+                if plan.get(*obligation).is_some_and(|o|
+                    o.from == Origin::Cut(1) && o.evidence == EvidenceKind::SampledWitness)
+        )));
         for offset in [0, 2] {
             let d = diagnostic(triggered(trigger, offset).expect_err("guard unavailable"));
             assert_eq!(d.from, Origin::Cut(1));

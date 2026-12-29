@@ -84,6 +84,73 @@ fn unconditional_second_consequence_keeps_first_call_prerequisite() -> Result<()
 }
 
 #[test]
+fn exact_domain_and_stricter_entry_witness_are_distinct() -> Result<(), Error> {
+    struct Exit(Term);
+    impl Execution<1> for Exit {
+        type Live = ();
+        fn start(&self, _: &mut Terms, _: Origin, _: [usize; 1]) -> Result<(), Error> {
+            Ok(())
+        }
+        fn execute(
+            &self,
+            _: &mut Terms,
+            _: Cut<&(), 1>,
+            _: Term,
+        ) -> Result<Vec<Arm<(), 1>>, Error> {
+            unreachable!("entry is an exit")
+        }
+        fn annotation(&self, s: &mut Terms, _: Cut<&(), 1>) -> Result<Annotation, Error> {
+            Ok(Annotation::assertion(s.tt()))
+        }
+        fn witness(&self, _: &mut Terms, _: Origin, _: &()) -> Result<Term, Error> {
+            Ok(self.0)
+        }
+    }
+
+    let graph = PhaseGraph::new(
+        vec![Phase {
+            locations: [0],
+            boundary: Boundary::Exit,
+            edges: vec![],
+        }],
+        Progress::Ranked,
+    )?;
+    let mut s = Solver::new();
+    let domain = s.declare_bool("requested");
+    let all = s.tt();
+    let extra = s.declare_bool("stricter");
+    for (constraint, expected) in [(all, vec![domain]), (extra, vec![domain, extra])] {
+        let checked = graph.check_exact(&mut s, domain, all, &Exit(constraint), 0)?;
+        let plan = checked.plan();
+        let mut witnessed = Vec::new();
+        let mut covered = false;
+        for query in plan.queries() {
+            match query.purpose() {
+                QueryPurpose::Witness { kind, obligation } => {
+                    assert_eq!(*kind, WitnessKind::Entry);
+                    let assertion = plan.get(*obligation).expect("witness").assertion.term(&s)?;
+                    witnessed.push(assertion);
+                }
+                QueryPurpose::RejectAny(ids) => {
+                    covered |= ids
+                        .iter()
+                        .any(|id| plan.get(*id).expect("goal").goal == Goal::Coverage(0));
+                }
+                QueryPurpose::Conjunction => panic!("unclassified live query"),
+            }
+        }
+        assert!(covered);
+        assert_eq!(witnessed, expected);
+    }
+    let impossible = s.not(domain);
+    assert!(matches!(
+        graph.check_exact(&mut s, domain, all, &Exit(impossible), 0),
+        Err(Error::EmptyDomain(Origin::Entry))
+    ));
+    Ok(())
+}
+
+#[test]
 fn query_peak_includes_array_extensionality_witnesses() {
     let mut s = Solver::new();
     s.set_exhaustive_limit(0);
@@ -103,14 +170,18 @@ fn query_peak_includes_array_extensionality_witnesses() {
     assert!(s.stats().theory.extensionality_lemmas > 0);
 }
 
-#[test]
-fn linear_work_is_not_charged_as_cdcl_ticks() {
-    let mut s = Solver::new();
+fn linear_goal(s: &mut Solver) -> Term {
     let x = s.declare_bv("x", 32);
     let factor = s.bv_u64(13, 32);
     let product = s.bvmul(x, factor);
     let target = s.bv_u64(0xabcdef01, 32);
-    let goal = s.eq(product, target);
+    s.eq(product, target)
+}
+
+#[test]
+fn linear_work_is_not_charged_as_cdcl_ticks() {
+    let mut s = Solver::new();
+    let goal = linear_goal(&mut s);
     let mut budget = AttemptBudget::new(
         Work {
             cdcl_ticks: 0,
@@ -139,18 +210,55 @@ fn linear_work_is_not_charged_as_cdcl_ticks() {
 }
 
 #[test]
+fn both_query_budgets_respect_caller_limits_and_restore_after_failure() {
+    for lifetime in [true, false] {
+        let mut s = Solver::new();
+        let goal = linear_goal(&mut s);
+        let all = s.tt();
+        s.set_tick_limit(Some(1));
+        s.set_exhaustive_limit(100);
+        let check = |s: &mut Solver, ticks, root| {
+            if lifetime {
+                QueryBudget::new(ticks).check(s, &[root])
+            } else {
+                AttemptBudget::new(Work::UNLIMITED, ticks)
+                    .query(s, &[root])
+                    .expect("caller limit")
+            }
+        };
+        assert!(matches!(
+            check(&mut s, u64::MAX, goal),
+            SolveResult::Unknown(sat_smt::Reason::TickLimit)
+        ));
+        assert_eq!(s.config().tick_limit, Some(1));
+        assert_eq!(s.config().exhaustive_limit, 100);
+        s.set_tick_limit(None);
+        let allowance = QueryBudget::spent(&s) + 10;
+        assert!(matches!(check(&mut s, allowance, all), SolveResult::Sat(_)));
+        assert_eq!(s.config().tick_limit, None);
+        assert_eq!(s.config().exhaustive_limit, 100);
+    }
+}
+
+#[test]
 fn query_limits_are_restored_even_on_unwind() {
-    let mut s = Solver::new();
-    s.set_tick_limit(Some(300));
-    s.set_exhaustive_limit(100);
-    let mut budget = AttemptBudget::new(Work::UNLIMITED, 70);
-    let word = s.bv_zero(8);
-    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = budget.query(&mut s, &[word]); // solver rejects a non-Boolean assumption
-    }));
-    assert!(unwind.is_err());
-    assert_eq!(s.config().tick_limit, Some(300));
-    assert_eq!(s.config().exhaustive_limit, 100);
+    for lifetime in [true, false] {
+        let mut s = Solver::new();
+        s.set_tick_limit(Some(300));
+        s.set_exhaustive_limit(100);
+        let word = s.bv_zero(8);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The solver rejects a non-Boolean assumption.
+            if lifetime {
+                let _ = QueryBudget::new(70).check(&mut s, &[word]);
+            } else {
+                let _ = AttemptBudget::new(Work::UNLIMITED, 70).query(&mut s, &[word]);
+            }
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(s.config().tick_limit, Some(300));
+        assert_eq!(s.config().exhaustive_limit, 100);
+    }
 }
 
 #[test]

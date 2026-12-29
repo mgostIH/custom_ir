@@ -5,6 +5,7 @@
 use super::{
     AttemptBudget, CheckedSummary, Clauses, DeclId, Dependencies, Error, ExprId, Layout, Lowering,
     RawExprArena, RawKind, RawSort, Scope, State, TerminationStatus, Unsigned,
+    check::{Accounting, Options, Replay},
     logic::{self, Candidate},
     native::Native,
     replay,
@@ -386,7 +387,7 @@ impl<'a> Procedure<'a> {
     }
 
     pub fn check(&self, s: &mut Solver, edge_budget: usize) -> Result<CheckedSummary, Error> {
-        self.run(s, self.requested, edge_budget, None, None)
+        self.check_requested(s, self.requested, edge_budget)
     }
 
     pub fn check_with_budget(
@@ -395,7 +396,7 @@ impl<'a> Procedure<'a> {
         edge_budget: usize,
         attempt: &mut AttemptBudget,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, self.requested, edge_budget, None, Some(attempt))
+        self.check_requested_with_budget(s, self.requested, edge_budget, attempt)
     }
 
     /// Keep a caller-owned domain separate from the proposed script. Both
@@ -406,7 +407,24 @@ impl<'a> Procedure<'a> {
         requested: Term,
         edge_budget: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, requested, edge_budget, None, None)
+        self.run(s, requested, edge_budget, None, Accounting::default())
+    }
+
+    /// The independent domain checks share the attempt's cumulative allowance.
+    pub fn check_requested_with_budget(
+        &self,
+        s: &mut Solver,
+        requested: Term,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(
+            s,
+            requested,
+            edge_budget,
+            None,
+            Accounting::Attempt(attempt),
+        )
     }
 
     /// Retry a failed obligation's model from the original entry with the
@@ -429,7 +447,32 @@ impl<'a> Procedure<'a> {
         edge_budget: usize,
         replay_steps: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, requested, edge_budget, Some(replay_steps), None)
+        self.run(
+            s,
+            requested,
+            edge_budget,
+            Some(replay_steps),
+            Accounting::default(),
+        )
+    }
+
+    /// Diagnostic replay has its own instruction limit; requesting it never
+    /// bypasses attempt accounting for the proof or its diagnostic queries.
+    pub fn check_requested_with_replay_and_budget(
+        &self,
+        s: &mut Solver,
+        requested: Term,
+        edge_budget: usize,
+        replay_steps: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(
+            s,
+            requested,
+            edge_budget,
+            Some(replay_steps),
+            Accounting::Attempt(attempt),
+        )
     }
 
     fn run(
@@ -438,7 +481,7 @@ impl<'a> Procedure<'a> {
         requested: Term,
         edge_budget: usize,
         replay_steps: Option<usize>,
-        attempt: Option<&mut AttemptBudget>,
+        accounting: Accounting<'_>,
     ) -> Result<CheckedSummary, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
@@ -479,23 +522,16 @@ impl<'a> Procedure<'a> {
         }
         let graph = Dependencies::join(&name, &children)?;
         let (machine, phases) = Native::new(self)?;
-        let checked = if let Some(limit) = replay_steps {
-            phases.check_detailed(
-                s,
-                requested,
-                proposed,
-                &machine,
-                edge_budget,
-                Some(&mut |s, model, diagnostic, j| {
-                    replay::attempt(self, s, model, diagnostic, requested, j, limit)
-                }),
-            )?
-        } else if let Some(attempt) = attempt {
-            // Charge owned payload before cloning templates into the Arc.
-            // Shared original bodies and existing callee Arcs are inputs;
-            // their handles (and the copied dependency graph) are retained.
-            let bytes = size_of::<CheckedSummary>() + size_of::<Summary>()
-                - size_of::<super::Checked>()
+        let mut replay = replay_steps.map(|limit| {
+            move |s: &mut Solver, model: &sat_smt::Model, diagnostic: &mut super::Diagnostic, j| {
+                replay::attempt(self, s, model, diagnostic, requested, j, limit)
+            }
+        });
+        // Charge owned payload before cloning templates into the Arc.
+        // Shared original bodies and existing callee Arcs are inputs;
+        // their handles (and the copied dependency graph) are retained.
+        let bytes = || {
+            size_of::<CheckedSummary>() + size_of::<Summary>() - size_of::<super::Checked>()
                 + name.capacity()
                 + self.template_bytes()
                 + children.capacity() * size_of::<CheckedSummary>()
@@ -508,20 +544,21 @@ impl<'a> Procedure<'a> {
                             + name.capacity()
                             + strings_bytes(direct)
                     })
-                    .sum::<usize>();
-            attempt.with_retained(bytes, |attempt| {
-                phases.check_exact_with_budget(
-                    s,
-                    requested,
-                    proposed,
-                    &machine,
-                    edge_budget,
-                    attempt,
-                )
-            })?
-        } else {
-            phases.check_exact(s, requested, proposed, &machine, edge_budget)?
+                    .sum::<usize>()
         };
+        let checked = accounting.with_retained(bytes, |accounting| {
+            phases.check_detailed(
+                s,
+                requested,
+                proposed,
+                &machine,
+                edge_budget,
+                Options {
+                    accounting,
+                    replay: replay.as_mut().map(|f| f as &mut Replay<'_>),
+                },
+            )
+        })?;
         Ok(CheckedSummary(Arc::new(Summary {
             arena: self.arena,
             name,

@@ -50,7 +50,9 @@ pub use logic::{Clauses, ProvedUniversal, Universal};
 pub use measure::Unsigned;
 pub use memory::{Byte, Layout, Slice, Snapshot};
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
-pub use plan::{AggregationRule, LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan};
+pub use plan::{
+    LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan, QueryPurpose, WitnessKind,
+};
 pub use procedure::{BoundarySlot, CheckedStatement, Point, Procedure, RawStatement};
 pub use replay::{CoupledReplay, OriginalReplay, ReplayService};
 pub use sat_smt::linear_bridge::BridgeLimit;

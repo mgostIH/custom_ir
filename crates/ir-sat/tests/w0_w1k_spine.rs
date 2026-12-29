@@ -658,6 +658,8 @@ fn temporary_query_roots_are_not_lost_or_left_on_the_assertion_stack() -> Test {
     let p = raw.declare("p", RawSort::Bool).expr();
     let neg = raw.apply(RawOp::Not, &[p])?;
     let query = QueryPlan::capture(&raw, &[p], &[neg])?;
+    assert_eq!(query.purpose(), &QueryPurpose::Conjunction);
+    assert!(query.obligations().is_empty());
     assert_eq!(query.roots(), [p, neg]);
     assert_eq!(query.assumptions(), [neg]);
     let mut s = Solver::new();
@@ -778,6 +780,44 @@ fn solver_dimensions_are_cumulative_even_without_a_score_cap() -> Test {
     ));
     assert_eq!(s.stats().checks, checks);
     assert_eq!(s.config().exhaustive_limit, 100);
+    Ok(())
+}
+
+#[test]
+fn independently_requested_domain_and_diagnostic_replay_share_attempt_accounting() -> Test {
+    let program = ir(0, ID)?;
+    let mut s = Solver::new();
+    let mut p = Procedure::new(&mut s, &program)?;
+    let all = s.tt();
+    let one = s.bv_u64(1, 8);
+    let only_one = s.eq(p.entry().value(ValueId(0))?, one);
+    p.requested = only_one;
+    let mut attempt = budget();
+    assert!(matches!(
+        p.check_requested_with_budget(&mut s, all, 1, &mut attempt),
+        Err(Error::NarrowedDomain)
+    ));
+    assert_eq!(attempt.spent().checker_work, 2);
+
+    p.requested = all;
+    p.ensures.assert("never", s.ff());
+    let mut short = AttemptBudget::new(
+        Work {
+            checker_work: 1,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        p.check_requested_with_replay_and_budget(&mut s, only_one, 1, 1, &mut short),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    assert_eq!(short.spent().checker_work, 1);
+    let mut enough = budget();
+    let failure = p.check_requested_with_replay_and_budget(&mut s, only_one, 1, 1, &mut enough);
+    assert!(matches!(failure, Err(Error::Diagnostic(d))
+        if d.classification == Classification::EntryReplayedCounterexample));
+    assert!(enough.spent().checker_work >= 3);
     Ok(())
 }
 

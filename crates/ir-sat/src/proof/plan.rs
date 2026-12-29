@@ -54,10 +54,22 @@ pub struct Obligation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AggregationRule {
-    RejectAny,
-    Witness,
+pub enum WitnessKind {
+    Entry,
+    GroundCut,
+    /// Only the ground premise and lower-bound instances were inhabited,
+    /// not the full universal invariant.
+    SampledCut,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum QueryPurpose {
     Conjunction,
+    RejectAny(Box<[ObligationId]>),
+    Witness {
+        kind: WitnessKind,
+        obligation: ObligationId,
+    },
 }
 
 #[derive(Debug)]
@@ -65,8 +77,7 @@ pub struct QueryPlan<T = ExprId> {
     /// Fixed roots followed by the exact temporary assumptions, in order.
     roots: Box<[T]>,
     temporary_start: usize,
-    pub obligations: Box<[ObligationId]>,
-    pub aggregation: AggregationRule,
+    purpose: QueryPurpose,
 }
 
 impl<T> QueryPlan<T> {
@@ -75,6 +86,16 @@ impl<T> QueryPlan<T> {
     }
     pub fn assumptions(&self) -> &[T] {
         &self.roots[self.temporary_start..]
+    }
+    pub fn purpose(&self) -> &QueryPurpose {
+        &self.purpose
+    }
+    pub fn obligations(&self) -> &[ObligationId] {
+        match &self.purpose {
+            QueryPurpose::Conjunction => &[],
+            QueryPurpose::RejectAny(ids) => ids,
+            QueryPurpose::Witness { obligation, .. } => std::slice::from_ref(obligation),
+        }
     }
 }
 
@@ -98,8 +119,7 @@ impl QueryPlan<ExprId> {
         Ok(Self {
             roots,
             temporary_start: assertions.len(),
-            obligations: Box::default(),
-            aggregation: AggregationRule::Conjunction,
+            purpose: QueryPurpose::Conjunction,
         })
     }
 
@@ -129,17 +149,11 @@ impl QueryPlan<ExprId> {
 }
 
 impl QueryPlan<LiveExpr> {
-    pub(super) fn live(
-        s: &Terms,
-        assumptions: &[Term],
-        aggregation: AggregationRule,
-        obligations: Box<[ObligationId]>,
-    ) -> Self {
+    pub(super) fn live(s: &Terms, assumptions: &[Term], purpose: QueryPurpose) -> Self {
         Self {
             roots: assumptions.iter().map(|&t| LiveExpr::new(s, t)).collect(),
             temporary_start: 0,
-            aggregation,
-            obligations,
+            purpose,
         }
     }
 }
@@ -167,7 +181,10 @@ impl ObligationPlan {
             }
         }
         for query in &self.queries {
-            bytes += size_of_val(&*query.roots) + size_of_val(&*query.obligations);
+            bytes += size_of_val(&*query.roots);
+            if let QueryPurpose::RejectAny(ids) = query.purpose() {
+                bytes += size_of_val(&**ids);
+            }
         }
         bytes
     }
