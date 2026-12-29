@@ -26,16 +26,70 @@ impl Original {
     /// Compare the executable SSA in the common statement arena. Ghost
     /// updates and a site's choice of contracts are theorem annotations;
     /// the machine continuation and its return address are not.
-    pub(crate) fn same_body(&self, other: &Self) -> bool {
-        self.abi == other.abi
-            && self.parameters == other.parameters
-            && self.returns == other.returns
-            && self.blocks.len() == other.blocks.len()
-            && self.blocks.iter().zip(&other.blocks).all(|(a, b)| {
-                a.params == b.params
-                    && a.instructions == b.instructions
-                    && a.term.same_control(&b.term)
-            })
+    pub(crate) fn same_body(&self, other: &Self, k: &mut Kernel<'_>) -> Result<bool> {
+        if self.abi != other.abi
+            || self.parameters != other.parameters
+            || self.returns != other.returns
+            || self.blocks.len() != other.blocks.len()
+        {
+            return Ok(false);
+        }
+        for (a, b) in self.blocks.iter().zip(&other.blocks) {
+            if a.params != b.params
+                || a.instructions.len() != b.instructions.len()
+                || !a.term.same_control(&b.term, k)?
+            {
+                return Ok(false);
+            }
+            for (x, y) in a.instructions.iter().zip(&b.instructions) {
+                if x.results != y.results || !k.same_operands(&x.args, &y.args)? {
+                    return Ok(false);
+                }
+                if let (Operation::Constant(i), Operation::Constant(j)) = (x.op, y.op) {
+                    if !k.same_immediate(i, j)? {
+                        return Ok(false);
+                    }
+                } else if x.op != y.op {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Kernel<'_> {
+    // IDs of literals are just arena references. Charge the bytes on each
+    // comparison: one wide literal can be referenced by many instructions.
+    fn same_immediate(&mut self, a: ExprId, b: ExprId) -> Result<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let (Op::Bits(x), Op::Bits(y)) = (&self.expr(a)?.op, &self.expr(b)?.op) else {
+            return Ok(false);
+        };
+        self.budget.charge(x.little_endian().len(), self.at)?;
+        Ok(x == y)
+    }
+
+    fn same_operand(&mut self, a: Operand, b: Operand) -> Result<bool> {
+        if let (Operand::Immediate(x), Operand::Immediate(y)) = (a, b) {
+            self.same_immediate(x, y)
+        } else {
+            Ok(a == b)
+        }
+    }
+
+    fn same_operands(&mut self, a: &[Operand], b: &[Operand]) -> Result<bool> {
+        if a.len() != b.len() {
+            return Ok(false);
+        }
+        for (&x, &y) in a.iter().zip(b) {
+            if !self.same_operand(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -85,26 +139,35 @@ pub enum Terminator {
 }
 
 impl Terminator {
-    fn same_control(&self, other: &Self) -> bool {
-        if let (
+    fn same_control(&self, other: &Self, k: &mut Kernel<'_>) -> Result<bool> {
+        let same_head = match self {
+            Self::Jump(_) => matches!(other, Self::Jump(_)),
+            Self::Branch { condition, .. } => matches!(other, Self::Branch { condition: c, .. }
+                if k.same_operand(*condition, *c)?),
+            Self::Return(values) => matches!(other, Self::Return(v) if k.same_operands(values, v)?),
+            Self::Transfer { context, target } => {
+                matches!(other, Self::Transfer {context: c, target: t}
+                if k.same_operand(*context, *c)? && k.same_operand(*target, *t)?)
+            }
             Self::Call {
                 context,
                 target,
-                continuation,
                 site,
-            },
-            Self::Call {
-                context: c,
-                target: t,
-                continuation: edge,
-                site: s,
-            },
-        ) = (self, other)
-        {
-            (context, target, continuation, site.resume) == (c, t, edge, s.resume)
-        } else {
-            self == other
+                ..
+            } => matches!(other, Self::Call {context: c, target: t, site: s, ..}
+                if site.resume == s.resume && k.same_operand(*context, *c)? && k.same_operand(*target, *t)?),
+            Self::Trap(reason) => matches!(other, Self::Trap(r) if reason == r),
+        };
+        if !same_head {
+            return Ok(false);
         }
+        // Equal terminator variants have the same number and order of arms.
+        for (a, b) in self.edges().zip(other.edges()) {
+            if a.block != b.block || !k.same_operands(&a.args, &b.args)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn edges(&self) -> impl Iterator<Item = &Edge> {

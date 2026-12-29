@@ -887,8 +887,6 @@ fn calls_with_returns(n: usize, decode: bool, resume_base: u64, outer_address: u
             .to_le_bytes()
             .map(|x| bits(&mut a, 8, x.into())),
     );
-    // Repeated contracts refer to the same machine literals in the statement.
-    let data = [0x110, 0x111, 0x112, 0x113, 0x114].map(|x| bits(&mut a, 64, x));
     let mut caller = base.clone();
     let mut caller_blocks = vec![];
     let mut caller_phases = vec![];
@@ -913,7 +911,7 @@ fn calls_with_returns(n: usize, decode: bool, resume_base: u64, outer_address: u
                 access,
             });
         };
-        let src = data[if decoder { 1 } else { 4 }];
+        let src = bits(&mut a, 64, if decoder { 0x111 } else { 0x114 });
         emit(
             instr(Operation::Load(access(8)), &[Imm(src)], Some(bind(1, 8))),
             Some(value),
@@ -921,7 +919,7 @@ fn calls_with_returns(n: usize, decode: bool, resume_base: u64, outer_address: u
         );
         let dst = if decoder { 18 } else { 16 };
         for j in 0..2 {
-            let at = data[dst + j - 16];
+            let at = bits(&mut a, 64, 0x100 + (dst + j) as u128);
             let (arg, x) = if j == 0 && !decoder {
                 (Imm(two), two)
             } else {
@@ -948,7 +946,7 @@ fn calls_with_returns(n: usize, decode: bool, resume_base: u64, outer_address: u
         let mut body = block(
             code,
             Terminator::Transfer {
-                context: Imm(mode),
+                context: Imm(bits(&mut a, 32, 0)),
                 target: V(2),
             },
         );
@@ -1071,9 +1069,9 @@ fn lift(a: &mut Artifact) {
 
 #[test]
 fn one_target_can_have_two_contracts_but_not_two_original_bodies() {
-    let repeated = calls(2, false);
-    let subjects = &repeated.problem.subjects;
-    assert_eq!(subjects[0].original, subjects[1].original);
+    let mut repeated = calls(2, false);
+    let subjects = &mut repeated.problem.subjects;
+    subjects[1].original = subjects[0].original.clone();
     assert_ne!(subjects[0].entry, subjects[1].entry);
     accept(&repeated);
 
@@ -1101,6 +1099,63 @@ fn one_target_can_have_two_contracts_but_not_two_original_bodies() {
             site.dependencies = vec![0, 1];
         });
     }
+}
+
+#[test]
+fn target_literals_compare_by_width_and_bits_but_ssa_names_are_nominal() {
+    let mut a = calls(2, false);
+    let address = |i: usize| {
+        let Imm(id) = a.problem.subjects[i].original.blocks[0].instructions[0].args[0] else {
+            panic!("load address")
+        };
+        id
+    };
+    let (x, y) = (address(0), address(1));
+    assert_ne!(x, y);
+    assert_eq!(
+        a.problem.expressions[x.0 as usize],
+        a.problem.expressions[y.0 as usize]
+    );
+    accept(&a);
+
+    // Both addresses hold the same symbolic byte. Changing the address or
+    // just the width (with identical little-endian bytes) changes the body.
+    for (width, address) in [(64, 0x115), (63, 0x114)] {
+        semantic_bad(&a, |m| {
+            let alias = bits(m, width, address);
+            m.problem.subjects[1].original.blocks[0].instructions[0].args[0] = Imm(alias);
+        });
+    }
+
+    // Two SSA definitions of the same value are not interchangeable when
+    // identifying the body, even if they return the same machine context.
+    for i in 0..2 {
+        let zero = bits(&mut a, 32, 0);
+        let b = &mut a.problem.subjects[i].original.blocks[0];
+        let steps = &mut a.inductions[i].phases[0].instructions;
+        for id in [3, 4] {
+            b.instructions
+                .push(instr(Operation::Constant(zero), &[], Some(bind(id, 32))));
+            steps.push(InstructionDerivation {
+                ordinal: steps.len() as u32,
+                results: vec![zero],
+                access: vec![],
+            });
+        }
+        let Terminator::Transfer { context, .. } = &mut b.term else {
+            panic!("return")
+        };
+        *context = V(3);
+    }
+    accept(&a);
+    semantic_bad(&a, |m| {
+        let Terminator::Transfer { context, .. } =
+            &mut m.problem.subjects[1].original.blocks[0].term
+        else {
+            panic!("return")
+        };
+        *context = V(4);
+    });
 }
 
 #[test]
@@ -1516,8 +1571,7 @@ fn nine_four_lane_crc32c_open_gf2_lemma_instantiated_at_monitor_exit() {
     });
 }
 
-#[test]
-fn eleven_scalar_and_packed_simulation_requires_the_same_deterministic_reference() {
+fn scalar_and_packed_simulation() -> Artifact {
     let mut a = raw();
     let initial = bits(&mut a, 8, 0);
     let (s, state) = var(&mut a, 8, Ownership::Mutable);
@@ -1613,10 +1667,28 @@ fn eleven_scalar_and_packed_simulation_requires_the_same_deterministic_reference
         add(&mut a, p, vec![node]);
     }
     a.problem.goal = Goal::Simulation { left: 0, right: 1 };
+    a
+}
+
+#[test]
+fn call_free_simulation_roots_can_share_an_entry_pc() {
+    let mut a = scalar_and_packed_simulation();
+    a.problem.subjects[1].original.pc = a.problem.subjects[0].original.pc;
+    assert_eq!(accept(&a).grade(), Grade::SuppliedIr);
+}
+
+#[test]
+fn eleven_scalar_and_packed_simulation_requires_the_same_deterministic_reference() {
+    let mut a = scalar_and_packed_simulation();
     accept(&a);
     reject(&a, |m| {
         m.inductions[1].phases[0].outgoing[0].consume.swap(3, 4)
     });
+    let reference = a.problem.subjects[0].reference.as_ref().expect("reference");
+    let initial = reference.initial;
+    let [state, byte] = a.problem.expressions[reference.step.0 as usize].args[..] else {
+        panic!("binary reference step")
+    };
     let alternate = expr(&mut a, bv(8), Op::BvXor, &[byte, state]);
     // Both refinements remain valid; nominal reference identity still differs.
     semantic_bad(&a, |m| {

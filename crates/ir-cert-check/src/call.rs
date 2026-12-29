@@ -48,27 +48,44 @@ pub struct Invocation {
     pub post: Summary,
 }
 
-/// In one image, a target may have several contracts but only one body.
-/// Compare adjacent originals, not every pair of invocations. Each nested
-/// field compared on the right is encoded at least once in the statement.
+/// A call resolver may choose several contracts but only one executable
+/// body per target. Include all declared dependencies, not just the ones
+/// used in the proof, and never insert a root just because it is a root.
 pub(crate) fn check_targets(
     k: &mut Kernel<'_>,
     subjects: &[Procedure],
+    unseen: &mut [bool],
     statement_bytes: usize,
 ) -> Result<()> {
-    let n = subjects.len();
+    let mut originals = Vec::new();
+    for p in subjects {
+        k.budget.charge(p.original.blocks.len(), k.at)?;
+        for block in &p.original.blocks {
+            if let Terminator::Call { site, .. } = &block.term {
+                k.budget.charge(site.dependencies.len(), k.at)?;
+                for &id in &site.dependencies {
+                    // Site::check already verified the strict dependency order.
+                    let i = id as usize;
+                    if std::mem::take(&mut unseen[i]) {
+                        k.budget.push(&mut originals, &subjects[i].original, k.at)?;
+                    }
+                }
+            }
+        }
+    }
+    let n = originals.len();
     if n < 2 {
         return Ok(());
     }
-    let mut originals = k.budget.reserve(n, k.at)?;
-    originals.extend(subjects.iter().map(|p| &p.original));
     k.budget
         .charge(n.saturating_mul(usize::BITS as usize), k.at)?;
     originals.sort_unstable_by_key(|o| (o.context, o.pc));
+    // Each original appears on the right of at most one comparison.
+    // Arena literal contents are charged separately on every dereference.
     k.budget.charge(statement_bytes, k.at)?;
     for pair in originals.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        if (a.context, a.pc) == (b.context, b.pc) && !a.same_body(b) {
+        if (a.context, a.pc) == (b.context, b.pc) && !a.same_body(b, k)? {
             return Err(k
                 .at
                 .invalid("conflicting original bodies for one call target"));

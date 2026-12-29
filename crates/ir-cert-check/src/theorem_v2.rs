@@ -377,9 +377,10 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             ),
             _ => return Err(at.invalid("wrong final theorem composition")),
         };
-    // Closure, call composition and (for simulations) compose() have now
-    // established that every subject belongs to the same image.
-    crate::call::check_targets(&mut k, &subjects, expected.len())?;
+    // All subjects are in the same image and the closure check required
+    // every bit to be set. Reuse those bits to deduplicate call targets.
+    k.at = at;
+    crate::call::check_targets(&mut k, &subjects, &mut used, expected.len())?;
     Ok(Verified {
         grade,
         termination,
