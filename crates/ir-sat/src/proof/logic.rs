@@ -430,6 +430,7 @@ impl Clauses {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Candidate {
     ReadMem(Term),
+    ReadMap(Term),
     Cursor(Term),
     Explicit(String, Term),
 }
@@ -443,17 +444,25 @@ impl super::Point {
 impl Candidate {
     pub(super) fn term(&self) -> Term {
         match self {
-            Self::ReadMem(t) | Self::Cursor(t) | Self::Explicit(_, t) => *t,
+            Self::ReadMem(t) | Self::ReadMap(t) | Self::Cursor(t) | Self::Explicit(_, t) => *t,
         }
     }
 }
 
 /// One pass over the original goal only. Generated instances do not feed
-/// back into this scan, even for nested map selections.
+/// back into this scan, even for nested map selections. Byte-valued arrays
+/// emit `ReadMem` (eligible for `@proof/frame` and relative slices); wider
+/// logical maps emit `ReadMap` (eligible for unbased bounded universals, such
+/// as contract inclusion over ghost map `P`, without polluting RAM frames).
 pub(super) fn selected_indices(s: &Terms, roots: &[Term], out: &mut Vec<Candidate>) {
     for term in s.topological(roots) {
         if matches!(s.kind(term), Kind::Select) {
-            out.push(Candidate::ReadMem(s.arg(term, 1)));
+            let idx = s.arg(term, 1);
+            if matches!(s.sort(s.arg(term, 0)), sat_smt::Sort::Array { value: 8, .. }) {
+                out.push(Candidate::ReadMem(idx));
+            } else {
+                out.push(Candidate::ReadMap(idx));
+            }
         }
     }
 }
@@ -476,6 +485,9 @@ pub(super) fn instances(
             if let Candidate::Explicit(name, _) = candidate
                 && name != &u.label
             {
+                continue;
+            }
+            if matches!(candidate, Candidate::ReadMap(_)) && (u.hi.is_none() || u.base.is_some()) {
                 continue;
             }
             let (t, applicable) = match (candidate, u.base, u.hi) {

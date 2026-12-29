@@ -627,6 +627,70 @@ fn relative_read_underflow_cannot_wrap_into_the_interval() -> Result<(), Error> 
 }
 
 #[test]
+fn non_byte_map_select_triggers_unbased_universal_without_polluting_frame() -> Result<(), Error> {
+    use logic::{instances, selected_indices};
+    let mut s = Solver::new();
+    let map = s.declare_array("P", 64, 64);
+    let ram = s.declare_array("ram", 64, 8);
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let p0 = s.select(map, zero);
+    let req = s.eq(p0, zero);
+    let mut candidates = Vec::new();
+    selected_indices(&s, &[req], &mut candidates);
+    let bounded = Universal::new(&mut s, "P_zero", zero, one, |s, j| {
+        let pj = s.select(map, j);
+        let z = s.bv_zero(64);
+        Ok(s.eq(pj, z))
+    })?;
+    let known_bounded = instances(&mut s, &[bounded], &candidates)?;
+    implies(&mut s, known_bounded, req);
+    let frame = Universal::physical(&mut s, Universal::FRAME_LABEL, |s, a| {
+        let b = s.select(ram, a);
+        let z = s.bv_zero(8);
+        Ok(s.eq(b, z))
+    })?;
+    let known_frame = instances(&mut s, &[frame], &candidates)?;
+    let r0 = s.select(ram, zero);
+    let z8 = s.bv_zero(8);
+    let r0_is_zero = s.eq(r0, z8);
+    let bad = s.not(r0_is_zero);
+    assert!(
+        matches!(s.check_sat_assuming(&[known_frame, bad]), sat_smt::SolveResult::Sat(_)),
+        "non-byte map select must not instantiate physical byte-RAM frame"
+    );
+    // Out-of-range non-byte map select (1 not in [0, 1)) must not fire unguarded.
+    let p1 = s.select(map, one);
+    let p1_eq_0 = s.eq(p1, zero);
+    let p1_eq_1 = s.eq(p1, one);
+    let mut oob_candidates = Vec::new();
+    selected_indices(&s, &[p1_eq_0], &mut oob_candidates);
+    let bounded_oob = Universal::new(&mut s, "P_zero_oob", zero, one, |s, j| {
+        let pj = s.select(map, j);
+        let z = s.bv_zero(64);
+        Ok(s.eq(pj, z))
+    })?;
+    let known_oob = instances(&mut s, &[bounded_oob], &oob_candidates)?;
+    assert!(
+        matches!(s.check_sat_assuming(&[known_oob, p1_eq_1]), sat_smt::SolveResult::Sat(_)),
+        "range guard must prevent instantiating P[1] from [0, 1)"
+    );
+    // Relative-base universal must also ignore ReadMap selects.
+    let rel = Universal::new(&mut s, "rel_byte", zero, one, |s, j| {
+        let b = s.select(ram, j);
+        let z = s.bv_zero(8);
+        Ok(s.eq(b, z))
+    })?
+    .relative_to(&s, zero)?;
+    let known_rel = instances(&mut s, &[rel], &candidates)?;
+    assert!(
+        matches!(s.check_sat_assuming(&[known_rel, bad]), sat_smt::SolveResult::Sat(_)),
+        "non-byte map select must not instantiate relative-base byte universal"
+    );
+    Ok(())
+}
+
+#[test]
 fn functional_map_store_preserves_prefix_and_updates_successor() -> Result<(), Error> {
     let mut s = Solver::new();
     let raw = s.declare_array("P", 8, 8);

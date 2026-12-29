@@ -305,11 +305,7 @@ impl Miter {
         let mut candidates = vec![Candidate::Cursor(j)];
         // Ground the old frame at physical bytes actually selected by this
         // new goal. Never re-scan the generated instances.
-        for term in s.topological(&[holds]) {
-            if matches!(s.kind(term), sat_smt::Kind::Select) {
-                candidates.push(Candidate::ReadMem(s.arg(term, 1)));
-            }
-        }
+        logic::selected_indices(s, &[holds], &mut candidates);
         let premise = instances(s, &ground.facts, &candidates)?;
         let not = s.not(holds);
         let bad = s.and(&[path, premise, not]);

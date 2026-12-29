@@ -216,6 +216,7 @@ impl Failure {
         for candidate in candidates {
             let kind = match candidate {
                 Candidate::ReadMem(_) => "ReadMem",
+                Candidate::ReadMap(_) => "ReadMap",
                 Candidate::Cursor(_) => "cursor",
                 Candidate::Explicit(name, _) => name,
             };

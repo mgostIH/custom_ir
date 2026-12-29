@@ -580,6 +580,7 @@ impl Execution<1> for Native<'_, '_> {
                         Candidate::Cursor(_) => arm.cursor(term),
                         Candidate::Explicit(name, _) => arm.instantiate(name, term),
                         Candidate::ReadMem(_) => arm.read_mem(term),
+                        Candidate::ReadMap(_) => arm.candidates.push(Candidate::ReadMap(term)),
                     }
                 }
                 if !p.cut {

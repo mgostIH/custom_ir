@@ -984,14 +984,15 @@ mod tests {
     fn projection_guards_use_both_host_assumptions_and_pay_even_on_error() -> Result<(), String> {
         let f = ir_core::text::parse("fn @empty() -> () { entry: ret }")?;
         let c = Contract::default();
-        for (implied, cap) in [(true, 20_000), (false, 20_000), (true, 16)] {
+        // Difference-logic guard: B1 discharges `x < y && y < z => x < z` in 0 SAT gates.
+        for implied in [true, false] {
             let mut stats = CompareStats::default();
             let mut plan = EnginePlan::new([&f; 2], &c, &mut stats)?;
             plan.config.prop_steps = 0;
             plan.config.exhaustive_limit = 0;
-            let mut remaining = RamLimits { max_gates: cap, ..Default::default() };
+            let mut remaining = RamLimits { max_gates: 20_000, ..Default::default() };
             let initial_ticks = remaining.max_ticks;
-            let result: Result<_, String> = plan.with_engine(&mut remaining, None, |e, _| {
+            plan.with_engine(&mut remaining, None, |e, _| {
                 let s = &mut e.s;
                 let x = s.declare_bv("x", 64);
                 let y = s.declare_bv("y", 64);
@@ -1005,6 +1006,39 @@ mod tests {
                 // In particular a refusal must leave the complement feasible.
                 let invalid = s.not(guard);
                 assert_eq!(solve(s, &[host.domain, host.path, invalid])?.is_none(), implied);
+                Ok::<_, RamError>(Verdict::Equivalent(Proof::Complete))
+            })?;
+            if implied {
+                assert_eq!(stats.gates, 0);
+            } else {
+                assert!(stats.gates > 0);
+            }
+            assert_eq!(remaining.max_gates, 20_000u64.saturating_sub(stats.gates));
+            assert!(remaining.max_ticks < initial_ticks);
+        }
+        // Nonlinear guard `(x & z == x) && (x != z) => x < z` stays outside B1/B2/B3,
+        // verifying gate-limit enforcement and fee deduction on both ok and error paths.
+        for cap in [20_000, 16] {
+            let mut stats = CompareStats::default();
+            let mut plan = EnginePlan::new([&f; 2], &c, &mut stats)?;
+            plan.config.prop_steps = 0;
+            plan.config.exhaustive_limit = 0;
+            let mut remaining = RamLimits { max_gates: cap, ..Default::default() };
+            let initial_ticks = remaining.max_ticks;
+            let result: Result<_, String> = plan.with_engine(&mut remaining, None, |e, _| {
+                let s = &mut e.s;
+                let x = s.declare_bv("x", 64);
+                let z = s.declare_bv("z", 64);
+                let masked = s.bvand(x, z);
+                let eq = s.eq(x, z);
+                let host = ProjectionHost {
+                    domain: s.eq(masked, x), path: s.not(eq),
+                    canonical_48: true, window: None, has_overlay: false,
+                };
+                let guard = s.bvult(x, z);
+                assert!(host.discharges(s, guard)?);
+                let invalid = s.not(guard);
+                assert!(solve(s, &[host.domain, host.path, invalid])?.is_none());
                 Ok(Verdict::Equivalent(Proof::Complete))
             });
             if cap == 16 {
