@@ -8,6 +8,7 @@ use super::{
     lemma::{bind, clean, reserve, scoped_order},
     segment::boolean,
 };
+use arch_common::{registers::x86, target::Isa};
 use ir_core::{
     ast::{BlockId, RegId, Term as Exit},
     provenance::Site,
@@ -123,8 +124,9 @@ pub enum ObservationPolicy {
     Return,
     /// Preserve all registers other than the result.
     Register(RegId),
-    /// Preserve the verified target ABI's nonvolatile registers. Even a
-    /// nonvolatile result register must satisfy the preservation obligation.
+    /// Preserve the verified target ABI's nonvolatile registers (even if
+    /// selected as the result), and PC/SP on a plain IR return. On x86-64
+    /// require DF clear on entry and return, and preserve MXCSR[15:6].
     AbiRegister(RegId),
 }
 
@@ -513,6 +515,15 @@ impl Run<'_> {
         } else {
             None
         };
+        let x86_abi = matches!(policy, ObservationPolicy::AbiRegister(_))
+            && plan.target().profile().isa() == Isa::X86_64;
+        if x86_abi {
+            // SysV and Win64 require forward direction at call boundaries.
+            // Domain coverage must prove this, not silently exclude callers.
+            let zero = s.bv_zero(1);
+            let forward = s.eq(plan.entry().reg(x86::DF)?, zero);
+            plan.requires = s.and2(plan.requires, forward);
+        }
         let exit = plan.exit();
         let output = match (policy, exit.returns()) {
             (ObservationPolicy::Return, [value]) => *value,
@@ -541,12 +552,33 @@ impl Run<'_> {
         };
         if let ObservationPolicy::AbiRegister(_) = policy {
             // Procedure::new checked the original's ABI digest and register bank.
-            let saved = plan.target().abi().callee_saved;
-            if saved.is_empty() {
+            let abi = plan.target().abi();
+            if abi.callee_saved.is_empty() {
                 return Err(Error::AbiMismatch);
             }
-            for &reg in saved {
+            for &reg in abi.callee_saved {
                 preserve(reg)?;
+            }
+            if return_regs.is_none() {
+                for reg in [plan.target().bank().pc, abi.stack_pointer] {
+                    if !abi.callee_saved.contains(&reg) {
+                        preserve(reg)?;
+                    }
+                }
+            }
+            if x86_abi {
+                preserve(x86::DF)?;
+                let before = plan.entry().reg(x86::MXCSR)?;
+                let after = exit.reg(x86::MXCSR)?;
+                if before != after {
+                    // Exception status [5:0] is volatile; controls [15:6]
+                    // include DAZ, the exception masks, rounding and FTZ.
+                    let mask = s.bv_u64(0xffc0, 32);
+                    let before = s.bvand(before, mask);
+                    let after = s.bvand(after, mask);
+                    let controls = s.eq(before, after);
+                    effects = s.and2(effects, controls);
+                }
             }
         } else {
             for &reg in plan.entry().registers().keys() {

@@ -89,12 +89,16 @@ impl CRC32CSpec {
         let ptr = raw.declare("bytes", u64_sort);
         let len = raw.declare("n", u64_sort);
         let sp = raw.declare("entry SP", u64_sort);
+        let df = raw.declare("entry DF", RawSort::bv(1)?);
         let input = StreamInput {
             snapshot,
             base: ptr.expr(),
             length: len.expr(),
             element_width: 8,
         };
+        let layout = requested(raw, input, sp.expr())?;
+        let zero = raw.bv(BvVal::zero(1));
+        let forward = raw.apply(RawOp::Eq, &[df.expr(), zero])?;
         let domain = StreamDomain {
             bindings: MachineBindings::from([
                 (MachineSlot::Ram, snapshot),
@@ -102,8 +106,9 @@ impl CRC32CSpec {
                 (MachineSlot::Register(X86Reg::RSI.id()), ptr),
                 (MachineSlot::Register(X86Reg::RDX.id()), len),
                 (MachineSlot::Register(X86Reg::RSP.id()), sp),
+                (MachineSlot::Register(X86Reg::DF.id()), df),
             ]),
-            requested: requested(raw, input, sp.expr())?,
+            requested: raw.apply(RawOp::And, &[layout, forward])?,
         };
         let external = projection::extract(raw, seed.expr(), 0, 32)?;
         let initial = raw.apply(RawOp::BvNot, &[external])?;
