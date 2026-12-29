@@ -112,6 +112,7 @@ fn record_witness(
 /// bind the actual graph, semantics, domain, observations and dependencies.
 #[derive(Debug)]
 pub struct Checked {
+    pub(super) proposed: Term,
     progress: Progress,
     evidence: Vec<(Origin, UnsatCert)>,
     plan: ObligationPlan,
@@ -320,6 +321,7 @@ impl Miter {
     }
 }
 
+pub(super) type Proposal<'a> = dyn Fn(&mut Terms) -> Result<Term, Error> + 'a;
 pub(super) type Replay<'a> = dyn FnMut(&mut Solver, &Model, &mut Diagnostic, Option<Term>) + 'a;
 
 pub(super) enum Accounting<'a> {
@@ -418,7 +420,7 @@ impl<const N: usize> PhaseGraph<N> {
         self.check_detailed(
             s,
             requested,
-            proposed,
+            &|_| Ok(proposed),
             execution,
             edge_budget,
             Options::default(),
@@ -438,7 +440,7 @@ impl<const N: usize> PhaseGraph<N> {
         self.check_detailed(
             s,
             requested,
-            proposed,
+            &|_| Ok(proposed),
             execution,
             edge_budget,
             Options {
@@ -452,7 +454,7 @@ impl<const N: usize> PhaseGraph<N> {
         &self,
         s: &mut Solver,
         requested: Term,
-        proposed: Term,
+        propose: &Proposal<'_>,
         execution: &impl Execution<N>,
         edge_budget: usize,
         options: Options<'_, '_>,
@@ -462,14 +464,7 @@ impl<const N: usize> PhaseGraph<N> {
             replay,
         } = options
         else {
-            return self.run(
-                s,
-                requested,
-                Some(proposed),
-                execution,
-                edge_budget,
-                options,
-            );
+            return self.run(s, requested, Some(propose), execution, edge_budget, options);
         };
         let start = s.len();
         attempt.reserve_nodes(start, 0)?;
@@ -488,7 +483,7 @@ impl<const N: usize> PhaseGraph<N> {
         let result = self.run(
             s,
             requested,
-            Some(proposed),
+            Some(propose),
             execution,
             edge_budget,
             Options {
@@ -521,7 +516,7 @@ impl<const N: usize> PhaseGraph<N> {
         &self,
         s: &mut Solver,
         domain: Term,
-        proposed: Option<Term>,
+        propose: Option<&Proposal<'_>>,
         execution: &impl Execution<N>,
         mut edge_budget: usize,
         mut options: Options<'_, '_>,
@@ -536,8 +531,8 @@ impl<const N: usize> PhaseGraph<N> {
         let mut evidence = Vec::new();
         let mut obligations = Vec::new();
         let mut queries = Vec::new();
-        let exact = proposed.is_some();
-        if let Some(proposed) = proposed {
+        let exact = propose.is_some();
+        let proposed = if let Some(propose) = propose {
             let entry_witness = record_witness(
                 &mut obligations,
                 root_context,
@@ -545,10 +540,8 @@ impl<const N: usize> PhaseGraph<N> {
                 LiveExpr::new(s, domain),
                 WitnessKind::Entry,
             );
-            // Reserve the ID, but let domain check inhabitation before
-            // allocating the negation needed for coverage.
             let coverage = ObligationId(arena, obligations.len());
-            logic::domain(s, domain, proposed, |s, query, roots| {
+            let proposed = logic::domain(s, domain, propose, |s, query, roots| {
                 let purpose = match query {
                     DomainQuery::Inhabited => QueryPurpose::Witness {
                         kind: WitnessKind::Entry,
@@ -575,7 +568,10 @@ impl<const N: usize> PhaseGraph<N> {
                     EvidenceKind::Solver
                 },
             });
-        }
+            proposed
+        } else {
+            domain
+        };
         let cuts =
             self.phases.iter().enumerate().filter_map(|(i, phase)| {
                 (phase.boundary == Boundary::Cut).then_some(Origin::Cut(i))
@@ -903,6 +899,7 @@ impl<const N: usize> PhaseGraph<N> {
         }
         let contexts = ContextArena::freeze(arena, &parents)?;
         Ok(Checked {
+            proposed,
             progress: self.progress,
             evidence,
             plan: ObligationPlan {

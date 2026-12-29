@@ -103,7 +103,6 @@ pub(super) struct Summary {
     pub written: BTreeSet<RegId>,
     pub memory: bool,
     pub requires: Term,
-    pub proposed: Term,
     pub ensures: Clauses,
     pub layout: Layout,
     pub assumptions: BTreeSet<String>,
@@ -140,7 +139,7 @@ impl CheckedSummary {
         self.0.requires
     }
     pub fn proposed(&self) -> Term {
-        self.0.proposed
+        self.0.checked.proposed
     }
     pub fn ensures(&self) -> &Clauses {
         &self.0.ensures

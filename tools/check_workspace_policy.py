@@ -130,26 +130,15 @@ def identifier_end(source: str, pos: int) -> int:
     return pos
 
 
-DocComments = list[tuple[int, int]]
-
-
-def rust_tokens(source: str, docs: list[DocComments] | None = None) -> Iterator[tuple[str, int]]:
+def rust_tokens(source: str) -> Iterator[tuple[str, int]]:
     """Yield significant tokens and offsets, keeping literals opaque."""
     pos = shebang_end(source)
-    group = None
     while match := RUST_TOKEN.search(source, pos):
         start, pos = match.span()
         kind = match.lastgroup
         if kind in ("line", "block"):
             pos = line_end(source, pos) if kind == "line" else block_comment_end(source, pos)
-            if docs is not None and doc_comment(source, start):
-                if group is None:
-                    group = []
-                    docs.append(group)
-                group.append((start, pos))
             continue
-        # A fence on one item cannot consume the next item's documentation.
-        group = None
         if kind == "raw":
             close = '"' + match["raw"]
             end = source.find(close, pos)
@@ -167,39 +156,6 @@ def rust_tokens(source: str, docs: list[DocComments] | None = None) -> Iterator[
         elif kind == "ident":
             pos = identifier_end(source, pos)
         yield source[start:pos], start
-
-
-def rust_doctests(source: str, docs: DocComments) -> Iterator[tuple[int, str]]:
-    """Extract fenced Rust examples, retaining the first source line for diagnostics."""
-    fence = ""
-    first = 0
-    code: list[str] = []
-    for start, end in docs:
-        block = source[start + 1] == "*"
-        body = source[start + 3:end - 2 if block else end]
-        for i, line in enumerate(body.splitlines()):
-            if block:
-                line = line.lstrip().removeprefix("*")
-            text = line.strip()
-            if fence:
-                if text.startswith(fence) and not text.strip(fence[0]):
-                    if first:
-                        yield first, "\n".join(code)
-                        code.clear()
-                    fence = ""
-                elif first:
-                    # Rustdoc includes hidden lines and unescapes a leading ##.
-                    code.append(text[1:] if text.startswith(("# ", "##")) or text == "#" else line)
-            elif opening := re.fullmatch(r"(`{3,}|~{3,})([^`]*)", text):
-                fence, info = opening.groups()
-                tags = re.split(r"[\s,]+", info.strip())
-                rust = not info.strip() or "rust" in tags or re.fullmatch(
-                    r"no_run|should_panic|compile_fail|ignore(?:-.*)?|test_harness|standalone_crate|edition\d+",
-                    tags[0],
-                )
-                first = source.count("\n", 0, start) + i + 2 if rust else 0
-    if fence and first:
-        yield first, "\n".join(code)
 
 
 def meta_args(tokens: list[str]) -> Iterator[list[str]]:
@@ -268,22 +224,17 @@ def literal_path(token: str) -> str:
         raise ValueError("invalid escape in Rust source path") from error
 
 
-def check_source(path: Path, source: str, root_module: bool, *, doctest_line: int = 0) -> Iterator[tuple[Path, str, str]]:
+def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[Path, str, str]]:
     """Audit the token stream and yield source references with diagnostic locations."""
     checker = path.is_relative_to(CHECKER_DIR)
-    docs = [] if checker and not doctest_line else None
     try:
-        lexed = list(rust_tokens(source, docs))
+        lexed = list(rust_tokens(source))
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error
-    if docs:
-        for group in docs:
-            for first, example in rust_doctests(source, group):
-                yield from check_source(path, example, False, doctest_line=first)
     tokens = [token for token, _ in lexed]
 
     def location(index: int) -> str:
-        line = source.count("\n", 0, lexed[index][1]) + (doctest_line or 1)
+        line = source.count("\n", 0, lexed[index][1]) + 1
         return f"{path}:{line}"
 
     def reference(index: int, arg: list[str], kind: str) -> tuple[str, str]:
@@ -410,7 +361,7 @@ def check_source(path: Path, source: str, root_module: bool, *, doctest_line: in
 
     if path in (ADAPTER_MAIN, MGBA_LIB, MGBA_MAIN) and not has_deny:
         raise ValueError(f"{path}: expected #![deny(unsafe_code)] among leading inner attributes")
-    if path == CHECKER_LIB and not doctest_line and not has_forbid:
+    if path == CHECKER_LIB and not has_forbid:
         raise ValueError(f"{path}: expected #![forbid(unsafe_code)] among leading inner attributes")
 
 
@@ -994,11 +945,12 @@ def check_workspace(root: Path) -> None:
                 isinstance(value, dict) and value.get("workspace") for value in package.values()
             ):
                 raise ValueError(f"{path}: standalone checker cannot inherit package fields")
-            if not any(
-                "lib" in target["kind"] and Path(target["src_path"]) == root / CHECKER_LIB
-                for target in cargo_targets
-            ):
+            library = next((target for target in cargo_targets if "lib" in target["kind"]), None)
+            if library is None or Path(library["src_path"]) != root / CHECKER_LIB:
                 raise ValueError(f"{path}: expected checker library at {CHECKER_LIB}")
+            # Only audited source targets may run, never code extracted from documentation.
+            if library.get("doctest") is not False:
+                raise ValueError(f"{path}: ir-cert-check requires [lib] doctest = false")
         elif name in AUDITED_CRATES:
             if "workspace" in lints or table(lints, "rust", path) != {"unsafe_code": "deny"}:
                 raise ValueError(f'{path}: expected [lints.rust] unsafe_code = "deny" only')

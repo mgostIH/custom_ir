@@ -130,6 +130,17 @@ pub(super) fn check_limited(
     saved.solver.check_sat_assuming(roots)
 }
 
+struct Retained<'a> {
+    budget: &'a mut AttemptBudget,
+    prior: u64,
+}
+
+impl Drop for Retained<'_> {
+    fn drop(&mut self) {
+        self.budget.retained = self.prior;
+    }
+}
+
 impl AttemptBudget {
     pub fn new(limits: Work, score_limit: u64) -> Self {
         Self {
@@ -189,11 +200,12 @@ impl AttemptBudget {
                 ..Peaks::default()
             },
         )?;
-        let prior = self.retained;
-        self.retained = prior.saturating_add(bytes as u64);
-        let result = build(self);
-        self.retained = prior;
-        result
+        let guard = Retained {
+            prior: self.retained,
+            budget: self,
+        };
+        guard.budget.retained = guard.prior.saturating_add(bytes as u64);
+        build(guard.budget)
     }
 
     pub fn reserve(&mut self, work: Work, live: Peaks) -> Result<(), Exhaustion> {

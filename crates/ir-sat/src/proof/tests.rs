@@ -241,6 +241,28 @@ fn both_query_budgets_respect_caller_limits_and_restore_after_failure() {
 }
 
 #[test]
+fn retained_bytes_restore_the_outer_reservation_on_unwind() -> Result<(), Error> {
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+        live_nodes: u64::MAX,
+        retained_bytes: 10,
+    });
+    budget.with_retained(4, |budget| {
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            budget.with_retained::<()>(6, |_| panic!("interrupted build"))
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(
+            budget.with_retained(7, |_| Ok(())),
+            Err(Error::Resource(Exhaustion::BudgetExceeded(
+                "retained_bytes"
+            )))
+        );
+        budget.with_retained(6, |_| Ok(()))
+    })?;
+    budget.with_retained(10, |_| Ok(()))
+}
+
+#[test]
 fn query_limits_are_restored_even_on_unwind() {
     for lifetime in [true, false] {
         let mut s = Solver::new();

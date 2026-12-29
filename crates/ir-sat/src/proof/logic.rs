@@ -38,25 +38,29 @@ pub(super) enum DomainQuery {
 pub(super) fn domain(
     s: &mut Solver,
     requested: Term,
-    proved: Term,
+    propose: impl FnOnce(&mut Terms) -> Result<Term, Error>,
     mut query: impl FnMut(&mut Solver, DomainQuery, &[Term]) -> Result<Option<sat_smt::Model>, Error>,
-) -> Result<(), Error> {
+) -> Result<Term, Error> {
     if !s.assertions().is_empty() {
         return Err(Error::AmbientAssertions);
     }
     boolean(s, requested)?;
-    boolean(s, proved)?;
-    validate(s, &[requested, proved], None)?;
+    validate(s, &[requested], None)?;
     if query(s, DomainQuery::Inhabited, &[requested])?.is_none() {
         return Err(Error::EmptyDomain(Origin::Entry));
     }
+    // A proposal can require fresh layout predicates and conjunctions.
+    // They must not compete with the independent witness for arena space.
+    let proved = propose(s)?;
     if requested != proved {
+        boolean(s, proved)?;
+        validate(s, &[proved], None)?;
         let missing = s.not(proved);
         if query(s, DomainQuery::CoversRequested, &[requested, missing])?.is_some() {
             return Err(Error::NarrowedDomain);
         }
     }
-    Ok(())
+    Ok(proved)
 }
 
 #[derive(Clone, Debug)]
@@ -257,7 +261,12 @@ impl Universal {
 
     pub fn prove(&self, s: &mut Solver, requested: Term) -> Result<ProvedUniversal, Error> {
         self.independent(s, &[requested])?;
-        domain(s, requested, requested, |s, _, roots| Ok(query(s, roots)?))?;
+        domain(
+            s,
+            requested,
+            |_| Ok(requested),
+            |s, _, roots| Ok(query(s, roots)?),
+        )?;
         let (j, holds) = self.introduce(s)?;
         let bad = s.not(holds);
         if let Some(model) = query(s, &[requested, bad])? {

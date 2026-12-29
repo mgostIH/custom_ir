@@ -20,6 +20,7 @@ unwrap_used = "warn"
 wildcard_enum_match_arm = "deny"
 """
 CHECKER_LINTS = ROOT_LINTS.replace("workspace.lints", "lints")
+CHECKER_CONFIG = "[lib]\ndoctest = false\n" + CHECKER_LINTS
 EXPLICIT_LINTS = CHECKER_LINTS.replace('"forbid"', '"deny"')
 CHECKER = "crates/ir-cert-check/src/lib.rs"
 CHECKER_FORBID = "#![forbid(unsafe_code)]\n"
@@ -74,7 +75,7 @@ class WorkspacePolicy(unittest.TestCase):
             check_workspace(self.root)
 
     def test_checker_requires_unconditional_crate_level_forbid(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         path = CHECKER
         for source in ("", "#![deny(unsafe_code)]", "// #![forbid(unsafe_code)]",
                        "#![cfg_attr(test, forbid(unsafe_code))]", "mod inner { #![forbid(unsafe_code)] }"):
@@ -92,11 +93,11 @@ class WorkspacePolicy(unittest.TestCase):
                 self.member("ir-cert-check", lints)
                 self.reject(manifest, "must declare workspace lint levels explicitly")
         self.workspace('[workspace.package]\nlicense = "Apache-2.0"\n' + ROOT_LINTS)
-        self.member("ir-cert-check", "license.workspace = true\n" + CHECKER_LINTS)
+        self.member("ir-cert-check", "license.workspace = true\n" + CHECKER_CONFIG)
         self.reject(manifest, "cannot inherit package fields")
 
     def test_checker_forbids_macro_definitions_and_inclusion_tokens_member_wide(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID)
         test = "crates/ir-cert-check/tests/check.rs"
         for name in ("macro_rules", "include", "include_str", "include_bytes"):
@@ -114,7 +115,7 @@ class WorkspacePolicy(unittest.TestCase):
         self.reject(CHECKER, "ir-cert-check forbids macro_rules")
 
     def test_checker_matches_whole_rust_identifiers(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID + """
 fn ℘macro_rules() {}
 fn r#℮include() {}
@@ -127,39 +128,35 @@ fn include_str\u0301() {}
                 self.write(CHECKER, CHECKER_FORBID + f"{token}! m {{ () => {{}} }}")
                 self.reject(CHECKER, "ir-cert-check forbids macro_rules")
 
-    def test_checker_audits_fenced_rust_in_doc_comments(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
-        for source, token in (
-            ("/// ```rust\n/// macro_rules! m { () => {} }\n/// ```", "macro_rules"),
-            ("//! ```\n//! # use std::r#include as load;\n//! ```", "include"),
-            ('/**\n * ```rust,no_run\n * include_str!("a");\n * ```\n */', "include_str"),
-            ('/*!\n~~~no_run\nr#include_bytes!("a");\n~~~\n*/', "include_bytes"),
-            ('/// ```\n/// #[cfg_attr(test, path = "x.rs")] mod x;\n/// ```', "#[path]"),
-            ("/// ```text\nfn other() {}\n/// ```rust\n/// macro_rules! m {}\n/// ```", "macro_rules"),
-        ):
-            with self.subTest(source=source):
-                self.write(CHECKER, CHECKER_FORBID + source + "\nfn item() {}\n")
-                self.reject(CHECKER, f"ir-cert-check forbids {token}")
+    def test_checker_requires_disabled_library_doctests(self):
+        self.write(CHECKER, CHECKER_FORBID)
+        for setting in ("", "[lib]\ndoctest = true\n"):
+            with self.subTest(setting=setting):
+                self.member("ir-cert-check", setting + CHECKER_LINTS)
+                self.reject("crates/ir-cert-check/Cargo.toml", "requires [lib] doctest = false")
 
-    def test_checker_leaves_prose_non_rust_and_doctest_literals_opaque(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+    def test_checker_documentation_is_not_an_executable_target(self):
+        self.member("ir-cert-check", CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID + '''
 //! Reservations include scratch arrays. No `macro_rules` needed.
 /*! The include_bytes token is forbidden. */
-/// ```text
-/// macro_rules! display_only {}
-/// ```
 /// ```rust
-/// // include!("not code");
-/// assert_eq!("macro_rules", r#"macro_rules"#);
+/// macro_rules! display_only { () => {} }
 /// ```
-/** Prose about `include_str` and `macro_rules`. */
+/// > ```rust
+/// > include!("not code");
+/// > ```
+///
+///     use std::include_str;
+#[doc = r#"```rust
+include_bytes!("not code");
+```"#]
 fn item() {}
 ''')
         check_workspace(self.root)
 
     def test_checker_forbids_module_redirects_including_nested_cfg_attr(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         for attr in (
             'path = "local.rs"',
             'r#path = "../../ordinary/src/lib.rs"',
@@ -171,7 +168,7 @@ fn item() {}
                 self.reject(CHECKER, "ir-cert-check forbids #[path]")
 
     def test_checker_allows_modules_std_macros_and_opaque_literals_not_symlinks(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID + '''
 mod linked;
 // macro_rules! include!("x");
@@ -191,13 +188,13 @@ fn check() {
         self.reject(link, "symlink is not allowed")
 
     def test_checker_forbids_implicit_custom_build_target(self):
-        self.member("ir-cert-check", CHECKER_LINTS)
+        self.member("ir-cert-check", CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID)
         self.write("crates/ir-cert-check/build.rs", "fn main() {}")
         self.reject("crates/ir-cert-check/Cargo.toml", "forbids custom-build targets")
 
     def test_checker_forbids_explicit_custom_build_target(self):
-        self.member("ir-cert-check", 'build = "generate.rs"\n' + CHECKER_LINTS)
+        self.member("ir-cert-check", 'build = "generate.rs"\n' + CHECKER_CONFIG)
         self.write(CHECKER, CHECKER_FORBID)
         self.write("crates/ir-cert-check/generate.rs", "fn main() {}")
         self.reject("crates/ir-cert-check/Cargo.toml", "forbids custom-build targets")

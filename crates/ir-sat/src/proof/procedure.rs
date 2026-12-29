@@ -326,8 +326,7 @@ impl<'a> Procedure<'a> {
         Ok(())
     }
 
-    fn validate(&self, s: &mut Terms) -> Result<Term, Error> {
-        self.arena(s)?;
+    fn proposal(&self, s: &mut Terms) -> Result<Term, Error> {
         boolean(s, self.requested)?;
         boolean(s, self.requires)?;
         let mut roots = vec![self.requested, self.requires];
@@ -383,7 +382,8 @@ impl<'a> Procedure<'a> {
             logic::validate(s, &roots, Some(&scope))?;
         }
         let layout = self.layout.requirements(s, self.target(), self.entry.ram)?;
-        Ok(s.and2(self.requires, layout))
+        let conditions = s.and2(self.requires, layout);
+        Ok(s.and2(self.requested, conditions))
     }
 
     pub fn check(&self, s: &mut Solver, edge_budget: usize) -> Result<CheckedSummary, Error> {
@@ -486,10 +486,9 @@ impl<'a> Procedure<'a> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
-        let conditions = self.validate(s)?;
+        self.arena(s)?;
         boolean(s, requested)?;
         logic::validate(s, &[requested], Some(&self.entry.variables(s)))?;
-        let proposed = s.and2(self.requested, conditions);
         let address = self.program.entry();
         let name = format!(
             "{}:{}:{:#x}",
@@ -550,7 +549,7 @@ impl<'a> Procedure<'a> {
             phases.check_detailed(
                 s,
                 requested,
-                proposed,
+                &|s| self.proposal(s),
                 &machine,
                 edge_budget,
                 Options {
@@ -568,7 +567,6 @@ impl<'a> Procedure<'a> {
             written: self.written.clone(),
             memory: self.memory,
             requires: requested,
-            proposed,
             ensures: self.ensures.clone(),
             layout: self.layout.clone(),
             assumptions,

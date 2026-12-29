@@ -822,6 +822,66 @@ fn independently_requested_domain_and_diagnostic_replay_share_attempt_accounting
 }
 
 #[test]
+fn procedure_charges_the_proposal_only_after_requested_inhabitation() -> Test {
+    let program = ir(0, "fn @id(%x:bv64) -> bv64 { entry: ret %x }")?;
+    let setup = |term_limit| -> Result<_, Error> {
+        let mut s = Solver::with_config(sat_smt::Config {
+            term_limit,
+            ..Default::default()
+        });
+        let mut p = Procedure::new(&mut s, &program)?;
+        let x = p.entry().value(ValueId(0))?;
+        let one = s.bv_u64(1, 64);
+        let eight = s.bv_u64(8, 64);
+        p.requested = s.bvuge(x, one);
+        p.requires = s.bvule(x, eight);
+        let span = Slice::new(&mut s, p.target(), p.entry().ram(), x, one)?;
+        p.layout.reads.push(span);
+        let requested = s.eq(x, one);
+        let empty = s.ff();
+        Ok((s, p, requested, empty))
+    };
+
+    let (mut s, p, requested, _) = setup(u64::MAX)?;
+    let start = s.len() as u64;
+    let mut ample = budget();
+    let summary = p.check_requested_with_budget(&mut s, requested, 1, &mut ample)?;
+    let nodes = s.len() as u64 - start;
+    assert_eq!(ample.spent().expression_nodes, nodes);
+    let conditions = s.and2(p.requires, p.layout.reads[0].valid());
+    assert_eq!(summary.proposed(), s.and2(p.requested, conditions));
+
+    for (dimension, limits, score) in [
+        (
+            "expression_nodes",
+            Work {
+                expression_nodes: nodes - 1,
+                ..Work::UNLIMITED
+            },
+            u64::MAX,
+        ),
+        ("score", Work::UNLIMITED, ample.spent().score() - 1),
+    ] {
+        let (mut s, p, requested, _) = setup(u64::MAX)?;
+        let mut short = AttemptBudget::new(limits, score);
+        assert!(matches!(
+            p.check_requested_with_budget(&mut s, requested, 1, &mut short),
+            Err(Error::Resource(Exhaustion::BudgetExceeded(field))) if field == dimension
+        ));
+    }
+
+    let (mut s, p, _, empty) = setup(start)?;
+    assert_eq!(s.len() as u64, s.config().term_limit);
+    let mut tight = budget();
+    assert!(matches!(
+        p.check_requested_with_budget(&mut s, empty, 1, &mut tight),
+        Err(Error::EmptyDomain(Origin::Entry))
+    ));
+    assert_eq!(tight.spent().expression_nodes, 0);
+    Ok(())
+}
+
+#[test]
 fn diagnostic_replay_counts_concrete_returns_against_the_live_node_cap() -> Test {
     let program = ir(
         0,
