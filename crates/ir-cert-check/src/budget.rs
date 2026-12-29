@@ -62,7 +62,7 @@ impl CheckerBudget {
         Ok(())
     }
 
-    pub(crate) fn reserve<T>(&mut self, count: usize, at: ErrorLocation) -> Result<Vec<T>> {
+    fn account<T>(&mut self, count: usize, at: ErrorLocation) -> Result<()> {
         let bytes = count
             .checked_mul(size_of::<T>())
             .ok_or_else(|| at.exceeded("allocation size"))?;
@@ -70,11 +70,28 @@ impl CheckerBudget {
             return Err(at.exceeded("allocation limit"));
         }
         self.charge(count, at)?;
+        self.allocated += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn reserve<T>(&mut self, count: usize, at: ErrorLocation) -> Result<Vec<T>> {
+        self.account::<T>(count, at)?;
         let mut vec = Vec::new();
         vec.try_reserve_exact(count)
             .map_err(|_| at.exceeded("allocation failed"))?;
-        self.allocated += bytes;
         Ok(vec)
+    }
+
+    /// Only for scratch whose final size is not known before traversal.
+    pub(crate) fn push<T>(&mut self, vec: &mut Vec<T>, value: T, at: ErrorLocation) -> Result<()> {
+        if vec.len() == vec.capacity() {
+            let extra = vec.len().max(4);
+            self.account::<T>(extra, at)?;
+            vec.try_reserve_exact(extra)
+                .map_err(|_| at.exceeded("scratch allocation failed"))?;
+        }
+        vec.push(value);
+        Ok(())
     }
 
     pub(crate) fn filled<T: Copy>(

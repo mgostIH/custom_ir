@@ -89,6 +89,8 @@ pub enum Rule {
     RefuteFalse,
     Contradiction(ProofId),
     Refute(ProofId, ProofId),
+    Affine(crate::gf2::AffineEquality),
+    Algebraic(crate::exchange::Algebraic),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -534,6 +536,14 @@ impl<'a> JudgmentChecker<'a> {
                     return Ok(false);
                 };
                 [a, b, d] == [from, c, to]
+            }
+            (TermEq { .. } | Refutation { .. }, Affine(proof)) => {
+                crate::gf2::equality(&self.dag, out, proof, budget, self.at)?;
+                true
+            }
+            (&Refutation { formula }, Algebraic(proof)) => {
+                crate::exchange::check(&self.dag, formula, proof, budget, self.at)?;
+                true
             }
             (&Refutation { formula }, RefuteFalse) => self.expr(formula)?.op == Op::Bool(false),
             (&Refutation { formula }, &Contradiction(p)) => {
