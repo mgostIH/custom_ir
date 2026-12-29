@@ -17,13 +17,38 @@ pub(super) fn fresh_arena() -> u32 {
         .expect("semantic arena identity space exhausted")
 }
 
+/// Array indices in the live SMT profile are exactly 1 through 64 bits.
+/// ```compile_fail
+/// use ir_sat::proof::RawOp;
+/// use std::num::NonZeroU16;
+/// let op = RawOp::ConstArray(NonZeroU16::new(65).expect("nonzero"));
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ArrayIndexWidth(NonZeroU16);
+
+impl TryFrom<NonZeroU16> for ArrayIndexWidth {
+    type Error = Error;
+
+    fn try_from(width: NonZeroU16) -> Result<Self, Error> {
+        if width.get() > 64 {
+            return Err(Error::Unsupported("array index wider than 64 bits".into()));
+        }
+        Ok(Self(width))
+    }
+}
+
+impl ArrayIndexWidth {
+    pub fn get(self) -> u16 {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RawSort {
     Bool,
     Bv(NonZeroU16),
-    /// The SMT backend supports array indices of 1 through 64 bits.
     Array {
-        index: NonZeroU16,
+        index: ArrayIndexWidth,
         value: NonZeroU16,
     },
 }
@@ -33,15 +58,6 @@ impl RawSort {
         Ok(Self::Bv(NonZeroU16::new(width).ok_or(Error::InvalidTerm)?))
     }
 
-    fn supported(self) -> Result<Self, Error> {
-        if let Self::Array { index, .. } = self
-            && index.get() > 64
-        {
-            return Err(Error::Unsupported("array index wider than 64 bits".into()));
-        }
-        Ok(self)
-    }
-
     fn width(self) -> Result<u16, Error> {
         if let Self::Bv(w) = self {
             Ok(w.get())
@@ -49,14 +65,12 @@ impl RawSort {
             Err(Error::InvalidTerm)
         }
     }
-}
 
-impl From<RawSort> for Sort {
-    fn from(sort: RawSort) -> Self {
-        match sort {
-            RawSort::Bool => Self::Bool,
-            RawSort::Bv(w) => Self::BitVec(w.get().into()),
-            RawSort::Array { index, value } => Self::Array {
+    fn solver_sort(self) -> Sort {
+        match self {
+            Self::Bool => Sort::Bool,
+            Self::Bv(w) => Sort::BitVec(w.get().into()),
+            Self::Array { index, value } => Sort::Array {
                 index: index.get().into(),
                 value: value.get().into(),
             },
@@ -124,7 +138,7 @@ pub enum RawOp {
     Sext(u16),
     Select,
     Store,
-    ConstArray(NonZeroU16),
+    ConstArray(ArrayIndexWidth),
 }
 
 impl RawOp {
@@ -146,15 +160,16 @@ impl RawOp {
             (Concat, [a, b]) => RawSort::bv(a.width()?.checked_add(b.width()?).ok_or(invalid)?),
             (Extract { hi, lo }, [a]) if lo <= hi && hi < a.width()? => RawSort::bv(hi - lo + 1),
             (Zext(n) | Sext(n), [a]) => RawSort::bv(a.width()?.checked_add(n).ok_or(invalid)?),
-            (Select, [Array { index, value }, Bv(i)]) if index == i => Ok(Bv(*value)),
-            (Store, [a @ Array { index, value }, Bv(i), Bv(v)]) if index == i && value == v => {
+            (Select, [Array { index, value }, Bv(i)]) if index.get() == i.get() => Ok(Bv(*value)),
+            (Store, [a @ Array { index, value }, Bv(i), Bv(v)])
+                if index.get() == i.get() && value == v =>
+            {
                 Ok(*a)
             }
-            (ConstArray(index), [Bv(value)]) => Array {
+            (ConstArray(index), [Bv(value)]) => Ok(Array {
                 index,
                 value: *value,
-            }
-            .supported(),
+            }),
             _ => Err(invalid),
         }
     }
@@ -255,7 +270,7 @@ impl RawExprArena {
     }
 
     pub fn sort(&self, id: ExprId) -> Result<RawSort, Error> {
-        self.node(id)?.sort.supported()
+        Ok(self.node(id)?.sort)
     }
 
     fn insert(&mut self, sort: RawSort, kind: RawKind, args: &[ExprId]) -> ExprId {
@@ -327,9 +342,6 @@ impl RawExprArena {
         while let Some(id) = stack.pop() {
             let node = self.node(id)?;
             if !std::mem::replace(&mut seen[id.index as usize], true) {
-                // Infallible declaration/binder creation can carry an unsupported
-                // sort. Reject the entire reachable DAG before any SMT allocation.
-                node.sort.supported()?;
                 stack.extend_from_slice(node.args());
             }
         }
@@ -357,7 +369,7 @@ impl RawExprArena {
         let mut bound = HashMap::with_capacity(bindings.len());
         for &(decl, term) in bindings {
             if term.index() >= s.len()
-                || Sort::from(self.sort(decl.0)?) != s.sort(term)
+                || self.sort(decl.0)?.solver_sort() != s.sort(term)
                 || bound.insert(decl.0.index, term).is_some()
             {
                 return Err(Error::InvalidTerm);
@@ -376,7 +388,7 @@ impl RawExprArena {
                 RawKind::Declaration(name) | RawKind::Bound(name) => bound
                     .get(&id.index)
                     .copied()
-                    .unwrap_or_else(|| s.declare(name, n.sort.into())),
+                    .unwrap_or_else(|| s.declare(name, n.sort.solver_sort())),
                 RawKind::Apply(op) => {
                     let child =
                         |i: usize| lowering.lookup(n.args[i].index).expect("topological child");

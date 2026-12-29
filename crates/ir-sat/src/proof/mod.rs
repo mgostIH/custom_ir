@@ -42,8 +42,8 @@ pub use evidence::{
     ScopedEvidence, SemanticsProfile, SubjectKey, TerminationRequirement, UndefinedChoices,
 };
 pub use expr::{
-    BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena, RawKind, RawNode, RawOp,
-    RawSort,
+    ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena, RawKind,
+    RawNode, RawOp, RawSort,
 };
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};

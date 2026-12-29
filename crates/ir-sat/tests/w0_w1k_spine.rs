@@ -312,34 +312,40 @@ fn raw_formula_survives_solver_simplification_and_multiple_invocations() -> Test
 }
 
 #[test]
-fn unsupported_array_indices_are_rejected_before_smt_construction() {
-    let mut raw = RawExprArena::new();
-    let index = NonZeroU16::new(65).expect("index");
-    let zero = raw.bv(BvVal::from_u128(0, 8));
-    assert!(matches!(
-        raw.apply(RawOp::ConstArray(index), &[zero]),
-        Err(Error::Unsupported(_))
-    ));
-    let sort = RawSort::Array {
-        index,
-        value: NonZeroU16::new(8).expect("byte"),
-    };
-    let a = raw.declare("a", sort).expr();
-    let b = raw.binder("b", sort).expr();
-    let valid = raw.declare("valid", RawSort::Bool).expr();
-    let mut s = Terms::new();
-    let before = s.len();
-    for invalid in [a, b] {
+fn live_array_indices_are_checked_before_raw_construction() -> Test {
+    for width in [65, u16::MAX] {
         assert!(matches!(
-            raw.lower(&mut s, &[valid, invalid]),
-            Err(Error::Unsupported(_))
-        ));
-        assert_eq!(s.len(), before);
-        assert!(matches!(
-            raw.apply(RawOp::Eq, &[invalid, invalid]),
+            ArrayIndexWidth::try_from(NonZeroU16::new(width).expect("width")),
             Err(Error::Unsupported(_))
         ));
     }
+    let mut raw = RawExprArena::new();
+    let zero = raw.bv(BvVal::from_u128(0, 8));
+    let mut s = Terms::new();
+    for width in [1, 64] {
+        let index = ArrayIndexWidth::try_from(NonZeroU16::new(width).expect("width"))?;
+        let sort = RawSort::Array {
+            index,
+            value: NonZeroU16::new(8).expect("byte"),
+        };
+        let roots = [
+            raw.declare("a", sort).expr(),
+            raw.binder("b", sort).expr(),
+            raw.apply(RawOp::ConstArray(index), &[zero])?,
+        ];
+        let lowered = raw.lower(&mut s, &roots)?;
+        for root in roots {
+            assert_eq!(raw.sort(root)?, sort);
+            assert_eq!(
+                s.sort(lowered.term(&s, root)?),
+                Sort::Array {
+                    index: width.into(),
+                    value: 8
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -349,7 +355,7 @@ fn array_sorts_and_shared_deep_dag_are_checked_iteratively() -> Test {
     let one = raw.bv(BvVal::from_u128(1, 8));
     let index = raw.bv(BvVal::from_u128(17, 64));
     let array = raw.apply(
-        RawOp::ConstArray(NonZeroU16::new(64).expect("width")),
+        RawOp::ConstArray(NonZeroU16::new(64).expect("width").try_into()?),
         &[zero],
     )?;
     assert_eq!(
