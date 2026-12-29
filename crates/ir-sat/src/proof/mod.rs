@@ -38,8 +38,9 @@ pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, U
 pub use cut::{Annotation, Cut, Origin, Progress};
 pub use diagnostic::{Classification, Diagnostic, ReplayWitness};
 pub use evidence::{
-    ContractKey, EnvironmentKey, EvidenceGrade, ObservationKey, ProblemKey, SPINE_VERSION,
-    ScopedEvidence, SemanticsProfile, SubjectKey, TerminationRequirement, UndefinedChoices,
+    ContractKey, EnvironmentKey, EvidenceGrade, LiveReplayIdentity, ObservationKey, ProblemKey,
+    SPINE_VERSION, ScopedEvidence, SemanticsProfile, SubjectKey, TerminationRequirement,
+    UndefinedChoices,
 };
 pub use expr::{
     ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena, RawKind,

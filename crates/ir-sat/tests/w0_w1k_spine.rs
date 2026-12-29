@@ -1161,7 +1161,29 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
     let restricted = build(&specialized, None)?;
     assert_eq!(valid.subject(), restricted.subject());
     let run = ReplayService::entry(&valid, witness(&valid), None, Default::default())?;
-    assert_eq!(run.live_subjects(), &[SubjectKey::new(&bx_lr)]);
+    assert_eq!(run.identity(), valid.identity());
+    assert_eq!(run.identity().wire(), valid.subject());
+    assert_eq!(run.identity().originals(), &[SubjectKey::new(&bx_lr)]);
+    let independence = r::ReplayClaim::Independent {
+        point: r::ReplayPoint {
+            owner: entry,
+            site: Site::Term(BlockId(0)),
+            phase: r::Phase::Before,
+            occurrence: 0,
+        },
+        probe: r::Probe::Reached,
+        varied: Default::default(),
+    };
+    assert!(matches!(
+        valid.refute_pair(
+            &restricted,
+            [witness(&valid), witness(&restricted)],
+            &independence,
+            r::InputCoupling::Exact,
+            Default::default(),
+        ),
+        r::Answer::Inconclusive(r::Refusal::BodyMismatch)
+    ));
     let pair = ReplayService::coupled(
         &valid,
         &restricted,
@@ -1169,21 +1191,27 @@ fn original_replay_requires_bound_predicates_and_checks_additional_live_guards()
         r::InputCoupling::Exact,
         Default::default(),
     )?;
-    assert!(!pair.differs);
-    assert_eq!(pair.first.live_subjects(), run.live_subjects());
+    assert!(!pair.differs());
+    let (first, second) = pair.runs();
+    assert_eq!(first.identity(), run.identity());
     assert_eq!(
-        pair.second.live_subjects(),
+        second.identity().originals(),
         &[SubjectKey::new(&specialized)]
     );
-    assert_ne!(pair.first.live_subjects(), pair.second.live_subjects());
+    assert_ne!(first.identity(), second.identity());
     assert_eq!(
-        pair.first.observation().target,
+        first.observation().target,
         Some(Address {
             context: THUMB,
             pc: 0x0800_1000
         })
     );
     let excluded = build(&bx_lr, Some(r::Requirement::Predicate(no)))?;
+    assert_eq!(
+        valid.identity().originals(),
+        excluded.identity().originals()
+    );
+    assert_ne!(valid.identity(), excluded.identity());
     assert!(matches!(
         excluded.replay(witness(&excluded), None, Default::default()),
         Err(r::Refusal::UnprovedGuard)
@@ -1373,11 +1401,12 @@ fn paired_replay_runs_the_original_callee_and_couples_real_host_draws() -> Test 
         )
     };
     let result = pair(&right, 9)?;
-    assert!(result.differs);
-    assert_eq!(result.first.observation().returned[0].low_u64(), 10);
-    assert_eq!(result.second.observation().returned[0].low_u64(), 11);
-    assert_eq!(result.first.consumed_replies()[0].key.ordinal, 0);
-    assert!(!pair(&left, 9)?.differs);
+    assert!(result.differs());
+    let (first, second) = result.runs();
+    assert_eq!(first.observation().returned[0].low_u64(), 10);
+    assert_eq!(second.observation().returned[0].low_u64(), 11);
+    assert_eq!(first.consumed_replies()[0].key.ordinal, 0);
+    assert!(!pair(&left, 9)?.differs());
     assert!(matches!(pair(&right, 10), Err(r::Refusal::HostMismatch)));
     assert!(matches!(
         ReplayService::entry(

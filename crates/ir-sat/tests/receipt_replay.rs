@@ -479,6 +479,21 @@ fn child_fault_and_unmatched_exit_never_enter_continuation() -> Result<(), Refus
 }
 
 #[test]
+fn replay_identity_binds_unvisited_bodies_in_canonical_order() -> Result<(), Refusal> {
+    let program = |pc| ir(pc, "fn @p() -> () { entry: ret }");
+    let build = |order: [u64; 3]| {
+        let d = domain();
+        OriginalBodies::new(at(4), order.map(program), observation(&d), d, Default::default())
+    };
+    let a = build([8, 0, 4])?;
+    let b = build([4, 8, 0])?;
+    let replayed = run(&a, witness(&a, 0))?;
+    assert_eq!(replayed.identity(), b.identity());
+    assert!(replayed.identity().originals().iter().map(|p| p.entry()).eq([at(4), at(0), at(8)]));
+    Ok(())
+}
+
+#[test]
 fn paired_value_and_returning_bypass_enforce_unselected_bits_and_inputs() {
     let b = bodies(
         "fn @pair() -> () {entry: %v:bv8 = read_reg[0,bv8]
@@ -551,7 +566,18 @@ fn suffix_draws_are_per_channel_not_site_or_global_ordinal() {
     left.replies = Box::new([input(Site::Inst(BlockId(0),0),0,9), other]);
     let pair = |w| a.refute_pair(&b, [w, right.clone()], &ReplayClaim::Equivalent(b.subject()),
         InputCoupling::SharedStream, Default::default());
-    assert!(matches!(pair(left.clone()), Answer::Refuted(_)));
+    assert!(matches!(run(&a, left.clone()), Err(Refusal::Invalid(_))));
+    let Answer::Refuted(counter) = pair(left.clone()) else { panic!("coupled suffix") };
+    let paired = ir_sat::proof::ReplayService::coupled(
+        &a, &b, [left.clone(), right.clone()], InputCoupling::SharedStream, Default::default(),
+    ).expect("coupled suffix");
+    assert!(paired.differs());
+    for first in [paired.runs().0, counter.runs().0] {
+        assert_eq!(&*first.witness().replies, &left.replies[..1]);
+        let standalone = run(&a, first.witness().clone()).expect("normalized witness");
+        assert_eq!(standalone.observation(), first.observation());
+        assert_eq!(standalone.trace(), first.trace());
+    }
     left.replies[1].reply = Reply::Input { source: 4, value: byte(8) };
     assert!(matches!(pair(left), Answer::Inconclusive(Refusal::HostMismatch)));
 }

@@ -4,7 +4,10 @@
 use super::CheckedSummary;
 use crate::receipt::{self, Key, Program, ReplayedRun, wire};
 use ir_core::{ast::BlockId, provenance::Address};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const SPINE_VERSION: u32 = 2;
 
@@ -63,6 +66,37 @@ impl SubjectKey {
 
     pub fn entry(&self) -> Address {
         self.origin.entry()
+    }
+}
+
+/// Live replay binds both the v5 observation/premises and restrictions on
+/// every original, including unvisited callees. Neither component suffices.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveReplayIdentity {
+    wire: Key<receipt::SubjectTag>,
+    originals: Arc<[SubjectKey]>,
+}
+
+impl LiveReplayIdentity {
+    pub(crate) fn from_resolver(
+        wire: Key<receipt::SubjectTag>,
+        root: Address,
+        programs: &BTreeMap<Address, Program>,
+    ) -> Self {
+        let originals = std::iter::once(&programs[&root])
+            .chain(programs.values().filter(|p| p.entry() != root))
+            .map(SubjectKey::new)
+            .collect();
+        Self { wire, originals }
+    }
+
+    pub fn wire(&self) -> Key<receipt::SubjectTag> {
+        self.wire
+    }
+
+    /// Root first, then all other originals in address order.
+    pub fn originals(&self) -> &[SubjectKey] {
+        &self.originals
     }
 }
 

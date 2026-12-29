@@ -1,5 +1,27 @@
 use super::*;
-use crate::proof::{CoupledReplay, ReplayService};
+use crate::proof::ReplayService;
+
+/// Only successful coupling can bind these two runs and the host's verdict.
+/// ```compile_fail
+/// use ir_sat::proof::CoupledReplay;
+/// fn change(pair: &mut CoupledReplay) { pair.differs = !pair.differs(); }
+/// ```
+#[derive(Debug)]
+pub struct CoupledReplay {
+    first: ReplayedRun,
+    second: ReplayedRun,
+    differs: bool,
+}
+
+impl CoupledReplay {
+    pub fn runs(&self) -> (&ReplayedRun, &ReplayedRun) {
+        (&self.first, &self.second)
+    }
+
+    pub fn differs(&self) -> bool {
+        self.differs
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputCoupling {
@@ -34,11 +56,11 @@ pub(crate) fn coupled_draws<'a, K: Ord + Copy>(
     draws.iter().all(|(source, values)| values.iter().skip(next.get(source).copied().unwrap_or(0)).all(|v| v.1))
 }
 
-fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun, host: &HostContract) -> bool {
-    fn opaque(run: &ReplayedRun) -> impl Iterator<Item = &Reply> {
+fn coupled_replies(a: &PendingRun, b: &PendingRun, host: &HostContract) -> bool {
+    fn opaque(run: &PendingRun) -> impl Iterator<Item = &Reply> {
         run.witness.replies[..run.consumed].iter().map(|r| &r.reply).filter(|r| !matches!(r, Reply::Input { .. }))
     }
-    fn draws_by_ordinal(run: &ReplayedRun) -> impl Iterator<Item = ((u64, Width), &Bits, bool)> {
+    fn draws_by_ordinal(run: &PendingRun) -> impl Iterator<Item = ((u64, Width), &Bits, bool)> {
         let consumed = run.consumed;
         run.witness.replies.iter().enumerate().filter_map(move |(i, r)| {
             if let Reply::Input { value, .. } = &r.reply {
@@ -48,7 +70,7 @@ fn coupled_replies(a: &ReplayedRun, b: &ReplayedRun, host: &HostContract) -> boo
             }
         })
     }
-    fn draws_by_source(run: &ReplayedRun) -> impl Iterator<Item = (u32, &Bits, bool)> {
+    fn draws_by_source(run: &PendingRun) -> impl Iterator<Item = (u32, &Bits, bool)> {
         let consumed = run.consumed;
         run.witness.replies.iter().enumerate().filter_map(move |(i, r)| {
             if let Reply::Input { source, value } = &r.reply {
@@ -121,12 +143,6 @@ fn observable_difference(
                 || !same_ram(&x.memory, &y.memory, default)
         })
 }
-impl ReplayedRun {
-    /// The exact dynamic prefix, excluding any shared-stream suffix.
-    pub fn consumed_replies(&self) -> &[RecordedReply] {
-        &self.witness.replies[..self.consumed]
-    }
-}
 
 impl ReplayService {
     /// `point` selects a particular visit in an original invocation, never
@@ -152,7 +168,7 @@ impl ReplayService {
         let claim = ReplayClaim::Equivalent(right.subject());
         let (first, second) = left.execute_pair(right, witnesses, &claim, coupling, limits)?;
         let differs = observable_difference(first.observation(), second.observation(),
-            &left.observation.host, first.witness.initial.default_byte);
+            &left.observation.host, first.witness().initial.default_byte);
         Ok(CoupledReplay { first, second, differs })
     }
 }
@@ -267,7 +283,7 @@ impl OriginalBodies {
     ) -> Result<(ReplayedRun, ReplayedRun), Refusal> {
         let none = BTreeMap::new();
         let (point, varied) = match claim {
-            ReplayClaim::Independent { point, varied, .. } if self.subject() == other.subject() => {
+            ReplayClaim::Independent { point, varied, .. } if self.identity() == other.identity() => {
                 (Some(*point), varied)
             }
             ReplayClaim::Equivalent(id) if *id == other.subject() => {
@@ -288,9 +304,12 @@ impl OriginalBodies {
         let [mut a, mut b] = witnesses;
         self.share_unspecified(other, &mut a.initial, &b.initial);
         other.share_unspecified(self, &mut b.initial, &a.initial);
-        let shared = coupling == InputCoupling::SharedStream;
-        let first = self.execute(a, point, limits, shared, u64::MAX)?;
-        let second = other.execute(b, point, limits, shared, u64::MAX)?;
+        let replies = match coupling {
+            InputCoupling::Exact => ReplyConsumption::Complete,
+            InputCoupling::SharedStream => ReplyConsumption::PairedPrefix,
+        };
+        let first = self.execute(a, point, limits, replies, u64::MAX)?;
+        let second = other.execute(b, point, limits, replies, u64::MAX)?;
         if !coupled_replies(&first, &second, &self.observation.host)
             || !self.coupled_inputs(
                 other,
@@ -301,7 +320,7 @@ impl OriginalBodies {
         {
             return Err(Refusal::HostMismatch);
         }
-        Ok((first, second))
+        Ok((first.finish(), second.finish()))
     }
 
     fn pair(
@@ -313,7 +332,7 @@ impl OriginalBodies {
         limits: ReplayLimits,
     ) -> Result<ReplayedCounterexample, Refusal> {
         let (first, second) = self.execute_pair(other, witnesses, claim, coupling, limits)?;
-        let (l, r) = (&first.observation, &second.observation);
+        let (l, r) = (first.observation(), second.observation());
         let violation = match claim {
             ReplayClaim::Independent { probe, .. } if l.point.is_some() && r.point.is_some() => {
                 let (Some(x), Some(y)) = (l.value(*probe), r.value(*probe)) else {
@@ -335,7 +354,7 @@ impl OriginalBodies {
                     l,
                     r,
                     &self.observation.host,
-                    first.witness.initial.default_byte,
+                    first.witness().initial.default_byte,
                 ) =>
             {
                 Violation::Observations

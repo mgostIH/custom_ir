@@ -1,7 +1,7 @@
 //! Execute original bodies only. Call machines already own their continuation
 //! bindings when `step` yields Call. Neither SSA nor the host is reconstructed.
 use super::*;
-use crate::{proof::SubjectKey, spec};
+use crate::{proof::LiveReplayIdentity, spec};
 use arch_common::call::{CallBoundary, Continuation, ReturnBoundary, ReturnStorage, TokenRule};
 use ir_core::{
     ast::{Access, Endian, Op, Operand, Term, TrapReason, Width},
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 pub(super) mod environment;
 mod paired;
 use environment::Environment;
-pub use paired::InputCoupling;
+pub use paired::{CoupledReplay, InputCoupling};
 pub(crate) use paired::coupled_draws;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,12 +31,18 @@ impl Default for ReplayLimits {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReplyConsumption {
+    Complete,
+    PairedPrefix,
+}
+
 #[derive(Debug)]
 pub struct OriginalBodies {
     pub(super) entry: Address,
     pub(super) programs: BTreeMap<Address, Program>,
     ids: BTreeMap<Address, Key<SubjectTag>>,
-    live_subjects: OnceLock<Arc<[SubjectKey]>>,
+    identity: OnceLock<LiveReplayIdentity>,
     pub(super) observation: Observation,
     pub(super) domain: wire::Domain,
     pub(super) premises: Precondition,
@@ -79,7 +85,7 @@ impl OriginalBodies {
             entry,
             programs: selected,
             ids,
-            live_subjects: OnceLock::new(),
+            identity: OnceLock::new(),
             observation,
             domain,
             premises,
@@ -105,7 +111,7 @@ impl OriginalBodies {
             entry,
             programs,
             ids,
-            live_subjects: OnceLock::new(),
+            identity: OnceLock::new(),
             observation,
             domain,
             premises,
@@ -120,6 +126,7 @@ impl OriginalBodies {
             self.binary_args = args.into();
             let bound = replay_subject(self.subject(), &self.ids, &self.premises);
             self.ids.insert(self.entry, bound);
+            self.identity.take();
         }
     }
 
@@ -179,6 +186,11 @@ impl OriginalBodies {
 
     pub fn subject(&self) -> Key<SubjectTag> {
         self.ids[&self.entry]
+    }
+    pub fn identity(&self) -> &LiveReplayIdentity {
+        self.identity.get_or_init(|| {
+            LiveReplayIdentity::from_resolver(self.subject(), self.entry, &self.programs)
+        })
     }
     pub fn original(&self, at: Address) -> Option<&OwnedVerifiedFunction> {
         self.programs.get(&at).map(Program::original)
@@ -250,18 +262,18 @@ impl OriginalBodies {
         point: Option<ReplayPoint>,
         limits: ReplayLimits,
     ) -> Result<ReplayedRun, Refusal> {
-        let run = self.execute(witness, point, limits, false, u64::MAX)?;
+        let run = self.execute(witness, point, limits, ReplyConsumption::Complete, u64::MAX)?;
         if run.observation.point != point {
             return Err(Refusal::UnsupportedObservation);
         }
-        Ok(run)
+        Ok(run.finish())
     }
 
     pub(crate) fn replay_blocks(&self, witness: Witness, point: Option<ReplayPoint>, blocks: u64) -> Result<ReplayedRun, Refusal> {
         let limits = ReplayLimits { steps: u64::MAX, ..Default::default() };
-        let run = self.execute(witness, point, limits, false, blocks)?;
+        let run = self.execute(witness, point, limits, ReplyConsumption::Complete, blocks)?;
         if run.observation.point != point { return Err(Refusal::OpenControl); }
-        Ok(run)
+        Ok(run.finish())
     }
 
     /// The proposed violation is not trusted. Check the concrete value both
@@ -287,7 +299,7 @@ impl OriginalBodies {
         };
         if modeled.width() != expected.width()
             || modeled == expected
-            || first.observation.value(*probe).as_ref() != Some(modeled)
+            || first.observation().value(*probe).as_ref() != Some(modeled)
         {
             return Answer::Inconclusive(Refusal::UnsupportedObservation);
         }
@@ -326,9 +338,9 @@ impl OriginalBodies {
         mut witness: Witness,
         point: Option<ReplayPoint>,
         limits: ReplayLimits,
-        shared: bool,
+        replies: ReplyConsumption,
         mut blocks: u64,
-    ) -> Result<ReplayedRun, Refusal> {
+    ) -> Result<PendingRun, Refusal> {
         if self.subject() != witness.subject {
             return Err(Refusal::BodyMismatch);
         }
@@ -439,7 +451,7 @@ impl OriginalBodies {
                 )
             },
         );
-        if !shared && env.cursor != witness.replies.len() {
+        if matches!(replies, ReplyConsumption::Complete) && env.cursor != witness.replies.len() {
             return Err(Refusal::Invalid("surplus replies".into()));
         }
         let consumed = env.cursor;
@@ -452,16 +464,8 @@ impl OriginalBodies {
             &witness.initial,
         )?;
         let trace = env.trace.finish(reached);
-        // Bind the entire resolver, not just the root or the visited subset.
-        // Keep this live-only identity separate from v5 invocation/trace keys.
-        let subjects = self.live_subjects.get_or_init(|| {
-            std::iter::once(root)
-                .chain(self.programs.values().filter(|p| p.entry() != self.entry))
-                .map(SubjectKey::new)
-                .collect()
-        });
-        Ok(ReplayedRun {
-            live_subjects: Arc::clone(subjects),
+        Ok(PendingRun {
+            identity: self.identity().clone(),
             witness,
             invocation,
             observation,
@@ -762,31 +766,48 @@ impl ConcreteObservation {
     }
 }
 #[derive(Debug)]
-pub struct ReplayedRun {
-    live_subjects: Arc<[SubjectKey]>,
+struct PendingRun {
+    identity: LiveReplayIdentity,
     witness: Witness,
     invocation: Key<InvocationTag>,
     observation: ConcreteObservation,
     trace: Key<ProofTag>,
     consumed: usize,
 }
+impl PendingRun {
+    // A shared suffix is checked against the partner before either run is
+    // issued. Only the consumed prefix is independently replayable.
+    fn finish(mut self) -> ReplayedRun {
+        if self.consumed != self.witness.replies.len() {
+            let mut replies = self.witness.replies.into_vec();
+            replies.truncate(self.consumed);
+            self.witness.replies = replies.into_boxed_slice();
+        }
+        ReplayedRun(self)
+    }
+}
+
+#[derive(Debug)]
+pub struct ReplayedRun(PendingRun);
+
 impl ReplayedRun {
-    /// Root first, then all other originals in address order. Unlike the
-    /// v5 witness these keys include specialization and direct-call redirects.
-    pub fn live_subjects(&self) -> &[SubjectKey] {
-        &self.live_subjects
+    pub fn identity(&self) -> &LiveReplayIdentity {
+        &self.0.identity
     }
     pub fn witness(&self) -> &Witness {
-        &self.witness
+        &self.0.witness
+    }
+    pub fn consumed_replies(&self) -> &[RecordedReply] {
+        &self.0.witness.replies
     }
     pub fn invocation(&self) -> Key<InvocationTag> {
-        self.invocation
+        self.0.invocation
     }
     pub fn observation(&self) -> &ConcreteObservation {
-        &self.observation
+        &self.0.observation
     }
     pub fn trace(&self) -> Key<ProofTag> {
-        self.trace
+        self.0.trace
     }
 }
 #[derive(Debug, Eq, PartialEq)]

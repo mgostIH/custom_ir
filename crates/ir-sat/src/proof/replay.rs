@@ -3,6 +3,7 @@
 //! and candidate invariants are not an execution oracle.
 
 use super::{Classification, Diagnostic, Procedure, ReplayWitness, State, diagnostic::value};
+pub use crate::receipt::CoupledReplay;
 use crate::word;
 use ir_core::{
     ast::{Access, Bits, BlockId, Endian, Term as Terminator, TrapReason},
@@ -16,6 +17,7 @@ use sat_smt::{Model, Solver, Term, Terms};
 /// stack and host. Neither accepts replacement summaries or symbolic states.
 pub struct ReplayService;
 
+/// Diagnostic comparison only, not scoped replay evidence.
 #[derive(Debug)]
 pub struct OriginalReplay {
     pub actual: crate::spec::Observations,
@@ -27,13 +29,6 @@ impl OriginalReplay {
     pub fn differs(&self) -> bool {
         self.actual != self.expected
     }
-}
-
-#[derive(Debug)]
-pub struct CoupledReplay {
-    pub first: crate::receipt::ReplayedRun,
-    pub second: crate::receipt::ReplayedRun,
-    pub differs: bool,
 }
 
 struct Host<'a> {
