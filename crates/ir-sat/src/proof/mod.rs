@@ -38,6 +38,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 mod transition;
+pub mod vector;
 mod witness;
 
 pub use binding::{CallBinding, CheckedInvocation, ImportActual};

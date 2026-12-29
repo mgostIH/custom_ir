@@ -2,6 +2,7 @@
 //! DFA references, pair-product distinguishers, and 3-way reachability (§4a.2–4a.3, §4a.11, §5.14).
 //!
 //! Intentionally separate from the existing 4-cell machine learner in `crate::machine::learning`.
+pub mod continuation;
 pub mod coordinator;
 pub mod dfa;
 pub mod distinction;
@@ -11,9 +12,14 @@ pub mod membership;
 pub mod observation_table;
 pub mod reachability;
 pub mod refinement;
+pub mod signature;
+pub mod suffix;
 pub mod vocabulary;
 pub mod word;
 
+pub use continuation::{
+    ContinuationInterface, ContinuationMemory, ExtraByteTreatment, FinishError, PaddingPolicy,
+};
 pub use coordinator::{
     CoordinatorAction, CoordinatorBudget, CoordinatorComponent, FrozenDfaCoordinator,
     FrozenReference, ObligationChecklist, RefinementRequest, SealError, SealedSimulationPlan,
@@ -44,5 +50,7 @@ pub use refinement::{
     CandidateRelation, DiscoveryBlocker, RefinementConfig, RelationMode, refine_stage1,
     refine_with_horn_and_widening,
 };
+pub use signature::{SignatureClassifier, SignatureError, SignatureTable};
+pub use suffix::{CertifiedContinuation, CompiledFinish, Experiment, FinishCompiler};
 pub use vocabulary::{GrammarTier, MAX_EXPR_DEPTH, PredicateExpr, VocabularyCatalog, WideningLimits};
 pub use word::{WordArena, WordId};
