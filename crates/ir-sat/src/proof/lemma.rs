@@ -66,6 +66,8 @@ pub struct LemmaApplication {
 #[derive(Clone, Copy, Debug)]
 pub struct GuardedEquality {
     lemma: TheoremId,
+    block: BlockId,
+    owner: LiveExpr,
     guard: LiveExpr,
     consequence: LiveExpr,
 }
@@ -73,6 +75,10 @@ pub struct GuardedEquality {
 impl GuardedEquality {
     pub fn lemma(&self) -> TheoremId {
         self.lemma
+    }
+    /// The point's block and its procedure's arena-bound entry RAM identity.
+    pub fn site(&self) -> (BlockId, LiveExpr) {
+        (self.block, self.owner)
     }
     pub fn guard(&self) -> LiveExpr {
         self.guard
@@ -474,6 +480,8 @@ impl Procedure<'_> {
         }
         Ok(GuardedEquality {
             lemma: application.lemma,
+            block,
+            owner: LiveExpr::new(s, self.entry().ram()),
             guard: LiveExpr::new(s, guard),
             consequence: LiveExpr::new(s, consequence),
         })

@@ -199,14 +199,20 @@ impl StreamMonitor {
         } else {
             raw.topological(&[spec.step])?.len() as u64
         };
+        // Both ghosts need a fresh exit declaration and one declaration
+        // per existing point. The cursor initializer may also intern zero.
+        let ghost_nodes = plan.points.len() + 1;
+        let lane_nodes = lanes.saturating_mul(7 + step_nodes);
         attempt.reserve(
             Work {
                 checker_work: lanes,
-                expression_nodes: lanes.saturating_mul(7 + step_nodes),
+                expression_nodes: lane_nodes,
                 ..Work::default()
             },
             Peaks {
-                live_nodes: s.len() as u64,
+                live_nodes: (s.len() as u64)
+                    .saturating_add(1 + 2 * ghost_nodes as u64)
+                    .saturating_add(lane_nodes),
                 ..Peaks::default()
             },
         )?;
@@ -239,6 +245,8 @@ impl StreamMonitor {
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
         let initial = entry.term(s, spec.initial)?;
+        // Entry lowering and layout construction may have grown the arena.
+        attempt.reserve_nodes(s.len() + ghost_nodes, 0)?;
         plan.ghost(s, STATE, initial)?;
         let order =
             raw.topological(&[spec.state.expr(), spec.byte.expr(), spec.step, spec.observe])?;

@@ -373,6 +373,12 @@ fn guarded_lemma_checks_share_one_attempt_and_rewrite_without_reproof() -> Test 
     let at_five = s.eq(actual, five);
     assert_eq!(site.guard().term(&s)?, at_five);
     assert_eq!(site.lemma(), lemma.id());
+    let (block, owner) = site.site();
+    assert_eq!(block, BlockId(0));
+    assert_eq!(owner.term(&s)?, plan.entry().ram());
+    let other = Procedure::new(&mut s, &body)?;
+    assert_ne!(owner.term(&s)?, other.entry().ram());
+    assert_eq!(owner.term(&Solver::new()), Err(Error::InvalidTerm));
     assert_eq!(
         site.consequence().term(&Solver::new()),
         Err(Error::InvalidTerm)
@@ -582,6 +588,34 @@ fn a_full_width_consume_declines_before_constructing_lanes() -> Test {
         )))
     ));
     assert_eq!(s.len(), before);
+    Ok(())
+}
+
+#[test]
+fn ghost_installation_reserves_live_capacity_before_growing_the_arena() -> Test {
+    let mut raw = RawExprArena::new();
+    let monitor = constant_monitor(&mut raw, 7)?;
+    let body = program(
+        1,
+        "fn @constant() -> () { entry: write_reg[0, bv64] 7:bv64\nret }",
+    )?;
+    for spare in [0, 1] {
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &body)?;
+        p.point(&mut s, BlockId(0))?;
+        let before = s.len();
+        let mut attempt = budget(Work::UNLIMITED).with_peaks(Peaks {
+            live_nodes: before as u64 + spare,
+            retained_bytes: u64::MAX,
+        });
+        assert!(matches!(
+            monitor
+                .clone()
+                .check_with_budget(&raw, &mut s, p, 1, &mut attempt),
+            Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+        ));
+        assert_eq!(s.len(), before);
+    }
     Ok(())
 }
 
@@ -859,6 +893,43 @@ fn callee(s: &mut Solver, value: u64, wrapped: bool) -> Result<CheckedSummary, E
     }
     p.ensures.assert("wrapper effects", effects);
     p.check(s, 2)
+}
+
+#[test]
+fn retention_reserves_transitive_originals_alongside_the_native_proof() -> Test {
+    let mut raw = RawExprArena::new();
+    let monitor = constant_monitor(&mut raw, 7)?;
+    let run = |wrapped, limit| -> Result<_, Error> {
+        let target = if wrapped { 48 } else { 32 };
+        let body = program(
+            1,
+            &format!("fn @root() -> () {{ entry: call 0:bv32, {target}:bv64, next\nnext: ret }}"),
+        )?;
+        let mut s = Solver::new();
+        let child = callee(&mut s, 7, wrapped)?;
+        let mut p = Procedure::new(&mut s, &body)?;
+        p.call(BlockId(0), &child)?;
+        let mut attempt = budget(Work::UNLIMITED).with_peaks(Peaks {
+            live_nodes: u64::MAX,
+            retained_bytes: limit,
+        });
+        monitor
+            .clone()
+            .check_with_budget(&raw, &mut s, p, 2, &mut attempt)?;
+        Ok(attempt.peaks().retained_bytes)
+    };
+    let direct = run(false, u64::MAX)?;
+    // The same root with an extra wrapper retains at least one more
+    // address-to-original entry in addition to the native summary.
+    let tight = direct + size_of::<(Address, SubjectKey)>() as u64 - 1;
+    assert!(matches!(
+        run(true, tight),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "retained_bytes"
+        )))
+    ));
+    run(true, u64::MAX)?;
+    Ok(())
 }
 
 #[test]

@@ -2,12 +2,13 @@
 //! existential summaries. Only the original-IR checker can issue a refinement.
 
 use super::{
-    AttemptBudget, CheckedSummary, Consume, Error, ObservationPolicy, Procedure, RawExprArena,
-    Solver, StreamDomain, StreamMonitor, StreamPoint, StreamSpec, SubjectKey,
-    TerminationRequirement, TerminationStatus, Work,
+    AttemptBudget, CheckedSummary, Consume, DeclId, Error, MachineSlot, ObservationPolicy,
+    Procedure, RawExprArena, Solver, StreamDomain, StreamMonitor, StreamPoint, StreamSpec,
+    SubjectKey, TerminationRequirement, TerminationStatus, Work,
     lemma::{clean, reserve, unlimited},
 };
-use ir_core::provenance::Address;
+use crate::receipt::{Origin, Program};
+use ir_core::{ast::BlockId, provenance::Address};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
@@ -49,18 +50,36 @@ pub struct CheckedRefinement {
 }
 
 // Procedure checks that each address has one checked summary throughout
-// the dependency DAG. Traverse shared children once, including grandchildren
+// the dependency DAG. Count shared children only once, including grandchildren
 // that do not occur at any call site in the root.
-fn call_environment(summary: &CheckedSummary) -> BTreeMap<Address, SubjectKey> {
+fn call_environment<'a>(plan: &'a Procedure<'_>) -> BTreeMap<Address, &'a Program> {
     let mut originals = BTreeMap::new();
-    let mut pending: Vec<_> = summary.children().iter().collect();
+    let mut pending: Vec<_> = plan.calls.values().collect();
     while let Some(child) = pending.pop() {
         if let Entry::Vacant(slot) = originals.entry(child.address()) {
-            slot.insert(SubjectKey::new(child.program()));
+            slot.insert(child.program());
             pending.extend(child.children());
         }
     }
     originals
+}
+
+// Heap payload cloned by SubjectKey::new, excluding allocator metadata.
+// Call entries retain the site, source, resume and optional direct targets.
+fn subject_payload(program: &Program) -> usize {
+    type Call = (
+        BlockId,
+        Address,
+        Address,
+        Option<(Address, Option<Address>)>,
+    );
+    let Origin::Machine(origin) = program.origin() else {
+        return 0;
+    };
+    size_of_val(&*origin.extents)
+        + program.machine_body().map_or(0, |body| {
+            body.calls.len() * size_of::<Call>() + body.ordinary_rets().len() * size_of::<BlockId>()
+        })
 }
 
 impl StreamMonitor {
@@ -103,12 +122,38 @@ impl StreamMonitor {
             attempt,
             (s.len() - start).saturating_sub(reserved as usize),
         )?;
-        let summary = plan.check_requested_with_budget(s, result?, edge_budget, attempt)?;
-        Ok(CheckedRefinement {
-            subject: SubjectKey::new(summary.program()),
-            callees: call_environment(&summary),
-            summary,
-            monitor: self,
+        let requested = result?;
+        let originals = call_environment(&plan);
+        // Keep the entire refinement alive alongside the summary and its
+        // proof plan. The native checker charges the summary handle itself.
+        let bytes = size_of::<CheckedRefinement>() - size_of::<CheckedSummary>()
+            + subject_payload(plan.program())
+            + originals.len() * size_of::<(Address, SubjectKey)>()
+            + originals
+                .values()
+                .map(|p| subject_payload(p))
+                .sum::<usize>()
+            + self.domain.bindings.len() * size_of::<(MachineSlot, DeclId)>()
+            + self.points.capacity() * size_of::<StreamPoint>()
+            + self
+                .points
+                .iter()
+                .map(|point| {
+                    point.bindings.len() * size_of::<(MachineSlot, DeclId)>()
+                        + point.consume.as_ref().map_or(0, |c| size_of_val(c.bytes()))
+                })
+                .sum::<usize>();
+        attempt.with_retained(bytes, |attempt| {
+            let summary = plan.check_requested_with_budget(s, requested, edge_budget, attempt)?;
+            Ok(CheckedRefinement {
+                subject: SubjectKey::new(summary.program()),
+                callees: originals
+                    .into_iter()
+                    .map(|(at, p)| (at, SubjectKey::new(p)))
+                    .collect(),
+                summary,
+                monitor: self,
+            })
         })
     }
 }
