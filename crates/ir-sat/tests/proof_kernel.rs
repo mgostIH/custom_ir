@@ -7,22 +7,26 @@ use ir_core::{
 };
 use ir_sat::{
     proof::{
-        CheckedSummary, Classification, Dependencies, Diagnostic, Error, EvidenceKind, Goal,
-        Origin, Procedure, QueryPurpose, Scope, Slice, Solver, TerminationStatus, Universal,
-        Unsigned, WitnessKind,
+        AttemptBudget, CheckedSummary, Classification, Dependencies, Diagnostic, Error,
+        EvidenceKind, Exhaustion, Goal, Origin, Procedure, QueryPurpose, Scope, Slice, Solver,
+        TerminationStatus, Universal, Unsigned, WitnessKind, Work,
     },
     receipt::{MachineKind, Program},
 };
 
 fn program(pc: u64, ir: &str) -> Result<Program, Error> {
+    program_on(MachineKind::X86SysVElf64, pc, ir)
+}
+
+fn program_on(kind: MachineKind, pc: u64, ir: &str) -> Result<Program, Error> {
     let body = ir_core::text::parse(ir).map_err(Error::Unsupported)?;
     Program::supplied(
         Address {
             context: ContextId(0),
             pc,
         },
-        MachineKind::X86SysVElf64,
-        MachineTarget::X86_SYSV.abi(),
+        kind,
+        kind.target().abi(),
         body,
     )
     .map_err(Error::Unsupported)
@@ -36,8 +40,9 @@ fn diagnostic(error: Error) -> Box<Diagnostic> {
 }
 
 fn range(s: &mut Solver, p: &Procedure<'_>, base: u64, len: u64) -> Result<Slice, Error> {
-    let base = s.bv_u64(base, 64);
-    let len = s.bv_u64(len, 64);
+    let width = u32::from(p.target().profile().register_pointer_width().bits());
+    let base = s.bv_u64(base, width);
+    let len = s.bv_u64(len, width);
     Slice::new(s, p.target(), p.entry().ram(), base, len)
 }
 
@@ -722,6 +727,230 @@ fn summaries_check_each_byte_read_and_modified_even_if_restored() -> Result<(), 
     );
     parent.layout.modifies.push(span);
     parent.check(&mut s, 2)?;
+    Ok(())
+}
+
+#[test]
+fn native_spans_preserve_byte_order_and_target_coordinates() -> Result<(), Error> {
+    use MachineKind::{GbaAapcs, MipsO32N64, X86SysVElf64};
+    for (kind, address, store, load) in [
+        (X86SysVElf64, u64::MAX - 3, "le", "be"),
+        (GbaAapcs, 0xffff_fffc, "le", "be"),
+        (MipsO32N64, 0xffff_ffff_8000_0000, "be", "le"),
+    ] {
+        let bits = kind.target().profile().register_pointer_width().bits();
+        let body = program_on(
+            kind,
+            32,
+            &format!(
+                "fn @swap() -> bv32 {{ entry:
+                 write_mem[bv32, {store}, align=4] {address}:bv{bits}, 287454020:bv32
+                 %0:bv32 = read_mem[bv32, {load}, align=4] {address}:bv{bits}
+                 ret %0 }}"
+            ),
+        )?;
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &body)?;
+        let span = range(&mut s, &p, address, 4)?;
+        p.layout.modifies.push(span);
+        p.layout.reads.push(span);
+        let reversed = s.bv_u64(0x4433_2211, 32);
+        p.ensures
+            .assert("reversed", s.eq(p.exit().returns()[0], reversed));
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+        let checked = p.check_with_budget(&mut s, 1, &mut budget)?;
+        let plan = checked.proof().plan();
+        assert_eq!(budget.spent().checker_work, plan.queries().len() as u64);
+        let checks = plan
+            .obligations()
+            .iter()
+            .filter(|o| o.goal == Goal::Assertion)
+            .map(|o| o.label.as_str());
+        assert!(checks.eq([VALID_TRANSFER, "modifies 4 bytes", VALID_TRANSFER, "reads 4 bytes"]));
+    }
+    Ok(())
+}
+
+const VALID_TRANSFER: &str = "canonical, aligned, non-wrapping transfer";
+
+#[test]
+fn invalid_transfer_precedes_permissions_even_if_all_wrapped_lanes_are_allowed() -> Result<(), Error> {
+    use MachineKind::{GbaAapcs, MipsO32N64, X86SysVElf64};
+    for (kind, address, align, allowed) in [
+        (GbaAapcs, 0xffff_fffe, 1, &[(0xffff_fffe, 2), (0, 2)][..]),
+        (MipsO32N64, 0x8000_0000, 1, &[(0xffff_ffff_8000_0000, 4)]),
+        (MipsO32N64, 0x7fff_fffe, 1, &[]),
+        (X86SysVElf64, (1 << 47) - 2, 1, &[]),
+        (X86SysVElf64, u64::MAX - 1, 1, &[(u64::MAX - 1, 2), (0, 2)]),
+        (X86SysVElf64, 129, 4, &[(128, 8)]),
+    ] {
+        let bits = kind.target().profile().register_pointer_width().bits();
+        let body = program_on(
+            kind,
+            32,
+            &format!(
+                "fn @load() -> bv32 {{ entry:
+                 %0:bv32 = read_mem[bv32, le, align={align}] {address}:bv{bits}
+                 ret %0 }}"
+            ),
+        )?;
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &body)?;
+        for &(base, len) in allowed {
+            p.layout.reads.push(range(&mut s, &p, base, len)?);
+        }
+        let d = diagnostic(p.check(&mut s, 1).expect_err("invalid transfer"));
+        assert_eq!(d.clause, VALID_TRANSFER, "{kind:?} {address:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_miter_keeps_checked_slots_order_and_call_dependencies() -> Result<(), Error> {
+    let leaf = program(32, "fn @leaf() -> () { entry: ret }")?;
+    let caller = program(
+        48,
+        "fn @caller(%0:bv64) -> () { entry:
+         %1:bv64 = add %0, 128:bv64
+         %2:bv32 = read_mem[bv32, le, align=1] %1
+         %3:bv32 = read_mem[bv32, be, align=1] %0
+         %4:bv32 = read_mem[bv32, le, align=1] 129:bv64
+         call 0:bv32, 32:bv64, done
+         done: ret }",
+    )?;
+    let mut s = Solver::new();
+    let child = Procedure::new(&mut s, &leaf)?.check(&mut s, 1)?;
+    let mut p = Procedure::new(&mut s, &caller)?;
+    p.call(BlockId(0), &child)?;
+    let address = p.entry().value(ValueId(0))?;
+    let base = s.bv_u64(128, 64);
+    p.requested = s.eq(address, base);
+    for (at, len) in [(128, 2), (130, 3), (256, 4)] {
+        p.layout.reads.push(range(&mut s, &p, at, len)?);
+    }
+    p.ensures.assert("post", s.tt());
+    let mut attempt = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+    let summary = p.check_with_budget(&mut s, 2, &mut attempt)?;
+    let plan = summary.proof().plan();
+    let slots: Vec<_> = plan
+        .obligations()
+        .iter()
+        .filter(|o| o.label == "reads 4 bytes")
+        .collect();
+    assert_eq!(slots.len(), 3);
+    let post = plan.obligations().iter().find(|o| o.label == "post").expect("post");
+    for slot in &slots {
+        assert!(post.dependencies.contains(&slot.id));
+        assert!(slot.id.index() < post.id.index());
+    }
+    // Only the second and third reads straddle. Check the actual retained
+    // formulas, not just satisfiability under the restricted domain.
+    let first = s.bvadd(address, base);
+    let four = s.bv_u64(4, 64);
+    let mut allowed = s.ff();
+    for span in &p.layout.reads {
+        let hit = span.contains_span(&mut s, first, four)?;
+        allowed = s.or2(allowed, hit);
+    }
+    assert_eq!(slots[0].assertion.term(&s)?, s.not(allowed));
+    let mut lanes = Vec::new();
+    for i in 0..4 {
+        let offset = s.bv_u64(i, 64);
+        let at = s.bvadd(address, offset);
+        let mut allowed = s.ff();
+        for span in &p.layout.reads {
+            let hit = span.contains(&mut s, at)?;
+            allowed = s.or2(allowed, hit);
+        }
+        lanes.push(s.not(allowed));
+    }
+    assert_eq!(slots[1].assertion.term(&s)?, s.or(&lanes));
+    assert_eq!(slots[2].assertion.term(&s)?, s.ff());
+    assert_eq!(slots[2].evidence, EvidenceKind::Direct);
+    let mut rejects = plan
+        .queries()
+        .iter()
+        .filter(|q| matches!(q.purpose(), QueryPurpose::RejectAny(_)));
+    let query = rejects.next().expect("checked mixed segment");
+    assert!(rejects.next().is_none(), "speculative query retained");
+    let segment = plan.obligations().iter().skip_while(|o| o.goal != Goal::Assertion);
+    assert!(query.obligations().iter().copied().eq(segment.map(|o| o.id)));
+    let assertions = query
+        .obligations()
+        .iter()
+        .map(|&id| plan.get(id).expect("slot").assertion.term(&s))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(query.roots()[2].term(&s)?, s.or(&assertions));
+    assert_eq!(summary.proof().evidence().len(), 1);
+    let checks = attempt.spent().checker_work;
+    assert!(checks > plan.queries().len() as u64);
+    // Neither the SAT fast query alone nor all the prefix/lane checks
+    // without the final mixed refutation can issue a proof.
+    for checker_work in [2, checks - 1] {
+        let mut tight = AttemptBudget::new(Work { checker_work, ..Work::UNLIMITED }, u64::MAX);
+        assert!(matches!(
+            p.check_with_budget(&mut s, 2, &mut tight),
+            Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+        ));
+        assert_eq!(tight.spent().checker_work, checker_work);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_fallback_reports_holes_and_the_first_reachable_lane_model() -> Result<(), Error> {
+    let body = program(
+        32,
+        "fn @copy(%0:bv64) -> () { entry:
+         %1:bv128 = read_mem[bv128, be, align=1] %0
+         write_mem[bv64, le, align=1] 120:bv64, 0:bv64
+         ret }",
+    )?;
+    let mut s = Solver::new();
+    let mut p = Procedure::new(&mut s, &body)?;
+    let addr = p.entry().value(ValueId(0))?;
+    let base = s.bv_u64(128, 64);
+    p.requested = s.eq(addr, base);
+    let lo = range(&mut s, &p, 128, 7)?;
+    let hi = range(&mut s, &p, 136, 8)?;
+    p.layout.reads.extend([lo, hi]);
+    let hole = diagnostic(p.check(&mut s, 1).expect_err("one-byte hole"));
+    assert_eq!(hole.clause, "reads byte +7");
+    // Overlapping reads now cover all bytes, but neither slice covers the
+    // whole transfer. Continue past that spurious failure to ShortFrame.
+    p.layout.reads[0] = range(&mut s, &p, 128, 9)?;
+    p.layout.modifies.push(range(&mut s, &p, 121, 7)?);
+    let short = diagnostic(p.check(&mut s, 1).expect_err("ShortFrame"));
+    assert_eq!(short.clause, "modifies byte +0");
+
+    for guarded in [true, false] {
+        let branch = if guarded {
+            "%1:bv1 = eq %0, 129:bv64\nbr_if %1, read, done\nread:"
+        } else {
+            ""
+        };
+        let body = program(
+            48,
+            &format!(
+                "fn @wrong_lane(%0:bv64) -> () {{ entry: {branch}
+                 %2:bv128 = read_mem[bv128, le, align=1] %0
+                 jump done
+                 done: ret }}"
+            ),
+        )?;
+        let mut p = Procedure::new(&mut s, &body)?;
+        let addr = p.entry().value(ValueId(0))?;
+        let low = s.bv_u64(127, 64);
+        let high = s.bv_u64(129, 64);
+        let before = s.eq(addr, low);
+        let after = s.eq(addr, high);
+        p.requested = s.or2(before, after);
+        p.layout.reads.push(range(&mut s, &p, 128, 16)?);
+        let d = diagnostic(p.check(&mut s, 5).expect_err("wrong_lane"));
+        let (lane, model) = if guarded { (15, "0x81") } else { (0, "0x7f") };
+        assert_eq!(d.clause, format!("reads byte +{lane}"));
+        assert!(d.values.iter().any(|(name, v)| name == "%0" && v == model));
+    }
     Ok(())
 }
 

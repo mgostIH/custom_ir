@@ -2,7 +2,7 @@
 //! failed assertions contribute counterexamples; none become assumptions.
 //! Keep differences in positive polarity (some use a fresh byte witness).
 
-use super::{Clauses, Edge, Error, Universal, logic::Candidate};
+use super::{Clauses, Edge, Error, Universal, logic::Candidate, memory::Permission};
 use crate::footprint::{ByteRange, Footprint, symbolic};
 use sat_smt::{Sort, Term, Terms};
 
@@ -26,6 +26,12 @@ pub(super) fn boolean(s: &Terms, term: Term) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Clone)]
+pub(super) enum Check {
+    Named(String),
+    Permission(Permission),
+}
+
 /// One executed edge, identified by its ordinal, destination and actual
 /// advances. Even an impossible edge must be supplied, with a false guard.
 pub struct Arm<S, const N: usize> {
@@ -33,7 +39,7 @@ pub struct Arm<S, const N: usize> {
     pub(super) edge: Edge<N>,
     pub(super) guard: Term,
     pub(super) live: S,
-    pub(super) violations: Vec<(Goal, Term, String)>,
+    pub(super) violations: Vec<(Goal, Term, Check)>,
     pub(super) universals: Vec<Universal>,
     pub(super) candidates: Vec<Candidate>,
     // Some denotes a checked call, even when it only preserves state.
@@ -57,15 +63,13 @@ impl<S, const N: usize> Arm<S, N> {
     /// The executor reached a bound on these paths. They must be infeasible.
     pub fn clipped(&mut self, s: &Terms, path: Term) -> Result<(), Error> {
         boolean(s, path)?;
-        self.violations.push((Goal::Clipped, path, String::new()));
+        self.violations
+            .push((Goal::Clipped, path, Check::Named(String::new())));
         Ok(())
     }
 
     pub fn require(&mut self, s: &mut Terms, assertion: Term) -> Result<(), Error> {
-        boolean(s, assertion)?;
-        self.violations
-            .push((Goal::Assertion, s.not(assertion), String::new()));
-        Ok(())
+        self.require_named(s, String::new(), assertion)
     }
 
     pub fn require_named(
@@ -74,9 +78,18 @@ impl<S, const N: usize> Arm<S, N> {
         name: impl Into<String>,
         assertion: Term,
     ) -> Result<(), Error> {
+        self.require_check(s, Check::Named(name.into()), assertion)
+    }
+
+    pub(super) fn require_check(
+        &mut self,
+        s: &mut Terms,
+        check: Check,
+        assertion: Term,
+    ) -> Result<(), Error> {
         boolean(s, assertion)?;
         self.violations
-            .push((Goal::Assertion, s.not(assertion), name.into()));
+            .push((Goal::Assertion, s.not(assertion), check));
         Ok(())
     }
 
@@ -144,7 +157,7 @@ impl<S, const N: usize> Arm<S, N> {
             let may_write = symbolic::contains(s, byte, permitted);
             let framed = symbolic::frame_at(s, entry, exit, byte, may_write);
             self.violations
-                .push((Goal::Frame, s.not(framed), String::new()));
+                .push((Goal::Frame, s.not(framed), Check::Named(String::new())));
         }
         Ok(())
     }
@@ -166,7 +179,8 @@ impl<S, const N: usize> Arm<S, N> {
         }
         let hit =
             symbolic::modular_overlap(s, start, effect, protected).map_err(Error::Footprint)?;
-        self.violations.push((Goal::Exclusion, hit, String::new()));
+        self.violations
+            .push((Goal::Exclusion, hit, Check::Named(String::new())));
         Ok(())
     }
 }

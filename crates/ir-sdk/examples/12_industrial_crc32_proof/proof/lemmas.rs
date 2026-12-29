@@ -102,11 +102,9 @@ impl Equations<'_> {
         let goal = statement(raw, vars, sides.0, sides.1)?;
         let before = self.s.stats();
         let start = Instant::now();
-        let lemma = self
-            .s
-            .prove_lemma_with_budget(raw, goal, deps, self.budget)
-            .map_err(|e| format!("{name}: {e}; {:?}", self.s.stats().delta_since(&before)))?;
+        let result = self.s.prove_lemma_with_budget(raw, goal, deps, self.budget);
         let delta = self.s.stats().delta_since(&before);
+        let lemma = result.map_err(|e| format!("{name}: {e}; {}", super::work(&delta)))?;
         println!(
             "  {name}: {} instances, {} terms, packed work={}, gates={}, CDCL ticks={}, {:.2?}",
             deps.len(),

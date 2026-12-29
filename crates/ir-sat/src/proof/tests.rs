@@ -351,6 +351,70 @@ fn slices_reject_wraparound_gap_crossings_and_noncanonical_bases() -> Result<(),
 }
 
 #[test]
+fn span_containment_uses_full_flat_coordinates_and_no_exclusive_end() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let ram = s.declare_array("ram", 64, 8);
+    let x86 = MachineTarget::X86_SYSV;
+    let mips = MachineTarget::MIPS_O32;
+    let gba = MachineTarget::GBA;
+    let high = 0xffff_ffff_8000_0000;
+    let last = u64::MAX;
+    for (target, base, size, address, count, expected) in [
+        (x86, 16, 8, 16, 8, true),
+        (x86, 16, 8, 20, 4, true),
+        (x86, 16, 8, 15, 2, false),
+        (x86, 16, 8, 21, 4, false),
+        (x86, 16, 0, 16, 1, false),
+        (x86, 16, 0, 16, 0, true),
+        (x86, 16, 1, 16, 2, false),
+        (x86, last - 7, 8, last - 3, 4, true),
+        (x86, last - 7, 8, last - 2, 4, false),
+        (x86, (1 << 47) - 1, 2, (1 << 47) - 1, 1, false),
+        (x86, 0, last, 0, 2, false),
+        (mips, high, 8, high + 4, 4, true),
+        (mips, high, 8, 0x8000_0004, 4, false),
+        (mips, 0x8000_0000, 8, 0x8000_0000, 4, false),
+        (gba, 0xffff_fffc, 4, 0xffff_fffc, 4, true),
+        (gba, 0xffff_fffc, 5, 0xffff_fffc, 4, false),
+        (gba, 0, 4, 1 << 32, 4, false),
+    ] {
+        let width = u32::from(target.profile().register_pointer_width().bits());
+        let addr = s.bv_u64(base, width);
+        let len = s.bv_u64(size, width);
+        let slice = Slice::new(&mut s, target, ram, addr, len)?;
+        let at = s.bv_u64(address, 64);
+        let bytes = s.bv_u64(count, 64);
+        let allowed = slice.contains_span(&mut s, at, bytes)?;
+        assert_eq!(s.bool_value(allowed), Some(expected), "{base:#x}+{size}");
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_or_overlapping_slices_need_exact_permission_checks() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let ram = s.declare_array("ram", 64, 8);
+    let at = s.bv_u64(128, 64);
+    let four = s.bv_u64(4, 64);
+    let two = s.bv_u64(2, 64);
+    let low = Slice::new(&mut s, MachineTarget::X86_SYSV, ram, at, two)?;
+    for (base, len, hole) in [(130, 2, None), (129, 3, None), (131, 1, Some(2))] {
+        let base = s.bv_u64(base, 64);
+        let len = s.bv_u64(len, 64);
+        let high = Slice::new(&mut s, MachineTarget::X86_SYSV, ram, base, len)?;
+        let spans = [low, high];
+        let fast = Layout::covers_span(&mut s, &spans, at, four)?;
+        assert_eq!(s.bool_value(fast), Some(false));
+        for offset in 0..4 {
+            let lane = s.bv_u64(128 + offset, 64);
+            let exact = Layout::covers(&mut s, &spans, lane)?;
+            assert_eq!(s.bool_value(exact), Some(Some(offset) != hole));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_does_not_follow_live_ram_and_symbolic_frame_detects_overlap() -> Result<(), Error> {
     let mut s = Solver::new();
     let ram = s.declare_array("ram", 64, 8);

@@ -1,5 +1,8 @@
 //! Exact query inputs. A segment refutation covers the ordered list of
 //! guarded violations, even if the solver erases some or all of them.
+//! A uniform transfer has one permission ID, whether its winning assertion
+//! checks single-slice containment or exact byte coverage. Failed speculative
+//! queries and diagnostic byte searches are not evidence.
 
 use super::{
     AttemptBudget, ContextArena, ContextId, Error, EvidenceKind, ExprId, Goal, Origin,

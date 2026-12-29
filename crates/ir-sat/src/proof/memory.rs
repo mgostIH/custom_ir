@@ -147,16 +147,31 @@ impl Slice {
         })
     }
 
-    /// Membership of an absolute flat bv64 byte address.
-    pub fn contains(self, s: &mut Terms, address: Term) -> Result<Term, Error> {
+    fn offset_len(self, s: &mut Terms, address: Term) -> Result<(Term, Term), Error> {
         self.check(s)?;
         expect(s, address, Sort::BitVec(64))?;
         let extra = 64 - s.width(self.base);
         let base = s.zext(self.base, extra);
         let len = s.zext(self.len, extra);
-        let offset = s.bvsub(address, base);
+        Ok((s.bvsub(address, base), len))
+    }
+
+    /// Membership of an absolute flat bv64 byte address.
+    pub fn contains(self, s: &mut Terms, address: Term) -> Result<Term, Error> {
+        let (offset, len) = self.offset_len(s, address)?;
         let inside = s.bvult(offset, len);
         Ok(s.and2(self.valid, inside))
+    }
+
+    /// Containment in this one slice. Both address and byte count are bv64.
+    /// Bound the offset, not the exclusive end (which can be 2^64).
+    pub fn contains_span(self, s: &mut Terms, address: Term, bytes: Term) -> Result<Term, Error> {
+        expect(s, bytes, Sort::BitVec(64))?;
+        let (offset, len) = self.offset_len(s, address)?;
+        let fits = s.bvule(bytes, len);
+        let last_start = s.bvsub(len, bytes);
+        let inside = s.bvule(offset, last_start);
+        Ok(s.and(&[self.valid, fits, inside]))
     }
 
     pub fn disjoint(self, s: &mut Terms, other: Self) -> Result<Term, Error> {
@@ -241,6 +256,22 @@ impl Layout {
         Ok(allowed)
     }
 
+    /// Sufficient, not necessary: the union can cover a transfer even when
+    /// no individual slice does. A countermodel needs the exact lane check.
+    pub(super) fn covers_span(
+        s: &mut Terms,
+        spans: &[Slice],
+        address: Term,
+        bytes: Term,
+    ) -> Result<Term, Error> {
+        let mut allowed = s.ff();
+        for &span in spans {
+            let hit = span.contains_span(s, address, bytes)?;
+            allowed = s.or2(allowed, hit);
+        }
+        Ok(allowed)
+    }
+
     pub(super) fn requirements(
         &self,
         s: &mut Terms,
@@ -265,5 +296,63 @@ impl Layout {
             valid = s.and2(valid, separate);
         }
         Ok(valid)
+    }
+}
+
+/// One uniform native transfer. Keep the original pointer width for the
+/// exact lane reconstruction; the permission sets always use flat bv64.
+#[derive(Clone, Copy)]
+pub(super) struct Permission {
+    pub address: Term,
+    pub bytes: u16,
+    pub write: bool,
+}
+
+impl Permission {
+    fn spans(self, layout: &Layout) -> &[Slice] {
+        if self.write {
+            &layout.modifies
+        } else {
+            &layout.reads
+        }
+    }
+
+    fn action(self) -> &'static str {
+        if self.write { "modifies" } else { "reads" }
+    }
+
+    pub fn label(self) -> String {
+        if self.bytes == 1 {
+            self.lane_label(0)
+        } else {
+            format!("{} {} bytes", self.action(), self.bytes)
+        }
+    }
+
+    pub fn lane_label(self, offset: usize) -> String {
+        format!("{} byte +{offset}", self.action())
+    }
+
+    pub fn allowed(self, s: &mut Terms, layout: &Layout) -> Result<Term, Error> {
+        let address = s.zext(self.address, 64 - s.width(self.address));
+        if self.bytes == 1 {
+            return Layout::covers(s, self.spans(layout), address);
+        }
+        let bytes = s.bv_u64(u64::from(self.bytes), 64);
+        Layout::covers_span(s, self.spans(layout), address, bytes)
+    }
+
+    pub fn failed_lanes(self, s: &mut Terms, layout: &Layout) -> Result<Vec<Term>, Error> {
+        let width = s.width(self.address);
+        let spans = self.spans(layout);
+        (0..self.bytes)
+            .map(|i| {
+                let offset = s.bv_u64(u64::from(i), width);
+                let at = s.bvadd(self.address, offset);
+                let physical = s.zext(at, 64 - width);
+                let allowed = Layout::covers(s, spans, physical)?;
+                Ok(s.not(allowed))
+            })
+            .collect()
     }
 }

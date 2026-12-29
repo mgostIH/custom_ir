@@ -728,6 +728,7 @@ impl<'a> Procedure<'a> {
                 edge_budget.saturating_add(usize::from(!requested.universals().is_empty())),
                 Options {
                     accounting,
+                    layout: Some(&self.layout),
                     replay: replay_steps.map(|steps| (steps, &replay as &Replay<'_>)),
                 },
             );

@@ -5,6 +5,8 @@ use super::{
     Annotation, Arm, Boundary, CheckedInvocation, Clauses, Cut, Edge, Error, Execution, Layout,
     Origin, Phase, PhaseGraph, Procedure, Progress, Slice, State, TerminationStatus, Universal,
     logic::{self, Candidate},
+    memory::Permission,
+    segment::Check,
 };
 use crate::{
     footprint::{Commit, Footprint, symbolic},
@@ -102,7 +104,7 @@ fn enter(
 
 #[derive(Default)]
 struct Step {
-    checks: Vec<(String, Term)>,
+    checks: Vec<(Check, Term)>,
     reads: Vec<Term>,
 }
 
@@ -193,30 +195,34 @@ impl<'p, 'a> Native<'p, 'a> {
         address: Term,
         store: Option<Term>,
     ) -> Result<Option<Term>, Error> {
-        let span = s.bv_u64(u64::from(access.width.bits() / 8), s.width(address));
+        let permission = Permission {
+            address,
+            bytes: access.width.bits() / 8,
+            write: store.is_some(),
+        };
+        // Prove validity at the target width before any bv64 permission test.
+        let span = s.bv_u64(u64::from(permission.bytes), s.width(address));
         let bytes = Slice::new(s, self.plan.target(), state.ram, address, span)?;
         let aligned = s.aligned(address, u64::from(access.align));
         step.checks.push((
-            "canonical, aligned, non-wrapping transfer".into(),
+            Check::Named("canonical, aligned, non-wrapping transfer".into()),
             s.and2(bytes.valid(), aligned),
         ));
         let footprint =
             Footprint::new(access, Commit::Uniform(s.tt())).map_err(Error::Footprint)?;
+        step.checks.push((
+            Check::Permission(permission),
+            permission.allowed(s, &self.plan.layout)?,
+        ));
         let mut loaded = None;
         for lane in footprint.lanes() {
             let offset = s.bv_u64(lane.offset, s.width(address));
             let at = s.bvadd(address, offset);
             let physical = s.zext(at, 64 - s.width(at));
             if let Some(value) = store {
-                let allowed = Layout::covers(s, &self.plan.layout.modifies, physical)?;
-                step.checks
-                    .push((format!("modifies byte +{}", lane.offset), allowed));
                 let byte = s.extract(value, lane.shift + 7, lane.shift);
                 state.ram = s.store(state.ram, physical, byte);
             } else {
-                let allowed = Layout::covers(s, &self.plan.layout.reads, physical)?;
-                step.checks
-                    .push((format!("reads byte +{}", lane.offset), allowed));
                 step.reads.push(at);
                 if at != physical {
                     step.reads.push(physical);
@@ -258,7 +264,8 @@ impl<'p, 'a> Native<'p, 'a> {
                     .into_iter()
                     .collect(),
                 Op::Trap(_) => {
-                    step.checks.push(("trap unreachable".into(), s.ff()));
+                    step.checks
+                        .push((Check::Named("trap unreachable".into()), s.ff()));
                     Vec::new()
                 }
                 Op::Fp(_)
@@ -556,8 +563,8 @@ impl Execution<1> for Native<'_, '_> {
             }
         };
         for arm in &mut arms {
-            for (name, term) in &step.checks {
-                arm.require_named(s, name, *term)?;
+            for (check, term) in &step.checks {
+                arm.require_check(s, check.clone(), *term)?;
             }
             for &address in &step.reads {
                 arm.read_mem(address);

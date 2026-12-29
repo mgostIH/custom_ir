@@ -340,8 +340,9 @@ impl Sites<'_> {
             self.budget,
         );
         let delta = self.s.stats().delta_since(&before);
-        let proof =
-            result.map_err(|e| format!("{name}: {e}; {delta:?}; {:?}", self.budget.spent()))?;
+        let proof = result.map_err(|e| {
+            format!("{name}: {e}; {}; {:?}", super::work(&delta), self.budget.spent())
+        })?;
         proof
             .summary()
             .require(TerminationStatus::Total, Scope::Conditional)?;

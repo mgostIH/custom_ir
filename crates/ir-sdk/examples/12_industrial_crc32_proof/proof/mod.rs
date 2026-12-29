@@ -13,6 +13,22 @@ use std::time::Instant;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
+// A proof can issue multiple queries (or fail before the first). Report
+// interval counters only: delta_since retains solver-lifetime decline reasons.
+fn work(delta: &SolverStats) -> String {
+    format!(
+        "terms={}, linear work={}, packed work={}, packed proofs={}/{}, gates={}, CDCL ticks={}, exhaustive points={}",
+        delta.terms,
+        delta.linear_work,
+        delta.gf2_packed_work,
+        delta.gf2_packed_proofs,
+        delta.gf2_packed_attempts,
+        delta.fresh_gates,
+        delta.cdcl_ticks,
+        delta.exhaustive_points
+    )
+}
+
 fn vectors(fold: &Body, scalar: &Body, stream: &Body, combine: &Body) -> Result<()> {
     let powers = algebra::ladder()?;
     let data: Vec<u8> = (0..1000).map(|i| (i * 197 + 41) as u8).collect();

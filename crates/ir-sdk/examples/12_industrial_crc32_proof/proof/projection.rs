@@ -209,7 +209,10 @@ pub(crate) fn prove_barrett() -> Result<()> {
     let checked = plan.check(&mut s, all, 1);
     let elapsed = start.elapsed();
     let delta = s.stats().delta_since(&before);
-    println!("Barrett(z:bv512) = M(z): {nodes} equation DAG nodes, {elapsed:?}, {delta:?}");
+    println!(
+        "Barrett(z:bv512) = M(z): {nodes} equation DAG nodes, {elapsed:?}, {}",
+        super::work(&delta)
+    );
     checked?
         .summary()
         .require(TerminationStatus::Total, Scope::Conditional)?;

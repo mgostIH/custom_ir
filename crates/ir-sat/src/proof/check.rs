@@ -6,13 +6,14 @@
 
 use super::{
     Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId, Cut, Diagnostic,
-    Error, Goal, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks, PhaseGraph,
+    Error, Goal, Layout, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks, PhaseGraph,
     Progress, QueryPlan, QueryPurpose, Segment, Universal, WitnessKind, Work,
     diagnostic::Failure,
     expr::fresh_arena,
     logic::{self, Candidate, DomainQuery, instances},
     measure,
-    segment::boolean,
+    memory::Permission,
+    segment::{Check, boolean},
 };
 use sat_smt::{Model, Reason, SolveResult, Solver, Term, Terms, UnsatCert};
 use std::sync::Arc;
@@ -259,7 +260,8 @@ struct Ground {
 struct Detail {
     failure: Failure,
     ground: Ground,
-    direct: bool,
+    // Exact reach includes the path, arm guard and all grounded instances.
+    span: Option<(Term, Permission)>,
 }
 
 struct Miter {
@@ -271,24 +273,23 @@ struct Miter {
 impl Miter {
     fn reject(
         &mut self,
-        s: &Terms,
         to: usize,
         goal: Goal,
         label: String,
         bad: Term,
         ground: &Ground,
-    ) {
+    ) -> &mut Detail {
         self.segment.reject(goal, bad);
         let label = if label.is_empty() {
             format!("{goal:?}")
         } else {
             label
         };
-        self.details.push(Detail {
+        self.details.push_mut(Detail {
             failure: Failure::new(self.from, to, goal, label, None),
             ground: ground.clone(),
-            direct: s.bool_value(bad) == Some(false),
-        });
+            span: None,
+        })
     }
 
     fn universal(
@@ -312,12 +313,60 @@ impl Miter {
         let premise = instances(s, &ground.facts, &candidates)?;
         let not = s.not(holds);
         let bad = s.and(&[path, premise, not]);
-        self.reject(s, to, goal, fact.label().into(), bad, ground);
-        if let Some(detail) = self.details.last_mut() {
-            detail.failure.index = Some(j);
-            detail.ground.candidates.extend(candidates);
-        }
+        let detail = self.reject(to, goal, fact.label().into(), bad, ground);
+        detail.failure.index = Some(j);
+        detail.ground.candidates.extend(candidates);
         Ok(())
+    }
+
+    /// Refine only refutable spans. An UNSAT fast prefix already proves its
+    /// exact counterpart. Keep its slots (including all dependency IDs) fixed.
+    /// None means the entire mixed miter still needs its own certificate.
+    fn refutation(
+        &mut self,
+        s: &mut Solver,
+        options: &mut Options<'_, '_>,
+        premise: Term,
+        mut model: Model,
+    ) -> Result<Option<(usize, Model)>, Error> {
+        let domain = self.segment.domain;
+        let violations = &mut self.segment.violations;
+        let mut start = 0;
+        loop {
+            let (offset, first) =
+                options.earliest(s, domain, premise, &violations[start..], model)?;
+            let slot = start + offset;
+            let detail = &mut self.details[slot];
+            let Some((reach, span)) = detail.span.take() else {
+                return Ok(Some((slot, first)));
+            };
+
+            let layout = options.layout.ok_or(Error::InvalidContext)?;
+            let lanes = span.failed_lanes(s, layout)?;
+            let any = s.or(&lanes);
+            let bad = s.and2(reach, any);
+            logic::validate(s, &[bad], None)?;
+            if let Some(witness) = options.query(s, &[domain, premise, bad])? {
+                // A different valuation can fail an earlier lane. Diagnose
+                // that byte with its own model, never the fast countermodel.
+                let guarded = s.and2(premise, reach);
+                let (lane, witness) = options.earliest(s, domain, guarded, &lanes, witness)?;
+                detail.failure.clause = span.lane_label(lane);
+                violations[slot] = s.and2(reach, lanes[lane]);
+                return Ok(Some((slot, witness)));
+            }
+
+            violations[slot] = bad;
+            start = slot + 1;
+            let suffix = s.or(&violations[start..]);
+            if s.bool_value(suffix) == Some(false) {
+                return Ok(None);
+            }
+            let Some(next) = options.query(s, &[domain, premise, suffix])? else {
+                return Ok(None);
+            };
+            model = next;
+        }
     }
 }
 
@@ -354,6 +403,8 @@ impl Accounting<'_> {
 #[derive(Default)]
 pub(super) struct Options<'a, 'r> {
     pub(super) accounting: Accounting<'a>,
+    // Borrow the native permission sets once, not once per arm or transfer.
+    pub(super) layout: Option<&'r Layout>,
     pub(super) replay: Option<(usize, &'r Replay<'r>)>,
 }
 
@@ -371,6 +422,35 @@ impl Options<'_, '_> {
             SolveResult::Sat(m) => Ok(Some(m)),
             SolveResult::Unknown(r) => Err(Error::Solver(r)),
         }
+    }
+
+    /// `model` witnesses the disjunction. Narrow it to the first *refutable*
+    /// clause, not merely the first true clause in that particular model.
+    fn earliest(
+        &mut self,
+        s: &mut Solver,
+        domain: Term,
+        premise: Term,
+        violations: &[Term],
+        mut model: Model,
+    ) -> Result<(usize, Model), Error> {
+        let mut eval = model.evaluator(s);
+        let mut hi = violations
+            .iter()
+            .position(|&t| eval.eval_bool(t) == Some(true))
+            .ok_or_else(|| Error::Solver(Reason::Internal("missing violated clause".into())))?;
+        let mut lo = 0;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let earlier = s.or(&violations[lo..mid]);
+            if let Some(prior) = self.query(s, &[domain, premise, earlier])? {
+                model = prior;
+                hi = mid - 1;
+            } else {
+                lo = mid;
+            }
+        }
+        Ok((lo, model))
     }
 }
 
@@ -403,7 +483,7 @@ impl<const N: usize> PhaseGraph<N> {
             edge_budget,
             Options {
                 accounting: Accounting::SolverLifetime(budget),
-                replay: None,
+                ..Options::default()
             },
         )
     }
@@ -446,7 +526,7 @@ impl<const N: usize> PhaseGraph<N> {
             edge_budget,
             Options {
                 accounting: Accounting::Attempt(attempt),
-                replay: None,
+                ..Options::default()
             },
         )
     }
@@ -462,6 +542,7 @@ impl<const N: usize> PhaseGraph<N> {
     ) -> Result<Checked, Error> {
         let Options {
             accounting: Accounting::Attempt(attempt),
+            layout,
             replay,
         } = options
         else {
@@ -489,6 +570,7 @@ impl<const N: usize> PhaseGraph<N> {
             edge_budget,
             Options {
                 accounting: Accounting::Attempt(attempt),
+                layout,
                 replay,
             },
         );
@@ -679,16 +761,16 @@ impl<const N: usize> PhaseGraph<N> {
                         };
                         let invalid = s.not(valid);
                         let bad = s.and2(path, invalid);
-                        miter.reject(s, phase, descent, String::new(), bad, &ground);
+                        miter.reject(phase, descent, String::new(), bad, &ground);
                         Goal::Invariant(phase)
                     };
                     let failed = s.not(post.predicate);
                     let bad = s.and2(path, failed);
-                    miter.reject(s, phase, goal, String::new(), bad, &ground);
+                    miter.reject(phase, goal, String::new(), bad, &ground);
                     for (label, assertion) in clauses.facts {
                         let failed = s.not(assertion);
                         let bad = s.and2(path, failed);
-                        miter.reject(s, phase, goal, label, bad, &ground);
+                        miter.reject(phase, goal, label, bad, &ground);
                     }
                     for fact in &clauses.universals {
                         miter.universal(s, phase, goal, path, fact, &ground)?;
@@ -747,7 +829,6 @@ impl<const N: usize> PhaseGraph<N> {
                             let outside = s.not(bound);
                             let bad = s.and2(reach, outside);
                             miter.reject(
-                                s,
                                 edge.target,
                                 Goal::Assertion,
                                 format!("{name}: lo <= index < hi"),
@@ -759,9 +840,13 @@ impl<const N: usize> PhaseGraph<N> {
                     if exact {
                         next.candidates.extend(arm.candidates);
                     }
-                    for (goal, bad, label) in arm.violations {
+                    for (goal, bad, check) in arm.violations {
+                        let (label, span) = match check {
+                            Check::Named(label) => (label, None),
+                            Check::Permission(p) => (p.label(), (p.bytes > 1).then_some((reach, p))),
+                        };
                         let bad = s.and2(reach, bad);
-                        miter.reject(s, edge.target, goal, label, bad, &next);
+                        miter.reject(edge.target, goal, label, bad, &next).span = span;
                     }
                     for fact in &arm.universals {
                         miter.universal(s, edge.target, Goal::Assertion, reach, fact, &next)?;
@@ -803,14 +888,56 @@ impl<const N: usize> PhaseGraph<N> {
                 }
                 let missing = s.not(covered);
                 let bad = s.and2(path, missing);
-                miter.reject(s, phase, Goal::Coverage(phase), String::new(), bad, &ground);
+                miter.reject(phase, Goal::Coverage(phase), String::new(), bad, &ground);
             }
+            // First try all fast slots. Only a spurious span refutation can
+            // require a second pass, over the final mixed miter in full.
+            let (roots, cert) = loop {
+                let bad = miter.segment.violation(s);
+                if exact {
+                    logic::validate(s, &[domain, premise, bad, witness], None)?;
+                }
+                let roots = [domain, premise, bad];
+                let model = match options.check(s, &roots)? {
+                    SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
+                    SolveResult::Unsat(cert) => break (roots, cert),
+                    SolveResult::Sat(model) if !exact => {
+                        let goal = miter.segment.refuted_goal(s, &model);
+                        return Err(Error::Refuted { from, goal });
+                    }
+                    SolveResult::Sat(model) => model,
+                };
+                let Some((i, model)) = miter.refutation(s, &mut options, premise, model)? else {
+                    continue;
+                };
+                let Detail {
+                    failure, ground, ..
+                } = &miter.details[i];
+                let mut error = failure.report(
+                    s,
+                    &model,
+                    &[domain, premise, miter.segment.violations[i]],
+                    &observed,
+                    &ground.facts,
+                    &ground.candidates,
+                );
+                if let Error::Diagnostic(diagnostic) = &mut error
+                    && let Some((requested, replay)) = options.replay
+                {
+                    // check_detailed bills all node growth on return, including
+                    // expressions materialized by the replay itself.
+                    let fuel = super::replay::Fuel::new(&options.accounting, requested, start);
+                    let spent = replay(s, &model, diagnostic, failure.index, fuel);
+                    if let Accounting::Attempt(attempt) = &mut options.accounting {
+                        attempt.charge_batch(Work {
+                            replay_steps: spent as u64,
+                            ..Work::default()
+                        })?;
+                    }
+                }
+                return Err(error);
+            };
             let details = miter.details;
-            let bad = miter.segment.violation(s);
-            if exact {
-                logic::validate(s, &[domain, premise, bad, witness], None)?;
-            }
-            let roots = [domain, premise, bad];
             queries.push(QueryPlan::live(
                 s,
                 &roots,
@@ -820,66 +947,6 @@ impl<const N: usize> PhaseGraph<N> {
                         .collect(),
                 ),
             ));
-            let cert = match options.check(s, &roots)? {
-                SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
-                SolveResult::Unsat(cert) => cert,
-                SolveResult::Sat(model) if !exact => {
-                    let goal = miter.segment.refuted_goal(s, &model);
-                    return Err(Error::Refuted { from, goal });
-                }
-                SolveResult::Sat(mut model) => {
-                    let mut eval = model.evaluator(s);
-                    let mut i = miter
-                        .segment
-                        .violations
-                        .iter()
-                        .position(|&t| eval.eval_bool(t) == Some(true))
-                        .ok_or_else(|| {
-                            Error::Solver(Reason::Internal("missing violated clause".into()))
-                        })?;
-                    // A downstream consequence can fail under a different
-                    // valuation than its prerequisite. Locate the first
-                    // refutable VC, not merely the first true in one model.
-                    // This costs no extra queries on successful proofs.
-                    let mut lo = 0;
-                    while lo < i {
-                        let mid = lo + (i - lo).div_ceil(2);
-                        let earlier = s.or(&miter.segment.violations[lo..mid]);
-                        if let Some(prior) = options.query(s, &[domain, premise, earlier])? {
-                            model = prior;
-                            i = mid - 1;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    let Detail {
-                        failure, ground, ..
-                    } = &details[i];
-                    let mut error = failure.report(
-                        s,
-                        &model,
-                        &[domain, premise, miter.segment.violations[i]],
-                        &observed,
-                        &ground.facts,
-                        &ground.candidates,
-                    );
-                    if let Error::Diagnostic(diagnostic) = &mut error
-                        && let Some((requested, replay)) = options.replay
-                    {
-                        // check_detailed bills all node growth on return, including
-                        // expressions materialized by the replay itself.
-                        let fuel = super::replay::Fuel::new(&options.accounting, requested, start);
-                        let spent = replay(s, &model, diagnostic, failure.index, fuel);
-                        if let Accounting::Attempt(attempt) = &mut options.accounting {
-                            attempt.charge_batch(Work {
-                                replay_steps: spent as u64,
-                                ..Work::default()
-                            })?;
-                        }
-                    }
-                    return Err(error);
-                }
-            };
             if let Some(obligation) = witness_id {
                 let roots = [domain, premise, witness];
                 queries.push(QueryPlan::live(
@@ -900,7 +967,7 @@ impl<const N: usize> PhaseGraph<N> {
                 to: d.failure.to,
                 goal: d.failure.goal,
                 label: d.failure.clause,
-                evidence: if d.direct {
+                evidence: if s.bool_value(miter.segment.violations[i]) == Some(false) {
                     EvidenceKind::Direct
                 } else {
                     EvidenceKind::Solver
