@@ -654,6 +654,86 @@ fn consume_rechecks_live_capacity_after_point_lowering() -> Test {
 }
 
 #[test]
+fn folded_32_bit_lane_with_two_address_slots_respects_the_live_cap() -> Test {
+    let body = Program::supplied(
+        Address {
+            context: Mode(0),
+            pc: 0,
+        },
+        MachineKind::GbaAapcs,
+        MachineTarget::GBA.abi(),
+        ir_core::text::parse("fn @slots(%0:bv32, %1:bv32) -> bv8 { entry: ret 0:bv8 }")
+            .map_err(Error::Unsupported)?,
+    )
+    .map_err(Error::Unsupported)?;
+    let mut raw = RawExprArena::new();
+    let snapshot = ram(&mut raw)?;
+    let input = StreamInput {
+        snapshot,
+        base: bv(&mut raw, 4096, 32),
+        length: bv(&mut raw, 3, 32),
+        element_width: 8,
+    };
+    let a = raw.declare("a", RawSort::bv(32)?);
+    let b = raw.declare("b", RawSort::bv(32)?);
+    let first = raw.apply(RawOp::Concat, &[a.expr(), b.expr()])?;
+    let second = raw.apply(RawOp::Concat, &[b.expr(), a.expr()])?;
+    let bytes = [
+        raw.apply(RawOp::Select, &[snapshot.expr(), first])?,
+        raw.apply(RawOp::Select, &[snapshot.expr(), second])?,
+    ];
+    let zero = bv(&mut raw, 0, 8);
+    let state = raw.declare("state", RawSort::bv(8)?);
+    let byte = raw.declare("byte", RawSort::bv(8)?);
+    let monitor = StreamMonitor {
+        reference: StreamSpec::new(&raw, input, zero, state, byte, state.expr(), state.expr())?,
+        domain: StreamDomain {
+            bindings: MachineBindings::from([
+                (MachineSlot::Ram, snapshot),
+                (MachineSlot::Value(ValueId(0)), a),
+                (MachineSlot::Value(ValueId(1)), b),
+            ]),
+            requested: raw.boolean(true),
+        },
+        // Stop at the observation check before constructing any exit terms.
+        observation: ObservationPolicy::Register(RegId(0)),
+        points: vec![StreamPoint {
+            block: BlockId(0),
+            bindings: MachineBindings::new(),
+            cursor: bv(&mut raw, 0, 32),
+            state: zero,
+            consume: Some(Consume::new(bytes)?),
+        }],
+    };
+    let run = |live_nodes| -> Result<_, Error> {
+        let mut s = Solver::new();
+        let p = Procedure::new(&mut s, &body)?;
+        let mut attempt = budget(Work::UNLIMITED).with_peaks(Peaks {
+            live_nodes,
+            retained_bytes: u64::MAX,
+        });
+        let result = monitor
+            .clone()
+            .check_with_budget(&raw, &mut s, p, 1, &mut attempt);
+        assert_eq!(attempt.spent().checker_work, 2);
+        Ok((result, s.len() as u64))
+    };
+    let (baseline, folded) = run(u64::MAX)?;
+    assert!(matches!(baseline, Err(Error::AbiMismatch)));
+    // Leave eight slots for lane one, excluding the final cursor update.
+    // It needs nine: offset, 4097, sum, concat, two equalities, their
+    // conjunction, cumulative validity, and the original snapshot read.
+    let cap = folded - 1 - 1;
+    let (result, live) = run(cap)?;
+    assert!(matches!(
+        result,
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert!(live <= cap, "second lane overshot its live-node limit");
+    Ok(())
+}
+
+#[test]
 fn monitor_construction_and_native_queries_share_the_attempt() -> Test {
     let f = Fixture::new()?;
     let body = program(1, SUM)?;

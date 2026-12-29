@@ -3,7 +3,7 @@
 //! Unannotated blocks stutter; a consume applies on all arms of its block.
 
 use super::{
-    AttemptBudget, DeclId, Error, ExprId, MachineBindings, MachineSlot, Peaks, Procedure,
+    AttemptBudget, DeclId, Error, ExprId, Kind, MachineBindings, MachineSlot, Peaks, Procedure,
     RawExprArena, RawKind, RawOp, RawSort, Slice, Solver, Term, Terms, Universal, Work,
     lemma::{bind, clean, reserve, scoped_order},
     segment::boolean,
@@ -171,7 +171,7 @@ struct Run<'a> {
     state: Term,
     byte: Term,
     step: Term,
-    nodes_per_lane: usize,
+    step_nodes: usize,
     observe: Term,
 }
 
@@ -195,15 +195,18 @@ impl StreamMonitor {
             .filter_map(|p| p.consume.as_ref())
             .map(|c| u64::from(c.amount().get()))
             .sum::<u64>();
-        let nodes_per_lane = if lanes == 0 {
+        let step_nodes = if lanes == 0 {
             0
         } else {
-            7 + raw.topological(&[spec.step])?.len()
+            raw.topological(&[spec.step])?.len()
         };
+        // Charge the seven lane operations up front. Rewrites can intern
+        // more than one term per operation; annotate reserves their peaks
+        // separately and check_with_budget charges any extra arena growth.
+        let lane_nodes = lanes.saturating_mul(7 + step_nodes as u64);
         // Both ghosts need a fresh exit declaration and one declaration
         // per existing point. The cursor initializer may also intern zero.
         let ghost_nodes = plan.points.len() + 1;
-        let lane_nodes = lanes.saturating_mul(nodes_per_lane as u64);
         attempt.reserve(
             Work {
                 checker_work: lanes,
@@ -260,7 +263,7 @@ impl StreamMonitor {
             state: lambda.term(s, spec.state.expr())?,
             byte: lambda.term(s, spec.byte.expr())?,
             step: lambda.term(s, spec.step)?,
-            nodes_per_lane,
+            step_nodes,
             observe: lambda.term(s, spec.observe)?,
         };
         let mut seen = BTreeSet::new();
@@ -340,22 +343,43 @@ impl Run<'_> {
         let remaining = s.bvsub(length, cursor);
         let mut valid = s.bvule(count, remaining);
         let mut next = state;
+        // A fresh cursor plus a numeral needs one add. Adding the base
+        // can intern both a regrouped constant and a second add. The zero
+        // prefix for a 32-bit address already exists from cursor setup.
+        let address_nodes = 1 + 1 + 2 + usize::from(width == 32);
         for (i, &address) in roots[2..].iter().enumerate() {
-            // Entry and point lowering consumed headroom since preflight.
-            // Rebase the peak without charging the lane work twice.
             clean(s)?;
-            attempt.reserve_nodes(s.len().saturating_add(self.nodes_per_lane), 0)?;
+            attempt.reserve_nodes(s.len().saturating_add(address_nodes), 0)?;
             let lane = s.bv_u64(i as u64, width);
             let offset = s.bvadd(cursor, lane);
             let addr = s.bvadd(self.input.base(), offset);
             let physical = s.zext(addr, 64 - width);
             let actual = local.term(s, address)?;
-            let ordered = s.eq(actual, physical);
+
+            // A literal can split into two halves, two comparisons and
+            // a peeled offset; a pair of slots needs two equalities and
+            // their conjunction. Don't recursively split an arbitrary
+            // high limb against zero: two unsigned comparisons suffice.
+            attempt.reserve_nodes(s.len().saturating_add(5), 0)?;
+            let ordered = if s.kind(actual) == Kind::Concat
+                && s.args(actual).iter().any(|&limb| !s.is_var(limb))
+            {
+                let below = s.bvult(actual, physical);
+                let above = s.bvult(physical, actual);
+                let different = s.or2(below, above);
+                s.not(different)
+            } else {
+                s.eq(actual, physical)
+            };
+
+            // One conjunction and one select on the original RAM variable.
+            attempt.reserve_nodes(s.len().saturating_add(2 + self.step_nodes), 0)?;
             valid = s.and2(valid, ordered);
             let byte = s.select(self.input.ram(), physical);
             next = s.substitute_pairs(&[self.step], &[(self.state, next), (self.byte, byte)])[0];
         }
         point.clauses.assert("stream input and progress", valid);
+        attempt.reserve_nodes(s.len() + 1, 0)?;
         let after = s.bvadd(cursor, count);
         for ordinal in 0..arms {
             point.update(ordinal, CURSOR, after)?;
