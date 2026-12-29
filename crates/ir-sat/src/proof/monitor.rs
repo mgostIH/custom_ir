@@ -242,14 +242,14 @@ impl StreamMonitor {
         let scope = domain.bindings.values().map(|d| d.expr()).collect();
         let roots = [domain.requested, input.base, input.length, spec.initial];
         let order = scoped_order(raw, &roots, Some(&scope))?;
-        reserve(s, attempt, order.len())?;
-        let entry = raw.lower_bound(s, order, &bindings)?;
-        let base = entry.term(s, input.base)?;
-        let length = entry.term(s, input.length)?;
+        let mut entry = HashMap::with_capacity(order.len());
+        lower_bounded_raw(raw, s, &order, &bindings, &mut entry, attempt)?;
+        let base = entry.get(&input.base).copied().ok_or(Error::InvalidTerm)?;
+        let length = entry.get(&input.length).copied().ok_or(Error::InvalidTerm)?;
         let input = Slice::new(s, plan.target(), plan.entry().ram(), base, length)?;
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
-        let initial = entry.term(s, spec.initial)?;
+        let initial = entry.get(&spec.initial).copied().ok_or(Error::InvalidTerm)?;
         // Entry lowering and layout construction may have grown the arena.
         attempt.reserve_nodes(s.len() + ghost_nodes, 0)?;
         plan.ghost(s, STATE, initial)?;
@@ -257,15 +257,18 @@ impl StreamMonitor {
         // open solver lambda first could already split a shared concat into
         // a different equality for every occurrence.
         let order = raw.topological(&[spec.state.expr(), spec.observe])?;
-        reserve(s, attempt, order.len())?;
-        let lambda = raw.lower_bound(s, order, &[])?;
+        attempt.reserve_nodes(s.len().saturating_add(1), 1)?;
+        let state_term = s.declare("state", super::witness::sort(spec.state_sort));
+        let mut lambda = HashMap::with_capacity(order.len());
+        lambda.insert(spec.state.expr(), state_term);
+        lower_bounded_raw(raw, s, &order, &[(spec.state, state_term)], &mut lambda, attempt)?;
         let run = Run {
             spec,
             bindings,
             input,
-            state: lambda.term(s, spec.state.expr())?,
+            state: state_term,
             step,
-            observe: lambda.term(s, spec.observe)?,
+            observe: lambda.get(&spec.observe).copied().ok_or(Error::InvalidTerm)?,
         };
         let mut seen = BTreeSet::new();
         for point in &self.points {
@@ -275,7 +278,7 @@ impl StreamMonitor {
             run.annotate(raw, s, plan, point, attempt)?;
         }
         run.finish(s, plan, self.observation)?;
-        entry.term(s, domain.requested)
+        entry.get(&domain.requested).copied().ok_or(Error::InvalidTerm)
     }
 }
 
@@ -320,13 +323,13 @@ impl Run<'_> {
             }
         }
         let order = scoped_order(raw, &roots, Some(&scope))?;
-        reserve(s, attempt, order.len())?;
-        let local = raw.lower_bound(s, order, &pairs)?;
+        let mut local = HashMap::with_capacity(order.len());
+        lower_bounded_raw(raw, s, &order, &pairs, &mut local, attempt)?;
         let cursor = point.state().ghost(CURSOR)?;
         let state = point.state().ghost(STATE)?;
         let length = self.input.length();
-        let machine_cursor = local.term(s, at.cursor)?;
-        let machine_state = local.term(s, at.state)?;
+        let machine_cursor = local.get(&at.cursor).copied().ok_or(Error::InvalidTerm)?;
+        let machine_state = local.get(&at.state).copied().ok_or(Error::InvalidTerm)?;
         let position = s.eq(cursor, machine_cursor);
         let related = s.eq(state, machine_state);
         let inside = s.bvule(cursor, length);
@@ -356,7 +359,7 @@ impl Run<'_> {
             let offset = s.bvadd(cursor, lane);
             let addr = s.bvadd(self.input.base(), offset);
             let physical = s.zext(addr, 64 - width);
-            let actual = local.term(s, address)?;
+            let actual = local.get(&address).copied().ok_or(Error::InvalidTerm)?;
 
             // A literal can split into two halves, two comparisons and
             // a peeled offset; a pair of slots needs two equalities and
@@ -402,108 +405,9 @@ impl Run<'_> {
         values: &mut HashMap<ExprId, Term>,
         attempt: &mut AttemptBudget,
     ) -> Result<Term, Error> {
-        use RawOp::*;
-        struct Restore<'a>(&'a mut Solver, u64);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0.set_term_limit(Some(self.1));
-            }
-        }
-
-        clean(s)?;
-        let limit = s.config().term_limit;
-        let guard = Restore(s, limit);
-        let s = &mut *guard.0;
-        s.set_term_limit(Some(0));
-        macro_rules! build {
-            ($nodes:expr, $term:expr) => {{
-                let peak = s.len().saturating_add($nodes);
-                attempt.reserve_nodes(peak, 0)?;
-                if peak as u64 > limit {
-                    return Err(sat_smt::Reason::TermLimit.into());
-                }
-                $term
-            }};
-        }
-
-        // Even without recursive rewrites, concat and add can regroup an
-        // adjacent constant. A logical shift can extract and zero-extend;
-        // signed division by 2^k shifts both signs and selects by sign.
-        const CONCAT: usize = 1 + 1;
-        const EXTEND: usize = 1 + CONCAT;
-        const SHIFT: usize = 1 + EXTEND;
-        const SIGNED_DIV: usize = 2 + 1 + SHIFT + 1 + SHIFT + 1;
         values.insert(self.spec.state.expr(), state);
         values.insert(self.spec.byte.expr(), byte);
-        for &id in &self.step {
-            let node = raw.node(id)?;
-            let value = match &node.kind {
-                RawKind::Declaration(_) => continue, // closed over the two checked formals
-                RawKind::Bound(_) => return Err(Error::InvalidContext),
-                RawKind::Bool(_) | RawKind::Bv(_) if values.contains_key(&id) => continue,
-                RawKind::Bool(b) => build!(1, s.bool_val(*b)),
-                RawKind::Bv(v) => build!(1, s.bv(v.clone())),
-                RawKind::Apply(op) => {
-                    let arg = |i: usize| values[&node.args()[i]];
-                    let a = arg(0);
-                    match *op {
-                        Not => build!(1, s.not(a)),
-                        And => build!(1, s.and2(a, arg(1))),
-                        Or => build!(1, s.or2(a, arg(1))),
-                        Xor => build!(2, s.xor(a, arg(1))),
-                        Implies => build!(2, s.implies(a, arg(1))),
-                        Eq => {
-                            let b = arg(1);
-                            if s.sort(a).is_bv() {
-                                // Unsigned trichotomy avoids Terms::eq splitting a
-                                // repeated concat into one equality per limb later
-                                // during native ghost substitution.
-                                let below = build!(3, s.bvult(a, b));
-                                let above = build!(3, s.bvult(b, a));
-                                let different = build!(1, s.or2(below, above));
-                                build!(1, s.not(different))
-                            } else {
-                                build!(if s.sort(a).is_bool() { 3 } else { 1 }, s.eq(a, b))
-                            }
-                        }
-                        Ite => build!(2, s.ite(a, arg(1), arg(2))),
-                        BvNot => build!(1, s.bvnot(a)),
-                        BvNeg => build!(1, s.bvneg(a)),
-                        BvAnd => build!(1, s.bvand(a, arg(1))),
-                        BvOr => build!(1, s.bvor(a, arg(1))),
-                        BvXor => build!(1, s.bvxor(a, arg(1))),
-                        Add => build!(2, s.bvadd(a, arg(1))),
-                        Sub => {
-                            // Avoid bvsub's separate conditional-offset walk.
-                            let neg = build!(1, s.bvneg(arg(1)));
-                            build!(2, s.bvadd(a, neg))
-                        }
-                        Mul => build!(SHIFT, s.bvmul(a, arg(1))),
-                        UDiv => build!(5, s.bvudiv(a, arg(1))),
-                        SDiv => build!(SIGNED_DIV, s.bvsdiv(a, arg(1))),
-                        URem => build!(SHIFT, s.bvurem(a, arg(1))),
-                        SRem => build!(SIGNED_DIV, s.bvsrem(a, arg(1))),
-                        Shl => build!(SHIFT, s.bvshl(a, arg(1))),
-                        LShr => build!(SHIFT, s.bvlshr(a, arg(1))),
-                        AShr => build!(SHIFT, s.bvashr(a, arg(1))),
-                        Rol => build!(2 + CONCAT, s.bvrol(a, arg(1))),
-                        Ror => build!(2 + CONCAT, s.bvror(a, arg(1))),
-                        Ult => build!(3, s.bvult(a, arg(1))),
-                        Ule => build!(4, s.bvule(a, arg(1))),
-                        Slt => build!(1, s.bvslt(a, arg(1))),
-                        Sle => build!(2, s.bvsle(a, arg(1))),
-                        Concat => build!(CONCAT, s.concat(a, arg(1))),
-                        Extract { hi, lo } => build!(1, s.extract(a, hi.into(), lo.into())),
-                        Zext(n) => build!(EXTEND, s.zext(a, n.into())),
-                        Sext(n) => build!(EXTEND, s.sext(a, n.into())),
-                        Select => build!(1, s.select(a, arg(1))),
-                        Store => build!(1, s.store(a, arg(1), arg(2))),
-                        ConstArray(w) => build!(1, s.const_array(w.get().into(), a)),
-                    }
-                }
-            };
-            values.insert(id, value);
-        }
+        lower_bounded_raw(raw, s, &self.step, &[], values, attempt)?;
         Ok(values[&self.spec.step])
     }
 
@@ -578,4 +482,184 @@ impl Run<'_> {
         plan.ensures.assert("stream residual effects", effects);
         Ok(())
     }
+}
+
+fn lower_bounded_raw(
+    raw: &RawExprArena,
+    s: &mut Solver,
+    order: &[ExprId],
+    pairs: &[(DeclId, Term)],
+    values: &mut HashMap<ExprId, Term>,
+    attempt: &mut AttemptBudget,
+) -> Result<(), Error> {
+    use RawOp::*;
+    struct Restore<'a>(&'a mut Solver, u64);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set_term_limit(Some(self.1));
+        }
+    }
+
+    clean(s)?;
+    let limit = s.config().term_limit;
+    let guard = Restore(s, limit);
+    let s = &mut *guard.0;
+    s.set_term_limit(Some(0));
+    macro_rules! build {
+        ($nodes:expr, $term:expr) => {{
+            let peak = s.len().saturating_add($nodes);
+            attempt.reserve_nodes(peak, 0)?;
+            if peak as u64 > limit {
+                return Err(sat_smt::Reason::TermLimit.into());
+            }
+            $term
+        }};
+    }
+    fn reserve_step(
+        s: &Solver,
+        attempt: &mut AttemptBudget,
+        limit: u64,
+        nodes: usize,
+    ) -> Result<(), Error> {
+        let peak = s.len().saturating_add(nodes);
+        attempt.reserve_nodes(peak, 0)?;
+        if peak as u64 > limit {
+            return Err(sat_smt::Reason::TermLimit.into());
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn concat_eq_small(
+        s: &mut Solver,
+        term: Term,
+        want_one: bool,
+        memo: &mut HashMap<(Term, bool), Term>,
+        attempt: &mut AttemptBudget,
+        limit: u64,
+    ) -> Result<Term, Error> {
+        if let Some(&cached) = memo.get(&(term, want_one)) {
+            return Ok(cached);
+        }
+        let result = if s.kind(term) == Kind::Concat {
+            let (hi, lo) = (s.arg(term, 0), s.arg(term, 1));
+            let hi_eq = concat_eq_small(s, hi, false, memo, attempt, limit)?;
+            let lo_eq = concat_eq_small(s, lo, want_one, memo, attempt, limit)?;
+            reserve_step(s, attempt, limit, 1)?;
+            s.and2(hi_eq, lo_eq)
+        } else {
+            let w = s.width(term);
+            reserve_step(s, attempt, limit, 1)?;
+            let c = if want_one {
+                s.bv_u64(1, w)
+            } else {
+                s.bv_zero(w)
+            };
+            reserve_step(s, attempt, limit, 1)?;
+            s.eq(term, c)
+        };
+        memo.insert((term, want_one), result);
+        Ok(result)
+    }
+
+    // Even without recursive rewrites, concat and add can regroup an
+    // adjacent constant. A logical shift can extract and zero-extend;
+    // signed division by 2^k shifts both signs and selects by sign.
+    const CONCAT: usize = 1 + 1;
+    const EXTEND: usize = 1 + CONCAT;
+    const SHIFT: usize = 1 + EXTEND;
+    const SIGNED_DIV: usize = 2 + 1 + SHIFT + 1 + SHIFT + 1;
+    let mut small_memo = HashMap::new();
+    for &id in order {
+        let node = raw.node(id)?;
+        let value = match &node.kind {
+            RawKind::Declaration(_) => {
+                if values.contains_key(&id) {
+                    continue;
+                }
+                if let Some(&(_, bound)) = pairs.iter().find(|&&(d, _)| d.expr() == id) {
+                    bound
+                } else {
+                    continue;
+                }
+            }
+            RawKind::Bound(_) => return Err(Error::InvalidContext),
+            RawKind::Bool(_) | RawKind::Bv(_) if values.contains_key(&id) => continue,
+            RawKind::Bool(b) => build!(1, s.bool_val(*b)),
+            RawKind::Bv(v) => build!(1, s.bv(v.clone())),
+            RawKind::Apply(op) => {
+                let arg = |i: usize| values[&node.args()[i]];
+                let a = arg(0);
+                match *op {
+                    Not => build!(1, s.not(a)),
+                    And => build!(1, s.and2(a, arg(1))),
+                    Or => build!(1, s.or2(a, arg(1))),
+                    Xor => build!(2, s.xor(a, arg(1))),
+                    Implies => build!(2, s.implies(a, arg(1))),
+                    Eq => {
+                        let b = arg(1);
+                        if s.sort(a).is_bv() {
+                            let small = |t| {
+                                s.bv_value(t)
+                                    .and_then(|v| (v.is_zero() || v.is_one()).then_some(v.is_one()))
+                            };
+                            if s.kind(a) == Kind::Concat
+                                && let Some(want_one) = small(b)
+                            {
+                                concat_eq_small(s, a, want_one, &mut small_memo, attempt, limit)?
+                            } else if s.kind(b) == Kind::Concat
+                                && let Some(want_one) = small(a)
+                            {
+                                concat_eq_small(s, b, want_one, &mut small_memo, attempt, limit)?
+                            } else {
+                                // Unsigned trichotomy avoids Terms::eq splitting a
+                                // repeated concat into one equality per limb later
+                                // during native ghost substitution.
+                                let below = build!(3, s.bvult(a, b));
+                                let above = build!(3, s.bvult(b, a));
+                                let different = build!(1, s.or2(below, above));
+                                build!(1, s.not(different))
+                            }
+                        } else {
+                            build!(if s.sort(a).is_bool() { 3 } else { 1 }, s.eq(a, b))
+                        }
+                    }
+                    Ite => build!(2, s.ite(a, arg(1), arg(2))),
+                    BvNot => build!(1, s.bvnot(a)),
+                    BvNeg => build!(1, s.bvneg(a)),
+                    BvAnd => build!(1, s.bvand(a, arg(1))),
+                    BvOr => build!(1, s.bvor(a, arg(1))),
+                    BvXor => build!(1, s.bvxor(a, arg(1))),
+                    Add => build!(2, s.bvadd(a, arg(1))),
+                    Sub => {
+                        // Avoid bvsub's separate conditional-offset walk.
+                        let neg = build!(1, s.bvneg(arg(1)));
+                        build!(2, s.bvadd(a, neg))
+                    }
+                    Mul => build!(SHIFT, s.bvmul(a, arg(1))),
+                    UDiv => build!(5, s.bvudiv(a, arg(1))),
+                    SDiv => build!(SIGNED_DIV, s.bvsdiv(a, arg(1))),
+                    URem => build!(SHIFT, s.bvurem(a, arg(1))),
+                    SRem => build!(SIGNED_DIV, s.bvsrem(a, arg(1))),
+                    Shl => build!(SHIFT, s.bvshl(a, arg(1))),
+                    LShr => build!(SHIFT, s.bvlshr(a, arg(1))),
+                    AShr => build!(SHIFT, s.bvashr(a, arg(1))),
+                    Rol => build!(2 + CONCAT, s.bvrol(a, arg(1))),
+                    Ror => build!(2 + CONCAT, s.bvror(a, arg(1))),
+                    Ult => build!(3, s.bvult(a, arg(1))),
+                    Ule => build!(4, s.bvule(a, arg(1))),
+                    Slt => build!(1, s.bvslt(a, arg(1))),
+                    Sle => build!(2, s.bvsle(a, arg(1))),
+                    Concat => build!(CONCAT, s.concat(a, arg(1))),
+                    Extract { hi, lo } => build!(1, s.extract(a, hi.into(), lo.into())),
+                    Zext(n) => build!(EXTEND, s.zext(a, n.into())),
+                    Sext(n) => build!(EXTEND, s.sext(a, n.into())),
+                    Select => build!(1, s.select(a, arg(1))),
+                    Store => build!(1, s.store(a, arg(1), arg(2))),
+                    ConstArray(w) => build!(1, s.const_array(w.get().into(), a)),
+                }
+            }
+        };
+        values.insert(id, value);
+    }
+    Ok(())
 }

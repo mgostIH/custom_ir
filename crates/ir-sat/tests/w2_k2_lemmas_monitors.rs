@@ -1355,3 +1355,127 @@ fn guarded_equality_rejects_mismatched_sites_and_swapped_points() -> Test {
     ));
     Ok(())
 }
+
+#[test]
+fn guarded_equality_is_consumed_at_cut_and_call_blocks_and_small_const_stays_bounded() -> Test {
+    // 1) Guarded equality must actually be available on outgoing segments.
+    let mut raw = RawExprArena::new();
+    let mut s = Solver::new();
+    let x = parameter(&mut raw, 8)?;
+    let two = bv(&mut raw, 2, 8);
+    let five = bv(&mut raw, 5, 8);
+    let guard = raw.apply(RawOp::Eq, &[x.declaration.expr(), five])?;
+    let div = raw.apply(RawOp::UDiv, &[x.declaration.expr(), x.declaration.expr()])?;
+    let sum = raw.apply(RawOp::Add, &[div, div])?;
+    let stmt = LemmaStatement {
+        parameters: Box::new([x]),
+        premises: Box::new([guard]),
+        lhs: sum,
+        rhs: two,
+    };
+    let mut tight_lemma = budget(Work::UNLIMITED).with_peaks(Peaks {
+        live_nodes: u64::MAX,
+        retained_bytes: 0,
+    });
+    assert!(matches!(
+        stmt.clone().prove_with_budget(&raw, &mut s, &[], &mut tight_lemma),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("retained_bytes")))
+    ));
+    let lemma = stmt.prove(&raw, &mut s, &[])?;
+    let local = parameter(&mut raw, 8)?;
+    let local_guard = raw.apply(RawOp::Eq, &[local.declaration.expr(), five])?;
+    let app = lemma.use_lemma(
+        &mut raw,
+        &mut s,
+        &[(x.declaration, local.declaration.expr())],
+        &[local_guard],
+        Direction::Forward,
+    )?;
+    let body = program(
+        10,
+        "fn @use_cut(%0:bv8) -> bv8 {
+            entry: jump mid(%0)
+            mid(%1:bv8): ret %1
+        }",
+    )?;
+    let mut proc_plan = Procedure::new(&mut s, &body)?;
+    let bindings = MachineBindings::from([(MachineSlot::Value(ValueId(1)), local.declaration)]);
+    proc_plan.cut(&mut s, BlockId(1))?;
+    let eq = proc_plan.use_lemma(&mut s, &raw, BlockId(1), "five", &app, &bindings)?;
+    let mid_val = proc_plan.point(&mut s, BlockId(1))?.state().value(ValueId(1))?;
+    let div_term = s.bvudiv(mid_val, mid_val);
+    let sum_term = s.bvadd(div_term, div_term);
+    let two_term = s.bv_u64(2, 8);
+    let five_term = s.bv_u64(5, 8);
+    let at_five = s.eq(mid_val, five_term);
+    let sum_is_two = s.eq(sum_term, two_term);
+    assert_eq!(
+        eq.consequence().term(&s)?,
+        s.implies(at_five, sum_is_two)
+    );
+    let entry_val = proc_plan.entry().value(ValueId(0))?;
+    let req = s.eq(entry_val, five_term);
+    proc_plan.requested = req;
+    let ret = proc_plan.exit().returns()[0];
+    let ret_div = s.bvudiv(ret, ret);
+    let ret_sum = s.bvadd(ret_div, ret_div);
+    proc_plan.ensures.assert("implied", s.eq(ret_sum, two_term));
+    proc_plan.check(&mut s, 4)?;
+
+    // 2) Comparing a 5-shared-concat state against 0 or 1 must not split into 32 equalities.
+    let mut f = Fixture::new()?;
+    let raw = &mut f.raw;
+    let mut input = f.monitor.reference.input();
+    input.length = bv(raw, 1, 64);
+    let state = raw.declare("state128_z", RawSort::bv(128)?);
+    let byte = raw.declare("byte_z", RawSort::bv(8)?);
+    let mut repeated = state.expr();
+    for _ in 0..5 {
+        repeated = raw.apply(RawOp::Concat, &[repeated, repeated])?;
+    }
+    let zero_lit = bv(raw, 0, 4096);
+    let is_z = raw.apply(RawOp::Eq, &[repeated, zero_lit])?;
+    let one128 = bv(raw, 1, 128);
+    let step = raw.apply(RawOp::Ite, &[is_z, one128, state.expr()])?;
+    let observe = raw.apply(RawOp::Extract { hi: 63, lo: 0 }, &[state.expr()])?;
+    let initial = bv(raw, 0, 128);
+    f.monitor.reference = StreamSpec::new(raw, input, initial, state, byte, step, observe)?;
+    f.monitor.points[0].state = initial;
+    f.monitor.points[0].consume = Some(Consume::new([f.bytes[0]])?);
+    let body = program(11, "fn @one() -> bv64 { entry: ret 1:bv64 }")?;
+    let mut s2 = Solver::new();
+    let p2 = plan(&mut s2, &body)?;
+    f.monitor.check(&f.raw, &mut s2, p2, 1)?;
+
+    // 3) Zero-lane monitor entry lowering rejects many literals before interning past live_nodes.
+    let mut f3 = Fixture::new()?;
+    let raw3 = &mut f3.raw;
+    let mut acc = bv(raw3, 1, 8);
+    for i in 2..12u64 {
+        let c = bv(raw3, i, 8);
+        acc = raw3.apply(RawOp::Add, &[acc, c])?;
+    }
+    let mut in3 = f3.monitor.reference.input();
+    in3.length = bv(raw3, 0, 64);
+    let st3 = raw3.declare("st3", RawSort::bv(8)?);
+    let b3 = raw3.declare("b3", RawSort::bv(8)?);
+    let step3 = raw3.apply(RawOp::Add, &[st3.expr(), b3.expr()])?;
+    let obs3 = st3.expr();
+    f3.monitor.reference = StreamSpec::new(raw3, in3, acc, st3, b3, step3, obs3)?;
+    f3.monitor.points.clear();
+    let mut s3 = Solver::new();
+    let z8_prog = program(12, "fn @z8() -> bv8 { entry: ret 0:bv8 }")?;
+    let p3 = plan(&mut s3, &z8_prog)?;
+    let cap3 = s3.len() as u64 + 3;
+    let mut tight3 = budget(Work::UNLIMITED).with_peaks(Peaks {
+        live_nodes: cap3,
+        retained_bytes: u64::MAX,
+    });
+    let res3 = f3.monitor.check_with_budget(raw3, &mut s3, p3, 1, &mut tight3);
+    assert!(matches!(
+        res3,
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert!(s3.len() as u64 <= cap3);
+    Ok(())
+}

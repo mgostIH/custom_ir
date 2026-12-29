@@ -908,10 +908,10 @@ fn diagnostic_replay_counts_concrete_returns_against_the_live_node_cap() -> Test
     let (short, _, query_peak) = run(u64::MAX, 0)?;
     assert!(matches!(short, Err(Error::Diagnostic(d))
         if d.classification == Classification::InconclusiveReplay));
-    assert!(matches!(
-        run(query_peak, 2)?.0,
-        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
-    ));
+    let (capped, capped_peak, capped_nodes) = run(query_peak, 2)?;
+    assert!(matches!(capped, Err(Error::Diagnostic(d))
+        if d.classification == Classification::InconclusiveReplay));
+    assert!(capped_peak <= query_peak && capped_nodes <= query_peak);
     let (replayed, peak, nodes) = run(u64::MAX, 2)?;
     assert!(matches!(replayed, Err(Error::Diagnostic(d))
         if d.classification == Classification::EntryReplayedCounterexample));

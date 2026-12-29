@@ -665,3 +665,109 @@ impl Execution<1> for Native<'_, '_> {
         terms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proof::{
+        Direction, LemmaStatement, MachineBindings, MachineSlot, RawExprArena, RawOp, RawSort,
+        Solver,
+    };
+    use arch_common::MachineTarget;
+    use ir_core::provenance::Address;
+
+    #[test]
+    fn native_execute_appends_guarded_equality_on_cut_and_call_blocks() -> Result<(), Error> {
+        let mut raw = RawExprArena::new();
+        let mut s = Solver::new();
+        let sort = RawSort::bv(64)?;
+        let x = crate::proof::TypedParameter {
+            declaration: raw.declare("x", sort),
+            sort,
+        };
+        let five = raw.bv(sat_smt::BvVal::from_u64(5, 64));
+        let two = raw.bv(sat_smt::BvVal::from_u64(2, 64));
+        let guard = raw.apply(RawOp::Eq, &[x.declaration.expr(), five])?;
+        let div = raw.apply(RawOp::UDiv, &[x.declaration.expr(), x.declaration.expr()])?;
+        let sum = raw.apply(RawOp::Add, &[div, div])?;
+        let lemma = LemmaStatement {
+            parameters: Box::new([x]),
+            premises: Box::new([guard]),
+            lhs: sum,
+            rhs: two,
+        }
+        .prove(&raw, &mut s, &[])?;
+        let local = crate::proof::TypedParameter {
+            declaration: raw.declare("y", sort),
+            sort,
+        };
+        let local_guard = raw.apply(RawOp::Eq, &[local.declaration.expr(), five])?;
+        let app = lemma.use_lemma(
+            &mut raw,
+            &mut s,
+            &[(x.declaration, local.declaration.expr())],
+            &[local_guard],
+            Direction::Forward,
+        )?;
+        let callee_prog = crate::receipt::Program::supplied(
+            Address {
+                context: ir_core::ast::ContextId(0),
+                pc: 32,
+            },
+            crate::receipt::MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            ir_core::text::parse("fn @noop() -> () { entry: write_reg[0, bv64] 42:bv64\n ret }").map_err(Error::Unsupported)?,
+        )
+        .map_err(Error::Unsupported)?;
+        let mut callee_plan = Procedure::new(&mut s, &callee_prog)?;
+        let r0 = callee_plan.exit().reg(ir_core::ast::RegId(0))?;
+        let c42 = s.bv_u64(42, 64);
+        callee_plan.ensures.assert("callee post", s.eq(r0, c42));
+        let callee = callee_plan.check(&mut s, 2)?;
+        let caller_prog = crate::receipt::Program::supplied(
+            Address {
+                context: ir_core::ast::ContextId(0),
+                pc: 64,
+            },
+            crate::receipt::MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            ir_core::text::parse(
+                "fn @caller() -> () {
+                    entry:
+                        call 0:bv32, 32:bv64, done
+                    done:
+                        ret
+                }",
+            )
+            .map_err(Error::Unsupported)?,
+        )
+        .map_err(Error::Unsupported)?;
+        let mut caller = Procedure::new(&mut s, &caller_prog)?;
+        caller.call(BlockId(0), &callee)?;
+        caller.cut(&mut s, BlockId(0))?;
+        let bindings = MachineBindings::from([(
+            MachineSlot::Register(ir_core::ast::RegId(1)),
+            local.declaration,
+        )]);
+        let eq = caller.use_lemma(&mut s, &raw, BlockId(0), "five", &app, &bindings)?;
+        let _ = eq;
+        let (native, graph) = Native::new(&caller, &[])?;
+        let phase = native.phases[0];
+        let live = native.start(&mut s, Origin::Cut(phase), graph.phases[phase].locations)?;
+        let at = Cut {
+            phase,
+            locations: graph.phases[phase].locations,
+            live: &live,
+        };
+        let path = s.tt();
+        let arms = native.execute(&mut s, at, path)?;
+        let facts = &arms[0]
+            .consequences
+            .as_ref()
+            .expect("call + guarded equality")
+            .facts;
+        assert!(facts.iter().any(|(name, _)| name == "callee post"));
+        assert!(facts.iter().any(|(name, _)| name == "guarded equality"));
+        Ok(())
+    }
+}

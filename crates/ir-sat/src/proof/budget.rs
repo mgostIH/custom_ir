@@ -186,6 +186,10 @@ impl AttemptBudget {
         self.check(self.spent.add(work))
     }
 
+    pub(super) fn fits_live(&self, live_nodes: u64) -> bool {
+        live_nodes <= self.peak_limits.live_nodes
+    }
+
     /// Nested results coexist: the lowering, summary and proof plan must
     /// fit together, not just individually. Release the prefix on error too.
     pub(super) fn with_retained<T>(

@@ -148,7 +148,7 @@ fn state_roots(roots: &mut BTreeMap<String, Term>, prefix: &str, state: &State) 
     }
 }
 
-fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, Vec<Expression>) {
+fn statement(s: &Terms, summary: &CheckedSummary) -> Result<(BTreeMap<String, usize>, Vec<Expression>), Error> {
     let mut roots = BTreeMap::new();
     roots.insert("requested".into(), summary.requires());
     roots.insert("proved".into(), summary.proposed());
@@ -203,9 +203,8 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, V
     for fact in summary.required_contract().universals() {
         insert_universal("proved", fact);
     }
-    if let Some(inh) = summary.inhabitation()
-        && let Ok(pred) = inh.seed().predicate(s)
-    {
+    if let Some(inh) = summary.inhabitation() {
+        let pred = inh.seed().predicate(s).map_err(Error::Kernel)?;
         roots.insert("inhabitation.seed".into(), pred);
     }
     for name in summary.witnesses().imports().keys() {
@@ -220,13 +219,17 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, V
     }
     let anchor = summary.requires();
     for (&block, inv) in summary.invocations() {
+        let callee = inv.callee().name();
+        let mut saw_witness = false;
         for (name, actual) in inv.imports() {
+            saw_witness = true;
             match actual {
                 proof::ImportActual::Slot(slot) => {
                     roots.insert(
                         format!(
-                            "call.bb{}.import_slot.{}:{name}={}:{slot}",
+                            "call.bb{}.callee.{}:{callee}.import_slot.{}:{name}={}:{slot}",
                             block.0,
+                            callee.len(),
                             name.len(),
                             slot.len()
                         ),
@@ -234,23 +237,35 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, V
                     );
                 }
                 proof::ImportActual::Expression(expr) => {
-                    if let Ok(term) = expr.term(s) {
-                        roots.insert(
-                            format!("call.bb{}.import_expr.{}:{name}", block.0, name.len()),
-                            term,
-                        );
-                    }
+                    let term = expr.term(s).map_err(Error::Kernel)?;
+                    roots.insert(
+                        format!(
+                            "call.bb{}.callee.{}:{callee}.import_expr.{}:{name}",
+                            block.0,
+                            callee.len(),
+                            name.len()
+                        ),
+                        term,
+                    );
                 }
             }
         }
         for (name, target) in inv.targets() {
+            saw_witness = true;
             roots.insert(
                 format!(
-                    "call.bb{}.export_target.{}:{name}={}:{target}",
+                    "call.bb{}.callee.{}:{callee}.export_target.{}:{name}={}:{target}",
                     block.0,
+                    callee.len(),
                     name.len(),
                     target.len()
                 ),
+                anchor,
+            );
+        }
+        if saw_witness {
+            roots.insert(
+                format!("call.bb{}.callee.{}:{callee}", block.0, callee.len()),
                 anchor,
             );
         }
@@ -273,16 +288,16 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, V
             arguments,
         });
     }
-    (
+    Ok((
         roots
             .into_iter()
             .map(|(name, term)| (name, ids[&term]))
             .collect(),
         terms,
-    )
+    ))
 }
 
-fn project(s: &Terms, summary: &CheckedSummary) -> Subject {
+fn project(s: &Terms, summary: &CheckedSummary) -> Result<Subject, Error> {
     let program = summary.program();
     let target = summary.target();
     let (body, image, mapping, fetch) = match program.origin() {
@@ -299,26 +314,30 @@ fn project(s: &Terms, summary: &CheckedSummary) -> Subject {
             "fixed decoded instruction fetch",
         ),
     };
-    let (roots, terms) = statement(s, summary);
-    let obligations = summary
+    let (roots, terms) = statement(s, summary)?;
+    let map_obligation = |o: &proof::Obligation| Obligation {
+        from: format!("{:?}", o.from),
+        to: o.to,
+        goal: format!("{:?}", o.goal),
+        label: o.label.clone(),
+        evidence: match o.evidence {
+            EvidenceKind::Direct => "direct",
+            EvidenceKind::Solver => "solver_unsat",
+            EvidenceKind::Satisfiable => "solver_sat",
+            EvidenceKind::SampledWitness => "sampled_cut_witness",
+        }
+        .into(),
+    };
+    let mut obligations: Vec<_> = summary
         .proof()
         .obligations()
         .iter()
-        .map(|o| Obligation {
-            from: format!("{:?}", o.from),
-            to: o.to,
-            goal: format!("{:?}", o.goal),
-            label: o.label.clone(),
-            evidence: match o.evidence {
-                EvidenceKind::Direct => "direct",
-                EvidenceKind::Solver => "solver_unsat",
-                EvidenceKind::Satisfiable => "solver_sat",
-                EvidenceKind::SampledWitness => "sampled_cut_witness",
-            }
-            .into(),
-        })
+        .map(map_obligation)
         .collect();
-    Subject {
+    if let Some(inh) = summary.inhabitation() {
+        obligations.extend(inh.plan().obligations().iter().map(map_obligation));
+    }
+    Ok(Subject {
         original_ir: hex_bytes(ir_key(program.original().function()).bytes()),
         body,
         image,
@@ -335,7 +354,7 @@ fn project(s: &Terms, summary: &CheckedSummary) -> Subject {
         roots,
         terms,
         obligations,
-    }
+    })
 }
 
 /// Seal only after checking the original program, an independently requested
@@ -349,7 +368,7 @@ pub fn check(
     let summary = plan
         .check_requested(s, requested, edge_budget)
         .map_err(Error::Kernel)?;
-    Ok(seal(s, summary))
+    seal(s, summary)
 }
 
 /// Like [`check`], but also try to reproduce a refuted VC from the original
@@ -365,17 +384,17 @@ pub fn check_with_replay(
     let summary = plan
         .check_requested_with_replay(s, requested, edge_budget, replay_steps)
         .map_err(Error::Kernel)?;
-    Ok(seal(s, summary))
+    seal(s, summary)
 }
 
-fn seal(s: &Terms, summary: CheckedSummary) -> SealedTheorem {
+fn seal(s: &Terms, summary: CheckedSummary) -> Result<SealedTheorem, Error> {
     let mut subjects = BTreeMap::new();
     let mut pending = vec![&summary];
     while let Some(node) = pending.pop() {
         if subjects.contains_key(node.name()) {
             continue;
         }
-        subjects.insert(node.name().to_owned(), project(s, node));
+        subjects.insert(node.name().to_owned(), project(s, node)?);
         pending.extend(node.children());
     }
     let certificate = Certificate {
@@ -385,10 +404,10 @@ fn seal(s: &Terms, summary: CheckedSummary) -> SealedTheorem {
         subjects,
         dependencies: summary.dependencies().edges().clone(),
     };
-    SealedTheorem {
+    Ok(SealedTheorem {
         certificate,
         summary,
-    }
+    })
 }
 
 /// The only import path. Neither a matching digest nor a decoded DTO can
@@ -989,7 +1008,7 @@ mod tests {
             parent.call(BlockId(0), &child_summary)?;
             let tt = s.tt();
             let summary = parent.check_requested(s, tt, 4)?;
-            Ok(seal(s, summary))
+            Ok(seal(s, summary)?)
         };
         let cert_a = build_caller(&mut s, true)?.canonical_json()?;
         let cert_b = build_caller(&mut s, false)?.canonical_json()?;
@@ -1022,7 +1041,7 @@ mod tests {
                 proof::CallBinding::new().import("tag", slot),
             )?;
             let summary = parent.check_requested(s, req, 4)?;
-            Ok(seal(s, summary))
+            Ok(seal(s, summary)?)
         };
         let imp_a = build_import_caller(&mut s, "slot_a")?.canonical_json()?;
         let imp_b = build_import_caller(&mut s, "slot_b")?.canonical_json()?;
@@ -1030,6 +1049,80 @@ mod tests {
             imp_a, imp_b,
             "certificates must distinguish call import slot bindings"
         );
+        // Exercise `recheck` against mismatched per-site witness calls on a
+        // constant-false CFG arm (identical unordered child sets and labels).
+        let false_branch = ir_sat::receipt::Program::supplied(
+            Address {
+                context: ContextId(0),
+                pc: 4096,
+            },
+            MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            ir_core::text::parse(
+                "fn @false_branch() -> () {
+                    entry:
+                        br_if 0:bv1, left, right
+                    left:
+                        call 0:bv32, 1024:bv64, left_done
+                    left_done:
+                        ret
+                    right:
+                        call 0:bv32, 1025:bv64, right_done
+                    right_done:
+                        ret
+                }",
+            )?,
+        )?;
+        let child_b_prog = ir_sat::receipt::Program::supplied(
+            Address {
+                context: ContextId(0),
+                pc: 1025,
+            },
+            MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            ir_core::text::parse("fn @child_b() -> () { entry: ret }")?,
+        )?;
+        let mut cb = Procedure::new(&mut s, &child_b_prog)?;
+        cb.import(&mut s, "tag", proof::RawSort::bv(8)?)?;
+        let cb_tag = cb.entry().ghost("tag")?;
+        let one8 = s.bv_u64(1, 8);
+        let cb_req = s.eq(cb_tag, one8);
+        let cb_summary = cb.check_requested(&mut s, cb_req, 2)?;
+        let mut wc2 = Procedure::new(&mut s, &child_prog)?;
+        wc2.import(&mut s, "tag", proof::RawSort::bv(8)?)?;
+        let wc2_tag = wc2.entry().ghost("tag")?;
+        let wc2_req = s.eq(wc2_tag, one8);
+        let wc2_summary = wc2.check_requested(&mut s, wc2_req, 2)?;
+        let mut cb2 = Procedure::new(&mut s, &child_b_prog)?;
+        cb2.import(&mut s, "tag", proof::RawSort::bv(8)?)?;
+        let cb2_tag = cb2.entry().ghost("tag")?;
+        let cb2_req = s.eq(cb2_tag, zero8);
+        let cb2_summary = cb2.check_requested(&mut s, cb2_req, 2)?;
+        let make_false_branch = |s: &mut Solver, swap: bool| -> Result<(Procedure<'_>, Term), Box<dyn std::error::Error>> {
+            let mut p = Procedure::new(s, &false_branch)?;
+            p.import(s, "slot_a", proof::RawSort::bv(8)?)?;
+            p.import(s, "slot_b", proof::RawSort::bv(8)?)?;
+            let a = p.entry().ghost("slot_a")?;
+            let b = p.entry().ghost("slot_b")?;
+            let z = s.bv_u64(0, 8);
+            let o = s.bv_u64(1, 8);
+            let ra = s.eq(a, z);
+            let rb = s.eq(b, o);
+            let req = s.and2(ra, rb);
+            if !swap {
+                p.call_with(s, BlockId(1), &wc_summary, proof::CallBinding::new().import("tag", "slot_a"))?;
+                p.call_with(s, BlockId(3), &cb_summary, proof::CallBinding::new().import("tag", "slot_b"))?;
+            } else {
+                p.call_with(s, BlockId(1), &wc2_summary, proof::CallBinding::new().import("tag", "slot_b"))?;
+                p.call_with(s, BlockId(3), &cb2_summary, proof::CallBinding::new().import("tag", "slot_a"))?;
+            }
+            Ok((p, req))
+        };
+        let (p1, req1) = make_false_branch(&mut s, false)?;
+        let cert1 = check(&mut s, req1, &p1, 8)?.canonical_json()?;
+        let (p2, req2) = make_false_branch(&mut s, true)?;
+        let err = recheck(&cert1, &mut s, req2, &p2, 8).expect_err("swapped callee must fail recheck");
+        assert_eq!(err, Error::Mismatch);
         Ok(())
     }
 }

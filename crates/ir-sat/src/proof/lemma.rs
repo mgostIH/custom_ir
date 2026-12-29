@@ -205,8 +205,30 @@ impl LemmaStatement {
             roots.extend(instance.substitution.iter().map(|&(_, v)| v));
         }
         let order = scoped_order(raw, &roots, Some(&scope))?;
+        let lemma_bytes = size_of::<CheckedTermLemma>()
+            + self.parameters.len() * size_of::<TypedParameter>()
+            + self.premises.len() * size_of::<ExprId>()
+            + dependencies.len() * size_of::<TheoremId>();
+        attempt.reserve(
+            Work::default(),
+            super::Peaks {
+                retained_bytes: lemma_bytes as u64,
+                ..super::Peaks::default()
+            },
+        )?;
+        let before_lower = s.len();
         reserve(s, attempt, order.len() + instances.len() + 2)?;
-        let lowering = raw.lower_bound(s, order, &[])?;
+        let lowering = raw.lower_bound(s, order.clone(), &[]);
+        let grown = s.len().saturating_sub(before_lower);
+        let extra = grown.saturating_sub(order.len());
+        if extra > 0 {
+            attempt.charge_batch(Work {
+                expression_nodes: extra as u64,
+                ..Work::default()
+            })?;
+        }
+        reserve(s, attempt, 0)?;
+        let lowering = lowering?;
         let mut assumptions = self
             .premises
             .iter()
@@ -221,6 +243,13 @@ impl LemmaStatement {
         let (left, right) = (lowering.term(s, self.lhs)?, lowering.term(s, self.rhs)?);
         let eq = s.eq(left, right);
         assumptions.push(s.not(eq));
+        let post_extra = s.len().saturating_sub(before_lower).saturating_sub(order.len() + instances.len() + 2);
+        if post_extra > extra {
+            attempt.charge_batch(Work {
+                expression_nodes: (post_extra - extra) as u64,
+                ..Work::default()
+            })?;
+        }
         let derivation = refute(s, &assumptions, attempt)?;
         Ok(CheckedTermLemma {
             id: TheoremId {
@@ -317,6 +346,16 @@ impl CheckedTermLemma {
                 }
             }
         }
+        let app_bytes = size_of::<LemmaApplication>()
+            + std::mem::size_of_val(pairs)
+            + std::mem::size_of_val(context);
+        attempt.reserve(
+            Work::default(),
+            super::Peaks {
+                retained_bytes: app_bytes as u64,
+                ..super::Peaks::default()
+            },
+        )?;
         reserve(s, attempt, 0)?;
         let actual = substitution.apply(raw, &sides)?;
         let conclusion = match direction {
@@ -364,6 +403,16 @@ impl LemmaApplication {
         if !order.contains(&source) {
             return Err(Error::InvalidTerm);
         }
+        let rewrite_bytes = size_of::<LemmaApplication>()
+            + self.substitution.len() * size_of::<(DeclId, ExprId)>()
+            + self.context.len() * size_of::<ExprId>();
+        attempt.reserve(
+            Work::default(),
+            super::Peaks {
+                live_nodes: 0,
+                retained_bytes: rewrite_bytes as u64,
+            },
+        )?;
         attempt.reserve_nodes(0, order.len())?;
         let mut changed = BTreeMap::from([(source, target)]);
         for id in order {

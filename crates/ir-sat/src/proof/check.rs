@@ -767,7 +767,7 @@ impl<const N: usize> PhaseGraph<N> {
                         miter.universal(s, edge.target, Goal::Assertion, reach, fact, &next)?;
                     }
                     // Even an empty postcondition preserves unwritten state.
-                    // Only call arms depend on the prerequisites above.
+                    // Only call arms and points carrying guarded equalities depend on the prerequisites above.
                     if let Some(consequences) = arm.consequences {
                         // New IDs are strictly after the inherited prefix. Reuse
                         // its Arc unchanged for an unconditional consequence.

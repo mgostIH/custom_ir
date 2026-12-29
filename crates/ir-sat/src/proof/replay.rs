@@ -194,25 +194,6 @@ pub enum QuantifiedReplayValidation {
 }
 
 impl EntryContract {
-    /// Evaluate *all* entry facts under the same frozen model as replay.
-    /// No sampled cut, candidate index or model of the seed is substituted.
-    pub fn validate_replay(
-        &self,
-        s: &mut Solver,
-        model: &Model,
-        remaining: &mut usize,
-    ) -> QuantifiedReplayValidation {
-        let mut fuel = Fuel {
-            attempt: None,
-            start: 0,
-            limit: *remaining,
-            spent: 0,
-        };
-        let result = self.validate_model(s, model, &mut fuel);
-        *remaining -= fuel.spent;
-        result
-    }
-
     fn validate_model(
         &self,
         s: &mut Solver,
@@ -545,14 +526,16 @@ impl<'a> Fuel<'a> {
     }
 
     fn fits(&self, s: &Terms, steps: usize, nodes: usize) -> bool {
+        let live = (s.len() as u64).saturating_add(nodes as u64);
         steps <= self.limit - self.spent
             && self.attempt.is_none_or(|a| {
-                a.preflight(Work {
-                    expression_nodes: (s.len() - self.start).saturating_add(nodes) as u64,
-                    replay_steps: (self.spent + steps) as u64,
-                    ..Work::default()
-                })
-                .is_ok()
+                a.fits_live(live)
+                    && a.preflight(Work {
+                        expression_nodes: (s.len() - self.start).saturating_add(nodes) as u64,
+                        replay_steps: (self.spent + steps) as u64,
+                        ..Work::default()
+                    })
+                    .is_ok()
             })
     }
 
