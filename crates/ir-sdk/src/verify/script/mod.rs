@@ -39,13 +39,29 @@
 //! ```
 
 mod body;
+mod lemma;
 mod linear;
 mod memory;
+mod monitor;
+mod relation;
 mod tactics;
 
 pub use body::Body;
+pub use lemma::{
+    ArrayIndexWidth, AttemptBudget, CheckedTermLemma, DeclId, Direction, Exhaustion, ExprId,
+    GuardedEquality, LemmaApplication, LemmaStatement, MachineBindings, MachineSlot, Peaks,
+    RawExprArena, RawOp, RawSort, TheoremId, TypedParameter, Work,
+};
 pub use linear::{AffineMap, solve_gf2_linear};
 pub use memory::{all_bytes, bytes_eq, frame_outside};
+pub use monitor::{
+    Consume, ConsumeProof, ObservationPolicy, StreamDomain, StreamInput, StreamMonitor, StreamPoint,
+    StreamSpec,
+};
+pub use relation::{
+    CheckedEquivalence, CheckedRefinement, CompositionError, EquivalenceProblem, SubjectKey,
+    TerminationRequirement, compose_refinements,
+};
 
 pub use crate::{MxcsrPolicy, Register, X86Reg};
 pub use arch_common::MachineTarget;

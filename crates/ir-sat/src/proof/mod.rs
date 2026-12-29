@@ -9,6 +9,7 @@
 //! Evidence here is about those formulas, not authority to replace a machine
 //! invocation, mint a receipt, or turn a cut countermodel into a replay.
 
+mod algebra;
 mod binding;
 mod budget;
 mod check;
@@ -18,16 +19,19 @@ mod cut;
 mod diagnostic;
 mod evidence;
 mod expr;
+mod lemma;
 mod linear;
 mod logic;
 mod measure;
 mod memory;
+mod monitor;
 mod native;
 mod phase;
 mod plan;
 mod procedure;
 mod replay;
 mod segment;
+mod simulation;
 mod state;
 mod summary;
 #[cfg(test)]
@@ -51,10 +55,17 @@ pub use expr::{
     ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena,
     RawKind, RawNode, RawOp, RawSort,
 };
+pub use lemma::{
+    CheckedTermLemma, Direction, GuardedEquality, LemmaApplication, LemmaStatement, MachineBindings,
+    MachineSlot, TheoremId, TypedParameter,
+};
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};
 pub use measure::Unsigned;
 pub use memory::{Byte, Layout, Slice, Snapshot};
+pub use monitor::{
+    Consume, ObservationPolicy, StreamDomain, StreamInput, StreamMonitor, StreamPoint, StreamSpec,
+};
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
 pub use plan::{
     LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan, QueryPurpose, WitnessKind,
@@ -66,6 +77,10 @@ pub use sat_smt::{
     BvVal, CheckTelemetry, Gf2PackedDecline, Kind, LinearFallback, Solver, Sort, Term, Terms,
 };
 pub use segment::{Arm, Goal};
+pub use simulation::{
+    CheckedEquivalence, CheckedRefinement, CompositionError, ConsumeProof, EquivalenceProblem,
+    compose_refinements,
+};
 pub use state::{GhostState, Map, State};
 pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
 pub use transition::{OriginalEdge, TransitionDescription, TransitionEvidence};
