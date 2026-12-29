@@ -3,6 +3,81 @@ use ir_sdk::verify::script::*;
 use std::num::NonZeroU16;
 
 #[test]
+fn lifted_near_return_requires_the_original_token_and_exact_stack_pop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut raw = RawExprArena::new();
+    let width = |n| NonZeroU16::new(n).ok_or(Error::InvalidTerm);
+    let snapshot = raw.declare(
+        "stack",
+        RawSort::Array {
+            index: width(64)?.try_into()?,
+            value: width(8)?,
+        },
+    );
+    let sp = raw.declare("entry RSP", RawSort::bv(64)?);
+    let stack = raw.bv(BvVal::from_u64(0x3008, 64));
+    let mut requested = raw.apply(RawOp::Eq, &[sp.expr(), stack])?;
+    // The same canonical continuation occupies both stack slots, so a
+    // one-slot skip is distinguishable by SP even with the correct target.
+    for i in 0..16 {
+        let address = raw.bv(BvVal::from_u64(0x3008 + i, 64));
+        let byte = raw.apply(RawOp::Select, &[snapshot.expr(), address])?;
+        let token = raw.bv(BvVal::from_u64(if i % 8 == 0 { 7 } else { 0 }, 8));
+        let same = raw.apply(RawOp::Eq, &[byte, token])?;
+        requested = raw.apply(RawOp::And, &[requested, same])?;
+    }
+    let zero = raw.bv(BvVal::zero(64));
+    let input = StreamInput {
+        snapshot,
+        base: zero,
+        length: zero,
+        element_width: 8,
+    };
+    let result = raw.bv(BvVal::from_u64(7, 64));
+    let state = raw.declare("state", RawSort::bv(64)?);
+    let byte = raw.declare("byte", RawSort::bv(8)?);
+    let monitor = StreamMonitor {
+        reference: StreamSpec::new(&raw, input, result, state, byte, state.expr(), state.expr())?,
+        domain: StreamDomain {
+            bindings: MachineBindings::from([
+                (MachineSlot::Ram, snapshot),
+                (MachineSlot::Register(X86Reg::RSP.id()), sp),
+            ]),
+            requested,
+        },
+        observation: ObservationPolicy::Register(X86Reg::RAX.id()),
+        points: Vec::new(),
+    };
+    let prove = |tail: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
+        let mut bytes = vec![0xb8, 7, 0, 0, 0]; // mov eax, 7
+        bytes.extend_from_slice(tail);
+        let body = Body::x86_bytes(MachineKind::X86SysVElf64, 0x1000, &bytes, 0x1000, 8)?;
+        let mut s = Solver::new();
+        let mut plan = ProofPlan::new(&mut s, &body)?;
+        plan.sysv_layout(&mut s, 0, &[])?;
+        let sp = plan.entry().reg(X86Reg::RSP.id())?;
+        let len = s.bv_u64(16, 64);
+        let slots = plan.slice(&mut s, sp, len)?;
+        plan.reads(slots);
+        let mut attempt = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
+        Ok(plan.check_refinement_with_budget(&mut s, &raw, monitor.clone(), 32, &mut attempt))
+    };
+    let returned = prove(&[0xc3])??;
+    assert!(returned.summary().exit().transfer().is_some());
+    // jmp rax reaches the exact same numeric token but is not a return.
+    assert!(matches!(
+        prove(&[0xff, 0xe0])?,
+        Err(CheckError::Kernel(Error::AbiMismatch))
+    ));
+    // lea rsp,[rsp+8]; ret skips one slot before the ordinary near RET.
+    assert!(matches!(
+        prove(&[0x48, 0x8d, 0x64, 0x24, 8, 0xc3])?,
+        Err(CheckError::Kernel(Error::Diagnostic(d))) if d.clause == "stream stack return"
+    ));
+    Ok(())
+}
+
+#[test]
 fn checked_lemma_and_stream_composition_on_independent_bodies()
 -> Result<(), Box<dyn std::error::Error>> {
     let body = |pc, expr: &str| {
@@ -119,6 +194,7 @@ fn checked_lemma_and_stream_composition_on_independent_bodies()
         domain,
         observation: ObservationPolicy::Return,
         assumptions: left.summary().assumptions().clone(),
+        callees: Default::default(),
         termination: TerminationRequirement::Total,
     };
     let proof = compose_refinements(&left, &right, &request)?;

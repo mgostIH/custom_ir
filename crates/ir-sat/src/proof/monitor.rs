@@ -3,12 +3,15 @@
 //! Unannotated blocks stutter; a consume applies on all arms of its block.
 
 use super::{
-    DeclId, Error, ExprId, MachineBindings, MachineSlot, Procedure, RawExprArena, RawKind, RawOp,
-    RawSort, Slice, Term, Terms, Universal,
-    lemma::{bind, scoped_order},
+    AttemptBudget, DeclId, Error, ExprId, MachineBindings, MachineSlot, Peaks, Procedure,
+    RawExprArena, RawKind, RawOp, RawSort, Slice, Solver, Term, Terms, Universal, Work,
+    lemma::{bind, reserve, scoped_order},
     segment::boolean,
 };
-use ir_core::ast::{BlockId, RegId};
+use ir_core::{
+    ast::{BlockId, RegId, Term as Exit},
+    provenance::Site,
+};
 use std::{collections::BTreeSet, num::NonZeroU16};
 
 const CURSOR: &str = "@proof/stream/cursor";
@@ -109,8 +112,8 @@ pub struct StreamDomain {
     pub requested: ExprId,
 }
 
-/// A single specified machine result. All other registers and the entire
-/// memory must be preserved; no other return or transfer may go unaccounted.
+/// A single specified result. Preserve RAM and all other registers except
+/// the checked stack pop and resume PC on an ordinary lifted near return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservationPolicy {
     Return,
@@ -161,7 +164,9 @@ pub struct StreamMonitor {
     pub points: Vec<StreamPoint>,
 }
 
-struct Run {
+struct Run<'a> {
+    spec: &'a StreamSpec,
+    bindings: Vec<(DeclId, Term)>,
     input: Slice,
     state: Term,
     byte: Term,
@@ -175,10 +180,36 @@ impl StreamMonitor {
     pub(super) fn install(
         &self,
         raw: &RawExprArena,
-        s: &mut Terms,
+        s: &mut Solver,
         plan: &mut Procedure<'_>,
+        attempt: &mut AttemptBudget,
     ) -> Result<Term, Error> {
         let spec = &self.reference;
+        // Reserve before allocating even the lane-address list. Each lane
+        // builds an offset, physical address, order check, conjunction, read
+        // and one instantiation of the byte-step DAG.
+        let lanes = self
+            .points
+            .iter()
+            .filter_map(|p| p.consume.as_ref())
+            .map(|c| u64::from(c.amount().get()))
+            .sum::<u64>();
+        let step_nodes = if lanes == 0 {
+            0
+        } else {
+            raw.topological(&[spec.step])?.len() as u64
+        };
+        attempt.reserve(
+            Work {
+                checker_work: lanes,
+                expression_nodes: lanes.saturating_mul(7 + step_nodes),
+                ..Work::default()
+            },
+            Peaks {
+                live_nodes: s.len() as u64,
+                ..Peaks::default()
+            },
+        )?;
         let input = spec.input;
         let domain = &self.domain;
         if domain.bindings.get(&MachineSlot::Ram) != Some(&input.snapshot)
@@ -200,18 +231,22 @@ impl StreamMonitor {
         let scope = domain.bindings.values().map(|d| d.expr()).collect();
         let roots = [domain.requested, input.base, input.length, spec.initial];
         let order = scoped_order(raw, &roots, Some(&scope))?;
+        reserve(s, attempt, order.len())?;
         let entry = raw.lower_bound(s, order, &bindings)?;
         let base = entry.term(s, input.base)?;
         let length = entry.term(s, input.length)?;
         let input = Slice::new(s, plan.target(), plan.entry().ram(), base, length)?;
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
-        plan.ghost(s, STATE, entry.term(s, spec.initial)?)?;
-        let lambda = raw.lower(
-            s,
-            &[spec.state.expr(), spec.byte.expr(), spec.step, spec.observe],
-        )?;
+        let initial = entry.term(s, spec.initial)?;
+        plan.ghost(s, STATE, initial)?;
+        let order =
+            raw.topological(&[spec.state.expr(), spec.byte.expr(), spec.step, spec.observe])?;
+        reserve(s, attempt, order.len())?;
+        let lambda = raw.lower_bound(s, order, &[])?;
         let run = Run {
+            spec,
+            bindings,
             input,
             state: lambda.term(s, spec.state.expr())?,
             byte: lambda.term(s, spec.byte.expr())?,
@@ -223,23 +258,24 @@ impl StreamMonitor {
             if !seen.insert(point.block) {
                 return Err(Error::InvalidCut(point.block.0 as usize));
             }
-            run.annotate(raw, s, plan, spec, &bindings, point)?;
+            run.annotate(raw, s, plan, point, attempt)?;
         }
         run.finish(s, plan, self.observation)?;
         entry.term(s, domain.requested)
     }
 }
 
-impl Run {
+impl Run<'_> {
     fn annotate(
         &self,
         raw: &RawExprArena,
-        s: &mut Terms,
+        s: &mut Solver,
         plan: &mut Procedure<'_>,
-        spec: &StreamSpec,
-        entry: &[(DeclId, Term)],
         at: &StreamPoint,
+        attempt: &mut AttemptBudget,
     ) -> Result<(), Error> {
+        reserve(s, attempt, 0)?;
+        let spec = self.spec;
         let block = plan
             .program()
             .original()
@@ -250,7 +286,7 @@ impl Run {
         let arms = block.term.edges().count().max(1);
         let point = plan.point(s, at.block)?;
         let mut pairs = bind(point.state(), &at.bindings)?;
-        pairs.extend_from_slice(entry);
+        pairs.extend_from_slice(&self.bindings);
         let scope = pairs.iter().map(|(d, _)| d.expr()).collect();
         if raw.sort(at.cursor)? != raw.sort(spec.input.length)?
             || raw.sort(at.state)? != spec.state_sort
@@ -270,12 +306,15 @@ impl Run {
             }
         }
         let order = scoped_order(raw, &roots, Some(&scope))?;
+        reserve(s, attempt, order.len())?;
         let local = raw.lower_bound(s, order, &pairs)?;
         let cursor = point.state().ghost(CURSOR)?;
         let state = point.state().ghost(STATE)?;
         let length = self.input.length();
-        let position = s.eq(cursor, local.term(s, at.cursor)?);
-        let related = s.eq(state, local.term(s, at.state)?);
+        let machine_cursor = local.term(s, at.cursor)?;
+        let machine_state = local.term(s, at.state)?;
+        let position = s.eq(cursor, machine_cursor);
+        let related = s.eq(state, machine_state);
         let inside = s.bvule(cursor, length);
         point
             .clauses
@@ -292,11 +331,14 @@ impl Run {
         let mut valid = s.bvule(count, remaining);
         let mut next = state;
         for (i, &address) in roots[2..].iter().enumerate() {
+            // Poll cancellation and the solver's own term limit between folds.
+            reserve(s, attempt, 0)?;
             let lane = s.bv_u64(i as u64, width);
             let offset = s.bvadd(cursor, lane);
             let addr = s.bvadd(self.input.base(), offset);
             let physical = s.zext(addr, 64 - width);
-            let ordered = s.eq(local.term(s, address)?, physical);
+            let actual = local.term(s, address)?;
+            let ordered = s.eq(actual, physical);
             valid = s.and2(valid, ordered);
             let byte = s.select(self.input.ram(), physical);
             next = s.substitute_pairs(&[self.step], &[(self.state, next), (self.byte, byte)])[0];
@@ -316,13 +358,39 @@ impl Run {
         plan: &mut Procedure<'_>,
         policy: ObservationPolicy,
     ) -> Result<(), Error> {
+        let return_regs = if plan.exit().transfer().is_some() {
+            let program = plan.program();
+            let machine = program.machine_body().ok_or(Error::AbiMismatch)?;
+            for &block in program.original().reverse_postorder() {
+                if matches!(
+                    program.original().function().blocks[block.0 as usize].term,
+                    Exit::IndirectJump { .. }
+                ) && !machine.ordinary_ret(Site::Term(block))
+                {
+                    return Err(Error::AbiMismatch);
+                }
+            }
+            // The lifter writes the physical PC as well as emitting an
+            // indirect transfer. Bind both to the intact entry token; the
+            // stack rule also checks context, ABI reservation and post-SP.
+            let pc = plan.target().bank().pc;
+            let (relation, token) =
+                super::native::stack_return(s, program, plan.entry(), plan.exit())?;
+            let resumed = s.eq(plan.exit().reg(pc)?, token);
+            let returned = s.and2(relation, resumed);
+            let regs = (machine.sp, pc);
+            plan.ensures.assert("stream stack return", returned);
+            Some(regs)
+        } else {
+            None
+        };
         let exit = plan.exit();
         let output = match (policy, exit.returns()) {
             (ObservationPolicy::Return, [value]) => *value,
             (ObservationPolicy::Register(reg), []) => exit.reg(reg)?,
             _ => return Err(Error::AbiMismatch),
         };
-        if exit.transfer().is_some() || s.sort(output) != s.sort(self.observe) {
+        if s.sort(output) != s.sort(self.observe) {
             return Err(Error::AbiMismatch);
         }
         let cursor = exit.ghost(CURSOR)?;
@@ -333,7 +401,10 @@ impl Run {
         let mut effects = s.tt();
         for (&reg, &before) in plan.entry().registers() {
             let after = exit.reg(reg)?;
-            if policy != ObservationPolicy::Register(reg) && before != after {
+            if policy != ObservationPolicy::Register(reg)
+                && !return_regs.is_some_and(|(sp, pc)| reg == sp || reg == pc)
+                && before != after
+            {
                 let preserved = s.eq(before, after);
                 effects = s.and2(effects, preserved);
             }

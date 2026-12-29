@@ -2,11 +2,16 @@
 //! existential summaries. Only the original-IR checker can issue a refinement.
 
 use super::{
-    CheckedSummary, Consume, Error, ObservationPolicy, Procedure, RawExprArena, Solver,
-    StreamDomain, StreamMonitor, StreamPoint, StreamSpec, SubjectKey, TerminationRequirement,
-    TerminationStatus, lemma::clean,
+    AttemptBudget, CheckedSummary, Consume, Error, ObservationPolicy, Procedure, RawExprArena,
+    Solver, StreamDomain, StreamMonitor, StreamPoint, StreamSpec, SubjectKey,
+    TerminationRequirement, TerminationStatus, Work,
+    lemma::{clean, reserve, unlimited},
 };
-use std::{collections::BTreeSet, fmt};
+use ir_core::provenance::Address;
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
+};
 
 /// Proof of the local consume rule on every path reaching this phase. Keep
 /// the issuing induction attached: this is not evidence of reachability.
@@ -38,8 +43,24 @@ impl<'a> ConsumeProof<'a> {
 #[derive(Debug)]
 pub struct CheckedRefinement {
     subject: SubjectKey,
+    callees: BTreeMap<Address, SubjectKey>,
     summary: CheckedSummary,
     monitor: StreamMonitor,
+}
+
+// Procedure checks that each address has one checked summary throughout
+// the dependency DAG. Traverse shared children once, including grandchildren
+// that do not occur at any call site in the root.
+fn call_environment(summary: &CheckedSummary) -> BTreeMap<Address, SubjectKey> {
+    let mut originals = BTreeMap::new();
+    let mut pending: Vec<_> = summary.children().iter().collect();
+    while let Some(child) = pending.pop() {
+        if let Entry::Vacant(slot) = originals.entry(child.address()) {
+            slot.insert(SubjectKey::new(child.program()));
+            pending.extend(child.children());
+        }
+    }
+    originals
 }
 
 impl StreamMonitor {
@@ -47,14 +68,45 @@ impl StreamMonitor {
         self,
         raw: &RawExprArena,
         s: &mut Solver,
-        mut plan: Procedure<'_>,
+        plan: Procedure<'_>,
         edge_budget: usize,
     ) -> Result<CheckedRefinement, Error> {
+        self.check_with_budget(raw, s, plan, edge_budget, &mut unlimited())
+    }
+
+    /// One allowance for constructing the monitor and proving the resulting
+    /// native induction. Even the entry block must take at least one arm.
+    pub fn check_with_budget(
+        self,
+        raw: &RawExprArena,
+        s: &mut Solver,
+        mut plan: Procedure<'_>,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedRefinement, Error> {
         clean(s)?;
-        let requested = self.install(raw, s, &mut plan)?;
-        let summary = plan.check_requested(s, requested, edge_budget)?;
+        if edge_budget == 0 {
+            return Err(Error::PathBudget { phase: 0 });
+        }
+        attempt.preflight(Work {
+            cfg_edges: 1,
+            ..Work::default()
+        })?;
+        let start = s.len();
+        let prior = attempt.spent();
+        let result = self.install(raw, s, &mut plan, attempt);
+        // Include fresh point/ghost templates, layout and exit formulas not
+        // already charged by the up-front DAG and per-lane reservations.
+        let reserved = attempt.spent().delta_since(prior).expression_nodes;
+        reserve(
+            s,
+            attempt,
+            (s.len() - start).saturating_sub(reserved as usize),
+        )?;
+        let summary = plan.check_requested_with_budget(s, result?, edge_budget, attempt)?;
         Ok(CheckedRefinement {
             subject: SubjectKey::new(summary.program()),
+            callees: call_environment(&summary),
             summary,
             monitor: self,
         })
@@ -64,6 +116,9 @@ impl StreamMonitor {
 impl CheckedRefinement {
     pub fn subject(&self) -> &SubjectKey {
         &self.subject
+    }
+    pub fn callees(&self) -> &BTreeMap<Address, SubjectKey> {
+        &self.callees
     }
     pub fn summary(&self) -> &CheckedSummary {
         &self.summary
@@ -92,6 +147,8 @@ pub struct EquivalenceProblem {
     pub domain: StreamDomain,
     pub observation: ObservationPolicy,
     pub assumptions: BTreeSet<String>,
+    /// Exact transitive resolver, excluding the two separately pinned roots.
+    pub callees: BTreeMap<Address, SubjectKey>,
     pub termination: TerminationRequirement,
 }
 
@@ -143,6 +200,9 @@ pub fn compose_refinements<'a>(
     if left.summary.target() != right.summary.target() {
         return Err(CompositionError::Environment);
     }
+    if left.summary.exit().transfer().is_some() != right.summary.exit().transfer().is_some() {
+        return Err(CompositionError::Observation);
+    }
     for side in [left, right] {
         let monitor = &side.monitor;
         if monitor.reference != request.reference {
@@ -157,7 +217,7 @@ pub fn compose_refinements<'a>(
         if monitor.observation != request.observation {
             return Err(CompositionError::Observation);
         }
-        if side.summary.assumptions() != &request.assumptions {
+        if side.summary.assumptions() != &request.assumptions || side.callees != request.callees {
             return Err(CompositionError::Environment);
         }
         if request.termination == TerminationRequirement::Total

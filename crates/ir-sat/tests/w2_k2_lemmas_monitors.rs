@@ -291,6 +291,107 @@ fn lemma_discharge_rejects_bad_scope_sorts_vacuity_false_claims_and_ambient_asse
     Ok(())
 }
 
+fn budget(limits: Work) -> AttemptBudget {
+    AttemptBudget::new(limits, u64::MAX)
+}
+
+#[test]
+fn guarded_lemma_checks_share_one_attempt_and_rewrite_without_reproof() -> Test {
+    let mut raw = RawExprArena::new();
+    let mut s = Solver::new();
+    let x = parameter(&mut raw, 8)?;
+    let formal = x.declaration.expr();
+    let zero = bv(&mut raw, 0, 8);
+    let one = bv(&mut raw, 1, 8);
+    let nonzero = raw.apply(RawOp::Ult, &[zero, formal])?;
+    let statement = LemmaStatement {
+        parameters: Box::new([x]),
+        premises: Box::new([nonzero]),
+        lhs: raw.apply(RawOp::UDiv, &[formal, formal])?,
+        rhs: one,
+    };
+    let one_query = Work {
+        checker_work: 1,
+        ..Work::UNLIMITED
+    };
+    let mut attempt = budget(one_query);
+    // The satisfiability witness must not reset the allowance for refutation.
+    assert!(matches!(
+        statement
+            .clone()
+            .prove_with_budget(&raw, &mut s, &[], &mut attempt),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    let mut attempt = budget(Work {
+        checker_work: 3,
+        ..Work::UNLIMITED
+    });
+    let lemma = statement.prove_with_budget(&raw, &mut s, &[], &mut attempt)?;
+    let y = parameter(&mut raw, 8)?.declaration;
+    let five = bv(&mut raw, 5, 8);
+    let guard = raw.apply(RawOp::Eq, &[y.expr(), five])?;
+    let pairs = [(x.declaration, y.expr())];
+    // Two queries proved the lemma; the third inhabits the local context.
+    // Implication of the instantiated guard still needs its own query.
+    assert!(matches!(
+        lemma.use_lemma_with_budget(
+            &mut raw,
+            &mut s,
+            &pairs,
+            &[guard],
+            Direction::Forward,
+            &mut attempt
+        ),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    let app = lemma.use_lemma(&mut raw, &mut s, &pairs, &[guard], Direction::Forward)?;
+    let quotient = raw.apply(RawOp::UDiv, &[y.expr(), y.expr()])?;
+    let root = raw.apply(RawOp::Add, &[quotient, quotient])?;
+    let expected = raw.apply(RawOp::Add, &[one, one])?;
+    // The spent checker allowance suffices for congruence and site binding.
+    let derived = app.rewrite(&mut raw, root, &mut attempt)?;
+    assert_eq!(derived.conclusion(), (root, expected));
+    assert_eq!(derived.context(), &[guard]);
+    assert!(matches!(
+        app.rewrite(&mut raw, expected, &mut attempt),
+        Err(Error::InvalidTerm)
+    ));
+    let body = program(1, "fn @id(%0:bv8) -> bv8 { entry: ret %0 }")?;
+    let mut plan = Procedure::new(&mut s, &body)?;
+    let slot = MachineBindings::from([(MachineSlot::Value(ValueId(0)), y)]);
+    let site = plan.use_lemma_with_budget(
+        &mut s,
+        &raw,
+        BlockId(0),
+        "five",
+        &derived,
+        &slot,
+        &mut attempt,
+    )?;
+    let actual = plan.entry().value(ValueId(0))?;
+    let five = s.bv_u64(5, 8);
+    let at_five = s.eq(actual, five);
+    assert_eq!(site.guard().term(&s)?, at_five);
+    assert_eq!(site.lemma(), lemma.id());
+    assert_eq!(
+        site.consequence().term(&Solver::new()),
+        Err(Error::InvalidTerm)
+    );
+    let fact = site.consequence().term(&s)?;
+    let division = s.bvudiv(actual, actual);
+    let sum = s.bvadd(division, division);
+    let two = s.bv_u64(2, 8);
+    let equality = s.eq(sum, two);
+    assert_eq!(fact, s.implies(at_five, equality));
+    // The only new machine obligation is the guard, never a second proof
+    // of the division identity.
+    let point = plan.point(&mut s, BlockId(0))?;
+    assert_eq!(point.clauses.assertions(), &[("five".into(), at_five)]);
+    plan.requested = at_five;
+    plan.check(&mut s, 1)?;
+    Ok(())
+}
+
 #[test]
 fn raw_equation_uses_exact_existing_linear_map_columns() -> Test {
     let mut raw = RawExprArena::new();
@@ -449,8 +550,59 @@ fn request(left: &CheckedRefinement, right: &CheckedRefinement) -> EquivalencePr
         domain: left.monitor().domain.clone(),
         observation: left.monitor().observation,
         assumptions: left.summary().assumptions().clone(),
+        callees: left.callees().clone(),
         termination: TerminationRequirement::Total,
     }
+}
+
+#[test]
+fn a_full_width_consume_declines_before_constructing_lanes() -> Test {
+    let mut f = Fixture::new()?;
+    f.monitor.points[0].consume = Some(Consume::new(vec![f.bytes[0]; usize::from(u16::MAX)])?);
+    let body = program(1, SUM)?;
+    let mut s = Solver::new();
+    let p = plan(&mut s, &body)?;
+    let before = s.len();
+    assert!(matches!(
+        f.monitor.clone().check(&f.raw, &mut s, p, 0),
+        Err(Error::PathBudget { phase: 0 })
+    ));
+    assert_eq!(s.len(), before);
+    let p = plan(&mut s, &body)?;
+    let before = s.len();
+    let mut tight = budget(Work {
+        expression_nodes: 1024,
+        ..Work::UNLIMITED
+    });
+    assert!(matches!(
+        f.monitor
+            .check_with_budget(&f.raw, &mut s, p, 1, &mut tight),
+        Err(Error::Resource(Exhaustion::BudgetExceeded(
+            "expression_nodes"
+        )))
+    ));
+    assert_eq!(s.len(), before);
+    Ok(())
+}
+
+#[test]
+fn monitor_construction_and_native_queries_share_the_attempt() -> Test {
+    let f = Fixture::new()?;
+    let body = program(1, SUM)?;
+    let mut s = Solver::new();
+    let p = plan(&mut s, &body)?;
+    // Two lane checks plus one domain witness leave no allowance for the
+    // segment refutation. A fresh budget for native induction would pass.
+    let mut tight = budget(Work {
+        checker_work: 3,
+        ..Work::UNLIMITED
+    });
+    assert!(matches!(
+        f.monitor
+            .check_with_budget(&f.raw, &mut s, p, 1, &mut tight),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    Ok(())
 }
 
 #[test]
@@ -523,8 +675,8 @@ fn unrelated_existential_observers_cannot_supply_a_reference() -> Test {
         p.ensures
             .assert("observed", s.eq(witness, p.exit().returns()[0]));
         p.check(&mut s, 1)?;
-        // Even a checked observer equality does not constrain the output to
-        // the deterministic stream result. The actual refinement is false.
+        // A per-body constant ghost witnesses the return, but neither result
+        // agrees with the sum of two arbitrary original bytes on this domain.
         assert!(
             matches!(f.monitor.clone().check(&f.raw, &mut s, p, 1), Err(Error::Diagnostic(d)) if d.clause == "stream observation")
         );
@@ -653,6 +805,135 @@ fn composition_pins_order_domain_environment_and_totality() -> Test {
     );
     req.termination = TerminationRequirement::Partial;
     compose_refinements(&left, &partial, &req)?;
+    Ok(())
+}
+
+fn constant_monitor(raw: &mut RawExprArena, result: u64) -> Result<StreamMonitor, Error> {
+    let snapshot = ram(raw)?;
+    let zero = bv(raw, 0, 64);
+    let input = StreamInput {
+        snapshot,
+        base: zero,
+        length: zero,
+        element_width: 8,
+    };
+    let initial = bv(raw, result, 64);
+    let state = raw.declare("state", RawSort::bv(64)?);
+    let byte = raw.declare("byte", RawSort::bv(8)?);
+    Ok(StreamMonitor {
+        reference: StreamSpec::new(raw, input, initial, state, byte, state.expr(), state.expr())?,
+        domain: StreamDomain {
+            bindings: MachineBindings::from([(MachineSlot::Ram, snapshot)]),
+            requested: raw.boolean(true),
+        },
+        observation: ObservationPolicy::Register(RegId(0)),
+        points: Vec::new(),
+    })
+}
+
+fn callee(s: &mut Solver, value: u64, wrapped: bool) -> Result<CheckedSummary, Error> {
+    let body = program(
+        32,
+        &format!("fn @leaf() -> () {{ entry: write_reg[0, bv64] {value}:bv64\nret }}"),
+    )?;
+    let mut p = Procedure::new(s, &body)?;
+    let value = s.bv_u64(value, 64);
+    let result = s.eq(p.exit().reg(RegId(0))?, value);
+    p.ensures.assert("leaf result", result);
+    let leaf = p.check(s, 1)?;
+    if !wrapped {
+        return Ok(leaf);
+    }
+    let body = program(
+        48,
+        "fn @wrapper() -> () { entry: call 0:bv32, 32:bv64, next\nnext: ret }",
+    )?;
+    let mut p = Procedure::new(s, &body)?;
+    p.call(BlockId(0), &leaf)?;
+    let mut effects = s.eq(p.exit().reg(RegId(0))?, value);
+    for (&reg, &before) in p.entry().registers() {
+        if reg != RegId(0) {
+            let same = s.eq(before, p.exit().reg(reg)?);
+            effects = s.and2(effects, same);
+        }
+    }
+    p.ensures.assert("wrapper effects", effects);
+    p.check(s, 2)
+}
+
+#[test]
+fn same_address_different_callee_originals_do_not_prove_seven_equals_five() -> Test {
+    let mut raw = RawExprArena::new();
+    let seven = constant_monitor(&mut raw, 7)?;
+    let five = constant_monitor(&mut raw, 5)?;
+    for wrapped in [false, true] {
+        let target = if wrapped { 48 } else { 32 };
+        let left_body = program(
+            1,
+            &format!("fn @left() -> () {{ entry: call 0:bv32, {target}:bv64, next\nnext: ret }}"),
+        )?;
+        let right_body = program(
+            2,
+            &format!(
+                "fn @right() -> () {{
+                entry: call 0:bv32, {target}:bv64, next
+                next:
+                 %0:bv64 = read_reg[0, bv64]
+                 %1:bv64 = sub %0, 2:bv64
+                 write_reg[0, bv64] %1
+                 ret
+            }}"
+            ),
+        )?;
+        let check = |body: &Program, value, monitor: &StreamMonitor| {
+            let mut s = Solver::new();
+            let child = callee(&mut s, value, wrapped)?;
+            let mut p = Procedure::new(&mut s, body)?;
+            p.call(BlockId(0), &child)?;
+            monitor.clone().check(&raw, &mut s, p, 2)
+        };
+        let left = check(&left_body, 7, &seven)?;
+        let right = check(&right_body, 9, &seven)?;
+        assert_eq!(left.summary().assumptions(), right.summary().assumptions());
+        let addr = |pc| Address {
+            pc,
+            context: Mode(0),
+        };
+        if wrapped {
+            assert_eq!(left.callees()[&addr(48)], right.callees()[&addr(48)]);
+        }
+        assert_ne!(left.callees()[&addr(32)], right.callees()[&addr(32)]);
+        let req = request(&left, &right);
+        assert_eq!(
+            compose_refinements(&left, &right, &req).expect_err("inconsistent callee"),
+            CompositionError::Environment
+        );
+        // Under one common original the second root returns five, not seven.
+        check(&right_body, 7, &five)?;
+        assert!(
+            matches!(check(&right_body, 7, &seven), Err(Error::Diagnostic(d)) if d.clause == "stream observation")
+        );
+        let same = check(&left_body, 7, &seven)?;
+        let mut req = request(&left, &same);
+        compose_refinements(&left, &same, &req)?;
+        req.callees.remove(&addr(32));
+        assert_eq!(
+            compose_refinements(&left, &same, &req).expect_err("omitted leaf"),
+            CompositionError::Environment
+        );
+        let direct = program(
+            3,
+            "fn @constant() -> () { entry: write_reg[0, bv64] 7:bv64\nret }",
+        )?;
+        let mut s = Solver::new();
+        let p = Procedure::new(&mut s, &direct)?;
+        let direct = seven.clone().check(&raw, &mut s, p, 1)?;
+        let req = request(&left, &direct);
+        assert_eq!(
+            compose_refinements(&left, &direct, &req).expect_err("no call on right"),
+            CompositionError::Environment
+        );
+    }
     Ok(())
 }
 

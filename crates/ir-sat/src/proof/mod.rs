@@ -51,8 +51,8 @@ pub use expr::{
     RawNode, RawOp, RawSort,
 };
 pub use lemma::{
-    CheckedTermLemma, Direction, LemmaApplication, LemmaStatement, MachineBindings, MachineSlot,
-    TheoremId, TypedParameter,
+    CheckedTermLemma, Direction, GuardedEquality, LemmaApplication, LemmaStatement, MachineBindings,
+    MachineSlot, TheoremId, TypedParameter,
 };
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};

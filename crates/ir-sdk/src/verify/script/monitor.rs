@@ -1,4 +1,4 @@
-use super::{CheckError, CheckedRefinement, ProofPlan, RawExprArena, Solver};
+use super::{AttemptBudget, CheckError, CheckedRefinement, ProofPlan, RawExprArena, Solver};
 pub use ir_sat::proof::{
     Consume, ConsumeProof, ObservationPolicy, StreamDomain, StreamInput, StreamMonitor,
     StreamPoint, StreamSpec,
@@ -16,6 +16,19 @@ impl ProofPlan<'_> {
     ) -> Result<CheckedRefinement, CheckError> {
         monitor
             .check(raw, s.checker()?, self.procedure, edge_budget)
+            .map_err(CheckError::Kernel)
+    }
+
+    pub fn check_refinement_with_budget(
+        self,
+        s: &mut Solver,
+        raw: &RawExprArena,
+        monitor: StreamMonitor,
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedRefinement, CheckError> {
+        monitor
+            .check_with_budget(raw, s.checker()?, self.procedure, edge_budget, attempt)
             .map_err(CheckError::Kernel)
     }
 }

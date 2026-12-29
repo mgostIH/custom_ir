@@ -48,8 +48,9 @@ mod tactics;
 
 pub use body::Body;
 pub use lemma::{
-    ArrayIndexWidth, CheckedTermLemma, DeclId, Direction, ExprId, LemmaApplication, LemmaStatement,
-    MachineBindings, MachineSlot, RawExprArena, RawOp, RawSort, TheoremId, TypedParameter,
+    ArrayIndexWidth, AttemptBudget, CheckedTermLemma, DeclId, Direction, Exhaustion, ExprId,
+    GuardedEquality, LemmaApplication, LemmaStatement, MachineBindings, MachineSlot, Peaks,
+    RawExprArena, RawOp, RawSort, TheoremId, TypedParameter, Work,
 };
 pub use linear::{AffineMap, solve_gf2_linear};
 pub use memory::{all_bytes, bytes_eq, frame_outside};
