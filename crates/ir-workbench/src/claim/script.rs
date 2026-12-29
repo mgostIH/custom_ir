@@ -1125,19 +1125,14 @@ mod tests {
         };
         let (p1, req1) = make_false_branch(&mut s, false)?;
         let cert1 = check(&mut s, req1, &p1, 8)?;
+        let root_keys = &cert1.certificate().subjects[cert1.certificate().root.as_str()].roots;
         assert!(
-            cert1.certificate().subjects[cert1.certificate().root.as_str()]
-                .roots
-                .keys()
-                .any(|k| k.starts_with("call.bb1.callee.")),
-            "site-pinned callee key must be emitted for bb1"
+            root_keys.contains_key("call.bb1.callee.12:sysv:0:0x400"),
+            "bb1 must pin exact callee sysv:0:0x400"
         );
         assert!(
-            cert1.certificate().subjects[cert1.certificate().root.as_str()]
-                .roots
-                .keys()
-                .any(|k| k.starts_with("call.bb3.callee.")),
-            "site-pinned callee key must be emitted for bb3"
+            root_keys.contains_key("call.bb3.callee.12:sysv:0:0x401"),
+            "bb3 must pin exact callee sysv:0:0x401"
         );
         let cert1_json = cert1.canonical_json()?;
         let (p2, req2) = make_false_branch(&mut s, true)?;

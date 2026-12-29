@@ -256,10 +256,20 @@ impl StreamMonitor {
         lower_bounded_raw(raw, s, &order, &bindings, &mut entry, attempt)?;
         let base = entry.get(&input.base).copied().ok_or(Error::InvalidTerm)?;
         let length = entry.get(&input.length).copied().ok_or(Error::InvalidTerm)?;
-        // Slice::new creates up to 16 nodes (endpoints, subtraction, wrap check,
-        // canonical extension checks) plus the `plan.requires` conjunction.
+        // Prevent recursive Concat splitting inside `Slice::new`'s `eq(len, zero)`
+        // and reserve its bounded shallow node count before interning.
         attempt.reserve_nodes(s.len().saturating_add(18), 0)?;
-        let input = Slice::new(s, plan.target(), plan.entry().ram(), base, length)?;
+        let input = {
+            struct Restore<'a>(&'a mut Solver, u64);
+            impl Drop for Restore<'_> {
+                fn drop(&mut self) {
+                    self.0.set_term_limit(Some(self.1));
+                }
+            }
+            let guard = Restore(s, s.config().term_limit);
+            guard.0.set_term_limit(Some(0));
+            Slice::new(guard.0, plan.target(), plan.entry().ram(), base, length)?
+        };
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
         let initial = entry.get(&spec.initial).copied().ok_or(Error::InvalidTerm)?;

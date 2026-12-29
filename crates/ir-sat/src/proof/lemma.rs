@@ -240,6 +240,7 @@ impl LemmaStatement {
         let before_lower = s.len();
         reserve(s, attempt, order.len() + instances.len() + 2)?;
         let lowering = lower_charged(raw, s, order.clone(), &[], order.len(), attempt)?;
+        let after_lower = s.len();
         let mut assumptions = self
             .premises
             .iter()
@@ -254,7 +255,11 @@ impl LemmaStatement {
         let (left, right) = (lowering.term(s, self.lhs)?, lowering.term(s, self.rhs)?);
         let eq = s.eq(left, right);
         assumptions.push(s.not(eq));
-        let post_extra = s.len().saturating_sub(before_lower).saturating_sub(order.len() + instances.len() + 2);
+        let _ = before_lower;
+        let post_extra = s
+            .len()
+            .saturating_sub(after_lower)
+            .saturating_sub(instances.len() + 2);
         if post_extra > 0 {
             attempt.charge_batch(Work {
                 expression_nodes: post_extra as u64,
@@ -528,9 +533,9 @@ impl Procedure<'_> {
         roots.extend([left, right]);
         let order = scoped_order(raw, &roots, Some(&scope))?;
         let order_len = order.len();
-        let before = s.len();
         reserve(s, attempt, order_len + application.context.len() + 2)?;
         let lowered = lower_charged(raw, s, order, &pairs, order_len, attempt)?;
+        let after_lower = s.len();
         let (left, right) = (lowered.term(s, left)?, lowered.term(s, right)?);
         let equality = s.eq(left, right);
         let mut guard = s.tt();
@@ -541,8 +546,8 @@ impl Procedure<'_> {
         let consequence = s.implies(guard, equality);
         let extra = s
             .len()
-            .saturating_sub(before)
-            .saturating_sub(order_len + application.context.len() + 2);
+            .saturating_sub(after_lower)
+            .saturating_sub(application.context.len() + 2);
         if extra > 0 {
             attempt.charge_batch(Work {
                 expression_nodes: extra as u64,
