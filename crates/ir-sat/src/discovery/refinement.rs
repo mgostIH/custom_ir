@@ -1,0 +1,407 @@
+//! Unified relational refinement pipeline combining Stage 1 conjunctive
+//! closure, Stage 2 observed-cell Horn feature partitioning, and Stage 3
+//! bounded grammar widening (`G0..G5`) (§4a.10, §5.18).
+
+use std::collections::BTreeMap;
+
+use super::dfa::StateId;
+use super::horn::{
+    FeatureKey, HornConfig, HornConflict, HornOutcome, HornPartition, HornStep,
+    select_separating_feature, solve_horn_partition,
+};
+use super::ice::{
+    BitSet, DerivationStep, DfaIdentity, FeatureId, IceConstraintId, IceConstraintStore, IceError,
+    PhaseKey, PointId, Stage1Outcome,
+};
+use super::vocabulary::{MAX_EXPR_DEPTH, PredicateExpr, VocabularyCatalog, WideningLimits};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelationMode {
+    ConjunctiveFixed {
+        classifier: Vec<Option<StateId>>,
+        feature_evals: Vec<BitSet>,
+        kept_predicates: BTreeMap<(PhaseKey, StateId), Vec<FeatureId>>,
+        accepted_memberships: usize,
+    },
+    HornPartition {
+        partition: HornPartition,
+        feature_exprs: Vec<PredicateExpr>,
+    },
+}
+
+/// Candidate relation proposed by ICE refinement. This is a proposal for the
+/// semantic proof kernel, never a self-certified theorem. Unclassified cells
+/// always map to bottom (no match).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CandidateRelation {
+    pub dfa: DfaIdentity,
+    pub invariant_epoch: u64,
+    pub suffix_epoch: u64,
+    pub mode: RelationMode,
+    pub unclassified_is_bottom: bool,
+}
+
+impl CandidateRelation {
+    /// Deterministic FNV-1a 64-bit digest binding a checklist to this exact relation.
+    pub fn digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u8 = |h: &mut u64, b: u8| {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        let mix_u64 = |h: &mut u64, v: u64| {
+            for b in v.to_le_bytes() {
+                mix_u8(h, b);
+            }
+        };
+        mix_u64(&mut h, self.dfa.spec_id);
+        mix_u64(&mut h, self.dfa.content_hash);
+        mix_u64(&mut h, self.invariant_epoch);
+        mix_u64(&mut h, self.suffix_epoch);
+        mix_u8(&mut h, u8::from(self.unclassified_is_bottom));
+        match &self.mode {
+            RelationMode::ConjunctiveFixed {
+                classifier,
+                feature_evals,
+                kept_predicates,
+                accepted_memberships,
+            } => {
+                mix_u8(&mut h, 1);
+                mix_u64(&mut h, classifier.len() as u64);
+                for &entry in classifier {
+                    match entry {
+                        None => mix_u8(&mut h, 0),
+                        Some(st) => {
+                            mix_u8(&mut h, 1);
+                            mix_u64(&mut h, u64::from(st.0));
+                        }
+                    }
+                }
+                mix_u64(&mut h, feature_evals.len() as u64);
+                for bs in feature_evals {
+                    mix_u64(&mut h, bs.len_bits() as u64);
+                    for bit in 0..bs.len_bits() {
+                        mix_u8(&mut h, u8::from(bs.get(bit)));
+                    }
+                }
+                mix_u64(&mut h, *accepted_memberships as u64);
+                mix_u64(&mut h, kept_predicates.len() as u64);
+                for ((phase, state), fids) in kept_predicates {
+                    mix_u64(&mut h, phase.0);
+                    mix_u64(&mut h, u64::from(state.0));
+                    mix_u64(&mut h, fids.len() as u64);
+                    for fid in fids {
+                        mix_u64(&mut h, u64::from(fid.0));
+                    }
+                }
+            }
+            RelationMode::HornPartition {
+                partition,
+                feature_exprs,
+            } => {
+                mix_u8(&mut h, 2);
+                partition.mix_hash(&mut h);
+                mix_u64(&mut h, feature_exprs.len() as u64);
+                for expr in feature_exprs {
+                    expr.mix_hash(&mut h);
+                }
+            }
+        }
+        h
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiscoveryBlocker {
+    ClassifierConflict {
+        constraint: IceConstraintId,
+        point: PointId,
+        class: StateId,
+        phase: PhaseKey,
+    },
+    Stage1ForbiddenConflict {
+        forbidden: IceConstraintId,
+        phase: PhaseKey,
+        point: PointId,
+        class: StateId,
+        derivation: Vec<DerivationStep>,
+    },
+    ExcludedConflict {
+        constraint: IceConstraintId,
+        exclusion: IceConstraintId,
+        phase: PhaseKey,
+        point: PointId,
+        class: StateId,
+    },
+    InsufficientVocabulary {
+        phase: PhaseKey,
+        conflicting_points: Vec<PointId>,
+        implication_chain: Vec<HornStep>,
+        competing_chain: Vec<HornStep>,
+        attempted_features: Vec<FeatureId>,
+        catalog_truncated: bool,
+    },
+    UnclassifiedReachable {
+        index: usize,
+        phase: PhaseKey,
+        key: FeatureKey,
+    },
+    BudgetExceeded {
+        component: &'static str,
+        reason: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefinementConfig {
+    pub horn: HornConfig,
+    pub widening: WideningLimits,
+    pub max_feature_additions: usize,
+}
+
+impl Default for RefinementConfig {
+    fn default() -> Self {
+        Self {
+            horn: HornConfig::default(),
+            widening: WideningLimits::default(),
+            max_feature_additions: 32,
+        }
+    }
+}
+
+/// Runs Stage 1 conjunctive closure over a fixed classifier and returns either
+/// a candidate supporting relation or a structured failure.
+pub fn refine_stage1(
+    store: &IceConstraintStore,
+    classifier: &[Option<StateId>],
+    feature_evals: &[BitSet],
+) -> Result<Result<CandidateRelation, DiscoveryBlocker>, IceError> {
+    match store.stage1_close(classifier, feature_evals)? {
+        Stage1Outcome::Closed {
+            kept_predicates,
+            accepted_memberships,
+            ..
+        } => Ok(Ok(CandidateRelation {
+            dfa: store.dfa(),
+            invariant_epoch: store.invariant_epoch(),
+            suffix_epoch: store.suffix_epoch(),
+            mode: RelationMode::ConjunctiveFixed {
+                classifier: classifier.to_vec(),
+                feature_evals: feature_evals.to_vec(),
+                kept_predicates,
+                accepted_memberships,
+            },
+            unclassified_is_bottom: true,
+        })),
+        Stage1Outcome::ClassifierConflict {
+            constraint,
+            point,
+            class,
+            phase,
+        } => Ok(Err(DiscoveryBlocker::ClassifierConflict {
+            constraint,
+            point,
+            class,
+            phase,
+        })),
+        Stage1Outcome::ExcludedConflict {
+            constraint,
+            exclusion,
+            point,
+            class,
+            phase,
+        } => Ok(Err(DiscoveryBlocker::ExcludedConflict {
+            constraint,
+            exclusion,
+            phase,
+            point,
+            class,
+        })),
+        Stage1Outcome::ForbiddenConflict {
+            forbidden,
+            point,
+            class,
+            derivation,
+        } => {
+            let phase = store.point(point).map_or(PhaseKey(0), |p| p.phase);
+            Ok(Err(DiscoveryBlocker::Stage1ForbiddenConflict {
+                forbidden,
+                phase,
+                point,
+                class,
+                derivation,
+            }))
+        }
+        Stage1Outcome::BudgetExhausted { .. } => Ok(Err(DiscoveryBlocker::BudgetExceeded {
+            component: "ice_stage1",
+            reason: "stage 1 work budget exhausted",
+        })),
+    }
+}
+
+/// Runs Stage 2 observed-cell Horn partitioning backed by Stage 3 bounded
+/// grammar widening (`G0..G5`). On every conflict, chooses the lowest-cost
+/// unused predicate separating conflicting concrete points, rebuilds the
+/// partition from retained raw points, and replays the exact raw constraints.
+///
+/// If `reachable_states` is non-empty, every reachable concrete state is
+/// checked against the final observed-cell partition; any unclassified
+/// reachable state returns `DiscoveryBlocker::UnclassifiedReachable`.
+pub fn refine_with_horn_and_widening(
+    store: &IceConstraintStore,
+    initial_features: &[PredicateExpr],
+    extra_byte_values: &[u8],
+    reachable_states: &[(PhaseKey, &[u8], &[u8])],
+    config: RefinementConfig,
+) -> Result<Result<CandidateRelation, DiscoveryBlocker>, IceError> {
+    if initial_features.len() > store.limits().max_features {
+        return Err(IceError::CapacityExceeded("initial feature count exceeds limit"));
+    }
+    for expr in initial_features {
+        if expr.depth() > MAX_EXPR_DEPTH {
+            return Err(IceError::ExpressionDepthExceeded);
+        }
+    }
+    let mut catalog = VocabularyCatalog::new(config.widening);
+    catalog.populate(store.points(), extra_byte_values);
+    let catalog_truncated = catalog.is_truncated();
+
+    let mut feature_exprs: Vec<PredicateExpr> = initial_features.to_vec();
+    for expr in catalog.retained_ordered() {
+        if feature_exprs.len() >= store.limits().max_features {
+            break;
+        }
+        if !feature_exprs.contains(&expr) {
+            feature_exprs.push(expr);
+        }
+    }
+
+    let feature_evals: Vec<BitSet> = feature_exprs
+        .iter()
+        .map(|expr| expr.eval_all(store.points()))
+        .collect();
+
+    let mut active: Vec<FeatureId> = Vec::with_capacity(initial_features.len());
+    for i in 0..initial_features.len().min(feature_exprs.len()) {
+        active.push(FeatureId(
+            u32::try_from(i)
+                .map_err(|_| IceError::CapacityExceeded("feature ID overflow"))?,
+        ));
+    }
+    let mut attempted: Vec<FeatureId> = active.clone();
+
+    for step in 0..=config.max_feature_additions {
+        match solve_horn_partition(store, &active, &feature_evals, config.horn)? {
+            HornOutcome::Consistent { partition, .. } => {
+                // Reuse `HornPartition::check_reachable_coverage` so multi-class
+                // and unseen reachable cells are both rejected identically.
+                let keys: Vec<(PhaseKey, FeatureKey)> = reachable_states
+                    .iter()
+                    .map(|(phase, machine, imports)| {
+                        let pt = super::ice::ConcretePoint {
+                            id: PointId(0),
+                            phase: *phase,
+                            exclusion_predicate: None,
+                            machine: (*machine).into(),
+                            imports: (*imports).into(),
+                            observation: None,
+                            origin: super::ice::PointOrigin::EntryReplay(0),
+                        };
+                        let key = FeatureKey {
+                            bits: active
+                                .iter()
+                                .map(|fid| feature_exprs[fid.0 as usize].eval_point(&pt))
+                                .collect(),
+                        };
+                        (*phase, key)
+                    })
+                    .collect();
+                if let Err(idx) = partition.check_reachable_coverage(&keys) {
+                    let (phase, key) = keys[idx].clone();
+                    return Ok(Err(DiscoveryBlocker::UnclassifiedReachable {
+                        index: idx,
+                        phase,
+                        key,
+                    }));
+                }
+                return Ok(Ok(CandidateRelation {
+                    dfa: store.dfa(),
+                    invariant_epoch: store.invariant_epoch(),
+                    suffix_epoch: store.suffix_epoch(),
+                    mode: RelationMode::HornPartition {
+                        partition,
+                        feature_exprs,
+                    },
+                    unclassified_is_bottom: true,
+                }));
+            }
+            HornOutcome::Conflict { conflict, .. } => {
+                let Some(next_fid) =
+                    select_separating_feature(&conflict, &active, &feature_evals)
+                else {
+                    return Ok(Err(blocker_from_conflict(
+                        conflict,
+                        attempted,
+                        catalog_truncated,
+                    )));
+                };
+                if step >= config.max_feature_additions {
+                    return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                        component: "ice_widening",
+                        reason: "feature addition limit exhausted with unused separator remaining",
+                    }));
+                }
+                active.push(next_fid);
+                attempted.push(next_fid);
+            }
+            HornOutcome::ExcludedConflict {
+                constraint,
+                exclusion,
+                point,
+                class,
+                phase,
+                ..
+            } => {
+                return Ok(Err(DiscoveryBlocker::ExcludedConflict {
+                    constraint,
+                    exclusion,
+                    phase,
+                    point,
+                    class,
+                }));
+            }
+            HornOutcome::BudgetExhausted { reason, .. } => {
+                return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                    component: "ice_horn",
+                    reason,
+                }));
+            }
+        }
+    }
+
+    Ok(Err(DiscoveryBlocker::BudgetExceeded {
+        component: "ice_widening",
+        reason: "feature addition limit exhausted",
+    }))
+}
+
+fn blocker_from_conflict(
+    conflict: HornConflict,
+    attempted_features: Vec<FeatureId>,
+    catalog_truncated: bool,
+) -> DiscoveryBlocker {
+    let competing_chain = match conflict.kind {
+        super::horn::HornConflictKind::NonFunctionalCollision { existing_chain, .. } => {
+            existing_chain
+        }
+        super::horn::HornConflictKind::Forbidden { .. } => Vec::new(),
+    };
+    DiscoveryBlocker::InsufficientVocabulary {
+        phase: conflict.phase,
+        conflicting_points: conflict.conflicting_points,
+        implication_chain: conflict.derivation,
+        competing_chain,
+        attempted_features,
+        catalog_truncated,
+    }
+}

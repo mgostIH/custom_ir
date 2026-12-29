@@ -147,6 +147,7 @@ fn undefined_membership_and_three_way_reachability_never_cheat() {
     let reached = bounded_reachability(
         ReachabilityQuery {
             key,
+            invariant_epoch: 0,
             initial: Utf8Reference::A,
             max_steps: 4096,
             max_states: 16,
@@ -164,6 +165,7 @@ fn undefined_membership_and_three_way_reachability_never_cheat() {
     let unknown = bounded_reachability(
         ReachabilityQuery {
             key,
+            invariant_epoch: 0,
             initial: Utf8Reference::D,
             max_steps: 512,
             max_states: 16,
