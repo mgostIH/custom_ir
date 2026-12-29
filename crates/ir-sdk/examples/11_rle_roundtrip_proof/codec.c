@@ -1,7 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The proof uses the SysV register ABI at each of these four entry points.
+// The proof uses the SysV register ABI at each of these entry points.
 void my_memcpy(uint8_t *dst, const uint8_t *src, size_t n) {
     for (size_t i = 0; i < n; ++i) {
 #ifdef CORRUPT_COPY
@@ -66,7 +66,8 @@ size_t rle_decode(const uint8_t *tmp, size_t m, uint8_t *out) {
 }
 
 size_t rle_roundtrip(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
-    size_t m = rle_encode(in, n, tmp);
+    // Force a real spill and reload between the two machine calls.
+    volatile size_t m = rle_encode(in, n, tmp);
     return rle_decode(tmp, m, out);
 }
 
@@ -74,4 +75,26 @@ size_t rle_roundtrip(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
 size_t rle_roundtrip_inline(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
     size_t m = encode(in, n, tmp);
     return decode(tmp, m, out);
+}
+
+// Linked into the same image so the callee theorems bind the same mapping.
+size_t rle_bad_base(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
+    volatile size_t m = rle_encode(in, n, tmp);
+    return rle_decode(tmp + 1, m, out);
+}
+
+size_t rle_bad_m(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
+    volatile size_t m = rle_encode(in, n, tmp);
+    return rle_decode(tmp, m + 1, out);
+}
+
+size_t rle_corrupt(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
+    volatile size_t m = rle_encode(in, n, tmp);
+    tmp[0] = 0;
+    return rle_decode(tmp, m, out);
+}
+
+size_t rle_twice(const uint8_t *in, size_t n, uint8_t *tmp, uint8_t *out) {
+    volatile size_t m = rle_encode(in, n, tmp);
+    return rle_encode(in, n, out) + m;
 }

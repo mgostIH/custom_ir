@@ -1,5 +1,10 @@
-use super::{Domain, Image, Result, instruction, layout, remaining, replay, seal, solver};
-use ir_sdk::verify::script::*;
+use super::{Domain, Image, Result, instruction, layout, remaining, replay, seal, slice, solver};
+use ir_sat::proof::{CheckedSummary, Procedure, Solver};
+use ir_sdk::verify::script::{
+    BlockId, Body, Error, Register, Slice, State, Term, Terms, Universal, Unsigned, X86Reg,
+    bytes_eq, forall,
+};
+use ir_workbench::claim::script::SealedTheorem;
 
 #[path = "decoder.rs"]
 mod decoder;
@@ -19,6 +24,7 @@ fn encoding(
     state: &State,
     buffers: Buffers,
     active: Option<(Term, Term)>,
+    label: &str,
 ) -> Result<Universal, Error> {
     let p = state.ghosts().map(s, "P")?;
     let k = state.ghost("k")?;
@@ -29,7 +35,7 @@ fn encoding(
     let lo = s.bv_zero(72);
     let tmp = buffers.tmp.at(s, state.ram())?;
     let input = buffers.src.snapshot();
-    forall(s, "encoded runs", lo, hi, |s, jd| {
+    forall(s, label, lo, hi, |s, jd| {
         let j = s.extract(jd, 71, 8);
         let d = s.extract(jd, 7, 0);
         let d = s.zext(d, 56);
@@ -64,6 +70,27 @@ fn encoding(
     })
 }
 
+pub(super) fn completed(
+    s: &mut Terms,
+    state: &State,
+    src: Slice,
+    tmp: Slice,
+) -> Result<Universal, Error> {
+    let sp = state.reg(X86Reg::RSP.id())?;
+    encoding(
+        s,
+        state,
+        Buffers {
+            src,
+            tmp,
+            sp,
+            out: None,
+        },
+        None,
+        "carried encoded runs",
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Outer,
@@ -73,12 +100,12 @@ enum Phase {
 
 fn invariant(
     s: &mut Terms,
-    plan: &mut ProofPlan<'_>,
+    plan: &mut Procedure<'_>,
     buffers: Buffers,
     block: BlockId,
     phase: Phase,
 ) -> Result<(), Error> {
-    let mut cut = plan.cut(s, block)?;
+    let cut = plan.cut(s, block)?;
     let state = cut.state();
     let n = buffers.src.length();
     let p = state.ghosts().map(s, "P")?;
@@ -96,7 +123,7 @@ fn invariant(
     };
     let byte = s.extract(state.reg(X86Reg::RSI.id())?, 7, 0);
     let active = (phase != Phase::Outer).then_some((r, byte));
-    let runs = encoding(s, state, buffers, active)?;
+    let runs = encoding(s, state, buffers, active, "encoded runs")?;
     let end = s.bvadd(i, r);
     let cursor = if phase == Phase::Emit { end } else { i };
     let len_reg = if buffers.out.is_some() {
@@ -106,7 +133,8 @@ fn invariant(
     };
     if let Some(out) = buffers.out {
         let saved = state.reg(X86Reg::R9.id())?;
-        cut.assert("output pointer", s.eq(saved, out.base()))?;
+        cut.clauses
+            .assert("output pointer", s.eq(saved, out.base()));
     }
     let registers = [
         (X86Reg::R8, buffers.src.base(), "input pointer"),
@@ -118,17 +146,17 @@ fn invariant(
     ];
     for (reg, expected, label) in registers {
         let actual = cut.state().reg(reg.id())?;
-        cut.assert(label, s.eq(actual, expected))?;
+        cut.clauses.assert(label, s.eq(actual, expected));
     }
-    cut.assert("P[0]", s.eq(first, zero))?
-        .assert("runs use input", s.bvule(k, i))?
-        .assert("prefix in bounds", s.bvule(i, n))?
-        .for_all(runs)?;
+    cut.clauses.assert("P[0]", s.eq(first, zero));
+    cut.clauses.assert("runs use input", s.bvule(k, i));
+    cut.clauses.assert("prefix in bounds", s.bvule(i, n));
+    cut.clauses.for_all(runs);
     if active.is_some() {
         let max = s.bv_u64(255, 64);
-        cut.assert("nonempty", s.bvult(zero, r))?
-            .assert("byte count", s.bvule(r, max))?
-            .assert("run in bounds", s.bvule(end, n))?;
+        cut.clauses.assert("nonempty", s.bvult(zero, r));
+        cut.clauses.assert("byte count", s.bvule(r, max));
+        cut.clauses.assert("run in bounds", s.bvule(end, n));
     }
     let phase_rank = match phase {
         Phase::Outer => Unsigned::constant(s, 256),
@@ -140,13 +168,14 @@ fn invariant(
     };
     // (codec phase, bytes remaining at run start, phase within this run).
     // Finishing a run advances P[k]; beginning a scan decreases 256 to 255.
-    cut.decreases([Unsigned::constant(s, 1), remaining(s, n, i)?, phase_rank]);
+    cut.rank
+        .extend([Unsigned::constant(s, 1), remaining(s, n, i)?, phase_rank]);
     Ok(())
 }
 
-fn append(s: &mut Terms, plan: &mut ProofPlan<'_>, block: BlockId) -> Result<(), Error> {
+fn append(s: &mut Terms, plan: &mut Procedure<'_>, block: BlockId) -> Result<(), Error> {
     // Both stores are complete, but m still holds 2*k. RCX has advanced.
-    let mut point = plan.point(s, block)?;
+    let point = plan.point(s, block)?;
     let state = point.state();
     let p = state.ghosts().map(s, "P")?;
     let k = state.ghost("k")?;
@@ -157,8 +186,9 @@ fn append(s: &mut Terms, plan: &mut ProofPlan<'_>, block: BlockId) -> Result<(),
     let one = s.bv_u64(1, 64);
     let next = s.bvadd(k, one);
     let hi = s.bvadd(next, one);
+    let updated = p.store(s, next, end)?;
     let post = forall(s, "append offset", zero, hi, |s, j| {
-        let at = p.select(s, j)?;
+        let at = updated.select(s, j)?;
         let first = s.eq(j, zero);
         let empty = s.eq(at, zero);
         let origin = s.implies(first, empty);
@@ -169,9 +199,9 @@ fn append(s: &mut Terms, plan: &mut ProofPlan<'_>, block: BlockId) -> Result<(),
         let appended = s.implies(last, step);
         Ok(s.and2(origin, appended))
     })?;
-    point
-        .update(0, "k", next)?
-        .split_store(s, 0, "P", next, end, post)?;
+    point.clauses.for_all(post);
+    point.update(0, "k", next)?;
+    point.update(0, "P", updated.term())?;
     Ok(())
 }
 
@@ -180,30 +210,29 @@ fn codec<'a>(
     body: &'a Body,
     inline: bool,
     truncate: bool,
-) -> Result<(ProofPlan<'a>, Domain), Error> {
-    let mut plan = ProofPlan::new(s, body)?;
-    let input = plan.entry().reg(X86Reg::RDI.id())?;
+) -> Result<(Procedure<'a>, Domain), Error> {
+    let mut plan = Procedure::new(s, body.program())?;
     let n = plan.entry().reg(X86Reg::RSI.id())?;
-    let output = plan.entry().reg(X86Reg::RDX.id())?;
     let sp = plan.entry().reg(X86Reg::RSP.id())?;
     let limit = s.bv_u64(u64::MAX / 2, 64);
     let bound = s.bvule(n, limit);
     let capacity = s.bvadd(n, n);
-    let src = plan.slice(s, input, n)?;
-    let tmp = plan.slice(s, output, capacity)?;
+    let src = slice(s, &plan, X86Reg::RDI, n)?;
+    let tmp = slice(s, &plan, X86Reg::RDX, capacity)?;
     let (out, mut domain) = if inline {
-        let out = plan.slice(s, plan.entry().reg(X86Reg::RCX.id())?, n)?;
-        plan.reads(tmp);
-        (Some(out), layout(s, &mut plan, &[src, tmp, out])?)
+        let out = slice(s, &plan, X86Reg::RCX, n)?;
+        plan.layout.reads.push(tmp);
+        (Some(out), layout(s, &mut plan, &[src, tmp, out], 0)?)
     } else {
-        (None, layout(s, &mut plan, &[src, tmp])?)
+        (None, layout(s, &mut plan, &[src, tmp], 0)?)
     };
     domain.requested = s.and2(domain.requested, bound);
     domain.without_disjoint = s.and2(domain.without_disjoint, bound);
     let zero = s.bv_zero(64);
-    plan.requires(s, bound)?
-        .ghost_map(s, "P", 64, zero)?
-        .ghost(s, "k", zero)?;
+    plan.requires = domain.requested;
+    let initial = s.const_array(64, zero);
+    plan.ghost(s, "P", initial)?;
+    plan.ghost(s, "k", zero)?;
     let buffers = Buffers { src, tmp, sp, out };
     // cmp rcx,rdi; cmp rax,MAX_RUN; mov [r10 + m],al; add m,2.
     let outer = instruction(body, &[0x48, 0x39, 0xf9])?;
@@ -240,10 +269,12 @@ fn codec<'a>(
             src.snapshot(),
             n,
         )?;
-        plan.ensures("decoded length", s.eq(returned, n))?
-            .for_all(equal)?;
+        plan.ensures.assert("decoded length", s.eq(returned, n));
+        plan.ensures.for_all(equal);
         return Ok((plan, domain));
     }
+    plan.export(s, "k", "k")?;
+    plan.export(s, "P", "P")?;
     let state = plan.exit();
     let k = state.ghost("k")?;
     let p = state.ghosts().map(s, "P")?;
@@ -251,13 +282,13 @@ fn codec<'a>(
     let last = p.select(s, k)?;
     let m = state.reg(X86Reg::RAX.id())?;
     let twice = s.bvadd(k, k);
-    let runs = encoding(s, state, buffers, None)?;
-    plan.ensures("P[0] = 0", s.eq(first, zero))?
-        .ensures("P[k] = n", s.eq(last, n))?
-        .ensures("k <= n", s.bvule(k, n))?
-        .ensures("m = 2*k", s.eq(m, twice))?
-        .ensures("capacity", s.bvule(m, capacity))?
-        .for_all(runs)?;
+    let runs = encoding(s, state, buffers, None, "encoded runs")?;
+    plan.ensures.assert("P[0] = 0", s.eq(first, zero));
+    plan.ensures.assert("P[k] = n", s.eq(last, n));
+    plan.ensures.assert("k <= n", s.bvule(k, n));
+    plan.ensures.assert("m = 2*k", s.eq(m, twice));
+    plan.ensures.assert("capacity", s.bvule(m, capacity));
+    plan.ensures.for_all(runs);
     Ok((plan, domain))
 }
 
@@ -272,45 +303,15 @@ pub(super) fn roundtrip(image: &Image) -> Result<SealedTheorem> {
     let mut s = solver();
     let (plan, domain) = codec(&mut s, &body, true, false)?;
     let rejected = plan
-        .check(&mut s, domain.without_disjoint, super::EDGES)
+        .check_requested(&mut s, domain.without_disjoint, super::EDGES)
         .expect_err("missing separation must not pass");
-    assert_eq!(rejected, CheckError::Kernel(Error::NarrowedDomain));
+    assert_eq!(rejected, Error::NarrowedDomain);
     println!("missing buffer disjointness: rejected (NarrowedDomain)");
     seal("rle_roundtrip_inline", &mut s, &plan, domain.requested)
 }
 
-pub(super) fn call_boundary(s: &mut Solver, image: &Image, enc: &SealedTheorem) -> Result<()> {
-    let harness = image.body("rle_roundtrip")?;
-    let decoder = image.body("rle_decode")?;
-    let mut driver = ProofPlan::new(s, &harness)?;
-    if !harness.program().same_executable_policy(decoder.program()) {
-        return Err("incompatible decoder mapping".into());
-    }
-    let calls = &harness
-        .program()
-        .machine_body()
-        .ok_or(Error::AbiMismatch)?
-        .calls;
-    let mut sites = calls.keys().copied();
-    let first = sites.next().ok_or("missing encoder call")?;
-    let second = sites.next().ok_or("missing decoder call")?;
-    if sites.next().is_some() {
-        return Err("unexpected extra call".into());
-    }
-    driver.call_summary(first, enc)?;
-    // The encoder's exit map is not a decoder entry variable. A real second
-    // summary would need a parameter for the fresh child witness and a checked
-    // entry universal over that map (encoding), not an ambient hypothesis.
-    let mut dec = ProofPlan::new(s, &decoder)?;
-    let p = enc.summary().exit().ghost("P")?;
-    if !matches!(dec.ghost(s, "P", p), Err(Error::UnboundVariable(_))) {
-        return Err("unexpected cross-plan ghost binding".into());
-    }
-    println!(
-        "separate calls bb{} -> bb{}: not proved (decoder needs a bound map and quantified entry facts)",
-        first.0, second.0
-    );
-    Ok(())
+pub(super) fn standalone(s: &mut Solver, image: &Image) -> Result<CheckedSummary> {
+    decoder::check(s, &image.body("rle_decode")?)
 }
 
 fn mutation(name: &str, n: u64, clause: &str) -> Result<()> {

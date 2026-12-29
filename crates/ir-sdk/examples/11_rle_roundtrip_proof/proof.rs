@@ -2,9 +2,18 @@
 mod encoder;
 #[path = "image.rs"]
 mod image;
+#[path = "wrapper.rs"]
+mod wrapper;
 
 use image::Image;
-use ir_sdk::verify::script::*;
+// Use the same live kernel and theorem issuer as the SDK: ProofPlan does not
+// yet expose structured entry contracts or import/export call bindings.
+use ir_sat::proof::{Procedure, RawSort, Solver};
+use ir_sdk::verify::script::{
+    BlockId, Body, Classification, Error, Register, Scope, Slice, Snapshot, Term,
+    TerminationStatus, Terms, Unsigned, X86Reg, bytes_eq,
+};
+use ir_workbench::claim::script::{self, Error as CheckError, SealedTheorem};
 use std::time::Instant;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -14,21 +23,21 @@ const REPLAY_STEPS: usize = 100_000;
 // Per SAT query, never a bound on the number of machine loop iterations.
 fn solver() -> Solver {
     let mut s = Solver::new();
-    s.set_tick_limit(Some(4_000_000_000));
+    s.set_tick_limit(Some(16_000_000_000));
     s
 }
 
-fn seal(name: &str, s: &mut Solver, plan: &ProofPlan<'_>, domain: Term) -> Result<SealedTheorem> {
+fn seal(name: &str, s: &mut Solver, plan: &Procedure<'_>, domain: Term) -> Result<SealedTheorem> {
     let start = Instant::now();
-    let theorem = plan
-        .check_with_replay(s, domain, EDGES, REPLAY_STEPS)
+    let theorem = script::check_with_replay(s, domain, plan, EDGES, REPLAY_STEPS)
         .map_err(|e| format!("{name}: {e}"))?;
     let summary = theorem.summary();
     summary.require(TerminationStatus::Total, Scope::Conditional)?;
     let json = theorem.canonical_json()?;
     let cert = theorem.certificate();
     assert!(cert.subjects[&cert.root].image.is_some());
-    let again = plan.recheck(s, domain, EDGES, &json)?;
+    let again = script::recheck(&json, s, domain, plan, EDGES)
+        .map_err(|e| format!("{name} recheck: {e}"))?;
     assert_eq!(json, again.canonical_json()?);
     // Digest for display only. Authority comes from the live check above.
     let digest = arch_common::hex_bytes(&arch_common::sha256::digest(&json));
@@ -59,20 +68,98 @@ struct Domain {
     without_disjoint: Term,
 }
 
-fn layout(s: &mut Terms, plan: &mut ProofPlan<'_>, spans: &[Slice]) -> Result<Domain, Error> {
-    let (src, writes) = spans.split_first().ok_or(Error::InvalidTerm)?;
-    plan.reads(*src);
-    for &span in writes {
-        plan.modifies(span);
+fn array(width: u16) -> Result<RawSort, Error> {
+    use std::num::NonZeroU16;
+    Ok(RawSort::Array {
+        index: NonZeroU16::new(64).ok_or(Error::InvalidTerm)?.try_into()?,
+        value: NonZeroU16::new(width).ok_or(Error::InvalidTerm)?,
+    })
+}
+
+fn slice(s: &mut Terms, plan: &Procedure<'_>, reg: X86Reg, len: Term) -> Result<Slice, Error> {
+    let base = plan.entry().reg(reg.id())?;
+    Slice::new(s, plan.target(), plan.entry().ram(), base, len)
+}
+
+fn token(s: &mut Terms, ram: Term, sp: Term) -> Term {
+    let mut word = s.select(ram, sp);
+    for i in 1..8 {
+        let offset = s.bv_u64(i, 64);
+        let at = s.bvadd(sp, offset);
+        let byte = s.select(ram, at);
+        word = s.concat(byte, word);
     }
-    let separate = plan.disjoint(s, spans)?;
-    let stack = plan.sysv_layout(s, 0, spans)?;
-    let token = plan.canonical_return_token(s)?;
+    word
+}
+
+// GCC saves RBX at S-8 and spills m at S-16. The unused eight-byte hole
+// above the two CALLs' shared token slot is not a modification permission.
+const FRAME: u64 = 32;
+
+fn layout(
+    s: &mut Terms,
+    plan: &mut Procedure<'_>,
+    spans: &[Slice],
+    depth: u64,
+) -> Result<Domain, Error> {
+    let (src, writes) = spans.split_first().ok_or(Error::InvalidTerm)?;
+    plan.layout.reads.push(*src);
+    plan.layout.modifies.extend_from_slice(writes);
+    let abi = plan.target().abi();
+    let ram = plan.entry().ram();
+    let sp = plan.entry().reg(abi.stack_pointer)?;
+    let bytes = s.bv_u64(depth, 64);
+    let bottom = s.bvsub(sp, bytes);
+    let extent = s.bv_u64(depth + 8, 64);
+    let stack = Slice::new(s, plan.target(), ram, bottom, extent)?;
+    let nine = s.bv_u64(9, 64);
+    let pop = slice(s, plan, X86Reg::RSP, nine)?;
+    let fits = s.bvuge(sp, bytes);
+    let low = s.extract(sp, 3, 0);
+    let eight = s.bv_u64(8, 4);
+    let aligned = s.eq(low, eight);
+    let pc = token(s, ram, sp);
+    let lo = s.extract(pc, 47, 0);
+    let canonical = s.sext(lo, 16);
+    let valid_pc = s.eq(pc, canonical);
+    let mut without_disjoint = s.and(&[stack.valid(), pop.valid(), fits, aligned, valid_pc]);
+    let mut separate = s.tt();
+    for (i, &span) in spans.iter().enumerate() {
+        let away = stack.disjoint(s, span)?;
+        without_disjoint = s.and2(without_disjoint, away);
+        plan.layout.disjoint.push((stack, span));
+        for &prior in &spans[..i] {
+            let apart = prior.disjoint(s, span)?;
+            separate = s.and2(separate, apart);
+            plan.layout.disjoint.push((prior, span));
+        }
+    }
+    plan.layout.reads.push(stack);
+    if depth != 0 {
+        for (offset, size) in [(16, 16), (depth, 8)] {
+            let dist = s.bv_u64(offset, 64);
+            let at = s.bvsub(sp, dist);
+            let len = s.bv_u64(size, 64);
+            let writable = Slice::new(s, plan.target(), ram, at, len)?;
+            plan.layout.modifies.push(writable);
+        }
+    }
     plan.ensure_stack_return(s)?;
-    let frame = frame_outside(s, "frame", plan.entry().ram(), plan.exit().ram(), writes)?;
-    plan.for_all(frame)?;
-    let without_disjoint = s.and2(stack, token);
+    for reg in abi
+        .callee_saved
+        .iter()
+        .copied()
+        .chain([X86Reg::DF.id(), X86Reg::MXCSR.id()])
+    {
+        if reg != abi.stack_pointer {
+            let same = s.eq(plan.entry().reg(reg)?, plan.exit().reg(reg)?);
+            plan.ensures.assert(format!("preserve reg {}", reg.0), same);
+        }
+    }
+    // Native induction adds its full physical @proof/frame at every cut,
+    // call consequence and normal exit over exactly layout.modifies.
     let requested = s.and2(without_disjoint, separate);
+    plan.requires = requested;
     Ok(Domain {
         requested,
         without_disjoint,
@@ -84,40 +171,41 @@ fn remaining(s: &mut Terms, n: Term, i: Term) -> Result<Unsigned, Error> {
     Unsigned::word(s, n)?.minus(s, used)
 }
 
-fn copy<'a>(s: &mut Terms, body: &'a Body, mutant: bool) -> Result<(ProofPlan<'a>, Term), Error> {
-    let mut plan = ProofPlan::new(s, body)?;
+fn copy<'a>(s: &mut Terms, body: &'a Body, mutant: bool) -> Result<(Procedure<'a>, Term), Error> {
+    let mut plan = Procedure::new(s, body.program())?;
     let n = plan.entry().reg(X86Reg::RDX.id())?;
-    let src = plan.slice(s, plan.entry().reg(X86Reg::RSI.id())?, n)?;
-    let dst = plan.slice(s, plan.entry().reg(X86Reg::RDI.id())?, n)?;
+    let src = slice(s, &plan, X86Reg::RSI, n)?;
+    let dst = slice(s, &plan, X86Reg::RDI, n)?;
     let snap: Snapshot = src.snapshot();
-    let domain = layout(s, &mut plan, &[src, dst])?.requested;
+    let domain = layout(s, &mut plan, &[src, dst], 0)?.requested;
     // GCC: cmp rax,rdx; jb copy (the mutant saves n in rcx).
     let head = instruction(body, &[0x48, 0x39, if mutant { 0xc8 } else { 0xd0 }])?;
     let sp = plan.entry().reg(X86Reg::RSP.id())?;
-    let mut cut = plan.cut(s, head)?;
+    let cut = plan.cut(s, head)?;
     let i = cut.state().reg(X86Reg::RAX.id())?;
     if mutant {
-        cut.assert("saved length", s.eq(cut.state().reg(X86Reg::RCX.id())?, n))?;
+        cut.clauses
+            .assert("saved length", s.eq(cut.state().reg(X86Reg::RCX.id())?, n));
     }
     let prefix = bytes_eq(s, "copied prefix", cut.state().ram(), dst, snap, i)?;
     let stack_ok = s.eq(cut.state().reg(X86Reg::RSP.id())?, sp);
-    cut.assert("cursor", s.bvule(i, n))?
-        .assert("stack pointer", stack_ok)?
-        .for_all(prefix)?
-        .decreases([remaining(s, n, i)?]);
-    plan.for_all(bytes_eq(s, "copied", plan.exit().ram(), dst, snap, n)?)?;
+    cut.clauses.assert("cursor", s.bvule(i, n));
+    cut.clauses.assert("stack pointer", stack_ok);
+    cut.clauses.for_all(prefix);
+    cut.rank.push(remaining(s, n, i)?);
+    plan.ensures
+        .for_all(bytes_eq(s, "copied", plan.exit().ram(), dst, snap, n)?);
     Ok((plan, domain))
 }
 
 fn replay(
     name: &str,
     s: &mut Solver,
-    plan: &ProofPlan<'_>,
+    plan: &Procedure<'_>,
     domain: Term,
     clause: &str,
 ) -> Result<()> {
-    let error = plan
-        .check_with_replay(s, domain, EDGES, REPLAY_STEPS)
+    let error = script::check_with_replay(s, domain, plan, EDGES, REPLAY_STEPS)
         .expect_err("mutant must be rejected");
     if let CheckError::Kernel(Error::Diagnostic(d)) = &error
         && d.classification == Classification::EntryReplayedCounterexample
@@ -166,14 +254,15 @@ pub fn run() -> Result<[SealedTheorem; 3]> {
     println!("  A valid 2*N scratch slice therefore implies N <= 2^46, not an added length cap");
     let mut arena = solver();
     let enc = encoder::check(&mut arena, &image)?;
-    encoder::call_boundary(&mut arena, &image, &enc)?;
     let decoded = encoder::roundtrip(&image)?;
     encoder::negatives()?;
+    let dec = encoder::standalone(&mut arena, &image)?;
+    wrapper::check(&mut arena, &image, enc.summary(), &dec)?;
     for premise in decoded.summary().assumptions() {
         println!("premise: {premise}");
     }
     println!(
-        "11_rle_roundtrip_proof: copy, encode and inlined roundtrip checked in {:.2?}",
+        "11_rle_roundtrip_proof OK: copy, encoder, standalone decoder, two-call and independent inline roundtrips; live checks in {:.2?}",
         start.elapsed()
     );
     Ok([copied, enc, decoded])
