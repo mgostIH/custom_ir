@@ -9,9 +9,11 @@
 //! Evidence here is about those formulas, not authority to replace a machine
 //! invocation, mint a receipt, or turn a cut countermodel into a replay.
 
+mod binding;
 mod budget;
 mod check;
 mod context;
+mod contract;
 mod cut;
 mod diagnostic;
 mod evidence;
@@ -31,10 +33,13 @@ mod summary;
 #[cfg(test)]
 mod tests;
 mod transition;
+mod witness;
 
+pub use binding::{CallBinding, CheckedInvocation};
 pub use budget::{AttemptBudget, Exhaustion, Peaks, ProofProductionFailure, Work};
 pub use check::{Checked, EvidenceKind, Execution};
 pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, Use};
+pub use contract::{CheckedInhabitation, ContractPlan, EntryContract, InhabitationSeed};
 pub use cut::{Annotation, Cut, Origin, Progress};
 pub use diagnostic::{Classification, Diagnostic, ReplayWitness};
 pub use evidence::{
@@ -43,8 +48,8 @@ pub use evidence::{
     UndefinedChoices,
 };
 pub use expr::{
-    ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena, RawKind,
-    RawNode, RawOp, RawSort,
+    ArrayIndexWidth, BinderId, CheckedSubstitution, DeclId, ExprId, Lowering, RawExprArena,
+    RawKind, RawNode, RawOp, RawSort,
 };
 pub use linear::LinearMap;
 pub use logic::{Clauses, ProvedUniversal, Universal};
@@ -55,7 +60,7 @@ pub use plan::{
     LiveExpr, Obligation, ObligationId, ObligationPlan, QueryPlan, QueryPurpose, WitnessKind,
 };
 pub use procedure::{BoundarySlot, CheckedStatement, Point, Procedure, RawStatement};
-pub use replay::{CoupledReplay, OriginalReplay, ReplayService};
+pub use replay::{CoupledReplay, OriginalReplay, QuantifiedReplayValidation, ReplayService};
 pub use sat_smt::linear_bridge::BridgeLimit;
 pub use sat_smt::{
     BvVal, CheckTelemetry, Gf2PackedDecline, Kind, LinearFallback, Solver, Sort, Term, Terms,
@@ -64,6 +69,7 @@ pub use segment::{Arm, Goal};
 pub use state::{GhostState, Map, State};
 pub use summary::{CheckedSummary, Dependencies, Scope, TerminationStatus};
 pub use transition::{OriginalEdge, TransitionDescription, TransitionEvidence};
+pub use witness::{ExportSignature, GhostRole, ImportSignature, WitnessEnvironment};
 
 pub(crate) use check::{Discharge, QueryBudget, query};
 pub(crate) use phase::Product;

@@ -331,24 +331,32 @@ impl Clauses {
     }
 
     pub(super) fn validate(&self, s: &Terms, scope: Option<&BTreeSet<Term>>) -> Result<(), Error> {
+        Self::validate_parts(s, scope, &self.facts, &self.universals)
+    }
+
+    pub(super) fn validate_parts(
+        s: &Terms,
+        scope: Option<&BTreeSet<Term>>,
+        facts: &[(String, Term)],
+        universals: &[Universal],
+    ) -> Result<(), Error> {
         let mut roots = Vec::new();
         let mut names = BTreeSet::new();
         let mut binders = BTreeSet::new();
-        for label in self
-            .facts
+        for label in facts
             .iter()
             .map(|(name, _)| name)
-            .chain(self.universals.iter().map(|u| &u.label))
+            .chain(universals.iter().map(|u| &u.label))
         {
             if (scope.is_some() && label.starts_with("@proof/")) || !names.insert(label) {
                 return Err(Error::DuplicateLabel(label.clone()));
             }
         }
-        for (_, fact) in &self.facts {
+        for (_, fact) in facts {
             boolean(s, *fact)?;
             roots.push(*fact);
         }
-        for u in &self.universals {
+        for u in universals {
             if u.arena != s.arena_id() {
                 return Err(Error::InvalidTerm);
             }
@@ -365,7 +373,7 @@ impl Clauses {
         }
         // A binder is local to exactly one predicate, not a witness or
         // parameter of any other predicate in this conjunction.
-        for u in &self.universals {
+        for u in universals {
             for var in s.topological(&[u.predicate]) {
                 if s.is_var(var)
                     && var != u.index
@@ -379,12 +387,34 @@ impl Clauses {
     }
 
     pub(super) fn bind(&self, s: &mut Terms, pairs: &[(Term, Term)]) -> Result<Self, Error> {
+        self.bind_visible(s, pairs, &BTreeSet::new())
+    }
+
+    /// Private assertions are checked in their own frame, but cannot become
+    /// a published consequence or an independent machine observation.
+    pub(super) fn bind_visible(
+        &self,
+        s: &mut Terms,
+        pairs: &[(Term, Term)],
+        hidden: &BTreeSet<Term>,
+    ) -> Result<Self, Error> {
+        let private = |s: &Terms, root| {
+            !hidden.is_empty() && s.topological(&[root]).iter().any(|t| hidden.contains(t))
+        };
         let mut out = Self::default();
         for (name, term) in &self.facts {
-            out.assert(name, s.substitute_pairs(&[*term], pairs)[0]);
+            if !private(s, *term) {
+                out.assert(name, s.substitute_pairs(&[*term], pairs)[0]);
+            }
         }
         for u in &self.universals {
-            out.for_all(u.bind(s, pairs)?);
+            if ![Some(u.lo), u.hi, u.base, Some(u.predicate)]
+                .into_iter()
+                .flatten()
+                .any(|t| private(s, t))
+            {
+                out.for_all(u.bind(s, pairs)?);
+            }
         }
         Ok(out)
     }
@@ -407,6 +437,16 @@ impl Candidate {
     pub(super) fn term(&self) -> Term {
         match self {
             Self::ReadMem(t) | Self::Cursor(t) | Self::Explicit(_, t) => *t,
+        }
+    }
+}
+
+/// One pass over the original goal only. Generated instances do not feed
+/// back into this scan, even for nested map selections.
+pub(super) fn selected_indices(s: &Terms, roots: &[Term], out: &mut Vec<Candidate>) {
+    for term in s.topological(roots) {
+        if matches!(s.kind(term), Kind::Select) {
+            out.push(Candidate::ReadMem(s.arg(term, 1)));
         }
     }
 }

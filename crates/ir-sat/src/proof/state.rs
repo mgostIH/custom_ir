@@ -1,7 +1,7 @@
 //! Logical state is separate from the architectural bank. Updates are
 //! simultaneous expressions over the pre-edge state, not solver assumptions.
 
-use super::{Error, logic, memory::expect};
+use super::{Error, GhostRole, logic, memory::expect};
 use ir_core::ast::{BlockId, RegId, ValueId};
 use sat_smt::{Sort, Term, Terms};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,11 +57,14 @@ impl Map {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct GhostState(BTreeMap<String, Term>);
+pub struct GhostState {
+    slots: BTreeMap<String, Term>,
+    immutable: BTreeMap<String, GhostRole>,
+}
 
 impl GhostState {
     pub fn get(&self, name: &str) -> Result<Term, Error> {
-        self.0
+        self.slots
             .get(name)
             .copied()
             .ok_or_else(|| Error::InvalidGhost(name.into()))
@@ -71,27 +74,77 @@ impl GhostState {
         Map::new(s, self.get(name)?)
     }
     pub fn slots(&self) -> &BTreeMap<String, Term> {
-        &self.0
+        &self.slots
+    }
+
+    pub fn role(&self, name: &str) -> Result<GhostRole, Error> {
+        self.get(name)?;
+        Ok(self
+            .immutable
+            .get(name)
+            .copied()
+            .unwrap_or(GhostRole::Local))
     }
 
     pub(super) fn insert(&mut self, name: String, term: Term) -> Result<(), Error> {
-        if name.is_empty() || self.0.contains_key(&name) {
+        self.insert_role(name, term, GhostRole::Local)
+    }
+
+    pub(super) fn insert_role(
+        &mut self,
+        name: String,
+        term: Term,
+        role: GhostRole,
+    ) -> Result<(), Error> {
+        if name.is_empty() || self.slots.contains_key(&name) {
             return Err(Error::InvalidGhost(name));
         }
-        self.0.insert(name, term);
+        if role != GhostRole::Local {
+            self.immutable.insert(name.clone(), role);
+        }
+        self.slots.insert(name, term);
         Ok(())
     }
 
+    pub(super) fn open(&mut self, name: &str, term: Term) -> Result<(), Error> {
+        if let Some(slot) = self.slots.get_mut(name) {
+            if self.immutable.get(name) != Some(&GhostRole::Exported) {
+                return Err(Error::InvalidGhost(name.into()));
+            }
+            *slot = term;
+            return Ok(());
+        }
+        self.insert_role(name.into(), term, GhostRole::Exported)
+    }
+
     pub(super) fn fresh(&self, s: &mut Terms, prefix: &str) -> Self {
-        Self(
-            self.0
-                .iter()
-                .map(|(name, &t)| {
-                    let new = s.declare(&format!("{prefix}.ghost.{name}"), s.sort(t));
-                    (name.clone(), new)
-                })
-                .collect(),
-        )
+        let slots = self
+            .slots
+            .iter()
+            .map(|(name, &t)| {
+                let new = if self.immutable.get(name) == Some(&GhostRole::Imported) {
+                    t
+                } else {
+                    s.declare(&format!("{prefix}.ghost.{name}"), s.sort(t))
+                };
+                (name.clone(), new)
+            })
+            .collect();
+        Self {
+            slots,
+            immutable: self.immutable.clone(),
+        }
+    }
+
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.slots.len() * size_of::<(String, Term)>()
+            + self.immutable.len() * size_of::<(String, GhostRole)>()
+            + self
+                .slots
+                .keys()
+                .chain(self.immutable.keys())
+                .map(String::len)
+                .sum::<usize>()
     }
 
     pub(super) fn update(
@@ -102,7 +155,7 @@ impl GhostState {
     ) -> Result<(), Error> {
         for (name, value) in updates {
             let before = self
-                .0
+                .slots
                 .get_mut(name)
                 .ok_or_else(|| Error::InvalidGhost(name.clone()))?;
             if value.index() >= s.len() || s.sort(*before) != s.sort(*value) {
@@ -213,7 +266,7 @@ impl State {
             ram,
             returns: Vec::new(),
             transfer: None,
-            ghosts: self.ghosts.fresh(s, prefix),
+            ghosts: GhostState::default(),
         }
     }
 
@@ -247,14 +300,14 @@ impl State {
             .copied()
             .chain(std::iter::once(self.ram))
             .chain(self.transfer.into_iter().flat_map(|(a, b)| [a, b]))
-            .chain(self.ghosts.0.values().copied())
+            .chain(self.ghosts.slots.values().copied())
     }
 
     pub(super) fn variables(&self, s: &Terms) -> BTreeSet<Term> {
         self.terms().filter(|&t| s.is_var(t)).collect()
     }
 
-    pub(super) fn pairs(&self, actual: &Self) -> Result<Vec<(Term, Term)>, Error> {
+    pub(super) fn machine_pairs(&self, actual: &Self) -> Result<Vec<(Term, Term)>, Error> {
         let mut pairs = Vec::new();
         let mut pair = |x, y| {
             if x != y {
@@ -282,8 +335,16 @@ impl State {
             (None, None) => {}
             _ => return Err(Error::InvalidTerm),
         }
-        for (name, &term) in &self.ghosts.0 {
-            pair(term, actual.ghost(name)?);
+        Ok(pairs)
+    }
+
+    pub(super) fn pairs(&self, actual: &Self) -> Result<Vec<(Term, Term)>, Error> {
+        let mut pairs = self.machine_pairs(actual)?;
+        for (name, &term) in self.ghosts.slots() {
+            let value = actual.ghost(name)?;
+            if term != value {
+                pairs.push((term, value));
+            }
         }
         Ok(pairs)
     }

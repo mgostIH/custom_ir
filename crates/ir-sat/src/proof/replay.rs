@@ -2,15 +2,22 @@
 //! chooses all branches and performs every architectural operation. Cut state
 //! and candidate invariants are not an execution oracle.
 
-use super::{Classification, Diagnostic, Procedure, ReplayWitness, State, diagnostic::value};
+use super::{
+    Classification, Diagnostic, EntryContract, Error, Goal, LiveReplayIdentity, Origin, Procedure,
+    ReplayWitness, State, SubjectKey, budget::terms_over_limit, diagnostic::value,
+};
 pub use crate::receipt::CoupledReplay;
-use crate::word;
+use crate::{
+    receipt::{self, Refusal},
+    word,
+};
 use ir_core::{
-    ast::{Access, Bits, BlockId, Endian, Term as Terminator, TrapReason},
+    ast::{Access, Bits, BlockId, Endian, RegId, Term as Terminator, TrapReason, Width},
     provenance::Site,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
 use sat_smt::{Model, Solver, Term, Terms};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Shared original-body replay entry points. `compare` and `cuts` use the
 /// native contract host; `entry` and `coupled` use the receipt invocation
@@ -33,10 +40,11 @@ impl OriginalReplay {
 
 struct Host<'a> {
     plan: &'a Procedure<'a>,
-    s: &'a mut Terms,
+    s: &'a mut Solver,
     model: &'a Model,
     state: State,
     notification: Option<TrapReason>,
+    path: Vec<receipt::CallOccurrence>,
 }
 
 fn concrete(s: &Terms, model: &Model, term: Term) -> Result<Bits, String> {
@@ -141,17 +149,168 @@ impl MachineEnv for Host<'_> {
     }
 }
 
+impl receipt::BoundaryHost for Host<'_> {
+    fn register_value(&mut self, id: RegId, width: Width) -> Result<u64, Refusal> {
+        let term = self.state.reg(id).map_err(|_| Refusal::AbiMismatch)?;
+        let value = concrete(self.s, self.model, term)?;
+        if value.width() != width {
+            return Err(Refusal::AbiMismatch);
+        }
+        Ok(value.low_u64())
+    }
+    fn check_pointer(&self, at: u64) -> Result<(), Refusal> {
+        receipt::check_machine_pointer(self.plan.program.machine(), at)
+    }
+    fn stack_range(&self, sp: u64, len: u64) -> Result<(), Refusal> {
+        if self.plan.target().profile().canonicalize_data_span(sp, len) != Ok(sp) {
+            return Err(Refusal::AbiMismatch);
+        }
+        Ok(())
+    }
+    fn slot(&mut self, sp: u64) -> Result<u64, Refusal> {
+        let access = Access {
+            width: Width::B64,
+            endian: Endian::Little,
+            align: 1,
+        };
+        Ok(self
+            .transfer(sp, access, None)?
+            .ok_or(Refusal::AbiMismatch)?
+            .low_u64())
+    }
+    fn path(&mut self) -> &mut Vec<receipt::CallOccurrence> {
+        &mut self.path
+    }
+}
+
+/// Diagnostic only. Incomplete enumeration cannot authorize any observation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum QuantifiedReplayValidation {
+    Validated,
+    Inconclusive(String),
+}
+
+impl EntryContract {
+    /// Evaluate *all* entry facts under the same frozen model as replay.
+    /// No sampled cut, candidate index or model of the seed is substituted.
+    pub fn validate_replay(
+        &self,
+        s: &mut Solver,
+        model: &Model,
+        remaining: &mut usize,
+    ) -> QuantifiedReplayValidation {
+        use QuantifiedReplayValidation::{Inconclusive, Validated};
+        if terms_over_limit(s)
+            || self.scalar(s).ok().and_then(|t| model.eval_bool(s, t)) != Some(true)
+        {
+            return Inconclusive("model does not satisfy the requested entry domain".into());
+        }
+        for u in self.universals() {
+            if u.independent(s, &[]).is_err() {
+                return Inconclusive("foreign entry universal".into());
+            }
+            let (lo, hi) = u.bounds();
+            let width = s.width(lo);
+            if width > 64 {
+                return Inconclusive("entry index too wide for replay".into());
+            }
+            let bound = |t| model.eval_bv(s, t).map(|v| u128::from(v.low_u64()));
+            let Some(start) = bound(lo) else {
+                return Inconclusive("missing lower bound".into());
+            };
+            let Some(end) = hi.map_or(Some(1u128 << width), bound) else {
+                return Inconclusive("missing upper bound".into());
+            };
+            if end.saturating_sub(start) > *remaining as u128 {
+                return Inconclusive(format!("entry replay budget cannot validate {}", u.label()));
+            }
+            for i in start..end {
+                *remaining -= 1;
+                let index = s.bv_u64(i as u64, width);
+                let Ok((_, term)) = u.instance(s, index) else {
+                    return Inconclusive("invalid replay instance".into());
+                };
+                if terms_over_limit(s) || model.eval_bool(s, term) != Some(true) {
+                    return Inconclusive(format!("unvalidated requested {} at {i}", u.label()));
+                }
+            }
+        }
+        Validated
+    }
+}
+
+/// The receipt dispatcher owns suspended callers and verifies real return
+/// tokens. Its resolver is made from the original programs, not post-states.
+fn originals(plan: &Procedure<'_>) -> Result<receipt::OriginalBodies, String> {
+    let entry = plan.program.entry();
+    let mut programs = BTreeMap::from([(entry, plan.program.clone())]);
+    let mut pending: Vec<_> = plan.calls.values().map(|c| c.callee()).collect();
+    while let Some(callee) = pending.pop() {
+        if let std::collections::btree_map::Entry::Vacant(slot) = programs.entry(callee.address()) {
+            slot.insert(callee.program().clone());
+            pending.extend(callee.children());
+        }
+    }
+    // Only the invocation stack uses this flat host. The logical contract
+    // above, not a projected receipt domain, validates the concrete input.
+    let domain = receipt::wire::Domain {
+        registers: vec![],
+        regions: vec![],
+        gba: false,
+        target: None,
+        requires: None,
+    };
+    let observation = receipt::Observation {
+        registers: Box::default(),
+        returned: plan.program.original().function().returns.clone().into(),
+        words: Box::default(),
+        exits: receipt::ExitObservation::NormalOnly,
+        host: receipt::HostContract {
+            address: receipt::AddressRule::Flat64,
+            immutable_write: receipt::ImmutableWrite::FaultWholeAccess,
+            fault: receipt::FaultPolicy::ObservableFirstAccess,
+            stack: receipt::StackPolicy::Flat,
+            events: receipt::EventPolicy::OrderedHost,
+            memory: receipt::MemoryObservation::PublicAtEventsAndFinal,
+            mapping: domain.key(),
+            policy_version: receipt::VERSION.memory,
+        },
+    };
+    let bodies = receipt::OriginalBodies::new(
+        entry,
+        programs.into_values(),
+        observation,
+        domain,
+        Default::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let identity: &LiveReplayIdentity = bodies.identity();
+    if identity.originals().first() != Some(&SubjectKey::new(plan.program)) {
+        return Err("unbound original replay root".into());
+    }
+    Ok(bodies)
+}
+
 fn run(
     plan: &Procedure<'_>,
-    s: &mut Terms,
+    s: &mut Solver,
     model: &Model,
-    requested: Term,
+    requested: &EntryContract,
     j: Option<Term>,
     limit: usize,
+    remaining: &mut usize,
 ) -> Result<ReplayWitness, String> {
-    if model.eval_bool(s, requested) != Some(true) {
-        return Err("model does not satisfy the requested entry domain".into());
+    if let QuantifiedReplayValidation::Inconclusive(reason) =
+        requested.validate_replay(s, model, remaining)
+    {
+        return Err(reason);
     }
+    let bodies = (!plan.calls.is_empty())
+        .then(|| originals(plan))
+        .transpose()?;
+    let mut stack = bodies
+        .as_ref()
+        .map(|b| receipt::InvocationStack::new(b, receipt::wire::MAX_DEPTH));
     let f = plan.program.original().function();
     let args = f
         .params
@@ -165,72 +324,56 @@ fn run(
         model,
         state: plan.entry.clone(),
         notification: None,
+        path: Vec::new(),
     };
-    let mut remaining = limit;
     let exit_block = loop {
-        let block = match machine.site() {
-            Some(Site::Term(b) | Site::Inst(b, _)) => b,
-            None => return Err("interpreter stopped before exit".into()),
-        };
-        let update = plan.points.get(&block).filter(|p| !p.updates.is_empty());
-        let mut before = None;
-        if let Some(point) = update {
-            let mut snapshot = host.state.clone();
-            for &id in point.state.values.keys() {
-                let bits = machine
-                    .value(id)
-                    .ok_or_else(|| format!("missing replay SSA %{}", id.0))?;
-                snapshot.values.insert(id, word::constant(host.s, bits));
-            }
-            before = Some(snapshot);
+        let site = machine.site().ok_or("interpreter stopped before exit")?;
+        let (Site::Term(block) | Site::Inst(block, _)) = site;
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| format!("entry replay exhausted {limit} steps at bb{}", block.0))?;
+        if terms_over_limit(host.s) {
+            return Err("entry replay exhausted term budget".into());
         }
-        let mut ordinal = 0;
-        let result = loop {
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| format!("entry replay exhausted {limit} steps at bb{}", block.0))?;
-            match machine
-                .step_with_branch(&mut host, |branch| ordinal = usize::from(!branch.taken))?
-            {
-                Step::Advanced(Site::Inst(..)) => {
-                    let Some(reason) = host.notification.take() else {
-                        continue;
-                    };
-                    // Op::Trap is a notification, not a terminator. Prefer
-                    // the actual paired exit if we can execute it; otherwise
-                    // this event alone refutes the no-trap obligation.
-                    if remaining != 0
-                        && machine.site() == Some(Site::Term(block))
-                        && f.blocks[block.0 as usize].term == Terminator::TrapExit(reason)
-                    {
-                        continue;
-                    }
-                    return Ok(host.witness(block, "trap unreachable".into(), None, Some(reason)));
+        let step = machine.step(&mut host)?;
+        let Step::Exit(exit) = step else {
+            if let Some(reason) = host.notification.take() {
+                let current = stack.as_ref().map_or(f, receipt::InvocationStack::function);
+                if *remaining != 0
+                    && machine.site() == Some(Site::Term(block))
+                    && current.blocks[block.0 as usize].term == Terminator::TrapExit(reason)
+                {
+                    continue;
                 }
-                Step::Advanced(Site::Term(_)) => break None,
-                Step::Exit(exit) => break Some(exit),
+                return Ok(host.witness(block, "trap unreachable".into(), None, Some(reason)));
             }
+            continue;
         };
-        if let (Some(point), Some(before)) = (update, before) {
-            point
-                .apply(host.s, &before, ordinal, &mut host.state)
-                .map_err(|e| e.to_string())?;
+        if let Some(stack) = &mut stack {
+            if stack
+                .advance(&mut machine, site, &exit, &mut host)
+                .map_err(|e| format!("original callee replay: {e}"))?
+            {
+                continue;
+            }
+            if stack.nested() && !matches!(exit, Exit::Trap(_)) {
+                return Err("original callee did not return to the linked continuation".into());
+            }
         }
-        match result {
-            None => continue,
-            Some(Exit::Return(bits)) => {
+        match exit {
+            Exit::Return(bits) => {
                 host.state.returns = bits.iter().map(|v| word::constant(host.s, v)).collect()
             }
-            Some(Exit::IndirectJump(address)) => {
+            Exit::IndirectJump(address) => {
                 host.state.transfer = Some((
                     host.s.bv_u64(u64::from(address.context.0), 32),
                     host.s.bv_u64(address.pc, 64),
                 ))
             }
-            Some(Exit::Trap(reason)) => {
+            Exit::Trap(reason) => {
                 return Ok(host.witness(block, "trap exit unreachable".into(), None, Some(reason)));
             }
-            Some(Exit::Call(address)) => {
+            Exit::Call(address) => {
                 return Err(format!(
                     "entry replay requires call dispatch at {:#x}",
                     address.pc
@@ -239,11 +382,19 @@ fn run(
         }
         break block;
     };
-    let pairs = plan.exit.pairs(&host.state).map_err(|e| e.to_string())?;
+    let pairs = plan
+        .exit
+        .machine_pairs(&host.state)
+        .map_err(|e| e.to_string())?;
+    // A bad assignment to a logical witness does not refute an existential.
+    // Re-evaluate only independently stated machine observations.
+    let logical: BTreeSet<_> = plan.exit.ghosts.slots().values().copied().collect();
     let post = plan
         .ensures
-        .bind(host.s, &pairs)
+        .bind_visible(host.s, &pairs, &logical)
         .map_err(|e| e.to_string())?;
+    let skipped = post.facts.len() != plan.ensures.assertions().len()
+        || post.universals.len() != plan.ensures.universals().len();
     for (name, term) in post.facts {
         if model.eval_bool(host.s, term) == Some(false) {
             return Ok(host.witness(exit_block, name, None, None));
@@ -259,6 +410,11 @@ fn run(
             }
         }
     }
+    if skipped {
+        return Err(
+            "failed witness construction without an independent machine discrepancy".into(),
+        );
+    }
     Err(
         "entry reached exit without reproducing a postcondition violation at the model index"
             .into(),
@@ -270,11 +426,18 @@ pub(super) fn attempt(
     s: &mut Solver,
     model: &Model,
     diagnostic: &mut Diagnostic,
-    requested: Term,
+    requested: &EntryContract,
     j: Option<Term>,
     limit: usize,
-) {
-    match run(plan, s, model, requested, j, limit) {
+) -> usize {
+    let mut remaining = limit;
+    let result = run(plan, s, model, requested, j, limit, &mut remaining);
+    let result = if terms_over_limit(s) {
+        Err("entry replay exhausted term budget".into())
+    } else {
+        result
+    };
+    match result {
         Ok(witness) => {
             diagnostic.classification = Classification::EntryReplayedCounterexample;
             diagnostic.replay = Some(witness);
@@ -284,4 +447,21 @@ pub(super) fn attempt(
             diagnostic.reason = Some(reason);
         }
     }
+    limit - remaining
+}
+
+pub(super) fn missing(name: &str) -> Error {
+    Error::Diagnostic(Box::new(Diagnostic {
+        classification: Classification::InconclusiveReplay,
+        from: Origin::Entry,
+        to: 0,
+        goal: Goal::Assertion,
+        clause: name.to_owned(),
+        values: Vec::new(),
+        index: None,
+        universals: Vec::new(),
+        hints: Vec::new(),
+        reason: Some(format!("missing original callee: {name}")),
+        replay: None,
+    }))
 }

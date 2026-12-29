@@ -1,10 +1,16 @@
 //! Only checked original bodies may supply call consequences. Dependencies
 //! are retained transitively, including every environmental premise.
 
-use super::{Checked, Clauses, Error, Layout, State};
+use super::{
+    Checked, CheckedInhabitation, CheckedInvocation, Clauses, EntryContract, Error, Layout, State,
+    WitnessEnvironment,
+};
 use crate::receipt::Program;
 use arch_common::MachineTarget;
-use ir_core::{ast::RegId, provenance::Address};
+use ir_core::{
+    ast::{BlockId, RegId},
+    provenance::Address,
+};
 use sat_smt::Term;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -102,7 +108,11 @@ pub(super) struct Summary {
     pub exit: State,
     pub written: BTreeSet<RegId>,
     pub memory: bool,
-    pub requires: Term,
+    pub requested: EntryContract,
+    pub required: EntryContract,
+    pub inhabitation: Option<CheckedInhabitation>,
+    pub witnesses: WitnessEnvironment,
+    pub calls: BTreeMap<BlockId, CheckedInvocation>,
     pub ensures: Clauses,
     pub layout: Layout,
     pub assumptions: BTreeSet<String>,
@@ -135,11 +145,28 @@ impl CheckedSummary {
     pub fn exit(&self) -> &State {
         &self.0.exit
     }
+    /// Scalar projection for scalar-script clients. Call composition uses
+    /// `requested_contract`, including all of its bounded prerequisites.
     pub fn requires(&self) -> Term {
-        self.0.requires
+        self.0.requested.scalar
     }
     pub fn proposed(&self) -> Term {
-        self.0.checked.proposed
+        self.0.required.scalar
+    }
+    pub fn requested_contract(&self) -> &EntryContract {
+        &self.0.requested
+    }
+    pub fn required_contract(&self) -> &EntryContract {
+        &self.0.required
+    }
+    pub fn inhabitation(&self) -> Option<&CheckedInhabitation> {
+        self.0.inhabitation.as_ref()
+    }
+    pub fn witnesses(&self) -> &WitnessEnvironment {
+        &self.0.witnesses
+    }
+    pub fn invocations(&self) -> &BTreeMap<BlockId, CheckedInvocation> {
+        &self.0.calls
     }
     pub fn ensures(&self) -> &Clauses {
         &self.0.ensures

@@ -2,9 +2,9 @@
 //! ghost updates never participate in machine operand or guard resolution.
 
 use super::{
-    Annotation, Arm, Boundary, CheckedSummary, Clauses, Cut, Edge, Error, Execution, Layout,
+    Annotation, Arm, Boundary, CheckedInvocation, Clauses, Cut, Edge, Error, Execution, Layout,
     Origin, Phase, PhaseGraph, Procedure, Progress, Slice, State, TerminationStatus, Universal,
-    logic::Candidate,
+    logic::{self, Candidate},
 };
 use crate::{
     footprint::{Commit, Footprint, symbolic},
@@ -15,6 +15,7 @@ use sat_smt::{Term, Terms};
 
 pub(super) struct Native<'p, 'a> {
     plan: &'p Procedure<'a>,
+    entry_facts: &'p [Universal],
     phases: Vec<usize>,
     exit: usize,
 }
@@ -105,14 +106,20 @@ struct Step {
 }
 
 impl<'p, 'a> Native<'p, 'a> {
-    pub fn new(plan: &'p Procedure<'a>) -> Result<(Self, PhaseGraph<1>), Error> {
+    pub fn new(
+        plan: &'p Procedure<'a>,
+        entry_facts: &'p [Universal],
+    ) -> Result<(Self, PhaseGraph<1>), Error> {
         let original = plan.program.original();
         let f = original.function();
         let mut blocks = original.reverse_postorder().to_vec();
         blocks.sort_unstable();
+        // Open the checked input contract once, before the first block (even
+        // if it is itself a cut). No machine instruction can target this phase.
+        let prefix = usize::from(!entry_facts.is_empty());
         let mut phases = vec![usize::MAX; f.blocks.len()];
         for (i, b) in blocks.iter().enumerate() {
-            phases[b.0 as usize] = i;
+            phases[b.0 as usize] = i + prefix;
         }
         if plan
             .points
@@ -124,8 +131,15 @@ impl<'p, 'a> Native<'p, 'a> {
                 "proof annotation outside reachable CFG".into(),
             ));
         }
-        let exit = blocks.len();
+        let exit = blocks.len() + prefix;
         let mut nodes = Vec::new();
+        if prefix != 0 {
+            nodes.push(Phase {
+                locations: [f.blocks.len()],
+                boundary: Boundary::Flow,
+                edges: vec![edge(prefix)],
+            });
+        }
         let mut has_exit = false;
         for id in blocks {
             let index = id.0 as usize;
@@ -158,7 +172,12 @@ impl<'p, 'a> Native<'p, 'a> {
             TerminationStatus::Partial => Progress::Matched,
         };
         Ok((
-            Self { plan, phases, exit },
+            Self {
+                plan,
+                entry_facts,
+                phases,
+                exit,
+            },
             PhaseGraph::new(nodes, progress)?,
         ))
     }
@@ -278,9 +297,10 @@ impl<'p, 'a> Native<'p, 'a> {
         s: &mut Terms,
         arm: &mut Arm<Live, 1>,
         id: BlockId,
-        callee: &CheckedSummary,
+        call: &CheckedInvocation,
         (context, target): (Term, Term),
     ) -> Result<(), Error> {
+        let callee = call.callee();
         let c = &callee.0;
         let address = callee.address();
         let ctx = s.bv_u64(u64::from(address.context.0), 32);
@@ -295,20 +315,14 @@ impl<'p, 'a> Native<'p, 'a> {
         for (&reg, &term) in &c.entry.registers {
             pairs.push((term, input.reg(reg)?));
         }
-        let requires = s.substitute_pairs(&[c.requires], &pairs)[0];
+        call.inputs(s, self.plan.points.get(&id), input, &mut pairs)?;
         let ram = input.ram;
-        let mut output = input.fresh(s, "call", &c.written, c.memory);
-        output.ghosts = c.exit.ghosts.fresh(s, "call");
-        if c.exit.transfer.is_some() {
-            output.transfer = Some((
-                s.declare_bv("call.context", 32),
-                s.declare_bv("call.target", 64),
-            ));
-        }
-        for &v in &c.exit.returns {
-            output.returns.push(s.declare("call.return", s.sort(v)));
-        }
+        let requires = s.substitute_pairs(&[c.requested.scalar], &pairs)[0];
         arm.require_named(s, "callee requires", requires)?;
+        logic::selected_indices(s, &[requires], &mut arm.candidates);
+        for fact in c.requested.universals() {
+            arm.universals.push(fact.bind(s, &pairs)?);
+        }
         for (label, ranges, permitted) in [
             ("callee reads", &c.layout.reads, &self.plan.layout.reads),
             (
@@ -330,15 +344,33 @@ impl<'p, 'a> Native<'p, 'a> {
                     })?);
             }
         }
-        // Unwritten bank entries alias their inputs. Substitute only fresh
-        // output slots, never an expression such as a ghost initializer.
+        // Inputs are frozen above. Only now allocate the output declarations.
+        // Never substitute a local initializer (it can alias a machine input).
+        let input = &arm.live.state;
+        let mut output = input.fresh(s, "call", &c.written, c.memory);
+        if c.exit.transfer.is_some() {
+            output.transfer = Some((
+                s.declare_bv("call.context", 32),
+                s.declare_bv("call.target", 64),
+            ));
+        }
         let inputs = c.entry.variables(s);
-        for (from, to) in c.exit.pairs(&output)? {
+        for (from, to) in c.exit.machine_pairs(&output)? {
             if !inputs.contains(&from) {
                 pairs.push((from, to));
             }
         }
-        let mut consequences = c.ensures.bind(s, &pairs)?;
+        let mut hidden = std::collections::BTreeSet::new();
+        for (name, &term) in c.exit.ghosts.slots() {
+            if c.witnesses.exports().values().any(|e| e.source == *name) {
+                let fresh = s.declare(&format!("call.{}.witness.{name}", id.0), s.sort(term));
+                output.ghosts.insert(name.clone(), fresh)?;
+                pairs.push((term, fresh));
+            } else if !c.witnesses.imports().contains_key(name) {
+                hidden.insert(term);
+            }
+        }
+        let mut consequences = c.ensures.bind_visible(s, &pairs, &hidden)?;
         if let Some(machine) = self.plan.program.machine_body() {
             let linked = machine
                 .calls
@@ -389,6 +421,7 @@ impl<'p, 'a> Native<'p, 'a> {
             fact.qualify_call(id);
         }
         arm.consequences = Some(consequences);
+        call.open(&output, &mut arm.live.state)?;
         arm.live.state.registers = output.registers;
         arm.live.state.ram = output.ram;
         Ok(())
@@ -417,9 +450,13 @@ impl Execution<1> for Native<'_, '_> {
     }
 
     fn ir_steps(&self, [block]: [usize; 1]) -> u64 {
-        self.plan.program.original().function().blocks[block]
-            .insts
-            .len() as u64
+        self.plan
+            .program
+            .original()
+            .function()
+            .blocks
+            .get(block)
+            .map_or(0, |b| b.insts.len() as u64)
     }
 
     fn execute(
@@ -428,6 +465,14 @@ impl Execution<1> for Native<'_, '_> {
         at: Cut<&Live, 1>,
         _: Term,
     ) -> Result<Vec<Arm<Live, 1>>, Error> {
+        if at.phase == 0 && !self.entry_facts.is_empty() {
+            let mut arm = Arm::new(0, edge(1), s.tt(), at.live.clone());
+            arm.consequences = Some(Clauses {
+                facts: Vec::new(),
+                universals: self.entry_facts.to_vec(),
+            });
+            return Ok(vec![arm]);
+        }
         let f = self.plan.program.original().function();
         let id = BlockId(at.locations[0] as u32);
         let block = &f.blocks[at.locations[0]];
@@ -472,7 +517,6 @@ impl Execution<1> for Native<'_, '_> {
                     .ok_or_else(|| Error::MissingDependency(format!("call in bb{}", id.0)))?;
                 let ctx = operand(s, &live.state, context)?;
                 let pc = operand(s, &live.state, target)?;
-                enter(s, f, &mut live.state, continuation)?;
                 let mut arm = Arm::new(
                     0,
                     edge(self.phases[continuation.block.0 as usize]),
@@ -480,6 +524,7 @@ impl Execution<1> for Native<'_, '_> {
                     live,
                 );
                 self.call(s, &mut arm, id, callee, (ctx, pc))?;
+                enter(s, f, &mut arm.live.state, continuation)?;
                 vec![arm]
             }
             Exit::Return(values) => {
@@ -532,6 +577,18 @@ impl Execution<1> for Native<'_, '_> {
                 }
                 p.apply(s, before, arm.ordinal, &mut arm.live.state)?;
             }
+            if !self.entry_facts.is_empty() {
+                for (_, bad, _) in &arm.violations {
+                    logic::selected_indices(s, &[*bad], &mut arm.candidates);
+                }
+                if arm.edge.target == self.exit && !arm.live.trapped {
+                    let pairs = self.plan.exit.pairs(&arm.live.state)?;
+                    for (_, term) in self.plan.ensures.assertions() {
+                        let bound = s.substitute_pairs(&[*term], &pairs);
+                        logic::selected_indices(s, &bound, &mut arm.candidates);
+                    }
+                }
+            }
         }
         Ok(arms)
     }
@@ -559,6 +616,11 @@ impl Execution<1> for Native<'_, '_> {
             (&point.state, &point.clauses)
         };
         let mut out = clauses.bind(s, &template.pairs(&at.live.state)?)?;
+        if at.phase != self.exit {
+            // Frozen entry inputs remain available at arbitrary cuts. Check
+            // the same clauses on incoming edges; call facts are not carried.
+            out.universals.extend_from_slice(self.entry_facts);
+        }
         let ram = at.live.state.ram;
         if self.plan.entry.ram != ram {
             out.for_all(frame(

@@ -3,8 +3,9 @@
 //! initiation and preservation.
 
 use super::{
-    AttemptBudget, CheckedSummary, Clauses, DeclId, Dependencies, Error, ExprId, Layout, Lowering,
-    RawExprArena, RawKind, RawSort, Scope, State, TerminationStatus, Unsigned,
+    AttemptBudget, CheckedInvocation, CheckedSummary, Clauses, ContractPlan, DeclId, Dependencies,
+    EntryContract, Error, ExprId, GhostRole, Layout, Lowering, RawExprArena, RawKind, RawSort,
+    Scope, State, TerminationStatus, Unsigned, WitnessEnvironment, Work,
     check::{Accounting, Options, Replay},
     logic::{self, Candidate},
     native::Native,
@@ -54,7 +55,9 @@ impl Point {
         expression: Term,
     ) -> Result<(), Error> {
         let name = slot.into();
-        self.state.ghost(&name)?;
+        if self.state.ghosts().role(&name)? != GhostRole::Local {
+            return Err(Error::InvalidGhost(name));
+        }
         let updates = self.updates.entry(ordinal).or_default();
         if updates.contains_key(&name) {
             return Err(Error::InvalidGhost(name));
@@ -94,8 +97,14 @@ pub struct Procedure<'a> {
     pub ensures: Clauses,
     pub termination: TerminationStatus,
     pub(super) points: BTreeMap<BlockId, Point>,
-    pub(super) calls: BTreeMap<BlockId, CheckedSummary>,
+    pub(super) calls: BTreeMap<BlockId, CheckedInvocation>,
+    pub(super) witnesses: WitnessEnvironment,
     assumptions: BTreeSet<String>,
+}
+
+enum Requested<'a> {
+    Scalar(Term),
+    Structured(&'a ContractPlan),
 }
 
 impl<'a> Procedure<'a> {
@@ -185,6 +194,7 @@ impl<'a> Procedure<'a> {
             termination: TerminationStatus::Total,
             points: BTreeMap::new(),
             calls: BTreeMap::new(),
+            witnesses: WitnessEnvironment::default(),
             assumptions,
         })
     }
@@ -205,7 +215,7 @@ impl<'a> Procedure<'a> {
         self.assumptions.insert(description.into());
     }
 
-    fn arena(&self, s: &Terms) -> Result<(), Error> {
+    pub(super) fn arena(&self, s: &Terms) -> Result<(), Error> {
         if self.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
         }
@@ -222,6 +232,7 @@ impl<'a> Procedure<'a> {
     ) -> Result<(), Error> {
         self.arena(s)?;
         let name = name.into();
+        self.witnesses.unused(self.entry.ghosts(), &name)?;
         self.entry.initial_ghost(s, name.clone(), initial)?;
         let sort = s.sort(initial);
         self.exit
@@ -247,6 +258,9 @@ impl<'a> Procedure<'a> {
                 let mut state =
                     self.entry
                         .fresh(s, &format!("bb{}", block.0), &self.written, self.memory);
+                state.ghosts = self.entry.ghosts.fresh(s, &format!("bb{}", block.0));
+                self.witnesses
+                    .at_point(s, self.program, block, &mut state.ghosts)?;
                 state.locals(s, self.program, block, &self.entry)?;
                 slot.insert(Point {
                     arena: self.arena,
@@ -282,6 +296,16 @@ impl<'a> Procedure<'a> {
     /// Bind one real call terminator. The target, context, precondition and
     /// containment of both access sets are proved at the actual call site.
     pub fn call(&mut self, block: BlockId, callee: &CheckedSummary) -> Result<(), Error> {
+        self.validate_call(block, callee)?;
+        self.calls.insert(block, CheckedInvocation::plain(callee)?);
+        Ok(())
+    }
+
+    pub(super) fn validate_call(
+        &self,
+        block: BlockId,
+        callee: &CheckedSummary,
+    ) -> Result<(), Error> {
         if self.arena != callee.0.arena {
             return Err(Error::InvalidTerm);
         }
@@ -317,12 +341,23 @@ impl<'a> Procedure<'a> {
             Some(ast::Term::Call { .. })
         ) || self.calls.contains_key(&block)
             || !callee.entry().values.is_empty()
+            || !callee.exit().returns.is_empty()
         {
             return Err(Error::Unsupported(
                 "expected a register-call edge and a returning register procedure".into(),
             ));
         }
-        self.calls.insert(block, callee.clone());
+        Ok(())
+    }
+
+    pub(super) fn validate_point(&self, block: BlockId, point: &Point) -> Result<(), Error> {
+        if point.arena != self.arena
+            || point.owner != self.entry.ram
+            || point.block != block
+            || (!point.cut && !point.rank.is_empty())
+        {
+            return Err(Error::InvalidCut(block.0 as usize));
+        }
         Ok(())
     }
 
@@ -343,15 +378,18 @@ impl<'a> Procedure<'a> {
         logic::validate(s, &roots, Some(&entry))?;
         let mut scope = entry.clone();
         scope.extend(self.exit.variables(s));
+        if !self.witnesses.exports().is_empty() {
+            for (name, term) in self.exit.ghosts.slots() {
+                if !self.witnesses.imports().contains_key(name)
+                    && !self.witnesses.exports().values().any(|e| e.source == *name)
+                {
+                    scope.remove(term);
+                }
+            }
+        }
         self.ensures.validate(s, Some(&scope))?;
         for (&block, p) in &self.points {
-            if p.arena != self.arena
-                || p.owner != self.entry.ram
-                || p.block != block
-                || (!p.cut && !p.rank.is_empty())
-            {
-                return Err(Error::InvalidCut(block.0 as usize));
-            }
+            self.validate_point(block, p)?;
             let mut scope = entry.clone();
             scope.extend(p.state.variables(s));
             p.clauses.validate(s, Some(&scope))?;
@@ -407,7 +445,13 @@ impl<'a> Procedure<'a> {
         requested: Term,
         edge_budget: usize,
     ) -> Result<CheckedSummary, Error> {
-        self.run(s, requested, edge_budget, None, Accounting::default())
+        self.run(
+            s,
+            Requested::Scalar(requested),
+            edge_budget,
+            None,
+            Accounting::default(),
+        )
     }
 
     /// The independent domain checks share the attempt's cumulative allowance.
@@ -420,7 +464,7 @@ impl<'a> Procedure<'a> {
     ) -> Result<CheckedSummary, Error> {
         self.run(
             s,
-            requested,
+            Requested::Scalar(requested),
             edge_budget,
             None,
             Accounting::Attempt(attempt),
@@ -449,7 +493,7 @@ impl<'a> Procedure<'a> {
     ) -> Result<CheckedSummary, Error> {
         self.run(
             s,
-            requested,
+            Requested::Scalar(requested),
             edge_budget,
             Some(replay_steps),
             Accounting::default(),
@@ -468,9 +512,59 @@ impl<'a> Procedure<'a> {
     ) -> Result<CheckedSummary, Error> {
         self.run(
             s,
-            requested,
+            Requested::Scalar(requested),
             edge_budget,
             Some(replay_steps),
+            Accounting::Attempt(attempt),
+        )
+    }
+
+    /// Prove a structured theorem. The seed is used only for inhabitation;
+    /// induction and diagnostic replay are over the requested contract.
+    pub fn check_contract(
+        &self,
+        s: &mut Solver,
+        contract: &ContractPlan,
+        edge_budget: usize,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(
+            s,
+            Requested::Structured(contract),
+            edge_budget,
+            None,
+            Accounting::default(),
+        )
+    }
+
+    pub fn check_contract_with_replay(
+        &self,
+        s: &mut Solver,
+        contract: &ContractPlan,
+        edge_budget: usize,
+        replay_steps: usize,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(
+            s,
+            Requested::Structured(contract),
+            edge_budget,
+            Some(replay_steps),
+            Accounting::default(),
+        )
+    }
+
+    pub fn check_contract_with_budget(
+        &self,
+        s: &mut Solver,
+        contract: &ContractPlan,
+        edge_budget: usize,
+        replay_steps: Option<usize>,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedSummary, Error> {
+        self.run(
+            s,
+            Requested::Structured(contract),
+            edge_budget,
+            replay_steps,
             Accounting::Attempt(attempt),
         )
     }
@@ -478,17 +572,24 @@ impl<'a> Procedure<'a> {
     fn run(
         &self,
         s: &mut Solver,
-        requested: Term,
+        request: Requested<'_>,
         edge_budget: usize,
         replay_steps: Option<usize>,
-        accounting: Accounting<'_>,
+        mut accounting: Accounting<'_>,
     ) -> Result<CheckedSummary, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
         self.arena(s)?;
-        boolean(s, requested)?;
-        logic::validate(s, &[requested], Some(&self.entry.variables(s)))?;
+        let scalar;
+        let (requested, structured) = match request {
+            Requested::Scalar(term) => {
+                scalar = EntryContract::new(s, term)?;
+                logic::validate(s, &[term], Some(&self.entry.variables(s)))?;
+                (&scalar, None)
+            }
+            Requested::Structured(plan) => (&plan.requested, Some(plan)),
+        };
         let address = self.program.entry();
         let name = format!(
             "{}:{}:{:#x}",
@@ -499,7 +600,8 @@ impl<'a> Procedure<'a> {
         let mut children = Vec::new();
         let mut assumptions = self.assumptions.clone();
         let mut identities = BTreeMap::new();
-        for callee in self.calls.values() {
+        for invocation in self.calls.values() {
+            let callee = invocation.callee();
             callee.require(self.termination, Scope::Conditional)?;
             assumptions.extend(callee.assumptions().iter().cloned());
             if !children
@@ -520,10 +622,34 @@ impl<'a> Procedure<'a> {
             }
         }
         let graph = Dependencies::join(&name, &children)?;
-        let (machine, phases) = Native::new(self)?;
+        let (machine, phases) = Native::new(self, requested.universals())?;
+        let (required, inhabitation) = if let Some(contract) = structured {
+            if let Accounting::Attempt(attempt) = &accounting {
+                let body = self.program.original();
+                attempt.preflight(Work {
+                    ir_steps: body
+                        .reverse_postorder()
+                        .iter()
+                        .map(|b| body.function().blocks[b.0 as usize].insts.len() as u64)
+                        .sum(),
+                    ..Work::default()
+                })?;
+            }
+            let (required, evidence) =
+                contract.check(s, &mut accounting, &self.entry.variables(s), |s| {
+                    self.proposal(s)
+                })?;
+            (Some(required), Some(evidence))
+        } else {
+            (None, None)
+        };
+        let spent = std::cell::Cell::new(0);
         let mut replay = replay_steps.map(|limit| {
+            let spent = &spent;
             move |s: &mut Solver, model: &sat_smt::Model, diagnostic: &mut super::Diagnostic, j| {
-                replay::attempt(self, s, model, diagnostic, requested, j, limit)
+                spent.set(replay::attempt(
+                    self, s, model, diagnostic, requested, j, limit,
+                ));
             }
         });
         // Charge owned payload before cloning templates into the Arc.
@@ -533,6 +659,11 @@ impl<'a> Procedure<'a> {
             size_of::<CheckedSummary>() + size_of::<Summary>() - size_of::<super::Checked>()
                 + name.capacity()
                 + self.template_bytes()
+                + requested.storage_bytes()
+                + required.as_ref().map_or(0, EntryContract::storage_bytes)
+                + inhabitation
+                    .as_ref()
+                    .map_or(0, |h| h.plan().storage_bytes())
                 + children.capacity() * size_of::<CheckedSummary>()
                 + strings_bytes(&assumptions)
                 + graph
@@ -545,19 +676,44 @@ impl<'a> Procedure<'a> {
                     })
                     .sum::<usize>()
         };
-        let checked = accounting.with_retained(bytes, |accounting| {
-            phases.check_detailed(
+        let checked = accounting.with_retained(bytes, |mut accounting| {
+            let result = phases.check_detailed(
                 s,
-                requested,
-                &|s| self.proposal(s),
+                requested.scalar,
+                &|s| {
+                    if structured.is_some() {
+                        Ok(requested.scalar)
+                    } else {
+                        self.proposal(s)
+                    }
+                },
                 &machine,
-                edge_budget,
+                edge_budget.saturating_add(usize::from(!requested.universals().is_empty())),
                 Options {
-                    accounting,
+                    accounting: match &mut accounting {
+                        Accounting::Attempt(a) => Accounting::Attempt(a),
+                        Accounting::SolverLifetime(b) => Accounting::SolverLifetime(*b),
+                    },
                     replay: replay.as_mut().map(|f| f as &mut Replay<'_>),
                 },
-            )
+            );
+            if let Accounting::Attempt(a) = accounting {
+                a.charge_batch(Work {
+                    replay_steps: spent.get() as u64,
+                    ..Work::default()
+                })?;
+            }
+            if replay_steps.is_some()
+                && let Err(Error::MissingDependency(name)) = &result
+            {
+                return Err(replay::missing(name));
+            }
+            result
         })?;
+        let required = match required {
+            Some(contract) => contract,
+            None => EntryContract::new(s, checked.proposed)?,
+        };
         Ok(CheckedSummary(Arc::new(Summary {
             arena: self.arena,
             name,
@@ -566,7 +722,11 @@ impl<'a> Procedure<'a> {
             exit: self.exit.clone(),
             written: self.written.clone(),
             memory: self.memory,
-            requires: requested,
+            requested: requested.clone(),
+            required,
+            inhabitation,
+            witnesses: self.witnesses.clone(),
+            calls: self.calls.clone(),
             ensures: self.ensures.clone(),
             layout: self.layout.clone(),
             assumptions,
@@ -592,12 +752,18 @@ impl Procedure<'_> {
             state.registers.len() * size_of::<(RegId, Term)>()
                 + state.values.len() * size_of::<(ast::ValueId, Term)>()
                 + size_of_val(state.returns())
-                + state.ghosts.slots().len() * size_of::<(String, Term)>()
-                + state.ghosts.slots().keys().map(String::len).sum::<usize>()
+                + state.ghosts.storage_bytes()
         };
         extents
             + state_bytes(&self.entry)
             + state_bytes(&self.exit)
+            + self.witnesses.storage_bytes()
+            + self.calls.len() * size_of::<(BlockId, CheckedInvocation)>()
+            + self
+                .calls
+                .values()
+                .map(CheckedInvocation::storage_bytes)
+                .sum::<usize>()
             + self.written.len() * size_of::<RegId>()
             + size_of_val(self.ensures.assertions())
             + size_of_val(self.ensures.universals())

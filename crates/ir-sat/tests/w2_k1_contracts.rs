@@ -1,0 +1,882 @@
+//! Small original-IR call chain. The only route from the producer's logical
+//! map to the consumer's quantified premise is the checked call binding.
+use arch_common::MachineTarget;
+use ir_core::{
+    ast::{BlockId, ContextId, RegId},
+    provenance::Address,
+};
+use ir_sat::proof::Procedure;
+use ir_sat::{
+    proof::{
+        AttemptBudget, CallBinding, CheckedSummary, Classification, ContractPlan, EntryContract,
+        Error, Exhaustion, GhostRole, InhabitationSeed, Origin, QueryPurpose, RawSort, Slice,
+        Solver, Term, TerminationStatus, Terms, Universal, WitnessKind, Work,
+    },
+    receipt::{MachineKind, Program},
+};
+use std::num::NonZeroU16;
+
+fn program(pc: u64, ir: &str) -> Result<Program, Error> {
+    Program::supplied(
+        Address {
+            context: ContextId(0),
+            pc,
+        },
+        MachineKind::X86SysVElf64,
+        MachineTarget::X86_SYSV.abi(),
+        ir_core::text::parse(ir).map_err(Error::Unsupported)?,
+    )
+    .map_err(Error::Unsupported)
+}
+
+const PRODUCER: &str = "fn @producer() -> () { entry:
+    write_mem[bv8, le, align=1] 4096:bv64, 65:bv8
+    ret }";
+const CONSUMER: &str = "fn @consumer() -> () { entry:
+    %b:bv8 = read_mem[bv8, le, align=1] 4096:bv64
+    %w:bv64 = zext[bv64] %b
+    write_reg[0, bv64] %w
+    ret }";
+const WRAPPER: &str = "fn @wrapper() -> bv64 { entry:
+    call 0:bv32, 32:bv64, between
+between:
+    %sp:bv64 = read_reg[4, bv64]
+    write_mem[bv8, le, align=1] %sp, 0:bv8
+    call 0:bv32, 48:bv64, done
+done:
+    %r:bv64 = read_reg[0, bv64]
+    ret %r }";
+
+fn map_sort() -> RawSort {
+    RawSort::Array {
+        index: NonZeroU16::new(64)
+            .expect("index")
+            .try_into()
+            .expect("bv64"),
+        value: NonZeroU16::new(8).expect("byte"),
+    }
+}
+
+fn byte(s: &mut Terms, p: &Procedure<'_>, at: u64) -> Result<Slice, Error> {
+    let base = s.bv_u64(at, 64);
+    let len = s.bv_u64(1, 64);
+    Slice::new(s, p.target(), p.entry().ram(), base, len)
+}
+
+fn relation(s: &mut Terms, ram: Term, map: Term, name: &str) -> Result<Universal, Error> {
+    let base = s.bv_u64(4096, 64);
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    Universal::new(s, name, zero, one, |s, j| {
+        let at = s.bvadd(base, j);
+        let a = s.select(ram, at);
+        let b = s.select(map, j);
+        Ok(s.eq(a, b))
+    })?
+    .relative_to(s, base)
+}
+
+fn producer(s: &mut Solver, partial: bool, pre: bool) -> Result<CheckedSummary, Error> {
+    let body = program(32, PRODUCER)?;
+    let mut p = Procedure::new(s, &body)?;
+    p.assume_environment("producer owns scratch");
+    if partial {
+        p.termination = TerminationStatus::Partial;
+    }
+    let zero = s.bv_zero(64);
+    if pre {
+        p.requested = s.eq(p.entry().reg(RegId(2))?, zero);
+    }
+    let tmp = byte(s, &p, 4096)?;
+    p.layout.modifies.push(tmp);
+    let default = s.bv_zero(8);
+    let init = s.const_array(64, default);
+    p.ghost(s, "built", init)?;
+    let value = s.bv_u64(65, 8);
+    let pt = p.point(s, BlockId(0))?;
+    let next = s.store(pt.state().ghost("built")?, zero, value);
+    pt.update(0, "built", next)?;
+    p.export(s, "built", "map")?;
+    let out = p.exit().ghost("built")?;
+    let first = s.select(out, zero);
+    p.ensures.assert("constructed", s.eq(first, value));
+    p.ensures
+        .for_all(relation(s, p.exit().ram(), out, "produced")?);
+    p.check(s, 1)
+}
+
+fn consumer(s: &mut Solver) -> Result<CheckedSummary, Error> {
+    let body = program(48, CONSUMER)?;
+    let mut p = Procedure::new(s, &body)?;
+    p.assume_environment("consumer reads scratch");
+    p.import(s, "P", map_sort())?;
+    let map = p.entry().ghost("P")?;
+    let tmp = byte(s, &p, 4096)?;
+    p.layout.reads.push(tmp);
+    let zero = s.bv_zero(64);
+    let first = s.select(map, zero);
+    let memory = s.select(p.entry().ram(), tmp.base());
+    let seed = s.eq(memory, first);
+    let yes = s.tt();
+    let requested =
+        EntryContract::new(s, yes)?.for_all(relation(s, p.entry().ram(), map, "encoding")?);
+    let required =
+        EntryContract::new(s, seed)?.for_all(relation(s, p.entry().ram(), map, "needed")?);
+    let contract = ContractPlan::new(requested, required, InhabitationSeed::new(s, seed)?);
+    let expected = s.zext(first, 56);
+    p.ensures
+        .assert("observed", s.eq(p.exit().reg(RegId(0))?, expected));
+    // Leaking this postcondition before discharging the call would hide
+    // a corrupting store in the wrapper.
+    p.ensures
+        .for_all(relation(s, p.exit().ram(), map, "still encoded")?);
+    p.check_contract(s, &contract, 1)
+}
+
+fn wrapper<'a>(s: &mut Solver, body: &'a Program, sp: u64) -> Result<Procedure<'a>, Error> {
+    let mut p = Procedure::new(s, body)?;
+    let tmp = byte(s, &p, 4096)?;
+    let slot = byte(s, &p, sp)?;
+    p.requested = s.eq(p.entry().reg(RegId(4))?, slot.base());
+    p.layout.modifies.extend([tmp, slot]);
+    p.layout.reads.push(tmp);
+    Ok(p)
+}
+
+fn chain(sp: u64, pre: bool, partial: bool, expected: u64) -> Result<CheckedSummary, Error> {
+    let mut s = Solver::new();
+    let a = producer(&mut s, partial, pre)?;
+    let b = consumer(&mut s)?;
+    let body = program(64, WRAPPER)?;
+    let mut p = wrapper(&mut s, &body, sp)?;
+    p.call_with(
+        &mut s,
+        BlockId(0),
+        &a,
+        CallBinding::new().export("map", "result", map_sort()),
+    )?;
+    p.call_with(
+        &mut s,
+        BlockId(1),
+        &b,
+        CallBinding::new().import("P", "result"),
+    )?;
+    let result = s.bv_u64(expected, 64);
+    p.ensures
+        .assert("wrapper result", s.eq(p.exit().returns()[0], result));
+    p.check_with_replay(&mut s, 3, 32)
+}
+
+#[test]
+fn exported_map_crosses_a_disjoint_stack_store() -> Result<(), Error> {
+    let checked = chain(8192, false, false, 65)?;
+    assert!(checked.assumptions().contains("producer owns scratch"));
+    assert!(checked.assumptions().contains("consumer reads scratch"));
+    let obligations = checked.proof().obligations();
+    let encoding = obligations
+        .iter()
+        .find(|o| o.label == "encoding")
+        .expect("bounded prerequisite");
+    let end = obligations
+        .iter()
+        .find(|o| o.label == "wrapper result")
+        .expect("exit");
+    assert!(end.dependencies.contains(&encoding.id));
+    assert!(!encoding.dependencies.is_empty());
+    assert_eq!(checked.exit().ghosts().role("result")?, GhostRole::Exported);
+    Ok(())
+}
+
+#[test]
+fn corrupting_store_cannot_transport_the_quantified_precondition() {
+    assert!(
+        matches!(chain(4096, false, false, 65), Err(Error::Diagnostic(d))
+        if d.clause == "encoding" && d.index.is_some())
+    );
+}
+
+#[test]
+fn producer_precondition_and_totality_are_not_optional() {
+    assert!(
+        matches!(chain(8192, true, false, 65), Err(Error::Diagnostic(d))
+        if d.clause == "callee requires" && d.classification == Classification::InconclusiveReplay)
+    );
+    assert_eq!(
+        chain(8192, false, true, 65).expect_err("partial"),
+        Error::PartialDependency
+    );
+}
+
+#[test]
+fn replay_follows_both_original_callees_and_the_continuation() {
+    let Err(Error::Diagnostic(d)) = chain(8192, false, false, 64) else {
+        panic!("wrong return")
+    };
+    assert_eq!(
+        d.classification,
+        Classification::EntryReplayedCounterexample,
+        "{d}"
+    );
+    let replay = d.replay.expect("actual return");
+    assert_eq!(replay.block, BlockId(2));
+    assert!(replay.values.contains(&("return.0".into(), "0x41".into())));
+}
+
+#[test]
+fn bindings_reject_missing_duplicate_foreign_and_mistyped_entries_atomically() -> Result<(), Error>
+{
+    let mut s = Solver::new();
+    let a = producer(&mut s, false, false)?;
+    let b = consumer(&mut s)?;
+    let body = program(64, WRAPPER)?;
+    let mut p = wrapper(&mut s, &body, 8192)?;
+    let map = map_sort();
+    let mut foreign = Solver::new();
+    let other = foreign.bv_zero(8);
+    let other = foreign.const_array(64, other);
+    let invalid = CallBinding::new().import_expr(&foreign, "P", other)?;
+    assert_eq!(
+        p.call_with(&mut s, BlockId(1), &b, invalid),
+        Err(Error::InvalidTerm)
+    );
+    let zero = s.bv_zero(64);
+    p.ghost(&mut s, "ordinary", zero)?;
+    p.point(&mut s, BlockId(0))?.update(0, "ordinary", zero)?;
+    assert!(matches!(
+        p.call(BlockId(0), &a),
+        Err(Error::InvalidGhost(_))
+    ));
+    assert!(matches!(
+        p.call(BlockId(1), &b),
+        Err(Error::InvalidGhost(_))
+    ));
+    for invalid in [
+        CallBinding::new(),
+        CallBinding::new().export("map", "result", RawSort::bv(64)?),
+        CallBinding::new().export("built", "result", map),
+        CallBinding::new().export("map", "ordinary", map),
+        CallBinding::new()
+            .export("map", "result", map)
+            .export("map", "extra", map),
+    ] {
+        assert!(matches!(
+            p.call_with(&mut s, BlockId(0), &a, invalid),
+            Err(Error::InvalidGhost(_))
+        ));
+        assert!(p.exit().ghost("result").is_err());
+    }
+    p.call_with(
+        &mut s,
+        BlockId(0),
+        &a,
+        CallBinding::new().export("map", "result", map),
+    )?;
+    assert!(
+        p.point(&mut s, BlockId(0))?
+            .state()
+            .ghost("result")
+            .is_err()
+    );
+    let after = p.point(&mut s, BlockId(1))?;
+    let actual = after.state().ghost("result")?;
+    assert!(matches!(
+        after.update(0, "result", actual),
+        Err(Error::InvalidGhost(_))
+    ));
+    for invalid in [
+        CallBinding::new(),
+        CallBinding::new().import("P", "ordinary"),
+        CallBinding::new()
+            .import("P", "result")
+            .import("P", "result"),
+        CallBinding::new()
+            .import("P", "result")
+            .import("extra", "result"),
+    ] {
+        assert!(matches!(
+            p.call_with(&mut s, BlockId(1), &b, invalid),
+            Err(Error::InvalidGhost(_))
+        ));
+    }
+    let valid = CallBinding::new().import_expr(&s, "P", actual)?;
+    p.call_with(&mut s, BlockId(1), &b, valid)?;
+    p.check(&mut s, 3)?;
+    Ok(())
+}
+
+#[test]
+fn imported_parameters_are_immutable_at_points_and_cuts() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(48, CONSUMER)?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    p.point(&mut s, BlockId(0))?;
+    p.import(&mut s, "P", map_sort())?;
+    let input = p.entry().ghost("P")?;
+    assert_eq!(p.exit().ghost("P")?, input);
+    let cut = p.cut(&mut s, BlockId(0))?;
+    assert_eq!(cut.state().ghost("P")?, input);
+    assert_eq!(cut.state().ghosts().role("P")?, GhostRole::Imported);
+    assert_eq!(
+        cut.update(0, "P", input),
+        Err(Error::InvalidGhost("P".into()))
+    );
+    assert!(matches!(
+        p.export(&s, "P", "leak"),
+        Err(Error::InvalidGhost(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn witnesses_require_strict_dominance_not_registration_order() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let a = producer(&mut s, false, false)?;
+    let b = consumer(&mut s)?;
+    for (source, producer_site, consumer_site) in [
+        (
+            "fn @early() -> () { entry: call 0:bv32, 48:bv64, next
+            next: call 0:bv32, 32:bv64, end
+            end: ret }",
+            1,
+            0,
+        ),
+        (
+            "fn @branch(%x:bv1) -> () { entry: br_if %x, make, use
+            make: call 0:bv32, 32:bv64, use
+            use: call 0:bv32, 48:bv64, end
+            end: ret }",
+            1,
+            2,
+        ),
+    ] {
+        let body = program(64, source)?;
+        let mut p = Procedure::new(&mut s, &body)?;
+        p.call_with(
+            &mut s,
+            BlockId(producer_site),
+            &a,
+            CallBinding::new().export("map", "later", map_sort()),
+        )?;
+        assert_eq!(
+            p.call_with(
+                &mut s,
+                BlockId(consumer_site),
+                &b,
+                CallBinding::new().import("P", "later")
+            ),
+            Err(Error::InvalidGhost("later".into()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_targets_and_reliance_on_own_output_are_rejected() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let leaf = program(32, "fn @relay() -> () { entry: ret }")?;
+    let body = program(
+        64,
+        "fn @caller() -> () { entry: call 0:bv32, 32:bv64, next\nnext: ret }",
+    )?;
+    let mut child = Procedure::new(&mut s, &leaf)?;
+    let word = RawSort::bv(64)?;
+    child.import(&mut s, "in", word)?;
+    let input = child.entry().ghost("in")?;
+    for name in ["a", "b"] {
+        child.ghost(&mut s, name, input)?;
+        child.export(&s, name, name)?;
+    }
+    let summary = child.check(&mut s, 1)?;
+    let mut caller = Procedure::new(&mut s, &body)?;
+    let zero = s.bv_zero(64);
+    caller.ghost(&mut s, "old", zero)?;
+    for binding in [
+        CallBinding::new()
+            .import("in", "old")
+            .export("a", "x", word)
+            .export("b", "x", word),
+        CallBinding::new()
+            .import("in", "x")
+            .export("a", "x", word)
+            .export("b", "y", word),
+    ] {
+        assert!(matches!(
+            caller.call_with(&mut s, BlockId(0), &summary, binding),
+            Err(Error::InvalidGhost(_))
+        ));
+        assert!(caller.exit().ghost("x").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn same_producer_twice_opens_independent_existentials() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let leaf = program(32, "fn @make() -> () { entry: ret }")?;
+    let mut child = Procedure::new(&mut s, &leaf)?;
+    let low = s.extract(child.entry().reg(RegId(0))?, 7, 0);
+    let map = s.const_array(64, low);
+    child.ghost(&mut s, "built", map)?;
+    child.export(&s, "built", "map")?;
+    let zero = s.bv_zero(64);
+    let cell = s.select(child.exit().ghost("built")?, zero);
+    child.ensures.assert("first cell", s.eq(cell, low));
+    let summary = child.check(&mut s, 1)?;
+    let body = program(
+        64,
+        "fn @twice() -> () { entry:
+        write_reg[0,bv64] 1:bv64
+        call 0:bv32, 32:bv64, again
+        again: write_reg[0,bv64] 2:bv64
+        call 0:bv32, 32:bv64, done
+        done: ret }",
+    )?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    for (i, dst) in [(0, "left"), (1, "right")] {
+        p.call_with(
+            &mut s,
+            BlockId(i),
+            &summary,
+            CallBinding::new().export("map", dst, map_sort()),
+        )?;
+    }
+    let a = s.select(p.exit().ghost("left")?, zero);
+    let b = s.select(p.exit().ghost("right")?, zero);
+    let one = s.bv_u64(1, 8);
+    let two = s.bv_u64(2, 8);
+    p.ensures.assert("first", s.eq(a, one));
+    p.ensures.assert("second", s.eq(b, two));
+    let checked = p.check(&mut s, 3)?;
+    assert_eq!(checked.children().len(), 1);
+    assert_eq!(checked.invocations().len(), 2);
+    // Reusing a binder would make the two actual postconditions contradictory
+    // and prove even this false equality by vacuity.
+    p.ensures.assert("alias", s.eq(a, b));
+    assert!(matches!(p.check(&mut s, 3), Err(Error::Diagnostic(d)) if d.clause == "alias"));
+    Ok(())
+}
+
+#[test]
+fn cut_must_explicitly_transport_the_opened_witness() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let producer = producer(&mut s, false, false)?;
+    let consumer = consumer(&mut s)?;
+    let body = program(64, WRAPPER)?;
+    let mut p = wrapper(&mut s, &body, 8192)?;
+    p.cut(&mut s, BlockId(1))?;
+    p.call_with(
+        &mut s,
+        BlockId(0),
+        &producer,
+        CallBinding::new().export("map", "w", map_sort()),
+    )?;
+    p.call_with(
+        &mut s,
+        BlockId(1),
+        &consumer,
+        CallBinding::new().import("P", "w"),
+    )?;
+    let cut = p.cut(&mut s, BlockId(1))?;
+    let sp = s.bv_u64(8192, 64);
+    cut.clauses
+        .assert("stack", s.eq(cut.state().reg(RegId(4))?, sp));
+    assert!(
+        matches!(p.check(&mut s, 3), Err(Error::Diagnostic(d)) if d.from == Origin::Cut(1) && d.clause == "encoding")
+    );
+    let cut = p.cut(&mut s, BlockId(1))?;
+    let invariant = relation(
+        &mut s,
+        cut.state().ram(),
+        cut.state().ghost("w")?,
+        "live map",
+    )?;
+    cut.clauses.for_all(invariant);
+    p.check(&mut s, 3)?;
+    Ok(())
+}
+
+#[test]
+fn expression_imports_freeze_the_post_instruction_machine_and_pre_update_ghost() -> Result<(), Error>
+{
+    let mut s = Solver::new();
+    let leaf = program(32, "fn @take() -> () { entry: ret }")?;
+    let mut child = Procedure::new(&mut s, &leaf)?;
+    let word = RawSort::bv(64)?;
+    child.import(&mut s, "x", word)?;
+    child.import(&mut s, "prior", word)?;
+    let seven = s.bv_u64(7, 64);
+    let nine = s.bv_u64(9, 64);
+    let current = s.eq(child.entry().ghost("x")?, child.entry().reg(RegId(0))?);
+    let old = s.eq(child.entry().ghost("prior")?, seven);
+    child.requested = s.and2(current, old);
+    let summary = child.check(&mut s, 1)?;
+    let body = program(
+        64,
+        "fn @caller() -> () { entry: write_reg[0,bv64] 9:bv64
+        call 0:bv32, 32:bv64, next
+        next: ret }",
+    )?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    p.ghost(&mut s, "local", seven)?;
+    let pt = p.point(&mut s, BlockId(0))?;
+    let current = pt.state().reg(RegId(0))?;
+    pt.update(0, "local", nine)?;
+    let bindings = CallBinding::new()
+        .import_expr(&s, "x", current)?
+        .import("prior", "local");
+    p.call_with(&mut s, BlockId(0), &summary, bindings)?;
+    p.ensures
+        .assert("parallel update", s.eq(p.exit().ghost("local")?, nine));
+    p.check(&mut s, 2)?;
+    Ok(())
+}
+
+#[test]
+fn an_unpublished_local_is_not_a_free_postcondition_variable() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(32, "fn @leaf() -> () { entry: ret }")?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    let zero = s.bv_zero(8);
+    p.ghost(&mut s, "private", zero)?;
+    p.ghost(&mut s, "public", zero)?;
+    p.export(&s, "public", "out")?;
+    p.ensures
+        .assert("leaked", s.eq(p.exit().ghost("private")?, zero));
+    assert!(matches!(p.check(&mut s, 1), Err(Error::UnboundVariable(_))));
+    Ok(())
+}
+
+#[test]
+fn scalars_and_lower_bound_samples_do_not_inhabit_a_universal() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(16, "fn @idle() -> () { entry: ret }")?;
+    let p = Procedure::new(&mut s, &body)?;
+    let yes = s.tt();
+    let zero = s.bv_zero(8);
+    let two = s.bv_u64(2, 8);
+    let empty = Universal::new(&mut s, "impossible", zero, two, |s, j| Ok(s.eq(j, zero)))?;
+    let all = EntryContract::new(&s, yes)?;
+    let domain = all.clone().for_all(empty);
+    let contract = ContractPlan::new(domain, all.clone(), InhabitationSeed::new(&s, yes)?);
+    let e = p
+        .check_contract(&mut s, &contract, 1)
+        .expect_err("at j = 1");
+    assert!(matches!(e, Error::Unsupported(reason) if reason.contains("impossible")));
+    let no = s.ff();
+    let contract = ContractPlan::new(all.clone(), all.clone(), InhabitationSeed::new(&s, no)?);
+    assert_eq!(
+        p.check_contract(&mut s, &contract, 1)
+            .expect_err("unsat seed"),
+        Error::EmptyDomain(Origin::Entry)
+    );
+    let contract = ContractPlan::new(
+        EntryContract::new(&s, no)?,
+        all,
+        InhabitationSeed::new(&s, yes)?,
+    );
+    assert!(
+        matches!(p.check_contract(&mut s, &contract, 1), Err(Error::Unsupported(reason)) if reason.contains("requested scalar"))
+    );
+    Ok(())
+}
+
+fn encoding(nonempty: bool) -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(16, "fn @valid() -> () { entry: ret }")?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    let size = NonZeroU16::new(64).expect("word");
+    p.import(
+        &mut s,
+        "prefix",
+        RawSort::Array {
+            index: size.try_into()?,
+            value: size,
+        },
+    )?;
+    let prefix = p.entry().ghost("prefix")?;
+    let n = p.entry().reg(RegId(0))?;
+    let k = p.entry().reg(RegId(1))?;
+    let m = p.entry().reg(RegId(2))?;
+    let sp = p.entry().reg(RegId(4))?;
+    let ram = p.entry().ram();
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let src = s.bv_u64(4096, 64);
+    let tmp = s.bv_u64(8192, 64);
+    let stack = s.bv_u64(12296, 64);
+    let stack_at = s.eq(sp, stack);
+    let limit = s.bvule(n, one);
+    let runs = s.eq(k, n);
+    let twice = s.bvadd(k, k);
+    let bytes = s.eq(m, twice);
+    let p0 = s.select(prefix, zero);
+    let base = s.eq(p0, zero);
+    let mut facts = vec![limit, runs, bytes, base, stack_at];
+    for offset in 0..8 {
+        let at = s.bv_u64(12296 + offset, 64);
+        let token = s.select(ram, at);
+        let expected = s.bv_u64(if offset == 0 { 0x40 } else { 0 }, 8);
+        facts.push(s.eq(token, expected));
+    }
+    let scalar = s.and(&facts);
+    let source = Slice::new(&mut s, p.target(), ram, src, n)?;
+    let scratch = Slice::new(&mut s, p.target(), ram, tmp, m)?;
+    p.layout.reads.extend([source, scratch]);
+    p.layout.disjoint.push((source, scratch));
+    let count = s.bv_u64(1, 8);
+    let encoding = Universal::new(&mut s, "encoded run", zero, k, |s, j| {
+        let next = s.bvadd(j, one);
+        let before = s.select(prefix, j);
+        let after = s.select(prefix, next);
+        let expected = s.bvadd(before, one);
+        let grows = s.eq(after, expected);
+        let from = s.bvadd(src, before);
+        let input = s.select(ram, from);
+        let off = s.bvadd(j, j);
+        let at = s.bvadd(tmp, off);
+        let len = s.select(ram, at);
+        let unit = s.eq(len, count);
+        let data = s.bvadd(at, one);
+        let encoded = s.select(ram, data);
+        let same = s.eq(input, encoded);
+        Ok(s.and(&[grows, unit, same]))
+    })?;
+    let required = Universal::new(&mut s, "strict prefix", zero, k, |s, j| {
+        let next = s.bvadd(j, one);
+        let at = s.select(prefix, next);
+        Ok(s.eq(at, one))
+    })?;
+    facts.push(s.eq(n, if nonempty { one } else { zero }));
+    if nonempty {
+        let a = s.bv_u64(0x41, 8);
+        let after = s.select(prefix, one);
+        facts.push(s.eq(after, one));
+        for (addr, expected) in [(4096, a), (8192, count), (8193, a)] {
+            let index = s.bv_u64(addr, 64);
+            let actual = s.select(ram, index);
+            facts.push(s.eq(actual, expected));
+        }
+    }
+    let seed = s.and(&facts);
+    let yes = s.tt();
+    let plan = ContractPlan::new(
+        EntryContract::new(&s, scalar)?.for_all(encoding),
+        EntryContract::new(&s, yes)?.for_all(required),
+        InhabitationSeed::new(&s, seed)?,
+    );
+    let checked = p.check_contract(&mut s, &plan, 1)?;
+    let evidence = checked.inhabitation().expect("checked seed");
+    let queries = evidence.plan().queries();
+    assert!(matches!(
+        queries[0].purpose(),
+        QueryPurpose::Witness {
+            kind: WitnessKind::Entry,
+            ..
+        }
+    ));
+    assert_eq!(queries[0].roots()[0].term(&s)?, seed);
+    assert_eq!(checked.requested_contract().scalar(&s)?, scalar);
+    let proof = queries
+        .iter()
+        .find(|q| {
+            q.obligations().iter().any(|id| {
+                evidence
+                    .plan()
+                    .get(*id)
+                    .is_some_and(|o| o.label == "seed implies encoded run")
+            })
+        })
+        .expect("seed proof");
+    assert_eq!(proof.roots().len(), 2);
+    assert_eq!(proof.roots()[0].term(&s)?, seed);
+    assert!(s.assertions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn empty_valid_encoding_seed() -> Result<(), Error> {
+    encoding(false)
+}
+
+#[test]
+fn nonempty_valid_encoding_seed() -> Result<(), Error> {
+    encoding(true)
+}
+
+#[test]
+fn coverage_and_induction_are_not_restricted_to_the_seed() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(16, "fn @idle() -> () { entry: ret }")?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    let zero = s.bv_zero(64);
+    let one = s.bv_u64(1, 64);
+    let x = p.entry().reg(RegId(0))?;
+    let seed = s.eq(x, zero);
+    let yes = s.tt();
+    let requested = EntryContract::new(&s, yes)?;
+    let required = Universal::new(&mut s, "only seed", zero, one, |s, j| Ok(s.eq(x, j)))?;
+    let mut plan = ContractPlan::new(
+        requested.clone(),
+        requested.clone().for_all(required),
+        InhabitationSeed::new(&s, seed)?,
+    );
+    assert_eq!(
+        p.check_contract(&mut s, &plan, 1).expect_err("narrowed"),
+        Error::NarrowedDomain
+    );
+    plan.required = requested;
+    p.ensures.assert("narrowed exit", seed);
+    assert!(
+        matches!(p.check_contract(&mut s, &plan, 1), Err(Error::Diagnostic(d)) if d.clause == "narrowed exit")
+    );
+    let mut budget = AttemptBudget::new(
+        Work {
+            checker_work: 1,
+            ..Work::UNLIMITED
+        },
+        u64::MAX,
+    );
+    assert!(matches!(
+        p.check_contract_with_budget(&mut s, &plan, 1, None, &mut budget),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("checker_work")))
+    ));
+    assert_eq!(budget.spent().checker_work, 1);
+    assert!(s.assertions().is_empty());
+    let mut other = Solver::new();
+    let foreign = Procedure::new(&mut other, &body)?;
+    assert!(matches!(
+        foreign.check_contract(&mut other, &plan, 1),
+        Err(Error::InvalidTerm)
+    ));
+    Ok(())
+}
+
+#[test]
+fn replay_enumerates_beyond_the_sample_or_remains_inconclusive() -> Result<(), Error> {
+    for (concrete, fuel, class) in [
+        (false, 3, Classification::InconclusiveReplay),
+        (true, 1, Classification::InconclusiveReplay),
+        (true, 3, Classification::EntryReplayedCounterexample),
+    ] {
+        let mut s = Solver::new();
+        let body = program(16, "fn @id(%x:bv8) -> bv8 { entry: ret %x }")?;
+        let mut p = Procedure::new(&mut s, &body)?;
+        let x = p.entry().value(ir_core::ast::ValueId(0))?;
+        let zero = s.bv_zero(8);
+        let one = s.bv_u64(1, 8);
+        let two = s.bv_u64(2, 8);
+        let yes = s.tt();
+        let seed = s.eq(x, one);
+        let valid = Universal::new(&mut s, "entry encoding", zero, two, |s, j| {
+            let sample = s.eq(j, zero);
+            Ok(s.or2(sample, seed))
+        })?;
+        let requested = EntryContract::new(&s, if concrete { seed } else { yes })?.for_all(valid);
+        let plan = ContractPlan::new(
+            requested,
+            EntryContract::new(&s, yes)?,
+            InhabitationSeed::new(&s, seed)?,
+        );
+        p.ensures.assert(
+            "return",
+            s.eq(p.exit().returns()[0], if concrete { two } else { one }),
+        );
+        let error = p
+            .check_contract_with_replay(&mut s, &plan, 1, fuel)
+            .expect_err("failed ground VC");
+        let Error::Diagnostic(d) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(d.classification, class, "{d}");
+        if !concrete {
+            assert!(
+                d.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("entry encoding at 1")),
+                "{d}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_incorrect_return_continuation_is_not_rewritten() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let leaf = program(32, "fn @leaf() -> () { entry: ret }")?;
+    let child = Procedure::new(&mut s, &leaf)?.check(&mut s, 1)?;
+    let body = program(
+        64,
+        "fn @caller(%x:bv1) -> bv8 { entry: br_if %x, invoke, good
+        invoke: call 0:bv32, 32:bv64, bad
+        good: ret 1:bv8
+        bad: ret 0:bv8 }",
+    )?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    p.call(BlockId(1), &child)?;
+    let one = s.bv_u64(1, 8);
+    p.ensures
+        .assert("right continuation", s.eq(p.exit().returns()[0], one));
+    let error = p
+        .check_with_replay(&mut s, 5, 8)
+        .expect_err("bad continuation");
+    assert!(
+        matches!(error, Error::Diagnostic(d) if d.classification == Classification::EntryReplayedCounterexample
+        && d.replay.as_ref().is_some_and(|r| r.block == BlockId(3)))
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_callee_during_original_replay_is_inconclusive() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let wrong = program(32, "fn @other() -> () { entry: ret }")?;
+    let other = Procedure::new(&mut s, &wrong)?.check(&mut s, 1)?;
+    let body = program(
+        64,
+        "fn @caller() -> () { entry: call 0:bv32, 48:bv64, done\ndone: ret }",
+    )?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    for bound in [false, true] {
+        if bound {
+            p.call(BlockId(0), &other)?;
+        }
+        let error = p.check_with_replay(&mut s, 2, 8).expect_err("missing body");
+        assert!(
+            matches!(error, Error::Diagnostic(d) if d.classification == Classification::InconclusiveReplay
+            && d.reason.as_deref().is_some_and(|r| r.contains("callee")) && d.replay.is_none())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_witness_construction_alone_is_not_a_machine_discrepancy() -> Result<(), Error> {
+    let mut s = Solver::new();
+    let body = program(32, "fn @one() -> bv8 { entry: ret 1:bv8 }")?;
+    let mut p = Procedure::new(&mut s, &body)?;
+    let zero = s.bv_zero(8);
+    let one = s.bv_u64(1, 8);
+    p.ghost(&mut s, "guess", zero)?;
+    p.export(&s, "guess", "result")?;
+    p.ensures
+        .assert("construction", s.eq(p.exit().ghost("guess")?, one));
+    p.ensures.assert("actual", s.eq(p.exit().returns()[0], one));
+    let error = p
+        .check_with_replay(&mut s, 1, 4)
+        .expect_err("wrong witness");
+    assert!(
+        matches!(error, Error::Diagnostic(d) if d.classification == Classification::InconclusiveReplay
+        && d.reason.as_deref().is_some_and(|r| r.contains("witness construction")) && d.replay.is_none())
+    );
+    p.ensures
+        .assert("wrong observation", s.eq(p.exit().returns()[0], zero));
+    let error = p
+        .check_with_replay(&mut s, 1, 4)
+        .expect_err("wrong machine observation");
+    assert!(
+        matches!(error, Error::Diagnostic(d) if d.classification == Classification::EntryReplayedCounterexample
+        && d.replay.as_ref().is_some_and(|r| r.clause == "wrong observation"))
+    );
+    Ok(())
+}
