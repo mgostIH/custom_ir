@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R97.md`](rounds/R97.md) — Round 97 completion report (Campaign 1 done), linked RLE/CRC32C/`memmove` proofs, standalone algebraic `ir-cert-check`, ergonomics checkpoint, and `< 1 s` performance diagnosis.
 - [`docs/rounds/R96.md`](rounds/R96.md) — Round 96 completion report, contracts/witnesses/lemmas/`StreamSpec`, `sat_solver` algebraic evidence (`eb214283`), and per-arm review-funnel scorecard.
 - [`docs/rounds/R95H.md`](rounds/R95H.md) — Round 95H pre-R96 type-level and invariant hardening (`sat_solver` `c634ca84`, `custom_ir` `89cc1d33`), and upgraded review funnel telemetry.
 - [`docs/rounds/R95.md`](rounds/R95.md) — Round 95 completion report, thin semantic spine, solver proof-origin (`sat_solver` `ee2f587a`), and standalone `ir-cert-check`.
