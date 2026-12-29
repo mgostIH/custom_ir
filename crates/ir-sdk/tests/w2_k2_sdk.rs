@@ -48,7 +48,7 @@ fn lifted_near_return_requires_the_original_token_and_exact_stack_pop()
         observation: ObservationPolicy::Register(X86Reg::RAX.id()),
         points: Vec::new(),
     };
-    let prove = |tail: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
+    let prove = |tail: &[u8], retained_bytes| -> Result<_, Box<dyn std::error::Error>> {
         let mut bytes = vec![0xb8, 7, 0, 0, 0]; // mov eax, 7
         bytes.extend_from_slice(tail);
         let body = Body::x86_bytes(MachineKind::X86SysVElf64, 0x1000, &bytes, 0x1000, 8)?;
@@ -59,19 +59,63 @@ fn lifted_near_return_requires_the_original_token_and_exact_stack_pop()
         let len = s.bv_u64(16, 64);
         let slots = plan.slice(&mut s, sp, len)?;
         plan.reads(slots);
-        let mut attempt = AttemptBudget::new(Work::UNLIMITED, u64::MAX);
-        Ok(plan.check_refinement_with_budget(&mut s, &raw, monitor.clone(), 32, &mut attempt))
+        let mut attempt = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+            live_nodes: u64::MAX,
+            retained_bytes,
+        });
+        let result =
+            plan.check_refinement_with_budget(&mut s, &raw, monitor.clone(), 32, &mut attempt);
+        Ok((result, attempt.peaks().retained_bytes))
     };
-    let returned = prove(&[0xc3])??;
+    let (returned, total) = prove(&[0xc3], u64::MAX)?;
+    let returned = returned?;
     assert!(returned.summary().exit().transfer().is_some());
+
+    // Isolate the metadata prefix from the larger native proof. The lifted
+    // RET has instruction provenance as well as terminator block IDs.
+    let program = returned.summary().program();
+    let ir_analysis::receipt::Origin::Machine(origin) = program.origin() else {
+        return Err(Error::AbiMismatch.into());
+    };
+    let sites = program
+        .machine_body()
+        .ok_or(Error::AbiMismatch)?
+        .ordinary_rets();
+    let instructions = sites
+        .iter()
+        .filter(|site| matches!(site, Site::Inst(..)))
+        .count();
+    assert!(instructions > 0 && instructions < sites.len());
+    let metadata = (size_of::<CheckedRefinement>() - size_of::<CheckedSummary>()
+        + size_of_val(&*origin.extents)
+        + monitor.domain.bindings.len() * size_of::<(MachineSlot, DeclId)>()
+        + (sites.len() - instructions) * size_of::<BlockId>()) as u64;
+    let (probe, prefix) = prove(&[0xc3], metadata)?;
+    assert!(matches!(
+        probe,
+        Err(CheckError::Kernel(Error::Resource(
+            Exhaustion::BudgetExceeded("retained_bytes")
+        )))
+    ));
+    assert_eq!(
+        prefix, metadata,
+        "exact metadata must fit before the summary"
+    );
+    prove(&[0xc3], total)?.0?;
+    assert!(matches!(
+        prove(&[0xc3], total - 1)?.0,
+        Err(CheckError::Kernel(Error::Resource(
+            Exhaustion::BudgetExceeded("retained_bytes")
+        )))
+    ));
     // jmp rax reaches the exact same numeric token but is not a return.
     assert!(matches!(
-        prove(&[0xff, 0xe0])?,
+        prove(&[0xff, 0xe0], u64::MAX)?.0,
         Err(CheckError::Kernel(Error::AbiMismatch))
     ));
     // lea rsp,[rsp+8]; ret skips one slot before the ordinary near RET.
     assert!(matches!(
-        prove(&[0x48, 0x8d, 0x64, 0x24, 8, 0xc3])?,
+        prove(&[0x48, 0x8d, 0x64, 0x24, 8, 0xc3], u64::MAX)?.0,
         Err(CheckError::Kernel(Error::Diagnostic(d))) if d.clause == "stream stack return"
     ));
     Ok(())

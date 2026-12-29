@@ -8,7 +8,10 @@ use super::{
     lemma::{clean, reserve, unlimited},
 };
 use crate::receipt::{Origin, Program};
-use ir_core::{ast::BlockId, provenance::Address};
+use ir_core::{
+    ast::BlockId,
+    provenance::{Address, Site},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
@@ -78,7 +81,14 @@ fn subject_payload(program: &Program) -> usize {
     };
     size_of_val(&*origin.extents)
         + program.machine_body().map_or(0, |body| {
-            body.calls.len() * size_of::<Call>() + body.ordinary_rets().len() * size_of::<BlockId>()
+            // Instruction provenance shares the RET site, but SubjectKey
+            // retains only the block IDs of return terminators.
+            let returns = body
+                .ordinary_rets()
+                .iter()
+                .filter(|site| matches!(site, Site::Term(_)))
+                .count();
+            body.calls.len() * size_of::<Call>() + returns * size_of::<BlockId>()
         })
 }
 

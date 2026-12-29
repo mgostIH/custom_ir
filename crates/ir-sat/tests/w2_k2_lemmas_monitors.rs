@@ -620,6 +620,40 @@ fn ghost_installation_reserves_live_capacity_before_growing_the_arena() -> Test 
 }
 
 #[test]
+fn consume_rechecks_live_capacity_after_point_lowering() -> Test {
+    let mut f = Fixture::new()?;
+    let body = program(1, SUM)?;
+    // Stop immediately after the fold, before exit formulas or native queries.
+    // SUM returns a value; it cannot use a register observation.
+    f.monitor.observation = ObservationPolicy::Register(RegId(0));
+    let run = |live_nodes| -> Result<_, Error> {
+        let mut s = Solver::new();
+        let p = plan(&mut s, &body)?;
+        let mut attempt = budget(Work::UNLIMITED).with_peaks(Peaks {
+            live_nodes,
+            retained_bytes: u64::MAX,
+        });
+        let result = f
+            .monitor
+            .clone()
+            .check_with_budget(&f.raw, &mut s, p, 1, &mut attempt);
+        // Both lanes passed the up-front reservation.
+        assert_eq!(attempt.spent().checker_work, 2);
+        Ok((result, s.len() as u64))
+    };
+    let (baseline, folded) = run(u64::MAX)?;
+    assert!(matches!(baseline, Err(Error::AbiMismatch)));
+    let cap = folded - 1;
+    let (result, live) = run(cap)?;
+    assert!(matches!(
+        result,
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert!(live <= cap, "lane grew the arena past its live-node limit");
+    Ok(())
+}
+
+#[test]
 fn monitor_construction_and_native_queries_share_the_attempt() -> Test {
     let f = Fixture::new()?;
     let body = program(1, SUM)?;

@@ -5,7 +5,7 @@
 use super::{
     AttemptBudget, DeclId, Error, ExprId, MachineBindings, MachineSlot, Peaks, Procedure,
     RawExprArena, RawKind, RawOp, RawSort, Slice, Solver, Term, Terms, Universal, Work,
-    lemma::{bind, reserve, scoped_order},
+    lemma::{bind, clean, reserve, scoped_order},
     segment::boolean,
 };
 use ir_core::{
@@ -171,6 +171,7 @@ struct Run<'a> {
     state: Term,
     byte: Term,
     step: Term,
+    nodes_per_lane: usize,
     observe: Term,
 }
 
@@ -194,15 +195,15 @@ impl StreamMonitor {
             .filter_map(|p| p.consume.as_ref())
             .map(|c| u64::from(c.amount().get()))
             .sum::<u64>();
-        let step_nodes = if lanes == 0 {
+        let nodes_per_lane = if lanes == 0 {
             0
         } else {
-            raw.topological(&[spec.step])?.len() as u64
+            7 + raw.topological(&[spec.step])?.len()
         };
         // Both ghosts need a fresh exit declaration and one declaration
         // per existing point. The cursor initializer may also intern zero.
         let ghost_nodes = plan.points.len() + 1;
-        let lane_nodes = lanes.saturating_mul(7 + step_nodes);
+        let lane_nodes = lanes.saturating_mul(nodes_per_lane as u64);
         attempt.reserve(
             Work {
                 checker_work: lanes,
@@ -259,6 +260,7 @@ impl StreamMonitor {
             state: lambda.term(s, spec.state.expr())?,
             byte: lambda.term(s, spec.byte.expr())?,
             step: lambda.term(s, spec.step)?,
+            nodes_per_lane,
             observe: lambda.term(s, spec.observe)?,
         };
         let mut seen = BTreeSet::new();
@@ -339,8 +341,10 @@ impl Run<'_> {
         let mut valid = s.bvule(count, remaining);
         let mut next = state;
         for (i, &address) in roots[2..].iter().enumerate() {
-            // Poll cancellation and the solver's own term limit between folds.
-            reserve(s, attempt, 0)?;
+            // Entry and point lowering consumed headroom since preflight.
+            // Rebase the peak without charging the lane work twice.
+            clean(s)?;
+            attempt.reserve_nodes(s.len().saturating_add(self.nodes_per_lane), 0)?;
             let lane = s.bv_u64(i as u64, width);
             let offset = s.bvadd(cursor, lane);
             let addr = s.bvadd(self.input.base(), offset);
