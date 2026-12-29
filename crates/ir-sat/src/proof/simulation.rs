@@ -57,7 +57,11 @@ pub struct CheckedRefinement {
 // that do not occur at any call site in the root.
 fn call_environment<'a>(plan: &'a Procedure<'_>) -> BTreeMap<Address, &'a Program> {
     let mut originals = BTreeMap::new();
-    let mut pending: Vec<_> = plan.calls.values().map(super::CheckedInvocation::callee).collect();
+    let mut pending: Vec<_> = plan
+        .calls
+        .values()
+        .map(super::CheckedInvocation::callee)
+        .collect();
     while let Some(child) = pending.pop() {
         if let Entry::Vacant(slot) = originals.entry(child.address()) {
             slot.insert(child.program());
@@ -241,8 +245,8 @@ impl<'a> CheckedEquivalence<'a> {
     }
 }
 
-/// The complete output policy and preservation of every residual effect
-/// were proved at each exit. No caller-provided `effects_match` flag exists.
+/// The output policy and all its preservation obligations were proved at
+/// each exit. No caller-provided `effects_match` flag exists.
 /// Composition compares raw identities only, never terms from two solvers.
 pub fn compose_refinements<'a>(
     left: &'a CheckedRefinement,
@@ -252,7 +256,10 @@ pub fn compose_refinements<'a>(
     if left.subject != request.left || right.subject != request.right {
         return Err(CompositionError::Subject);
     }
-    if left.summary.target() != right.summary.target() {
+    if left.summary.target() != right.summary.target()
+        || (matches!(request.observation, ObservationPolicy::AbiRegister(_))
+            && left.summary.program().abi() != right.summary.program().abi())
+    {
         return Err(CompositionError::Environment);
     }
     if left.summary.exit().transfer().is_some() != right.summary.exit().transfer().is_some() {
@@ -286,4 +293,316 @@ pub fn compose_refinements<'a>(
         right,
         request,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proof::{BvVal, Exhaustion, MachineBindings, Peaks, RawOp, RawSort, Slice, StreamInput},
+        receipt::MachineKind,
+    };
+    use arch_common::registers::{gba, x86};
+    use ir_core::ast::RegId;
+    use std::num::NonZeroU16;
+
+    type Test = Result<(), Box<dyn std::error::Error>>;
+
+    fn constant_monitor(
+        raw: &mut RawExprArena,
+        bits: u16,
+        base: u64,
+        length: u64,
+    ) -> Result<StreamMonitor, Error> {
+        let width = |n| NonZeroU16::new(n).ok_or(Error::InvalidTerm);
+        let snapshot = raw.declare(
+            "RAM",
+            RawSort::Array {
+                index: width(64)?.try_into()?,
+                value: width(8)?,
+            },
+        );
+        let zero = raw.bv(BvVal::zero(bits.into()));
+        let input = StreamInput {
+            snapshot,
+            base: raw.bv(BvVal::from_u64(base, bits.into())),
+            length: raw.bv(BvVal::from_u64(length, bits.into())),
+            element_width: 8,
+        };
+        let state = raw.declare("state", RawSort::bv(bits)?);
+        let byte = raw.declare("byte", RawSort::bv(8)?);
+        Ok(StreamMonitor {
+            reference: StreamSpec::new(raw, input, zero, state, byte, state.expr(), state.expr())?,
+            domain: StreamDomain {
+                bindings: MachineBindings::from([(MachineSlot::Ram, snapshot)]),
+                requested: raw.boolean(true),
+            },
+            observation: ObservationPolicy::AbiRegister(RegId(0)),
+            points: Vec::new(),
+        })
+    }
+
+    fn x86_monitor(raw: &mut RawExprArena) -> Result<StreamMonitor, Error> {
+        let mut monitor = constant_monitor(raw, 64, 0, 0)?;
+        let df = raw.declare("DF", RawSort::bv(1)?);
+        let zero = raw.bv(BvVal::zero(1));
+        monitor
+            .domain
+            .bindings
+            .insert(MachineSlot::Register(x86::DF), df);
+        monitor.domain.requested = raw.apply(RawOp::Eq, &[df.expr(), zero])?;
+        Ok(monitor)
+    }
+
+    fn leaf(
+        raw: &RawExprArena,
+        monitor: StreamMonitor,
+        change: &str,
+    ) -> Result<CheckedRefinement, Error> {
+        let source = format!(
+            "fn @leaf() -> () {{
+                entry:
+                 write_reg[0, bv64] 0:bv64
+                 {change}
+                 ret
+            }}"
+        );
+        let kind = MachineKind::X86SysVElf64;
+        let body = Program::supplied(
+            Address {
+                context: x86::LONG,
+                pc: 16,
+            },
+            kind,
+            kind.target().abi(),
+            ir_core::text::parse(&source).map_err(Error::Unsupported)?,
+        )
+        .map_err(Error::Unsupported)?;
+        let mut s = Solver::new();
+        let mut plan = Procedure::new(&mut s, &body)?;
+        // Permit the store, so only the exit observation can reject it.
+        let at = s.bv_u64(4096, 64);
+        let one = s.bv_u64(1, 64);
+        let cell = Slice::new(&mut s, plan.target(), plan.entry().ram(), at, one)?;
+        plan.layout.modifies.push(cell);
+        monitor.check(raw, &mut s, plan, 1)
+    }
+
+    fn request(left: &CheckedRefinement, right: &CheckedRefinement) -> EquivalenceProblem {
+        EquivalenceProblem {
+            left: left.subject().clone(),
+            right: right.subject().clone(),
+            reference: left.monitor.reference.clone(),
+            domain: left.monitor.domain.clone(),
+            observation: left.monitor.observation,
+            assumptions: left.summary().assumptions().clone(),
+            callees: BTreeMap::new(),
+            termination: TerminationRequirement::Total,
+        }
+    }
+
+    #[test]
+    fn abi_register_preserves_nonvolatile_registers_and_ram() -> Test {
+        let mut raw = RawExprArena::new();
+        let monitor = x86_monitor(&mut raw)?;
+        let abi = monitor.observation;
+        let strict = ObservationPolicy::Register(RegId(0));
+        let prove = |observation, change: &str| {
+            leaf(
+                &raw,
+                StreamMonitor {
+                    observation,
+                    ..monitor.clone()
+                },
+                change,
+            )
+        };
+        let scratch = "write_reg[1, bv64] 7:bv64";
+        let left = prove(abi, scratch)?;
+        for (policy, change, label) in [
+            (strict, scratch, "stream residual effects"),
+            (abi, "write_reg[3, bv64] 7:bv64", "stream residual effects"),
+            (
+                abi,
+                "write_mem[bv8, le, align=1] 4096:bv64, 3:bv8",
+                "stream RAM",
+            ),
+        ] {
+            assert!(
+                matches!(prove(policy, change), Err(Error::Diagnostic(d)) if d.clause == label)
+            );
+        }
+        assert!(matches!(
+            prove(ObservationPolicy::AbiRegister(RegId(u16::MAX)), ""),
+            Err(Error::AbiMismatch)
+        ));
+        let right = prove(strict, "")?;
+        assert_eq!(
+            compose_refinements(&left, &right, &request(&left, &right))
+                .expect_err("different observations"),
+            CompositionError::Observation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn abi_register_requires_clear_df_at_both_boundaries() -> Test {
+        let mut raw = RawExprArena::new();
+        let mut monitor = x86_monitor(&mut raw)?;
+        let std = format!("write_reg[{}, bv1] 1:bv1", x86::DF.0);
+        assert!(matches!(
+            leaf(&raw, monitor.clone(), &std),
+            Err(Error::Diagnostic(d)) if d.clause == "stream residual effects"
+        ));
+        monitor.domain.requested = raw.boolean(true);
+        assert!(matches!(
+            leaf(&raw, monitor, ""),
+            Err(Error::NarrowedDomain)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn abi_register_preserves_mxcsr_controls_not_status() -> Test {
+        let mut raw = RawExprArena::new();
+        let monitor = x86_monitor(&mut raw)?;
+        let toggle = |mask: u32| {
+            let reg = x86::MXCSR.0;
+            let change = format!(
+                "%0:bv32 = read_reg[{reg}, bv32]
+                 %1:bv32 = xor %0, {mask}:bv32
+                 write_reg[{reg}, bv32] %1"
+            );
+            leaf(&raw, monitor.clone(), &change)
+        };
+        toggle(0x3f)?;
+        for bit in 6..16 {
+            assert!(
+                matches!(
+                    toggle(1 << bit),
+                    Err(Error::Diagnostic(d)) if d.clause == "stream residual effects"
+                ),
+                "MXCSR bit {bit}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abi_register_plain_return_preserves_pc_and_sp() -> Test {
+        let mut raw = RawExprArena::new();
+        let monitor = x86_monitor(&mut raw)?;
+        for reg in [x86::RIP, x86::RSP] {
+            let change = format!("write_reg[{}, bv64] 0:bv64", reg.0);
+            assert!(
+                matches!(
+                    leaf(&raw, monitor.clone(), &change),
+                    Err(Error::Diagnostic(d)) if d.clause == "stream residual effects"
+                ),
+                "clobbered {reg:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn abi_register_composition_checks_bank_digest_even_on_same_target() -> Test {
+        // A linked `b .` and its identical supplied IR both admit partial
+        // refinements. Only the machine ABI digest includes the physical bank.
+        let kind = MachineKind::GbaAapcs;
+        let at = Address {
+            context: gba::ARM,
+            pc: 0x0800_0000,
+        };
+        let abi = kind.target().abi();
+        let lifted = Program::lift(
+            kind,
+            abi,
+            &arch_gba::Gba,
+            at.pc,
+            &0xeaff_fffe_u32.to_le_bytes(),
+            at,
+        )?;
+        let supplied = Program::supplied(at, kind, abi, lifted.original().function().clone())?;
+        let mut raw = RawExprArena::new();
+        let monitor = constant_monitor(&mut raw, 32, 0, 0)?;
+        let prove = |body: &Program| {
+            let mut s = Solver::new();
+            let mut plan = Procedure::new(&mut s, body)?;
+            plan.assume_environment("fixed decoded instruction fetch");
+            plan.termination = TerminationStatus::Partial;
+            plan.cut(&mut s, BlockId(0))?;
+            monitor.clone().check(&raw, &mut s, plan, 4)
+        };
+        let left = prove(&lifted)?;
+        let right = prove(&supplied)?;
+        assert_eq!(left.summary.target(), right.summary.target());
+        assert_eq!(left.summary.assumptions(), right.summary.assumptions());
+        assert_ne!(left.summary.program().abi(), right.summary.program().abi());
+        let mut pair = request(&left, &right);
+        pair.termination = TerminationRequirement::Partial;
+        assert_eq!(
+            compose_refinements(&left, &right, &pair).expect_err("different ABI digests"),
+            CompositionError::Environment
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regrouped_32_bit_stream_addresses_respect_every_live_cap() -> Test {
+        let kind = MachineKind::GbaAapcs;
+        let body = Program::supplied(
+            Address {
+                context: gba::ARM,
+                pc: 0,
+            },
+            kind,
+            kind.target().abi(),
+            ir_core::text::parse("fn @read() -> bv32 { entry: ret 0:bv32 }")?,
+        )?;
+        let mut raw = RawExprArena::new();
+        let mut monitor = constant_monitor(&mut raw, 32, 4096, 3)?;
+        let snapshot = monitor.reference.input().snapshot;
+        let mut read = |address| {
+            let addr = raw.bv(BvVal::from_u64(address, 64));
+            raw.apply(RawOp::Select, &[snapshot.expr(), addr])
+        };
+        let bytes = [read(4096)?, read(4097)?];
+        let zero = monitor.reference.initial();
+        monitor.points.push(StreamPoint {
+            block: BlockId(0),
+            bindings: MachineBindings::new(),
+            cursor: zero,
+            state: zero,
+            consume: Some(Consume::new(bytes)?),
+        });
+        // A plain result cannot match a register observation. Stop just
+        // after both lanes, before any exit terms or queries can be built.
+        let run = |extra: u64| -> Result<_, Error> {
+            let mut s = Solver::new();
+            let plan = Procedure::new(&mut s, &body)?;
+            let before = s.len() as u64;
+            let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+                live_nodes: before.saturating_add(extra),
+                retained_bytes: u64::MAX,
+            });
+            let result = monitor
+                .clone()
+                .check_with_budget(&raw, &mut s, plan, 1, &mut budget);
+            let growth = s.len() as u64 - before;
+            assert!(growth <= extra, "grew by {growth} with {extra} slots");
+            Ok((result, growth))
+        };
+        let (baseline, growth) = run(u64::MAX)?;
+        assert!(matches!(baseline, Err(Error::AbiMismatch)));
+        // Include the first add and every intermediate allocation during
+        // ((4096 + cursor) + 1) -> (cursor + 4097), then zero-extension.
+        for extra in 0..growth {
+            assert!(matches!(
+                run(extra)?.0,
+                Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+            ));
+        }
+        Ok(())
+    }
 }

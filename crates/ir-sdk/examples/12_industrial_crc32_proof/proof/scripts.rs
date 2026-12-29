@@ -144,7 +144,7 @@ fn chunk(s: &mut Terms, point: &mut Point<'_>, initial: bool) -> Result<()> {
         data[0] = s.bvxor(data[0], seed);
         data
     } else {
-        projection::step(s, lanes(state)?, data)
+        projection::step(s, lanes(state)?, data)?
     };
     let packed = projection::pack(s, advanced);
     let size = s.bv_u64(64, 64);
@@ -171,11 +171,11 @@ pub(super) fn folding<'a>(
         let mut point = plan.point(s, block(name)?)?;
         chunk(s, &mut point, initial)?;
     }
-    let mut fold = head(s, &mut plan, block("fold_head")?, 1)?;
+    let mut fold = head(s, &mut plan, block("fold_head")?, 2)?;
     projected(s, &mut fold)?;
-    let mut collapse = plan.point(s, block("collapse")?)?;
+    let mut collapse = head(s, &mut plan, block("collapse")?, 1)?;
     projected(s, &mut collapse)?;
-    let reduced = projection::compact(s, lanes(collapse.state())?);
+    let reduced = projection::compact(s, lanes(collapse.state())?)?;
     collapse.update(0, "raw", reduced)?;
     let mut tail = head(s, &mut plan, block("tail_head")?, 0)?;
     scalar_invariant(s, &mut tail)?;

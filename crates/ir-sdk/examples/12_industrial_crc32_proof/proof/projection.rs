@@ -1,6 +1,5 @@
-//! The ELF proof checks all four lane transitions and their factored
-//! polynomial reduction. Its equality to the dense projection M is checked
-//! separately on all 512-bit inputs, not assumed in the ELF proof.
+//! Pure terms shared between the open equations and the factored ELF checks.
+//! Lane zero and byte zero occupy the low bits throughout.
 use super::{Result, algebra, scripts};
 use ir_sdk::verify::script::*;
 
@@ -12,83 +11,163 @@ pub(super) fn pack(s: &mut Terms, [a, b, c, d]: Lanes) -> Term {
     s.concat(d, abc)
 }
 
-// Polynomial multiplication by a fixed scalar: XOR of the set-bit shifts.
-fn times(s: &mut Terms, x: Term, mut k: u64) -> Term {
-    let x = s.zext(x, 128 - s.width(x));
-    let mut result = s.bv_zero(128);
-    while k != 0 {
-        let shift = s.bv_u64(u64::from(k.trailing_zeros()), 128);
-        let product = s.bvshl(x, shift);
-        result = s.bvxor(result, product);
-        k &= k - 1;
-    }
-    result
+pub(super) fn concat(raw: &mut RawExprArena, words: &[ExprId]) -> Result<ExprId, Error> {
+    let (&lo, rest) = words.split_first().ok_or(Error::InvalidTerm)?;
+    rest.iter()
+        .try_fold(lo, |acc, &hi| raw.apply(RawOp::Concat, &[hi, acc]))
 }
 
-fn pair(s: &mut Terms, x: Term, lo: u64, hi: u64) -> Term {
-    let a = s.extract(x, 63, 0);
-    let b = s.extract(x, 127, 64);
-    let a = times(s, a, lo);
-    let b = times(s, b, hi);
-    s.bvxor(a, b)
-}
-
-pub(super) fn step(s: &mut Terms, z: Lanes, data: Lanes) -> Lanes {
-    std::array::from_fn(|i| {
-        let lane = pair(s, z[i], 0x740e_ef02, 0x9e4a_ddf8);
-        s.bvxor(lane, data[i])
-    })
-}
-
-pub(super) fn compact(s: &mut Terms, [mut x, b, c, d]: Lanes) -> Term {
-    const K4: u64 = 0x1_4cd0_0bd6;
-    for next in [b, c, d] {
-        let folded = pair(s, x, 0xf20c_0dfe, K4);
-        x = s.bvxor(folded, next);
-    }
-    let n64 = s.bv_u64(64, 128);
-    let n32 = s.bv_u64(32, 128);
-    let hi = s.bvlshr(x, n64);
-    let lo = s.extract(x, 63, 0);
-    let product = times(s, lo, K4);
-    let y = s.bvxor(product, hi);
-    let hi = s.bvlshr(y, n32);
-    let lo = s.extract(y, 31, 0);
-    let product = times(s, lo, 0xdd45_aab8);
-    let r = s.bvxor(hi, product);
-    let r64 = s.extract(r, 63, 0);
-    let quotient = times(s, r64, 0xdea7_13f1);
-    let q = s.extract(quotient, 31, 0);
-    let correction = times(s, q, 0x1_05ec_76f1);
-    let reduced = s.bvxor(r, correction);
-    s.extract(reduced, 63, 32)
-}
-
-// IR-only equation for the base byte transfer used in the matrix powers.
-pub(super) fn prove_byte() -> Result<()> {
-    let body = Body::parse(
-        MachineKind::X86SysVElf64,
-        Address {
-            context: ContextId(0),
-            pc: 0x1000,
+pub(super) fn extract(
+    raw: &mut RawExprArena,
+    x: ExprId,
+    lo: u16,
+    width: u16,
+) -> Result<ExprId, Error> {
+    raw.apply(
+        RawOp::Extract {
+            hi: lo + width - 1,
+            lo,
         },
-        "fn @byte(%0:bv32, %1:bv8) -> bv32 { entry: ret %0 }",
-    )?;
-    let mut s = scripts::solver();
-    let mut plan = ProofPlan::new(&mut s, &body)?;
-    let a = plan.exit().returns()[0];
-    let b = plan.entry().value(ValueId(1))?;
-    let data = s.zext(b, 24);
-    let seeded = s.bvxor(a, data);
-    let lhs = algebra::byte(&mut s, a, b);
-    let rhs = algebra::transition(1)?.apply(&mut s, seeded)?;
-    plan.ensures("byte transfer", s.eq(lhs, rhs))?;
-    let all = s.tt();
-    let theorem = plan.check(&mut s, all, 1)?;
-    theorem
-        .summary()
-        .require(TerminationStatus::Total, Scope::Conditional)?;
-    Ok(())
+        &[x],
+    )
+}
+
+pub(super) fn unpack(raw: &mut RawExprArena, x: ExprId) -> Result<[ExprId; 4], Error> {
+    Ok([
+        extract(raw, x, 0, 128)?,
+        extract(raw, x, 128, 128)?,
+        extract(raw, x, 256, 128)?,
+        extract(raw, x, 384, 128)?,
+    ])
+}
+
+// The same explicit columns as LinearMap::apply_raw, with a sign-bit mask
+// instead of Boolean equality. This form survives stream lowering unchanged.
+pub(super) fn project(raw: &mut RawExprArena, m: &AffineMap, x: ExprId) -> Result<ExprId, Error> {
+    let mut sum = raw.bv(m.constant().clone());
+    for (i, column) in m.linear().columns().iter().enumerate() {
+        let bit = extract(raw, x, i as u16, 1)?;
+        let mask = raw.apply(RawOp::Sext(31), &[bit])?;
+        let column = raw.bv(column.clone());
+        let part = raw.apply(RawOp::BvAnd, &[mask, column])?;
+        sum = raw.apply(RawOp::BvXor, &[sum, part])?;
+    }
+    Ok(sum)
+}
+
+// Construct the factored expressions directly on the destination inputs.
+// Substituting after lowering would distribute slices through nested XORs a
+// second time, turning the ~94k-node Barrett goal into a multi-million-node DAG.
+trait Polynomial {
+    type Word: Copy;
+    fn bits(&mut self, x: Self::Word, lo: u16, width: u16) -> Result<Self::Word, Error>;
+    fn xor(&mut self, x: Self::Word, y: Self::Word) -> Result<Self::Word, Error>;
+    fn shr(&mut self, x: Self::Word, n: u64) -> Result<Self::Word, Error>;
+    fn shl128(&mut self, x: Self::Word, n: u32) -> Result<Self::Word, Error>;
+
+    // Multiplication by a fixed nonzero scalar: XOR of its set-bit shifts.
+    fn times(&mut self, x: Self::Word, mut k: u64) -> Result<Self::Word, Error> {
+        let mut result = self.shl128(x, k.trailing_zeros())?;
+        k &= k - 1;
+        while k != 0 {
+            let product = self.shl128(x, k.trailing_zeros())?;
+            result = self.xor(result, product)?;
+            k &= k - 1;
+        }
+        Ok(result)
+    }
+
+    fn pair(&mut self, x: Self::Word, lo: u64, hi: u64) -> Result<Self::Word, Error> {
+        let a = self.bits(x, 0, 64)?;
+        let b = self.bits(x, 64, 64)?;
+        let a = self.times(a, lo)?;
+        let b = self.times(b, hi)?;
+        self.xor(a, b)
+    }
+
+    fn collapse(&mut self, [mut x, b, c, d]: [Self::Word; 4]) -> Result<Self::Word, Error> {
+        const K4: u64 = 0x1_4cd0_0bd6;
+        for next in [b, c, d] {
+            let folded = self.pair(x, 0xf20c_0dfe, K4)?;
+            x = self.xor(folded, next)?;
+        }
+        let hi = self.shr(x, 64)?;
+        let lo = self.bits(x, 0, 64)?;
+        let product = self.times(lo, K4)?;
+        let y = self.xor(product, hi)?;
+        let hi = self.shr(y, 32)?;
+        let lo = self.bits(y, 0, 32)?;
+        let product = self.times(lo, 0xdd45_aab8)?;
+        let r = self.xor(hi, product)?;
+        let r64 = self.bits(r, 0, 64)?;
+        let quotient = self.times(r64, 0xdea7_13f1)?;
+        let q = self.bits(quotient, 0, 32)?;
+        let correction = self.times(q, 0x1_05ec_76f1)?;
+        let reduced = self.xor(r, correction)?;
+        self.bits(reduced, 32, 32)
+    }
+}
+
+impl Polynomial for RawExprArena {
+    type Word = ExprId;
+    fn bits(&mut self, x: ExprId, lo: u16, width: u16) -> Result<ExprId, Error> {
+        extract(self, x, lo, width)
+    }
+    fn xor(&mut self, x: ExprId, y: ExprId) -> Result<ExprId, Error> {
+        self.apply(RawOp::BvXor, &[x, y])
+    }
+    fn shr(&mut self, x: ExprId, n: u64) -> Result<ExprId, Error> {
+        let shift = self.bv(BvVal::from_u64(n, 128));
+        self.apply(RawOp::LShr, &[x, shift])
+    }
+    fn shl128(&mut self, x: ExprId, n: u32) -> Result<ExprId, Error> {
+        let RawSort::Bv(width) = self.sort(x)? else {
+            return Err(Error::InvalidTerm);
+        };
+        let wide = self.apply(RawOp::Zext(128 - width.get()), &[x])?;
+        let shift = self.bv(BvVal::from_u64(u64::from(n), 128));
+        self.apply(RawOp::Shl, &[wide, shift])
+    }
+}
+
+impl Polynomial for Terms {
+    type Word = Term;
+    fn bits(&mut self, x: Term, lo: u16, width: u16) -> Result<Term, Error> {
+        Ok(self.extract(x, u32::from(lo + width - 1), lo.into()))
+    }
+    fn xor(&mut self, x: Term, y: Term) -> Result<Term, Error> {
+        Ok(self.bvxor(x, y))
+    }
+    fn shr(&mut self, x: Term, n: u64) -> Result<Term, Error> {
+        let shift = self.bv_u64(n, 128);
+        Ok(self.bvlshr(x, shift))
+    }
+    fn shl128(&mut self, x: Term, n: u32) -> Result<Term, Error> {
+        let wide = self.zext(x, 128 - self.width(x));
+        let shift = self.bv_u64(u64::from(n), 128);
+        Ok(self.bvshl(wide, shift))
+    }
+}
+
+pub(super) fn lane(raw: &mut RawExprArena, x: ExprId) -> Result<ExprId, Error> {
+    raw.pair(x, 0x740e_ef02, 0x9e4a_ddf8)
+}
+
+pub(super) fn barrett(raw: &mut RawExprArena, z: ExprId) -> Result<ExprId, Error> {
+    let lanes = unpack(raw, z)?;
+    raw.collapse(lanes)
+}
+
+pub(super) fn step(s: &mut Terms, mut z: Lanes, data: Lanes) -> Result<Lanes, Error> {
+    for (x, input) in z.iter_mut().zip(data) {
+        let folded = s.pair(*x, 0x740e_ef02, 0x9e4a_ddf8)?;
+        *x = s.bvxor(folded, input);
+    }
+    Ok(z)
+}
+
+pub(super) fn compact(s: &mut Terms, lanes: Lanes) -> Result<Term, Error> {
+    s.collapse(lanes)
 }
 
 fn projection_body() -> Result<Body, Error> {
@@ -112,7 +191,7 @@ fn barrett_plan<'a>(s: &mut Solver, body: &'a Body, m: AffineMap) -> Result<(Pro
         let lo = i as u32 * 128;
         s.extract(x, lo + 127, lo)
     });
-    let lhs = compact(s, z);
+    let lhs = compact(s, z)?;
     let rhs = m.apply(s, x)?;
     let equation = s.eq(lhs, rhs);
     plan.ensures("Barrett = M", equation)?;

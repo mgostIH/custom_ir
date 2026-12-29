@@ -74,31 +74,14 @@ impl Image {
         )?)
     }
 
-    // All annotation labels designate single-block instructions. Resolve the
-    // actual PCs through lossless provenance, never through guessed CFG IDs.
+    // Select the instruction entry, not a trap or continuation block of the
+    // same memory instruction. Never guess CFG IDs.
     pub fn block(&self, body: &Body, name: &str) -> Result<BlockId> {
         let pc = *self
             .symbols
             .get(name)
             .ok_or_else(|| format!("missing {name}"))?;
-        let machine = body
-            .program()
-            .machine_body()
-            .ok_or("not machine evidence")?;
-        let mut blocks = machine.provenance.iter().filter_map(|(&site, bundle)| {
-            if let Site::Term(block) = site
-                && bundle.first()?.address.pc == pc
-            {
-                Some(block)
-            } else {
-                None
-            }
-        });
-        let block = blocks.next().ok_or_else(|| format!("no block at {name}"))?;
-        if blocks.next().is_some() {
-            return Err(format!("ambiguous instruction at {name}").into());
-        }
-        Ok(block)
+        Ok(body.block_at(pc)?)
     }
 }
 

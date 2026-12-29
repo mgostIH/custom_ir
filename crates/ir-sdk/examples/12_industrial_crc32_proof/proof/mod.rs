@@ -2,8 +2,10 @@
 //! ir-eval on the same admitted bodies, not the host's CPUID or a JIT.
 mod algebra;
 mod image;
+mod lemmas;
 pub(crate) mod projection;
 mod scripts;
+mod stream;
 
 use image::{DATA, Image, execute};
 use ir_sdk::verify::script::*;
@@ -14,6 +16,22 @@ pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 fn vectors(fold: &Body, scalar: &Body, stream: &Body, combine: &Body) -> Result<()> {
     let powers = algebra::ladder()?;
     let data: Vec<u8> = (0..1000).map(|i| (i * 197 + 41) as u8).collect();
+    // Each input ends exactly at the end of RAM; all starts are unaligned.
+    let mut cases = 0;
+    for seed in [0, 0x1357_9bdf, u32::MAX] {
+        for n in (0..=65).chain([127, 128, 129, 192, 257, 1000]) {
+            let input = &data[..n];
+            let expected = algebra::checksum(seed, input);
+            if n == 0 {
+                assert_eq!(expected, seed);
+            }
+            for body in [scalar, fold] {
+                let actual = execute(body, [u64::from(seed), DATA, n as u64, 0], input)?;
+                assert_eq!(actual, expected, "seed={seed:08x}, n={n}");
+            }
+            cases += 1;
+        }
+    }
     for input in [
         &[][..],
         b"123456789",
@@ -50,24 +68,9 @@ fn vectors(fold: &Body, scalar: &Body, stream: &Body, combine: &Body) -> Result<
         assert_eq!(execute(combine, args, &[])?, expected, "len2={n}");
     }
     println!(
-        "ir-eval: empty=00000000 123456789=e3069283 63/64/65/128/1000 bytes + uint64 length extremes OK"
+        "ir-eval: {cases} unaligned scalar/fold cases (3 seeds, n=0..65,127,128,129,192,257,1000), 123456789=e3069283, streaming + combine uint64 extremes OK"
     );
     Ok(())
-}
-
-fn path(h: &LinearMap, label: &str, fit: bool) -> Result<AffineMap> {
-    let start = Instant::now();
-    let m = if fit {
-        algebra::synthesize()?
-    } else {
-        algebra::manual()?
-    };
-    algebra::check_projection(&m, h)?;
-    println!(
-        "{label}: LinearMap::then algebra OK, 0 SAT gates, {:.2?}",
-        start.elapsed()
-    );
-    Ok(m)
 }
 
 fn observer(image: &Image, body: &Body) -> Result<()> {
@@ -88,13 +91,12 @@ fn observer(image: &Image, body: &Body) -> Result<()> {
     Ok(())
 }
 
-fn negatives() -> Result<Vec<String>> {
+// Refute an actual machine obligation before looking for a concrete witness.
+// Timeouts, unsupported instructions and unreachable cuts are not rejections.
+fn negatives(cases: &[(&str, usize, &str)]) -> Result<Vec<String>> {
     let mut rejected = Vec::new();
-    for (name, n, clause) in [
-        ("WRONG_CONSTANT", 128, "lane transition"),
-        ("WRONG_SELECTOR", 128, "lane transition"),
-        ("WRONG_TAIL", 65, "all bytes consumed"),
-    ] {
+    for &(name, n, clause) in cases {
+        let start = Instant::now();
         let image = Image::build(Some(name))?;
         let body = image.lift("crc32c_fold")?;
         let mut s = scripts::solver();
@@ -114,7 +116,8 @@ fn negatives() -> Result<Vec<String>> {
         let actual = execute(&body, [0, DATA, n as u64, 0], &input)?;
         assert_ne!(actual, expected);
         println!(
-            "{name}: rejected ({clause}); ir-eval witness n={n}, got {actual:08x}, expected {expected:08x}"
+            "{name}: rejected ({clause}); ir-eval witness n={n}, got {actual:08x}, expected {expected:08x}, {:.2?}",
+            start.elapsed()
         );
         rejected.push(d.clause.clone());
     }
@@ -122,12 +125,14 @@ fn negatives() -> Result<Vec<String>> {
 }
 
 pub fn run() -> Result<Vec<String>> {
+    let start = Instant::now();
     let image = Image::build(None)?;
     let fold = image.lift("crc32c_fold")?;
     let scalar = image.lift("crc32c_scalar")?;
     let stream = image.lift("crc32c_stream")?;
     let combine = image.lift("crc32_combine")?;
     vectors(&fold, &scalar, &stream, &combine)?;
+    stream::prove(&image, &scalar, &fold)?;
     let show = |name: &str, result: Result<SealedTheorem>| -> Result<()> {
         let proof = result.map_err(|e| format!("{name}: {e}"))?;
         println!(
@@ -149,17 +154,30 @@ pub fn run() -> Result<Vec<String>> {
         "single-bit detection (all N, all positions) (crc32c_scalar)",
         scripts::detection(&image, &scalar),
     )?;
-    projection::prove_byte()?;
+    // Keep the independent R94 original-IR checks and receipt round trip.
     projection::prove_barrett()?;
-    println!("Barrett(z:bv512) = M(z): SealedTheorem Total/Conditional (0 SAT gates)");
-    println!(
-        "Round 95: consume this standalone pure-term lemma in the machine-level proof; crc32c_fold == crc32c_scalar remains open."
-    );
-    projection::reject_bad_column()?;
-    let h = algebra::block_transfer()?;
-    let manual = path(&h, "Path A (manual)", false)?;
-    let fitted = path(&h, "Path B (513 samples)", true)?;
-    assert_eq!(manual, fitted);
     observer(&image, &fold)?;
-    negatives()
+    projection::reject_bad_column()?;
+    lemmas::reject_polynomial()?;
+    let original = negatives(&[
+        ("WRONG_CONSTANT", 128, "lane transition"),
+        ("WRONG_SELECTOR", 128, "lane transition"),
+        ("WRONG_TAIL", 65, "all bytes consumed"),
+    ])?;
+    let extra = negatives(&[
+        ("WRONG_SEED", 64, "lane transition"),
+        ("WRONG_PACKING", 128, "lane transition"),
+        ("WRONG_LANE_ORDER", 64, "scalar state"),
+        ("WRONG_BARRETT", 64, "scalar state"),
+        ("WRONG_COMPLEMENT", 0, "complemented observer state"),
+        ("DUPLICATE_BYTE", 1, "scalar state"),
+        ("WRONG_LENGTH", 128, "cursor"),
+    ])?;
+    println!(
+        "W3-CRC: 2 total equivalences; {} expected failed proof attempts ({} ELF + polynomial + projection column); {:.2?} total",
+        original.len() + extra.len() + 2,
+        original.len() + extra.len(),
+        start.elapsed()
+    );
+    Ok(original)
 }

@@ -25,7 +25,11 @@ init64:
     movdqu 16(%rsi), %xmm1
     movdqu 32(%rsi), %xmm2
     movdqu 48(%rsi), %xmm3
+#ifdef WRONG_SEED
+    pxor %xmm4, %xmm1
+#else
     pxor %xmm4, %xmm0
+#endif
     mov $64, %ecx
 fold_head:
     mov %rdx, %r8
@@ -42,8 +46,13 @@ fold64:
     mov $0x9e4addf8, %eax              /* k2 = x^-448 */
     pinsrq $1, %rax, %xmm4
     movdqu   (%rsi,%rcx), %xmm8
+#ifdef WRONG_PACKING
+    movdqu 16(%rsi,%rcx), %xmm10
+    movdqu 32(%rsi,%rcx), %xmm9
+#else
     movdqu 16(%rsi,%rcx), %xmm9
     movdqu 32(%rsi,%rcx), %xmm10
+#endif
     movdqu 48(%rsi,%rcx), %xmm11
 #ifdef WRONG_SELECTOR
     fold %xmm0, %xmm12, 0x01
@@ -57,7 +66,11 @@ fold64:
     pxor %xmm9, %xmm1
     pxor %xmm10, %xmm2
     pxor %xmm11, %xmm3
+#ifdef WRONG_LENGTH
+    lea 63(%rcx), %rcx
+#else
     lea 64(%rcx), %rcx
+#endif
     jmp fold_head
 
 collapse:
@@ -66,9 +79,15 @@ collapse:
     movabs $0x14cd00bd6, %rax          /* k4 = x^-64 (even representative) */
     pinsrq $1, %rax, %xmm4
     fold %xmm0, %xmm5
+#ifdef WRONG_LANE_ORDER
+    pxor %xmm2, %xmm0
+    fold %xmm0, %xmm5
+    pxor %xmm1, %xmm0
+#else
     pxor %xmm1, %xmm0
     fold %xmm0, %xmm5
     pxor %xmm2, %xmm0
+#endif
     fold %xmm0, %xmm5
     pxor %xmm3, %xmm0
 
@@ -88,7 +107,11 @@ collapse:
 
     /* Reflected Barrett: q = (lo * mu) mod x^32. The low 32 bits of
      * r + q*Q vanish; the upper half is r*x^-32 modulo Q. */
+#ifdef WRONG_BARRETT
+    mov $0xdea713f0, %eax
+#else
     mov $0xdea713f1, %eax              /* mu = 1/Q mod x^32 */
+#endif
     movd %eax, %xmm4
     movabs $0x105ec76f1, %rax          /* reflected 33-bit 0x11edc6f41 */
     pinsrq $1, %rax, %xmm4
@@ -109,12 +132,18 @@ tail_head:
     cmp $0, %r8
 #endif
     jbe tail_done
+tail_byte:
     crc32b (%rsi,%rcx), %eax
+#ifdef DUPLICATE_BYTE
+    crc32b (%rsi,%rcx), %eax
+#endif
 tail_tick:
     lea 1(%rcx), %rcx
     jmp tail_head
 tail_done:
+#ifndef WRONG_COMPLEMENT
     not %eax
+#endif
     ret
 .size crc32c_fold, .-crc32c_fold
 
@@ -127,6 +156,7 @@ crc32c_scalar:
 scalar_head:
     cmp %rdx, %rcx
     jae scalar_done
+scalar_byte:
     crc32b (%rsi,%rcx), %eax
 scalar_tick:
     lea 1(%rcx), %rcx
