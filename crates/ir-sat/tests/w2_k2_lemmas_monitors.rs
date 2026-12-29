@@ -1477,5 +1477,85 @@ fn guarded_equality_is_consumed_at_cut_and_call_blocks_and_small_const_stays_bou
         Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
     ));
     assert!(s3.len() as u64 <= cap3);
+
+    // 4) Reject mismatched binding width (bv8 formal bound to bv16 parameter).
+    let mut f4 = Fixture::new()?;
+    let raw4 = &mut f4.raw;
+    let wide = raw4.declare("wide16", RawSort::bv(16)?);
+    let st4 = raw4.declare("st4", RawSort::bv(8)?);
+    let b4 = raw4.declare("b4", RawSort::bv(8)?);
+    let mut in4 = f4.monitor.reference.input();
+    in4.length = bv(raw4, 0, 64);
+    let zero8 = bv(raw4, 0, 8);
+    let step4 = raw4.apply(RawOp::Add, &[st4.expr(), b4.expr()])?;
+    f4.monitor.reference = StreamSpec::new(raw4, in4, zero8, st4, b4, step4, st4.expr())?;
+    f4.monitor.domain.bindings.insert(MachineSlot::Value(ValueId(0)), wide);
+    f4.monitor.points.clear();
+    let mut s4 = Solver::new();
+    let p4_prog = program(13, "fn @m8(%x:bv8) -> bv8 { entry: ret 0:bv8 }")?;
+    let p4 = plan(&mut s4, &p4_prog)?;
+    assert_eq!(
+        f4.monitor.check(&f4.raw, &mut s4, p4, 1).err(),
+        Some(Error::InvalidTerm)
+    );
+
+    // 5) Slice::new admission must reject when base/length/initial leave <18 slots.
+    let mut f5 = Fixture::new()?;
+    let raw5 = &mut f5.raw;
+    let mut in5 = f5.monitor.reference.input();
+    in5.base = bv(raw5, 0, 64);
+    in5.length = bv(raw5, 0, 64);
+    let z64 = bv(raw5, 0, 64);
+    let st5 = raw5.declare("st5", RawSort::bv(64)?);
+    let b5 = raw5.declare("b5", RawSort::bv(8)?);
+    f5.monitor.reference = StreamSpec::new(raw5, in5, z64, st5, b5, st5.expr(), st5.expr())?;
+    f5.monitor.domain.requested = raw5.boolean(true);
+    f5.monitor.points.clear();
+    let mut s5 = Solver::new();
+    let p5_prog = program(14, "fn @z64() -> bv64 { entry: ret 0:bv64 }")?;
+    let p5 = plan(&mut s5, &p5_prog)?;
+    let cap5 = s5.len() as u64 + 3;
+    let mut tight5 = budget(Work::UNLIMITED).with_peaks(Peaks {
+        live_nodes: cap5,
+        retained_bytes: u64::MAX,
+    });
+    assert!(matches!(
+        f5.monitor.check_with_budget(raw5, &mut s5, p5, 1, &mut tight5),
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    assert!(s5.len() as u64 <= cap5);
+
+    // 6) Small-const concat comparison covers both `0` and `1` (reversed order)
+    //    without splitting into 32 `Kind::Eq` nodes.
+    let mut f6 = Fixture::new()?;
+    let raw6 = &mut f6.raw;
+    let mut in6 = f6.monitor.reference.input();
+    in6.length = bv(raw6, 1, 64);
+    let st6 = raw6.declare("st128_1", RawSort::bv(128)?);
+    let b6 = raw6.declare("b6", RawSort::bv(8)?);
+    let mut rep6 = st6.expr();
+    for _ in 0..5 {
+        rep6 = raw6.apply(RawOp::Concat, &[rep6, rep6])?;
+    }
+    let one4096 = bv(raw6, 1, 4096);
+    let eq_rev = raw6.apply(RawOp::Eq, &[one4096, rep6])?;
+    let two128 = bv(raw6, 2, 128);
+    let step6 = raw6.apply(RawOp::Ite, &[eq_rev, two128, st6.expr()])?;
+    let obs6 = raw6.apply(RawOp::Extract { hi: 63, lo: 0 }, &[st6.expr()])?;
+    let init6 = bv(raw6, 0, 128);
+    f6.monitor.reference = StreamSpec::new(raw6, in6, init6, st6, b6, step6, obs6)?;
+    f6.monitor.points[0].state = init6;
+    f6.monitor.points[0].consume = Some(Consume::new([f6.bytes[0]])?);
+    let mut s6 = Solver::new();
+    let p6_prog = program(15, "fn @z64_one() -> bv64 { entry: ret 0:bv64 }")?;
+    let p6 = plan(&mut s6, &p6_prog)?;
+    let before6 = s6.len();
+    f6.monitor.check(&f6.raw, &mut s6, p6, 1)?;
+    let after6 = s6.len();
+    assert!(
+        after6 - before6 < 120,
+        "small-const concat comparison should stay bounded, grew by {}",
+        after6 - before6
+    );
     Ok(())
 }

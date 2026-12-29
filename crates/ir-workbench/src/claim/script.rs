@@ -219,10 +219,15 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> Result<(BTreeMap<String, us
     }
     let anchor = summary.requires();
     for (&block, inv) in summary.invocations() {
-        let callee = inv.callee().name();
-        let mut saw_witness = false;
+        let callee_summary = inv.callee();
+        let callee = callee_summary.name();
+        let mut structured = !callee_summary.requested_contract().universals().is_empty()
+            || !callee_summary.required_contract().universals().is_empty()
+            || callee_summary.inhabitation().is_some()
+            || !callee_summary.witnesses().imports().is_empty()
+            || !callee_summary.witnesses().exports().is_empty();
         for (name, actual) in inv.imports() {
-            saw_witness = true;
+            structured = true;
             match actual {
                 proof::ImportActual::Slot(slot) => {
                     roots.insert(
@@ -251,7 +256,7 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> Result<(BTreeMap<String, us
             }
         }
         for (name, target) in inv.targets() {
-            saw_witness = true;
+            structured = true;
             roots.insert(
                 format!(
                     "call.bb{}.callee.{}:{callee}.export_target.{}:{name}={}:{target}",
@@ -263,7 +268,7 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> Result<(BTreeMap<String, us
                 anchor,
             );
         }
-        if saw_witness {
+        if structured {
             roots.insert(
                 format!("call.bb{}.callee.{}:{callee}", block.0, callee.len()),
                 anchor,
@@ -1119,10 +1124,64 @@ mod tests {
             Ok((p, req))
         };
         let (p1, req1) = make_false_branch(&mut s, false)?;
-        let cert1 = check(&mut s, req1, &p1, 8)?.canonical_json()?;
+        let cert1 = check(&mut s, req1, &p1, 8)?;
+        assert!(
+            cert1.certificate().subjects[cert1.certificate().root.as_str()]
+                .roots
+                .keys()
+                .any(|k| k.starts_with("call.bb1.callee.")),
+            "site-pinned callee key must be emitted for bb1"
+        );
+        assert!(
+            cert1.certificate().subjects[cert1.certificate().root.as_str()]
+                .roots
+                .keys()
+                .any(|k| k.starts_with("call.bb3.callee.")),
+            "site-pinned callee key must be emitted for bb3"
+        );
+        let cert1_json = cert1.canonical_json()?;
         let (p2, req2) = make_false_branch(&mut s, true)?;
-        let err = recheck(&cert1, &mut s, req2, &p2, 8).expect_err("swapped callee must fail recheck");
+        let err = recheck(&cert1_json, &mut s, req2, &p2, 8)
+            .expect_err("swapped callee must fail recheck");
         assert_eq!(err, Error::Mismatch);
+
+        // Quantified callee with zero witness bindings must still get per-site key.
+        let qc = Procedure::new(&mut s, &child_prog)?;
+        let qrax = qc.entry().reg(ir_core::ast::RegId(0))?;
+        let qz = s.bv_u64(0, 64);
+        let qo = s.bv_u64(1, 64);
+        let qu = proof::Universal::new(
+            &mut s,
+            "qdom",
+            qz,
+            qo,
+            |s, _| Ok(s.eq(qrax, qz)),
+        )?;
+        let qtt = proof::LiveExpr::boolean(&mut s, true);
+        let qreq = proof::EntryContract::new(&s, qtt)?.for_all(qu);
+        let qreqd = proof::EntryContract::new(&s, qtt)?;
+        let qseed = {
+            let mut raw = proof::RawExprArena::new();
+            let r = raw.declare("rax", proof::RawSort::bv(64)?);
+            let z = raw.bv(proof::BvVal::from_u64(0, 64));
+            let eq = raw.apply(proof::RawOp::Eq, &[r.expr(), z])?;
+            let live_rax = qc.entry().live_reg(&s, ir_core::ast::RegId(0))?;
+            proof::LiveExpr::from_raw(&mut s, &raw, eq, &[(r, live_rax)])?
+        };
+        let qseed_obj = proof::InhabitationSeed::new(&s, qseed)?;
+        let qplan = proof::ContractPlan::new(qreq, qreqd, qseed_obj);
+        let qsummary = qc.check_contract(&mut s, &qplan, 2)?;
+        let mut qp = Procedure::new(&mut s, &caller_prog)?;
+        qp.call(BlockId(0), &qsummary)?;
+        let qtt2 = s.tt();
+        let qsealed = check(&mut s, qtt2, &qp, 4)?;
+        assert!(
+            qsealed.certificate().subjects[qsealed.certificate().root.as_str()]
+                .roots
+                .keys()
+                .any(|k| k.starts_with("call.bb0.callee.")),
+            "quantified witness-free callee must still be pinned per call site"
+        );
         Ok(())
     }
 }

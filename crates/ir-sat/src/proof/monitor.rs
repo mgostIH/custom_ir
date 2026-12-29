@@ -243,9 +243,22 @@ impl StreamMonitor {
         let roots = [domain.requested, input.base, input.length, spec.initial];
         let order = scoped_order(raw, &roots, Some(&scope))?;
         let mut entry = HashMap::with_capacity(order.len());
+        attempt.reserve(
+            Work {
+                expression_nodes: order.len() as u64,
+                ..Work::default()
+            },
+            Peaks {
+                live_nodes: s.len() as u64,
+                ..Peaks::default()
+            },
+        )?;
         lower_bounded_raw(raw, s, &order, &bindings, &mut entry, attempt)?;
         let base = entry.get(&input.base).copied().ok_or(Error::InvalidTerm)?;
         let length = entry.get(&input.length).copied().ok_or(Error::InvalidTerm)?;
+        // Slice::new creates up to 16 nodes (endpoints, subtraction, wrap check,
+        // canonical extension checks) plus the `plan.requires` conjunction.
+        attempt.reserve_nodes(s.len().saturating_add(18), 0)?;
         let input = Slice::new(s, plan.target(), plan.entry().ram(), base, length)?;
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
@@ -257,7 +270,16 @@ impl StreamMonitor {
         // open solver lambda first could already split a shared concat into
         // a different equality for every occurrence.
         let order = raw.topological(&[spec.state.expr(), spec.observe])?;
-        attempt.reserve_nodes(s.len().saturating_add(1), 1)?;
+        attempt.reserve(
+            Work {
+                expression_nodes: (order.len() + 1) as u64,
+                ..Work::default()
+            },
+            Peaks {
+                live_nodes: s.len().saturating_add(1) as u64,
+                ..Peaks::default()
+            },
+        )?;
         let state_term = s.declare("state", super::witness::sort(spec.state_sort));
         let mut lambda = HashMap::with_capacity(order.len());
         lambda.insert(spec.state.expr(), state_term);
@@ -323,6 +345,16 @@ impl Run<'_> {
             }
         }
         let order = scoped_order(raw, &roots, Some(&scope))?;
+        attempt.reserve(
+            Work {
+                expression_nodes: order.len() as u64,
+                ..Work::default()
+            },
+            Peaks {
+                live_nodes: s.len() as u64,
+                ..Peaks::default()
+            },
+        )?;
         let mut local = HashMap::with_capacity(order.len());
         lower_bounded_raw(raw, s, &order, &pairs, &mut local, attempt)?;
         let cursor = point.state().ghost(CURSOR)?;
@@ -330,6 +362,7 @@ impl Run<'_> {
         let length = self.input.length();
         let machine_cursor = local.get(&at.cursor).copied().ok_or(Error::InvalidTerm)?;
         let machine_state = local.get(&at.state).copied().ok_or(Error::InvalidTerm)?;
+        attempt.reserve_nodes(s.len().saturating_add(8), 0)?;
         let position = s.eq(cursor, machine_cursor);
         let related = s.eq(state, machine_state);
         let inside = s.bvule(cursor, length);
@@ -528,37 +561,52 @@ fn lower_bounded_raw(
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn concat_eq_small(
         s: &mut Solver,
-        term: Term,
+        root: Term,
         want_one: bool,
         memo: &mut HashMap<(Term, bool), Term>,
         attempt: &mut AttemptBudget,
         limit: u64,
     ) -> Result<Term, Error> {
-        if let Some(&cached) = memo.get(&(term, want_one)) {
-            return Ok(cached);
-        }
-        let result = if s.kind(term) == Kind::Concat {
-            let (hi, lo) = (s.arg(term, 0), s.arg(term, 1));
-            let hi_eq = concat_eq_small(s, hi, false, memo, attempt, limit)?;
-            let lo_eq = concat_eq_small(s, lo, want_one, memo, attempt, limit)?;
-            reserve_step(s, attempt, limit, 1)?;
-            s.and2(hi_eq, lo_eq)
-        } else {
-            let w = s.width(term);
-            reserve_step(s, attempt, limit, 1)?;
-            let c = if want_one {
-                s.bv_u64(1, w)
+        let mut stack = vec![(root, want_one, false)];
+        while let Some((term, one, expanded)) = stack.pop() {
+            if memo.contains_key(&(term, one)) {
+                continue;
+            }
+            if s.kind(term) == Kind::Concat {
+                let (hi, lo) = (s.arg(term, 0), s.arg(term, 1));
+                if !expanded {
+                    stack.push((term, one, true));
+                    stack.push((lo, one, false));
+                    stack.push((hi, false, false));
+                } else {
+                    let hi_eq = memo[&(hi, false)];
+                    let lo_eq = memo[&(lo, one)];
+                    reserve_step(s, attempt, limit, 1)?;
+                    memo.insert((term, one), s.and2(hi_eq, lo_eq));
+                }
             } else {
-                s.bv_zero(w)
-            };
-            reserve_step(s, attempt, limit, 1)?;
-            s.eq(term, c)
-        };
-        memo.insert((term, want_one), result);
-        Ok(result)
+                let w = s.width(term);
+                reserve_step(s, attempt, limit, 1)?;
+                let c = if one { s.bv_u64(1, w) } else { s.bv_zero(w) };
+                reserve_step(s, attempt, limit, 1)?;
+                memo.insert((term, one), s.eq(term, c));
+            }
+        }
+        Ok(memo[&(root, want_one)])
+    }
+
+    // Match `RawExprArena::lower_bound` binding checks before lowering any node:
+    // validate arena membership, exact sort equality, and duplicate declarations.
+    let mut bound = HashMap::with_capacity(pairs.len());
+    for &(decl, term) in pairs {
+        if term.index() >= s.len()
+            || super::witness::sort(raw.sort(decl.expr())?) != s.sort(term)
+            || bound.insert(decl.expr(), term).is_some()
+        {
+            return Err(Error::InvalidTerm);
+        }
     }
 
     // Even without recursive rewrites, concat and add can regroup an
@@ -576,8 +624,8 @@ fn lower_bounded_raw(
                 if values.contains_key(&id) {
                     continue;
                 }
-                if let Some(&(_, bound)) = pairs.iter().find(|&&(d, _)| d.expr() == id) {
-                    bound
+                if let Some(&term) = bound.get(&id) {
+                    term
                 } else {
                     continue;
                 }

@@ -107,6 +107,27 @@ pub(super) fn reserve(s: &Solver, attempt: &mut AttemptBudget, nodes: usize) -> 
     Ok(attempt.reserve_nodes(s.len(), nodes)?)
 }
 
+fn lower_charged(
+    raw: &RawExprArena,
+    s: &mut Solver,
+    order: Vec<ExprId>,
+    bindings: &[(DeclId, Term)],
+    prepaid: usize,
+    attempt: &mut AttemptBudget,
+) -> Result<super::Lowering, Error> {
+    let before = s.len();
+    let result = raw.lower_bound(s, order, bindings);
+    let extra = s.len().saturating_sub(before).saturating_sub(prepaid);
+    if extra > 0 {
+        attempt.charge_batch(Work {
+            expression_nodes: extra as u64,
+            ..Work::default()
+        })?;
+    }
+    reserve(s, attempt, 0)?;
+    result
+}
+
 /// Inspect syntax before even `x == x` can erase a hidden symbol. These
 /// equations have no binder scope: a bounded clause must first instantiate
 /// its index, not export a free occurrence of the binder as a parameter.
@@ -218,17 +239,7 @@ impl LemmaStatement {
         )?;
         let before_lower = s.len();
         reserve(s, attempt, order.len() + instances.len() + 2)?;
-        let lowering = raw.lower_bound(s, order.clone(), &[]);
-        let grown = s.len().saturating_sub(before_lower);
-        let extra = grown.saturating_sub(order.len());
-        if extra > 0 {
-            attempt.charge_batch(Work {
-                expression_nodes: extra as u64,
-                ..Work::default()
-            })?;
-        }
-        reserve(s, attempt, 0)?;
-        let lowering = lowering?;
+        let lowering = lower_charged(raw, s, order.clone(), &[], order.len(), attempt)?;
         let mut assumptions = self
             .premises
             .iter()
@@ -244,9 +255,9 @@ impl LemmaStatement {
         let eq = s.eq(left, right);
         assumptions.push(s.not(eq));
         let post_extra = s.len().saturating_sub(before_lower).saturating_sub(order.len() + instances.len() + 2);
-        if post_extra > extra {
+        if post_extra > 0 {
             attempt.charge_batch(Work {
-                expression_nodes: (post_extra - extra) as u64,
+                expression_nodes: post_extra as u64,
                 ..Work::default()
             })?;
         }
@@ -325,8 +336,10 @@ impl CheckedTermLemma {
             // formal occurrences in the guard templates. Nothing is interned
             // in the caller's raw DAG until every side condition has passed.
             let guards = raw.topological(&stmt.premises)?;
-            reserve(s, attempt, order.len() + guards.len() + stmt.premises.len())?;
-            let lowered = raw.lower_bound(s, order, &[])?;
+            let order_len = order.len();
+            let guards_len = guards.len();
+            reserve(s, attempt, order_len + guards_len + stmt.premises.len())?;
+            let lowered = lower_charged(raw, s, order, &[], order_len, attempt)?;
             let mut assumptions = context
                 .iter()
                 .map(|&id| lowered.term(s, id))
@@ -336,7 +349,7 @@ impl CheckedTermLemma {
                 .iter()
                 .map(|&(key, value)| Ok((key, lowered.term(s, value)?)))
                 .collect::<Result<Vec<_>, Error>>()?;
-            let instantiated = raw.lower_bound(s, guards, &replacements)?;
+            let instantiated = lower_charged(raw, s, guards, &replacements, guards_len, attempt)?;
             for &id in &stmt.premises {
                 let term = instantiated.term(s, id)?;
                 if !assumptions.contains(&term) {
@@ -514,8 +527,10 @@ impl Procedure<'_> {
         let mut roots = application.context.to_vec();
         roots.extend([left, right]);
         let order = scoped_order(raw, &roots, Some(&scope))?;
-        reserve(s, attempt, order.len() + application.context.len() + 2)?;
-        let lowered = raw.lower_bound(s, order, &pairs)?;
+        let order_len = order.len();
+        let before = s.len();
+        reserve(s, attempt, order_len + application.context.len() + 2)?;
+        let lowered = lower_charged(raw, s, order, &pairs, order_len, attempt)?;
         let (left, right) = (lowered.term(s, left)?, lowered.term(s, right)?);
         let equality = s.eq(left, right);
         let mut guard = s.tt();
@@ -524,6 +539,16 @@ impl Procedure<'_> {
             guard = s.and2(guard, term);
         }
         let consequence = s.implies(guard, equality);
+        let extra = s
+            .len()
+            .saturating_sub(before)
+            .saturating_sub(order_len + application.context.len() + 2);
+        if extra > 0 {
+            attempt.charge_batch(Work {
+                expression_nodes: extra as u64,
+                ..Work::default()
+            })?;
+        }
         reserve(s, attempt, 0)?;
         if !application.context.is_empty() {
             point.clauses.assert(label, guard);
