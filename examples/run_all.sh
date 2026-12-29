@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the Round 90+ thin-launcher smoke checks and all 13 compiled ir-sdk Rust examples.
+# Runs the Round 90+ thin-launcher smoke checks and all 14 compiled ir-sdk Rust examples.
 # Legacy CLI showcase demos (01..05, 07..09) called retired CLI subcommands removed in R90;
-# their full workflows live in the typed ir-sdk examples (01..13) and `custom-ir self-test`.
+# their full workflows live in the typed ir-sdk examples (01..14) and `custom-ir self-test`.
 # Pass --require-all (or REQUIRE_ALL=1) to turn skipped optional live/Lean checks into errors.
 set -euo pipefail
 
@@ -99,7 +99,7 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== ir-sdk Rust Examples (01..13) ==="
+echo "=== ir-sdk Rust Examples (01..14) ==="
 SDK_PASSED=0
 SDK_SKIPPED=0
 SDK_EXAMPLES=(
@@ -116,6 +116,7 @@ SDK_EXAMPLES=(
     11_rle_roundtrip_proof
     12_industrial_crc32_proof
     13_live_dynamic_unpacker
+    14_overlapping_memmove
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()
