@@ -500,17 +500,21 @@ impl<const N: usize> PhaseGraph<N> {
             expression_nodes: (s.len() - start) as u64,
             ..Work::default()
         })?;
-        let checked = result?;
+        // Diagnostic replay can intern concrete values after the last query.
+        // Only a successful result retains a checked plan.
+        let retained_bytes = result.as_ref().map_or(0, |checked| {
+            size_of::<Checked>()
+                + checked.evidence.capacity() * size_of::<(Origin, UnsatCert)>()
+                + checked.plan.storage_bytes()
+        });
         attempt.reserve(
             Work::default(),
             Peaks {
                 live_nodes: s.len() as u64,
-                retained_bytes: (size_of::<Checked>()
-                    + checked.evidence.capacity() * size_of::<(Origin, UnsatCert)>()
-                    + checked.plan.storage_bytes()) as u64,
+                retained_bytes: retained_bytes as u64,
             },
         )?;
-        Ok(checked)
+        result
     }
 
     fn run(
@@ -534,9 +538,28 @@ impl<const N: usize> PhaseGraph<N> {
         let mut queries = Vec::new();
         let exact = proposed.is_some();
         if let Some(proposed) = proposed {
-            boolean(s, proposed)?;
-            let missing = s.not(proposed);
+            let entry_witness = record_witness(
+                &mut obligations,
+                root_context,
+                Origin::Entry,
+                LiveExpr::new(s, domain),
+                WitnessKind::Entry,
+            );
+            // Reserve the ID, but let domain check inhabitation before
+            // allocating the negation needed for coverage.
             let coverage = ObligationId(arena, obligations.len());
+            logic::domain(s, domain, proposed, |s, query, roots| {
+                let purpose = match query {
+                    DomainQuery::Inhabited => QueryPurpose::Witness {
+                        kind: WitnessKind::Entry,
+                        obligation: entry_witness,
+                    },
+                    DomainQuery::CoversRequested => QueryPurpose::RejectAny(Box::new([coverage])),
+                };
+                queries.push(QueryPlan::live(s, roots, purpose));
+                options.query(s, roots)
+            })?;
+            let missing = s.not(proposed);
             obligations.push(Obligation {
                 id: coverage,
                 context: root_context,
@@ -552,24 +575,6 @@ impl<const N: usize> PhaseGraph<N> {
                     EvidenceKind::Solver
                 },
             });
-            let entry_witness = record_witness(
-                &mut obligations,
-                root_context,
-                Origin::Entry,
-                LiveExpr::new(s, domain),
-                WitnessKind::Entry,
-            );
-            logic::domain(s, domain, proposed, |s, query, roots| {
-                let purpose = match query {
-                    DomainQuery::Inhabited => QueryPurpose::Witness {
-                        kind: WitnessKind::Entry,
-                        obligation: entry_witness,
-                    },
-                    DomainQuery::CoversRequested => QueryPurpose::RejectAny(Box::new([coverage])),
-                };
-                queries.push(QueryPlan::live(s, roots, purpose));
-                options.query(s, roots)
-            })?;
         }
         let cuts =
             self.phases.iter().enumerate().filter_map(|(i, phase)| {

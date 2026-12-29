@@ -62,6 +62,8 @@ NONDET_CLOCK_ATOMIC = re.compile(
     r"\b(?:Instant|SystemTime|AtomicBool|AtomicU8|AtomicU16|AtomicU32|AtomicU64|AtomicUsize|AtomicI8|AtomicI16|AtomicI32|AtomicI64|AtomicIsize|AtomicPtr)\b"
 )
 
+# These four XID_Start characters are not word characters in Python's re.
+IDENTIFIER = re.compile(r"(?:[^\W\d]|[\u1885\u1886\u2118\u212e])\w*")
 # Recognize literals before identifiers, and characters before lifetimes.
 RUST_TOKEN = re.compile(r"""
       (?P<line>//) | (?P<block>/\*)
@@ -69,11 +71,10 @@ RUST_TOKEN = re.compile(r"""
     | (?P<string>[bc]?")
     | (?P<char>b?'(?:[^'\\\r\n\t]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.))')
     | (?P<number>[0-9][0-9_]*)
-    | (?P<ident>'?(?:r\#)?[^\W\d]\w*)
+    | (?P<ident>'?(?:r\#)?%s)
     | [^\s\u200e\u200f]
-""", re.VERBOSE | re.DOTALL)
+""" % IDENTIFIER.pattern, re.VERBOSE | re.DOTALL)
 BLOCK_MARKER = re.compile(r"/\*|\*/")
-IDENTIFIER = re.compile(r"[^\W\d]\w*")
 STRING_BODY = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
 RAW_PATH = re.compile(r'r(#{0,255})"(.*)"\1', re.DOTALL)
 PATH_ESCAPE = re.compile(r'\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|(\n[ \t\r\n]*)|(.))', re.DOTALL)
@@ -95,6 +96,11 @@ def line_end(source: str, pos: int) -> int:
     return len(source) if end < 0 else end + 1
 
 
+def doc_comment(source: str, pos: int) -> bool:
+    return (source.startswith(("///", "//!", "/**", "/*!"), pos)
+            and not source.startswith(("////", "/**/", "/***"), pos))
+
+
 def shebang_end(source: str) -> int:
     if not source.startswith("#!"):
         return 0
@@ -104,13 +110,9 @@ def shebang_end(source: str) -> int:
         pos = match.end()
         if match[0] == "[":
             return 0
-        if match.lastgroup == "line" and (
-            not source.startswith(("//!", "///"), match.start()) or source.startswith("////", match.start())
-        ):
+        if match.lastgroup == "line" and not doc_comment(source, match.start()):
             pos = line_end(source, pos)
-        elif match.lastgroup == "block" and (
-            not source.startswith(("/*!", "/**"), match.start()) or source.startswith(("/**/", "/***"), match.start())
-        ):
+        elif match.lastgroup == "block" and not doc_comment(source, match.start()):
             try:
                 pos = block_comment_end(source, pos)
             except ValueError:
@@ -128,18 +130,26 @@ def identifier_end(source: str, pos: int) -> int:
     return pos
 
 
-def rust_tokens(source: str) -> Iterator[tuple[str, int]]:
+DocComments = list[tuple[int, int]]
+
+
+def rust_tokens(source: str, docs: list[DocComments] | None = None) -> Iterator[tuple[str, int]]:
     """Yield significant tokens and offsets, keeping literals opaque."""
     pos = shebang_end(source)
+    group = None
     while match := RUST_TOKEN.search(source, pos):
         start, pos = match.span()
         kind = match.lastgroup
-        if kind == "line":
-            pos = line_end(source, pos)
+        if kind in ("line", "block"):
+            pos = line_end(source, pos) if kind == "line" else block_comment_end(source, pos)
+            if docs is not None and doc_comment(source, start):
+                if group is None:
+                    group = []
+                    docs.append(group)
+                group.append((start, pos))
             continue
-        if kind == "block":
-            pos = block_comment_end(source, pos)
-            continue
+        # A fence on one item cannot consume the next item's documentation.
+        group = None
         if kind == "raw":
             close = '"' + match["raw"]
             end = source.find(close, pos)
@@ -157,6 +167,39 @@ def rust_tokens(source: str) -> Iterator[tuple[str, int]]:
         elif kind == "ident":
             pos = identifier_end(source, pos)
         yield source[start:pos], start
+
+
+def rust_doctests(source: str, docs: DocComments) -> Iterator[tuple[int, str]]:
+    """Extract fenced Rust examples, retaining the first source line for diagnostics."""
+    fence = ""
+    first = 0
+    code: list[str] = []
+    for start, end in docs:
+        block = source[start + 1] == "*"
+        body = source[start + 3:end - 2 if block else end]
+        for i, line in enumerate(body.splitlines()):
+            if block:
+                line = line.lstrip().removeprefix("*")
+            text = line.strip()
+            if fence:
+                if text.startswith(fence) and not text.strip(fence[0]):
+                    if first:
+                        yield first, "\n".join(code)
+                        code.clear()
+                    fence = ""
+                elif first:
+                    # Rustdoc includes hidden lines and unescapes a leading ##.
+                    code.append(text[1:] if text.startswith(("# ", "##")) or text == "#" else line)
+            elif opening := re.fullmatch(r"(`{3,}|~{3,})([^`]*)", text):
+                fence, info = opening.groups()
+                tags = re.split(r"[\s,]+", info.strip())
+                rust = not info.strip() or "rust" in tags or re.fullmatch(
+                    r"no_run|should_panic|compile_fail|ignore(?:-.*)?|test_harness|standalone_crate|edition\d+",
+                    tags[0],
+                )
+                first = source.count("\n", 0, start) + i + 2 if rust else 0
+    if fence and first:
+        yield first, "\n".join(code)
 
 
 def meta_args(tokens: list[str]) -> Iterator[list[str]]:
@@ -225,17 +268,22 @@ def literal_path(token: str) -> str:
         raise ValueError("invalid escape in Rust source path") from error
 
 
-def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[Path, str, str]]:
+def check_source(path: Path, source: str, root_module: bool, *, doctest_line: int = 0) -> Iterator[tuple[Path, str, str]]:
     """Audit the token stream and yield source references with diagnostic locations."""
+    checker = path.is_relative_to(CHECKER_DIR)
+    docs = [] if checker and not doctest_line else None
     try:
-        lexed = list(rust_tokens(source))
+        lexed = list(rust_tokens(source, docs))
     except ValueError as error:
         raise ValueError(f"{path}: {error}") from error
+    if docs:
+        for group in docs:
+            for first, example in rust_doctests(source, group):
+                yield from check_source(path, example, False, doctest_line=first)
     tokens = [token for token, _ in lexed]
-    checker = path.is_relative_to(CHECKER_DIR)
 
     def location(index: int) -> str:
-        line = source.count("\n", 0, lexed[index][1]) + 1
+        line = source.count("\n", 0, lexed[index][1]) + (doctest_line or 1)
         return f"{path}:{line}"
 
     def reference(index: int, arg: list[str], kind: str) -> tuple[str, str]:
@@ -362,7 +410,7 @@ def check_source(path: Path, source: str, root_module: bool) -> Iterator[tuple[P
 
     if path in (ADAPTER_MAIN, MGBA_LIB, MGBA_MAIN) and not has_deny:
         raise ValueError(f"{path}: expected #![deny(unsafe_code)] among leading inner attributes")
-    if path == CHECKER_LIB and not has_forbid:
+    if path == CHECKER_LIB and not doctest_line and not has_forbid:
         raise ValueError(f"{path}: expected #![forbid(unsafe_code)] among leading inner attributes")
 
 

@@ -346,6 +346,24 @@ impl Execution<2> for Schedule {
 }
 
 #[test]
+fn empty_requested_domain_needs_no_spare_term_for_coverage() -> Result<(), Error> {
+    let mut s = Solver::with_config(sat_smt::Config {
+        term_limit: 2, // false and the fresh proposal; no room for its negation
+        ..Default::default()
+    });
+    let requested = s.ff();
+    let proposed = s.declare_bool("proposed");
+    assert_eq!(s.len() as u64, s.config().term_limit);
+    assert_eq!(
+        sequential()?
+            .check_exact(&mut s, requested, proposed, &Schedule::Correct, 8)
+            .expect_err("empty domain"),
+        Error::EmptyDomain(Origin::Entry)
+    );
+    Ok(())
+}
+
+#[test]
 fn short_or_prologue_bulk_tail_covers_every_length() -> Result<(), Error> {
     let plan = sequential()?;
     let proof = check(&plan, &Schedule::Correct, 8)?;

@@ -822,6 +822,42 @@ fn independently_requested_domain_and_diagnostic_replay_share_attempt_accounting
 }
 
 #[test]
+fn diagnostic_replay_counts_concrete_returns_against_the_live_node_cap() -> Test {
+    let program = ir(
+        0,
+        "fn @toggle(%x:bv8) -> bv8 { entry: %y:bv8 = xor %x, 85:bv8\n ret %y }",
+    )?;
+    let run = |live_nodes, steps| -> Result<_, Error> {
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &program)?;
+        let input = s.bv_u64(0xb1, 8);
+        p.requested = s.eq(p.entry().value(ValueId(0))?, input);
+        p.ensures.assert("never", s.ff());
+        let mut attempt = budget().with_peaks(Peaks {
+            live_nodes,
+            retained_bytes: u64::MAX,
+        });
+        let result =
+            p.check_requested_with_replay_and_budget(&mut s, p.requested, 1, steps, &mut attempt);
+        Ok((result, attempt.peaks().live_nodes, s.len() as u64))
+    };
+
+    // The symbolic queries fit exactly; only replay interns 0xb1 ^ 0x55.
+    let (short, _, query_peak) = run(u64::MAX, 0)?;
+    assert!(matches!(short, Err(Error::Diagnostic(d))
+        if d.classification == Classification::InconclusiveReplay));
+    assert!(matches!(
+        run(query_peak, 2)?.0,
+        Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+    ));
+    let (replayed, peak, nodes) = run(u64::MAX, 2)?;
+    assert!(matches!(replayed, Err(Error::Diagnostic(d))
+        if d.classification == Classification::EntryReplayedCounterexample));
+    assert_eq!(peak, nodes);
+    Ok(())
+}
+
+#[test]
 fn ir_steps_gate_domain_queries_and_count_each_join_visit() -> Test {
     let program = ir(
         0,

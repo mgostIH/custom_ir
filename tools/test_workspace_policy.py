@@ -113,6 +113,51 @@ class WorkspacePolicy(unittest.TestCase):
         self.write(CHECKER, CHECKER_FORBID + "macro_rules! m { () => {} }")
         self.reject(CHECKER, "ir-cert-check forbids macro_rules")
 
+    def test_checker_matches_whole_rust_identifiers(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + """
+fn ℘macro_rules() {}
+fn r#℮include() {}
+fn x\u0301include_bytes() {}
+fn include_str\u0301() {}
+""")
+        check_workspace(self.root)
+        for token in ("macro_rules", "r#macro_rules"):
+            with self.subTest(token=token):
+                self.write(CHECKER, CHECKER_FORBID + f"{token}! m {{ () => {{}} }}")
+                self.reject(CHECKER, "ir-cert-check forbids macro_rules")
+
+    def test_checker_audits_fenced_rust_in_doc_comments(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        for source, token in (
+            ("/// ```rust\n/// macro_rules! m { () => {} }\n/// ```", "macro_rules"),
+            ("//! ```\n//! # use std::r#include as load;\n//! ```", "include"),
+            ('/**\n * ```rust,no_run\n * include_str!("a");\n * ```\n */', "include_str"),
+            ('/*!\n~~~no_run\nr#include_bytes!("a");\n~~~\n*/', "include_bytes"),
+            ('/// ```\n/// #[cfg_attr(test, path = "x.rs")] mod x;\n/// ```', "#[path]"),
+            ("/// ```text\nfn other() {}\n/// ```rust\n/// macro_rules! m {}\n/// ```", "macro_rules"),
+        ):
+            with self.subTest(source=source):
+                self.write(CHECKER, CHECKER_FORBID + source + "\nfn item() {}\n")
+                self.reject(CHECKER, f"ir-cert-check forbids {token}")
+
+    def test_checker_leaves_prose_non_rust_and_doctest_literals_opaque(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID + '''
+//! Reservations include scratch arrays. No `macro_rules` needed.
+/*! The include_bytes token is forbidden. */
+/// ```text
+/// macro_rules! display_only {}
+/// ```
+/// ```rust
+/// // include!("not code");
+/// assert_eq!("macro_rules", r#"macro_rules"#);
+/// ```
+/** Prose about `include_str` and `macro_rules`. */
+fn item() {}
+''')
+        check_workspace(self.root)
+
     def test_checker_forbids_module_redirects_including_nested_cfg_attr(self):
         self.member("ir-cert-check", CHECKER_LINTS)
         for attr in (
@@ -145,13 +190,17 @@ fn check() {
         (self.root / link).symlink_to(self.root / "crates/ordinary/src/lib.rs")
         self.reject(link, "symlink is not allowed")
 
-    def test_checker_forbids_implicit_and_explicit_custom_build_targets(self):
+    def test_checker_forbids_implicit_custom_build_target(self):
+        self.member("ir-cert-check", CHECKER_LINTS)
         self.write(CHECKER, CHECKER_FORBID)
-        for script, setting in (("build.rs", ""), ("generate.rs", 'build = "generate.rs"\n')):
-            with self.subTest(script=script):
-                self.member("ir-cert-check", setting + CHECKER_LINTS)
-                self.write(f"crates/ir-cert-check/{script}", "fn main() {}")
-                self.reject("crates/ir-cert-check/Cargo.toml", "forbids custom-build targets")
+        self.write("crates/ir-cert-check/build.rs", "fn main() {}")
+        self.reject("crates/ir-cert-check/Cargo.toml", "forbids custom-build targets")
+
+    def test_checker_forbids_explicit_custom_build_target(self):
+        self.member("ir-cert-check", 'build = "generate.rs"\n' + CHECKER_LINTS)
+        self.write(CHECKER, CHECKER_FORBID)
+        self.write("crates/ir-cert-check/generate.rs", "fn main() {}")
+        self.reject("crates/ir-cert-check/Cargo.toml", "forbids custom-build targets")
 
     def test_workspace_rejects_protocol_index_dev_dependency(self):
         self.resolve.return_value = DependencyAllowlistTests._metadata({
