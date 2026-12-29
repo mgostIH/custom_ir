@@ -281,16 +281,25 @@ fn one_flipped_bit_proves_disequality_but_distinct_coefficients_do_not() {
     p.conclusion = AffineConclusion::Different { bit: 0 };
     reject(&c, ErrorKind::InvalidRule);
     // Distinct variables differ in linear coefficients without a flipped constant bit.
-    let mut distinct = affine(0, 1, 3, vec![bit(0, 0), bit(1, 0)]);
+    let one = bv(1);
+    let mut distinct = affine(0, 1, 1, vec![bit(1, 0), bit(0, 0)]);
+    distinct.demanded_roots = vec![bit(1, 0), bit(0, 0)];
     distinct.assertion = Some(E(2));
     distinct.conclusion = AffineConclusion::Different { bit: 0 };
     let distinct = cert(
-        &[b, b],
-        vec![var(b, 0), var(b, 1), boolean(Op::Eq, &[0, 1])],
+        &[one, one],
+        vec![var(one, 0), var(one, 1), boolean(Op::Eq, &[0, 1])],
         Judgment::Refutation { formula: E(2) },
         Rule::Affine(distinct),
     );
-    reject(&distinct, ErrorKind::InvalidRule);
+    let err = verify(
+        &expected(&distinct),
+        &wire::encode(&distinct).expect("encode"),
+        CheckerLimits::default(),
+    )
+    .expect_err("distinct variable coefficients");
+    assert_eq!(err.kind, ErrorKind::InvalidRule);
+    assert_eq!(err.reason, "affine equation differs from normalized bits");
 }
 
 #[test]

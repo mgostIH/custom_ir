@@ -630,7 +630,28 @@ mod tests {
             ir_core::text::parse(&source)?,
         )?;
         let mut raw = RawExprArena::new();
-        let monitor = x86_monitor(&mut raw)?;
+        let mut monitor = constant_monitor(&mut raw, 64, 4096, 3)?;
+        let df = raw.declare("DF", RawSort::bv(1)?);
+        let zero = raw.bv(BvVal::zero(1));
+        monitor
+            .domain
+            .bindings
+            .insert(MachineSlot::Register(x86::DF), df);
+        monitor.domain.requested = raw.apply(RawOp::Eq, &[df.expr(), zero])?;
+        let snapshot = monitor.reference.input().snapshot;
+        let mut read = |address| {
+            let addr = raw.bv(BvVal::from_u64(address, 64));
+            raw.apply(RawOp::Select, &[snapshot.expr(), addr])
+        };
+        let bytes = [read(4096)?, read(4097)?];
+        let start = monitor.reference.initial();
+        monitor.points.push(StreamPoint {
+            block: BlockId(0),
+            bindings: MachineBindings::new(),
+            cursor: start,
+            state: start,
+            consume: Some(Consume::new(bytes)?),
+        });
         let run = |extra: u64| -> Result<_, Error> {
             let mut s = Solver::new();
             let mut plan = Procedure::new(&mut s, &body)?;
@@ -651,8 +672,11 @@ mod tests {
         let (baseline, growth) = run(u64::MAX)?;
         assert!(baseline.is_ok(), "{baseline:?}");
         assert!(growth > 0);
+        // Also assert the sweep crosses past install's annotate stage into
+        // finish's DF/MXCSR reservations (not just Slice::new's +18 preflight).
+        let mut reached_finish = false;
         for extra in 0..growth {
-            let result = run(extra)?.0;
+            let (result, stopped) = run(extra)?;
             assert!(
                 matches!(
                     result,
@@ -660,7 +684,11 @@ mod tests {
                 ),
                 "extra={extra}, growth={growth}, got {result:?}"
             );
+            if stopped >= growth.saturating_sub(11) {
+                reached_finish = true;
+            }
         }
+        assert!(reached_finish, "sweep never reached finish (growth={growth})");
         Ok(())
     }
 }
