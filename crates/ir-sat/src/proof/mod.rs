@@ -18,6 +18,7 @@ mod contract;
 mod cut;
 mod diagnostic;
 mod evidence;
+pub mod export_v2;
 mod expr;
 mod lemma;
 mod linear;

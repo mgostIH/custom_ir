@@ -1,19 +1,24 @@
-//! Independent, raw VC-fragment checker. No claim about IR translation, machine
-//! semantics, or a solver's normalization follows from acceptance.
+//! Independent raw VC checker and a separate, original-IR-bound theorem profile.
+//! Core VC acceptance alone makes no claim about IR translation or lifting.
 #![forbid(unsafe_code)]
 
 pub mod array;
 mod bitvec;
 pub mod budget;
+pub mod call;
 pub mod circuit;
 pub mod context;
 pub mod error;
 pub mod exchange;
 pub mod gf2;
+pub mod induction;
 pub mod judgment;
 pub mod lrat;
+pub mod machine;
+pub mod monitor;
 pub mod modular;
 pub mod syntax;
+pub mod theorem_v2;
 pub mod wire;
 
 pub use budget::{CheckerBudget, CheckerLimits};
