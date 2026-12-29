@@ -4,6 +4,7 @@
 
 - [`README.md`](../README.md) — project overview, quick start, and workspace layout.
 - [`crates/ir-sdk/API.md`](../crates/ir-sdk/API.md) — public typed `ir-sdk` API reference.
+- [`docs/rounds/R97H.md`](rounds/R97H.md) — Round 97H completion report (`sat_solver` `e6d6673a`, `custom_ir` `b16bdfb6`), structural hardening, `B1` scaling (`14`: `14.63 s → 8.75 s`, `11+12+14`: `86.99 s → 76.37 s`), `ReadMap` trigger classification, and `21/21` V34 parity.
 - [`docs/rounds/R97T.md`](rounds/R97T.md) — Round 97T checkpoint (`sat_solver` `169802ed`, `custom_ir` `dea57add`), `B1` relational bounds + `B2`/`B3` linear bridge, `-10.2%` CRC32C SAT gates, `21/21` V34 parity, and `R97H` handoff notes.
 - [`docs/rounds/R97P.md`](rounds/R97P.md) — Round 97P completion report (`sat_solver` `4ceee4d4`, `custom_ir` `674b230c`), engine retirement, contiguous span containment, symbolic `bvsub`, selective forwarding, and `4.21×` slow-example speedup (`355.19 s → 84.38 s`).
 - [`docs/rounds/R97.md`](rounds/R97.md) — Round 97 completion report (Campaign 1 done), linked RLE/CRC32C/`memmove` proofs, standalone algebraic `ir-cert-check`, ergonomics checkpoint, and `< 1 s` performance diagnosis.
