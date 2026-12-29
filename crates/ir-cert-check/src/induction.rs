@@ -426,6 +426,7 @@ fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
     {
         k.input(x)?;
     }
+    k.budget.charge(p.post_memory.len(), k.at)?;
     for u in &p.post_memory {
         k.budget.charge(u.values.len(), k.at)?;
         if u.values.len() != u.bound as usize || u.base.checked_add(u64::from(u.bound)).is_none() {
@@ -500,6 +501,7 @@ fn exit(
         k.budget.charge(16, k.at)?;
         k.equal(env.regs[k.reg(p, r)?], x, next()?, facts)?;
     }
+    k.budget.charge(p.post_memory.len(), k.at)?;
     for u in &p.post_memory {
         for (i, &x) in u.values.iter().enumerate() {
             k.budget.charge(32, k.at)?;
@@ -580,15 +582,7 @@ pub(crate) fn check(
     entry(k, p, d)?;
     for block in &p.original.blocks {
         if let Terminator::Call { site, .. } = &block.term {
-            k.budget.charge(site.dependencies.len(), k.at)?;
-            if !site.dependencies.is_sorted_by(|a, b| a < b)
-                || site
-                    .dependencies
-                    .last()
-                    .is_some_and(|&i| i as usize >= index)
-            {
-                return Err(k.at.invalid("non-topological dependency"));
-            }
+            site.check(k, p, index, &block.updates)?;
         }
     }
     let mut exits = 0;

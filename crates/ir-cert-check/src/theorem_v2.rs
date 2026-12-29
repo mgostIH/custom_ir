@@ -4,6 +4,7 @@
 //! The certificate is not an executable invocation or elimination capability.
 use crate::error::{ErrorLocation, Result};
 use crate::induction::{Induction, Procedure, Progress};
+use crate::machine::canonical;
 use crate::{
     Certificate, CheckerBudget, CheckerLimits, ContextId, ContextNode, Declaration, Expr, ExprId,
     Judgment, JudgmentChecker, Op, Ownership, ProofId, ProofNode, Section, Sort, TypedDag,
@@ -306,7 +307,6 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
     for (i, p) in subjects.iter().enumerate() {
         k.at = ErrorLocation::record(Section::Statement, i);
         if let Some(image) = &p.original.image {
-            let canonical = |x: u64| ((x << 16) as i64 >> 16) as u64 == x;
             k.budget.charge(p.cells.len(), k.at)?;
             if image.bytes.is_empty()
                 || image
@@ -377,6 +377,9 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             ),
             _ => return Err(at.invalid("wrong final theorem composition")),
         };
+    // Closure, call composition and (for simulations) compose() have now
+    // established that every subject belongs to the same image.
+    crate::call::check_targets(&mut k, &subjects, expected.len())?;
     Ok(Verified {
         grade,
         termination,

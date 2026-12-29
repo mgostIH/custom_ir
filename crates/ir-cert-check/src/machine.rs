@@ -22,6 +22,28 @@ pub struct Original {
     pub blocks: Vec<Block>,
 }
 
+impl Original {
+    /// Compare the executable SSA in the common statement arena. Ghost
+    /// updates and a site's choice of contracts are theorem annotations;
+    /// the machine continuation and its return address are not.
+    pub(crate) fn same_body(&self, other: &Self) -> bool {
+        self.abi == other.abi
+            && self.parameters == other.parameters
+            && self.returns == other.returns
+            && self.blocks.len() == other.blocks.len()
+            && self.blocks.iter().zip(&other.blocks).all(|(a, b)| {
+                a.params == b.params
+                    && a.instructions == b.instructions
+                    && a.term.same_control(&b.term)
+            })
+    }
+}
+
+/// The lifted profile uses sign-extended 48-bit virtual addresses.
+pub(crate) fn canonical(x: u64) -> bool {
+    ((x << 16) as i64 >> 16) as u64 == x
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
     pub id: u32,
@@ -63,6 +85,28 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    fn same_control(&self, other: &Self) -> bool {
+        if let (
+            Self::Call {
+                context,
+                target,
+                continuation,
+                site,
+            },
+            Self::Call {
+                context: c,
+                target: t,
+                continuation: edge,
+                site: s,
+            },
+        ) = (self, other)
+        {
+            (context, target, continuation, site.resume) == (c, t, edge, s.resume)
+        } else {
+            self == other
+        }
+    }
+
     pub(crate) fn edges(&self) -> impl Iterator<Item = &Edge> {
         match self {
             Self::Jump(e)
@@ -122,6 +166,10 @@ pub enum Source {
     Literal(ExprId),
 }
 
+/// On the selected edge, read `from` in the frozen block-entry environment
+/// (`before`), never from instruction results, successor bindings or other
+/// updates. Install the value in the outgoing state alongside the machine
+/// effects (`after`). A call export must use a distinct destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Update {
     pub ordinal: u16,

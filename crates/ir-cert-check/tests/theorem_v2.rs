@@ -773,7 +773,88 @@ fn trap_edge_still_needs_an_exclusion_and_nested_lengths_pay_before_allocation()
     );
 }
 
+#[test]
+fn empty_memory_ranges_are_metered_again_at_each_terminal_phase() {
+    let mut a = raw();
+    let (_, input) = var(&mut a, 1, Ownership::ImmutableFormal);
+    let z = bits(&mut a, 1, 0);
+    let one = bits(&mut a, 1, 1);
+    let mut yes = next(1, 1);
+    yes.guard = Some(expr(&mut a, Sort::Bool, Op::Eq, &[input, one]));
+    let mut no = next(1, 2);
+    no.ordinal = 1;
+    no.guard = Some(expr(&mut a, Sort::Bool, Op::Eq, &[input, z]));
+    let entry = Environment {
+        ssa: vec![(0, input)],
+        ..Environment::default()
+    };
+    let edge = Edge {
+        block: 1,
+        args: vec![],
+    };
+    let split = Terminator::Branch {
+        condition: V(0),
+        yes: edge.clone(),
+        no: edge,
+    };
+    let mut p = procedure(
+        vec![
+            block(vec![], split),
+            block(vec![], Terminator::Return(vec![])),
+        ],
+        entry.clone(),
+    );
+    p.original.parameters.push(bind(0, 1));
+    let end = phase(1, Environment::default(), z, &[], vec![exit(0)]);
+    add(
+        &mut a,
+        p,
+        vec![phase(0, entry, z, &[], vec![yes, no]), end.clone(), end],
+    );
+
+    // Compare the incremental cost of empty ranges with two exits vs one.
+    // This cancels statement decoding, entry checks and the second phase.
+    let mut shared = a.clone();
+    shared.inductions[0].phases.pop();
+    let Conclusion::Next { phase, .. } = &mut shared.inductions[0].phases[0].outgoing[1].conclusion
+    else {
+        panic!("branch")
+    };
+    *phase = 1;
+    let two_base = accept(&a).budget().work();
+    let one_base = accept(&shared).budget().work();
+    const COUNT: usize = 64;
+    let ranges = vec![
+        Universal {
+            base: 100,
+            bound: 0,
+            values: vec![]
+        };
+        COUNT
+    ];
+    shared.problem.subjects[0].post_memory = ranges.clone();
+    a.problem.subjects[0].post_memory = ranges;
+    let once = accept(&shared).budget().work() - one_base;
+    let twice = accept(&a).budget().work() - two_base;
+    assert!(twice >= once + COUNT);
+    let limits = CheckerLimits {
+        max_work: two_base + once + COUNT - 1,
+        ..CheckerLimits::default()
+    };
+    let packet = encode(&a).expect("two exits");
+    assert_eq!(
+        theorem_v2::verify(&expected(&a), &packet, limits)
+            .expect_err("second visit must pay")
+            .kind,
+        ErrorKind::BudgetExceeded
+    );
+}
+
 fn calls(n: usize, decode: bool) -> Artifact {
+    calls_with_returns(n, decode, 0x11, 0x3333)
+}
+
+fn calls_with_returns(n: usize, decode: bool, resume_base: u64, outer_address: u64) -> Artifact {
     let mut a = raw();
     let z = bits(&mut a, 8, 0);
     let two = bits(&mut a, 8, 2);
@@ -785,7 +866,7 @@ fn calls(n: usize, decode: bool) -> Artifact {
     let sp = bits(&mut a, 64, 0x100);
     let top = bits(&mut a, 64, 0x108);
     let popped = bits(&mut a, 64, 0x110);
-    let outer = bits(&mut a, 64, 0x3333);
+    let outer = bits(&mut a, 64, outer_address.into());
     let abi = Abi {
         stack: 0,
         alignment: 8,
@@ -801,9 +882,13 @@ fn calls(n: usize, decode: bool) -> Artifact {
     };
     base.memory[20] = value;
     base.memory[21] = value;
-    let byte33 = bits(&mut a, 8, 0x33);
-    base.memory[8] = byte33;
-    base.memory[9] = byte33;
+    base.memory[8..16].copy_from_slice(
+        &outer_address
+            .to_le_bytes()
+            .map(|x| bits(&mut a, 8, x.into())),
+    );
+    // Repeated contracts refer to the same machine literals in the statement.
+    let data = [0x110, 0x111, 0x112, 0x113, 0x114].map(|x| bits(&mut a, 64, x));
     let mut caller = base.clone();
     let mut caller_blocks = vec![];
     let mut caller_phases = vec![];
@@ -811,11 +896,10 @@ fn calls(n: usize, decode: bool) -> Artifact {
         let decoder = decode && i == 1;
         let pc = if decoder { 0x70 } else { 0x60 };
         let address = bits(&mut a, 64, pc);
-        let resume = 0x11 + i as u64;
+        let resume = resume_base + i as u64;
         let token = bits(&mut a, 64, u128::from(resume));
-        let low = bits(&mut a, 8, u128::from(resume));
         let mut input = caller.clone();
-        input.memory[0] = low;
+        input.memory[..8].copy_from_slice(&resume.to_le_bytes().map(|x| bits(&mut a, 8, x.into())));
         input.regs[0] = sp;
         input.ghosts = vec![value, z];
         let mut env = input.clone();
@@ -829,7 +913,7 @@ fn calls(n: usize, decode: bool) -> Artifact {
                 access,
             });
         };
-        let src = bits(&mut a, 64, if decoder { 0x111 } else { 0x114 });
+        let src = data[if decoder { 1 } else { 4 }];
         emit(
             instr(Operation::Load(access(8)), &[Imm(src)], Some(bind(1, 8))),
             Some(value),
@@ -837,7 +921,7 @@ fn calls(n: usize, decode: bool) -> Artifact {
         );
         let dst = if decoder { 18 } else { 16 };
         for j in 0..2 {
-            let at = bits(&mut a, 64, 0x100 + (dst + j) as u128);
+            let at = data[dst + j - 16];
             let (arg, x) = if j == 0 && !decoder {
                 (Imm(two), two)
             } else {
@@ -974,6 +1058,94 @@ fn calls(n: usize, decode: bool) -> Artifact {
     add(&mut a, p, caller_phases);
     a.inductions[n].seed.push((DeclId(0), seed));
     a
+}
+
+fn lift(a: &mut Artifact) {
+    for p in &mut a.problem.subjects {
+        p.original.image = Some(Image {
+            base: 0,
+            bytes: vec![0x90; 0x100],
+        });
+    }
+}
+
+#[test]
+fn one_target_can_have_two_contracts_but_not_two_original_bodies() {
+    let repeated = calls(2, false);
+    let subjects = &repeated.problem.subjects;
+    assert_eq!(subjects[0].original, subjects[1].original);
+    assert_ne!(subjects[0].entry, subjects[1].entry);
+    accept(&repeated);
+
+    // Both calls and both summaries check independently, but the encoder
+    // and decoder cannot occupy the very same address in this program.
+    let mut pair = calls(2, true);
+    for lifted in [false, true] {
+        if lifted {
+            lift(&mut pair);
+        }
+        accept(&pair);
+        semantic_bad(&pair, |m| {
+            m.problem.subjects[1].original.pc = m.problem.subjects[0].original.pc;
+            let blocks = &mut m.problem.subjects[2].original.blocks;
+            let Terminator::Call {
+                target: address, ..
+            } = blocks[0].term
+            else {
+                panic!("first call")
+            };
+            let Terminator::Call { target, site, .. } = &mut blocks[1].term else {
+                panic!("second call")
+            };
+            *target = address;
+            site.dependencies = vec![0, 1];
+        });
+    }
+}
+
+#[test]
+fn call_export_cannot_overwrite_an_edge_update() {
+    let mut a = calls(1, false);
+    let zero = a.problem.subjects[1].entry.ghosts[2];
+    a.problem.subjects[1].original.blocks[0]
+        .updates
+        .push(Update {
+            ordinal: 0,
+            slot: 2,
+            from: Source::Ghost(2),
+        });
+    a.inductions[1].phases[0].outgoing[0].ghosts.push((2, zero));
+    accept(&a);
+    // The witness used to overwrite this correctly derived zero before
+    // preservation, leaving the continuation equal to the expected state.
+    semantic_bad(&a, |m| {
+        m.problem.subjects[1].original.blocks[0].updates[0].slot = 1;
+        m.inductions[1].phases[0].outgoing[0].ghosts[0].0 = 1;
+    });
+}
+
+#[test]
+fn lifted_resumes_and_return_targets_must_be_canonical_even_with_matching_tokens() {
+    const BAD: u64 = 0x0000_8000_0000_0011;
+    for (resume, outer) in [(BAD, 0x3333), (0x11, BAD)] {
+        let a = calls_with_returns(1, false, resume, outer);
+        assert_eq!(accept(&a).grade(), Grade::SuppliedIr);
+        semantic_bad(&a, lift);
+    }
+    let mut a = calls_with_returns(1, false, 0x0000_7fff_ffff_ffff, 0xffff_8000_0000_0000);
+    lift(&mut a);
+    assert_eq!(accept(&a).grade(), Grade::LiftedIr);
+    // Check the site itself independently of the return-token check.
+    let blocks = &mut a.problem.subjects[1].original.blocks;
+    blocks.push(blocks[0].clone());
+    accept(&a);
+    semantic_bad(&a, |m| {
+        let Terminator::Call { site, .. } = &mut m.problem.subjects[1].original.blocks[2].term
+        else {
+            panic!("unused call")
+        };
+        site.resume = BAD;
+    });
 }
 
 #[test]

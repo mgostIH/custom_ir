@@ -3,7 +3,7 @@
 //! no declaration from a callee's local phase can enter the caller's scope.
 use crate::error::Result;
 use crate::induction::{Environment, Induction, Procedure, Progress};
-use crate::machine::{Operand, Terminator};
+use crate::machine::{Operand, Terminator, Update, canonical};
 use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Ownership};
 
@@ -48,6 +48,77 @@ pub struct Invocation {
     pub post: Summary,
 }
 
+/// In one image, a target may have several contracts but only one body.
+/// Compare adjacent originals, not every pair of invocations. Each nested
+/// field compared on the right is encoded at least once in the statement.
+pub(crate) fn check_targets(
+    k: &mut Kernel<'_>,
+    subjects: &[Procedure],
+    statement_bytes: usize,
+) -> Result<()> {
+    let n = subjects.len();
+    if n < 2 {
+        return Ok(());
+    }
+    let mut originals = k.budget.reserve(n, k.at)?;
+    originals.extend(subjects.iter().map(|p| &p.original));
+    k.budget
+        .charge(n.saturating_mul(usize::BITS as usize), k.at)?;
+    originals.sort_unstable_by_key(|o| (o.context, o.pc));
+    k.budget.charge(statement_bytes, k.at)?;
+    for pair in originals.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if (a.context, a.pc) == (b.context, b.pc) && !a.same_body(b) {
+            return Err(k
+                .at
+                .invalid("conflicting original bodies for one call target"));
+        }
+    }
+    Ok(())
+}
+
+impl Site {
+    /// Check once per original call edge, even if a proof excludes the edge.
+    pub(crate) fn check(
+        &self,
+        k: &mut Kernel<'_>,
+        caller: &Procedure,
+        index: usize,
+        updates: &[Update],
+    ) -> Result<()> {
+        if caller.original.image.is_some() && !canonical(self.resume) {
+            return Err(k.at.invalid("noncanonical lifted resume"));
+        }
+        k.budget.charge(self.dependencies.len(), k.at)?;
+        if !self.dependencies.is_sorted_by(|a, b| a < b)
+            || self
+                .dependencies
+                .last()
+                .is_some_and(|&i| i as usize >= index)
+        {
+            return Err(k.at.invalid("non-topological dependency"));
+        }
+        if self.exports.is_empty() {
+            return Ok(());
+        }
+        k.budget.charge(updates.len() + self.exports.len(), k.at)?;
+        let mut used = k.budget.filled(caller.entry.ghosts.len(), false, k.at)?;
+        for &dst in &self.exports {
+            let j = dst as usize;
+            if dst < caller.imports || j >= used.len() || std::mem::replace(&mut used[j], true) {
+                return Err(k.at.invalid("nonfresh witness target"));
+            }
+        }
+        for rule in updates {
+            // A call has only its continuation edge.
+            if rule.ordinal != 0 || used.get(rule.slot as usize) != Some(&false) {
+                return Err(k.at.invalid("invalid call update or overlapping export"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn token(k: &mut Kernel<'_>, p: &Procedure, env: &Environment) -> Result<(u64, u64)> {
     let abi = p
         .original
@@ -86,8 +157,12 @@ pub(crate) fn returned(
         .abi
         .as_ref()
         .ok_or_else(|| k.at.invalid("missing return ABI"))?;
+    let address = k.number(k.operand(env, target)?, 64)?;
+    if p.original.image.is_some() && !canonical(address) {
+        return Err(k.at.invalid("noncanonical lifted return target"));
+    }
     if k.number(k.operand(env, context)?, 32)? != u64::from(p.original.context)
-        || k.number(k.operand(env, target)?, 64)? != slot
+        || address != slot
         || k.number(env.regs[k.reg(p, abi.stack)?], 64)? != sp + 8
     {
         return Err(k.at.invalid("return token, context or stack pop"));
@@ -263,15 +338,10 @@ pub(crate) fn apply(
     for (formal, image) in outputs(summary).zip(outputs(&inv.post)) {
         k.instance(formal, image, &inv.bindings)?;
     }
-    let mut used = k.budget.filled(env.ghosts.len(), false, k.at)?;
     for (&dst, &x) in site.exports.iter().zip(&inv.post.exports) {
         let j = dst as usize;
-        if dst < p.imports
-            || j >= used.len()
-            || std::mem::replace(&mut used[j], true)
-            || k.width(env.ghosts[j])? != k.width(x)?
-        {
-            return Err(k.at.invalid("nonfresh witness target"));
+        if k.width(env.ghosts[j])? != k.width(x)? {
+            return Err(k.at.invalid("witness width"));
         }
         env.ghosts[j] = x;
     }
