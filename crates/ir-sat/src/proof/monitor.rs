@@ -115,12 +115,17 @@ pub struct StreamDomain {
     pub requested: ExprId,
 }
 
-/// A single specified result. Preserve RAM and all other registers except
-/// the checked stack pop and resume PC on an ordinary lifted near return.
+/// A single specified result. All policies preserve RAM and check the stack
+/// pop and resume PC on an ordinary lifted near return.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservationPolicy {
+    /// Preserve all registers.
     Return,
+    /// Preserve all registers other than the result.
     Register(RegId),
+    /// Preserve the verified target ABI's nonvolatile registers. Even a
+    /// nonvolatile result register must satisfy the preservation obligation.
+    AbiRegister(RegId),
 }
 
 /// One nonempty phase action. Lanes are raw `select(snapshot, address)`
@@ -255,7 +260,10 @@ impl StreamMonitor {
         )?;
         lower_bounded_raw(raw, s, &order, &bindings, &mut entry, attempt)?;
         let base = entry.get(&input.base).copied().ok_or(Error::InvalidTerm)?;
-        let length = entry.get(&input.length).copied().ok_or(Error::InvalidTerm)?;
+        let length = entry
+            .get(&input.length)
+            .copied()
+            .ok_or(Error::InvalidTerm)?;
         // Prevent recursive Concat splitting inside `Slice::new`'s `eq(len, zero)`
         // and reserve its bounded shallow node count before interning.
         attempt.reserve_nodes(s.len().saturating_add(18), 0)?;
@@ -272,7 +280,10 @@ impl StreamMonitor {
         };
         boolean(s, plan.requires)?;
         plan.requires = s.and2(plan.requires, input.valid());
-        let initial = entry.get(&spec.initial).copied().ok_or(Error::InvalidTerm)?;
+        let initial = entry
+            .get(&spec.initial)
+            .copied()
+            .ok_or(Error::InvalidTerm)?;
         // Entry lowering and layout construction may have grown the arena.
         attempt.reserve_nodes(s.len() + ghost_nodes, 0)?;
         plan.ghost(s, STATE, initial)?;
@@ -293,14 +304,24 @@ impl StreamMonitor {
         let state_term = s.declare("state", super::witness::sort(spec.state_sort));
         let mut lambda = HashMap::with_capacity(order.len());
         lambda.insert(spec.state.expr(), state_term);
-        lower_bounded_raw(raw, s, &order, &[(spec.state, state_term)], &mut lambda, attempt)?;
+        lower_bounded_raw(
+            raw,
+            s,
+            &order,
+            &[(spec.state, state_term)],
+            &mut lambda,
+            attempt,
+        )?;
         let run = Run {
             spec,
             bindings,
             input,
             state: state_term,
             step,
-            observe: lambda.get(&spec.observe).copied().ok_or(Error::InvalidTerm)?,
+            observe: lambda
+                .get(&spec.observe)
+                .copied()
+                .ok_or(Error::InvalidTerm)?,
         };
         let mut seen = BTreeSet::new();
         for point in &self.points {
@@ -310,7 +331,10 @@ impl StreamMonitor {
             run.annotate(raw, s, plan, point, attempt)?;
         }
         run.finish(s, plan, self.observation)?;
-        entry.get(&domain.requested).copied().ok_or(Error::InvalidTerm)
+        entry
+            .get(&domain.requested)
+            .copied()
+            .ok_or(Error::InvalidTerm)
     }
 }
 
@@ -391,16 +415,19 @@ impl Run<'_> {
         let mut valid = s.bvule(count, remaining);
         let mut next = state;
         let mut values = HashMap::with_capacity(self.step.len());
-        // A fresh cursor plus a numeral needs one add. Adding the base
-        // can intern both a regrouped constant and a second add. The zero
-        // prefix for a 32-bit address already exists from cursor setup.
-        let address_nodes = 1 + 1 + 2 + usize::from(width == 32);
+        // Associate the target-width additions like a native wide load so
+        // congruent snapshot reads share a select even before array solving.
+        // The fresh cursor is a variable, so this first add cannot regroup.
+        attempt.reserve_nodes(s.len().saturating_add(1), 0)?;
+        let start = s.bvadd(self.input.base(), cursor);
+        // Lane literal, possible regrouped constant and add, then the
+        // optional concat (cursor setup interned the 32-bit zero prefix).
+        let address_nodes = 1 + 2 + usize::from(width == 32);
         for (i, &address) in roots[2..].iter().enumerate() {
             clean(s)?;
             attempt.reserve_nodes(s.len().saturating_add(address_nodes), 0)?;
             let lane = s.bv_u64(i as u64, width);
-            let offset = s.bvadd(cursor, lane);
-            let addr = s.bvadd(self.input.base(), offset);
+            let addr = s.bvadd(start, lane);
             let physical = s.zext(addr, 64 - width);
             let actual = local.get(&address).copied().ok_or(Error::InvalidTerm)?;
 
@@ -489,7 +516,9 @@ impl Run<'_> {
         let exit = plan.exit();
         let output = match (policy, exit.returns()) {
             (ObservationPolicy::Return, [value]) => *value,
-            (ObservationPolicy::Register(reg), []) => exit.reg(reg)?,
+            (ObservationPolicy::Register(reg) | ObservationPolicy::AbiRegister(reg), []) => {
+                exit.reg(reg)?
+            }
             _ => return Err(Error::AbiMismatch),
         };
         if s.sort(output) != s.sort(self.observe) {
@@ -501,14 +530,29 @@ impl Run<'_> {
         let complete = s.eq(cursor, self.input.length());
         let observed = s.eq(output, result);
         let mut effects = s.tt();
-        for (&reg, &before) in plan.entry().registers() {
+        let mut preserve = |reg| -> Result<(), Error> {
+            let before = plan.entry().reg(reg)?;
             let after = exit.reg(reg)?;
-            if policy != ObservationPolicy::Register(reg)
-                && !return_regs.is_some_and(|(sp, pc)| reg == sp || reg == pc)
-                && before != after
-            {
+            if before != after && !return_regs.is_some_and(|(sp, pc)| reg == sp || reg == pc) {
                 let preserved = s.eq(before, after);
                 effects = s.and2(effects, preserved);
+            }
+            Ok(())
+        };
+        if let ObservationPolicy::AbiRegister(_) = policy {
+            // Procedure::new checked the original's ABI digest and register bank.
+            let saved = plan.target().abi().callee_saved;
+            if saved.is_empty() {
+                return Err(Error::AbiMismatch);
+            }
+            for &reg in saved {
+                preserve(reg)?;
+            }
+        } else {
+            for &reg in plan.entry().registers().keys() {
+                if policy != ObservationPolicy::Register(reg) {
+                    preserve(reg)?;
+                }
             }
         }
         let (before, after) = (plan.entry().ram(), exit.ram());

@@ -57,7 +57,11 @@ pub struct CheckedRefinement {
 // that do not occur at any call site in the root.
 fn call_environment<'a>(plan: &'a Procedure<'_>) -> BTreeMap<Address, &'a Program> {
     let mut originals = BTreeMap::new();
-    let mut pending: Vec<_> = plan.calls.values().map(super::CheckedInvocation::callee).collect();
+    let mut pending: Vec<_> = plan
+        .calls
+        .values()
+        .map(super::CheckedInvocation::callee)
+        .collect();
     while let Some(child) = pending.pop() {
         if let Entry::Vacant(slot) = originals.entry(child.address()) {
             slot.insert(child.program());
@@ -241,8 +245,8 @@ impl<'a> CheckedEquivalence<'a> {
     }
 }
 
-/// The complete output policy and preservation of every residual effect
-/// were proved at each exit. No caller-provided `effects_match` flag exists.
+/// The output policy and all its preservation obligations were proved at
+/// each exit. No caller-provided `effects_match` flag exists.
 /// Composition compares raw identities only, never terms from two solvers.
 pub fn compose_refinements<'a>(
     left: &'a CheckedRefinement,
@@ -252,7 +256,10 @@ pub fn compose_refinements<'a>(
     if left.subject != request.left || right.subject != request.right {
         return Err(CompositionError::Subject);
     }
-    if left.summary.target() != right.summary.target() {
+    if left.summary.target() != right.summary.target()
+        || (matches!(request.observation, ObservationPolicy::AbiRegister(_))
+            && left.summary.program().abi() != right.summary.program().abi())
+    {
         return Err(CompositionError::Environment);
     }
     if left.summary.exit().transfer().is_some() != right.summary.exit().transfer().is_some() {
@@ -286,4 +293,116 @@ pub fn compose_refinements<'a>(
         right,
         request,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proof::{BvVal, MachineBindings, RawSort, Slice, StreamInput},
+        receipt::MachineKind,
+    };
+    use ir_core::ast::{ContextId, RegId};
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn abi_register_preserves_nonvolatile_registers_and_ram()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut raw = RawExprArena::new();
+        let width = |n| NonZeroU16::new(n).ok_or(Error::InvalidTerm);
+        let snapshot = raw.declare(
+            "RAM",
+            RawSort::Array {
+                index: width(64)?.try_into()?,
+                value: width(8)?,
+            },
+        );
+        let zero = raw.bv(BvVal::zero(64));
+        let input = StreamInput {
+            snapshot,
+            base: zero,
+            length: zero,
+            element_width: 8,
+        };
+        let state = raw.declare("state", RawSort::bv(64)?);
+        let byte = raw.declare("byte", RawSort::bv(8)?);
+        let reference =
+            StreamSpec::new(&raw, input, zero, state, byte, state.expr(), state.expr())?;
+        let domain = StreamDomain {
+            bindings: MachineBindings::from([(MachineSlot::Ram, snapshot)]),
+            requested: raw.boolean(true),
+        };
+        let prove = |observation, change: &str| -> Result<_, Error> {
+            let source = format!(
+                "fn @leaf() -> () {{
+                    entry:
+                     write_reg[0, bv64] 0:bv64
+                     {change}
+                     ret
+                }}"
+            );
+            let kind = MachineKind::X86SysVElf64;
+            let body = Program::supplied(
+                Address {
+                    context: ContextId(0),
+                    pc: 16,
+                },
+                kind,
+                kind.target().abi(),
+                ir_core::text::parse(&source).map_err(Error::Unsupported)?,
+            )
+            .map_err(Error::Unsupported)?;
+            let mut s = Solver::new();
+            let mut plan = Procedure::new(&mut s, &body)?;
+            // Permit the store, so only the exit observation can reject it.
+            let at = s.bv_u64(4096, 64);
+            let one = s.bv_u64(1, 64);
+            let cell = Slice::new(&mut s, plan.target(), plan.entry().ram(), at, one)?;
+            plan.layout.modifies.push(cell);
+            StreamMonitor {
+                domain: domain.clone(),
+                reference: reference.clone(),
+                observation,
+                points: Vec::new(),
+            }
+            .check(&raw, &mut s, plan, 1)
+        };
+        let abi = ObservationPolicy::AbiRegister(RegId(0));
+        let strict = ObservationPolicy::Register(RegId(0));
+        let scratch = "write_reg[1, bv64] 7:bv64";
+        let left = prove(abi, scratch)?;
+        for (policy, change, label) in [
+            (strict, scratch, "stream residual effects"),
+            (abi, "write_reg[3, bv64] 7:bv64", "stream residual effects"),
+            (
+                abi,
+                "write_mem[bv8, le, align=1] 4096:bv64, 3:bv8",
+                "stream RAM",
+            ),
+        ] {
+            assert!(
+                matches!(prove(policy, change), Err(Error::Diagnostic(d)) if d.clause == label)
+            );
+        }
+        assert!(matches!(
+            prove(ObservationPolicy::AbiRegister(RegId(u16::MAX)), ""),
+            Err(Error::AbiMismatch)
+        ));
+        let right = prove(strict, "")?;
+        let request = EquivalenceProblem {
+            left: left.subject().clone(),
+            right: right.subject().clone(),
+            reference,
+            domain,
+            observation: abi,
+            assumptions: left.summary().assumptions().clone(),
+            callees: BTreeMap::new(),
+            termination: TerminationRequirement::Total,
+        };
+        assert_eq!(
+            compose_refinements(&left, &right, &request).expect_err("different observations"),
+            CompositionError::Observation
+        );
+        Ok(())
+    }
 }

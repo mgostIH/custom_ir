@@ -1,6 +1,6 @@
 use ir_sdk::verify::script::*;
 
-const POLY: u32 = 0x82f6_3b78;
+pub(super) const POLY: u32 = 0x82f6_3b78;
 pub(super) const FIRST_POWER: u32 = 0xbf81_8109;
 
 fn bit(state: u32) -> u32 {
@@ -83,35 +83,48 @@ pub(super) fn block_transfer() -> Result<LinearMap, Error> {
     LinearMap::new(columns)
 }
 
-// Exact column equalities on LinearMaps. No Solver or term arena exists in
-// this check. They do NOT license replacing any operation of the ELF.
-pub(super) fn check_projection(m: &AffineMap, h: &LinearMap) -> Result<(), Error> {
-    let mut f = Vec::with_capacity(512);
-    for j in 0..512 {
-        let key = if j % 128 < 64 {
-            0x740e_ef02u128
-        } else {
-            0x9e4a_ddf8
-        };
-        let product = key << (j % 64);
-        let mut words = [0; 8];
-        let lane = (j / 128) * 2;
-        words[lane] = product as u64;
-        words[lane + 1] = (product >> 64) as u64;
-        f.push(BvVal::from_limbs(512, &words));
+// Exact column calculations produce candidates, not proof hypotheses.
+pub(super) struct Maps {
+    pub lane: LinearMap,
+    pub f: LinearMap,
+    pub h: LinearMap,
+    pub t64: LinearMap,
+}
+
+impl Maps {
+    pub fn new(m: &AffineMap) -> Result<Self, Error> {
+        let mut f = Vec::with_capacity(512);
+        let mut lane = Vec::with_capacity(128);
+        for j in 0..512 {
+            let key = if j % 128 < 64 {
+                0x740e_ef02u128
+            } else {
+                0x9e4a_ddf8
+            };
+            let product = key << (j % 64);
+            let mut words = [0; 8];
+            let offset = (j / 128) * 2;
+            words[offset] = product as u64;
+            words[offset + 1] = (product >> 64) as u64;
+            if j < 128 {
+                lane.push(BvVal::from_u128(product, 128));
+            }
+            f.push(BvVal::from_limbs(512, &words));
+        }
+        let f = LinearMap::new(f)?;
+        let h = block_transfer()?;
+        let t64 = transition(64)?;
+        assert_eq!(f.then(m.linear())?, m.linear().then(&t64)?, "MF = T^64 M");
+        assert_eq!(m.linear(), &h, "MG = H_64 (G is the identity)");
+        assert_eq!(&m.linear().columns()[..32], t64.columns(), "MJ = T^64");
+        assert_eq!(m.constant(), &word(0));
+        Ok(Self {
+            lane: LinearMap::new(lane)?,
+            f,
+            h,
+            t64,
+        })
     }
-    let t64 = transition(64)?;
-    assert_eq!(
-        LinearMap::new(f)?.then(m.linear())?,
-        m.linear().then(&t64)?,
-        "MF = T^64 M"
-    );
-    assert_eq!(m.linear(), h, "MG = H_64 (G is the identity)");
-    // d = 0; the raw projection has c = 0. Both complements stay outside M.
-    assert_eq!(m.constant(), &word(0));
-    let zero = LinearMap::new(vec![word(0)])?;
-    assert_eq!(zero.then(&t64)?, zero, "Md + c = T^64 c");
-    Ok(())
 }
 
 // GF(2) product followed by exactly 64 clocks. Each L_p below has column
