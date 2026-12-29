@@ -35,6 +35,15 @@ pub struct Point {
 }
 
 impl Point {
+    // Every entry RAM is a fresh declaration, including for two procedures
+    // over the same program in the same solver.
+    fn check_owner(&self, arena: u64, entry_ram: Term, block: BlockId) -> Result<(), Error> {
+        if self.arena != arena || self.owner != entry_ram || self.block != block {
+            return Err(Error::InvalidCut(block.0 as usize));
+        }
+        Ok(())
+    }
+
     pub fn state(&self) -> &State {
         &self.state
     }
@@ -55,9 +64,7 @@ impl Point {
         expression: Term,
     ) -> Result<(), Error> {
         let name = slot.into();
-        if self.state.ghosts().role(&name)? != GhostRole::Local {
-            return Err(Error::InvalidGhost(name));
-        }
+        self.state.ghosts.require_local(&name)?;
         let updates = self.updates.entry(ordinal).or_default();
         if updates.contains_key(&name) {
             return Err(Error::InvalidGhost(name));
@@ -74,6 +81,9 @@ impl Point {
         after: &mut State,
     ) -> Result<(), Error> {
         if let Some(updates) = self.updates.get(&ordinal) {
+            for name in updates.keys() {
+                before.ghosts.require_local(name)?;
+            }
             after
                 .ghosts
                 .update(s, updates, &self.state.pairs(before)?)?;
@@ -222,6 +232,18 @@ impl<'a> Procedure<'a> {
         Ok(())
     }
 
+    /// Point is movable through the script API. Check every template before
+    /// declaring anything, even when only some continuations see a new slot.
+    pub(super) fn preflight_ghost(&self, name: &str) -> Result<(), Error> {
+        self.witnesses.unused(self.entry.ghosts(), name)?;
+        self.exit.ghosts.vacant(name)?;
+        for (&block, point) in &self.points {
+            point.check_owner(self.arena, self.entry.ram, block)?;
+            point.state.ghosts.vacant(name)?;
+        }
+        Ok(())
+    }
+
     /// The initializer must be a deterministic expression of entry inputs.
     /// There is no operation to read a ghost as a machine operand.
     pub fn ghost(
@@ -232,17 +254,20 @@ impl<'a> Procedure<'a> {
     ) -> Result<(), Error> {
         self.arena(s)?;
         let name = name.into();
-        self.witnesses.unused(self.entry.ghosts(), &name)?;
+        self.preflight_ghost(&name)?;
         self.entry.initial_ghost(s, name.clone(), initial)?;
         let sort = s.sort(initial);
-        self.exit
-            .ghosts
-            .insert(name.clone(), s.declare(&format!("exit.ghost.{name}"), sort))?;
+        self.exit.ghosts.insert_vacant(
+            name.clone(),
+            s.declare(&format!("exit.ghost.{name}"), sort),
+            GhostRole::Local,
+        );
         for (block, point) in &mut self.points {
-            point.state.ghosts.insert(
+            point.state.ghosts.insert_vacant(
                 name.clone(),
                 s.declare(&format!("bb{}.ghost.{name}", block.0), sort),
-            )?;
+                GhostRole::Local,
+            );
         }
         Ok(())
     }
@@ -253,7 +278,10 @@ impl<'a> Procedure<'a> {
         self.arena(s)?;
         use std::collections::btree_map::Entry;
         Ok(match self.points.entry(block) {
-            Entry::Occupied(p) => p.into_mut(),
+            Entry::Occupied(p) => {
+                p.get().check_owner(self.arena, self.entry.ram, block)?;
+                p.into_mut()
+            }
             Entry::Vacant(slot) => {
                 let mut state =
                     self.entry
@@ -351,12 +379,13 @@ impl<'a> Procedure<'a> {
     }
 
     pub(super) fn validate_point(&self, block: BlockId, point: &Point) -> Result<(), Error> {
-        if point.arena != self.arena
-            || point.owner != self.entry.ram
-            || point.block != block
-            || (!point.cut && !point.rank.is_empty())
-        {
+        point.check_owner(self.arena, self.entry.ram, block)?;
+        if !point.cut && !point.rank.is_empty() {
             return Err(Error::InvalidCut(block.0 as usize));
+        }
+        for name in point.updates.values().flat_map(|updates| updates.keys()) {
+            self.entry.ghosts.require_local(name)?;
+            point.state.ghosts.require_local(name)?;
         }
         Ok(())
     }
@@ -575,7 +604,7 @@ impl<'a> Procedure<'a> {
         request: Requested<'_>,
         edge_budget: usize,
         replay_steps: Option<usize>,
-        mut accounting: Accounting<'_>,
+        accounting: Accounting<'_>,
     ) -> Result<CheckedSummary, Error> {
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
@@ -623,35 +652,6 @@ impl<'a> Procedure<'a> {
         }
         let graph = Dependencies::join(&name, &children)?;
         let (machine, phases) = Native::new(self, requested.universals())?;
-        let (required, inhabitation) = if let Some(contract) = structured {
-            if let Accounting::Attempt(attempt) = &accounting {
-                let body = self.program.original();
-                attempt.preflight(Work {
-                    ir_steps: body
-                        .reverse_postorder()
-                        .iter()
-                        .map(|b| body.function().blocks[b.0 as usize].insts.len() as u64)
-                        .sum(),
-                    ..Work::default()
-                })?;
-            }
-            let (required, evidence) =
-                contract.check(s, &mut accounting, &self.entry.variables(s), |s| {
-                    self.proposal(s)
-                })?;
-            (Some(required), Some(evidence))
-        } else {
-            (None, None)
-        };
-        let spent = std::cell::Cell::new(0);
-        let mut replay = replay_steps.map(|limit| {
-            let spent = &spent;
-            move |s: &mut Solver, model: &sat_smt::Model, diagnostic: &mut super::Diagnostic, j| {
-                spent.set(replay::attempt(
-                    self, s, model, diagnostic, requested, j, limit,
-                ));
-            }
-        });
         // Charge owned payload before cloning templates into the Arc.
         // Shared original bodies and existing callee Arcs are inputs;
         // their handles (and the copied dependency graph) are retained.
@@ -660,10 +660,7 @@ impl<'a> Procedure<'a> {
                 + name.capacity()
                 + self.template_bytes()
                 + requested.storage_bytes()
-                + required.as_ref().map_or(0, EntryContract::storage_bytes)
-                + inhabitation
-                    .as_ref()
-                    .map_or(0, |h| h.plan().storage_bytes())
+                + structured.map_or(0, |plan| plan.required.storage_bytes())
                 + children.capacity() * size_of::<CheckedSummary>()
                 + strings_bytes(&assumptions)
                 + graph
@@ -676,7 +673,22 @@ impl<'a> Procedure<'a> {
                     })
                     .sum::<usize>()
         };
-        let checked = accounting.with_retained(bytes, |mut accounting| {
+        let induct = |s: &mut Solver, mut accounting: Accounting<'_>| {
+            let limit = replay_steps
+                .map(|n| replay::fuel(&accounting, n))
+                .transpose()?;
+            let spent = std::cell::Cell::new(0);
+            let mut replay = limit.map(|limit| {
+                let spent = &spent;
+                move |s: &mut Solver,
+                      model: &sat_smt::Model,
+                      diagnostic: &mut super::Diagnostic,
+                      j| {
+                    spent.set(replay::attempt(
+                        self, s, model, diagnostic, requested, j, limit,
+                    ));
+                }
+            });
             let result = phases.check_detailed(
                 s,
                 requested.scalar,
@@ -709,11 +721,34 @@ impl<'a> Procedure<'a> {
                 return Err(replay::missing(name));
             }
             result
-        })?;
-        let required = match required {
-            Some(contract) => contract,
-            None => EntryContract::new(s, checked.proposed)?,
         };
+        let (checked, required, inhabitation) = accounting.with_retained(bytes, |accounting| {
+            if let Some(contract) = structured {
+                if let Accounting::Attempt(attempt) = &accounting {
+                    let body = self.program.original();
+                    attempt.preflight(Work {
+                        ir_steps: body
+                            .reverse_postorder()
+                            .iter()
+                            .map(|b| body.function().blocks[b.0 as usize].insts.len() as u64)
+                            .sum(),
+                        ..Work::default()
+                    })?;
+                }
+                let (checked, required, evidence) = contract.with_checked(
+                    s,
+                    accounting,
+                    &self.entry.variables(s),
+                    |s| self.proposal(s),
+                    induct,
+                )?;
+                Ok((checked, required, Some(evidence)))
+            } else {
+                let checked = induct(s, accounting)?;
+                let required = EntryContract::new(s, checked.proposed)?;
+                Ok((checked, required, None))
+            }
+        })?;
         Ok(CheckedSummary(Arc::new(Summary {
             arena: self.arena,
             name,
@@ -751,7 +786,7 @@ impl Procedure<'_> {
         let state_bytes = |state: &State| {
             state.registers.len() * size_of::<(RegId, Term)>()
                 + state.values.len() * size_of::<(ast::ValueId, Term)>()
-                + size_of_val(state.returns())
+                + state.returns.capacity() * size_of::<Term>()
                 + state.ghosts.storage_bytes()
         };
         extents
@@ -765,23 +800,23 @@ impl Procedure<'_> {
                 .map(CheckedInvocation::storage_bytes)
                 .sum::<usize>()
             + self.written.len() * size_of::<RegId>()
-            + size_of_val(self.ensures.assertions())
-            + size_of_val(self.ensures.universals())
+            + self.ensures.facts.capacity() * size_of::<(String, Term)>()
+            + self.ensures.universals.capacity() * size_of::<super::Universal>()
             + self
                 .ensures
                 .facts
                 .iter()
-                .map(|(name, _)| name.len())
+                .map(|(name, _)| name.capacity())
                 .sum::<usize>()
             + self
                 .ensures
                 .universals
                 .iter()
-                .map(|u| u.label().len())
+                .map(super::Universal::storage_bytes)
                 .sum::<usize>()
-            + size_of_val(self.layout.reads.as_slice())
-            + size_of_val(self.layout.modifies.as_slice())
-            + size_of_val(self.layout.disjoint.as_slice())
+            + self.layout.reads.capacity() * size_of::<super::Slice>()
+            + self.layout.modifies.capacity() * size_of::<super::Slice>()
+            + self.layout.disjoint.capacity() * size_of::<(super::Slice, super::Slice)>()
     }
 }
 

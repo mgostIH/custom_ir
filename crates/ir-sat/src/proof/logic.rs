@@ -182,6 +182,9 @@ impl Universal {
     pub fn label(&self) -> &str {
         &self.label
     }
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.label.capacity()
+    }
     pub fn bounds(&self) -> (Term, Option<Term>) {
         (self.lo, self.hi)
     }

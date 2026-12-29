@@ -1,7 +1,7 @@
 //! Logical state is separate from the architectural bank. Updates are
 //! simultaneous expressions over the pre-edge state, not solver assumptions.
 
-use super::{Error, GhostRole, logic, memory::expect};
+use super::{Error, GhostRole, LiveExpr, logic, memory::expect};
 use ir_core::ast::{BlockId, RegId, ValueId};
 use sat_smt::{Sort, Term, Terms};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +86,20 @@ impl GhostState {
             .unwrap_or(GhostRole::Local))
     }
 
+    pub(super) fn require_local(&self, name: &str) -> Result<(), Error> {
+        if self.role(name)? != GhostRole::Local {
+            return Err(Error::InvalidGhost(name.into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn vacant(&self, name: &str) -> Result<(), Error> {
+        if name.is_empty() || self.slots.contains_key(name) {
+            return Err(Error::InvalidGhost(name.into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(&mut self, name: String, term: Term) -> Result<(), Error> {
         self.insert_role(name, term, GhostRole::Local)
     }
@@ -96,14 +110,18 @@ impl GhostState {
         term: Term,
         role: GhostRole,
     ) -> Result<(), Error> {
-        if name.is_empty() || self.slots.contains_key(&name) {
-            return Err(Error::InvalidGhost(name));
-        }
+        self.vacant(&name)?;
+        self.insert_vacant(name, term, role);
+        Ok(())
+    }
+
+    /// The complete set of simultaneous declarations has passed `vacant`.
+    pub(super) fn insert_vacant(&mut self, name: String, term: Term, role: GhostRole) {
+        debug_assert!(self.vacant(&name).is_ok());
         if role != GhostRole::Local {
             self.immutable.insert(name.clone(), role);
         }
         self.slots.insert(name, term);
-        Ok(())
     }
 
     pub(super) fn open(&mut self, name: &str, term: Term) -> Result<(), Error> {
@@ -143,7 +161,7 @@ impl GhostState {
                 .slots
                 .keys()
                 .chain(self.immutable.keys())
-                .map(String::len)
+                .map(String::capacity)
                 .sum::<usize>()
     }
 
@@ -153,15 +171,20 @@ impl GhostState {
         updates: &BTreeMap<String, Term>,
         pairs: &[(Term, Term)],
     ) -> Result<(), Error> {
-        for (name, value) in updates {
-            let before = self
+        // Check the actual destination, not just the annotation template.
+        // No member of a rejected parallel assignment takes effect.
+        for (name, &value) in updates {
+            self.require_local(name)?;
+            if value.index() >= s.len() || s.sort(self.slots[name]) != s.sort(value) {
+                return Err(Error::InvalidGhost(name.clone()));
+            }
+        }
+        for (name, &value) in updates {
+            let slot = self
                 .slots
                 .get_mut(name)
                 .ok_or_else(|| Error::InvalidGhost(name.clone()))?;
-            if value.index() >= s.len() || s.sort(*before) != s.sort(*value) {
-                return Err(Error::InvalidGhost(name.clone()));
-            }
-            *before = s.substitute_pairs(&[*value], pairs)[0];
+            *slot = s.substitute_pairs(&[value], pairs)[0];
         }
         Ok(())
     }
@@ -171,6 +194,7 @@ impl GhostState {
 /// entry arguments are immutable throughout an invocation.
 #[derive(Clone, Debug)]
 pub struct State {
+    arena: u64,
     pub(super) registers: BTreeMap<RegId, Term>,
     pub(super) values: BTreeMap<ValueId, Term>,
     pub(super) ram: Term,
@@ -208,6 +232,31 @@ impl State {
         self.ghosts.get(name)
     }
 
+    // Qualify only a term obtained from this state, never a caller-supplied
+    // numeric handle. The arena of the template is fixed at creation.
+    fn live(&self, s: &Terms, term: Term) -> Result<LiveExpr, Error> {
+        if self.arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
+        Ok(LiveExpr::new(s, term))
+    }
+
+    pub fn live_reg(&self, s: &Terms, reg: RegId) -> Result<LiveExpr, Error> {
+        self.live(s, self.reg(reg)?)
+    }
+
+    pub fn live_value(&self, s: &Terms, id: ValueId) -> Result<LiveExpr, Error> {
+        self.live(s, self.value(id)?)
+    }
+
+    pub fn live_ram(&self, s: &Terms) -> Result<LiveExpr, Error> {
+        self.live(s, self.ram)
+    }
+
+    pub fn live_ghost(&self, s: &Terms, name: &str) -> Result<LiveExpr, Error> {
+        self.live(s, self.ghost(name)?)
+    }
+
     pub(super) fn entry(s: &mut Terms, program: &crate::receipt::Program) -> Self {
         let registers = program
             .machine()
@@ -234,6 +283,7 @@ impl State {
             })
             .collect();
         Self {
+            arena: s.arena_id(),
             registers,
             values,
             ram: s.declare_array("entry.ram", 64, 8),
@@ -261,6 +311,7 @@ impl State {
             self.ram
         };
         Self {
+            arena: self.arena,
             registers,
             values: BTreeMap::new(),
             ram,

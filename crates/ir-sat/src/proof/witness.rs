@@ -91,9 +91,13 @@ impl WitnessEnvironment {
                 .keys()
                 .chain(self.exports.keys())
                 .chain(self.targets.keys())
-                .map(String::len)
+                .map(String::capacity)
                 .sum::<usize>()
-            + self.exports.values().map(|e| e.source.len()).sum::<usize>()
+            + self
+                .exports
+                .values()
+                .map(|e| e.source.capacity())
+                .sum::<usize>()
     }
 }
 
@@ -112,14 +116,14 @@ impl Procedure<'_> {
     ) -> Result<(), Error> {
         self.arena(s)?;
         let name = name.into();
-        self.witnesses.unused(self.entry.ghosts(), &name)?;
+        self.preflight_ghost(&name)?;
         let sort = sort(parameter);
         let term = s.declare(&format!("entry.import.{name}"), sort);
         for ghosts in std::iter::once(&mut self.entry.ghosts)
             .chain(std::iter::once(&mut self.exit.ghosts))
             .chain(self.points.values_mut().map(|p| &mut p.state.ghosts))
         {
-            ghosts.insert_role(name.clone(), term, GhostRole::Imported)?;
+            ghosts.insert_vacant(name.clone(), term, GhostRole::Imported);
         }
         self.witnesses
             .imports
@@ -143,7 +147,7 @@ impl Procedure<'_> {
             return Err(Error::InvalidGhost(source.into()));
         }
         if name != source {
-            self.witnesses.unused(self.entry.ghosts(), &name)?;
+            self.preflight_ghost(&name)?;
         }
         let sort = s.sort(self.exit.ghost(source)?);
         self.witnesses.exports.insert(

@@ -11,6 +11,11 @@ use super::{
 use sat_smt::{Model, SolveResult, Solver, Term, Terms};
 use std::{collections::BTreeSet, sync::Arc};
 
+const SEED_SAT: &str = "inhabitation seed SAT";
+const SEED_SCALAR: &str = "seed implies requested scalar";
+const SEED_PREFIX: &str = "seed implies ";
+const REQUIRED_SCALAR: &str = "required scalar and layout";
+
 #[derive(Clone, Debug)]
 pub struct EntryContract {
     arena: u64,
@@ -50,11 +55,11 @@ impl EntryContract {
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
-        size_of_val(self.universals())
+        self.universals.capacity() * size_of::<Universal>()
             + self
                 .universals
                 .iter()
-                .map(|u| u.label().len())
+                .map(Universal::storage_bytes)
                 .sum::<usize>()
     }
 }
@@ -171,26 +176,70 @@ impl CheckedInhabitation {
 }
 
 impl ContractPlan {
-    pub(super) fn check(
+    /// Reserve the exact query shape before allocating its vectors or issuing
+    /// SAT(S). The proof remains live alongside the induction plan.
+    pub(super) fn with_checked<T>(
         &self,
         s: &mut Solver,
-        accounting: &mut Accounting<'_>,
+        accounting: Accounting<'_>,
         scope: &BTreeSet<Term>,
         proposal: impl FnOnce(&mut Terms) -> Result<Term, Error>,
-    ) -> Result<(EntryContract, CheckedInhabitation), Error> {
-        let start = s.len();
-        if let Accounting::Attempt(attempt) = accounting {
-            attempt.reserve_nodes(start, 0)?;
-        }
-        let result = self.discharge(s, accounting, scope, proposal);
-        if let Accounting::Attempt(attempt) = accounting {
-            attempt.charge_batch(Work {
-                expression_nodes: (s.len() - start) as u64,
-                ..Work::default()
-            })?;
-            attempt.reserve_nodes(s.len(), 0)?;
-        }
-        result
+        induct: impl FnOnce(&mut Solver, Accounting<'_>) -> Result<T, Error>,
+    ) -> Result<(T, EntryContract, CheckedInhabitation), Error> {
+        let scalar = usize::from(self.inhabitation.predicate(s)? != self.requested.scalar(s)?);
+        let implications = scalar + self.requested.universals.len();
+        let coverage = 1 + self.required.universals.len();
+        let count = 1 + implications + coverage;
+        let contexts = ContextArena::new(&[None])?;
+        let context_bytes = contexts.storage_bytes();
+        let bytes = || {
+            // One root for SAT, two for each seed implication, three for
+            // each coverage query. Only refutations own boxed obligation IDs.
+            context_bytes
+                + count * (size_of::<Obligation>() + size_of::<QueryPlan<LiveExpr>>())
+                + (1 + 2 * implications + 3 * coverage) * size_of::<LiveExpr>()
+                + (count - 1) * size_of::<ObligationId>()
+                + SEED_SAT.len()
+                + scalar * SEED_SCALAR.len()
+                + self
+                    .requested
+                    .universals
+                    .iter()
+                    .map(|u| SEED_PREFIX.len() + u.label().len())
+                    .sum::<usize>()
+                + REQUIRED_SCALAR.len()
+                + self
+                    .required
+                    .universals
+                    .iter()
+                    .map(|u| u.label().len())
+                    .sum::<usize>()
+        };
+        accounting.with_retained(bytes, |mut accounting| {
+            let start = s.len();
+            if let Accounting::Attempt(attempt) = &mut accounting {
+                attempt.reserve_nodes(start, 0)?;
+            }
+            let mut evidence = CheckedInhabitation {
+                seed: self.inhabitation,
+                plan: ObligationPlan {
+                    contexts,
+                    obligations: Vec::with_capacity(count),
+                    queries: Vec::with_capacity(count),
+                },
+            };
+            let result = self.discharge(s, &mut accounting, scope, proposal, &mut evidence);
+            if let Accounting::Attempt(attempt) = &mut accounting {
+                attempt.charge_batch(Work {
+                    expression_nodes: (s.len() - start) as u64,
+                    ..Work::default()
+                })?;
+                attempt.reserve_nodes(s.len(), 0)?;
+            }
+            let required = result?;
+            debug_assert_eq!(evidence.plan.storage_bytes(), bytes());
+            Ok((induct(s, accounting)?, required, evidence))
+        })
     }
 
     fn discharge(
@@ -199,18 +248,11 @@ impl ContractPlan {
         accounting: &mut Accounting<'_>,
         scope: &BTreeSet<Term>,
         proposal: impl FnOnce(&mut Terms) -> Result<Term, Error>,
-    ) -> Result<(EntryContract, CheckedInhabitation), Error> {
-        let seed = self.inhabitation.predicate(s)?;
+        evidence: &mut CheckedInhabitation,
+    ) -> Result<EntryContract, Error> {
+        let seed = evidence.seed.predicate(s)?;
         logic::validate(s, &[seed], Some(scope))?;
         self.requested.validate(s, scope)?;
-        let mut evidence = CheckedInhabitation {
-            seed: self.inhabitation,
-            plan: ObligationPlan {
-                contexts: ContextArena::new(&[None])?,
-                obligations: Vec::new(),
-                queries: Vec::new(),
-            },
-        };
         let domain = self.requested.scalar;
         logic::domain(
             s,
@@ -218,8 +260,8 @@ impl ContractPlan {
             |_| Ok(domain),
             |s, kind, roots| {
                 let label = match kind {
-                    DomainQuery::Inhabited => "inhabitation seed SAT",
-                    DomainQuery::CoversRequested => "seed implies requested scalar",
+                    DomainQuery::Inhabited => SEED_SAT,
+                    DomainQuery::CoversRequested => SEED_SCALAR,
                 };
                 evidence.query(s, accounting, kind, label, roots)
             },
@@ -235,7 +277,7 @@ impl ContractPlan {
         for fact in self.requested.universals() {
             let (_, holds) = fact.introduce(s)?;
             let bad = s.not(holds);
-            let label = format!("seed implies {}", fact.label());
+            let label = format!("{SEED_PREFIX}{}", fact.label());
             if evidence
                 .query(
                     s,
@@ -270,7 +312,7 @@ impl ContractPlan {
                 candidates.push(Candidate::Cursor(j));
                 (fact.label(), holds)
             } else {
-                ("required scalar and layout", required.scalar)
+                (REQUIRED_SCALAR, required.scalar)
             };
             logic::selected_indices(s, &[holds], &mut candidates);
             let known = logic::instances(s, self.requested.universals(), &candidates)?;
@@ -290,6 +332,6 @@ impl ContractPlan {
                 return Err(Error::NarrowedDomain);
             }
         }
-        Ok((required, evidence))
+        Ok(required)
     }
 }

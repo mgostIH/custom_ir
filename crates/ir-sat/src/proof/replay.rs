@@ -3,8 +3,9 @@
 //! and candidate invariants are not an execution oracle.
 
 use super::{
-    Classification, Diagnostic, EntryContract, Error, Goal, LiveReplayIdentity, Origin, Procedure,
-    ReplayWitness, State, SubjectKey, budget::terms_over_limit, diagnostic::value,
+    Classification, Diagnostic, EntryContract, Error, Exhaustion, GhostRole, Goal,
+    LiveReplayIdentity, Origin, Procedure, ReplayWitness, State, SubjectKey, Work,
+    budget::terms_over_limit, check::Accounting, diagnostic::value,
 };
 pub use crate::receipt::CoupledReplay;
 use crate::{
@@ -388,7 +389,12 @@ fn run(
         .map_err(|e| e.to_string())?;
     // A bad assignment to a logical witness does not refute an existential.
     // Re-evaluate only independently stated machine observations.
-    let logical: BTreeSet<_> = plan.exit.ghosts.slots().values().copied().collect();
+    let mut logical = BTreeSet::new();
+    for (name, &term) in plan.exit.ghosts.slots() {
+        if plan.exit.ghosts.role(name).map_err(|e| e.to_string())? != GhostRole::Imported {
+            logical.insert(term);
+        }
+    }
     let post = plan
         .ensures
         .bind_visible(host.s, &pairs, &logical)
@@ -421,6 +427,36 @@ fn run(
     )
 }
 
+/// The attempt is exclusively borrowed by induction, which can invoke the
+/// diagnostic once, on its terminal failure. No other induction work consumes
+/// replay fuel. Probe the monotone preflight only when the requested cap fails.
+pub(super) fn fuel(accounting: &Accounting<'_>, requested: usize) -> Result<usize, Error> {
+    let Accounting::Attempt(attempt) = accounting else {
+        return Ok(requested);
+    };
+    let fits = |steps| match attempt.preflight(Work {
+        replay_steps: steps as u64,
+        ..Work::default()
+    }) {
+        Ok(()) => Ok(true),
+        Err(Exhaustion::BudgetExceeded("replay_steps" | "score")) => Ok(false),
+        Err(other) => Err(Error::Resource(other)),
+    };
+    if fits(requested)? {
+        return Ok(requested);
+    }
+    let (mut lo, mut hi) = (0, requested);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
 pub(super) fn attempt(
     plan: &Procedure<'_>,
     s: &mut Solver,
@@ -431,7 +467,11 @@ pub(super) fn attempt(
     limit: usize,
 ) -> usize {
     let mut remaining = limit;
-    let result = run(plan, s, model, requested, j, limit, &mut remaining);
+    let result = if limit == 0 {
+        Err("entry replay exhausted its step budget before validation".into())
+    } else {
+        run(plan, s, model, requested, j, limit, &mut remaining)
+    };
     let result = if terms_over_limit(s) {
         Err("entry replay exhausted term budget".into())
     } else {
