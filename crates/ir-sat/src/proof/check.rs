@@ -322,8 +322,8 @@ impl Miter {
 }
 
 pub(super) type Proposal<'a> = dyn Fn(&mut Terms) -> Result<Term, Error> + 'a;
-pub(super) type Replay<'a> =
-    dyn Fn(&mut Solver, &Model, &mut Diagnostic, Option<Term>, usize) -> usize + 'a;
+pub(super) type Replay<'a> = dyn Fn(&mut Solver, &Model, &mut Diagnostic, Option<Term>, super::replay::Fuel<'_>) -> usize
+    + 'a;
 
 pub(super) enum Accounting<'a> {
     SolverLifetime(QueryBudget),
@@ -866,10 +866,9 @@ impl<const N: usize> PhaseGraph<N> {
                     if let Error::Diagnostic(diagnostic) = &mut error
                         && let Some((requested, replay)) = options.replay
                     {
-                        // check_detailed charges node growth on return. Count
-                        // the outstanding batch against score before replay.
-                        let fuel =
-                            super::replay::fuel(&options.accounting, requested, s.len() - start)?;
+                        // check_detailed bills all node growth on return, including
+                        // expressions materialized by the replay itself.
+                        let fuel = super::replay::Fuel::new(&options.accounting, requested, start);
                         let spent = replay(s, &model, diagnostic, failure.index, fuel);
                         if let Accounting::Attempt(attempt) = &mut options.accounting {
                             attempt.charge_batch(Work {

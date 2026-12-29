@@ -198,6 +198,13 @@ impl Universal {
         self.base
     }
 
+    pub(super) fn visible(&self, s: &Terms, hidden: &BTreeSet<Term>) -> bool {
+        [Some(self.lo), self.hi, self.base, Some(self.predicate)]
+            .into_iter()
+            .flatten()
+            .all(|t| visible(s, t, hidden))
+    }
+
     pub fn independent(&self, s: &Terms, roots: &[Term]) -> Result<(), Error> {
         if self.arena != s.arena_id() || roots.iter().any(|t| t.index() >= s.len()) {
             return Err(Error::InvalidTerm);
@@ -319,6 +326,10 @@ pub struct Clauses {
     pub(super) universals: Vec<Universal>,
 }
 
+pub(super) fn visible(s: &Terms, root: Term, hidden: &BTreeSet<Term>) -> bool {
+    hidden.is_empty() || !s.topological(&[root]).iter().any(|t| hidden.contains(t))
+}
+
 impl Clauses {
     pub fn assert(&mut self, label: impl Into<String>, assertion: Term) {
         self.facts.push((label.into(), assertion));
@@ -401,21 +412,14 @@ impl Clauses {
         pairs: &[(Term, Term)],
         hidden: &BTreeSet<Term>,
     ) -> Result<Self, Error> {
-        let private = |s: &Terms, root| {
-            !hidden.is_empty() && s.topological(&[root]).iter().any(|t| hidden.contains(t))
-        };
         let mut out = Self::default();
         for (name, term) in &self.facts {
-            if !private(s, *term) {
+            if visible(s, *term, hidden) {
                 out.assert(name, s.substitute_pairs(&[*term], pairs)[0]);
             }
         }
         for u in &self.universals {
-            if ![Some(u.lo), u.hi, u.base, Some(u.predicate)]
-                .into_iter()
-                .flatten()
-                .any(|t| private(s, t))
-            {
+            if u.visible(s, hidden) {
                 out.for_all(u.bind(s, pairs)?);
             }
         }

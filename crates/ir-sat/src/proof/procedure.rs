@@ -651,7 +651,10 @@ impl<'a> Procedure<'a> {
             }
         }
         let graph = Dependencies::join(&name, &children)?;
-        let (machine, phases) = Native::new(self, requested.universals())?;
+        let (mut machine, phases) = Native::new(self, requested.universals())?;
+        if replay_steps.is_some() && matches!(accounting, Accounting::Attempt(_)) {
+            machine.replay_returns = Some(Default::default());
+        }
         // Charge owned payload before cloning templates into the Arc.
         // Shared original bodies and existing callee Arcs are inputs;
         // their handles (and the copied dependency graph) are retained.
@@ -678,8 +681,8 @@ impl<'a> Procedure<'a> {
                           model: &sat_smt::Model,
                           diagnostic: &mut super::Diagnostic,
                           j,
-                          limit| {
-                replay::attempt(self, s, model, diagnostic, requested, j, limit)
+                          fuel: replay::Fuel<'_>| {
+                replay::attempt(&machine, s, model, diagnostic, requested, j, fuel)
             };
             let result = phases.check_detailed(
                 s,

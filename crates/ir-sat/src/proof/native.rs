@@ -14,7 +14,8 @@ use ir_core::ast::{self, BlockId, Op, Operand, Term as Exit};
 use sat_smt::{Term, Terms};
 
 pub(super) struct Native<'p, 'a> {
-    plan: &'p Procedure<'a>,
+    pub(super) plan: &'p Procedure<'a>,
+    pub(super) replay_returns: Option<std::cell::RefCell<Vec<Term>>>,
     entry_facts: &'p [Universal],
     phases: Vec<usize>,
     exit: usize,
@@ -174,6 +175,7 @@ impl<'p, 'a> Native<'p, 'a> {
         Ok((
             Self {
                 plan,
+                replay_returns: None,
                 entry_facts,
                 phases,
                 exit,
@@ -532,6 +534,11 @@ impl Execution<1> for Native<'_, '_> {
                     .iter()
                     .map(|v| operand(s, &live.state, v))
                     .collect::<Result<_, _>>()?;
+                // The interner has no read-only lookup. Save literal reuse
+                // candidates, never predictions of the interpreter's result.
+                if let Some(returns) = &self.replay_returns {
+                    returns.borrow_mut().clone_from(&live.state.returns);
+                }
                 vec![Arm::new(0, edge(self.exit), s.tt(), live)]
             }
             Exit::IndirectJump { context, target } => {

@@ -3,9 +3,9 @@
 //! and candidate invariants are not an execution oracle.
 
 use super::{
-    Classification, Diagnostic, EntryContract, Error, Exhaustion, GhostRole, Goal,
+    AttemptBudget, Classification, Diagnostic, EntryContract, Error, GhostRole, Goal,
     LiveReplayIdentity, Origin, Procedure, ReplayWitness, State, SubjectKey, Work,
-    budget::terms_over_limit, check::Accounting, diagnostic::value,
+    budget::terms_over_limit, check::Accounting, diagnostic::value, logic, native::Native,
 };
 pub use crate::receipt::CoupledReplay;
 use crate::{
@@ -13,11 +13,13 @@ use crate::{
     word,
 };
 use ir_core::{
-    ast::{Access, Bits, BlockId, Endian, RegId, Term as Terminator, TrapReason, Width},
+    ast::{
+        Access, Bits, BlockId, Endian, Op, Operand, RegId, Term as Terminator, TrapReason, Width,
+    },
     provenance::Site,
 };
 use ir_eval::{Event, Executable, Exit, MachineEnv, Step};
-use sat_smt::{Model, Solver, Term, Terms};
+use sat_smt::{Kind, Model, Solver, Term, Terms};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Shared original-body replay entry points. `compare` and `cuts` use the
@@ -200,6 +202,23 @@ impl EntryContract {
         model: &Model,
         remaining: &mut usize,
     ) -> QuantifiedReplayValidation {
+        let mut fuel = Fuel {
+            attempt: None,
+            start: 0,
+            limit: *remaining,
+            spent: 0,
+        };
+        let result = self.validate_model(s, model, &mut fuel);
+        *remaining -= fuel.spent;
+        result
+    }
+
+    fn validate_model(
+        &self,
+        s: &mut Solver,
+        model: &Model,
+        fuel: &mut Fuel<'_>,
+    ) -> QuantifiedReplayValidation {
         use QuantifiedReplayValidation::{Inconclusive, Validated};
         if terms_over_limit(s)
             || self.scalar(s).ok().and_then(|t| model.eval_bool(s, t)) != Some(true)
@@ -222,14 +241,22 @@ impl EntryContract {
             let Some(end) = hi.map_or(Some(1u128 << width), bound) else {
                 return Inconclusive("missing upper bound".into());
             };
-            if end.saturating_sub(start) > *remaining as u128 {
+            if !usize::try_from(end.saturating_sub(start)).is_ok_and(|n| fuel.fits(s, n, 0)) {
                 return Inconclusive(format!("entry replay budget cannot validate {}", u.label()));
             }
             for i in start..end {
-                *remaining -= 1;
+                if !fuel.fits(s, 1, 1) {
+                    return Inconclusive(format!(
+                        "entry replay budget cannot validate {}",
+                        u.label()
+                    ));
+                }
+                fuel.spent += 1;
                 let index = s.bv_u64(i as u64, width);
-                let Ok((_, term)) = u.instance(s, index) else {
-                    return Inconclusive("invalid replay instance".into());
+                // The concrete enumeration already establishes the guard.
+                let term = match fuel.bind(s, model, u.body(), &[(u.binder(), index)]) {
+                    Ok(t) => t,
+                    Err(reason) => return Inconclusive(reason),
                 };
                 if terms_over_limit(s) || model.eval_bool(s, term) != Some(true) {
                     return Inconclusive(format!("unvalidated requested {} at {i}", u.label()));
@@ -293,16 +320,16 @@ fn originals(plan: &Procedure<'_>) -> Result<receipt::OriginalBodies, String> {
 }
 
 fn run(
-    plan: &Procedure<'_>,
+    native: &Native<'_, '_>,
     s: &mut Solver,
     model: &Model,
     requested: &EntryContract,
     j: Option<Term>,
-    limit: usize,
-    remaining: &mut usize,
+    fuel: &mut Fuel<'_>,
 ) -> Result<ReplayWitness, String> {
+    let plan = native.plan;
     if let QuantifiedReplayValidation::Inconclusive(reason) =
-        requested.validate_replay(s, model, remaining)
+        requested.validate_model(s, model, fuel)
     {
         return Err(reason);
     }
@@ -330,17 +357,69 @@ fn run(
     let exit_block = loop {
         let site = machine.site().ok_or("interpreter stopped before exit")?;
         let (Site::Term(block) | Site::Inst(block, _)) = site;
-        *remaining = remaining
-            .checked_sub(1)
-            .ok_or_else(|| format!("entry replay exhausted {limit} steps at bb{}", block.0))?;
+        if !fuel.fits(host.s, 1, 0) {
+            return Err(format!(
+                "entry replay exhausted {} steps at bb{}",
+                fuel.spent, block.0
+            ));
+        }
+        let current = stack.as_ref().map_or(f, receipt::InvocationStack::function);
+        let body = &current.blocks[block.0 as usize];
+        // Replay RAM is an entry variable plus concrete stores: an address
+        // and a select per read, or an address, byte and store per write.
+        let nodes = match site {
+            Site::Inst(_, i) => {
+                let op = &body.insts[i].op;
+                if let Op::ReadMem(a) | Op::WriteMem(a) = op {
+                    let per_byte = if matches!(op, Op::WriteMem(_)) { 3 } else { 2 };
+                    per_byte * usize::from(a.width.bits() / 8)
+                } else {
+                    usize::from(matches!(op, Op::WriteReg(..)))
+                }
+            }
+            Site::Term(_) => match &body.term {
+                Terminator::Return(values) if !fuel.fits(host.s, 1, values.len()) => {
+                    let known = native.replay_returns.as_ref().map(|r| r.borrow());
+                    values
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, operand)| {
+                            let bits = match operand {
+                                Operand::Imm(v) => Some(v),
+                                Operand::Value(id) => machine.value(*id),
+                            };
+                            let cached = known
+                                .as_ref()
+                                .and_then(|r| r.get(*i))
+                                .and_then(|&t| host.s.bv_value(t));
+                            !cached
+                                .zip(bits)
+                                .is_some_and(|(v, bits)| *v == word::bv_of(bits))
+                        })
+                        .count()
+                }
+                Terminator::Return(values) => values.len(),
+                // A machine call/return may check one eight-byte stack slot.
+                Terminator::Call { .. } => 16 * usize::from(stack.is_some()),
+                Terminator::IndirectJump { .. } if stack.as_ref().is_some_and(|s| s.nested()) => 16,
+                Terminator::IndirectJump { .. } => 2,
+                Terminator::Jump(_) | Terminator::BranchIf { .. } | Terminator::TrapExit(_) => 0,
+            },
+        };
+        if nodes != 0 && !fuel.fits(host.s, 1, nodes) {
+            return Err(format!(
+                "entry replay exhausted its expression budget at bb{}",
+                block.0
+            ));
+        }
         if terms_over_limit(host.s) {
             return Err("entry replay exhausted term budget".into());
         }
+        fuel.spent += 1;
         let step = machine.step(&mut host)?;
         let Step::Exit(exit) = step else {
             if let Some(reason) = host.notification.take() {
-                let current = stack.as_ref().map_or(f, receipt::InvocationStack::function);
-                if *remaining != 0
+                if fuel.fits(host.s, 1, 0)
                     && machine.site() == Some(Site::Term(block))
                     && current.blocks[block.0 as usize].term == Terminator::TrapExit(reason)
                 {
@@ -383,7 +462,7 @@ fn run(
         }
         break block;
     };
-    let pairs = plan
+    let mut pairs = plan
         .exit
         .machine_pairs(&host.state)
         .map_err(|e| e.to_string())?;
@@ -395,22 +474,39 @@ fn run(
             logical.insert(term);
         }
     }
-    let post = plan
-        .ensures
-        .bind_visible(host.s, &pairs, &logical)
-        .map_err(|e| e.to_string())?;
-    let skipped = post.facts.len() != plan.ensures.assertions().len()
-        || post.universals.len() != plan.ensures.universals().len();
-    for (name, term) in post.facts {
+    let mut skipped = false;
+    for (name, term) in plan.ensures.assertions() {
+        if !logic::visible(host.s, *term, &logical) {
+            skipped = true;
+            continue;
+        }
+        let term = fuel.bind(host.s, model, *term, &pairs)?;
         if model.eval_bool(host.s, term) == Some(false) {
-            return Ok(host.witness(exit_block, name, None, None));
+            return Ok(host.witness(exit_block, name.clone(), None, None));
         }
     }
-    for u in post.universals {
-        let (lo, _) = u.bounds();
+    for u in plan.ensures.universals() {
+        if !u.visible(host.s, &logical) {
+            skipped = true;
+            continue;
+        }
+        let (lo, hi) = u.bounds();
+        let lo = fuel.bind(host.s, model, lo, &pairs)?;
+        let hi = hi
+            .map(|t| fuel.bind(host.s, model, t, &pairs))
+            .transpose()?;
         let candidate = j.filter(|&t| host.s.sort(t) == host.s.sort(lo));
         for index in candidate.into_iter().chain([lo]) {
-            let (_, holds) = u.instance(host.s, index).map_err(|e| e.to_string())?;
+            let bound = |t| model.eval_bv(host.s, t).ok_or("missing replay index");
+            let i = bound(index)?;
+            if i.ult(&bound(lo)?) || hi.map(bound).transpose()?.is_some_and(|end| !i.ult(&end)) {
+                continue;
+            }
+            // One simultaneous substitution keeps the index local; no
+            // fresh symbolic declaration is needed for a concrete replay.
+            pairs.push((u.binder(), index));
+            let holds = fuel.bind(host.s, model, u.body(), &pairs)?;
+            pairs.pop();
             if model.eval_bool(host.s, holds) == Some(false) {
                 return Ok(host.witness(exit_block, u.label().to_owned(), Some(index), None));
             }
@@ -427,54 +523,114 @@ fn run(
     )
 }
 
-/// Budget at the terminal failure, including unpaid induction nodes. Search
-/// the monotone preflight only when the requested replay cap does not fit.
-pub(super) fn fuel(
-    accounting: &Accounting<'_>,
-    requested: usize,
-    pending_nodes: usize,
-) -> Result<usize, Error> {
-    let Accounting::Attempt(attempt) = accounting else {
-        return Ok(requested);
-    };
-    let fits = |steps| match attempt.preflight(Work {
-        expression_nodes: pending_nodes as u64,
-        replay_steps: steps as u64,
-        ..Work::default()
-    }) {
-        Ok(()) => Ok(true),
-        Err(Exhaustion::BudgetExceeded("replay_steps" | "score")) => Ok(false),
-        Err(other) => Err(Error::Resource(other)),
-    };
-    if fits(requested)? {
-        return Ok(requested);
-    }
-    let (mut lo, mut hi) = (0, requested);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if fits(mid)? {
-            lo = mid;
-        } else {
-            hi = mid;
+pub(super) struct Fuel<'a> {
+    attempt: Option<&'a AttemptBudget>,
+    start: usize,
+    limit: usize,
+    spent: usize,
+}
+
+impl<'a> Fuel<'a> {
+    pub(super) fn new(accounting: &'a Accounting<'_>, limit: usize, start: usize) -> Self {
+        let attempt = match accounting {
+            Accounting::Attempt(a) => Some(&**a),
+            Accounting::SolverLifetime(_) => None,
+        };
+        Self {
+            attempt,
+            start,
+            limit,
+            spent: 0,
         }
     }
-    Ok(lo)
+
+    fn fits(&self, s: &Terms, steps: usize, nodes: usize) -> bool {
+        steps <= self.limit - self.spent
+            && self.attempt.is_none_or(|a| {
+                a.preflight(Work {
+                    expression_nodes: (s.len() - self.start).saturating_add(nodes) as u64,
+                    replay_steps: (self.spent + steps) as u64,
+                    ..Work::default()
+                })
+                .is_ok()
+            })
+    }
+
+    // General symbolic substitution can expand a single rewrite into
+    // many nodes. If the remaining arena need not fit, ground scalar
+    // operands first and preflight each constructor independently.
+    fn bind(
+        &self,
+        s: &mut Solver,
+        model: &Model,
+        root: Term,
+        pairs: &[(Term, Term)],
+    ) -> Result<Term, String> {
+        if pairs.is_empty() {
+            return Ok(root);
+        }
+        if self.fits(s, 0, u32::MAX as usize) {
+            return Ok(s.substitute_pairs(&[root], pairs)[0]);
+        }
+        let order = s.topological(&[root]);
+        let mut bound: BTreeMap<_, _> = pairs.iter().copied().collect();
+        if !order.iter().any(|t| bound.contains_key(t)) {
+            return Ok(root);
+        }
+        let check = |s: &Terms, n| {
+            self.fits(s, 0, n)
+                .then_some(())
+                .ok_or("entry replay exhausted its expression budget")
+        };
+        let mut args = Vec::new();
+        for t in order {
+            let mut value = if let Some(&v) = bound.get(&t) {
+                v
+            } else if s.args(t).is_empty() {
+                t
+            } else {
+                args.clear();
+                args.extend(s.args(t).iter().map(|&a| (a, bound[&a])));
+                // Concrete shifts/rotates can split and concatenate two
+                // literals. Other scalar folds and unexpanded array ops
+                // produce at most one node.
+                let split = matches!(
+                    s.kind(t),
+                    Kind::BvShl | Kind::BvLshr | Kind::BvAshr | Kind::BvRol | Kind::BvRor
+                );
+                check(s, if split { 3 } else { 1 })?;
+                s.substitute_pairs(&[t], &args)[0]
+            };
+            if s.sort(value).is_bv() && s.bv_value(value).is_none() {
+                check(s, 1)?;
+                let literal = model.eval_bv(s, value).ok_or("missing replay value")?;
+                value = s.bv(literal);
+            } else if s.sort(value).is_bool() && s.bool_value(value).is_none() {
+                check(s, 1)?;
+                let literal = model
+                    .eval_bool(s, value)
+                    .ok_or("missing replay predicate")?;
+                value = s.bool_val(literal);
+            }
+            bound.insert(t, value);
+        }
+        Ok(bound[&root])
+    }
 }
 
 pub(super) fn attempt(
-    plan: &Procedure<'_>,
+    native: &Native<'_, '_>,
     s: &mut Solver,
     model: &Model,
     diagnostic: &mut Diagnostic,
     requested: &EntryContract,
     j: Option<Term>,
-    limit: usize,
+    mut fuel: Fuel<'_>,
 ) -> usize {
-    let mut remaining = limit;
-    let result = if limit == 0 {
+    let result = if !fuel.fits(s, 1, 0) {
         Err("entry replay exhausted its step budget before validation".into())
     } else {
-        run(plan, s, model, requested, j, limit, &mut remaining)
+        run(native, s, model, requested, j, &mut fuel)
     };
     let result = if terms_over_limit(s) {
         Err("entry replay exhausted term budget".into())
@@ -491,7 +647,7 @@ pub(super) fn attempt(
             diagnostic.reason = Some(reason);
         }
     }
-    limit - remaining
+    fuel.spent
 }
 
 pub(super) fn missing(name: &str) -> Error {

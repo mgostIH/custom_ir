@@ -988,7 +988,12 @@ fn replay_observes_immutable_imports_in_machine_postconditions() -> Result<(), E
 #[test]
 fn attempt_fuel_caps_validation_and_steps_before_replay() -> Result<(), Error> {
     let body = program(16, "fn @one() -> bv8 { entry: ret 1:bv8 }")?;
-    for (cap, prior, expected) in [(0, 0, 0), (3, 1, 2), (3, 0, 3)] {
+    for (cap, prior, expected, score) in [
+        (0, 0, 0, u64::MAX),
+        (3, 1, 2, u64::MAX),
+        (3, 0, 3, u64::MAX),
+        (3, 0, 3, 100_000),
+    ] {
         let mut s = Solver::new();
         let mut p = Procedure::new(&mut s, &body)?;
         let lo = s.bv_zero(8);
@@ -1007,7 +1012,7 @@ fn attempt_fuel_caps_validation_and_steps_before_replay() -> Result<(), Error> {
                 replay_steps: cap,
                 ..Work::UNLIMITED
             },
-            u64::MAX,
+            score,
         );
         budget.reserve(
             Work {
@@ -1088,6 +1093,53 @@ fn replay_uses_only_score_left_after_induction_and_diagnostic_queries() -> Resul
             assert!(d.replay.is_some());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn replay_score_includes_the_new_concrete_return_before_ret() -> Result<(), Error> {
+    let body = program(
+        16,
+        "fn @toggle(%x:bv8) -> bv8 { entry: %y:bv8 = xor %x, 85:bv8\n ret %y }",
+    )?;
+    let run = |score_limit, steps| -> Result<_, Error> {
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &body)?;
+        let input = s.bv_u64(0xb1, 8);
+        p.requested = s.eq(p.entry().value(ir_core::ast::ValueId(0))?, input);
+        p.ensures.assert("never", s.ff());
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, score_limit);
+        let failure = p
+            .check_requested_with_replay_and_budget(&mut s, p.requested, 1, steps, &mut budget)
+            .expect_err("false postcondition");
+        let Error::Diagnostic(d) = failure else {
+            return Err(failure);
+        };
+        Ok((d, budget.spent(), s.len()))
+    };
+    let (_, induction, initial) = run(u64::MAX, 0)?;
+    let score = induction.score();
+    let (short, spent, nodes) = run(score + 2, 2)?;
+    assert_eq!(short.classification, Classification::InconclusiveReplay);
+    assert!(short.replay.is_none());
+    assert_eq!(spent.replay_steps, 1);
+    assert_eq!(spent.score(), score + 1);
+    assert_eq!(nodes, initial);
+
+    let (full, spent, nodes) = run(score + 3, 2)?;
+    assert_eq!(
+        full.classification,
+        Classification::EntryReplayedCounterexample
+    );
+    assert_eq!(spent.replay_steps, 2);
+    assert_eq!(spent.score(), score + 3);
+    assert_eq!(nodes, initial + 1);
+    assert!(
+        full.replay
+            .expect("concrete replay")
+            .values
+            .contains(&("return.0".into(), "0xe4".into()))
+    );
     Ok(())
 }
 
