@@ -1068,6 +1068,19 @@ fn lift(a: &mut Artifact) {
 }
 
 #[test]
+fn root_cannot_shadow_its_callee_with_a_different_body() {
+    let mut a = calls(1, false);
+    let alias = |m: &mut Artifact| {
+        m.problem.subjects[1].original.pc = m.problem.subjects[0].original.pc;
+    };
+    accept(&a);
+    semantic_bad(&a, alias);
+    lift(&mut a);
+    accept(&a);
+    semantic_bad(&a, alias);
+}
+
+#[test]
 fn one_target_can_have_two_contracts_but_not_two_original_bodies() {
     let mut repeated = calls(2, false);
     let subjects = &mut repeated.problem.subjects;

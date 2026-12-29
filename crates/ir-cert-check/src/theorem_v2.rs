@@ -334,20 +334,16 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
     };
     // A disconnected theorem (in particular, a machine theorem next to
     // an unrelated supplied-IR root) cannot raise the grade of the root.
+    let roots = match goal {
+        Goal::Equation { .. } => [None, None],
+        Goal::Procedure(i) => [Some(i), None],
+        Goal::Simulation { left, right } => [Some(left), Some(right)],
+    };
     let mut used = k.budget.filled(subjects.len(), false, at)?;
-    let mut root = |id: u32| -> Result<()> {
+    for id in roots.into_iter().flatten() {
         *used
             .get_mut(id as usize)
             .ok_or_else(|| at.invalid("missing composition root"))? = true;
-        Ok(())
-    };
-    match goal {
-        Goal::Equation { .. } => (),
-        Goal::Procedure(i) => root(i)?,
-        Goal::Simulation { left, right } => {
-            root(left)?;
-            root(right)?;
-        }
     }
     for (i, d) in inductions.iter().enumerate().rev() {
         if !used[i] {
@@ -377,10 +373,10 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             ),
             _ => return Err(at.invalid("wrong final theorem composition")),
         };
-    // All subjects are in the same image and the closure check required
-    // every bit to be set. Reuse those bits to deduplicate call targets.
+    // Composition establishes a common image. Reuse the proof-reachability
+    // scratch to check each root's declared (not just invoked) dependencies.
     k.at = at;
-    crate::call::check_targets(&mut k, &subjects, &mut used, expected.len())?;
+    crate::call::check_targets(&mut k, &subjects, roots, &mut used, expected.len())?;
     Ok(Verified {
         grade,
         termination,

@@ -49,43 +49,66 @@ pub struct Invocation {
 }
 
 /// A call resolver may choose several contracts but only one executable
-/// body per target. Include all declared dependencies, not just the ones
-/// used in the proof, and never insert a root just because it is a root.
+/// body per target. An independently pinned root participates at its entry
+/// address only if its own declared call closure resolves that address.
 pub(crate) fn check_targets(
     k: &mut Kernel<'_>,
     subjects: &[Procedure],
-    unseen: &mut [bool],
+    roots: [Option<u32>; 2],
+    scratch: &mut [bool],
     statement_bytes: usize,
 ) -> Result<()> {
-    let mut originals = Vec::new();
-    for p in subjects {
-        k.budget.charge(p.original.blocks.len(), k.at)?;
-        for block in &p.original.blocks {
-            if let Terminator::Call { site, .. } = &block.term {
-                k.budget.charge(site.dependencies.len(), k.at)?;
-                for &id in &site.dependencies {
-                    // Site::check already verified the strict dependency order.
-                    let i = id as usize;
-                    if std::mem::take(&mut unseen[i]) {
-                        k.budget.push(&mut originals, &subjects[i].original, k.at)?;
+    let key = |i: usize| {
+        let o = &subjects[i].original;
+        (o.context, o.pc)
+    };
+    let mut targets = Vec::new();
+    for root in roots.into_iter().flatten() {
+        let root = root as usize;
+        let reachable = &mut scratch[..=root];
+        k.budget.charge(reachable.len(), k.at)?;
+        reachable.fill(false);
+        reachable[root] = true;
+        let mut aliases_root = false;
+        // Site::check requires each dependency to precede its caller. One
+        // reverse pass thus visits every transitive target once per root.
+        for i in (0..=root).rev() {
+            if !reachable[i] {
+                continue;
+            }
+            if i != root {
+                aliases_root |= key(i) == key(root);
+                k.budget.push(&mut targets, i, k.at)?;
+            }
+            let blocks = &subjects[i].original.blocks;
+            k.budget.charge(blocks.len(), k.at)?;
+            for block in blocks {
+                if let Terminator::Call { site, .. } = &block.term {
+                    k.budget.charge(site.dependencies.len(), k.at)?;
+                    for &id in &site.dependencies {
+                        reachable[id as usize] = true;
                     }
                 }
             }
         }
+        if aliases_root {
+            k.budget.push(&mut targets, root, k.at)?;
+        }
     }
-    let n = originals.len();
+    let n = targets.len();
     if n < 2 {
         return Ok(());
     }
     k.budget
         .charge(n.saturating_mul(usize::BITS as usize), k.at)?;
-    originals.sort_unstable_by_key(|o| (o.context, o.pc));
+    targets.sort_unstable_by_key(|&i| (key(i), i));
+    targets.dedup(); // The two roots may share callees.
     // Each original appears on the right of at most one comparison.
     // Arena literal contents are charged separately on every dereference.
     k.budget.charge(statement_bytes, k.at)?;
-    for pair in originals.windows(2) {
+    for pair in targets.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        if (a.context, a.pc) == (b.context, b.pc) && !a.same_body(b, k)? {
+        if key(a) == key(b) && !subjects[a].original.same_body(&subjects[b].original, k)? {
             return Err(k
                 .at
                 .invalid("conflicting original bodies for one call target"));
