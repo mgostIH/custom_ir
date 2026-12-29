@@ -322,7 +322,8 @@ impl Miter {
 }
 
 pub(super) type Proposal<'a> = dyn Fn(&mut Terms) -> Result<Term, Error> + 'a;
-pub(super) type Replay<'a> = dyn FnMut(&mut Solver, &Model, &mut Diagnostic, Option<Term>) + 'a;
+pub(super) type Replay<'a> =
+    dyn Fn(&mut Solver, &Model, &mut Diagnostic, Option<Term>, usize) -> usize + 'a;
 
 pub(super) enum Accounting<'a> {
     SolverLifetime(QueryBudget),
@@ -353,7 +354,7 @@ impl Accounting<'_> {
 #[derive(Default)]
 pub(super) struct Options<'a, 'r> {
     pub(super) accounting: Accounting<'a>,
-    pub(super) replay: Option<&'r mut Replay<'r>>,
+    pub(super) replay: Option<(usize, &'r Replay<'r>)>,
 }
 
 impl Options<'_, '_> {
@@ -525,6 +526,7 @@ impl<const N: usize> PhaseGraph<N> {
             return Err(Error::AmbientAssertions);
         }
         boolean(s, domain)?;
+        let start = s.len();
         let arena = fresh_arena();
         let root_context = ContextId { arena, index: 0 };
         let mut parents = vec![None];
@@ -862,9 +864,19 @@ impl<const N: usize> PhaseGraph<N> {
                         &ground.candidates,
                     );
                     if let Error::Diagnostic(diagnostic) = &mut error
-                        && let Some(replay) = &mut options.replay
+                        && let Some((requested, replay)) = options.replay
                     {
-                        replay(s, &model, diagnostic, failure.index);
+                        // check_detailed charges node growth on return. Count
+                        // the outstanding batch against score before replay.
+                        let fuel =
+                            super::replay::fuel(&options.accounting, requested, s.len() - start)?;
+                        let spent = replay(s, &model, diagnostic, failure.index, fuel);
+                        if let Accounting::Attempt(attempt) = &mut options.accounting {
+                            attempt.charge_batch(Work {
+                                replay_steps: spent as u64,
+                                ..Work::default()
+                            })?;
+                        }
                     }
                     return Err(error);
                 }

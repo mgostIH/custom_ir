@@ -427,14 +427,18 @@ fn run(
     )
 }
 
-/// The attempt is exclusively borrowed by induction, which can invoke the
-/// diagnostic once, on its terminal failure. No other induction work consumes
-/// replay fuel. Probe the monotone preflight only when the requested cap fails.
-pub(super) fn fuel(accounting: &Accounting<'_>, requested: usize) -> Result<usize, Error> {
+/// Budget at the terminal failure, including unpaid induction nodes. Search
+/// the monotone preflight only when the requested replay cap does not fit.
+pub(super) fn fuel(
+    accounting: &Accounting<'_>,
+    requested: usize,
+    pending_nodes: usize,
+) -> Result<usize, Error> {
     let Accounting::Attempt(attempt) = accounting else {
         return Ok(requested);
     };
     let fits = |steps| match attempt.preflight(Work {
+        expression_nodes: pending_nodes as u64,
         replay_steps: steps as u64,
         ..Work::default()
     }) {

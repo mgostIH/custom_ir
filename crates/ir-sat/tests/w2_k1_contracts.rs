@@ -8,10 +8,10 @@ use ir_core::{
 use ir_sat::proof::Procedure;
 use ir_sat::{
     proof::{
-        AttemptBudget, CallBinding, CheckedSummary, Classification, ContractPlan, EntryContract,
-        Error, Exhaustion, GhostRole, InhabitationSeed, LiveExpr, Origin, Peaks, QueryPurpose,
-        RawExprArena, RawOp, RawSort, Slice, Solver, Term, TerminationStatus, Terms, Universal,
-        WitnessKind, Work,
+        AttemptBudget, BvVal, CallBinding, CheckedSummary, Classification, ContractPlan,
+        EntryContract, Error, Exhaustion, GhostRole, InhabitationSeed, LiveExpr, Origin, Peaks,
+        QueryPurpose, RawExprArena, RawOp, RawSort, Slice, Solver, State, Term, TerminationStatus,
+        Terms, Universal, WitnessKind, Work,
     },
     receipt::{MachineKind, Program},
 };
@@ -56,6 +56,19 @@ fn map_sort() -> RawSort {
             .expect("bv64"),
         value: NonZeroU16::new(8).expect("byte"),
     }
+}
+
+fn equals_literal(
+    s: &mut Terms,
+    value: LiveExpr,
+    width: u16,
+    expected: u128,
+) -> Result<LiveExpr, Error> {
+    let mut raw = RawExprArena::new();
+    let x = raw.declare("x", RawSort::bv(width)?);
+    let literal = raw.bv(BvVal::from_u128(expected, width.into()));
+    let equal = raw.apply(RawOp::Eq, &[x.expr(), literal])?;
+    LiveExpr::from_raw(s, &raw, equal, &[(x, value)])
 }
 
 fn byte(s: &mut Terms, p: &Procedure<'_>, at: u64) -> Result<Slice, Error> {
@@ -114,16 +127,27 @@ fn consumer(s: &mut Solver) -> Result<CheckedSummary, Error> {
     let map = p.entry().ghost("P")?;
     let tmp = byte(s, &p, 4096)?;
     p.layout.reads.push(tmp);
-    let zero = s.bv_zero(64);
-    let first = s.select(map, zero);
-    let memory = s.select(p.entry().ram(), tmp.base());
-    let seed = s.eq(memory, first);
-    let yes = s.tt();
+    let mut raw = RawExprArena::new();
+    let ram = raw.declare("ram", map_sort());
+    let param = raw.declare("P", map_sort());
+    let zero = raw.bv(BvVal::from_u128(0, 64));
+    let base = raw.bv(BvVal::from_u128(4096, 64));
+    let memory = raw.apply(RawOp::Select, &[ram.expr(), base])?;
+    let first = raw.apply(RawOp::Select, &[param.expr(), zero])?;
+    let equal = raw.apply(RawOp::Eq, &[memory, first])?;
+    let inputs = [
+        (ram, p.entry().live_ram(s)?),
+        (param, p.entry().live_ghost(s, "P")?),
+    ];
+    let seed = LiveExpr::from_raw(s, &raw, equal, &inputs)?;
+    let yes = LiveExpr::boolean(s, true);
     let requested =
         EntryContract::new(s, yes)?.for_all(relation(s, p.entry().ram(), map, "encoding")?);
     let required =
         EntryContract::new(s, seed)?.for_all(relation(s, p.entry().ram(), map, "needed")?);
     let contract = ContractPlan::new(requested, required, InhabitationSeed::new(s, seed)?);
+    let zero = s.bv_zero(64);
+    let first = s.select(map, zero);
     let expected = s.zext(first, 56);
     p.ensures
         .assert("observed", s.eq(p.exit().reg(RegId(0))?, expected));
@@ -655,11 +679,60 @@ fn an_unpublished_local_is_not_a_free_postcondition_variable() -> Result<(), Err
 }
 
 #[test]
+fn equal_index_foreign_predicates_cannot_define_contracts_or_seeds() -> Result<(), Error> {
+    let body = program(16, "fn @idle() -> () { entry: ret }")?;
+    let mut s = Solver::new();
+    let mut foreign = Solver::new();
+    let mut p = Procedure::new(&mut s, &body)?;
+    let other = Procedure::new(&mut foreign, &body)?;
+    let local_input = p.entry().live_reg(&s, RegId(0))?;
+    let foreign_input = other.entry().live_reg(&foreign, RegId(0))?;
+    let local = equals_literal(&mut s, local_input, 64, 7)?;
+    let alien = equals_literal(&mut foreign, foreign_input, 64, 9)?;
+    assert_eq!(local.term(&s)?, alien.term(&foreign)?);
+    assert!(matches!(
+        EntryContract::new(&s, alien),
+        Err(Error::InvalidTerm)
+    ));
+    assert!(matches!(
+        InhabitationSeed::new(&s, alien),
+        Err(Error::InvalidTerm)
+    ));
+    assert!(matches!(
+        EntryContract::new(&s, local_input),
+        Err(Error::InvalidTerm)
+    ));
+    assert!(matches!(
+        InhabitationSeed::new(&s, local_input),
+        Err(Error::InvalidTerm)
+    ));
+
+    let requested = EntryContract::new(&s, local)?;
+    let seed = InhabitationSeed::new(&s, local)?;
+    let mut plan = ContractPlan::new(requested.clone(), requested, seed);
+    assert_eq!(plan.trigger(&s, foreign_input), Err(Error::InvalidTerm));
+    plan.trigger(&s, local_input)?;
+    let seven = s.bv_u64(7, 64);
+    p.ensures
+        .assert("local predicate", s.eq(p.exit().reg(RegId(0))?, seven));
+    let checked = p.check_contract(&mut s, &plan, 1)?;
+    assert_eq!(
+        checked
+            .inhabitation()
+            .expect("checked seed")
+            .seed()
+            .predicate(&s)?,
+        local.term(&s)?
+    );
+    Ok(())
+}
+
+#[test]
 fn scalars_and_lower_bound_samples_do_not_inhabit_a_universal() -> Result<(), Error> {
     let mut s = Solver::new();
     let body = program(16, "fn @idle() -> () { entry: ret }")?;
     let p = Procedure::new(&mut s, &body)?;
-    let yes = s.tt();
+    let yes = LiveExpr::boolean(&mut s, true);
     let zero = s.bv_zero(8);
     let two = s.bv_u64(2, 8);
     let empty = Universal::new(&mut s, "impossible", zero, two, |s, j| Ok(s.eq(j, zero)))?;
@@ -670,7 +743,7 @@ fn scalars_and_lower_bound_samples_do_not_inhabit_a_universal() -> Result<(), Er
         .check_contract(&mut s, &contract, 1)
         .expect_err("at j = 1");
     assert!(matches!(e, Error::Unsupported(reason) if reason.contains("impossible")));
-    let no = s.ff();
+    let no = LiveExpr::boolean(&mut s, false);
     let contract = ContractPlan::new(all.clone(), all.clone(), InhabitationSeed::new(&s, no)?);
     assert_eq!(
         p.check_contract(&mut s, &contract, 1)
@@ -688,45 +761,84 @@ fn scalars_and_lower_bound_samples_do_not_inhabit_a_universal() -> Result<(), Er
     Ok(())
 }
 
+fn encoding_predicates(
+    s: &mut Terms,
+    entry: &State,
+    prefix_sort: RawSort,
+    nonempty: bool,
+) -> Result<(LiveExpr, LiveExpr), Error> {
+    use RawOp::{Add, And, Eq, Select, Ule};
+    let mut raw = RawExprArena::new();
+    let word = RawSort::bv(64)?;
+    let inputs = [
+        (
+            raw.declare("prefix", prefix_sort),
+            entry.live_ghost(s, "prefix")?,
+        ),
+        (raw.declare("n", word), entry.live_reg(s, RegId(0))?),
+        (raw.declare("k", word), entry.live_reg(s, RegId(1))?),
+        (raw.declare("m", word), entry.live_reg(s, RegId(2))?),
+        (raw.declare("sp", word), entry.live_reg(s, RegId(4))?),
+        (raw.declare("ram", map_sort()), entry.live_ram(s)?),
+    ];
+    let [prefix, n, k, m, sp, ram] = inputs.map(|(id, _)| id.expr());
+    let zero = raw.bv(BvVal::from_u128(0, 64));
+    let one = raw.bv(BvVal::from_u128(1, 64));
+    let stack = raw.bv(BvVal::from_u128(12296, 64));
+    let twice = raw.apply(Add, &[k, k])?;
+    let p0 = raw.apply(Select, &[prefix, zero])?;
+    let mut scalar = raw.apply(Ule, &[n, one])?;
+    for pair in [[k, n], [m, twice], [p0, zero], [sp, stack]] {
+        let equal = raw.apply(Eq, &pair)?;
+        scalar = raw.apply(And, &[scalar, equal])?;
+    }
+    for offset in 0..8 {
+        let at = raw.bv(BvVal::from_u128(12296 + offset, 64));
+        let token = raw.apply(Select, &[ram, at])?;
+        let expected = raw.bv(BvVal::from_u128(if offset == 0 { 0x40 } else { 0 }, 8));
+        let equal = raw.apply(Eq, &[token, expected])?;
+        scalar = raw.apply(And, &[scalar, equal])?;
+    }
+    let size = raw.apply(Eq, &[n, if nonempty { one } else { zero }])?;
+    let mut seed = raw.apply(And, &[scalar, size])?;
+    if nonempty {
+        let after = raw.apply(Select, &[prefix, one])?;
+        let grows = raw.apply(Eq, &[after, one])?;
+        seed = raw.apply(And, &[seed, grows])?;
+        for (addr, byte) in [(4096, 0x41), (8192, 1), (8193, 0x41)] {
+            let index = raw.bv(BvVal::from_u128(addr, 64));
+            let actual = raw.apply(Select, &[ram, index])?;
+            let expected = raw.bv(BvVal::from_u128(byte, 8));
+            let equal = raw.apply(Eq, &[actual, expected])?;
+            seed = raw.apply(And, &[seed, equal])?;
+        }
+    }
+    Ok((
+        LiveExpr::from_raw(s, &raw, scalar, &inputs)?,
+        LiveExpr::from_raw(s, &raw, seed, &inputs)?,
+    ))
+}
+
 fn encoding(nonempty: bool) -> Result<(), Error> {
     let mut s = Solver::new();
     let body = program(16, "fn @valid() -> () { entry: ret }")?;
     let mut p = Procedure::new(&mut s, &body)?;
     let size = NonZeroU16::new(64).expect("word");
-    p.import(
-        &mut s,
-        "prefix",
-        RawSort::Array {
-            index: size.try_into()?,
-            value: size,
-        },
-    )?;
+    let prefix_sort = RawSort::Array {
+        index: size.try_into()?,
+        value: size,
+    };
+    p.import(&mut s, "prefix", prefix_sort)?;
+    let (scalar, seed) = encoding_predicates(&mut s, p.entry(), prefix_sort, nonempty)?;
     let prefix = p.entry().ghost("prefix")?;
     let n = p.entry().reg(RegId(0))?;
     let k = p.entry().reg(RegId(1))?;
     let m = p.entry().reg(RegId(2))?;
-    let sp = p.entry().reg(RegId(4))?;
     let ram = p.entry().ram();
     let zero = s.bv_zero(64);
     let one = s.bv_u64(1, 64);
     let src = s.bv_u64(4096, 64);
     let tmp = s.bv_u64(8192, 64);
-    let stack = s.bv_u64(12296, 64);
-    let stack_at = s.eq(sp, stack);
-    let limit = s.bvule(n, one);
-    let runs = s.eq(k, n);
-    let twice = s.bvadd(k, k);
-    let bytes = s.eq(m, twice);
-    let p0 = s.select(prefix, zero);
-    let base = s.eq(p0, zero);
-    let mut facts = vec![limit, runs, bytes, base, stack_at];
-    for offset in 0..8 {
-        let at = s.bv_u64(12296 + offset, 64);
-        let token = s.select(ram, at);
-        let expected = s.bv_u64(if offset == 0 { 0x40 } else { 0 }, 8);
-        facts.push(s.eq(token, expected));
-    }
-    let scalar = s.and(&facts);
     let source = Slice::new(&mut s, p.target(), ram, src, n)?;
     let scratch = Slice::new(&mut s, p.target(), ram, tmp, m)?;
     p.layout.reads.extend([source, scratch]);
@@ -754,19 +866,7 @@ fn encoding(nonempty: bool) -> Result<(), Error> {
         let at = s.select(prefix, next);
         Ok(s.eq(at, one))
     })?;
-    facts.push(s.eq(n, if nonempty { one } else { zero }));
-    if nonempty {
-        let a = s.bv_u64(0x41, 8);
-        let after = s.select(prefix, one);
-        facts.push(s.eq(after, one));
-        for (addr, expected) in [(4096, a), (8192, count), (8193, a)] {
-            let index = s.bv_u64(addr, 64);
-            let actual = s.select(ram, index);
-            facts.push(s.eq(actual, expected));
-        }
-    }
-    let seed = s.and(&facts);
-    let yes = s.tt();
+    let yes = LiveExpr::boolean(&mut s, true);
     let plan = ContractPlan::new(
         EntryContract::new(&s, scalar)?.for_all(encoding),
         EntryContract::new(&s, yes)?.for_all(required),
@@ -782,8 +882,8 @@ fn encoding(nonempty: bool) -> Result<(), Error> {
             ..
         }
     ));
-    assert_eq!(queries[0].roots()[0].term(&s)?, seed);
-    assert_eq!(checked.requested_contract().scalar(&s)?, scalar);
+    assert_eq!(queries[0].roots()[0], seed);
+    assert_eq!(checked.requested_contract().scalar(&s)?, scalar.term(&s)?);
     let proof = queries
         .iter()
         .find(|q| {
@@ -796,7 +896,7 @@ fn encoding(nonempty: bool) -> Result<(), Error> {
         })
         .expect("seed proof");
     assert_eq!(proof.roots().len(), 2);
-    assert_eq!(proof.roots()[0].term(&s)?, seed);
+    assert_eq!(proof.roots()[0], seed);
     assert!(s.assertions().is_empty());
     Ok(())
 }
@@ -818,9 +918,10 @@ fn coverage_and_induction_are_not_restricted_to_the_seed() -> Result<(), Error> 
     let mut p = Procedure::new(&mut s, &body)?;
     let zero = s.bv_zero(64);
     let one = s.bv_u64(1, 64);
-    let x = p.entry().reg(RegId(0))?;
-    let seed = s.eq(x, zero);
-    let yes = s.tt();
+    let input = p.entry().live_reg(&s, RegId(0))?;
+    let x = input.term(&s)?;
+    let seed = equals_literal(&mut s, input, 64, 0)?;
+    let yes = LiveExpr::boolean(&mut s, true);
     let requested = EntryContract::new(&s, yes)?;
     let required = Universal::new(&mut s, "only seed", zero, one, |s, j| Ok(s.eq(x, j)))?;
     let mut plan = ContractPlan::new(
@@ -833,7 +934,7 @@ fn coverage_and_induction_are_not_restricted_to_the_seed() -> Result<(), Error> 
         Error::NarrowedDomain
     );
     plan.required = requested;
-    p.ensures.assert("narrowed exit", seed);
+    p.ensures.assert("narrowed exit", seed.term(&s)?);
     assert!(
         matches!(p.check_contract(&mut s, &plan, 1), Err(Error::Diagnostic(d)) if d.clause == "narrowed exit")
     );
@@ -892,7 +993,7 @@ fn attempt_fuel_caps_validation_and_steps_before_replay() -> Result<(), Error> {
         let mut p = Procedure::new(&mut s, &body)?;
         let lo = s.bv_zero(8);
         let hi = s.bv_u64(2, 8);
-        let yes = s.tt();
+        let yes = LiveExpr::boolean(&mut s, true);
         let valid = Universal::new(&mut s, "two indices", lo, hi, |s, j| Ok(s.bvult(j, hi)))?;
         let plan = ContractPlan::new(
             EntryContract::new(&s, yes)?.for_all(valid),
@@ -946,13 +1047,58 @@ fn attempt_fuel_caps_validation_and_steps_before_replay() -> Result<(), Error> {
 }
 
 #[test]
+fn replay_uses_only_score_left_after_induction_and_diagnostic_queries() -> Result<(), Error> {
+    let body = program(
+        16,
+        "fn @sum() -> bv8 { entry:
+        %a:bv8 = add 3:bv8, 4:bv8
+        %b:bv8 = add %a, 2:bv8
+        %c:bv8 = add %b, 1:bv8
+        ret %c }",
+    )?;
+    let run = |score_limit, steps| -> Result<_, Error> {
+        let mut s = Solver::new();
+        let mut p = Procedure::new(&mut s, &body)?;
+        p.ensures.assert("never", s.ff());
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, score_limit);
+        let failure = p
+            .check_requested_with_replay_and_budget(&mut s, p.requested, 1, steps, &mut budget)
+            .expect_err("false postcondition");
+        let Error::Diagnostic(d) = failure else {
+            return Err(failure);
+        };
+        Ok((d, budget.spent()))
+    };
+    // Same induction, no replay. Include its still-unbilled expression nodes
+    // when deciding whether there is enough score to execute the RET.
+    let (_, induction) = run(u64::MAX, 0)?;
+    let score = induction.score();
+    for remaining in [0, 3, 4] {
+        let (d, spent) = run(score + remaining, 10_000)?;
+        assert_eq!(spent.replay_steps, remaining);
+        assert_eq!(spent.score(), score + remaining);
+        if remaining < 4 {
+            assert_eq!(d.classification, Classification::InconclusiveReplay);
+            assert!(d.replay.is_none());
+        } else {
+            assert_eq!(
+                d.classification,
+                Classification::EntryReplayedCounterexample
+            );
+            assert!(d.replay.is_some());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_seed_plan_must_fit_before_its_first_query() -> Result<(), Error> {
     let body = program(16, "fn @noop() -> () { entry: ret }")?;
     let mut s = Solver::new();
     let mut p = Procedure::new(&mut s, &body)?;
     let lo = s.bv_zero(8);
     let hi = s.bv_u64(2, 8);
-    let yes = s.tt();
+    let yes = LiveExpr::boolean(&mut s, true);
     let valid = Universal::new(&mut s, "entry bound", lo, hi, |s, j| Ok(s.bvult(j, hi)))?;
     let plan = ContractPlan::new(
         EntryContract::new(&s, yes)?.for_all(valid.clone()),
@@ -994,15 +1140,15 @@ fn replay_enumerates_beyond_the_sample_or_remains_inconclusive() -> Result<(), E
         let mut s = Solver::new();
         let body = program(16, "fn @id(%x:bv8) -> bv8 { entry: ret %x }")?;
         let mut p = Procedure::new(&mut s, &body)?;
-        let x = p.entry().value(ir_core::ast::ValueId(0))?;
+        let x = p.entry().live_value(&s, ir_core::ast::ValueId(0))?;
         let zero = s.bv_zero(8);
         let one = s.bv_u64(1, 8);
         let two = s.bv_u64(2, 8);
-        let yes = s.tt();
-        let seed = s.eq(x, one);
+        let yes = LiveExpr::boolean(&mut s, true);
+        let seed = equals_literal(&mut s, x, 8, 1)?;
         let valid = Universal::new(&mut s, "entry encoding", zero, two, |s, j| {
             let sample = s.eq(j, zero);
-            Ok(s.or2(sample, seed))
+            Ok(s.or2(sample, seed.term(s)?))
         })?;
         let requested = EntryContract::new(&s, if concrete { seed } else { yes })?.for_all(valid);
         let plan = ContractPlan::new(

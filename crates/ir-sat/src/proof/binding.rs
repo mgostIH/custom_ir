@@ -10,7 +10,13 @@ use ir_core::ast::{self, BlockId};
 use std::collections::BTreeSet;
 
 impl LiveExpr {
-    /// Build a compound actual from typed raw syntax and already-qualified
+    /// A constant predicate belongs to the arena that created it.
+    pub fn boolean(s: &mut Terms, value: bool) -> Self {
+        let term = s.bool_val(value);
+        Self::new(s, term)
+    }
+
+    /// Build a compound expression from typed raw syntax and already-qualified
     /// state inputs. Both raw declarations and solver operands keep their owners.
     pub fn from_raw(
         s: &mut Terms,

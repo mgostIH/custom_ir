@@ -24,7 +24,8 @@ pub struct EntryContract {
 }
 
 impl EntryContract {
-    pub fn new(s: &Terms, scalar: Term) -> Result<Self, Error> {
+    pub fn new(s: &Terms, scalar: LiveExpr) -> Result<Self, Error> {
+        let scalar = scalar.term(s)?;
         boolean(s, scalar)?;
         Ok(Self {
             arena: s.arena_id(),
@@ -70,9 +71,9 @@ impl EntryContract {
 pub struct InhabitationSeed(LiveExpr);
 
 impl InhabitationSeed {
-    pub fn new(s: &Terms, predicate: Term) -> Result<Self, Error> {
-        boolean(s, predicate)?;
-        Ok(Self(LiveExpr::new(s, predicate)))
+    pub fn new(s: &Terms, predicate: LiveExpr) -> Result<Self, Error> {
+        boolean(s, predicate.term(s)?)?;
+        Ok(Self(predicate))
     }
 
     pub fn predicate(self, s: &Terms) -> Result<Term, Error> {
@@ -104,11 +105,11 @@ impl ContractPlan {
         }
     }
 
-    pub fn trigger(&mut self, s: &Terms, index: Term) -> Result<(), Error> {
-        if index.index() >= s.len() || !s.sort(index).is_bv() {
+    pub fn trigger(&mut self, s: &Terms, index: LiveExpr) -> Result<(), Error> {
+        if !s.sort(index.term(s)?).is_bv() {
             return Err(Error::InvalidTerm);
         }
-        self.triggers.push(LiveExpr::new(s, index));
+        self.triggers.push(index);
         Ok(())
     }
 }
@@ -134,7 +135,7 @@ impl CheckedInhabitation {
         s: &mut Solver,
         accounting: &mut Accounting<'_>,
         kind: DomainQuery,
-        label: &str,
+        label: impl Into<String>,
         roots: &[Term],
     ) -> Result<Option<Model>, Error> {
         let context = self.plan.contexts.id(0)?;
@@ -277,13 +278,15 @@ impl ContractPlan {
         for fact in self.requested.universals() {
             let (_, holds) = fact.introduce(s)?;
             let bad = s.not(holds);
-            let label = format!("{SEED_PREFIX}{}", fact.label());
+            let mut label = String::with_capacity(SEED_PREFIX.len() + fact.label().len());
+            label.push_str(SEED_PREFIX);
+            label.push_str(fact.label());
             if evidence
                 .query(
                     s,
                     accounting,
                     DomainQuery::CoversRequested,
-                    &label,
+                    label,
                     &[seed, bad],
                 )?
                 .is_some()

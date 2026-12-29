@@ -4,8 +4,8 @@
 
 use super::{
     AttemptBudget, CheckedInvocation, CheckedSummary, Clauses, ContractPlan, DeclId, Dependencies,
-    EntryContract, Error, ExprId, GhostRole, Layout, Lowering, RawExprArena, RawKind, RawSort,
-    Scope, State, TerminationStatus, Unsigned, WitnessEnvironment, Work,
+    EntryContract, Error, ExprId, GhostRole, Layout, LiveExpr, Lowering, RawExprArena, RawKind,
+    RawSort, Scope, State, TerminationStatus, Unsigned, WitnessEnvironment, Work,
     check::{Accounting, Options, Replay},
     logic::{self, Candidate},
     native::Native,
@@ -613,8 +613,8 @@ impl<'a> Procedure<'a> {
         let scalar;
         let (requested, structured) = match request {
             Requested::Scalar(term) => {
-                scalar = EntryContract::new(s, term)?;
                 logic::validate(s, &[term], Some(&self.entry.variables(s)))?;
+                scalar = EntryContract::new(s, LiveExpr::new(s, term))?;
                 (&scalar, None)
             }
             Requested::Structured(plan) => (&plan.requested, Some(plan)),
@@ -673,22 +673,14 @@ impl<'a> Procedure<'a> {
                     })
                     .sum::<usize>()
         };
-        let induct = |s: &mut Solver, mut accounting: Accounting<'_>| {
-            let limit = replay_steps
-                .map(|n| replay::fuel(&accounting, n))
-                .transpose()?;
-            let spent = std::cell::Cell::new(0);
-            let mut replay = limit.map(|limit| {
-                let spent = &spent;
-                move |s: &mut Solver,
-                      model: &sat_smt::Model,
-                      diagnostic: &mut super::Diagnostic,
-                      j| {
-                    spent.set(replay::attempt(
-                        self, s, model, diagnostic, requested, j, limit,
-                    ));
-                }
-            });
+        let induct = |s: &mut Solver, accounting: Accounting<'_>| {
+            let replay = |s: &mut Solver,
+                          model: &sat_smt::Model,
+                          diagnostic: &mut super::Diagnostic,
+                          j,
+                          limit| {
+                replay::attempt(self, s, model, diagnostic, requested, j, limit)
+            };
             let result = phases.check_detailed(
                 s,
                 requested.scalar,
@@ -702,19 +694,10 @@ impl<'a> Procedure<'a> {
                 &machine,
                 edge_budget.saturating_add(usize::from(!requested.universals().is_empty())),
                 Options {
-                    accounting: match &mut accounting {
-                        Accounting::Attempt(a) => Accounting::Attempt(a),
-                        Accounting::SolverLifetime(b) => Accounting::SolverLifetime(*b),
-                    },
-                    replay: replay.as_mut().map(|f| f as &mut Replay<'_>),
+                    accounting,
+                    replay: replay_steps.map(|steps| (steps, &replay as &Replay<'_>)),
                 },
             );
-            if let Accounting::Attempt(a) = accounting {
-                a.charge_batch(Work {
-                    replay_steps: spent.get() as u64,
-                    ..Work::default()
-                })?;
-            }
             if replay_steps.is_some()
                 && let Err(Error::MissingDependency(name)) = &result
             {
@@ -745,7 +728,7 @@ impl<'a> Procedure<'a> {
                 Ok((checked, required, Some(evidence)))
             } else {
                 let checked = induct(s, accounting)?;
-                let required = EntryContract::new(s, checked.proposed)?;
+                let required = EntryContract::new(s, LiveExpr::new(s, checked.proposed))?;
                 Ok((checked, required, None))
             }
         })?;
