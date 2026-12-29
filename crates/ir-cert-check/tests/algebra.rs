@@ -8,8 +8,8 @@ use ir_cert_check::gf2::{AffineConclusion, AffineEquality, Bit, Gf2Row, Gf2Rule,
 use ir_cert_check::modular::{ModAtom, ModRow, ModStep, ModSystem, ResizeRule};
 use ir_cert_check::{
     Certificate, CheckedBitVector as Bits, CheckerBudget, CheckerLimits, ContextId, ContextNode,
-    DeclId, Declaration, ErrorKind, ExpectedProblem, Expr, ExprId as E, Judgment, Op, Ownership,
-    ProofNode, Rule, Sort, verify, wire,
+    DeclId, Declaration, ErrorKind, ExpectedProblem, Expr, ExprId as E, Judgment, JudgmentChecker,
+    Op, Ownership, ProofNode, Rule, Sort, verify, wire,
 };
 
 fn w(width: u16) -> NonZeroU16 {
@@ -280,6 +280,17 @@ fn one_flipped_bit_proves_disequality_but_distinct_coefficients_do_not() {
     };
     p.conclusion = AffineConclusion::Different { bit: 0 };
     reject(&c, ErrorKind::InvalidRule);
+    // Distinct variables differ in linear coefficients without a flipped constant bit.
+    let mut distinct = affine(0, 1, 3, vec![bit(0, 0), bit(1, 0)]);
+    distinct.assertion = Some(E(2));
+    distinct.conclusion = AffineConclusion::Different { bit: 0 };
+    let distinct = cert(
+        &[b, b],
+        vec![var(b, 0), var(b, 1), boolean(Op::Eq, &[0, 1])],
+        Judgment::Refutation { formula: E(2) },
+        Rule::Affine(distinct),
+    );
+    reject(&distinct, ErrorKind::InvalidRule);
 }
 
 #[test]
@@ -367,12 +378,96 @@ fn gf_replays_both_rows_even_when_forged_rhs_changes_cancel() {
             }
             1 => lambda[0] ^= 1,
             2 => system.columns[0].bit = 1,
-            3 => system.columns.push(system.columns[0]),
+            3 => {
+                let b = bv(1);
+                let mut two_col = cert(
+                    &[b, b],
+                    vec![
+                        var(b, 0),
+                        var(b, 1),
+                        number(bits(1, 0)),
+                        number(bits(1, 1)),
+                        boolean(Op::Eq, &[0, 2]),
+                        boolean(Op::Eq, &[0, 1]),
+                        boolean(Op::Eq, &[1, 3]),
+                        boolean(Op::And, &[4, 5]),
+                        boolean(Op::And, &[7, 6]),
+                    ],
+                    Judgment::Refutation { formula: E(8) },
+                    Rule::Algebraic(Algebraic {
+                        exchanges: vec![],
+                        contradiction: Contradiction::Gf2 {
+                            system: Gf2System {
+                                round: 1,
+                                columns: vec![bit(0, 0), bit(1, 0)],
+                                rows: vec![
+                                    gf(input(4, 0), 1, false),
+                                    gf(input(5, 0), 3, false),
+                                    gf(input(6, 0), 2, true),
+                                ],
+                            },
+                            lambda: vec![7],
+                        },
+                    }),
+                );
+                accept(&two_col);
+                let Contradiction::Gf2 { system, .. } = &mut linear(&mut two_col).contradiction
+                else {
+                    panic!()
+                };
+                system.columns[1] = system.columns[0];
+                let err = verify(&expected(&two_col), &wire::encode(&two_col).expect("encode"), CheckerLimits::default()).expect_err("duplicate column");
+                assert_eq!(err.kind, ErrorKind::InvalidRule);
+                assert!(err.reason.contains("duplicate"), "{err:?}");
+                continue;
+            }
             4 => mutant.proofs[0].conclusion = Judgment::Refutation { formula: E(7) }, // SAT: x != 0, x = 1
             _ => system.rows[0].origin = input(3, 3),
         }
         reject(&mutant, ErrorKind::InvalidRule);
     }
+}
+
+#[test]
+fn direct_check_enforces_row_limits_for_gf2_and_modular() {
+    let limits = CheckerLimits {
+        max_proofs: 1,
+        ..CheckerLimits::default()
+    };
+    let mut budget = CheckerBudget::new(limits);
+    assert_eq!(
+        JudgmentChecker::check(&pinned(), &mut budget)
+            .expect_err("GF row cap")
+            .kind,
+        ErrorKind::BudgetExceeded
+    );
+    let b = bv(8);
+    let mut c = modular(
+        vec![var(b, 0), number(bits(8, 0)), boolean(Op::Eq, &[0, 1])],
+        ModAtom {
+            expr: E(0),
+            source_width: w(8),
+            matrix_width: w(8),
+            resize: ResizeRule::Exact,
+        },
+        vec![],
+        bits(8, 1),
+        bits(8, 0),
+        0,
+    );
+    let Contradiction::Modular { system, lambda, .. } = &mut linear(&mut c).contradiction else {
+        panic!()
+    };
+    let row = system.rows[0].clone();
+    system.rows.push(row);
+    lambda.push(bits(8, 1));
+    let mut budget = CheckerBudget::new(limits);
+    assert_eq!(
+        JudgmentChecker::check(&c, &mut budget)
+            .expect_err("modular row cap")
+            .kind,
+        ErrorKind::BudgetExceeded
+    );
 }
 
 #[test]

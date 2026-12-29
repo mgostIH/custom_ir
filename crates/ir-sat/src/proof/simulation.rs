@@ -605,4 +605,62 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn x86_stream_control_state_respects_every_live_cap() -> Test {
+        let source = format!(
+            "fn @leaf() -> () {{
+                entry:
+                 write_reg[0, bv64] 0:bv64
+                 write_reg[{}, bv1] 1:bv1
+                 write_reg[{}, bv32] 8256:bv32
+                 ret
+            }}",
+            x86::DF.0,
+            x86::MXCSR.0,
+        );
+        let kind = MachineKind::X86SysVElf64;
+        let body = Program::supplied(
+            Address {
+                context: x86::LONG,
+                pc: 16,
+            },
+            kind,
+            kind.target().abi(),
+            ir_core::text::parse(&source)?,
+        )?;
+        let mut raw = RawExprArena::new();
+        let monitor = x86_monitor(&mut raw)?;
+        let run = |extra: u64| -> Result<_, Error> {
+            let mut s = Solver::new();
+            let mut plan = Procedure::new(&mut s, &body)?;
+            let before = s.len() as u64;
+            let mut budget = AttemptBudget::new(Work::UNLIMITED, u64::MAX).with_peaks(Peaks {
+                live_nodes: before.saturating_add(extra),
+                retained_bytes: u64::MAX,
+            });
+            // Stop at install so pre-existing procedure.rs::run queries do not
+            // mask the DF/MXCSR reservation sweep inside StreamMonitor::finish.
+            let result = monitor
+                .clone()
+                .install(&raw, &mut s, &mut plan, &mut budget);
+            let growth = s.len() as u64 - before;
+            assert!(growth <= extra, "grew by {growth} with {extra} slots");
+            Ok((result, growth))
+        };
+        let (baseline, growth) = run(u64::MAX)?;
+        assert!(baseline.is_ok(), "{baseline:?}");
+        assert!(growth > 0);
+        for extra in 0..growth {
+            let result = run(extra)?.0;
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Resource(Exhaustion::BudgetExceeded("live_nodes")))
+                ),
+                "extra={extra}, growth={growth}, got {result:?}"
+            );
+        }
+        Ok(())
+    }
 }

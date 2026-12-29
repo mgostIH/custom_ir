@@ -332,7 +332,7 @@ impl StreamMonitor {
             }
             run.annotate(raw, s, plan, point, attempt)?;
         }
-        run.finish(s, plan, self.observation)?;
+        run.finish(s, plan, self.observation, attempt)?;
         entry
             .get(&domain.requested)
             .copied()
@@ -488,6 +488,7 @@ impl Run<'_> {
         s: &mut Terms,
         plan: &mut Procedure<'_>,
         policy: ObservationPolicy,
+        attempt: &mut AttemptBudget,
     ) -> Result<(), Error> {
         let return_regs = if plan.exit().transfer().is_some() {
             let program = plan.program();
@@ -520,6 +521,7 @@ impl Run<'_> {
         if x86_abi {
             // SysV and Win64 require forward direction at call boundaries.
             // Domain coverage must prove this, not silently exclude callers.
+            attempt.reserve_nodes(s.len().saturating_add(3), 0)?;
             let zero = s.bv_zero(1);
             let forward = s.eq(plan.entry().reg(x86::DF)?, zero);
             plan.requires = s.and2(plan.requires, forward);
@@ -538,6 +540,7 @@ impl Run<'_> {
         let cursor = exit.ghost(CURSOR)?;
         let state = exit.ghost(STATE)?;
         let result = s.substitute_pairs(&[self.observe], &[(self.state, state)])[0];
+        attempt.reserve_nodes(s.len().saturating_add(2), 0)?;
         let complete = s.eq(cursor, self.input.length());
         let observed = s.eq(output, result);
         let mut effects = s.tt();
@@ -545,6 +548,7 @@ impl Run<'_> {
             let before = plan.entry().reg(reg)?;
             let after = exit.reg(reg)?;
             if before != after && !return_regs.is_some_and(|(sp, pc)| reg == sp || reg == pc) {
+                attempt.reserve_nodes(s.len().saturating_add(2), 0)?;
                 let preserved = s.eq(before, after);
                 effects = s.and2(effects, preserved);
             }
@@ -573,6 +577,7 @@ impl Run<'_> {
                 if before != after {
                     // Exception status [5:0] is volatile; controls [15:6]
                     // include DAZ, the exception masks, rounding and FTZ.
+                    attempt.reserve_nodes(s.len().saturating_add(5), 0)?;
                     let mask = s.bv_u64(0xffc0, 32);
                     let before = s.bvand(before, mask);
                     let after = s.bvand(after, mask);

@@ -441,8 +441,15 @@ pub(crate) fn check(
     budget: &mut CheckerBudget,
 ) -> Result<()> {
     let at = s.at;
+    if system.rows.len() > budget.limits.max_proofs {
+        return Err(at.exceeded("modular row limit"));
+    }
     let w = system.width;
-    if lambda.len() != system.rows.len() || lambda.iter().any(|k| k.width() != w) {
+    if lambda.len() != system.rows.len() {
+        return Err(at.invalid("modular multiplier dimensions"));
+    }
+    budget.charge(lambda.len(), at)?;
+    if lambda.iter().any(|k| k.width() != w) {
         return Err(at.invalid("modular multiplier dimensions"));
     }
     let mut replay = Replay::new(s, system, budget)?;

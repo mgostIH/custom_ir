@@ -626,6 +626,9 @@ pub(crate) fn check(
     budget: &mut CheckerBudget,
 ) -> Result<()> {
     let at = s.at;
+    if system.rows.len() > budget.limits.max_proofs {
+        return Err(at.exceeded("GF row limit"));
+    }
     let cols = system.columns.len();
     let mut plan = Plan::new(s.dag, budget, at)?;
     let mut equations = budget.reserve(system.rows.len(), at)?;
