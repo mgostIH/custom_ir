@@ -57,7 +57,7 @@ pub struct CheckedRefinement {
 // that do not occur at any call site in the root.
 fn call_environment<'a>(plan: &'a Procedure<'_>) -> BTreeMap<Address, &'a Program> {
     let mut originals = BTreeMap::new();
-    let mut pending: Vec<_> = plan.calls.values().collect();
+    let mut pending: Vec<_> = plan.calls.values().map(super::CheckedInvocation::callee).collect();
     while let Some(child) = pending.pop() {
         if let Entry::Vacant(slot) = originals.entry(child.address()) {
             slot.insert(child.program());

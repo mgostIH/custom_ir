@@ -452,7 +452,20 @@ impl Run<'_> {
                         Or => build!(1, s.or2(a, arg(1))),
                         Xor => build!(2, s.xor(a, arg(1))),
                         Implies => build!(2, s.implies(a, arg(1))),
-                        Eq => build!(if s.sort(a).is_bool() { 3 } else { 1 }, s.eq(a, arg(1))),
+                        Eq => {
+                            let b = arg(1);
+                            if s.sort(a).is_bv() {
+                                // Unsigned trichotomy avoids Terms::eq splitting a
+                                // repeated concat into one equality per limb later
+                                // during native ghost substitution.
+                                let below = build!(3, s.bvult(a, b));
+                                let above = build!(3, s.bvult(b, a));
+                                let different = build!(1, s.or2(below, above));
+                                build!(1, s.not(different))
+                            } else {
+                                build!(if s.sort(a).is_bool() { 3 } else { 1 }, s.eq(a, b))
+                            }
+                        }
                         Ite => build!(2, s.ite(a, arg(1), arg(2))),
                         BvNot => build!(1, s.bvnot(a)),
                         BvNeg => build!(1, s.bvneg(a)),

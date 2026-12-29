@@ -144,6 +144,13 @@ impl CallBinding {
     }
 }
 
+/// Read-only view of an invocation's bound import argument.
+#[derive(Clone, Copy, Debug)]
+pub enum ImportActual<'a> {
+    Slot(&'a str),
+    Expression(LiveExpr),
+}
+
 /// Exposed only by a sealed summary, keyed by the original call block.
 #[derive(Clone, Debug)]
 pub struct CheckedInvocation {
@@ -154,6 +161,15 @@ pub struct CheckedInvocation {
 impl CheckedInvocation {
     pub fn callee(&self) -> &CheckedSummary {
         &self.callee
+    }
+    pub fn imports(&self) -> impl Iterator<Item = (&str, ImportActual<'_>)> {
+        self.binding.imports.iter().map(|(name, actual)| {
+            let value = match actual {
+                Actual::Slot(slot) => ImportActual::Slot(slot.as_str()),
+                Actual::Expression(expr) => ImportActual::Expression(*expr),
+            };
+            (name.as_str(), value)
+        })
     }
     pub fn targets(&self) -> impl Iterator<Item = (&str, &str)> {
         self.binding

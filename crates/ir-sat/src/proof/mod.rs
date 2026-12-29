@@ -39,7 +39,7 @@ mod tests;
 mod transition;
 mod witness;
 
-pub use binding::{CallBinding, CheckedInvocation};
+pub use binding::{CallBinding, CheckedInvocation, ImportActual};
 pub use budget::{AttemptBudget, Exhaustion, Peaks, ProofProductionFailure, Work};
 pub use check::{Checked, EvidenceKind, Execution};
 pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, Use};

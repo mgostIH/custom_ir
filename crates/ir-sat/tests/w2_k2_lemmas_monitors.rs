@@ -1293,3 +1293,65 @@ fn symbolic_length_loop_synchronizes_at_the_cut_and_in_the_consume_body() -> Tes
     assert_eq!(proof.action().bytes(), &[read]);
     Ok(())
 }
+
+#[test]
+fn guarded_equality_rejects_mismatched_sites_and_swapped_points() -> Test {
+    let mut raw = RawExprArena::new();
+    let mut s = Solver::new();
+    let stmt = double(&mut raw)?;
+    let formal = stmt.parameters[0].declaration;
+    let lemma = stmt.prove(&raw, &mut s, &[])?;
+    let body = program(
+        1,
+        "fn @sites(%0:bv8) -> bv8 {
+        entry: jump second(%0)
+        second(%1:bv8): ret %1
+    }",
+    )?;
+    let mut first = Procedure::new(&mut s, &body)?;
+    let mut second = Procedure::new(&mut s, &body)?;
+    let local = parameter(&mut raw, 8)?;
+    let x = local.declaration.expr();
+    let app = lemma.use_lemma(&mut raw, &mut s, &[(formal, x)], &[], Direction::Forward)?;
+    let bindings = MachineBindings::from([(MachineSlot::Value(ValueId(0)), local.declaration)]);
+    let eq = first.use_lemma(&mut s, &raw, BlockId(0), "double", &app, &bindings)?;
+    let (site, owner) = eq.site();
+    assert_eq!(site, BlockId(0));
+    assert_eq!(owner.term(&s)?, first.entry().ram());
+    assert_eq!(eq.lemma(), lemma.id());
+
+    // Reject attaching to a different procedure in the same solver or another block.
+    assert!(matches!(
+        second.apply_guarded_equality(&s, BlockId(0), eq),
+        Err(Error::InvalidCut(0))
+    ));
+    let _ = first.point(&mut s, BlockId(1))?;
+    assert!(matches!(
+        first.apply_guarded_equality(&s, BlockId(1), eq),
+        Err(Error::InvalidCut(1))
+    ));
+
+    // Reject foreign solver arena.
+    let mut other = Solver::new();
+    let mut foreign = Procedure::new(&mut other, &body)?;
+    let _ = foreign.point(&mut other, BlockId(0))?;
+    assert!(matches!(
+        foreign.apply_guarded_equality(&other, BlockId(0), eq),
+        Err(Error::InvalidTerm)
+    ));
+
+    // Swapped point templates in the same solver must fail closed.
+    let a = first.point(&mut s, BlockId(0))?;
+    let b = second.point(&mut s, BlockId(0))?;
+    std::mem::swap(a, b);
+    assert!(matches!(
+        first.apply_guarded_equality(&s, BlockId(0), eq),
+        Err(Error::InvalidCut(0))
+    ));
+    let other_bindings = MachineBindings::from([(MachineSlot::Value(ValueId(0)), local.declaration)]);
+    assert!(matches!(
+        first.use_lemma(&mut s, &raw, BlockId(0), "swapped", &app, &other_bindings),
+        Err(Error::InvalidCut(0))
+    ));
+    Ok(())
+}

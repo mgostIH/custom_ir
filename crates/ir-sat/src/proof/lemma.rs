@@ -457,6 +457,7 @@ impl Procedure<'_> {
         if application.lemma.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
         }
+        let owner = LiveExpr::new(s, self.entry().ram());
         let point = self.point(s, block)?;
         let pairs = bind(point.state(), bindings)?;
         let scope = bindings.values().map(|d| d.expr()).collect();
@@ -478,12 +479,14 @@ impl Procedure<'_> {
         if !application.context.is_empty() {
             point.clauses.assert(label, guard);
         }
-        Ok(GuardedEquality {
+        let equality = GuardedEquality {
             lemma: application.lemma,
             block,
-            owner: LiveExpr::new(s, self.entry().ram()),
+            owner,
             guard: LiveExpr::new(s, guard),
             consequence: LiveExpr::new(s, consequence),
-        })
+        };
+        point.equalities.push(equality);
+        Ok(equality)
     }
 }

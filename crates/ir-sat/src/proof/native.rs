@@ -583,6 +583,20 @@ impl Execution<1> for Native<'_, '_> {
                     arm.universals.extend(obligations.universals);
                 }
                 p.apply(s, before, arm.ordinal, &mut arm.live.state)?;
+                if !p.equalities.is_empty() {
+                    let facts = &mut arm.consequences.get_or_insert_with(Clauses::default).facts;
+                    for eq in &p.equalities {
+                        let (site, owner) = eq.site();
+                        let ram = owner.term(s)?;
+                        if site != id || ram != self.plan.entry.ram {
+                            return Err(Error::InvalidCut(id.0 as usize));
+                        }
+                        p.check_owner(s.arena_id(), self.plan.entry.ram, id)?;
+                        let term = eq.consequence().term(s)?;
+                        let bound = s.substitute_pairs(&[term], &pairs)[0];
+                        facts.push(("guarded equality".into(), bound));
+                    }
+                }
             }
             if !self.entry_facts.is_empty() {
                 for (_, bad, _) in &arm.violations {

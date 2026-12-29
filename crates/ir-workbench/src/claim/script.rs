@@ -184,6 +184,77 @@ fn statement(s: &Terms, summary: &CheckedSummary) -> (BTreeMap<String, usize>, V
             roots.insert(format!("{prefix}.read_base"), base);
         }
     }
+    let mut insert_universal = |scope: &str, fact: &proof::Universal| {
+        let (lo, hi) = fact.bounds();
+        let prefix = format!("{scope}.forall.{}", fact.label());
+        roots.insert(format!("{prefix}.lo"), lo);
+        if let Some(hi) = hi {
+            roots.insert(format!("{prefix}.hi"), hi);
+        }
+        roots.insert(format!("{prefix}.binder"), fact.binder());
+        roots.insert(format!("{prefix}.predicate"), fact.body());
+        if let Some(base) = fact.read_base() {
+            roots.insert(format!("{prefix}.read_base"), base);
+        }
+    };
+    for fact in summary.requested_contract().universals() {
+        insert_universal("requested", fact);
+    }
+    for fact in summary.required_contract().universals() {
+        insert_universal("proved", fact);
+    }
+    if let Some(inh) = summary.inhabitation()
+        && let Ok(pred) = inh.seed().predicate(s)
+    {
+        roots.insert("inhabitation.seed".into(), pred);
+    }
+    for name in summary.witnesses().imports().keys() {
+        if let Some(&t) = summary.entry().ghosts().slots().get(name) {
+            roots.insert(format!("witness.import.{name}"), t);
+        }
+    }
+    for (name, sig) in summary.witnesses().exports() {
+        if let Some(&t) = summary.exit().ghosts().slots().get(&sig.source) {
+            roots.insert(format!("witness.export.{name}"), t);
+        }
+    }
+    let anchor = summary.requires();
+    for (&block, inv) in summary.invocations() {
+        for (name, actual) in inv.imports() {
+            match actual {
+                proof::ImportActual::Slot(slot) => {
+                    roots.insert(
+                        format!(
+                            "call.bb{}.import_slot.{}:{name}={}:{slot}",
+                            block.0,
+                            name.len(),
+                            slot.len()
+                        ),
+                        anchor,
+                    );
+                }
+                proof::ImportActual::Expression(expr) => {
+                    if let Ok(term) = expr.term(s) {
+                        roots.insert(
+                            format!("call.bb{}.import_expr.{}:{name}", block.0, name.len()),
+                            term,
+                        );
+                    }
+                }
+            }
+        }
+        for (name, target) in inv.targets() {
+            roots.insert(
+                format!(
+                    "call.bb{}.export_target.{}:{name}={}:{target}",
+                    block.0,
+                    name.len(),
+                    target.len()
+                ),
+                anchor,
+            );
+        }
+    }
     let mut ids = BTreeMap::new();
     let mut terms = Vec::new();
     for term in s.topological(&roots.values().copied().collect::<Vec<_>>()) {
@@ -858,6 +929,107 @@ mod tests {
             Err(Error::Kernel(proof::Error::Diagnostic(_)))
         ));
         assert_eq!(ir_sat::receipt::VERSION.receipt, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn theorem_certificate_distinguishes_quantified_child_domains_and_import_actuals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut s = Solver::new();
+        let child_prog = supplied(
+            "fn @child() -> () { entry: ret }",
+        )?;
+        let caller_prog = ir_sat::receipt::Program::supplied(
+            Address {
+                context: ContextId(0),
+                pc: 2048,
+            },
+            MachineKind::X86SysVElf64,
+            MachineTarget::X86_SYSV.abi(),
+            ir_core::text::parse(
+                "fn @caller() -> () {
+                    entry:
+                        write_reg[0, bv64] 0:bv64
+                        call 0:bv32, 1024:bv64, done
+                    done:
+                        ret
+                }",
+            )?,
+        )?;
+        // Quantified child domain distinction: identical scalar `true` and same-label
+        // universal [0, 1), differing only in RAX == 0 vs RAX <= 1.
+        let build_caller = |s: &mut Solver, exact_zero: bool| -> Result<SealedTheorem, Box<dyn std::error::Error>> {
+            let child = Procedure::new(s, &child_prog)?;
+            let rax = child.entry().reg(ir_core::ast::RegId(0))?;
+            let zero = s.bv_u64(0, 64);
+            let one = s.bv_u64(1, 64);
+            let u = proof::Universal::new(s, "dom", zero, one, |s, _| {
+                Ok(if exact_zero {
+                    s.eq(rax, zero)
+                } else {
+                    s.bvule(rax, one)
+                })
+            })?;
+            let tt = proof::LiveExpr::boolean(s, true);
+            let req = proof::EntryContract::new(s, tt)?.for_all(u);
+            let reqd = proof::EntryContract::new(s, tt)?;
+            let seed_expr = {
+                let mut raw = proof::RawExprArena::new();
+                let r = raw.declare("rax", proof::RawSort::bv(64)?);
+                let z = raw.bv(proof::BvVal::from_u64(0, 64));
+                let eq = raw.apply(proof::RawOp::Eq, &[r.expr(), z])?;
+                let live_rax = child.entry().live_reg(s, ir_core::ast::RegId(0))?;
+                proof::LiveExpr::from_raw(s, &raw, eq, &[(r, live_rax)])?
+            };
+            let seed = proof::InhabitationSeed::new(s, seed_expr)?;
+            let contract = proof::ContractPlan::new(req, reqd, seed);
+            let child_summary = child.check_contract(s, &contract, 2)?;
+
+            let mut parent = Procedure::new(s, &caller_prog)?;
+            parent.call(BlockId(0), &child_summary)?;
+            let tt = s.tt();
+            let summary = parent.check_requested(s, tt, 4)?;
+            Ok(seal(s, summary))
+        };
+        let cert_a = build_caller(&mut s, true)?.canonical_json()?;
+        let cert_b = build_caller(&mut s, false)?.canonical_json()?;
+        assert_ne!(
+            cert_a, cert_b,
+            "certificates must distinguish child requested universal domains"
+        );
+
+        // Import actuals distinction on a witness-bearing call edge.
+        let mut wc = Procedure::new(&mut s, &child_prog)?;
+        wc.import(&mut s, "tag", proof::RawSort::bv(8)?)?;
+        let tag = wc.entry().ghost("tag")?;
+        let zero8 = s.bv_u64(0, 8);
+        let req = s.eq(tag, zero8);
+        let wc_summary = wc.check_requested(&mut s, req, 2)?;
+        let build_import_caller = |s: &mut Solver, slot: &str| -> Result<SealedTheorem, Box<dyn std::error::Error>> {
+            let mut parent = Procedure::new(s, &caller_prog)?;
+            parent.import(s, "slot_a", proof::RawSort::bv(8)?)?;
+            parent.import(s, "slot_b", proof::RawSort::bv(8)?)?;
+            let a = parent.entry().ghost("slot_a")?;
+            let b = parent.entry().ghost("slot_b")?;
+            let zero8 = s.bv_u64(0, 8);
+            let req_a = s.eq(a, zero8);
+            let req_b = s.eq(b, zero8);
+            let req = s.and2(req_a, req_b);
+            parent.call_with(
+                s,
+                BlockId(0),
+                &wc_summary,
+                proof::CallBinding::new().import("tag", slot),
+            )?;
+            let summary = parent.check_requested(s, req, 4)?;
+            Ok(seal(s, summary))
+        };
+        let imp_a = build_import_caller(&mut s, "slot_a")?.canonical_json()?;
+        let imp_b = build_import_caller(&mut s, "slot_b")?.canonical_json()?;
+        assert_ne!(
+            imp_a, imp_b,
+            "certificates must distinguish call import slot bindings"
+        );
         Ok(())
     }
 }

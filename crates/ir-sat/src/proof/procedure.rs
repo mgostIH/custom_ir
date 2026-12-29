@@ -32,12 +32,13 @@ pub struct Point {
     pub rank: Vec<Unsigned>,
     pub(super) candidates: Vec<Candidate>,
     pub(super) updates: BTreeMap<usize, BTreeMap<String, Term>>,
+    pub(super) equalities: Vec<super::GuardedEquality>,
 }
 
 impl Point {
     // Every entry RAM is a fresh declaration, including for two procedures
     // over the same program in the same solver.
-    fn check_owner(&self, arena: u64, entry_ram: Term, block: BlockId) -> Result<(), Error> {
+    pub(super) fn check_owner(&self, arena: u64, entry_ram: Term, block: BlockId) -> Result<(), Error> {
         if self.arena != arena || self.owner != entry_ram || self.block != block {
             return Err(Error::InvalidCut(block.0 as usize));
         }
@@ -300,6 +301,7 @@ impl<'a> Procedure<'a> {
                     rank: Vec::new(),
                     candidates: Vec::new(),
                     updates: BTreeMap::new(),
+                    equalities: Vec::new(),
                 })
             }
         })
@@ -308,6 +310,34 @@ impl<'a> Procedure<'a> {
     pub fn cut(&mut self, s: &mut Terms, block: BlockId) -> Result<&mut Point, Error> {
         let point = self.point(s, block)?;
         point.cut = true;
+        Ok(point)
+    }
+
+    /// Attach a previously issued guarded equality to its originating point.
+    /// Rejects foreign arenas, displaced points, and mismatched procedures or blocks.
+    pub fn apply_guarded_equality(
+        &mut self,
+        s: &Terms,
+        block: BlockId,
+        equality: super::GuardedEquality,
+    ) -> Result<(), Error> {
+        let (site, owner) = equality.site();
+        let owner = owner.term(s)?;
+        if site != block || owner != self.entry.ram {
+            return Err(Error::InvalidCut(block.0 as usize));
+        }
+        let point = self.point_existing_checked(s, block)?;
+        point.equalities.push(equality);
+        Ok(())
+    }
+
+    fn point_existing_checked(&mut self, s: &Terms, block: BlockId) -> Result<&mut Point, Error> {
+        self.arena(s)?;
+        let point = self
+            .points
+            .get_mut(&block)
+            .ok_or(Error::InvalidCut(block.0 as usize))?;
+        point.check_owner(self.arena, self.entry.ram, block)?;
         Ok(point)
     }
 
