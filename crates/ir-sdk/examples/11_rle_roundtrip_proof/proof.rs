@@ -66,6 +66,9 @@ fn instruction(body: &Body, bytes: &[u8]) -> Result<BlockId, Error> {
 struct Domain {
     requested: Term,
     without_disjoint: Term,
+    stack: Slice,
+    stack_entry: Term,
+    buffers_apart: Term,
 }
 
 fn array(width: u16) -> Result<RawSort, Error> {
@@ -122,7 +125,8 @@ fn layout(
     let lo = s.extract(pc, 47, 0);
     let canonical = s.sext(lo, 16);
     let valid_pc = s.eq(pc, canonical);
-    let mut without_disjoint = s.and(&[stack.valid(), pop.valid(), fits, aligned, valid_pc]);
+    let stack_entry = s.and(&[stack.valid(), pop.valid(), fits, aligned, valid_pc]);
+    let mut without_disjoint = stack_entry;
     let mut separate = s.tt();
     for (i, &span) in spans.iter().enumerate() {
         let away = stack.disjoint(s, span)?;
@@ -135,6 +139,7 @@ fn layout(
         }
     }
     plan.layout.reads.push(stack);
+    assert!(depth == 0 || depth >= 16);
     if depth != 0 {
         for (offset, size) in [(16, 16), (depth, 8)] {
             let dist = s.bv_u64(offset, 64);
@@ -163,6 +168,9 @@ fn layout(
     Ok(Domain {
         requested,
         without_disjoint,
+        stack,
+        stack_entry,
+        buffers_apart: separate,
     })
 }
 

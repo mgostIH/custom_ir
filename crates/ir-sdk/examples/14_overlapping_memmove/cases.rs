@@ -39,7 +39,7 @@ impl MachineEnv for Host {
 
 #[derive(Default, Debug, Eq, PartialEq)]
 struct Difference {
-    memory: bool,
+    first_bad_byte: Option<usize>,
     forbidden_read: bool,
     forbidden_write: bool,
     returned: bool,
@@ -93,7 +93,12 @@ fn execute(
         Bits::from_u64(Width::B64, sp + 8)
     );
     Ok(Difference {
-        memory: host.ram.bytes != expected,
+        first_bad_byte: host
+            .ram
+            .bytes
+            .iter()
+            .zip(expected)
+            .position(|(a, b)| *a != b),
         forbidden_read: host.forbidden_read,
         forbidden_write: host.forbidden_write,
         returned: host.ram.regs[&X86Reg::RAX.id()].low_u64() != dst,
@@ -150,35 +155,65 @@ pub(super) fn geometry(body: &Body, family: Family) -> Result<usize> {
 
 pub(super) fn negatives(obj: &object::File<'_>) -> Result<()> {
     use Family::{Byte, Rep, Vector};
-    let wrong_bytes = || Difference {
-        memory: true,
+    let wrong_byte = |at| Difference {
+        first_bad_byte: Some(at),
         ..Difference::default()
     };
-    let forbidden = || Difference {
+    let forbidden = |at| Difference {
         forbidden_write: true,
-        ..wrong_bytes()
+        ..wrong_byte(at)
     };
-    for (name, family, dst, n, expected) in [
-        ("wrong_direction", Byte, S + 1, 17, wrong_bytes()),
-        ("store_first", Vector, S - 1, 16, wrong_bytes()),
+    for (name, family, dst, n, clause, expected) in [
+        (
+            "wrong_direction",
+            Byte,
+            S + 1,
+            17,
+            "direction selection",
+            wrong_byte(S + 2),
+        ),
+        (
+            "store_first",
+            Vector,
+            S - 1,
+            16,
+            "loaded lane 0",
+            wrong_byte(S - 1),
+        ),
         (
             "wrong_lane",
             Vector,
             S - 1,
             16,
+            "reads byte +15",
             Difference {
                 forbidden_read: true,
-                ..wrong_bytes()
+                ..wrong_byte(S - 1)
             },
         ),
-        ("wrong_decrement", Byte, S + 1, 2, wrong_bytes()),
-        ("extra_store", Byte, S + 1, 17, forbidden()),
-        ("outside", Byte, S + 1, 17, forbidden()),
+        (
+            "wrong_decrement",
+            Byte,
+            S + 1,
+            2,
+            "copied range",
+            wrong_byte(S + 2),
+        ),
+        (
+            "extra_store",
+            Byte,
+            S + 1,
+            17,
+            "modifies byte +0",
+            forbidden(S + 18),
+        ),
+        ("outside", Byte, S + 1, 17, "modifies byte +0", forbidden(S)),
         (
             "write_restore",
             Byte,
             S + 1,
             17,
+            "modifies byte +0",
             Difference {
                 forbidden_write: true,
                 ..Difference::default()
@@ -189,6 +224,7 @@ pub(super) fn negatives(obj: &object::File<'_>) -> Result<()> {
             Byte,
             S + 1,
             17,
+            "return destination",
             Difference {
                 returned: true,
                 ..Difference::default()
@@ -199,12 +235,20 @@ pub(super) fn negatives(obj: &object::File<'_>) -> Result<()> {
             Rep,
             S + 1,
             17,
+            "DF clear",
             Difference {
                 df: true,
                 ..Difference::default()
             },
         ),
-        ("stack_write", Byte, S + 1, 17, forbidden()),
+        (
+            "stack_write",
+            Byte,
+            S + 1,
+            17,
+            "modifies byte +0",
+            forbidden(SP - 8),
+        ),
     ] {
         let fixture = Fixture::lift(obj, name)?;
         let exec = Executable::new(fixture.body.function())?;
@@ -239,15 +283,17 @@ pub(super) fn negatives(obj: &object::File<'_>) -> Result<()> {
         let CheckError::Kernel(Error::Diagnostic(d)) = error else {
             return Err(format!("{name}: expected refuted VC, got {error}").into());
         };
-        if expected.forbidden_read {
-            assert!(d.clause.starts_with("reads byte"), "{name}: {}", d.clause);
-        }
-        if expected.forbidden_write {
-            assert!(
-                d.clause.starts_with("modifies byte"),
-                "{name}: {}",
-                d.clause
-            );
+        assert_eq!(d.clause, clause, "{name}");
+        if name == "wrong_decrement" {
+            // The N=2 step from RCX=2 reaches RCX=0 without copying j=1.
+            // Match the quantified VC witness to the concrete skipped lane.
+            let index = d
+                .index
+                .as_deref()
+                .and_then(|i| i.strip_prefix("0x"))
+                .ok_or("missing copied-range witness")?;
+            let j = usize::from_str_radix(index, 16)?;
+            assert_eq!(observed.first_bad_byte, Some(dst + j));
         }
         println!(
             "{name}: rejected ({}); original body: {observed:?}",

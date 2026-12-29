@@ -1,7 +1,7 @@
 use super::{EDGES, FRAME, Image, Result, array, encoder, layout, seal, slice, token};
 use ir_sat::proof::{
-    CallBinding, CheckedSummary, Dependencies, Error, Procedure, RawSort, Solver, Term, Terms,
-    Universal,
+    BvVal, CallBinding, CheckedSummary, Dependencies, Error, Goal, LiveExpr, Procedure,
+    RawExprArena, RawOp, RawSort, Solver, Term, Terms, Universal,
 };
 use ir_sdk::verify::script::{BlockId, Body, Register, Slice, Unsigned, X86Reg, bytes_eq, forall};
 
@@ -28,6 +28,25 @@ fn exports() -> Result<CallBinding, Error> {
     Ok(CallBinding::new()
         .export("P", "P", array(64)?)
         .export("k", "k", RawSort::bv(64)?))
+}
+
+// Import a literal, not a mutable ghost whose initial value a cut can forget.
+fn witnesses(s: &mut Terms, variant: Variant) -> Result<CallBinding, Error> {
+    let binding = CallBinding::new();
+    if !matches!(variant, Variant::Count | Variant::Map) {
+        return Ok(binding.import("k", "k").import("P", "P"));
+    }
+    let mut raw = RawExprArena::new();
+    let zero = raw.bv(BvVal::from_u64(0, 64));
+    if variant == Variant::Count {
+        let wrong = LiveExpr::from_raw(s, &raw, zero, &[])?;
+        Ok(binding.import_expr(s, "k", wrong)?.import("P", "P"))
+    } else {
+        let width = std::num::NonZeroU16::new(64).ok_or(Error::InvalidTerm)?;
+        let empty = raw.apply(RawOp::ConstArray(width.try_into()?), &[zero])?;
+        let wrong = LiveExpr::from_raw(s, &raw, empty, &[])?;
+        binding.import("k", "k").import_expr(s, "P", wrong)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,23 +201,9 @@ fn driver<'a>(
     let requested = s.and2(domain.requested, bound);
     p.requires = requested;
     p.call_with(s, first, enc, exports()?)?;
-    let mut k = "k";
-    let mut map = "P";
-    let zero = s.bv_zero(64);
-    if variant == Variant::Count {
-        p.ghost(s, "wrong.k", zero)?;
-        k = "wrong.k";
-    }
-    if variant == Variant::Map {
-        let empty = s.const_array(64, zero);
-        p.ghost(s, "wrong.P", empty)?;
-        map = "wrong.P";
-    }
     // These are the wrapper's immutable inputs. The temporary, by contrast,
     // is read from the decoder's actual RAM after the spill and CALL push.
-    let binding = CallBinding::new()
-        .import("k", k)
-        .import("P", map)
+    let binding = witnesses(s, variant)?
         .import_expr(s, "src_snapshot", p.entry().live_ram(s)?)?
         .import_expr(s, "src_base", p.entry().live_reg(s, X86Reg::RDI.id())?)?
         .import_expr(s, "n", p.entry().live_reg(s, X86Reg::RSI.id())?)?;
@@ -261,24 +266,30 @@ fn driver<'a>(
         );
         return Ok((p, requested));
     }
-    // Small inhabited counter-domains are for rejection only. For StackAlias
-    // do not conjoin the very separation that the proposal must establish.
+    // Only the requested counter-domain drops tmp/stack separation. The
+    // proposal above must still prove every layout requirement.
     let mut fixed = if variant == Variant::StackAlias {
-        s.tt()
+        let src_away = domain.stack.disjoint(s, src)?;
+        let out_away = domain.stack.disjoint(s, out)?;
+        s.and(&[
+            domain.stack_entry,
+            domain.buffers_apart,
+            bound,
+            src.valid(),
+            tmp.valid(),
+            out.valid(),
+            src_away,
+            out_away,
+        ])
     } else {
         requested
-    };
-    let temp = if variant == Variant::StackAlias {
-        0x3ff8
-    } else {
-        0x2000
     };
     for (expr, value) in [
         (src.base(), 0x1000),
         (n, 1),
-        (tmp.base(), temp),
         (out.base(), 0x3000),
         (sp, 0x4008),
+        (token(s, p.entry().ram(), sp), 0x1234),
     ] {
         let value = s.bv_u64(value, 64);
         let eq = s.eq(expr, value);
@@ -308,11 +319,28 @@ fn negatives(
         (StackAlias, "rle_roundtrip", "NarrowedDomain"),
     ] {
         let body = image.body(name)?;
-        let (p, domain) = driver(s, &body, enc, dec, variant)?;
+        let (p, fixed) = driver(s, &body, enc, dec, variant)?;
+        let tmp = p.entry().reg(X86Reg::RDX.id())?;
+        let at = |s: &mut Terms, addr| {
+            let base = s.bv_u64(addr, 64);
+            let here = s.eq(tmp, base);
+            s.and2(fixed, here)
+        };
+        let disjoint = at(s, 0x2000);
+        let domain = if variant == StackAlias {
+            // Same premises and canonical RET token, changing only tmp.
+            p.check_requested(s, disjoint, EDGES)?;
+            at(s, 0x3ff8)
+        } else {
+            disjoint
+        };
         let error = p
             .check_requested(s, domain, EDGES)
             .expect_err("invalid call plan");
+        // The kernel labels the entire scalar conjunction as one assertion;
+        // it supplies a witness index only for the separate universal.
         let rejected = matches!(&error, Error::Diagnostic(d) if d.clause == clause && d.replay.is_none()
+            && (clause != "callee requires" || (d.goal == Goal::Assertion && d.index.is_none()))
             && (clause != "encoded runs" || d.index.is_some()))
             || (variant == StackAlias && error == Error::NarrowedDomain);
         if !rejected {

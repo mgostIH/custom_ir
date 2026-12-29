@@ -37,10 +37,13 @@
     cmp $0, %rcx
     je .Ldone\@
 .ifc \fault,decrement
-    sub $2, %rcx
-.else
+    // Skip one pending byte, but never underflow on a one-byte tail.
+    cmp $1, %rcx
+    je .Lsingle\@
     sub $1, %rcx
+.Lsingle\@:
 .endif
+    sub $1, %rcx
     movzbl (%rsi,%rcx), %r8d
     mov %r8b, (%rdi,%rcx)
     jmp \name\()_down_byte
