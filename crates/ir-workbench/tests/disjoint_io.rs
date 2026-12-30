@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
 use arch_common::{abi::SYSV, registers::x86};
-use ir_core::{provenance::Address, text::parse};
+use ir_core::{ast::RegId, provenance::Address, text::parse};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
-    compare::{Contract, DisjointIoDomain, IoDifferential, IoObservation, IoPlacement, Side},
+    compare::{
+        Contract, DisjointIoDomain, IoDifferential, IoObservation, IoPlacement, Side, Verdict,
+        compare,
+    },
     discovery::{
         ContinuationInterface, ContinuationMemory, FinishCompiler, FinishError, PaddingPolicy,
     },
     equiv::RamLimits,
     proof::{AttemptBudget, Solver, Work},
-    receipt::{MachineKind, Program},
+    receipt::{MachineKind, Program, RamPlan},
 };
 use ir_workbench::claim::{
     CompareExpectationError, ComparisonBody, ComparisonContract, ComparisonPremise, compare_sealed,
@@ -85,14 +88,20 @@ fn at(offset: u64) -> Address {
 }
 
 fn lift(store: u8, result: u8) -> Program {
-    let code = [
-        0x31, 0xc0, // xor eax,eax
-        0x48, 0x85, 0xf6, 0x74, 0x0d, // head: test rsi,rsi; jz done
+    lift_with_prefix([0x31, 0xc0], store, result)
+}
+
+fn lift_with_prefix(prefix: [u8; 2], store: u8, result: u8) -> Program {
+    linked(&[
+        prefix[0], prefix[1], 0x48, 0x85, 0xf6, 0x74, 0x0d, // head: test rsi,rsi; jz done
         0x0f, 0xb6, 0x07, 0x88, store, // movzx eax,[rdi]; mov [rdx],al
         0x48, 0xff, 0xc7, 0x48, 0xff, 0xce, 0xeb, 0xee, // inc rdi; dec rsi; jmp head
         0x48, 0x89, result, 0xc3, // done: mov rax,rdx; ret
-    ];
-    let windows = arch_x86::instruction_starts(&code, at(0).pc)
+    ])
+}
+
+fn linked(code: &[u8]) -> Program {
+    let windows = arch_x86::instruction_starts(code, at(0).pc)
         .map(|pc| Address {
             context: x86::LONG,
             pc,
@@ -103,7 +112,7 @@ fn lift(store: u8, result: u8) -> Program {
         &SYSV,
         &ir_image::elf::proof_lifter(false),
         at(0).pc,
-        &code,
+        code,
         at(0),
         &windows,
     )
@@ -118,6 +127,155 @@ fn memory() -> ContinuationMemory<'static> {
         return_pc: at(32).pc,
         readonly: &[],
         padding: PaddingPolicy::NoExtraReads,
+    }
+}
+
+#[test]
+fn bound_originals_use_their_own_stack_and_reject_swapped_owners() {
+    let left = RamPlan::originals(linked(&[0xc3]), []).expect("left return");
+    let right = RamPlan::originals(linked(&[0xc3]), []).expect("right return");
+    let c = Contract {
+        calls: [Some(&left), Some(&right)],
+        disjoint_io: Some(DisjointIoDomain::new(0, None).expect("all lengths")),
+        ..Default::default()
+    };
+    let placement = IoPlacement {
+        input: memory().cursor,
+        output: 0x5000,
+        stack_pointer: [0x8008, 0xa008],
+        return_pc: [at(32).pc, at(48).pc],
+    };
+    assert!(IoDifferential::new([right.original(), left.original()], &c, placement).is_err());
+    let runner = IoDifferential::new([left.original(), right.original()], &c, placement)
+        .expect("matching bound originals");
+    let replay = runner.replay(&[], 50).expect("empty run");
+    assert!(replay.trials.iter().all(Result::is_ok));
+    let verdict = compare(left.original(), right.original(), &c, RamLimits::default());
+    assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+}
+
+#[test]
+fn suffix_layout_checks_occupied_bytes_and_keeps_stack_and_image_obligations() {
+    let program = lift(0x02, 0xd0);
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, 80_000_000);
+    let domain = DisjointIoDomain::new(0, None).expect("all lengths");
+    let mut recover = |m, limit| {
+        ContinuationInterface::recover_io(&program, at(2), m, 0x5000, domain, limit, &mut budget)
+    };
+    let hole = 1u64 << 47;
+    for (cursor, limit) in [(u64::MAX, 1), (hole, 0)] {
+        let cut = recover(ContinuationMemory { cursor, ..memory() }, limit).expect("occupied span");
+        assert_eq!(cut.memory().cursor, cursor);
+        assert_eq!(cut.suffix_limit(), limit);
+    }
+    let overlap = [(memory().cursor, b"r".as_slice())];
+    let unordered = [(0x2001, b"a".as_slice()), (0x2000, b"b".as_slice())];
+    for (m, limit) in [
+        (
+            ContinuationMemory {
+                cursor: u64::MAX,
+                ..memory()
+            },
+            2,
+        ),
+        (
+            ContinuationMemory {
+                cursor: hole,
+                ..memory()
+            },
+            1,
+        ),
+        (
+            ContinuationMemory {
+                return_pc: hole,
+                ..memory()
+            },
+            0,
+        ),
+        (
+            ContinuationMemory {
+                return_slot: 0x8009,
+                ..memory()
+            },
+            0,
+        ),
+        (
+            ContinuationMemory {
+                return_slot: u64::MAX - 7,
+                stack_pointer: u64::MAX - 7,
+                ..memory()
+            },
+            0,
+        ),
+        (
+            ContinuationMemory {
+                stack_pointer: 0x8010,
+                ..memory()
+            },
+            0,
+        ),
+        (
+            ContinuationMemory {
+                readonly: &overlap,
+                ..memory()
+            },
+            1,
+        ),
+        (
+            ContinuationMemory {
+                readonly: &unordered,
+                ..memory()
+            },
+            0,
+        ),
+    ] {
+        assert!(
+            matches!(recover(m, limit), Err(FinishError::InvalidLayout)),
+            "{m:?}"
+        );
+    }
+}
+
+#[test]
+fn a_prefix_clobber_is_not_an_original_entry_saved_value() {
+    let domain = DisjointIoDomain::new(0, None).expect("all lengths");
+    // mov eax,ebx reads the original cell; xor ebx,ebx destroys it.
+    for (prefix, clobber) in [([0x89, 0xd8], false), ([0x31, 0xdb], true)] {
+        let program = lift_with_prefix(prefix, 0x02, 0xd0);
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, 80_000_000);
+        let cut = ContinuationInterface::recover_io(
+            &program,
+            at(2),
+            memory(),
+            0x5000,
+            domain,
+            1,
+            &mut budget,
+        )
+        .expect("loop after prefix");
+        let mut s = Solver::new();
+        let mut compiler = FinishCompiler::new(cut, &mut s, &mut budget).expect("compiler");
+        let rbx = RegId(3);
+        let entry = compiler.entry_slots()[&rbx];
+        let saved = compiler.input_slots()[&rbx];
+        if clobber {
+            assert!(matches!(
+                compiler.specialize(&[]),
+                Err(FinishError::UndefinedTerminal)
+            ));
+        } else {
+            let finish = compiler.specialize(&[]).expect("preserved entry");
+            drop(compiler);
+            let guard = finish.observation(&s).expect("typed result").guard;
+            let same = s.eq(entry, saved);
+            let different = s.not(same);
+            assert!(s.check_sat_assuming(&[guard, same]).model().is_some());
+            let impossible = s.ff();
+            assert_eq!(
+                s.check_sat_assuming(&[guard, different]).status(),
+                s.check_sat_assuming(&[impossible]).status()
+            );
+        }
     }
 }
 
@@ -207,6 +365,8 @@ fn lifted_three_argument_finish_preserves_symbolic_addresses_and_all_bytes() {
         stack_pointer: [0x8008, 0xa008],
         return_pc: [at(32).pc, at(48).pc],
     };
+    assert!(full.at_remaining(&s, 2).is_none());
+    assert!(empty.at_remaining(&s, 1).is_none());
     let runner = IoDifferential::new([program.original().function(); 2], &c, placement)
         .expect("lifted entry");
     let replay = runner.replay(&[0x35, 0x67], 1000).expect("valid placement");

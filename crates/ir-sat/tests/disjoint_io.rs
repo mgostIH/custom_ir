@@ -2,12 +2,15 @@
 
 use arch_common::{abi::SYSV, registers::x86};
 use ir_analysis::transition::analyze_transitions;
-use ir_core::{ast::Function, text::parse};
+use ir_core::{
+    ast::{Function, Width},
+    text::parse,
+};
 use ir_passes::ReadOnlyImage;
 use ir_sat::{
     compare::{
         Contract, DisjointIoDomain, IoDifferential, IoFill, IoObservation, IoPlacement,
-        IoSearchLimits, Proof, Side, StreamSchedule, Verdict, compare, compare_stream,
+        IoSearchLimits, Proof, Side, StreamSchedule, Table, Verdict, compare, compare_stream,
     },
     discovery::{AffineFamily, Algebra, CandidateKey, Compatibility, HypothesisFamily, WordWidth},
     equiv::RamLimits,
@@ -187,6 +190,58 @@ fn independent_images_and_private_scratch_with_early_returns() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn differential_rejects_mismatched_entry_widths_before_execution() {
+    let f = body("");
+    let mut c = contract(0, None);
+    c.entry_widths.insert(SYSV.args[0], Width::B32);
+    assert!(IoDifferential::new([&f; 2], &c, placement()).is_err());
+    c.entry_widths.clear();
+    // Even an unused entry cell must have its ABI width.
+    c.entry_widths.insert(x86::MXCSR, Width::B64);
+    assert!(IoDifferential::new([&f; 2], &c, placement()).is_err());
+    c.entry_widths.insert(x86::MXCSR, Width::B32);
+    let runner = IoDifferential::new([&f; 2], &c, placement()).expect("ABI width");
+    assert!(
+        runner
+            .replay(&[], 50)
+            .expect("empty run")
+            .trials
+            .iter()
+            .all(Result::is_ok)
+    );
+}
+
+#[test]
+fn mxcsr_status_is_volatile_but_control_changes_invalidate_both_return_checks() {
+    let c = contract(0, Some(0));
+    let identity = body("");
+    for (mask, valid) in [
+        (0x3f, true),
+        (0x40, false),
+        (0x2000, false),
+        (0x8000, false),
+    ] {
+        let changed = body(&format!(
+            "%old:bv32 = read_reg[23,bv32]
+             %new:bv32 = xor %old, {mask}:bv32
+             write_reg[23,bv32] %new"
+        ));
+        let verdict = compare(&changed, &identity, &c, RamLimits::default());
+        if valid {
+            assert!(matches!(verdict, Verdict::Equivalent(_)), "{verdict:?}");
+        } else {
+            assert!(matches!(verdict, Verdict::Unknown { .. }), "{verdict:?}");
+        }
+        let runner = IoDifferential::new([&identity, &changed], &c, placement()).expect("I/O pair");
+        let replay = runner.replay(&[], 50).expect("valid placement");
+        assert!(!replay.refutes());
+        for trial in replay.trials {
+            assert_eq!(trial.is_ok(), valid, "mask {mask:#x}: {trial:?}");
+        }
+    }
 }
 
 #[test]
@@ -396,6 +451,93 @@ fn checked_effects_cover_every_original_access_and_reject_unmodeled_effects() {
     }
 }
 
+fn checked_loop(prefix: &str, action: &str, domain: DisjointIoDomain) -> Compatibility {
+    let function = body(&format!(
+        "{prefix}
+        jump preheader
+    preheader:
+        jump head
+    head:
+        %source:bv64 = read_reg[7,bv64]
+        %destination:bv64 = read_reg[2,bv64]
+        {action}
+        %done:bv1 = eq %len, 0:bv64
+        br_if %done, end, head
+    end:"
+    ));
+    let transition = analyze_transitions(&function, None, None)
+        .expect("analyzable region")
+        .candidates
+        .remove(0);
+    let family = AffineFamily {
+        key: CandidateKey(1),
+        width: WordWidth::new(8).expect("byte"),
+        algebra: Algebra::Gf2,
+        region: |_| true,
+        evaluate: |x| x,
+    };
+    match family.with_io_effects(&transition, &function, domain, &Side::default()) {
+        Ok(bound) => bound.compatible(&transition),
+        Err(reason) => reason,
+    }
+}
+
+#[test]
+fn effect_bounds_must_hold_at_the_shortest_input() {
+    let offset = "%p:bv64 = add %source, 3:bv64\n%v:bv8 = read_mem[bv8, le, align=1] %p";
+    let wide = "%v:bv16 = read_mem[bv16, le, align=1] %source";
+    for max in [None, Some(4)] {
+        let d = DisjointIoDomain::new(1, max).expect("variable length");
+        for read in [offset, wide] {
+            assert_eq!(checked_loop("", read, d), Compatibility::NonScalarEffects);
+        }
+        let d = DisjointIoDomain::new(4, max).expect("minimum four");
+        assert_eq!(checked_loop("", offset, d), Compatibility::Compatible);
+    }
+}
+
+#[test]
+fn register_roles_do_not_survive_pointer_rebinding_before_or_inside_a_loop() {
+    let d = DisjointIoDomain::new(1, None).expect("one byte");
+    let store = "write_mem[bv8, le, align=1] %destination, 1:bv8";
+    assert_eq!(
+        checked_loop("write_reg[0,bv64] %in", store, d),
+        Compatibility::Compatible
+    );
+    for write in [
+        "write_reg[2,bv64] %in",
+        "write_reg[7,bv64] %out",
+        "write_reg[4,bv64] %in",
+    ] {
+        assert_eq!(
+            checked_loop(write, store, d),
+            Compatibility::NonScalarEffects
+        );
+        assert_eq!(
+            checked_loop("", &format!("{write}\n{store}"), d),
+            Compatibility::NonScalarEffects
+        );
+    }
+}
+
+#[test]
+fn only_the_modeled_flag_draw_is_allowed_in_an_effect_checked_loop() {
+    let d = DisjointIoDomain::new(1, None).expect("one byte");
+    let flags = "%flags:bv16 = read_input[0,bv16]";
+    assert_eq!(checked_loop("", flags, d), Compatibility::Compatible);
+    for opaque in [
+        "%a:bv16 = read_input[1,bv16]",
+        "%b:bv8 = read_input[0,bv8]",
+        "trap[2]",
+        "device_write[1,bv8] 0:bv8",
+    ] {
+        assert_eq!(
+            checked_loop("", &format!("{flags}\n{opaque}"), d),
+            Compatibility::OpaqueEffects
+        );
+    }
+}
+
 #[test]
 fn masked_missing_store_needs_more_than_one_fill() {
     let store =
@@ -452,6 +594,92 @@ fn solver_flips_a_multibyte_gate_then_replays_from_entry() {
     assert_eq!(witness.input, (0x5421u16 ^ 0x1234).to_le_bytes());
     assert!(witness.replay.robust(3));
     assert!(runner.replay(&witness.input, 40).expect("replay").refutes());
+}
+
+#[test]
+fn symbolic_lookups_use_each_sides_immutable_image_or_table() {
+    let lookup = body(
+        "%byte:bv8 = read_mem[bv8, le, align=1] %in
+         %idx:bv64 = zext[bv64] %byte
+         %addr:bv64 = add %idx, 4096:bv64
+         %value:bv8 = read_mem[bv8, le, align=1] %addr
+         %hit:bv1 = eq %value, 1:bv8
+         br_if %hit, yes, no
+     yes:
+         write_reg[0,bv64] 1:bv64
+         jump done
+     no:
+         write_reg[0,bv64] 0:bv64
+         jump done
+     done:",
+    );
+    for selected in 0..2 {
+        let mut bytes = [[0u8; 256]; 2];
+        bytes[selected][37] = 1;
+        let ranges = [(4096, bytes[0].as_slice())];
+        let image = ReadOnlyImage::new(&ranges).expect("image");
+        let c = Contract {
+            sides: [
+                Side {
+                    image: (&image).into(),
+                    table: None,
+                },
+                Side {
+                    table: Some(Table {
+                        base: 4096,
+                        bytes: bytes[1].to_vec(),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            disjoint_io: Some(DisjointIoDomain::new(1, Some(1)).expect("one byte")),
+            ..Default::default()
+        };
+        let runner = IoDifferential::new([&lookup; 2], &c, placement()).expect("table pair");
+        let report = runner.falsify(
+            &[vec![0]],
+            IoSearchLimits {
+                max_cases: 2,
+                ..limits()
+            },
+        );
+        assert_eq!(report.guided_cases, 1, "{report:?}");
+        let witness = report.witness.expect("symbolic table index");
+        assert_eq!(witness.input, [37]);
+        assert!(witness.replay.robust(3));
+    }
+}
+
+#[test]
+fn guided_proposals_are_bounded_before_queue_admission() {
+    let mut code = String::from(
+        "%x:bv8 = read_mem[bv8, le, align=1] %in
+        %always:bv1 = eq %len, 1:bv64
+        br_if %always, check1, done\n",
+    );
+    for value in 1..=16 {
+        code.push_str(&format!(
+            "check{value}:\n%gate{value}:bv1 = eq %x, {value}:bv8\nbr_if %gate{value}, done, check{}\n",
+            value + 1
+        ));
+    }
+    code.push_str("check17: jump done\ndone:");
+    let branches = body(&code);
+    let c = contract(1, Some(1));
+    let runner = IoDifferential::new([&branches; 2], &c, placement()).expect("branch pair");
+    for slots in [0, 1, 3, 16] {
+        let report = runner.falsify(
+            &[vec![0]],
+            IoSearchLimits {
+                max_cases: slots + 1,
+                max_branch_runs: 1,
+                ..limits()
+            },
+        );
+        assert_eq!(report.branch_proposals, slots, "{report:?}");
+        assert_eq!(report.guided_cases, slots, "{report:?}");
+        assert_eq!(report.cases, slots + 1);
+    }
 }
 
 #[test]

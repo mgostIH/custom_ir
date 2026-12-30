@@ -6,7 +6,10 @@ use crate::{
     concolic::{self, Concolic, Coverage, Inputs},
 };
 use ir_eval::Executable;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoFill {
@@ -80,8 +83,56 @@ pub struct IoSearch {
     pub cases: usize,
     pub guided_cases: usize,
     pub branch_runs: usize,
+    /// Solver proposals built, including any rejected by queue deduplication.
+    pub branch_proposals: usize,
     pub invalid_trials: usize,
     pub first_failure: Option<String>,
+}
+
+type RomRegions = Vec<(u64, Arc<[u8]>)>;
+
+/// `Run::alternatives` builds one input map for every feasible uncovered
+/// branch goal. Restrict its goal set *before* solving, not after cloning
+/// those maps. Reopen further goals when a batch contains infeasible flips.
+/// These programs are call-free; only root branch sites can occur.
+fn bounded_flips(
+    run: &concolic::Run,
+    coverage: &Coverage,
+    slots: usize,
+) -> Result<Vec<concolic::Candidate>, String> {
+    let path = run.execution().branches();
+    if slots == 0 || !run.has_symbolic_inputs() {
+        return Ok(Vec::new());
+    }
+    if path.len() <= slots {
+        return Ok(run.alternatives(coverage, 0)?.branches);
+    }
+
+    // Keep exclusions local: unsolved goals are not observed coverage.
+    let mut excluded = Coverage::default();
+    let mut goals = Vec::new();
+    for &branch in path {
+        let opposite = concolic::Branch {
+            taken: !branch.taken,
+            ..branch
+        };
+        if excluded.branches.insert(opposite) && !coverage.branches.contains(&opposite) {
+            goals.push(opposite);
+        }
+    }
+    let mut proposals = Vec::new();
+    let mut rest = goals.as_slice();
+    while !rest.is_empty() && proposals.len() < slots {
+        let (batch, next) = rest.split_at(rest.len().min(slots - proposals.len()));
+        for goal in batch {
+            excluded.branches.remove(goal);
+        }
+        let found = run.alternatives(&excluded, 0)?;
+        proposals.extend(found.branches);
+        excluded.branches.extend(batch);
+        rest = next;
+    }
+    Ok(proposals)
 }
 
 pub struct IoDifferential<'a> {
@@ -90,6 +141,7 @@ pub struct IoDifferential<'a> {
     placement: IoPlacement,
     domain: DisjointIoDomain,
     initial: BTreeMap<RegId, Bits>,
+    roms: [OnceLock<RomRegions>; 2],
 }
 
 impl<'a> IoDifferential<'a> {
@@ -99,11 +151,10 @@ impl<'a> IoDifferential<'a> {
         placement: IoPlacement,
     ) -> Result<Self, String> {
         let domain = contract.disjoint_io.ok_or("expected disjoint I/O domain")?;
+        let widths = comparison_bank(functions, contract)?;
+        placement.validate(domain, domain.min_len(), &contract.sides)?;
         let [left, right] = functions;
         let code = [Executable::new(left)?, Executable::new(right)?];
-        let mut widths = register_widths(functions)?;
-        io::plan(functions, contract, domain, &mut widths)?;
-        placement.validate(domain, domain.min_len(), &contract.sides)?;
         let mut initial: BTreeMap<_, _> = widths
             .into_iter()
             .map(|(r, w)| {
@@ -129,6 +180,7 @@ impl<'a> IoDifferential<'a> {
             placement,
             domain,
             initial,
+            roms: Default::default(),
         })
     }
 
@@ -215,7 +267,8 @@ impl<'a> IoDifferential<'a> {
         side: usize,
         steps: usize,
         coverage: &mut Coverage,
-    ) -> Result<concolic::Alternatives, String> {
+        slots: usize,
+    ) -> Result<Vec<concolic::Candidate>, String> {
         let p = self.placement;
         let sp = p.stack_pointer[side];
         let input_range = p.input..=p.input + (input.len() as u64 - 1);
@@ -232,13 +285,25 @@ impl<'a> IoDifferential<'a> {
             symbolic_ram: Some(vec![input_range]),
             ..Default::default()
         };
-        let guide = Concolic::new(self.code[side].verified().function(), config)?;
+        let regions = self.roms[side].get_or_init(|| {
+            let image = &self.sides[side];
+            image
+                .image
+                .spans()
+                .iter()
+                .copied()
+                .chain(image.table.iter().map(|t| (t.base, t.bytes.as_slice())))
+                .map(|(base, bytes)| (base, Arc::from(bytes)))
+                .collect()
+        });
+        let guide = Concolic::new(self.code[side].verified().function(), config)?
+            .with_rom_regions(regions.clone())?;
         let (_, run) = self.execute(input, side, IoFill::A5, |host| {
             let run = guide.run(&seeds, host, steps)?;
             Ok((run.execution().exit.clone(), run))
         })?;
         coverage.record(run.execution());
-        run.alternatives(coverage, 0)
+        bounded_flips(&run, coverage, slots)
     }
 
     /// Deterministic entry seeds, boundary lengths, signed byte extremes and
@@ -323,18 +388,18 @@ impl<'a> IoDifferential<'a> {
                         break;
                     }
                     report.branch_runs += 1;
+                    let slots = limits.max_cases - report.cases - pending.len();
                     let alternatives =
-                        match self.alternatives(&input, side, limits.steps_per_run, covered) {
+                        match self.alternatives(&input, side, limits.steps_per_run, covered, slots)
+                        {
                             Ok(found) => found,
                             Err(why) => {
                                 report.first_failure.get_or_insert(why);
                                 continue;
                             }
                         };
-                    for proposal in alternatives.branches {
-                        if pending.len() >= limits.max_cases - report.cases {
-                            break;
-                        }
+                    report.branch_proposals += alternatives.len();
+                    for proposal in alternatives {
                         let mut next = input.clone();
                         for (&address, &byte) in &proposal.inputs.memory {
                             next[(address - self.placement.input) as usize] = byte;

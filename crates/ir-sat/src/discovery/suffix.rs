@@ -150,14 +150,13 @@ impl<'a> CertifiedContinuation<'a> {
     /// A cut reached with a different remaining length may also contain
     /// cached length-dependent history. Without a separate prefix argument
     /// the re-based observation is a feature only.
-    pub fn at_remaining(self, remaining: u64) -> Experiment<'a> {
-        if self.suffix.len() as u64 == remaining {
+    pub fn at_remaining(self, solver: &Solver, remaining: u64) -> Option<Experiment<'a>> {
+        let result = self.result(solver)?;
+        Some(if self.suffix.len() as u64 == remaining {
             Experiment::Certified(self)
         } else {
-            Experiment::Synthetic {
-                result: self.result,
-            }
-        }
+            Experiment::Synthetic { result }
+        })
     }
 }
 
@@ -172,6 +171,7 @@ pub enum Experiment<'a> {
 pub struct FinishCompiler<'a, 's> {
     interface: ContinuationInterface<'a>,
     input_slots: BTreeMap<RegId, Term>,
+    entry_slots: BTreeMap<RegId, Term>,
     symbols: Option<IoSymbols>,
     templates: BTreeMap<usize, CompiledFinish>,
     retained_bytes: u64,
@@ -221,6 +221,19 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                 )
             })
             .collect();
+        let mut entry_slots = BTreeMap::new();
+        if interface.domain.is_some() {
+            for (&reg, width) in &interface.history {
+                if io::preserved(reg) {
+                    let entry = if reg == x86::DF {
+                        s.bv_zero(1)
+                    } else {
+                        s.declare_bv(&format!("entry_r{}", reg.0), width.bits().into())
+                    };
+                    entry_slots.insert(reg, entry);
+                }
+            }
+        }
         let symbols = interface.domain.map(|_| IoSymbols {
             input: s.declare_bv("cut_input", 64),
             output: s.declare_bv("cut_output", 64),
@@ -232,6 +245,7 @@ impl<'a, 's> FinishCompiler<'a, 's> {
         Ok(Self {
             interface,
             input_slots,
+            entry_slots,
             symbols,
             templates: BTreeMap::new(),
             retained_bytes: 0,
@@ -242,6 +256,11 @@ impl<'a, 's> FinishCompiler<'a, 's> {
 
     pub fn input_slots(&self) -> &BTreeMap<RegId, Term> {
         &self.input_slots
+    }
+    /// Original ABI saved cells referenced by the I/O guard and return
+    /// obligations. Bind these to the entry, never to the residual cut.
+    pub fn entry_slots(&self) -> &BTreeMap<RegId, Term> {
+        &self.entry_slots
     }
     pub fn templates(&self) -> &BTreeMap<usize, CompiledFinish> {
         &self.templates
@@ -308,10 +327,13 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                     return_pc: p.return_pc,
                 };
                 let mut guard = placement.guard(s, side.ranges());
-                if let Some(&df) = regs.get(&x86::DF) {
-                    let clear = s.bv_zero(1);
-                    let forward = s.eq(df, clear);
-                    guard = s.and2(guard, forward);
+                // Without a prefix proof a written cut cell is independent of
+                // its entry value. Never assume that the prefix restored it.
+                for (&reg, &entry) in &self.entry_slots {
+                    if !cut.written_before_cut.contains(&reg) {
+                        let same = io::restored(s, reg, entry, regs[&reg]);
+                        guard = s.and2(guard, same);
+                    }
                 }
                 let mut ram = p.ram;
                 for (i, &byte) in suffix_slots.iter().enumerate() {
@@ -368,7 +390,7 @@ impl<'a, 's> FinishCompiler<'a, 's> {
                 cut,
                 layout,
                 side: &side,
-                saved: &self.input_slots,
+                saved: &self.entry_slots,
                 work: SegmentWork::default(),
                 roms: RomPool::default(),
                 s: self.s,
@@ -866,10 +888,8 @@ impl Builder<'_, '_> {
         if let Some(layout) = self.layout {
             let mut valid = layout.returned(self.s, sp, context, target);
             for (&reg, &initial) in self.saved {
-                if io::preserved(reg) {
-                    let restored = self.s.eq(frame.regs[&reg], initial);
-                    valid = self.s.and2(valid, restored);
-                }
+                let restored = io::restored(self.s, reg, initial, frame.regs[&reg]);
+                valid = self.s.and2(valid, restored);
             }
             self.finish.terminal_checks.push(GuardedCheck {
                 site,

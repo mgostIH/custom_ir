@@ -444,7 +444,8 @@ impl<'a> Adapter<'a> {
                 for (state, layout) in [&mut left, &mut right].into_iter().zip(pair) {
                     for (&reg, &value) in &e.initial {
                         if io::preserved(reg) {
-                            state.registers.insert(reg, value);
+                            let saved = io::at_cut(&mut e.s, reg, value, state.registers[&reg]);
+                            state.registers.insert(reg, saved);
                         }
                     }
                     state
@@ -580,7 +581,7 @@ impl<'a> Adapter<'a> {
                             } else {
                                 entry
                             };
-                            let restored = s.eq(state.registers[&reg], expected);
+                            let restored = io::restored(s, reg, expected, state.registers[&reg]);
                             equal = s.and2(equal, restored);
                         }
                     }

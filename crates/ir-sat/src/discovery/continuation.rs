@@ -140,6 +140,26 @@ impl ContinuationMemory<'_> {
     }
 }
 
+/// Include every predecessor path and backedge, but not exit-only epilogues.
+/// Both verified ownership forms provide the same predecessor iterator.
+pub(super) fn reaching_blocks<I: Iterator<Item = BlockId>>(
+    blocks: usize,
+    roots: impl IntoIterator<Item = BlockId>,
+    predecessors: impl Fn(BlockId) -> I,
+) -> impl Iterator<Item = BlockId> {
+    let mut seen = vec![false; blocks];
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    std::iter::from_fn(move || {
+        while let Some(block) = pending.pop() {
+            if !std::mem::replace(&mut seen[block.0 as usize], true) {
+                pending.extend(predecessors(block));
+                return Some(block);
+            }
+        }
+        None
+    })
+}
+
 /// The verified recurrent window, ABI argument locations and register live-ins.
 #[derive(Debug)]
 pub struct ContinuationInterface<'a> {
@@ -149,6 +169,7 @@ pub struct ContinuationInterface<'a> {
     pub(super) domain: Option<DisjointIoDomain>,
     pub(super) abi: &'static arch_common::Abi<'static>,
     pub(super) history: BTreeMap<RegId, Width>,
+    pub(super) written_before_cut: BTreeSet<RegId>,
     pub(super) order: Vec<usize>,
     pub(super) suffix_limit: u16,
 }
@@ -229,7 +250,7 @@ impl<'a> ContinuationInterface<'a> {
             Peaks::default(),
         )?;
         let cut = Self::locate(program, at)?;
-        memory.validate(suffix_limit)?;
+        let mut written_before_cut = BTreeSet::new();
         if let Some((domain, output)) = io {
             let span = |base, len| io_span(base, len).map_err(|_| FinishError::InvalidLayout);
             let low = memory
@@ -239,7 +260,10 @@ impl<'a> ContinuationInterface<'a> {
             let frame = span(low, domain.stack_bytes() + 8)?;
             let out = span(output, DisjointIoDomain::OUTPUT_CAPACITY.into())?;
             if memory.padding != PaddingPolicy::NoExtraReads
-                || memory.stack_pointer < low
+                || memory.return_slot % 16 != 8
+                || memory.return_slot.checked_add(8).is_none()
+                || !x86::canonical(memory.return_pc)
+                || !(low..=memory.return_slot).contains(&memory.stack_pointer)
                 || domain
                     .max_len()
                     .is_some_and(|max| u64::from(suffix_limit) > max)
@@ -247,18 +271,50 @@ impl<'a> ContinuationInterface<'a> {
             {
                 return Err(FinishError::InvalidLayout);
             }
-            if suffix_limit > 0 {
-                let input = span(memory.cursor, suffix_limit.into())?;
-                if input.overlaps(out) || input.overlaps(frame) {
-                    return Err(FinishError::InvalidLayout);
-                }
+            let input = (suffix_limit != 0)
+                .then(|| span(memory.cursor, suffix_limit.into()))
+                .transpose()?;
+            if input.is_some_and(|s| s.overlaps(out) || s.overlaps(frame)) {
+                return Err(FinishError::InvalidLayout);
             }
+            let mut last = None;
             for &(base, bytes) in memory.readonly {
                 let image = span(base, bytes.len() as u64)?;
-                if image.overlaps(frame) || image.overlaps(out) {
+                if last.is_some_and(|end| base <= end)
+                    || input.is_some_and(|s| s.overlaps(image))
+                    || image.overlaps(frame)
+                    || image.overlaps(out)
+                {
                     return Err(FinishError::InvalidLayout);
                 }
+                last = Some(base + (image.size() - 1));
             }
+            // Only untouched saved cells can be identified with the original
+            // entry. Include loop-carried writes, not just the first prefix.
+            for id in reaching_blocks(blocks.len(), [cut], |b| {
+                original.predecessors(b).expect("verified block")
+            }) {
+                let block = &blocks[id.0 as usize];
+                budget.reserve(
+                    Work {
+                        checker_work: block.insts.len() as u64 + 1,
+                        ..Work::default()
+                    },
+                    Peaks::default(),
+                )?;
+                if matches!(block.term, ir_core::ast::Term::Call { .. }) {
+                    return Err(FinishError::Unsupported(Site::Term(id)));
+                }
+                for inst in &block.insts {
+                    if let Op::WriteReg(reg, _) = inst.op
+                        && io::preserved(reg)
+                    {
+                        written_before_cut.insert(reg);
+                    }
+                }
+            }
+        } else {
+            memory.validate(suffix_limit)?;
         }
         // Backwards may-liveness. Across a back edge a later write must not
         // hide a read on another path. A register definition kills only its
@@ -324,7 +380,7 @@ impl<'a> ContinuationInterface<'a> {
                 abi.callee_saved
                     .iter()
                     .copied()
-                    .chain([x86::DF])
+                    .chain([x86::DF, x86::MXCSR])
                     .filter(|&r| io::preserved(r) && original.reg_width(r).is_some()),
             );
         }
@@ -342,6 +398,7 @@ impl<'a> ContinuationInterface<'a> {
             domain,
             abi,
             history,
+            written_before_cut,
             order,
             suffix_limit,
         })

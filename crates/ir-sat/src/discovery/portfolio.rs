@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 
 use crate::compare::{DisjointIoDomain, Side};
-use ir_analysis::transition::{MemoryEffect, TransitionCandidate, collect_effects};
+use ir_analysis::transition::{EffectSummary, MemoryEffect, TransitionCandidate, collect_effects};
 use ir_core::{
-    ast::{Binary, BlockId, Function, Inst, Op, Operand, RegId, Width},
+    ast::{Binary, BlockId, Function, Inst, Op, Operand, RegId, Term, Width},
+    provenance::Site,
     verified::{DefSite, VerifiedFunction},
 };
 
 use super::{
+    continuation::reaching_blocks,
     evidence_bus::{Evidence, EvidenceView, ExperimentScope},
     fingerprints::{
         AffineFit, Algebra, DifferentialProbe, LawSample, WordWidth, structured_probes,
@@ -193,6 +195,9 @@ pub struct EffectRegion<'a, G> {
 trait ProbeRegion {
     fn contains(&self, x: u128) -> bool;
     fn admits(&self, t: &TransitionCandidate) -> bool;
+    fn models_draws(&self, _t: &TransitionCandidate) -> bool {
+        false
+    }
 }
 
 impl<G: Fn(u128) -> bool> ProbeRegion for G {
@@ -210,6 +215,9 @@ impl<G: Fn(u128) -> bool> ProbeRegion for EffectRegion<'_, G> {
     }
     fn admits(&self, t: &TransitionCandidate) -> bool {
         std::ptr::eq(self.transition, t)
+    }
+    fn models_draws(&self, t: &TransitionCandidate) -> bool {
+        self.admits(t) && !t.effects.input_reads.is_empty()
     }
 }
 
@@ -264,6 +272,50 @@ impl AccessPolicy<'_> {
         Some(id)
     }
 
+    fn stable_pointers(&self, region: &[BlockId]) -> bool {
+        let d = self.domain;
+        let pointers = [d.input_pointer(), d.output_pointer(), d.stack_pointer()];
+        reaching_blocks(self.f.block_count(), region.iter().copied(), |b| {
+            self.f.predecessors(b).expect("verified block")
+        })
+        .all(|id| {
+            let block = &self.f.function().blocks[id.0 as usize];
+            !matches!(block.term, Term::Call { .. })
+                && !block
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.op, Op::WriteReg(reg, _) if pointers.contains(&reg)))
+        })
+    }
+
+    /// The analysis intentionally marks all host draws opaque. Only the
+    /// original x86 undefined-flag source is modeled by this I/O profile.
+    fn modeled_effects(&self, actual: &EffectSummary, claimed: &EffectSummary) -> bool {
+        actual.calls.is_empty()
+            && actual.indirect_jumps.is_empty()
+            && actual.observations.is_empty()
+            && actual.device_ops.is_empty()
+            && actual.barriers.is_empty()
+            && actual.havocs.is_empty()
+            && actual.traps.is_empty()
+            && actual.fp_ops.is_empty()
+            && (!actual.has_opaque_effect || !actual.input_reads.is_empty())
+            && actual
+                .input_reads
+                .iter()
+                .map(|o| o.original)
+                .eq(claimed.input_reads.iter().map(|o| o.original))
+            && actual.input_reads.iter().all(|draw| {
+                let Site::Inst(block, i) = draw.original else {
+                    return false;
+                };
+                matches!(
+                    self.f.function().blocks[block.0 as usize].insts[i].op,
+                    Op::ReadInput(0, Width::B16)
+                )
+            })
+    }
+
     fn accepts(&self, effect: &MemoryEffect) -> bool {
         let Some(address) = &effect.address else {
             return false;
@@ -277,7 +329,7 @@ impl AccessPolicy<'_> {
             };
             if let Some(reg) = self.register(base) {
                 if reg == d.input_pointer() {
-                    return !write && d.max_len().is_none_or(|max| end <= max);
+                    return !write && end <= d.min_len();
                 }
                 return reg == d.output_pointer()
                     && end <= DisjointIoDomain::OUTPUT_CAPACITY.into();
@@ -340,19 +392,21 @@ impl<F: Fn(u128) -> u128, G: Fn(u128) -> bool> AffineFamily<F, G> {
             return Err(Compatibility::IncompleteCut);
         }
         let actual = collect_effects(function, &transition.region, None, None);
-        if actual.has_opaque_effect || !actual.observations.is_empty() {
+        let policy = AccessPolicy { f, domain, image };
+        if !policy.modeled_effects(&actual, &transition.effects) {
             return Err(Compatibility::OpaqueEffects);
         }
-        let policy = AccessPolicy { f, domain, image };
         let memory = &transition.effects.memory;
-        // A redefined destination or SP needs an invariant beyond this
-        // structural filter. In particular RDX may no longer denote `out`.
-        if transition.region.body.iter().flat_map(|b| &function.blocks[b.0 as usize].insts).any(|i| {
-            matches!(i.op, Op::WriteReg(r, _) if r == domain.output_pointer() || r == domain.stack_pointer())
-        }) || actual.memory.len() != memory.len() || actual.memory.iter().zip(memory).any(|(a, b)| {
-            a.origin.original != b.origin.original || a.is_write != b.is_write ||
-                a.address != b.address || a.access != b.access || !policy.accepts(a)
-        }) {
+        if !policy.stable_pointers(&transition.region.body)
+            || actual.memory.len() != memory.len()
+            || actual.memory.iter().zip(memory).any(|(a, b)| {
+                a.origin.original != b.origin.original
+                    || a.is_write != b.is_write
+                    || a.address != b.address
+                    || a.access != b.access
+                    || !policy.accepts(a)
+            })
+        {
             return Err(Compatibility::NonScalarEffects);
         }
         let bound = AffineFamily {
@@ -380,10 +434,11 @@ impl<F: Fn(u128) -> u128, G: ProbeRegion> HypothesisFamily for AffineFamily<F, G
         if !transition.cuts.complete || transition.irreducible || transition.region.irreducible {
             Compatibility::IncompleteCut
         } else if transition.has_unresolved_call
-            || transition.has_opaque_effect
-            || effects.has_opaque_effect
+            || ((transition.has_opaque_effect
+                || effects.has_opaque_effect
+                || !effects.input_reads.is_empty())
+                && !self.region.models_draws(transition))
             || !effects.calls.is_empty()
-            || !effects.input_reads.is_empty()
             || !effects.indirect_jumps.is_empty()
         {
             Compatibility::OpaqueEffects

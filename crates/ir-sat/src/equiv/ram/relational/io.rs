@@ -172,8 +172,34 @@ impl Layout {
     }
 }
 
+// Only MXCSR[15:6] is callee-saved. Exception status is volatile.
+const MXCSR_CONTROLS: u64 = 0xffc0;
+
 pub(crate) fn preserved(reg: RegId) -> bool {
-    (SYSV.callee_saved.contains(&reg) && reg != SYSV.stack_pointer) || reg == x86::DF
+    (SYSV.callee_saved.contains(&reg) && reg != SYSV.stack_pointer)
+        || matches!(reg, x86::DF | x86::MXCSR)
+}
+
+pub(crate) fn restored(s: &mut Terms, reg: RegId, before: Term, after: Term) -> Term {
+    if reg != x86::MXCSR {
+        return s.eq(before, after);
+    }
+    let mask = s.bv_u64(MXCSR_CONTROLS, 32);
+    let before = s.bvand(before, mask);
+    let after = s.bvand(after, mask);
+    s.eq(before, after)
+}
+
+/// A fresh induction cut inherits only the bits checked on incoming edges.
+pub(super) fn at_cut(s: &mut Terms, reg: RegId, entry: Term, fresh: Term) -> Term {
+    if reg != x86::MXCSR {
+        return entry;
+    }
+    let mask = s.bv_u64(MXCSR_CONTROLS, 32);
+    let controls = s.bvand(entry, mask);
+    let volatile = s.bvnot(mask);
+    let other = s.bvand(fresh, volatile);
+    s.bvor(controls, other)
 }
 
 pub(super) fn plan(
@@ -310,8 +336,8 @@ pub(super) fn project(e: &mut Engine<'_>, layout: Layout, out: &mut Summary) {
             let returned = layout.returned(s, final_value, out.context, out.target);
             valid = s.and2(valid, returned);
         } else if preserved(reg) {
-            let restored = s.eq(initial, final_value);
-            valid = s.and2(valid, restored);
+            let same = restored(s, reg, initial, final_value);
+            valid = s.and2(valid, same);
         } else if reg == domain.observation().result {
             result = Some(final_value);
         }
@@ -380,9 +406,14 @@ impl Concrete {
         if *exit != Exit::IndirectJump(target)
             || host.registers[&self.domain.stack_pointer()].low_u64()
                 != p.stack_pointer[self.side] + 8
-            || initial
-                .iter()
-                .any(|(&reg, v)| preserved(reg) && host.registers.get(&reg) != Some(v))
+            || initial.iter().any(|(&reg, before)| {
+                if reg == x86::MXCSR {
+                    let after = host.registers[&reg].low_u64();
+                    (before.low_u64() ^ after) & MXCSR_CONTROLS != 0
+                } else {
+                    preserved(reg) && host.registers.get(&reg) != Some(before)
+                }
+            })
             || !host.events.is_empty()
         {
             return Err("invalid ABI return, restoration or host effect".into());

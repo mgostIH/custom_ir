@@ -869,8 +869,8 @@ impl<'a> Engine<'a> {
             draws: 0, frame: None,
             values: f.params.iter().map(|p| p.id).zip(self.params.iter().copied()).collect(),
         });
-        if !entering && let Some(pair) = self.io {
-            let layout = pair[self.run_id];
+        let io_entry = self.io.map(|pair| pair[self.run_id]);
+        if !entering && let Some(layout) = io_entry {
             start.registers.insert(layout.domain.stack_pointer(), layout.sp);
         }
         let mut paths = Paths {
@@ -1137,7 +1137,7 @@ impl<'a> Engine<'a> {
                         // A near RET alone does not close the root: the original
                         // entry token is read from this side's immutable overlay
                         // and initial RAM, never the post-call stack snapshot.
-                        let entry = self.initial[&sp];
+                        let entry = io_entry.map_or(self.initial[&sp], |layout| layout.sp);
                         let seven = s.bv_u64(7,64);
                         let last = s.bvadd(entry,seven);
                         let room = s.bvuge(last,entry);
@@ -1329,16 +1329,15 @@ impl<'a> Engine<'a> {
         for (((f, plan),host), site) in functions.into_iter().zip(plans).zip(&mut hosts).zip(&mut exit_sites) {
             let run = receipt::ram_run(f,plan.map(|p|&p.bodies),&inputs,host,limits.max_blocks)
                 .map(|(transfer, at)| { *site = Some(at); transfer });
-            if let Some(io) = host.io {
-                let exit = run.as_ref().map_err(|why| RamFailure::Replay.error(why.to_string()))?;
+            if let (Some(io), Ok(exit)) = (host.io, &run) {
                 io.check_return(exit, &registers, host).map_err(|why| RamFailure::Replay.error(why))?;
             }
             exits.push(match run {
-                Err(_) if host.fault.is_some() => RamExit::Fault,
-                Err(reason) => {
-                    let failure = if matches!(reason, Refusal::Budget(_)) { RamFailure::SegmentBudget } else { RamFailure::Replay };
-                    return Err(failure.error(format!("RAM replay failed: {reason}")));
+                Err(reason @ Refusal::Budget(_)) => {
+                    return Err(RamFailure::SegmentBudget.error(format!("RAM replay failed: {reason}")));
                 }
+                Err(_) if host.io.is_none() && host.fault.is_some() => RamExit::Fault,
+                Err(reason) => return Err(RamFailure::Replay.error(format!("RAM replay failed: {reason}"))),
                 Ok(Exit::Return(v)) => RamExit::Return(v),
                 Ok(Exit::IndirectJump(a)) => {
                     host.check_pointer(a.pc).map_err(|e| RamFailure::Replay.error(e.to_string()))?;
