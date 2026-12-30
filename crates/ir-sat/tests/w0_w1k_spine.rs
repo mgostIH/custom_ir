@@ -717,6 +717,410 @@ fn raw_procedure_keeps_scopes_occurrences_and_the_temporary_boundary() -> Test {
 }
 
 #[test]
+fn raw_cover_is_a_bijection_and_weak_sat_requires_the_original_query() -> Test {
+    let source = SourceId::new(&ir(0, ID)?, 0);
+    let mut arena = RawArena::new(&[None])?;
+    let ctx = arena.contexts().id(0)?;
+    let x = arena
+        .declare(ctx, RawOwner::Boundary, "p", RawSort::Bool)?
+        .expr();
+    let no = arena.boolean(false);
+    let yes = arena.boolean(true);
+    let not = arena.apply(RawOp::Not, &[x])?;
+    let mut plan = RawObligationPlan::new(source, arena);
+    let p0 = plan.premise(ctx, x)?;
+    let p1 = plan.premise(ctx, x)?;
+    let alien = plan.premise(ctx, no)?;
+    let goal = |assertion, role, dependencies| RawGoal {
+        from: Origin::Entry,
+        to: 0,
+        goal: Goal::Assertion,
+        label: "cover".into(),
+        assertion,
+        role,
+        dependencies,
+    };
+    let w = plan.obligation(
+        ctx,
+        goal(x, RawRole::Witness(WitnessKind::Entry), Box::default()),
+    )?;
+    let a = plan.obligation(ctx, goal(no, RawRole::Violation, Box::new([w])))?;
+    let b = plan.obligation(ctx, goal(not, RawRole::Violation, Box::new([w])))?;
+    let c = plan.obligation(ctx, goal(not, RawRole::Violation, Box::new([w])))?;
+    let witness = plan.query(
+        ctx,
+        &[],
+        &[],
+        QueryPurpose::Witness {
+            kind: WitnessKind::Entry,
+            obligation: w,
+        },
+    )?;
+    let root = plan.query(
+        ctx,
+        &[yes],
+        &[p0, p1],
+        QueryPurpose::RejectAny(Box::new([a, b, c])),
+    )?;
+    let prefix = plan.query(ctx, &[yes], &[], QueryPurpose::RejectAny(Box::new([a])))?;
+    let weak = plan.query(ctx, &[yes], &[], QueryPurpose::RejectAny(Box::new([b, c])))?;
+    let full = plan.query(
+        ctx,
+        &[yes],
+        &[p1],
+        QueryPurpose::RejectAny(Box::new([b, c])),
+    )?;
+    let forged = plan.query(
+        ctx,
+        &[yes],
+        &[alien],
+        QueryPurpose::RejectAny(Box::new([b, c])),
+    )?;
+    let fixed = plan.query(ctx, &[no], &[p0], QueryPurpose::RejectAny(Box::new([b, c])))?;
+    let changed = plan.query(
+        ctx,
+        &[yes],
+        &[p0],
+        QueryPurpose::RejectAny(Box::new([a, b, c])),
+    )?;
+    let cover = |ids: &[QueryId]| {
+        [
+            RawCover::whole(witness),
+            RawCover {
+                root,
+                partitions: ids.into(),
+            },
+        ]
+    };
+    for parts in [
+        &[][..],
+        &[prefix],
+        &[prefix, prefix, full],
+        &[prefix, forged],
+        &[prefix, fixed],
+        &[witness],
+    ] {
+        assert_eq!(
+            plan.complete_cover(&cover(parts)),
+            Err(Error::InvalidContext)
+        );
+    }
+    assert!(plan.complete_cover(&[RawCover::whole(root)]).is_err());
+    assert!(
+        plan.complete_cover(&[RawCover::whole(root), RawCover::whole(witness)])
+            .is_err()
+    );
+    assert!(
+        plan.complete_cover(&[RawCover::whole(witness), RawCover::whole(changed)])
+            .is_err()
+    );
+    let mut s = Solver::new();
+    let evidence = plan.discharge(&cover(&[prefix, full]), &mut s, &mut budget())?;
+    assert!(
+        matches!(evidence.evidence(), [RawEvidence::Witness(_,WitnessKind::Entry),RawEvidence::Refutation(q,_),RawEvidence::Refutation(r,_)] if *q==prefix && *r==full)
+    );
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = events.clone();
+    let fallback = with_query_telemetry(
+        QueryRun::Proof,
+        move |e| {
+            record
+                .borrow_mut()
+                .push((e.site.raw_query, e.outcome.clone()))
+        },
+        || plan.discharge(&cover(&[prefix, weak]), &mut s, &mut budget()),
+    )?;
+    assert!(
+        matches!(events.borrow().as_slice(), [(_,QueryOutcome::Sat),(_,QueryOutcome::Unsat(_)),(Some(q),QueryOutcome::Sat),(Some(r),QueryOutcome::Unsat(_))] if *q==weak && *r==root)
+    );
+    assert!(
+        matches!(fallback.evidence(), [RawEvidence::Witness(_,WitnessKind::Entry),RawEvidence::Refutation(q,_)] if *q==root)
+    );
+    assert_eq!(
+        plan.queries()[root.index()].plan.occurrences(),
+        &[(p0, x), (p1, x)]
+    );
+    assert_eq!(
+        plan.obligations()[b.index()].goal.assertion,
+        plan.obligations()[c.index()].goal.assertion
+    );
+    let fail = plan.obligation(ctx, goal(yes, RawRole::Violation, Box::new([a])))?;
+    let failed = plan.query(ctx, &[], &[], QueryPurpose::RejectAny(Box::new([fail])))?;
+    let mut all = cover(&[prefix, full]).to_vec();
+    all.push(RawCover::whole(failed));
+    assert!(matches!(
+        plan.discharge(&all, &mut s, &mut budget()),
+        Err(Error::Refuted { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn sampled_cut_is_diagnostic_and_positive_queries_are_mandatory() -> Test {
+    let mut arena = RawArena::new(&[None])?;
+    let ctx = arena.contexts().id(0)?;
+    let yes = arena.boolean(true);
+    let no = arena.boolean(false);
+    let mut plan = RawObligationPlan::new(SourceId::new(&ir(0, ID)?, 0), arena);
+    let goal = |assertion, role, dependencies| RawGoal {
+        from: Origin::Cut(1),
+        to: 1,
+        goal: Goal::Invariant(1),
+        label: "cut".into(),
+        assertion,
+        role,
+        dependencies,
+    };
+    let sample = plan.obligation(
+        ctx,
+        goal(
+            yes,
+            RawRole::Witness(WitnessKind::SampledCut),
+            Box::default(),
+        ),
+    )?;
+    assert!(
+        plan.obligation(ctx, goal(no, RawRole::Violation, Box::new([sample])))
+            .is_err()
+    );
+    assert!(
+        plan.obligation(
+            ctx,
+            goal(yes, RawRole::Witness(WitnessKind::Entry), Box::default())
+        )
+        .is_err()
+    );
+    let query = plan.query(
+        ctx,
+        &[],
+        &[],
+        QueryPurpose::Witness {
+            kind: WitnessKind::SampledCut,
+            obligation: sample,
+        },
+    )?;
+    let mut s = Solver::new();
+    let result = plan.discharge(&[RawCover::whole(query)], &mut s, &mut budget())?;
+    assert!(matches!(
+        result.evidence(),
+        [RawEvidence::Witness(_, WitnessKind::SampledCut)]
+    ));
+    let w = plan.obligation(
+        ctx,
+        goal(no, RawRole::Witness(WitnessKind::GroundCut), Box::default()),
+    )?;
+    let q = plan.query(
+        ctx,
+        &[],
+        &[],
+        QueryPurpose::Witness {
+            kind: WitnessKind::GroundCut,
+            obligation: w,
+        },
+    )?;
+    assert!(matches!(
+        plan.discharge(
+            &[RawCover::whole(query), RawCover::whole(q)],
+            &mut s,
+            &mut budget()
+        ),
+        Err(Error::EmptyDomain(Origin::Cut(1)))
+    ));
+    Ok(())
+}
+
+fn split_slots(
+    _: &Terms,
+    _: ContextId,
+    _: Term,
+    _: &[(PremiseOccurrenceId, Term)],
+    bad: &[LiveViolation<'_>],
+) -> Result<Vec<Partition>, Error> {
+    Ok(bad
+        .iter()
+        .map(|x| Partition {
+            premises: Box::default(),
+            obligations: Box::new([x.id]),
+        })
+        .collect())
+}
+
+#[test]
+fn raw_discharge_is_bound_to_the_actual_original_and_not_a_machine_proof() -> Test {
+    for (body, valid) in [
+        (ID, true),
+        ("fn @id(%x:bv8) -> bv8 { entry: ret 1:bv8 }", false),
+    ] {
+        let program = ir(0, body)?;
+        let mut arena = RawArena::new(&[None])?;
+        let root = arena.contexts().id(0)?;
+        let x = arena.declare(root, RawOwner::Boundary, "x", RawSort::bv(8)?)?;
+        let y = arena.declare(root, RawOwner::Boundary, "ret", RawSort::bv(8)?)?;
+        let yes = arena.boolean(true);
+        let eq = arena.apply(RawOp::Eq, &[x.expr(), y.expr()])?;
+        let source = SourceId::new(&program, 7);
+        let plan = RawProcedurePlan::new(
+            RawObligationPlan::new(source, arena),
+            Box::new([
+                (x, BoundarySlot::Parameter(ValueId(0))),
+                (y, BoundarySlot::Return(0)),
+            ]),
+            yes,
+            yes,
+            Box::new([("result", eq)]),
+        )?;
+        let covers = plan.domain_queries().map(RawCover::whole);
+        let mut s = Solver::new();
+        let mut transition = TransitionDescription::original(&program);
+        let edge = transition.edges.pop().expect("original");
+        let p = Procedure::new(&mut s, &program)?;
+        assert!(matches!(
+            plan.check(&mut s, p, &transition, &covers, 1, &mut budget()),
+            Err(Error::InvalidTransition)
+        ));
+        transition.edges.push(edge);
+        let p = Procedure::new(&mut s, &program)?;
+        assert!(matches!(
+            plan.check(&mut s, p, &transition, &covers[1..], 1, &mut budget()),
+            Err(Error::InvalidContext)
+        ));
+        let mut p = Procedure::new(&mut s, &program)?;
+        p.partitioner = Some(split_slots);
+        let checked = plan.check(&mut s, p, &transition, &covers, 1, &mut budget());
+        if valid {
+            let checked = checked?;
+            assert_eq!(checked.raw().source(), source);
+            assert_eq!(checked.transition().edges, transition.edges);
+            assert_eq!(
+                checked.checked().summary().termination(),
+                TerminationStatus::Total
+            );
+            assert!(
+                checked
+                    .checked()
+                    .summary()
+                    .proof()
+                    .plan()
+                    .queries()
+                    .iter()
+                    .all(|q| q.obligations().len() == 1)
+            );
+        } else {
+            assert!(matches!(checked, Err(Error::Diagnostic(_))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_partition_preserves_occurrences_and_refines_before_diagnosis() -> Test {
+    struct Cuts(Option<Partitioner>);
+    impl Execution<1> for Cuts {
+        type Live = Term;
+        fn partitioner(&self) -> Option<Partitioner> {
+            self.0
+        }
+        fn start(&self, s: &mut Terms, from: Origin, _: [usize; 1]) -> Result<Term, Error> {
+            Ok(if from == Origin::Entry {
+                s.tt()
+            } else {
+                s.declare("p", Sort::Bool)
+            })
+        }
+        fn execute(
+            &self,
+            s: &mut Terms,
+            at: Cut<&Term, 1>,
+            _: Term,
+        ) -> Result<Vec<Arm<Term, 1>>, Error> {
+            Ok(vec![Arm::new(
+                0,
+                Edge {
+                    target: 1,
+                    steps: [1],
+                },
+                s.tt(),
+                *at.live,
+            )])
+        }
+        fn annotation(&self, _: &mut Terms, at: Cut<&Term, 1>) -> Result<Annotation, Error> {
+            Ok(Annotation::assertion(*at.live))
+        }
+        fn clauses(&self, _: &mut Terms, at: Cut<&Term, 1>) -> Result<Clauses, Error> {
+            let mut c = Clauses::default();
+            if at.phase == 0 {
+                c.assert("a", *at.live);
+                c.assert("b", *at.live);
+            }
+            Ok(c)
+        }
+    }
+    let graph = PhaseGraph::new(
+        vec![
+            Phase {
+                locations: [0],
+                boundary: Boundary::Cut,
+                edges: vec![Edge {
+                    target: 1,
+                    steps: [1],
+                }],
+            },
+            Phase {
+                locations: [1],
+                boundary: Boundary::Exit,
+                edges: vec![],
+            },
+        ],
+        Progress::Ranked,
+    )?;
+    let run = |partitioner| {
+        let mut s = Solver::new();
+        let all = s.tt();
+        graph.check_exact(&mut s, all, all, &Cuts(partitioner), 2)
+    };
+    let original = run(None)?;
+    let split = run(Some(split_slots))?;
+    let signature = |c: &Checked| {
+        c.obligations()
+            .iter()
+            .map(|o| {
+                (
+                    o.id.index(),
+                    o.from,
+                    o.to,
+                    o.goal,
+                    o.evidence,
+                    o.label.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(signature(&original), signature(&split));
+    let qs = split.plan().queries();
+    let q = qs
+        .iter()
+        .find(|q| matches!(q.purpose(), QueryPurpose::RejectAny(_)) && q.occurrences().len() == 3)
+        .expect("unsliced cut retry");
+    assert!(
+        q.occurrences()
+            .windows(2)
+            .all(|p| p[0].0 != p[1].0 && p[0].1 == p[1].1)
+    );
+    assert!(qs.iter().any(|q| matches!(
+        q.purpose(),
+        QueryPurpose::Witness {
+            kind: WitnessKind::GroundCut,
+            ..
+        }
+    ) && q.occurrences() == qs.last().expect("cut").occurrences()));
+    assert!(matches!(
+        run(Some(|_, _, _, _, _| Ok(vec![]))),
+        Err(Error::InvalidContext)
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejected_raw_inputs_do_not_consume_expression_or_occurrence_ids() -> Test {
     let source = SourceId::new(&ir(0, ID)?, 0);
     let mut arena = RawArena::new(&[None, Some(0)])?;

@@ -6,7 +6,7 @@ use crate::theorem_v2::{Evidence, Kernel};
 use crate::{ExprId, Op, Ownership};
 
 mod expansion;
-pub use expansion::Expansion;
+pub use expansion::{Builder, Expansion};
 
 /// Symbolic RAM is the single memory slot of every phase. The entry slot is
 /// the immutable snapshot. The final array observation, if present, follows
@@ -383,6 +383,7 @@ impl<'a> Kernel<'a> {
             self.budget.charge(p.original.blocks.len(), self.at)?;
             if p.original.abi.is_some()
                 || p.reference.is_some()
+                || self.spec().is_some_and(|c| c.stream.is_some())
                 || p.original
                     .blocks
                     .iter()
@@ -402,7 +403,7 @@ impl<'a> Kernel<'a> {
             if !p.cells.is_empty()
                 || !p.post_memory.is_empty()
                 || p.reference.is_some()
-                || p.original.abi.is_some()
+                || (p.original.abi.is_some() && self.spec().is_none())
             {
                 return Err(self.at.invalid("mixed finite and array RAM contracts"));
             }
@@ -760,6 +761,7 @@ impl<'a> Kernel<'a> {
         block: &Block,
         phase: &BlockDerivation,
         mut cursor: usize,
+        facts: &[ExprId],
     ) -> Result<()> {
         let steps = &phase.instructions;
         if steps.len() != block.instructions.len() {
@@ -823,10 +825,7 @@ impl<'a> Kernel<'a> {
                         if write { &step.access } else { results },
                         Some(proof.safe),
                     )?;
-                    let mut facts = self.budget.reserve(2, self.at)?;
-                    facts.extend(p.domain);
-                    facts.extend(phase.invariant);
-                    self.check_safety(*proof, &facts)?;
+                    self.check_safety(*proof, facts)?;
                     if write {
                         env.memory[0] = step.access[0];
                     }

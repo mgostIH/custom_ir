@@ -258,6 +258,70 @@ impl<'a> ContextTree<'a> {
     }
 }
 
+/// Theorem scopes are not core-proof contexts. A root-valid SAT extension
+/// or local lemma must never confer permission to mention its declarations
+/// in a phase, public contract, or unrelated invocation.
+impl crate::theorem_v2::Kernel<'_> {
+    pub(crate) fn scoped(
+        &mut self,
+        roots: impl IntoIterator<Item = ExprId>,
+        locals: &[DeclId],
+        inputs: bool,
+    ) -> Result<()> {
+        let mut pending = Vec::new();
+        for root in roots {
+            self.expr(root)?;
+            self.budget.push(&mut pending, root, self.at)?;
+        }
+        let Some(max) = pending.iter().map(|x| x.0).max() else {
+            return Ok(());
+        };
+        let mut seen = self.budget.filled(max as usize + 1, false, self.at)?;
+        while let Some(x) = pending.pop() {
+            if std::mem::replace(&mut seen[x.0 as usize], true) {
+                continue;
+            }
+            let e = self.expr(x)?;
+            if let Op::Var(d) = e.op {
+                self.budget.charge(locals.len(), self.at)?;
+                if !(locals.contains(&d)
+                    || (inputs
+                        && self.core.declarations[d.0 as usize].ownership
+                            == Ownership::ImmutableFormal))
+                {
+                    return Err(self.at.invalid("declaration outside lexical scope"));
+                }
+            }
+            self.budget.charge(e.args.len(), self.at)?;
+            for &child in &e.args {
+                self.budget.push(&mut pending, child, self.at)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fresh_symbol(&mut self, x: ExprId, sort: Sort) -> Result<DeclId> {
+        let e = self.expr(x)?;
+        let Op::Var(d) = e.op else {
+            return Err(self.at.invalid("expected fresh variable"));
+        };
+        if self.events.is_empty() {
+            self.events = self
+                .budget
+                .filled(self.core.declarations.len(), false, self.at)?;
+        }
+        if e.sort != sort
+            || self.core.declarations[d.0 as usize].ownership != Ownership::Auxiliary
+            || std::mem::replace(&mut self.events[d.0 as usize], true)
+        {
+            return Err(self
+                .at
+                .invalid("wrong sort, captured or reused eigenvariable or export"));
+        }
+        Ok(d)
+    }
+}
+
 // A proposition is represented by p = true, or directly by the two operands
 // when p is an equality. No implicit Boolean rewriting is permitted.
 pub(crate) fn establishes(

@@ -1,6 +1,7 @@
 //! A deterministic stream transducer, closed over (state, byte). Cursor zero
 //! denotes the original snapshot; each consumption uses its next byte, never
 //! a later mutable RAM version or a producer-chosen alternative address.
+mod symbolic;
 use crate::CheckedBitVector as Bits;
 use crate::error::Result;
 use crate::induction::{Environment, Procedure, Progress};
@@ -9,6 +10,7 @@ use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Op, Ownership, Sort};
 use std::borrow::Cow;
 use std::num::NonZeroU16;
+pub use symbolic::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reference {

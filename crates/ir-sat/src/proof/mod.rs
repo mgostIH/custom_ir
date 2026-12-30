@@ -47,7 +47,7 @@ mod witness;
 
 pub use binding::{CallBinding, CheckedInvocation, ImportActual};
 pub use budget::{AttemptBudget, Exhaustion, Peaks, ProofProductionFailure, Work};
-pub use check::{Checked, EvidenceKind, Execution};
+pub use check::{Checked, EvidenceKind, Execution, RawDischarge, RawEvidence};
 pub use context::{ContextArena, ContextId, Judgment, ProofNodeId, ScopedFacts, Use};
 pub use contract::{CheckedInhabitation, ContractPlan, EntryContract, InhabitationSeed};
 pub use cut::{Annotation, Cut, Origin, Progress};
@@ -74,12 +74,13 @@ pub use monitor::{
 };
 pub use phase::{Boundary, Edge, Phase, PhaseGraph};
 pub use plan::{
-    LiveExpr, Obligation, ObligationId, ObligationPlan, PremiseOccurrenceId, QueryId, QueryPlan,
-    QueryPurpose, RawGoal, RawInstance, RawObligation, RawObligationPlan, RawPremise, RawQuery,
-    RawRole, SourceId, WitnessKind,
+    LiveExpr, LiveViolation, Obligation, ObligationId, ObligationPlan, Partition, Partitioner,
+    PremiseOccurrenceId, QueryId, QueryPlan, QueryPurpose, RawCover, RawGoal, RawInstance,
+    RawObligation, RawObligationPlan, RawPremise, RawQuery, RawRole, SourceId, WitnessKind,
 };
 pub use procedure::{
-    BoundarySlot, CheckedStatement, Point, Procedure, RawAnnotation, RawProcedurePlan, RawStatement,
+    BoundarySlot, CheckedRawProcedure, CheckedStatement, Point, Procedure, RawAnnotation,
+    RawProcedurePlan, RawStatement,
 };
 pub use replay::{CoupledReplay, OriginalReplay, QuantifiedReplayValidation, ReplayService};
 pub use sat_smt::linear_bridge::BridgeLimit;

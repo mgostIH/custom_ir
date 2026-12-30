@@ -501,7 +501,8 @@ fn affine_equation(q: &ProofQuery, proof: &AffineEqualityEvidence) -> [Vec<u8>; 
     statement.id(eq.args[0]);
     statement.id(eq.args[1]);
     statement.count(0);
-    let mut packet = Wire(b"custom-ir-symbolic-theorem-cert-v3r2".to_vec());
+    statement.count(0); // symbolic contracts
+    let mut packet = Wire(b"custom-ir-symbolic-theorem-cert-v3r3".to_vec());
     packet.count(statement.0.len());
     packet.0.extend_from_slice(&statement.0);
     packet.section(0, |_| {});
@@ -513,7 +514,7 @@ fn affine_equation(q: &ProofQuery, proof: &AffineEqualityEvidence) -> [Vec<u8>; 
         s.count(root);
         s.proof(&Refutation::AffineEquality(proof.clone()));
     });
-    packet.0.extend([0, 0, 1, 0]); // faults, inductions, equation proof 0
+    packet.0.extend([0, 0, 0, 0, 1, 0]); // faults, derivations, product, inductions, equation proof
     [statement.0, packet.0]
 }
 

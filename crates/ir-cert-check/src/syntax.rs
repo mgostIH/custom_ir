@@ -21,6 +21,13 @@ pub enum Sort {
 }
 
 impl Sort {
+    /// Ghost maps are logical maps, not implicit machine RAM.
+    pub(crate) fn ghost(self, symbolic: bool) -> bool {
+        matches!(self, Self::Bv(_))
+            || (symbolic
+                && matches!(self, Self::Array { index, value }
+                if index.get() == 64 && matches!(value.get(), 8 | 64)))
+    }
     pub(crate) fn check_width(self, max: u16, at: ErrorLocation) -> Result<()> {
         let width = match self {
             Self::Bool => 0,
@@ -136,9 +143,7 @@ impl Expr {
             (Var(id), []) => declarations
                 .get(id.0 as usize)
                 .is_some_and(|d| d.sort == out),
-            (Not, [Sort::Bool]) | (Xor | Implies, [Sort::Bool, Sort::Bool]) => {
-                out == Sort::Bool
-            }
+            (Not, [Sort::Bool]) | (Xor | Implies, [Sort::Bool, Sort::Bool]) => out == Sort::Bool,
             (And | Or, args) if args.len() >= 2 && args.iter().all(|s| *s == Sort::Bool) => {
                 out == Sort::Bool
             }

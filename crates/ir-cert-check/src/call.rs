@@ -1,11 +1,12 @@
-//! Stack-token calls. Summaries are functional witnesses, not fresh free
-//! assumptions. Each use creates a separate post-state in its continuation;
-//! no declaration from a callee's local phase can enter the caller's scope.
+//! Stack-token calls. Finite summaries substitute checked definitions;
+//! symbolic summaries open a checked relation at fresh outputs.
+mod relational;
 use crate::error::Result;
 use crate::induction::{Environment, Induction, Procedure, Progress};
 use crate::machine::{Operand, Terminator, Update, canonical};
 use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Ownership};
+pub use relational::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Abi {
@@ -394,7 +395,7 @@ pub(crate) fn apply(
     }
     for (&dst, &x) in site.exports.iter().zip(&inv.post.exports) {
         let j = dst as usize;
-        if k.width(env.ghosts[j])? != k.width(x)? {
+        if k.expr(env.ghosts[j])?.sort != k.expr(x)?.sort {
             return Err(k.at.invalid("witness width"));
         }
         env.ghosts[j] = x;

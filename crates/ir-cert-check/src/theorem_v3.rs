@@ -9,9 +9,10 @@ use crate::{
 };
 pub use theorem_v2::{Evidence, Goal, Grade, Problem, Verified};
 
-/// Revision 2 adds statement-bound machine contracts and proof-only safety
-/// obligations. The original v3 packet had neither table.
-pub const PROFILE: &str = "custom-ir-symbolic-theorem-cert-v3r2";
+use crate::induction::{Contract, Derivation, ProductGraph};
+
+/// Revision 3 separates the requested contracts from scoped derivations.
+pub const PROFILE: &str = "custom-ir-symbolic-theorem-cert-v3r3";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Artifact {
@@ -20,6 +21,10 @@ pub struct Artifact {
     pub image_namespaces: Vec<u32>,
     /// Independently supplied layout and host stream, one per subject.
     pub machines: Vec<MachineContract>,
+    /// Empty for a plain machine theorem, otherwise one per subject.
+    pub contracts: Vec<Contract>,
+    pub derivations: Vec<Derivation>,
+    pub product: Option<ProductGraph>,
     /// Proof-only, in subject order. Each nonliteral layout has one entry
     /// proof followed by the transfers in phase/instruction order.
     pub faults: Vec<FaultProof>,
@@ -29,7 +34,11 @@ pub struct Artifact {
     pub proof_declarations: Vec<Declaration>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Profile<'a> {
+    pub contracts: &'a [Contract],
+    pub derivations: &'a [Derivation],
+    pub product: Option<&'a ProductGraph>,
     pub namespaces: &'a [u32],
     pub machines: &'a [MachineContract],
     pub faults: &'a [FaultProof],
@@ -42,6 +51,9 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
         mut theorem,
         image_namespaces,
         machines,
+        contracts,
+        derivations,
+        product,
         faults,
         lrat_profile,
         proof_declarations,
@@ -63,7 +75,12 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
             let index = (declaration.0 as usize)
                 .checked_sub(prefix)
                 .ok_or_else(|| at.invalid("rebinding an expected declaration"))?;
-            introduced[index] = true;
+            let flag = introduced
+                .get_mut(index)
+                .ok_or_else(|| at.invalid("unknown proof binder"))?;
+            if std::mem::replace(flag, true) {
+                return Err(at.invalid("repeated proof binder"));
+            }
         }
     }
     for (d, bound) in proof_declarations.iter().zip(introduced) {
@@ -98,6 +115,9 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
         theorem,
         Some(Profile {
             namespaces: &image_namespaces,
+            contracts: &contracts,
+            derivations: &derivations,
+            product: product.as_ref(),
             machines: &machines,
             faults: &faults,
             lrat: lrat_profile,

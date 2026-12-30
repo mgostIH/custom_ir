@@ -18,6 +18,7 @@ use ir_cert_check::{
 use ir_cert_check::{slr1::LratProfile, theorem_v3, wire::theorem_v3 as symbolic};
 use std::num::NonZeroU16;
 
+mod symbolic_m2_m3;
 mod symbolic_machine;
 
 fn nz(w: u16) -> NonZeroU16 {
@@ -263,6 +264,9 @@ fn v3(theorem: Artifact, image_namespaces: &[u32]) -> theorem_v3::Artifact {
         theorem,
         image_namespaces: image_namespaces.into(),
         machines: vec![Default::default(); image_namespaces.len()],
+        contracts: vec![],
+        derivations: vec![],
+        product: None,
         faults: vec![],
         lrat_profile: LratProfile::RupOnly,
         proof_declarations: vec![],
@@ -274,6 +278,7 @@ fn statement_v3(a: &theorem_v3::Artifact) -> Vec<u8> {
         &a.theorem.problem,
         &a.image_namespaces,
         &a.machines,
+        &a.contracts,
         a.lrat_profile,
     )
     .expect("v3 statement")

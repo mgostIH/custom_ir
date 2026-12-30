@@ -1,13 +1,17 @@
 //! Local, universally quantified phase sequents. The environment is an
 //! assertion, not a sampled state: all incoming edges must instantiate it.
-//! Multiple predecessors share the one outgoing derivation. All phases take
-//! one real machine step, so matched (partial) progress has no stutter edges.
+//! Multiple predecessors share the one outgoing derivation. A product
+//! schedule can stutter one projection, never invent a machine transition.
+mod product;
+mod symbolic;
 use crate::call::{Invocation, Summary};
 use crate::error::{ErrorLocation, Result};
 use crate::machine::{Block, InstructionDerivation, Operand, Original, Source, Terminator};
 use crate::monitor::{Consumption, Point, Reference};
 use crate::theorem_v2::{Evidence, Kernel};
 use crate::{DeclId, ExprId, Judgment, Op, Ownership, Section, Sort};
+pub use product::*;
+pub use symbolic::*;
 
 /// Progress grade for a verified procedure induction.
 ///
@@ -151,12 +155,13 @@ impl Environment {
         {
             return Err(k.at.invalid("phase environment shape"));
         }
-        for (x, y) in self
-            .regs
-            .iter()
-            .chain(&self.ghosts)
-            .zip(p.entry.regs.iter().chain(&p.entry.ghosts))
-        {
+        for (&x, &y) in self.ghosts.iter().zip(&p.entry.ghosts) {
+            let sort = k.expr(x)?.sort;
+            if !sort.ghost(k.symbolic) || sort != k.expr(y)?.sort {
+                return Err(k.at.invalid("ghost sort"));
+            }
+        }
+        for (x, y) in self.regs.iter().zip(&p.entry.regs) {
             if k.width(*x)? != k.width(*y)? {
                 return Err(k.at.invalid("state width"));
             }
@@ -463,14 +468,17 @@ fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
     {
         return Err(k.at.invalid("invalid ghost export definition"));
     }
-    if let Some(domain) = p.domain {
-        k.input(domain)?;
-        if k.expr(domain)?.sort != Sort::Bool || k.evaluate(domain, &d.seed)?.little_endian() != [1]
-        {
-            return Err(k.at.invalid("uninhabited entry contract"));
+    if !symbolic::contract(k, p, d)? {
+        if let Some(domain) = p.domain {
+            k.input(domain)?;
+            if k.expr(domain)?.sort != Sort::Bool
+                || k.evaluate(domain, &d.seed)?.little_endian() != [1]
+            {
+                return Err(k.at.invalid("uninhabited entry contract"));
+            }
+        } else if !d.seed.is_empty() {
+            return Err(k.at.invalid("spurious domain seed"));
         }
-    } else if !d.seed.is_empty() {
-        return Err(k.at.invalid("spurious domain seed"));
     }
     crate::monitor::initial(k, p)?;
     if d.phases[0].entry_env != *e || d.phases[0].invariant.is_some() {
@@ -507,7 +515,11 @@ fn exit(
             }
         }
         Terminator::Transfer { context, target } if p.original.returns.is_empty() => {
-            crate::call::returned(k, p, env, *context, *target)?
+            if k.ram().is_none() {
+                crate::call::returned(k, p, env, *context, *target)?;
+            } else if k.spec().is_none() || p.original.abi.is_none() {
+                return Err(k.at.invalid("symbolic transfer without checked ABI"));
+            }
         }
         Terminator::Jump(_)
         | Terminator::Branch { .. }
@@ -547,6 +559,18 @@ fn exit(
     Ok(())
 }
 
+fn source(k: &Kernel<'_>, p: &Procedure, before: &Environment, from: Source) -> Result<ExprId> {
+    Ok(match from {
+        Source::Ssa(v) => k.operand(before, Operand::Value(v))?,
+        Source::Register(r) => before.regs[k.reg(p, r)?],
+        Source::Ghost(j) => *before
+            .ghosts
+            .get(j as usize)
+            .ok_or_else(|| k.at.invalid("unknown ghost"))?,
+        Source::Literal(x) => k.operand(before, Operand::Immediate(x))?,
+    })
+}
+
 fn updates(
     k: &mut Kernel<'_>,
     p: &Procedure,
@@ -571,21 +595,32 @@ fn updates(
             return Err(k.at.invalid("nonlocal or duplicate ghost write"));
         }
         previous = Some(i);
-        let value = match rule.from {
-            Source::Ssa(v) => k.operand(before, Operand::Value(v))?,
-            Source::Register(r) => before.regs[k.reg(p, r)?],
-            Source::Ghost(j) => *before
-                .ghosts
-                .get(j as usize)
-                .ok_or_else(|| k.at.invalid("unknown ghost"))?,
-            Source::Literal(x) => k.operand(before, Operand::Immediate(x))?,
-        };
+        let value = source(k, p, before, rule.from)?;
         if actual.next() != Some(&(rule.slot, value))
-            || k.width(value)? != k.width(before.ghosts[i])?
+            || k.expr(value)?.sort != k.expr(before.ghosts[i])?.sort
         {
             return Err(k.at.invalid("incorrect ghost delta"));
         }
         env.ghosts[i] = value;
+    }
+    if let Some(spec) = k.spec() {
+        k.budget.charge(spec.updates.len(), k.at)?;
+        for rule in spec
+            .updates
+            .iter()
+            .filter(|r| r.block == phase.block && r.ordinal == arm.ordinal)
+        {
+            let Some(&(slot, image)) = actual.next() else {
+                return Err(k.at.invalid("missing ghost expression"));
+            };
+            if slot != rule.slot
+                || k.expr(image)?.sort != k.expr(before.ghosts[slot as usize])?.sort
+            {
+                return Err(k.at.invalid("wrong ghost update slot or sort"));
+            }
+            symbolic::update(k, p, before, rule, image)?;
+            env.ghosts[slot as usize] = image;
+        }
     }
     if actual.next().is_some() {
         return Err(k.at.invalid("undeclared ghost update"));
@@ -608,9 +643,36 @@ pub(crate) fn check(
         }
     }
     let mut exits = 0;
-    for phase in &d.phases {
+    let trace = k.derivation();
+    let mut scopes = k.budget.reserve(d.phases.len(), k.at)?;
+    let mut owners = k.budget.filled(
+        if trace.is_some() {
+            k.core.declarations.len()
+        } else {
+            0
+        },
+        false,
+        k.at,
+    )?;
+    let tuples = trace.is_some_and(|t| t.phases.iter().any(|q| !q.rank.is_empty()));
+    for (i, phase) in d.phases.iter().enumerate() {
         phase.entry_env.shape(k, p)?;
-        if (p.progress == Progress::Ranked) != phase.rank.is_some() {
+        if let Some(t) = trace {
+            let info = &t.phases[i];
+            if (i == 0 && !info.universal.is_empty())
+                || (info.sample.is_some() && !d.cuts.contains(&phase.block))
+            {
+                return Err(k.at.invalid("uninitiated universal or sample outside cut"));
+            }
+            let pairs = symbolic::phase_scope(k, phase, info)?;
+            for &(id, _) in &pairs {
+                if std::mem::replace(&mut owners[id.0 as usize], true) {
+                    return Err(k.at.invalid("shared phase-local declaration"));
+                }
+            }
+            scopes.push(pairs);
+        }
+        if (p.progress == Progress::Ranked && !tuples) != phase.rank.is_some() {
             return Err(k.at.invalid("rank definedness"));
         }
         if let Some(r) = phase.rank {
@@ -629,6 +691,12 @@ pub(crate) fn check(
         if phase.outgoing.len() != block.term.edges().count().max(1) {
             return Err(k.at.invalid("missing original edge"));
         }
+        let info = trace.map(|t| &t.phases[phase_index]);
+        let pairs = scopes.get(phase_index).map_or(&[][..], Vec::as_slice);
+        let source = symbolic::start(k, p, phase, info, pairs)?;
+        if let Some(q) = info {
+            product::defined(k, &q.rank, &source.facts)?;
+        }
         let mut after = phase.entry_env.copy(k)?;
         k.execute(
             p,
@@ -636,6 +704,7 @@ pub(crate) fn check(
             block,
             phase,
             cursors.get(phase_index).copied().unwrap_or(0),
+            &source.facts,
         )?;
         for (i, arm) in phase.outgoing.iter().enumerate() {
             let edge = block.term.edges().nth(i);
@@ -643,9 +712,8 @@ pub(crate) fn check(
                 return Err(k.at.invalid("wrong edge ordinal or target"));
             }
             let mut env = after.copy(k)?;
-            let mut facts = k.budget.reserve(3, k.at)?;
-            facts.extend(p.domain);
-            facts.extend(phase.invariant);
+            let mut seq = source.branch(k)?;
+            let extra = info.map(|q| &q.arms[i]);
             let mut blocked = false;
             if let Terminator::Branch { condition, .. } = block.term {
                 let cond = k.operand(&env, condition)?;
@@ -660,7 +728,7 @@ pub(crate) fn check(
                     {
                         return Err(k.at.invalid("wrong arm guard"));
                     }
-                    facts.push(guard);
+                    seq.add(k, guard)?;
                 } else {
                     blocked = (k.number(cond, 1)? != 0) != (i == 0);
                 }
@@ -683,7 +751,11 @@ pub(crate) fn check(
                 return Err(k.at.invalid("terminal edge arguments"));
             }
             if let Conclusion::Unreachable(proof) = arm.conclusion {
-                if !arm.consume.is_empty() || arm.call.is_some() || !arm.ghosts.is_empty() {
+                if !arm.consume.is_empty()
+                    || arm.call.is_some()
+                    || !arm.ghosts.is_empty()
+                    || extra.is_some_and(|x| x != &ArmProof::default())
+                {
                     return Err(k.at.invalid("effects on excluded edge"));
                 }
                 if proof == Evidence::Direct && blocked {
@@ -691,8 +763,8 @@ pub(crate) fn check(
                 }
                 if let Evidence::Core(id) = proof
                     && let Judgment::Refutation { formula } = *k.proof(id)?
-                    && (facts.contains(&formula)
-                        || (k.expr(formula)?.op == Op::And && k.expr(formula)?.args == facts))
+                    && (seq.facts.contains(&formula)
+                        || (k.expr(formula)?.op == Op::And && k.expr(formula)?.args == seq.facts))
                 {
                     continue;
                 }
@@ -703,25 +775,50 @@ pub(crate) fn check(
             }
             updates(k, p, block, phase, arm, &mut env)?;
             crate::monitor::advance(k, p, &mut env, &arm.consume)?;
+            let opened;
             if let Terminator::Call { .. } = block.term {
                 let application = arm
                     .call
                     .as_ref()
                     .ok_or_else(|| k.at.invalid("missing call"))?;
-                crate::call::apply(
-                    k,
-                    &subjects[..index],
-                    &proofs[..index],
-                    p,
-                    &block.term,
-                    phase_index,
-                    application,
-                    &after,
-                    &mut env,
-                    &facts,
-                )?;
-            } else if arm.call.is_some() {
+                if k.ram().is_some() {
+                    let call = extra
+                        .and_then(|a| a.call.as_ref())
+                        .ok_or_else(|| k.at.invalid("missing relational application"))?;
+                    opened = call.apply(
+                        k,
+                        &subjects[..index],
+                        p,
+                        &block.term,
+                        phase_index,
+                        application,
+                        &after,
+                        &mut env,
+                        &mut seq,
+                    )?;
+                    call.open(k, application.callee as usize, &opened, &mut seq)?;
+                } else {
+                    if extra.is_some_and(|a| a.call.is_some()) {
+                        return Err(k.at.invalid("relational application without array RAM"));
+                    }
+                    crate::call::apply(
+                        k,
+                        &subjects[..index],
+                        &proofs[..index],
+                        p,
+                        &block.term,
+                        phase_index,
+                        application,
+                        &after,
+                        &mut env,
+                        &seq.facts,
+                    )?;
+                }
+            } else if arm.call.is_some() || extra.is_some_and(|a| a.call.is_some()) {
                 return Err(k.at.invalid("spurious invocation"));
+            }
+            if let (Some(t), Some(q), Some(a)) = (trace, info, extra) {
+                crate::monitor::stream(k, p, &env, t, q, a, &arm.conclusion, &seq.facts)?;
             }
             match &arm.conclusion {
                 Conclusion::Next {
@@ -739,21 +836,61 @@ pub(crate) fn check(
                         (None, None) => (),
                         (Some(template), Some((image, proof))) => {
                             k.instance(template, image, bindings)?;
-                            k.establish(image, proof, &facts)?;
+                            k.establish(image, proof, &seq.facts)?;
                         }
                         _ => return Err(k.at.invalid("missing preservation obligation")),
                     }
-                    k.descend(phase.rank, target.rank, bindings, *descent, &facts)?;
+                    if let (Some(t), Some(q), Some(a)) = (trace, info, extra) {
+                        if a.returned.is_some() || a.ensures.is_some() || a.frame.is_some() {
+                            return Err(k.at.invalid("terminal evidence on an internal edge"));
+                        }
+                        let next = &t.phases[*to as usize];
+                        if !bindings
+                            .iter()
+                            .map(|x| x.0)
+                            .eq(scopes[*to as usize].iter().map(|x| x.0))
+                        {
+                            return Err(k.at.invalid("bindings outside successor scope"));
+                        }
+                        k.scoped(bindings.iter().map(|x| x.1), &seq.visible, true)?;
+                        seq.prove(k, &next.universal, bindings, &a.universal)?;
+                        if tuples {
+                            let mut grade = p.progress;
+                            if grade == Progress::Ranked
+                                && descent.is_none()
+                                && !d.cuts.contains(&target.block)
+                            {
+                                for (x, &y) in q.rank.iter().zip(&a.rank) {
+                                    if !k.same(x.value, y)? {
+                                        return Err(k.at.invalid("changed in-flight rank"));
+                                    }
+                                }
+                                grade = Progress::Matched;
+                            }
+                            product::transition(
+                                k, &q.rank, &next.rank, &a.rank, bindings, *descent, grade,
+                                &seq.facts,
+                            )?;
+                        } else if !a.rank.is_empty() {
+                            return Err(k.at.invalid("unexpected tuple image"));
+                        }
+                    }
+                    if !tuples {
+                        k.descend(phase.rank, target.rank, bindings, *descent, &seq.facts)?;
+                    }
                 }
                 Conclusion::Exit(evidence) => {
-                    exit(k, p, d, &env, block, evidence, &facts)?;
+                    exit(k, p, d, &env, block, evidence, &seq.facts)?;
+                    if let Some(a) = extra {
+                        crate::call::terminal(k, p, &env, &block.term, a, &mut seq)?;
+                    }
                     exits += 1;
                 }
                 Conclusion::Unreachable(_) => return Err(k.at.invalid("inconsistent failure")),
             }
         }
     }
-    if exits == 0 && (p.progress == Progress::Ranked || d.summary.is_some()) {
+    if exits == 0 && (k.symbolic || p.progress == Progress::Ranked || d.summary.is_some()) {
         return Err(k.at.invalid("no checked exit"));
     }
     Ok(())

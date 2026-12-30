@@ -892,7 +892,7 @@ pub(super) fn read_proof(
     problem: Problem,
     mut r: Reader<'_>,
     b: &mut CheckerBudget,
-    faults: Option<&mut Vec<crate::machine::FaultProof>>,
+    symbolic: Option<&mut super::theorem_v3::ProofTables>,
 ) -> Result<Artifact> {
     let n = r.count(3)?;
     if n > b.limits.max_expressions - r.bounds.expressions
@@ -907,7 +907,7 @@ pub(super) fn read_proof(
     }
     let contexts = r.section(Section::Contexts, b.limits.max_contexts, b, Reader::context)?;
     r.bounds.contexts = contexts.len();
-    let step = if faults.is_some() {
+    let step = if symbolic.is_some() {
         Reader::symbolic_step
     } else {
         Reader::finite_step
@@ -915,8 +915,8 @@ pub(super) fn read_proof(
     let proofs = r.section(Section::Proofs, b.limits.max_proofs, b, step)?;
     r.bounds.proofs = proofs.len();
     r.location = ErrorLocation::new(Section::Statement);
-    if let Some(out) = faults {
-        *out = Vec::get(&mut r, b)?;
+    if let Some(out) = symbolic {
+        *out = Field::get(&mut r, b)?;
     }
     let inductions = Vec::get(&mut r, b)?;
     let equation = Option::get(&mut r, b)?;

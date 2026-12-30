@@ -112,6 +112,8 @@ pub struct Procedure<'a> {
     pub layout: Layout,
     pub ensures: Clauses,
     pub termination: TerminationStatus,
+    /// Optional scheduling policy. It never participates in VC construction.
+    pub partitioner: Option<super::Partitioner>,
     pub(super) points: BTreeMap<BlockId, Point>,
     pub(super) calls: BTreeMap<BlockId, CheckedInvocation>,
     pub(super) witnesses: WitnessEnvironment,
@@ -208,6 +210,7 @@ impl<'a> Procedure<'a> {
             layout: Layout::default(),
             ensures: Clauses::default(),
             termination: TerminationStatus::Total,
+            partitioner: None,
             points: BTreeMap::new(),
             calls: BTreeMap::new(),
             witnesses: WitnessEnvironment::default(),
@@ -945,6 +948,7 @@ impl RawAnnotation {
 #[derive(Debug)]
 pub struct RawProcedurePlan<'a> {
     obligations: super::RawObligationPlan,
+    domain: [super::QueryId; 2],
     bindings: Box<[(DeclId, BoundarySlot)]>,
     requested: ExprId,
     requires: ExprId,
@@ -954,7 +958,7 @@ pub struct RawProcedurePlan<'a> {
 
 impl<'a> RawProcedurePlan<'a> {
     pub fn new(
-        obligations: super::RawObligationPlan,
+        mut obligations: super::RawObligationPlan,
         bindings: Box<[(DeclId, BoundarySlot)]>,
         requested: ExprId,
         requires: ExprId,
@@ -998,13 +1002,77 @@ impl<'a> RawProcedurePlan<'a> {
                 }
             }
         }
+        let domain = obligations.domain_queries(requested, requires)?;
         Ok(Self {
             obligations,
+            domain,
             bindings,
             requested,
             requires,
             ensures,
             annotations: Vec::new(),
+        })
+    }
+
+    pub fn domain_queries(&self) -> [super::QueryId; 2] {
+        self.domain
+    }
+
+    /// Check the exact external statement on the actual original CFG in
+    /// addition to the proposed raw proof sequents. The latter cannot replace
+    /// any machine obligation, even when every assertion simplifies to false.
+    pub fn check<'p>(
+        &'p self,
+        s: &mut Solver,
+        mut plan: Procedure<'_>,
+        transition: &'p super::TransitionDescription<'p>,
+        covers: &[super::RawCover],
+        edge_budget: usize,
+        attempt: &mut AttemptBudget,
+    ) -> Result<CheckedRawProcedure<'p>, Error> {
+        plan.arena(s)?;
+        if !s.assertions().is_empty() {
+            return Err(Error::AmbientAssertions);
+        }
+        if super::budget::terms_over_limit(s) {
+            return Err(sat_smt::Reason::TermLimit.into());
+        }
+        if plan.requested != s.tt()
+            || plan.requires != s.tt()
+            || !plan.ensures.facts.is_empty()
+            || !plan.ensures.universals.is_empty()
+        {
+            return Err(Error::InvalidTerm);
+        }
+        Native::correspondence(&plan, self.obligations.source(), transition)?;
+        self.obligations.complete_cover(covers)?;
+        let raw = self.obligations.arena().expressions();
+        let order = self.order(raw)?;
+        attempt.reserve_nodes(s.len(), order.len())?;
+        let bytes = size_of::<CheckedRawProcedure>() - size_of::<CheckedSummary>()
+            + Lowering::storage_for(order.len())
+            + self.obligations.obligations().len() * size_of::<super::RawEvidence>();
+        attempt.with_retained(bytes, |attempt| {
+            let lowering = self.lower_order(s, &plan, order)?;
+            let raw = self
+                .obligations
+                .discharge_lowered(covers, &lowering, s, attempt)?;
+            plan.requested = lowering.term(s, self.requested)?;
+            plan.requires = lowering.term(s, self.requires)?;
+            for &(label, x) in &self.ensures {
+                plan.ensures.assert(label, lowering.term(s, x)?);
+            }
+            let summary = plan.check_with_budget(s, edge_budget, attempt)?;
+            super::TransitionEvidence::check(&summary, transition)?;
+            Ok(CheckedRawProcedure {
+                statement: CheckedStatement {
+                    statement: self.statement(),
+                    lowering,
+                    summary,
+                },
+                raw,
+                transition,
+            })
         })
     }
 
@@ -1073,11 +1141,27 @@ impl<'a> RawProcedurePlan<'a> {
         if super::SourceId::new(plan.program(), source.image_namespace) != source {
             return Err(Error::InvalidTransition);
         }
+        self.lower_order(s, plan, self.order(self.obligations.arena().expressions())?)
+    }
+
+    fn lower_order(
+        &self,
+        s: &mut Terms,
+        plan: &Procedure<'_>,
+        order: Vec<ExprId>,
+    ) -> Result<Lowering, Error> {
         let bindings = self
             .bindings
             .iter()
             .map(|&(id, slot)| Ok((id, slot.resolve(plan)?)))
             .collect::<Result<Vec<_>, Error>>()?;
+        self.obligations
+            .arena()
+            .expressions()
+            .lower_bound(s, order, &bindings)
+    }
+
+    fn order(&self, raw: &RawExprArena) -> Result<Vec<ExprId>, Error> {
         let mut roots = vec![self.requested, self.requires];
         roots.extend(self.ensures.iter().map(|&(_, x)| x));
         for (_, annotation) in &self.annotations {
@@ -1086,8 +1170,26 @@ impl<'a> RawProcedurePlan<'a> {
         for q in self.obligations.queries() {
             roots.extend_from_slice(q.plan.roots());
         }
-        let raw = self.obligations.arena().expressions();
-        raw.lower_bound(s, raw.topological(&roots)?, &bindings)
+        raw.topological(&roots)
+    }
+}
+
+#[derive(Debug)]
+pub struct CheckedRawProcedure<'a> {
+    statement: CheckedStatement<'a>,
+    raw: super::RawDischarge,
+    transition: &'a super::TransitionDescription<'a>,
+}
+
+impl CheckedRawProcedure<'_> {
+    pub fn checked(&self) -> &CheckedStatement<'_> {
+        &self.statement
+    }
+    pub fn raw(&self) -> &super::RawDischarge {
+        &self.raw
+    }
+    pub fn transition(&self) -> &super::TransitionDescription<'_> {
+        self.transition
     }
 }
 

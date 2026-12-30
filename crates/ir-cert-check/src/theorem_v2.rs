@@ -97,6 +97,8 @@ pub(crate) struct Kernel<'a> {
     pub at: ErrorLocation,
     pub prefix: usize,
     pub symbolic: bool,
+    pub profile: Option<crate::theorem_v3::Profile<'a>>,
+    pub subject: usize,
     pub contract: Option<&'a crate::machine::MachineContract>,
     pub faults: &'a [crate::machine::FaultProof],
     pub events: Vec<bool>,
@@ -328,6 +330,8 @@ pub(crate) fn check(
         at,
         prefix,
         symbolic: symbolic.is_some(),
+        profile: symbolic,
+        subject: 0,
         contract: None,
         faults: symbolic.as_ref().map_or(&[], |p| p.faults),
         events: Vec::new(),
@@ -359,6 +363,7 @@ pub(crate) fn check(
         } else if grade == Grade::Mathematical {
             grade = Grade::SuppliedIr;
         }
+        k.subject = i;
         k.contract = symbolic.as_ref().map(|s| &s.machines[i]);
         symbolic_ram |= k.ram().is_some();
         crate::induction::check(&mut k, &subjects, &inductions, i)?;
@@ -398,27 +403,37 @@ pub(crate) fn check(
             }
         }
     }
-    let termination =
-        match (goal, equation) {
-            (Goal::Equation { left, right }, Some(id)) if subjects.is_empty() => {
-                k.input(left)?;
-                k.input(right)?;
-                // A raw Boolean VC is the equation F = false. Preserve the
-                // original root rather than manufacturing a second negation.
-                if !(k.symbolic
-                    && k.expr(right)?.op == Op::Bool(false)
-                    && *k.proof(id)? == (Judgment::Refutation { formula: left }))
-                {
-                    k.equal(left, right, Evidence::Core(id), &[])?;
-                }
-                None
-            }
-            (Goal::Procedure(i), None) => Some(subject(i)?.progress),
-            (Goal::Simulation { left, right }, None) if left != right => Some(
-                crate::monitor::compose(&mut k, subject(left)?, subject(right)?)?,
-            ),
-            _ => return Err(at.invalid("wrong final theorem composition")),
+    if let Some(product) = symbolic.and_then(|s| s.product) {
+        let Goal::Simulation { left, right } = goal else {
+            return Err(at.invalid("product requires two composition roots"));
         };
+        crate::induction::product(
+            &mut k,
+            [subject(left)?, subject(right)?],
+            [&inductions[left as usize], &inductions[right as usize]],
+            product,
+        )?;
+    }
+    let termination = match (goal, equation) {
+        (Goal::Equation { left, right }, Some(id)) if subjects.is_empty() => {
+            k.input(left)?;
+            k.input(right)?;
+            // A raw Boolean VC is the equation F = false. Preserve the
+            // original root rather than manufacturing a second negation.
+            if !(k.symbolic
+                && k.expr(right)?.op == Op::Bool(false)
+                && *k.proof(id)? == (Judgment::Refutation { formula: left }))
+            {
+                k.equal(left, right, Evidence::Core(id), &[])?;
+            }
+            None
+        }
+        (Goal::Procedure(i), None) => Some(subject(i)?.progress),
+        (Goal::Simulation { left, right }, None) if left != right => Some(
+            crate::monitor::composition(&mut k, &subjects, left as usize, right as usize)?,
+        ),
+        _ => return Err(at.invalid("wrong final theorem composition")),
+    };
     k.at = at;
     crate::call::check_targets(
         &mut k,

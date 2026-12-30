@@ -320,13 +320,13 @@ fn machine_and_fault_tables_have_a_distinct_wire_revision() {
     a.problem.goal = Goal::Equation { left: x, right: x };
     a.equation = Some(proof(&mut a, x, x, Rule::Refl));
     let t = v3(a, &[]);
-    let packet = symbolic::encode(&t).expect("revision 2");
+    let packet = symbolic::encode(&t).expect("revision 3");
     let payload = packet
-        .strip_prefix(b"custom-ir-symbolic-theorem-cert-v3r2")
+        .strip_prefix(b"custom-ir-symbolic-theorem-cert-v3r3")
         .expect("versioned packet");
-    verify_v3(&t).expect("revision 2 round trip");
+    verify_v3(&t).expect("revision 3 round trip");
 
-    let old = b"custom-ir-symbolic-theorem-cert-v3";
+    let old = b"custom-ir-symbolic-theorem-cert-v3r2";
     let mut legacy = old.to_vec();
     legacy.extend_from_slice(payload);
     let reject_old = |bytes: &[u8]| {
@@ -338,12 +338,12 @@ fn machine_and_fault_tables_have_a_distinct_wire_revision() {
         );
     };
     reject_old(&legacy); // retagged new tables
-    // Restore the R102 equation layout: a one-byte statement length,
-    // no machine count, and no fault count before inductions and Some(0).
+    // Restore revision 2: no contracts, derivations or product.
     let n = usize::from(payload[0]);
     assert!(n < 128);
     assert_eq!(legacy.remove(old.len() + n), 0);
     legacy[old.len()] -= 1;
+    assert_eq!(legacy.remove(legacy.len() - 4), 0);
     assert_eq!(legacy.remove(legacy.len() - 4), 0);
     reject_old(&legacy);
 }

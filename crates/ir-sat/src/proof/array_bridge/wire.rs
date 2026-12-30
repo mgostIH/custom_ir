@@ -3,7 +3,7 @@
 use super::*;
 use crate::proof::export_v2::Wire;
 
-const PROFILE: &[u8] = b"custom-ir-symbolic-theorem-cert-v3r2";
+const PROFILE: &[u8] = b"custom-ir-symbolic-theorem-cert-v3r3";
 
 struct Tables {
     declarations: HashMap<ExprId, u32>,
@@ -139,6 +139,7 @@ impl Tables {
         w.uint(s.left.index());
         w.uint(s.right.index());
         w.count(0); // machine contracts
+        w.count(0); // symbolic contracts
         w.0
     }
 }
@@ -256,6 +257,8 @@ impl Proof {
             }
         });
         w.count(0); // transfer proofs
+        w.count(0); // scoped derivations
+        w.tag(0); // no product
         w.count(0); // inductions
         w.tag(1);
         w.count(count - 1);

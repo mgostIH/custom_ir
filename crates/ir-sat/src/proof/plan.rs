@@ -129,6 +129,9 @@ pub enum QueryPurpose {
 
 #[derive(Debug)]
 pub struct QueryPlan<T = ExprId> {
+    /// Raw and live occurrence IDs survive interning. The live path retains
+    /// individual terms even when the conjunction simplified to a constant.
+    occurrences: Arc<[(PremiseOccurrenceId, T)]>,
     /// Fixed roots followed by the exact temporary assumptions, in order.
     roots: Box<[T]>,
     temporary_start: usize,
@@ -136,6 +139,12 @@ pub struct QueryPlan<T = ExprId> {
 }
 
 impl<T> QueryPlan<T> {
+    pub fn occurrences(&self) -> &[(PremiseOccurrenceId, T)] {
+        &self.occurrences
+    }
+    pub fn fixed(&self) -> &[T] {
+        &self.roots[..self.temporary_start]
+    }
     pub fn roots(&self) -> &[T] {
         &self.roots
     }
@@ -172,6 +181,7 @@ impl QueryPlan<ExprId> {
             }
         }
         Ok(Self {
+            occurrences: Arc::default(),
             roots,
             temporary_start: assertions.len(),
             purpose: QueryPurpose::Conjunction,
@@ -217,8 +227,16 @@ impl QueryPlan<ExprId> {
 }
 
 impl QueryPlan<LiveExpr> {
+    pub(super) fn with_occurrences(
+        mut self,
+        occurrences: Arc<[(PremiseOccurrenceId, LiveExpr)]>,
+    ) -> Self {
+        self.occurrences = occurrences;
+        self
+    }
     pub(super) fn live(s: &Terms, assumptions: &[Term], purpose: QueryPurpose) -> Self {
         Self {
+            occurrences: Arc::default(),
             roots: assumptions.iter().map(|&t| LiveExpr::new(s, t)).collect(),
             temporary_start: 0,
             purpose,
@@ -274,6 +292,69 @@ pub struct RawQuery {
     pub plan: QueryPlan,
 }
 
+/// The root is fixed before a heuristic proposes any subsets. A whole
+/// query is its own singleton cover. Witness queries cannot be partitioned.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawCover {
+    pub root: QueryId,
+    pub partitions: Box<[QueryId]>,
+}
+
+impl RawCover {
+    pub fn whole(root: QueryId) -> Self {
+        Self {
+            root,
+            partitions: Box::new([root]),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Partition {
+    pub premises: Box<[PremiseOccurrenceId]>,
+    pub obligations: Box<[ObligationId]>,
+}
+
+#[derive(Debug)]
+pub struct LiveViolation<'a> {
+    pub id: ObligationId,
+    pub context: ContextId,
+    pub assertion: Term,
+    pub dependencies: &'a [ObligationId],
+}
+
+/// Scheduling only. Neither a callback nor a proposed subset can introduce
+/// a fact, mutate a term, issue a summary, or provide a solver answer.
+pub type Partitioner = fn(
+    &Terms,
+    ContextId,
+    Term,
+    &[(PremiseOccurrenceId, Term)],
+    &[LiveViolation<'_>],
+) -> Result<Vec<Partition>, Error>;
+
+/// Return the occurrence positions in the original query. Dense indices
+/// alone are insufficient: a slot from another arena must never match.
+pub(super) fn subset<T: Copy + Eq>(
+    original: &[T],
+    selected: &[T],
+    index: impl Fn(T) -> usize,
+) -> Result<Vec<usize>, Error> {
+    if !selected.is_sorted_by(|&a, &b| index(a) < index(b)) {
+        return Err(Error::InvalidContext);
+    }
+    selected
+        .iter()
+        .map(|&id| {
+            original
+                .binary_search_by_key(&index(id), |&x| index(x))
+                .ok()
+                .filter(|&i| original[i] == id)
+                .ok_or(Error::InvalidContext)
+        })
+        .collect()
+}
+
 /// All slots are dense and append-only. A portable reference is the source
 /// plus the local index, never the transient arena guard used for API safety.
 #[derive(Debug)]
@@ -283,6 +364,9 @@ pub struct RawObligationPlan {
     premises: Vec<RawPremise>,
     obligations: Vec<RawObligation>,
     queries: Vec<RawQuery>,
+    // First query that includes each obligation. Later queries are attempts,
+    // never a replacement for the original sequent.
+    original: Vec<Option<QueryId>>,
 }
 
 impl RawObligationPlan {
@@ -293,6 +377,7 @@ impl RawObligationPlan {
             premises: Vec::new(),
             obligations: Vec::new(),
             queries: Vec::new(),
+            original: Vec::new(),
         }
     }
 
@@ -378,11 +463,19 @@ impl RawObligationPlan {
 
     pub fn obligation(&mut self, context: ContextId, goal: RawGoal) -> Result<ObligationId, Error> {
         self.condition(context, goal.assertion)?;
+        if let RawRole::Witness(kind) = goal.role
+            && (kind == WitnessKind::Entry) != (goal.from == Origin::Entry)
+        {
+            return Err(Error::InvalidContext);
+        }
         for &dep in &goal.dependencies {
-            self.goal(dep, context)?;
+            if self.goal(dep, context)?.role == RawRole::Witness(WitnessKind::SampledCut) {
+                return Err(Error::InvalidContext);
+            }
         }
         let id = ObligationId(context.arena, self.obligations.len());
         self.obligations.push(RawObligation { id, context, goal });
+        self.original.push(None);
         Ok(id)
     }
 
@@ -449,11 +542,18 @@ impl RawObligationPlan {
         // Fixed roots were checked above; premises and goals are scoped
         // ground Booleans by construction. No fallible pass after interning.
         let plan = QueryPlan {
+            occurrences: premises
+                .iter()
+                .map(|&id| (id, self.premises[id.index()].expression))
+                .collect(),
             roots: roots.into_boxed_slice(),
             temporary_start: fixed.len(),
             purpose,
         };
         let id = QueryId(context.arena, self.queries.len());
+        for slot in plan.obligations() {
+            self.original[slot.index()].get_or_insert(id);
+        }
         self.queries.push(RawQuery {
             id,
             context,
@@ -461,6 +561,117 @@ impl RawObligationPlan {
             plan,
         });
         Ok(id)
+    }
+
+    pub(super) fn get_query(&self, id: QueryId) -> Result<&RawQuery, Error> {
+        self.queries
+            .get(id.index())
+            .filter(|q| q.id == id)
+            .ok_or(Error::InvalidContext)
+    }
+
+    /// Check every occurrence before any solver attempt. Prerequisites
+    /// must occur in an earlier, complete batch. Witness polarity and
+    /// location are part of the checked query, never inferred from SAT.
+    pub fn complete_cover(&self, covers: &[RawCover]) -> Result<(), Error> {
+        let mut done = vec![false; self.obligations.len()];
+        for cover in covers {
+            let root = self.get_query(cover.root)?;
+            let slots = root.plan.obligations();
+            if slots.is_empty() || cover.partitions.is_empty() {
+                return Err(Error::InvalidContext);
+            }
+            for &id in slots {
+                let item = &self.obligations[id.index()];
+                if self.original[id.index()] != Some(root.id)
+                    || done[id.index()]
+                    || item.goal.dependencies.iter().any(|d| !done[d.index()])
+                {
+                    return Err(Error::InvalidContext);
+                }
+            }
+            match root.plan.purpose() {
+                QueryPurpose::Witness { .. } if cover.partitions.as_ref() == [root.id] => {
+                    done[slots[0].index()] = true;
+                }
+                QueryPurpose::Witness { .. } | QueryPurpose::Conjunction => {
+                    return Err(Error::InvalidContext);
+                }
+                QueryPurpose::RejectAny(_) => {
+                    for &id in &cover.partitions {
+                        let part = self.get_query(id)?;
+                        if root.context != part.context
+                            || root.plan.fixed() != part.plan.fixed()
+                            || !matches!(part.plan.purpose(), QueryPurpose::RejectAny(ids) if !ids.is_empty())
+                        {
+                            return Err(Error::InvalidContext);
+                        }
+                        subset(&root.premises, &part.premises, PremiseOccurrenceId::index)?;
+                        for pos in subset(slots, part.plan.obligations(), ObligationId::index)? {
+                            if std::mem::replace(&mut done[slots[pos].index()], true) {
+                                return Err(Error::InvalidContext);
+                            }
+                        }
+                    }
+                    if slots.iter().any(|o| !done[o.index()]) {
+                        return Err(Error::InvalidContext);
+                    }
+                }
+            }
+        }
+        if done.contains(&false) {
+            return Err(Error::InvalidContext);
+        }
+        Ok(())
+    }
+
+    pub(super) fn domain_queries(
+        &mut self,
+        requested: ExprId,
+        required: ExprId,
+    ) -> Result<[QueryId; 2], Error> {
+        let context = self.arena.contexts().id(0)?;
+        let witness = self.obligation(
+            context,
+            RawGoal {
+                from: Origin::Entry,
+                to: 0,
+                goal: Goal::Coverage(0),
+                label: "nonempty requested domain".into(),
+                assertion: requested,
+                role: RawRole::Witness(WitnessKind::Entry),
+                dependencies: Box::default(),
+            },
+        )?;
+        let seed = self.query(
+            context,
+            &[],
+            &[],
+            QueryPurpose::Witness {
+                kind: WitnessKind::Entry,
+                obligation: witness,
+            },
+        )?;
+        let missing = self.arena.apply(RawOp::Not, &[required])?;
+        let obligation = self.obligation(
+            context,
+            RawGoal {
+                from: Origin::Entry,
+                to: 0,
+                goal: Goal::Coverage(0),
+                label: "requested implies required".into(),
+                assertion: missing,
+                role: RawRole::Violation,
+                dependencies: Box::new([witness]),
+            },
+        )?;
+        let coverage = self.query(
+            context,
+            &[requested],
+            &[],
+            QueryPurpose::RejectAny(Box::new([obligation])),
+        )?;
+        Ok([seed, coverage])
     }
 
     /// A shared lowering is deliberately an external, solver-bound value.
@@ -480,11 +691,7 @@ impl RawObligationPlan {
         s: &mut Solver,
         budget: &mut AttemptBudget,
     ) -> Result<SolveResult, Error> {
-        let q = self
-            .queries
-            .get(id.index())
-            .filter(|q| q.id == id)
-            .ok_or(Error::InvalidContext)?;
+        let q = self.get_query(id)?;
         if !s.assertions().is_empty() {
             return Err(Error::AmbientAssertions);
         }
@@ -523,8 +730,12 @@ impl ObligationPlan {
                 bytes += size_of_val(&**deps);
             }
         }
+        let mut occurrences = std::collections::HashSet::new();
         for query in &self.queries {
             bytes += size_of_val(&*query.roots);
+            if !query.occurrences.is_empty() && occurrences.insert(query.occurrences.as_ptr()) {
+                bytes += size_of_val(&*query.occurrences);
+            }
             if let QueryPurpose::RejectAny(ids) = query.purpose() {
                 bytes += size_of_val(&**ids);
             }

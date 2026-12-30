@@ -109,6 +109,33 @@ struct Step {
 }
 
 impl<'p, 'a> Native<'p, 'a> {
+    pub(super) fn correspondence(
+        plan: &Procedure<'_>,
+        source: super::SourceId,
+        proposal: &super::TransitionDescription<'_>,
+    ) -> Result<(), Error> {
+        if source != super::SourceId::new(plan.program, source.image_namespace) {
+            return Err(Error::InvalidTransition);
+        }
+        let original = super::TransitionDescription::original(plan.program);
+        if proposal.subject != original.subject || proposal.edges != original.edges {
+            return Err(Error::InvalidTransition);
+        }
+        Ok(())
+    }
+
+    /// Frame-lemma integration point. Prerequisites and ordered read origins
+    /// precede any derived consequence; they remain goals of this arm.
+    fn record_effects(s: &mut Terms, arm: &mut Arm<Live, 1>, step: &Step) -> Result<(), Error> {
+        for (check, term) in &step.checks {
+            arm.require_check(s, check.clone(), *term)?;
+        }
+        for &address in &step.reads {
+            arm.read_mem(address);
+        }
+        Ok(())
+    }
+
     pub fn new(
         plan: &'p Procedure<'a>,
         entry_facts: &'p [Universal],
@@ -447,6 +474,10 @@ fn frame(s: &mut Terms, entry: Term, exit: Term, modifies: &[Slice]) -> Result<U
 impl Execution<1> for Native<'_, '_> {
     type Live = Live;
 
+    fn partitioner(&self) -> Option<super::Partitioner> {
+        self.plan.partitioner
+    }
+
     fn start(&self, _: &mut Terms, from: Origin, [block]: [usize; 1]) -> Result<Live, Error> {
         let state = match from {
             Origin::Entry => &self.plan.entry,
@@ -563,12 +594,7 @@ impl Execution<1> for Native<'_, '_> {
             }
         };
         for arm in &mut arms {
-            for (check, term) in &step.checks {
-                arm.require_check(s, check.clone(), *term)?;
-            }
-            for &address in &step.reads {
-                arm.read_mem(address);
-            }
+            Self::record_effects(s, arm, &step)?;
             for param in &block.params {
                 arm.cursor(before.value(param.id)?);
             }
@@ -732,7 +758,8 @@ mod tests {
             },
             crate::receipt::MachineKind::X86SysVElf64,
             MachineTarget::X86_SYSV.abi(),
-            ir_core::text::parse("fn @noop() -> () { entry: write_reg[0, bv64] 42:bv64\n ret }").map_err(Error::Unsupported)?,
+            ir_core::text::parse("fn @noop() -> () { entry: write_reg[0, bv64] 42:bv64\n ret }")
+                .map_err(Error::Unsupported)?,
         )
         .map_err(Error::Unsupported)?;
         let mut callee_plan = Procedure::new(&mut s, &callee_prog)?;

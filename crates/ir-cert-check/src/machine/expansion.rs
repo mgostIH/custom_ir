@@ -65,7 +65,7 @@ impl Expansion {
             .transfer(access, ram, args, slices, coverage)
     }
 
-    pub(super) fn check(
+    pub(crate) fn check(
         &self,
         k: &mut crate::theorem_v2::Kernel<'_>,
         results: &[ExprId],
@@ -112,7 +112,8 @@ impl Expansion {
     }
 }
 
-pub(super) struct Builder<'a> {
+/// Construct the exact proof DAG suffix for a checked symbolic obligation.
+pub struct Builder<'a> {
     prefix: &'a [Expr],
     nodes: Vec<Expr>,
     budget: &'a mut CheckerBudget,
@@ -120,7 +121,11 @@ pub(super) struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    pub(super) fn new(
+    pub fn for_dag(dag: &TypedDag<'a>, budget: &'a mut CheckerBudget) -> Self {
+        Self::new(dag.nodes, budget, ErrorLocation::new(Section::Statement))
+    }
+
+    pub(crate) fn new(
         prefix: &'a [Expr],
         budget: &'a mut CheckerBudget,
         at: ErrorLocation,
@@ -413,6 +418,161 @@ impl<'a> Builder<'a> {
             allowed = self.emit(Sort::Bool, Op::Or, &[allowed, inside])?;
         }
         Ok(allowed)
+    }
+
+    pub fn frame_guard(mut self, index: ExprId, slices: &[Slice]) -> Result<Expansion> {
+        if self.width(index)? != 64 {
+            return Err(self.at.invalid("frame index width"));
+        }
+        let zero = self.number(66, 0)?;
+        let one = self.number(66, 1)?;
+        let lane = self.zext(index, 64, 66)?;
+        let mut spans = Vec::new();
+        for slice in slices.iter().filter(|s| s.write) {
+            let span = self.slice_span(slice, zero, one)?;
+            self.budget.push(&mut spans, span, self.at)?;
+        }
+        let allowed = self.covered(&spans, lane, lane)?;
+        let guard = self.emit(Sort::Bool, Op::Not, &[allowed])?;
+        self.finish(&[], Some(guard))
+    }
+
+    pub fn footprint(mut self, inner: &[Slice], outer: &[Slice]) -> Result<Expansion> {
+        let zero = self.number(66, 0)?;
+        let one = self.number(66, 1)?;
+        let mut valid = self.emit(Sort::Bool, Op::Bool(true), &[])?;
+        for write in [false, true] {
+            let applies = |s: &&Slice| if write { s.write } else { s.read };
+            let mut allowed = Vec::new();
+            for s in outer.iter().filter(applies) {
+                let span = self.slice_span(s, zero, one)?;
+                self.budget.push(&mut allowed, span, self.at)?;
+            }
+            for s in inner.iter().filter(applies) {
+                let span = self.slice_span(s, zero, one)?;
+                let cover = self.covered(&allowed, span.start, span.end)?;
+                let contains = self.emit(Sort::Bool, Op::Implies, &[span.nonempty, cover])?;
+                valid = self.emit(Sort::Bool, Op::And, &[valid, span.valid, contains])?;
+            }
+        }
+        self.finish(&[], Some(valid))
+    }
+
+    fn token(&mut self, ram: ExprId, sp: ExprId) -> Result<ExprId> {
+        if self.sort(ram)? != ram_sort() || self.width(sp)? != 64 {
+            return Err(self.at.invalid("stack pointer or RAM sort"));
+        }
+        let mut bytes = [sp; 8];
+        for (i, slot) in bytes.iter_mut().rev().enumerate() {
+            let n = self.number(64, i as u64)?;
+            let address = self.emit(bv(64), Op::Add, &[sp, n])?;
+            *slot = self.emit(bv(8), Op::Select, &[ram, address])?;
+        }
+        self.pack(&bytes, 8)
+    }
+
+    pub fn stack(
+        mut self,
+        abi: &crate::call::Abi,
+        sp: ExprId,
+        ram: ExprId,
+        slices: &[Slice],
+        resume: Option<u64>,
+    ) -> Result<Expansion> {
+        if !abi.alignment.is_power_of_two() || abi.residue >= abi.alignment {
+            return Err(self.at.invalid("stack alignment"));
+        }
+        let token = self.token(ram, sp)?;
+        let mask = self.number(64, u64::from(abi.alignment - 1))?;
+        let low = self.emit(bv(64), Op::BvAnd, &[sp, mask])?;
+        let residue = self.number(64, u64::from(abi.residue))?;
+        let aligned = self.eq(low, residue)?;
+        let zero = self.number(66, 0)?;
+        let one = self.number(66, 1)?;
+        let len = self.number(66, 8)?;
+        let slot = self.span(sp, len, zero, one)?;
+        let last = self.number(64, u64::MAX - 8)?;
+        let pop = self.emit(Sort::Bool, Op::Ule, &[sp, last])?;
+        let mut reads = Vec::new();
+        for slice in slices.iter().filter(|s| s.read) {
+            let span = self.slice_span(slice, zero, one)?;
+            self.budget.push(&mut reads, span, self.at)?;
+        }
+        let read = self.covered(&reads, slot.start, slot.end)?;
+        let mut valid = self.emit(Sort::Bool, Op::And, &[aligned, slot.valid, pop, read])?;
+        if let Some(resume) = resume {
+            let pc = self.number(64, resume)?;
+            let linked = self.eq(token, pc)?;
+            valid = self.emit(Sort::Bool, Op::And, &[valid, linked])?;
+        }
+        self.finish(&[token], Some(valid))
+    }
+
+    pub fn restoration(
+        mut self,
+        pre: [ExprId; 2],
+        post: [ExprId; 2],
+        target: ExprId,
+        lifted: bool,
+    ) -> Result<Expansion> {
+        let [sp, ram] = pre;
+        let token = self.token(ram, sp)?;
+        let after = self.token(post[1], sp)?;
+        let intact = self.eq(token, after)?;
+        let linked = self.eq(token, target)?;
+        let eight = self.number(64, 8)?;
+        let adjusted = self.emit(bv(64), Op::Add, &[sp, eight])?;
+        let pop = self.eq(post[0], adjusted)?;
+        let mut valid = self.emit(Sort::Bool, Op::And, &[intact, linked, pop])?;
+        if lifted {
+            let low = self.extract(target, 0, 48)?;
+            let extended = self.emit(bv(64), Op::SignExtend(16), &[low])?;
+            let canonical = self.eq(target, extended)?;
+            valid = self.emit(Sort::Bool, Op::And, &[valid, canonical])?;
+        }
+        self.finish(&[], Some(valid))
+    }
+
+    pub fn stream(
+        mut self,
+        snapshot: ExprId,
+        base: ExprId,
+        length: ExprId,
+        cursor: ExprId,
+        count: usize,
+    ) -> Result<Expansion> {
+        let w = self.width(length)?;
+        if !matches!(w, 64 | 65)
+            || self.width(cursor)? != w
+            || self.width(base)? != 64
+            || self.sort(snapshot)? != ram_sort()
+        {
+            return Err(self.at.invalid("logical stream widths"));
+        }
+        let start = self.zext(cursor, w, 66)?;
+        let len = self.zext(length, w, 66)?;
+        let n = self.number(66, count as u64)?;
+        let end = self.emit(bv(66), Op::Add, &[start, n])?;
+        let safe = self.emit(Sort::Bool, Op::Ule, &[end, len])?;
+        let mut results = self.budget.reserve(
+            count
+                .checked_add(1)
+                .ok_or_else(|| self.at.exceeded("stream length"))?,
+            self.at,
+        )?;
+        results.push(if count == 0 {
+            cursor
+        } else {
+            self.extract(end, 0, w)?
+        });
+        for i in 0..count {
+            let n = self.number(66, i as u64)?;
+            let offset = self.emit(bv(66), Op::Add, &[start, n])?;
+            let relative = self.extract(offset, 0, 64)?;
+            let address = self.emit(bv(64), Op::Add, &[base, relative])?;
+            results.push(self.emit(bv(8), Op::Select, &[snapshot, address])?);
+        }
+        self.finish(&results, Some(safe))
     }
 
     pub(super) fn transfer(

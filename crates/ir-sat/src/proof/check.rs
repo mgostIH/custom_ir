@@ -6,9 +6,10 @@
 
 use super::{
     Annotation, Arm, AttemptBudget, Boundary, Clauses, ContextArena, ContextId, Cut, Diagnostic,
-    Error, Goal, Layout, LiveExpr, Obligation, ObligationId, ObligationPlan, Origin, Peaks,
-    PhaseGraph, PremiseOccurrenceId, Progress, QueryAttempt, QueryKind, QueryPlan, QueryPurpose,
-    QuerySite, Segment, Universal, WitnessKind, Work,
+    Error, Goal, Layout, LiveExpr, LiveViolation, Obligation, ObligationId, ObligationPlan, Origin,
+    Partitioner, Peaks, PhaseGraph, PremiseOccurrenceId, Progress, QueryAttempt, QueryId,
+    QueryKind, QueryPlan, QueryPurpose, QuerySite, RawCover, RawObligationPlan, Segment, Universal,
+    WitnessKind, Work,
     diagnostic::Failure,
     expr::fresh_arena,
     logic::{self, Candidate, DomainQuery, instances},
@@ -26,6 +27,12 @@ use std::sync::Arc;
 /// states. Implementations must not add solver assertions or hide branches.
 pub trait Execution<const N: usize> {
     type Live;
+
+    /// A proposal over the completed segment. Never consulted by execution,
+    /// invariant construction, domain checks, or positive witness queries.
+    fn partitioner(&self) -> Option<Partitioner> {
+        None
+    }
 
     fn start(
         &self,
@@ -139,6 +146,125 @@ impl Checked {
 
     pub fn plan(&self) -> &ObligationPlan {
         &self.plan
+    }
+}
+
+/// Only successful attempts. Failed sliced searches remain in telemetry;
+/// there is deliberately no model or machine-theorem conversion here.
+#[derive(Debug)]
+pub struct RawDischarge {
+    source: super::SourceId,
+    evidence: Vec<RawEvidence>,
+}
+
+#[derive(Debug)]
+pub enum RawEvidence {
+    Refutation(QueryId, UnsatCert),
+    Witness(QueryId, WitnessKind),
+}
+
+impl RawDischarge {
+    pub fn source(&self) -> super::SourceId {
+        self.source
+    }
+    pub fn evidence(&self) -> &[RawEvidence] {
+        &self.evidence
+    }
+}
+
+impl RawObligationPlan {
+    pub fn discharge(
+        &self,
+        covers: &[RawCover],
+        s: &mut Solver,
+        attempt: &mut AttemptBudget,
+    ) -> Result<RawDischarge, Error> {
+        self.complete_cover(covers)?;
+        if !s.assertions().is_empty() {
+            return Err(Error::AmbientAssertions);
+        }
+        if super::budget::terms_over_limit(s) {
+            return Err(Reason::TermLimit.into());
+        }
+        let raw = self.arena().expressions();
+        let roots = covers
+            .iter()
+            .flat_map(|cover| std::iter::once(cover.root).chain(cover.partitions.iter().copied()))
+            .flat_map(|id| self.queries()[id.index()].plan.roots().iter().copied())
+            .collect::<Vec<_>>();
+        let order = raw.topological(&roots)?;
+        attempt.reserve_nodes(s.len(), order.len())?;
+        let bytes = super::Lowering::storage_for(order.len())
+            + self.obligations().len() * size_of::<RawEvidence>();
+        attempt.with_retained(bytes, |attempt| {
+            let lowered = raw.lower_bound(s, order, &[])?;
+            self.discharge_lowered(covers, &lowered, s, attempt)
+        })
+    }
+
+    pub(super) fn discharge_lowered(
+        &self,
+        covers: &[RawCover],
+        lowered: &super::Lowering,
+        s: &mut Solver,
+        attempt: &mut AttemptBudget,
+    ) -> Result<RawDischarge, Error> {
+        let mut evidence = Vec::with_capacity(self.obligations().len());
+        for cover in covers {
+            let root = self.get_query(cover.root)?;
+            let first = &self.obligations()[root.plan.obligations()[0].index()].goal;
+            let mark = evidence.len();
+            for &part in &cover.partitions {
+                s.reset_engine();
+                let result = self.solve(part, lowered, s, attempt)?;
+                match (root.plan.purpose(), result) {
+                    (_, SolveResult::Unknown(r)) => return Err(Error::Solver(r)),
+                    (QueryPurpose::Witness { kind, .. }, SolveResult::Sat(_)) => {
+                        evidence.push(RawEvidence::Witness(part, *kind));
+                    }
+                    (QueryPurpose::Witness { .. }, SolveResult::Unsat(_)) => {
+                        return Err(Error::EmptyDomain(first.from));
+                    }
+                    (QueryPurpose::RejectAny(_), SolveResult::Unsat(cert)) => {
+                        evidence.push(RawEvidence::Refutation(part, cert));
+                    }
+                    (QueryPurpose::RejectAny(_), SolveResult::Sat(model)) => {
+                        // Never diagnose or replay the weakened model. Repeat
+                        // the complete original sequent and discard the prefix.
+                        let model = if part == cover.root {
+                            model
+                        } else {
+                            evidence.truncate(mark);
+                            s.reset_engine();
+                            match self.solve(cover.root, lowered, s, attempt)? {
+                                SolveResult::Unsat(cert) => {
+                                    evidence.push(RawEvidence::Refutation(cover.root, cert));
+                                    break;
+                                }
+                                SolveResult::Sat(original) => original,
+                                SolveResult::Unknown(r) => return Err(Error::Solver(r)),
+                            }
+                        };
+                        let mut eval = model.evaluator(s);
+                        for id in root.plan.obligations() {
+                            let goal = &self.obligations()[id.index()].goal;
+                            if eval.eval_bool(lowered.term(s, goal.assertion)?) == Some(true) {
+                                return Err(Error::Refuted {
+                                    from: goal.from,
+                                    goal: goal.goal,
+                                });
+                            }
+                        }
+                        return Err(Error::InvalidTerm);
+                    }
+                    (QueryPurpose::Conjunction, _) => return Err(Error::InvalidContext),
+                }
+            }
+        }
+        Ok(RawDischarge {
+            source: self.source(),
+            evidence,
+        })
     }
 }
 
@@ -278,12 +404,104 @@ struct Detail {
 struct Miter {
     from: Origin,
     first_goal: usize,
-    premises: std::ops::Range<usize>,
+    premises: Arc<[(PremiseOccurrenceId, LiveExpr)]>,
     segment: Segment,
     details: Vec<Detail>,
 }
 
 impl Miter {
+    /// The Wave 2 slicer receives original occurrences and prerequisites,
+    /// not a reconstructed list of children of an optimized conjunction.
+    fn partitions(
+        &self,
+        s: &mut Solver,
+        options: &mut Options<'_, '_>,
+        context: ContextId,
+        partition: Partitioner,
+        queries: &mut Vec<QueryPlan<LiveExpr>>,
+        evidence: &mut Vec<(Origin, UnsatCert)>,
+    ) -> Result<bool, Error> {
+        let domain = self.segment.domain;
+        let premises = self
+            .premises
+            .iter()
+            .map(|&(id, x)| Ok((id, x.term(s)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let violations = self
+            .details
+            .iter()
+            .enumerate()
+            .map(|(i, d)| LiveViolation {
+                id: ObligationId(context.arena, self.first_goal + i),
+                context: d.ground.context,
+                assertion: self.segment.violations[i],
+                dependencies: &d.ground.dependencies,
+            })
+            .collect::<Vec<_>>();
+        let parts = partition(s, context, domain, &premises, &violations)?;
+        let pids = premises.iter().map(|p| p.0).collect::<Vec<_>>();
+        let ids = violations.iter().map(|x| x.id).collect::<Vec<_>>();
+        let mut covered = vec![false; ids.len()];
+        let mut prepared = Vec::with_capacity(parts.len());
+        for part in parts {
+            let ps = super::plan::subset(&pids, &part.premises, PremiseOccurrenceId::index)?;
+            let slots = super::plan::subset(&ids, &part.obligations, ObligationId::index)?;
+            if slots.is_empty()
+                || slots
+                    .iter()
+                    .any(|&i| std::mem::replace(&mut covered[i], true))
+            {
+                return Err(Error::InvalidContext);
+            }
+            prepared.push((part, ps, slots));
+        }
+        if covered.is_empty() || covered.contains(&false) {
+            return Err(Error::InvalidContext);
+        }
+        let mark = (queries.len(), evidence.len());
+        for (part, ps, slots) in prepared {
+            let mut premise = s.tt();
+            for &i in &ps {
+                premise = s.and2(premise, premises[i].1);
+            }
+            let bad = s.or(&slots
+                .iter()
+                .map(|&i| violations[i].assertion)
+                .collect::<Vec<_>>());
+            let roots = [domain, premise, bad];
+            logic::validate(s, &roots, None)?;
+            telemetry::site(|| QuerySite {
+                kind: QueryKind::RejectAny,
+                from: Some(self.from),
+                obligations: part.obligations.clone(),
+                premises: part.premises,
+                goals: slots
+                    .iter()
+                    .map(|&i| (self.details[i].failure.to, self.details[i].failure.goal))
+                    .collect(),
+                ..QuerySite::default()
+            });
+            s.reset_engine();
+            match options.check(s, &roots)? {
+                SolveResult::Unsat(cert) => {
+                    let occurrence = ps.into_iter().map(|i| self.premises[i]).collect();
+                    queries.push(
+                        QueryPlan::live(s, &roots, QueryPurpose::RejectAny(part.obligations))
+                            .with_occurrences(occurrence),
+                    );
+                    evidence.push((self.from, cert));
+                }
+                SolveResult::Unknown(r) => return Err(Error::Solver(r)),
+                SolveResult::Sat(_) => {
+                    queries.truncate(mark.0);
+                    evidence.truncate(mark.1);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn reject(
         &mut self,
         to: usize,
@@ -728,10 +946,17 @@ impl<const N: usize> PhaseGraph<N> {
             boolean(s, source.predicate)?;
             clauses.validate(s, None)?;
             let mut premise = source.predicate;
-            let first_premise = next_premise;
-            next_premise += 1 + clauses.facts.len();
-            for (_, fact) in clauses.facts {
-                premise = s.and2(premise, fact);
+            let premises = std::iter::once(source.predicate)
+                .chain(clauses.facts.into_iter().map(|(_, x)| x))
+                .map(|term| {
+                    let id = PremiseOccurrenceId(arena, next_premise);
+                    next_premise += 1;
+                    (id, LiveExpr::new(s, term))
+                })
+                .collect::<Arc<[_]>>();
+            for &(_, fact) in &premises[1..] {
+                let term = fact.term(s)?;
+                premise = s.and2(premise, term);
             }
             let mut witness = execution.witness(s, from, &live)?;
             boolean(s, witness)?;
@@ -772,7 +997,7 @@ impl<const N: usize> PhaseGraph<N> {
             let mut miter = Miter {
                 from,
                 first_goal,
-                premises: first_premise..next_premise,
+                premises,
                 segment: Segment::new(domain),
                 details: Vec::new(),
             };
@@ -942,108 +1167,119 @@ impl<const N: usize> PhaseGraph<N> {
                 let bad = s.and2(path, missing);
                 miter.reject(phase, Goal::Coverage(phase), String::new(), bad, &ground);
             }
-            // First try all fast slots. Only a spurious span refutation can
-            // require a second pass, over the final mixed miter in full.
-            s.reset_engine();
-            let mut retry = 0;
-            let (roots, cert) = loop {
-                let bad = miter.segment.violation(s);
-                if exact {
-                    logic::validate(s, &[domain, premise, bad, witness], None)?;
-                }
-                let roots = [domain, premise, bad];
-                telemetry::site(|| QuerySite {
-                    kind: QueryKind::RejectAny,
-                    attempt: if retry != 0 {
-                        QueryAttempt::Retry(retry)
-                    } else if miter.details.iter().any(|d| d.span.is_some()) {
-                        QueryAttempt::FastSpan
-                    } else {
-                        QueryAttempt::Initial
-                    },
-                    from: Some(from),
-                    goals: miter
-                        .details
-                        .iter()
-                        .map(|d| (d.failure.to, d.failure.goal))
-                        .collect(),
-                    obligations: (0..miter.details.len())
-                        .map(|i| ObligationId(arena, first_goal + i))
-                        .collect(),
-                    premises: miter
-                        .premises
-                        .clone()
-                        .map(|i| PremiseOccurrenceId(arena, i))
-                        .collect(),
-                    ..QuerySite::default()
-                });
-                let model = match options.check(s, &roots)? {
-                    SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
-                    SolveResult::Unsat(cert) => break (roots, cert),
-                    SolveResult::Sat(model) if !exact => {
-                        let goal = miter.segment.refuted_goal(s, &model);
-                        return Err(Error::Refuted { from, goal });
-                    }
-                    SolveResult::Sat(model) => model,
-                };
-                let Some((i, model)) = miter.refutation(s, &mut options, premise, model)? else {
-                    retry += 1;
-                    continue;
-                };
-                let Detail {
-                    failure, ground, ..
-                } = &miter.details[i];
-                let mut error = failure.report(
+            let partitioner = execution.partitioner();
+            let partitioned = if let Some(partition) = partitioner {
+                miter.partitions(
                     s,
-                    &model,
-                    &[domain, premise, miter.segment.violations[i]],
-                    &observed,
-                    &ground.facts,
-                    &ground.candidates,
-                );
-                if let Error::Diagnostic(diagnostic) = &mut error
-                    && let Some((requested, replay)) = options.replay
-                {
-                    // check_detailed bills all node growth on return, including
-                    // expressions materialized by the replay itself.
-                    let fuel = super::replay::Fuel::new(&options.accounting, requested, start);
-                    let spent = replay(s, &model, diagnostic, failure.index, fuel);
-                    if let Accounting::Attempt(attempt) = &mut options.accounting {
-                        attempt.charge_batch(Work {
-                            replay_steps: spent as u64,
-                            ..Work::default()
-                        })?;
-                    }
-                }
-                return Err(error);
+                    &mut options,
+                    context,
+                    partition,
+                    &mut queries,
+                    &mut evidence,
+                )?
+            } else {
+                false
             };
+            if !partitioned {
+                // A proposed subset that was SAT cannot supply a diagnosis.
+                // Re-enter the original span/lane refinement path in full.
+                s.reset_engine();
+                let mut retry = usize::from(partitioner.is_some());
+                let (roots, cert) = loop {
+                    let bad = miter.segment.violation(s);
+                    if exact {
+                        logic::validate(s, &[domain, premise, bad, witness], None)?;
+                    }
+                    let roots = [domain, premise, bad];
+                    telemetry::site(|| QuerySite {
+                        kind: QueryKind::RejectAny,
+                        attempt: if retry != 0 {
+                            QueryAttempt::Retry(retry)
+                        } else if miter.details.iter().any(|d| d.span.is_some()) {
+                            QueryAttempt::FastSpan
+                        } else {
+                            QueryAttempt::Initial
+                        },
+                        from: Some(from),
+                        goals: miter
+                            .details
+                            .iter()
+                            .map(|d| (d.failure.to, d.failure.goal))
+                            .collect(),
+                        obligations: (0..miter.details.len())
+                            .map(|i| ObligationId(arena, first_goal + i))
+                            .collect(),
+                        premises: miter.premises.iter().map(|x| x.0).collect(),
+                        ..QuerySite::default()
+                    });
+                    let model = match options.check(s, &roots)? {
+                        SolveResult::Unknown(reason) => return Err(Error::Solver(reason)),
+                        SolveResult::Unsat(cert) => break (roots, cert),
+                        SolveResult::Sat(model) if !exact => {
+                            let goal = miter.segment.refuted_goal(s, &model);
+                            return Err(Error::Refuted { from, goal });
+                        }
+                        SolveResult::Sat(model) => model,
+                    };
+                    let Some((i, model)) = miter.refutation(s, &mut options, premise, model)?
+                    else {
+                        retry += 1;
+                        continue;
+                    };
+                    let Detail {
+                        failure, ground, ..
+                    } = &miter.details[i];
+                    let mut error = failure.report(
+                        s,
+                        &model,
+                        &[domain, premise, miter.segment.violations[i]],
+                        &observed,
+                        &ground.facts,
+                        &ground.candidates,
+                    );
+                    if let Error::Diagnostic(diagnostic) = &mut error
+                        && let Some((requested, replay)) = options.replay
+                    {
+                        // check_detailed bills all node growth on return, including
+                        // expressions materialized by the replay itself.
+                        let fuel = super::replay::Fuel::new(&options.accounting, requested, start);
+                        let spent = replay(s, &model, diagnostic, failure.index, fuel);
+                        if let Accounting::Attempt(attempt) = &mut options.accounting {
+                            attempt.charge_batch(Work {
+                                replay_steps: spent as u64,
+                                ..Work::default()
+                            })?;
+                        }
+                    }
+                    return Err(error);
+                };
+                queries.push(
+                    QueryPlan::live(
+                        s,
+                        &roots,
+                        QueryPurpose::RejectAny(
+                            (0..miter.details.len())
+                                .map(|i| ObligationId(arena, first_goal + i))
+                                .collect(),
+                        ),
+                    )
+                    .with_occurrences(miter.premises.clone()),
+                );
+                evidence.push((from, cert));
+            }
             let details = miter.details;
-            queries.push(QueryPlan::live(
-                s,
-                &roots,
-                QueryPurpose::RejectAny(
-                    (0..details.len())
-                        .map(|i| ObligationId(arena, first_goal + i))
-                        .collect(),
-                ),
-            ));
             if let Some(obligation) = witness_id {
                 let roots = [domain, premise, witness];
-                queries.push(QueryPlan::live(
-                    s,
-                    &roots,
-                    QueryPurpose::Witness { kind, obligation },
-                ));
+                queries.push(
+                    QueryPlan::live(s, &roots, QueryPurpose::Witness { kind, obligation })
+                        .with_occurrences(miter.premises.clone()),
+                );
                 s.reset_engine();
                 telemetry::site(|| QuerySite {
                     kind: QueryKind::Witness,
                     from: Some(from),
                     obligations: Box::new([obligation]),
-                    premises: miter
-                        .premises
-                        .clone()
-                        .map(|i| PremiseOccurrenceId(arena, i))
-                        .collect(),
+                    premises: miter.premises.iter().map(|x| x.0).collect(),
                     ..QuerySite::default()
                 });
                 if options.query(s, &roots)?.is_none() {
@@ -1065,7 +1301,6 @@ impl<const N: usize> PhaseGraph<N> {
                     EvidenceKind::Solver
                 },
             }));
-            evidence.push((from, cert));
         }
         let contexts = ContextArena::freeze(arena, &parents)?;
         Ok(Checked {
