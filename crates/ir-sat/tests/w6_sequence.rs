@@ -155,7 +155,8 @@ mod driver {
     use ir_image::elf;
     use ir_sat::{
         proof::{
-            AttemptBudget, Judgment, RawExprArena, RawKind, RawOp, Solver, Work,
+            AttemptBudget, Error, Exhaustion, Judgment, Peaks, RawExprArena, RawKind, RawOp,
+            Solver, Work,
             w6_sequence::{
                 CheckedSequence, ComparePoints, Counterexample, LEFT, Outcome, OutputRegionId,
                 RETURN_PC, RIGHT, Reduction, SP, Sequence, Violation, check,
@@ -300,6 +301,7 @@ mod driver {
                 }
                 Event::WriteMem(addr, a, value) => {
                     assert_eq!(a.width, Width::B32);
+                    assert!(addr.is_multiple_of(a.align.into()));
                     // A physically backed canary makes the out-of-contract
                     // store observable without making it a legal output.
                     assert!((RIGHT..=RIGHT + self.right as u64).contains(&addr));
@@ -635,6 +637,33 @@ mod driver {
         let mut counts = Counts::default();
         let scalar = image.lift("prefix_scalar", &[]);
         let pair = image.lift("prefix_pair", &[]);
+        let mut no_storage = budget().with_peaks(Peaks {
+            live_nodes: u64::MAX,
+            retained_bytes: 0,
+        });
+        assert!(matches!(
+            check(&scalar, Sequence::Prefix { n: 1 }, &mut no_storage),
+            Err(Error::Resource(Exhaustion::BudgetExceeded(
+                "retained_bytes"
+            )))
+        ));
+        // UD2 lifts to both Op::Trap and TrapExit. The first fault ends the path.
+        let entry = scalar.entry();
+        let trap = Program::lift(
+            MachineKind::X86SysVElf64,
+            &SYSV,
+            &X86,
+            entry.pc,
+            &[0x0f, 0x0b],
+            entry,
+        )
+        .expect("UD2");
+        let Outcome::Refuted(fault) =
+            check(&trap, Sequence::Prefix { n: 0 }, &mut budget()).expect("trap query")
+        else {
+            panic!("accepted UD2")
+        };
+        assert_eq!(fault.violations, [Violation::Trap, Violation::Coverage]);
         for n in 0..=8 {
             let spec = Sequence::Prefix { n };
             let input = bytes(&[u32::MAX, 2, 3, 4, u32::MAX, 6, 7, 8][..usize::from(n)]);

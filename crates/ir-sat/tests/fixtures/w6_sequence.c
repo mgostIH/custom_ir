@@ -1,6 +1,8 @@
-/* Freestanding SysV leaf kernels. The zero-length labels expose intermediate
- * machine coordinates, not computed answers. Only the bit scan is spelled in
- * asm: GCC's rep-prefixed BSF can otherwise decode as a BMI1 instruction. */
+/* Freestanding SysV leaf kernels. The driver fixes buffer and return-slot
+ * addresses and checks bounded lengths, not arbitrary placements or lengths.
+ * Empty asm constraints pin EAX/XMM0 and expose intermediate coordinates;
+ * the only instruction spelled in asm is the bit scan, since GCC's rep-
+ * prefixed BSF can otherwise decode as a BMI1 instruction. */
 #include <emmintrin.h>
 #include <stddef.h>
 #include <stdint.h>

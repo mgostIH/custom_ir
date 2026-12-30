@@ -1,6 +1,7 @@
 //! Bounded SysV sequence checks on the linked, unspecialized L0 body. Each
-//! invocation fixes the layout and length, not the contents, other registers,
-//! or undefined instruction results. This is a live SMT check, not a receipt.
+//! invocation fixes the buffer placements, length, SP and `RETURN_PC` return
+//! token, not input contents, other registers or undefined instruction results.
+//! This is a live SMT check, not a receipt.
 //! No path, including a fault or a clipped unrolling, can silently disappear.
 
 use super::{
@@ -126,6 +127,8 @@ pub struct Emit {
     pub index: usize,
     pub value: ExprId,
     pub destination: OutputRegionId,
+    /// Identifies the raw emission goal bound in this invocation's checked
+    /// miter, not a standalone derivation reusable across arenas.
     pub derivation: ProofNodeId,
 }
 
@@ -257,6 +260,32 @@ fn install(s: &mut Terms, state: &mut State, base: u64, value: Term) {
     }
 }
 
+fn return_slot_read(at: Option<u64>, width: Width) -> bool {
+    at == Some(SP) && width == Width::B64
+}
+
+fn prior_output_read(at: Option<u64>, width: Width, emitted: usize) -> bool {
+    at.is_some_and(|a| {
+        a >= RIGHT
+            && a.is_multiple_of(4)
+            && a.checked_add(u64::from(width.bits() / 8))
+                .is_some_and(|end| end <= RIGHT + emitted as u64 * 4)
+    })
+}
+
+#[test]
+fn prefix_read_exemptions_require_complete_aligned_spans() {
+    assert!(prior_output_read(Some(RIGHT + 4), Width::B32, 2));
+    assert!(prior_output_read(Some(RIGHT), Width::B64, 2));
+    assert!(!prior_output_read(Some(RIGHT + 4), Width::B64, 2));
+    assert!(!prior_output_read(Some(RIGHT + 1), Width::B32, 2));
+    assert!(!prior_output_read(Some(u64::MAX - 3), Width::B64, 2));
+    assert!(return_slot_read(Some(SP), Width::B64));
+    for width in [Width::B8, Width::B16, Width::B32] {
+        assert!(!return_slot_read(Some(SP), width));
+    }
+}
+
 fn output_word(s: &mut Terms, ram: Term, index: usize) -> Term {
     let base = RIGHT + 4 * index as u64;
     let at = s.bv_u64(base, 64);
@@ -316,7 +345,8 @@ impl<'a> Check<'a> {
         };
         let len = n as u64 * stride;
         let mut layout = Layout::default();
-        layout.reads.extend([slice(SP, 8)?, slice(LEFT, len)?]);
+        // The return token permits one exact transfer shape, not subspans.
+        layout.reads.push(slice(LEFT, len)?);
         if !matches!(spec, Sequence::Reduce { .. }) {
             let second = slice(RIGHT, len)?;
             layout.reads.push(second);
@@ -528,7 +558,13 @@ impl<'a> Check<'a> {
             bytes: access.width.bits() / 8,
             write: store.is_some(),
         };
-        let legal = permission.allowed(s, &self.layout)?;
+        let at = s.bv_value(address).and_then(BvVal::to_u64);
+        let return_slot = store.is_none() && return_slot_read(at, access.width);
+        let legal = if return_slot {
+            s.tt()
+        } else {
+            permission.allowed(s, &self.layout)?
+        };
         let aligned = s.aligned(address, u64::from(access.align));
         let valid = s.and2(legal, aligned);
         let kind = if store.is_some() {
@@ -554,13 +590,8 @@ impl<'a> Check<'a> {
         if self.output.is_some() {
             if store.is_some() {
                 self.emit(s, frame, address, access.width)?;
-            } else {
-                let at = s.bv_value(address).and_then(BvVal::to_u64);
-                let previous = at
-                    .is_some_and(|a| (RIGHT..RIGHT + frame.emitted.len() as u64 * 4).contains(&a));
-                if !previous && at != Some(SP) {
-                    self.consume(s, frame, address, access.width);
-                }
+            } else if !return_slot && !prior_output_read(at, access.width, frame.emitted.len()) {
+                self.consume(s, frame, address, access.width);
             }
         }
         Ok(loaded)
@@ -669,7 +700,7 @@ impl<'a> Check<'a> {
         };
         let mut pending = vec![(BlockId(0), entry)];
         let mut blocks = 0;
-        while let Some((id, mut frame)) = pending.pop() {
+        'paths: while let Some((id, mut frame)) = pending.pop() {
             blocks += 1;
             if blocks > 100_000 {
                 return Err(Error::PathBudget {
@@ -689,6 +720,10 @@ impl<'a> Check<'a> {
             self.observe(s, &frame, id)?;
             for inst in &block.insts {
                 self.instruction(s, &mut frame, inst)?;
+                if matches!(inst.op, Op::Trap(_)) {
+                    budget.reserve_nodes(s.len(), s.len() - before)?;
+                    continue 'paths;
+                }
             }
             let mut enqueue =
                 |s: &mut Terms, edge: &ast::Edge, mut f: Frame| -> Result<(), Error> {
@@ -744,18 +779,43 @@ impl<'a> Check<'a> {
             }
             budget.reserve_nodes(s.len(), s.len() - before)?;
         }
+        let before = s.len();
         self.goals
             .push((Violation::Coverage, s.eq(self.domain, self.covered)));
         for p in &self.probes {
             self.goals.push((p.kind, s.eq(p.seen, p.required)));
         }
+        budget.reserve_nodes(s.len(), s.len() - before)?;
         Ok(())
     }
 
-    fn scan_goals(&mut self, s: &mut Terms) -> Result<Option<ScanCheckResult>, Error> {
+    fn scan_goals(
+        &mut self,
+        s: &mut Terms,
+        budget: &mut AttemptBudget,
+    ) -> Result<Option<ScanCheckResult>, Error> {
         let Some(output) = self.output.as_ref() else {
             return Ok(None);
         };
+        // One zero, then two declarations, an add and an equality per slot.
+        // Count raw nodes, Arc headers/handles, intern entries and bounded
+        // declaration names in addition to the retained evidence tables.
+        let n = output.len();
+        let nodes = 1 + 4 * n;
+        let retained = size_of::<ScanCheckResult>()
+            + nodes * (size_of::<super::RawNode>() + 3 * size_of::<usize>())
+            + (1 + 2 * n) * size_of::<(usize, ExprId)>()
+            + n * (size_of::<Emit>() + size_of::<Judgment>() + "entry[255]after_store[255]".len());
+        budget.reserve(
+            Work {
+                expression_nodes: nodes as u64,
+                ..Work::default()
+            },
+            Peaks {
+                retained_bytes: retained as u64,
+                live_nodes: s.len() as u64,
+            },
+        )?;
         let mut raw = RawExprArena::new();
         let mut prefix = raw.bv(BvVal::zero(32));
         let mut bindings = Vec::with_capacity(output.len() * 2);
@@ -825,7 +885,7 @@ pub fn check(
     }
     run.execute(&mut s, budget)?;
     let before = s.len();
-    let scan = run.scan_goals(&mut s)?;
+    let scan = run.scan_goals(&mut s, budget)?;
     let valid = run
         .goals
         .iter()
