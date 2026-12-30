@@ -481,18 +481,22 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertNotIn("helper_secret_name", res.image_filename)
         run = subprocess.run([str(res.output_path)], check=False)
         self.assertEqual(run.returncode, 0)
-        # Valid sectionless ELF64 (e_shnum == 0, e_shoff == 0) bypasses GNU strip cleanly.
+        # Valid loadable sectionless ELF64 (e_shnum == 0, e_shoff == 0) bypasses GNU strip cleanly.
+        import struct
+
         sl = self.src / "sectionless.elf"
-        hdr = bytearray(64)
-        hdr[:4] = b"\x7fELF"
-        hdr[4] = 2  # ELFCLASS64
-        hdr[5] = 1  # ELFDATA2LSB
-        hdr[6] = 1  # EV_CURRENT
-        sl.write_bytes(bytes(hdr))
+        blob = bytearray(128)
+        blob[:4] = b"\x7fELF"
+        blob[4] = 2  # ELFCLASS64
+        blob[5] = 1  # ELFDATA2LSB
+        blob[6] = 1  # EV_CURRENT
+        struct.pack_into("<HHIQQQIHHHHHH", blob, 16, 2, 62, 1, 0x400078, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+        struct.pack_into("<IIQQQQQQ", blob, 64, 1, 5, 0, 0x400000, 0x400000, 128, 128, 0x1000)
+        sl.write_bytes(bytes(blob))
         sl_res = strip_nonsemantic(sl, self.tmp / "stripped_sl")
-        self.assertTrue(sl_res.stripped_with_tools)
-        self.assertEqual(sl_res.pt_load_count_before, 0)
-        self.assertEqual(sl_res.pt_load_count_after, 0)
+        self.assertFalse(sl_res.stripped_with_tools)
+        self.assertEqual(sl_res.pt_load_count_before, 1)
+        self.assertEqual(sl_res.pt_load_count_after, 1)
 
     def test_extra_helium_review_guards(self) -> None:
         # Trailing newline in digest or task_id rejected.

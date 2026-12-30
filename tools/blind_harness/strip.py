@@ -242,7 +242,7 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
                             check=True,
                             capture_output=True,
                         )
-            stripped_ok = True
+                stripped_ok = True
             after_ph, _, after_secs = _elf_snapshot(tmp_out)
             after_loads = sum(1 for r in after_ph if r[0] == 1)
             if before_ph != after_ph:
