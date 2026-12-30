@@ -323,6 +323,8 @@ int main(int argc, char **argv) {
         with self.assertRaises(SchemaError):
             ArmDriver(CUSTOM_IR_BIN, json.loads, base_args=("bad\x00arg",))
         with self.assertRaises(SchemaError):
+            ArmDriver(CUSTOM_IR_BIN, json.loads, pinned_output="yes")  # type: ignore[arg-type]
+        with self.assertRaises(SchemaError):
             make_blind_equiv_driver(CUSTOM_IR_BIN, cache_dir_name="other")
 
         copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
@@ -336,6 +338,21 @@ int main(int argc, char **argv) {
             binding = ct.task.binding
             expected = f"{binding.subject_sha256s[0]}:{binding.subject_sha256s[1]}".encode("ascii")
             cert = struct.pack("<Q", len(expected)) + expected + b"proof-body"
+
+            # Conflicting verifier/checker kwargs must fail fast.
+            dummy_checker = root / "dummy"
+            dummy_checker.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            dummy_checker.chmod(0o700)
+            noop_v = lambda _p, _b, _c: VerificationResult(False, None, "no", 1)
+            for kwargs in (
+                {"verifier_fn": noop_v, "checker_bin": dummy_checker},
+                {"verifier_fn": noop_v, "expected_problem_builder": lambda _p, _b: b"x"},
+                {"expected_problem_builder": lambda _p, _b: b"x"},
+                {"live_verifier_fn": noop_v, "live_check_fn": noop_v},
+            ):
+                with self.subTest(kwargs=sorted(kwargs)):
+                    with self.assertRaises(SchemaError):
+                        run_blind_eval(corpus, CUSTOM_IR_BIN, root / "bad_kw", arms=(Arm.B,), **kwargs)
 
             # Compiled C probe verifies argv == ["/program", "blind-equiv", "--arm", <ARM>],
             # writes framed cert to cache/proof.cert, and prints w7_submission_v2 JSON.
@@ -437,6 +454,26 @@ int main(int argc, char **argv) {
             rec_nb, = no_builder.records_by_arm["B"]
             self.assertEqual(rec_nb.outcome, OutcomeKind.REJECTED)
             self.assertEqual(rec_nb.rejection_reason, "checker_rejected:missing_trusted_expected_builder")
+
+            # ArmDriver.pinned_output=True mounts a fresh /proc inside the driver namespace.
+            proc_probe = root / "proc_probe"
+            subprocess.run(
+                [
+                    "gcc", "-x", "c", "-", "-o", str(proc_probe),
+                ],
+                input="#include <unistd.h>\nint main(void) { return access(\"/proc/self/fd\", F_OK) == 0 ? 0 : 19; }\n",
+                text=True, check=True,
+            )
+            pinned_off = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_pin_off", arms=(Arm.B,),
+                driver=ArmDriver(proc_probe, json.loads, pinned_output=False),
+            )
+            self.assertEqual(pinned_off.records_by_arm["B"][0].first_failed_milestone, "driver_exit_19")
+            pinned_on = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "caches_pin_on", arms=(Arm.B,),
+                driver=ArmDriver(proc_probe, json.loads, pinned_output=True),
+            )
+            self.assertEqual(pinned_on.records_by_arm["B"][0].rejection_reason, "malformed_submission")
 
     def test_unverifiable_overflow_owner_fails_closed(self) -> None:
         for overflow in (None, 0, os.geteuid()):

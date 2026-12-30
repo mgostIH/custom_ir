@@ -9,9 +9,13 @@ import json
 import math
 import os
 from pathlib import Path
+import selectors
+import signal
 import stat
 import struct
 import subprocess
+import threading
+import time
 from typing import Any
 
 from .adjudicate import VerifierFn
@@ -36,7 +40,9 @@ MAX_JSON_DEPTH = 64
 DEFAULT_MAX_JSON_BYTES = 1 << 20
 DEFAULT_MAX_CERT_BYTES = 128 << 20
 DEFAULT_MAX_EXPECTED_BYTES = 64 << 20
+DEFAULT_MAX_STDERR_BYTES = 64 << 10
 ORIGINAL_IR_SCOPE_TAG = "original_ir"
+MACHINE_SCOPE_TAG = "machine"
 
 ExpectedProblemBuilder = Callable[[tuple[Path, ...], EvaluationBinding], bytes]
 
@@ -443,14 +449,25 @@ def _verify_subject_snapshots(paths: tuple[Path, ...], binding: EvaluationBindin
     if not isinstance(paths, (tuple, list)) or len(paths) != len(binding.subject_sha256s):
         return "subject_snapshot_count_mismatch"
     for path, expected_sha in zip(paths, binding.subject_sha256s, strict=True):
-        if not isinstance(path, Path) or path.is_symlink():
+        if not isinstance(path, Path):
             return "invalid_subject_snapshot_path"
         try:
+            if path.is_symlink():
+                return "invalid_subject_snapshot_path"
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except ValueError:
+            return "invalid_subject_snapshot_path"
+        except OSError:
+            return "unreadable_subject_snapshot"
+        try:
             with os.fdopen(fd, "rb") as stream:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     return "non_regular_subject_snapshot"
+                if st.st_uid != os.geteuid():
+                    return "unowned_subject_snapshot"
+                if st.st_nlink != 1:
+                    return "hardlinked_subject_snapshot"
                 if stat.S_IMODE(st.st_mode) != 0o400:
                     return "mutable_subject_snapshot"
                 digest = hashlib.sha256()
@@ -470,6 +487,106 @@ def _sanitize_stderr(stderr: bytes | None, *, limit: int = 200) -> str:
     return " ".join(text.split())
 
 
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        proc.kill()
+
+
+def _run_checker_bounded(
+    checker_bin: Path,
+    framed: bytes,
+    *,
+    timeout_s: float,
+    max_stderr_bytes: int,
+) -> tuple[int, bytes, bool, BaseException | None]:
+    """Run `[checker_bin, 'lifted']` with bounded stderr, clean env, and process-group kill."""
+    cmd = [str(checker_bin), "lifted"]
+    deadline = time.monotonic() + timeout_s
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        env={"PATH": os.defpath},
+        shell=False,
+        start_new_session=True,
+    )
+    write_err: list[BaseException] = []
+
+    def _write_stdin() -> None:
+        pipe = proc.stdin
+        if pipe is None:
+            return
+        try:
+            view = memoryview(framed)
+            offset = 0
+            while offset < len(view):
+                written = pipe.write(view[offset : offset + 65536])
+                if not written:
+                    break
+                offset += written
+        except BrokenPipeError:
+            pass
+        except OSError as exc:
+            write_err.append(exc)
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    writer = threading.Thread(target=_write_stdin, daemon=True)
+    writer.start()
+    stderr = bytearray()
+    stderr_exceeded = False
+    try:
+        assert proc.stderr is not None
+        with selectors.DefaultSelector() as reader:
+            reader.register(proc.stderr, selectors.EVENT_READ)
+            while reader.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (ready := reader.select(remaining)):
+                    raise subprocess.TimeoutExpired(cmd, timeout_s)
+                for key, _ in ready:
+                    room = max_stderr_bytes - len(stderr)
+                    chunk = os.read(key.fd, min(65536, room + 1))
+                    if not chunk:
+                        reader.unregister(key.fd)
+                    elif len(chunk) > room:
+                        stderr_exceeded = True
+                        _kill_process_group(proc)
+                        reader.unregister(key.fd)
+                    else:
+                        stderr.extend(chunk)
+        remaining = deadline - time.monotonic()
+        if stderr_exceeded:
+            code = proc.wait()
+        elif remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout_s)
+        else:
+            code = proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        proc.wait()
+        raise
+    finally:
+        if proc.poll() is None:
+            _kill_process_group(proc)
+            proc.wait()
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        writer.join(timeout=1.0)
+    return (code, bytes(stderr), stderr_exceeded, write_err[0] if write_err else None)
+
+
 def make_standalone_verifier(
     checker_bin: Path,
     *,
@@ -478,6 +595,7 @@ def make_standalone_verifier(
     timeout_s: float = 30.0,
     max_expected_bytes: int = DEFAULT_MAX_EXPECTED_BYTES,
     max_certificate_bytes: int = DEFAULT_MAX_CERT_BYTES,
+    max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
 ) -> VerifierFn:
     """Build a fail-closed standalone checker verifier invoking `<checker_bin> lifted`.
 
@@ -486,11 +604,14 @@ def make_standalone_verifier(
     and `EvaluationBinding`, and byte-equal `expected` is required before invoking the
     checker. `TheoremScope.PORTABLE_ORIGINAL_IR` is accepted only when explicitly
     requested alongside a builder tagged `scope_tag == "original_ir"`.
+    `subprocess.TimeoutExpired` propagates so `adjudicate_submission` records
+    `INCOMPLETE/TIMEOUT` instead of `REJECTED`.
     """
     if expected_scope not in _SUPPORTED_VERIFIER_SCOPES:
         raise SchemaError(f"unsupported standalone verifier scope: {expected_scope!r}")
     _require_strict_int(max_expected_bytes, "max_expected_bytes", minimum=0)
     _require_strict_int(max_certificate_bytes, "max_certificate_bytes", minimum=0)
+    _require_strict_int(max_stderr_bytes, "max_stderr_bytes", minimum=0)
     timeout_val = _require_nonneg_float(timeout_s, "timeout_s")
     if timeout_val <= 0.0:
         raise SchemaError("timeout_s must be strictly positive")
@@ -515,12 +636,19 @@ def make_standalone_verifier(
         builder_tag = getattr(expected_problem_builder, "scope_tag", None)
         if expected_scope == TheoremScope.PORTABLE_ORIGINAL_IR and builder_tag != ORIGINAL_IR_SCOPE_TAG:
             return VerificationResult(False, None, "original_ir_builder_untagged", work)
-        if expected_scope == TheoremScope.PORTABLE_MACHINE and builder_tag == ORIGINAL_IR_SCOPE_TAG:
+        if expected_scope == TheoremScope.PORTABLE_MACHINE and builder_tag not in (None, MACHINE_SCOPE_TAG):
             return VerificationResult(False, None, "builder_scope_tag_mismatch", work)
 
         snap_err = _verify_subject_snapshots(paths, binding)
         if snap_err is not None:
             return VerificationResult(False, None, snap_err, work)
+
+        try:
+            st = os.stat(checker_bin)
+        except OSError:
+            return VerificationResult(False, None, "checker_bin_unavailable", work)
+        if not stat.S_ISREG(st.st_mode) or not os.access(checker_bin, os.X_OK):
+            return VerificationResult(False, None, "checker_bin_unavailable", work)
 
         try:
             built_expected = expected_problem_builder(paths, binding)
@@ -536,34 +664,27 @@ def make_standalone_verifier(
         if not hmac.compare_digest(expected, built_expected):
             return VerificationResult(False, None, "expected_problem_mismatch", work)
 
-        try:
-            st = os.stat(checker_bin)
-        except OSError:
-            return VerificationResult(False, None, "checker_bin_unavailable", work)
-        if not stat.S_ISREG(st.st_mode) or not os.access(checker_bin, os.X_OK):
-            return VerificationResult(False, None, "checker_bin_unavailable", work)
-
         framed = struct.pack("<Q", len(built_expected)) + built_expected + packet
         try:
-            proc = subprocess.run(
-                [str(checker_bin), "lifted"],
-                input=framed,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=timeout_val,
-                check=False,
-                env={"PATH": os.defpath},
-                shell=False,
+            returncode, stderr, stderr_exceeded, stdin_err = _run_checker_bounded(
+                checker_bin,
+                framed,
+                timeout_s=timeout_val,
+                max_stderr_bytes=max_stderr_bytes,
             )
         except subprocess.TimeoutExpired:
-            return VerificationResult(False, None, f"checker_timeout_after_{timeout_val:.3f}s", work)
+            raise
         except OSError as exc:
             return VerificationResult(False, None, f"checker_exec_failed:{type(exc).__name__}", work)
 
-        if proc.returncode != 0:
-            err = _sanitize_stderr(proc.stderr)
-            detail = f"checker_exit_{proc.returncode}" + (f":{err}" if err else "")
+        if stderr_exceeded:
+            return VerificationResult(False, None, "checker_stderr_limit_exceeded", work)
+        if returncode != 0:
+            err = _sanitize_stderr(stderr)
+            detail = f"checker_exit_{returncode}" + (f":{err}" if err else "")
             return VerificationResult(False, None, detail, work)
+        if stdin_err is not None:
+            return VerificationResult(False, None, f"checker_stdin_failed:{type(stdin_err).__name__}", work)
         return VerificationResult(True, expected_scope, "standalone_checker_ok", work)
 
     return verify

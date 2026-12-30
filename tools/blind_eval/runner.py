@@ -100,6 +100,7 @@ class ArmDriver:
     decode: Callable[[bytes], SubmittedResult] | None = None
     base_args: tuple[str, ...] = ()
     decode_with_context: Callable[[bytes, Path, Arm], SubmittedResult] | None = None
+    pinned_output: bool = False
 
     def __post_init__(self) -> None:
         if (self.decode is None) == (self.decode_with_context is None):
@@ -108,6 +109,8 @@ class ArmDriver:
             not isinstance(arg, str) or "\x00" in arg for arg in self.base_args
         ):
             raise SchemaError("ArmDriver.base_args must be a tuple of NUL-free strings")
+        if type(self.pinned_output) is not bool:
+            raise SchemaError("ArmDriver.pinned_output must be boolean")
 
 
 def make_blind_equiv_driver(
@@ -299,12 +302,13 @@ def run_blind_eval(
     if not arms:
         raise SchemaError("at least one arm is required")
 
-    effective_verifier = verifier_fn
-    if effective_verifier is None and checker_bin is not None:
-        effective_verifier = make_standalone_verifier(
-            checker_bin,
-            expected_problem_builder=expected_problem_builder,
-        )
+    if verifier_fn is not None and (checker_bin is not None or expected_problem_builder is not None):
+        raise SchemaError("cannot combine verifier_fn with checker_bin or expected_problem_builder")
+    if checker_bin is None and expected_problem_builder is not None:
+        raise SchemaError("expected_problem_builder requires checker_bin")
+    if live_verifier_fn is not None and live_check_fn is not None:
+        raise SchemaError("cannot combine live_verifier_fn with live_check_fn")
+
     effective_live_verifier = (
         live_verifier_fn
         if live_verifier_fn is not None
@@ -330,7 +334,9 @@ def run_blind_eval(
         return _run_arms(
             corpus.tasks if tasks is None else tasks, arms, resolved_bin, abs_cache_root,
             abs_private_root, snap_parent, bootstrap_resamples, driver,
-            effective_verifier, effective_live_verifier, replay,
+            verifier_fn, effective_live_verifier, replay,
+            checker_bin=checker_bin,
+            expected_problem_builder=expected_problem_builder,
         )
 
 
@@ -339,6 +345,9 @@ def _run_arms(
     abs_cache_root: Path, abs_private_root: Path, snap_parent: Path, bootstrap_resamples: int,
     driver: ArmDriver | None, verifier_fn: VerifierFn | None,
     live_verifier_fn: VerifierFn | None, replay: WitnessReplayFn | None,
+    *,
+    checker_bin: Path | None = None,
+    expected_problem_builder: ExpectedProblemBuilder | None = None,
 ) -> EvalReport:
     # Execute strictly in opaque `task_id` order so evaluation schedule never
     # leaks corpus construction or polarity ordering across arms.
@@ -437,6 +446,7 @@ def _run_arms(
                             view,
                             cdir,
                             max(0.0, pub.max_wall_seconds - total_wall),
+                            pinned_output=driver.pinned_output,
                         )
                         if proc.returncode != 0:
                             inc_reason = IncompleteReason.DRIVER_FAILED
@@ -488,6 +498,19 @@ def _run_arms(
                     metrics=ResourceMetrics(wall_seconds=total_wall),
                     notes=milestone,
                 )
+            task_verifier = (
+                verifier_fn
+                if verifier_fn is not None
+                else (
+                    make_standalone_verifier(
+                        checker_bin,
+                        expected_problem_builder=expected_problem_builder,
+                        timeout_s=pub.max_wall_seconds,
+                    )
+                    if checker_bin is not None
+                    else None
+                )
+            )
             rec = adjudicate_submission(
                 pub, abs_pub_dir, ct.truth, submission,
                 discovery_root=Path("/task"),
@@ -496,7 +519,7 @@ def _run_arms(
                 private_paths=(abs_private_root,),
                 runner_wall_seconds=total_wall,
                 runner_work_units=0,
-                verifier_fn=verifier_fn,
+                verifier_fn=task_verifier,
                 live_verifier_fn=live_verifier_fn,
                 witness_replay_fn=replay,
                 snapshot_parent=snap_parent,
