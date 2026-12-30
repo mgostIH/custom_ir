@@ -2,7 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use ir_sat::compare::{DisjointIoDomain, IoPlacement};
+use ir_sat::{
+    compare::{DisjointIoDomain, IoPlacement},
+    discovery::blind_export::{ExportClassification, PacketGrade, verify_packet_standalone},
+    proof::export_v2::symbolic::{Packet, Standalone},
+};
 
 use crate::blind::{
     arms_abc::{
@@ -14,8 +18,8 @@ use crate::blind::{
     manifest::{ArmManifest, arm_manifest},
     spec::{
         BlindArm, BlindMilestone, BlindOutcome, BlindSubmission, BlindTaskSpec, BlindWitness,
-        IncompleteReason, TheoremScope, publish_certificate_atomic_for_inputs,
-        validate_witness_against_spec,
+        IncompleteReason, MAX_CERTIFICATE_BYTES, TheoremScope,
+        publish_certificate_atomic_for_inputs, validate_witness_against_spec,
     },
 };
 
@@ -262,10 +266,23 @@ pub fn run_blind_equiv(spec: &BlindTaskSpec, arm: BlindArm) -> BlindSubmission {
 }
 
 /// Run the deterministic blind-equivalence driver with an optional Wave 2 engine hook.
+/// Passing no standalone checker ensures unchecked hooks can never promote
+/// `PortableTheorem` with `proof_origin = "independent_checker"`.
 pub fn run_blind_equiv_with_hook(
     spec: &BlindTaskSpec,
     arm: BlindArm,
     hook: Option<&mut dyn BlindEngineHook>,
+) -> BlindSubmission {
+    run_blind_equiv_with_hook_and_checker(spec, arm, hook, None)
+}
+
+/// Run the deterministic blind-equivalence driver with an optional Wave 2 engine
+/// hook and an optional trusted standalone `ir-cert-check` handle.
+pub fn run_blind_equiv_with_hook_and_checker(
+    spec: &BlindTaskSpec,
+    arm: BlindArm,
+    hook: Option<&mut dyn BlindEngineHook>,
+    checker: Option<&Standalone>,
 ) -> BlindSubmission {
     let manifest = arm_manifest(arm);
     let mut state = DriverState::new(spec, arm);
@@ -755,6 +772,56 @@ pub fn run_blind_equiv_with_hook(
                     "cannot emit portable_theorem without cache_dir for certificate persistence",
                 );
             };
+            let Some(standalone) = checker else {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook portable_theorem lacks standalone ir-cert-check verification",
+                );
+            };
+            let Some((expected, cert)) = parse_framed_packet(&certificate_bytes) else {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook portable_theorem is not a valid framed symbolic packet",
+                );
+            };
+            let grade = match theorem_scope {
+                TheoremScope::PortableMachine => PacketGrade::Machine,
+                TheoremScope::PortableOriginalIr => PacketGrade::Math,
+                TheoremScope::Conditional
+                | TheoremScope::PartialCorrectness
+                | TheoremScope::CheckedArithLemma
+                | TheoremScope::RefutedVc => {
+                    return state.finish_incomplete(
+                        IncompleteReason::CheckerUnsupported,
+                        "verify",
+                        "hook returned disallowed theorem_scope for portable verification",
+                    );
+                }
+            };
+            let packet = Packet {
+                expected: expected.to_vec(),
+                certificate: cert.to_vec(),
+            };
+            match verify_packet_standalone(grade, &packet, Some(standalone), MAX_CERTIFICATE_BYTES)
+            {
+                ExportClassification::PortableMachine { checker_work, .. }
+                | ExportClassification::PortableMath { checker_work, .. } => {
+                    state.sub.metrics.checker_work = state
+                        .sub
+                        .metrics
+                        .checker_work
+                        .saturating_add(checker_work);
+                }
+                ExportClassification::LiveTheoremOnly { reason } => {
+                    return state.finish_incomplete(
+                        IncompleteReason::CheckerUnsupported,
+                        "verify",
+                        format!("standalone checker rejected hook certificate: {reason}"),
+                    );
+                }
+            }
             let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
             let published = match publish_certificate_atomic_for_inputs(
                 cache_dir,
@@ -900,6 +967,19 @@ pub fn run_blind_equiv_with_hook(
             notes,
         } => state.finish_incomplete(reason, first_failed_milestone, notes),
     }
+}
+
+fn parse_framed_packet(framed: &[u8]) -> Option<(&[u8], &[u8])> {
+    if framed.len() < 8 {
+        return None;
+    }
+    let expected_len = usize::try_from(u64::from_le_bytes(framed[..8].try_into().ok()?)).ok()?;
+    let rest = &framed[8..];
+    if expected_len == 0 || expected_len >= rest.len() {
+        return None;
+    }
+    let (expected, certificate) = rest.split_at(expected_len);
+    Some((expected, certificate))
 }
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {

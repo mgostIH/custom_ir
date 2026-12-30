@@ -45,13 +45,21 @@ pub enum ExportClassification {
     },
 }
 
-fn framed_digest(packet: &Packet) -> [u8; 32] {
+fn framed_bytes(packet: &Packet) -> Vec<u8> {
     let header = (packet.expected.len() as u64).to_le_bytes();
-    arch_common::sha256::digest_parts([
-        header.as_slice(),
-        packet.expected.as_slice(),
-        packet.certificate.as_slice(),
-    ])
+    let mut out = Vec::with_capacity(
+        FRAME_HEADER_BYTES
+            .saturating_add(packet.expected.len())
+            .saturating_add(packet.certificate.len()),
+    );
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&packet.expected);
+    out.extend_from_slice(&packet.certificate);
+    out
+}
+
+fn framed_digest(bytes: &[u8]) -> [u8; 32] {
+    arch_common::sha256::digest(bytes)
 }
 
 /// Verifies an already-exported symbolic `Packet` via the standalone
@@ -120,8 +128,8 @@ pub fn verify_packet_standalone(
         };
     }
 
-    let bytes = packet.certificate.clone();
-    let sha256 = framed_digest(packet);
+    let bytes = framed_bytes(packet);
+    let sha256 = framed_digest(&bytes);
     let checker_work = total_bytes as u64;
     match grade {
         PacketGrade::Math => ExportClassification::PortableMath {

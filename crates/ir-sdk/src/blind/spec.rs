@@ -1143,15 +1143,78 @@ pub(crate) fn publish_certificate_atomic_for_inputs_checked(
     if cache_dir.as_os_str().is_empty() {
         return Err(BlindSpecError::new("refusing empty cache_dir"));
     }
-    if bytes.is_empty() {
-        return Err(BlindSpecError::new("refusing to write empty certificate"));
-    }
-    if bytes.len() > MAX_CERTIFICATE_BYTES {
+    let dest = cache_dir.join(CERTIFICATE_FILENAME);
+    write_output_atomic_for_inputs_checked(
+        &dest,
+        bytes,
+        protected_inputs,
+        MAX_CERTIFICATE_BYTES,
+        before_rename,
+    )
+}
+
+/// Atomically publish `bytes` to `dest` using fd-pinned directory traversal
+/// and multi-hop alias checks against `protected_inputs`.
+pub fn write_output_atomic_for_inputs(
+    dest: &Path,
+    bytes: &[u8],
+    protected_inputs: &[&Path],
+    max_bytes: usize,
+) -> Result<PublishedCertificate, BlindSpecError> {
+    write_output_atomic_for_inputs_checked(dest, bytes, protected_inputs, max_bytes, || Ok(()))
+}
+
+/// Read `cache_dir/certificate.bin` via `read_regular_nofollow` and copy it
+/// atomically to `dest` without allowing symlink or input/output aliasing.
+pub fn copy_certificate_checked(
+    cache_dir: &Path,
+    rel: &str,
+    dest: &Path,
+    protected_inputs: &[&Path],
+) -> Result<PublishedCertificate, BlindSpecError> {
+    if rel != CERTIFICATE_FILENAME {
         return Err(BlindSpecError::new(format!(
-            "certificate exceeds {MAX_CERTIFICATE_BYTES}-byte limit"
+            "unexpected certificate relative path {rel:?}"
         )));
     }
-    let dest = cache_dir.join(CERTIFICATE_FILENAME);
+    let src = cache_dir.join(CERTIFICATE_FILENAME);
+    let bytes = read_regular_nofollow(&src, MAX_CERTIFICATE_BYTES)?;
+    let mut protected = Vec::with_capacity(protected_inputs.len() + 1);
+    protected.extend_from_slice(protected_inputs);
+    protected.push(src.as_path());
+    write_output_atomic_for_inputs(dest, &bytes, &protected, MAX_CERTIFICATE_BYTES)
+}
+
+fn write_output_atomic_for_inputs_checked(
+    dest: &Path,
+    bytes: &[u8],
+    protected_inputs: &[&Path],
+    max_bytes: usize,
+    before_rename: impl FnOnce() -> Result<(), String>,
+) -> Result<PublishedCertificate, BlindSpecError> {
+    if dest.as_os_str().is_empty() {
+        return Err(BlindSpecError::new("refusing empty output path"));
+    }
+    let Some(leaf_os) = dest.file_name() else {
+        return Err(BlindSpecError::new(format!(
+            "output path missing filename: {}",
+            dest.display()
+        )));
+    };
+    let leaf = leaf_os.to_owned();
+    let cache_dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if bytes.is_empty() {
+        return Err(BlindSpecError::new("refusing to write empty output"));
+    }
+    if bytes.len() > max_bytes {
+        return Err(BlindSpecError::new(format!(
+            "output exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let dest = dest.to_path_buf();
 
     // Preflight input aliasing (including multi-hop dangling symlinks and ELOOP)
     // before creating any directories.
@@ -1168,14 +1231,14 @@ pub(crate) fn publish_certificate_atomic_for_inputs_checked(
             Err(e) => {
                 created_guard.rollback();
                 return Err(BlindSpecError::new(format!(
-                    "cannot clone cache_dir fd {}: {e}",
+                    "cannot clone output parent fd {}: {e}",
                     cache_dir.display()
                 )));
             }
         };
         let pinned = match ir_core::io::PinnedOutput::from_dir_fd(
             dir_fd,
-            std::ffi::OsString::from(CERTIFICATE_FILENAME),
+            leaf.clone(),
             dest.clone(),
             WritePolicy::Replace,
         ) {
@@ -1263,7 +1326,7 @@ pub(crate) fn publish_certificate_atomic_for_inputs_checked(
     };
 
     Ok(PublishedCertificate {
-        relative_path: CERTIFICATE_FILENAME.to_owned(),
+        relative_path: leaf.to_string_lossy().into_owned(),
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")

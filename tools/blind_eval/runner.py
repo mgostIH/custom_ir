@@ -119,7 +119,7 @@ def make_blind_equiv_driver(
     custom_ir_bin: Path,
     cache_dir_name: str = "cache",
     *,
-    pinned_output: bool = False,
+    pinned_output: bool = True,
 ) -> ArmDriver:
     """Create an `ArmDriver` invoking `<custom_ir_bin> blind-equiv --arm <ARM>`."""
     if cache_dir_name != "cache":

@@ -2,18 +2,20 @@
 //! All admission, discovery, replay, and serialization live in `ir-sdk::blind`.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
-    fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
 };
 
 use ir_sdk::blind::{
     AdvancedEngineHook, BlindArm, BlindCliArgs, BlindTaskSpec, CERTIFICATE_FILENAME, SUPPORTED_ABI,
-    run_blind_equiv_with_hook,
+    copy_certificate_checked, run_blind_equiv_with_hook, write_output_atomic_for_inputs,
 };
+
+const MAX_JSON_OUTPUT_BYTES: usize = 4 << 20;
 
 pub(crate) fn help_blind() -> &'static str {
     "Usage:
@@ -46,18 +48,28 @@ fn next_val<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn parse_u64_hex_or_dec(raw: &str, label: &str) -> Result<u64, String> {
+fn parse_u64_strict(raw: &str, label: &str, allow_hex: bool) -> Result<u64, String> {
     let trimmed = raw.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex {label} {raw:?}: {e}"))
-    } else {
-        trimmed
-            .parse::<u64>()
-            .map_err(|e| format!("invalid {label} {raw:?}: {e}"))
+    if trimmed.is_empty() || trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return Err(format!("invalid {label} {raw:?}"));
     }
+    if allow_hex
+        && let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex {label} {raw:?}"));
+        }
+        return u64::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex {label} {raw:?}: {e}"));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {label} {raw:?}"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|e| format!("invalid {label} {raw:?}: {e}"))
 }
 
 fn parse_opt_str(val: &OsString, flag: &str) -> Result<String, String> {
@@ -67,16 +79,17 @@ fn parse_opt_str(val: &OsString, flag: &str) -> Result<String, String> {
 }
 
 fn run_inner(args: &[OsString]) -> Result<(), String> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut arm: Option<BlindArm> = None;
     let mut public_task: Option<PathBuf> = None;
     let mut ref_path: Option<PathBuf> = None;
     let mut ref_entry: Option<u64> = None;
     let mut cand_path: Option<PathBuf> = None;
     let mut cand_entry: Option<u64> = None;
-    let mut min_len: u64 = 0;
-    let mut max_len: Option<u64> = None;
-    let mut max_wall_s: f64 = 30.0;
-    let mut max_work_units: u64 = 1_000_000;
+    let mut min_len: Option<u64> = None;
+    let mut max_len: Option<Option<u64>> = None;
+    let mut max_wall_s: Option<f64> = None;
+    let mut max_work_units: Option<u64> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut cert_out: Option<PathBuf> = None;
@@ -86,6 +99,9 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
         let flag = args[i]
             .to_str()
             .ok_or_else(|| format!("non-UTF-8 argument {:?}", args[i]))?;
+        if !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate option {flag:?}"));
+        }
         match flag {
             "--arm" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
@@ -97,41 +113,42 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
             "--ref" => ref_path = Some(PathBuf::from(next_val(args, &mut i, flag)?)),
             "--ref-entry" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                ref_entry = Some(parse_u64_hex_or_dec(&s, flag)?);
+                ref_entry = Some(parse_u64_strict(&s, flag, true)?);
             }
             "--cand" => cand_path = Some(PathBuf::from(next_val(args, &mut i, flag)?)),
             "--cand-entry" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                cand_entry = Some(parse_u64_hex_or_dec(&s, flag)?);
+                cand_entry = Some(parse_u64_strict(&s, flag, true)?);
             }
             "--min-len" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                min_len = s
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid {flag} {s:?}: {e}"))?;
+                min_len = Some(parse_u64_strict(&s, flag, false)?);
             }
             "--max-len" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                max_len = if s == "none" || s == "null" {
+                max_len = Some(if s == "none" || s == "null" {
                     None
                 } else {
-                    Some(
-                        s.parse::<u64>()
-                            .map_err(|e| format!("invalid {flag} {s:?}: {e}"))?,
-                    )
-                };
+                    Some(parse_u64_strict(&s, flag, false)?)
+                });
             }
             "--max-wall-s" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                max_wall_s = s
+                let parsed = s
                     .parse::<f64>()
                     .map_err(|e| format!("invalid {flag} {s:?}: {e}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!("invalid {flag} {s:?}: must be finite and > 0"));
+                }
+                max_wall_s = Some(parsed);
             }
             "--max-work-units" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                max_work_units = s
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid {flag} {s:?}: {e}"))?;
+                let parsed = parse_u64_strict(&s, flag, false)?;
+                if parsed == 0 {
+                    return Err(format!("invalid {flag}: must be >= 1"));
+                }
+                max_work_units = Some(parsed);
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(args, &mut i, flag)?)),
             "--out-json" => out_json = Some(PathBuf::from(next_val(args, &mut i, flag)?)),
@@ -142,9 +159,23 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
     }
 
     let arm = arm.ok_or_else(|| "missing required --arm <ARM>".to_owned())?;
+    let mut public_task_path: Option<PathBuf> = None;
     let spec = match (ref_path, cand_path) {
         (None, None) => {
+            if ref_entry.is_some()
+                || cand_entry.is_some()
+                || min_len.is_some()
+                || max_len.is_some()
+                || max_wall_s.is_some()
+                || max_work_units.is_some()
+            {
+                return Err(
+                    "harness mode cannot combine standalone flags (--ref-entry/--cand-entry/--min-len/--max-len/--max-wall-s/--max-work-units)"
+                        .to_owned(),
+                );
+            }
             let task_path = public_task.unwrap_or_else(|| PathBuf::from("public_task.json"));
+            public_task_path = Some(task_path.clone());
             let eff_cache = cache_dir.unwrap_or_else(|| PathBuf::from("cache"));
             BlindTaskSpec::from_public_task(&task_path, Some(eff_cache))
                 .map_err(|e| e.to_string())?
@@ -158,11 +189,11 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
                 ref_entry,
                 cand_path: cp,
                 cand_entry,
-                min_len,
-                max_len,
+                min_len: min_len.unwrap_or(0),
+                max_len: max_len.unwrap_or(None),
                 abi: SUPPORTED_ABI.to_owned(),
-                max_wall_s,
-                max_work_units,
+                max_wall_s: max_wall_s.unwrap_or(30.0),
+                max_work_units: max_work_units.unwrap_or(1_000_000),
                 cache_dir,
             })
             .map_err(|e| e.to_string())?
@@ -170,33 +201,48 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
         _ => return Err("standalone mode requires both --ref and --cand".to_owned()),
     };
 
+    // Build full protected input list covering subjects, public_task.json, and cache/certificate.bin.
+    let mut protected_owned: Vec<PathBuf> = vec![
+        spec.subjects[0].path.clone(),
+        spec.subjects[1].path.clone(),
+    ];
+    if let Some(task_path) = public_task_path {
+        protected_owned.push(task_path);
+    }
+    if let Some(cdir) = &spec.cache_dir {
+        protected_owned.push(cdir.join(CERTIFICATE_FILENAME));
+    }
+
     let mut hook = AdvancedEngineHook::new();
     let submission = run_blind_equiv_with_hook(&spec, arm, Some(&mut hook));
+
     if let (Some(cert_dst), Some(cdir), Some(rel)) =
         (&cert_out, &spec.cache_dir, &submission.certificate_path)
     {
-        if rel != CERTIFICATE_FILENAME {
-            return Err(format!("unexpected certificate relative path {rel:?}"));
+        let mut protected_refs: Vec<&Path> =
+            protected_owned.iter().map(PathBuf::as_path).collect();
+        if let Some(json_dst) = &out_json {
+            protected_refs.push(json_dst.as_path());
         }
-        let src = cdir.join(CERTIFICATE_FILENAME);
-        let src_meta = fs::symlink_metadata(&src)
-            .map_err(|e| format!("failed to stat certificate {}: {e}", src.display()))?;
-        if !src_meta.file_type().is_file() {
-            return Err(format!("certificate source is not a regular file: {}", src.display()));
-        }
-        if let Ok(dst_meta) = fs::symlink_metadata(cert_dst)
-            && dst_meta.file_type().is_symlink()
-        {
-            return Err(format!("refusing symlink certificate destination {}", cert_dst.display()));
-        }
-        fs::copy(&src, cert_dst)
+        copy_certificate_checked(cdir, rel, cert_dst, &protected_refs)
             .map_err(|e| format!("failed to copy certificate {}: {e}", cert_dst.display()))?;
     }
 
     let json = submission.to_json_pretty().map_err(|e| e.to_string())?;
     if let Some(path) = out_json {
-        fs::write(&path, format!("{json}\n"))
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        let mut protected_refs: Vec<&Path> =
+            protected_owned.iter().map(PathBuf::as_path).collect();
+        if let Some(cert_dst) = &cert_out {
+            protected_refs.push(cert_dst.as_path());
+        }
+        let payload = format!("{json}\n");
+        write_output_atomic_for_inputs(
+            &path,
+            payload.as_bytes(),
+            &protected_refs,
+            MAX_JSON_OUTPUT_BYTES,
+        )
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     } else {
         let mut out = io::stdout().lock();
         writeln!(out, "{json}").map_err(|e| format!("failed to write stdout: {e}"))?;

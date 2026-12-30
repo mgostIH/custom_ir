@@ -1002,12 +1002,11 @@ fn blind_export_classifies_only_after_standalone_acceptance() {
             sha256,
             checker_work,
         } => {
-            assert!(!bytes.is_empty());
+            let expected_len = 8 + raw_pkt.expected.len() + raw_pkt.certificate.len();
+            assert_eq!(bytes.len(), expected_len);
+            assert_eq!(arch_common::sha256::digest(&bytes), expected_digest);
             assert_eq!(sha256, expected_digest);
-            assert_eq!(
-                checker_work,
-                (8 + raw_pkt.expected.len() + raw_pkt.certificate.len()) as u64
-            );
+            assert_eq!(checker_work, expected_len as u64);
         }
         other @ (ExportClassification::PortableMachine { .. }
         | ExportClassification::LiveTheoremOnly { .. }) => {

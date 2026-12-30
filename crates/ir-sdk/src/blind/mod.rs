@@ -13,7 +13,7 @@ pub use arms_abc::{
 };
 pub use driver::{
     BlindEngineHook, BlindHookContext, BlindHookOutcome, BlindHookResult, run_blind_equiv,
-    run_blind_equiv_with_hook,
+    run_blind_equiv_with_hook, run_blind_equiv_with_hook_and_checker,
 };
 pub use engine_hook::AdvancedEngineHook;
 pub use manifest::{ARM_MANIFESTS, ArmManifest, PAIRED_EDGES, SharingMode, arm_manifest};
@@ -21,8 +21,8 @@ pub use spec::{
     BlindArm, BlindCliArgs, BlindMetrics, BlindMilestone, BlindOutcome, BlindSpecError,
     BlindSubject, BlindSubmission, BlindTaskSpec, BlindTrack, BlindWitness, CERTIFICATE_FILENAME,
     IncompleteReason, PUBLIC_TASK_SCHEMA, PublishedCertificate, SUBMISSION_SCHEMA, SUPPORTED_ABI,
-    TheoremScope, publish_certificate_atomic_for_inputs, write_certificate_atomic,
-    write_certificate_atomic_for_inputs,
+    TheoremScope, copy_certificate_checked, publish_certificate_atomic_for_inputs,
+    write_certificate_atomic, write_certificate_atomic_for_inputs, write_output_atomic_for_inputs,
 };
 
 #[cfg(test)]
@@ -460,6 +460,19 @@ mod tests {
                 );
                 assert_eq!(sub.first_failed_milestone.as_deref(), Some("verify"));
             }
+        }
+
+        // 3b. Unverified hook claiming PortableTheorem without standalone checker is refused.
+        {
+            let mut h = PositiveHook(TheoremScope::PortableMachine, true);
+            let sub = run_blind_equiv_with_hook(&cached_spec, BlindArm::D, Some(&mut h));
+            assert_eq!(sub.claimed_outcome, BlindOutcome::Incomplete);
+            assert_eq!(
+                sub.incomplete_reason,
+                Some(IncompleteReason::CheckerUnsupported)
+            );
+            assert_eq!(sub.first_failed_milestone.as_deref(), Some("verify"));
+            assert!(!dir.join("cache_ok").join(CERTIFICATE_FILENAME).exists());
         }
 
         // 4. Hook over-budget work units (and overflow) must be rejected before accepting/persisting.

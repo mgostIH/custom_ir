@@ -589,6 +589,9 @@ struct OracleMeter {
     local_queries: usize,
     hits: usize,
     budget_stop: Option<&'static str>,
+    max_word_len: usize,
+    max_word_bytes: usize,
+    word_bytes_used: usize,
     seeded_map: BTreeMap<Box<[u8]>, bool>,
     local_memo: BTreeMap<Box<[u8]>, bool>,
     new_memberships: Vec<(Box<[u8]>, bool)>,
@@ -596,6 +599,20 @@ struct OracleMeter {
 }
 
 impl OracleMeter {
+    fn check_word_budget(&mut self, word: &[u8]) -> bool {
+        if word.len() > self.max_word_len {
+            self.budget_stop.get_or_insert("residual_budget_exceeded");
+            return false;
+        }
+        match self.word_bytes_used.checked_add(word.len()) {
+            Some(next) if next <= self.max_word_bytes => true,
+            _ => {
+                self.budget_stop.get_or_insert("residual_budget_exceeded");
+                false
+            }
+        }
+    }
+
     fn wall_exceeded(&self) -> bool {
         self.start.elapsed().as_millis() >= u128::from(self.max_wall_ms)
     }
@@ -653,9 +670,16 @@ impl OracleMeter {
             return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
         }
         if self.reuse_store && let Some(accepted) = answer.as_bool() {
-            let boxed: Box<[u8]> = word.into();
-            self.new_memberships.push((boxed.clone(), accepted));
-            self.local_memo.insert(boxed, accepted);
+            if let Some(next_bytes) = self.word_bytes_used.checked_add(word.len())
+                && next_bytes <= self.max_word_bytes
+            {
+                self.word_bytes_used = next_bytes;
+                let boxed: Box<[u8]> = word.into();
+                self.new_memberships.push((boxed.clone(), accepted));
+                self.local_memo.insert(boxed, accepted);
+            } else {
+                self.budget_stop.get_or_insert("residual_budget_exceeded");
+            }
         }
         answer
     }
@@ -744,6 +768,9 @@ fn run_residual_step(
         local_queries: 0,
         hits: state.metrics.evidence_hits,
         budget_stop: None,
+        max_word_len: input.learning_budget.max_word_len,
+        max_word_bytes: input.learning_budget.max_word_bytes,
+        word_bytes_used: 0,
         seeded_map,
         local_memo,
         new_memberships: Vec::new(),
@@ -777,6 +804,10 @@ fn run_residual_step(
                     meter.charge_empty_cex();
                     cex_failures = cex_failures.saturating_add(1);
                     continue;
+                }
+                if !meter.check_word_budget(cex) {
+                    outcome = LearningOutcome::BudgetExceeded("max_word_len/max_word_bytes limit");
+                    break;
                 }
                 let actual = meter.query(cex, input.oracle);
                 let expected_acc = match actual {
@@ -1721,7 +1752,7 @@ fn run_stream_obligation_step(
         .saturating_add(stats.affine_checks)
         .saturating_add(stats.affine_reads)
         .max(1);
-    let budget_ok = state.charge_work_within(check_work, &mut unit_rem);
+    let budget_ok = state.settle_work_within(check_work, &mut unit_rem);
     record_stream_verdict(state, verdict, stats, budget_ok)
 }
 
