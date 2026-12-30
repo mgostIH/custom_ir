@@ -3,9 +3,110 @@
 use crate::bitvec::{amount, bit};
 use crate::error::{ErrorLocation, Result};
 use crate::machine::Operation;
-use crate::{CheckedBitVector as Bits, CheckerBudget};
+use crate::{CheckedBitVector as Bits, CheckerBudget, Expr, ExprId, Op, Sort};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::num::NonZeroU16;
+
+/// On-demand concrete array views. A seed may come after the predicate in
+/// the DAG; its indices and values were checked to be literals.
+pub(crate) struct Arrays<'a> {
+    pub nodes: &'a [Expr],
+    pub values: &'a [Option<Cow<'a, Bits>>],
+    pub slots: &'a [Option<ExprId>],
+    pub at: ErrorLocation,
+}
+
+impl<'a> Arrays<'a> {
+    fn word(&self, x: ExprId) -> &'a Bits {
+        if let Op::Bits(bits) = &self.nodes[x.0 as usize].op {
+            bits
+        } else {
+            self.values[x.0 as usize]
+                .as_deref()
+                .expect("reachable scalar")
+        }
+    }
+
+    fn walk(
+        &self,
+        mut x: ExprId,
+        budget: &mut CheckerBudget,
+        mut visit: impl FnMut(&'a Bits, &'a Bits, &mut CheckerBudget) -> Result<bool>,
+    ) -> Result<&'a Bits> {
+        loop {
+            budget.charge(1, self.at)?;
+            let e = &self.nodes[x.0 as usize];
+            if let Op::Var(d) = e.op {
+                x = self.slots[d.0 as usize].ok_or_else(|| self.at.invalid("unbound array"))?;
+            } else if e.op == Op::ConstArray {
+                return Ok(self.word(e.args[0]));
+            } else if e.op == Op::Store {
+                let v = self.word(e.args[2]);
+                if visit(self.word(e.args[1]), v, budget)? {
+                    return Ok(v);
+                }
+                x = e.args[0];
+            } else if e.op == Op::Ite {
+                x = e.args[if self.word(e.args[0]).little_endian() == [1] {
+                    1
+                } else {
+                    2
+                }];
+            } else {
+                return Err(self.at.invalid("unknown array constructor"));
+            }
+        }
+    }
+
+    pub fn select(&self, x: ExprId, index: &Bits, budget: &mut CheckerBudget) -> Result<&'a Bits> {
+        self.walk(x, budget, |key, _, budget| {
+            budget.charge(index.little_endian().len(), self.at)?;
+            Ok(key == index)
+        })
+    }
+
+    pub fn equal(&self, a: ExprId, b: ExprId, budget: &mut CheckerBudget) -> Result<bool> {
+        let Sort::Array { index, value } = self.nodes[a.0 as usize].sort else {
+            return Err(self.at.invalid("expected array"));
+        };
+        // Newest override wins. Include both supports, even overrides
+        // equal to the default: two different defaults can denote the same
+        // array if every point of a small domain was written.
+        let mut entries = Vec::new();
+        let mut defaults = [None; 2];
+        for (i, root) in [a, b].into_iter().enumerate() {
+            defaults[i] = Some(self.walk(root, budget, |key, word, budget| {
+                let seq = entries.len();
+                budget.push(&mut entries, (key.little_endian(), seq, i, word), self.at)?;
+                Ok(false)
+            })?);
+        }
+        let bytes = usize::from(index.get()).div_ceil(8);
+        let width = usize::from(value.get()).div_ceil(8);
+        budget.charge(
+            entries
+                .len()
+                .saturating_mul(bytes * (usize::BITS as usize + 1)),
+            self.at,
+        )?;
+        entries.sort_unstable_by_key(|&(key, seq, _, _)| (key, seq));
+        let mut distinct = 0;
+        for group in entries.chunk_by(|x, y| x.0 == y.0) {
+            let mut values = defaults;
+            for &(_, _, side, word) in group.iter().rev() {
+                values[side] = Some(word);
+            }
+            budget.charge(width, self.at)?;
+            if values[0] != values[1] {
+                return Ok(false);
+            }
+            distinct += 1;
+        }
+        budget.charge(width, self.at)?;
+        Ok(defaults[0] == defaults[1] || 1usize.checked_shl(index.get().into()) == Some(distinct))
+    }
+}
 
 fn sign(x: &Bits) -> bool {
     bit(x, x.width().get() - 1)
@@ -185,8 +286,19 @@ pub(crate) fn compute(
                 *r = v;
             }
         }
-        Word(_) | Constant(_) | Select | AddCarry | SubBorrow | ReadReg(_) | WriteReg(_)
-        | Load(_) | Store(_) | Trap(_) => return Err(at.invalid("unsupported scalar computation")),
+        Word(_)
+        | Constant(_)
+        | Select
+        | AddCarry
+        | SubBorrow
+        | ByteSelect
+        | LaneMap { .. }
+        | ReadInput { .. }
+        | ReadReg(_)
+        | WriteReg(_)
+        | Load(_)
+        | Store(_)
+        | Trap(_) => return Err(at.invalid("unsupported scalar computation")),
     }
     mask(&mut out, width);
     Bits::new(

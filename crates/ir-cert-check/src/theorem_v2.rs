@@ -55,6 +55,7 @@ pub enum Grade {
 #[derive(Debug)]
 pub struct Verified {
     grade: Grade,
+    symbolic_ram: bool,
     termination: Option<Progress>,
     budget: CheckerBudget,
 }
@@ -70,16 +71,22 @@ impl Verified {
         &self.budget
     }
     pub fn trusted_assumptions(&self) -> &'static [&'static str] {
-        match self.grade {
-            Grade::Mathematical => &[],
-            Grade::SuppliedIr => &["external verified original SSA", "flat byte RAM"],
-            Grade::LiftedIr => &[
+        const fn assumptions(ram: &'static str) -> [&'static str; 5] {
+            [
                 "external verified original SSA",
-                "flat byte RAM",
+                ram,
                 "image mapping and lossless lifting",
                 "fixed decoded instruction fetch",
                 "ABI and call/return linkage",
-            ],
+            ]
+        }
+        const FLAT: [&str; 5] = assumptions("flat byte RAM");
+        const ARRAY: [&str; 5] = assumptions("symbolic array RAM");
+        let trusted = if self.symbolic_ram { &ARRAY } else { &FLAT };
+        match self.grade {
+            Grade::Mathematical => &[],
+            Grade::SuppliedIr => &trusted[..2],
+            Grade::LiftedIr => trusted,
         }
     }
 }
@@ -90,6 +97,9 @@ pub(crate) struct Kernel<'a> {
     pub at: ErrorLocation,
     pub prefix: usize,
     pub symbolic: bool,
+    pub contract: Option<&'a crate::machine::MachineContract>,
+    pub faults: &'a [crate::machine::FaultProof],
+    pub events: Vec<bool>,
     // Immutable inputs and the expressions depending only on them.
     immutable: Vec<bool>,
 }
@@ -258,7 +268,7 @@ pub fn verify(expected: &[u8], bytes: &[u8], limits: CheckerLimits) -> Result<Ve
 
 pub(crate) fn check(
     artifact: Artifact,
-    symbolic: Option<(&[u32], crate::slr1::LratProfile)>,
+    symbolic: Option<crate::theorem_v3::Profile<'_>>,
     statement_bytes: usize,
     mut budget: CheckerBudget,
 ) -> Result<Verified> {
@@ -301,7 +311,7 @@ pub(crate) fn check(
             return Err(at.invalid("unproved contexts"));
         }
     } else {
-        JudgmentChecker::check_profile(&core, symbolic.map(|(_, profile)| profile), &mut budget)?;
+        JudgmentChecker::check_profile(&core, symbolic.as_ref().map(|p| p.lrat), &mut budget)?;
     }
     let mut immutable = budget.reserve(core.expressions.len(), at)?;
     for node in &core.expressions {
@@ -318,12 +328,16 @@ pub(crate) fn check(
         at,
         prefix,
         symbolic: symbolic.is_some(),
+        contract: None,
+        faults: symbolic.as_ref().map_or(&[], |p| p.faults),
+        events: Vec::new(),
         immutable,
     };
     if subjects.len() != inductions.len() {
         return Err(at.invalid("missing procedure derivation"));
     }
     let mut grade = Grade::Mathematical;
+    let mut symbolic_ram = false;
     for (i, p) in subjects.iter().enumerate() {
         k.at = ErrorLocation::record(Section::Statement, i);
         if let Some(image) = &p.original.image {
@@ -345,7 +359,12 @@ pub(crate) fn check(
         } else if grade == Grade::Mathematical {
             grade = Grade::SuppliedIr;
         }
+        k.contract = symbolic.as_ref().map(|s| &s.machines[i]);
+        symbolic_ram |= k.ram().is_some();
         crate::induction::check(&mut k, &subjects, &inductions, i)?;
+    }
+    if !k.faults.is_empty() {
+        return Err(at.invalid("extra transfer safety evidence"));
     }
     let subject = |i: u32| {
         subjects
@@ -384,7 +403,14 @@ pub(crate) fn check(
             (Goal::Equation { left, right }, Some(id)) if subjects.is_empty() => {
                 k.input(left)?;
                 k.input(right)?;
-                k.equal(left, right, Evidence::Core(id), &[])?;
+                // A raw Boolean VC is the equation F = false. Preserve the
+                // original root rather than manufacturing a second negation.
+                if !(k.symbolic
+                    && k.expr(right)?.op == Op::Bool(false)
+                    && *k.proof(id)? == (Judgment::Refutation { formula: left }))
+                {
+                    k.equal(left, right, Evidence::Core(id), &[])?;
+                }
                 None
             }
             (Goal::Procedure(i), None) => Some(subject(i)?.progress),
@@ -400,10 +426,11 @@ pub(crate) fn check(
         roots,
         &mut used,
         statement_bytes,
-        symbolic.map(|(ids, _)| ids),
+        symbolic.map(|p| p.namespaces),
     )?;
     Ok(Verified {
         grade,
+        symbolic_ram,
         termination,
         budget,
     })

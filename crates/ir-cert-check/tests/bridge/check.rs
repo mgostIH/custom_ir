@@ -25,24 +25,45 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if input.read(&mut [0])? != 0 {
         return Err("trailing frame".into());
     }
-    let arena = wire::decode(&statement, &mut CheckerBudget::new(limits))?;
-    let problem = ExpectedProblem {
-        declarations: &arena.declarations,
-        expressions: &arena.expressions,
-        contexts: &arena.contexts,
-        conclusion: &arena.proofs.last().ok_or("missing statement")?.conclusion,
+    let result = if certificate.starts_with(ir_cert_check::theorem_v3::PROFILE.as_bytes()) {
+        ir_cert_check::theorem_v3::verify(&statement, &certificate, limits).map(|verified| {
+            (
+                verified.budget().work(),
+                verified.budget().allocated_bytes(),
+            )
+        })
+    } else {
+        let arena = wire::decode(&statement, &mut CheckerBudget::new(limits))?;
+        let problem = ExpectedProblem {
+            declarations: &arena.declarations,
+            expressions: &arena.expressions,
+            contexts: &arena.contexts,
+            conclusion: &arena.proofs.last().ok_or("missing statement")?.conclusion,
+        };
+        verify(&problem, &certificate, limits).map(|verified| {
+            (
+                verified.budget().work(),
+                verified.budget().allocated_bytes(),
+            )
+        })
     };
-    match verify(&problem, &certificate, limits) {
-        Ok(summary) => {
-            let decoded = wire::decode(&certificate, &mut CheckerBudget::new(limits))?;
-            if wire::encode(&decoded)? != certificate {
+    match result {
+        Ok((work, allocated)) => {
+            let mut budget = CheckerBudget::new(limits);
+            let reencoded =
+                if certificate.starts_with(ir_cert_check::theorem_v3::PROFILE.as_bytes()) {
+                    wire::theorem_v3::encode(&wire::theorem_v3::decode(&certificate, &mut budget)?)?
+                } else {
+                    wire::encode(&wire::decode(&certificate, &mut budget)?)?
+                };
+            if reencoded != certificate {
                 return Err("noncanonical round trip".into());
             }
             println!(
                 "verified bytes={} work={} allocated={}",
                 certificate.len(),
-                summary.budget().work(),
-                summary.budget().allocated_bytes()
+                work,
+                allocated
             );
             Ok(ExitCode::SUCCESS)
         }

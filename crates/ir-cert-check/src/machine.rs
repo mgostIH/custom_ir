@@ -1,9 +1,63 @@
 //! Original SSA semantics. A block proof is shared by every incoming edge.
 //! No symbolic ghost, proof declaration or post-state is an IR operand.
 use crate::error::Result;
-use crate::induction::{Environment, Procedure};
-use crate::theorem_v2::Kernel;
-use crate::{ExprId, Op};
+use crate::induction::{BlockDerivation, Conclusion, Environment, Induction, Procedure};
+use crate::theorem_v2::{Evidence, Kernel};
+use crate::{ExprId, Op, Ownership};
+
+mod expansion;
+pub use expansion::Expansion;
+
+/// Symbolic RAM is the single memory slot of every phase. The entry slot is
+/// the immutable snapshot. The final array observation, if present, follows
+/// register observations in the exit evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ram {
+    pub slices: Vec<Slice>,
+    pub post: Option<ExprId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Slice {
+    pub base: ExprId,
+    /// Logical byte length, BV64 or BV65.
+    pub length: ExprId,
+    pub read: bool,
+    pub write: bool,
+}
+
+/// An ordered stream of (input ID, immutable response), excluding undefined
+/// values. Only standalone procedures can consume a stream: call summaries
+/// do not thread a cursor and `Goal::Simulation` does not couple host events.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MachineContract {
+    pub ram: Option<Ram>,
+    pub responses: Vec<(u32, ExprId)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InputKind {
+    Undefined,
+    Host,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Coverage {
+    /// Sufficient only. Failure must not be used to infer a fault.
+    Single,
+    /// Exact permitted union, one obligation per address lane.
+    Union,
+    /// Entry geometry, before any transfers. Required exactly when at least
+    /// one slice base or length is not a literal.
+    Layout,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FaultProof {
+    pub coverage: Coverage,
+    pub safe: ExprId,
+    pub evidence: Evidence,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Image {
@@ -207,6 +261,16 @@ pub enum Operation {
     PopCount,
     AddCarry,
     SubBorrow,
+    ByteSelect,
+    /// Core binary word tag, or 31/32 for rotate left/right.
+    LaneMap {
+        lane: u16,
+        op: u8,
+    },
+    ReadInput {
+        id: u32,
+        kind: InputKind,
+    },
     ReadReg(u16),
     WriteReg(u16),
     Load(Access),
@@ -252,8 +316,8 @@ pub struct Block {
 pub struct InstructionDerivation {
     pub ordinal: u32,
     pub results: Vec<ExprId>,
-    /// Address order, regardless of the machine endianness. Each access,
-    /// including a store later undone, must have exactly its byte witnesses.
+    /// Finite: byte witnesses in address order. Symbolic: a store's single
+    /// resulting RAM term; loads have just the normal word result.
     pub access: Vec<ExprId>,
 }
 
@@ -299,7 +363,214 @@ pub(crate) fn word_tag(op: &Op) -> Option<u8> {
     }
 }
 
-impl Kernel<'_> {
+impl<'a> Kernel<'a> {
+    pub(crate) fn ram(&self) -> Option<&'a Ram> {
+        self.contract?.ram.as_ref()
+    }
+
+    pub(crate) fn check_ram(&self, x: ExprId) -> Result<()> {
+        if self.expr(x)?.sort != expansion::ram_sort() {
+            return Err(self.at.invalid("expected Array(BV64,BV8)"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_machine(&mut self, p: &Procedure) -> Result<()> {
+        let Some(contract) = self.contract else {
+            return Ok(());
+        };
+        if !contract.responses.is_empty() {
+            self.budget.charge(p.original.blocks.len(), self.at)?;
+            if p.original.abi.is_some()
+                || p.reference.is_some()
+                || p.original
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.term, Terminator::Call { .. }))
+            {
+                return Err(self
+                    .at
+                    .invalid("host responses require a standalone procedure"));
+            }
+        }
+        self.budget.charge(contract.responses.len(), self.at)?;
+        for &(_, x) in &contract.responses {
+            self.input(x)?;
+            self.width(x)?;
+        }
+        if let Some(ram) = &contract.ram {
+            if !p.cells.is_empty()
+                || !p.post_memory.is_empty()
+                || p.reference.is_some()
+                || p.original.abi.is_some()
+            {
+                return Err(self.at.invalid("mixed finite and array RAM contracts"));
+            }
+            self.check_layout(&ram.slices, p.domain)?;
+            if let Some(post) = ram.post {
+                self.input(post)?;
+                self.check_ram(post)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_layout(&mut self, slices: &[Slice], domain: Option<ExprId>) -> Result<()> {
+        self.budget.charge(slices.len(), self.at)?;
+        let mut symbolic = false;
+        for &Slice { base, length, .. } in slices {
+            self.input(base)?;
+            self.input(length)?;
+            if self.width(base)? != 64 || !matches!(self.width(length)?, 64 | 65) {
+                return Err(self.at.invalid("RAM slice width"));
+            }
+            let (Op::Bits(_), Op::Bits(len)) = (&self.expr(base)?.op, &self.expr(length)?.op)
+            else {
+                symbolic = true;
+                continue;
+            };
+            // A length >= 2^64 cannot fit in one canonical half. For an
+            // empty slice the base itself still has to be canonical.
+            let start = self.number(base, 64)?;
+            let bytes = len.little_endian();
+            let mut low = [0; 8];
+            low.copy_from_slice(&bytes[..8]);
+            let delta = u64::from_le_bytes(low).saturating_sub(1);
+            if bytes.get(8).is_some_and(|&high| high != 0)
+                || !canonical(start)
+                || start
+                    .checked_add(delta)
+                    .is_none_or(|end| start >> 47 != end >> 47)
+            {
+                return Err(self.at.invalid("invalid RAM slice geometry"));
+            }
+        }
+        if symbolic {
+            // The seed establishes inhabitation only, not universal safety.
+            // Neither phase invariants nor facts learned later are in scope.
+            let Some((proof, rest)) = self.faults.split_first() else {
+                return Err(self.at.invalid("missing RAM layout proof"));
+            };
+            if proof.coverage != Coverage::Layout {
+                return Err(self
+                    .at
+                    .invalid("expected RAM layout proof before transfers"));
+            }
+            self.faults = rest;
+            let built = expansion::Builder::new(&self.core.expressions, self.budget, self.at)
+                .layout(slices)?;
+            built.check(self, &[], Some(proof.safe))?;
+            self.check_safety(*proof, domain.as_slice())?;
+        }
+        Ok(())
+    }
+
+    fn check_safety(&mut self, proof: FaultProof, facts: &[ExprId]) -> Result<()> {
+        if proof.evidence == Evidence::Direct && !facts.contains(&proof.safe) {
+            if self.evaluate(proof.safe, &[])?.little_endian() != [1] {
+                return Err(self.at.invalid("false RAM safety obligation"));
+            }
+            Ok(())
+        } else {
+            self.establish(proof.safe, proof.evidence, facts)
+        }
+    }
+
+    // A phase is a universally quantified step. Each choice is disjoint from
+    // the incoming sequent, even on a back edge. Its value can cross an edge
+    // only as a checked substitution for the next phase's state.
+    fn undefined_choice(&mut self, x: ExprId, phase: &BlockDerivation) -> Result<()> {
+        let Op::Var(d) = self.expr(x)?.op else {
+            return Err(self.at.invalid("undefined input must be a fresh variable"));
+        };
+        if self.events.is_empty() {
+            self.events = self
+                .budget
+                .filled(self.core.declarations.len(), false, self.at)?;
+        }
+        if self.core.declarations[d.0 as usize].ownership != Ownership::Auxiliary
+            || std::mem::replace(&mut self.events[d.0 as usize], true)
+        {
+            return Err(self.at.invalid("reused undefined input"));
+        }
+        let mut live = self
+            .budget
+            .filled(self.core.expressions.len(), false, self.at)?;
+        for root in phase
+            .entry_env
+            .slots()
+            .chain(phase.invariant)
+            .chain(phase.rank.map(|r| r.measure))
+        {
+            live[root.0 as usize] = true;
+        }
+        for (i, node) in self.core.expressions.iter().enumerate().rev() {
+            if live[i] {
+                if node.op == Op::Var(d) {
+                    return Err(self.at.invalid("undefined input in phase prestate"));
+                }
+                self.budget.charge(node.args.len(), self.at)?;
+                for child in &node.args {
+                    live[child.0 as usize] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Edge propagation, not proof table order: joins must agree, and an
+    // input-consuming cycle cannot reuse a finite stream on the next visit.
+    pub(crate) fn host_cursors(&mut self, p: &Procedure, d: &Induction) -> Result<Vec<usize>> {
+        let Some(contract) = self.contract.filter(|m| !m.responses.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let mut offsets = self.budget.filled(d.phases.len(), usize::MAX, self.at)?;
+        let mut pending = self.budget.reserve(d.phases.len(), self.at)?;
+        offsets[0] = 0;
+        pending.push(0usize);
+        while let Some(i) = pending.pop() {
+            let phase = &d.phases[i];
+            let block = &p.original.blocks[phase.block as usize];
+            self.budget
+                .charge(block.instructions.len() + phase.outgoing.len(), self.at)?;
+            let count = block
+                .instructions
+                .iter()
+                .filter(|inst| {
+                    matches!(
+                        inst.op,
+                        Operation::ReadInput {
+                            kind: InputKind::Host,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let end = offsets[i]
+                .checked_add(count)
+                .filter(|&n| n <= contract.responses.len())
+                .ok_or_else(|| self.at.invalid("host response stream exhausted"))?;
+            for arm in &phase.outgoing {
+                match arm.conclusion {
+                    Conclusion::Next { phase, .. } => {
+                        let j = phase as usize;
+                        if offsets[j] == usize::MAX {
+                            offsets[j] = end;
+                            pending.push(j);
+                        } else if offsets[j] != end {
+                            return Err(self.at.invalid("inconsistent host response order"));
+                        }
+                    }
+                    Conclusion::Exit(_) if end != contract.responses.len() => {
+                        return Err(self.at.invalid("unused host responses"));
+                    }
+                    Conclusion::Exit(_) | Conclusion::Unreachable(_) => (),
+                }
+            }
+        }
+        Ok(offsets)
+    }
+
     pub(crate) fn reg(&self, p: &Procedure, reg: u16) -> Result<usize> {
         p.registers
             .binary_search(&reg)
@@ -342,6 +613,16 @@ impl Kernel<'_> {
                 .ok_or_else(|| self.at.invalid("missing operand"))
                 .and_then(|&x| self.literal(x))
         };
+        if self.symbolic
+            && (matches!(op, ByteSelect | LaneMap { .. })
+                || (matches!(op, AddCarry | SubBorrow | Select | NotEqual | PopCount)
+                    && !matches!(self.expr(out)?.op, Op::Bits(_))))
+        {
+            let built = expansion::Builder::new(&self.core.expressions, self.budget, self.at)
+                .scalar(op, args)?;
+            built.check(self, results, None)?;
+            return Ok(true);
+        }
         if matches!(op, AddCarry | SubBorrow) {
             if args.len() != 3
                 || results.len() != 3
@@ -352,6 +633,7 @@ impl Kernel<'_> {
             {
                 return Ok(false);
             }
+            expansion::carry_width(w, self.at)?;
             let (a, b, c) = (val(0)?, val(1)?, val(2)?);
             let bytes = self.budget.filled(a.little_endian().len(), 0, self.at)?;
             let (v, carry, overflow) =
@@ -381,8 +663,18 @@ impl Kernel<'_> {
             Truncate => args.len() == 1 && w <= n,
             ZeroExtend | SignExtend => args.len() == 1 && n <= w,
             Select => args.len() == 3 && n == 1 && width(1)? == w && width(2)? == w,
-            Word(_) | Constant(_) | AddCarry | SubBorrow | Load(_) | Store(_) | ReadReg(_)
-            | WriteReg(_) | Trap(_) => false,
+            Word(_)
+            | Constant(_)
+            | AddCarry
+            | SubBorrow
+            | ByteSelect
+            | LaneMap { .. }
+            | ReadInput { .. }
+            | Load(_)
+            | Store(_)
+            | ReadReg(_)
+            | WriteReg(_)
+            | Trap(_) => false,
         };
         if !valid {
             return Ok(false);
@@ -416,8 +708,20 @@ impl Kernel<'_> {
                     }
                     ZeroExtend => result.op == Op::ZeroExtend(w - n),
                     SignExtend => result.op == Op::SignExtend(w - n),
-                    Constant(_) | Select | PopCount | NotEqual | AddCarry | SubBorrow | Load(_)
-                    | Store(_) | ReadReg(_) | WriteReg(_) | Trap(_) => false,
+                    Constant(_)
+                    | Select
+                    | PopCount
+                    | NotEqual
+                    | AddCarry
+                    | SubBorrow
+                    | ByteSelect
+                    | LaneMap { .. }
+                    | ReadInput { .. }
+                    | Load(_)
+                    | Store(_)
+                    | ReadReg(_)
+                    | WriteReg(_)
+                    | Trap(_) => false,
                 });
         }
         if !self.symbolic && (n > 128 || w > 128) {
@@ -454,8 +758,10 @@ impl Kernel<'_> {
         p: &Procedure,
         env: &mut Environment,
         block: &Block,
-        steps: &[InstructionDerivation],
+        phase: &BlockDerivation,
+        mut cursor: usize,
     ) -> Result<()> {
+        let steps = &phase.instructions;
         if steps.len() != block.instructions.len() {
             return Err(self.at.invalid("missing original instruction"));
         }
@@ -486,6 +792,44 @@ impl Kernel<'_> {
                         return Err(self.at.invalid("register width"));
                     }
                     *slot = *x;
+                    true
+                }
+                (ReadInput { id, kind }, [], [x]) if self.symbolic => match kind {
+                    InputKind::Host => {
+                        let expected = self.contract.and_then(|m| m.responses.get(cursor));
+                        cursor += 1;
+                        expected == Some(&(id, *x))
+                    }
+                    InputKind::Undefined => {
+                        self.undefined_choice(*x, phase)?;
+                        true
+                    }
+                },
+                (Load(access), [_], [_]) | (Store(access), [_, _], []) if self.ram().is_some() => {
+                    let write = matches!(inst.op, Store(_));
+                    let ram = self.ram().expect("checked RAM");
+                    let Some((proof, rest)) = self.faults.split_first() else {
+                        return Err(self.at.invalid("missing transfer safety evidence"));
+                    };
+                    self.faults = rest;
+                    let built =
+                        expansion::Builder::new(&self.core.expressions, self.budget, self.at)
+                            .transfer(access, env.memory[0], args, &ram.slices, proof.coverage)?;
+                    if !write && !step.access.is_empty() {
+                        return Err(self.at.invalid("spurious load effect"));
+                    }
+                    built.check(
+                        self,
+                        if write { &step.access } else { results },
+                        Some(proof.safe),
+                    )?;
+                    let mut facts = self.budget.reserve(2, self.at)?;
+                    facts.extend(p.domain);
+                    facts.extend(phase.invariant);
+                    self.check_safety(*proof, &facts)?;
+                    if write {
+                        env.memory[0] = step.access[0];
+                    }
                     true
                 }
                 (Load(access), [address], [x]) | (Store(access), [address, x], []) => {

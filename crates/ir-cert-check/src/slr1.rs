@@ -24,7 +24,11 @@ pub struct Verified {
 
 /// The exact DIMACS image includes the original order, duplicate literals,
 /// duplicate clauses and tautologies. No preprocessing or renumbering.
-fn identity(cnf: &CanonicalCnf, b: &mut CheckerBudget, at: ErrorLocation) -> Result<[u8; 32]> {
+pub(crate) fn identity(
+    cnf: &CanonicalCnf,
+    b: &mut CheckerBudget,
+    at: ErrorLocation,
+) -> Result<[u8; 32]> {
     let mut sha = Sha256::new();
     let failed = |_| at.malformed("DIMACS identity encoding");
     writeln!(sha, "p cnf {} {}", cnf.num_vars, cnf.clauses.len()).map_err(failed)?;

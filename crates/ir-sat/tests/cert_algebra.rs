@@ -75,6 +75,12 @@ fn checker() -> Arc<Checker> {
 
 impl Checker {
     fn check(&self, expected: &ProofQuery, proof: &Refutation, status: i32) {
+        self.frames(
+            [encode(expected, None), encode(proof.query(), Some(proof))],
+            status,
+        );
+    }
+    fn frames(&self, frames: [Vec<u8>; 2], status: i32) {
         let mut child = Command::new(self.0.join("verify"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -82,7 +88,7 @@ impl Checker {
             .spawn()
             .expect("standalone checker");
         let mut input = child.stdin.take().expect("pipe");
-        for frame in [encode(expected, None), encode(proof.query(), Some(proof))] {
+        for frame in frames {
             let len = u32::try_from(frame.len()).expect("frame length");
             input.write_all(&len.to_le_bytes()).expect("frame header");
             input.write_all(&frame).expect("frame data");
@@ -276,11 +282,13 @@ impl Wire {
                 }
             },
         );
+        formula
+    }
+    fn root(&mut self) {
         self.section(1, |s| {
             s.count(0);
             s.tag(0);
         });
-        formula
     }
     fn origin(&mut self, origin: RowOrigin) {
         match origin {
@@ -463,6 +471,7 @@ impl Wire {
 fn encode(q: &ProofQuery, proof: Option<&Refutation>) -> Vec<u8> {
     let mut out = Wire(b"CIRTCERT\x02\0\x01\0\0\0\0\0".to_vec());
     let formula = out.arena(q);
+    out.root();
     out.section(1, |s| {
         s.count(0);
         s.tag(6); // Refutation
@@ -475,6 +484,37 @@ fn encode(q: &ProofQuery, proof: Option<&Refutation>) -> Vec<u8> {
         }
     });
     out.0
+}
+
+// Pin the two sides from the pre-solve assertion, independently of the
+// proposed affine demand/atom table. This is a mathematical equation, not
+// a claim that the solver's captured DAG is a lifted machine program.
+fn affine_equation(q: &ProofQuery, proof: &AffineEqualityEvidence) -> [Vec<u8>; 2] {
+    let mut statement = Wire(vec![0, 0]); // RupOnly, no machine namespaces
+    let root = statement.arena(q);
+    let neg = &q.expressions()[root];
+    assert!(matches!(neg.op, OriginOp::Builtin(Kind::Not)));
+    let eq = node(q, neg.args[0]);
+    assert!(matches!(eq.op, OriginOp::Builtin(Kind::Eq)));
+    statement.count(0);
+    statement.tag(0); // Goal::Equation
+    statement.id(eq.args[0]);
+    statement.id(eq.args[1]);
+    statement.count(0);
+    let mut packet = Wire(b"custom-ir-symbolic-theorem-cert-v3r2".to_vec());
+    packet.count(statement.0.len());
+    packet.0.extend_from_slice(&statement.0);
+    packet.section(0, |_| {});
+    packet.count(0);
+    packet.root();
+    packet.section(1, |s| {
+        s.count(0);
+        s.tag(6);
+        s.count(root);
+        s.proof(&Refutation::AffineEquality(proof.clone()));
+    });
+    packet.0.extend([0, 0, 1, 0]); // faults, inductions, equation proof 0
+    [statement.0, packet.0]
 }
 
 struct Sink;
@@ -600,8 +640,10 @@ fn real_512_to_32_barrett_identity_replays_as_packed_affine_evidence() {
     };
     assert_eq!(p.conclusion, AffineConclusion::Equal);
     assert_eq!((p.demanded_roots.len(), p.shared_atoms.len()), (64, 512));
+    checker.frames(affine_equation(&q, p), 0);
     let mut wrong = p.clone();
     wrong.shared_atoms.swap(0, 257);
+    checker.frames(affine_equation(&q, &wrong), 2);
     checker.check(&q, &Refutation::AffineEquality(wrong), 2);
 }
 

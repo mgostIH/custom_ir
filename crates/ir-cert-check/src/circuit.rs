@@ -14,7 +14,9 @@
 //! Refutation proofs (`Rule::BooleanRefutation`) NEVER accept producer-supplied
 //! CNF clauses: the checker regenerates the exact canonical CNF from the DAG
 //! and verifies the attached [`LratProof`] directly against it.
-use std::collections::BTreeMap;
+mod finite;
+#[cfg(test)]
+mod vectors;
 
 use crate::error::{ErrorLocation, Result};
 use crate::lrat::{self, LratProof};
@@ -269,7 +271,54 @@ pub fn encode_roots(
     budget: &mut CheckerBudget,
     at: ErrorLocation,
 ) -> Result<CanonicalCnf> {
-    encode(dag, roots, budget, at, true)
+    let table = finite::Sharing::new(dag, budget, at)?;
+    encode(dag, RootFrame::ordered(roots), budget, at, Some(table))
+}
+
+/// The frame is external to the DAG. A real And within either list remains
+/// a gate even when it is the first or the only root.
+#[derive(Clone, Copy, Debug)]
+pub struct RootFrame<'a> {
+    pub assertions: &'a [ExprId],
+    pub assumptions: &'a [ExprId],
+}
+
+impl<'a> RootFrame<'a> {
+    pub fn ordered(roots: &'a [ExprId]) -> Self {
+        Self {
+            assertions: roots,
+            assumptions: &[],
+        }
+    }
+
+    pub(crate) fn formula(
+        dag: &'a TypedDag<'_>,
+        root: &'a ExprId,
+        split: bool,
+        at: ErrorLocation,
+    ) -> Result<Self> {
+        if !split {
+            return Ok(Self::ordered(std::slice::from_ref(root)));
+        }
+        let outer = dag.expr(*root, at)?;
+        if outer.op != Op::And {
+            return Err(at.invalid("expected synthetic outer conjunction"));
+        }
+        Ok(Self::ordered(&outer.args))
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a ExprId> {
+        self.assertions.iter().chain(self.assumptions)
+    }
+
+    pub fn encode(
+        self,
+        dag: &TypedDag<'_>,
+        budget: &mut CheckerBudget,
+        at: ErrorLocation,
+    ) -> Result<CanonicalCnf> {
+        encode(dag, self, budget, at, None)
+    }
 }
 
 /// Symbolic profile: distinct comparison nodes are not conflated. `Ule`
@@ -280,72 +329,56 @@ pub fn encode_symbolic_roots(
     budget: &mut CheckerBudget,
     at: ErrorLocation,
 ) -> Result<CanonicalCnf> {
-    encode(dag, roots, budget, at, false)
+    RootFrame::ordered(roots).encode(dag, budget, at)
 }
 
 fn encode(
     dag: &TypedDag<'_>,
-    roots: &[ExprId],
+    roots: RootFrame<'_>,
     budget: &mut CheckerBudget,
     at: ErrorLocation,
-    legacy: bool,
+    mut finite: Option<finite::Sharing>,
 ) -> Result<CanonicalCnf> {
     let mut visited = budget.filled(dag.nodes.len(), false, at)?;
-    let mut order: Vec<ExprId> = Vec::new();
-    let mut stack: Vec<(ExprId, bool)> = Vec::new();
-    for &root in roots {
-        let _ = dag.expr(root, at)?;
-        budget.push(&mut stack, (root, false), at)?;
-        while let Some((id, expanded)) = stack.pop() {
-            let idx = id.0 as usize;
-            if expanded {
-                budget.push(&mut order, id, at)?;
+    let mut order = Vec::new();
+    let mut stack = Vec::new();
+    for &root in roots.iter() {
+        if dag.expr(root, at)?.sort != Sort::Bool {
+            return Err(at.invalid("canonical circuit root must be Boolean"));
+        }
+        budget.push(&mut stack, (root, 0usize), at)?;
+        while let Some((id, next)) = stack.last_mut() {
+            budget.charge(1, at)?;
+            let id = *id;
+            if visited[id.0 as usize] {
+                stack.pop();
                 continue;
             }
-            if visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
             let node = dag.expr(id, at)?;
-            budget.push(&mut stack, (id, true), at)?;
-            // `Ule(a, b)` / `Sle(a, b)` desugar to `Not(Ult(b, a))` / `Not(Slt(b, a))`
-            // in the producer, so visit `b` before `a` to match V1 variable order.
-            if matches!(node.op, Op::Ule | Op::Sle) {
-                for &arg in &node.args {
-                    if !visited[arg.0 as usize] {
-                        budget.push(&mut stack, (arg, false), at)?;
-                    }
-                }
+            if *next == node.args.len() {
+                visited[id.0 as usize] = true;
+                budget.push(&mut order, id, at)?;
+                stack.pop();
             } else {
-                for &arg in node.args.iter().rev() {
-                    if !visited[arg.0 as usize] {
-                        budget.push(&mut stack, (arg, false), at)?;
-                    }
-                }
+                // DFS 0..n in the desugared syntax. The virtual Not of a
+                // reversed strict test has no gates or additional children.
+                let i = if matches!(node.op, Op::Ule | Op::Sle) {
+                    1 - *next
+                } else {
+                    *next
+                };
+                *next += 1;
+                budget.push(&mut stack, (node.args[i], 0), at)?;
             }
         }
     }
 
     let mut enc = Encoder::new(budget, at)?;
-    enc.budget.charge(
-        dag.nodes.len().saturating_add(dag.declarations.len()),
-        at,
-    )?;
+    enc.budget
+        .charge(dag.nodes.len().saturating_add(dag.declarations.len()), at)?;
     let mut words: Vec<Option<Vec<i32>>> = enc.budget.reserve(dag.nodes.len(), at)?;
     words.resize_with(dag.nodes.len(), || None);
-    let mut decl_vars: Vec<Option<Vec<i32>>> = enc.budget.reserve(dag.declarations.len(), at)?;
-    decl_vars.resize_with(dag.declarations.len(), || None);
-    let mut first_decl_node: Vec<Option<u32>> =
-        enc.budget
-            .filled(if legacy { dag.declarations.len() } else { 0 }, None, at)?;
-    let mut canon_id: Vec<u32> =
-        enc.budget
-            .filled(if legacy { dag.nodes.len() } else { 0 }, 0, at)?;
-    // Share `(signed, canon_lhs, canon_rhs)` comparison literals between `Ult`/`Slt`
-    // and desugared `Ule(a,b)`/`Sle(a,b)` (`Not(Ult(b,a))`/`Not(Slt(b,a))`),
-    // canonicalizing duplicate `Var` and zero-cost identity nodes (`ZeroExtend(0)`,
-    // `SignExtend(0)`, full-width `Extract`).
-    let mut cmp_cache: BTreeMap<(bool, u32, u32), i32> = BTreeMap::new();
+    let mut ranges = enc.budget.filled(dag.declarations.len(), None, at)?;
     for id in order {
         let node = dag.expr(id, at)?;
         let Some(width) = bit_width(node.sort) else {
@@ -353,52 +386,8 @@ fn encode(
         };
         enc.budget
             .charge(1usize.saturating_add(width as usize), at)?;
-        if legacy {
-            let canon = match node.op {
-                Op::Var(decl_id) => *first_decl_node[decl_id.0 as usize].get_or_insert(id.0),
-                Op::ZeroExtend(0) | Op::SignExtend(0) => canon_id[node.args[0].0 as usize],
-                Op::Extract { high, low: 0 }
-                    if bit_width(dag.expr(node.args[0], at)?.sort) == Some(u32::from(high) + 1) =>
-                {
-                    canon_id[node.args[0].0 as usize]
-                }
-                Op::Bool(_)
-                | Op::Bits(_)
-                | Op::Not
-                | Op::And
-                | Op::Or
-                | Op::Xor
-                | Op::Implies
-                | Op::Eq
-                | Op::Ite
-                | Op::BvNot
-                | Op::Neg
-                | Op::BvAnd
-                | Op::BvOr
-                | Op::BvXor
-                | Op::Add
-                | Op::Sub
-                | Op::Mul
-                | Op::Udiv
-                | Op::Urem
-                | Op::Sdiv
-                | Op::Srem
-                | Op::Shl
-                | Op::Lshr
-                | Op::Ashr
-                | Op::Ult
-                | Op::Ule
-                | Op::Slt
-                | Op::Sle
-                | Op::Concat
-                | Op::Extract { .. }
-                | Op::ZeroExtend(_)
-                | Op::SignExtend(_)
-                | Op::Select
-                | Op::Store
-                | Op::ConstArray => id.0,
-            };
-            canon_id[id.0 as usize] = canon;
+        if let Some(table) = &mut finite {
+            table.visit(dag, id, node);
         }
         let out: Vec<i32> = match &node.op {
             Op::Bool(v) => {
@@ -416,22 +405,17 @@ fn encode(
                 bits
             }
             Op::Var(decl_id) => {
-                if let Some(existing) = &decl_vars[decl_id.0 as usize] {
-                    let mut bits = enc.budget.reserve(existing.len(), at)?;
-                    bits.extend_from_slice(existing);
-                    bits
+                let slot = &mut ranges[decl_id.0 as usize];
+                let first = if let Some(start) = *slot {
+                    start
                 } else {
-                    let first = enc.fresh(width)?;
-                    let mut bits = enc.budget.reserve(width as usize, at)?;
-                    let mut saved = enc.budget.reserve(width as usize, at)?;
-                    for i in 0..width {
-                        let lit = (first + i) as i32;
-                        bits.push(lit);
-                        saved.push(lit);
-                    }
-                    decl_vars[decl_id.0 as usize] = Some(saved);
-                    bits
-                }
+                    let start = enc.fresh(width)?;
+                    *slot = Some(start);
+                    start
+                };
+                let mut bits = enc.budget.reserve(width as usize, at)?;
+                bits.extend((first..first + width).map(|i| i as i32));
+                bits
             }
             Op::Not | Op::BvNot => {
                 let src = get_arg(&words, &node.args, 0, at)?;
@@ -535,29 +519,12 @@ fn encode(
                 let signed = matches!(node.op, Op::Slt | Op::Sle);
                 let reverse = matches!(node.op, Op::Ule | Op::Sle);
                 let (i, j) = if reverse { (1, 0) } else { (0, 1) };
-                let key = legacy.then(|| {
-                    (
-                        signed,
-                        canon_id[node.args[i].0 as usize],
-                        canon_id[node.args[j].0 as usize],
-                    )
-                });
-                let lit = if let Some(&cached) = key.and_then(|key| cmp_cache.get(&key)) {
-                    cached
+                let a = get_arg(&words, &node.args, i, at)?;
+                let b = get_arg(&words, &node.args, j, at)?;
+                let lit = if let Some(table) = &mut finite {
+                    table.less(&mut enc, signed, [node.args[i], node.args[j]], a, b)?
                 } else {
-                    let a = get_arg(&words, &node.args, i, at)?;
-                    let b = get_arg(&words, &node.args, j, at)?;
-                    let fresh = enc.less(a, b, signed)?;
-                    if let Some(key) = key {
-                        let node_bytes = if cmp_cache.len().is_multiple_of(5) {
-                            336
-                        } else {
-                            32
-                        };
-                        enc.budget.account_bytes(node_bytes, at)?;
-                        cmp_cache.insert(key, fresh);
-                    }
-                    fresh
+                    enc.less(a, b, signed)?
                 };
                 let mut bits = enc.budget.reserve(1, at)?;
                 bits.push(if reverse { -lit } else { lit });
@@ -614,10 +581,7 @@ fn encode(
         words[id.0 as usize] = Some(out);
     }
 
-    for &root in roots {
-        if dag.expr(root, at)?.sort != Sort::Bool {
-            return Err(at.invalid("canonical circuit root must be Boolean"));
-        }
+    for &root in roots.iter() {
         let lit = words[root.0 as usize]
             .as_deref()
             .ok_or_else(|| at.invalid("missing lowered root"))?[0];

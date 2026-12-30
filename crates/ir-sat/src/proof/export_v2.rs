@@ -331,25 +331,25 @@ impl Pool {
     }
 }
 #[derive(Default)]
-struct Wire(Vec<u8>);
+pub(super) struct Wire(pub(super) Vec<u8>);
 impl Wire {
-    fn tag(&mut self, x: u8) {
+    pub(super) fn tag(&mut self, x: u8) {
         self.0.push(x);
     }
-    fn uint(&mut self, mut x: u32) {
+    pub(super) fn uint(&mut self, mut x: u32) {
         while x >= 128 {
             self.tag(x as u8 | 128);
             x >>= 7;
         }
         self.tag(x as u8);
     }
-    fn count(&mut self, n: usize) {
-        self.uint(u32::try_from(n).expect("v2 table exceeds u32"));
+    pub(super) fn count(&mut self, n: usize) {
+        self.uint(u32::try_from(n).expect("certificate table exceeds u32"));
     }
     fn wide(&mut self, n: u64) {
         self.0.extend_from_slice(&n.to_le_bytes());
     }
-    fn section(&mut self, n: usize, write: impl FnOnce(&mut Wire)) {
+    pub(super) fn section(&mut self, n: usize, write: impl FnOnce(&mut Wire)) {
         let start = self.0.len();
         self.0.extend_from_slice(&[0; 4]);
         self.count(n);

@@ -10,8 +10,8 @@ use crate::induction::{
     Rank, Universal,
 };
 use crate::machine::{
-    Access, Binding, Block, Edge, Image, Instruction, InstructionDerivation, Operand, Operation,
-    Original, Source, Terminator, Update,
+    Access, Binding, Block, Edge, Image, InputKind, Instruction, InstructionDerivation, Operand,
+    Operation, Original, Source, Terminator, Update,
 };
 use crate::monitor::{Consumption, Point, Reference};
 use crate::theorem_v2::{Artifact, Evidence, Goal, PROFILE, Problem};
@@ -235,6 +235,15 @@ impl Field for Operation {
             }
             Trap(t) => w.fields(14, &[t]),
             Truncate => w.0.push(15),
+            ByteSelect => w.0.push(16),
+            LaneMap { lane, op } => {
+                w.fields(17, &[lane.into()]);
+                w.0.push(op);
+            }
+            ReadInput { id, kind } => {
+                w.fields(18, &[id]);
+                (kind == InputKind::Host).put(w)?;
+            }
         }
         Ok(())
     }
@@ -257,6 +266,19 @@ impl Field for Operation {
             13 => Store(Access::get(r, b)?),
             14 => Trap(r.uint()?),
             15 => Truncate,
+            16 if r.bounds.symbolic => ByteSelect,
+            17 if r.bounds.symbolic => LaneMap {
+                lane: r.small()?,
+                op: r.byte()?,
+            },
+            18 if r.bounds.symbolic => ReadInput {
+                id: r.uint()?,
+                kind: if bool::get(r, b)? {
+                    InputKind::Host
+                } else {
+                    InputKind::Undefined
+                },
+            },
             _ => return Err(r.at().malformed("instruction opcode")),
         })
     }
@@ -840,7 +862,7 @@ fn packet(expected: Option<&[u8]>, bytes: &[u8], b: &mut CheckerBudget) -> Resul
     let problem = read_problem(&mut s, b)?;
     s.finish()?;
     r.bounds = s.bounds;
-    read_proof(problem, r, b, false)
+    read_proof(problem, r, b, None)
 }
 
 pub(super) fn read_problem(s: &mut Reader<'_>, b: &mut CheckerBudget) -> Result<Problem> {
@@ -870,7 +892,7 @@ pub(super) fn read_proof(
     problem: Problem,
     mut r: Reader<'_>,
     b: &mut CheckerBudget,
-    symbolic: bool,
+    faults: Option<&mut Vec<crate::machine::FaultProof>>,
 ) -> Result<Artifact> {
     let n = r.count(3)?;
     if n > b.limits.max_expressions - r.bounds.expressions
@@ -885,7 +907,7 @@ pub(super) fn read_proof(
     }
     let contexts = r.section(Section::Contexts, b.limits.max_contexts, b, Reader::context)?;
     r.bounds.contexts = contexts.len();
-    let step = if symbolic {
+    let step = if faults.is_some() {
         Reader::symbolic_step
     } else {
         Reader::finite_step
@@ -893,6 +915,9 @@ pub(super) fn read_proof(
     let proofs = r.section(Section::Proofs, b.limits.max_proofs, b, step)?;
     r.bounds.proofs = proofs.len();
     r.location = ErrorLocation::new(Section::Statement);
+    if let Some(out) = faults {
+        *out = Vec::get(&mut r, b)?;
+    }
     let inductions = Vec::get(&mut r, b)?;
     let equation = Option::get(&mut r, b)?;
     r.finish()?;

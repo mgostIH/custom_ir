@@ -115,7 +115,7 @@ pub struct Induction {
 }
 
 impl Environment {
-    fn slots(&self) -> impl Iterator<Item = ExprId> + '_ {
+    pub(crate) fn slots(&self) -> impl Iterator<Item = ExprId> + '_ {
         self.regs
             .iter()
             .chain(&self.memory)
@@ -144,7 +144,7 @@ impl Environment {
             k.at,
         )?;
         if self.regs.len() != p.registers.len()
-            || self.memory.len() != p.cells.len()
+            || self.memory.len() != if k.ram().is_some() { 1 } else { p.cells.len() }
             || self.ghosts.len() != p.entry.ghosts.len()
             || !self.ssa.is_sorted_by(|a, b| a.0 < b.0)
             || self.monitor.is_some() != p.reference.is_some()
@@ -161,9 +161,13 @@ impl Environment {
                 return Err(k.at.invalid("state width"));
             }
         }
-        for &x in &self.memory {
-            if k.width(x)? != 8 {
-                return Err(k.at.invalid("non-byte memory"));
+        if k.ram().is_some() {
+            k.check_ram(self.memory[0])?;
+        } else {
+            for &x in &self.memory {
+                if k.width(x)? != 8 {
+                    return Err(k.at.invalid("non-byte memory"));
+                }
             }
         }
         for &(_, x) in &self.ssa {
@@ -417,6 +421,7 @@ fn graph(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
 fn entry(k: &mut Kernel<'_>, p: &Procedure, d: &Induction) -> Result<()> {
     let e = &p.entry;
     e.shape(k, p)?;
+    k.check_machine(p)?;
     if !p.registers.is_sorted_by(|a, b| a < b)
         || !p.cells.is_sorted_by(|a, b| a.address < b.address)
         || p.imports as usize > e.ghosts.len()
@@ -522,6 +527,9 @@ fn exit(
             k.equal(env.memory[k.cell(p, u.base + i as u64)?], x, next()?, facts)?;
         }
     }
+    if let Some(post) = k.ram().and_then(|ram| ram.post) {
+        k.equal(env.memory[0], post, next()?, facts)?;
+    }
     for (i, cell) in p.cells.iter().enumerate() {
         if !cell.write && !k.same(env.memory[i], p.entry.memory[i])? {
             return Err(k.at.invalid("memory frame"));
@@ -614,6 +622,7 @@ pub(crate) fn check(
             return Err(k.at.invalid("invariant sort"));
         }
     }
+    let cursors = k.host_cursors(p, d)?;
     for (phase_index, phase) in d.phases.iter().enumerate() {
         k.at = ErrorLocation::record(Section::Statement, phase_index);
         let block = &p.original.blocks[phase.block as usize];
@@ -621,7 +630,13 @@ pub(crate) fn check(
             return Err(k.at.invalid("missing original edge"));
         }
         let mut after = phase.entry_env.copy(k)?;
-        k.execute(p, &mut after, block, &phase.instructions)?;
+        k.execute(
+            p,
+            &mut after,
+            block,
+            phase,
+            cursors.get(phase_index).copied().unwrap_or(0),
+        )?;
         for (i, arm) in phase.outgoing.iter().enumerate() {
             let edge = block.term.edges().nth(i);
             if i != arm.ordinal as usize || arm.target != edge.map(|e| e.block) {
