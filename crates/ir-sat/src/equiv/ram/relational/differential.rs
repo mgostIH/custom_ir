@@ -107,6 +107,16 @@ impl<'a> IoDifferential<'a> {
         placement: IoPlacement,
     ) -> Result<Self, String> {
         let domain = contract.disjoint_io.ok_or("expected disjoint I/O domain")?;
+        for plan in contract.calls.iter().flatten() {
+            let policy = plan.lift_policy();
+            if !contract.canonical_48
+                && (policy.canonical_memory || policy.canonical_control_targets)
+            {
+                return Err(
+                    "exception-inclusive comparison requires retained address guards".into(),
+                );
+            }
+        }
         let widths = comparison_bank(functions, contract)?;
         placement.validate(domain, domain.min_len(), &contract.sides)?;
         let [left, right] = functions;

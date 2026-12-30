@@ -229,7 +229,17 @@ fn definition<'a>(f: &VerifiedFunction<'a>, op: &Operand) -> Option<&'a Inst> {
     Some(&f.function().blocks[block.0 as usize].insts[inst])
 }
 
+fn operand_width(f: &VerifiedFunction<'_>, op: &Operand) -> Option<Width> {
+    match op {
+        Operand::Imm(bits) => Some(bits.width()),
+        Operand::Value(id) => f.value_def(*id).map(|def| def.width),
+    }
+}
+
 fn literal(f: &VerifiedFunction<'_>, op: &Operand) -> Option<u64> {
+    if operand_width(f, op) != Some(Width::B64) {
+        return None;
+    }
     match op {
         Operand::Imm(bits) => Some(bits.low_u64()),
         Operand::Value(_) => {
@@ -341,6 +351,9 @@ impl AccessPolicy<'_> {
                         .any(|(lo, hi)| start >= lo && start <= hi && end - 1 <= hi - start)
                 })
         };
+        if operand_width(&self.f, address) != Some(Width::B64) {
+            return false;
+        }
         if object(address, 0) {
             return true;
         }

@@ -236,10 +236,14 @@ impl Bridge {
         self.statement.arena.apply(op, args)
     }
 
-    fn demand(&mut self, d: Demand) {
+    fn demand(&mut self, d: Demand) -> Result<(), Error> {
         if self.outstanding.insert(d) {
+            if self.demands.len() >= self.max_reads {
+                return Err(Error::Unsupported("array demand limit".into()));
+            }
             self.demands.push(d);
         }
+        Ok(())
     }
 
     fn read(&mut self, array: ExprId, index: ExprId) -> Result<ExprId, Error> {
@@ -387,14 +391,14 @@ impl Bridge {
             if let Some(edges) = incident.get(&array) {
                 for &(eq, other) in edges {
                     self.read(other, index)?;
-                    self.demand(Demand::Instantiate(eq, index));
+                    self.demand(Demand::Instantiate(eq, index))?;
                 }
             }
             let n = self.statement.arena.node(array)?;
             let args = n.args();
             if matches!(n.kind, RawKind::Declaration(_)) {
                 if let Some(old) = previous.insert(array, term) {
-                    self.demand(Demand::Consistency(old, term));
+                    self.demand(Demand::Consistency(old, term))?;
                     multiple.insert(array);
                 }
                 self.bases.push(read);
@@ -409,7 +413,7 @@ impl Bridge {
             } else if !matches!(n.kind, RawKind::Apply(ConstArray(_))) {
                 return Err(Error::InvalidTerm);
             }
-            self.demand(Demand::Read(array, index));
+            self.demand(Demand::Read(array, index))?;
         }
         // A linear chain keeps each relevant address visible in SAT models.
         // Nonadjacent consistency constraints are added only on collision.

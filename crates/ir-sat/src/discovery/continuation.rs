@@ -145,7 +145,11 @@ impl ContinuationMemory<'_> {
 pub(super) fn implicit_clobber(op: &Op) -> bool {
     matches!(
         op,
-        Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Havoc(_)
+        Op::Barrier(_)
+            | Op::DeviceRead(..)
+            | Op::DeviceWrite(..)
+            | Op::Havoc(_)
+            | Op::Trap(_)
     )
 }
 
