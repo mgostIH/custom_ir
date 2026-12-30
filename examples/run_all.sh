@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs the Round 90+ thin-launcher smoke checks and all 14 compiled ir-sdk Rust examples.
+# Runs the Round 90+ thin-launcher smoke checks and all 15 compiled ir-sdk Rust examples.
 # Legacy CLI showcase demos (01..05, 07..09) called retired CLI subcommands removed in R90;
-# their full workflows live in the typed ir-sdk examples (01..14) and `custom-ir self-test`.
+# their full workflows live in the typed ir-sdk examples (01..15) and `custom-ir self-test`.
 # Pass --require-all (or REQUIRE_ALL=1) to turn skipped optional live/Lean checks into errors.
 set -euo pipefail
 
@@ -99,7 +99,7 @@ else
     SKIPPED=$((SKIPPED + 1))
 fi
 
-echo "=== ir-sdk Rust Examples (01..14) ==="
+echo "=== ir-sdk Rust Examples (01..15) ==="
 SDK_PASSED=0
 SDK_SKIPPED=0
 SDK_EXAMPLES=(
@@ -117,6 +117,7 @@ SDK_EXAMPLES=(
     12_industrial_crc32_proof
     13_live_dynamic_unpacker
     14_overlapping_memmove
+    15_simd_utf8_equivalence
 )
 if command -v cargo >/dev/null 2>&1; then
     sdk_env=()
@@ -200,6 +201,15 @@ if command -v cargo >/dev/null 2>&1; then
                     echo "error: $ex did not report expected live proof output" >&2
                     exit 1
                 fi
+                ;;
+            15_simd_utf8_equivalence)
+                if ! grep -q '^15_simd_utf8_equivalence OK:' "$out_file"; then
+                    cat "$out_file" >&2
+                    echo "error: $ex did not seal the equivalence and verify traces" >&2
+                    exit 1
+                fi
+                echo "  $ex OK (total scalar/SSSE3 induction, standalone finite cert-v2 traces, ten mutants)"
+                SDK_PASSED=$((SDK_PASSED + 1))
                 ;;
             *)
                 echo "  $ex OK"
