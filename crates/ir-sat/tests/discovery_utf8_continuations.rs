@@ -143,19 +143,36 @@ fn compiled_originals_and_shared_finishes() -> Result<(), Box<dyn std::error::Er
                         '\\' => match chars.next() {
                             Some('u') => {
                                 let hex: String = chars.by_ref().take(4).collect();
-                                if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                    && let Some(decoded) = char::from_u32(code)
-                                {
-                                    current.push(decoded);
-                                }
+                                let code = u32::from_str_radix(&hex, 16)
+                                    .unwrap_or_else(|e| panic!("invalid JSON \\u escape {hex:?}: {e}"));
+                                let decoded = if (0xD800..=0xDBFF).contains(&code) {
+                                    assert_eq!(chars.next(), Some('\\'), "unpaired high surrogate");
+                                    assert_eq!(chars.next(), Some('u'), "unpaired high surrogate");
+                                    let low_hex: String = chars.by_ref().take(4).collect();
+                                    let low = u32::from_str_radix(&low_hex, 16).unwrap_or_else(|e| {
+                                        panic!("invalid JSON low surrogate {low_hex:?}: {e}")
+                                    });
+                                    assert!(
+                                        (0xDC00..=0xDFFF).contains(&low),
+                                        "invalid low surrogate {low:#x}"
+                                    );
+                                    let scalar = 0x10000
+                                        + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    char::from_u32(scalar).expect("valid surrogate scalar")
+                                } else {
+                                    char::from_u32(code).expect("valid JSON unicode scalar")
+                                };
+                                current.push(decoded);
                             }
                             Some('"') => current.push('"'),
                             Some('\\') => current.push('\\'),
                             Some('/') => current.push('/'),
+                            Some('b') => current.push('\u{0008}'),
+                            Some('f') => current.push('\u{000c}'),
                             Some('n') => current.push('\n'),
                             Some('r') => current.push('\r'),
                             Some('t') => current.push('\t'),
-                            Some(other) => current.push(other),
+                            Some(other) => panic!("unsupported JSON escape \\{other}"),
                             None => break,
                         },
                         '"' => {

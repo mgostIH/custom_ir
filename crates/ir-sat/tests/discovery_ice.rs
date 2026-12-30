@@ -1483,6 +1483,37 @@ fn coordinator_pending_revision_second_witness_and_invalid_non_entry_guard() {
     );
     assert!(coord.persistent_blocker().is_none());
 
+    // Idempotent retry at max_iterations == 1 must NOT poison sealing.
+    let (_, frozen_retry) = make_frozen_utf8(47);
+    let mut c_retry = FrozenDfaCoordinator::new(
+        FrozenReference::new(frozen_retry, 1),
+        CoordinatorBudget {
+            max_iterations: 1,
+            ..CoordinatorBudget::default()
+        },
+    );
+    let r_retry = VerifiedScalarReplay::from_entry_replay(1, w1, &arena, |_| true).expect("r1");
+    assert!(matches!(
+        c_retry.handle_request(
+            RefinementRequest::ScalarLanguageMismatch {
+                replay: r_retry.clone(),
+                dfa_accepts: false,
+                origin: PointOrigin::EntryReplay(1),
+            },
+            &arena,
+        ),
+        CoordinatorAction::ReviseFrozenDfa { .. }
+    ));
+    let _ = c_retry.handle_request(
+        RefinementRequest::ScalarLanguageMismatch {
+            replay: r_retry,
+            dfa_accepts: false,
+            origin: PointOrigin::EntryReplay(1),
+        },
+        &arena,
+    );
+    assert!(c_retry.persistent_blocker().is_none());
+
     // Distinct valid mismatch w2 MUST persist blocker.
     assert!(matches!(
         coord.handle_request(

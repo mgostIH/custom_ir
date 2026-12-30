@@ -647,9 +647,8 @@ impl VocabularyCatalog {
                 if !self.insert_candidate_with_work(expr.clone(), points, remaining_work) {
                     return !self.work_exhausted;
                 }
-                if atoms_for_g4.len() < self.limits.max_combinator_atoms
-                    && !atoms_for_g4.contains(&expr)
-                {
+                // `seen_eq` already guarantees `(slot, value)` uniqueness in G0.
+                if atoms_for_g4.len() < self.limits.max_combinator_atoms {
                     atoms_for_g4.push(expr);
                 }
             }

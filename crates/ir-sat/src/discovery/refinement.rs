@@ -360,16 +360,16 @@ pub fn refine_with_horn_and_widening(
                 let per_state_cost = active
                     .iter()
                     .fold(1usize, |acc, fid| acc.saturating_add(feature_costs[fid.0 as usize]));
-                let cov_work = reachable_states.iter().fold(0usize, |acc, (_, m, imp)| {
-                    acc.saturating_add(per_state_cost)
-                        .saturating_add(m.len())
-                        .saturating_add(imp.len())
-                });
-                if !charge_work(&mut remaining_work, cov_work) {
-                    return Ok(Err(DiscoveryBlocker::BudgetExceeded {
-                        component: "ice_horn",
-                        reason: "reachable coverage check work exhausted",
-                    }));
+                for (_, machine, imports) in reachable_states {
+                    let state_work = per_state_cost
+                        .saturating_add(machine.len())
+                        .saturating_add(imports.len());
+                    if !charge_work(&mut remaining_work, state_work) {
+                        return Ok(Err(DiscoveryBlocker::BudgetExceeded {
+                            component: "ice_horn",
+                            reason: "reachable coverage check work exhausted",
+                        }));
+                    }
                 }
                 // Reuse `HornPartition::check_reachable_coverage` so multi-class
                 // and unseen reachable cells are both rejected identically.

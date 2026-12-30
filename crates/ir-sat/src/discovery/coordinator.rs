@@ -356,6 +356,7 @@ impl FrozenDfaCoordinator {
         arena: &WordArena,
     ) -> CoordinatorAction {
         if self.iterations >= self.budget.max_iterations {
+            let mut is_pending_retry = false;
             let valid_disagreement = match &request {
                 RefinementRequest::ScalarLanguageMismatch {
                     replay,
@@ -363,8 +364,18 @@ impl FrozenDfaCoordinator {
                     origin,
                 } => {
                     if origin.is_entry_replay() {
-                        self.validate_scalar_mismatch(replay, *dfa_accepts, *origin, arena)
-                            .is_ok()
+                        let valid = self
+                            .validate_scalar_mismatch(replay, *dfa_accepts, *origin, arena)
+                            .is_ok();
+                        if valid
+                            && let Some((_, ref pending_bytes, _, pending_scalar)) =
+                                self.pending_dfa_revision
+                            && pending_bytes.as_ref() == replay.word_bytes()
+                            && pending_scalar == replay.scalar_accepts()
+                        {
+                            is_pending_retry = true;
+                        }
+                        valid
                     } else {
                         self.validate_scalar_witness(replay, *dfa_accepts, arena)
                             .is_ok()
@@ -391,6 +402,12 @@ impl FrozenDfaCoordinator {
                 | RefinementRequest::SupportingInvariantFailure { .. }
                 | RefinementRequest::ResourceFailure { .. } => true,
             };
+            if is_pending_retry {
+                return CoordinatorAction::StopWithBlocker {
+                    component: CoordinatorComponent::Coordinator,
+                    reason: "prior DFA revision has not been installed yet",
+                };
+            }
             if valid_disagreement && self.persistent_blocker.is_none() {
                 self.persistent_blocker = Some((
                     CoordinatorComponent::Coordinator,
