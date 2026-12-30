@@ -216,30 +216,33 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     try:
         shutil.copy2(source, tmp_out)
         if _is_elf(tmp_out):
-            strip_bin = shutil.which("strip")
-            if not strip_bin:
-                raise RuntimeError("ELF stripping requires strip")
             before_ph, flags_by_name, before_secs = _elf_snapshot(tmp_out)
             before_loads = sum(1 for r in before_ph if r[0] == 1)
-            subprocess.run(
-                [strip_bin, "--strip-debug", "--strip-unneeded", "--no-merge-notes", str(tmp_out)],
-                check=True,
-                capture_output=True,
-            )
+            # Sectionless ELFs (e_shnum == 0, e_shoff == 0) have no section/symbol/debug
+            # table to strip, and GNU strip rejects BFD inputs with zero sections.
+            if flags_by_name:
+                strip_bin = shutil.which("strip")
+                if not strip_bin:
+                    raise RuntimeError("ELF stripping requires strip")
+                subprocess.run(
+                    [strip_bin, "--strip-debug", "--strip-unneeded", "--no-merge-notes", str(tmp_out)],
+                    check=True,
+                    capture_output=True,
+                )
+                objcopy_bin = shutil.which("objcopy")
+                if objcopy_bin:
+                    remove_args: list[str] = []
+                    for sec in NON_ALLOC_METADATA_SECTIONS:
+                        sec_flags = flags_by_name.get(sec)
+                        if sec_flags and all((f & _SHF_ALLOC) == 0 for f in sec_flags):
+                            remove_args.extend(["--remove-section", sec])
+                    if remove_args:
+                        subprocess.run(
+                            [objcopy_bin, *remove_args, str(tmp_out)],
+                            check=True,
+                            capture_output=True,
+                        )
             stripped_ok = True
-            objcopy_bin = shutil.which("objcopy")
-            if objcopy_bin:
-                remove_args: list[str] = []
-                for sec in NON_ALLOC_METADATA_SECTIONS:
-                    sec_flags = flags_by_name.get(sec)
-                    if sec_flags and all((f & _SHF_ALLOC) == 0 for f in sec_flags):
-                        remove_args.extend(["--remove-section", sec])
-                if remove_args:
-                    subprocess.run(
-                        [objcopy_bin, *remove_args, str(tmp_out)],
-                        check=True,
-                        capture_output=True,
-                    )
             after_ph, _, after_secs = _elf_snapshot(tmp_out)
             after_loads = sum(1 for r in after_ph if r[0] == 1)
             if before_ph != after_ph:

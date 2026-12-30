@@ -481,6 +481,18 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertNotIn("helper_secret_name", res.image_filename)
         run = subprocess.run([str(res.output_path)], check=False)
         self.assertEqual(run.returncode, 0)
+        # Valid sectionless ELF64 (e_shnum == 0, e_shoff == 0) bypasses GNU strip cleanly.
+        sl = self.src / "sectionless.elf"
+        hdr = bytearray(64)
+        hdr[:4] = b"\x7fELF"
+        hdr[4] = 2  # ELFCLASS64
+        hdr[5] = 1  # ELFDATA2LSB
+        hdr[6] = 1  # EV_CURRENT
+        sl.write_bytes(bytes(hdr))
+        sl_res = strip_nonsemantic(sl, self.tmp / "stripped_sl")
+        self.assertTrue(sl_res.stripped_with_tools)
+        self.assertEqual(sl_res.pt_load_count_before, 0)
+        self.assertEqual(sl_res.pt_load_count_after, 0)
 
     def test_extra_helium_review_guards(self) -> None:
         # Trailing newline in digest or task_id rejected.
