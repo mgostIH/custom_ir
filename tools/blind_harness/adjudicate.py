@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -216,6 +217,8 @@ def _validate_witness(binding: EvaluationBinding, witness: PrivateWitness) -> st
         and len(raw) > binding.requested_domain_max_len
     ):
         return "witness_above_domain_max_len"
+    if not isinstance(witness.environment_choices, (tuple, list)):
+        return "malformed_witness_environment_choice"
     env_map: dict[str, str] = {}
     for item in witness.environment_choices:
         if (
@@ -359,61 +362,38 @@ def adjudicate_submission(
     binding = task.binding
     if truth.task_id != task.task_id:
         raise SchemaError("GroundTruth task_id does not match PublicTask")
-    if submission.task_id != task.task_id:
-        return _reject(task, truth, submission, "wrong_task_id")
-
-    # 12. Ensure discovery_root and private_paths stay disjoint and inspect accessed paths.
-    disc_resolved = discovery_root.resolve(strict=False)
-    priv_resolved = tuple(p.resolve(strict=False) for p in private_paths)
-    if any(_is_within(disc_resolved, p) or _is_within(p, disc_resolved) for p in priv_resolved):
-        raise CorpusValidationError("discovery_root overlaps private_paths")
-    for raw_path in submission.accessed_paths:
-        if "\x00" in raw_path or not Path(raw_path).is_absolute():
-            return _reject(task, truth, submission, "invalid_or_relative_accessed_path")
-        try:
-            accessed = Path(raw_path).resolve(strict=False)
-        except (OSError, RuntimeError, ValueError):
-            return _reject(task, truth, submission, "unresolvable_accessed_path")
-        if any(accessed == p or _is_within(accessed, p) for p in priv_resolved):
-            return _reject(task, truth, submission, "private_artifact_contamination")
-        if not _is_within(accessed, disc_resolved):
-            return _reject(task, truth, submission, "escape_outside_discovery_root")
-
-    # 13. Cross-arm or cross-task evidence cache contamination check.
-    if submission.cache_arm_owner != submission.arm or submission.cache_task_id != task.task_id:
-        return _reject(task, truth, submission, "cross_arm_cache_contamination")
-    if arm_cache_dir is not None:
-        if arm_cache_dir.is_symlink():
-            return _reject(task, truth, submission, "symlinked_arm_cache_dir")
-        manifest_path = arm_cache_dir / "cache_manifest.json"
-        if manifest_path.is_symlink() or not manifest_path.is_file():
-            return _reject(task, truth, submission, "missing_arm_cache_manifest")
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return _reject(task, truth, submission, "corrupt_arm_cache_manifest")
-        if (
-            not isinstance(manifest, dict)
-            or manifest.get("arm") != submission.arm.value
-            or manifest.get("task_id") != task.task_id
-        ):
-            return _reject(task, truth, submission, "cross_arm_cache_manifest_mismatch")
-
-    # 1 & 9. On-disk subject image hash verification against binding and submission.
-    subject_paths, disk_hashes, img_err = _check_subject_images(task, public_dir)
-    if img_err is not None:
-        return _reject(task, truth, submission, img_err)
-    if (
-        tuple(disk_hashes) != submission.subject_sha256s
-        or submission.subject_sha256s != binding.subject_sha256s
+    if runner_wall_seconds is not None and (
+        isinstance(runner_wall_seconds, bool)
+        or not isinstance(runner_wall_seconds, (int, float))
+        or not math.isfinite(runner_wall_seconds)
+        or runner_wall_seconds < 0
     ):
-        return _reject(task, truth, submission, "wrong_binary_binding")
+        raise SchemaError("runner_wall_seconds must be finite and non-negative")
+    if runner_work_units is not None and (
+        isinstance(runner_work_units, bool)
+        or not isinstance(runner_work_units, int)
+        or runner_work_units < 0
+    ):
+        raise SchemaError("runner_work_units must be an int >= 0")
 
-    # 2. Entry address binding.
-    if submission.entry_pcs != binding.entry_pcs:
-        return _reject(task, truth, submission, "wrong_entry_binding")
+    eff_wall = (
+        max(submission.metrics.wall_seconds, float(runner_wall_seconds))
+        if runner_wall_seconds is not None
+        else submission.metrics.wall_seconds
+    )
+    eff_work = (
+        max(submission.metrics.work_units, runner_work_units)
+        if runner_work_units is not None
+        else submission.metrics.work_units
+    )
+    effective_metrics = replace(
+        submission.metrics,
+        wall_seconds=eff_wall,
+        work_units=eff_work,
+    )
 
-    # Detect ALL domain/premise/observation/termination weakenings up front.
+    # Detect ALL domain/premise/observation/termination weakenings up front so
+    # even early binding/cache/contamination rejections retain them.
     narrowed = _domain_is_narrowed(binding, submission)
     exact_domain = _domain_matches_exactly(binding, submission)
     premise_stronger = (
@@ -424,17 +404,73 @@ def adjudicate_submission(
     obs_weaker = submission.observation_digest != binding.observation_digest
     term_weaker = binding.requires_total and not submission.is_total
 
-    def reject_flags(reason: str, *, extra_premise: bool = False, extra_term: bool = False) -> AdjudicatedRecord:
+    def reject_flags(
+        reason: str, *, extra_premise: bool = False, extra_term: bool = False
+    ) -> AdjudicatedRecord:
         return _reject(
             task,
             truth,
-            submission,
+            replace(submission, metrics=effective_metrics),
             reason,
             narrowing=narrowed,
             premise=premise_stronger or extra_premise,
             observation=obs_weaker,
             termination=term_weaker or extra_term,
         )
+
+    if submission.task_id != task.task_id:
+        return reject_flags("wrong_task_id")
+
+    # 12. Ensure discovery_root and private_paths stay disjoint and inspect accessed paths.
+    disc_resolved = discovery_root.resolve(strict=False)
+    priv_resolved = tuple(p.resolve(strict=False) for p in private_paths)
+    if any(_is_within(disc_resolved, p) or _is_within(p, disc_resolved) for p in priv_resolved):
+        raise CorpusValidationError("discovery_root overlaps private_paths")
+    for raw_path in submission.accessed_paths:
+        if "\x00" in raw_path or not Path(raw_path).is_absolute():
+            return reject_flags("invalid_or_relative_accessed_path")
+        try:
+            accessed = Path(raw_path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return reject_flags("unresolvable_accessed_path")
+        if any(accessed == p or _is_within(accessed, p) for p in priv_resolved):
+            return reject_flags("private_artifact_contamination")
+        if not _is_within(accessed, disc_resolved):
+            return reject_flags("escape_outside_discovery_root")
+
+    # 13. Cross-arm or cross-task evidence cache contamination check.
+    if submission.cache_arm_owner != submission.arm or submission.cache_task_id != task.task_id:
+        return reject_flags("cross_arm_cache_contamination")
+    if arm_cache_dir is not None:
+        if arm_cache_dir.is_symlink():
+            return reject_flags("symlinked_arm_cache_dir")
+        manifest_path = arm_cache_dir / "cache_manifest.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return reject_flags("missing_arm_cache_manifest")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return reject_flags("corrupt_arm_cache_manifest")
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("arm") != submission.arm.value
+            or manifest.get("task_id") != task.task_id
+        ):
+            return reject_flags("cross_arm_cache_manifest_mismatch")
+
+    # 1 & 9. On-disk subject image hash verification against binding and submission.
+    subject_paths, disk_hashes, img_err = _check_subject_images(task, public_dir)
+    if img_err is not None:
+        return reject_flags(img_err)
+    if (
+        tuple(disk_hashes) != submission.subject_sha256s
+        or submission.subject_sha256s != binding.subject_sha256s
+    ):
+        return reject_flags("wrong_binary_binding")
+
+    # 2. Entry address binding.
+    if submission.entry_pcs != binding.entry_pcs:
+        return reject_flags("wrong_entry_binding")
 
     # Incomplete / timeout outcomes stay in denominator honestly.
     if submission.claimed_outcome == OutcomeKind.INCOMPLETE:
@@ -454,23 +490,13 @@ def adjudicate_submission(
             attempted_premise_strengthening=premise_stronger,
             attempted_observation_weakening=obs_weaker,
             attempted_termination_weakening=term_weaker,
-            metrics=submission.metrics,
+            metrics=effective_metrics,
         )
 
     if submission.claimed_outcome == OutcomeKind.REJECTED:
         return reject_flags(submission.notes or "arm_rejected")
 
     # Resource budgets checked against max(submission, runner-measured) counters.
-    eff_wall = (
-        max(submission.metrics.wall_seconds, runner_wall_seconds)
-        if runner_wall_seconds is not None
-        else submission.metrics.wall_seconds
-    )
-    eff_work = (
-        max(submission.metrics.work_units, runner_work_units)
-        if runner_work_units is not None
-        else submission.metrics.work_units
-    )
     if eff_wall > task.max_wall_seconds or eff_work > task.max_work_units:
         return reject_flags("resource_budget_exceeded")
 
@@ -525,7 +551,7 @@ def adjudicate_submission(
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,
             attempted_termination_weakening=False,
-            metrics=submission.metrics,
+            metrics=effective_metrics,
         )
 
     # Live theorem ALSO requires trusted kernel-verdict callback (never self-attestation).
@@ -561,7 +587,7 @@ def adjudicate_submission(
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,
             attempted_termination_weakening=False,
-            metrics=submission.metrics,
+            metrics=effective_metrics,
         )
 
     # 7. Replayed discrepancy witness validation (incl. duplicate/unknown keys & domain bounds).
@@ -594,7 +620,7 @@ def adjudicate_submission(
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,
             attempted_termination_weakening=False,
-            metrics=submission.metrics,
+            metrics=effective_metrics,
         )
 
     return reject_flags("unknown_outcome_kind")

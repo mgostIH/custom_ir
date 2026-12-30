@@ -6,8 +6,8 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
-import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -19,11 +19,20 @@ NON_ALLOC_METADATA_SECTIONS = (
     ".gnu_debuglink",
     ".gnu_debugaltlink",
 )
-_SECTION_LINE_RE = re.compile(
-    r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([WAXMSILGTExOop]*)\s+\d+"
-)
-_PH_LINE_RE = re.compile(
-    r"^\s*(LOAD|NOTE|DYNAMIC|GNU_PROPERTY)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)"
+_SHF_ALLOC = 0x2
+_SHT_NOBITS = 8
+_PRESERVED_PT_TYPES = frozenset(
+    {
+        1,  # PT_LOAD
+        2,  # PT_DYNAMIC
+        3,  # PT_INTERP
+        4,  # PT_NOTE
+        6,  # PT_PHDR
+        7,  # PT_TLS
+        0x6474E550,  # PT_GNU_EH_FRAME
+        0x6474E552,  # PT_GNU_RELRO
+        0x6474E553,  # PT_GNU_PROPERTY
+    }
 )
 
 
@@ -50,66 +59,146 @@ def _is_elf(path: Path) -> bool:
         return f.read(4) == b"\x7fELF"
 
 
-def _hash_segment_slice(data: bytes, kind: str, off: int, size: int) -> str:
-    payload = bytearray(data[off : off + size])
-    # Removing non-allocatable sections legitimately updates Ehdr's section-header
-    # table pointer/counts (e_shoff, e_shnum, e_shstrndx) inside offset-0 PT_LOAD.
-    if kind == "LOAD" and off == 0 and len(data) >= 64 and data[:4] == b"\x7fELF":
-        ei_class = data[4]
-        ranges = ((40, 48), (60, 64)) if ei_class == 2 else ((32, 36), (48, 52))
-        for start, end in ranges:
-            if end <= len(payload):
-                payload[start:end] = b"\x00" * (end - start)
-    return hashlib.sha256(payload).hexdigest()
+def _read_cstr(blob: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(blob):
+        return ""
+    end = blob.find(b"\x00", offset)
+    if end == -1:
+        end = len(blob)
+    return blob[offset:end].decode("utf-8", errors="surrogateescape")
 
 
 def _elf_snapshot(
-    path: Path, readelf: str
-) -> tuple[dict[str, list[str]], dict[str, list[str]], list[tuple[str, str, str, str]]]:
-    """Hash raw bytes of allocatable segments and every non-NOBITS SHF_ALLOC section."""
-    ph_proc = subprocess.run([readelf, "-lW", str(path)], check=True, capture_output=True, text=True)
-    sec_proc = subprocess.run([readelf, "-SW", str(path)], check=True, capture_output=True, text=True)
+    path: Path,
+) -> tuple[
+    list[tuple[int, int, int, int, int, int, int, str]],
+    dict[str, list[int]],
+    list[tuple[str, int, int, int, int, int, int, str]],
+]:
+    """Parse ELF32/ELF64 Phdr and Shdr directly to capture exact mappings and payloads."""
     data = path.read_bytes()
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        raise RuntimeError("invalid ELF header")
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        raise RuntimeError("unsupported ELF class or endianness")
+    endian = "<" if ei_data == 1 else ">"
 
-    ph_hashes: dict[str, list[str]] = {"LOAD": [], "NOTE": [], "DYNAMIC": [], "GNU_PROPERTY": []}
-    for line in ph_proc.stdout.splitlines():
-        m = _PH_LINE_RE.match(line)
-        if not m:
-            continue
-        kind, off_hex, filesz_hex = m.group(1), m.group(2), m.group(3)
-        off, size = int(off_hex, 16), int(filesz_hex, 16)
-        ph_hashes[kind].append(_hash_segment_slice(data, kind, off, size))
-
-    flags_by_name: dict[str, list[str]] = {}
-    alloc_sec_hashes: list[tuple[str, str, str, str]] = []
-    for line in sec_proc.stdout.splitlines():
-        m = _SECTION_LINE_RE.match(line)
-        if not m:
-            continue
-        name, sec_type, addr_hex, off_hex, size_hex, flags = (
-            m.group(1),
-            m.group(2),
-            m.group(3),
-            m.group(4),
-            m.group(5),
-            m.group(6),
+    if ei_class == 2:
+        if len(data) < 64:
+            raise RuntimeError("truncated ELF64 header")
+        e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", data, 32)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            f"{endian}HHHHH", data, 54
         )
-        flags_by_name.setdefault(name, []).append(flags)
-        if "A" in flags and sec_type != "NOBITS":
-            off, size = int(off_hex, 16), int(size_hex, 16)
-            alloc_sec_hashes.append(
-                (name, addr_hex, size_hex, hashlib.sha256(data[off : off + size]).hexdigest())
+        ehdr_sh_meta = ((40, 48), (60, 64))
+    else:
+        e_phoff, e_shoff = struct.unpack_from(f"{endian}II", data, 28)
+        e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+            f"{endian}HHHHH", data, 42
+        )
+        ehdr_sh_meta = ((32, 36), (48, 52))
+
+    # Extended numbering (PN_XNUM / SHN_XINDEX) is intentionally rejected rather than truncated.
+    if e_phnum == 0xFFFF or e_shnum == 0 or e_shstrndx == 0xFFFF:
+        raise RuntimeError("unsupported extended ELF header numbering")
+
+    ph_records: list[tuple[int, int, int, int, int, int, int, str]] = []
+    for i in range(e_phnum):
+        base = e_phoff + i * e_phentsize
+        if ei_class == 2:
+            p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = (
+                struct.unpack_from(f"{endian}IIQQQQQQ", data, base)
             )
-    alloc_sec_hashes.sort()
-    return (ph_hashes, flags_by_name, alloc_sec_hashes)
+        else:
+            p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = (
+                struct.unpack_from(f"{endian}IIIIIIII", data, base)
+            )
+        if p_type not in _PRESERVED_PT_TYPES:
+            continue
+        if p_offset + p_filesz > len(data):
+            raise RuntimeError("ELF segment extends past EOF")
+        payload = bytearray(data[p_offset : p_offset + p_filesz])
+        if p_type == 1 and p_offset == 0:
+            for start, end in ehdr_sh_meta:
+                if end <= len(payload):
+                    payload[start:end] = b"\x00" * (end - start)
+        ph_records.append(
+            (
+                p_type,
+                p_flags,
+                p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+                p_align,
+                hashlib.sha256(payload).hexdigest(),
+            )
+        )
+
+    sh_raw: list[tuple[int, int, int, int, int, int, int, int]] = []
+    for i in range(e_shnum):
+        base = e_shoff + i * e_shentsize
+        if ei_class == 2:
+            (
+                sh_name,
+                sh_type,
+                sh_flags,
+                sh_addr,
+                sh_offset,
+                sh_size,
+                _sh_link,
+                _sh_info,
+                sh_addralign,
+                sh_entsize,
+            ) = struct.unpack_from(f"{endian}IIQQQQIIQQ", data, base)
+        else:
+            (
+                sh_name,
+                sh_type,
+                sh_flags,
+                sh_addr,
+                sh_offset,
+                sh_size,
+                _sh_link,
+                _sh_info,
+                sh_addralign,
+                sh_entsize,
+            ) = struct.unpack_from(f"{endian}IIIIIIIIII", data, base)
+        sh_raw.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize))
+
+    if e_shstrndx >= len(sh_raw):
+        raise RuntimeError("invalid e_shstrndx")
+    str_off, str_size = sh_raw[e_shstrndx][4], sh_raw[e_shstrndx][5]
+    shstrtab = data[str_off : str_off + str_size]
+
+    flags_by_name: dict[str, list[int]] = {}
+    alloc_secs: list[tuple[str, int, int, int, int, int, int, str]] = []
+    for sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize in sh_raw:
+        name = _read_cstr(shstrtab, sh_name)
+        flags_by_name.setdefault(name, []).append(sh_flags)
+        if (sh_flags & _SHF_ALLOC) != 0:
+            if sh_type == _SHT_NOBITS:
+                digest = "NOBITS"
+            else:
+                if sh_offset + sh_size > len(data):
+                    raise RuntimeError(f"ELF section {name!r} extends past EOF")
+                digest = hashlib.sha256(data[sh_offset : sh_offset + sh_size]).hexdigest()
+            alloc_secs.append(
+                (name, sh_type, sh_flags, sh_addr, sh_size, sh_addralign, sh_entsize, digest)
+            )
+    alloc_secs.sort()
+    return (ph_records, flags_by_name, alloc_secs)
 
 
 def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     """Copy `source` into `dest_dir/<sha256[:16]>.bin` with nonsemantic metadata removed.
 
-    Preserves exact byte payloads of all `PT_LOAD`, `PT_NOTE`, `PT_DYNAMIC`, and
-    `PT_GNU_PROPERTY` segments plus allocatable relocation and dynamic-symbol
-    sections; disables GNU `strip` note merging (`--no-merge-notes`).
+    Preserves exact loader mappings (type, flags, vaddr, paddr, filesz, memsz,
+    align, payload hash) and every `SHF_ALLOC` section (including `NOBITS`
+    metadata) using direct ELF header parsing; disables GNU `strip` note merging
+    (`--no-merge-notes`).
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     fd, raw_tmp = tempfile.mkstemp(prefix=".strip-", suffix=".bin", dir=dest_dir)
@@ -123,12 +212,11 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     try:
         shutil.copy2(source, tmp_out)
         if _is_elf(tmp_out):
-            readelf = shutil.which("readelf")
             strip_bin = shutil.which("strip")
-            if not readelf or not strip_bin:
-                raise RuntimeError("ELF stripping requires both readelf and strip")
-            before_ph, flags_by_name, before_secs = _elf_snapshot(tmp_out, readelf)
-            before_loads = len(before_ph["LOAD"])
+            if not strip_bin:
+                raise RuntimeError("ELF stripping requires strip")
+            before_ph, flags_by_name, before_secs = _elf_snapshot(tmp_out)
+            before_loads = sum(1 for r in before_ph if r[0] == 1)
             subprocess.run(
                 [strip_bin, "--strip-debug", "--strip-unneeded", "--no-merge-notes", str(tmp_out)],
                 check=True,
@@ -140,7 +228,7 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
                 remove_args: list[str] = []
                 for sec in NON_ALLOC_METADATA_SECTIONS:
                     sec_flags = flags_by_name.get(sec)
-                    if sec_flags and all("A" not in f for f in sec_flags):
+                    if sec_flags and all((f & _SHF_ALLOC) == 0 for f in sec_flags):
                         remove_args.extend(["--remove-section", sec])
                 if remove_args:
                     subprocess.run(
@@ -148,12 +236,12 @@ def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
                         check=True,
                         capture_output=True,
                     )
-            after_ph, _, after_secs = _elf_snapshot(tmp_out, readelf)
-            after_loads = len(after_ph["LOAD"])
+            after_ph, _, after_secs = _elf_snapshot(tmp_out)
+            after_loads = sum(1 for r in after_ph if r[0] == 1)
             if before_ph != after_ph:
-                raise RuntimeError("stripping altered ELF segment payload or count")
+                raise RuntimeError("stripping altered ELF segment mappings or payloads")
             if before_secs != after_secs:
-                raise RuntimeError("stripping altered allocatable dynamic/relocation sections")
+                raise RuntimeError("stripping altered allocatable ELF sections")
 
         digest = sha256_file(tmp_out)
         image_filename = f"{digest[:16]}.bin"

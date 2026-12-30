@@ -571,10 +571,49 @@ class BlindHarnessSelfTests(unittest.TestCase):
         )
         t2_text = t2_manifest.read_text(encoding="utf-8")
         self.assertNotIn("entry_pc", t2_text)
-        # Runner-measured over-budget counter overrides understated submission.
+        # Runner-measured over-budget counter overrides understated submission and is recorded.
         over_runner = self._adj(self._valid_sub(), runner_work_units=200_000)
         self.assertEqual(over_runner.outcome, OutcomeKind.REJECTED)
         self.assertEqual(over_runner.rejection_reason, "resource_budget_exceeded")
+        self.assertEqual(over_runner.metrics.work_units, 200_000)
+        # Below-budget runner measurement still replaces understated submission counters.
+        measured = self._adj(
+            self._valid_sub(metrics=ResourceMetrics(wall_seconds=0.1, work_units=10)),
+            runner_wall_seconds=2.5,
+            runner_work_units=500,
+        )
+        self.assertEqual(measured.outcome, OutcomeKind.PORTABLE_THEOREM)
+        self.assertEqual(measured.metrics.wall_seconds, 2.5)
+        self.assertEqual(measured.metrics.work_units, 500)
+        # NaN runner measurement raises SchemaError.
+        with self.assertRaises(SchemaError):
+            self._adj(self._valid_sub(), runner_wall_seconds=float("nan"))
+        # Malformed witness environment_choices=None rejects cleanly instead of crashing.
+        none_env = PrivateWitness(
+            input_bytes_hex="c0af",
+            environment_choices=None,  # type: ignore[arg-type]
+            expected_disagreement="ret",
+        )
+        rec_none_env = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
+                witness=none_env,
+            ),
+            replay=lambda _paths, _b, _w: (True, "diverged"),
+        )
+        self.assertEqual(rec_none_env.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec_none_env.rejection_reason, "malformed_witness_environment_choice")
+        # Early wrong-entry rejection still retains simultaneous weakening flags.
+        early_flags = self._adj(
+            self._valid_sub(
+                entry_pcs=(0x401004, 0x402000),
+                domain_max_len=16,
+                observation_digest=OBS_WEAK,
+            )
+        )
+        self.assertEqual(early_flags.rejection_reason, "wrong_entry_binding")
+        self.assertTrue(early_flags.attempted_domain_narrowing)
+        self.assertTrue(early_flags.attempted_observation_weakening)
         # Refusing to relabel mismatched cache directory.
         e1_dir = self.cache / "arm_E1" / self.task_id
         e1_dir.mkdir(parents=True, exist_ok=True)
