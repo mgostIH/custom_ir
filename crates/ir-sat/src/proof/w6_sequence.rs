@@ -945,7 +945,7 @@ pub fn check(
         })),
         SolveResult::Sat(model) => {
             let mut eval = model.evaluator(&s);
-            let violations = run
+            let violations: Vec<Violation> = run
                 .goals
                 .iter()
                 .filter_map(|&(kind, goal)| (eval.eval_bool(goal) == Some(false)).then_some(kind))
@@ -957,9 +957,22 @@ pub fn check(
                 }
                 Ok(out)
             };
+            let left = bytes(&run.left)?;
+            let right = bytes(&run.right)?;
+            let retained = size_of::<Counterexample>()
+                + left.capacity()
+                + right.capacity()
+                + violations.capacity() * size_of::<Violation>();
+            budget.reserve(
+                Work::default(),
+                Peaks {
+                    retained_bytes: retained as u64,
+                    ..Peaks::default()
+                },
+            )?;
             Ok(Outcome::Refuted(Counterexample {
-                left: bytes(&run.left)?,
-                right: bytes(&run.right)?,
+                left,
+                right,
                 violations,
             }))
         }

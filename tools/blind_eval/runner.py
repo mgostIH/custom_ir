@@ -40,7 +40,7 @@ from tools.blind_harness.schema import (
     SubmittedResult,
 )
 
-from .corpus import BuiltCorpus, CorpusTask
+from .corpus import BuiltCorpus, CorpusTask, ancestors_safe, kernel_overflow_uid
 
 
 ALL_ARMS: tuple[Arm, ...] = (
@@ -90,42 +90,10 @@ def _checked_abs_root(path: Path, label: str) -> Path:
     return path if path.is_absolute() else (Path.cwd() / path)
 
 
-def _kernel_overflow_uid() -> int | None:
-    try:
-        return int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
-
-
-def _ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool:
-    """Ensure every path component from `candidate` up to `/` is verifiably owned.
-
-    Fails closed when `/proc/sys/kernel/overflowuid` is unreadable, when `uid`
-    matches `overflow_uid`, or when any ancestor is a symlink, unmapped, or
-    group/other-writable without the sticky bit.
-    """
-    if overflow_uid is None or overflow_uid in (0, uid):
-        return False
-    for node in (candidate, *candidate.parents):
-        if node.is_symlink() or not node.is_dir():
-            return False
-        try:
-            st = os.lstat(node)
-        except OSError:
-            return False
-        sticky = bool(st.st_mode & stat.S_ISVTX)
-        owner_private = (st.st_mode & 0o022) == 0
-        if st.st_uid not in (0, uid):
-            return False
-        if not (owner_private or sticky):
-            return False
-    return True
-
-
 def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> Path:
     """Select an explicit verifiably-owned temp parent outside `cache_root`."""
     uid = os.geteuid()
-    overflow_uid = _kernel_overflow_uid()
+    overflow_uid = kernel_overflow_uid()
     resolved_cache = cache_root.resolve(strict=False)
     candidates = (explicit,) if explicit is not None else (Path("/tmp"), Path("/var/tmp"), cache_root.parent)
     for candidate in candidates:
@@ -134,7 +102,7 @@ def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> 
         resolved = candidate.resolve(strict=False)
         if resolved == resolved_cache or resolved_cache in resolved.parents:
             continue
-        if not _ancestors_safe(candidate, uid, overflow_uid):
+        if not ancestors_safe(candidate, uid, overflow_uid):
             continue
         if os.access(candidate, os.W_OK | os.X_OK):
             return candidate
@@ -239,7 +207,9 @@ def run_blind_eval(
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
     explicit_snap = _checked_abs_root(snapshot_parent, "snapshot_parent") if snapshot_parent is not None else None
     snap_parent = _trusted_snapshot_parent(abs_cache_root, explicit_snap)
-    selected = corpus.tasks if tasks is None else tasks
+    # Execute strictly in opaque `task_id` order so evaluation schedule never
+    # leaks corpus construction or polarity ordering across arms.
+    selected = tuple(sorted(corpus.tasks if tasks is None else tasks, key=lambda ct: ct.task.task_id))
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
     records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]] = {}

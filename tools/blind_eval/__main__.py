@@ -13,8 +13,8 @@ import sys
 import tempfile
 from typing import Any
 
-from .corpus import build_corpus
-from .runner import ALL_ARMS, _ancestors_safe, _kernel_overflow_uid, run_blind_eval
+from .corpus import _validate_target_path_before_create, build_corpus
+from .runner import ALL_ARMS, run_blind_eval
 
 
 _CACHE_MARKER = ".blind_eval_cache_v1"
@@ -56,10 +56,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bootstrap-resamples", type=int, default=200)
     args = parser.parse_args(argv)
 
-    out_root = args.out.resolve()
+    out_root = _validate_target_path_before_create(args.out, "out")
     out_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not _ancestors_safe(out_root, os.geteuid(), _kernel_overflow_uid()):
-        raise RuntimeError(f"refusing untrusted staging root {out_root}")
+    # Re-validate after mkdir to confirm no swap occurred on creation.
+    _validate_target_path_before_create(out_root, "out")
     cache_root = out_root / "caches"
     _safe_reset_cache_root(cache_root)
 

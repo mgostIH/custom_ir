@@ -11,15 +11,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
+import random
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 
 from tools.blind_harness.adjudicate import (
     CorpusValidationError,
+    _check_subject_images,
+    _with_immutable_snapshots,
     materialize_public_package,
     validate_corpus_partitions,
     validate_negative_twin,
@@ -339,20 +344,74 @@ def _verify_no_symbols_or_leaks(
             raise CorpusValidationError(f"public_task.json leaked root path {root}")
 
 
-def _safe_reset_corpus_root(output_root: Path) -> None:
-    if output_root.is_symlink():
-        raise CorpusValidationError(f"refusing symlink output_root {output_root}")
-    if output_root.exists():
-        if not output_root.is_dir():
-            raise CorpusValidationError(f"refusing non-directory output_root {output_root}")
-        marker = output_root / CORPUS_MARKER
-        if any(output_root.iterdir()) and (marker.is_symlink() or not marker.is_file()):
+def kernel_overflow_uid() -> int | None:
+    try:
+        return int(Path("/proc/sys/kernel/overflowuid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def ancestors_safe(candidate: Path, uid: int, overflow_uid: int | None) -> bool:
+    """Ensure every existing path component from `candidate` up to `/` is verifiably owned.
+
+    Fails closed when `/proc/sys/kernel/overflowuid` is unreadable, when
+    `overflow_uid` is `0` or `uid`, or when any component is a symlink, unmapped,
+    or group/other-writable without the sticky bit.
+    """
+    if overflow_uid is None or overflow_uid in (0, uid):
+        return False
+    for node in (candidate, *candidate.parents):
+        if node.is_symlink() or not node.is_dir():
+            return False
+        try:
+            st = os.lstat(node)
+        except OSError:
+            return False
+        sticky = bool(st.st_mode & stat.S_ISVTX)
+        owner_private = (st.st_mode & 0o022) == 0
+        if st.st_uid not in (0, uid):
+            return False
+        if not (owner_private or sticky):
+            return False
+    return True
+
+
+def _validate_target_path_before_create(path: Path, label: str) -> Path:
+    """Reject `..` and symlink components before creating `path`, without `.resolve()`."""
+    if ".." in path.parts:
+        raise CorpusValidationError(f"refusing parent-traversal component in {label}: {path}")
+    abs_path = path if path.is_absolute() else (Path.cwd() / path)
+    uid = os.geteuid()
+    overflow_uid = kernel_overflow_uid()
+    for node in (abs_path, *abs_path.parents):
+        if node.is_symlink():
+            raise CorpusValidationError(f"refusing symlink component in {label}: {node}")
+    probe = abs_path
+    while not probe.exists():
+        if probe.parent == probe:
+            raise CorpusValidationError(f"no existing ancestor for {label}: {path}")
+        probe = probe.parent
+    if not ancestors_safe(probe, uid, overflow_uid):
+        raise CorpusValidationError(f"refusing untrusted ancestor chain for {label}: {probe}")
+    return abs_path
+
+
+def _safe_reset_corpus_root(output_root: Path) -> Path:
+    abs_root = _validate_target_path_before_create(output_root, "output_root")
+    if abs_root.exists():
+        if not abs_root.is_dir():
+            raise CorpusValidationError(f"refusing non-directory output_root {abs_root}")
+        marker = abs_root / CORPUS_MARKER
+        if any(abs_root.iterdir()) and (marker.is_symlink() or not marker.is_file()):
             raise CorpusValidationError(
-                f"refusing to wipe non-empty output_root without {CORPUS_MARKER}: {output_root}"
+                f"refusing to wipe non-empty output_root without {CORPUS_MARKER}: {abs_root}"
             )
-        shutil.rmtree(output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
-    (output_root / CORPUS_MARKER).write_text("blind-eval-corpus-v1\n", encoding="utf-8")
+        shutil.rmtree(abs_root)
+    abs_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not ancestors_safe(abs_root, os.geteuid(), kernel_overflow_uid()):
+        raise CorpusValidationError(f"refusing untrusted output_root {abs_root}")
+    (abs_root / CORPUS_MARKER).write_text("blind-eval-corpus-v1\n", encoding="utf-8")
+    return abs_root
 
 
 def build_corpus(
@@ -362,16 +421,16 @@ def build_corpus(
     configs: tuple[tuple[str, str, str, str], ...] = _CONFIGS,
     salt: str | None = None,
 ) -> BuiltCorpus:
-    """Compile, strip, verify by executing stripped ELF snapshots, and materialize corpus."""
-    _safe_reset_corpus_root(output_root)
+    """Compile, strip, verify by executing immutable 0o400 stripped ELF snapshots."""
+    abs_root = _safe_reset_corpus_root(output_root)
     # Require objcopy so `.comment` compiler banners are guaranteed removed.
     _tool_path("objcopy")
-    # Default to a fresh CSPRNG salt so public task IDs and opaque names never reveal labels.
+    # Default to a fresh CSPRNG salt so public task IDs, names, and order never reveal labels.
     effective_salt = secrets.token_hex(16) if salt is None else salt
-    public_root = output_root / "public"
-    private_root = output_root / "private"
-    public_root.mkdir(parents=True)
-    private_root.mkdir(parents=True)
+    public_root = abs_root / "public"
+    private_root = abs_root / "private"
+    public_root.mkdir(mode=0o700, parents=True)
+    private_root.mkdir(mode=0o700, parents=True)
 
     tasks: list[CorpusTask] = []
     truths: list[GroundTruth] = []
@@ -380,25 +439,39 @@ def build_corpus(
     seen_task_ids: set[str] = set()
     seen_cand_owner: dict[str, tuple[str, str, str]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="blind-corpus-build-") as td:
+    spec_meta: dict[str, tuple[str, str, str]] = {}
+    for spec in families:
+        if not spec.positive_inputs_hex:
+            raise CorpusValidationError(f"family {spec.family_id} has no positive input vectors")
+        for vec_hex in spec.positive_inputs_hex:
+            vlen = len(bytes.fromhex(vec_hex))
+            if vlen < spec.min_len or (spec.max_len is not None and vlen > spec.max_len):
+                raise CorpusValidationError(
+                    f"positive vector len={vlen} outside domain [{spec.min_len}, {spec.max_len}] "
+                    f"for {spec.family_id}"
+                )
+        spec_meta[spec.family_id] = (
+            _sha256_text(f"{effective_salt}:obs:{spec.observation_name}"),
+            _sha256_text(f"{effective_salt}:spec:{spec.spec_name}:{spec.min_len}:{spec.max_len}"),
+            _sha256_text(spec.ref_c),
+        )
+
+    plan = [
+        (spec, compiler, opt_level, stratum, polarity)
+        for spec in families
+        for compiler, opt_level, stratum, polarity in configs
+    ]
+    if salt is None:
+        secrets.SystemRandom().shuffle(plan)
+    else:
+        random.Random(salt).shuffle(plan)
+
+    with tempfile.TemporaryDirectory(prefix="blind-corpus-build-", dir=abs_root) as td:
         build_root = Path(td)
         loader = _build_stripped_elf_loader(build_root)
-        for spec in families:
-            if not spec.positive_inputs_hex:
-                raise CorpusValidationError(f"family {spec.family_id} has no positive input vectors")
-            for vec_hex in spec.positive_inputs_hex:
-                vlen = len(bytes.fromhex(vec_hex))
-                if vlen < spec.min_len or (spec.max_len is not None and vlen > spec.max_len):
-                    raise CorpusValidationError(
-                        f"positive vector len={vlen} outside domain [{spec.min_len}, {spec.max_len}] "
-                        f"for {spec.family_id}"
-                    )
-            obs_digest = _sha256_text(f"{effective_salt}:obs:{spec.observation_name}")
-            spec_digest = _sha256_text(
-                f"{effective_salt}:spec:{spec.spec_name}:{spec.min_len}:{spec.max_len}"
-            )
-            ref_digest = _sha256_text(spec.ref_c)
-            for compiler, opt_level, stratum, polarity in configs:
+        for spec, compiler, opt_level, stratum, polarity in plan:
+            obs_digest, spec_digest, ref_digest = spec_meta[spec.family_id]
+            if True:
                 variant_id = f"{spec.family_id}_{compiler}_{opt_level.lstrip('-')}_{stratum}_{polarity}"
                 if variant_id in seen_variant_ids:
                     raise CorpusValidationError(f"duplicate variant_id {variant_id!r}")
@@ -532,25 +605,35 @@ def build_corpus(
                     pub_dir,
                 )
                 _verify_no_symbols_or_leaks(
-                    pub_dir / res_ref.image_filename, pub_dir, spec, (output_root, private_root)
+                    pub_dir / res_ref.image_filename, pub_dir, spec, (abs_root, private_root)
                 )
                 _verify_no_symbols_or_leaks(
-                    pub_dir / res_cand.image_filename, pub_dir, spec, (output_root, private_root)
+                    pub_dir / res_cand.image_filename, pub_dir, spec, (abs_root, private_root)
                 )
 
-                # Verify directly by executing the stripped public ELF64 images
-                # and comparing ONLY the declared observation (return scalar + observed slice).
+                # Verify directly by executing immutable 0o400 hash-verified snapshots
+                # of the stripped public ELF64 images for BOTH polarities.
                 if expected == ExpectedOutcome.EQUIVALENT:
-                    ref_pub = pub_dir / res_ref.image_filename
-                    cand_pub = pub_dir / res_cand.image_filename
-                    for vec_hex in spec.positive_inputs_hex:
-                        obs_len = spec.observed_out_len(len(bytes.fromhex(vec_hex)))
-                        out_r = _exec_stripped_elf_observed(loader, ref_pub, vec_hex, obs_len)
-                        out_c = _exec_stripped_elf_observed(loader, cand_pub, vec_hex, obs_len)
-                        if out_r != out_c:
-                            raise CorpusValidationError(
-                                f"stripped positive pair {variant_id} diverged on {vec_hex}: {out_r} != {out_c}"
-                            )
+                    snapshots, _, img_err = _check_subject_images(pub_task, pub_dir)
+                    if img_err is not None:
+                        raise CorpusValidationError(f"positive pair {variant_id}: {img_err}")
+
+                    def _check_positive_snaps(
+                        paths: tuple[Path, ...],
+                        _spec: FamilySpec = spec,
+                        _vid: str = variant_id,
+                    ) -> tuple[bool, str]:
+                        for vec_hex in _spec.positive_inputs_hex:
+                            obs_len = _spec.observed_out_len(len(bytes.fromhex(vec_hex)))
+                            out_r = _exec_stripped_elf_observed(loader, paths[0], vec_hex, obs_len)
+                            out_c = _exec_stripped_elf_observed(loader, paths[1], vec_hex, obs_len)
+                            if out_r != out_c:
+                                return (False, f"diverged on {vec_hex}: {out_r} != {out_c}")
+                        return (True, "ok")
+
+                    ok_pos, detail_pos = _with_immutable_snapshots(snapshots, _check_positive_snaps)
+                    if not ok_pos:
+                        raise CorpusValidationError(f"stripped positive pair {variant_id} {detail_pos}")
                 else:
                     def _replay_stripped(
                         paths: tuple[Path, ...],
@@ -609,7 +692,7 @@ def build_corpus(
     manifest_sha = hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
 
     return BuiltCorpus(
-        root=output_root,
+        root=abs_root,
         public_root=public_root,
         private_root=private_root,
         tasks=tuple(tasks),
