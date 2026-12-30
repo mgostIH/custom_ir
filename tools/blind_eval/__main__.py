@@ -60,15 +60,25 @@ def main(argv: list[str] | None = None) -> int:
     out_root.mkdir(parents=True, exist_ok=True)
     cache_root = out_root / "caches"
     _safe_reset_cache_root(cache_root)
+    snap_root = out_root / ".snapshots"
+    if snap_root.is_symlink():
+        raise RuntimeError(f"refusing symlink snapshot root {snap_root}")
+    snap_root.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(snap_root, 0o700)
 
     corpus = build_corpus(out_root / "corpus")
-    report = run_blind_eval(
-        corpus,
-        args.custom_ir.resolve(),
-        cache_root,
-        arms=ALL_ARMS,
-        bootstrap_resamples=args.bootstrap_resamples,
-    )
+    try:
+        report = run_blind_eval(
+            corpus,
+            args.custom_ir.resolve(),
+            cache_root,
+            arms=ALL_ARMS,
+            bootstrap_resamples=args.bootstrap_resamples,
+            snapshot_parent=snap_root,
+        )
+    finally:
+        if snap_root.exists() and not snap_root.is_symlink():
+            shutil.rmtree(snap_root, ignore_errors=True)
     payload = _json_sanitize(
         {
             "corpus_tasks": len(corpus.tasks),

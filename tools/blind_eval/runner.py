@@ -90,12 +90,13 @@ def _checked_abs_root(path: Path, label: str) -> Path:
     return path if path.is_absolute() else (Path.cwd() / path)
 
 
-def _trusted_snapshot_parent(cache_root: Path) -> Path:
-    """Select an explicit sticky or owner-only temp parent outside `cache_root`."""
+def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> Path:
+    """Select an explicit verifiably-owned temp parent outside `cache_root`."""
     uid = os.geteuid()
     resolved_cache = cache_root.resolve(strict=False)
-    for candidate in (Path("/tmp"), Path("/var/tmp")):
-        if candidate.is_symlink() or not candidate.is_dir():
+    candidates = (explicit,) if explicit is not None else (Path("/tmp"), Path("/var/tmp"), cache_root.parent)
+    for candidate in candidates:
+        if candidate is None or candidate.is_symlink() or not candidate.is_dir():
             continue
         try:
             st = os.lstat(candidate)
@@ -104,17 +105,24 @@ def _trusted_snapshot_parent(cache_root: Path) -> Path:
         resolved = candidate.resolve(strict=False)
         if resolved == resolved_cache or resolved_cache in resolved.parents:
             continue
+        # Only root (0) or current euid are trusted owners (never overflowuid 65534).
+        if st.st_uid not in (0, uid):
+            continue
         if resolved in resolved_cache.parents:
-            # Fine only when the parent itself is sticky (e.g., `/tmp` holding `/tmp/.../caches`).
-            if not (st.st_mode & stat.S_ISVTX):
+            # Allowing a parent of `cache_root` is safe only when it is owner-private
+            # (never group/other writable) or root-owned sticky.
+            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid == 0
+            owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
+            if not (sticky_root or owner_private):
                 continue
-        # Accept root (0), current euid, or Linux user-namespace overflowuid (65534)
-        # only when the directory has the sticky bit set.
-        sticky_trusted = bool(st.st_mode & stat.S_ISVTX) and st.st_uid in (0, uid, 65534)
-        owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
-        if (sticky_trusted or owner_private) and os.access(candidate, os.W_OK | os.X_OK):
+        else:
+            sticky_root = bool(st.st_mode & stat.S_ISVTX) and st.st_uid in (0, uid)
+            owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
+            if not (sticky_root or owner_private):
+                continue
+        if os.access(candidate, os.W_OK | os.X_OK):
             return candidate
-    raise SchemaError("no trusted sticky or owner-only temp parent available for snapshots")
+    raise SchemaError("no verifiably owned sticky or owner-only temp parent available")
 
 
 def _read_regular_nofollow(path: Path) -> bytes:
@@ -200,6 +208,7 @@ def run_blind_eval(
     arms: tuple[Arm, ...] = ALL_ARMS,
     tasks: tuple[CorpusTask, ...] | None = None,
     bootstrap_resamples: int = 200,
+    snapshot_parent: Path | None = None,
 ) -> EvalReport:
     """Execute real stripped-ELF indexing and honest adjudication per arm."""
     resolved_bin = custom_ir_bin.resolve()
@@ -212,7 +221,8 @@ def run_blind_eval(
 
     abs_cache_root = _checked_abs_root(cache_root, "cache_root")
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
-    snap_parent = _trusted_snapshot_parent(abs_cache_root)
+    explicit_snap = _checked_abs_root(snapshot_parent, "snapshot_parent") if snapshot_parent is not None else None
+    snap_parent = _trusted_snapshot_parent(abs_cache_root, explicit_snap)
     selected = corpus.tasks if tasks is None else tasks
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
