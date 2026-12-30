@@ -354,6 +354,11 @@ class BlindHarnessSelfTests(unittest.TestCase):
             manifest.write_text(prefix + value + "}", encoding="utf-8")
             self.assertEqual(self._adj(self._valid_sub(), arm_cache_dir=cache).rejection_reason,
                              "corrupt_arm_cache_manifest")
+        sized = self.tmp / "sized.json"
+        sized.write_bytes(b"12345678")
+        self.assertEqual(read_regular(sized, max_bytes=8), b"12345678")
+        with self.assertRaises(ValueError):
+            read_regular(sized, max_bytes=7)
         manifest.write_text(prefix + "1e308}", encoding="utf-8")
         self.assertEqual(self._adj(self._valid_sub(), arm_cache_dir=cache).outcome, OutcomeKind.PORTABLE_THEOREM)
 

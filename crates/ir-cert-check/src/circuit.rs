@@ -327,6 +327,10 @@ fn encode(
     }
 
     let mut enc = Encoder::new(budget, at)?;
+    enc.budget.charge(
+        dag.nodes.len().saturating_add(dag.declarations.len()),
+        at,
+    )?;
     let mut words: Vec<Option<Vec<i32>>> = enc.budget.reserve(dag.nodes.len(), at)?;
     words.resize_with(dag.nodes.len(), || None);
     let mut decl_vars: Vec<Option<Vec<i32>>> = enc.budget.reserve(dag.declarations.len(), at)?;

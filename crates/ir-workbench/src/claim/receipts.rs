@@ -1412,6 +1412,7 @@ mod stripped_elf_tests {
             (TEXT, 20, [2, 3, 3, 3]),
             (TEXT, 3, [1, 3, 3, 3]),
             (TEXT + 0x200, 20, [1, 3, 3, 3]), // unmapped header
+            (TEXT, 20, [1, 0x05, 0, 0]), // unsupported eh_frame_ptr encoding
         ] {
             let mut raw = sectionless_frames();
             second_header(&mut raw, 0x6474_e550, 4, FILE as u64, addr, len);
@@ -1421,6 +1422,24 @@ mod stripped_elf_tests {
             let image = elf::Executable::load(&raw, None).expect("sectionless ELF");
             assert!(matches!(lift(&image, &raw, at(0x20)), Err(Refusal::MappingMismatch)));
         }
+        // Multiple PT_GNU_EH_FRAME headers are ambiguous and must fail closed.
+        let mut raw = sectionless_frames();
+        raw[56] = 3;
+        second_header(&mut raw, 0x6474_e550, 4, FILE as u64, TEXT, 20);
+        let third = 64 + 2 * 56;
+        raw[third..third + 4].copy_from_slice(&0x6474_e550u32.to_le_bytes());
+        raw[third + 4] = 4;
+        put(&mut raw, third + 8, FILE as u64);
+        put(&mut raw, third + 16, TEXT);
+        put(&mut raw, third + 24, TEXT);
+        put(&mut raw, third + 32, 20);
+        put(&mut raw, third + 40, 20);
+        put(&mut raw, third + 48, 8);
+        raw[FILE..FILE + 4].copy_from_slice(&[1, 0xff, 0xff, 0xff]);
+        raw[FILE + 0x20] = 0xc3;
+        put(&mut raw, 24, TEXT + 0x20);
+        let image = elf::Executable::load(&raw, None).expect("duplicate eh_frame ELF");
+        assert!(matches!(lift(&image, &raw, at(0x20)), Err(Refusal::MappingMismatch)));
     }
 
     #[test]

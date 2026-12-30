@@ -49,10 +49,17 @@ def private_directory(path: Path) -> None:
         raise SchemaError(f"expected private directory: {path}")
 
 
-def read_regular(path: Path) -> bytes:
+def read_regular(path: Path, max_bytes: int | None = None) -> bytes:
     """Check the opened object, not just the pathname inspected before open."""
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("not a regular file")
-        return stream.read()
+        if max_bytes is None:
+            return stream.read()
+        raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} byte limit: {path}")
+        return raw

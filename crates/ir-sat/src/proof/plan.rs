@@ -495,7 +495,9 @@ impl RawObligationPlan {
             .iter()
             .map(|&x| lowered.term(s, x))
             .collect::<Result<Vec<_>, _>>()?;
-        super::telemetry::raw(self, q, || Ok(budget.query(s, &roots)?))
+        super::telemetry::raw(self, q, || {
+            Ok(budget.with_node_batch(s, |s, budget| budget.query(s, &roots))??)
+        })
     }
 }
 

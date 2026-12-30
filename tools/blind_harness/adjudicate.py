@@ -82,7 +82,11 @@ def _strict_json(path: Path) -> object:
                 check_depth(child, depth + 1)
 
     try:
-        payload = json.loads(read_regular(path).decode("utf-8"), parse_constant=invalid, parse_float=finite_float)
+        payload = json.loads(
+            read_regular(path, max_bytes=16 << 20).decode("utf-8"),
+            parse_constant=invalid,
+            parse_float=finite_float,
+        )
         # Iterative decoders may accept arbitrarily deep containers.
         check_depth(payload, 0)
         return payload

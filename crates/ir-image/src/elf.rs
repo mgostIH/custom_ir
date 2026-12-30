@@ -413,6 +413,7 @@ impl Executable {
         let mut interpreter = false;
         let mut interp_span = None;
         let mut unwind_header = None;
+        let mut multiple_unwind_headers = false;
         for ph in ph {
             let (vaddr, memsz, filesz) = (ph.p_vaddr(endian), ph.p_memsz(endian), ph.p_filesz(endian));
             match ph.p_type(endian) {
@@ -423,7 +424,12 @@ impl Executable {
                         interp_span = Some((FileOffset(ph.p_offset(endian)), filesz));
                     }
                 }
-                elf::PT_GNU_EH_FRAME if memsz != 0 => unwind_header = Some((place(vaddr, memsz)?.0, memsz)),
+                elf::PT_GNU_EH_FRAME if memsz != 0 => {
+                    if unwind_header.is_some() {
+                        multiple_unwind_headers = true;
+                    }
+                    unwind_header = Some((place(vaddr, memsz)?.0, memsz));
+                }
                 _ => {}
             }
         }
@@ -701,7 +707,9 @@ impl Executable {
         image.relocation_spans = immutable(std::mem::take(&mut image.relocation_spans), &[]);
         image.symbols(&file)?;
         image.linkage_stubs(&file, &slots);
-        if let Some((at, len)) = unwind_header {
+        if multiple_unwind_headers {
+            image.unbounded_patch_metadata = Some("multiple PT_GNU_EH_FRAME headers");
+        } else if let Some((at, len)) = unwind_header {
             image.unwind = image.unwind_table(at, len);
         }
         // Even a static image can have loader callbacks (notably IFUNC
@@ -1780,7 +1788,15 @@ impl Executable {
             return table;
         };
         let mut reader = Encoded { data: header, origin: at, data_base: at, pos: 4 };
-        let eh_frame_ptr = reader.read(pointer);
+        let eh_frame_ptr = if pointer == 0xff {
+            None
+        } else {
+            let Some(ptr) = reader.read(pointer) else {
+                guard_fallback(self, at);
+                return table;
+            };
+            Some(ptr)
+        };
         if count_enc == 0xff || entries == 0xff {
             guard_fallback(self, eh_frame_ptr.unwrap_or(at));
             return table;
