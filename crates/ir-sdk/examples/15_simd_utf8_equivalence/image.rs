@@ -53,7 +53,11 @@ pub struct Image {
 impl Image {
     pub fn build(dir: &Path, mutation: Option<&str>) -> Result<Self> {
         let file = dir.join("guest");
-        let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+        let mut cc = Command::new(
+            std::env::var_os("CC")
+                .filter(|cc| !cc.is_empty())
+                .unwrap_or_else(|| "cc".into()),
+        );
         if let Some(flag) = mutation {
             cc.arg(format!("-D{flag}"));
         }
@@ -172,8 +176,9 @@ impl Image {
     }
 }
 
-// SSA taint closure. No tainted argument can affect control flow, a memory
-// operand or another register, and AF is never read, even across a backedge.
+// One reverse-postorder pass: SSA definitions precede uses, and we reject
+// tainted terminator operands (including edge arguments). The only allowed
+// tainted effect is writing AF, which no instruction reads.
 pub fn dead_af(body: &Body) -> usize {
     let mut dirty = BTreeSet::new();
     let mut sites = 0;

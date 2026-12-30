@@ -1,6 +1,7 @@
 //! Strict scalar and legacy-XMM SSSE3 UTF-8 equivalence over every valid
 //! x86-64 input interval. Requires an x86-64 ELF compiler and rustc;
-//! no guest code runs on the host. UTF8_CERT_DIR selects the trace directory.
+//! no guest code runs on the host. UTF8_CERT_DIR selects the parent of the
+//! per-run trace directory printed after standalone verification.
 #![forbid(unsafe_code)]
 
 mod cases;
@@ -74,7 +75,7 @@ fn main() -> Result<()> {
         "Unbounded symbolic kernel theorem: utf8_scalar <= StrictUtf8Spec >= utf8_ssse3, CheckedEquivalence Total/Conditional (flat canonical byte RAM, fixed fetch, SysV, DF=0, canonical RET); all admissible uint64 lengths/alignments, no overread, RAM preserved"
     );
     println!(
-        "Manually supplied: fixture/cuts, consume schedule, rank, ABI/domain, scalar representation, bounded-history monitor, vector lookup decomposition and ICE vocabulary. Liveness, suffix family, compiled predicates and retained conjuncts computed, not hand-labeled."
+        "Manually supplied: fixture/cuts, consume schedule, rank, ABI/domain, scalar representation, strict 9-state DFA, bounded-history monitor, ContinuationInterface max_len=3 and memory layout (cursor, stack, return slot/PC, no extra reads), XMM0 history/XMM1 sticky-error projection, vector lookup decomposition and ICE vocabulary. Liveness, suffix family, compiled predicates and retained conjuncts computed, not hand-labeled."
     );
     let start = Instant::now();
     let traces = cases::traces();

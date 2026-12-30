@@ -19,6 +19,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn literal(w: Width, n: u64) -> Operand {
@@ -215,11 +216,15 @@ pub fn verify(
     traces: &[Vec<u8>],
     scratch: &Path,
 ) -> Result<()> {
-    let dir = match std::env::var_os("UTF8_CERT_DIR") {
+    let root = match std::env::var_os("UTF8_CERT_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => std::env::current_exe()?.with_file_name("15_simd_utf8_equivalence.certs"),
     };
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&root)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let dir = root.join(format!("run-{}-{stamp}", std::process::id()));
+    // Exclusive creation: never reuse another run's files, even on a name collision.
+    fs::create_dir(&dir)?;
     let binary = checker(scratch)?;
     println!(
         "{}: finite instances only; std-only rustc checker, trust image/lossless lift incl. producer ByteSelect and wide PALIGNR expansion; fixed fetch + SysV linkage",
@@ -314,7 +319,8 @@ pub fn verify(
     }
     index.flush()?;
     println!(
-        "  exact per-certificate sizes and SHA-256: traces.tsv alongside *.problems and *.cert-v2 (UTF8_CERT_DIR or example executable sibling .certs); index SHA-256={}",
+        "  verified traces: {} (problems, cert-v2 bundles and per-certificate sizes and SHA-256 in traces.tsv); index SHA-256={}",
+        dir.display(),
         hash(&dir.join("traces.tsv"))?
     );
     Ok(())

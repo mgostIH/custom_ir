@@ -59,7 +59,7 @@ fn distinguish(coord: &mut FrozenDfaCoordinator, arena: &WordArena) -> Result<Si
         prefix.push(suffix);
     }
     println!(
-        "discovery: supplied strict 9-state DFA frozen {:?} after scalar refinement; pair-product BFS from epsilon recovered {:02x?}",
+        "discovery: supplied strict 9-state DFA {:?} frozen before scalar refinement, attached to the coordinator afterward; pair-product BFS from epsilon recovered {:02x?}",
         table.identity(),
         table.experiments()
     );
