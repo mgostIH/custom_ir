@@ -2,7 +2,11 @@
 //! failed assertions contribute counterexamples; none become assumptions.
 //! Keep differences in positive polarity (some use a fresh byte witness).
 
-use super::{Clauses, Edge, Error, Universal, logic::Candidate, memory::Permission};
+use super::{
+    Clauses, Edge, Error, Universal,
+    logic::Candidate,
+    memory::{Permission, RAM, expect},
+};
 use crate::footprint::{ByteRange, Footprint, symbolic};
 use sat_smt::{Sort, Term, Terms};
 
@@ -24,6 +28,21 @@ pub(super) fn boolean(s: &Terms, term: Term) -> Result<(), Error> {
         return Err(Error::InvalidTerm);
     }
     Ok(())
+}
+
+/// Ground final-state frame shared by segment checks and scoped consequences.
+pub(super) fn frame_at(
+    s: &mut Terms,
+    entry: Term,
+    exit: Term,
+    address: Term,
+    may_write: Term,
+) -> Result<Term, Error> {
+    expect(s, entry, RAM)?;
+    expect(s, exit, RAM)?;
+    expect(s, address, Sort::BitVec(64))?;
+    boolean(s, may_write)?;
+    Ok(symbolic::frame_at(s, entry, exit, address, may_write))
 }
 
 #[derive(Clone)]
@@ -142,20 +161,12 @@ impl<S, const N: usize> Arm<S, N> {
         exit: Term,
         permitted: &[ByteRange],
     ) -> Result<(), Error> {
-        let ram = Sort::Array {
-            index: 64,
-            value: 8,
-        };
-        if [entry, exit]
-            .iter()
-            .any(|&a| a.index() >= s.len() || s.sort(a) != ram)
-        {
-            return Err(Error::InvalidTerm);
-        }
-        if entry != exit {
+        if entry == exit {
+            expect(s, entry, RAM)?;
+        } else {
             let byte = s.declare_bv("segment_frame", 64);
             let may_write = symbolic::contains(s, byte, permitted);
-            let framed = symbolic::frame_at(s, entry, exit, byte, may_write);
+            let framed = frame_at(s, entry, exit, byte, may_write)?;
             self.violations
                 .push((Goal::Frame, s.not(framed), Check::Named(String::new())));
         }

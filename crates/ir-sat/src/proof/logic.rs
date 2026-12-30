@@ -198,6 +198,16 @@ impl Universal {
         self.base
     }
 
+    /// Eliminate this premise at matching reads from the original roots.
+    /// The result is conditional on the universal, not an independent fact.
+    pub fn selected_instances(&self, s: &mut Terms, roots: &[Term]) -> Result<Term, Error> {
+        self.independent(s, roots)?;
+        validate(s, roots, None)?;
+        let mut candidates = Vec::new();
+        selected_indices(s, roots, &mut candidates);
+        instances(s, std::slice::from_ref(self), &candidates)
+    }
+
     pub(super) fn visible(&self, s: &Terms, hidden: &BTreeSet<Term>) -> bool {
         [Some(self.lo), self.hi, self.base, Some(self.predicate)]
             .into_iter()
@@ -429,7 +439,9 @@ impl Clauses {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Candidate {
+    // An address supplied by the machine or an explicit memory hint.
     ReadMem(Term),
+    // The entire Select: its two operands identify both the map and its key.
     ReadMap(Term),
     Cursor(Term),
     Explicit(String, Term),
@@ -449,22 +461,30 @@ impl Candidate {
     }
 }
 
-/// One pass over the original goal only. Generated instances do not feed
-/// back into this scan, even for nested map selections. Byte-valued arrays
-/// emit `ReadMem` (eligible for `@proof/frame` and relative slices); wider
-/// logical maps emit `ReadMap` (eligible for unbased bounded universals, such
-/// as contract inclusion over ghost map `P`, without polluting RAM frames).
+/// Scan original goals only. A selection alone never identifies machine RAM.
 pub(super) fn selected_indices(s: &Terms, roots: &[Term], out: &mut Vec<Candidate>) {
     for term in s.topological(roots) {
         if matches!(s.kind(term), Kind::Select) {
-            let idx = s.arg(term, 1);
-            if matches!(s.sort(s.arg(term, 0)), sat_smt::Sort::Array { value: 8, .. }) {
-                out.push(Candidate::ReadMem(idx));
-            } else {
-                out.push(Candidate::ReadMap(idx));
-            }
+            out.push(Candidate::ReadMap(term));
         }
     }
+}
+
+/// A selection can supply a key only for a map indexed by this binder.
+/// In particular a ghost read in a frame's *fixed* layout terms isn't a
+/// physical trigger. Preserve the exact array expression across stores.
+fn indexed_maps(s: &Terms, fact: &Universal) -> BTreeSet<Term> {
+    let mut dependent = BTreeSet::from([fact.index]);
+    let mut maps = BTreeSet::new();
+    for term in s.topological(&[fact.predicate]) {
+        if matches!(s.kind(term), Kind::Select) && dependent.contains(&s.arg(term, 1)) {
+            maps.insert(s.arg(term, 0));
+        }
+        if s.args(term).iter().any(|arg| dependent.contains(arg)) {
+            dependent.insert(term);
+        }
+    }
+    maps
 }
 
 /// The result is a conjunction of guarded consequences, never an assertion
@@ -476,24 +496,31 @@ pub(super) fn instances(
 ) -> Result<Term, Error> {
     let mut premise = s.tt();
     for u in facts {
+        if u.arena != s.arena_id() {
+            return Err(Error::InvalidTerm);
+        }
         let mut seen = BTreeSet::new();
+        let mut maps = None;
         for candidate in candidates {
-            let t = candidate.term();
+            let (t, physical) = match candidate {
+                Candidate::ReadMap(select) => {
+                    let maps = maps.get_or_insert_with(|| indexed_maps(s, u));
+                    if !maps.contains(&s.arg(*select, 0)) {
+                        continue;
+                    }
+                    // Only the matching physical or based fact gives this
+                    // key address semantics. An unbased map uses its own key.
+                    (s.arg(*select, 1), u.hi.is_none() || u.base.is_some())
+                }
+                Candidate::ReadMem(t) => (*t, true),
+                Candidate::Explicit(name, _) if name != &u.label => continue,
+                Candidate::Explicit(_, t) | Candidate::Cursor(t) => (*t, false),
+            };
             if t.index() >= s.len() || !s.sort(t).is_bv() {
                 return Err(Error::InvalidTerm);
             }
-            if let Candidate::Explicit(name, _) = candidate
-                && name != &u.label
-            {
-                continue;
-            }
-            if matches!(candidate, Candidate::ReadMap(_)) && (u.hi.is_none() || u.base.is_some()) {
-                continue;
-            }
-            let (t, applicable) = match (candidate, u.base, u.hi) {
-                (Candidate::ReadMem(_), Some(base), Some(hi))
-                    if s.width(t) == 64 && s.width(base) < 64 =>
-                {
+            let (t, applicable) = match (physical, u.base, u.hi) {
+                (true, Some(base), Some(hi)) if s.width(t) == 64 && s.width(base) < 64 => {
                     // Physical RAM keys are bv64 even on narrower targets.
                     // Bound the full delta before extracting the index; instance
                     // still checks both bounds of the source interval.
@@ -506,7 +533,7 @@ pub(super) fn instances(
                     (s.extract(delta, width - 1, 0), s.and2(above, below))
                 }
                 _ if s.sort(t) != s.sort(u.index) => continue,
-                (Candidate::ReadMem(_), Some(base), _) => (s.bvsub(t, base), s.bvuge(t, base)),
+                (true, Some(base), _) => (s.bvsub(t, base), s.bvuge(t, base)),
                 _ => (t, s.tt()),
             };
             if seen.insert((t, applicable)) {

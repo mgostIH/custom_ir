@@ -127,27 +127,38 @@ impl Slice {
         Ok(Self { ram, ..self })
     }
 
-    fn check(self, s: &Terms) -> Result<(), Error> {
+    pub(super) fn target(self) -> MachineTarget {
+        self.target
+    }
+
+    pub(super) fn check(self, s: &Terms) -> Result<(), Error> {
         if self.arena != s.arena_id() {
             return Err(Error::InvalidTerm);
         }
         Ok(())
     }
 
-    pub fn read_byte(self, s: &mut Terms, index: Term) -> Result<Byte, Error> {
+    pub(super) fn address(self, s: &mut Terms, index: Term) -> Result<Term, Error> {
         self.check(s)?;
         expect(s, index, s.sort(self.len))?;
+        Ok(physical_byte(s, self.base, index))
+    }
+
+    pub fn read_byte(self, s: &mut Terms, index: Term) -> Result<Byte, Error> {
+        let address = self.address(s, index)?;
         let inside = s.bvult(index, self.len);
         let guard = s.and2(self.valid, inside);
-        let address = s.bvadd(self.base, index);
-        let address = s.zext(address, 64 - s.width(address));
         Ok(Byte {
             guard,
             value: s.select(self.ram, address),
         })
     }
 
-    fn coordinates(self, s: &mut Terms, address: Term) -> Result<(Term, Term, Term), Error> {
+    pub(super) fn coordinates(
+        self,
+        s: &mut Terms,
+        address: Term,
+    ) -> Result<(Term, Term, Term), Error> {
         self.check(s)?;
         expect(s, address, Sort::BitVec(64))?;
         let extra = 64 - s.width(self.base);
@@ -212,6 +223,10 @@ impl Slice {
 }
 
 impl Snapshot {
+    pub(super) fn slice(self) -> Slice {
+        self.0
+    }
+
     pub fn new(
         s: &mut Terms,
         target: MachineTarget,
@@ -302,6 +317,11 @@ impl Layout {
     }
 }
 
+fn physical_byte(s: &mut Terms, base: Term, offset: Term) -> Term {
+    let at = s.bvadd(base, offset);
+    s.zext(at, 64 - s.width(at))
+}
+
 /// One uniform native transfer. Keep the original pointer width for the
 /// exact lane reconstruction; the permission sets always use flat bv64.
 #[derive(Clone, Copy)]
@@ -312,7 +332,7 @@ pub(super) struct Permission {
 }
 
 impl Permission {
-    fn spans(self, layout: &Layout) -> &[Slice] {
+    pub(super) fn spans(self, layout: &Layout) -> &[Slice] {
         if self.write {
             &layout.modifies
         } else {
@@ -360,8 +380,7 @@ impl Permission {
         (0..self.bytes)
             .map(|i| {
                 let offset = s.bv_u64(u64::from(i), width);
-                let at = s.bvadd(self.address, offset);
-                let physical = s.zext(at, 64 - width);
+                let physical = physical_byte(s, self.address, offset);
                 let allowed = Layout::covers(s, spans, physical)?;
                 Ok(s.not(allowed))
             })
