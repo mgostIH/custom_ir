@@ -71,15 +71,21 @@ impl Standalone {
             .take()
             .ok_or_else(|| io::Error::other("missing checker pipe"))?;
         let (result, sent) = std::thread::scope(|scope| {
-            let sender = scope.spawn(move || -> io::Result<()> {
-                input.write_all(&(packet.expected.len() as u64).to_le_bytes())?;
-                input.write_all(&packet.expected)?;
-                input.write_all(&packet.certificate)
-            });
+            let sender = std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    input.write_all(&(packet.expected.len() as u64).to_le_bytes())?;
+                    input.write_all(&packet.expected)?;
+                    input.write_all(&packet.certificate)
+                })
+                .inspect_err(|_| {
+                    // Spawn failure drops the closure and its stdin handle.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                })?;
             // Drain both streams even if a diagnostic filled a pipe before
             // the verifier could finish consuming the certificate.
-            (child.wait_with_output(), sender.join())
-        });
+            Ok::<_, io::Error>((child.wait_with_output(), sender.join()))
+        })?;
         let result = result?;
         if !result.status.success() {
             return Err(io::Error::other(format!(

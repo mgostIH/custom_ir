@@ -100,21 +100,69 @@ impl Dag {
         }
         Ok(id)
     }
+    fn affine_reach(&mut self, roots: [X; 2]) -> Option<(Vec<X>, HashMap<X, X>)> {
+        // Reuse the projection tables as the work queue and visited set.
+        // Prepay each incoming edge as a possible insertion, allowing for
+        // geometric growth and spare hash buckets, including the first four.
+        let mut back = Vec::new();
+        let mut ids = HashMap::new();
+        let mut enqueue = |xs: &[X], back: &mut Vec<X>| {
+            let bytes = xs
+                .len()
+                .checked_mul(4 * (size_of::<X>() + size_of::<(X, X)>() + 1))?;
+            self.affine_budget.charge_scratch(xs.len(), bytes).ok()?;
+            for &x in xs {
+                if ids.insert(x, x).is_none() {
+                    back.push(x);
+                }
+            }
+            Some(())
+        };
+        enqueue(&roots, &mut back)?;
+        let mut cursor = 0;
+        while let Some(&x) = back.get(cursor) {
+            enqueue(&self.nodes[x.0 as usize].args, &mut back)?;
+            cursor += 1;
+        }
+        let n = back.len();
+        self.affine_budget
+            .charge_scratch(
+                n.checked_mul(1 + n.ilog2() as usize)?,
+                n.checked_mul(size_of::<Expr>())?,
+            )
+            .ok()?;
+        back.sort_unstable();
+        Some((back, ids))
+    }
     pub(super) fn affine(&mut self, lhs: X, rhs: X) -> Option<ProofId> {
         // Both type checking and GF(2) scratch are indexed by the DAG.
         // Project to this pair, then return every bit to its original ID.
-        let back = self.reach(&[lhs, rhs]);
-        let mut ids = HashMap::with_capacity(back.len());
+        let (back, mut ids) = self.affine_reach([lhs, rhs])?;
         let mut nodes = Vec::with_capacity(back.len());
         let mut declarations = vec![];
         for &x in &back {
-            let mut node = self.node(x).clone();
+            let src = &self.nodes[x.0 as usize];
+            let payload = if let Op::Bits(bits) = &src.op {
+                bits.little_endian().len()
+            } else {
+                0
+            };
+            let bytes = size_of_val(src.args.as_slice()).checked_add(payload)?;
+            self.affine_budget
+                .charge_scratch(1 + src.args.len() + payload, bytes)
+                .ok()?;
+            let mut node = src.clone();
             for a in &mut node.args {
                 *a = ids[a];
             }
             if let Op::Var(d) = node.op {
+                let decl = &self.decl[d.0 as usize];
+                let len = decl.name.len();
+                self.affine_budget
+                    .charge_scratch(1 + len, 4 * size_of::<Declaration>() + len)
+                    .ok()?;
                 node.op = Op::Var(D(declarations.len() as u32));
-                declarations.push(self.decl[d.0 as usize].clone());
+                declarations.push(decl.clone());
             }
             ids.insert(x, X(nodes.len() as u32));
             nodes.push(node);
@@ -369,8 +417,64 @@ impl Dag {
     }
 }
 
-/// The exact raw DAG is the reference for column and row IDs. An algebraic
-/// proposal is never silently relabelled as a proof of an optimized claim.
+/// Only expression positions change. Row, exchange and coefficient indices
+/// still address their original lists; declaration IDs live in the DAG.
+fn remap_algebraic(
+    proof: &mut k::exchange::Algebraic,
+    expr: impl Fn(&mut X) -> Result<()>,
+) -> Result<()> {
+    use k::exchange::{Contradiction, Derivation, RowOrigin, WordFact};
+    let origin = |o: &mut RowOrigin| {
+        if let RowOrigin::Input { expr: id, .. } = o {
+            expr(id)?;
+        }
+        Ok(())
+    };
+    let gf2 = |s: &mut k::gf2::Gf2System| {
+        for bit in &mut s.columns {
+            expr(&mut bit.expr)?;
+        }
+        s.rows
+            .iter_mut()
+            .try_for_each(|row| origin(&mut row.origin))
+    };
+    let modular = |s: &mut k::modular::ModSystem| {
+        for atom in &mut s.columns {
+            expr(&mut atom.expr)?;
+        }
+        for row in &mut s.rows {
+            origin(&mut row.origin)?;
+            for step in &mut row.steps {
+                expr(&mut step.expr)?;
+                if let Some([a, b]) = &mut step.carry_sum {
+                    expr(a)?;
+                    expr(b)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    for exchange in &mut proof.exchanges {
+        match &mut exchange.fact {
+            WordFact::Constant { term, .. } => expr(term)?,
+            WordFact::Equal { left, right, .. } => {
+                expr(left)?;
+                expr(right)?;
+            }
+        }
+        match &mut exchange.derivation {
+            Derivation::Gf2 { system, .. } => gf2(system)?,
+            Derivation::Modular { system, .. } => modular(system)?,
+        }
+    }
+    match &mut proof.contradiction {
+        Contradiction::Gf2 { system, .. } => gf2(system),
+        Contradiction::Modular { system, .. } => modular(system),
+    }
+}
+
+/// Evidence addresses the caller's raw DAG. Only expressions reachable
+/// from the two sides can be referenced in the compact statement.
 pub fn equation(
     raw: &RawExprArena,
     left: p::ExprId,
@@ -385,10 +489,17 @@ pub fn equation(
     let lhs = *map.get(&left).ok_or(Error::InvalidTerm)?;
     let rhs = *map.get(&right).ok_or(Error::InvalidTerm)?;
     let statement = dag.mathematical(lhs, rhs)?;
-    let proof = if let Some(a) = algebraic {
-        if dag.node(rhs).op != Op::Bool(false) || roots.iter().any(|id| map[id].0 != id.index()) {
+    let proof = if let Some(mut a) = algebraic {
+        if dag.node(rhs).op != Op::Bool(false) {
             return Err(Error::InvalidTerm);
         }
+        remap_algebraic(&mut a, |id| {
+            let pos = roots
+                .binary_search_by_key(&id.0, |raw| raw.index())
+                .map_err(|_| Error::InvalidTerm)?;
+            *id = map[&roots[pos]];
+            Ok(())
+        })?;
         dag.proof(J::Refutation { formula: lhs }, Rule::Algebraic(a))
     } else if let Some(proof) = dag.affine(lhs, rhs) {
         proof
@@ -398,6 +509,21 @@ pub fn equation(
         dag.refute(bad)?
     };
     dag.package(statement, vec![], vec![], Some(proof))
+}
+
+#[test]
+fn exhausted_affine_budget_stops_before_root_access() {
+    let mut dag = Dag::new(LratProfile::RupOnly);
+    for (max_work, max_allocated_bytes) in [(0, usize::MAX), (usize::MAX, 0)] {
+        dag.affine_budget = CheckerBudget::new(CheckerLimits {
+            max_work,
+            max_allocated_bytes,
+            ..CheckerLimits::default()
+        });
+        // The empty arena deliberately has no root to visit or clone.
+        assert!(dag.affine(X(0), X(1)).is_none());
+        assert_eq!(dag.affine_budget.allocated_bytes(), 0);
+    }
 }
 
 /// A raw batch is mathematical only. Sampled witnesses are carried under

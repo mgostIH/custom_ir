@@ -80,6 +80,14 @@ impl CheckerBudget {
         self.wire
     }
 
+    /// Prepay producer-side scratch and work against the same cumulative
+    /// limits as the checked proposal that will consume it.
+    pub fn charge_scratch(&mut self, work: usize, bytes: usize) -> Result<()> {
+        let at = ErrorLocation::new(crate::Section::Expressions);
+        self.charge(work, at)?;
+        self.account_bytes(bytes, at)
+    }
+
     /// One budget per theorem. Count each outer packet or standalone chunk
     /// once; embedded SLR1 payloads are already in the enclosing packet.
     pub(crate) fn input(&mut self, bytes: usize, at: ErrorLocation) -> Result<()> {

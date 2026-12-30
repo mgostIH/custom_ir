@@ -716,15 +716,18 @@ fn raw_procedure_keeps_scopes_occurrences_and_the_temporary_boundary() -> Test {
     Ok(())
 }
 
-#[test]
-fn symbolic_algebraic_rows_bind_exact_input_bits() -> Test {
-    use export_v2::symbolic::{LratProfile, Standalone, equation};
+fn algebraic_rows(padded: bool, bit: u16) -> Result<export_v2::symbolic::Packet, Error> {
+    use export_v2::symbolic::{LratProfile, equation};
     use ir_cert_check::{
         ExprId as Id,
         exchange::{Algebraic, Contradiction, RowOrigin},
         gf2::{Bit, Gf2Row, Gf2Rule, Gf2System},
     };
     let mut raw = RawExprArena::new();
+    if padded {
+        let unused = raw.declare("unused", RawSort::Bool).expr();
+        raw.apply(RawOp::Not, &[unused])?;
+    }
     let x = raw.declare("x", RawSort::bv(8)?).expr();
     let zero = raw.bv(BvVal::from_u64(0, 8));
     let one = raw.bv(BvVal::from_u64(1, 8));
@@ -741,31 +744,43 @@ fn symbolic_algebraic_rows_bind_exact_input_bits() -> Test {
         coefficients: vec![1],
         rhs,
     };
-    let packet = |bit| {
-        equation(
-            &raw,
-            formula,
-            no,
-            LratProfile::RupOnly,
-            Some(Algebraic {
-                exchanges: vec![],
-                contradiction: Contradiction::Gf2 {
-                    system: Gf2System {
-                        round: 1,
-                        columns: vec![Bit {
-                            expr: Id(x.index()),
-                            bit,
-                        }],
-                        rows: vec![row(a, false), row(b, true)],
-                    },
-                    lambda: vec![3],
+    equation(
+        &raw,
+        formula,
+        no,
+        LratProfile::RupOnly,
+        Some(Algebraic {
+            exchanges: vec![],
+            contradiction: Contradiction::Gf2 {
+                system: Gf2System {
+                    round: 1,
+                    columns: vec![Bit {
+                        expr: Id(x.index()),
+                        bit,
+                    }],
+                    rows: vec![row(a, false), row(b, true)],
                 },
-            }),
-        )
-    };
-    let checker = Standalone::build()?;
-    checker.mathematical(&packet(0)?)?;
-    assert!(checker.mathematical(&packet(1)?).is_err());
+                lambda: vec![3],
+            },
+        }),
+    )
+}
+
+#[test]
+fn symbolic_algebraic_rows_bind_exact_input_bits() -> Test {
+    let checker = export_v2::symbolic::Standalone::build()?;
+    checker.mathematical(&algebraic_rows(false, 0)?)?;
+    assert!(checker.mathematical(&algebraic_rows(false, 1)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn symbolic_algebraic_rows_skip_unused_raw_prefix() -> Test {
+    let padded = algebraic_rows(true, 0)?;
+    let compact = algebraic_rows(false, 0)?;
+    assert_eq!(padded.expected, compact.expected);
+    assert_eq!(padded.certificate, compact.certificate);
+    export_v2::symbolic::Standalone::build()?.mathematical(&padded)?;
     Ok(())
 }
 
