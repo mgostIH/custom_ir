@@ -1,6 +1,8 @@
-//! Attempt-local, immutable evidence (§4d.8). The store owns a single semantic
-//! scope. Only typed replay/exclusion witnesses expose the corresponding views;
-//! no confidence counter, origin string or sample count can mint one.
+//! Attempt-local, immutable evidence (§4d.8). The evidence bus isolates all
+//! cached records by experiment scope. Even a cloned record or view keeps its
+//! original binding. Consumers can inspect replay and exclusion metadata, never
+//! extract an unscoped `VerifiedScalarReplay`, `VerifiedPairedMismatch` or
+//! `ExclusionProof` to reuse on another subject.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -10,8 +12,8 @@ use std::{
 };
 
 use super::{
-    ContextKey, DfaIdentity, ExclusionProof, IceEdge, InputBlockId, ObservationKey, PhaseKey,
-    PointId, ProblemId, SealError, StateId, TransitionEvidence, VerifiedPairedMismatch,
+    ContextKey, DfaIdentity, ExclusionProof, IceEdge, InputBlockId, ObservationKey, PhaseDomainKey,
+    PhaseKey, PointId, ProblemId, SealError, StateId, TransitionEvidence, VerifiedPairedMismatch,
     VerifiedScalarReplay, WordArena, WordId,
     fingerprints::{Algebra, DifferentialProbe, LawSample, WordWidth},
     portfolio::LawFailure,
@@ -56,17 +58,77 @@ impl<W> EvidenceScope<W> {
     pub fn scope(&self) -> ExperimentScope {
         self.scope
     }
+
+    pub fn matches_scope(&self, expected: &EvidenceScope) -> bool {
+        self.scope == expected.scope
+    }
 }
 
-impl<'a, W> EvidenceScope<&'a W> {
-    /// Recheck at consumption: an exported handle can cross subjects. The
-    /// reachability token binds phase/domain/epoch, not image or memory, so
-    /// the evidence bus must enforce the full scope before releasing it.
-    pub fn witness(&self, expected: &EvidenceScope) -> Result<&'a W, EvidenceError> {
-        if self.scope != expected.scope {
-            return Err(EvidenceError::WrongScope);
+impl EvidenceScope<&VerifiedScalarReplay> {
+    pub fn trace_id(&self) -> u64 {
+        self.witness.trace_id()
+    }
+
+    pub fn word(&self) -> WordId {
+        self.witness.word()
+    }
+
+    pub fn word_bytes(&self) -> &[u8] {
+        self.witness.word_bytes()
+    }
+
+    pub fn scalar_accepts(&self) -> bool {
+        self.witness.scalar_accepts()
+    }
+}
+
+impl EvidenceScope<&VerifiedPairedMismatch> {
+    pub fn trace_id(&self) -> u64 {
+        self.witness.trace_id()
+    }
+
+    pub fn word(&self) -> WordId {
+        self.witness.word()
+    }
+
+    pub fn word_bytes(&self) -> &[u8] {
+        self.witness.word_bytes()
+    }
+
+    pub fn scalar_accepts(&self) -> bool {
+        self.witness.scalar_accepts()
+    }
+
+    pub fn candidate_accepts(&self) -> bool {
+        self.witness.candidate_accepts()
+    }
+}
+
+/// Only the checker knows which image and memory configuration produced a
+/// reachability proof. Admission also validates its phase, domain and epoch.
+pub type ScopedExclusionProof = EvidenceScope<ExclusionProof>;
+
+impl ScopedExclusionProof {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_checked(scope: EvidenceScope, proof: ExclusionProof) -> Self {
+        Self {
+            scope: scope.scope,
+            witness: proof,
         }
-        Ok(self.witness)
+    }
+}
+
+impl EvidenceScope<&ExclusionProof> {
+    pub fn key(&self) -> PhaseDomainKey {
+        self.witness.key()
+    }
+
+    pub fn certificate_digest(&self) -> [u8; 32] {
+        self.witness.certificate_digest()
+    }
+
+    pub fn invariant_epoch(&self) -> u64 {
+        self.witness.invariant_epoch()
     }
 }
 
@@ -167,7 +229,7 @@ pub enum Evidence {
         source: StateId,
         destination: StateId,
     },
-    Exclusion(EvidenceScope<ExclusionProof>),
+    Exclusion(ScopedExclusionProof),
     Signature {
         word: EvidenceId,
         suffix_epoch: u64,
@@ -723,7 +785,6 @@ impl<'a> EvidenceView<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::PhaseDomainKey;
 
     #[test]
     fn exclusion_scope_includes_image_and_memory_even_with_the_same_epoch_and_domain() {
@@ -741,10 +802,10 @@ mod tests {
             domain_id: 5,
             predicate_id: 8,
         };
-        let proof = Evidence::Exclusion(EvidenceScope {
-            scope,
-            witness: ExclusionProof::from_checked_digest(key, [9; 32]),
-        });
+        let proof = Evidence::Exclusion(ScopedExclusionProof::from_checked(
+            scope.into(),
+            ExclusionProof::from_checked_digest(key, [9; 32]),
+        ));
         let mut db = EvidenceStore::new(scope, Epochs::default(), 2, 4096).expect("store");
         let id = db
             .insert(proof.clone(), Retention::Pinned)
@@ -753,10 +814,10 @@ mod tests {
         let expected = EvidenceScope::from(scope);
         let exported = db.view().exclusion(id, 8, &expected).expect("predicate");
         assert_eq!(exported.scope(), scope);
-        assert_eq!(
-            exported.witness(&expected).expect("same subject").key(),
-            key
-        );
+        assert!(exported.matches_scope(&expected));
+        assert_eq!(exported.key(), key);
+        assert_eq!(exported.certificate_digest(), [9; 32]);
+        assert_eq!(exported.invariant_epoch(), 0);
         assert_eq!(
             db.view().exclusion(id, 9, &expected),
             Err(EvidenceError::InvalidDependency)
@@ -771,10 +832,7 @@ mod tests {
                 ..scope
             },
         ] {
-            assert_eq!(
-                exported.witness(&changed.into()),
-                Err(EvidenceError::WrongScope)
-            );
+            assert!(!exported.clone().matches_scope(&changed.into()));
             assert_eq!(
                 db.view().exclusion(id, 8, &changed.into()),
                 Err(EvidenceError::WrongScope)
@@ -785,5 +843,58 @@ mod tests {
                 Err(EvidenceError::WrongScope)
             );
         }
+    }
+
+    #[test]
+    fn checked_admission_still_requires_the_proofs_domain_and_epoch() {
+        let scope = ExperimentScope {
+            problem: ProblemId(1),
+            entry: 2,
+            memory: 3,
+            environment: 4,
+            domain: 5,
+            phase: PhaseKey(6),
+            observation: ObservationKey(7),
+        };
+        let mut db = EvidenceStore::new(
+            scope,
+            Epochs {
+                invariant: 3,
+                ..Default::default()
+            },
+            1,
+            4096,
+        )
+        .expect("store");
+        let checked = |domain_id, epoch| {
+            let key = PhaseDomainKey {
+                phase_id: scope.phase.0,
+                domain_id,
+                predicate_id: 8,
+            };
+            Evidence::Exclusion(ScopedExclusionProof::from_checked(
+                scope.into(),
+                ExclusionProof::from_checked_digest_at_epoch(key, [9; 32], epoch),
+            ))
+        };
+        assert_eq!(
+            db.insert(checked(4, 3), Retention::Pinned),
+            Err(EvidenceError::WrongScope)
+        );
+        assert_eq!(
+            db.insert(checked(5, 2), Retention::Pinned),
+            Err(EvidenceError::Stale)
+        );
+        let id = db
+            .insert(checked(5, 3), Retention::Pinned)
+            .expect("current")
+            .id;
+        assert_eq!(
+            db.view()
+                .exclusion(id, 8, &scope.into())
+                .expect("metadata")
+                .invariant_epoch(),
+            3
+        );
     }
 }

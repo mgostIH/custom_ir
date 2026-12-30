@@ -1381,10 +1381,10 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .id;
     let exported = db.view().entry(reached, &expected).expect("entry");
     assert_eq!(exported.scope(), scope());
-    assert_eq!(
-        exported.witness(&expected).expect("entry scope").trace_id(),
-        2
-    );
+    assert!(exported.matches_scope(&expected));
+    assert_eq!((exported.trace_id(), exported.word()), (2, ok));
+    assert_eq!(exported.word_bytes(), b"ok");
+    assert!(exported.scalar_accepts());
     assert_eq!(
         db.view().entry(model, &expected),
         Err(EvidenceError::InvalidDependency)
@@ -1401,13 +1401,11 @@ fn entry_and_difference_capabilities_require_separate_matching_replays() {
         .id;
     let exported = db.view().difference(difference, &expected).expect("paired");
     assert_eq!(exported.scope(), scope());
-    assert_eq!(
-        exported
-            .witness(&expected)
-            .expect("paired scope")
-            .word_bytes(),
-        b"ok"
-    );
+    assert!(exported.matches_scope(&expected));
+    assert_eq!((exported.trace_id(), exported.word()), (3, ok));
+    assert_eq!(exported.word_bytes(), b"ok");
+    assert!(exported.scalar_accepts());
+    assert!(!exported.candidate_accepts());
     let raw = db
         .insert(word(b"ok"), Retention::Reusable)
         .expect("word")
@@ -1548,8 +1546,8 @@ fn witness_exports_require_the_consumers_subject_even_with_matching_phase_and_do
         },
     ] {
         let expected = EvidenceScope::from(other);
-        assert_eq!(entry.witness(&expected), Err(EvidenceError::WrongScope));
-        assert_eq!(pair.witness(&expected), Err(EvidenceError::WrongScope));
+        assert!(!entry.matches_scope(&expected));
+        assert!(!pair.matches_scope(&expected));
         assert_eq!(
             db.view().entry(entry_id, &expected),
             Err(EvidenceError::WrongScope)
@@ -1565,6 +1563,36 @@ fn witness_exports_require_the_consumers_subject_even_with_matching_phase_and_do
             Err(EvidenceError::WrongScope)
         );
     }
+}
+
+#[test]
+fn cloned_replay_views_keep_their_subject_and_original_verdicts() {
+    let mut db = store();
+    let mut arena = WordArena::new(8, 64);
+    let word = arena.intern(b"no").expect("input");
+    let paired =
+        EvidenceScope::paired(scope(), 23, word, &arena, |_, _| false, |_, _| true).expect("pair");
+    let id = db
+        .insert(Evidence::Paired(paired), Retention::Pinned)
+        .expect("record")
+        .id;
+    let original = EvidenceScope::from(scope());
+    let other = ExperimentScope {
+        memory: 42,
+        ..scope()
+    };
+    let pair = db.view().difference(id, &original).expect("view").clone();
+    assert!(pair.matches_scope(&original));
+    assert!(!pair.matches_scope(&other.into()));
+    assert_eq!((pair.trace_id(), pair.word()), (23, word));
+    assert_eq!(pair.word_bytes(), b"no");
+    assert!(!pair.scalar_accepts() && pair.candidate_accepts());
+    let mut fork = db.fork_scope(other, Epochs::default()).expect("fork");
+    let cached = db.view().get(id).expect("cached").clone();
+    assert_eq!(
+        fork.insert(cached, Retention::Reusable),
+        Err(EvidenceError::WrongScope)
+    );
 }
 
 #[test]
@@ -2076,6 +2104,52 @@ fn unowned_novelty_seeds_cannot_consume_any_protected_pool_floor() {
     assert!(!exact.ledger.novelty_seed_skipped);
     assert_eq!(exact.ledger.live_bytes, initial + key);
     assert_eq!(exact.ledger.high_water_bytes, initial + key + floor);
+}
+
+#[test]
+fn a_partial_novelty_index_releases_its_entire_allocation_before_dispatch() {
+    let memory = Resource::RetainedStateBytes;
+    let mut db = store();
+    // The first three probes all use the same GF(2) point set {0, 3, 5, 6}.
+    for (x, y, id) in [(3, 5, 1), (5, 3, 2), (3, 6, 3), (1, 2, 4), (255, 3, 5)] {
+        db.insert(
+            Evidence::Failure(Box::new(failure(x, y, id))),
+            Retention::Reusable,
+        )
+        .expect("seed");
+    }
+    let initial = u64::try_from(db.retained_bytes()).expect("records");
+    let run = |db: &mut EvidenceStore, headroom, scratch| {
+        let mut engine = Scheduler::new(
+            Work::ZERO.with(memory, initial + headroom),
+            BatchProfile::default(),
+        )
+        .expect("budget");
+        engine
+            .enqueue(WorkUnit {
+                allowance: Work::ZERO.with(memory, scratch),
+                ..unit(1, 1)
+            })
+            .expect("work");
+        engine.run(db, 1, |u, _| WorkResult::finished(u.allowance))
+    };
+    let complete = run(&mut db, 4096, 0);
+    assert!(!complete.ledger.novelty_seed_skipped);
+    let key = (complete.ledger.live_bytes - initial) / 3;
+    assert!(key > 0);
+    for scratch in [key, 2 * key] {
+        let report = run(&mut db, scratch, scratch);
+        assert_eq!(report.stop, Stop::Drained);
+        assert_eq!(
+            report.epochs[0].committed,
+            [(WorkId(1), Disposition::Finished)]
+        );
+        assert!(report.ledger.novelty_seed_skipped);
+        assert_eq!(report.ledger.live_bytes, initial);
+        assert_eq!(report.ledger.high_water_bytes, initial + scratch);
+        assert_eq!(report.ledger.cumulative.get(memory), 2 * scratch);
+        assert_eq!(report.ledger.remaining(memory), scratch);
+    }
 }
 
 #[test]

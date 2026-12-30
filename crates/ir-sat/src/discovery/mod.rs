@@ -36,6 +36,7 @@ pub use dfa::{CandidateDfa, FrozenDfa, StateId, Utf8Reference, canonical_utf8_su
 pub use distinction::distinguishing_suffix;
 pub use evidence_bus::{
     Evidence, EvidenceId, EvidenceScope, EvidenceStore, EvidenceView, ExperimentScope, Retention,
+    ScopedExclusionProof,
 };
 pub use fingerprints::{AffineFit, Algebra, DifferentialProbe, HankelCache, LawSample, WordWidth};
 pub use horn::{

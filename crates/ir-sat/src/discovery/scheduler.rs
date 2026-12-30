@@ -765,8 +765,9 @@ impl Scheduler {
     ) -> DiscoveryReport {
         let mut epochs = Vec::new();
         let memory = Resource::RetainedStateBytes;
-        self.ledger.live_bytes = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
-        self.ledger.high_water_bytes = self.ledger.live_bytes;
+        let initial_bytes = u64::try_from(store.retained_bytes()).unwrap_or(u64::MAX);
+        self.ledger.live_bytes = initial_bytes;
+        self.ledger.high_water_bytes = initial_bytes;
         if workers != 0
             && !self.pending.is_empty()
             && self.ledger.live_bytes <= self.ledger.limit.get(memory)
@@ -776,8 +777,11 @@ impl Scheduler {
                     let key = FailureKey::of(failure);
                     if !self.failures.contains(&key) {
                         if self.ledger.available(memory, None) < KEY_BYTES {
-                            // Every key costs the same. No further seed can fit;
-                            // leave the protected pools available for dispatch.
+                            // Partial history cannot establish novelty. Discard
+                            // it before dispatch, preserving work and peak usage
+                            // but releasing every byte of the temporary index.
+                            self.failures.clear();
+                            self.ledger.live_bytes = initial_bytes;
                             self.ledger.novelty_seed_skipped = true;
                             break;
                         }
