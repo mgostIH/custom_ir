@@ -11,7 +11,7 @@ use ir_core::{
 };
 
 use super::{
-    continuation::reaching_blocks,
+    continuation::{implicit_clobber, reaching_blocks},
     evidence_bus::{Evidence, EvidenceView, ExperimentScope},
     fingerprints::{
         AffineFit, Algebra, DifferentialProbe, LawSample, WordWidth, structured_probes,
@@ -281,10 +281,10 @@ impl AccessPolicy<'_> {
         .all(|id| {
             let block = &self.f.function().blocks[id.0 as usize];
             !matches!(block.term, Term::Call { .. })
-                && !block
-                    .insts
-                    .iter()
-                    .any(|inst| matches!(inst.op, Op::WriteReg(reg, _) if pointers.contains(&reg)))
+                && !block.insts.iter().any(|inst| {
+                    implicit_clobber(&inst.op)
+                        || matches!(inst.op, Op::WriteReg(reg, _) if pointers.contains(&reg))
+                })
         })
     }
 

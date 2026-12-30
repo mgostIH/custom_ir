@@ -91,50 +91,6 @@ pub struct IoSearch {
 
 type RomRegions = Vec<(u64, Arc<[u8]>)>;
 
-/// `Run::alternatives` builds one input map for every feasible uncovered
-/// branch goal. Restrict its goal set *before* solving, not after cloning
-/// those maps. Reopen further goals when a batch contains infeasible flips.
-/// These programs are call-free; only root branch sites can occur.
-fn bounded_flips(
-    run: &concolic::Run,
-    coverage: &Coverage,
-    slots: usize,
-) -> Result<Vec<concolic::Candidate>, String> {
-    let path = run.execution().branches();
-    if slots == 0 || !run.has_symbolic_inputs() {
-        return Ok(Vec::new());
-    }
-    if path.len() <= slots {
-        return Ok(run.alternatives(coverage, 0)?.branches);
-    }
-
-    // Keep exclusions local: unsolved goals are not observed coverage.
-    let mut excluded = Coverage::default();
-    let mut goals = Vec::new();
-    for &branch in path {
-        let opposite = concolic::Branch {
-            taken: !branch.taken,
-            ..branch
-        };
-        if excluded.branches.insert(opposite) && !coverage.branches.contains(&opposite) {
-            goals.push(opposite);
-        }
-    }
-    let mut proposals = Vec::new();
-    let mut rest = goals.as_slice();
-    while !rest.is_empty() && proposals.len() < slots {
-        let (batch, next) = rest.split_at(rest.len().min(slots - proposals.len()));
-        for goal in batch {
-            excluded.branches.remove(goal);
-        }
-        let found = run.alternatives(&excluded, 0)?;
-        proposals.extend(found.branches);
-        excluded.branches.extend(batch);
-        rest = next;
-    }
-    Ok(proposals)
-}
-
 pub struct IoDifferential<'a> {
     code: [Executable<'a>; 2],
     sides: &'a [Side<'a>; 2],
@@ -303,7 +259,7 @@ impl<'a> IoDifferential<'a> {
             Ok((run.execution().exit.clone(), run))
         })?;
         coverage.record(run.execution());
-        bounded_flips(&run, coverage, slots)
+        Ok(run.alternatives_limited(coverage, slots)?.branches)
     }
 
     /// Deterministic entry seeds, boundary lengths, signed byte extremes and

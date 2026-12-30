@@ -300,11 +300,49 @@ pub(super) trait AlternativesSink {
     fn stop_when_full(&self) -> bool;
 }
 
+enum Goals {
+    All { indirect_limit: usize },
+    Branches { max_proposals: usize },
+}
+
+impl super::Run {
+    /// One branch-only pass under this run's solver tick allowance. Neither
+    /// infeasible flips nor skipped sites restart the family or its budget.
+    pub(crate) fn alternatives_limited(
+        &self,
+        covered: &Coverage,
+        max_proposals: usize,
+    ) -> Result<Alternatives, String> {
+        let mut result = Alternatives {
+            branches: Vec::new(),
+            indirect: Vec::new(),
+            indirect_complete: self.execution.indirect.is_none(),
+            coverage_pruned: 0,
+            solver_stats: SolverStats::default(),
+        };
+        if max_proposals != 0 && let Some(analysis) = &self.analysis {
+            enumerate(&self.execution, analysis, covered, Goals::Branches { max_proposals }, &mut result, None)?;
+        }
+        Ok(result)
+    }
+}
+
 pub(super) fn alternatives(
     execution: &Execution,
     analysis: &Analysis,
     covered: &Coverage,
     indirect_limit: usize,
+    result: &mut Alternatives,
+    sink: Option<&mut dyn AlternativesSink>,
+) -> Result<bool, String> {
+    enumerate(execution, analysis, covered, Goals::All { indirect_limit }, result, sink)
+}
+
+fn enumerate(
+    execution: &Execution,
+    analysis: &Analysis,
+    covered: &Coverage,
+    goals: Goals,
     result: &mut Alternatives,
     mut sink: Option<&mut dyn AlternativesSink>,
 ) -> Result<bool, String> {
@@ -383,16 +421,26 @@ pub(super) fn alternatives(
                         }
                     } else {
                         result.branches.push(cand);
+                        if let Goals::Branches { max_proposals } = goals
+                            && result.branches.len() == max_proposals
+                        {
+                            break;
+                        }
                     }
                 }
                 QueryOutcome::Unsat => {}
-                QueryOutcome::Clipped { stop_family: true } => break,
-                QueryOutcome::Clipped { stop_family: false } => {}
+                QueryOutcome::Clipped { stop_family } => {
+                    if stop_family || matches!(goals, Goals::Branches { .. }) {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    if let (Some(indirect), Some(dispatch)) = (execution.indirect, analysis.dispatch) {
+    if let Goals::All { indirect_limit } = goals
+        && let (Some(indirect), Some(dispatch)) = (execution.indirect, analysis.dispatch)
+    {
         let mut indirect_emitted = 0usize;
         let stop_early = sink.as_deref().is_some_and(|s| s.stop_when_full() && dropped);
         if stop_early {
@@ -597,4 +645,53 @@ fn build_candidate(
         prefix_scopes: Arc::clone(&execution.branch_scopes),
         prefix_len,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::concolic::{Concolic, Config, Inputs};
+    use ir_core::ast::{Bits, Width};
+
+    #[test]
+    fn one_slot_scans_a_long_path_once_and_stops_at_the_first_clip() -> Result<(), String> {
+        // The first branch fixes x. All 256 repeats are infeasible flips;
+        // the two final sites have distinct feasible flips of y.
+        let f = ir_core::text::parse("fn @path(%x:bv8, %y:bv8) -> () {
+            entry: %same:bv1 = eq %x, 0:bv8
+                   br_if %same, test(0:bv8), done
+            test(%i:bv8): br_if %same, advance, done
+            advance: %next:bv8 = add %i, 1:bv8
+                     %more:bv1 = ne %next, 0:bv8
+                     br_if %more, test(%next), first
+            first: %a:bv1 = eq %y, 1:bv8
+                   br_if %a, done, second
+            second: %b:bv1 = eq %y, 2:bv8
+                    br_if %b, done, done
+            done: ret
+        }")?;
+        let seed = Inputs {
+            params: vec![Bits::from_u64(Width::B8, 0); 2],
+            ..Inputs::default()
+        };
+        for ticks in [TICKS_PER_GATE - 1, 1_000_000] {
+            let config = Config { parameters: BTreeSet::from([0, 1]), ..Config::default() };
+            let guide = Concolic::new(&f, config)?.with_solver_limits(ticks, 10_000);
+            let run = guide.run(&seed, &mut ir_eval::memory::Ram::default(), 2_000)?;
+            let mut covered = Coverage::default();
+            covered.branches.insert(Branch { taken: false, ..run.execution().branches()[0] });
+            let flips = run.alternatives_limited(&covered, 1)?;
+            let stats = flips.solver_stats;
+            assert_eq!(flips.coverage_pruned, 1);
+            assert!(stats.ticks <= ticks, "{stats:?}");
+            if ticks < TICKS_PER_GATE {
+                assert_eq!((stats.queries, stats.clipped_queries), (0, 1));
+                assert!(flips.branches.is_empty());
+            } else {
+                assert_eq!((stats.unsat, stats.sat, stats.clipped_queries), (256, 1, 0));
+                assert_eq!(flips.branches[0].inputs.params[1].low_u64(), 1);
+            }
+        }
+        Ok(())
+    }
 }

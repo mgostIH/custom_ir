@@ -237,6 +237,30 @@ fn suffix_layout_checks_occupied_bytes_and_keeps_stack_and_image_obligations() {
 }
 
 #[test]
+fn a_prefix_fence_invalidates_the_io_cut_register_roles() {
+    let program = linked(&[
+        0x0f, 0xae, 0xf0, // mfence
+        0x88, 0x02, 0x48, 0xff, 0xce, 0x75, 0xf9, 0xc3, // store; dec rsi; jnz store; ret
+    ]);
+    let domain = DisjointIoDomain::new(1, None).expect("one byte");
+    let mut budget = AttemptBudget::new(Work::UNLIMITED, 80_000_000);
+    assert!(matches!(
+        ContinuationInterface::recover_io(
+            &program,
+            at(3),
+            memory(),
+            0x5000,
+            domain,
+            1,
+            &mut budget
+        ),
+        Err(FinishError::Unsupported(ir_core::provenance::Site::Inst(
+            ..
+        )))
+    ));
+}
+
+#[test]
 fn a_prefix_clobber_is_not_an_original_entry_saved_value() {
     let domain = DisjointIoDomain::new(0, None).expect("all lengths");
     // mov eax,ebx reads the original cell; xor ebx,ebx destroys it.

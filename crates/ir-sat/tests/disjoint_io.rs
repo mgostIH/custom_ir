@@ -521,6 +521,28 @@ fn register_roles_do_not_survive_pointer_rebinding_before_or_inside_a_loop() {
 }
 
 #[test]
+fn implicit_prefix_clobbers_cannot_authorize_an_output_store() {
+    let d = DisjointIoDomain::new(1, None).expect("one byte");
+    let store = "write_mem[bv8, le, align=1] %destination, 1:bv8";
+    for prefix in [
+        "barrier[fence]",
+        "%v:bv8 = device_read[1,bv8]",
+        "device_write[1,bv8] 0:bv8",
+        "%v:bv8 = havoc[bv8]",
+    ] {
+        assert_eq!(
+            checked_loop(prefix, store, d),
+            Compatibility::NonScalarEffects,
+            "{prefix}"
+        );
+    }
+    assert_eq!(
+        checked_loop("%flags:bv16 = read_input[0,bv16]", store, d),
+        Compatibility::Compatible
+    );
+}
+
+#[test]
 fn only_the_modeled_flag_draw_is_allowed_in_an_effect_checked_loop() {
     let d = DisjointIoDomain::new(1, None).expect("one byte");
     let flags = "%flags:bv16 = read_input[0,bv16]";

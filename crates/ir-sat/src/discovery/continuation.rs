@@ -140,6 +140,15 @@ impl ContinuationMemory<'_> {
     }
 }
 
+/// Host callbacks may replace the register bank; havoc has no preservation
+/// contract. Neither can establish an ABI register role across a cut.
+pub(super) fn implicit_clobber(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Barrier(_) | Op::DeviceRead(..) | Op::DeviceWrite(..) | Op::Havoc(_)
+    )
+}
+
 /// Include every predecessor path and backedge, but not exit-only epilogues.
 /// Both verified ownership forms provide the same predecessor iterator.
 pub(super) fn reaching_blocks<I: Iterator<Item = BlockId>>(
@@ -305,7 +314,10 @@ impl<'a> ContinuationInterface<'a> {
                 if matches!(block.term, ir_core::ast::Term::Call { .. }) {
                     return Err(FinishError::Unsupported(Site::Term(id)));
                 }
-                for inst in &block.insts {
+                for (index, inst) in block.insts.iter().enumerate() {
+                    if implicit_clobber(&inst.op) {
+                        return Err(FinishError::Unsupported(Site::Inst(id, index)));
+                    }
                     if let Op::WriteReg(reg, _) = inst.op
                         && io::preserved(reg)
                     {
