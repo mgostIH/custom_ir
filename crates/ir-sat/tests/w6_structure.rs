@@ -122,6 +122,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_network_charges_quotient_and_ordering() {
+        let mut s = Solver::new();
+        s.set_exhaustive_limit(0);
+        let mut budget = AttemptBudget::new(Work::UNLIMITED, 1_000_000);
+        let before = s.len();
+        let check = check_network(&mut s, &mut budget, 2, Order::Unsigned, &[]).expect("two wires");
+        assert!(check.ordering_violation.is_some());
+        assert!(budget.spent().expression_nodes > 0);
+        assert_eq!(budget.spent().expression_nodes, (s.len() - before) as u64);
+
+        let limits = Work {
+            expression_nodes: 0,
+            ..Work::UNLIMITED
+        };
+        let mut tight = AttemptBudget::new(limits, 1_000_000);
+        assert!(matches!(
+            check_network(&mut s, &mut tight, 2, Order::Unsigned, &[]),
+            Err(Error::Resource(ir_sat::proof::Exhaustion::BudgetExceeded(
+                "expression_nodes"
+            )))
+        ));
+    }
+
+    #[test]
     fn a_gate_annotation_is_not_an_axiom() {
         let mut s = Solver::new();
         s.set_exhaustive_limit(0);
@@ -199,7 +223,6 @@ mod tests {
         let target = env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-        let libs = target.join("debug");
         let mut cargo = Command::new(env!("CARGO"));
         cargo.env("CARGO_TARGET_DIR", &target).args([
             "build",
@@ -210,20 +233,16 @@ mod tests {
         ]);
         let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
         rustc.args(["--edition=2024", "-Dwarnings"]);
-        for package in [
+        let packages = [
             "arch-common",
             "arch-x86",
             "ir-core",
             "ir-eval",
             "ir-image",
             "ir-sat",
-        ] {
+        ];
+        for package in packages {
             cargo.args(["-p", package]);
-            let name = package.replace('-', "_");
-            let path = libs.join(format!("lib{name}.rlib"));
-            rustc
-                .arg("--extern")
-                .arg(format!("{name}={}", path.display()));
         }
         // Newer Cargo versions keep dependencies in individual build
         // directories. Use only this invocation's artifacts, never a glob
@@ -235,12 +254,23 @@ mod tests {
                 "-c",
                 r#"
 import json, os, sys
-dirs = {os.path.dirname(f) for m in map(json.loads, sys.stdin)
-        if m['reason'] == 'compiler-artifact' for f in m['filenames']
-        if f.endswith(('.rlib', '.rmeta', '.so'))}
-sys.stdout.write('\0'.join(sorted(dirs)))
+names = [pkg.replace('-', '_') for pkg in sys.argv[1:]]
+dirs, libs = set(), {}
+for m in map(json.loads, sys.stdin):
+    if m['reason'] != 'compiler-artifact':
+        continue
+    name = m['target']['name']
+    for path in m['filenames']:
+        if path.endswith(('.rlib', '.rmeta', '.so')):
+            dirs.add(os.path.dirname(path))
+        if path.endswith('.rlib') and name in names:
+            if libs.setdefault(name, path) != path:
+                sys.exit(f'ambiguous rlib for {name}')
+args = [f'--extern={name}={libs[name]}' for name in names]
+sys.stdout.write('\0'.join(args + ['-L' + path for path in sorted(dirs)]))
 "#,
             ])
+            .args(packages)
             .stdin(fs::File::open(&messages)?)
             .output()?;
         assert!(
@@ -248,13 +278,11 @@ sys.stdout.write('\0'.join(sorted(dirs)))
             "{}",
             String::from_utf8_lossy(&paths.stderr)
         );
-        for path in std::str::from_utf8(&paths.stdout)
-            .expect("Cargo paths")
-            .split('\0')
-        {
-            assert!(!path.is_empty());
-            rustc.arg("-L").arg(path);
-        }
+        rustc.args(
+            std::str::from_utf8(&paths.stdout)
+                .expect("Cargo paths")
+                .split('\0'),
+        );
         let driver = work.0.join("driver");
         run(rustc
             .arg(tests.join("w6_structure.rs"))
@@ -898,6 +926,58 @@ mod driver {
         println!("W6-F queries={}", b.spent().checker_work);
     }
 
+    fn projection_guards() {
+        // test edi,edi; jz other; loop: dec edi; jnz loop; ret
+        // other: inc edi; inc edi; ret. The untaken arm leaves enough
+        // blocks for two iterations to fit the old block-count bound.
+        let text = [
+            0x85, 0xff, 0x74, 5, 0xff, 0xcf, 0x75, 0xfc, 0xc3, 0xff, 0xc7, 0xff, 0xc7, 0xc3,
+        ];
+        let starts: Vec<_> = arch_x86::instruction_starts(&text, RET)
+            .map(|pc| Address {
+                context: x86::LONG,
+                pc,
+            })
+            .collect();
+        let program = Program::linked(
+            MachineKind::X86SysVElf64,
+            &SYSV,
+            &X86,
+            RET,
+            &text,
+            starts[0],
+            &starts,
+        )
+        .expect("loop with statically reachable side exit");
+        let run = |arg, stack, fail_read| {
+            let mut s = solver();
+            let mut b = budget();
+            let before = s.len();
+            let call = FixedCall {
+                arguments: [arg, DST],
+                stack,
+                return_pc: RET,
+            };
+            let result = call.project(&program, &mut s, &mut b, |s, at, a, data| {
+                assert_eq!((at, a.width, data), (stack, Width::B64, None));
+                if fail_read {
+                    let _ = s.declare_bv("partial_read", 64);
+                    return Err(Error::InvalidTerm);
+                }
+                Ok(Some(s.bv_u64(RET, 64)))
+            });
+            assert_eq!(b.spent().expression_nodes, (s.len() - before) as u64);
+            result
+        };
+        assert_eq!(run(1, SP, false), Ok(()));
+        assert_eq!(run(2, SP, false), Err(Error::InvalidTransition));
+        assert_eq!(run(1, SP, true), Err(Error::InvalidTerm));
+        assert!(matches!(
+            run(1, 0x0000_7fff_ffff_fff8, false),
+            Err(Error::Footprint(_))
+        ));
+    }
+
     pub fn run() {
         let bytes = fs::read(std::env::args_os().nth(1).expect("ELF path")).expect("read ELF");
         let elf = elf::Executable::load(&bytes, None).expect("x86-64 ELF");
@@ -907,6 +987,7 @@ mod driver {
             .map(|symbol| (symbol.name.to_owned(), (symbol.address, symbol.size)))
             .collect();
         let image = Image { elf, symbols };
+        projection_guards();
         permutations(&image);
         sorting(&image);
         gemm(&image);

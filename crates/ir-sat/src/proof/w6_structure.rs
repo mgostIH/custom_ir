@@ -19,6 +19,16 @@ use std::{
     ops::Range,
 };
 
+// Interned nodes survive a failed transfer or query. Charge the batch before
+// propagating its result, including any overshoot of the attempt limit.
+fn charge_nodes(s: &Solver, budget: &mut AttemptBudget, before: usize) -> Result<(), Error> {
+    budget.charge_batch(Work {
+        expression_nodes: s.len().saturating_sub(before) as u64,
+        ..Work::default()
+    })?;
+    lemma::reserve(s, budget, 0)
+}
+
 /// None means UNSAT of the negated assertion. SAT provides a model for
 /// replay, not an assertion that the machine has been run on that model.
 pub fn counterexample(
@@ -28,8 +38,13 @@ pub fn counterexample(
 ) -> Result<Option<Model>, Error> {
     lemma::clean(s)?;
     expect(s, assertion, Sort::Bool)?;
+    let before = s.len();
     let bad = s.not(assertion);
-    match budget.query(s, &[bad])? {
+    charge_nodes(s, budget, before)?;
+    let before = s.len();
+    let result = budget.query(s, &[bad]);
+    charge_nodes(s, budget, before)?;
+    match result? {
         SolveResult::Unsat(_) => Ok(None),
         SolveResult::Sat(model) => Ok(Some(model)),
         SolveResult::Unknown(reason) => Err(reason.into()),
@@ -73,16 +88,24 @@ impl FixedCall {
             return Err(Error::AbiMismatch);
         }
         let after = self.stack.checked_add(8).ok_or(Error::AbiMismatch)?;
+        ByteRange::on_target(MachineTarget::X86_SYSV, after, 1).map_err(Error::Footprint)?;
+        let before = s.len();
         let mut regs = BTreeMap::from([
             (SYSV.args[0], s.bv_u64(self.arguments[0], 64)),
             (SYSV.args[1], s.bv_u64(self.arguments[1], 64)),
             (x86::RSP, s.bv_u64(self.stack, 64)),
         ]);
+        charge_nodes(s, budget, before)?;
         let mut values = BTreeMap::new();
         let blocks = &program.original().function().blocks;
+        let mut visited = vec![false; blocks.len()];
         let mut id = BlockId(0);
-        // Acyclic, single-path projection: one more step would revisit a block.
-        for _ in 0..blocks.len() {
+        let mut step = |s: &mut Solver,
+                        budget: &mut AttemptBudget|
+         -> Result<Option<Term>, Error> {
+            if std::mem::replace(&mut visited[id.0 as usize], true) {
+                return Err(Error::InvalidTransition);
+            }
             let block = &blocks[id.0 as usize];
             budget.reserve(
                 Work {
@@ -91,7 +114,6 @@ impl FixedCall {
                 },
                 Peaks::default(),
             )?;
-            let before = s.len();
             for inst in &block.insts {
                 let mut buf = [s.ff(); 3];
                 let args = buf.get_mut(..inst.args.len()).ok_or(Error::InvalidTerm)?;
@@ -157,7 +179,6 @@ impl FixedCall {
                 };
                 values.insert(inst.results[0].id, result);
             }
-            budget.reserve_nodes(s.len(), s.len() - before)?;
             let edge = match &block.term {
                 ast::Term::Jump(edge) => edge,
                 ast::Term::BranchIf { cond, yes, no } => {
@@ -183,12 +204,7 @@ impl FixedCall {
                         s.eq(target, pc),
                         s.eq(regs[&x86::RSP], sp),
                     ];
-                    let valid = s.and(&returned);
-                    return if counterexample(s, budget, valid)?.is_none() {
-                        Ok(())
-                    } else {
-                        Err(Error::AbiMismatch)
-                    };
+                    return Ok(Some(s.and(&returned)));
                 }
                 ast::Term::Call { .. } | ast::Term::Return(_) | ast::Term::TrapExit(_) => {
                     return Err(Error::InvalidTransition);
@@ -209,8 +225,20 @@ impl FixedCall {
                         .zip(incoming),
                 );
             }
+            Ok(None)
+        };
+        loop {
+            let before = s.len();
+            let result = step(s, budget);
+            charge_nodes(s, budget, before)?;
+            if let Some(valid) = result? {
+                return if counterexample(s, budget, valid)?.is_none() {
+                    Ok(())
+                } else {
+                    Err(Error::AbiMismatch)
+                };
+            }
         }
-        Err(Error::InvalidTransition)
     }
 }
 
@@ -395,9 +423,12 @@ pub fn check_network(
     if !(2..=64).contains(&lanes) || s.config().exhaustive_limit != 0 {
         return Err(Error::InvalidTerm);
     }
+    lemma::clean(s)?;
+    let before = s.len();
     let input: Vec<_> = (0..lanes)
         .map(|_| s.declare_bv("sign_threshold", 2))
         .collect();
+    charge_nodes(s, budget, before)?;
     let mut output = input.clone();
     let mut fresh = BTreeSet::new();
     let mut conserved = true;
@@ -420,16 +451,20 @@ pub fn check_network(
         {
             return Err(Error::InvalidTerm);
         }
+        let before = s.len();
         let expected = gate.apply(s, reads);
         let matches = pair_eq(s, writes, expected);
+        charge_nodes(s, budget, before)?;
         if counterexample(s, budget, matches)?.is_some() {
             return Err(Error::InvalidTransition);
         }
+        let before = s.len();
         let same = pair_eq(s, writes, reads);
         let swapped = pair_eq(s, writes, [reads[1], reads[0]]);
         let preserves = s.or2(same, swapped);
-        conserved &= counterexample(s, budget, preserves)?.is_none();
         [output[i], output[j]] = gate.apply(s, [output[i], output[j]]);
+        charge_nodes(s, budget, before)?;
+        conserved &= counterexample(s, budget, preserves)?.is_none();
     }
     let witness = |s: &mut Solver, budget: &mut AttemptBudget, claim| -> Result<_, Error> {
         counterexample(s, budget, claim)?
@@ -452,17 +487,21 @@ pub fn check_network(
     } else {
         // A failed local fact isn't a reachable counterexample. Demand an
         // actual multiplicity change before reporting a broken network.
+        let before = s.len();
         let tag = s.declare_bv("tag", 2);
-        let before = multiplicity(s, &input, tag);
-        let after = multiplicity(s, &output, tag);
-        let equal = s.eq(before, after);
+        let count_in = multiplicity(s, &input, tag);
+        let count_out = multiplicity(s, &output, tag);
+        let equal = s.eq(count_in, count_out);
+        charge_nodes(s, budget, before)?;
         Some(witness(s, budget, equal)?.ok_or(Error::InvalidTransition)?)
     };
+    let before = s.len();
     let sorted = output.windows(2).fold(s.tt(), |ok, pair| {
         let inversion = order.less(s, pair[1], pair[0]);
         let ordered = s.not(inversion);
         s.and2(ok, ordered)
     });
+    charge_nodes(s, budget, before)?;
     Ok(NetworkCheck {
         multiset_violation,
         ordering_violation: witness(s, budget, sorted)?,
