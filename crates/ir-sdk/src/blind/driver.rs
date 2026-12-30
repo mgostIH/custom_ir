@@ -1,6 +1,9 @@
 //! Deterministic blind-equivalence driver state machine and Wave 2 engine hook interface.
 
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use ir_sat::{
     compare::{DisjointIoDomain, IoPlacement},
@@ -170,7 +173,12 @@ impl DriverState {
         self.finalize()
     }
 
-    fn finish_stage(mut self, spec: &BlindTaskSpec, outcome: StageOutcome) -> BlindSubmission {
+    fn finish_stage(
+        mut self,
+        spec: &BlindTaskSpec,
+        outcome: StageOutcome,
+        extra_protected: &[&Path],
+    ) -> BlindSubmission {
         match outcome {
             StageOutcome::LiveTheorem {
                 theorem_scope,
@@ -198,7 +206,10 @@ impl DriverState {
                         "refusing live_theorem_only with empty evidence bytes",
                     );
                 }
-                let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
+                let mut protected = Vec::with_capacity(2 + extra_protected.len());
+                protected.push(spec.subjects[0].path.as_path());
+                protected.push(spec.subjects[1].path.as_path());
+                protected.extend_from_slice(extra_protected);
                 let published =
                     match publish_certificate_atomic_for_inputs(cache_dir, &evidence_bytes, &protected)
                     {
@@ -277,12 +288,30 @@ pub fn run_blind_equiv_with_hook(
 }
 
 /// Run the deterministic blind-equivalence driver with an optional Wave 2 engine
-/// hook and an optional trusted standalone `ir-cert-check` handle.
+/// hook and an optional trusted `(expected_problem, standalone_checker)` pair.
+///
+/// Only `TheoremScope::PortableMachine` verified via `PacketGrade::Machine`
+/// against the caller-supplied `expected_problem` can produce `PortableTheorem`.
+/// `Standalone` executes synchronously without a hard internal timeout; this
+/// driver checks `timed_out()` before and after verification and debits
+/// `checker_work` against aggregate `work_units`.
 pub fn run_blind_equiv_with_hook_and_checker(
     spec: &BlindTaskSpec,
     arm: BlindArm,
     hook: Option<&mut dyn BlindEngineHook>,
-    checker: Option<&Standalone>,
+    trusted_verifier: Option<(&[u8], &Standalone)>,
+) -> BlindSubmission {
+    run_blind_equiv_with_protected(spec, arm, hook, trusted_verifier, &[])
+}
+
+/// Same as [`run_blind_equiv_with_hook_and_checker`], additionally refusing to
+/// overwrite any path in `extra_protected` (such as `public_task.json`).
+pub fn run_blind_equiv_with_protected(
+    spec: &BlindTaskSpec,
+    arm: BlindArm,
+    hook: Option<&mut dyn BlindEngineHook>,
+    trusted_verifier: Option<(&[u8], &Standalone)>,
+    extra_protected: &[&Path],
 ) -> BlindSubmission {
     let manifest = arm_manifest(arm);
     let mut state = DriverState::new(spec, arm);
@@ -425,7 +454,7 @@ pub fn run_blind_equiv_with_hook_and_checker(
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
     ) || !manifest.transition
     {
-        return state.finish_stage(spec, outcome_a);
+        return state.finish_stage(spec, outcome_a, extra_protected);
     }
 
     if state.timed_out() {
@@ -525,7 +554,7 @@ pub fn run_blind_equiv_with_hook_and_checker(
         StageOutcome::ReplayedDifference { .. } | StageOutcome::LiveTheorem { .. }
     ) || !manifest.algebra
     {
-        return state.finish_stage(spec, outcome_b);
+        return state.finish_stage(spec, outcome_b, extra_protected);
     }
 
     if state.timed_out() {
@@ -584,6 +613,7 @@ pub fn run_blind_equiv_with_hook_and_checker(
                 witness,
                 notes: "arm C algebraic probe found replayed difference".to_owned(),
             },
+            extra_protected,
         );
     }
 
@@ -772,13 +802,37 @@ pub fn run_blind_equiv_with_hook_and_checker(
                     "cannot emit portable_theorem without cache_dir for certificate persistence",
                 );
             };
-            let Some(standalone) = checker else {
+            let Some((trusted_expected, standalone)) = trusted_verifier else {
                 return state.finish_incomplete(
                     IncompleteReason::CheckerUnsupported,
                     "verify",
-                    "hook portable_theorem lacks standalone ir-cert-check verification",
+                    "hook portable_theorem lacks trusted expected problem and standalone verifier",
                 );
             };
+            if theorem_scope != TheoremScope::PortableMachine {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook portable_theorem requires TheoremScope::PortableMachine verified under lifted grade",
+                );
+            }
+            if certificate_bytes.len() > MAX_CERTIFICATE_BYTES {
+                return state.finish_incomplete(
+                    IncompleteReason::CertificateBudget,
+                    "export",
+                    format!(
+                        "hook portable certificate exceeds {MAX_CERTIFICATE_BYTES}-byte limit"
+                    ),
+                );
+            }
+            let frame_len = certificate_bytes.len() as u64;
+            if state.remaining_work() < frame_len {
+                return state.finish_incomplete(
+                    IncompleteReason::SolverBudget,
+                    "verify",
+                    "insufficient remaining work budget to run standalone checker",
+                );
+            }
             let Some((expected, cert)) = parse_framed_packet(&certificate_bytes) else {
                 return state.finish_incomplete(
                     IncompleteReason::CheckerUnsupported,
@@ -786,33 +840,40 @@ pub fn run_blind_equiv_with_hook_and_checker(
                     "hook portable_theorem is not a valid framed symbolic packet",
                 );
             };
-            let grade = match theorem_scope {
-                TheoremScope::PortableMachine => PacketGrade::Machine,
-                TheoremScope::PortableOriginalIr => PacketGrade::Math,
-                TheoremScope::Conditional
-                | TheoremScope::PartialCorrectness
-                | TheoremScope::CheckedArithLemma
-                | TheoremScope::RefutedVc => {
-                    return state.finish_incomplete(
-                        IncompleteReason::CheckerUnsupported,
-                        "verify",
-                        "hook returned disallowed theorem_scope for portable verification",
-                    );
-                }
-            };
+            if expected != trusted_expected {
+                return state.finish_incomplete(
+                    IncompleteReason::CheckerUnsupported,
+                    "verify",
+                    "hook portable_theorem expected problem does not match admitted task",
+                );
+            }
             let packet = Packet {
                 expected: expected.to_vec(),
                 certificate: cert.to_vec(),
             };
-            match verify_packet_standalone(grade, &packet, Some(standalone), MAX_CERTIFICATE_BYTES)
-            {
-                ExportClassification::PortableMachine { checker_work, .. }
-                | ExportClassification::PortableMath { checker_work, .. } => {
-                    state.sub.metrics.checker_work = state
-                        .sub
-                        .metrics
-                        .checker_work
-                        .saturating_add(checker_work);
+            state.sub.metrics.checker_work = state
+                .sub
+                .metrics
+                .checker_work
+                .saturating_add(frame_len);
+            state.sub.metrics.work_units = state
+                .sub
+                .metrics
+                .work_units
+                .saturating_add(frame_len);
+            match verify_packet_standalone(
+                PacketGrade::Machine,
+                &packet,
+                Some(standalone),
+                MAX_CERTIFICATE_BYTES,
+            ) {
+                ExportClassification::PortableMachine { .. } => {}
+                ExportClassification::PortableMath { .. } => {
+                    return state.finish_incomplete(
+                        IncompleteReason::CheckerUnsupported,
+                        "verify",
+                        "unexpected mathematical grade for machine equivalence certificate",
+                    );
                 }
                 ExportClassification::LiveTheoremOnly { reason } => {
                     return state.finish_incomplete(
@@ -822,7 +883,17 @@ pub fn run_blind_equiv_with_hook_and_checker(
                     );
                 }
             }
-            let protected = [spec.subjects[0].path.as_path(), spec.subjects[1].path.as_path()];
+            if state.timed_out() {
+                return state.finish_incomplete(
+                    IncompleteReason::Timeout,
+                    "verify",
+                    "deadline reached during standalone verification",
+                );
+            }
+            let mut protected = Vec::with_capacity(2 + extra_protected.len());
+            protected.push(spec.subjects[0].path.as_path());
+            protected.push(spec.subjects[1].path.as_path());
+            protected.extend_from_slice(extra_protected);
             let published = match publish_certificate_atomic_for_inputs(
                 cache_dir,
                 &certificate_bytes,
@@ -864,6 +935,7 @@ pub fn run_blind_equiv_with_hook_and_checker(
                 evidence_bytes,
                 notes,
             },
+            extra_protected,
         ),
         BlindHookOutcome::ReplayedDifference { witness, notes } => {
             if witness.input_bytes_hex.len() >= MAX_WITNESS_HEX_LEN {
@@ -959,6 +1031,7 @@ pub fn run_blind_equiv_with_hook_and_checker(
                     witness: replayed_witness,
                     notes,
                 },
+                extra_protected,
             )
         }
         BlindHookOutcome::Incomplete {
@@ -1002,5 +1075,32 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_framed_packet;
+
+    #[test]
+    fn parse_framed_packet_enforces_header_and_nonempty_sections() {
+        assert_eq!(parse_framed_packet(&[]), None);
+        assert_eq!(parse_framed_packet(&0u64.to_le_bytes()), None);
+        let mut empty_exp = Vec::new();
+        empty_exp.extend_from_slice(&0u64.to_le_bytes());
+        empty_exp.extend_from_slice(b"cert");
+        assert_eq!(parse_framed_packet(&empty_exp), None);
+        let mut empty_cert = Vec::new();
+        empty_cert.extend_from_slice(&3u64.to_le_bytes());
+        empty_cert.extend_from_slice(b"exp");
+        assert_eq!(parse_framed_packet(&empty_cert), None);
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&3u64.to_le_bytes());
+        valid.extend_from_slice(b"exp");
+        valid.extend_from_slice(b"cert");
+        assert_eq!(
+            parse_framed_packet(&valid),
+            Some((b"exp".as_slice(), b"cert".as_slice()))
+        );
     }
 }

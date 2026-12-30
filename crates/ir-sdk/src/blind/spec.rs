@@ -676,6 +676,17 @@ impl CreatedDirsGuard {
 fn open_or_create_private_dir_pinned(
     dir: &Path,
 ) -> Result<(fs::File, CreatedDirsGuard), BlindSpecError> {
+    open_dir_pinned(dir, true)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+))]
+fn open_dir_pinned(
+    dir: &Path,
+    allow_create: bool,
+) -> Result<(fs::File, CreatedDirsGuard), BlindSpecError> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
     if dir.as_os_str().is_empty() {
@@ -732,7 +743,7 @@ fn open_or_create_private_dir_pinned(
         };
         let next = match open_opts.open(&step) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if allow_create && err.kind() == io::ErrorKind::NotFound => {
                 let created_now = match fs::DirBuilder::new().mode(0o700).create(&step) {
                     Ok(()) => true,
                     Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => false,
@@ -1164,8 +1175,9 @@ pub fn write_output_atomic_for_inputs(
     write_output_atomic_for_inputs_checked(dest, bytes, protected_inputs, max_bytes, || Ok(()))
 }
 
-/// Read `cache_dir/certificate.bin` via `read_regular_nofollow` and copy it
-/// atomically to `dest` without allowing symlink or input/output aliasing.
+/// Read `cache_dir/certificate.bin` through a pinned directory walk (no symlink
+/// ancestors, no leaf symlink) and copy it atomically to `dest` without allowing
+/// symlink or input/output aliasing.
 pub fn copy_certificate_checked(
     cache_dir: &Path,
     rel: &str,
@@ -1177,11 +1189,32 @@ pub fn copy_certificate_checked(
             "unexpected certificate relative path {rel:?}"
         )));
     }
-    let src = cache_dir.join(CERTIFICATE_FILENAME);
-    let bytes = read_regular_nofollow(&src, MAX_CERTIFICATE_BYTES)?;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    let (bytes, src_for_alias) = {
+        use std::os::fd::AsRawFd;
+        let (dir_fd, _guard) = open_dir_pinned(cache_dir, false)?;
+        let pinned_src =
+            PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd())).join(CERTIFICATE_FILENAME);
+        let bytes = read_regular_nofollow(&pinned_src, MAX_CERTIFICATE_BYTES)?;
+        (bytes, cache_dir.join(CERTIFICATE_FILENAME))
+    };
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )))]
+    let (bytes, src_for_alias) = {
+        check_no_ancestor_symlinks(cache_dir, "cache_dir")?;
+        check_cache_dir_safe(cache_dir)?;
+        let src = cache_dir.join(CERTIFICATE_FILENAME);
+        let bytes = read_regular_nofollow(&src, MAX_CERTIFICATE_BYTES)?;
+        (bytes, src)
+    };
     let mut protected = Vec::with_capacity(protected_inputs.len() + 1);
     protected.extend_from_slice(protected_inputs);
-    protected.push(src.as_path());
+    protected.push(src_for_alias.as_path());
     write_output_atomic_for_inputs(dest, &bytes, &protected, MAX_CERTIFICATE_BYTES)
 }
 
@@ -1194,6 +1227,13 @@ fn write_output_atomic_for_inputs_checked(
 ) -> Result<PublishedCertificate, BlindSpecError> {
     if dest.as_os_str().is_empty() {
         return Err(BlindSpecError::new("refusing empty output path"));
+    }
+    let raw_dest = dest.as_os_str().as_encoded_bytes();
+    if raw_dest.ends_with(b"/") || raw_dest.ends_with(b"/.") || raw_dest.ends_with(b"/..") {
+        return Err(BlindSpecError::new(format!(
+            "refusing directory-like output path {}",
+            dest.display()
+        )));
     }
     let Some(leaf_os) = dest.file_name() else {
         return Err(BlindSpecError::new(format!(

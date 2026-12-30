@@ -599,11 +599,15 @@ struct OracleMeter {
 }
 
 impl OracleMeter {
-    fn check_word_budget(&mut self, word: &[u8]) -> bool {
+    fn check_word_len(&mut self, word: &[u8]) -> bool {
         if word.len() > self.max_word_len {
             self.budget_stop.get_or_insert("residual_budget_exceeded");
             return false;
         }
+        true
+    }
+
+    fn check_retention_bytes(&mut self, word: &[u8]) -> bool {
         match self.word_bytes_used.checked_add(word.len()) {
             Some(next) if next <= self.max_word_bytes => true,
             _ => {
@@ -649,12 +653,18 @@ impl OracleMeter {
                 MembershipOutcome::Rejected
             };
         }
+        if !self.check_word_len(word) {
+            return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
+        }
         if let Some(&accepted) = self.local_memo.get(word) {
             return if accepted {
                 MembershipOutcome::Accepted
             } else {
                 MembershipOutcome::Rejected
             };
+        }
+        if self.reuse_store && !self.check_retention_bytes(word) {
+            return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
         }
         if self.queries >= self.max_queries || self.local_queries >= self.unit_query_allowance {
             self.budget_stop.get_or_insert("query_budget_exhausted");
@@ -679,6 +689,7 @@ impl OracleMeter {
                 self.local_memo.insert(boxed, accepted);
             } else {
                 self.budget_stop.get_or_insert("residual_budget_exceeded");
+                return MembershipOutcome::Undefined(UndefinedReason::FuelExhausted);
             }
         }
         answer
@@ -756,6 +767,9 @@ fn run_residual_step(
         max_cells.max(1),
     );
     let mut table = ObservationTable::new(cache, budget);
+    let word_bytes_used = local_memo
+        .keys()
+        .fold(0usize, |acc, k| acc.saturating_add(k.len()));
     let mut meter = OracleMeter {
         start: state.start,
         max_wall_ms: state.config.max_wall_ms,
@@ -770,7 +784,7 @@ fn run_residual_step(
         budget_stop: None,
         max_word_len: input.learning_budget.max_word_len,
         max_word_bytes: input.learning_budget.max_word_bytes,
-        word_bytes_used: 0,
+        word_bytes_used,
         seeded_map,
         local_memo,
         new_memberships: Vec::new(),
@@ -805,7 +819,7 @@ fn run_residual_step(
                     cex_failures = cex_failures.saturating_add(1);
                     continue;
                 }
-                if !meter.check_word_budget(cex) {
+                if !meter.check_word_len(cex) {
                     outcome = LearningOutcome::BudgetExceeded("max_word_len/max_word_bytes limit");
                     break;
                 }
@@ -899,6 +913,14 @@ fn run_residual_step(
             }
             if exhausted {
                 state.metrics.failed_attempts = state.metrics.failed_attempts.saturating_add(1);
+                state.milestone("residual_lstar_budget_exhausted");
+                Disposition::Exhausted(Resource::ConcreteSteps)
+            } else if budget_stop == Some("residual_budget_exceeded") {
+                state.note_failure(
+                    "residual_budget_exceeded",
+                    "residual word retention limit reached".into(),
+                    0,
+                );
                 state.milestone("residual_lstar_budget_exhausted");
                 Disposition::Exhausted(Resource::ConcreteSteps)
             } else if state.wall_exceeded() {
@@ -2980,5 +3002,62 @@ mod tests {
         assert_eq!(empty_disp, Disposition::Finished);
         // 1 (entry) + 1 (inspection node; 0 points * 1 = 0) + 2 (Horn: 1 eval + 1 active).
         assert_eq!(st_empty.metrics.work_units, 4);
+    }
+
+    #[test]
+    fn memo_hit_at_exact_max_word_bytes_succeeds_without_new_retention() {
+        let store = EvidenceStore::new(
+            ExperimentScope {
+                problem: ProblemId(1),
+                entry: 0x1000,
+                memory: 1,
+                environment: 1,
+                domain: 1,
+                phase: PhaseKey(0),
+                observation: ObservationKey(1),
+            },
+            Epochs::default(),
+            64,
+            4096,
+        )
+        .expect("store");
+        let mut oracle = |_w: &[u8]| MembershipOutcome::Rejected;
+        let cfg = BlindEngineConfig {
+            residual_lstar: true,
+            max_work_units: 512,
+            max_queries: 512,
+            max_wall_ms: 5_000,
+            ..BlindEngineConfig::default()
+        };
+        let mut state = EngineState {
+            start: Instant::now(),
+            config: &cfg,
+            scope: store.view().scope(),
+            epochs: Epochs::default(),
+            metrics: BlindEngineMetrics::default(),
+            milestones: Vec::new(),
+            discovered_suffixes: 0,
+            learned_predicates: 0,
+            scheduler_batches: 0,
+            stop_reason: None,
+            proved_summary: None,
+            proved_conditional: None,
+            deferred_memberships: Vec::new(),
+            deferred_failures: Vec::new(),
+            residual: Some(ResidualInput {
+                oracle: &mut oracle,
+                counterexamples: &[vec![0u8]],
+                learning_budget: LearningBudget {
+                    max_word_bytes: 256,
+                    ..LearningBudget::default()
+                },
+                continuation: None,
+            }),
+            ice_horn: None,
+            stream_obligation: None,
+        };
+        let (disp, _) = run_residual_step(&mut state, store.view(), true, 512, 512);
+        assert_eq!(disp, Disposition::Finished);
+        assert!(state.stop_reason.is_none());
     }
 }

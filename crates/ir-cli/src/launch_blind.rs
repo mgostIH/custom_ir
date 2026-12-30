@@ -11,8 +11,9 @@ use std::{
 };
 
 use ir_sdk::blind::{
-    AdvancedEngineHook, BlindArm, BlindCliArgs, BlindTaskSpec, CERTIFICATE_FILENAME, SUPPORTED_ABI,
-    copy_certificate_checked, run_blind_equiv_with_hook, write_output_atomic_for_inputs,
+    AdvancedEngineHook, BlindArm, BlindCliArgs, BlindTaskSpec, CERTIFICATE_FILENAME,
+    PublishedCertificate, SUPPORTED_ABI, copy_certificate_checked, run_blind_equiv_with_protected,
+    write_output_atomic_for_inputs,
 };
 
 const MAX_JSON_OUTPUT_BYTES: usize = 4 << 20;
@@ -49,14 +50,13 @@ fn next_val<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a
 }
 
 fn parse_u64_strict(raw: &str, label: &str, allow_hex: bool) -> Result<u64, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('+') || trimmed.starts_with('-') {
+    if raw.is_empty() || raw.starts_with('+') || raw.starts_with('-') {
         return Err(format!("invalid {label} {raw:?}"));
     }
     if allow_hex
-        && let Some(hex) = trimmed
+        && let Some(hex) = raw
             .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
+            .or_else(|| raw.strip_prefix("0X"))
     {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid hex {label} {raw:?}"));
@@ -64,12 +64,28 @@ fn parse_u64_strict(raw: &str, label: &str, allow_hex: bool) -> Result<u64, Stri
         return u64::from_str_radix(hex, 16)
             .map_err(|e| format!("invalid hex {label} {raw:?}: {e}"));
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid {label} {raw:?}"));
     }
-    trimmed
-        .parse::<u64>()
+    raw.parse::<u64>()
         .map_err(|e| format!("invalid {label} {raw:?}: {e}"))
+}
+
+fn parse_pos_f64_strict(raw: &str, label: &str) -> Result<f64, String> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.starts_with('+')
+        || raw.starts_with('-')
+    {
+        return Err(format!("invalid {label} {raw:?}: must be unsigned finite > 0"));
+    }
+    let parsed = raw
+        .parse::<f64>()
+        .map_err(|e| format!("invalid {label} {raw:?}: {e}"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!("invalid {label} {raw:?}: must be finite and > 0"));
+    }
+    Ok(parsed)
 }
 
 fn parse_opt_str(val: &OsString, flag: &str) -> Result<String, String> {
@@ -134,13 +150,7 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
             }
             "--max-wall-s" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
-                let parsed = s
-                    .parse::<f64>()
-                    .map_err(|e| format!("invalid {flag} {s:?}: {e}"))?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err(format!("invalid {flag} {s:?}: must be finite and > 0"));
-                }
-                max_wall_s = Some(parsed);
+                max_wall_s = Some(parse_pos_f64_strict(&s, flag)?);
             }
             "--max-work-units" => {
                 let s = parse_opt_str(next_val(args, &mut i, flag)?, flag)?;
@@ -214,19 +224,26 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
     }
 
     let mut hook = AdvancedEngineHook::new();
-    let submission = run_blind_equiv_with_hook(&spec, arm, Some(&mut hook));
+    let extra_protected: Vec<&Path> = protected_owned.iter().skip(2).map(PathBuf::as_path).collect();
+    let submission =
+        run_blind_equiv_with_protected(&spec, arm, Some(&mut hook), None, &extra_protected);
 
-    if let (Some(cert_dst), Some(cdir), Some(rel)) =
-        (&cert_out, &spec.cache_dir, &submission.certificate_path)
-    {
-        let mut protected_refs: Vec<&Path> =
-            protected_owned.iter().map(PathBuf::as_path).collect();
-        if let Some(json_dst) = &out_json {
-            protected_refs.push(json_dst.as_path());
-        }
-        copy_certificate_checked(cdir, rel, cert_dst, &protected_refs)
-            .map_err(|e| format!("failed to copy certificate {}: {e}", cert_dst.display()))?;
-    }
+    let cert_pub: Option<PublishedCertificate> =
+        if let (Some(cert_dst), Some(cdir), Some(rel)) =
+            (&cert_out, &spec.cache_dir, &submission.certificate_path)
+        {
+            let mut protected_refs: Vec<&Path> =
+                protected_owned.iter().map(PathBuf::as_path).collect();
+            if let Some(json_dst) = &out_json {
+                protected_refs.push(json_dst.as_path());
+            }
+            Some(
+                copy_certificate_checked(cdir, rel, cert_dst, &protected_refs)
+                    .map_err(|e| format!("failed to copy certificate {}: {e}", cert_dst.display()))?,
+            )
+        } else {
+            None
+        };
 
     let json = submission.to_json_pretty().map_err(|e| e.to_string())?;
     if let Some(path) = out_json {
@@ -236,13 +253,17 @@ fn run_inner(args: &[OsString]) -> Result<(), String> {
             protected_refs.push(cert_dst.as_path());
         }
         let payload = format!("{json}\n");
-        write_output_atomic_for_inputs(
+        if let Err(err) = write_output_atomic_for_inputs(
             &path,
             payload.as_bytes(),
             &protected_refs,
             MAX_JSON_OUTPUT_BYTES,
-        )
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        ) {
+            if let Some(published) = cert_pub {
+                published.rollback();
+            }
+            return Err(format!("failed to write {}: {err}", path.display()));
+        }
     } else {
         let mut out = io::stdout().lock();
         writeln!(out, "{json}").map_err(|e| format!("failed to write stdout: {e}"))?;

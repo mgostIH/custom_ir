@@ -349,7 +349,7 @@ impl BlindEngineHook for AdvancedEngineHook {
             } else {
                 Vec::new()
             };
-            let mut seed_budget = engine_work / 4;
+            let mut seed_budget = (engine_work / 4).min(max_queries as u64);
             for (idx, word) in seeds.iter().enumerate() {
                 if Instant::now() >= deadline || seed_budget == 0 {
                     break;
@@ -362,13 +362,17 @@ impl BlindEngineHook for AdvancedEngineHook {
                 executed_replays = executed_replays.saturating_add(1);
                 match diff.replay(word, HOOK_STEPS_PER_RUN) {
                     Ok(replay) => {
+                        let mut seed_saw_budget = false;
+                        let mut seed_saw_other = false;
                         for trial in &replay.trials {
                             if let Err(msg) = trial {
                                 if is_replay_budget_error(msg) {
                                     budget_errs = budget_errs.saturating_add(1);
                                     saw_replay_budget = true;
+                                    seed_saw_budget = true;
                                 } else {
                                     other_errs = other_errs.saturating_add(1);
+                                    seed_saw_other = true;
                                 }
                             }
                         }
@@ -377,17 +381,17 @@ impl BlindEngineHook for AdvancedEngineHook {
                                 found_witness = Some(w);
                                 break;
                             }
-                        } else if let Some(store) = ice_store.as_mut() {
-                            let machine = if word.is_empty() {
-                                &[0u8][..]
-                            } else {
+                        } else if !seed_saw_budget
+                            && !seed_saw_other
+                            && let Some(store) = ice_store.as_mut()
+                        {
+                            if !word.is_empty() {
                                 has_input_byte = true;
-                                word.as_slice()
-                            };
+                            }
                             if let Ok(pid) = store.add_point(
                                 PhaseKey(0),
                                 None,
-                                machine,
+                                word.as_slice(),
                                 &[],
                                 Some(true),
                                 PointOrigin::EntryReplay(idx as u64),
@@ -418,10 +422,12 @@ impl BlindEngineHook for AdvancedEngineHook {
 
             let features = generic_features(has_input_byte && seeded_points > 0);
             let rem_work = engine_work.saturating_sub(seed_work);
+            let rem_queries = max_queries.saturating_sub(executed_replays as usize);
             let run_r = base_config.residual_lstar
                 && domain.admits_length(0)
                 && found_witness.is_none()
-                && rem_work > 0;
+                && rem_work > 0
+                && rem_queries > 0;
             if base_config.residual_lstar && !domain.admits_length(0) {
                 saw_domain_skip = true;
             }
@@ -430,11 +436,8 @@ impl BlindEngineHook for AdvancedEngineHook {
                 .as_millis()
                 .min(u64::MAX as u128) as u64;
 
-            // Keep two-pass intra-task execution when S2Scoped shares between +R and +I.
-            let two_pass = run_r
-                && base_config.ice_horn
-                && matches!(sharing, EngineSharingMode::S2Scoped)
-                && rem_work >= 2;
+            // Keep single honest pass (`run_ice_horn_step` reads `ice_store`; cross-engine
+            // `EvidenceView` reuse inside `run_ice_horn_step` is not yet wired).
             let mut total_metrics_work = seed_work;
             let mut total_queries = executed_replays as usize;
             let mut total_gates = 0u64;
@@ -508,119 +511,44 @@ impl BlindEngineHook for AdvancedEngineHook {
                     }
                 };
                 let learning_budget = LearningBudget {
-                    max_membership_cells: max_queries.saturating_add(1),
+                    max_membership_cells: rem_queries.saturating_add(1),
                     ..LearningBudget::default()
                 };
-
-                if two_pass {
-                    let pass1_work = rem_work / 2;
-                    let cfg1 = BlindEngineConfig {
-                        residual_lstar: true,
-                        ice_horn: false,
-                        max_work_units: pass1_work,
-                        max_wall_ms: rem_ms,
-                        ..base_config
-                    };
-                    let rep1 = run_with_optional_ice(
-                        &cfg1,
-                        key,
-                        scope,
-                        bus.as_mut(),
-                        Some(ResidualInput {
-                            oracle: &mut eval_oracle,
-                            counterexamples: &[],
-                            learning_budget,
-                            continuation: None,
-                        }),
-                        None,
-                    );
-                    total_metrics_work = total_metrics_work.saturating_add(rep1.metrics.work_units);
-                    total_queries = total_queries.saturating_add(rep1.metrics.membership_queries);
-                    total_gates = total_gates.saturating_add(rep1.metrics.sat_gates);
-                    total_ticks = total_ticks.saturating_add(rep1.metrics.cdcl_ticks);
-                    total_suffixes = total_suffixes.max(rep1.discovered_suffixes);
-                    total_batches = total_batches.saturating_add(rep1.scheduler_batches);
-                    final_status = rep1.status;
-
-                    let rem2_work = rem_work.saturating_sub(rep1.metrics.work_units);
-                    let rem2_ms = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64;
-                    if found_witness.is_none() && rem2_work > 0 && rem2_ms > 0 {
-                        let cfg2 = BlindEngineConfig {
-                            residual_lstar: false,
-                            ice_horn: true,
-                            max_work_units: rem2_work,
-                            max_wall_ms: rem2_ms,
-                            ..base_config
-                        };
-                        let rep2 = run_with_optional_ice(
-                            &cfg2,
-                            key,
-                            scope,
-                            bus.as_mut(),
-                            None,
-                            ice_store
-                                .as_ref()
-                                .map(|s| (s, features.as_slice(), refinement_config)),
-                        );
-                        total_metrics_work =
-                            total_metrics_work.saturating_add(rep2.metrics.work_units);
-                        total_queries =
-                            total_queries.saturating_add(rep2.metrics.membership_queries);
-                        total_gates = total_gates.saturating_add(rep2.metrics.sat_gates);
-                        total_ticks = total_ticks.saturating_add(rep2.metrics.cdcl_ticks);
-                        total_preds = total_preds.max(rep2.learned_predicates);
-                        total_batches = total_batches.saturating_add(rep2.scheduler_batches);
-                        if !matches!(rep2.status, BlindEngineStatus::Incomplete { .. })
-                            || matches!(
-                                final_status,
-                                BlindEngineStatus::Incomplete {
-                                    reason: "unverified_candidate",
-                                    ..
-                                }
-                            )
-                        {
-                            final_status = rep2.status;
-                        }
-                    }
+                let cfg = BlindEngineConfig {
+                    residual_lstar: run_r,
+                    max_work_units: rem_work,
+                    max_queries: rem_queries,
+                    max_wall_ms: rem_ms,
+                    ..base_config
+                };
+                let residual = if run_r {
+                    Some(ResidualInput {
+                        oracle: &mut eval_oracle,
+                        counterexamples: &[],
+                        learning_budget,
+                        continuation: None,
+                    })
                 } else {
-                    let cfg = BlindEngineConfig {
-                        residual_lstar: run_r,
-                        max_work_units: rem_work,
-                        max_wall_ms: rem_ms,
-                        ..base_config
-                    };
-                    let residual = if run_r {
-                        Some(ResidualInput {
-                            oracle: &mut eval_oracle,
-                            counterexamples: &[],
-                            learning_budget,
-                            continuation: None,
-                        })
-                    } else {
-                        None
-                    };
-                    let rep = run_with_optional_ice(
-                        &cfg,
-                        key,
-                        scope,
-                        bus.as_mut(),
-                        residual,
-                        ice_store
-                            .as_ref()
-                            .map(|s| (s, features.as_slice(), refinement_config)),
-                    );
-                    total_metrics_work = total_metrics_work.saturating_add(rep.metrics.work_units);
-                    total_queries = total_queries.saturating_add(rep.metrics.membership_queries);
-                    total_gates = total_gates.saturating_add(rep.metrics.sat_gates);
-                    total_ticks = total_ticks.saturating_add(rep.metrics.cdcl_ticks);
-                    total_suffixes = total_suffixes.max(rep.discovered_suffixes);
-                    total_preds = total_preds.max(rep.learned_predicates);
-                    total_batches = total_batches.saturating_add(rep.scheduler_batches);
-                    final_status = rep.status;
-                }
+                    None
+                };
+                let rep = run_with_optional_ice(
+                    &cfg,
+                    key,
+                    scope,
+                    bus.as_mut(),
+                    residual,
+                    ice_store
+                        .as_ref()
+                        .map(|s| (s, features.as_slice(), refinement_config)),
+                );
+                total_metrics_work = total_metrics_work.saturating_add(rep.metrics.work_units);
+                total_queries = total_queries.saturating_add(rep.metrics.membership_queries);
+                total_gates = total_gates.saturating_add(rep.metrics.sat_gates);
+                total_ticks = total_ticks.saturating_add(rep.metrics.cdcl_ticks);
+                total_suffixes = total_suffixes.max(rep.discovered_suffixes);
+                total_preds = total_preds.max(rep.learned_predicates);
+                total_batches = total_batches.saturating_add(rep.scheduler_batches);
+                final_status = rep.status;
             }
 
             (
@@ -718,7 +646,15 @@ impl BlindEngineHook for AdvancedEngineHook {
                 }
             }
             BlindEngineStatus::Incomplete { reason, detail } => {
-                let mapped = if saw_replay_budget && reason == "query_budget_exhausted" {
+                let mapped = if saw_replay_budget
+                    && matches!(
+                        reason,
+                        "query_budget_exhausted"
+                            | "no_live_obligation"
+                            | "unverified_candidate"
+                            | "undefined_membership"
+                    )
+                {
                     IncompleteReason::ReplayBudget
                 } else if saw_domain_skip
                     && (executed_replays == 0 || (reason == "undefined_membership" && other_errs == 0))

@@ -14,6 +14,7 @@ pub use arms_abc::{
 pub use driver::{
     BlindEngineHook, BlindHookContext, BlindHookOutcome, BlindHookResult, run_blind_equiv,
     run_blind_equiv_with_hook, run_blind_equiv_with_hook_and_checker,
+    run_blind_equiv_with_protected,
 };
 pub use engine_hook::AdvancedEngineHook;
 pub use manifest::{ARM_MANIFESTS, ArmManifest, PAIRED_EDGES, SharingMode, arm_manifest};
