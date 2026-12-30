@@ -19,14 +19,26 @@ use std::{
     ops::Range,
 };
 
+// Only preparation failures belong here. Once budget.query starts, its
+// observer owns the record, including refusals inside the query boundary.
+fn refused(error: &Error) {
+    super::telemetry::refused(error, || super::QuerySite {
+        kind: super::QueryKind::W6Structure,
+        ..super::QuerySite::default()
+    });
+}
+
 // Interned nodes survive a failed transfer or query. Charge the batch before
 // propagating its result, including any overshoot of the attempt limit.
 fn charge_nodes(s: &Solver, budget: &mut AttemptBudget, before: usize) -> Result<(), Error> {
-    budget.charge_batch(Work {
-        expression_nodes: s.len().saturating_sub(before) as u64,
-        ..Work::default()
-    })?;
-    lemma::reserve(s, budget, 0)
+    budget
+        .charge_batch(Work {
+            expression_nodes: s.len().saturating_sub(before) as u64,
+            ..Work::default()
+        })
+        .map_err(Error::from)
+        .and_then(|()| lemma::reserve(s, budget, 0))
+        .inspect_err(refused)
 }
 
 /// None means UNSAT of the negated assertion. SAT provides a model for
@@ -36,16 +48,12 @@ pub fn counterexample(
     budget: &mut AttemptBudget,
     assertion: Term,
 ) -> Result<Option<Model>, Error> {
-    let site = || super::QuerySite {
-        kind: super::QueryKind::W6Structure,
-        ..super::QuerySite::default()
-    };
-    lemma::clean(s).inspect_err(|e| super::telemetry::refused(e, site))?;
+    lemma::clean(s).inspect_err(refused)?;
     expect(s, assertion, Sort::Bool)?;
     let before = s.len();
     let bad = s.not(assertion);
-    charge_nodes(s, budget, before).inspect_err(|e| super::telemetry::refused(e, site))?;
-    super::telemetry::site(site);
+    charge_nodes(s, budget, before)?;
+    super::telemetry::kind(super::QueryKind::W6Structure);
     let result = budget.with_node_batch(s, |s, budget| budget.query(s, &[bad]))?;
     lemma::reserve(s, budget, 0)?;
     match result? {
@@ -83,7 +91,7 @@ impl FixedCall {
         budget: &mut AttemptBudget,
         mut transfer: impl FnMut(&mut Solver, u64, Access, Option<Term>) -> Result<Option<Term>, Error>,
     ) -> Result<(), Error> {
-        lemma::clean(s)?;
+        lemma::clean(s).inspect_err(refused)?;
         let body = program.machine_body().ok_or(Error::AbiMismatch)?;
         if program.machine() != MachineKind::X86SysVElf64
             || program.specialized()
@@ -234,8 +242,10 @@ impl FixedCall {
         loop {
             let before = s.len();
             let result = step(s, budget);
+            // Report the step's reservation or transfer error only if the
+            // node charge didn't already refuse this same attempt.
             charge_nodes(s, budget, before)?;
-            if let Some(valid) = result? {
+            if let Some(valid) = result.inspect_err(refused)? {
                 return if counterexample(s, budget, valid)?.is_none() {
                     Ok(())
                 } else {
@@ -427,7 +437,7 @@ pub fn check_network(
     if !(2..=64).contains(&lanes) || s.config().exhaustive_limit != 0 {
         return Err(Error::InvalidTerm);
     }
-    lemma::clean(s)?;
+    lemma::clean(s).inspect_err(refused)?;
     let before = s.len();
     let input: Vec<_> = (0..lanes)
         .map(|_| s.declare_bv("sign_threshold", 2))
@@ -505,12 +515,7 @@ pub fn check_network(
         let ordered = s.not(inversion);
         s.and2(ok, ordered)
     });
-    charge_nodes(s, budget, before).inspect_err(|e| {
-        super::telemetry::refused(e, || super::QuerySite {
-            kind: super::QueryKind::W6Structure,
-            ..super::QuerySite::default()
-        })
-    })?;
+    charge_nodes(s, budget, before)?;
     Ok(NetworkCheck {
         multiset_violation,
         ordering_violation: witness(s, budget, sorted)?,
