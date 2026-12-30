@@ -225,8 +225,28 @@ impl EvidenceScope<SyntheticCutRecord> {
 }
 
 impl EvidenceScope<StepRecord> {
-    pub fn step(&self) -> &StepRecord {
-        &self.witness
+    pub fn source(&self) -> PointId {
+        self.witness.source
+    }
+
+    pub fn input(&self) -> InputBlockId {
+        self.witness.input
+    }
+
+    pub fn destination(&self) -> PointId {
+        self.witness.destination
+    }
+
+    pub fn choices(&self) -> u64 {
+        self.witness.choices
+    }
+
+    pub fn context(&self) -> ContextKey {
+        self.witness.context
+    }
+
+    pub fn evidence(&self) -> TransitionEvidence {
+        self.witness.evidence
     }
 }
 

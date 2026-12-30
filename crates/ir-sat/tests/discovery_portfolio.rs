@@ -1769,8 +1769,12 @@ fn changing_dfa_preserves_raw_guarded_steps_and_rejects_stale_labels() {
         .id;
     match db.view().get(step) {
         Some(Evidence::Transition(rec)) => {
-            assert_eq!(rec.step().choices, 7);
-            assert_eq!(rec.step().context, ContextKey(3));
+            assert_eq!(rec.source(), raw.source);
+            assert_eq!(rec.input(), raw.input);
+            assert_eq!(rec.destination(), raw.destination);
+            assert_eq!(rec.choices(), 7);
+            assert_eq!(rec.context(), ContextKey(3));
+            assert_eq!(rec.evidence(), raw.evidence);
         }
         other => panic!("expected transition, got {other:?}"),
     }
