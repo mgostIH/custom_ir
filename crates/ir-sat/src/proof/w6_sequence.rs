@@ -260,8 +260,12 @@ fn install(s: &mut Terms, state: &mut State, base: u64, value: Term) {
     }
 }
 
-fn return_slot_read(at: Option<u64>, width: Width) -> bool {
-    at == Some(SP) && width == Width::B64
+fn return_slot_read(s: &mut Terms, address: Term, width: Width) -> Term {
+    if width != Width::B64 {
+        return s.ff();
+    }
+    let sp = s.bv_u64(SP, 64);
+    s.eq(address, sp)
 }
 
 fn prior_output_read(at: Option<u64>, width: Width, emitted: usize) -> bool {
@@ -280,9 +284,11 @@ fn prefix_read_exemptions_require_complete_aligned_spans() {
     assert!(!prior_output_read(Some(RIGHT + 4), Width::B64, 2));
     assert!(!prior_output_read(Some(RIGHT + 1), Width::B32, 2));
     assert!(!prior_output_read(Some(u64::MAX - 3), Width::B64, 2));
-    assert!(return_slot_read(Some(SP), Width::B64));
+    let mut s = Terms::new();
+    let sp = s.bv_u64(SP, 64);
+    assert_eq!(return_slot_read(&mut s, sp, Width::B64), s.tt());
     for width in [Width::B8, Width::B16, Width::B32] {
-        assert!(!return_slot_read(Some(SP), width));
+        assert_eq!(return_slot_read(&mut s, sp, width), s.ff());
     }
 }
 
@@ -558,12 +564,16 @@ impl<'a> Check<'a> {
             bytes: access.width.bits() / 8,
             write: store.is_some(),
         };
-        let at = s.bv_value(address).and_then(BvVal::to_u64);
-        let return_slot = store.is_none() && return_slot_read(at, access.width);
-        let legal = if return_slot {
-            s.tt()
+        let return_slot = if store.is_none() {
+            return_slot_read(s, address, access.width)
         } else {
-            permission.allowed(s, &self.layout)?
+            s.ff()
+        };
+        let legal = if return_slot == s.tt() {
+            return_slot
+        } else {
+            let buffer = permission.allowed(s, &self.layout)?;
+            s.or2(return_slot, buffer)
         };
         let aligned = s.aligned(address, u64::from(access.align));
         let valid = s.and2(legal, aligned);
@@ -590,8 +600,17 @@ impl<'a> Check<'a> {
         if self.output.is_some() {
             if store.is_some() {
                 self.emit(s, frame, address, access.width)?;
-            } else if !return_slot && !prior_output_read(at, access.width, frame.emitted.len()) {
-                self.consume(s, frame, address, access.width);
+            } else if return_slot != s.tt() {
+                let at = s.bv_value(address).and_then(BvVal::to_u64);
+                if !prior_output_read(at, access.width, frame.emitted.len()) {
+                    if access.width == Width::B64 {
+                        // A qword cannot consume a dword. Prove the slot
+                        // exemption on this path without advancing the cursor.
+                        self.require(s, frame.path, Violation::Consume, return_slot);
+                    } else {
+                        self.consume(s, frame, address, access.width);
+                    }
+                }
             }
         }
         Ok(loaded)
@@ -798,13 +817,20 @@ impl<'a> Check<'a> {
             return Ok(None);
         };
         // One zero, then two declarations, an add and an equality per slot.
-        // Count raw nodes, Arc headers/handles, intern entries and bounded
-        // declaration names in addition to the retained evidence tables.
+        // The arena's private append-only tables grow geometrically. Reserve
+        // spare handles and allow two buckets per interned node before rounding
+        // up, including a control byte per bucket and a trailing control group.
         let n = output.len();
         let nodes = 1 + 4 * n;
-        let retained = size_of::<ScanCheckResult>()
-            + nodes * (size_of::<super::RawNode>() + 3 * size_of::<usize>())
-            + (1 + 2 * n) * size_of::<(usize, ExprId)>()
+        let handles = nodes.max(4).next_power_of_two();
+        let buckets = (2 * (1 + 2 * n)).max(4).next_power_of_two();
+        let arena = size_of::<ScanCheckResult>()
+            + nodes * (size_of::<super::RawNode>() + 2 * size_of::<usize>())
+            + handles * size_of::<usize>()
+            + buckets * (size_of::<(usize, ExprId)>() + 1)
+            + 16;
+        let retained = arena
+            + size_of::<u64>()
             + n * (size_of::<Emit>() + size_of::<Judgment>() + "entry[255]after_store[255]".len());
         budget.reserve(
             Work {
@@ -817,17 +843,36 @@ impl<'a> Check<'a> {
             },
         )?;
         let mut raw = RawExprArena::new();
-        let mut prefix = raw.bv(BvVal::zero(32));
-        let mut bindings = Vec::with_capacity(output.len() * 2);
-        let mut roots = Vec::with_capacity(output.len());
-        let mut equalities = Vec::with_capacity(output.len());
+        // Construct from exactly one limb, not a Vec grown from empty.
+        let zero = BvVal::from_u64(0, 32);
+        let mut emissions = Vec::with_capacity(n);
+        let mut equalities = Vec::with_capacity(n);
+        let mut allocated = arena
+            + std::mem::size_of_val(zero.limbs())
+            + emissions.capacity() * size_of::<Emit>()
+            + equalities.capacity() * size_of::<Judgment>();
+        let mut prefix = raw.bv(zero);
+        let mut bindings = Vec::with_capacity(n * 2);
+        let mut roots = Vec::with_capacity(n);
         for (i, (&input, &actual)) in self.left.iter().zip(output).enumerate() {
-            let x = raw.declare(format!("entry[{i}]"), RawSort::bv(32)?);
-            let y = raw.declare(format!("after_store[{i}]"), RawSort::bv(32)?);
+            let x = format!("entry[{i}]");
+            let y = format!("after_store[{i}]");
+            allocated += x.capacity() + y.capacity();
+            let x = raw.declare(x, RawSort::bv(32)?);
+            let y = raw.declare(y, RawSort::bv(32)?);
             bindings.extend([(x, input), (y, actual)]);
             prefix = raw.apply(RawOp::Add, &[prefix, x.expr()])?;
             roots.push(raw.apply(RawOp::Eq, &[y.expr(), prefix])?);
             equalities.push(Judgment::TermEq(y.expr(), prefix));
+        }
+        if allocated > retained {
+            budget.reserve(
+                Work::default(),
+                Peaks {
+                    retained_bytes: allocated as u64,
+                    ..Peaks::default()
+                },
+            )?;
         }
         // These are goals, NOT solver assumptions. The local table gives
         // each proposed judgment an arena-qualified identity. No Emit escapes
@@ -835,7 +880,6 @@ impl<'a> Check<'a> {
         let lowering = raw.lower_bound(s, raw.topological(&roots)?, &bindings)?;
         let contexts = ContextArena::new(&[None])?;
         let mut nodes = ScopedFacts::new(&contexts, &mut raw);
-        let mut emissions = Vec::with_capacity(output.len());
         let destination = OutputRegionId {
             base: RIGHT,
             bytes: output.len() as u64 * 4,

@@ -633,10 +633,51 @@ mod driver {
             .collect()
     }
 
+    fn return_slot_regression(entry: Address) {
+        let run = |text: &[u8], spec| {
+            let starts: Vec<_> = arch_x86::instruction_starts(text, entry.pc)
+                .map(|pc| Address { pc, ..entry })
+                .collect();
+            let p = Program::linked(
+                MachineKind::X86SysVElf64,
+                &SYSV,
+                &X86,
+                entry.pc,
+                text,
+                entry,
+                &starts,
+            )
+            .expect("linked return test");
+            check(&p, spec, &mut budget()).expect("return-slot query")
+        };
+        // xor eax,eax; test rcx,rcx; jnz ret; add rsp,rcx; ret.
+        // The fallthrough RSP equals SP only under its branch condition.
+        let guarded = [
+            0x31, 0xc0, 0x48, 0x85, 0xc9, 0x75, 3, 0x48, 0x01, 0xcc, 0xc3,
+        ];
+        for spec in [
+            Sequence::Compare { n: 0, points: None },
+            Sequence::Prefix { n: 0 },
+        ] {
+            assert!(matches!(run(&guarded, spec), Outcome::Proved(_)));
+            for text in [
+                &[0x8a, 0x04, 0x24, 0x31, 0xc0, 0xc3][..], // mov al,[rsp]
+                &[0x8b, 0x04, 0x24, 0x31, 0xc0, 0xc3],     // mov eax,[rsp]
+                &[0x48, 0x8b, 0x44, 0x24, 1, 0x31, 0xc0, 0xc3], // mov rax,[rsp+1]
+            ] {
+                let Outcome::Refuted(model) = run(text, spec) else {
+                    panic!("accepted {text:x?}")
+                };
+                assert!(model.violations.contains(&Violation::Access));
+            }
+        }
+    }
+
     fn scans(image: &Image) {
         let mut counts = Counts::default();
         let scalar = image.lift("prefix_scalar", &[]);
         let pair = image.lift("prefix_pair", &[]);
+        return_slot_regression(scalar.entry());
         let mut no_storage = budget().with_peaks(Peaks {
             live_nodes: u64::MAX,
             retained_bytes: 0,
