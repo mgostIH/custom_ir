@@ -302,6 +302,18 @@ int main(int argc, char **argv) {
             self.assertEqual(sibling.read_text(), "A")
             self.assertTrue(private.is_file())
 
+            # The probe emits non-JSON. A failed Track 2 decode has no PCs
+            # and must not be misreported as an incorrect recovery.
+            recovered = replace(binding, track=Track.RECOVERED_ENTRY)
+            task = replace(ct.task, track=recovered.track, binding=recovered)
+            malformed = run_blind_eval(
+                corpus, CUSTOM_IR_BIN, root / "malformed", tasks=(replace(ct, task=task),),
+                arms=(Arm.A,), driver=ArmDriver(probe, json.loads),
+            )
+            rejected, = malformed.records_by_arm["A"]
+            self.assertEqual(rejected.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rejected.rejection_reason, "malformed_submission")
+
     def test_unverifiable_overflow_owner_fails_closed(self) -> None:
         for overflow in (None, 0, os.geteuid()):
             self.assertFalse(ancestors_safe(Path.cwd(), os.geteuid(), overflow))

@@ -1226,6 +1226,12 @@ impl Executable {
             .collect()
     }
 
+    /// Half-open guest ranges occupied by ELF headers, loader tables and
+    /// unwind records. Ranges may overlap and are not ordered.
+    pub fn structural_spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.structural_spans.iter().map(|&(lo, hi, _)| (lo, hi))
+    }
+
     pub(crate) fn structural_region(&self, addr: u64, len: u64) -> Option<&'static str> {
         if let Some(reason) = self.unbounded_patch_metadata {
             return Some(reason);

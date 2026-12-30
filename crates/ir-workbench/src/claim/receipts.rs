@@ -188,12 +188,12 @@ pub fn x86_program(
     if allowed.len() == 1 { Ok(program) } else { Ok(program.restrict_code(allowed)?) }
 }
 
-/// Sectionless RX mappings can also contain loader metadata. The loader's
-/// structural_region is crate-private; use its checked PT_LOAD geometry and
-/// original table bytes, never relocated pointers, to fence these windows.
-fn stripped_elf_barriers(raw: &[u8], base: u64, map: &ImageMapping) -> Result<Vec<(u64, u64)>, Refusal> {
+/// Fence the loader's structural ranges as well as the original file's
+/// header aliases and page conflicts, even without ELF sections.
+fn stripped_elf_barriers(raw: &[u8], image: &elf::Executable, map: &ImageMapping) -> Result<Vec<(u64, u64)>, Refusal> {
     use ir_analysis::{elf::{PN_XNUM, layout}, geometry::{PAGE_SIZE, u16_at, u32_at, u64_at}};
 
+    let base = image.base;
     let layout = layout(raw, base)?;
     let start = map.guest.pc;
     let limit = start.checked_add(map.len).ok_or(Refusal::MappingMismatch)?;
@@ -203,6 +203,9 @@ fn stripped_elf_barriers(raw: &[u8], base: u64, map: &ImageMapping) -> Result<Ve
             barriers.push((lo, hi));
         }
     };
+    for (lo, hi) in image.structural_spans() {
+        exclude(lo, hi);
+    }
     // Loads are sorted, nonempty and byte-disjoint. Only adjacent loads
     // can share a boundary page; even a non-X or BSS load can replace it.
     for pair in layout.loads.windows(2) {
@@ -241,9 +244,8 @@ fn stripped_elf_barriers(raw: &[u8], base: u64, map: &ImageMapping) -> Result<Ve
     }
 
     if let Some(span) = layout.dynamic {
-        // PT_DYNAMIC itself is already unverified. Protect its target tables
-        // too. Unsized hash/symbol tables conservatively fence the rest of
-        // their containing load rather than duplicating the ELF hash parser.
+        // Check original dynamic pointers independently of relocated bytes.
+        // Zero size tags denote tables whose bounds the loader derives.
         const TABLES: &[(u64, u64)] = &[
             (7, 8), (23, 2), (36, 35), // RELA, JMPREL, RELR and their sizes
             (5, 10), (25, 27), (26, 28), (32, 33), // STRTAB, INIT/FINI/PREINIT_ARRAY
@@ -266,6 +268,14 @@ fn stripped_elf_barriers(raw: &[u8], base: u64, map: &ImageMapping) -> Result<Ve
         for &(ptr, size) in TABLES {
             let Some(&value) = tags.get(&ptr) else { continue };
             let addr = base.checked_add(value).ok_or(Refusal::MappingMismatch)?;
+            if size == 0 {
+                // A missing loader span (e.g. HASH without SYMTAB) is not
+                // evidence that the bytes following the pointer are code.
+                if !image.structural_spans().any(|(lo, hi)| lo <= addr && addr < hi) {
+                    return Err(Refusal::MappingMismatch);
+                }
+                continue;
+            }
             let end = match tags.get(&size) {
                 Some(&len) => addr.checked_add(len).ok_or(Refusal::MappingMismatch)?,
                 None => layout.loads.iter().find(|s| (s.vaddr..s.geometry.end_raw()).contains(&addr))
@@ -274,6 +284,13 @@ fn stripped_elf_barriers(raw: &[u8], base: u64, map: &ImageMapping) -> Result<Ve
             exclude(addr, end);
         }
     }
+    // Many FDEs may share one CIE. Merge once for binary-search window checks.
+    barriers.sort_unstable();
+    barriers.dedup_by(|next, prev| {
+        if next.0 > prev.1 { return false; }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
     Ok(barriers)
 }
 
@@ -309,7 +326,7 @@ fn stripped_x86_program(
         return Err(Refusal::MappingMismatch);
     }
     let backing = file_slice(raw, &mappings, mapping.guest, mapping.len)?;
-    let barriers = stripped_elf_barriers(raw, image.base, mapping)?;
+    let barriers = stripped_elf_barriers(raw, image, mapping)?;
     let lifter = elf::proof_lifter(mxcsr == MxcsrAssumption::DefaultControlsAtOpSites);
     let known = image.decode_scopes();
     let mut pending = VecDeque::from([image.entry]);
@@ -333,7 +350,7 @@ fn stripped_x86_program(
                 end > limit || !image.immutable_bytes(at.pc, len)
                     || image.overlaps_unverified_bytes(at.pc, len)
                     || overlaps(image.relocation_spans()) || overlaps(image.data_ranges())
-                    || barriers.iter().any(|&(lo, hi)| lo < end && at.pc < hi)
+                    || overlaps(&barriers)
                     || (at.pc..end).any(|pc| image.linkage_stub(pc))
                     || known.iter().any(|&(_, lo, hi)| lo < end && at.pc < hi)
             };
@@ -1277,6 +1294,61 @@ mod stripped_elf_tests {
             assert!(image.immutable_bytes(TEXT, 5));
             assert!(lift(&image, &raw, at(0)).is_err(), "dynamic tag {ptr:#x}");
         }
+    }
+
+    fn check_ret_sites(raw: &mut [u8], sites: &[(usize, bool)]) {
+        for &(off, allowed) in sites {
+            let entry = at(off as u64);
+            put(raw, 24, entry.pc);
+            let image = elf::Executable::load(raw, None).expect("sectionless ELF");
+            assert_eq!(image.extent(entry), None);
+            assert_eq!(image.bytes(entry.pc).expect("mapped")[0], 0xc3);
+            assert_eq!(lift(&image, raw, entry).is_ok(), allowed, "RET at {off:#x}");
+        }
+    }
+
+    #[test]
+    fn stripped_bounds_hash_and_symbol_tables_inside_rx_load() {
+        for hash in [4, 0x6fff_fef5] {
+            let mut raw = stripped(&[0; 0x440]);
+            second_header(&mut raw, 2, 4, FILE as u64, TEXT, 64);
+            for (i, word) in [hash, TEXT + 0x80, 6, TEXT + 0x400, 11, 24].into_iter().enumerate() {
+                put(&mut raw, FILE + i * 8, word);
+            }
+            // nbucket = 195 makes the first hash byte a RET. Both tables
+            // describe two symbols; the second st_size also starts with RET.
+            let table = FILE + 0x80;
+            let end = if hash == 4 {
+                put(&mut raw, table, 0xc3 | (2 << 32)); // nchain = 2
+                raw[table + 8] = 1;
+                0x80 + 8 + 195 * 4 + 2 * 4
+            } else {
+                put(&mut raw, table, 0xc3 | (1 << 32)); // symoffset = 1
+                put(&mut raw, table + 8, 1 | (5 << 32)); // one bloom word
+                raw[table + 24] = 1;
+                raw[table + 24 + 195 * 4] = 1; // terminating chain word
+                0x80 + 24 + 195 * 4 + 4
+            };
+            for off in [end, 0x428, 0x430] { raw[FILE + off] = 0xc3; }
+            check_ret_sites(&mut raw, &[(0x80, false), (end, true), (0x428, false), (0x430, true)]);
+        }
+    }
+
+    #[test]
+    fn stripped_fences_sectionless_cie_and_fde_through_their_last_byte() {
+        let mut raw = stripped(&[0; 0x100]);
+        second_header(&mut raw, 0x6474_e550, 4, FILE as u64, TEXT, 20);
+        // Absolute udata4 header: one function at +0x90, FDE at +0x60.
+        raw[FILE..FILE + 4].copy_from_slice(&[1, 3, 3, 3]);
+        put(&mut raw, FILE + 4, (TEXT + 0x40) | (1 << 32));
+        put(&mut raw, FILE + 12, (TEXT + 0x90) | ((TEXT + 0x60) << 32));
+        put(&mut raw, FILE + 0x40, 12); // CIE length, zero ID
+        raw[FILE + 0x48..FILE + 0x4d].copy_from_slice(&[1, 0, 1, 0x78, 16]);
+        put(&mut raw, FILE + 0x60, 28 | (0x24 << 32)); // FDE length, backward CIE offset
+        put(&mut raw, FILE + 0x68, TEXT + 0x90);
+        put(&mut raw, FILE + 0x70, 1);
+        for off in [0x4f, 0x50, 0x7f, 0x80, 0x90] { raw[FILE + off] = 0xc3; }
+        check_ret_sites(&mut raw, &[(0x4f, false), (0x50, true), (0x7f, false), (0x80, true)]);
     }
 
     #[test]

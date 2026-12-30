@@ -537,10 +537,11 @@ def adjudicate_submission(
     ):
         return reject_flags("wrong_binary_binding")
 
-    # 2. Entry address binding (recovered-entry timeouts may omit unrecovered PCs).
+    # 2. Failed recovery or decoding may produce no PCs. Every substantive
+    # claim, and any supplied PCs even on a failure, still require exact binding.
     allow_missing_entries = (
         task.track == Track.RECOVERED_ENTRY
-        and submission.claimed_outcome == OutcomeKind.INCOMPLETE
+        and submission.claimed_outcome in (OutcomeKind.INCOMPLETE, OutcomeKind.REJECTED)
         and not submission.entry_pcs
     )
     if not allow_missing_entries and submission.entry_pcs != binding.entry_pcs:
