@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
+import re
 import shutil
+import tempfile
 from typing import Callable
 
 from .schema import (
@@ -26,6 +29,13 @@ from .schema import (
 from .strip import sha256_file
 
 
+_OPAQUE_ID_RE = re.compile(r"\Atask-[0-9a-f]{12,32}\Z")
+_TOTAL_POSITIVE_SCOPES = frozenset(
+    {TheoremScope.PORTABLE_MACHINE, TheoremScope.PORTABLE_ORIGINAL_IR}
+)
+_PARTIAL_OK_SCOPES = _TOTAL_POSITIVE_SCOPES | frozenset({TheoremScope.PARTIAL_CORRECTNESS})
+
+
 class CorpusValidationError(RuntimeError):
     """Raised when a benchmark corpus violates partitioning or witness validity."""
 
@@ -37,18 +47,35 @@ class ArmCacheManifest:
     cache_dir: Path
 
 
-VerifierFn = Callable[[bytes, str], tuple[bool, TheoremScope | None, str]]
-WitnessReplayFn = Callable[[tuple[Path, ...], PrivateWitness], tuple[bool, str]]
+VerifierFn = Callable[[bytes, EvaluationBinding], tuple[bool, TheoremScope | None, str]]
+WitnessReplayFn = Callable[[tuple[Path, ...], EvaluationBinding, PrivateWitness], tuple[bool, str]]
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    if path.is_symlink():
+        raise SchemaError(f"refusing to write through symlink {path}")
+    fd, raw_tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        Path(raw_tmp).replace(path)
+    except Exception:
+        Path(raw_tmp).unlink(missing_ok=True)
+        raise
 
 
 def prepare_arm_cache(cache_root: Path, arm: Arm, task_id: str) -> ArmCacheManifest:
     """Create a physically isolated per-arm/per-task evidence cache directory."""
-    cache_dir = cache_root / f"arm_{arm.value}" / task_id
+    if not _OPAQUE_ID_RE.match(task_id):
+        raise SchemaError(f"invalid opaque task_id {task_id!r}")
+    arm_dir = cache_root / f"arm_{arm.value}"
+    cache_dir = arm_dir / task_id
+    if cache_root.is_symlink() or arm_dir.is_symlink() or cache_dir.is_symlink():
+        raise SchemaError("refusing symlink in arm cache path")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = cache_dir / "cache_manifest.json"
-    manifest_path.write_text(
-        json.dumps({"arm": arm.value, "task_id": task_id}, sort_keys=True) + "\n",
-        encoding="utf-8",
+    _write_json_atomic(
+        cache_dir / "cache_manifest.json",
+        {"arm": arm.value, "task_id": task_id},
     )
     return ArmCacheManifest(arm=arm, task_id=task_id, cache_dir=cache_dir)
 
@@ -59,16 +86,23 @@ def materialize_public_package(
     dest_dir: Path,
 ) -> Path:
     """Write only public task metadata and hash-verified images into `dest_dir`."""
+    if dest_dir.is_symlink():
+        raise CorpusValidationError(f"refusing symlink public dest_dir {dest_dir}")
     dest_dir.mkdir(parents=True, exist_ok=True)
     for subject in task.subjects:
         src = source_images[subject.image_sha256]
+        if src.is_symlink():
+            raise CorpusValidationError(f"refusing symlink source image {src}")
         actual = sha256_file(src)
         if actual != subject.image_sha256:
             raise CorpusValidationError(
                 f"image hash mismatch for {subject.image_filename}: {actual} != {subject.image_sha256}"
             )
-        shutil.copyfile(src, dest_dir / subject.image_filename)
-    public_payload = {
+        dst = dest_dir / subject.image_filename
+        if dst.is_symlink():
+            raise CorpusValidationError(f"refusing to overwrite symlink {dst}")
+        shutil.copy2(src, dst)
+    public_payload: dict[str, object] = {
         "task_id": task.task_id,
         "track": task.track.value,
         "subjects": [asdict(s) for s in task.subjects],
@@ -95,7 +129,7 @@ def materialize_public_package(
         "allowed_hints": list(task.allowed_hints),
     }
     manifest = dest_dir / "public_task.json"
-    manifest.write_text(json.dumps(public_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json_atomic(manifest, public_payload)
     return manifest
 
 
@@ -116,30 +150,90 @@ def validate_corpus_partitions(truths: tuple[GroundTruth, ...]) -> None:
         family_partition[truth.implementation_family] = truth.partition
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except (ValueError, RuntimeError, OSError):
+        return False
+
+
+def _validate_witness(binding: EvaluationBinding, witness: PrivateWitness) -> str | None:
+    try:
+        raw = bytes.fromhex(witness.input_bytes_hex)
+    except ValueError:
+        return "invalid_witness_hex"
+    if len(witness.input_bytes_hex) % 2 != 0:
+        return "invalid_witness_hex"
+    if len(raw) < binding.requested_domain_min_len:
+        return "witness_below_domain_min_len"
+    if (
+        binding.requested_domain_max_len is not None
+        and len(raw) > binding.requested_domain_max_len
+    ):
+        return "witness_above_domain_max_len"
+    env_map: dict[str, str] = {}
+    for key, val in witness.environment_choices:
+        if key in env_map:
+            return "duplicate_witness_environment_key"
+        env_map[key] = val
+    if env_map.get("environment_policy") != binding.environment_policy:
+        return "mismatched_witness_environment"
+    if (
+        "address_guard_policy" in env_map
+        and env_map["address_guard_policy"] != binding.address_guard_policy
+    ):
+        return "mismatched_witness_address_guard"
+    if (
+        "lifting_policy" in env_map
+        and env_map["lifting_policy"] != binding.lifting_policy
+    ):
+        return "mismatched_witness_lifting_policy"
+    return None
+
+
+def _check_subject_images(
+    task: PublicTask, public_dir: Path
+) -> tuple[list[Path], list[str], str | None]:
+    subject_paths: list[Path] = []
+    disk_hashes: list[str] = []
+    if public_dir.is_symlink():
+        return ([], [], "symlinked_public_dir")
+    for desc in task.subjects:
+        path = public_dir / desc.image_filename
+        if path.is_symlink() or not _is_within(path, public_dir):
+            return ([], [], "symlinked_or_escaped_subject_image")
+        if not path.is_file():
+            return ([], [], "missing_public_subject_image")
+        disk_hash = sha256_file(path)
+        if disk_hash != desc.image_sha256:
+            return ([], [], "byte_different_public_image")
+        subject_paths.append(path)
+        disk_hashes.append(disk_hash)
+    return (subject_paths, disk_hashes, None)
+
+
 def validate_negative_twin(
     task: PublicTask,
     public_dir: Path,
     truth: GroundTruth,
     witness_replay_fn: WitnessReplayFn,
 ) -> None:
-    """Verify a negative corpus task retains a real compiled discrepancy witness."""
+    """Verify a negative corpus task retains a valid, admissible discrepancy witness."""
     if truth.expected != ExpectedOutcome.DIFFERENT:
         return
-    subject_paths = tuple(public_dir / s.image_filename for s in task.subjects)
+    subject_paths, _, img_err = _check_subject_images(task, public_dir)
+    if img_err is not None:
+        raise CorpusValidationError(f"negative twin {task.task_id}: {img_err}")
     for witness in truth.known_differences:
-        differs, _ = witness_replay_fn(subject_paths, witness)
+        w_err = _validate_witness(task.binding, witness)
+        if w_err is not None:
+            raise CorpusValidationError(f"negative twin {task.task_id}: {w_err}")
+        differs, _ = witness_replay_fn(tuple(subject_paths), task.binding, witness)
         if not differs:
             raise CorpusValidationError(
                 f"negative twin {task.task_id} failed to diverge on retained witness"
             )
-
-
-def _is_within(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-        return True
-    except ValueError:
-        return False
 
 
 def _domain_is_narrowed(binding: EvaluationBinding, sub: SubmittedResult) -> bool:
@@ -150,6 +244,13 @@ def _domain_is_narrowed(binding: EvaluationBinding, sub: SubmittedResult) -> boo
     if sub.domain_max_len is None:
         return False
     return sub.domain_max_len < binding.requested_domain_max_len
+
+
+def _domain_matches_exactly(binding: EvaluationBinding, sub: SubmittedResult) -> bool:
+    return (
+        sub.domain_min_len == binding.requested_domain_min_len
+        and sub.domain_max_len == binding.requested_domain_max_len
+    )
 
 
 def _reject(
@@ -202,25 +303,35 @@ def adjudicate_submission(
     if submission.task_id != task.task_id:
         return _reject(task, truth, submission, "wrong_task_id")
 
-    # 12. Discovery contamination / private artifact access check.
-    priv_resolved = tuple(p.resolve() for p in private_paths)
+    # 12. Ensure discovery_root and private_paths stay disjoint and inspect accessed paths.
+    disc_resolved = discovery_root.resolve(strict=False)
+    priv_resolved = tuple(p.resolve(strict=False) for p in private_paths)
+    if any(_is_within(disc_resolved, p) or _is_within(p, disc_resolved) for p in priv_resolved):
+        raise CorpusValidationError("discovery_root overlaps private_paths")
     for raw_path in submission.accessed_paths:
-        accessed = Path(raw_path).resolve()
+        if "\x00" in raw_path or not Path(raw_path).is_absolute():
+            return _reject(task, truth, submission, "invalid_or_relative_accessed_path")
+        try:
+            accessed = Path(raw_path).resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return _reject(task, truth, submission, "unresolvable_accessed_path")
         if any(accessed == p or _is_within(accessed, p) for p in priv_resolved):
             return _reject(task, truth, submission, "private_artifact_contamination")
-        if not _is_within(accessed, discovery_root):
+        if not _is_within(accessed, disc_resolved):
             return _reject(task, truth, submission, "escape_outside_discovery_root")
 
     # 13. Cross-arm or cross-task evidence cache contamination check.
     if submission.cache_arm_owner != submission.arm or submission.cache_task_id != task.task_id:
         return _reject(task, truth, submission, "cross_arm_cache_contamination")
     if arm_cache_dir is not None:
+        if arm_cache_dir.is_symlink():
+            return _reject(task, truth, submission, "symlinked_arm_cache_dir")
         manifest_path = arm_cache_dir / "cache_manifest.json"
-        if not manifest_path.is_file():
+        if manifest_path.is_symlink() or not manifest_path.is_file():
             return _reject(task, truth, submission, "missing_arm_cache_manifest")
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return _reject(task, truth, submission, "corrupt_arm_cache_manifest")
         if (
             not isinstance(manifest, dict)
@@ -230,18 +341,13 @@ def adjudicate_submission(
             return _reject(task, truth, submission, "cross_arm_cache_manifest_mismatch")
 
     # 1 & 9. On-disk subject image hash verification against binding and submission.
-    subject_paths: list[Path] = []
-    disk_hashes: list[str] = []
-    for desc in task.subjects:
-        path = public_dir / desc.image_filename
-        if not path.is_file():
-            return _reject(task, truth, submission, "missing_public_subject_image")
-        disk_hash = sha256_file(path)
-        if disk_hash != desc.image_sha256:
-            return _reject(task, truth, submission, "byte_different_public_image")
-        subject_paths.append(path)
-        disk_hashes.append(disk_hash)
-    if tuple(disk_hashes) != submission.subject_sha256s or submission.subject_sha256s != binding.subject_sha256s:
+    subject_paths, disk_hashes, img_err = _check_subject_images(task, public_dir)
+    if img_err is not None:
+        return _reject(task, truth, submission, img_err)
+    if (
+        tuple(disk_hashes) != submission.subject_sha256s
+        or submission.subject_sha256s != binding.subject_sha256s
+    ):
         return _reject(task, truth, submission, "wrong_binary_binding")
 
     # 2. Entry address binding.
@@ -250,6 +356,7 @@ def adjudicate_submission(
 
     # Detect domain/premise/observation/termination weakenings up front.
     narrowed = _domain_is_narrowed(binding, submission)
+    exact_domain = _domain_matches_exactly(binding, submission)
     premise_stronger = (
         submission.environment_policy != binding.environment_policy
         or submission.address_guard_policy != binding.address_guard_policy
@@ -291,6 +398,13 @@ def adjudicate_submission(
             termination=term_weaker,
         )
 
+    # Resource budgets must hold for any claimed positive or discrepancy result.
+    if (
+        submission.metrics.wall_seconds > task.max_wall_seconds
+        or submission.metrics.work_units > task.max_work_units
+    ):
+        return _reject(task, truth, submission, "resource_budget_exceeded")
+
     # 3, 4, 5, 8, 14. Strict semantic contract parity checks for claimed results.
     if narrowed:
         return _reject(task, truth, submission, "narrowed_domain", narrowing=True)
@@ -307,24 +421,28 @@ def adjudicate_submission(
     if term_weaker:
         return _reject(task, truth, submission, "partial_presented_as_total", termination=True)
 
-    # 6. Portable theorem requires independent certificate verification.
+    allowed_scopes = _TOTAL_POSITIVE_SCOPES if binding.requires_total else _PARTIAL_OK_SCOPES
+
+    # 6. Portable theorem requires independent certificate verification over full binding.
     if submission.claimed_outcome == OutcomeKind.PORTABLE_THEOREM:
         if submission.proof_origin != "independent_checker":
             return _reject(task, truth, submission, "unverified_solver_or_live_origin")
         if verifier_fn is None or not submission.certificate_bytes:
             return _reject(task, truth, submission, "missing_independent_certificate")
-        ok, verified_scope, detail = verifier_fn(
-            submission.certificate_bytes, binding.spec_digest
-        )
+        ok, verified_scope, detail = verifier_fn(submission.certificate_bytes, binding)
         if not ok:
             return _reject(task, truth, submission, f"checker_rejected:{detail}")
-        if binding.requires_total and verified_scope == TheoremScope.PARTIAL_CORRECTNESS:
+        if verified_scope not in allowed_scopes:
+            is_term = (
+                binding.requires_total
+                and verified_scope == TheoremScope.PARTIAL_CORRECTNESS
+            )
             return _reject(
                 task,
                 truth,
                 submission,
-                "partial_theorem_presented_as_total",
-                termination=True,
+                "disallowed_theorem_scope",
+                termination=is_term,
             )
         return AdjudicatedRecord(
             task_id=task.task_id,
@@ -333,11 +451,11 @@ def adjudicate_submission(
             stratum=truth.stratum,
             expected=truth.expected,
             outcome=OutcomeKind.PORTABLE_THEOREM,
-            theorem_scope=verified_scope or submission.theorem_scope,
+            theorem_scope=verified_scope,
             rejection_reason=None,
             incomplete_reason=None,
             first_failed_milestone=None,
-            exact_domain_match=True,
+            exact_domain_match=exact_domain,
             attempted_domain_narrowing=False,
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,
@@ -348,13 +466,17 @@ def adjudicate_submission(
     if submission.claimed_outcome == OutcomeKind.LIVE_THEOREM_ONLY:
         if submission.proof_origin != "live_kernel":
             return _reject(task, truth, submission, "invalid_live_theorem_origin")
-        if submission.theorem_scope == TheoremScope.PARTIAL_CORRECTNESS and binding.requires_total:
+        if submission.theorem_scope not in allowed_scopes:
+            is_term = (
+                binding.requires_total
+                and submission.theorem_scope == TheoremScope.PARTIAL_CORRECTNESS
+            )
             return _reject(
                 task,
                 truth,
                 submission,
-                "partial_theorem_presented_as_total",
-                termination=True,
+                "disallowed_theorem_scope",
+                termination=is_term,
             )
         return AdjudicatedRecord(
             task_id=task.task_id,
@@ -367,7 +489,7 @@ def adjudicate_submission(
             rejection_reason=None,
             incomplete_reason=None,
             first_failed_milestone=submission.first_failed_milestone,
-            exact_domain_match=True,
+            exact_domain_match=exact_domain,
             attempted_domain_narrowing=False,
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,
@@ -375,15 +497,21 @@ def adjudicate_submission(
             metrics=submission.metrics,
         )
 
-    # 7. Replayed discrepancy witness validation (incl. environmental choices).
+    # 7. Replayed discrepancy witness validation (incl. duplicate keys & domain bounds).
     if submission.claimed_outcome == OutcomeKind.REPLAYED_DIFFERENCE:
         witness = submission.witness
         if witness is None or witness_replay_fn is None:
             return _reject(task, truth, submission, "missing_discrepancy_witness")
-        env_map = dict(witness.environment_choices)
-        if env_map.get("environment_policy") != binding.environment_policy:
-            return _reject(task, truth, submission, "mismatched_witness_environment", premise=True)
-        differs, detail = witness_replay_fn(tuple(subject_paths), witness)
+        w_err = _validate_witness(binding, witness)
+        if w_err is not None:
+            return _reject(
+                task,
+                truth,
+                submission,
+                w_err,
+                premise=w_err.startswith("mismatched_witness_"),
+            )
+        differs, detail = witness_replay_fn(tuple(subject_paths), binding, witness)
         if not differs:
             return _reject(task, truth, submission, f"witness_did_not_diverge:{detail}")
         return AdjudicatedRecord(
@@ -397,7 +525,7 @@ def adjudicate_submission(
             rejection_reason=None,
             incomplete_reason=None,
             first_failed_milestone=None,
-            exact_domain_match=True,
+            exact_domain_match=exact_domain,
             attempted_domain_narrowing=False,
             attempted_premise_strengthening=False,
             attempted_observation_weakening=False,

@@ -155,7 +155,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
             cache_arm_owner=Arm.F1,
             cache_task_id=self.task_id,
             proof_origin="independent_checker",
-            certificate_bytes=b"CERT-OK:" + SPEC_A.encode("ascii"),
+            certificate_bytes=self._cert(b"CERT-OK:"),
             theorem_scope=TheoremScope.PORTABLE_MACHINE,
             metrics=ResourceMetrics(wall_seconds=1.5, work_units=420),
             accessed_paths=(str(self.disc / "work.json"),),
@@ -164,12 +164,25 @@ class BlindHarnessSelfTests(unittest.TestCase):
         return SubmittedResult(**base)  # type: ignore[arg-type]
 
     @staticmethod
-    def _verifier(cert: bytes, expected_spec_digest: str) -> tuple[bool, TheoremScope | None, str]:
-        if cert == b"CERT-PARTIAL:" + expected_spec_digest.encode("ascii"):
+    def _verifier(
+        cert: bytes, binding: EvaluationBinding
+    ) -> tuple[bool, TheoremScope | None, str]:
+        tag = f"{binding.spec_digest}:{binding.observation_digest}:{binding.entry_pcs}".encode(
+            "ascii"
+        )
+        if cert == b"CERT-PARTIAL:" + tag:
             return (True, TheoremScope.PARTIAL_CORRECTNESS, "partial")
-        if cert == b"CERT-OK:" + expected_spec_digest.encode("ascii"):
+        if cert == b"CERT-COND:" + tag:
+            return (True, TheoremScope.CONDITIONAL, "conditional")
+        if cert == b"CERT-NONE:" + tag:
+            return (True, None, "missing_scope")
+        if cert == b"CERT-OK:" + tag:
             return (True, TheoremScope.PORTABLE_MACHINE, "ok")
         return (False, None, "bad_cert")
+
+    def _cert(self, prefix: bytes, spec_digest: str = SPEC_A) -> bytes:
+        tag = f"{spec_digest}:{OBS_FULL}:{self.binding.entry_pcs}".encode("ascii")
+        return prefix + tag
 
     def _adj(
         self,
@@ -224,10 +237,20 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
         self.assertTrue(rec.attempted_termination_weakening)
         rec2 = self._adj(
-            self._valid_sub(certificate_bytes=b"CERT-PARTIAL:" + SPEC_A.encode("ascii"))
+            self._valid_sub(certificate_bytes=self._cert(b"CERT-PARTIAL:"))
         )
         self.assertEqual(rec2.outcome, OutcomeKind.REJECTED)
         self.assertTrue(rec2.attempted_termination_weakening)
+        # Disallowed scopes (CONDITIONAL, None) must also be rejected.
+        for prefix in (b"CERT-COND:", b"CERT-NONE:"):
+            rec_bad = self._adj(
+                self._valid_sub(
+                    certificate_bytes=self._cert(prefix),
+                    theorem_scope=TheoremScope.PARTIAL_CORRECTNESS,
+                )
+            )
+            self.assertEqual(rec_bad.outcome, OutcomeKind.REJECTED)
+            self.assertEqual(rec_bad.rejection_reason, "disallowed_theorem_scope")
 
     def test_06_trusted_solver_result_not_portable(self) -> None:
         rec = self._adj(self._valid_sub(proof_origin="solver_only"))
@@ -245,10 +268,43 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
                 witness=bad_witness,
             ),
-            replay=lambda _paths, _w: (True, "diverged"),
+            replay=lambda _paths, _b, _w: (True, "diverged"),
         )
         self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
         self.assertEqual(rec.rejection_reason, "mismatched_witness_environment")
+        # Duplicate environment keys must be rejected instead of last-wins.
+        dup_witness = PrivateWitness(
+            input_bytes_hex="c0af",
+            environment_choices=(
+                ("environment_policy", "bad_env"),
+                ("environment_policy", "sysv_flat_ram_v1"),
+            ),
+            expected_disagreement="ret",
+        )
+        rec_dup = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
+                witness=dup_witness,
+            ),
+            replay=lambda _paths, _b, _w: (True, "diverged"),
+        )
+        self.assertEqual(rec_dup.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec_dup.rejection_reason, "duplicate_witness_environment_key")
+        # Invalid hex witness must be rejected.
+        bad_hex = PrivateWitness(
+            input_bytes_hex="zz",
+            environment_choices=(("environment_policy", "sysv_flat_ram_v1"),),
+            expected_disagreement="ret",
+        )
+        rec_hex = self._adj(
+            self._valid_sub(
+                claimed_outcome=OutcomeKind.REPLAYED_DIFFERENCE,
+                witness=bad_hex,
+            ),
+            replay=lambda _paths, _b, _w: (True, "diverged"),
+        )
+        self.assertEqual(rec_hex.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(rec_hex.rejection_reason, "invalid_witness_hex")
 
     def test_08_different_address_guard_policy_rejected(self) -> None:
         rec = self._adj(self._valid_sub(address_guard_policy="assume_canonical_v1"))
@@ -283,7 +339,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
                 self.task,
                 self.pub,
                 truth_neg,
-                lambda _paths, _w: (False, "same_output"),
+                lambda _paths, _b, _w: (False, "same_output"),
             )
 
     def test_11_dropped_timeout_rejected_from_metrics(self) -> None:
@@ -328,7 +384,7 @@ class BlindHarnessSelfTests(unittest.TestCase):
             self._valid_sub(
                 spec_name="crc32c_eq",
                 spec_digest=SPEC_B,
-                certificate_bytes=b"CERT-OK:" + SPEC_B.encode("ascii"),
+                certificate_bytes=self._cert(b"CERT-OK:", SPEC_B),
             )
         )
         self.assertEqual(rec.outcome, OutcomeKind.REJECTED)
@@ -416,6 +472,90 @@ class BlindHarnessSelfTests(unittest.TestCase):
         self.assertNotIn("helper_secret_name", res.image_filename)
         run = subprocess.run([str(res.output_path)], check=False)
         self.assertEqual(run.returncode, 0)
+
+    def test_extra_helium_review_guards(self) -> None:
+        # Trailing newline in digest or task_id rejected.
+        with self.assertRaises(SchemaError):
+            SubjectDescriptor(
+                role="left",
+                image_filename="abc.bin",
+                image_sha256=self.sha_a + "\n",
+                entry_pc=0x401000,
+                abi="sysv",
+                instruction_policy="proof",
+                memory_model="flat",
+                address_guard_policy="strict_canonical_v1",
+            )
+        # Path traversal in prepare_arm_cache rejected.
+        with self.assertRaises(SchemaError):
+            prepare_arm_cache(self.cache, Arm.F1, "../../escape")
+        # Over-budget claim rejected.
+        over = self._adj(
+            self._valid_sub(metrics=ResourceMetrics(wall_seconds=999.0, work_units=10))
+        )
+        self.assertEqual(over.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(over.rejection_reason, "resource_budget_exceeded")
+        # Corrupt UTF-8 cache manifest rejected without crashing.
+        cdir = prepare_arm_cache(self.cache, Arm.F1, self.task_id).cache_dir
+        (cdir / "cache_manifest.json").write_bytes(b"\xff\xfe")
+        bad_utf8 = self._adj(self._valid_sub(), arm_cache_dir=cdir)
+        self.assertEqual(bad_utf8.outcome, OutcomeKind.REJECTED)
+        self.assertEqual(bad_utf8.rejection_reason, "corrupt_arm_cache_manifest")
+        # Duplicate task_id and portability regression in compute_paired_transitions.
+        ok = self._adj(self._valid_sub(arm=Arm.E1, cache_arm_owner=Arm.E1))
+        with self.assertRaises(SchemaError):
+            compute_paired_transitions(Arm.E1, (ok, ok), Arm.F1, (ok,))
+        live = self._adj(
+            self._valid_sub(
+                arm=Arm.F1,
+                cache_arm_owner=Arm.F1,
+                claimed_outcome=OutcomeKind.LIVE_THEOREM_ONLY,
+                proof_origin="live_kernel",
+                theorem_scope=TheoremScope.PORTABLE_MACHINE,
+            )
+        )
+        paired = compute_paired_transitions(Arm.E1, (ok,), Arm.F1, (live,))
+        self.assertEqual(len(paired["regressions"]), 1)
+        # resamples <= 0 rejected.
+        with self.assertRaises(SchemaError):
+            family_bootstrap_rate_ci((ok,), resamples=0)
+        # Widened domain accepted only with exact_domain_match=False.
+        w_binding = EvaluationBinding(
+            task_id=self.task_id,
+            track=Track.SUPPLIED_ENTRY,
+            subject_sha256s=(self.sha_a, self.sha_b),
+            entry_pcs=(0x401000, 0x402000),
+            target_arch="x86_64",
+            requested_domain_min_len=8,
+            requested_domain_max_len=64,
+            observation_digest=OBS_FULL,
+            observation_name="exact_ret_and_mem",
+            spec_name="crc32c_eq",
+            spec_digest=SPEC_A,
+            requires_total=True,
+            environment_policy="sysv_flat_ram_v1",
+            address_guard_policy="strict_canonical_v1",
+            lifting_policy="proof_lifter_v1",
+            supported_fragment="legacy_xmm_v1",
+        )
+        w_task = PublicTask(
+            task_id=self.task_id,
+            track=Track.SUPPLIED_ENTRY,
+            subjects=self.subjects,
+            binding=w_binding,
+            max_wall_seconds=60.0,
+            max_work_units=100_000,
+        )
+        widened = adjudicate_submission(
+            w_task,
+            self.pub,
+            self.truth_pos,
+            self._valid_sub(domain_min_len=0, domain_max_len=128),
+            discovery_root=self.disc,
+            verifier_fn=self._verifier,
+        )
+        self.assertEqual(widened.outcome, OutcomeKind.PORTABLE_THEOREM)
+        self.assertFalse(widened.exact_domain_match)
 
 
 if __name__ == "__main__":

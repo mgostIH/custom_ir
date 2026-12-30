@@ -4,18 +4,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import tempfile
 
 
+# Only strictly non-allocatable sections may be removed; SHF_ALLOC notes such as
+# .note.ABI-tag, .note.gnu.build-id, and .note.gnu.property stay untouched.
 NON_ALLOC_METADATA_SECTIONS = (
     ".comment",
-    ".note.gnu.build-id",
-    ".note.ABI-tag",
-    ".note.gnu.property",
     ".gnu_debuglink",
     ".gnu_debugaltlink",
+)
+_SECTION_LINE_RE = re.compile(
+    r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\S+\s+(\S*)"
 )
 
 
@@ -42,7 +47,7 @@ def _is_elf(path: Path) -> bool:
         return f.read(4) == b"\x7fELF"
 
 
-def _pt_load_count(path: Path) -> int | None:
+def _program_header_counts(path: Path) -> dict[str, int] | None:
     readelf = shutil.which("readelf")
     if not readelf:
         return None
@@ -52,79 +57,96 @@ def _pt_load_count(path: Path) -> int | None:
         capture_output=True,
         text=True,
     )
-    return sum(1 for line in proc.stdout.splitlines() if line.lstrip().startswith("LOAD "))
+    counts = {"LOAD": 0, "NOTE": 0, "GNU_PROPERTY": 0}
+    for line in proc.stdout.splitlines():
+        tokens = line.split()
+        if tokens and tokens[0] in counts:
+            counts[tokens[0]] += 1
+    return counts
 
 
-def _has_section(path: Path, name: str) -> bool:
+def _section_flags(path: Path) -> dict[str, str]:
     readelf = shutil.which("readelf")
     if not readelf:
-        return False
+        return {}
     proc = subprocess.run(
         [readelf, "-SW", str(path)],
         check=True,
         capture_output=True,
         text=True,
     )
+    sections: dict[str, str] = {}
     for line in proc.stdout.splitlines():
-        tokens = line.split()
-        if name in tokens:
-            return True
-    return False
+        match = _SECTION_LINE_RE.match(line)
+        if match:
+            sections[match.group(1)] = match.group(2)
+    return sections
 
 
 def strip_nonsemantic(source: Path, dest_dir: Path) -> StripResult:
     """Copy `source` into `dest_dir/<sha256[:16]>.bin` with nonsemantic metadata removed.
 
-    Preserves all allocatable segments, dynamic symbol tables, relocations, and
-    instruction decoding bytes required by loader-faithful binary analysis.
+    Preserves all allocatable segments (including `PT_LOAD`, `PT_NOTE`, and
+    `PT_GNU_PROPERTY`), dynamic symbol tables, relocations, and instruction
+    decoding bytes required by loader-faithful binary analysis.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    tmp_out = dest_dir / ".staging.bin"
-    shutil.copy2(source, tmp_out)
+    fd, raw_tmp = tempfile.mkstemp(prefix=".strip-", suffix=".bin", dir=dest_dir)
+    os.close(fd)
+    tmp_out = Path(raw_tmp)
 
-    before_loads: int | None = None
-    after_loads: int | None = None
+    before_ph: dict[str, int] | None = None
+    after_ph: dict[str, int] | None = None
     used_tools = False
 
-    if _is_elf(tmp_out):
-        before_loads = _pt_load_count(tmp_out)
-        strip_bin = shutil.which("strip")
-        if strip_bin:
-            subprocess.run(
-                [strip_bin, "--strip-debug", "--strip-unneeded", str(tmp_out)],
-                check=True,
-                capture_output=True,
-            )
-            used_tools = True
-        objcopy_bin = shutil.which("objcopy")
-        if objcopy_bin:
-            remove_args: list[str] = []
-            for sec in NON_ALLOC_METADATA_SECTIONS:
-                if _has_section(tmp_out, sec):
-                    remove_args.extend(["--remove-section", sec])
-            if remove_args:
+    try:
+        shutil.copy2(source, tmp_out)
+        if _is_elf(tmp_out):
+            before_ph = _program_header_counts(tmp_out)
+            strip_bin = shutil.which("strip")
+            if strip_bin:
                 subprocess.run(
-                    [objcopy_bin, *remove_args, str(tmp_out)],
+                    [strip_bin, "--strip-debug", "--strip-unneeded", str(tmp_out)],
                     check=True,
                     capture_output=True,
                 )
                 used_tools = True
-        after_loads = _pt_load_count(tmp_out)
-        if before_loads is not None and after_loads is not None and before_loads != after_loads:
-            tmp_out.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"stripping altered PT_LOAD count ({before_loads} -> {after_loads})"
-            )
+            objcopy_bin = shutil.which("objcopy")
+            if objcopy_bin:
+                flags_by_sec = _section_flags(tmp_out)
+                remove_args: list[str] = []
+                for sec in NON_ALLOC_METADATA_SECTIONS:
+                    sec_flags = flags_by_sec.get(sec)
+                    if sec_flags is not None and "A" not in sec_flags:
+                        remove_args.extend(["--remove-section", sec])
+                if remove_args:
+                    subprocess.run(
+                        [objcopy_bin, *remove_args, str(tmp_out)],
+                        check=True,
+                        capture_output=True,
+                    )
+                    used_tools = True
+            after_ph = _program_header_counts(tmp_out)
+            if before_ph is not None and after_ph is not None and before_ph != after_ph:
+                raise RuntimeError(
+                    f"stripping altered program headers ({before_ph} -> {after_ph})"
+                )
 
-    digest = sha256_file(tmp_out)
-    image_filename = f"{digest[:16]}.bin"
-    final_path = dest_dir / image_filename
-    tmp_out.replace(final_path)
+        digest = sha256_file(tmp_out)
+        image_filename = f"{digest[:16]}.bin"
+        final_path = dest_dir / image_filename
+        if final_path.is_symlink():
+            raise RuntimeError(f"refusing to overwrite symlink {final_path}")
+        tmp_out.replace(final_path)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
     return StripResult(
         output_path=final_path,
         image_filename=image_filename,
         sha256=digest,
-        pt_load_count_before=before_loads,
-        pt_load_count_after=after_loads,
+        pt_load_count_before=before_ph["LOAD"] if before_ph is not None else None,
+        pt_load_count_after=after_ph["LOAD"] if after_ph is not None else None,
         stripped_with_tools=used_tools,
     )

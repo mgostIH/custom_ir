@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 import re
 
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_OPAQUE_ID_RE = re.compile(r"^task-[0-9a-f]{12,32}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_OPAQUE_ID_RE = re.compile(r"\Atask-[0-9a-f]{12,32}\Z")
 
 
 class Track(str, Enum):
@@ -108,8 +109,14 @@ class SubjectDescriptor:
         _check_sha256(self.image_sha256, "image_sha256")
         if self.entry_pc < 0:
             raise SchemaError("entry_pc must be non-negative")
-        if "/" in self.image_filename or "\\" in self.image_filename:
-            raise SchemaError("image_filename must be a basename without separators")
+        if (
+            not self.image_filename
+            or self.image_filename in {".", "..", "public_task.json"}
+            or "/" in self.image_filename
+            or "\\" in self.image_filename
+            or "\x00" in self.image_filename
+        ):
+            raise SchemaError(f"invalid image_filename {self.image_filename!r}")
 
 
 @dataclass(frozen=True)
@@ -164,13 +171,25 @@ class PublicTask:
             raise SchemaError("PublicTask must match EvaluationBinding task_id and track")
         if len(self.subjects) != len(self.binding.subject_sha256s):
             raise SchemaError("PublicTask subject count must match binding")
+        seen_names: set[str] = set()
         for desc, digest, pc in zip(
             self.subjects, self.binding.subject_sha256s, self.binding.entry_pcs
         ):
-            if desc.image_sha256 != digest or desc.entry_pc != pc:
+            if desc.image_filename in seen_names:
+                raise SchemaError(f"duplicate image_filename {desc.image_filename!r}")
+            seen_names.add(desc.image_filename)
+            if (
+                desc.image_sha256 != digest
+                or desc.entry_pc != pc
+                or desc.address_guard_policy != self.binding.address_guard_policy
+            ):
                 raise SchemaError("SubjectDescriptor disagrees with EvaluationBinding")
-        if self.max_wall_seconds <= 0 or self.max_work_units <= 0:
-            raise SchemaError("resource budgets must be strictly positive")
+        if (
+            not math.isfinite(self.max_wall_seconds)
+            or self.max_wall_seconds <= 0
+            or self.max_work_units <= 0
+        ):
+            raise SchemaError("resource budgets must be finite and strictly positive")
 
 
 @dataclass(frozen=True)
@@ -196,6 +215,10 @@ class GroundTruth:
     mutation: str | None = None
 
     def __post_init__(self) -> None:
+        if not _OPAQUE_ID_RE.match(self.task_id):
+            raise SchemaError(f"task_id must be opaque (task-<hex>), got {self.task_id!r}")
+        if not self.implementation_family.strip():
+            raise SchemaError("implementation_family must be non-empty")
         _check_sha256(self.reference_digest, "reference_digest")
         if self.implementation_family.lower() in self.task_id.lower():
             raise SchemaError("opaque task_id leaks implementation_family")
@@ -229,6 +252,25 @@ class ResourceMetrics:
     budget_exhausted_replays: int = 0
     out_of_domain_models: int = 0
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.wall_seconds) or self.wall_seconds < 0:
+            raise SchemaError("wall_seconds must be finite and non-negative")
+        for name in (
+            "work_units",
+            "membership_queries",
+            "sat_gates",
+            "cdcl_ticks",
+            "certificate_bytes",
+            "checker_work",
+            "checker_max_memory_bytes",
+            "inconclusive_replays",
+            "unsupported_replays",
+            "budget_exhausted_replays",
+            "out_of_domain_models",
+        ):
+            if getattr(self, name) < 0:
+                raise SchemaError(f"{name} must be non-negative")
+
 
 @dataclass(frozen=True)
 class SubmittedResult:
@@ -259,6 +301,12 @@ class SubmittedResult:
     metrics: ResourceMetrics = field(default_factory=ResourceMetrics)
     accessed_paths: tuple[str, ...] = ()
     notes: str = ""
+
+    def __post_init__(self) -> None:
+        if self.domain_min_len < 0:
+            raise SchemaError("domain_min_len must be non-negative")
+        if self.domain_max_len is not None and self.domain_max_len < self.domain_min_len:
+            raise SchemaError("domain_max_len must be >= domain_min_len")
 
 
 @dataclass(frozen=True)

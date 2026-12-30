@@ -25,14 +25,35 @@ def _censored_quantile(values: list[float], total_count: int, q: float) -> float
     return padded[idx]
 
 
+def _validate_single_arm_unique_tasks(records: tuple[AdjudicatedRecord, ...], label: str) -> dict[str, AdjudicatedRecord]:
+    by_id: dict[str, AdjudicatedRecord] = {}
+    arms = {r.arm for r in records}
+    if len(arms) > 1:
+        raise SchemaError(f"{label} mixes multiple arms: {sorted(a.value for a in arms)}")
+    for r in records:
+        if r.task_id in by_id:
+            raise SchemaError(f"duplicate task_id {r.task_id!r} in {label}")
+        by_id[r.task_id] = r
+    return by_id
+
+
+def _is_correct_outcome(r: AdjudicatedRecord) -> bool:
+    return (
+        r.expected == ExpectedOutcome.EQUIVALENT
+        and r.outcome in (OutcomeKind.PORTABLE_THEOREM, OutcomeKind.LIVE_THEOREM_ONLY)
+    ) or (
+        r.expected == ExpectedOutcome.DIFFERENT
+        and r.outcome == OutcomeKind.REPLAYED_DIFFERENCE
+    )
+
+
 def compute_metrics(
     expected_task_ids: frozenset[str],
     records: tuple[AdjudicatedRecord, ...],
 ) -> dict[str, Any]:
     """Compute exact-denominator metrics; raises if any expected task is dropped."""
-    seen_ids = {r.task_id for r in records}
-    if len(records) != len(seen_ids):
-        raise SchemaError("duplicate task_id in records")
+    by_id = _validate_single_arm_unique_tasks(records, "records")
+    seen_ids = set(by_id)
     if seen_ids != expected_task_ids:
         missing = sorted(expected_task_ids - seen_ids)
         extra = sorted(seen_ids - expected_task_ids)
@@ -57,26 +78,8 @@ def compute_metrics(
     ]
     false_disc = [r for r in positives if r.outcome == OutcomeKind.REPLAYED_DIFFERENCE]
 
-    solved_times = [
-        r.metrics.wall_seconds
-        for r in records
-        if r.outcome
-        in (
-            OutcomeKind.PORTABLE_THEOREM,
-            OutcomeKind.LIVE_THEOREM_ONLY,
-            OutcomeKind.REPLAYED_DIFFERENCE,
-        )
-    ]
-    solved_work = [
-        float(r.metrics.work_units)
-        for r in records
-        if r.outcome
-        in (
-            OutcomeKind.PORTABLE_THEOREM,
-            OutcomeKind.LIVE_THEOREM_ONLY,
-            OutcomeKind.REPLAYED_DIFFERENCE,
-        )
-    ]
+    solved_times = [r.metrics.wall_seconds for r in records if _is_correct_outcome(r)]
+    solved_work = [float(r.metrics.work_units) for r in records if _is_correct_outcome(r)]
 
     families: dict[str, list[AdjudicatedRecord]] = defaultdict(list)
     for r in records:
@@ -158,27 +161,25 @@ def compute_paired_transitions(
     right: tuple[AdjudicatedRecord, ...],
 ) -> dict[str, Any]:
     """Compare two arms task-by-task with regression milestone attribution."""
-    lmap = {r.task_id: r for r in left}
-    rmap = {r.task_id: r for r in right}
+    lmap = _validate_single_arm_unique_tasks(left, f"left arm {left_arm.value}")
+    rmap = _validate_single_arm_unique_tasks(right, f"right arm {right_arm.value}")
     if set(lmap) != set(rmap):
         raise SchemaError("paired arms must cover identical task_id sets")
+    if any(r.arm != left_arm for r in left) or any(r.arm != right_arm for r in right):
+        raise SchemaError("paired arm records disagree with arm argument")
     transitions: Counter[str] = Counter()
     regressions: list[dict[str, str | None]] = []
     for tid in sorted(lmap):
         la, ra = lmap[tid], rmap[tid]
         key = f"{la.outcome.value}->{ra.outcome.value}"
         transitions[key] += 1
-        solved_l = la.outcome in (
-            OutcomeKind.PORTABLE_THEOREM,
-            OutcomeKind.LIVE_THEOREM_ONLY,
-            OutcomeKind.REPLAYED_DIFFERENCE,
+        solved_l = _is_correct_outcome(la)
+        solved_r = _is_correct_outcome(ra)
+        portability_regression = (
+            la.outcome == OutcomeKind.PORTABLE_THEOREM
+            and ra.outcome == OutcomeKind.LIVE_THEOREM_ONLY
         )
-        solved_r = ra.outcome in (
-            OutcomeKind.PORTABLE_THEOREM,
-            OutcomeKind.LIVE_THEOREM_ONLY,
-            OutcomeKind.REPLAYED_DIFFERENCE,
-        )
-        if solved_l and not solved_r:
+        if (solved_l and not solved_r) or portability_regression:
             regressions.append(
                 {
                     "task_id": tid,
@@ -207,6 +208,9 @@ def family_bootstrap_rate_ci(
     resamples: int = 200,
 ) -> tuple[float, float]:
     """Deterministic cluster bootstrap 95% CI resampling implementation families."""
+    if resamples <= 0:
+        raise SchemaError("resamples must be strictly positive")
+    _validate_single_arm_unique_tasks(records, "bootstrap records")
     by_family: dict[str, list[AdjudicatedRecord]] = defaultdict(list)
     for r in records:
         by_family[r.implementation_family].append(r)
@@ -235,6 +239,6 @@ def family_bootstrap_rate_ci(
             fam_rates.append(ok / len(items))
         scores.append(sum(fam_rates) / len(fam_rates))
     scores.sort()
-    lo = scores[int(0.025 * (len(scores) - 1))]
-    hi = scores[int(0.975 * (len(scores) - 1))]
+    lo = scores[max(0, int(0.025 * (len(scores) - 1)))]
+    hi = scores[min(len(scores) - 1, math.ceil(0.975 * len(scores)) - 1)]
     return (lo, hi)
