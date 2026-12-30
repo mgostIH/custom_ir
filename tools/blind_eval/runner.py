@@ -9,9 +9,11 @@ spoofing unimplemented autonomous discovery-to-cert-v2 CLI verdicts.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
+import selectors
 import stat
 import subprocess
 import tempfile
@@ -21,6 +23,7 @@ from typing import Any
 from tools.blind_harness.adjudicate import (
     CorpusValidationError,
     VerifierFn,
+    WitnessReplayFn,
     _check_subject_images,
     _immutable_snapshots,
     _strict_json,
@@ -46,6 +49,7 @@ from tools.blind_harness.schema import (
     ResourceMetrics,
     SchemaError,
     SubmittedResult,
+    Track,
 )
 
 from .corpus import BuiltCorpus, CorpusTask, _build_stripped_elf_loader, _replay_input
@@ -129,9 +133,13 @@ def _trusted_snapshot_parent(cache_root: Path, explicit: Path | None = None) -> 
     raise SchemaError("no verifiably owned sticky or owner-only temp parent available")
 
 
+class _OutputLimitExceeded(OSError):
+    """The isolated process exceeded its per-stream output limit."""
+
+
 def _run_isolated(
     executable: Path, args: list[str], view: Path, cache: Path, timeout: float,
-    *, pinned_output: bool = False,
+    *, pinned_output: bool = False, max_output_bytes: int = 1 << 20,
 ) -> subprocess.CompletedProcess[bytes]:
     """Fail closed if a private mount/user/PID/network namespace cannot be created."""
     # Do not expose host /proc, /tmp, cwd, environment, corpus roots, or even
@@ -153,16 +161,42 @@ def _run_isolated(
         "--ro-bind", str(view), "/task", "--bind", str(cache), "/task/cache",
         "--remount-ro", "/", "--chdir", "/task", "--", "/program", *args,
     ))
-    return subprocess.run(
-        command, cwd=view, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-        env={"PATH": os.defpath},
-    )
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    with subprocess.Popen(
+        command, cwd=view, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, bufsize=0, env={"PATH": os.defpath},
+    ) as proc, selectors.DefaultSelector() as reader:
+        try:
+            reader.register(proc.stdout, selectors.EVENT_READ, ("stdout", stdout))
+            reader.register(proc.stderr, selectors.EVENT_READ, ("stderr", stderr))
+            while reader.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not (ready := reader.select(remaining)):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                for key, _ in ready:
+                    name, buf = key.data
+                    room = max_output_bytes - len(buf)
+                    chunk = os.read(key.fd, min(65536, room + 1))
+                    if not chunk:
+                        reader.unregister(key.fd)
+                    elif len(chunk) > room:
+                        raise _OutputLimitExceeded(f"{name} exceeds {max_output_bytes} bytes")
+                    else:
+                        buf.extend(chunk)
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            # Never communicate() with an unbounded writer. On error, kill the
+            # namespace supervisor; Popen closes both pipes and reaps it on exit.
+            if proc.returncode is None:
+                proc.kill()
+    return subprocess.CompletedProcess(command, code, bytes(stdout), bytes(stderr))
 
 
 def _index_subject(
     custom_ir_bin: Path,
     elf_path: Path,
-    entry_pc: int,
+    entry_pc: int | None,
     out_dir: Path,
     tag: str,
     timeout_s: float,
@@ -173,14 +207,13 @@ def _index_subject(
     """
     idx_path = out_dir / f"{tag}.index"
     prof_path = out_dir / f"{tag}.profile.json"
+    args = ["index", "elf", f"./{elf_path.name}", "--index-out", f"cache/{idx_path.name}",
+            "--profile-out", f"cache/{prof_path.name}", "--jobs", "1"]
+    if entry_pc is not None:
+        args.extend(("--entry", hex(entry_pc)))
     t0 = time.monotonic()
     try:
-        proc = _run_isolated(
-            custom_ir_bin,
-            ["index", "elf", elf_path.name, "--index-out", f"cache/{idx_path.name}",
-             "--entry", hex(entry_pc), "--profile-out", f"cache/{prof_path.name}", "--jobs", "1"],
-            elf_path.parent, out_dir, timeout_s, pinned_output=True,
-        )
+        proc = _run_isolated(custom_ir_bin, args, elf_path.parent, out_dir, timeout_s, pinned_output=True)
     except subprocess.TimeoutExpired:
         return ("timeout", time.monotonic() - t0, 0, {"error": f"timeout_after_{timeout_s:.3f}s"})
     except OSError as exc:
@@ -232,14 +265,32 @@ def run_blind_eval(
     explicit_snap = _checked_abs_root(snapshot_parent, "snapshot_parent") if snapshot_parent is not None else None
     snap_parent = _trusted_snapshot_parent(abs_cache_root, explicit_snap)
 
-    def replay(paths: tuple[Path, ...], binding: EvaluationBinding, witness: PrivateWitness) -> ReplayResult:
-        with tempfile.TemporaryDirectory(prefix="blind-loader-", dir=snap_parent) as work:
+    # Toolchain startup is harness setup, not witness work. Index-only runs
+    # never submit witnesses and should not require a compiler.
+    with (tempfile.TemporaryDirectory(prefix="blind-loader-", dir=snap_parent)
+          if driver is not None else nullcontext()) as work:
+        replay = None
+        if work is not None:
             loader = _build_stripped_elf_loader(Path(work))
-            return _replay_input(loader, paths, binding, witness.input_bytes_hex)
 
+            def replay(paths: tuple[Path, ...], binding: EvaluationBinding, witness: PrivateWitness) -> ReplayResult:
+                return _replay_input(loader, paths, binding, witness.input_bytes_hex)
+
+        return _run_arms(
+            corpus.tasks if tasks is None else tasks, arms, resolved_bin, abs_cache_root,
+            abs_private_root, snap_parent, bootstrap_resamples, driver, verifier_fn, live_verifier_fn, replay,
+        )
+
+
+def _run_arms(
+    tasks: tuple[CorpusTask, ...], arms: tuple[Arm, ...], resolved_bin: Path,
+    abs_cache_root: Path, abs_private_root: Path, snap_parent: Path, bootstrap_resamples: int,
+    driver: ArmDriver | None, verifier_fn: VerifierFn | None,
+    live_verifier_fn: VerifierFn | None, replay: WitnessReplayFn | None,
+) -> EvalReport:
     # Execute strictly in opaque `task_id` order so evaluation schedule never
     # leaks corpus construction or polarity ordering across arms.
-    selected = tuple(sorted(corpus.tasks if tasks is None else tasks, key=lambda ct: ct.task.task_id))
+    selected = sorted(tasks, key=lambda ct: ct.task.task_id)
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
     records_by_arm: dict[str, tuple[AdjudicatedRecord, ...]] = {}
@@ -297,8 +348,9 @@ def run_blind_eval(
                         subjects_skipped += 1
                     else:
                         subjects_attempted += 1
+                        entry = subj.entry_pc if pub.track == Track.SUPPLIED_ENTRY else None
                         status, dt, sz, prof = _index_subject(
-                            resolved_bin, paths[idx], subj.entry_pc, cdir, f"s{idx}", remaining_s
+                            resolved_bin, paths[idx], entry, cdir, f"s{idx}", remaining_s
                         )
                         total_wall += dt
                         index_times.append(dt)
@@ -331,14 +383,21 @@ def run_blind_eval(
                             driver.executable.resolve(), ["--arm", arm.value], view, cdir,
                             max(0.0, pub.max_wall_seconds - total_wall),
                         )
-                        if proc.returncode == 0:
+                        if proc.returncode != 0:
+                            inc_reason = IncompleteReason.DRIVER_FAILED
+                            milestone = f"driver_exit_{proc.returncode}"
+                        else:
                             submission = driver.decode(proc.stdout)
                             if submission.arm != arm:
                                 submission = replace(submission, arm=arm, claimed_outcome=OutcomeKind.REJECTED,
                                                      notes="wrong_arm")
                     except subprocess.TimeoutExpired:
                         inc_reason = IncompleteReason.TIMEOUT
-                    except ValueError:
+                    except _OutputLimitExceeded:
+                        inc_reason, milestone = IncompleteReason.DRIVER_FAILED, "driver_output_limit"
+                    except OSError:
+                        inc_reason, milestone = IncompleteReason.DRIVER_FAILED, "driver_execution_failed"
+                    except (ValueError, RecursionError):
                         milestone = "malformed_submission"
                     total_wall += time.monotonic() - started
 
@@ -350,7 +409,7 @@ def run_blind_eval(
                     claimed_outcome=(OutcomeKind.REJECTED if milestone == "malformed_submission"
                                      else OutcomeKind.INCOMPLETE),
                     subject_sha256s=binding.subject_sha256s,
-                    entry_pcs=binding.entry_pcs,
+                    entry_pcs=binding.entry_pcs if pub.track == Track.SUPPLIED_ENTRY else (),
                     domain_min_len=binding.requested_domain_min_len,
                     domain_max_len=binding.requested_domain_max_len,
                     observation_name=binding.observation_name,

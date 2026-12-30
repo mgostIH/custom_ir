@@ -68,7 +68,26 @@ def _strict_json(path: Path) -> object:
     def invalid(value: str) -> None:
         raise ValueError(f"non-finite JSON number: {value}")
 
-    return json.loads(read_regular(path).decode("utf-8"), parse_constant=invalid)
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            invalid(value)
+        return number
+
+    def check_depth(value: object, depth: int) -> None:
+        if isinstance(value, (dict, list)):
+            if depth >= 64:
+                raise ValueError("JSON nesting exceeds 64 levels")
+            for child in value.values() if isinstance(value, dict) else value:
+                check_depth(child, depth + 1)
+
+    try:
+        payload = json.loads(read_regular(path).decode("utf-8"), parse_constant=invalid, parse_float=finite_float)
+        # Iterative decoders may accept arbitrarily deep containers.
+        check_depth(payload, 0)
+        return payload
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds decoder limit") from exc
 
 
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
@@ -613,6 +632,8 @@ def adjudicate_submission(
                 checked = checker(paths, binding, submission.certificate_bytes)
         except (TimeoutError, subprocess.TimeoutExpired):
             charge(started, 1)
+            if over_budget():
+                return reject_flags("resource_budget_exceeded")
             return record(OutcomeKind.INCOMPLETE, incomplete=IncompleteReason.TIMEOUT, milestone=milestone)
         charge(started, checked.work_units)
         if over_budget():
@@ -625,7 +646,8 @@ def adjudicate_submission(
                 "disallowed_theorem_scope",
                 extra_term=binding.requires_total and checked.scope == TheoremScope.PARTIAL_CORRECTNESS,
             )
-        return record(claimed, scope=checked.scope)
+        return record(claimed, scope=checked.scope,
+                      milestone=None if portable else submission.first_failed_milestone)
 
     if claimed != OutcomeKind.REPLAYED_DIFFERENCE:
         return reject_flags("unknown_outcome_kind")

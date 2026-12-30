@@ -125,7 +125,9 @@ def compute_metrics(
         ),
         "replayed_discrepancy_rate": (len(replayed_neg) / neg_n) if neg_n else 0.0,
         "robust_replayed_discrepancy_rate": (robust_neg / neg_n) if neg_n else 0.0,
-        "logical_witness_count": sum(1 for r in records if r.replay and r.replay.logical_difference),
+        "logical_witness_count": sum(
+            1 for r in records if r.replay and r.replay.failure is None and r.replay.logical_difference
+        ),
         "robust_witness_count": sum(1 for r in records if r.replay and r.replay.robust_difference),
         "checker_work": sum(r.metrics.checker_work for r in records),
         "false_equivalence_count": len(false_equiv),
@@ -200,8 +202,8 @@ def compute_paired_transitions(
                     "to": ra.outcome.value,
                     "first_failed_milestone": ra.first_failed_milestone,
                     "reason": (
-                        ra.rejection_reason
-                        or (ra.incomplete_reason.value if ra.incomplete_reason else None)
+                        "portability_regression" if portability_regression else
+                        ra.rejection_reason or (ra.incomplete_reason.value if ra.incomplete_reason else None)
                     ),
                 }
             )

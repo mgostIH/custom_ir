@@ -52,6 +52,7 @@ class IncompleteReason(str, Enum):
     UNSUPPORTED_ENVIRONMENT = "unsupported_environment"
     INCOMPLETE_CONTROL = "incomplete_control"
     TRANSITION_RECOVERY = "transition_recovery"
+    DRIVER_FAILED = "driver_failed"
     COORDINATE_BUDGET = "coordinate_budget"
     NO_APPLICABLE_THEORY = "no_applicable_theory"
     INCORRECT_CANDIDATE = "incorrect_candidate"
@@ -349,6 +350,8 @@ class VerificationResult:
     work_units: int
 
     def __post_init__(self) -> None:
+        if type(self.verified) is not bool:
+            raise SchemaError("verified must be boolean")
         _check_strict_int(self.work_units, "checker work", minimum=1)
 
 

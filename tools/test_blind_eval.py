@@ -21,10 +21,11 @@ from tools.blind_eval.corpus import (
     CONTRACT_VERSION, OBSERVATION_DIGEST, OUT_FILLS,
     CorpusValidationError, _build_stripped_elf_loader, _replay_input, _spec_digest,
 )
-from tools.blind_eval.runner import ArmDriver
+from tools.blind_eval.runner import ArmDriver, _run_isolated
 from tools.blind_harness.files import ancestors_safe
 from tools.blind_harness.schema import (
-    Arm, ExpectedOutcome, OutcomeKind, Partition, PrivateWitness, SubmittedResult, VerificationResult,
+    Arm, ExpectedOutcome, IncompleteReason, OutcomeKind, Partition, PrivateWitness, SubmittedResult,
+    Track, VerificationResult,
 )
 
 
@@ -137,6 +138,55 @@ class BlindEvalTests(unittest.TestCase):
                     configs=(("gcc", "-O2", "controlled", "pos"),),
                 )
 
+    def test_recovered_entry_is_not_seeded_in_arm_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corpus = build_corpus(root / "corpus", families=FAMILIES[:1],
+                                  configs=(("gcc", "-O2", "controlled", "neg"),))
+            ct, = corpus.tasks
+            # Deliberately impossible roots: the real indexer would reject --entry
+            # for either, independently of any roots it discovers from the ELF.
+            hidden = (0x1234ABCDFE01, 0x1234ABCDFE02)
+            subjects = []
+            for subj, pc, name in zip(ct.task.subjects, hidden, ("--help", "--entry"), strict=True):
+                (ct.public_dir / subj.image_filename).rename(ct.public_dir / name)
+                subjects.append(replace(subj, image_filename=name, entry_pc=pc))
+            binding = replace(ct.task.binding, track=Track.RECOVERED_ENTRY, entry_pcs=hidden)
+            task = replace(ct.task, subjects=tuple(subjects), track=binding.track, binding=binding)
+            cache = root / "caches"
+            report = run_blind_eval(corpus, CUSTOM_IR_BIN, cache, tasks=(replace(ct, task=task),), arms=(Arm.A,))
+            self.assertEqual(report.index_failures, [])
+            self.assertEqual(report.index_summary["subjects_indexed_ok"], 2)
+            self.assertEqual(report.records_by_arm["A"][0].outcome, OutcomeKind.INCOMPLETE)
+            for path in (cache / "arm_A" / task.task_id).iterdir():
+                data = path.read_bytes()
+                for pc in hidden:
+                    for encoded in (str(pc).encode(), hex(pc).encode(), pc.to_bytes(8, "little")):
+                        self.assertNotIn(encoded, data, path.name)
+
+    def test_isolated_stream_boundaries_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            view, cache, probe = root / "view", root / "cache", root / "probe"
+            view.mkdir(mode=0o700)
+            (view / "cache").mkdir(mode=0o700)
+            cache.mkdir(mode=0o700)
+            subprocess.run(["gcc", "-x", "c", "-", "-o", str(probe)], check=True, input=b"""
+#include <unistd.h>
+int main(int argc, char **argv) {
+    write(1, "abcd", 4);
+    write(2, "efgh", 4);
+    if (argc == 1) return 0;
+    if (*argv[1] == 'c') { close(1); close(2); }
+    pause();
+}
+""")
+            result = _run_isolated(probe, [], view, cache, 5, max_output_bytes=4)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"abcd", b"efgh"))
+            for mode in ("open", "closed"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _run_isolated(probe, [mode], view, cache, 0.1, max_output_bytes=4)
+
     def test_isolated_arm_and_snapshot_bound_replay_and_verifiers(self) -> None:
         copy = next(f for f in FAMILIES if f.family_id == "memory_copy")
         with tempfile.TemporaryDirectory() as td:
@@ -179,6 +229,13 @@ int main(int argc, char **argv) {
     }
     closedir(dir);
     if (images != 2 || access("public_task.json", R_OK) || access("cache/cache_manifest.json", R_OK)) return 5;
+    if (!strcmp(argv[2], "D")) return 37;
+    if (!strcmp(argv[2], "E") || !strcmp(argv[2], "F")) {
+        char noise[8192] = {0};
+        int fd = argv[2][0] == 'E' ? 1 : 2;
+        while (write(fd, noise, sizeof noise) > 0) {}
+        return 38;
+    }
     FILE *f = fopen("cache/probe", "wx");
     if (!f) return 6;
     fputs(argv[2], f);
@@ -197,6 +254,7 @@ int main(int argc, char **argv) {
                 arm = Arm(name)
                 outcome, origin = {
                     Arm.A: (OutcomeKind.REPLAYED_DIFFERENCE, "none"),
+                    Arm.E0: (OutcomeKind.REPLAYED_DIFFERENCE, "none"),
                     Arm.B: (OutcomeKind.PORTABLE_THEOREM, "independent_checker"),
                     Arm.C: (OutcomeKind.LIVE_THEOREM_ONLY, "live_kernel"),
                 }[arm]
@@ -223,7 +281,8 @@ int main(int argc, char **argv) {
                 return VerificationResult(False, None, "not a proof", 8)
 
             report = run_blind_eval(
-                corpus, CUSTOM_IR_BIN, caches, arms=(Arm.A, Arm.B, Arm.C), driver=ArmDriver(probe, decode),
+                corpus, CUSTOM_IR_BIN, caches, arms=(Arm.A, Arm.B, Arm.C, Arm.D, Arm.E, Arm.F, Arm.E0),
+                driver=ArmDriver(probe, decode),
                 verifier_fn=reject, live_verifier_fn=reject,
             )
             self.assertEqual(report.index_failures, [])
@@ -233,6 +292,12 @@ int main(int argc, char **argv) {
             self.assertEqual(result.outcome, OutcomeKind.REPLAYED_DIFFERENCE)
             self.assertEqual(result.replay.diverged, (False, True, True))
             self.assertEqual(result.metrics.checker_work, 6)
+            self.assertEqual(report.records_by_arm["E0"][0].replay, result.replay)
+            for arm, failure in (("D", "driver_exit_37"), ("E", "driver_output_limit"), ("F", "driver_output_limit")):
+                failed, = report.records_by_arm[arm]
+                self.assertEqual(failed.outcome, OutcomeKind.INCOMPLETE)
+                self.assertEqual(failed.incomplete_reason, IncompleteReason.DRIVER_FAILED)
+                self.assertEqual(failed.first_failed_milestone, failure)
             self.assertEqual(report.arm_metrics["A"]["robust_replayed_discrepancy_rate"], 1.0)
             self.assertEqual(sibling.read_text(), "A")
             self.assertTrue(private.is_file())
