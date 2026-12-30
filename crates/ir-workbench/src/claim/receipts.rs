@@ -203,7 +203,7 @@ fn stripped_elf_barriers(raw: &[u8], image: &elf::Executable, map: &ImageMapping
             barriers.push((lo, hi));
         }
     };
-    for (lo, hi) in image.structural_spans() {
+    for (lo, hi) in image.structural_spans().ok_or(Refusal::MappingMismatch)? {
         exclude(lo, hi);
     }
     // Loads are sorted, nonempty and byte-disjoint. Only adjacent loads
@@ -269,9 +269,7 @@ fn stripped_elf_barriers(raw: &[u8], image: &elf::Executable, map: &ImageMapping
             let Some(&value) = tags.get(&ptr) else { continue };
             let addr = base.checked_add(value).ok_or(Refusal::MappingMismatch)?;
             if size == 0 {
-                // A missing loader span (e.g. HASH without SYMTAB) is not
-                // evidence that the bytes following the pointer are code.
-                if !image.structural_spans().any(|(lo, hi)| lo <= addr && addr < hi) {
+                if !image.has_bounded_dynamic_table(ptr, addr) {
                     return Err(Refusal::MappingMismatch);
                 }
                 continue;
@@ -1308,6 +1306,49 @@ mod stripped_elf_tests {
     }
 
     #[test]
+    fn stripped_rejects_unsized_tags_masked_by_unrelated_metadata() {
+        for tag in [4, 0x6fff_fef5, 6] {
+            for target in [TEXT + 0x48, TEXT + 0x101] { // inside PT_DYNAMIC or DT_STRTAB
+                let mut raw = stripped(&[0; 0x200]);
+                raw[FILE] = 0xc3;
+                second_header(&mut raw, 2, 4, FILE as u64 + 0x40, TEXT + 0x40, 64);
+                for (i, word) in [tag, target, 5, TEXT + 0x100, 10, 8].into_iter().enumerate() {
+                    put(&mut raw, FILE + 0x40 + i * 8, word);
+                }
+                let image = elf::Executable::load(&raw, None).expect("aliased metadata");
+                assert!(matches!(lift(&image, &raw, at(0)), Err(Refusal::MappingMismatch)));
+            }
+        }
+    }
+
+    #[test]
+    fn stripped_requires_gnu_chain_termination_across_adjacent_loads() {
+        let mut raw = stripped(&[0; 0x1040]);
+        second_header(&mut raw, 2, 4, FILE as u64 + 0x80, TEXT + 0x80, 48);
+        put(&mut raw, 96, 0x1000);
+        put(&mut raw, 104, 0x1000);
+        raw[56] = 3;
+        raw[176] = 1; // second RX PT_LOAD starts exactly at the page boundary
+        raw[180] = 5;
+        put(&mut raw, 184, 0x2000);
+        put(&mut raw, 192, TEXT + 0x1000);
+        put(&mut raw, 208, 0x40);
+        put(&mut raw, 216, 0x40);
+        put(&mut raw, 224, 0x1000);
+        for (i, word) in [0x6fff_fef5, TEXT + 0xfe0, 6, TEXT + 0x400].into_iter().enumerate() {
+            put(&mut raw, FILE + 0x80 + i * 8, word);
+        }
+        put(&mut raw, FILE + 0xfe0, 1 | (1 << 32));
+        put(&mut raw, FILE + 0xfe8, 1 | (5 << 32));
+        raw[FILE + 0xff8] = 1; // chain begins at +0xffc
+        raw[FILE + 0x1001] = 0xc3; // RET inside an even (nonterminating) chain word
+        check_ret_sites(&mut raw, &[(0x1001, false)]);
+        raw[FILE + 0x1000] = 1;
+        raw[FILE + 0x1004] = 0xc3;
+        check_ret_sites(&mut raw, &[(0x1001, false), (0x1004, true)]);
+    }
+
+    #[test]
     fn stripped_bounds_hash_and_symbol_tables_inside_rx_load() {
         for hash in [4, 0x6fff_fef5] {
             let mut raw = stripped(&[0; 0x440]);
@@ -1334,8 +1375,7 @@ mod stripped_elf_tests {
         }
     }
 
-    #[test]
-    fn stripped_fences_sectionless_cie_and_fde_through_their_last_byte() {
+    fn sectionless_frames() -> Vec<u8> {
         let mut raw = stripped(&[0; 0x100]);
         second_header(&mut raw, 0x6474_e550, 4, FILE as u64, TEXT, 20);
         // Absolute udata4 header: one function at +0x90, FDE at +0x60.
@@ -1348,7 +1388,37 @@ mod stripped_elf_tests {
         put(&mut raw, FILE + 0x68, TEXT + 0x90);
         put(&mut raw, FILE + 0x70, 1);
         for off in [0x4f, 0x50, 0x7f, 0x80, 0x90] { raw[FILE + off] = 0xc3; }
-        check_ret_sites(&mut raw, &[(0x4f, false), (0x50, true), (0x7f, false), (0x80, true)]);
+        raw
+    }
+
+    #[test]
+    fn stripped_fences_sectionless_cie_and_fde_through_their_last_byte() {
+        for start in [TEXT + 0x90, TEXT + 0x1000] {
+            let mut raw = sectionless_frames();
+            put(&mut raw, FILE + 12, start | ((TEXT + 0x60) << 32));
+            check_ret_sites(&mut raw, &[(0x4f, false), (0x50, true), (0x7f, false), (0x80, true)]);
+            let image = elf::Executable::load(&raw, None).expect("frame table");
+            assert_eq!(image.unwind.contains_key(&start), start == TEXT + 0x90);
+        }
+    }
+
+    #[test]
+    fn stripped_refuses_unbounded_sectionless_frame_records() {
+        for (record, inside) in [(0x40, 0x4f), (0x60, 0x7f)] {
+            for length in [0u32, u32::MAX] {
+                let mut raw = sectionless_frames();
+                raw[FILE + record..FILE + record + 4].copy_from_slice(&length.to_le_bytes());
+                check_ret_sites(&mut raw, &[(inside, false)]);
+            }
+        }
+        for remaining in 1..4 {
+            let mut raw = sectionless_frames();
+            put(&mut raw, 104, 0x100); // no zero-fill tail
+            let off = 0x100 - remaining;
+            put(&mut raw, FILE + 12, (TEXT + 0x90) | ((TEXT + off as u64) << 32));
+            raw[FILE + off] = 0xc3;
+            check_ret_sites(&mut raw, &[(off, false)]);
+        }
     }
 
     #[test]
