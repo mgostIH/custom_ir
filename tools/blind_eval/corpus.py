@@ -138,7 +138,12 @@ int main(int argc, char **argv) {
     if (!saw_load || !entry_ok || max_page <= min_page) { free(img); return 5; }
     void *mapped = mmap((void *)min_page, (size_t)(max_page - min_page), PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (mapped == MAP_FAILED) { perror("mmap"); free(img); return 6; }
+    if (mapped == MAP_FAILED) {
+        fprintf(stderr, "mmap(%p, 0x%llx): ", (void *)min_page, (unsigned long long)(max_page - min_page));
+        perror("failed");
+        free(img);
+        return 6;
+    }
     size_t npages = (size_t)((max_page - min_page) / (uint64_t)pgsz);
     uint8_t *page_prot = (uint8_t *)calloc(npages, 1);
     if (!page_prot) { free(img); return 6; }
@@ -266,7 +271,11 @@ def _build_stripped_elf_loader(work: Path) -> Path:
     src = work / "elf_loader.c"
     exe = work / "elf_loader"
     src.write_text(_ELF_LOADER_C, encoding="utf-8")
-    subprocess.run([cc, "-std=c11", "-O2", str(src), "-o", str(exe)], check=True, capture_output=True)
+    subprocess.run(
+        [cc, "-std=c11", "-O2", "-no-pie", "-Wl,-Ttext-segment=0x40000000", str(src), "-o", str(exe)],
+        check=True,
+        capture_output=True,
+    )
     return exe
 
 

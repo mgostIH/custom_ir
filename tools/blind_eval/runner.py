@@ -90,6 +90,33 @@ def _checked_abs_root(path: Path, label: str) -> Path:
     return path if path.is_absolute() else (Path.cwd() / path)
 
 
+def _trusted_snapshot_parent(cache_root: Path) -> Path:
+    """Select an explicit sticky or owner-only temp parent outside `cache_root`."""
+    uid = os.geteuid()
+    resolved_cache = cache_root.resolve(strict=False)
+    for candidate in (Path("/tmp"), Path("/var/tmp")):
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        resolved = candidate.resolve(strict=False)
+        if resolved == resolved_cache or resolved_cache in resolved.parents:
+            continue
+        if resolved in resolved_cache.parents:
+            # Fine only when the parent itself is sticky (e.g., `/tmp` holding `/tmp/.../caches`).
+            if not (st.st_mode & stat.S_ISVTX):
+                continue
+        # Accept root (0), current euid, or Linux user-namespace overflowuid (65534)
+        # only when the directory has the sticky bit set.
+        sticky_trusted = bool(st.st_mode & stat.S_ISVTX) and st.st_uid in (0, uid, 65534)
+        owner_private = st.st_uid == uid and (st.st_mode & 0o022) == 0
+        if (sticky_trusted or owner_private) and os.access(candidate, os.W_OK | os.X_OK):
+            return candidate
+    raise SchemaError("no trusted sticky or owner-only temp parent available for snapshots")
+
+
 def _read_regular_nofollow(path: Path) -> bytes:
     """Open and read a regular file without following symlinks or blocking on FIFOs."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -185,6 +212,7 @@ def run_blind_eval(
 
     abs_cache_root = _checked_abs_root(cache_root, "cache_root")
     abs_private_root = _checked_abs_root(corpus.private_root, "private_root")
+    snap_parent = _trusted_snapshot_parent(abs_cache_root)
     selected = corpus.tasks if tasks is None else tasks
     expected_ids = frozenset(ct.task.task_id for ct in selected)
 
@@ -288,7 +316,7 @@ def run_blind_eval(
                 # Write verified bytes into an exclusive 0o700 temp directory (not the
                 # shared cache directory) so another cache writer cannot swap the file.
                 subjects_attempted += 1
-                with tempfile.TemporaryDirectory(prefix="blind-idx-") as snap_dir:
+                with tempfile.TemporaryDirectory(prefix="blind-idx-", dir=snap_parent) as snap_dir:
                     snap_path = Path(snap_dir) / f"s{idx}.input.bin"
                     snap_path.write_bytes(raw_bytes)
                     os.chmod(snap_path, 0o400)
